@@ -1,0 +1,1162 @@
+import Foundation
+import ImageIO
+import UIKit
+import UniformTypeIdentifiers
+import CKeytaoCore
+
+// MARK: - Minimal C FFI stubs for Catalyst test host
+
+private var stubThemeJSON = ""
+private var stubKeyboardJSON = ""
+
+@_cdecl("keytao_resolve_theme_json_with_system_scheme")
+func keytao_resolve_theme_json_with_system_scheme(_: UnsafePointer<CChar>?, _: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    strdup(stubThemeJSON)
+}
+
+@_cdecl("keytao_resolve_keyboard_json")
+func keytao_resolve_keyboard_json(_: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    strdup(stubKeyboardJSON)
+}
+
+@_cdecl("keytao_free_string")
+func keytao_free_string(_ ptr: UnsafeMutablePointer<CChar>?) {
+    free(ptr)
+}
+
+@_cdecl("keytao_utf16_offset_from_chars")
+func keytao_utf16_offset_from_chars(_ text: UnsafePointer<CChar>?, _ chars: UInt) -> UInt {
+    guard let text else { return 0 }
+    let s = String(cString: text)
+    return UInt(String(s.prefix(Int(chars))).utf16.count)
+}
+
+// MARK: - Test harness
+
+private var passed = 0
+private var failed = 0
+
+private func expect(_ condition: @autoclosure () -> Bool, _ message: String, line: Int = #line) {
+    if condition() {
+        passed += 1
+    } else {
+        failed += 1
+        fputs("FAIL [line \(line)]: \(message)\n", stderr)
+    }
+}
+
+private func makeTempDir(_ label: String) -> URL {
+    let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+        .appendingPathComponent("keytao-ios-voice-test-\(label)-\(UUID().uuidString)")
+    try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
+}
+
+// MARK: - Fake UITextDocumentProxy, Fake Store, Fake Clock
+
+private enum ProxyCall: Equatable {
+    case setMarkedText(String, NSRange)
+    case unmarkText
+    case insertText(String)
+}
+
+private final class FakeTextDocumentProxy: KeyTaoVoiceTextProxy {
+    private(set) var committedText: String = ""
+    private(set) var markedText: String? = nil
+    private(set) var calls: [ProxyCall] = []
+
+    var renderedDocument: String {
+        committedText + (markedText ?? "")
+    }
+
+    func setMarkedText(_ markedText: String, selectedRange: NSRange) {
+        calls.append(.setMarkedText(markedText, selectedRange))
+        self.markedText = markedText
+    }
+
+    func unmarkText() {
+        calls.append(.unmarkText)
+        if let marked = markedText {
+            committedText += marked
+            markedText = nil
+        }
+    }
+
+    func insertText(_ text: String) {
+        calls.append(.insertText(text))
+        markedText = nil
+        committedText += text
+    }
+}
+
+private final class FakeClock {
+    var now: Double
+    init(_ start: Double = 1_000.0) { self.now = start }
+    func advance(by seconds: Double) { now += seconds }
+}
+
+private final class FakeVoiceStore: KeyTaoVoiceStoreAccess {
+    var state: KeyTaoVoiceState?
+    var command: KeyTaoVoiceCommand?
+    var writtenCommands: [KeyTaoVoiceCommand] = []
+    var claimedIds: [String: Double] = [:]
+    private(set) var stateReadCount = 0
+    private(set) var commandReadCount = 0
+
+    func readState() -> KeyTaoVoiceState? {
+        stateReadCount += 1
+        return state
+    }
+
+    func readCommand() -> KeyTaoVoiceCommand? {
+        commandReadCount += 1
+        return command
+    }
+
+    func writeCommand(_ command: KeyTaoVoiceCommand) throws {
+        self.command = command
+        writtenCommands.append(command)
+    }
+
+    func nextSeededCommandSeq() -> UInt64 {
+        (command?.seq ?? 0) + 1
+    }
+
+    func claimCommit(dictationId: String, now: Double) -> Bool {
+        guard !dictationId.isEmpty else { return false }
+        if claimedIds[dictationId] != nil {
+            return false
+        }
+        claimedIds[dictationId] = now
+        return true
+    }
+
+    func isCommitted(dictationId: String) -> Bool {
+        guard !dictationId.isEmpty else { return false }
+        return claimedIds[dictationId] != nil
+    }
+
+    func resetReadCounts() {
+        stateReadCount = 0
+        commandReadCount = 0
+    }
+}
+
+private let sampleModel = KeyTaoVoiceInstalledModel(
+    path: "/var/mobile/Containers/Shared/AppGroup/TEST/speech-models/sensevoice-small/2026-12-29/sensevoice-small-q8.gguf",
+    version: "2026-12-29"
+)
+
+// MARK: - 1. Text Rules Tests
+
+private func testAdoptRunningAndFinishedReplacesOldTextWithoutDoubling() {
+    let store = FakeVoiceStore()
+    let lease = KeyTaoVoiceLeaseCoordinator()
+    let clock = FakeClock(2_000)
+    let docA = UUID()
+    let proxy = FakeTextDocumentProxy()
+
+    // Old instance marks "你好" in docA, then gets deactivated/killed.
+    lease.activate(instanceId: "kb-old")
+    lease.bindNoJump(dictationId: "d-run", documentId: docA)
+    let oldSync = KeyTaoVoiceDictationSynchronizer(
+        instanceId: "kb-old", store: store, lease: lease, nowProvider: { clock.now }
+    )
+    let r0 = oldSync.apply(
+        state: KeyTaoVoiceState(seq: 1, dictationId: "d-run", phase: .listening, fixed: "你好", open: "", updatedAt: clock.now),
+        proxy: proxy,
+        currentDocument: docA
+    )
+    expect(r0.didSetMarked && proxy.renderedDocument == "你好", "old instance marked 你好")
+    lease.deactivate(instanceId: "kb-old")
+
+    // New keyboard instance appears on the same docA and adopts running dictation.
+    lease.activate(instanceId: "kb-new")
+    let newSync = KeyTaoVoiceDictationSynchronizer(
+        instanceId: "kb-new", store: store, lease: lease, nowProvider: { clock.now }
+    )
+    clock.advance(by: 1)
+    let r1 = newSync.apply(
+        state: KeyTaoVoiceState(seq: 2, dictationId: "d-run", phase: .listening, fixed: "你好", open: "世界", updatedAt: clock.now),
+        proxy: proxy,
+        currentDocument: docA
+    )
+    expect(r1.adoptedNewDictation && r1.didSetMarked, "new instance adopted running dictation")
+    expect(proxy.renderedDocument == "你好世界", "old marked text replaced without doubling, got '\(proxy.renderedDocument)'")
+
+    clock.advance(by: 1)
+    let r2 = newSync.apply(
+        state: KeyTaoVoiceState(seq: 3, dictationId: "d-run", phase: .finished, fixed: "你好世界", open: "", updatedAt: clock.now),
+        proxy: proxy,
+        currentDocument: docA
+    )
+    expect(r2.didCommit && proxy.committedText == "你好世界" && proxy.markedText == nil, "adopted running dictation committed once")
+
+    // Second scenario: new instance appears AFTER jump and dictation is already `.finished`,
+    // while prior instance left residual marked text in the proxy.
+    let proxy2 = FakeTextDocumentProxy()
+    proxy2.setMarkedText("残余", selectedRange: NSRange(location: 2, length: 0))
+    let docB = UUID()
+    let jumpLease = KeyTaoVoiceLeaseCoordinator()
+    let jumpStart = clock.now
+    store.command = KeyTaoVoiceCommand(
+        seq: 1, kind: .start, dictationId: "d-jump-fin", requestedAt: jumpStart,
+        keyboardInstanceId: "kb-pre-jump", noJump: false, modelPath: sampleModel.path, modelVersion: sampleModel.version
+    )
+    clock.advance(by: 8)
+    jumpLease.activate(instanceId: "kb-post-jump")
+    let postSync = KeyTaoVoiceDictationSynchronizer(
+        instanceId: "kb-post-jump", store: store, lease: jumpLease, nowProvider: { clock.now }
+    )
+    let r3 = postSync.apply(
+        state: KeyTaoVoiceState(seq: 10, dictationId: "d-jump-fin", phase: .finished, fixed: "跳转后结果", open: "", updatedAt: clock.now - 1),
+        proxy: proxy2,
+        currentDocument: docB
+    )
+    expect(r3.didCommit && proxy2.committedText == "跳转后结果" && proxy2.markedText == nil,
+           "new instance adopted finished dictation after jump and replaced residual marked text, got '\(proxy2.renderedDocument)'")
+}
+
+private func testSingleInsertAndClaimCommitAcrossProcesses() {
+    let dir = makeTempDir("claim-commit")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // Use real file-backed KeyTaoVoiceStore to exercise flock + claims.json too.
+    let realStore = KeyTaoVoiceStore(baseURL: dir)
+    let doc = UUID()
+    let clock = FakeClock(3_000)
+
+    let lease1 = KeyTaoVoiceLeaseCoordinator()
+    let lease2 = KeyTaoVoiceLeaseCoordinator()
+    lease1.activate(instanceId: "proc-1")
+    lease2.activate(instanceId: "proc-2")
+
+    let sync1 = KeyTaoVoiceDictationSynchronizer(instanceId: "proc-1", store: realStore, lease: lease1, nowProvider: { clock.now })
+    let sync2 = KeyTaoVoiceDictationSynchronizer(instanceId: "proc-2", store: realStore, lease: lease2, nowProvider: { clock.now })
+    let proxy = FakeTextDocumentProxy()
+
+    let fin = KeyTaoVoiceState(seq: 5, dictationId: "d-once", phase: .finished, fixed: "只插入一次", open: "", updatedAt: clock.now)
+    let a = sync1.apply(state: fin, proxy: proxy, currentDocument: doc)
+    let b = sync2.apply(state: fin, proxy: proxy, currentDocument: doc)
+    let c = sync1.apply(state: KeyTaoVoiceState(seq: 6, dictationId: "d-once", phase: .finished, fixed: "只插入一次", open: "", updatedAt: clock.now), proxy: proxy, currentDocument: doc)
+
+    expect(a.didCommit && !b.didCommit && !c.didCommit, "claimCommit ensures single insert across instances and repeats")
+    expect(b.ignoredReason == "already_committed" && c.ignoredReason == "already_committed", "duplicate callers see already_committed")
+    expect(proxy.committedText == "只插入一次", "document contains strictly one copy, got '\(proxy.committedText)'")
+}
+
+private func testTwoLiveInstancesNeverDuplicate() {
+    let store = FakeVoiceStore()
+    let sharedLease = KeyTaoVoiceLeaseCoordinator()
+    let clock = FakeClock(4_000)
+    let doc = UUID()
+    let proxy = FakeTextDocumentProxy()
+
+    let kbA = KeyTaoVoiceDictationSynchronizer(instanceId: "kb-A", store: store, lease: sharedLease, nowProvider: { clock.now })
+    let kbB = KeyTaoVoiceDictationSynchronizer(instanceId: "kb-B", store: store, lease: sharedLease, nowProvider: { clock.now })
+
+    sharedLease.activate(instanceId: "kb-A")
+    sharedLease.activate(instanceId: "kb-B")
+
+    let live = KeyTaoVoiceState(seq: 1, dictationId: "d-two", phase: .listening, fixed: "双实例", open: "测试", updatedAt: clock.now)
+    let rA = kbA.apply(state: live, proxy: proxy, currentDocument: doc)
+    let rB = kbB.apply(state: live, proxy: proxy, currentDocument: doc)
+    expect(rA.ignoredReason == "inactive_instance", "inactive live instance A blocked during listening")
+    expect(rB.didSetMarked && proxy.renderedDocument == "双实例测试", "active instance B updates marked text")
+
+    let done = KeyTaoVoiceState(seq: 2, dictationId: "d-two", phase: .finished, fixed: "双实例完成", open: "", updatedAt: clock.now + 1)
+    let fA = kbA.apply(state: done, proxy: proxy, currentDocument: doc)
+    let fB = kbB.apply(state: done, proxy: proxy, currentDocument: doc)
+    expect(fA.ignoredReason == "inactive_instance" && fB.didCommit, "only active live instance commits")
+    expect(proxy.committedText == "双实例完成", "single copy in proxy")
+}
+
+private func testOtherFieldAndJumpWindowDocumentIdentifierRules() {
+    // 1. No-jump dictation belongs to its starting documentIdentifier; another field cancels and writes nothing.
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(5_000)
+        let docA = UUID()
+        let docB = UUID()
+        let proxyA = FakeTextDocumentProxy()
+        let proxyB = FakeTextDocumentProxy()
+
+        store.state = KeyTaoVoiceState(seq: 1, dictationId: "old", phase: .idle, sessionAlive: true, heartbeat: clock.now - 0.5, updatedAt: clock.now - 0.5)
+        var notifCount = 0
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-field",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: { notifCount += 1 },
+            openAppURL: { _, cb in cb(true) }
+        )
+        let outcome = mgr.startDictation(model: sampleModel, currentDocument: docA, dictationId: "d-docA")
+        expect(outcome == .startedNoJump(dictationId: "d-docA"), "started no-jump in docA")
+
+        // Listening update in docA succeeds.
+        store.state = KeyTaoVoiceState(seq: 2, dictationId: "d-docA", phase: .listening, fixed: "原输入框", open: "", sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
+        let s1 = mgr.syncFromStore(proxy: proxyA, currentDocument: docA, fieldAllowsVoice: true)
+        expect(s1?.didSetMarked == true && proxyA.renderedDocument == "原输入框", "writes marked text in docA")
+
+        // User switches to docB -> handleFieldChanged cancels without touching proxyB.
+        mgr.handleFieldChanged(to: docB, fieldAllowsVoice: true, proxy: proxyB)
+        expect(proxyB.calls.isEmpty, "switching to docB does not touch proxyB")
+        expect(store.writtenCommands.last?.kind == .cancel && store.writtenCommands.last?.dictationId == "d-docA", "switching field sends cancel command")
+        expect(mgr.displayPhase == .idle, "display phase returns to idle after field switch")
+
+        // Even if a late finished arrives while in docB, nothing is written to docB.
+        store.state = KeyTaoVoiceState(seq: 3, dictationId: "d-docA", phase: .finished, fixed: "不应落到B", open: "", updatedAt: clock.now + 1)
+        _ = mgr.syncFromStore(proxy: proxyB, currentDocument: docB, fieldAllowsVoice: true)
+        expect(proxyB.renderedDocument == "" && proxyB.calls.isEmpty, "late finished after field switch writes nothing to docB")
+        expect(notifCount >= 2, "start and cancel posted notifications")
+    }
+
+    // 2. Direct state arrival on a different field also cancels and writes nothing there.
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(5_500)
+        let docA = UUID()
+        let docB = UUID()
+        let proxyB = FakeTextDocumentProxy()
+
+        lease.bindNoJump(dictationId: "d-other-sync", documentId: docA)
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-other",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { _, cb in cb(true) }
+        )
+        mgr.activate()
+        store.state = KeyTaoVoiceState(seq: 2, dictationId: "d-other-sync", phase: .listening, fixed: "别的框", open: "", updatedAt: clock.now)
+        let summary = mgr.syncFromStore(proxy: proxyB, currentDocument: docB, fieldAllowsVoice: true)
+        expect(summary?.didRejectOtherField == true && summary?.ignoredReason == "other_field", "apply rejects other field")
+        expect(proxyB.calls.isEmpty, "other field proxy untouched")
+        expect(store.writtenCommands.last?.kind == .cancel, "other field sends cancel to App")
+    }
+
+    // 3. After a jump: first field within 60 s takes it over, then another field ends it.
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(6_000)
+        let doc1 = UUID()
+        let doc2 = UUID()
+        let proxy1 = FakeTextDocumentProxy()
+        let proxy2 = FakeTextDocumentProxy()
+
+        store.command = KeyTaoVoiceCommand(
+            seq: 1, kind: .start, dictationId: "d-jump-takeover", requestedAt: clock.now,
+            keyboardInstanceId: "kb-0", noJump: false, modelPath: sampleModel.path, modelVersion: sampleModel.version
+        )
+        clock.advance(by: 25) // within 60 s
+
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-1",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { _, cb in cb(true) }
+        )
+        store.state = KeyTaoVoiceState(seq: 4, dictationId: "d-jump-takeover", phase: .listening, fixed: "第一栏接管", open: "", updatedAt: clock.now)
+        let taken = mgr.syncOnAppear(proxy: proxy1, currentDocument: doc1, fieldAllowsVoice: true)
+        expect(taken?.didSetMarked == true && proxy1.renderedDocument == "第一栏接管", "first field within 60 s takes over jump dictation")
+
+        // Moving to doc2 now rejects and cancels!
+        store.state = KeyTaoVoiceState(seq: 5, dictationId: "d-jump-takeover", phase: .listening, fixed: "第一栏接管第二句", open: "", updatedAt: clock.now + 1)
+        let rejected = mgr.syncFromStore(proxy: proxy2, currentDocument: doc2, fieldAllowsVoice: true)
+        expect(rejected?.didRejectOtherField == true && proxy2.calls.isEmpty, "second field after jump takeover is rejected and untouched")
+        expect(store.writtenCommands.last?.kind == .cancel, "second field after jump takeover cancels dictation")
+    }
+
+    // 4. After a jump, appearing AFTER 60 s does NOT take over the dictation.
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(7_000)
+        let docLate = UUID()
+        let proxyLate = FakeTextDocumentProxy()
+
+        store.command = KeyTaoVoiceCommand(
+            seq: 1, kind: .start, dictationId: "d-jump-late", requestedAt: clock.now,
+            keyboardInstanceId: "kb-0", noJump: false, modelPath: sampleModel.path, modelVersion: sampleModel.version
+        )
+        clock.advance(by: 61) // > 60 s!
+
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-late",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { _, cb in cb(true) }
+        )
+        store.state = KeyTaoVoiceState(seq: 2, dictationId: "d-jump-late", phase: .finished, fixed: "太晚了", open: "", updatedAt: clock.now - 10)
+        let res = mgr.syncOnAppear(proxy: proxyLate, currentDocument: docLate, fieldAllowsVoice: true)
+        expect(res?.ignoredReason == "jump_window_expired" && proxyLate.calls.isEmpty, "appearing > 60 s after jump does not adopt or insert")
+    }
+
+    // 5. Secure / number pad field never adopts or receives text.
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(7_500)
+        let docPwd = UUID()
+        let proxyPwd = FakeTextDocumentProxy()
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-pwd",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { _, cb in cb(true) }
+        )
+        store.state = KeyTaoVoiceState(seq: 2, dictationId: "d-pwd", phase: .listening, fixed: "密码框不应写", open: "", updatedAt: clock.now)
+        let res = mgr.syncOnAppear(proxy: proxyPwd, currentDocument: docPwd, fieldAllowsVoice: false)
+        expect(res?.ignoredReason == "field_disallowed" && proxyPwd.calls.isEmpty, "disallowed field never receives voice text")
+    }
+}
+
+private func testStaleFinishAndCancelAndLostNotification() {
+    // Stale finish (> 120 s) dropped; fresh unclaimed finish (<= 120 s) committed.
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(8_000)
+        let doc = UUID()
+        let proxy = FakeTextDocumentProxy()
+        lease.activate(instanceId: "kb-stale")
+        let sync = KeyTaoVoiceDictationSynchronizer(instanceId: "kb-stale", store: store, lease: lease, nowProvider: { clock.now })
+
+        let stale = KeyTaoVoiceState(seq: 1, dictationId: "d-stale", phase: .finished, fixed: "过期的词", open: "", updatedAt: clock.now - 121)
+        let rStale = sync.apply(state: stale, proxy: proxy, currentDocument: doc)
+        expect(!rStale.didCommit && rStale.ignoredReason == "stale_unclaimed_finish" && proxy.renderedDocument == "",
+               "unclaimed finish older than 120 s is dropped")
+
+        let fresh = KeyTaoVoiceState(seq: 2, dictationId: "d-fresh", phase: .finished, fixed: "还来得及", open: "", updatedAt: clock.now - 60)
+        let rFresh = sync.apply(state: fresh, proxy: proxy, currentDocument: doc)
+        expect(rFresh.didCommit && proxy.committedText == "还来得及", "unclaimed finish within 120 s is adopted and committed")
+    }
+
+    // Cancel locally clears text and beats late finish; server cancel clears residual marked text.
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(8_500)
+        let doc = UUID()
+        let proxy = FakeTextDocumentProxy()
+
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-cancel",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { _, cb in cb(true) }
+        )
+        mgr.activate()
+        store.state = KeyTaoVoiceState(seq: 1, dictationId: "d-c1", phase: .listening, fixed: "取消我", open: "吧", updatedAt: clock.now)
+        _ = mgr.syncFromStore(proxy: proxy, currentDocument: doc, fieldAllowsVoice: true)
+        expect(proxy.renderedDocument == "取消我吧", "marked before cancel")
+
+        mgr.cancelDictation(proxy: proxy)
+        expect(proxy.renderedDocument == "", "local cancel clears marked text")
+        expect(store.writtenCommands.last?.kind == .cancel, "local cancel writes cancel command")
+
+        // Racing late finished must not commit!
+        store.state = KeyTaoVoiceState(seq: 2, dictationId: "d-c1", phase: .finished, fixed: "取消我吧", open: "", updatedAt: clock.now + 1)
+        let late = mgr.syncFromStore(proxy: proxy, currentDocument: doc, fieldAllowsVoice: true)
+        expect(late?.didCommit != true && proxy.renderedDocument == "", "late finish after cancel is ignored")
+
+        // Server-driven cancel clears residual marked text from a prior instance in the same field.
+        let proxy2 = FakeTextDocumentProxy()
+        proxy2.setMarkedText("旧实例残留", selectedRange: NSRange(location: 5, length: 0))
+        store.state = KeyTaoVoiceState(seq: 3, dictationId: "d-c2", phase: .cancelled, fixed: "", open: "", updatedAt: clock.now + 2)
+        let sc = mgr.syncFromStore(proxy: proxy2, currentDocument: doc, fieldAllowsVoice: true)
+        expect(sc?.didCancelClear == true && proxy2.renderedDocument == "", "server cancel clears residual marked text")
+    }
+
+    // Lost notification: zero notifications arrive; 100 ms polling drives live text, converting, finish, and stops polling.
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(9_000)
+        let doc = UUID()
+        let proxy = FakeTextDocumentProxy()
+        var committedTexts: [String] = []
+        var levels: [Float] = []
+
+        store.state = KeyTaoVoiceState(seq: 1, dictationId: "prev", phase: .idle, sessionAlive: true, heartbeat: clock.now - 0.3, updatedAt: clock.now - 0.3)
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-poll",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { _, cb in cb(true) }
+        )
+        mgr.onCommittedText = { committedTexts.append($0) }
+        mgr.onVoiceLevelSample = { levels.append($0) }
+
+        // On appear with idle state: reads state once and does NOT poll!
+        _ = mgr.syncOnAppear(proxy: proxy, currentDocument: doc, fieldAllowsVoice: true)
+        expect(store.stateReadCount == 1 && !mgr.isPolling, "idle appear reads state once and does not poll")
+
+        // Start no-jump dictation -> polling starts.
+        _ = mgr.startDictation(model: sampleModel, currentDocument: doc, dictationId: "d-lost-notif")
+        expect(mgr.isPolling && mgr.displayPhase == .listening, "polling starts when dictation starts")
+
+        // App updates state without sending any notification; poll tick picks it up.
+        clock.advance(by: 0.1)
+        store.state = KeyTaoVoiceState(seq: 2, dictationId: "d-lost-notif", phase: .listening, fixed: "丢通知", open: "也能出字", level: 0.65, sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
+        _ = mgr.syncFromStore(proxy: proxy, currentDocument: doc, fieldAllowsVoice: true)
+        expect(proxy.renderedDocument == "丢通知也能出字", "polling delivers live text even when Darwin notification is lost")
+        expect(levels == [0.65], "level forwarded from polled listening state")
+
+        // User taps space to finish -> converting state persists even if one more listening poll arrives.
+        mgr.finishDictation()
+        expect(mgr.displayPhase == .converting && mgr.isPolling, "finish enters converting and keeps polling")
+        clock.advance(by: 0.1)
+        store.state = KeyTaoVoiceState(seq: 3, dictationId: "d-lost-notif", phase: .listening, fixed: "丢通知也能出字", open: "", level: 0.1, sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
+        _ = mgr.syncFromStore(proxy: proxy, currentDocument: doc, fieldAllowsVoice: true)
+        expect(mgr.displayPhase == .converting, "in-flight listening state does not revert converting UI back to listening")
+
+        // App writes finished without notification -> poll tick commits once and stops polling.
+        clock.advance(by: 0.1)
+        store.state = KeyTaoVoiceState(seq: 4, dictationId: "d-lost-notif", phase: .finished, fixed: "丢通知也能出字。", open: "", sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
+        _ = mgr.syncFromStore(proxy: proxy, currentDocument: doc, fieldAllowsVoice: true)
+        expect(proxy.committedText == "丢通知也能出字。" && proxy.markedText == nil, "poll commits final text")
+        expect(committedTexts == ["丢通知也能出字。"], "onCommittedText fired once")
+        expect(mgr.displayPhase == .idle && !mgr.isPolling, "polling stops once dictation finishes")
+    }
+}
+
+// MARK: - 2. Start Rules (Fresh / Stale / Dead) & 1.5 s Fallback
+
+private func testStartFreshStaleDeadAnd1500msFallback() {
+    // Fresh session -> noJump = true, no App open; listening arrives before 1.5 s -> never jumps.
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(10_000)
+        let doc = UUID()
+        let proxy = FakeTextDocumentProxy()
+        var openedURLs: [URL] = []
+
+        store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, heartbeat: clock.now - 1.0, updatedAt: clock.now - 1.0)
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-fresh",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { url, cb in openedURLs.append(url); cb(true) }
+        )
+
+        let outcome = mgr.startDictation(model: sampleModel, currentDocument: doc, dictationId: "d-fresh")
+        expect(outcome == .startedNoJump(dictationId: "d-fresh"), "fresh session starts without jump")
+        expect(openedURLs.isEmpty, "fresh session does not open App")
+        expect(store.command?.noJump == true && store.command?.modelPath == sampleModel.path && store.command?.modelVersion == sampleModel.version,
+               "start command carries noJump=true and modelPath/modelVersion")
+
+        // Listening arrives at 0.4 s.
+        clock.advance(by: 0.4)
+        store.state = KeyTaoVoiceState(seq: 2, dictationId: "d-fresh", phase: .listening, fixed: "好", open: "", sessionAlive: true, heartbeat: clock.now, updatedAt: clock.now)
+        _ = mgr.syncFromStore(proxy: proxy, currentDocument: doc, fieldAllowsVoice: true)
+
+        // Advance past 1.5 s: fallback must NOT fire!
+        clock.advance(by: 2.0)
+        let didFallback = mgr.checkNoJumpFallbackIfDue()
+        expect(!didFallback && openedURLs.isEmpty, "once listening arrives, 1.5 s fallback never opens App")
+    }
+
+    // Stale session (heartbeat 2.5 s old) -> noJump = false, opens keytao://ime/dictate?id=<id>.
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(11_000)
+        let doc = UUID()
+        var openedURLs: [URL] = []
+
+        store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, heartbeat: clock.now - 2.5, updatedAt: clock.now - 2.5)
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-stale-sess",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { url, cb in openedURLs.append(url); cb(true) }
+        )
+        let outcome = mgr.startDictation(model: sampleModel, currentDocument: doc, dictationId: "d-stale-sess")
+        let expectedURL = URL(string: "keytao://ime/dictate?id=d-stale-sess")!
+        expect(outcome == .openedApp(dictationId: "d-stale-sess", url: expectedURL), "stale session opens App with dictate URL")
+        expect(openedURLs == [expectedURL], "URL matches keytao://ime/dictate?id=<id>")
+        expect(store.command?.noJump == false && store.command?.modelPath == sampleModel.path, "stale session writes noJump=false with model")
+        expect(mgr.isPolling, "post-jump 60 s polling active")
+    }
+
+    // Dead session (sessionAlive == false or state == nil) -> noJump = false, opens App; failure reports "无法打开 KeyTao".
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(12_000)
+        let doc = UUID()
+        var openedURLs: [URL] = []
+        var failureMessages: [String] = []
+
+        store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .needsApp, sessionAlive: false, heartbeat: 0, updatedAt: clock.now - 5)
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-dead",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { url, cb in openedURLs.append(url); cb(false) }
+        )
+        mgr.onOpenAppFailed = { failureMessages.append($0) }
+        let outcome = mgr.startDictation(model: sampleModel, currentDocument: doc, dictationId: "d-dead")
+        expect(outcome == .failedToOpenApp(dictationId: "d-dead"), "dead session returns failedToOpenApp when openURL fails")
+        expect(openedURLs.count == 1 && mgr.displayPhase == .idle && !mgr.isPolling, "failed open returns to idle and stops polling")
+        expect(failureMessages == ["无法打开 KeyTao"], "open failure message is 无法打开 KeyTao")
+    }
+
+    // 1.5 s fallback: fresh session does NOT respond with listening for this id -> opens App at 1.5 s.
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(13_000)
+        let doc = UUID()
+        let proxy = FakeTextDocumentProxy()
+        var openedURLs: [URL] = []
+
+        store.state = KeyTaoVoiceState(seq: 1, dictationId: "old", phase: .idle, sessionAlive: true, heartbeat: clock.now - 0.4, updatedAt: clock.now - 0.4)
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-fallback",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { url, cb in openedURLs.append(url); cb(true) }
+        )
+        _ = mgr.startDictation(model: sampleModel, currentDocument: doc, dictationId: "d-fb")
+        expect(openedURLs.isEmpty && mgr.displayPhase == .listening, "initially no-jump listening")
+
+        // At 1.4 s: still waiting, no jump yet.
+        clock.advance(by: 1.4)
+        expect(!mgr.checkNoJumpFallbackIfDue() && openedURLs.isEmpty, "before 1.5 s does not jump")
+
+        // At 1.5 s: still no listening for d-fb -> upgrades to jump and opens App!
+        clock.advance(by: 0.1)
+        let jumped = mgr.checkNoJumpFallbackIfDue()
+        let expectedURL = URL(string: "keytao://ime/dictate?id=d-fb")!
+        expect(jumped && openedURLs == [expectedURL], "at 1.5 s without listening, opens App with same dictationId")
+        expect(store.command?.kind == .start && store.command?.noJump == false && store.command?.dictationId == "d-fb",
+               "fallback rewrites command.json with noJump=false")
+        expect(mgr.isPolling, "post-fallback jump keeps 60 s polling active")
+
+        // After 60 s with no state, polling stops automatically.
+        clock.advance(by: 60.5)
+        _ = mgr.syncFromStore(proxy: proxy, currentDocument: doc, fieldAllowsVoice: true)
+        expect(!mgr.isPolling, "post-jump polling stops after 60 s")
+    }
+
+    // 1.5 s fallback cancelled if user cancels before 1.5 s.
+    do {
+        let store = FakeVoiceStore()
+        let lease = KeyTaoVoiceLeaseCoordinator()
+        let clock = FakeClock(14_000)
+        let doc = UUID()
+        let proxy = FakeTextDocumentProxy()
+        var openedURLs: [URL] = []
+
+        store.state = KeyTaoVoiceState(seq: 1, dictationId: "", phase: .idle, sessionAlive: true, heartbeat: clock.now - 0.2, updatedAt: clock.now - 0.2)
+        let mgr = KeyTaoVoiceSessionManager(
+            instanceId: "kb-fb-cancel",
+            store: store,
+            lease: lease,
+            nowProvider: { clock.now },
+            postCommandNotification: {},
+            openAppURL: { url, cb in openedURLs.append(url); cb(true) }
+        )
+        _ = mgr.startDictation(model: sampleModel, currentDocument: doc, dictationId: "d-fb-c")
+        clock.advance(by: 0.5)
+        mgr.cancelDictation(proxy: proxy)
+        clock.advance(by: 2.0)
+        expect(!mgr.checkNoJumpFallbackIfDue() && openedURLs.isEmpty, "cancelled no-jump never fires 1.5 s fallback")
+    }
+}
+
+// MARK: - 3. Conditions Table ("Offered")
+
+private func testConditionsTable() {
+    let base = KeyTaoVoiceOfferInputs(
+        switchEnabled: true,
+        modelInstalled: true,
+        hasFullAccess: true,
+        hasAppGroup: true,
+        hasComposition: false,
+        searchActive: false,
+        spaceHasConfiguredLongPress: false,
+        isSecureField: false,
+        isNumberOrPhonePad: false
+    )
+    expect(base.isOffered, "all 9 conditions met -> offered")
+
+    let singleFlipCases: [(String, (inout KeyTaoVoiceOfferInputs) -> Void)] = [
+        ("switch off", { $0.switchEnabled = false }),
+        ("no model", { $0.modelInstalled = false }),
+        ("no full access", { $0.hasFullAccess = false }),
+        ("no app group", { $0.hasAppGroup = false }),
+        ("has composition", { $0.hasComposition = true }),
+        ("search active", { $0.searchActive = true }),
+        ("space has configured long press", { $0.spaceHasConfiguredLongPress = true }),
+        ("secure field", { $0.isSecureField = true }),
+        ("number/phone pad", { $0.isNumberOrPhonePad = true }),
+    ]
+    for (name, mutate) in singleFlipCases {
+        var copy = base
+        mutate(&copy)
+        expect(!copy.isOffered, "condition '\(name)' must disable offered")
+    }
+
+    // UserDefaults missing = on, false = off, true = on.
+    let suite = "ink.rea.keytao.voice-test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    expect(KeyTaoVoiceSettings.isEnabled(in: defaults), "missing voiceInputEnabled defaults to on")
+    defaults.set(false, forKey: KeyTaoVoiceConstants.enabledKey)
+    expect(!KeyTaoVoiceSettings.isEnabled(in: defaults), "explicit false disables voice")
+    defaults.set(true, forKey: KeyTaoVoiceConstants.enabledKey)
+    expect(KeyTaoVoiceSettings.isEnabled(in: defaults), "explicit true enables voice")
+
+    // Host traits: secure and number/phone pads disallow voice; regular text allows voice.
+    let textTraits = KeyTaoHostTraits(returnKeyType: .default, keyboardType: .default, autocapitalizationType: .sentences, isSecureTextEntry: false)
+    expect(textTraits.allowsVoiceInput, "default text field allows voice")
+    let secureTraits = KeyTaoHostTraits(returnKeyType: .default, keyboardType: .default, autocapitalizationType: .none, isSecureTextEntry: true)
+    expect(!secureTraits.allowsVoiceInput, "secure field disallows voice")
+    for pad: UIKeyboardType in [.numberPad, .decimalPad, .phonePad, .asciiCapableNumberPad] {
+        let padTraits = KeyTaoHostTraits(returnKeyType: .default, keyboardType: pad, autocapitalizationType: .none, isSecureTextEntry: false)
+        expect(!padTraits.allowsVoiceInput, "keyboardType \(pad.rawValue) disallows voice")
+    }
+
+    // Space key configured long press detection.
+    let spaceCmd = KeyTaoKeyCommand(type: KeyTaoCommandType.space)
+    let resetCmd = KeyTaoKeyCommand(type: KeyTaoCommandType.reset)
+    let plainSpace = KeyTaoKeySpec(label: "空格", action: spaceCmd, swipeDown: resetCmd)
+    expect(!KeyTaoIOSKeyboardView.spaceKeyHasConfiguredLongPress(plainSpace), "plain space with swipeDown has no configured long press")
+    let lpSpace = KeyTaoKeySpec(label: "空格", action: spaceCmd, longPress: .input("x"))
+    expect(KeyTaoIOSKeyboardView.spaceKeyHasConfiguredLongPress(lpSpace), "space with longPress detected")
+    let asciiLpSpace = KeyTaoKeySpec(label: "空格", action: spaceCmd, asciiLongPress: .input("x"))
+    expect(KeyTaoIOSKeyboardView.spaceKeyHasConfiguredLongPress(asciiLpSpace), "space with asciiLongPress detected")
+    let hintSpace = KeyTaoKeySpec(label: "空格", hint: "?", action: spaceCmd)
+    expect(KeyTaoIOSKeyboardView.spaceKeyHasConfiguredLongPress(hintSpace), "space with hint detected")
+    let altSpace = KeyTaoKeySpec(label: "空格", action: spaceCmd, alternates: [KeyTaoKeyAlternate(label: "a", value: "a")])
+    expect(KeyTaoIOSKeyboardView.spaceKeyHasConfiguredLongPress(altSpace), "space with alternates detected")
+}
+
+// MARK: - 4. Real KeyTaoIOSKeyboardView Finger Rules, Accessibility, Height & Rendering
+
+private final class VoiceKeyboardDelegateSpy: KeyTaoIOSKeyboardViewDelegate {
+    var triggeredCommands: [KeyTaoKeyCommand] = []
+    var userInteractions = 0
+    var voiceRequests = 0
+    var voiceRequestShouldSucceed = true
+    var voiceFinishes = 0
+    var voiceCancels = 0
+
+    func keyboardViewWillEnterDirectInputPage(_ view: KeyTaoIOSKeyboardView) -> Bool { false }
+    func keyboardViewWillBeginChord(_ view: KeyTaoIOSKeyboardView) -> Bool { false }
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, didTrigger command: KeyTaoKeyCommand) { triggeredCommands.append(command) }
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, didTriggerChordKey event: KeyTaoChordKeyEvent) {}
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, didSelectCandidate index: Int, global: Bool) {}
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, candidateIsUserPhrase index: Int) -> Bool { false }
+    func candidateWordRequest(globalIndex: Int, word: String, schema: String) -> KeyTaoCandidateWordRequest? { nil }
+    func performCandidateWordAction(globalIndex: Int, request: KeyTaoCandidateWordRequest, action: String) {}
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, deleteCandidate index: Int) -> Bool { false }
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, requestExpandedCandidates completion: @escaping ([KeyTaoCandidate]) -> Void) { completion([]) }
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, requestClipboardHistory completion: @escaping ([ClipboardEntry]) -> Void) { completion([]) }
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, deleteClipboardEntry key: String, media: Bool) {}
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, toggleClipboardPin key: String) {}
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, commitEmojiSearchResult text: String) {}
+    func keyboardViewEmojiSearchModeDidChange(_ view: KeyTaoIOSKeyboardView) {}
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, searchLanguageDidChange english: Bool, dropComposition: Bool) {}
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, searchDidEnd restoreEnglish: Bool) {}
+    func keyboardViewClearClipboardHistory(_ view: KeyTaoIOSKeyboardView) {}
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, commitClipboardMedia key: String) {}
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, previewSetting key: String, value: String) {}
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, persistSetting key: String, value: String) {}
+    func keyboardViewCanUndo(_ view: KeyTaoIOSKeyboardView) -> Bool { false }
+    func keyboardViewCanRedo(_ view: KeyTaoIOSKeyboardView) -> Bool { false }
+    func keyboardViewNeedsFullAccessForHaptics(_ view: KeyTaoIOSKeyboardView) {}
+    func keyboardViewDidDismissClipboardSuggestion(_ view: KeyTaoIOSKeyboardView) {}
+
+    func keyboardViewDidUserInteract(_ view: KeyTaoIOSKeyboardView) {
+        userInteractions += 1
+    }
+
+    func keyboardViewDidRequestVoiceInput(_ view: KeyTaoIOSKeyboardView) -> Bool {
+        voiceRequests += 1
+        return voiceRequestShouldSucceed
+    }
+
+    func keyboardViewDidRequestVoiceFinish(_ view: KeyTaoIOSKeyboardView) {
+        voiceFinishes += 1
+    }
+
+    func keyboardViewDidRequestVoiceCancel(_ view: KeyTaoIOSKeyboardView) {
+        voiceCancels += 1
+    }
+}
+
+private func renderPixels(_ view: KeyTaoIOSKeyboardView, scale: CGFloat = 1.0) -> (width: Int, height: Int, bytes: [UInt8]) {
+    let width = Int((view.bounds.width * scale).rounded())
+    let height = Int((view.bounds.height * scale).rounded())
+    var bytes = [UInt8](repeating: 0, count: width * height * 4)
+    let space = CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    let ctx = CGContext(
+        data: &bytes, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+        space: space, bitmapInfo: bitmapInfo
+    )!
+    ctx.translateBy(x: 0, y: CGFloat(height))
+    ctx.scaleBy(x: scale, y: -scale)
+    UIGraphicsPushContext(ctx)
+    view.draw(view.bounds)
+    UIGraphicsPopContext()
+    return (width, height, bytes)
+}
+
+private func savePNG(width: Int, height: Int, bytes: [UInt8], to url: URL) {
+    var copy = bytes
+    let space = CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    let ctx = CGContext(
+        data: &copy, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+        space: space, bitmapInfo: bitmapInfo
+    )!
+    let image = ctx.makeImage()!
+    let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)!
+    CGImageDestinationAddImage(dest, image, nil)
+    CGImageDestinationFinalize(dest)
+}
+
+private func accessibilityElement(in view: KeyTaoIOSKeyboardView, matching pred: (UIAccessibilityElement) -> Bool) -> UIAccessibilityElement? {
+    (view.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }.first(where: pred)
+}
+
+private func testSpaceKeyFingerRulesVoiceOverAndDrawing(theme: KeyTaoImeTheme, baseConfig: KeyTaoIOSImeConfig) {
+    var cfg = baseConfig
+    cfg.longPressDelayMs = 60
+    let engine = KeyTaoIOSEngine()
+    let view = KeyTaoIOSKeyboardView(engine: engine, config: cfg, theme: theme, state: .empty)
+    let delegate = VoiceKeyboardDelegateSpy()
+    view.delegate = delegate
+    view.frame = CGRect(x: 0, y: 0, width: 390, height: cfg.candidateBarHeightDp + cfg.keyboardHeightDp)
+    view.layoutSubviews()
+
+    let baseHeight = view.intrinsicContentSize.height
+    let baseBarHeight = view.voiceBarRect().height
+    view.updateVoiceInput(featureAvailable: true, fieldAllowed: true, phase: .idle)
+    view.layoutSubviews()
+
+    guard let spaceElem = accessibilityElement(in: view, matching: { $0.accessibilityIdentifier == "keytao-key-space" }) else {
+        expect(false, "space key accessibility element must exist")
+        return
+    }
+    let spaceCenter = CGPoint(x: spaceElem.accessibilityFrameInContainerSpace.midX, y: spaceElem.accessibilityFrameInContainerSpace.midY)
+
+    // VoiceOver action 「语音输入」 present when offered and triggers voice request.
+    let voiceAction = spaceElem.accessibilityCustomActions?.first { $0.name == "语音输入" }
+    expect(voiceAction != nil, "VoiceOver custom action 「语音输入」 exists on space key when offered")
+    if let voiceAction {
+        let ok = voiceAction.actionHandler?(voiceAction) ?? false
+        expect(ok && delegate.voiceRequests == 1, "activating VoiceOver action 「语音输入」 requests voice input")
+    }
+    delegate.voiceRequests = 0
+
+    // 1. Short tap on space -> inserts space, never triggers voice.
+    view.tapForTesting(at: spaceCenter, timestamp: 1.0)
+    expect(delegate.triggeredCommands.last?.type == KeyTaoCommandType.space && delegate.voiceRequests == 0,
+           "short tap on space dispatches space, not voice")
+    delegate.triggeredCommands.removeAll()
+
+    // 2. Long press on space (hold >= longPressDelayMs without moving) -> triggers voice, lift does NOT insert space.
+    do {
+        let tok = NSObject()
+        let id = ObjectIdentifier(tok)
+        view.touchDownForTesting(id: id, at: spaceCenter, timestamp: 2.0)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.11))
+        expect(delegate.voiceRequests == 1, "holding space key for longPressDelayMs requests voice input")
+        view.touchUpForTesting(id: id, at: spaceCenter, timestamp: 2.15)
+        expect(delegate.triggeredCommands.isEmpty, "lifting after voice long press does not dispatch space")
+    }
+    delegate.voiceRequests = 0
+    delegate.triggeredCommands.removeAll()
+
+    // 3. Cursor drag wins as soon as finger moves horizontally -> cancels voice long press!
+    do {
+        let tok = NSObject()
+        let id = ObjectIdentifier(tok)
+        view.touchDownForTesting(id: id, at: spaceCenter, timestamp: 3.0)
+        view.touchMoveForTesting(id: id, at: CGPoint(x: spaceCenter.x + KeyTaoIMEInteractionTuning.cursorGestureActivation + 18, y: spaceCenter.y))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.11))
+        view.touchUpForTesting(id: id, at: CGPoint(x: spaceCenter.x + KeyTaoIMEInteractionTuning.cursorGestureActivation + 18, y: spaceCenter.y), timestamp: 3.15)
+        expect(delegate.voiceRequests == 0, "horizontal drag on space cancels voice long press")
+        expect(delegate.triggeredCommands.contains { $0.type == KeyTaoCommandType.edit && $0.value == "cursorRight" },
+               "cursor drag wins and emits cursorRight")
+    }
+    delegate.triggeredCommands.removeAll()
+
+    // 4. Swipe down on space before longPressDelayMs -> cancels voice long press and executes swipeDown (.reset).
+    do {
+        let tok = NSObject()
+        let id = ObjectIdentifier(tok)
+        let swipeEnd = CGPoint(x: spaceCenter.x, y: spaceCenter.y + cfg.swipeThresholdDp + 8)
+        view.touchDownForTesting(id: id, at: spaceCenter, timestamp: 4.0)
+        view.touchMoveForTesting(id: id, at: swipeEnd)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.11))
+        view.touchUpForTesting(id: id, at: swipeEnd, timestamp: 4.15)
+        expect(delegate.voiceRequests == 0, "swipe down on space cancels voice long press")
+        expect(delegate.triggeredCommands.contains { $0.type == KeyTaoCommandType.reset },
+               "swipe down on space still executes configured swipeDown (reset)")
+    }
+    delegate.triggeredCommands.removeAll()
+
+    // 5. While listening: tap on space finishes (no space inserted); tap on cross cancels; tap on letter cancels via onUserInteraction!
+    view.updateVoiceInput(featureAvailable: true, fieldAllowed: true, phase: .listening)
+    view.layoutSubviews()
+    expect(view.intrinsicContentSize.height == baseHeight && view.voiceBarRect().height == baseBarHeight,
+           "keyboard height unchanged while listening")
+
+    view.tapForTesting(at: spaceCenter, timestamp: 5.0)
+    expect(delegate.voiceFinishes == 1 && delegate.triggeredCommands.isEmpty,
+           "tapping space while listening requests finish without inserting space")
+
+    // Tap on voice bar waveform area also finishes.
+    let barBody = CGPoint(x: view.voiceBarRect().minX + 60, y: view.voiceBarRect().midY)
+    view.tapForTesting(at: barBody, timestamp: 5.5)
+    expect(delegate.voiceFinishes == 2, "tapping voice bar waveform while listening requests finish")
+
+    // Tap on cross cancels.
+    let closeCenter = CGPoint(x: view.voiceCloseRect().midX, y: view.voiceCloseRect().midY)
+    view.tapForTesting(at: closeCenter, timestamp: 6.0)
+    expect(delegate.voiceCancels == 1, "tapping cross on voice bar requests cancel")
+
+    // Tap on another key ('q') while listening calls onUserInteraction and still dispatches the key.
+    if let qElem = accessibilityElement(in: view, matching: { $0.accessibilityLabel == "q" }) {
+        let qCenter = CGPoint(x: qElem.accessibilityFrameInContainerSpace.midX, y: qElem.accessibilityFrameInContainerSpace.midY)
+        view.tapForTesting(at: qCenter, timestamp: 6.5)
+        expect(delegate.userInteractions >= 1, "tapping another key while listening fires onUserInteraction")
+        expect(delegate.triggeredCommands.contains { $0.value == "q" }, "other key still dispatches after ending dictation")
+    } else {
+        expect(false, "letter q element must exist")
+    }
+    delegate.triggeredCommands.removeAll()
+
+    // Converting state: height unchanged; cross cancels; open failure resets key to rest & shows hint.
+    view.updateVoiceInput(featureAvailable: true, fieldAllowed: true, phase: .converting)
+    view.layoutSubviews()
+    expect(view.intrinsicContentSize.height == baseHeight && view.voiceBarRect().height == baseBarHeight,
+           "keyboard height unchanged while converting")
+    view.tapForTesting(at: closeCenter, timestamp: 7.0)
+    expect(delegate.voiceCancels == 2, "tapping cross while converting requests cancel")
+
+    // Open-App failure resets key back to rest and shows "无法打开 KeyTao" hint.
+    view.resetSpaceKeyAfterVoiceOpenFailure("无法打开 KeyTao")
+    view.layoutSubviews()
+    expect(view.voiceDisplayPhase == .idle && !view.hasActiveKeyTouchForTesting, "open failure resets space key to rest")
+
+    // When NOT offered (featureAvailable = false), VoiceOver action disappears and microphone icon is not drawn.
+    view.updateVoiceInput(featureAvailable: false, fieldAllowed: true, phase: .idle)
+    view.layoutSubviews()
+    let spaceOff = accessibilityElement(in: view, matching: { $0.accessibilityIdentifier == "keytao-key-space" })
+    let actionWhenOff = spaceOff?.accessibilityCustomActions?.first { $0.name == "语音输入" }
+    expect(actionWhenOff == nil, "VoiceOver 「语音输入」 action absent when not offered")
+
+    // Pixel proof: space key right side differs when offered (mic icon) vs not offered,
+    // and voice bar listening vs converting vs high-level waveform all draw visibly distinct pixels.
+    let imgOff = renderPixels(view)
+    view.updateVoiceInput(featureAvailable: true, fieldAllowed: true, phase: .idle)
+    view.layoutSubviews()
+    let imgOn = renderPixels(view)
+    expect(imgOff.bytes != imgOn.bytes, "microphone icon visibly drawn on space key only when offered")
+
+    view.setVoiceDisplayForTesting(phase: .listening, levels: Array(repeating: 0.0, count: 24))
+    view.layoutSubviews()
+    let imgQuiet = renderPixels(view)
+
+    view.setVoiceDisplayForTesting(phase: .listening, levels: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.2, 0.4, 0.7, 0.95, 0.85, 0.6, 0.9, 0.75, 0.5, 0.8, 0.4, 0.2])
+    view.layoutSubviews()
+    let imgWave = renderPixels(view)
+    expect(imgQuiet.bytes != imgWave.bytes, "waveform bars grow visibly from level")
+
+    view.setVoiceDisplayForTesting(phase: .converting, spinnerAngle: -.pi / 2)
+    view.layoutSubviews()
+    let imgConv = renderPixels(view)
+    expect(imgConv.bytes != imgWave.bytes && imgConv.bytes != imgQuiet.bytes, "converting spinner renders distinctly from waveform")
+
+    // Verify floating, one-handed, landscape, and iPad widths keep bar height invariant and non-overlapping.
+    for size in [CGSize(width: 310, height: 260), CGSize(width: 660, height: 220), CGSize(width: 820, height: 320)] {
+        view.frame = CGRect(origin: .zero, size: size)
+        view.layoutSubviews()
+        let bar = view.voiceBarRect()
+        let close = view.voiceCloseRect()
+        expect(bar.width == size.width && close.maxX <= bar.maxX && close.minX >= bar.minX,
+               "voice bar and close button stay inside bounds for width \(size.width)")
+    }
+}
+
+// MARK: - Optional Screenshot Renderer (--render-shots <manifest-json> <out-dir>)
+
+private struct ShotSpec: Decodable {
+    let name: String
+    let themeJsonPath: String
+    let backgroundDir: String
+    let phase: String // "listening", "with-text", "converting"
+    let text: String?
+}
+
+private func drawPreviewFrame(keyboard: KeyTaoIOSKeyboardView, text: String?, dark: Bool, outURL: URL) {
+    let scale: CGFloat = 2.0
+    let kbW = keyboard.bounds.width
+    let kbH = keyboard.bounds.height
+    let fieldH: CGFloat = text != nil ? 46 : 0
+    let totalH = fieldH + kbH
+    let pxW = Int((kbW * scale).rounded())
+    let pxH = Int((totalH * scale).rounded())
+
+    var bytes = [UInt8](repeating: 0, count: pxW * pxH * 4)
+    let space = CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    let ctx = CGContext(
+        data: &bytes, width: pxW, height: pxH, bitsPerComponent: 8, bytesPerRow: pxW * 4,
+        space: space, bitmapInfo: bitmapInfo
+    )!
+    ctx.translateBy(x: 0, y: CGFloat(pxH))
+    ctx.scaleBy(x: scale, y: -scale)
+
+    UIGraphicsPushContext(ctx)
+    // Optional realistic host input strip showing live voice marked text above the keyboard.
+    if let text {
+        let stripBg = dark
+            ? UIColor(red: 28/255, green: 28/255, blue: 30/255, alpha: 1)
+            : UIColor(red: 242/255, green: 242/255, blue: 247/255, alpha: 1)
+        stripBg.setFill()
+        UIBezierPath(rect: CGRect(x: 0, y: 0, width: kbW, height: fieldH)).fill()
+
+        let pillBg = dark
+            ? UIColor(red: 44/255, green: 44/255, blue: 46/255, alpha: 1)
+            : UIColor.white
+        let pillRect = CGRect(x: 12, y: 7, width: kbW - 24, height: fieldH - 14)
+        pillBg.setFill()
+        UIBezierPath(roundedRect: pillRect, cornerRadius: 16).fill()
+
+        let textColor = dark ? UIColor.white : UIColor(red: 24/255, green: 24/255, blue: 28/255, alpha: 1)
+        let markColor = dark
+            ? UIColor(red: 100/255, green: 168/255, blue: 1, alpha: 0.24)
+            : UIColor(red: 0, green: 122/255, blue: 1, alpha: 0.14)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 15, weight: .regular),
+            .foregroundColor: textColor,
+            .underlineStyle: NSUnderlineStyle.single.rawValue,
+            .backgroundColor: markColor,
+        ]
+        let nsText = NSAttributedString(string: text, attributes: attrs)
+        let textSize = nsText.size()
+        nsText.draw(at: CGPoint(x: pillRect.minX + 14, y: pillRect.midY - textSize.height / 2))
+    }
+
+    ctx.saveGState()
+    ctx.translateBy(x: 0, y: fieldH)
+    keyboard.draw(keyboard.bounds)
+    ctx.restoreGState()
+    UIGraphicsPopContext()
+
+    savePNG(width: pxW, height: pxH, bytes: bytes, to: outURL)
+}
+
+private func runRenderShots(manifestPath: String, outDir: String, baseConfig: KeyTaoIOSImeConfig) {
+    let data = try! Data(contentsOf: URL(fileURLWithPath: manifestPath))
+    let specs = try! JSONDecoder().decode([ShotSpec].self, from: data)
+    let outURL = URL(fileURLWithPath: outDir, isDirectory: true)
+    try? FileManager.default.createDirectory(at: outURL, withIntermediateDirectories: true)
+
+    let engine = KeyTaoIOSEngine()
+    for spec in specs {
+        let themeData = try! Data(contentsOf: URL(fileURLWithPath: spec.themeJsonPath))
+        var theme = try! JSONDecoder().decode(KeyTaoImeTheme.self, from: themeData)
+        // Clear UIVisualEffectView material only for offscreen headless CGContext rendering
+        // so the theme's resolved translucent surface/gradient paints into the bitmap.
+        if theme.mobile.candidateBar.material != nil {
+            theme.mobile.candidateBar.material = nil
+        }
+        let view = KeyTaoIOSKeyboardView(engine: engine, config: baseConfig, theme: theme, state: .empty)
+        view.frame = CGRect(x: 0, y: 0, width: 390, height: baseConfig.candidateBarHeightDp + baseConfig.keyboardHeightDp)
+        view.layoutSubviews()
+
+        switch spec.phase {
+        case "listening":
+            view.setVoiceDisplayForTesting(
+                phase: .listening,
+                levels: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.05, 0.12, 0.08, 0.15, 0.10, 0.06, 0.04, 0.0]
+            )
+        case "with-text":
+            view.setVoiceDisplayForTesting(
+                phase: .listening,
+                levels: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.18, 0.45, 0.82, 0.60, 0.95, 0.72, 0.40, 0.88, 0.65, 0.35, 0.50, 0.22]
+            )
+        case "converting":
+            view.setVoiceDisplayForTesting(phase: .converting, spinnerAngle: -.pi / 3)
+        default:
+            break
+        }
+        view.layoutSubviews()
+        let isDark = theme.ui.effectiveColorScheme == "dark"
+        drawPreviewFrame(
+            keyboard: view,
+            text: spec.text,
+            dark: isDark,
+            outURL: outURL.appendingPathComponent("keyboard-\(spec.name).png")
+        )
+    }
+    print("Rendered \(specs.count) voice keyboard screenshots to \(outDir)")
+}
+
+// MARK: - Main
+
+let args = CommandLine.arguments
+guard args.count >= 3 else {
+    fputs("Usage: voice-tests <theme.json> <keyboard.json> [--render-shots <manifest.json> <out-dir>]\n", stderr)
+    exit(2)
+}
+
+stubThemeJSON = try! String(contentsOfFile: args[1], encoding: .utf8)
+stubKeyboardJSON = try! String(contentsOfFile: args[2], encoding: .utf8)
+
+let theme = try! JSONDecoder().decode(KeyTaoImeTheme.self, from: stubThemeJSON.data(using: .utf8)!)
+let config = try! JSONDecoder().decode(KeyTaoIOSImeConfig.self, from: stubKeyboardJSON.data(using: .utf8)!)
+
+if args.count >= 6 && args[3] == "--render-shots" {
+    runRenderShots(manifestPath: args[4], outDir: args[5], baseConfig: config)
+    exit(0)
+}
+
+testAdoptRunningAndFinishedReplacesOldTextWithoutDoubling()
+testSingleInsertAndClaimCommitAcrossProcesses()
+testTwoLiveInstancesNeverDuplicate()
+testOtherFieldAndJumpWindowDocumentIdentifierRules()
+testStaleFinishAndCancelAndLostNotification()
+testStartFreshStaleDeadAnd1500msFallback()
+testConditionsTable()
+testSpaceKeyFingerRulesVoiceOverAndDrawing(theme: theme, baseConfig: config)
+
+if failed > 0 {
+    fputs("FAILED: \(failed) failed, \(passed) passed\n", stderr)
+    exit(1)
+}
+print("PASS: VoiceTests (\(passed) assertions)")
