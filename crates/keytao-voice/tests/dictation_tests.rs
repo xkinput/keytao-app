@@ -910,14 +910,14 @@ fn fake_helper_main(mode: &str, extra: Option<&str>) {
                     "crash_converting" => {
                         let _ = write_helper_frame(&mut out, &HelperMessage::Ready { id });
                     }
-                    "hang_starting" => loop {
+                    "hang_starting" => {
                         thread::sleep(Duration::from_secs(60));
-                    },
+                        std::process::exit(0);
+                    }
                     "hang_listening" => {
                         let _ = write_helper_frame(&mut out, &HelperMessage::Ready { id });
-                        loop {
-                            thread::sleep(Duration::from_secs(60));
-                        }
+                        thread::sleep(Duration::from_secs(60));
+                        std::process::exit(0);
                     }
                     "hang_converting" => {
                         let _ = write_helper_frame(&mut out, &HelperMessage::Ready { id });
@@ -991,8 +991,9 @@ fn fake_helper_main(mode: &str, extra: Option<&str>) {
                     }
                     "flood_stdout" => {
                         let _ = write_helper_frame(&mut out, &HelperMessage::Ready { id });
-                        loop {
-                            let _ = write_helper_frame(
+                        let deadline = Instant::now() + Duration::from_secs(60);
+                        while Instant::now() < deadline {
+                            if write_helper_frame(
                                 &mut out,
                                 &HelperMessage::Update {
                                     id,
@@ -1001,26 +1002,34 @@ fn fake_helper_main(mode: &str, extra: Option<&str>) {
                                     level: 0.5,
                                     heard: true,
                                 },
-                            );
+                            )
+                            .is_err()
+                            {
+                                break;
+                            }
                         }
+                        std::process::exit(0);
                     }
                     "wedged_stdin" => {
                         let _ = write_helper_frame(&mut out, &HelperMessage::Ready { id });
                         // Stop reading stdin completely so the kernel pipe + writer_tx fill up.
-                        loop {
-                            thread::sleep(Duration::from_secs(60));
-                        }
+                        thread::sleep(Duration::from_secs(60));
+                        std::process::exit(0);
                     }
                     "wedged_stdin_multi_ready" => {
                         let _ = write_helper_frame(&mut out, &HelperMessage::Ready { id });
                         // Stop reading stdin; wait for test marker file telling us which dictation
                         // id has already queued its Start frame in slot 64, then emit Ready for it.
                         if let Some(marker) = extra {
+                            let deadline = Instant::now() + Duration::from_secs(60);
                             let target_id = loop {
                                 if let Ok(s) = std::fs::read_to_string(marker)
                                     && let Ok(parsed) = s.trim().parse::<u64>()
                                 {
                                     break parsed;
+                                }
+                                if Instant::now() >= deadline {
+                                    std::process::exit(0);
                                 }
                                 thread::sleep(Duration::from_millis(5));
                             };
@@ -1029,9 +1038,8 @@ fn fake_helper_main(mode: &str, extra: Option<&str>) {
                                 &HelperMessage::Ready { id: target_id },
                             );
                         }
-                        loop {
-                            thread::sleep(Duration::from_secs(60));
-                        }
+                        thread::sleep(Duration::from_secs(60));
+                        std::process::exit(0);
                     }
                     "numbered_done" => {
                         let _ = write_helper_frame(&mut out, &HelperMessage::Ready { id });
@@ -1096,9 +1104,8 @@ fn fake_helper_main(mode: &str, extra: Option<&str>) {
                             text: "".into(),
                         },
                     );
-                    loop {
-                        thread::sleep(Duration::from_secs(60));
-                    }
+                    thread::sleep(Duration::from_secs(60));
+                    std::process::exit(0);
                 }
                 "stale_id" => {
                     if id > 1 {

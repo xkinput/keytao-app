@@ -20,9 +20,9 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_PRE_BUFFER_SAMPLES: usize = SAMPLE_RATE * 30; // 30 s
 const SILENCE_AFTER_SPEECH_MS: u32 = 2_000;
 const SILENCE_NO_SPEECH_MS: u32 = 6_000;
-const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(350);
+const LEVEL_UPDATE_INTERVAL: Duration = Duration::from_millis(25);
 const CONVERTING_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
-const LOOP_POLL_STEP: Duration = Duration::from_millis(20);
+const LOOP_POLL_STEP: Duration = Duration::from_millis(10);
 const STDIN_EOF_GRACE: Duration = Duration::from_millis(60);
 
 const MIC_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -577,29 +577,35 @@ fn run_dictation<W: Write>(
         }
 
         // 3. Drain session updates & check 2 s / 6 s sample-based end rules.
+        //    Level always comes from live captured audio (`last_level`), never from `upd.level`.
         if let Some(sess) = session.as_mut() {
             let mut end_trigger = FinishTrigger::None;
             while let Some(upd) = sess.poll() {
+                let text_or_heard_changed =
+                    upd.fixed != last_fixed || upd.open != last_open || upd.heard != last_heard;
                 last_fixed = upd.fixed;
                 last_open = upd.open;
-                last_level = upd.level;
                 last_heard = upd.heard;
 
-                if !send_frame(
-                    out,
-                    &HelperMessage::Update {
-                        id,
-                        fixed: last_fixed.clone(),
-                        open: last_open.clone(),
-                        level: last_level,
-                        heard: last_heard,
-                    },
-                ) {
-                    end_trigger = FinishTrigger::Exit;
-                    break;
+                if text_or_heard_changed {
+                    if !send_frame(
+                        out,
+                        &HelperMessage::Update {
+                            id,
+                            fixed: last_fixed.clone(),
+                            open: last_open.clone(),
+                            level: last_level,
+                            heard: last_heard,
+                        },
+                    ) {
+                        end_trigger = FinishTrigger::Exit;
+                        break;
+                    }
+                    if got_new_samples {
+                        last_update_sent = Instant::now();
+                        got_new_samples = false;
+                    }
                 }
-                last_update_sent = Instant::now();
-                got_new_samples = false;
 
                 if last_heard && upd.silence_ms >= SILENCE_AFTER_SPEECH_MS {
                     end_trigger = FinishTrigger::Finish;
@@ -615,8 +621,8 @@ fn run_dictation<W: Write>(
             }
         }
 
-        // 4. Send `update` at least every 350 ms ONLY when new sound arrived since the last one.
-        if got_new_samples && last_update_sent.elapsed() >= HEARTBEAT_INTERVAL {
+        // 4. Send audio-driven level updates at ~40 Hz ONLY when new sound arrived.
+        if got_new_samples && last_update_sent.elapsed() >= LEVEL_UPDATE_INTERVAL {
             if !send_frame(
                 out,
                 &HelperMessage::Update {
@@ -1857,5 +1863,65 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn level_updates_keep_coming_while_decode_blocks() {
+        let model_path = PathBuf::from("/fake/blocked-decode.gguf");
+        // Keep sender alive so the recognizer never delivers an update (simulating a blocked decode).
+        let (_model_tx, model_rx) = mpsc::sync_channel::<Result<Recognizer, SpeechError>>(1);
+        let mut model_slot = ModelSlot::Loading(LoadingModel {
+            path: model_path.clone(),
+            rx: model_rx,
+        });
+
+        let (stdin_tx, stdin_rx) = mpsc::channel::<StdinEvent>();
+        let feeder = thread::spawn(move || {
+            // Stream 20 ms chunks for ~400 ms with varying amplitude while decode produces nothing.
+            for idx in 0..20 {
+                let amp: i16 = if idx % 2 == 0 { 8_000 } else { 1_000 };
+                if stdin_tx
+                    .send(StdinEvent::Message(ClientMessage::Audio(vec![amp; 320])))
+                    .is_err()
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            let _ = stdin_tx.send(StdinEvent::Message(ClientMessage::Cancel { id: 12 }));
+        });
+
+        let mut out = Vec::new();
+        let outcome = run_dictation(
+            12,
+            model_path.to_string_lossy().into_owned(),
+            false,
+            None,
+            &stdin_rx,
+            &mut out,
+            &mut model_slot,
+            DictationLimits::default(),
+        );
+        assert!(matches!(outcome, DictationOutcome::Idle));
+        let _ = feeder.join();
+
+        let frames = decode_all_frames(&out);
+        let levels: Vec<f32> = frames
+            .iter()
+            .filter_map(|f| match f {
+                HelperMessage::Update { id: 12, level, .. } => Some(*level),
+                _ => None,
+            })
+            .collect();
+        // ~400 ms of 20 ms audio at >= 30 Hz should yield at least 10 level updates (not 1 every 350 ms).
+        assert!(
+            levels.len() >= 10,
+            "expected >=10 audio-driven level updates in ~400 ms while decode blocks, got {} ({levels:?})",
+            levels.len()
+        );
+        assert!(
+            levels.iter().any(|&l| l > 0.15) && levels.iter().any(|&l| l < 0.08),
+            "expected live audio levels to track amplitude changes, got {levels:?}"
+        );
     }
 }

@@ -524,6 +524,24 @@ impl SpeechTracker {
     }
 }
 
+/// Slightly lowers the recognizer worker thread priority below UI / RenderThread
+/// without crossing into OS background/efficiency throttles.
+/// - Linux/Android: `nice +5` (applies to the calling thread and is inherited by child
+///   ggml worker threads; strictly below Android's `THREAD_PRIORITY_BACKGROUND = 10` so
+///   the process stays out of the throttled background cgroup).
+/// - macOS/iOS: `QOS_CLASS_USER_INITIATED` (below `QOS_CLASS_USER_INTERACTIVE` UI thread
+///   while staying on performance cores).
+fn lower_compute_thread_priority() {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    unsafe {
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 5);
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    unsafe {
+        let _ = libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
+    }
+}
+
 impl Session {
     /// Creates a new streaming session backed by a dedicated worker thread.
     pub fn new(recognizer: Recognizer) -> Self {
@@ -569,6 +587,7 @@ impl Session {
         let worker = thread::Builder::new()
             .name("keytao-speech-session".into())
             .spawn(move || {
+                lower_compute_thread_priority();
                 let _exit_guard = WorkerExitGuard {
                     shared: Arc::clone(&shared_w),
                 };
