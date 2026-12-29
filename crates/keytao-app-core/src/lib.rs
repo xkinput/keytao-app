@@ -365,6 +365,7 @@ impl Core {
         if auth_account_changed || user_id_changed {
             next.scheme_cloud_ids.clear();
             next.last_scheme_sync_at = None;
+            next.last_cloud_profile = None;
             next.scheme_profile_dirty = false;
             next.scheme_profile_revision.bump();
         }

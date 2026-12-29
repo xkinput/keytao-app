@@ -209,5 +209,133 @@
       },
       { "op": "assert", "dirty": false, "last_sync_at": "2026-12-29T08:45:00Z", "revision_gt": "s1" }
     ]
+  },
+  {
+    "name": "ack_profile_sets_seen_with_sync_at_and_clears_on_account_change_or_logout",
+    "initial": { "account": 7 },
+    "steps": [
+      { "op": "snapshot", "save_as": "s0" },
+      {
+        "op": "meta",
+        "ack_sync_at": "2026-12-29T09:00:00Z",
+        "ack_account": 7,
+        "ack_profile": {
+          "version": 1,
+          "active_scheme": "keytao",
+          "packages": [{ "scheme_key": "keytao", "version": "1", "source": "official" }],
+          "settings": { "selected_scheme": "keytao" }
+        }
+      },
+      {
+        "op": "assert",
+        "dirty": false,
+        "last_sync_at": "2026-12-29T09:00:00Z",
+        "last_cloud_profile": {
+          "version": 1,
+          "active_scheme": "keytao",
+          "packages": [{ "scheme_key": "keytao", "version": "1", "source": "official" }],
+          "settings": { "selected_scheme": "keytao" }
+        },
+        "revision_eq": "s0"
+      },
+      { "op": "switch_account", "account": 8 },
+      { "op": "assert", "dirty": false, "last_sync_at": null, "last_cloud_profile": null },
+      { "op": "set_settings", "settings": { "selected_scheme": "xmjd" } },
+      { "op": "snapshot", "save_as": "b1" },
+      {
+        "op": "ack",
+        "from": "b1",
+        "sync_at": "2026-12-29T09:10:00Z",
+        "ack_profile": {
+          "version": 1,
+          "active_scheme": "xmjd",
+          "packages": [{ "scheme_key": "xmjd", "version": "1", "source": "official" }],
+          "settings": { "selected_scheme": "xmjd" }
+        }
+      },
+      {
+        "op": "assert",
+        "dirty": false,
+        "last_sync_at": "2026-12-29T09:10:00Z",
+        "last_cloud_profile": {
+          "version": 1,
+          "active_scheme": "xmjd",
+          "packages": [{ "scheme_key": "xmjd", "version": "1", "source": "official" }],
+          "settings": { "selected_scheme": "xmjd" }
+        },
+        "revision_eq": "b1"
+      },
+      { "op": "logout" },
+      { "op": "assert", "dirty": false, "last_sync_at": null, "last_cloud_profile": null }
+    ]
+  },
+  {
+    "name": "ack_profile_never_sets_without_sync_at_or_wrong_account",
+    "initial": { "account": 7 },
+    "steps": [
+      { "op": "snapshot", "save_as": "s0" },
+      {
+        "op": "meta",
+        "ack_account": 7,
+        "ack_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "keytao" }
+        }
+      },
+      { "op": "assert", "dirty": false, "last_sync_at": null, "last_cloud_profile": null, "revision_eq": "s0" },
+      {
+        "op": "ack",
+        "from": "s0",
+        "sync_at": null,
+        "ack_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "keytao" }
+        }
+      },
+      { "op": "assert", "dirty": false, "last_sync_at": null, "last_cloud_profile": null, "revision_eq": "s0" },
+      {
+        "op": "meta",
+        "ack_sync_at": "2026-12-29T09:20:00Z",
+        "ack_account": 8,
+        "ack_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "keytao" }
+        }
+      },
+      { "op": "assert", "dirty": false, "last_sync_at": null, "last_cloud_profile": null, "revision_eq": "s0" }
+    ]
+  },
+  {
+    "name": "apply_sets_last_cloud_profile_only_together_with_sync_at",
+    "initial": { "account": 7 },
+    "steps": [
+      {
+        "op": "apply",
+        "settings": { "selected_scheme": "xmjd" }
+      },
+      { "op": "assert", "dirty": false, "last_sync_at": null, "last_cloud_profile": null },
+      {
+        "op": "apply",
+        "settings": { "selected_scheme": "txjx" },
+        "sync_at": "2026-12-29T09:30:00Z"
+      },
+      {
+        "op": "assert",
+        "dirty": false,
+        "last_sync_at": "2026-12-29T09:30:00Z",
+        "last_cloud_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": { "selected_scheme": "txjx" }
+        }
+      }
+    ]
   }
 ]

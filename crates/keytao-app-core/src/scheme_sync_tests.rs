@@ -726,6 +726,9 @@ async fn shared_profile_sync_state_json_cases() {
                     if let Some(acc) = step.get("ack_account").and_then(Value::as_i64) {
                         payload["_ack_account"] = json!(acc);
                     }
+                    if let Some(prof) = step.get("ack_profile") {
+                        payload["_ack_profile"] = prof.clone();
+                    }
                     let res = set_preferences(&core, None, None, None, Some(payload)).unwrap();
                     if let Some(was_dirty) = step.get("expect_was_dirty").and_then(Value::as_bool) {
                         assert_eq!(res["was_dirty"], json!(was_dirty), "{ctx}");
@@ -775,6 +778,9 @@ async fn shared_profile_sync_state_json_cases() {
                     {
                         payload["_ack_account"] = json!(acc);
                     }
+                    if let Some(prof) = step.get("ack_profile") {
+                        payload["_ack_profile"] = prof.clone();
+                    }
                     let res = set_preferences(&core, None, None, None, Some(payload)).unwrap();
                     if let Some(was_dirty) = step.get("expect_was_dirty").and_then(Value::as_bool) {
                         assert_eq!(res["was_dirty"], json!(was_dirty), "{ctx}");
@@ -810,6 +816,11 @@ async fn shared_profile_sync_state_json_cases() {
                         "{ctx}"
                     );
                     assert_eq!(disk.last_scheme_sync_at, expected_sync_at, "{ctx} (disk)");
+                    if let Some(expected_seen) = step.get("last_cloud_profile") {
+                        assert_eq!(&mem["last_cloud_profile"], expected_seen, "{ctx}");
+                        let disk_seen = disk.last_cloud_profile.unwrap_or(Value::Null);
+                        assert_eq!(&disk_seen, expected_seen, "{ctx} (disk)");
+                    }
                     let rev = mem["revision"].as_u64().unwrap();
                     if let Some(tag) = step.get("revision_gt").and_then(Value::as_str) {
                         assert!(rev > snaps[tag].0, "{ctx}: rev {rev} not > {}", snaps[tag].0);
@@ -1532,4 +1543,305 @@ async fn upload_401_account_switch_during_put_stops_before_refresh() {
     let disk = crate::AppState::load(&core.env().data_dir).unwrap();
     assert_eq!(disk.user.as_ref().unwrap()["id"], 8);
     assert_eq!(disk.auth_token.as_deref(), Some(tok_b.as_str()));
+}
+
+#[test]
+fn desktop_switcher_hotkey_and_mnemonic_hints_survive_sanitize_and_export() {
+    let (_dir, core) = fixture();
+    let input = json!({
+        "desktop_switcher_hotkey": "F4",
+        "android": {
+            "mnemonic_hints_enabled": true,
+            "haptics_enabled": false,
+        }
+    });
+    assert_eq!(sanitize_settings(&input), input);
+    assert_eq!(
+        sanitize_settings(&json!({
+            "desktop_switcher_hotkey": "Control+grave",
+            "android": {"mnemonic_hints_enabled": false}
+        })),
+        json!({
+            "desktop_switcher_hotkey": "Control+grave",
+            "android": {"mnemonic_hints_enabled": false}
+        })
+    );
+    assert_eq!(
+        sanitize_settings(&json!({
+            "desktop_switcher_hotkey": "disabled",
+        })),
+        json!({"desktop_switcher_hotkey": "disabled"})
+    );
+    assert_eq!(
+        sanitize_settings(&json!({
+            "desktop_switcher_hotkey": "schema",
+        })),
+        json!({"desktop_switcher_hotkey": "schema"})
+    );
+    // Invalid values are dropped like neighbours.
+    assert_eq!(
+        sanitize_settings(&json!({
+            "desktop_switcher_hotkey": "",
+            "android": {"mnemonic_hints_enabled": "yes"}
+        })),
+        json!({"android": {}})
+    );
+    assert_eq!(
+        sanitize_settings(&json!({"desktop_switcher_hotkey": "not-a-valid-key"})),
+        json!({})
+    );
+    set_preferences(&core, None, None, None, Some(input.clone())).unwrap();
+    assert_eq!(export_profile(&core).unwrap()["settings"], input);
+}
+
+#[test]
+fn export_fills_only_foreign_keys_per_platform_and_keeps_wire_schema() {
+    let seen = json!({
+        "version": 1,
+        "active_scheme": "xmjd",
+        "packages": [{"scheme_key": "xmjd", "version": "1", "source": "official"}],
+        "settings": {
+            "selected_scheme": "xmjd",
+            "hidden_schemes": ["txjx"],
+            "desktop_english_mode": "schema",
+            "desktop_english_switch_key": "shift",
+            "desktop_switcher_hotkey": "F4",
+            "android": {
+                "haptics_enabled": false,
+                "mnemonic_hints_enabled": true,
+            },
+            "ime_ui": {
+                "theme_id": "keytao.macos",
+                "theme_adjustments": {"cornerRadius": 12.0},
+                "color_scheme": "dark",
+                "embedded_composition": false,
+                "hide_candidate_panel": true,
+                "candidate_panel_max_width": null,
+                "show_tray_mode_indicator": false,
+            }
+        }
+    });
+
+    // Windows owns desktop_* and all ime_ui leaves including show_tray_mode_indicator;
+    // fills only android.
+    let win = fill_foreign_settings(
+        Platform::Windows,
+        json!({
+            "selected_scheme": "keytao",
+            "desktop_english_mode": "ascii",
+            "ime_ui": {
+                "theme_id": "keytao.windows",
+                "theme_adjustments": {},
+                "color_scheme": "light",
+                "embedded_composition": true,
+                "hide_candidate_panel": false,
+                "candidate_panel_max_width": 600.0,
+                "show_tray_mode_indicator": true,
+            }
+        }),
+        Some(&seen),
+    );
+    assert_eq!(win["android"], seen["settings"]["android"]);
+    assert_eq!(win["desktop_english_mode"], "ascii");
+    assert_eq!(win["ime_ui"]["show_tray_mode_indicator"], true);
+    assert_eq!(win["ime_ui"]["theme_id"], "keytao.windows");
+    assert_eq!(win["ime_ui"]["candidate_panel_max_width"], 600.0);
+    assert!(win.get("hidden_schemes").is_none());
+
+    // Mac and Linux fill android and show_tray_mode_indicator, never own keys or theme.
+    for desktop in [Platform::MacOs, Platform::Linux] {
+        let out = fill_foreign_settings(
+            desktop,
+            json!({
+                "selected_scheme": "keytao",
+                "ime_ui": {
+                    "color_scheme": "auto",
+                    "embedded_composition": true,
+                    "hide_candidate_panel": false,
+                    "candidate_panel_max_width": 520.0,
+                }
+            }),
+            Some(&seen),
+        );
+        assert_eq!(out["android"], seen["settings"]["android"], "{desktop:?}");
+        assert_eq!(out["ime_ui"]["show_tray_mode_indicator"], false, "{desktop:?}");
+        assert_eq!(out["ime_ui"]["embedded_composition"], true, "{desktop:?}");
+        assert_eq!(out["ime_ui"]["candidate_panel_max_width"], 520.0, "{desktop:?}");
+        assert!(out["ime_ui"].get("theme_id").is_none(), "{desktop:?}");
+        assert!(out["ime_ui"].get("theme_adjustments").is_none(), "{desktop:?}");
+        assert!(out.get("desktop_english_mode").is_none(), "{desktop:?}");
+    }
+
+    // Android and iOS fill desktop_* and desktop leaves of ime_ui (including null max width),
+    // never android, color_scheme, theme_id/theme_adjustments, hidden_schemes, or selected_scheme.
+    for phone in [Platform::Android, Platform::Ios] {
+        let out = fill_foreign_settings(
+            phone,
+            json!({
+                "selected_scheme": "keytao",
+                "android": {"haptics_enabled": true},
+                "ime_ui": {
+                    "color_scheme": "light",
+                }
+            }),
+            Some(&seen),
+        );
+        assert_eq!(out["desktop_english_mode"], "schema", "{phone:?}");
+        assert_eq!(out["desktop_english_switch_key"], "Shift", "{phone:?}");
+        assert_eq!(out["desktop_switcher_hotkey"], "F4", "{phone:?}");
+        assert_eq!(out["ime_ui"]["embedded_composition"], false, "{phone:?}");
+        assert_eq!(out["ime_ui"]["hide_candidate_panel"], true, "{phone:?}");
+        assert!(
+            out["ime_ui"].as_object().unwrap().contains_key("candidate_panel_max_width")
+                && out["ime_ui"]["candidate_panel_max_width"].is_null(),
+            "{phone:?}: null max width must survive"
+        );
+        assert_eq!(out["ime_ui"]["show_tray_mode_indicator"], false, "{phone:?}");
+        assert_eq!(out["android"], json!({"haptics_enabled": true}), "{phone:?}");
+        assert_eq!(out["ime_ui"]["color_scheme"], "light", "{phone:?}");
+        assert!(out["ime_ui"].get("theme_id").is_none(), "{phone:?}");
+        assert!(out["ime_ui"].get("theme_adjustments").is_none(), "{phone:?}");
+        assert_eq!(out["selected_scheme"], "keytao", "{phone:?}");
+        assert!(out.get("hidden_schemes").is_none(), "{phone:?}");
+    }
+
+    // Full export_profile wires platform from Core::env and adds no extra top-level fields.
+    let dir = tempfile::tempdir().unwrap();
+    let android_core = Core::new(
+        AppEnv {
+            data_dir: dir.path().join("data"),
+            cache_dir: dir.path().join("cache"),
+            resource_dir: dir.path().join("resources"),
+            app_version: "fixture".into(),
+            platform: Platform::Android,
+        },
+        Arc::new(Sink),
+    )
+    .unwrap();
+    android_core
+        .update_state(|state| {
+            state.scheme_sync_settings = json!({
+                "selected_scheme": "keytao",
+                "android": {"haptics_enabled": true},
+                "ime_ui": {"color_scheme": "auto"},
+            });
+            state.last_cloud_profile = Some(seen.clone());
+        })
+        .unwrap();
+    let exported = export_profile(&android_core).unwrap();
+    let top_keys: BTreeSet<_> = exported.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(
+        top_keys,
+        BTreeSet::from([
+            "active_scheme".into(),
+            "packages".into(),
+            "settings".into(),
+            "version".into(),
+        ])
+    );
+    assert_eq!(exported["settings"]["desktop_switcher_hotkey"], "F4");
+    assert_eq!(exported["settings"]["ime_ui"]["show_tray_mode_indicator"], false);
+    assert_eq!(exported["settings"]["android"]["haptics_enabled"], true);
+}
+
+#[tokio::test]
+async fn seen_profile_set_by_upload_apply_and_meta_and_protected_on_failed_write() {
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+    let (dir, core) = fixture();
+    set_preferences(
+        &core,
+        Some(true),
+        None,
+        None,
+        Some(json!({"selected_scheme": "xmjd"})),
+    )
+    .unwrap();
+    let exported = export_profile(&core).unwrap();
+
+    // 1. Upload sets last_cloud_profile = what was sent (even if server echoes something else).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server_profile = exported.clone();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut stream).await;
+        let body = json!({"profile": server_profile, "updateAt": "2026-12-29T10:00:00Z"}).to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).await.unwrap();
+    });
+    upload_profile_at(&core, &url).await.unwrap();
+    server.await.unwrap();
+    let disk = crate::AppState::load(&core.env().data_dir).unwrap();
+    assert_eq!(disk.last_scheme_sync_at.as_deref(), Some("2026-12-29T10:00:00Z"));
+    assert_eq!(disk.last_cloud_profile.as_ref(), Some(&exported));
+    assert_eq!(sync_state(&core)["last_cloud_profile"], exported);
+
+    // 2. Apply sets last_cloud_profile = sanitized applied cloud profile.
+    let remote = json!({
+        "version": 1,
+        "active_scheme": null,
+        "packages": [],
+        "settings": {
+            "selected_scheme": "txjx",
+            "ime_ui": {"color_scheme": "dark", "accent_color": "#112233"}
+        },
+        "_cloud_update_at": "2026-12-29T11:00:00Z",
+    });
+    apply_profile_at(&core, remote, dir.path(), "http://127.0.0.1:1")
+        .await
+        .unwrap();
+    let expected_applied = json!({
+        "version": 1,
+        "active_scheme": null,
+        "packages": [],
+        "settings": {
+            "selected_scheme": "txjx",
+            "ime_ui": {"color_scheme": "dark"}
+        }
+    });
+    let disk = crate::AppState::load(&core.env().data_dir).unwrap();
+    assert_eq!(disk.last_scheme_sync_at.as_deref(), Some("2026-12-29T11:00:00Z"));
+    assert_eq!(disk.last_cloud_profile.as_ref(), Some(&expected_applied));
+
+    // 3. Failed disk write leaves previous last_cloud_profile and last_scheme_sync_at untouched.
+    #[cfg(unix)]
+    {
+        let _ro = DirModeGuard::read_only(&core.env().data_dir);
+        let failed = set_preferences(
+            &core,
+            None,
+            None,
+            None,
+            Some(json!({
+                "_meta_only": true,
+                "_ack_sync_at": "2026-12-29T12:00:00Z",
+                "_ack_account": 7,
+                "_ack_profile": {
+                    "version": 1,
+                    "active_scheme": null,
+                    "packages": [],
+                    "settings": {"selected_scheme": "keytao"}
+                }
+            })),
+        );
+        assert!(failed.is_err());
+        drop(_ro);
+        let disk = crate::AppState::load(&core.env().data_dir).unwrap();
+        assert_eq!(disk.last_scheme_sync_at.as_deref(), Some("2026-12-29T11:00:00Z"));
+        assert_eq!(disk.last_cloud_profile.as_ref(), Some(&expected_applied));
+    }
+
+    // 4. Switching account clears both last_scheme_sync_at and last_cloud_profile.
+    core.update_state(|state| {
+        state.auth_token = Some("token-8".into());
+        state.user = Some(json!({"id": 8}));
+    })
+    .unwrap();
+    let disk = crate::AppState::load(&core.env().data_dir).unwrap();
+    assert_eq!(disk.last_scheme_sync_at, None);
+    assert_eq!(disk.last_cloud_profile, None);
 }
