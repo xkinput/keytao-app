@@ -13,6 +13,22 @@ internal data class KeyRowStackMetrics(
 internal data class KeyHorizontalPlacement(
     val left: Float,
     val right: Float,
+    val slotWidth: Float = right - left,
+)
+
+internal data class ActiveRowSpan(
+    val weight: Float,
+    val reservedWidth: Float? = null,
+    val remainingRows: Int = 1,
+)
+
+internal data class KeyRowPlacement(
+    val key: KeySpec,
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+    val spanRows: Int,
 )
 
 internal data class KeyHitBox(
@@ -159,34 +175,137 @@ internal object KeytaoRowLayout {
         fillWidth: Boolean,
         leadingSpanWeights: List<Float> = emptyList(),
         trailingSpanWeights: List<Float> = emptyList(),
+        leadingSpans: List<ActiveRowSpan> = leadingSpanWeights.map { ActiveRowSpan(it) },
+        trailingSpans: List<ActiveRowSpan> = trailingSpanWeights.map { ActiveRowSpan(it) },
         ignoreGaps: Boolean = false,
     ): List<KeyHorizontalPlacement> {
         if (row.isEmpty()) return emptyList()
-        val leadingWeight = leadingSpanWeights.sumOf { it.toDouble() }.toFloat()
-        val trailingWeight = trailingSpanWeights.sumOf { it.toDouble() }.toFloat()
+        val hasActiveSpans = leadingSpans.isNotEmpty() || trailingSpans.isNotEmpty()
+        val leadingWeight = leadingSpans.sumOf { it.weight.toDouble() }.toFloat()
+        val trailingWeight = trailingSpans.sumOf { it.weight.toDouble() }.toFloat()
         val rowWeightSum = row.sumOf { slotWeight(it, ignoreGaps).toDouble() }.toFloat().coerceAtLeast(1f)
         val totalWeight = (leadingWeight + rowWeightSum + trailingWeight).coerceAtLeast(1f)
-        val effectiveKeyCount = leadingSpanWeights.size + row.size + trailingSpanWeights.size
+        val effectiveKeyCount = leadingSpans.size + row.size + trailingSpans.size
         val gapWidth = horizontalGap * (effectiveKeyCount - 1).coerceAtLeast(0)
         val rowWidth = if (fillWidth) {
             maximumRowWidth
         } else {
             (referenceUnitWidth * totalWeight + gapWidth).coerceAtMost(maximumRowWidth)
         }
-        val unitWidth = ((rowWidth - gapWidth) / totalWeight).coerceAtLeast(1f)
-        var x = (viewWidth - rowWidth) / 2f
-        for (spanWeight in leadingSpanWeights) {
-            x += unitWidth * spanWeight + horizontalGap
+        val fallbackUnitWidth = ((rowWidth - gapWidth) / totalWeight).coerceAtLeast(1f)
+        val leadingReserved = leadingSpans.sumOf { span ->
+            ((span.reservedWidth ?: (fallbackUnitWidth * span.weight)) + horizontalGap).toDouble()
+        }.toFloat()
+        val trailingReserved = trailingSpans.sumOf { span ->
+            ((span.reservedWidth ?: (fallbackUnitWidth * span.weight)) + horizontalGap).toDouble()
+        }.toFloat()
+        val ownGapWidth = horizontalGap * (row.size - 1).coerceAtLeast(0)
+        val ownAvailableWidth = (rowWidth - leadingReserved - trailingReserved).coerceAtLeast(1f)
+        val unitWidth = if (hasActiveSpans) {
+            ((ownAvailableWidth - ownGapWidth) / rowWeightSum).coerceAtLeast(1f)
+        } else {
+            fallbackUnitWidth
         }
+        var x = (viewWidth - rowWidth) / 2f + leadingReserved
         return row.map { key ->
             val gapLeft = if (ignoreGaps) 0f else key.gapLeft
             val placeWeight = slotWeight(key, ignoreGaps)
             val keyLeft = x + unitWidth * gapLeft
             val keyWidth = unitWidth * key.weight
-            x += unitWidth * placeWeight + horizontalGap
-            KeyHorizontalPlacement(keyLeft, keyLeft + keyWidth)
+            val slotWidth = unitWidth * placeWeight
+            x += slotWidth + horizontalGap
+            KeyHorizontalPlacement(keyLeft, keyLeft + keyWidth, slotWidth)
         }
     }
+
+    fun layoutRows(
+        rows: List<List<KeySpec>>,
+        rowIndexOffset: Int,
+        startY: Float,
+        rowHeight: Float,
+        verticalGap: Float,
+        viewWidth: Float,
+        maximumRowWidth: Float,
+        referenceUnitWidth: Float,
+        horizontalGap: Float,
+        ignoreGaps: Boolean = false,
+        shouldFillWidth: (row: List<KeySpec>, rowIndex: Int, hasActiveSpans: Boolean) -> Boolean,
+    ): Pair<List<KeyRowPlacement>, Float> {
+        var y = startY
+        var activeLeadingSpans = emptyList<ActiveRowSpan>()
+        var activeTrailingSpans = emptyList<ActiveRowSpan>()
+        val result = ArrayList<KeyRowPlacement>()
+        for ((localRowIndex, row) in rows.withIndex()) {
+            val rowIndex = rowIndexOffset + localRowIndex
+            val remainingRowSlots = (rows.size - localRowIndex).coerceAtLeast(1)
+            if (row.isEmpty()) {
+                activeLeadingSpans = advanceRowSpans(activeLeadingSpans)
+                activeTrailingSpans = advanceRowSpans(activeTrailingSpans)
+                y += rowHeight + verticalGap
+                continue
+            }
+            val hasActiveSpans = activeLeadingSpans.isNotEmpty() || activeTrailingSpans.isNotEmpty()
+            val placements = layoutRowHorizontally(
+                row = row,
+                viewWidth = viewWidth,
+                maximumRowWidth = maximumRowWidth,
+                referenceUnitWidth = referenceUnitWidth,
+                horizontalGap = horizontalGap,
+                fillWidth = shouldFillWidth(row, rowIndex, hasActiveSpans),
+                leadingSpans = activeLeadingSpans,
+                trailingSpans = activeTrailingSpans,
+                ignoreGaps = ignoreGaps,
+            )
+            var leadingCount = 0
+            while (leadingCount < row.size && row[leadingCount].rowSpan.coerceIn(1, 8).coerceAtMost(remainingRowSlots) > 1) {
+                leadingCount++
+            }
+            var trailingStart = row.size
+            while (trailingStart > leadingCount && row[trailingStart - 1].rowSpan.coerceIn(1, 8).coerceAtMost(remainingRowSlots) > 1) {
+                trailingStart--
+            }
+            val nextLeadingSpans = mutableListOf<ActiveRowSpan>()
+            val nextTrailingSpans = mutableListOf<ActiveRowSpan>()
+            for (index in row.indices) {
+                val key = row[index]
+                val placement = placements[index]
+                val spanRows = key.rowSpan.coerceIn(1, 8).coerceAtMost(remainingRowSlots)
+                val keyHeight = rowHeight * spanRows + verticalGap * (spanRows - 1)
+                result.add(
+                    KeyRowPlacement(
+                        key = key,
+                        left = placement.left,
+                        top = y,
+                        right = placement.right,
+                        bottom = y + keyHeight,
+                        spanRows = spanRows,
+                    ),
+                )
+                if (spanRows > 1) {
+                    val span = ActiveRowSpan(
+                        weight = slotWeight(key, ignoreGaps),
+                        reservedWidth = placement.slotWidth,
+                        remainingRows = spanRows - 1,
+                    )
+                    if (index < leadingCount) {
+                        nextLeadingSpans.add(span)
+                    } else if (index >= trailingStart) {
+                        nextTrailingSpans.add(span)
+                    }
+                }
+            }
+            activeLeadingSpans = advanceRowSpans(activeLeadingSpans) + nextLeadingSpans
+            activeTrailingSpans = nextTrailingSpans + advanceRowSpans(activeTrailingSpans)
+            y += rowHeight + verticalGap
+        }
+        return result to y
+    }
+
+    private fun advanceRowSpans(spans: List<ActiveRowSpan>): List<ActiveRowSpan> =
+        spans.mapNotNull { span ->
+            val next = span.remainingRows - 1
+            if (next > 0) span.copy(remainingRows = next) else null
+        }
 
     fun findNearestKeyIndex(
         x: Float,

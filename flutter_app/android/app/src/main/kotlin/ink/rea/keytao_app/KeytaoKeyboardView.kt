@@ -126,7 +126,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val rect: RectF,
         val drawingRect: RectF,
     )
-    private data class ActiveRowSpan(val weight: Float, var remainingRows: Int)
     private data class KeyTouch(
         var key: KeyRect,
         var keyIndex: Int,
@@ -7835,54 +7834,38 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             verticalGap: Float,
             sticky: Boolean,
         ): Float {
-            var y = startY
-            var activeLeadingSpans = mutableListOf<ActiveRowSpan>()
-            var activeTrailingSpans = mutableListOf<ActiveRowSpan>()
-            for ((localRowIndex, row) in layoutRows.withIndex()) {
-                val rowIndex = rowIndexOffset + localRowIndex
-                if (row.isEmpty()) {
-                    activeLeadingSpans = advanceRowSpans(activeLeadingSpans)
-                    activeTrailingSpans = advanceRowSpans(activeTrailingSpans)
-                    y += rowHeight + verticalGap
-                    continue
-                }
-                val hasActiveSpans = activeLeadingSpans.isNotEmpty() || activeTrailingSpans.isNotEmpty()
-                val placements = KeytaoRowLayout.layoutRowHorizontally(
-                    row = row,
-                    viewWidth = width.toFloat(),
-                    maximumRowWidth = maximumRowWidth,
-                    referenceUnitWidth = referenceUnitWidth,
-                    horizontalGap = horizontalGap,
-                    fillWidth = keyboardRowShouldFillWidth(row, rowIndex, rows, hasActiveSpans),
-                    leadingSpanWeights = activeLeadingSpans.map { it.weight },
-                    trailingSpanWeights = activeTrailingSpans.map { it.weight },
-                    ignoreGaps = categorizedSymbols,
-                )
-                val nextLeadingSpans = mutableListOf<ActiveRowSpan>()
-                var leadingCount = 0
-                while (leadingCount < row.size && keyRowSpan(row[leadingCount]) > 1) {
-                    val key = row[leadingCount]
-                    nextLeadingSpans.add(ActiveRowSpan(KeytaoRowLayout.slotWeight(key, categorizedSymbols), keyRowSpan(key) - 1))
-                    leadingCount++
-                }
-                val nextTrailingSpans = row.drop(leadingCount)
-                    .takeLastWhile { keyRowSpan(it) > 1 }
-                    .map { ActiveRowSpan(KeytaoRowLayout.slotWeight(it, categorizedSymbols), keyRowSpan(it) - 1) }
-                for (index in row.indices) {
-                    val key = row[index]
-                    val placement = placements[index]
-                    val spanRows = keyRowSpan(key)
-                    val keyHeight = rowHeight * spanRows + verticalGap * (spanRows - 1)
-                    val rect = RectF(placement.left, y, placement.right, y + keyHeight)
-                    nextRects.add(KeyRect(key, rect, sticky = sticky))
-                }
-                activeLeadingSpans = advanceRowSpans(activeLeadingSpans)
-                activeLeadingSpans.addAll(nextLeadingSpans)
-                activeTrailingSpans = advanceRowSpans(activeTrailingSpans)
-                activeTrailingSpans.addAll(nextTrailingSpans)
-                y += rowHeight + verticalGap
+            val (placements, endY) = KeytaoRowLayout.layoutRows(
+                rows = layoutRows,
+                rowIndexOffset = rowIndexOffset,
+                startY = startY,
+                rowHeight = rowHeight,
+                verticalGap = verticalGap,
+                viewWidth = width.toFloat(),
+                maximumRowWidth = maximumRowWidth,
+                referenceUnitWidth = referenceUnitWidth,
+                horizontalGap = horizontalGap,
+                ignoreGaps = categorizedSymbols,
+            ) { row, rowIndex, hasActiveSpans ->
+                keyboardRowShouldFillWidth(row, rowIndex, rows, hasActiveSpans)
             }
-            return y
+            for (placement in placements) {
+                val rect = RectF(placement.left, placement.top, placement.right, placement.bottom)
+                nextRects.add(
+                    KeyRect(
+                        spec = placement.key,
+                        rect = rect,
+                        sticky = sticky,
+                        hitBox = KeyHitBox(
+                            left = placement.left,
+                            top = placement.top,
+                            right = placement.right,
+                            bottom = placement.bottom,
+                            isRowSpan = placement.spanRows > 1,
+                        ),
+                    ),
+                )
+            }
+            return endY
         }
 
         val density = resources.displayMetrics.density
@@ -10920,13 +10903,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun keyRowSpan(key: KeySpec): Int {
         return key.rowSpan.coerceIn(1, 8)
-    }
-
-    private fun advanceRowSpans(spans: List<ActiveRowSpan>): MutableList<ActiveRowSpan> {
-        return spans.mapNotNull { span ->
-            span.remainingRows -= 1
-            if (span.remainingRows > 0) span else null
-        }.toMutableList()
     }
 
     private fun keyboardOuterInset(): Float {
