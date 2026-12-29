@@ -553,6 +553,9 @@ jobs:
       - name: Test iOS voice service
         run: bash flutter_app/ios/scripts/test-voice-service.sh
 
+      - name: Test iOS voice cross-side
+        run: bash flutter_app/ios/scripts/test-voice-cross.sh
+
       - name: Typecheck iOS keyboard with device SDK
         run: bash crates/keytao-ios-ime/check-swift-sdk.sh
 

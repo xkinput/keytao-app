@@ -61,7 +61,9 @@ echo "Checking Swift iOS keyboard sources"
 "$IOS_IME_DIR/test-touch-rollover.sh"
 "$IOS_IME_DIR/test-interaction-policy.sh"
 "$IOS_IME_DIR/test-floating-layout.sh"
+"$IOS_IME_DIR/test-voice.sh"
 KEYTAO_VOICE_UNIT_ONLY=1 "$PROJECT_DIR/flutter_app/ios/scripts/test-voice-service.sh"
+"$PROJECT_DIR/flutter_app/ios/scripts/test-voice-cross.sh"
 APP_GROUP_TEST_DIR="$(mktemp -d)"
 trap 'rm -rf "$APP_GROUP_TEST_DIR"' EXIT
 cat > "$APP_GROUP_TEST_DIR/main.c" <<'EOF'
