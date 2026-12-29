@@ -12,7 +12,11 @@
 //! [`resolve_mobile_layout_from_paths`].
 
 use serde::{Deserialize, Deserializer, Serialize};
-use std::{collections::BTreeMap, fs, path::Path, sync::OnceLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 use crate::{assign, clamp};
 
@@ -194,7 +198,7 @@ pub struct MobileLayout {
     pub layers: BTreeMap<String, Vec<Vec<MobileKey>>>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MobileFloatingLayout {
     pub margin: f32,
@@ -202,14 +206,14 @@ pub struct MobileFloatingLayout {
     pub landscape: MobileFloatingProfile,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MobileFloatingProfile {
     pub enabled: bool,
     pub scale: f32,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MobileKey {
     pub label: String,
@@ -249,25 +253,25 @@ pub struct MobileKey {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slots: Option<MobileKeySlots>,
+    pub slots: Option<Box<MobileKeySlots>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mnemonic: Option<MobileKeyMnemonic>,
+    pub mnemonic: Option<Box<MobileKeyMnemonic>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub action: Option<MobileCommand>,
+    pub action: Option<Box<MobileCommand>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ascii_action: Option<MobileCommand>,
+    pub ascii_action: Option<Box<MobileCommand>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub swipe_up: Option<MobileCommand>,
+    pub swipe_up: Option<Box<MobileCommand>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub swipe_down: Option<MobileCommand>,
+    pub swipe_down: Option<Box<MobileCommand>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub swipe_left: Option<MobileCommand>,
+    pub swipe_left: Option<Box<MobileCommand>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub swipe_right: Option<MobileCommand>,
+    pub swipe_right: Option<Box<MobileCommand>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub long_press: Option<MobileCommand>,
+    pub long_press: Option<Box<MobileCommand>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ascii_long_press: Option<MobileCommand>,
+    pub ascii_long_press: Option<Box<MobileCommand>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alternates: Vec<MobileKeyAlternate>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -290,7 +294,7 @@ pub enum MobileKeyIcon {
     Outline,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MobileKeyStackItem {
     pub label: String,
@@ -308,7 +312,7 @@ pub struct MobileKeyStackItem {
     pub ascii_action: Option<MobileCommand>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MobileKeyAlternate {
     pub label: String,
@@ -422,9 +426,11 @@ pub fn resolve_mobile_layout_from_paths(
         {
             return Ok(builtin);
         }
+        let partial = parse_mobile_layout_yaml(&content);
+        drop(content);
         let mut layout = bundled_layout(true);
         let mut explicit_adaptive_height = None;
-        if let Some(partial) = parse_mobile_layout_yaml(&content) {
+        if let Some(partial) = partial {
             if partial.adaptive_height.is_some() {
                 explicit_adaptive_height = partial.adaptive_height;
             }
@@ -513,34 +519,35 @@ pub(crate) fn resolve_mobile_layout_from_yaml_with_built_in(
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewLayout<'a> {
+    id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    variant_id: Option<&'a str>,
+    name: &'a str,
+    built_in: bool,
+    adaptive_height: bool,
+    has_mnemonics: bool,
+    number_row: MobileNumberRowMode,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    key_groups: &'a BTreeMap<String, MobileKeyGroup>,
+    height: f32,
+    candidate_bar_height: f32,
+    horizontal_gap: f32,
+    vertical_gap: f32,
+    outer_inset: f32,
+    max_key_height: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint_align: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bottom_hint_align: Option<&'a str>,
+    rows: &'a [Vec<MobileKey>],
+}
+
 /// Compact JSON containing only the fields needed for keyboard card previews
 /// (omitting symbolRows/numberRows/layers to keep library responses fast and tiny).
 pub fn mobile_layout_preview_json(layout: &MobileLayout) -> Result<String, serde_json::Error> {
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct PreviewLayout<'a> {
-        id: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        variant_id: Option<&'a str>,
-        name: &'a str,
-        built_in: bool,
-        adaptive_height: bool,
-        has_mnemonics: bool,
-        number_row: MobileNumberRowMode,
-        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-        key_groups: &'a BTreeMap<String, MobileKeyGroup>,
-        height: f32,
-        candidate_bar_height: f32,
-        horizontal_gap: f32,
-        vertical_gap: f32,
-        outer_inset: f32,
-        max_key_height: f32,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        hint_align: Option<&'a str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        bottom_hint_align: Option<&'a str>,
-        rows: &'a [Vec<MobileKey>],
-    }
     serde_json::to_string(&PreviewLayout {
         id: &layout.id,
         variant_id: layout.variant_id.as_deref(),
@@ -562,41 +569,309 @@ pub fn mobile_layout_preview_json(layout: &MobileLayout) -> Result<String, serde
     })
 }
 
+pub(crate) struct MobileLayoutPreviewData {
+    pub id: String,
+    pub variant_id: Option<String>,
+    pub name: String,
+    pub description: Option<String>,
+    pub built_in: bool,
+    pub adaptive_height: bool,
+    pub has_mnemonics: bool,
+    pub recommended_schemas: Vec<String>,
+    pub number_row: MobileNumberRowMode,
+    pub key_groups: BTreeMap<String, MobileKeyGroup>,
+    pub height: f32,
+    pub candidate_bar_height: f32,
+    pub horizontal_gap: f32,
+    pub vertical_gap: f32,
+    pub outer_inset: f32,
+    pub max_key_height: f32,
+    pub hint_align: Option<String>,
+    pub bottom_hint_align: Option<String>,
+    pub rows: Vec<Vec<MobileKey>>,
+}
+
+impl MobileLayoutPreviewData {
+    pub(crate) fn to_preview_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(&PreviewLayout {
+            id: &self.id,
+            variant_id: self.variant_id.as_deref(),
+            name: &self.name,
+            built_in: self.built_in,
+            adaptive_height: self.adaptive_height,
+            has_mnemonics: self.has_mnemonics,
+            number_row: self.number_row,
+            key_groups: &self.key_groups,
+            height: self.height,
+            candidate_bar_height: self.candidate_bar_height,
+            horizontal_gap: self.horizontal_gap,
+            vertical_gap: self.vertical_gap,
+            outer_inset: self.outer_inset,
+            max_key_height: self.max_key_height,
+            hint_align: self.hint_align.as_deref(),
+            bottom_hint_align: self.bottom_hint_align.as_deref(),
+            rows: &self.rows,
+        })
+    }
+}
+
+/// Resolves only the fields needed by keyboard list cards and previews without
+/// parsing or cloning the inherited emoji/symbol layers from `default-keyboard.yaml`.
+pub(crate) fn resolve_mobile_layout_preview_from_partial(
+    partial: PartialMobileLayout,
+    built_in: bool,
+    default_rows_cache: &mut Option<Vec<Vec<MobileKey>>>,
+) -> MobileLayoutPreviewData {
+    let inherits_default = partial.inherits_default_layers.unwrap_or(true);
+    let adaptive_height = partial.adaptive_height.unwrap_or(built_in);
+    let mut id = DEFAULT_KEYBOARD_ID.to_string();
+    let mut variant_id = None;
+    let mut name = DEFAULT_KEYBOARD_NAME.to_string();
+    let mut description = None;
+    let mut recommended_schemas = Vec::new();
+    if let Some(meta) = partial.meta {
+        if let Some(mid) = meta.id.filter(|s| !s.trim().is_empty()) {
+            id = mid;
+        }
+        if let Some(mname) = meta.name.filter(|s| !s.trim().is_empty()) {
+            name = mname;
+        }
+        if meta.description.is_some() {
+            description = meta.description;
+        }
+        if !meta.recommended_schemas.is_empty() {
+            recommended_schemas = meta.recommended_schemas;
+        }
+    }
+    if let Some(kid) = partial.keyboard_id.filter(|s| !s.trim().is_empty()) {
+        id = kid;
+    }
+    if let Some(kvar) = partial.keyboard_variant.filter(|s| !s.trim().is_empty()) {
+        variant_id = Some(kvar);
+    }
+    if let Some(kname) = partial.keyboard_name.filter(|s| !s.trim().is_empty()) {
+        name = kname;
+    }
+    if id.trim().is_empty() {
+        id = DEFAULT_KEYBOARD_ID.to_string();
+    }
+    if name.trim().is_empty() {
+        name = DEFAULT_KEYBOARD_NAME.to_string();
+    }
+
+    let mut rows = partial
+        .rows
+        .filter(|rows| rows.iter().any(|row| !row.is_empty()))
+        .unwrap_or_default();
+    if rows.is_empty() && inherits_default {
+        let cached = default_rows_cache
+            .get_or_insert_with(|| default_rows_and_scalars().rows.unwrap_or_default());
+        rows = cached.clone();
+    }
+    for key in rows.iter_mut().flatten() {
+        sanitize_key(key);
+    }
+
+    let has_row_mnemonics = rows.iter().flatten().any(|key| {
+        key.mnemonic
+            .as_deref()
+            .is_some_and(MobileKeyMnemonic::is_non_empty)
+    });
+    let has_layer_mnemonics = !has_row_mnemonics
+        && partial.layers.as_ref().is_some_and(|layers| {
+            layers.iter().any(|(lname, lrows)| {
+                !lname.trim().is_empty()
+                    && lname != "letters"
+                    && lname != "numbers"
+                    && lname != "symbols"
+                    && lrows.as_ref().is_some_and(|lrows| {
+                        !lrows.is_empty()
+                            && lrows.iter().flatten().any(|key| {
+                                key.mnemonic
+                                    .as_deref()
+                                    .is_some_and(MobileKeyMnemonic::is_non_empty)
+                            })
+                    })
+            })
+        });
+
+    let hint_align = partial
+        .hint_align
+        .filter(|a| matches!(a.as_str(), "left" | "center" | "right"));
+    let bottom_hint_align = partial
+        .bottom_hint_align
+        .filter(|a| matches!(a.as_str(), "left" | "center" | "right"));
+
+    MobileLayoutPreviewData {
+        id,
+        variant_id,
+        name,
+        description,
+        built_in,
+        adaptive_height,
+        has_mnemonics: has_row_mnemonics || has_layer_mnemonics,
+        recommended_schemas,
+        number_row: partial.number_row.unwrap_or(MobileNumberRowMode::Auto),
+        key_groups: partial.key_groups.unwrap_or_default(),
+        height: clamp(partial.height.unwrap_or(238.0), 160.0, 420.0),
+        candidate_bar_height: clamp(partial.candidate_bar_height.unwrap_or(50.0), 36.0, 96.0),
+        horizontal_gap: clamp(partial.horizontal_gap.unwrap_or(4.0), 0.0, 24.0),
+        vertical_gap: clamp(partial.vertical_gap.unwrap_or(6.0), 0.0, 24.0),
+        outer_inset: clamp(partial.outer_inset.unwrap_or(6.0), 0.0, 32.0),
+        max_key_height: clamp(partial.max_key_height.unwrap_or(54.0), 36.0, 84.0),
+        hint_align,
+        bottom_hint_align,
+        rows,
+    }
+}
+
+/// Resolves only `ascii_rows` for a partial layout without parsing the bundled
+/// emoji/symbol layers.
+pub(crate) fn resolve_ascii_rows_from_partial(
+    partial: PartialMobileLayout,
+) -> Vec<Vec<MobileKey>> {
+    let inherits_default = partial.inherits_default_layers.unwrap_or(true);
+    let mut ascii_rows = default_rows_and_scalars().rows.unwrap_or_default();
+    let mut rows = partial
+        .rows
+        .filter(|rows| rows.iter().any(|row| !row.is_empty()))
+        .unwrap_or_else(|| {
+            if inherits_default {
+                ascii_rows.clone()
+            } else {
+                Vec::new()
+            }
+        });
+    if let Some(custom_ascii) = partial
+        .ascii_rows
+        .filter(|rows| rows.iter().any(|row| !row.is_empty()))
+    {
+        ascii_rows = custom_ascii;
+    }
+    for key in rows.iter_mut().chain(&mut ascii_rows).flatten() {
+        sanitize_key(key);
+    }
+    propagate_ascii_function_key_icons(&rows, &mut ascii_rows);
+    ascii_rows
+}
+
 pub fn mobile_layout_json(layout: &MobileLayout) -> Result<String, serde_json::Error> {
     serde_json::to_string(layout)
 }
 
-fn bundled_layout(inherit_layers: bool) -> MobileLayout {
-    static INHERITED: OnceLock<MobileLayout> = OnceLock::new();
-    static MINIMAL: OnceLock<MobileLayout> = OnceLock::new();
-    let cache = if inherit_layers { &INHERITED } else { &MINIMAL };
-    cache
-        .get_or_init(|| {
-            let mut layout = MobileLayout::default();
-            if let Some(base) = parse_mobile_layout_yaml(DEFAULT_MOBILE_LAYOUT_YAML) {
-                if inherit_layers {
-                    layout.apply(base);
-                    layout.ascii_rows = layout.rows.clone();
-                } else {
-                    layout.ascii_rows = base.rows.unwrap_or_default();
-                }
+pub(crate) fn default_rows_and_scalars() -> PartialMobileLayout {
+    if let Some((head, _)) = DEFAULT_MOBILE_LAYOUT_YAML.split_once("\nnumberRows:") {
+        if let Some(partial) = parse_mobile_layout_yaml(head) {
+            if partial.rows.as_ref().is_some_and(|r| !r.is_empty()) {
+                return partial;
             }
-            layout
+        }
+    }
+    parse_mobile_layout_yaml(DEFAULT_MOBILE_LAYOUT_YAML).unwrap_or_default()
+}
+
+pub(crate) fn default_layer_names() -> BTreeSet<String> {
+    #[derive(Deserialize)]
+    struct DefaultLayerNamesOnly {
+        #[serde(default)]
+        layers: BTreeMap<String, serde::de::IgnoredAny>,
+    }
+    serde_yaml::from_str::<DefaultLayerNamesOnly>(DEFAULT_MOBILE_LAYOUT_YAML)
+        .map(|doc| {
+            doc.layers
+                .into_keys()
+                .filter(|name| {
+                    !name.trim().is_empty()
+                        && name != "letters"
+                        && name != "numbers"
+                        && name != "symbols"
+                })
+                .collect()
         })
-        .clone()
+        .unwrap_or_default()
+}
+
+/// Extracts only `(id, variant_id)` from a `keyboard.yaml` or legacy `theme.yaml`
+/// without parsing rows, layers, or `default-keyboard.yaml`.
+pub(crate) fn extract_layout_id_and_variant(content: &str) -> (String, Option<String>) {
+    #[derive(Default, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct MetaIdOnly {
+        id: Option<String>,
+    }
+
+    #[derive(Default, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct HeaderFields {
+        keyboard: Option<Box<HeaderFields>>,
+        meta: Option<MetaIdOnly>,
+        keyboard_id: Option<String>,
+        keyboard_variant: Option<String>,
+    }
+
+    impl HeaderFields {
+        fn into_id_and_variant(mut self) -> (String, Option<String>) {
+            if let Some(kb) = self.keyboard.take() {
+                return kb.into_id_and_variant();
+            }
+            let mut id = DEFAULT_KEYBOARD_ID.to_string();
+            if let Some(mid) = self
+                .meta
+                .and_then(|m| m.id)
+                .filter(|s| !s.trim().is_empty())
+            {
+                id = mid;
+            }
+            if let Some(kid) = self.keyboard_id.filter(|s| !s.trim().is_empty()) {
+                id = kid;
+            }
+            let variant_id = self.keyboard_variant.filter(|s| !s.trim().is_empty());
+            if id.trim().is_empty() {
+                id = DEFAULT_KEYBOARD_ID.to_string();
+            }
+            (id, variant_id)
+        }
+    }
+
+    if let Ok(header) = serde_yaml::from_str::<HeaderFields>(content) {
+        return header.into_id_and_variant();
+    }
+    #[derive(Deserialize)]
+    struct LegacyThemeHeader {
+        keyboard: Option<HeaderFields>,
+    }
+    serde_yaml::from_str::<LegacyThemeHeader>(content)
+        .ok()
+        .and_then(|theme| theme.keyboard)
+        .map(HeaderFields::into_id_and_variant)
+        .unwrap_or_else(|| (DEFAULT_KEYBOARD_ID.to_string(), None))
+}
+
+fn bundled_layout(inherit_layers: bool) -> MobileLayout {
+    let mut layout = MobileLayout::default();
+    if inherit_layers {
+        if let Some(base) = parse_mobile_layout_yaml(DEFAULT_MOBILE_LAYOUT_YAML) {
+            layout.apply(base);
+            layout.ascii_rows = layout.rows.clone();
+        }
+    } else {
+        let base = default_rows_and_scalars();
+        layout.ascii_rows = base.rows.unwrap_or_default();
+    }
+    layout
 }
 
 pub(crate) fn parse_mobile_layout_value_strict(
     value: &serde_json::Value,
 ) -> Result<PartialMobileLayout, String> {
-    serde_json::from_value::<MobileLayoutFile>(value.clone())
+    PartialMobileLayout::deserialize(value)
         .map_err(|e| format!("键盘配置字段解析失败：{e}"))?
         .into_layout()
         .ok_or_else(|| "键盘配置缺少有效字段".to_string())
 }
 
 fn parse_mobile_layout_yaml(content: &str) -> Option<PartialMobileLayout> {
-    if let Ok(file) = serde_yaml::from_str::<MobileLayoutFile>(content) {
+    if let Ok(file) = serde_yaml::from_str::<PartialMobileLayout>(content) {
         return file.into_layout();
     }
     #[derive(Deserialize)]
@@ -606,6 +881,56 @@ fn parse_mobile_layout_yaml(content: &str) -> Option<PartialMobileLayout> {
     serde_yaml::from_str::<LegacyThemeLayout>(content)
         .ok()
         .and_then(|theme| theme.keyboard)
+}
+
+fn sanitize_key(key: &mut MobileKey) {
+    key.accessibility_label = key
+        .accessibility_label
+        .take()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    key.weight = key.weight.map(|w| {
+        if w.is_finite() {
+            w.clamp(0.25, 8.0)
+        } else {
+            1.0
+        }
+    });
+    key.row_span = key.row_span.map(|span| span.clamp(1, 8));
+    key.stack_item_height = key
+        .stack_item_height
+        .filter(|height| height.is_finite())
+        .map(|height| height.clamp(24.0, 96.0));
+    key.gap_left = sanitize_key_gap(key.gap_left);
+    key.gap_right = sanitize_key_gap(key.gap_right);
+}
+
+fn propagate_ascii_function_key_icons(
+    rows: &[Vec<MobileKey>],
+    ascii_rows: &mut [Vec<MobileKey>],
+) {
+    // The English layout has its own letters, but keeps the chosen function-key icons.
+    for key in ascii_rows.iter_mut().flatten() {
+        let Some(action @ ("shift" | "backspace")) =
+            key.action.as_deref().map(|action| action.command_type.as_str())
+        else {
+            continue;
+        };
+        if let Some(source) = rows.iter().flatten().find(|source| {
+            source.icon.is_some()
+                && source
+                    .ascii_action
+                    .as_deref()
+                    .or(source.action.as_deref())
+                    .is_some_and(|candidate| candidate.command_type == action)
+        }) {
+            key.icon = source.icon;
+            if source.icon == Some(MobileKeyIcon::Label) {
+                key.label.clone_from(&source.label);
+                key.ascii_label.clone_from(&source.ascii_label);
+            }
+        }
+    }
 }
 
 pub(crate) fn sanitize(mut layout: MobileLayout) -> MobileLayout {
@@ -634,24 +959,7 @@ pub(crate) fn sanitize(mut layout: MobileLayout) -> MobileLayout {
         .chain(layout.layers.values_mut().flatten())
         .flatten()
     {
-        key.accessibility_label = key
-            .accessibility_label
-            .take()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        key.weight = key.weight.map(|w| {
-            if w.is_finite() {
-                w.clamp(0.25, 8.0)
-            } else {
-                1.0
-            }
-        });
-        key.row_span = key.row_span.map(|span| span.clamp(1, 8));
-        key.stack_item_height = key.stack_item_height
-            .filter(|height| height.is_finite())
-            .map(|height| height.clamp(24.0, 96.0));
-        key.gap_left = sanitize_key_gap(key.gap_left);
-        key.gap_right = sanitize_key_gap(key.gap_right);
+        sanitize_key(key);
     }
     layout.floating.margin = clamp(layout.floating.margin, 0.0, 24.0);
     layout.floating.portrait.scale = clamp(layout.floating.portrait.scale, 0.70, 1.0);
@@ -666,35 +974,14 @@ pub(crate) fn sanitize(mut layout: MobileLayout) -> MobileLayout {
     });
     layout.has_mnemonics = layout.rows.iter().flatten().any(|key| {
         key.mnemonic
-            .as_ref()
+            .as_deref()
             .is_some_and(MobileKeyMnemonic::is_non_empty)
     }) || layout.layers.values().flatten().flatten().any(|key| {
         key.mnemonic
-            .as_ref()
+            .as_deref()
             .is_some_and(MobileKeyMnemonic::is_non_empty)
     });
-    // The English layout has its own letters, but keeps the chosen function-key icons.
-    for key in layout.ascii_rows.iter_mut().flatten() {
-        let Some(action @ ("shift" | "backspace")) =
-            key.action.as_ref().map(|action| action.command_type.as_str())
-        else {
-            continue;
-        };
-        if let Some(source) = layout.rows.iter().flatten().find(|source| {
-            source.icon.is_some()
-                && source
-                    .ascii_action
-                    .as_ref()
-                    .or(source.action.as_ref())
-                    .is_some_and(|candidate| candidate.command_type == action)
-        }) {
-            key.icon = source.icon;
-            if source.icon == Some(MobileKeyIcon::Label) {
-                key.label.clone_from(&source.label);
-                key.ascii_label.clone_from(&source.ascii_label);
-            }
-        }
-    }
+    propagate_ascii_function_key_icons(&layout.rows, &mut layout.ascii_rows);
     layout
 }
 
@@ -796,22 +1083,9 @@ pub fn sanitize_toolbar_buttons(buttons: &mut Vec<MobileToolbarButton>) {
 
 #[derive(Default, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct MobileLayoutFile {
-    keyboard: Option<PartialMobileLayout>,
-    #[serde(flatten)]
-    root: PartialMobileLayout,
-}
-
-impl MobileLayoutFile {
-    fn into_layout(self) -> Option<PartialMobileLayout> {
-        self.keyboard
-            .or_else(|| self.root.has_any_value().then_some(self.root))
-    }
-}
-
-#[derive(Default, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub(crate) struct PartialMobileLayout {
+    #[serde(default)]
+    keyboard: Option<Box<PartialMobileLayout>>,
     version: Option<u32>,
     meta: Option<MobileKeyboardMeta>,
     keyboard_id: Option<String>,
@@ -907,6 +1181,14 @@ where
 }
 
 impl PartialMobileLayout {
+    fn into_layout(mut self) -> Option<PartialMobileLayout> {
+        if let Some(keyboard) = self.keyboard.take() {
+            Some(*keyboard)
+        } else {
+            self.has_any_value().then_some(self)
+        }
+    }
+
     pub(crate) fn has_valid_rows(&self) -> bool {
         match self.rows.as_ref() {
             Some(rows) => !rows.is_empty() && rows.iter().all(|row| !row.is_empty()),
@@ -1361,12 +1643,12 @@ rows:
             }
 
             for command in [
-                key.action.as_ref(),
-                key.ascii_action.as_ref(),
-                key.swipe_up.as_ref(),
-                key.swipe_down.as_ref(),
-                key.long_press.as_ref(),
-                key.ascii_long_press.as_ref(),
+                key.action.as_deref(),
+                key.ascii_action.as_deref(),
+                key.swipe_up.as_deref(),
+                key.swipe_down.as_deref(),
+                key.long_press.as_deref(),
+                key.ascii_long_press.as_deref(),
             ] {
                 collect(command, references);
             }
@@ -1710,6 +1992,42 @@ layers:
             assert_eq!(json["rows"][0][4]["weight"], 1.5);
             assert_eq!(json["layers"]["extra"][0][0]["weight"], 0.25);
             assert_eq!(json["layers"]["extra"][0][0]["rowSpan"], 1);
+        }
+    }
+
+    #[test]
+    fn fast_default_extractors_and_preview_match_full_resolution() {
+        let full_default = resolve_mobile_layout_from_yaml(DEFAULT_MOBILE_LAYOUT_YAML);
+        assert!(
+            !full_default.has_mnemonics,
+            "default-keyboard.yaml must have no mnemonics for preview shortcut to hold"
+        );
+        let fast_rows = default_rows_and_scalars().rows.unwrap_or_default();
+        assert_eq!(
+            serde_json::to_value(&fast_rows).unwrap(),
+            serde_json::to_value(&full_default.rows).unwrap()
+        );
+        let fast_layers = default_layer_names();
+        let full_layers: BTreeSet<String> = full_default.layers.keys().cloned().collect();
+        assert_eq!(fast_layers, full_layers);
+
+        let mut cache = None;
+        for sample in [
+            "version: 2\nmeta:\n  id: my.inherit_only\n  name: Inherit\ninheritsDefaultLayers: true\n",
+            "version: 2\nmeta:\n  id: my.mnem\n  name: Mnem\n  description: Desc\n  recommendedSchemas: [s1]\nhintAlign: right\nbottomHintAlign: center\nrows: [[{label: a, value: a, gapLeft: 0.5, weight: 99}]]\nlayers:\n  custom: [[{label: b, mnemonic: {top: B}}]]\n",
+        ] {
+            let full = resolve_mobile_layout_from_yaml(sample);
+            let partial = parse_mobile_layout_yaml(sample).unwrap();
+            let preview = resolve_mobile_layout_preview_from_partial(partial, false, &mut cache);
+            assert_eq!(preview.has_mnemonics, full.has_mnemonics);
+            assert_eq!(preview.name, full.name);
+            assert_eq!(preview.description, full.description);
+            assert_eq!(preview.recommended_schemas, full.recommended_schemas);
+            assert_eq!(
+                preview.to_preview_json().unwrap(),
+                mobile_layout_preview_json(&full).unwrap()
+            );
+            assert_eq!(extract_layout_id_and_variant(sample), (full.id, full.variant_id));
         }
     }
 }
