@@ -8,12 +8,17 @@ import android.os.Debug
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.graphics.RectF
 import android.speech.RecognitionListener
 import android.speech.SpeechRecognizer
 import android.util.Log
+import android.view.MotionEvent
+import android.view.View
+import android.view.accessibility.AccessibilityEvent
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import ink.rea.keytao_app.speech.KeytaoSpeechContract
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -23,6 +28,8 @@ import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -282,6 +289,215 @@ class KeytaoSenseVoiceInstrumentedTest {
                 "p95 level gap must stay smooth during decoding (got ${allP95Gap}ms, max ${allMaxGap}ms)",
                 allP95Gap <= 100L && allMaxGap <= 250L,
             )
+        } finally {
+            instrumentation.runOnMainSync {
+                activity.finish()
+            }
+        }
+    }
+
+    @Test
+    fun voiceBarTalkBackTwoFingerHeightAndFloatingCloseCircle() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val launchIntent = Intent(context, KeytaoVoiceBenchActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val activity = instrumentation.startActivitySync(launchIntent) as KeytaoVoiceBenchActivity
+        try {
+            instrumentation.waitForIdleSync()
+            val host = activity.keyboardHost
+            val keyboardView = activity.keyboardView
+            val voiceBar = host.voiceBarView
+
+            // 1. Finding 5 (TalkBack): during voice input, keyboard + one-handed switch are hidden
+            //    from TalkBack and ONLY voiceBar ("停止语音输入") is exposed; ending returns focus.
+            val restoredFocus = AtomicBoolean(false)
+            instrumentation.runOnMainSync {
+                host.updatePresentation(
+                    nextState = KeyboardLayoutState(
+                        mode = KeyboardLayoutMode.ONE_HANDED,
+                        floatingScale = 1f,
+                        oneHandedSide = KeyboardSide.RIGHT,
+                    ),
+                    marginDp = 8f,
+                    normalHeightDp = 300f,
+                    safeBottomInsetDp = 0f,
+                    isLandscape = false,
+                    theme = KeytaoImeTheme.fallback(context),
+                )
+                keyboardView.updateVoiceInput(
+                    available = true,
+                    privacyAllowed = true,
+                    permanentlyDenied = false,
+                    voiceState = KeytaoVoiceInput.State.RECORDING,
+                )
+                host.measure(
+                    View.MeasureSpec.makeMeasureSpec(host.width.coerceAtLeast(1080), View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(host.height.coerceAtLeast(900), View.MeasureSpec.EXACTLY),
+                )
+                host.layout(0, 0, host.measuredWidth, host.measuredHeight)
+
+                assertEquals(View.VISIBLE, voiceBar.visibility)
+                assertEquals("停止语音输入", voiceBar.contentDescription)
+                assertEquals(
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+                    keyboardView.importantForAccessibility,
+                )
+                var accessibleVisibleChildren = 0
+                for (i in 0 until host.childCount) {
+                    val c = host.getChildAt(i)
+                    if (c.visibility == View.VISIBLE &&
+                        c.importantForAccessibility != View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS &&
+                        c.importantForAccessibility != View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    ) {
+                        accessibleVisibleChildren += 1
+                    }
+                }
+                assertEquals("Only voiceBarView may be accessible during voice", 1, accessibleVisibleChildren)
+
+                keyboardView.accessibilityDelegate = object : View.AccessibilityDelegate() {
+                    override fun sendAccessibilityEvent(hostView: View, eventType: Int) {
+                        if (eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED ||
+                            eventType == AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED
+                        ) {
+                            restoredFocus.set(true)
+                        }
+                        super.sendAccessibilityEvent(hostView, eventType)
+                    }
+                }
+
+                keyboardView.updateVoiceInput(
+                    available = true,
+                    privacyAllowed = true,
+                    permanentlyDenied = false,
+                    voiceState = KeytaoVoiceInput.State.IDLE,
+                )
+                assertEquals(View.GONE, voiceBar.visibility)
+                assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO, keyboardView.importantForAccessibility)
+            }
+            assertTrue("TalkBack focus must return to KeytaoKeyboardView after voice ends", restoredFocus.get())
+
+            // 2. Finding 7a: two-finger ACTION_POINTER_DOWN on X cancels.
+            val cancelCount = AtomicInteger(0)
+            val stopCount = AtomicInteger(0)
+            instrumentation.runOnMainSync {
+                voiceBar.listener = object : KeytaoVoiceBarView.Listener {
+                    override fun onCancelRequested() { cancelCount.incrementAndGet() }
+                    override fun onStopRequested() { stopCount.incrementAndGet() }
+                }
+                keyboardView.updateVoiceInput(
+                    available = true,
+                    privacyAllowed = true,
+                    permanentlyDenied = false,
+                    voiceState = KeytaoVoiceInput.State.RECORDING,
+                )
+                host.measure(
+                    View.MeasureSpec.makeMeasureSpec(host.width.coerceAtLeast(1080), View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(host.height.coerceAtLeast(900), View.MeasureSpec.EXACTLY),
+                )
+                host.layout(0, 0, host.measuredWidth, host.measuredHeight)
+
+                val closeRect = RectF()
+                voiceBar.copyCloseRect(closeRect)
+                val now = SystemClock.uptimeMillis()
+                val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, closeRect.left * 0.4f, closeRect.centerY(), 0)
+                voiceBar.onTouchEvent(down)
+                down.recycle()
+                assertEquals(1, stopCount.get())
+
+                keyboardView.updateVoiceInput(
+                    available = true,
+                    privacyAllowed = true,
+                    permanentlyDenied = false,
+                    voiceState = KeytaoVoiceInput.State.TRANSCRIBING,
+                )
+                val props = arrayOf(
+                    MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER },
+                    MotionEvent.PointerProperties().apply { id = 1; toolType = MotionEvent.TOOL_TYPE_FINGER },
+                )
+                val coords = arrayOf(
+                    MotionEvent.PointerCoords().apply { x = closeRect.left * 0.4f; y = closeRect.centerY() },
+                    MotionEvent.PointerCoords().apply { x = closeRect.centerX(); y = closeRect.centerY() },
+                )
+                val ptrDown = MotionEvent.obtain(
+                    now,
+                    now + 10L,
+                    MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                    2,
+                    props,
+                    coords,
+                    0,
+                    0,
+                    1f,
+                    1f,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+                voiceBar.onTouchEvent(ptrDown)
+                ptrDown.recycle()
+                assertEquals("Second finger on X must cancel", 1, cancelCount.get())
+            }
+
+            // 3. Finding 7b: config change updates bar height while recording.
+            instrumentation.runOnMainSync {
+                keyboardView.updateVoiceInput(
+                    available = true,
+                    privacyAllowed = true,
+                    permanentlyDenied = false,
+                    voiceState = KeytaoVoiceInput.State.RECORDING,
+                )
+                val initialHeight = voiceBar.height
+                val nextConfig = keyboardView.currentConfig().copy(candidateBarHeightDp = 64)
+                keyboardView.updateConfig(nextConfig)
+                host.measure(
+                    View.MeasureSpec.makeMeasureSpec(host.width.coerceAtLeast(1080), View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(host.height.coerceAtLeast(900), View.MeasureSpec.EXACTLY),
+                )
+                host.layout(0, 0, host.measuredWidth, host.measuredHeight)
+                assertEquals(64f, voiceBar.currentBarHeightDp(), 0.01f)
+                assertTrue("Voice bar pixel height must grow after updateConfig ($initialHeight -> ${voiceBar.height})", voiceBar.height > initialHeight)
+            }
+
+            // 4. Finding 7c: floating 18 dp resize edge yields to X inside its drawn circle.
+            instrumentation.runOnMainSync {
+                val baseConfig = keyboardView.currentConfig().copy(candidateBarHeightDp = 38)
+                keyboardView.updateConfig(baseConfig)
+                host.updatePresentation(
+                    nextState = KeyboardLayoutState(mode = KeyboardLayoutMode.FLOATING, floatingScale = 0.78f),
+                    marginDp = 8f,
+                    normalHeightDp = 300f,
+                    safeBottomInsetDp = 0f,
+                    isLandscape = false,
+                    theme = KeytaoImeTheme.fallback(context),
+                )
+                host.measure(
+                    View.MeasureSpec.makeMeasureSpec(host.width.coerceAtLeast(1080), View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(host.height.coerceAtLeast(900), View.MeasureSpec.EXACTLY),
+                )
+                host.layout(0, 0, host.measuredWidth, host.measuredHeight)
+
+                val closeRect = RectF()
+                voiceBar.copyCloseRect(closeRect)
+                val now = SystemClock.uptimeMillis()
+                // Inside X's drawn circle AND inside the 18 dp top edge band -> X must win (not intercepted).
+                val insideCircleX = voiceBar.x + closeRect.centerX()
+                val insideCircleTopY = voiceBar.y + closeRect.top + closeRect.height() * 0.25f
+                val downInCircle = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, insideCircleX, insideCircleTopY, 0)
+                val interceptedInCircle = host.onInterceptTouchEvent(downInCircle)
+                downInCircle.recycle()
+                assertFalse("Floating resize must not intercept inside X's drawn circle", interceptedInCircle)
+
+                // Outer top-right corner outside X's circle -> floating resize still intercepts.
+                val cornerX = keyboardView.right - 2f
+                val cornerY = keyboardView.top + 2f
+                val downCorner = MotionEvent.obtain(now + 20L, now + 20L, MotionEvent.ACTION_DOWN, cornerX, cornerY, 0)
+                val interceptedCorner = host.onInterceptTouchEvent(downCorner)
+                downCorner.recycle()
+                assertTrue("Floating resize must still win at outer corner outside X's circle", interceptedCorner)
+            }
         } finally {
             instrumentation.runOnMainSync {
                 activity.finish()

@@ -17,6 +17,8 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewTreeObserver
 import android.view.WindowInsets
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import kotlin.math.abs
@@ -199,6 +201,9 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
         addView(voiceBarView)
         addView(floatingCodeView)
         cloudBar.onGeometryChanged = { requestLayout() }
+        voiceBarView.onVisibilityChanged = { visible ->
+            applyChildAccessibility(restoreKeyboardFocus = !visible)
+        }
     }
 
     /**
@@ -294,10 +299,26 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
     }
 
     internal fun updateAiAccessibility() {
-        getChildAt(0)?.importantForAccessibility = if (aiPanel?.live == false) {
+        applyChildAccessibility(restoreKeyboardFocus = false)
+    }
+
+    private fun applyChildAccessibility(restoreKeyboardFocus: Boolean) {
+        val voiceVisible = voiceBarView.visibility == VISIBLE
+        val hideKeyboard = aiPanel?.live == false || voiceVisible
+        val keyboard = getChildAt(0)
+        keyboard?.importantForAccessibility = if (hideKeyboard) {
             IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         } else {
             IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        }
+        sideSwitchView.importantForAccessibility = if (voiceVisible) {
+            IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        } else {
+            IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        }
+        if (restoreKeyboardFocus && !hideKeyboard && keyboard != null) {
+            keyboard.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_FOCUSED)
+            keyboard.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null)
         }
     }
 
@@ -475,6 +496,9 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
                 if (cloudBar.visibility == VISIBLE &&
                     event.x >= cloudBar.x && event.x < cloudBar.x + cloudBar.width &&
                     event.y >= cloudBar.y && event.y < cloudBar.y + cloudBar.height
+                ) return false
+                if (voiceBarView.visibility == VISIBLE &&
+                    voiceBarView.isInsideCloseCircle(event.x - voiceBarView.x, event.y - voiceBarView.y)
                 ) return false
                 dragMode = dragModeAt(event.x, event.y)
                 if (dragMode != FloatingDragMode.NONE) {

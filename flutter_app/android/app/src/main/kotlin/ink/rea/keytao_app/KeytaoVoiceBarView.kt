@@ -68,6 +68,55 @@ internal class KeytaoVoiceBarWaveModel(
 }
 
 /**
+ * Pure Kotlin hit-testing helpers for [KeytaoVoiceBarView] so multi-touch and
+ * floating resize-edge precedence are covered by JVM unit tests as well as on-device tests.
+ */
+internal object KeytaoVoiceBarHitTest {
+    enum class TouchAction { NONE, CANCEL, STOP }
+
+    fun touchActionForEvent(
+        actionMasked: Int,
+        x: Float,
+        y: Float,
+        closeLeft: Float,
+        closeTop: Float,
+        closeRight: Float,
+        closeBottom: Float,
+        voiceState: KeytaoVoiceInput.State,
+    ): TouchAction {
+        if (voiceState == KeytaoVoiceInput.State.IDLE) return TouchAction.NONE
+        if (actionMasked != MotionEvent.ACTION_DOWN && actionMasked != MotionEvent.ACTION_POINTER_DOWN) {
+            return TouchAction.NONE
+        }
+        if (x >= closeLeft && x < closeRight && y >= closeTop && y < closeBottom) {
+            return TouchAction.CANCEL
+        }
+        return if (voiceState == KeytaoVoiceInput.State.RECORDING) {
+            TouchAction.STOP
+        } else {
+            TouchAction.NONE
+        }
+    }
+
+    fun isInsideCloseCircle(
+        x: Float,
+        y: Float,
+        closeLeft: Float,
+        closeTop: Float,
+        closeRight: Float,
+        closeBottom: Float,
+    ): Boolean {
+        val radius = min(closeRight - closeLeft, closeBottom - closeTop) / 2f
+        if (radius <= 0f) return false
+        val cx = (closeLeft + closeRight) / 2f
+        val cy = (closeTop + closeBottom) / 2f
+        val dx = x - cx
+        val dy = y - cy
+        return dx * dx + dy * dy <= radius * radius
+    }
+}
+
+/**
  * Isolated lightweight overlay view that draws only the voice dictation bar
  * (waveform while recording, spinner while transcribing, and close button).
  *
@@ -81,6 +130,7 @@ internal class KeytaoVoiceBarView(context: Context) : View(context) {
     }
 
     var listener: Listener? = null
+    internal var onVisibilityChanged: ((visible: Boolean) -> Unit)? = null
 
     private var theme = KeytaoImeTheme.fallback(context)
     private val wave = KeytaoVoiceBarWaveModel()
@@ -152,7 +202,8 @@ internal class KeytaoVoiceBarView(context: Context) : View(context) {
         }
         wave.setState(nextState)
         val nextVisibility = if (nextState == KeytaoVoiceInput.State.IDLE) GONE else VISIBLE
-        if (visibility != nextVisibility) {
+        val visibilityChanged = visibility != nextVisibility
+        if (visibilityChanged) {
             visibility = nextVisibility
         } else if (heightChanged && nextVisibility == VISIBLE) {
             requestLayout()
@@ -164,6 +215,28 @@ internal class KeytaoVoiceBarView(context: Context) : View(context) {
             if (stateChanged) invalidate()
             scheduleNextFrameIfNeeded()
         }
+        if (visibilityChanged) {
+            onVisibilityChanged?.invoke(nextVisibility == VISIBLE)
+        }
+    }
+
+    internal fun currentBarHeightDp(): Float = barHeightDp
+
+    internal fun isInsideCloseCircle(xInView: Float, yInView: Float): Boolean {
+        if (visibility != VISIBLE || !wave.shouldAnimate || width <= 0 || height <= 0) return false
+        computeCloseRect(closeRect)
+        return KeytaoVoiceBarHitTest.isInsideCloseCircle(
+            x = xInView,
+            y = yInView,
+            closeLeft = closeRect.left,
+            closeTop = closeRect.top,
+            closeRight = closeRect.right,
+            closeBottom = closeRect.bottom,
+        )
+    }
+
+    internal fun copyCloseRect(out: RectF) {
+        computeCloseRect(out)
     }
 
     fun updateVoiceLevel(rmsdB: Float) {
@@ -203,13 +276,25 @@ internal class KeytaoVoiceBarView(context: Context) : View(context) {
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (!wave.shouldAnimate) return false
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 touchActive = true
+                val index = event.actionIndex
                 computeCloseRect(closeRect)
-                if (closeRect.contains(event.x, event.y)) {
-                    listener?.onCancelRequested()
-                } else if (wave.voiceState == KeytaoVoiceInput.State.RECORDING) {
-                    listener?.onStopRequested()
+                when (
+                    KeytaoVoiceBarHitTest.touchActionForEvent(
+                        actionMasked = event.actionMasked,
+                        x = event.getX(index),
+                        y = event.getY(index),
+                        closeLeft = closeRect.left,
+                        closeTop = closeRect.top,
+                        closeRight = closeRect.right,
+                        closeBottom = closeRect.bottom,
+                        voiceState = wave.voiceState,
+                    )
+                ) {
+                    KeytaoVoiceBarHitTest.TouchAction.CANCEL -> listener?.onCancelRequested()
+                    KeytaoVoiceBarHitTest.TouchAction.STOP -> listener?.onStopRequested()
+                    KeytaoVoiceBarHitTest.TouchAction.NONE -> Unit
                 }
                 return true
             }

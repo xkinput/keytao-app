@@ -351,12 +351,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         voicePrivacyAllowed = privacyAllowed
         voicePermanentlyDenied = permanentlyDenied
         this.voiceState = voiceState
+        if (changed) {
+            accessibilityTargetCache = null
+            refreshAccessibilityNodes()
+        }
         voiceBarView?.updateState(voiceState, config.candidateBarHeightDp.toFloat())
-        // The bar above animates: keep the finished keyboard as a texture instead of drawing it again.
-        setLayerType(if (voiceState == KeytaoVoiceInput.State.IDLE) LAYER_TYPE_NONE else LAYER_TYPE_HARDWARE, null)
         if (!changed) return
-        accessibilityTargetCache = null
-        refreshAccessibilityNodes()
         invalidate()
     }
 
@@ -755,6 +755,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             toolbarTouchActive = false
         }
         config = next
+        voiceBarView?.updateState(voiceState, next.candidateBarHeightDp.toFloat())
         if (symbolsChanged) {
             cachedSymbolSearchSignature = null
             cachedSymbolSearchIndex = KeytaoPreparedSearchIndex.EMPTY

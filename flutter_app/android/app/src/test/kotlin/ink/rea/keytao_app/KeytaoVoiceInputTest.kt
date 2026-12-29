@@ -623,4 +623,62 @@ class KeytaoVoiceInputTest {
         assertFalse(wave.shouldAnimate)
         assertEquals(0f, wave.displayedLevel(wave.barCount - 1), 1e-6f)
     }
+
+    @Test
+    fun `second finger on close cancels and close circle beats floating resize edge inside circle`() {
+        val closeLeft = 246f
+        val closeTop = 4f
+        val closeRight = 294f
+        val closeBottom = 34f
+        // Second finger (ACTION_POINTER_DOWN) on close cancels both while recording and transcribing.
+        assertEquals(
+            KeytaoVoiceBarHitTest.TouchAction.CANCEL,
+            KeytaoVoiceBarHitTest.touchActionForEvent(
+                actionMasked = android.view.MotionEvent.ACTION_POINTER_DOWN,
+                x = 270f,
+                y = 19f,
+                closeLeft = closeLeft,
+                closeTop = closeTop,
+                closeRight = closeRight,
+                closeBottom = closeBottom,
+                voiceState = KeytaoVoiceInput.State.TRANSCRIBING,
+            ),
+        )
+        assertEquals(
+            KeytaoVoiceBarHitTest.TouchAction.STOP,
+            KeytaoVoiceBarHitTest.touchActionForEvent(
+                actionMasked = android.view.MotionEvent.ACTION_DOWN,
+                x = 120f,
+                y = 19f,
+                closeLeft = closeLeft,
+                closeTop = closeTop,
+                closeRight = closeRight,
+                closeBottom = closeBottom,
+                voiceState = KeytaoVoiceInput.State.RECORDING,
+            ),
+        )
+
+        // Floating 18 dp top/right resize overlap: inside the drawn close circle wins for X,
+        // while the outer top-right corner outside the circle still belongs to floating resize.
+        assertTrue(
+            KeytaoVoiceBarHitTest.isInsideCloseCircle(
+                x = 270f,
+                y = 10f, // inside 18 dp top band AND inside circle (center 270,19 r=15)
+                closeLeft = closeLeft,
+                closeTop = closeTop,
+                closeRight = closeRight,
+                closeBottom = closeBottom,
+            ),
+        )
+        assertFalse(
+            KeytaoVoiceBarHitTest.isInsideCloseCircle(
+                x = 298f,
+                y = 2f, // top-right corner outside circle -> floating resize still wins
+                closeLeft = closeLeft,
+                closeTop = closeTop,
+                closeRight = closeRight,
+                closeBottom = closeBottom,
+            ),
+        )
+    }
 }
