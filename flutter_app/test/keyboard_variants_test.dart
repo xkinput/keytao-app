@@ -9,13 +9,11 @@ import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/core.dart' show AddonStatusDto;
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
-import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/input/scheme_library.dart';
 import 'package:keytao/src/ui/features/keyboard/keyboard_editor.dart';
 import 'package:keytao/src/ui/features/keyboard/keyboard_library_page.dart';
 import 'package:keytao/src/ui/features/keyboard/recommended_keyboard_dialog.dart';
 import 'package:keytao/src/ui/features/keyboard/recommended_schemes_dialog.dart';
-import 'package:keytao/src/ui/shell_frame.dart';
 import 'package:keytao/src/ui/theme.dart';
 
 import 'controller_parity_test.dart' show FakeCore, deployedLocal;
