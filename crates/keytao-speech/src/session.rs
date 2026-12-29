@@ -8,7 +8,7 @@ use crate::audio::{
     NOISE_FLOOR_RATIO, SAMPLE_RATE, SPEECH_FRAME_RMS_MIN, calm_open_text, find_quietest_cut,
     is_speech_like_frame_with_ratio, is_tonal_voice_frame, join_segments, rms_level,
 };
-use crate::engine::{Recognizer, SegmentDecode};
+use crate::engine::{Recognizer, SegmentDecode, is_punctuation_char};
 use crate::error::Error;
 
 /// Pre-roll kept before speech onset for live passes only (200 ms).
@@ -176,10 +176,18 @@ const FLOOR_WINDOW_FRAMES: usize = 40;
 /// Minimum frames collected before the sliding window can raise the floor for loud noise (~0.5 s).
 const FLOOR_RAISE_MIN_FRAMES: usize = 25;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CutReason {
+    Pause,
+    MaxOpen,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct CutSegment {
     pub(crate) pcm: Vec<i16>,
     pub(crate) live_start: usize,
+    pub(crate) end_sample: u64,
+    pub(crate) reason: CutReason,
 }
 
 /// Pure-Rust frame-level speech/pause tracker for `heard`, pause counting, and cut placement.
@@ -239,6 +247,16 @@ impl SpeechTracker {
     pub(crate) fn total_ms(&self) -> u32 {
         let ms = self.total_ingested_samples.saturating_mul(1000) / (SAMPLE_RATE as u64);
         u32::try_from(ms).unwrap_or(u32::MAX)
+    }
+
+    pub(crate) fn total_ingested_samples(&self) -> u64 {
+        self.total_ingested_samples
+    }
+
+    /// True when no speech utterance is open and no onset frames are accumulating,
+    /// meaning all prior speech has been cut and the open buffer holds only quiet audio.
+    pub(crate) fn is_verified_quiet(&self) -> bool {
+        !self.speech_in_open && self.onset_frames == 0
     }
 
     fn update_noise_floor(&mut self, level: f32, active: bool, tonal: bool) {
@@ -429,6 +447,9 @@ impl SpeechTracker {
                 let cut_live_start = self.live_start.min(cut);
                 let cut_seg = self.open_pcm[..cut].to_vec();
                 self.open_pcm.drain(..cut);
+                let end_sample = self
+                    .total_ingested_samples
+                    .saturating_sub(self.open_pcm.len() as u64);
                 if self.open_pcm.capacity() > SAMPLE_RATE * 6 {
                     self.open_pcm.shrink_to(SAMPLE_RATE * 4);
                 }
@@ -442,6 +463,8 @@ impl SpeechTracker {
                     cuts_out.push(CutSegment {
                         pcm: cut_seg,
                         live_start: cut_live_start,
+                        end_sample,
+                        reason: CutReason::Pause,
                     });
                 }
                 return;
@@ -459,6 +482,9 @@ impl SpeechTracker {
             let cut_live_start = self.live_start.min(cut);
             let cut_seg = self.open_pcm[..cut].to_vec();
             self.open_pcm.drain(..cut);
+            let end_sample = self
+                .total_ingested_samples
+                .saturating_sub(self.open_pcm.len() as u64);
             self.utterance_silence_samples =
                 self.utterance_silence_samples.min(self.open_pcm.len());
             self.silent_run_samples = self.silent_run_samples.min(self.open_pcm.len());
@@ -468,6 +494,8 @@ impl SpeechTracker {
                 cuts_out.push(CutSegment {
                     pcm: cut_seg,
                     live_start: cut_live_start,
+                    end_sample,
+                    reason: CutReason::MaxOpen,
                 });
             }
         }
@@ -805,20 +833,214 @@ fn apply_open_hypothesis(open_text: &mut String, pending_shrink: &mut bool, calm
     }
 }
 
+/// Normalizes `text` to lowercase content characters (stripping whitespace and punctuation).
+pub(crate) fn normalize_content_chars(text: &str) -> Vec<char> {
+    text.chars()
+        .filter(|&c| !c.is_whitespace() && !is_punctuation_char(c))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Maximum distinct non-subsumed `open` hypotheses remembered per utterance to block
+/// multi-state flicker oscillation without unbounded growth.
+const MAX_SEEN_OPEN_BRANCHES: usize = 16;
+
+/// Tracks decoded audio reach and the pushed-sample position of the last genuine new word so
+/// `silence_ms` detects pauses even in uneven room noise, breathing, taps, AGC lift, or soft
+/// instrumental music while never ending early on slow hardware.
+pub(crate) struct WordProgressTracker {
+    fixed_chars: usize,
+    open_peak_chars: usize,
+    open_min_new_chars: usize,
+    max_total_chars: usize,
+    prev_open: Vec<char>,
+    seen_open: Vec<Vec<char>>,
+    decoded_reached_samples: u64,
+    last_new_word_samples: Option<u64>,
+}
+
+impl WordProgressTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            fixed_chars: 0,
+            open_peak_chars: 0,
+            open_min_new_chars: 0,
+            max_total_chars: 0,
+            prev_open: Vec::new(),
+            seen_open: Vec::new(),
+            decoded_reached_samples: 0,
+            last_new_word_samples: None,
+        }
+    }
+
+    pub(crate) fn silence_ms(&self) -> u32 {
+        let Some(last_word) = self.last_new_word_samples else {
+            return 0;
+        };
+        let samples = self.decoded_reached_samples.saturating_sub(last_word);
+        let ms = samples.saturating_mul(1000) / (SAMPLE_RATE as u64);
+        u32::try_from(ms).unwrap_or(u32::MAX)
+    }
+
+    /// Advances verified reach over quiet sub-floor frames when no open speech or pending cut
+    /// awaits decoding.
+    pub(crate) fn note_verified_quiet(&mut self, total_ingested_samples: u64) {
+        if self.last_new_word_samples.is_some() {
+            self.decoded_reached_samples =
+                self.decoded_reached_samples.max(total_ingested_samples);
+        }
+    }
+
+    fn record_seen_open(&mut self, open: Vec<char>) {
+        if open.is_empty() {
+            return;
+        }
+        if self.seen_open.iter().any(|s| s.starts_with(&open)) {
+            return;
+        }
+        self.seen_open.retain(|s| !open.starts_with(s));
+        if self.seen_open.len() >= MAX_SEEN_OPEN_BRANCHES {
+            self.seen_open.remove(0);
+        }
+        self.seen_open.push(open);
+    }
+
+    /// Records a completed live pass up to `end_sample`. Returns `true` if a new word appeared.
+    pub(crate) fn on_live_pass(
+        &mut self,
+        end_sample: u64,
+        open_text: &str,
+        was_confirmed_heard: bool,
+        now_confirmed_heard: bool,
+        is_sparse_single_word: bool,
+    ) -> bool {
+        self.decoded_reached_samples = self.decoded_reached_samples.max(end_sample);
+        if !now_confirmed_heard {
+            return false;
+        }
+        let curr_open = normalize_content_chars(open_text);
+        let open_chars = curr_open.len();
+        let total_chars = self.fixed_chars + open_chars;
+
+        if !was_confirmed_heard {
+            self.last_new_word_samples = Some(end_sample);
+            self.open_peak_chars = open_chars;
+            self.open_min_new_chars = 0;
+            self.max_total_chars = self.max_total_chars.max(total_chars);
+            self.prev_open = curr_open.clone();
+            self.record_seen_open(curr_open);
+            return true;
+        }
+
+        if is_sparse_single_word {
+            // Doubtful single short word out of >= 5 s sparse noise/music must not hold
+            // dictation open once real speech has already been confirmed.
+            self.open_peak_chars = self.open_peak_chars.max(open_chars);
+            self.prev_open = curr_open.clone();
+            self.record_seen_open(curr_open);
+            return false;
+        }
+
+        // A genuine new word is either:
+        // - total content chars larger than ever in this session,
+        // - open content chars larger than ever in this utterance, or
+        // - open grew beyond the previous pass with words not already seen as a prefix of any
+        //   earlier hypothesis in this utterance (handles language-flip shrink + new speech
+        //   while blocking shrink-recover and two-state flicker oscillation).
+        let already_seen = self.seen_open.iter().any(|s| s.starts_with(&curr_open));
+        let grew_new_branch = open_chars > self.prev_open.len()
+            && open_chars > self.open_min_new_chars
+            && !already_seen;
+        let is_new = total_chars > self.max_total_chars
+            || open_chars > self.open_peak_chars
+            || grew_new_branch;
+
+        self.open_peak_chars = self.open_peak_chars.max(open_chars);
+        self.max_total_chars = self.max_total_chars.max(total_chars);
+        if is_new {
+            self.last_new_word_samples = Some(end_sample);
+        }
+        // After the first post-cut live pass has established the actual decoded baseline of the
+        // residual `open_pcm`, any genuinely new unseen words growing past `prev_open` count.
+        self.open_min_new_chars = 0;
+        self.prev_open = curr_open.clone();
+        self.record_seen_open(curr_open);
+        is_new
+    }
+
+    /// Records a completed cut pass (`open -> fixed`) up to `end_sample`. Returns `true` if the
+    /// finalized segment introduced genuinely new words beyond prior `open`.
+    pub(crate) fn on_cut_pass(
+        &mut self,
+        end_sample: u64,
+        reason: CutReason,
+        fixed_text: &str,
+        was_confirmed_heard: bool,
+        now_confirmed_heard: bool,
+        is_sparse_single_word: bool,
+    ) -> bool {
+        self.decoded_reached_samples = self.decoded_reached_samples.max(end_sample);
+        let prev_total_peak = self.fixed_chars + self.open_peak_chars;
+        let prev_total_curr = self.fixed_chars + self.prev_open.len();
+        let new_fixed_chars = normalize_content_chars(fixed_text).len();
+        self.fixed_chars = new_fixed_chars;
+        self.prev_open.clear();
+        self.seen_open.clear();
+        match reason {
+            CutReason::Pause => {
+                self.open_peak_chars = 0;
+                self.open_min_new_chars = 0;
+            }
+            CutReason::MaxOpen => {
+                let residual = prev_total_curr.saturating_sub(new_fixed_chars);
+                self.open_peak_chars = residual;
+                self.open_min_new_chars = residual;
+            }
+        }
+
+        if !now_confirmed_heard {
+            return false;
+        }
+
+        if !was_confirmed_heard {
+            self.last_new_word_samples = Some(end_sample);
+            self.max_total_chars = self.max_total_chars.max(new_fixed_chars);
+            return true;
+        }
+
+        if is_sparse_single_word {
+            self.max_total_chars = self.max_total_chars.max(new_fixed_chars);
+            return false;
+        }
+
+        let is_new = new_fixed_chars > prev_total_peak || new_fixed_chars > self.max_total_chars;
+        self.max_total_chars = self.max_total_chars.max(new_fixed_chars);
+        if is_new {
+            self.last_new_word_samples = Some(end_sample);
+        }
+        is_new
+    }
+}
+
 struct WorkerTextState<'a> {
     fixed: &'a mut String,
     open_text: &'a mut String,
     pending_open_shrink: &'a mut bool,
     confirmed_heard: &'a mut bool,
     repeat_guard: &'a mut RepeatGuard,
+    word_progress: &'a mut WordProgressTracker,
     tracker: &'a mut SpeechTracker,
     shared: &'a (Mutex<SharedState>, Condvar),
     callback: &'a mut Option<Box<dyn FnMut(Update) + Send + 'static>>,
 }
 
-fn reported_silence_ms(confirmed_heard: bool, tracker: &SpeechTracker) -> u32 {
+fn reported_silence_ms(
+    confirmed_heard: bool,
+    tracker: &SpeechTracker,
+    word_progress: &WordProgressTracker,
+) -> u32 {
     if confirmed_heard {
-        tracker.silence_ms()
+        tracker.silence_ms().max(word_progress.silence_ms())
     } else {
         tracker.total_ms()
     }
@@ -851,7 +1073,10 @@ fn process_cuts(
     cancel_flag: &AtomicBool,
     ws: &mut WorkerTextState<'_>,
 ) -> Result<(), Error> {
-    for cut_seg in cuts.drain(..) {
+    let total_cuts = cuts.len();
+    let tail_verified_quiet = ws.tracker.is_verified_quiet();
+    let total_ingested = ws.tracker.total_ingested_samples();
+    for (idx, cut_seg) in cuts.drain(..).enumerate() {
         if cancel_flag.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
@@ -863,10 +1088,23 @@ fn process_cuts(
             had_open,
             cancel_flag,
         )?;
+        let was_heard = *ws.confirmed_heard;
+        let is_sparse = seg.sparse_single_word.is_some();
         ws.repeat_guard
             .apply(seg, ws.fixed, ws.confirmed_heard);
         ws.open_text.clear();
         *ws.pending_open_shrink = false;
+        ws.word_progress.on_cut_pass(
+            cut_seg.end_sample,
+            cut_seg.reason,
+            ws.fixed,
+            was_heard,
+            *ws.confirmed_heard,
+            is_sparse,
+        );
+        if idx + 1 == total_cuts && tail_verified_quiet {
+            ws.word_progress.note_verified_quiet(total_ingested);
+        }
         ws.tracker.samples_since_emit = 0;
         if !emit_update(
             ws.shared,
@@ -877,7 +1115,7 @@ fn process_cuts(
                 open: String::new(),
                 level: ws.tracker.last_level,
                 heard: *ws.confirmed_heard,
-                silence_ms: reported_silence_ms(*ws.confirmed_heard, ws.tracker),
+                silence_ms: reported_silence_ms(*ws.confirmed_heard, ws.tracker, ws.word_progress),
             },
         ) {
             return Err(Error::Cancelled);
@@ -899,6 +1137,7 @@ fn worker_loop(
     let mut pending_open_shrink = false;
     let mut confirmed_heard = false;
     let mut repeat_guard = RepeatGuard::new();
+    let mut word_progress = WordProgressTracker::new();
     let mut pending_cuts: Vec<CutSegment> = Vec::new();
     let mut local_in: Vec<i16> = Vec::new();
 
@@ -945,6 +1184,7 @@ fn worker_loop(
                     pending_open_shrink: &mut pending_open_shrink,
                     confirmed_heard: &mut confirmed_heard,
                     repeat_guard: &mut repeat_guard,
+                    word_progress: &mut word_progress,
                     tracker: &mut tracker,
                     shared: &shared,
                     callback: &mut callback,
@@ -958,22 +1198,31 @@ fn worker_loop(
                     had_err = Some(e);
                     break;
                 }
-            } else if tracker.samples_since_emit >= UPDATE_CADENCE_SAMPLES && offset < local_in.len() {
-                tracker.samples_since_emit = 0;
-                if !emit_update(
-                    &shared,
-                    &cancel_flag,
-                    &mut callback,
-                    Update {
-                        fixed: fixed.clone(),
-                        open: open_text.clone(),
-                        level: tracker.last_level,
-                        heard: confirmed_heard,
-                        silence_ms: reported_silence_ms(confirmed_heard, &tracker),
-                    },
-                ) {
-                    had_err = Some(Error::Cancelled);
-                    break;
+            } else {
+                if tracker.is_verified_quiet() {
+                    word_progress.note_verified_quiet(tracker.total_ingested_samples());
+                }
+                if tracker.samples_since_emit >= UPDATE_CADENCE_SAMPLES && offset < local_in.len() {
+                    tracker.samples_since_emit = 0;
+                    if !emit_update(
+                        &shared,
+                        &cancel_flag,
+                        &mut callback,
+                        Update {
+                            fixed: fixed.clone(),
+                            open: open_text.clone(),
+                            level: tracker.last_level,
+                            heard: confirmed_heard,
+                            silence_ms: reported_silence_ms(
+                                confirmed_heard,
+                                &tracker,
+                                &word_progress,
+                            ),
+                        },
+                    ) {
+                        had_err = Some(Error::Cancelled);
+                        break;
+                    }
                 }
             }
         }
@@ -1006,6 +1255,7 @@ fn worker_loop(
                     pending_open_shrink: &mut pending_open_shrink,
                     confirmed_heard: &mut confirmed_heard,
                     repeat_guard: &mut repeat_guard,
+                    word_progress: &mut word_progress,
                     tracker: &mut tracker,
                     shared: &shared,
                     callback: &mut callback,
@@ -1031,7 +1281,17 @@ fn worker_loop(
                     &cancel_flag,
                 ) {
                     Ok(seg) => {
+                        let was_heard = confirmed_heard;
+                        let is_sparse = seg.sparse_single_word.is_some();
                         repeat_guard.apply(seg, &mut fixed, &mut confirmed_heard);
+                        word_progress.on_cut_pass(
+                            tracker.total_ingested_samples(),
+                            CutReason::Pause,
+                            &fixed,
+                            was_heard,
+                            confirmed_heard,
+                            is_sparse,
+                        );
                     }
                     Err(e) => break Err(e),
                 }
@@ -1048,7 +1308,7 @@ fn worker_loop(
                     open: String::new(),
                     level: tracker.last_level,
                     heard: confirmed_heard,
-                    silence_ms: reported_silence_ms(confirmed_heard, &tracker),
+                    silence_ms: reported_silence_ms(confirmed_heard, &tracker, &word_progress),
                 },
             );
             break Ok(fixed.clone());
@@ -1076,15 +1336,25 @@ fn worker_loop(
         let new_open = tracker.open_pcm.len().saturating_sub(tracker.last_live_len);
         if !falling_behind && tracker.speech_in_open && new_open >= LIVE_STEP_SAMPLES {
             let run_len = tracker.open_pcm.len();
+            let run_end_sample = tracker.total_ingested_samples();
             let live_slice = &tracker.open_pcm[tracker.live_start.min(run_len)..];
-            match recognizer.transcribe(live_slice, &live_abort) {
-                Ok(raw_text) => {
+            match recognizer.transcribe_segment(live_slice, &live_abort) {
+                Ok(seg) => {
                     tracker.last_live_len = run_len;
-                    let calm = calm_open_text(&raw_text);
+                    let calm = calm_open_text(&seg.text);
+                    let was_heard = confirmed_heard;
+                    let is_sparse = seg.sparse_single_word.is_some();
                     if !calm.is_empty() {
                         confirmed_heard = true;
                         apply_open_hypothesis(&mut open_text, &mut pending_open_shrink, calm);
                     }
+                    word_progress.on_live_pass(
+                        run_end_sample,
+                        &open_text,
+                        was_heard,
+                        confirmed_heard,
+                        is_sparse,
+                    );
                     tracker.samples_since_emit = 0;
                     emitted = true;
                     if !emit_update(
@@ -1096,7 +1366,11 @@ fn worker_loop(
                             open: open_text.clone(),
                             level: tracker.last_level,
                             heard: confirmed_heard,
-                            silence_ms: reported_silence_ms(confirmed_heard, &tracker),
+                            silence_ms: reported_silence_ms(
+                                confirmed_heard,
+                                &tracker,
+                                &word_progress,
+                            ),
                         },
                     ) {
                         break Err(Error::Cancelled);
@@ -1125,7 +1399,7 @@ fn worker_loop(
                     open: open_text.clone(),
                     level: tracker.last_level,
                     heard: confirmed_heard,
-                    silence_ms: reported_silence_ms(confirmed_heard, &tracker),
+                    silence_ms: reported_silence_ms(confirmed_heard, &tracker, &word_progress),
                 },
             ) {
                 break Err(Error::Cancelled);
@@ -1627,5 +1901,168 @@ mod tests {
         apply_open_hypothesis(&mut open, &mut pending, rewrite.into());
         assert_eq!(open, rewrite, "non-prefix replacement must not wait");
         assert!(!pending);
+    }
+
+    #[test]
+    fn word_progress_tracks_new_words_ignores_flickers_and_sparse_hallucinations() {
+        let s = |secs: f64| (secs * SAMPLE_RATE as f64).round() as u64;
+        let mut wp = WordProgressTracker::new();
+
+        // Before confirmed_heard: live passes on noise advance reached, silence_ms stays 0
+        // (reported_silence_ms uses tracker.total_ms() until confirmed_heard).
+        assert!(!wp.on_live_pass(s(1.0), "", false, false, false));
+        assert_eq!(wp.silence_ms(), 0);
+
+        // First confirmed speech at 2.0 s.
+        assert!(wp.on_live_pass(s(2.0), "开饭时间早上9点至下午5点", false, true, false));
+        assert_eq!(wp.silence_ms(), 0);
+
+        // F1 (slow phone): undecoded samples do NOT advance silence_ms until a pass finishes.
+        // Without calling on_live_pass/on_cut_pass/note_verified_quiet, silence_ms stays 0.
+        assert_eq!(wp.silence_ms(), 0);
+
+        // F2 (hypothesis flickers): punctuation, same-length rewrite, shrink, shrink-recover
+        // must NEVER count as new words.
+        assert!(!wp.on_live_pass(s(2.6), "开饭时间早上9点至下午5点。", true, true, false));
+        assert_eq!(wp.silence_ms(), 600);
+        assert!(!wp.on_live_pass(s(3.0), "开饭时间早上九点至下午五点", true, true, false));
+        assert_eq!(wp.silence_ms(), 1000);
+        // Shrink (12 -> 8) and recover (8 -> 12): neither is a new word.
+        assert!(!wp.on_live_pass(s(3.4), "开饭时间早上9点", true, true, false));
+        assert_eq!(wp.silence_ms(), 1400);
+        assert!(!wp.on_live_pass(s(3.8), "开饭时间早上9点至下午5点", true, true, false));
+        assert_eq!(wp.silence_ms(), 1800);
+        // Same-length open -> fixed cut rewrite (e.g. "5点" -> "五点。"): NOT a new word.
+        assert!(!wp.on_cut_pass(
+            s(4.1),
+            CutReason::Pause,
+            "开饭时间早上9点至下午五点。",
+            true,
+            true,
+            false
+        ));
+        assert_eq!(wp.silence_ms(), 2100);
+
+        // F3 (sparse noise hallucination): single short sparse word on live pass or cut pass
+        // after confirmed_heard must NOT reset silence_ms.
+        assert!(!wp.on_live_pass(s(4.4), "The", true, true, true));
+        assert_eq!(wp.silence_ms(), 2400);
+        assert!(!wp.on_cut_pass(
+            s(4.8),
+            CutReason::Pause,
+            "开饭时间早上9点至下午五点。The.",
+            true,
+            true,
+            true
+        ));
+        assert_eq!(wp.silence_ms(), 2800);
+
+        // Genuine new word after pause cut resets silence_ms to 0 even when previous fixed shrank.
+        assert!(wp.on_live_pass(s(5.1), "好", true, true, false));
+        assert_eq!(wp.silence_ms(), 0);
+    }
+
+    #[test]
+    fn word_progress_handles_post_cut_quiet_and_max_open_cut_residual_and_shorter_fixed() {
+        let s = |secs: f64| (secs * SAMPLE_RATE as f64).round() as u64;
+
+        // F4: Speech -> pause cut -> short noise burst (resets loudness silence to 0) -> pause cut
+        // (empty) -> verified quiet frames advance reach so silence_ms hits 2000 at 2.0 s.
+        let mut wp = WordProgressTracker::new();
+        assert!(wp.on_live_pass(s(5.0), "开饭时间", false, true, false));
+        assert!(!wp.on_cut_pass(s(5.5), CutReason::Pause, "开饭时间。", true, true, false));
+        wp.note_verified_quiet(s(5.8));
+        assert_eq!(wp.silence_ms(), 800);
+        // Noise burst 6.0..6.1 decoded as empty at 6.1 and cut at 6.5.
+        assert!(!wp.on_live_pass(s(6.1), "", true, true, false));
+        assert!(!wp.on_cut_pass(s(6.5), CutReason::Pause, "开饭时间。", true, true, false));
+        // Quiet returns 6.5..7.0 -> reaches 2000 ms right at 7.0 s (2.0 s after 5.0 s).
+        wp.note_verified_quiet(s(7.0));
+        assert_eq!(wp.silence_ms(), 2000);
+
+        // F5a: 15 s MaxOpen cut retains residual open_peak_chars so already-decoded trailing word
+        // inside open_pcm [12.5..15.0] does not falsely look like a new word.
+        let mut wp2 = WordProgressTracker::new();
+        assert!(wp2.on_live_pass(s(13.0), "今天天气很好啊好", false, true, false)); // 8 chars
+        // MaxOpen cut at 12.5 s commits 7 chars ("今天天气很好啊。"), leaving 1 residual char ("好").
+        assert!(!wp2.on_cut_pass(
+            s(12.5),
+            CutReason::MaxOpen,
+            "今天天气很好啊。",
+            true,
+            true,
+            false
+        ));
+        // Re-decoding the remaining [12.5..15.0] yields the already-seen 1 char "好" -> NOT new!
+        assert!(!wp2.on_live_pass(s(15.0), "好", true, true, false));
+        assert_eq!(wp2.silence_ms(), 2000);
+        // Speaking an actual new char ("吗", 2 chars > residual 1) IS new!
+        assert!(wp2.on_live_pass(s(15.3), "好吗", true, true, false));
+        assert_eq!(wp2.silence_ms(), 0);
+
+        // F5a-2: After a MaxOpen cut with a large residual (e.g. English->CJK mismatch),
+        // Pass 1 establishes the post-cut baseline and Pass 2 growth counts as a new word.
+        let mut wp2b = WordProgressTracker::new();
+        assert!(wp2b.on_live_pass(s(14.5), "abcdefghijklmnopqrstuvwxyz", false, true, false));
+        assert!(!wp2b.on_cut_pass(s(12.5), CutReason::MaxOpen, "abcdef", true, true, false));
+        assert!(!wp2b.on_live_pass(s(15.0), "今天", true, true, false));
+        assert!(wp2b.on_live_pass(s(15.3), "今天天气", true, true, false));
+        assert_eq!(wp2b.silence_ms(), 0);
+
+        // F5b: Pause cut where finalized fixed is shorter than prior open_peak (10 -> 7 chars):
+        // next utterance speaking even 1 new char ("好") IS detected as a new word (7+1 <= 10).
+        let mut wp3 = WordProgressTracker::new();
+        assert!(wp3.on_live_pass(s(2.0), "一二三四五六七八九十", false, true, false)); // 10 chars
+        assert!(!wp3.on_cut_pass(
+            s(2.5),
+            CutReason::Pause,
+            "一二三四五六七。",
+            true,
+            true,
+            false
+        )); // 7 chars
+        assert!(wp3.on_live_pass(s(3.5), "好", true, true, false));
+        assert_eq!(wp3.silence_ms(), 0);
+
+        // F6: Before confirmed_heard, reported_silence_ms uses tracker.total_ms(), never 0;
+        // after confirmed_heard, reported_silence_ms takes max(loudness, word_progress) and
+        // SpeechTracker::is_verified_quiet() is false during active speech or onset frames.
+        let mut tr = SpeechTracker::new();
+        let mut cuts = Vec::new();
+        let quiet = vec![0i16; SAMPLE_RATE * 3];
+        tr.ingest(&quiet, &mut cuts);
+        assert!(tr.is_verified_quiet());
+        let wp4 = WordProgressTracker::new();
+        assert_eq!(reported_silence_ms(false, &tr, &wp4), 3000);
+
+        // Ingest active speech -> is_verified_quiet() must become false (protects slow phones).
+        let speech = make_sine(0.5, 300.0, 0.25);
+        tr.ingest(&speech, &mut cuts);
+        assert!(!tr.is_verified_quiet());
+        // With loudness silence = 0 and word_progress silence = 2100, reported_silence_ms = 2100.
+        assert_eq!(tr.silence_ms(), 0);
+        let mut wp_max = WordProgressTracker::new();
+        assert!(wp_max.on_live_pass(s(1.0), "你好", false, true, false));
+        assert!(!wp_max.on_live_pass(s(3.1), "你好", true, true, false));
+        assert_eq!(reported_silence_ms(true, &tr, &wp_max), 2100);
+
+        // F7: Language-flip shrink (long English -> shorter CJK) still recognizes new CJK words
+        // growing on the new branch, while blocking repeated two-state flicker ping-pong.
+        let mut wp5 = WordProgressTracker::new();
+        assert!(wp5.on_live_pass(
+            s(8.0),
+            "开饭时间早上9点至下午5点 The tribal chieftain called for the boy and presented him with 50 pieces of code",
+            false,
+            true,
+            false
+        ));
+        // Language flip drops open to shorter Cantonese prefix, then new Cantonese words arrive.
+        assert!(!wp5.on_live_pass(s(8.4), "开饭时间早上9点至下午5点呢几个", true, true, false));
+        assert!(wp5.on_live_pass(s(8.8), "开饭时间早上9点至下午5点呢几个字都表达", true, true, false));
+        assert_eq!(wp5.silence_ms(), 0);
+        // Two-state flicker ping-pong between already-seen hypotheses must NOT keep resetting.
+        assert!(!wp5.on_live_pass(s(9.2), "开饭时间早上9点至下午5点呢几个", true, true, false));
+        assert!(!wp5.on_live_pass(s(9.6), "开饭时间早上9点至下午5点呢几个字都表达", true, true, false));
+        assert_eq!(wp5.silence_ms(), 800);
     }
 }
