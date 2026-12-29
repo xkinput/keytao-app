@@ -814,8 +814,14 @@ private class KeyboardSideSwitchView(context: Context) : View(context) {
         paint.color = iconColor
         paint.textAlign = Paint.Align.CENTER
         paint.typeface = iconTf ?: theme.typeface
-        paint.textSize = minOf(width, height) * 0.56f
-        val baseline = height / 2f - (paint.ascent() + paint.descent()) / 2f
+        val desiredSize = minOf(width, height) * 0.56f
+        val baseline = if (iconTf != null) {
+            paint.textSize = desiredSize
+            height / 2f - (paint.ascent() + paint.descent()) / 2f
+        } else {
+            val fitted = KeytaoInkText.fitInBox(paint, desiredSize, height.toFloat(), maxFillRatio = 0.80f)
+            height / 2f + fitted.baselineOffsetPx
+        }
         canvas.drawText(glyph, width / 2f, baseline, paint)
     }
 

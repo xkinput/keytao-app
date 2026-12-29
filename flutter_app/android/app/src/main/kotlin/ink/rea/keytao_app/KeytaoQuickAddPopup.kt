@@ -210,10 +210,9 @@ class KeytaoQuickAddPopup(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val title = TextView(context).apply {
+        val title = KeytaoInkTextView(context).apply {
             text = "快速加词"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setTypeface(typeface, Typeface.BOLD)
+            applyInkFlowing(14f, Typeface.create(typeface, Typeface.BOLD), extraLineGapDp = 2f)
             setTextColor(titleInk)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
@@ -227,12 +226,13 @@ class KeytaoQuickAddPopup(
             dismiss()
             onOpenAdvanced(w, c)
         }
+        val iconTf = KeytaoTablerIcons.typeface(context)
         val closeBtn = buildChipButton(
             KeytaoTablerIcons.iconTextOrFallback(context, KeytaoTablerIcons.X, KeytaoTablerIcons.FALLBACK_X),
             mutedInk,
             dark,
+            iconTypeface = iconTf,
         ) { dismiss() }.apply {
-            KeytaoTablerIcons.typeface(context)?.let { typeface = it }
             contentDescription = "关闭"
         }
         header.addView(title)
@@ -278,24 +278,23 @@ class KeytaoQuickAddPopup(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(9f) }
         }
-        statusView = TextView(context).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        statusView = KeytaoInkTextView(context).apply {
+            applyInkFlowing(11.5f, typeface, extraLineGapDp = 1f)
             setTextColor(mutedInk)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val cancelBtn = TextView(context).apply {
+        val cancelBtn = KeytaoInkTextView(context).apply {
             text = "取消"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            applyInkFlowing(12.5f, typeface, extraLineGapDp = 1f)
             setTextColor(mutedInk)
             setPadding(dp(12f), dp(6f), dp(12f), dp(6f))
             setOnClickListener { if (!busy) dismiss() }
         }
-        saveButton = TextView(context).apply {
+        saveButton = KeytaoInkTextView(context).apply {
             text = "添加"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setTypeface(typeface, Typeface.BOLD)
+            applyInkFlowing(12.5f, Typeface.create(typeface, Typeface.BOLD), extraLineGapDp = 1f)
             setTextColor(Color.WHITE)
             setPadding(dp(16f), dp(6f), dp(16f), dp(6f))
             background = GradientDrawable().apply {
@@ -311,10 +310,21 @@ class KeytaoQuickAddPopup(
         return root
     }
 
-    private fun buildChipButton(label: String, textColor: Int, dark: Boolean, onClick: () -> Unit): TextView =
-        TextView(context).apply {
+    private fun buildChipButton(
+        label: String,
+        textColor: Int,
+        dark: Boolean,
+        iconTypeface: Typeface? = null,
+        onClick: () -> Unit,
+    ): TextView =
+        KeytaoInkTextView(context).apply {
             text = label
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            if (iconTypeface != null) {
+                typeface = iconTypeface
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            } else {
+                applyInkFlowing(11.5f, typeface, extraLineGapDp = 1f)
+            }
             setTextColor(textColor)
             setPadding(dp(8f), dp(3f), dp(8f), dp(3f))
             background = GradientDrawable().apply {
@@ -340,15 +350,15 @@ class KeytaoQuickAddPopup(
             setPadding(dp(10f), dp(6f), dp(10f), dp(7f))
             setOnClickListener { onTap() }
         }
-        val labelView = TextView(context).apply {
+        val labelView = KeytaoInkTextView(context).apply {
             text = label
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            applyInkFlowing(10.5f, typeface, extraLineGapDp = 1f)
             setTextColor(muted)
         }
-        val valueView = TextView(context).apply {
+        val valueView = KeytaoInkTextView(context).apply {
             this.hint = hint
             setHintTextColor(Color.argb(120, Color.red(muted), Color.green(muted), Color.blue(muted)))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            applyInkFlowing(14f, typeface, extraLineGapDp = 2f)
             setTextColor(ink)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.START

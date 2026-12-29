@@ -518,18 +518,16 @@ internal class KeytaoAiPanel(
         }
         source?.let { src ->
             val sourceRow = row()
-            val badge = TextView(context).apply {
+            val badge = KeytaoInkTextView(context).apply {
                 text = if (src.selected) "选中" else "上句"
-                textSize = 10.5f
-                typeface = Typeface.create(theme.typeface, Typeface.BOLD)
+                applyInkFlowing(10.5f, Typeface.create(theme.typeface, Typeface.BOLD), extraLineGapDp = 1f)
                 setTextColor(colors.softAccentFg)
                 background = roundedRect(colors.softAccentBg, dpF(5f))
                 setPadding(dp(6), dp(2), dp(6), dp(2))
             }
-            val sourceText = TextView(context).apply {
+            val sourceText = KeytaoInkTextView(context).apply {
                 text = src.text
-                textSize = 12f
-                typeface = theme.typeface
+                applyInkFlowing(12f, theme.typeface, extraLineGapDp = 2f)
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
                 setTextColor(colors.muted)
@@ -540,7 +538,7 @@ internal class KeytaoAiPanel(
             if (translate && detected.isNotEmpty()) {
                 val detectedCode = detected.substringBefore('-').lowercase()
                 val detectedName = languages.firstOrNull { it.code == detectedCode }?.name ?: detected
-                val langBadge = TextView(context).apply {
+                val langBadge = KeytaoInkTextView(context).apply {
                     text = android.text.SpannableStringBuilder().apply {
                         append(detectedName)
                         append(' ')
@@ -554,8 +552,7 @@ internal class KeytaoAiPanel(
                         append(targetOption().name)
                     }
                     contentDescription = "$detectedName 译为 ${targetOption().name}"
-                    textSize = 11f
-                    typeface = theme.typeface
+                    applyInkFlowing(11f, theme.typeface, extraLineGapDp = 1f)
                     setTextColor(colors.muted)
                 }
                 sourceRow.addView(langBadge, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
@@ -578,10 +575,9 @@ internal class KeytaoAiPanel(
                     isIndeterminate = true
                     indeterminateTintList = ColorStateList.valueOf(colors.accentSparkle)
                 }
-                val loadingText = TextView(context).apply {
+                val loadingText = KeytaoInkTextView(context).apply {
                     text = status
-                    textSize = 13.5f
-                    typeface = theme.typeface
+                    applyInkFlowing(13.5f, theme.typeface, extraLineGapDp = 2f)
                     setTextColor(colors.muted)
                 }
                 loadingRow.addView(spinner, LayoutParams(dp(18), dp(18)))
@@ -591,19 +587,16 @@ internal class KeytaoAiPanel(
                 cardContent.addView(loadingRow)
             }
             result != null -> {
-                cardContent.addView(TextView(context).apply {
+                cardContent.addView(KeytaoInkTextView(context).apply {
                     text = result
-                    textSize = 14.5f
-                    typeface = Typeface.create(theme.typeface, Typeface.NORMAL)
-                    setLineSpacing(dpF(2f), 1.0f)
+                    applyInkFlowing(14.5f, Typeface.create(theme.typeface, Typeface.NORMAL), extraLineGapDp = 4f)
                     setTextColor(colors.foreground)
                 })
             }
             else -> {
-                cardContent.addView(TextView(context).apply {
+                cardContent.addView(KeytaoInkTextView(context).apply {
                     text = status
-                    textSize = 13.5f
-                    typeface = theme.typeface
+                    applyInkFlowing(13.5f, theme.typeface, extraLineGapDp = 2f)
                     setTextColor(colors.muted)
                 })
                 if (source == null && subscription == null) {
@@ -731,14 +724,14 @@ internal class KeytaoAiPanel(
                 }
                 addView(spinner, LayoutParams(dp(16), dp(16)).apply { marginStart = dp(8) })
             }
-            addView(TextView(context).apply {
+            addView(KeytaoInkTextView(context).apply {
                 text = result ?: status
                 gravity = Gravity.CENTER_VERTICAL
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-                applyFixedHeightTextStyle(13f, theme.typeface, dp(38))
+                applyInkFixedHeight(13f, theme.typeface, dp(38))
                 setTextColor(if (result == null) colors.muted else colors.foreground)
-            }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+            }, LayoutParams(0, dp(38), 1f).apply {
                 marginStart = dp(6)
                 marginEnd = dp(6)
             })
@@ -765,12 +758,12 @@ internal class KeytaoAiPanel(
         gravity = Gravity.CENTER_VERTICAL
     }
 
-    private fun segmentButton(title: String, selected: Boolean, heightPx: Int, colors: Palette, action: () -> Unit) = TextView(context).apply {
+    private fun segmentButton(title: String, selected: Boolean, heightPx: Int, colors: Palette, action: () -> Unit) = KeytaoInkTextView(context).apply {
         text = title
         gravity = Gravity.CENTER
         maxLines = 1
         setPadding(dp(12), 0, dp(12), 0)
-        applyFixedHeightTextStyle(
+        applyInkFixedHeight(
             desiredTextSizeSp = 12.5f,
             typeface = Typeface.create(theme.typeface, if (selected) Typeface.BOLD else Typeface.NORMAL),
             boxHeightPx = heightPx,
@@ -787,13 +780,13 @@ internal class KeytaoAiPanel(
         colors: Palette,
         description: String? = null,
         action: () -> Unit,
-    ) = TextView(context).apply {
+    ) = KeytaoInkTextView(context).apply {
         text = title
         if (description != null) contentDescription = description
         gravity = Gravity.CENTER
         maxLines = 1
         setPadding(dp(10), 0, dp(10), 0)
-        applyFixedHeightTextStyle(
+        applyInkFixedHeight(
             desiredTextSizeSp = 12f,
             typeface = Typeface.create(theme.typeface, Typeface.BOLD),
             boxHeightPx = heightPx,
@@ -812,15 +805,16 @@ internal class KeytaoAiPanel(
         colors: Palette,
         enabled: Boolean = true,
         action: () -> Unit,
-    ) = TextView(context).apply {
+    ) = KeytaoInkTextView(context).apply {
         val iconTf = KeytaoTablerIcons.typeface(context)
         text = if (iconTf != null) glyph else fallback
         contentDescription = description
         gravity = Gravity.CENTER
-        applyFixedHeightTextStyle(
+        applyInkFixedHeight(
             desiredTextSizeSp = if (sizePx <= dp(26)) 15f else 18f,
             typeface = iconTf ?: Typeface.create(theme.typeface, Typeface.BOLD),
             boxHeightPx = sizePx,
+            isIconFont = iconTf != null,
         )
         setTextColor(colors.buttonFg)
         background = roundedRect(colors.buttonBg, sizePx / 2f, colors.buttonBorder, colors.buttonBorderWidthPx)
@@ -838,12 +832,12 @@ internal class KeytaoAiPanel(
         heightPx: Int,
         colors: Palette,
         action: () -> Unit,
-    ) = TextView(context).apply {
+    ) = KeytaoInkTextView(context).apply {
         text = title
         gravity = Gravity.CENTER
         maxLines = 1
         setPadding(dp(if (compact) 10 else 14), 0, dp(if (compact) 10 else 14), 0)
-        applyFixedHeightTextStyle(
+        applyInkFixedHeight(
             desiredTextSizeSp = if (compact) 12.5f else 13f,
             typeface = Typeface.create(theme.typeface, if (selected) Typeface.BOLD else Typeface.NORMAL),
             boxHeightPx = heightPx,

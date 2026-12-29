@@ -909,9 +909,14 @@ internal class KeytaoPressFx(private val view: View) {
     private fun drawBurstText(canvas: Canvas, burst: KeytaoPressBursts.Burst, x: Float, y: Float, scale: Float) {
         val glyph = burst.glyph ?: return
         fxTextPaint.color = fxPaint.color
+        val baselineOffset = if (burst.useIconFont && KeytaoTablerIcons.isPrivateUseGlyph(glyph)) {
+            -(fxTextPaint.ascent() + fxTextPaint.descent()) / 2f
+        } else {
+            KeytaoInkText.centeredBaselineOffset(fxTextPaint)
+        }
         val checkpoint = canvas.save()
         canvas.scale(scale, scale, x, y)
-        canvas.drawText(glyph, x, y - (fxTextPaint.ascent() + fxTextPaint.descent()) / 2f, fxTextPaint)
+        canvas.drawText(glyph, x, y + baselineOffset, fxTextPaint)
         canvas.restoreToCount(checkpoint)
     }
 
