@@ -1031,5 +1031,200 @@
         "revision_eq": "s0"
       }
     ]
+  },
+  {
+    "name": "settings_write_reconciles_pending_apply_without_marking_offered_values_dirty",
+    "initial": { "account": 7 },
+    "steps": [
+      {
+        "op": "set_settings",
+        "settings": {
+          "selected_scheme": "keytao",
+          "ime_ui": { "color_scheme": "light", "theme_adjustments": {} }
+        }
+      },
+      { "op": "snapshot", "save_as": "s0" },
+      {
+        "op": "ack",
+        "from": "s0",
+        "sync_at": "2026-12-29T15:00:00Z",
+        "ack_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": {
+            "selected_scheme": "keytao",
+            "ime_ui": { "color_scheme": "light", "theme_adjustments": {} }
+          }
+        }
+      },
+      { "op": "snapshot", "save_as": "synced" },
+      {
+        "op": "apply",
+        "packages_only": true,
+        "base_from": "synced",
+        "settings": {
+          "selected_scheme": "keytao",
+          "ime_ui": {
+            "color_scheme": "dark",
+            "theme_id": "keytao.peach",
+            "theme_adjustments": {}
+          }
+        },
+        "offer": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": {
+            "ime_ui": { "color_scheme": "dark", "theme_id": "keytao.peach" }
+          }
+        },
+        "sync_at": "2026-12-29T15:05:00Z"
+      },
+      {
+        "op": "set_settings",
+        "settings": {
+          "selected_scheme": "keytao",
+          "ime_ui": {
+            "color_scheme": "dark",
+            "theme_id": "keytao.peach",
+            "theme_adjustments": {}
+          }
+        },
+        "ack_account": 8
+      },
+      {
+        "op": "assert",
+        "dirty": false,
+        "last_sync_at": "2026-12-29T15:00:00Z",
+        "revision_eq": "synced",
+        "settings": {
+          "selected_scheme": "keytao",
+          "ime_ui": { "color_scheme": "light", "theme_adjustments": {} }
+        }
+      },
+      {
+        "op": "set_settings",
+        "settings": {
+          "selected_scheme": "keytao",
+          "ime_ui": {
+            "color_scheme": "dark",
+            "theme_id": "keytao.peach",
+            "theme_adjustments": {}
+          }
+        },
+        "ack_account": 7
+      },
+      {
+        "op": "assert",
+        "dirty": false,
+        "last_sync_at": "2026-12-29T15:00:00Z",
+        "pending_apply": null,
+        "revision_eq": "synced",
+        "settings": {
+          "selected_scheme": "keytao",
+          "ime_ui": {
+            "color_scheme": "dark",
+            "theme_id": "keytao.peach",
+            "theme_adjustments": {}
+          }
+        },
+        "last_local_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": {
+            "selected_scheme": "keytao",
+            "ime_ui": {
+              "color_scheme": "dark",
+              "theme_id": "keytao.peach",
+              "theme_adjustments": {}
+            }
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "settings_write_reconciles_pending_apply_and_marks_outside_own_changes_dirty",
+    "initial": { "account": 7 },
+    "steps": [
+      {
+        "op": "set_settings",
+        "settings": {
+          "selected_scheme": "keytao",
+          "android": { "number_row_enabled": false, "haptics_enabled": true },
+          "ime_ui": { "color_scheme": "light", "theme_adjustments": {} }
+        }
+      },
+      { "op": "snapshot", "save_as": "s0" },
+      {
+        "op": "ack",
+        "from": "s0",
+        "sync_at": "2026-12-29T15:10:00Z",
+        "ack_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": {
+            "selected_scheme": "keytao",
+            "android": { "number_row_enabled": false, "haptics_enabled": true },
+            "ime_ui": { "color_scheme": "light", "theme_adjustments": {} }
+          }
+        }
+      },
+      { "op": "snapshot", "save_as": "synced" },
+      {
+        "op": "apply",
+        "packages_only": true,
+        "base_from": "synced",
+        "settings": {
+          "selected_scheme": "keytao",
+          "android": { "number_row_enabled": false, "haptics_enabled": false },
+          "ime_ui": { "color_scheme": "dark", "theme_adjustments": {} }
+        },
+        "offer": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": {
+            "android": { "haptics_enabled": false },
+            "ime_ui": { "color_scheme": "dark" }
+          }
+        },
+        "sync_at": "2026-12-29T15:15:00Z"
+      },
+      {
+        "op": "set_settings",
+        "settings": {
+          "selected_scheme": "keytao",
+          "android": { "number_row_enabled": true, "haptics_enabled": true },
+          "ime_ui": { "color_scheme": "dark", "theme_adjustments": {} }
+        },
+        "ack_account": 7
+      },
+      {
+        "op": "assert",
+        "dirty": true,
+        "last_sync_at": "2026-12-29T15:10:00Z",
+        "pending_apply": null,
+        "revision_gt": "synced",
+        "settings": {
+          "selected_scheme": "keytao",
+          "android": { "number_row_enabled": true, "haptics_enabled": true },
+          "ime_ui": { "color_scheme": "dark", "theme_adjustments": {} }
+        },
+        "last_local_profile": {
+          "version": 1,
+          "active_scheme": null,
+          "packages": [],
+          "settings": {
+            "selected_scheme": "keytao",
+            "android": { "number_row_enabled": false, "haptics_enabled": true },
+            "ime_ui": { "color_scheme": "dark", "theme_adjustments": {} }
+          }
+        }
+      }
+    ]
   }
 ]
