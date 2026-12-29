@@ -1243,3 +1243,85 @@ fn real_model_fake_pulse_hangs_and_eof_and_read_fail() {
     let _ = fs::remove_file(&c_path);
     let _ = fs::remove_file(&lib_path);
 }
+
+#[test]
+fn helper_binary_check_model_accepts_tinyasr_config_and_rejects_bad_configs() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "keytao-voice-tinyasr-e2e-{}-{now}",
+        std::process::id()
+    ));
+    let models_root = root.join("speech-models");
+    for (rel, payload) in [
+        ("tinyasr-zh/v1/zh.tzf", b"zh-pack".as_slice()),
+        ("tinyasr-lid/v1/tinylid.bin", b"lid"),
+        ("tinyasr-vad/v1/silero_vad.onnx", b"vad"),
+    ] {
+        let p = models_root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, payload).unwrap();
+    }
+    let valid_cfg = models_root.join("tinyasr/0123456789abcdef/tinyasr.json");
+    fs::create_dir_all(valid_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &valid_cfg,
+        r#"{"format":"tinyasr-config-1","languages":[{"id":"zh","code":"zh-Hans","lid":"zh","pack":"tinyasr-zh/v1/zh.tzf"}],"lid":"tinyasr-lid/v1/tinylid.bin","vad":"tinyasr-vad/v1/silero_vad.onnx"}"#,
+    )
+    .unwrap();
+
+    let bad_cfg = models_root.join("tinyasr/bad0000000000000/tinyasr.json");
+    fs::create_dir_all(bad_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &bad_cfg,
+        r#"{"format":"tinyasr-config-1","languages":[],"lid":"tinyasr-lid/v1/tinylid.bin","vad":"tinyasr-vad/v1/silero_vad.onnx"}"#,
+    )
+    .unwrap();
+
+    let mut child = Command::new(helper_bin())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn helper");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+
+    // 1. Invalid TinyASR config (empty languages) -> immediate Error::NoModel (no Ready).
+    keytao_voice::write_client_frame(
+        &mut stdin,
+        &keytao_voice::ClientMessage::Start {
+            id: 1,
+            model: bad_cfg.to_string_lossy().into_owned(),
+            mic: false,
+        },
+    )
+    .unwrap();
+    let frame1 = keytao_voice::read_helper_frame(&mut stdout).unwrap();
+    assert_eq!(
+        frame1,
+        Some(keytao_voice::HelperMessage::Error {
+            id: 1,
+            code: keytao_voice::ErrorCode::NoModel,
+        })
+    );
+
+    // 2. Valid TinyASR config -> passes check_model and emits Ready immediately!
+    keytao_voice::write_client_frame(
+        &mut stdin,
+        &keytao_voice::ClientMessage::Start {
+            id: 2,
+            model: valid_cfg.to_string_lossy().into_owned(),
+            mic: false,
+        },
+    )
+    .unwrap();
+    let frame2 = keytao_voice::read_helper_frame(&mut stdout).unwrap();
+    assert_eq!(frame2, Some(keytao_voice::HelperMessage::Ready { id: 2 }));
+
+    drop(stdin);
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&root);
+}
