@@ -422,7 +422,9 @@ pub fn resolve_mobile_layout_from_paths(
                 Cow::Borrowed(crate::keyboard_store::default_builtin_yaml()),
                 true,
             )
-        } else if let Some(refreshed) = crate::keyboard_store::current_compiled_builtin(&content) {
+        } else if let Some(refreshed) =
+            crate::keyboard_store::current_compiled_builtin_for_path(path, &content)
+        {
             (Cow::Owned(refreshed), true)
         } else {
             (Cow::Borrowed(content.as_str()), false)
