@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle, ThreadId};
@@ -337,7 +338,17 @@ impl SpeechTracker {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn ingest(&mut self, samples: &[i16], cuts_out: &mut Vec<CutSegment>) {
+        self.ingest_with_progress(samples, cuts_out, None);
+    }
+
+    pub(crate) fn ingest_with_progress(
+        &mut self,
+        samples: &[i16],
+        cuts_out: &mut Vec<CutSegment>,
+        mut word_progress: Option<&mut WordProgressTracker>,
+    ) {
         let mut idx = 0usize;
         while idx < samples.len() {
             let need = FRAME_SAMPLES - self.frame_buf.len();
@@ -349,7 +360,7 @@ impl SpeechTracker {
                 let mut frame = [0i16; FRAME_SAMPLES];
                 frame.copy_from_slice(&self.frame_buf);
                 self.frame_buf.clear();
-                self.process_frame(&frame, cuts_out);
+                self.process_frame(&frame, cuts_out, word_progress.as_deref_mut());
             }
         }
     }
@@ -366,7 +377,12 @@ impl SpeechTracker {
         self.session_silence_samples += partial.len() as u64;
     }
 
-    fn process_frame(&mut self, frame: &[i16; FRAME_SAMPLES], cuts_out: &mut Vec<CutSegment>) {
+    fn process_frame(
+        &mut self,
+        frame: &[i16; FRAME_SAMPLES],
+        cuts_out: &mut Vec<CutSegment>,
+        word_progress: Option<&mut WordProgressTracker>,
+    ) {
         let level = rms_level(frame);
         self.last_level = level;
         self.samples_since_emit += FRAME_SAMPLES;
@@ -380,6 +396,11 @@ impl SpeechTracker {
         };
         let active = is_speech_like_frame_with_ratio(frame, self.noise_floor, ratio);
         let tonal = active && is_tonal_voice_frame(frame);
+        if let Some(wp) = word_progress {
+            let voice_tonal =
+                level >= SPEECH_FRAME_RMS_MIN && (tonal || (!active && is_tonal_voice_frame(frame)));
+            wp.on_frame(self.total_ingested_samples, level, voice_tonal);
+        }
         self.update_noise_floor(level, active, tonal);
 
         if level < SPEECH_FRAME_RMS_MIN {
@@ -845,9 +866,54 @@ pub(crate) fn normalize_content_chars(text: &str) -> Vec<char> {
 /// multi-state flicker oscillation without unbounded growth.
 const MAX_SEEN_OPEN_BRANCHES: usize = 16;
 
-/// Tracks decoded audio reach and the pushed-sample position of the last genuine new word so
-/// `silence_ms` detects pauses even in uneven room noise, breathing, taps, AGC lift, or soft
-/// instrumental music while never ending early on slow hardware.
+/// Bounded per-frame voice history (20 s at 20 ms/frame) covering a full 15 s MaxOpen pass
+/// plus lookback for learning the speaker's level from passes that brought new words.
+const VOICE_FRAME_HISTORY_MAX: usize = 1000;
+
+/// Minimum tonal frames (60 ms) required in a new-word pass slice to learn/update speaker level.
+const SPEAKER_LEVEL_MIN_FRAMES: usize = 3;
+
+/// Lookback window (1.2 s) within the current pass when the newest slice has < 3 tonal frames.
+const SPEAKER_LEVEL_LOOKBACK_SAMPLES: u64 = (SAMPLE_RATE as u64) * 12 / 10;
+
+/// Slow log-domain EMA factor per new-word pass so learned speaker level follows ±10 dB / AGC
+/// changes over ~2 s while resisting single-syllable outliers.
+const SPEAKER_LEVEL_EMA_ALPHA: f32 = 0.25;
+
+/// Minimum RMS relative to learned p75 speaker level (-13.15 dB) for tonal frames to hold:
+/// keeps a -10 dB softer voice holding while rejecting room noise/music >= 12 dB below voice RMS.
+const VOICE_HOLD_LEVEL_RATIO: f32 = 0.22;
+
+/// Sliding window (4 frames = 80 ms) and count (3 frames = 60 ms) for voice-hold confirmation:
+/// catches short digits/letters/resumed syllables at once while rejecting clicks, taps, and breath.
+const VOICE_HOLD_WINDOW_FRAMES: usize = 4;
+const VOICE_HOLD_MIN_FRAMES: usize = 3;
+
+/// Allowance (300 ms) for soft/unvoiced word endings after the last tonal frame so 1.5 s pauses
+/// stay <= 1800 ms while quiet/room endings still reach 2000 ms within 2.0..=3.2 s.
+const VOICE_END_ALLOWANCE_SAMPLES: u64 = (SAMPLE_RATE as u64) * 3 / 10;
+
+/// Decoded audio without any new word (8.0 s) after which way-out reports 2000 ms despite holds:
+/// >= 1.5 s above the longest measured real-speech stretch without a new word (6.4 s review / 5.0 s table).
+const WAY_OUT_DECODED_SAMPLES: u64 = (SAMPLE_RATE as u64) * 8;
+const WAY_OUT_SILENCE_MS: u32 = 2000;
+
+#[derive(Debug, Clone, Copy)]
+struct VoiceFrame {
+    end_sample: u64,
+    rms: f32,
+    tonal: bool,
+}
+
+fn is_qualifying_hold_frame(frame: VoiceFrame, speaker_level: f32) -> bool {
+    let min_rms = SPEECH_FRAME_RMS_MIN.max(speaker_level * VOICE_HOLD_LEVEL_RATIO);
+    frame.tonal && frame.rms >= min_rms
+}
+
+/// Tracks decoded audio reach, the pushed-sample position of the last genuine new word, and
+/// per-frame voice holds at the speaker's learned level so `silence_ms` detects post-speech
+/// pauses in noisy rooms without cutting off mid-sentence pauses, drawn-out vowels, digits, or
+/// language switches, while still ending on persistent non-speech via the decoded way-out.
 pub(crate) struct WordProgressTracker {
     fixed_chars: usize,
     open_peak_chars: usize,
@@ -857,6 +923,10 @@ pub(crate) struct WordProgressTracker {
     seen_open: Vec<Vec<char>>,
     decoded_reached_samples: u64,
     last_new_word_samples: Option<u64>,
+    frame_history: VecDeque<VoiceFrame>,
+    speaker_level: Option<f32>,
+    last_level_learn_sample: u64,
+    last_hold_samples: Option<u64>,
 }
 
 impl WordProgressTracker {
@@ -870,6 +940,10 @@ impl WordProgressTracker {
             seen_open: Vec::new(),
             decoded_reached_samples: 0,
             last_new_word_samples: None,
+            frame_history: VecDeque::with_capacity(VOICE_FRAME_HISTORY_MAX),
+            speaker_level: None,
+            last_level_learn_sample: 0,
+            last_hold_samples: None,
         }
     }
 
@@ -877,9 +951,118 @@ impl WordProgressTracker {
         let Some(last_word) = self.last_new_word_samples else {
             return 0;
         };
-        let samples = self.decoded_reached_samples.saturating_sub(last_word);
-        let ms = samples.saturating_mul(1000) / (SAMPLE_RATE as u64);
-        u32::try_from(ms).unwrap_or(u32::MAX)
+        let held_until = last_word.max(self.last_hold_samples.unwrap_or(0));
+        let held_gap = self
+            .decoded_reached_samples
+            .saturating_sub(held_until)
+            .saturating_sub(VOICE_END_ALLOWANCE_SAMPLES);
+        let held_ms = u32::try_from(held_gap.saturating_mul(1000) / (SAMPLE_RATE as u64))
+            .unwrap_or(u32::MAX);
+        let way_out_ms = if self.decoded_reached_samples.saturating_sub(last_word)
+            >= WAY_OUT_DECODED_SAMPLES
+        {
+            WAY_OUT_SILENCE_MS
+        } else {
+            0
+        };
+        held_ms.max(way_out_ms)
+    }
+
+    /// Observes one 20 ms frame at pushed-sample position `end_sample`. Once the speaker's level
+    /// has been learned from recognized speech, immediately records a hold when a short run of
+    /// tonal voice frames arrives at the speaker's level.
+    pub(crate) fn on_frame(&mut self, end_sample: u64, rms: f32, tonal: bool) {
+        if self.frame_history.len() >= VOICE_FRAME_HISTORY_MAX {
+            self.frame_history.pop_front();
+        }
+        let frame = VoiceFrame {
+            end_sample,
+            rms,
+            tonal,
+        };
+        self.frame_history.push_back(frame);
+
+        let Some(speaker_level) = self.speaker_level else {
+            return;
+        };
+        if !is_qualifying_hold_frame(frame, speaker_level) {
+            return;
+        }
+        let hits = self
+            .frame_history
+            .iter()
+            .rev()
+            .take(VOICE_HOLD_WINDOW_FRAMES)
+            .filter(|&&f| is_qualifying_hold_frame(f, speaker_level))
+            .count();
+        if hits >= VOICE_HOLD_MIN_FRAMES {
+            self.last_hold_samples =
+                Some(self.last_hold_samples.map_or(end_sample, |p| p.max(end_sample)));
+        }
+    }
+
+    fn learn_speaker_level(&mut self, pass_start_sample: u64, end_sample: u64) {
+        let collect_tonal = |from_sample: u64| -> Vec<f32> {
+            self.frame_history
+                .iter()
+                .filter(|f| {
+                    f.tonal
+                        && f.rms >= SPEECH_FRAME_RMS_MIN
+                        && f.end_sample > from_sample
+                        && f.end_sample <= end_sample
+                })
+                .map(|f| f.rms)
+                .collect()
+        };
+
+        let fresh_from = pass_start_sample.max(self.last_level_learn_sample);
+        let mut vals = collect_tonal(fresh_from);
+        if vals.len() < SPEAKER_LEVEL_MIN_FRAMES {
+            let lookback_from =
+                pass_start_sample.max(end_sample.saturating_sub(SPEAKER_LEVEL_LOOKBACK_SAMPLES));
+            vals = collect_tonal(lookback_from);
+        }
+        if vals.len() < SPEAKER_LEVEL_MIN_FRAMES {
+            return;
+        }
+
+        vals.sort_by(|a, b| a.total_cmp(b));
+        // Upper quantile (p75): tracks voiced syllable level while rejecting single plosive peaks
+        // and soft consonant valleys.
+        let p75 = vals[vals.len() * 3 / 4];
+        let was_none = self.speaker_level.is_none();
+        let next_level = match self.speaker_level {
+            None => p75,
+            Some(prev) => {
+                (prev.ln() * (1.0 - SPEAKER_LEVEL_EMA_ALPHA)
+                    + p75.ln() * SPEAKER_LEVEL_EMA_ALPHA)
+                    .exp()
+            }
+        };
+        self.speaker_level = Some(next_level);
+        self.last_level_learn_sample = self.last_level_learn_sample.max(end_sample);
+
+        // If speaker_level was just initialized (e.g. on a cut pass), scan any frames already
+        // buffered after `end_sample` so resumed speech is held immediately.
+        if was_none {
+            let len = self.frame_history.len();
+            for i in 0..len {
+                let f = self.frame_history[i];
+                if f.end_sample <= end_sample || !is_qualifying_hold_frame(f, next_level) {
+                    continue;
+                }
+                let start = i.saturating_sub(VOICE_HOLD_WINDOW_FRAMES - 1);
+                let hits = (start..=i)
+                    .filter(|&j| is_qualifying_hold_frame(self.frame_history[j], next_level))
+                    .count();
+                if hits >= VOICE_HOLD_MIN_FRAMES {
+                    self.last_hold_samples = Some(
+                        self.last_hold_samples
+                            .map_or(f.end_sample, |p| p.max(f.end_sample)),
+                    );
+                }
+            }
+        }
     }
 
     /// Advances verified reach over quiet sub-floor frames when no open speech or pending cut
@@ -905,9 +1088,11 @@ impl WordProgressTracker {
         self.seen_open.push(open);
     }
 
-    /// Records a completed live pass up to `end_sample`. Returns `true` if a new word appeared.
+    /// Records a completed live pass covering `[pass_start_sample, end_sample]`.
+    /// Returns `true` if a new word appeared.
     pub(crate) fn on_live_pass(
         &mut self,
+        pass_start_sample: u64,
         end_sample: u64,
         open_text: &str,
         was_confirmed_heard: bool,
@@ -929,6 +1114,7 @@ impl WordProgressTracker {
             self.max_total_chars = self.max_total_chars.max(total_chars);
             self.prev_open = curr_open.clone();
             self.record_seen_open(curr_open);
+            self.learn_speaker_level(pass_start_sample, end_sample);
             return true;
         }
 
@@ -959,6 +1145,7 @@ impl WordProgressTracker {
         self.max_total_chars = self.max_total_chars.max(total_chars);
         if is_new {
             self.last_new_word_samples = Some(end_sample);
+            self.learn_speaker_level(pass_start_sample, end_sample);
         }
         // After the first post-cut live pass has established the actual decoded baseline of the
         // residual `open_pcm`, any genuinely new unseen words growing past `prev_open` count.
@@ -968,17 +1155,19 @@ impl WordProgressTracker {
         is_new
     }
 
-    /// Records a completed cut pass (`open -> fixed`) up to `end_sample`. Returns `true` if the
-    /// finalized segment introduced genuinely new words beyond prior `open`.
+    /// Records a completed cut pass (`open -> fixed`) covering `pass_span` (`start..end`).
+    /// Returns `true` if the finalized segment introduced genuinely new words beyond prior `open`.
     pub(crate) fn on_cut_pass(
         &mut self,
-        end_sample: u64,
+        pass_span: std::ops::Range<u64>,
         reason: CutReason,
         fixed_text: &str,
         was_confirmed_heard: bool,
         now_confirmed_heard: bool,
         is_sparse_single_word: bool,
     ) -> bool {
+        let pass_start_sample = pass_span.start;
+        let end_sample = pass_span.end;
         self.decoded_reached_samples = self.decoded_reached_samples.max(end_sample);
         let prev_total_peak = self.fixed_chars + self.open_peak_chars;
         let prev_total_curr = self.fixed_chars + self.prev_open.len();
@@ -1005,6 +1194,7 @@ impl WordProgressTracker {
         if !was_confirmed_heard {
             self.last_new_word_samples = Some(end_sample);
             self.max_total_chars = self.max_total_chars.max(new_fixed_chars);
+            self.learn_speaker_level(pass_start_sample, end_sample);
             return true;
         }
 
@@ -1017,6 +1207,7 @@ impl WordProgressTracker {
         self.max_total_chars = self.max_total_chars.max(new_fixed_chars);
         if is_new {
             self.last_new_word_samples = Some(end_sample);
+            self.learn_speaker_level(pass_start_sample, end_sample);
         }
         is_new
     }
@@ -1094,8 +1285,11 @@ fn process_cuts(
             .apply(seg, ws.fixed, ws.confirmed_heard);
         ws.open_text.clear();
         *ws.pending_open_shrink = false;
+        let pass_start_sample = cut_seg
+            .end_sample
+            .saturating_sub(cut_seg.pcm.len().saturating_sub(cut_seg.live_start) as u64);
         ws.word_progress.on_cut_pass(
-            cut_seg.end_sample,
+            pass_start_sample..cut_seg.end_sample,
             cut_seg.reason,
             ws.fixed,
             was_heard,
@@ -1173,7 +1367,11 @@ fn worker_loop(
                 break;
             }
             let step = (local_in.len() - offset).min(UPDATE_CADENCE_SAMPLES);
-            tracker.ingest(&local_in[offset..offset + step], &mut pending_cuts);
+            tracker.ingest_with_progress(
+                &local_in[offset..offset + step],
+                &mut pending_cuts,
+                Some(&mut word_progress),
+            );
             offset += step;
 
             if !pending_cuts.is_empty() {
@@ -1245,7 +1443,11 @@ fn worker_loop(
                 std::mem::swap(&mut local_in, &mut st.incoming);
             }
             if !local_in.is_empty() {
-                tracker.ingest(&local_in, &mut pending_cuts);
+                tracker.ingest_with_progress(
+                    &local_in,
+                    &mut pending_cuts,
+                    Some(&mut word_progress),
+                );
                 local_in.clear();
             }
             {
@@ -1284,8 +1486,12 @@ fn worker_loop(
                         let was_heard = confirmed_heard;
                         let is_sparse = seg.sparse_single_word.is_some();
                         repeat_guard.apply(seg, &mut fixed, &mut confirmed_heard);
+                        let tail_end = tracker.total_ingested_samples();
+                        let tail_start = tail_end.saturating_sub(
+                            tracker.open_pcm.len().saturating_sub(tail_live_start) as u64,
+                        );
                         word_progress.on_cut_pass(
-                            tracker.total_ingested_samples(),
+                            tail_start..tail_end,
                             CutReason::Pause,
                             &fixed,
                             was_heard,
@@ -1337,7 +1543,9 @@ fn worker_loop(
         if !falling_behind && tracker.speech_in_open && new_open >= LIVE_STEP_SAMPLES {
             let run_len = tracker.open_pcm.len();
             let run_end_sample = tracker.total_ingested_samples();
-            let live_slice = &tracker.open_pcm[tracker.live_start.min(run_len)..];
+            let live_start = tracker.live_start.min(run_len);
+            let live_slice = &tracker.open_pcm[live_start..];
+            let pass_start_sample = run_end_sample.saturating_sub(live_slice.len() as u64);
             match recognizer.transcribe_segment(live_slice, &live_abort) {
                 Ok(seg) => {
                     tracker.last_live_len = run_len;
@@ -1349,6 +1557,7 @@ fn worker_loop(
                         apply_open_hypothesis(&mut open_text, &mut pending_open_shrink, calm);
                     }
                     word_progress.on_live_pass(
+                        pass_start_sample,
                         run_end_sample,
                         &open_text,
                         was_heard,
@@ -1910,31 +2119,30 @@ mod tests {
 
         // Before confirmed_heard: live passes on noise advance reached, silence_ms stays 0
         // (reported_silence_ms uses tracker.total_ms() until confirmed_heard).
-        assert!(!wp.on_live_pass(s(1.0), "", false, false, false));
+        assert!(!wp.on_live_pass(0, s(1.0), "", false, false, false));
         assert_eq!(wp.silence_ms(), 0);
 
         // First confirmed speech at 2.0 s.
-        assert!(wp.on_live_pass(s(2.0), "开饭时间早上9点至下午5点", false, true, false));
+        assert!(wp.on_live_pass(s(1.0), s(2.0), "开饭时间早上9点至下午5点", false, true, false));
         assert_eq!(wp.silence_ms(), 0);
 
-        // F1 (slow phone): undecoded samples do NOT advance silence_ms until a pass finishes.
-        // Without calling on_live_pass/on_cut_pass/note_verified_quiet, silence_ms stays 0.
+        // Slow phone: undecoded samples do NOT advance silence_ms until a pass finishes.
         assert_eq!(wp.silence_ms(), 0);
 
-        // F2 (hypothesis flickers): punctuation, same-length rewrite, shrink, shrink-recover
-        // must NEVER count as new words.
-        assert!(!wp.on_live_pass(s(2.6), "开饭时间早上9点至下午5点。", true, true, false));
-        assert_eq!(wp.silence_ms(), 600);
-        assert!(!wp.on_live_pass(s(3.0), "开饭时间早上九点至下午五点", true, true, false));
-        assert_eq!(wp.silence_ms(), 1000);
+        // Hypothesis flickers: punctuation, same-length rewrite, shrink, shrink-recover
+        // must NEVER count as new words (silence_ms includes 300 ms soft-end allowance).
+        assert!(!wp.on_live_pass(s(1.0), s(2.6), "开饭时间早上9点至下午5点。", true, true, false));
+        assert_eq!(wp.silence_ms(), 300);
+        assert!(!wp.on_live_pass(s(1.0), s(3.0), "开饭时间早上九点至下午五点", true, true, false));
+        assert_eq!(wp.silence_ms(), 700);
         // Shrink (12 -> 8) and recover (8 -> 12): neither is a new word.
-        assert!(!wp.on_live_pass(s(3.4), "开饭时间早上9点", true, true, false));
-        assert_eq!(wp.silence_ms(), 1400);
-        assert!(!wp.on_live_pass(s(3.8), "开饭时间早上9点至下午5点", true, true, false));
-        assert_eq!(wp.silence_ms(), 1800);
+        assert!(!wp.on_live_pass(s(1.0), s(3.4), "开饭时间早上9点", true, true, false));
+        assert_eq!(wp.silence_ms(), 1100);
+        assert!(!wp.on_live_pass(s(1.0), s(3.8), "开饭时间早上9点至下午5点", true, true, false));
+        assert_eq!(wp.silence_ms(), 1500);
         // Same-length open -> fixed cut rewrite (e.g. "5点" -> "五点。"): NOT a new word.
         assert!(!wp.on_cut_pass(
-            s(4.1),
+            s(1.0)..s(4.4),
             CutReason::Pause,
             "开饭时间早上9点至下午五点。",
             true,
@@ -1943,12 +2151,12 @@ mod tests {
         ));
         assert_eq!(wp.silence_ms(), 2100);
 
-        // F3 (sparse noise hallucination): single short sparse word on live pass or cut pass
+        // Sparse noise hallucination: single short sparse word on live pass or cut pass
         // after confirmed_heard must NOT reset silence_ms.
-        assert!(!wp.on_live_pass(s(4.4), "The", true, true, true));
+        assert!(!wp.on_live_pass(s(4.4), s(4.7), "The", true, true, true));
         assert_eq!(wp.silence_ms(), 2400);
         assert!(!wp.on_cut_pass(
-            s(4.8),
+            s(4.4)..s(5.1),
             CutReason::Pause,
             "开饭时间早上9点至下午五点。The.",
             true,
@@ -1958,7 +2166,7 @@ mod tests {
         assert_eq!(wp.silence_ms(), 2800);
 
         // Genuine new word after pause cut resets silence_ms to 0 even when previous fixed shrank.
-        assert!(wp.on_live_pass(s(5.1), "好", true, true, false));
+        assert!(wp.on_live_pass(s(5.1), s(5.4), "好", true, true, false));
         assert_eq!(wp.silence_ms(), 0);
     }
 
@@ -1966,67 +2174,57 @@ mod tests {
     fn word_progress_handles_post_cut_quiet_and_max_open_cut_residual_and_shorter_fixed() {
         let s = |secs: f64| (secs * SAMPLE_RATE as f64).round() as u64;
 
-        // F4: Speech -> pause cut -> short noise burst (resets loudness silence to 0) -> pause cut
-        // (empty) -> verified quiet frames advance reach so silence_ms hits 2000 at 2.0 s.
+        // Post-cut quiet + short noise burst + pause cut -> reaches 2000 ms at 2.3 s after word.
         let mut wp = WordProgressTracker::new();
-        assert!(wp.on_live_pass(s(5.0), "开饭时间", false, true, false));
-        assert!(!wp.on_cut_pass(s(5.5), CutReason::Pause, "开饭时间。", true, true, false));
+        assert!(wp.on_live_pass(s(4.0), s(5.0), "开饭时间", false, true, false));
+        assert!(!wp.on_cut_pass(s(4.0)..s(5.5), CutReason::Pause, "开饭时间。", true, true, false));
         wp.note_verified_quiet(s(5.8));
-        assert_eq!(wp.silence_ms(), 800);
-        // Noise burst 6.0..6.1 decoded as empty at 6.1 and cut at 6.5.
-        assert!(!wp.on_live_pass(s(6.1), "", true, true, false));
-        assert!(!wp.on_cut_pass(s(6.5), CutReason::Pause, "开饭时间。", true, true, false));
-        // Quiet returns 6.5..7.0 -> reaches 2000 ms right at 7.0 s (2.0 s after 5.0 s).
-        wp.note_verified_quiet(s(7.0));
+        assert_eq!(wp.silence_ms(), 500);
+        assert!(!wp.on_live_pass(s(5.8), s(6.1), "", true, true, false));
+        assert!(!wp.on_cut_pass(s(5.8)..s(6.5), CutReason::Pause, "开饭时间。", true, true, false));
+        wp.note_verified_quiet(s(7.3));
         assert_eq!(wp.silence_ms(), 2000);
 
-        // F5a: 15 s MaxOpen cut retains residual open_peak_chars so already-decoded trailing word
-        // inside open_pcm [12.5..15.0] does not falsely look like a new word.
+        // 15 s MaxOpen cut retains residual open_peak_chars.
         let mut wp2 = WordProgressTracker::new();
-        assert!(wp2.on_live_pass(s(13.0), "今天天气很好啊好", false, true, false)); // 8 chars
-        // MaxOpen cut at 12.5 s commits 7 chars ("今天天气很好啊。"), leaving 1 residual char ("好").
+        assert!(wp2.on_live_pass(s(0.0), s(13.0), "今天天气很好啊好", false, true, false)); // 8 chars
         assert!(!wp2.on_cut_pass(
-            s(12.5),
+            s(0.0)..s(12.5),
             CutReason::MaxOpen,
             "今天天气很好啊。",
             true,
             true,
             false
         ));
-        // Re-decoding the remaining [12.5..15.0] yields the already-seen 1 char "好" -> NOT new!
-        assert!(!wp2.on_live_pass(s(15.0), "好", true, true, false));
+        assert!(!wp2.on_live_pass(s(12.5), s(15.3), "好", true, true, false));
         assert_eq!(wp2.silence_ms(), 2000);
-        // Speaking an actual new char ("吗", 2 chars > residual 1) IS new!
-        assert!(wp2.on_live_pass(s(15.3), "好吗", true, true, false));
+        assert!(wp2.on_live_pass(s(12.5), s(15.6), "好吗", true, true, false));
         assert_eq!(wp2.silence_ms(), 0);
 
-        // F5a-2: After a MaxOpen cut with a large residual (e.g. English->CJK mismatch),
-        // Pass 1 establishes the post-cut baseline and Pass 2 growth counts as a new word.
+        // MaxOpen cut with large residual (English -> CJK mismatch).
         let mut wp2b = WordProgressTracker::new();
-        assert!(wp2b.on_live_pass(s(14.5), "abcdefghijklmnopqrstuvwxyz", false, true, false));
-        assert!(!wp2b.on_cut_pass(s(12.5), CutReason::MaxOpen, "abcdef", true, true, false));
-        assert!(!wp2b.on_live_pass(s(15.0), "今天", true, true, false));
-        assert!(wp2b.on_live_pass(s(15.3), "今天天气", true, true, false));
+        assert!(wp2b.on_live_pass(s(0.0), s(14.5), "abcdefghijklmnopqrstuvwxyz", false, true, false));
+        assert!(!wp2b.on_cut_pass(s(0.0)..s(12.5), CutReason::MaxOpen, "abcdef", true, true, false));
+        assert!(!wp2b.on_live_pass(s(12.5), s(15.0), "今天", true, true, false));
+        assert!(wp2b.on_live_pass(s(12.5), s(15.3), "今天天气", true, true, false));
         assert_eq!(wp2b.silence_ms(), 0);
 
-        // F5b: Pause cut where finalized fixed is shorter than prior open_peak (10 -> 7 chars):
-        // next utterance speaking even 1 new char ("好") IS detected as a new word (7+1 <= 10).
+        // Pause cut where finalized fixed is shorter than prior open_peak (10 -> 7 chars).
         let mut wp3 = WordProgressTracker::new();
-        assert!(wp3.on_live_pass(s(2.0), "一二三四五六七八九十", false, true, false)); // 10 chars
+        assert!(wp3.on_live_pass(s(0.0), s(2.0), "一二三四五六七八九十", false, true, false));
         assert!(!wp3.on_cut_pass(
-            s(2.5),
+            s(0.0)..s(2.5),
             CutReason::Pause,
             "一二三四五六七。",
             true,
             true,
             false
-        )); // 7 chars
-        assert!(wp3.on_live_pass(s(3.5), "好", true, true, false));
+        ));
+        assert!(wp3.on_live_pass(s(2.5), s(3.5), "好", true, true, false));
         assert_eq!(wp3.silence_ms(), 0);
 
-        // F6: Before confirmed_heard, reported_silence_ms uses tracker.total_ms(), never 0;
-        // after confirmed_heard, reported_silence_ms takes max(loudness, word_progress) and
-        // SpeechTracker::is_verified_quiet() is false during active speech or onset frames.
+        // Before confirmed_heard, reported_silence_ms uses tracker.total_ms(), never 0;
+        // after confirmed_heard, reported_silence_ms takes max(loudness, word_progress).
         let mut tr = SpeechTracker::new();
         let mut cuts = Vec::new();
         let quiet = vec![0i16; SAMPLE_RATE * 3];
@@ -2035,34 +2233,136 @@ mod tests {
         let wp4 = WordProgressTracker::new();
         assert_eq!(reported_silence_ms(false, &tr, &wp4), 3000);
 
-        // Ingest active speech -> is_verified_quiet() must become false (protects slow phones).
         let speech = make_sine(0.5, 300.0, 0.25);
         tr.ingest(&speech, &mut cuts);
         assert!(!tr.is_verified_quiet());
-        // With loudness silence = 0 and word_progress silence = 2100, reported_silence_ms = 2100.
         assert_eq!(tr.silence_ms(), 0);
         let mut wp_max = WordProgressTracker::new();
-        assert!(wp_max.on_live_pass(s(1.0), "你好", false, true, false));
-        assert!(!wp_max.on_live_pass(s(3.1), "你好", true, true, false));
+        assert!(wp_max.on_live_pass(s(0.0), s(1.0), "你好", false, true, false));
+        assert!(!wp_max.on_live_pass(s(0.0), s(3.4), "你好", true, true, false));
         assert_eq!(reported_silence_ms(true, &tr, &wp_max), 2100);
 
-        // F7: Language-flip shrink (long English -> shorter CJK) still recognizes new CJK words
-        // growing on the new branch, while blocking repeated two-state flicker ping-pong.
+        // Language-flip shrink (long English -> shorter CJK) + flicker ping-pong protection.
         let mut wp5 = WordProgressTracker::new();
         assert!(wp5.on_live_pass(
+            s(0.0),
             s(8.0),
             "开饭时间早上9点至下午5点 The tribal chieftain called for the boy and presented him with 50 pieces of code",
             false,
             true,
             false
         ));
-        // Language flip drops open to shorter Cantonese prefix, then new Cantonese words arrive.
-        assert!(!wp5.on_live_pass(s(8.4), "开饭时间早上9点至下午5点呢几个", true, true, false));
-        assert!(wp5.on_live_pass(s(8.8), "开饭时间早上9点至下午5点呢几个字都表达", true, true, false));
+        assert!(!wp5.on_live_pass(s(0.0), s(8.4), "开饭时间早上9点至下午5点呢几个", true, true, false));
+        assert!(wp5.on_live_pass(s(0.0), s(8.8), "开饭时间早上9点至下午5点呢几个字都表达", true, true, false));
         assert_eq!(wp5.silence_ms(), 0);
-        // Two-state flicker ping-pong between already-seen hypotheses must NOT keep resetting.
-        assert!(!wp5.on_live_pass(s(9.2), "开饭时间早上9点至下午5点呢几个", true, true, false));
-        assert!(!wp5.on_live_pass(s(9.6), "开饭时间早上9点至下午5点呢几个字都表达", true, true, false));
-        assert_eq!(wp5.silence_ms(), 800);
+        assert!(!wp5.on_live_pass(s(0.0), s(9.2), "开饭时间早上9点至下午5点呢几个", true, true, false));
+        assert!(!wp5.on_live_pass(s(0.0), s(9.6), "开饭时间早上9点至下午5点呢几个字都表达", true, true, false));
+        assert_eq!(wp5.silence_ms(), 500);
+    }
+
+    #[test]
+    fn word_progress_voice_level_holds_and_way_out() {
+        let s = |secs: f64| (secs * SAMPLE_RATE as f64).round() as u64;
+        let mut wp = WordProgressTracker::new();
+
+        // Feed 1.0 s of tonal speaker frames around RMS 0.20 (50 frames of 20 ms).
+        for i in 1..=50u64 {
+            let rms = if i % 4 == 0 { 0.24 } else { 0.18 };
+            wp.on_frame(i * FRAME_SAMPLES as u64, rms, true);
+        }
+        // First pass brings words -> learns speaker_level near p75 (0.24).
+        assert!(wp.on_live_pass(0, s(1.0), "你好世界", false, true, false));
+        let learned = wp.speaker_level.expect("speaker level learned");
+        assert!(
+            (0.18..=0.25).contains(&learned),
+            "expected learned speaker level near p75 (~0.24), got {learned}"
+        );
+
+        // 1.5 s of non-tonal room noise (even loud) + isolated 2-frame tonal clicks must NOT hold.
+        for i in 51..=125u64 {
+            let is_click = i == 70 || i == 71 || i == 100 || i == 101;
+            let rms = if is_click { 0.20 } else { 0.12 };
+            wp.on_frame(i * FRAME_SAMPLES as u64, rms, is_click);
+        }
+        assert!(!wp.on_live_pass(0, s(2.5), "你好世界", true, true, false));
+        // 2.5 - 1.0 - 0.3 = 1200 ms (no hold fired on non-tonal noise or 2-frame clicks).
+        assert_eq!(wp.silence_ms(), 1200);
+
+        // Voice returns at -10 dB softer (~0.316 * learned): 3 tonal frames hold IMMEDIATELY
+        // (per frame, before any new live pass completes!).
+        let softer = learned * 0.32;
+        for i in 126..=128u64 {
+            wp.on_frame(i * FRAME_SAMPLES as u64, softer, true);
+        }
+        assert_eq!(
+            wp.silence_ms(),
+            0,
+            "resumed voice at -10 dB must hold immediately per frame"
+        );
+
+        // Quiet tonal sound (> 14 dB below learned level, e.g. 0.15 * learned) must NOT hold.
+        let quiet_music = learned * 0.15;
+        for i in 129..=260u64 {
+            wp.on_frame(i * FRAME_SAMPLES as u64, quiet_music, true);
+        }
+        // Decoded reaches 5.2 s: last_hold was at 2.56 s -> 5.2 - 2.56 - 0.30 = 2340 ms >= 2000.
+        assert!(!wp.on_live_pass(s(2.5), s(5.2), "你好世界", true, true, false));
+        assert!(
+            wp.silence_ms() >= 2000,
+            "quiet tonal music well below speaker level must not hold: {}",
+            wp.silence_ms()
+        );
+
+        // Slow adaptation downward when new words arrive at -10 dB softer level.
+        let before_adapt = wp.speaker_level.unwrap();
+        for k in 0..4u64 {
+            let base_f = 261 + k * 20;
+            for f in 0..20u64 {
+                wp.on_frame((base_f + f) * FRAME_SAMPLES as u64, softer, true);
+            }
+            let end_s = (base_f + 19) * FRAME_SAMPLES as u64;
+            let text = format!("你好世界{}", "啊".repeat((k + 1) as usize));
+            assert!(wp.on_live_pass(s(5.2), end_s, &text, true, true, false));
+        }
+        let after_adapt = wp.speaker_level.unwrap();
+        assert!(
+            after_adapt < before_adapt * 0.6,
+            "speaker_level must follow softer voice down: {before_adapt} -> {after_adapt}"
+        );
+
+        // Way-out: loud tonal sound (e.g. loud music at speaker level) with no new words holds
+        // below WAY_OUT_DECODED_SAMPLES (8 s), then reports 2000 ms once 8 s decoded elapses.
+        let last_word_s = wp.last_new_word_samples.unwrap();
+        let last_word_frame = last_word_s / FRAME_SAMPLES as u64;
+        for step in 1..=395u64 {
+            let end = (last_word_frame + step) * FRAME_SAMPLES as u64;
+            wp.on_frame(end, after_adapt, true);
+        }
+        let before_way_out = last_word_s + WAY_OUT_DECODED_SAMPLES - SAMPLE_RATE as u64 / 5;
+        assert!(!wp.on_live_pass(last_word_s, before_way_out, "你好世界啊啊啊啊", true, true, false));
+        assert_eq!(
+            wp.silence_ms(),
+            0,
+            "loud tonal hold must keep silence_ms 0 before 8 s decoded way-out"
+        );
+        // Without advancing decoded_reached (slow device backlog), way-out must NOT fire even if
+        // more frames arrive!
+        for step in 396..=450u64 {
+            let end = (last_word_frame + step) * FRAME_SAMPLES as u64;
+            wp.on_frame(end, after_adapt, true);
+        }
+        assert_eq!(
+            wp.silence_ms(),
+            0,
+            "way-out must only count decoded audio, never undecoded backlog"
+        );
+        // Once decoded_reached reaches last_word + 8.0 s, way-out reports 2000 ms despite holds.
+        let at_way_out = last_word_s + WAY_OUT_DECODED_SAMPLES;
+        assert!(!wp.on_live_pass(last_word_s, at_way_out, "你好世界啊啊啊啊", true, true, false));
+        assert_eq!(
+            wp.silence_ms(),
+            WAY_OUT_SILENCE_MS,
+            "way-out must report 2000 ms once 8 s decoded elapsed without new words"
+        );
     }
 }
