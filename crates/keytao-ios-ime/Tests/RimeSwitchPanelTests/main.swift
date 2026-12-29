@@ -2363,9 +2363,11 @@ do {
         let qwertyTile = el("标准 26 键")!
         let keytaoTile = el("键道6，推荐")!
         let varTitle = el("键道6 变体")!
-        let var26 = el("26 键")!
-        let varSemi = el("分号键盘")!
+        let var26 = el("键道6 变体，26 键")!
+        let varSemi = el("键道6 变体，分号键盘")!
         let colemakTile = el("Colemak DH")!
+        expect(!els.contains(where: { $0.accessibilityTraits.contains(.keyboardKey) }),
+               "hidden keys must not appear in accessibilityElements while options panel is open")
         expect(keytaoTile.accessibilityTraits.contains(.selected), "active 键道6 tile is selected")
         expect(abs(qwertyTile.accessibilityFrameInContainerSpace.minY - keytaoTile.accessibilityFrameInContainerSpace.minY) < 1,
                "标准 26 键 and 键道6 share row 0")
@@ -2410,8 +2412,8 @@ do {
         let lsspTile = els.first { $0.accessibilityLabel == "李氏三拼" }!
         let bopoTile = els.first { $0.accessibilityLabel == "注音" }!
         let varTitle = els.first { $0.accessibilityLabel == "李氏三拼 变体" }!
-        let var3x5 = els.first { $0.accessibilityLabel == "3×5" }!
-        let var4x4 = els.first { $0.accessibilityLabel == "4×4" }!
+        let var3x5 = els.first { $0.accessibilityLabel == "李氏三拼 变体，3×5" }!
+        let var4x4 = els.first { $0.accessibilityLabel == "李氏三拼 变体，4×4" }!
         let strokeTile = els.first { $0.accessibilityLabel == "笔画" }!
         expect(abs(lsspTile.accessibilityFrameInContainerSpace.minY - bopoTile.accessibilityFrameInContainerSpace.minY) < 1,
                "李氏三拼 (col 0) and 注音 (col 1) stay on the same row")
@@ -2498,6 +2500,7 @@ do {
                 guard let globeElem = keyElems.first(where: { $0.accessibilityIdentifier == "keytao-key-keyboardpicker" }) else {
                     fail("[\(desc)] expected globe key")
                 }
+                expect(globeElem.accessibilityLabel == "切换键盘", "[\(desc)] globe key accessibilityLabel must be 切换键盘")
                 let globe = globeElem.accessibilityFrameInContainerSpace
                 expectNear(globe.minX, row2Left.minX, "[\(desc)] globe left edge aligns with 英")
                 expectNear(row3Emoji.maxX, row2Left.maxX, "[\(desc)] globe+emoji right edge aligns with 英")
@@ -3005,6 +3008,31 @@ do {
             v.setLayer("letters")
             expect(!spy.interactiveRectsUpdateFrames.isEmpty && (spy.interactiveRectsUpdateFrames.last ?? nil) == jp12Globe,
                    "returning to letters restores Japanese 12-key globe frame")
+        }
+
+        // Fault 4: 4-way flick keys expose UIAccessibilityCustomActions typing via the flick path.
+        do {
+            let spy = SpyDelegate()
+            let v = KeyTaoIOSKeyboardView(engine: engine, config: jp12Cfg, theme: theme, state: .empty)
+            v.delegate = spy
+            v.frame = CGRect(x: 0, y: 0, width: 390, height: jp12Cfg.keyboardHeightDp + jp12Cfg.candidateBarHeightDp)
+            v.layoutSubviews()
+            let keyElems = (v.accessibilityElements ?? [])
+                .compactMap { $0 as? UIAccessibilityElement }
+                .filter { $0.accessibilityTraits.contains(.keyboardKey) }
+            let aElem = keyElems.first { $0.accessibilityLabel == "あ行" }!
+            let actions = aElem.accessibilityCustomActions ?? []
+            expect(actions.map(\.name) == ["い", "う", "え", "お"],
+                   "あ行 exposes 4 flick custom actions in L/U/R/D order, got \(actions.map(\.name))")
+            for (action, expectedCode) in zip(actions, ["b", "c", "d", "e"]) {
+                spy.triggeredCommands.removeAll()
+                expect(action.actionHandler?(action) == true, "custom action '\(action.name)' activates")
+                expect(spy.triggeredCommands.last == KeyTaoKeyCommand(type: KeyTaoCommandType.rimeInput, value: expectedCode, fallbackValue: nil),
+                       "custom action '\(action.name)' dispatches rimeInput(\(expectedCode)), got \(String(describing: spy.triggeredCommands.last))")
+            }
+            // Non-4-way key (浊音、半浊音、小假名) has no flick custom actions.
+            let dakutenElem = keyElems.first { $0.accessibilityLabel == "浊音、半浊音、小假名" }!
+            expect((dakutenElem.accessibilityCustomActions ?? []).isEmpty, "non-4-way key has no flick custom actions")
         }
     }
 }
