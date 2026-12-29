@@ -20,6 +20,14 @@ const FIXED_ZIP_MTIME = new Date("2026-01-01T00:00:00Z")
 const GPL3_LICENSE_PATH = path.join(REPO_ROOT, "flutter_app/assets/licenses/libjd-engine-LICENSE.txt")
 const APACHE2_LICENSE_PATH = path.join(REPO_ROOT, "flutter_app/assets/licenses/opencc-LICENSE.txt")
 const MOZC_LICENSE_PATH = path.join(SCRIPT_DIR, "licenses/mozc-BSD-3-Clause.txt")
+export const KAGIROI_PATCH_PATH = path.join(SCRIPT_DIR, "patches/kagiroi.patch")
+const KAGIROI_PATCHED_FILES = [
+  "kagiroi.yaml",
+  "lua/kagiroi/kagiroi_viterbi.lua",
+  "lua/kagiroi/kagiroi_translator.lua",
+  "lua/kagiroi/kagiroi_kana_speller.lua",
+  "lua/kagiroi/kagiroi_flick_speller.lua",
+]
 const RIME_DEPLOY_C_PATH = path.join(REPO_ROOT, "scripts/rime-deploy.c")
 const LIBRIME_VERSIONS_ENV_PATH = path.join(REPO_ROOT, "scripts/librime-versions.env")
 const SELF_PATH = fileURLToPath(import.meta.url)
@@ -72,6 +80,7 @@ export function computePackagingHash({
   }
   addFile("prebuilt-schemes.mjs", SELF_PATH)
   addFile("mozc-BSD-3-Clause.txt", MOZC_LICENSE_PATH)
+  addFile("kagiroi.patch", KAGIROI_PATCH_PATH)
   addFile("gpl-3.0.txt", GPL3_LICENSE_PATH)
   addFile("apache-2.0.txt", APACHE2_LICENSE_PATH)
   if (includeLibrime) {
@@ -714,6 +723,7 @@ async function createCorrespondingSourceZip({
     SELF_PATH,
     path.join(SCRIPT_DIR, "r2-storage.mjs"),
     MOZC_LICENSE_PATH,
+    KAGIROI_PATCH_PATH,
     GPL3_LICENSE_PATH,
     APACHE2_LICENSE_PATH,
     RIME_DEPLOY_C_PATH,
@@ -861,6 +871,11 @@ export async function buildKagiroiPackage({
       path.join(flickSrc, "lua/kagiroi/kagiroi_flick_speller.lua"),
       path.join(buildDir, "lua/kagiroi/kagiroi_flick_speller.lua")
     )
+    // Lower memory while typing, and ー (typed with -) while candidates are shown.
+    await execFileAsync("git", ["apply", "-p1", KAGIROI_PATCH_PATH], {
+      cwd: buildDir,
+      env: { ...process.env, GIT_CEILING_DIRECTORIES: path.dirname(buildDir) },
+    })
     fs.writeFileSync(path.join(buildDir, "kagiroi.schema.yaml"), patchedKagiroiSchema)
     fs.writeFileSync(path.join(buildDir, "kagiroi_flick.schema.yaml"), patchedFlickSchema)
     fs.writeFileSync(path.join(buildDir, "kagiroi_flick.dict.yaml"), FIXED_KAGIROI_FLICK_DICT)
@@ -882,7 +897,6 @@ export async function buildKagiroiPackage({
     copyRequiredFile(path.join(mainSrc, "LICENSE"), path.join(pkgDir, "LICENSE"))
     copyRequiredFile(MOZC_LICENSE_PATH, path.join(pkgDir, "MOZC-LICENSE.txt"))
     for (const file of [
-      "kagiroi.yaml",
       "kagiroi_kanji.schema.yaml",
       "kagiroi_romaji.schema.yaml",
       "kagiroi_custom_phrases.txt",
@@ -895,10 +909,9 @@ export async function buildKagiroiPackage({
     fs.writeFileSync(path.join(pkgDir, "kagiroi.schema.yaml"), patchedKagiroiSchema)
     fs.writeFileSync(path.join(pkgDir, "kagiroi_flick.schema.yaml"), patchedFlickSchema)
     copyTreeNoSymlinks(path.join(mainSrc, "lua/kagiroi"), path.join(pkgDir, "lua/kagiroi"))
-    copyRequiredFile(
-      path.join(flickSrc, "lua/kagiroi/kagiroi_flick_speller.lua"),
-      path.join(pkgDir, "lua/kagiroi/kagiroi_flick_speller.lua")
-    )
+    for (const file of KAGIROI_PATCHED_FILES) {
+      copyRequiredFile(path.join(buildDir, file), path.join(pkgDir, file))
+    }
     copyTreeNoSymlinks(
       path.join(mainSrc, "opencc"),
       path.join(pkgDir, "opencc"),
@@ -945,6 +958,8 @@ export async function buildKagiroiPackage({
         "",
         "Files modified, added, or omitted by KeyTao (GPL-3.0 Section 5(a) notice):",
         `- ${KEYTAO_MODIFICATION_DATE}: Repaired kagiroi_flick.dict.yaml (restored に=w and fixed dakuten/small-kana cycles) before compiling build/kagiroi_flick.*.bin.`,
+        `- ${KEYTAO_MODIFICATION_DATE}: Modified ${KAGIROI_PATCHED_FILES.slice(1).join(", ")} (smaller caches, free the lattice after a commit or clear).`,
+        `- ${KEYTAO_MODIFICATION_DATE}: Modified kagiroi.yaml (key_bindings: minus types ー while candidates are shown).`,
         `- ${KEYTAO_MODIFICATION_DATE}: Modified kagiroi.schema.yaml (schema/dependencies set to kagiroi_romaji, kagiroi_kanji).`,
         `- ${KEYTAO_MODIFICATION_DATE}: Modified kagiroi_flick.schema.yaml (schema/dependencies set to kagiroi_kanji, kagiroi; disabled recognizer/patterns/uppercase).`,
         `- ${KEYTAO_MODIFICATION_DATE}: Precompiled binary tables under build/*.bin with librime ${spec.librimeVersion}; omitted *.dict.yaml, unused ansikana/szromaji layouts, unused kagiroi_matrix.table.bin/prism.bin, and shared base files (default.yaml, key_bindings.yaml, punctuation.yaml, symbols.yaml).`,
@@ -978,6 +993,7 @@ export async function buildKagiroiPackage({
         "- Omitted default.yaml, key_bindings.yaml, punctuation.yaml, symbols.yaml to preserve shared data.",
         "- Omitted unused kagiroi_ansikana / kagiroi_szromaji layouts and unused kagiroi_matrix.table.bin/prism.bin.",
         "- Patched kagiroi.schema.yaml and kagiroi_flick.schema.yaml directly at build time; no *.custom.yaml is shipped.",
+        "- Applied build-scripts/scripts/lib/patches/kagiroi.patch (memory use of the Lua files; minus types ー while candidates are shown).",
         "- Repaired kagiroi_flick.dict.yaml before compilation (restored に=w and fixed dakuten/small-kana cycles).",
         "- Collected all dictionary license headers into NOTICE.txt and included MOZC-LICENSE.txt.",
       ].join("\n") + "\n"
@@ -1000,6 +1016,11 @@ export async function buildKagiroiPackage({
       verify: { schema: "kagiroi_flick", keys: "SqmAfXiobtXn", expected: "私は学生です" },
       workDir,
     })
+    await deployImpl({
+      userDir: verifyDir,
+      verify: { schema: "kagiroi", keys: "ra-men", expected: "ラーメン" },
+      workDir,
+    })
 
     await createZipFromDir(pkgDir, outputZipPath)
 
@@ -1012,6 +1033,7 @@ export async function buildKagiroiPackage({
         ],
         modifiedFiles: [
           { name: "kagiroi_flick.dict.yaml", filePath: path.join(buildDir, "kagiroi_flick.dict.yaml") },
+          ...KAGIROI_PATCHED_FILES.map(name => ({ name, filePath: path.join(buildDir, name) })),
           { name: "kagiroi.schema.yaml", filePath: path.join(pkgDir, "kagiroi.schema.yaml") },
           { name: "kagiroi_flick.schema.yaml", filePath: path.join(pkgDir, "kagiroi_flick.schema.yaml") },
           { name: "MOZC-LICENSE.txt", filePath: path.join(pkgDir, "MOZC-LICENSE.txt") },
