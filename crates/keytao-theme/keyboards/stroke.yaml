@@ -1,0 +1,40 @@
+version: 2
+
+meta:
+  id: "keytao.stroke"
+  name: "笔画"
+  author: "KeyTao"
+  description: "五笔画九宫格布局，支持横竖撇点捺折与分词，切英文使用标准 26 键"
+  recommendedSchemas:
+    - "stroke"
+
+inheritsDefaultLayers: true
+numberRow: hidden
+
+rows:
+  - [
+      { label: "123", accessibilityLabel: "数字", weight: 0.70, action: { type: keyboardMode, value: numbers }, longPress: { type: nextInputMethod } },
+      { label: "一", accessibilityLabel: "横", value: "h", rimeValue: "h", weight: 1.0, slots: { bottomCenter: "横" }, longPress: { type: directInput, value: "1" } },
+      { label: "丨", accessibilityLabel: "竖", value: "s", rimeValue: "s", weight: 1.0, slots: { bottomCenter: "竖" }, longPress: { type: directInput, value: "2" } },
+      { label: "丿", accessibilityLabel: "撇", value: "p", rimeValue: "p", weight: 1.0, slots: { bottomCenter: "撇" }, longPress: { type: directInput, value: "3" } },
+      { label: "⌫", accessibilityLabel: "删除", weight: 0.72, action: { type: backspace } }
+    ]
+  - [
+      { label: "符", accessibilityLabel: "符号", weight: 0.70, action: { type: keyboardMode, value: "symbols:last" } },
+      { label: "丶", accessibilityLabel: "点捺", value: "n", rimeValue: "n", weight: 1.0, slots: { bottomCenter: "点捺" }, longPress: { type: directInput, value: "4" } },
+      { label: "乛", accessibilityLabel: "折", value: "z", rimeValue: "z", weight: 1.0, slots: { bottomCenter: "折" }, longPress: { type: directInput, value: "5" } },
+      { label: "分词", accessibilityLabel: "分词", value: "'", rimeValue: "'", weight: 1.0 },
+      { label: "重输", accessibilityLabel: "重输", weight: 0.72, action: { type: reset } }
+    ]
+  - [
+      { label: "☺", accessibilityLabel: "表情", weight: 0.70, action: { type: keyboardMode, value: "emoji:last" } },
+      { label: "，", accessibilityLabel: "逗号", value: "，", asciiLabel: ",", asciiValue: ",", weight: 1.0, longPress: { type: directInput, value: "、" }, alternates: [ { label: "、", action: { type: directInput, value: "、" } }, { label: "；", action: { type: directInput, value: "；" } }, { label: "：", action: { type: directInput, value: "：" } } ] },
+      { label: "。", accessibilityLabel: "句号", value: "。", asciiLabel: ".", asciiValue: ".", weight: 1.0, longPress: { type: directInput, value: "…" }, alternates: [ { label: "…", action: { type: directInput, value: "…" } }, { label: "~", action: { type: directInput, value: "~" } } ] },
+      { label: "？", accessibilityLabel: "问号", value: "？", asciiLabel: "?", asciiValue: "?", weight: 1.0 },
+      { label: "！", accessibilityLabel: "感叹号", value: "！", asciiLabel: "!", asciiValue: "!", weight: 0.72 }
+    ]
+  - [
+      { label: "中/英", accessibilityLabel: "切换中英文", weight: 0.70, action: { type: mode, value: toggle } },
+      { label: "空格", accessibilityLabel: "空格", weight: 3.0, action: { type: space }, swipeDown: { type: reset } },
+      { label: "↵", accessibilityLabel: "换行", weight: 0.72, action: { type: enter }, alternates: [ { label: "↵", action: { type: enter } }, { label: "悬浮", action: { type: floating } } ] }
+    ]
