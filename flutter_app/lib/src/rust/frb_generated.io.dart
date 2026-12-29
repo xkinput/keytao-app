@@ -362,6 +362,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   KeyboardSummaryDto dco_decode_keyboard_summary_dto(dynamic raw);
 
   @protected
+  KeyboardVariantSummaryDto dco_decode_keyboard_variant_summary_dto(
+    dynamic raw,
+  );
+
+  @protected
   LibjdStatusDto dco_decode_libjd_status_dto(dynamic raw);
 
   @protected
@@ -402,6 +407,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<KeyboardSummaryDto> dco_decode_list_keyboard_summary_dto(dynamic raw);
+
+  @protected
+  List<KeyboardVariantSummaryDto> dco_decode_list_keyboard_variant_summary_dto(
+    dynamic raw,
+  );
 
   @protected
   List<LocalImportGroupDto> dco_decode_list_local_import_group_dto(dynamic raw);
@@ -1268,6 +1278,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  KeyboardVariantSummaryDto sse_decode_keyboard_variant_summary_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   LibjdStatusDto sse_decode_libjd_status_dto(SseDeserializer deserializer);
 
   @protected
@@ -1320,6 +1335,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<KeyboardSummaryDto> sse_decode_list_keyboard_summary_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<KeyboardVariantSummaryDto> sse_decode_list_keyboard_variant_summary_dto(
     SseDeserializer deserializer,
   );
 
@@ -2428,6 +2448,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_keyboard_variant_summary_dto(
+    KeyboardVariantSummaryDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_libjd_status_dto(
     LibjdStatusDto self,
     SseSerializer serializer,
@@ -2493,6 +2519,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_keyboard_summary_dto(
     List<KeyboardSummaryDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_keyboard_variant_summary_dto(
+    List<KeyboardVariantSummaryDto> self,
     SseSerializer serializer,
   );
 

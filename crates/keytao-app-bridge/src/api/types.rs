@@ -710,6 +710,18 @@ mod tests {
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct KeyboardVariantSummaryDto {
+    pub id: String,
+    pub name: String,
+    pub current: bool,
+    pub has_mnemonics: bool,
+    pub recommended_schemas: Vec<String>,
+    pub preview_layout_json: String,
+}
+
+#[flutter_rust_bridge::frb]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct KeyboardSummaryDto {
     pub id: String,
     pub name: String,
@@ -719,6 +731,9 @@ pub struct KeyboardSummaryDto {
     pub has_mnemonics: bool,
     pub recommended_schemas: Vec<String>,
     pub preview_layout_json: String,
+    #[serde(default)]
+    #[frb(default = "const []")]
+    pub variants: Vec<KeyboardVariantSummaryDto>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

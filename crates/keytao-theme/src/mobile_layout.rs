@@ -62,6 +62,10 @@ pub struct MobileKeySlots {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_right: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub center_left: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub center_right: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_sub: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bottom_left: Option<String>,
@@ -127,6 +131,8 @@ pub struct MobileKeyboardMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -138,7 +144,13 @@ pub struct MobileKeyboardMeta {
 #[serde(rename_all = "camelCase", default)]
 pub struct MobileLayout {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant_id: Option<String>,
     pub name: String,
+    #[serde(default)]
+    pub built_in: bool,
+    #[serde(default)]
+    pub adaptive_height: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -201,6 +213,8 @@ pub struct MobileFloatingProfile {
 #[serde(rename_all = "camelCase")]
 pub struct MobileKey {
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accessibility_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<MobileKeyIcon>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -321,7 +335,10 @@ impl Default for MobileLayout {
     fn default() -> Self {
         Self {
             id: DEFAULT_KEYBOARD_ID.into(),
+            variant_id: None,
             name: DEFAULT_KEYBOARD_NAME.into(),
+            built_in: false,
+            adaptive_height: false,
             author: None,
             description: None,
             recommended_schemas: Vec::new(),
@@ -439,7 +456,11 @@ pub fn mobile_layout_preview_json(layout: &MobileLayout) -> Result<String, serde
     #[serde(rename_all = "camelCase")]
     struct PreviewLayout<'a> {
         id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        variant_id: Option<&'a str>,
         name: &'a str,
+        built_in: bool,
+        adaptive_height: bool,
         has_mnemonics: bool,
         number_row: MobileNumberRowMode,
         #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -458,7 +479,10 @@ pub fn mobile_layout_preview_json(layout: &MobileLayout) -> Result<String, serde
     }
     serde_json::to_string(&PreviewLayout {
         id: &layout.id,
+        variant_id: layout.variant_id.as_deref(),
         name: &layout.name,
+        built_in: layout.built_in,
+        adaptive_height: layout.adaptive_height,
         has_mnemonics: layout.has_mnemonics,
         number_row: layout.number_row,
         key_groups: &layout.key_groups,
@@ -713,7 +737,9 @@ pub(crate) struct PartialMobileLayout {
     version: Option<u32>,
     meta: Option<MobileKeyboardMeta>,
     keyboard_id: Option<String>,
+    keyboard_variant: Option<String>,
     keyboard_name: Option<String>,
+    adaptive_height: Option<bool>,
     inherits_default_layers: Option<bool>,
     number_row: Option<MobileNumberRowMode>,
     key_groups: Option<BTreeMap<String, MobileKeyGroup>>,
@@ -804,7 +830,9 @@ impl PartialMobileLayout {
         self.version.is_some()
             || self.meta.is_some()
             || self.keyboard_id.is_some()
+            || self.keyboard_variant.is_some()
             || self.keyboard_name.is_some()
+            || self.adaptive_height.is_some()
             || self.inherits_default_layers.is_some()
             || self.number_row.is_some()
             || self
@@ -860,9 +888,13 @@ impl MobileLayout {
         if let Some(id) = partial.keyboard_id.filter(|s| !s.trim().is_empty()) {
             self.id = id;
         }
+        if let Some(variant) = partial.keyboard_variant.filter(|s| !s.trim().is_empty()) {
+            self.variant_id = Some(variant);
+        }
         if let Some(name) = partial.keyboard_name.filter(|s| !s.trim().is_empty()) {
             self.name = name;
         }
+        assign(&mut self.adaptive_height, partial.adaptive_height);
         assign(&mut self.number_row, partial.number_row);
         if let Some(groups) = partial.key_groups {
             self.key_groups.extend(groups);

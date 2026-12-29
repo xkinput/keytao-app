@@ -10495,11 +10495,34 @@ impl SseDecode for crate::api::types::KeyboardSummaryDto {
         let mut var_hasMnemonics = <bool>::sse_decode(deserializer);
         let mut var_recommendedSchemas = <Vec<String>>::sse_decode(deserializer);
         let mut var_previewLayoutJson = <String>::sse_decode(deserializer);
+        let mut var_variants =
+            <Vec<crate::api::types::KeyboardVariantSummaryDto>>::sse_decode(deserializer);
         return crate::api::types::KeyboardSummaryDto {
             id: var_id,
             name: var_name,
             description: var_description,
             built_in: var_builtIn,
+            current: var_current,
+            has_mnemonics: var_hasMnemonics,
+            recommended_schemas: var_recommendedSchemas,
+            preview_layout_json: var_previewLayoutJson,
+            variants: var_variants,
+        };
+    }
+}
+
+impl SseDecode for crate::api::types::KeyboardVariantSummaryDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_id = <String>::sse_decode(deserializer);
+        let mut var_name = <String>::sse_decode(deserializer);
+        let mut var_current = <bool>::sse_decode(deserializer);
+        let mut var_hasMnemonics = <bool>::sse_decode(deserializer);
+        let mut var_recommendedSchemas = <Vec<String>>::sse_decode(deserializer);
+        let mut var_previewLayoutJson = <String>::sse_decode(deserializer);
+        return crate::api::types::KeyboardVariantSummaryDto {
+            id: var_id,
+            name: var_name,
             current: var_current,
             has_mnemonics: var_hasMnemonics,
             recommended_schemas: var_recommendedSchemas,
@@ -10675,6 +10698,20 @@ impl SseDecode for Vec<crate::api::types::KeyboardSummaryDto> {
         let mut ans_ = Vec::with_capacity(len_ as usize);
         for idx_ in 0..len_ {
             ans_.push(<crate::api::types::KeyboardSummaryDto>::sse_decode(
+                deserializer,
+            ));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::types::KeyboardVariantSummaryDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::types::KeyboardVariantSummaryDto>::sse_decode(
                 deserializer,
             ));
         }
@@ -14447,6 +14484,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::KeyboardSummaryDto {
             self.has_mnemonics.into_into_dart().into_dart(),
             self.recommended_schemas.into_into_dart().into_dart(),
             self.preview_layout_json.into_into_dart().into_dart(),
+            self.variants.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -14459,6 +14497,31 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::types::KeyboardSummaryDto>
     for crate::api::types::KeyboardSummaryDto
 {
     fn into_into_dart(self) -> crate::api::types::KeyboardSummaryDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::KeyboardVariantSummaryDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.id.into_into_dart().into_dart(),
+            self.name.into_into_dart().into_dart(),
+            self.current.into_into_dart().into_dart(),
+            self.has_mnemonics.into_into_dart().into_dart(),
+            self.recommended_schemas.into_into_dart().into_dart(),
+            self.preview_layout_json.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::KeyboardVariantSummaryDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::KeyboardVariantSummaryDto>
+    for crate::api::types::KeyboardVariantSummaryDto
+{
+    fn into_into_dart(self) -> crate::api::types::KeyboardVariantSummaryDto {
         self
     }
 }
@@ -16674,6 +16737,19 @@ impl SseEncode for crate::api::types::KeyboardSummaryDto {
         <bool>::sse_encode(self.has_mnemonics, serializer);
         <Vec<String>>::sse_encode(self.recommended_schemas, serializer);
         <String>::sse_encode(self.preview_layout_json, serializer);
+        <Vec<crate::api::types::KeyboardVariantSummaryDto>>::sse_encode(self.variants, serializer);
+    }
+}
+
+impl SseEncode for crate::api::types::KeyboardVariantSummaryDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.id, serializer);
+        <String>::sse_encode(self.name, serializer);
+        <bool>::sse_encode(self.current, serializer);
+        <bool>::sse_encode(self.has_mnemonics, serializer);
+        <Vec<String>>::sse_encode(self.recommended_schemas, serializer);
+        <String>::sse_encode(self.preview_layout_json, serializer);
     }
 }
 
@@ -16795,6 +16871,16 @@ impl SseEncode for Vec<crate::api::types::KeyboardSummaryDto> {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <crate::api::types::KeyboardSummaryDto>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::types::KeyboardVariantSummaryDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::types::KeyboardVariantSummaryDto>::sse_encode(item, serializer);
         }
     }
 }

@@ -52,6 +52,17 @@ fn lock_store() -> MutexGuard<'static, ()> {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct KeyboardVariantSummary {
+    pub id: String,
+    pub name: String,
+    pub current: bool,
+    pub has_mnemonics: bool,
+    pub recommended_schemas: Vec<String>,
+    pub preview_layout_json: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct KeyboardSummary {
     pub id: String,
     pub name: String,
@@ -61,6 +72,8 @@ pub struct KeyboardSummary {
     pub has_mnemonics: bool,
     pub recommended_schemas: Vec<String>,
     pub preview_layout_json: String,
+    #[serde(default)]
+    pub variants: Vec<KeyboardVariantSummary>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -281,6 +294,7 @@ fn to_summary(item: &StoredKeyboard, current_id: &str) -> Result<KeyboardSummary
         has_mnemonics: item.layout.has_mnemonics,
         recommended_schemas: item.layout.recommended_schemas.clone(),
         preview_layout_json,
+        variants: Vec::new(),
     })
 }
 

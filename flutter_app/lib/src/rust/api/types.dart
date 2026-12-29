@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`
 
 class AccountBadgeDto {
   final String key;
@@ -1202,6 +1202,7 @@ class KeyboardSummaryDto {
   final bool hasMnemonics;
   final List<String> recommendedSchemas;
   final String previewLayoutJson;
+  final List<KeyboardVariantSummaryDto> variants;
 
   const KeyboardSummaryDto({
     required this.id,
@@ -1212,6 +1213,7 @@ class KeyboardSummaryDto {
     required this.hasMnemonics,
     required this.recommendedSchemas,
     required this.previewLayoutJson,
+    this.variants = const [],
   });
 
   @override
@@ -1223,7 +1225,8 @@ class KeyboardSummaryDto {
       current.hashCode ^
       hasMnemonics.hashCode ^
       recommendedSchemas.hashCode ^
-      previewLayoutJson.hashCode;
+      previewLayoutJson.hashCode ^
+      variants.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1234,6 +1237,46 @@ class KeyboardSummaryDto {
           name == other.name &&
           description == other.description &&
           builtIn == other.builtIn &&
+          current == other.current &&
+          hasMnemonics == other.hasMnemonics &&
+          recommendedSchemas == other.recommendedSchemas &&
+          previewLayoutJson == other.previewLayoutJson &&
+          variants == other.variants;
+}
+
+class KeyboardVariantSummaryDto {
+  final String id;
+  final String name;
+  final bool current;
+  final bool hasMnemonics;
+  final List<String> recommendedSchemas;
+  final String previewLayoutJson;
+
+  const KeyboardVariantSummaryDto({
+    required this.id,
+    required this.name,
+    required this.current,
+    required this.hasMnemonics,
+    required this.recommendedSchemas,
+    required this.previewLayoutJson,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      name.hashCode ^
+      current.hashCode ^
+      hasMnemonics.hashCode ^
+      recommendedSchemas.hashCode ^
+      previewLayoutJson.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is KeyboardVariantSummaryDto &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          name == other.name &&
           current == other.current &&
           hasMnemonics == other.hasMnemonics &&
           recommendedSchemas == other.recommendedSchemas &&

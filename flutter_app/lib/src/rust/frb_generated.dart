@@ -10379,8 +10379,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   KeyboardSummaryDto dco_decode_keyboard_summary_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 8)
-      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
+    if (arr.length != 9)
+      throw Exception('unexpected arr length: expect 9 but see ${arr.length}');
     return KeyboardSummaryDto(
       id: dco_decode_String(arr[0]),
       name: dco_decode_String(arr[1]),
@@ -10390,6 +10390,25 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       hasMnemonics: dco_decode_bool(arr[5]),
       recommendedSchemas: dco_decode_list_String(arr[6]),
       previewLayoutJson: dco_decode_String(arr[7]),
+      variants: dco_decode_list_keyboard_variant_summary_dto(arr[8]),
+    );
+  }
+
+  @protected
+  KeyboardVariantSummaryDto dco_decode_keyboard_variant_summary_dto(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 6)
+      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
+    return KeyboardVariantSummaryDto(
+      id: dco_decode_String(arr[0]),
+      name: dco_decode_String(arr[1]),
+      current: dco_decode_bool(arr[2]),
+      hasMnemonics: dco_decode_bool(arr[3]),
+      recommendedSchemas: dco_decode_list_String(arr[4]),
+      previewLayoutJson: dco_decode_String(arr[5]),
     );
   }
 
@@ -10499,6 +10518,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   List<KeyboardSummaryDto> dco_decode_list_keyboard_summary_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_keyboard_summary_dto).toList();
+  }
+
+  @protected
+  List<KeyboardVariantSummaryDto> dco_decode_list_keyboard_variant_summary_dto(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>)
+        .map(dco_decode_keyboard_variant_summary_dto)
+        .toList();
   }
 
   @protected
@@ -13156,11 +13185,36 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_hasMnemonics = sse_decode_bool(deserializer);
     var var_recommendedSchemas = sse_decode_list_String(deserializer);
     var var_previewLayoutJson = sse_decode_String(deserializer);
+    var var_variants = sse_decode_list_keyboard_variant_summary_dto(
+      deserializer,
+    );
     return KeyboardSummaryDto(
       id: var_id,
       name: var_name,
       description: var_description,
       builtIn: var_builtIn,
+      current: var_current,
+      hasMnemonics: var_hasMnemonics,
+      recommendedSchemas: var_recommendedSchemas,
+      previewLayoutJson: var_previewLayoutJson,
+      variants: var_variants,
+    );
+  }
+
+  @protected
+  KeyboardVariantSummaryDto sse_decode_keyboard_variant_summary_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_id = sse_decode_String(deserializer);
+    var var_name = sse_decode_String(deserializer);
+    var var_current = sse_decode_bool(deserializer);
+    var var_hasMnemonics = sse_decode_bool(deserializer);
+    var var_recommendedSchemas = sse_decode_list_String(deserializer);
+    var var_previewLayoutJson = sse_decode_String(deserializer);
+    return KeyboardVariantSummaryDto(
+      id: var_id,
+      name: var_name,
       current: var_current,
       hasMnemonics: var_hasMnemonics,
       recommendedSchemas: var_recommendedSchemas,
@@ -13338,6 +13392,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var ans_ = <KeyboardSummaryDto>[];
     for (var idx_ = 0; idx_ < len_; ++idx_) {
       ans_.add(sse_decode_keyboard_summary_dto(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
+  List<KeyboardVariantSummaryDto> sse_decode_list_keyboard_variant_summary_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <KeyboardVariantSummaryDto>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_keyboard_variant_summary_dto(deserializer));
     }
     return ans_;
   }
@@ -16282,6 +16350,21 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self.hasMnemonics, serializer);
     sse_encode_list_String(self.recommendedSchemas, serializer);
     sse_encode_String(self.previewLayoutJson, serializer);
+    sse_encode_list_keyboard_variant_summary_dto(self.variants, serializer);
+  }
+
+  @protected
+  void sse_encode_keyboard_variant_summary_dto(
+    KeyboardVariantSummaryDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.id, serializer);
+    sse_encode_String(self.name, serializer);
+    sse_encode_bool(self.current, serializer);
+    sse_encode_bool(self.hasMnemonics, serializer);
+    sse_encode_list_String(self.recommendedSchemas, serializer);
+    sse_encode_String(self.previewLayoutJson, serializer);
   }
 
   @protected
@@ -16424,6 +16507,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_i_32(self.length, serializer);
     for (final item in self) {
       sse_encode_keyboard_summary_dto(item, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_list_keyboard_variant_summary_dto(
+    List<KeyboardVariantSummaryDto> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_keyboard_variant_summary_dto(item, serializer);
     }
   }
 
