@@ -173,4 +173,57 @@ class KeytaoNativeThemeTest {
         val surface = KeytaoColorMath.compositeOver(darkenRgba(darkPrs, 0.14f), ridgeBarBg)
         assertTrue(KeytaoColorMath.contrastRatio(rescued, surface) >= 4.5)
     }
+
+    @Test
+    fun `clampedCornerRadius caps pill radii to half the shortest edge and rejects negatives`() {
+        assertEquals(20f, clampedCornerRadius(999f, widthPx = 120f, heightPx = 40f), 0.001f)
+        assertEquals(15f, clampedCornerRadius(999f, widthPx = 30f, heightPx = 50f), 0.001f)
+        assertEquals(12f, clampedCornerRadius(12f, widthPx = 120f, heightPx = 40f), 0.001f)
+        assertEquals(0f, clampedCornerRadius(-4f, widthPx = 120f, heightPx = 40f), 0.001f)
+        assertEquals(0f, clampedCornerRadius(12f, widthPx = 0f, heightPx = 40f), 0.001f)
+    }
+
+    @Test
+    fun `functionPanelHeaderBackground uses pageBackground when toolbar background is transparent`() {
+        val transparentToolbar = KeytaoRgba(0, 0, 0, 0)
+        val skyPage = KeytaoRgba(0xB2, 0xDB, 0xFA, 255)
+        assertEquals(skyPage, functionPanelHeaderBackground(transparentToolbar, skyPage))
+
+        val solidToolbar = KeytaoRgba(0xEF, 0xE9, 0xDB, 255)
+        assertEquals(solidToolbar, functionPanelHeaderBackground(solidToolbar, skyPage))
+    }
+
+    @Test
+    fun `liquidGlassHighlightColors avoids dark bottom mud in light mode and harsh top glare in dark mode`() {
+        val light = liquidGlassHighlightColors(isDark = false)
+        assertEquals(2, light.size)
+        assertEquals(0xFFFFFF, light[0] and 0xFFFFFF)
+        assertTrue((light[0] ushr 24) in 0x20..0x40)
+        assertEquals(0, light[1] ushr 24)
+
+        val dark = liquidGlassHighlightColors(isDark = true)
+        assertEquals(2, dark.size)
+        assertEquals(0xFFFFFF, dark[0] and 0xFFFFFF)
+        assertTrue((dark[0] ushr 24) in 0x10..0x24)
+        assertEquals(0, dark[1] ushr 24)
+    }
+
+    @Test
+    fun `fallbackBubbleFillColor makes translucent pressedBackground opaque over backdrop`() {
+        val liquidPressed = KeytaoRgba(164, 194, 246, 212)
+        val backdrop = KeytaoRgba(236, 241, 251, 255)
+        val resolved = fallbackBubbleFillColor(liquidPressed, backdrop)
+        assertEquals(255, resolved.alpha)
+        assertEquals(KeytaoColorMath.compositeOver(liquidPressed, backdrop), resolved)
+
+        val opaquePressed = KeytaoRgba(0xC2, 0x48, 0x15, 255)
+        assertEquals(opaquePressed, fallbackBubbleFillColor(opaquePressed, backdrop))
+    }
+
+    @Test
+    fun `shouldDrawCandidateSeparator suppresses trailing divider when next item is clipped off-screen`() {
+        assertTrue(shouldDrawCandidateSeparator(nextLeft = 320f, viewportRight = 400f, minVisibleWidth = 6f))
+        assertFalse(shouldDrawCandidateSeparator(nextLeft = 396f, viewportRight = 400f, minVisibleWidth = 6f))
+        assertFalse(shouldDrawCandidateSeparator(nextLeft = 404f, viewportRight = 400f, minVisibleWidth = 6f))
+    }
 }

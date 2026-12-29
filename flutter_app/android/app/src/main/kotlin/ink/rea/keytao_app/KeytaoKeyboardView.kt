@@ -711,10 +711,15 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val keyGlassHighlight = LinearGradient(
+    private val keyGlassHighlightLight = LinearGradient(
         0f, 0f, 0f, 1f,
-        intArrayOf(0x4dffffff, 0x00ffffff, 0x18000000),
-        floatArrayOf(0f, 0.52f, 1f), Shader.TileMode.CLAMP,
+        liquidGlassHighlightColors(isDark = false),
+        floatArrayOf(0f, 0.52f), Shader.TileMode.CLAMP,
+    )
+    private val keyGlassHighlightDark = LinearGradient(
+        0f, 0f, 0f, 1f,
+        liquidGlassHighlightColors(isDark = true),
+        floatArrayOf(0f, 0.52f), Shader.TileMode.CLAMP,
     )
     private val keyHighlightMatrix = Matrix()
     private var backgroundImageSignature: String? = null
@@ -3017,10 +3022,15 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val barHeight = dp(config.candidateBarHeightDp)
         val content = candidateBarContent()
         paint.style = Paint.Style.FILL
-        paint.color = if (content in setOf(CandidateBarContent.TOOLBAR, CandidateBarContent.FUNCTION_PANEL, CandidateBarContent.CLIPBOARD_SUGGESTION)) {
-            theme.toolbar.themeColor("background").toArgb()
-        } else {
-            theme.candidateBar.themeColor("background").toArgb()
+        paint.color = when (content) {
+            CandidateBarContent.FUNCTION_PANEL -> functionPanelHeaderBackground(
+                theme.toolbar.themeColor("background").toRgba(),
+                theme.keyboard.themeColor("pageBackground").toRgba(),
+            ).toArgb()
+            CandidateBarContent.TOOLBAR, CandidateBarContent.CLIPBOARD_SUGGESTION -> {
+                theme.toolbar.themeColor("background").toArgb()
+            }
+            else -> theme.candidateBar.themeColor("background").toArgb()
         }
         canvas.drawRect(0f, 0f, width.toFloat(), barHeight, paint)
         val gap = dp(panelGapDp)
@@ -3094,6 +3104,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             candidateViewport.bottom,
         )
         val separator = theme.candidateSeparatorColor
+        val visibleRight = (candidateViewport.right - aiBadgeReserve).coerceAtLeast(candidateViewport.left)
         var plainEnd = Float.NaN
         for (item in items) {
             val layout = candidateRects.firstOrNull { it.pageIndex == item.index } ?: continue
@@ -3102,7 +3113,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             val rect = layout.drawingRect
             // A line in the middle of the gap, but not beside a candidate that is filled.
             val plain = !item.selected && !pressed
-            if (separator != null && plain && !plainEnd.isNaN()) {
+            if (separator != null && plain && !plainEnd.isNaN() &&
+                shouldDrawCandidateSeparator(rect.left, visibleRight, dp(6f))
+            ) {
                 paint.style = Paint.Style.FILL
                 paint.color = separator.toArgb()
                 val x = (plainEnd + rect.left) / 2f
@@ -3228,7 +3241,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun drawBackspaceDeletionPreview(canvas: Canvas) {
         val deleted = backspacePreviewText?.takeIf(String::isNotEmpty) ?: return
         val rect = backspacePreviewRect ?: return
-        drawSurfaceShadow(canvas, rect, backspacePreviewPressed)
+        drawSurfaceShadow(canvas, rect, backspacePreviewPressed, candidateCornerRadiusDp())
         paint.style = Paint.Style.FILL
         paint.color = if (backspacePreviewPressed) {
             theme.candidateSelectedBackground.toArgb()
@@ -3303,13 +3316,14 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val top = dp(config.candidateBarHeightDp)
         val bottom = keyboardBottom()
         val visibleRect = RectF(0f, top, width.toFloat(), bottom)
+        val fillRect = RectF(0f, top, width.toFloat(), height.toFloat())
         val items = expandedCandidateItems()
 
         drawContentLayer(canvas, top) {
             paint.style = Paint.Style.FILL
             paint.color = if (functionPanelActive) theme.keyboard.themeColor("pageBackground").toArgb()
                 else theme.candidateBar.themeColor("expandedBackground").toArgb()
-            canvas.drawRect(visibleRect, paint)
+            canvas.drawRect(fillRect, paint)
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = max(1f, dp(1f))
             paint.color = theme.panelBorder.toArgb()
@@ -4471,8 +4485,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             }
         }
         val selected = item.selected || pressed
-        val radius = dp(candidateCornerRadiusDp())
-        if (item.command != null || selected) drawSurfaceShadow(canvas, rect, pressed)
+        val cornerRadiusDp = candidateCornerRadiusDp()
+        val radius = clampedCornerRadius(dp(cornerRadiusDp), rect.width(), rect.height())
+        if (item.command != null || selected) drawSurfaceShadow(canvas, rect, pressed, cornerRadiusDp)
         paint.style = Paint.Style.FILL
         paint.color = (if (selected) theme.candidateSelectedBackground else theme.candidateBackground).toArgb()
         val gradient = theme.candidateSelectedGradient.takeIf { selected }
@@ -5089,7 +5104,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             val fill = segmentedActiveSurfaceRgba(trackBg)
             val radius = dp(7.5f)
             if (item.selected && !theme.isDark) {
-                drawSurfaceShadow(canvas, rect, pressed = false)
+                drawSurfaceShadow(canvas, rect, pressed = false, cornerRadiusDp = 7.5f)
             }
             paint.style = Paint.Style.FILL
             paint.color = fill.toArgb()
@@ -5952,7 +5967,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         active: Boolean = false,
         selected: Boolean = false,
     ) {
-        drawSurfaceShadow(canvas, rect, pressed)
+        val cornerRadiusDp = theme.toolbar.getDouble("buttonCornerRadius").toFloat()
+        drawSurfaceShadow(canvas, rect, pressed, cornerRadiusDp)
         val accented = active || selected || pressed
         val baseColor = when {
             pressed -> darkenToolbarColor(theme.toolbar.themeColor("pressedBackground").toArgb(), 0.14f)
@@ -5960,7 +5976,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             active -> theme.toolbar.themeColor("activeBackground").toArgb()
             else -> theme.toolbar.themeColor("buttonBackground").toArgb()
         }
-        val radius = dp(theme.toolbar.getDouble("buttonCornerRadius").toFloat())
+        val radius = clampedCornerRadius(dp(cornerRadiusDp), rect.width(), rect.height())
         paint.style = Paint.Style.FILL
         paint.color = baseColor
         canvas.drawRoundRect(rect, radius, radius, paint)
@@ -6965,7 +6981,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         slot: KeytaoPressSlots.Slot? = null,
     ) {
         val swap = slot?.swapFill ?: (pressProgress > 0f)
-        val radius = dp(style.cornerRadius)
+        val radius = clampedCornerRadius(dp(style.cornerRadius), rect.width(), rect.height())
         if (fx != null && slot != null) {
             drawShadowLayers(canvas, rect, radius, keyShadowLayers(style, if (swap) 1f else 0f, fx, slot))
             if (slot.body == KeytaoPressBody.GLOW && Build.VERSION.SDK_INT < 28) fx.drawHalo(canvas, rect, radius, slot)
@@ -6985,7 +7001,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         if (theme.hasLiquidMaterial && rect.height() > 0f && (slot == null || (!swap && tint == null))) {
             keyHighlightMatrix.setScale(rect.width(), rect.height())
             keyHighlightMatrix.postTranslate(rect.left, rect.top)
-            drawKeyShader(canvas, rect, radius, keyGlassHighlight, keyHighlightMatrix)
+            val glassShader = if (theme.isDark) keyGlassHighlightDark else keyGlassHighlightLight
+            drawKeyShader(canvas, rect, radius, glassShader, keyHighlightMatrix)
         }
         if (fx != null && slot?.body == KeytaoPressBody.RIPPLE) {
             val rippleRadius = slot.rippleRadius(rect)
@@ -7309,10 +7326,14 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val top = (keyTop - bubbleHeight - dp(look?.gap ?: -keyPreviewKeyOverlapDp)).coerceAtLeast(margin)
         val bubble = RectF(left, top, left + bubbleWidth, top + bubbleHeight)
         if (look == null) {
+            val bubbleRadius = clampedCornerRadius(dp(style.cornerRadius), bubble.width(), bubble.height())
             drawKeyShadow(canvas, bubble, style, pressAmount = 1f)
             paint.style = Paint.Style.FILL
-            paint.color = style.pressedBackground.toArgb()
-            canvas.drawRoundRect(bubble, dp(style.cornerRadius), dp(style.cornerRadius), paint)
+            paint.color = fallbackBubbleFillColor(
+                style.pressedBackground.toRgba(),
+                effectiveKeyboardBackgroundRgba(),
+            ).toArgb()
+            canvas.drawRoundRect(bubble, bubbleRadius, bubbleRadius, paint)
             drawKeyOutline(canvas, bubble, style)
         } else {
             drawBubbleSurface(canvas, bubble, look)
@@ -10739,12 +10760,19 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         style: KeytaoKeyStyle,
         pressAmount: Float,
         sinkAmount: Float = 0f,
+        cornerRadiusDp: Float = style.cornerRadius,
     ) {
-        drawShadowLayers(canvas, rect, dp(style.cornerRadius), keyShadowLayers(style, pressAmount, sinkAmount))
+        val radius = clampedCornerRadius(dp(cornerRadiusDp), rect.width(), rect.height())
+        drawShadowLayers(canvas, rect, radius, keyShadowLayers(style, pressAmount, sinkAmount))
     }
 
-    private fun drawSurfaceShadow(canvas: Canvas, rect: RectF, pressed: Boolean = false) {
-        drawKeyShadow(canvas, rect, theme.key, pressAmount = if (pressed) 1f else 0f, sinkAmount = 0f)
+    private fun drawSurfaceShadow(
+        canvas: Canvas,
+        rect: RectF,
+        pressed: Boolean = false,
+        cornerRadiusDp: Float = theme.key.cornerRadius,
+    ) {
+        drawKeyShadow(canvas, rect, theme.key, pressAmount = if (pressed) 1f else 0f, sinkAmount = 0f, cornerRadiusDp = cornerRadiusDp)
     }
 
     private fun drawKeyOutline(canvas: Canvas, rect: RectF, style: KeytaoKeyStyle, scratch: RectF? = null) {
@@ -10754,7 +10782,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = borderWidth
         paint.color = style.borderColor.toArgb()
-        val radius = dp(style.cornerRadius)
+        val radius = clampedCornerRadius(dp(style.cornerRadius), outline.width(), outline.height())
         canvas.drawRoundRect(outline, radius, radius, paint)
     }
 
