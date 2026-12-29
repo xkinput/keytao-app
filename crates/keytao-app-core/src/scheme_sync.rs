@@ -27,6 +27,10 @@ struct SchemeProfile {
 #[path = "scheme_sync_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "scheme_sync_devices_tests.rs"]
+mod devices_tests;
+
 pub fn export_profile(core: &Core) -> Result<Value, CoreError> {
     let state = core.state();
     export_profile_from_state(core, &state)
@@ -453,6 +457,13 @@ fn sanitize_settings(input: &Value) -> Value {
             settings["phrases"] = input[group]["phrases"].clone();
         }
         if group == "android" {
+            if settings
+                .get("keyboard_height_scale")
+                .and_then(Value::as_f64)
+                .is_some_and(|v| v.fract() != 0.0 || (v as i64) % 5 != 0)
+            {
+                settings["keyboard_height_scale"] = json!(100);
+            }
             for key in [
                 "clipboard_history_enabled",
                 "clipboard_suggestion_enabled",
@@ -589,18 +600,19 @@ fn update_base_with_offer_in_state(
     next: &mut crate::AppState,
     offer: &Value,
 ) {
-    match export_raw_local_profile_from_state(core, next) {
-        Ok(raw_local) => {
-            next.last_local_profile = Some(profile_parts::update_base_with_offer(
+    if before.last_local_profile.is_none() {
+        next.last_local_profile = None;
+        return;
+    }
+    next.last_local_profile = export_raw_local_profile_from_state(core, next)
+        .ok()
+        .and_then(|raw_local| {
+            profile_parts::update_base_with_offer(
                 before.last_local_profile.as_ref(),
                 &raw_local,
                 offer,
-            ));
-        }
-        Err(_) => {
-            next.last_local_profile = None;
-        }
-    }
+            )
+        });
 }
 
 fn sync_state_from(state: &crate::AppState) -> Value {
@@ -840,6 +852,11 @@ pub async fn apply_profile_at(
     let raw_offer = profile
         .as_object_mut()
         .and_then(|map| map.remove("_offer"));
+    let packages_only = profile
+        .as_object_mut()
+        .and_then(|map| map.remove("_packages_only"))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
     let full_profile = checked_profile(profile)?;
     let applied_cloud_profile = serde_json::to_value(&full_profile)?;
     let offer = match raw_offer {
@@ -847,36 +864,34 @@ pub async fn apply_profile_at(
         _ => full_profile.clone(),
     };
     let offer_value = serde_json::to_value(&offer)?;
-    let mut was_dirty = false;
-    let (after_settings, settings_delta) = core.update_state_with_revision_delta(|state| {
-        was_dirty = state.scheme_profile_dirty;
-        state.scheme_sync_settings =
-            profile_parts::overlay_offer_settings(&state.scheme_sync_settings, &offer_value);
-    })?;
-    let account = after_settings.authenticated_account_id();
-    let mut expected_revision = match base_revision {
-        Some(base) => base.wrapping_add(settings_delta),
-        None => after_settings.scheme_profile_revision.get(),
-    };
+    let initial = core.state();
+    let account = initial.authenticated_account_id();
+    let was_dirty = initial.scheme_profile_dirty;
+    let mut expected_revision =
+        base_revision.unwrap_or_else(|| initial.scheme_profile_revision.get());
     let mut skipped = Vec::new();
     let mut cloud_packages = None;
-    for package in &offer.packages {
-        let current = core.state();
-        if current.authenticated_account_id() != account {
-            break;
-        }
-        if current.installed_packages.contains_key(&package.scheme_key) {
-            continue;
-        }
-        if package.source.starts_with("cloud:") || package.source.starts_with("cloud-sha256:") {
-            if cloud_packages.is_none() {
-                cloud_packages = Some(crate::cloud_packages::list_at(core, api_base).await?);
+    let mut pkg_err = None;
+    if account.is_some() {
+        for package in &offer.packages {
+            let current = core.state();
+            if current.authenticated_account_id() != account {
+                break;
             }
-            let cloud = cloud_packages
-                .as_ref()
-                .unwrap()
-                .iter()
-                .find(|cloud| {
+            if current.installed_packages.contains_key(&package.scheme_key) {
+                continue;
+            }
+            if package.source.starts_with("cloud:") || package.source.starts_with("cloud-sha256:") {
+                if cloud_packages.is_none() {
+                    match crate::cloud_packages::list_at(core, api_base).await {
+                        Ok(list) => cloud_packages = Some(list),
+                        Err(err) => {
+                            pkg_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+                let Some(cloud) = cloud_packages.as_ref().unwrap().iter().find(|cloud| {
                     cloud.scheme_key == package.scheme_key
                         && (package
                             .source
@@ -886,21 +901,80 @@ pub async fn apply_profile_at(
                                 .source
                                 .strip_prefix("cloud-sha256:")
                                 .is_some_and(|sha| cloud.sha256.eq_ignore_ascii_case(sha)))
-                })
-                .ok_or_else(|| CoreError::Other("云端方案来源不匹配，请先上传方案包".into()))?;
-            let delta =
-                crate::cloud_packages::download_at_tracked(core, &cloud.id, user_root, api_base)
-                    .await?;
-            expected_revision = expected_revision.wrapping_add(delta);
-        } else if crate::scheme::is_local_scheme_key(&package.scheme_key) {
-            tracing::warn!(scheme_key = %package.scheme_key, "Skipping local package that has not been uploaded");
-            skipped.push(package.scheme_key.clone());
-        } else {
-            let delta =
-                crate::packages::download_scheme_package_tracked(core, &package.scheme_key, user_root)
-                    .await?;
-            expected_revision = expected_revision.wrapping_add(delta);
+                }) else {
+                    pkg_err = Some(CoreError::Other(
+                        "云端方案来源不匹配，请先上传方案包".into(),
+                    ));
+                    break;
+                };
+                match crate::cloud_packages::download_at_tracked(
+                    core,
+                    &cloud.id,
+                    user_root,
+                    api_base,
+                )
+                .await
+                {
+                    Ok(delta) => expected_revision = expected_revision.wrapping_add(delta),
+                    Err(err) => {
+                        pkg_err = Some(err);
+                        break;
+                    }
+                }
+            } else if crate::scheme::is_local_scheme_key(&package.scheme_key) {
+                tracing::warn!(scheme_key = %package.scheme_key, "Skipping local package that has not been uploaded");
+                skipped.push(package.scheme_key.clone());
+            } else {
+                match crate::packages::download_scheme_package_tracked(
+                    core,
+                    &package.scheme_key,
+                    user_root,
+                )
+                .await
+                {
+                    Ok(delta) => expected_revision = expected_revision.wrapping_add(delta),
+                    Err(err) => {
+                        pkg_err = Some(err);
+                        break;
+                    }
+                }
+            }
         }
+    }
+    if let Some(err) = pkg_err {
+        if !was_dirty && account.is_some() {
+            let _ = core.update_state(|state| {
+                if state.authenticated_account_id() == account
+                    && state.scheme_profile_revision.get() == expected_revision
+                {
+                    state.scheme_profile_dirty = false;
+                }
+            });
+        }
+        return Err(err);
+    }
+    if packages_only {
+        let mut account_changed = false;
+        let mut concurrent_change = false;
+        let (final_state, _) = core.update_state_with_revision_delta(|state| {
+            if account.is_none() || state.authenticated_account_id() != account {
+                account_changed = true;
+                return;
+            }
+            let rev_matches = state.scheme_profile_revision.get() == expected_revision;
+            concurrent_change = !rev_matches;
+            if !was_dirty && rev_matches {
+                state.scheme_profile_dirty = false;
+            }
+        })?;
+        return Ok(json!({
+            "skipped": skipped,
+            "dirty": final_state.scheme_profile_dirty,
+            "was_dirty": was_dirty,
+            "revision": expected_revision,
+            "concurrent_change": concurrent_change,
+            "account_changed": account_changed,
+        }));
     }
     let mut account_changed = false;
     let mut concurrent_change = false;
@@ -908,8 +982,13 @@ pub async fn apply_profile_at(
         |state| {
             if account.is_none() || state.authenticated_account_id() != account {
                 account_changed = true;
-                return (true, false);
+                return (true, false, false);
             }
+            let first_decision = state.last_cloud_profile.is_none();
+            let rev_matches = state.scheme_profile_revision.get() == expected_revision;
+            concurrent_change = !rev_matches;
+            state.scheme_sync_settings =
+                profile_parts::overlay_offer_settings(&state.scheme_sync_settings, &offer_value);
             if let Some(ts) = cloud_update_at
                 .as_deref()
                 .map(str::trim)
@@ -918,16 +997,15 @@ pub async fn apply_profile_at(
                 state.last_scheme_sync_at = Some(ts.to_owned());
                 state.last_cloud_profile = Some(applied_cloud_profile.clone());
             }
-            let rev_matches = state.scheme_profile_revision.get() == expected_revision;
-            concurrent_change = !rev_matches;
-            if !was_dirty && rev_matches {
-                state.scheme_profile_dirty = false;
-            }
-            (false, rev_matches)
+            (false, rev_matches, first_decision)
         },
-        |before, next, (changed, rev_matches)| {
+        |before, next, (changed, rev_matches, first_decision)| {
             if changed {
                 return;
+            }
+            let became_seen = first_decision && next.last_cloud_profile.is_some();
+            if (!was_dirty || became_seen) && rev_matches {
+                next.scheme_profile_dirty = false;
             }
             if !next.scheme_profile_dirty {
                 refresh_base_at_clean_ack(core, before, next);
@@ -936,8 +1014,12 @@ pub async fn apply_profile_at(
             }
         },
     )?;
+    let active_scheme = (!account_changed)
+        .then_some(offer.active_scheme.as_deref())
+        .flatten()
+        .filter(|key| final_state.installed_packages.contains_key(*key));
     Ok(json!({
-        "active_scheme": offer.active_scheme,
+        "active_scheme": active_scheme,
         "settings": offer.settings,
         "skipped": skipped,
         "dirty": final_state.scheme_profile_dirty,

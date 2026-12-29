@@ -1429,7 +1429,8 @@ async fn profile_sync_moment_phase_matrix_persists_to_disk() {
             }
             Moment::FailedRequest | Moment::FailedWrite => {
                 assert!(result.is_err(), "{label}: expected error, got {result:?}");
-                assert!(disk.scheme_profile_dirty, "{label}");
+                assert!(!disk.scheme_profile_dirty, "{label}: failed apply must leave no dirty trace");
+                assert_eq!(disk.scheme_sync_settings, Value::Null, "{label}: failed apply must leave settings untouched");
                 assert_eq!(disk.last_scheme_sync_at.as_deref(), Some(INITIAL_SYNC_AT), "{label}");
             }
         }
@@ -2176,12 +2177,17 @@ fn profile_base_and_overlay_table() {
     );
     assert_eq!(
         profile_parts::update_base_with_offer(Some(&old_base), &current_local, &offer),
-        prof(
+        Some(prof(
             Some("keytao"),
             json!([kt]),
             json!({"selected_scheme": "keytao", "ime_ui": {"color_scheme": "dark"}}),
-        ),
+        )),
         "only offer parts (color_scheme and emptied hidden_schemes) update; dirty selected_scheme keeps old base"
+    );
+    assert_eq!(
+        profile_parts::update_base_with_offer(None, &current_local, &offer),
+        None,
+        "base None stays None when accepting a partial offer"
     );
 
     // 4. overlay_offer_settings preserves untouched local settings, look, hidden_schemes, and local-only keys.
@@ -2393,4 +2399,103 @@ async fn upload_merge_fetch_offer_apply_partial_and_export_failure_base_none() {
     let disk_after_err = crate::AppState::load(&core.env().data_dir).unwrap();
     assert_eq!(disk_after_err.last_local_profile, None);
     assert_eq!(disk_after_err.last_scheme_sync_at.as_deref(), Some("2026-12-29T10:09:00Z"));
+}
+
+#[test]
+fn update_state_with_post_skips_post_when_account_changes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_dir, core) = fixture();
+    let calls = AtomicUsize::new(0);
+
+    // Control: same account runs post.
+    core.update_state_with_post(
+        |state| state.scheme_sync_settings = json!({"selected_scheme": "keytao"}),
+        |_, next, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            next.last_local_profile = Some(prof(None, json!([]), json!({"selected_scheme": "keytao"})));
+        },
+    )
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(crate::AppState::load(&core.env().data_dir).unwrap().last_local_profile.is_some());
+
+    // 1. Account switch (auth_token + user.id changed) must NOT run post.
+    core.update_state_with_post(
+        |state| {
+            state.auth_token = Some("token-8".into());
+            state.user = Some(json!({"id": 8}));
+        },
+        |_, next, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            next.last_local_profile = Some(prof(None, json!([]), json!({"selected_scheme": "bad"})));
+        },
+    )
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "post must not run on account switch");
+    assert_eq!(
+        crate::AppState::load(&core.env().data_dir).unwrap().last_local_profile,
+        None
+    );
+
+    // 2. Changing only user.id (user_id_changed) must NOT run post.
+    core.update_state_with_post(
+        |state| {
+            state.user = Some(json!({"id": 9}));
+        },
+        |_, next, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            next.last_local_profile = Some(prof(None, json!([]), json!({"selected_scheme": "bad"})));
+        },
+    )
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "post must not run on user_id_changed");
+    assert_eq!(
+        crate::AppState::load(&core.env().data_dir).unwrap().last_local_profile,
+        None
+    );
+
+    // 3. Logout (auth_token=None, user=None) must NOT run post.
+    core.update_state_with_post(
+        |state| {
+            state.auth_token = None;
+            state.user = None;
+        },
+        |_, next, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            next.last_local_profile = Some(prof(None, json!([]), json!({"selected_scheme": "bad"})));
+        },
+    )
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "post must not run on logout");
+    assert_eq!(
+        crate::AppState::load(&core.env().data_dir).unwrap().last_local_profile,
+        None
+    );
+}
+
+#[test]
+fn android_keyboard_height_scale_matches_patch_android_settings() {
+    assert_eq!(
+        sanitize_settings(&json!({"android": {"keyboard_height_scale": 103}})),
+        json!({"android": {"keyboard_height_scale": 100}})
+    );
+    assert_eq!(
+        sanitize_settings(&json!({"android": {"keyboard_height_scale": 105.5}})),
+        json!({"android": {"keyboard_height_scale": 100}})
+    );
+    for valid in [85, 90, 100, 115, 130] {
+        assert_eq!(
+            sanitize_settings(&json!({"android": {"keyboard_height_scale": valid}})),
+            json!({"android": {"keyboard_height_scale": valid}})
+        );
+    }
+    assert_eq!(
+        sanitize_settings(&json!({"android": {"keyboard_height_scale": 80}})),
+        json!({"android": {}})
+    );
+    assert_eq!(
+        sanitize_settings(&json!({"android": {"keyboard_height_scale": 135}})),
+        json!({"android": {}})
+    );
 }

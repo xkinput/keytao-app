@@ -271,12 +271,13 @@ pub(crate) fn filter_base(
 /// Base update when accepting an offer while an own change is waiting:
 /// keep `old_base` for all parts outside the offer, and set only the offer's
 /// parts to what the device currently has in `raw_local`.
+/// When `old_base` is `None` (whole device must go up), `None` stays `None`.
 pub(crate) fn update_base_with_offer(
     old_base: Option<&Value>,
     raw_local: &Value,
     offer: &Value,
-) -> Value {
-    let mut base_parts = old_base.map(parts).unwrap_or_default();
+) -> Option<Value> {
+    let mut base_parts = parts(old_base?);
     let local_parts = parts(raw_local);
     for key in offer_part_keys(offer) {
         if let Some(value) = local_parts.get(&key) {
@@ -285,7 +286,7 @@ pub(crate) fn update_base_with_offer(
             base_parts.remove(&key);
         }
     }
-    from_parts(&base_parts)
+    Some(from_parts(&base_parts))
 }
 
 /// Lay the offer's settings over the device's local settings, leaving untouched
