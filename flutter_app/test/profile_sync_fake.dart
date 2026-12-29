@@ -21,6 +21,8 @@ class FakeProfileSyncState {
   Map<String, dynamic>? lastCloudProfile;
   Map<String, dynamic>? lastLocalProfile;
   bool profileDirty = false;
+  bool uploadWholeProfile = false;
+  Map<String, dynamic>? pendingApply;
   int revision = 0;
   String? activeScheme = 'keytao';
   final Map<String, String?> installedPackages = {};
@@ -243,11 +245,19 @@ class FakeProfileSyncState {
     BridgePlatform platform,
     Map<String, dynamic> rawLocal,
     Map<String, dynamic>? base,
-    Map<String, dynamic>? seen,
-  ) {
-    final out = (base != null && seen != null)
-        ? mergeProfiles(rawLocal, base, seen)
-        : _cloneMap(rawLocal);
+    Map<String, dynamic>? seen, {
+    bool uploadWholeProfile = false,
+  }) {
+    final Map<String, dynamic> out;
+    if (uploadWholeProfile) {
+      out = _cloneMap(rawLocal);
+    } else if (base != null && seen != null) {
+      out = mergeProfiles(rawLocal, base, seen);
+    } else if (seen == null) {
+      out = _cloneMap(rawLocal);
+    } else {
+      out = _cloneMap(seen);
+    }
     final s = out['settings'] is Map
         ? Map<String, dynamic>.from(out['settings'] as Map)
         : <String, dynamic>{};
@@ -478,46 +488,77 @@ class FakeProfileSyncState {
     };
   }
 
-  void _refreshBaseAtCleanAck(
-    Map<String, dynamic>? oldBase, {
-    List<Map<String, Object?>>? packagesOverride,
-    String? activeSchemeOverride,
-    bool useOverride = false,
-  }) {
-    if (lastCloudProfile == null) return;
-    final raw = exportRawLocalProfile(
-      packagesOverride: packagesOverride,
-      activeSchemeOverride: activeSchemeOverride,
-      useOverride: useOverride,
-    );
-    if (raw == null) {
-      lastLocalProfile = null;
-      return;
+  static Map<String, dynamic> cloudBaseForLocal(
+    Map rawLocal,
+    Map cloud,
+  ) {
+    final localParts = parts(rawLocal);
+    final cloudParts = parts(cloud);
+    final filtered = SplayTreeMap<String, Object?>();
+    for (final entry in cloudParts.entries) {
+      if (localParts.containsKey(entry.key)) {
+        filtered[entry.key] = _clone(entry.value);
+      }
     }
-    lastLocalProfile = filterBase(raw, lastCloudProfile, oldBase);
+    return fromParts(filtered);
   }
 
-  void _updateBaseWithOfferInState(
-    Map<String, dynamic>? oldBase,
-    Map<String, dynamic> offer, {
+  static Map<String, dynamic>? putPartInBase(
+    Map<String, dynamic>? base,
+    Map rawLocal,
+    String partKey,
+  ) {
+    if (base == null) return null;
+    final baseParts = parts(base);
+    final localParts = parts(rawLocal);
+    if (localParts.containsKey(partKey)) {
+      baseParts[partKey] = _clone(localParts[partKey]);
+    }
+    return fromParts(baseParts);
+  }
+
+  static bool _cloudIsNewer(String cloudAt, String syncedAt) {
+    if (cloudAt == syncedAt) return false;
+    final parsedCloud = DateTime.tryParse(cloudAt);
+    final parsedSynced = DateTime.tryParse(syncedAt);
+    return parsedCloud == null ||
+        parsedSynced == null ||
+        parsedCloud.isAfter(parsedSynced);
+  }
+
+  static Map<String, dynamic> _mergeAppliedLocalSettings(
+    Map<String, dynamic> localSettings,
+    Map<String, dynamic> overlaid,
+  ) {
+    final out = _cloneMap(localSettings);
+    for (final key in const [
+      'hidden_schemes',
+      'custom_git_schemes',
+      'scheme_library',
+    ]) {
+      if (overlaid.containsKey(key)) {
+        out[key] = _clone(overlaid[key]);
+      } else if (key == 'hidden_schemes') {
+        out.remove(key);
+      }
+    }
+    return out;
+  }
+
+  Map<String, dynamic> _requireRawLocal({
     List<Map<String, Object?>>? packagesOverride,
     String? activeSchemeOverride,
     bool useOverride = false,
   }) {
-    if (oldBase == null) {
-      lastLocalProfile = null;
-      return;
-    }
     final raw = exportRawLocalProfile(
       packagesOverride: packagesOverride,
       activeSchemeOverride: activeSchemeOverride,
       useOverride: useOverride,
     );
     if (raw == null) {
-      lastLocalProfile = null;
-      return;
+      throw StateError('failed to export local profile');
     }
-    lastLocalProfile = updateBaseWithOffer(oldBase, raw, offer);
+    return raw;
   }
 
   void switchAccount(int? next) {
@@ -527,6 +568,8 @@ class FakeProfileSyncState {
     lastCloudProfile = null;
     lastLocalProfile = null;
     profileDirty = false;
+    uploadWholeProfile = false;
+    pendingApply = null;
     revision++;
   }
 
@@ -541,16 +584,30 @@ class FakeProfileSyncState {
     String schemeKey,
     String? version, {
     String? source,
+    bool fromSync = false,
   }) {
     if (installedPackages.containsKey(schemeKey) &&
         installedPackages[schemeKey] == version &&
         (source == null || packageSources[schemeKey] == source)) {
       return;
     }
+    final beforeDirty = profileDirty;
     installedPackages[schemeKey] = version;
     if (source != null) packageSources[schemeKey] = source;
-    profileDirty = true;
     revision++;
+    if (fromSync) {
+      profileDirty = beforeDirty;
+      if (lastLocalProfile != null) {
+        final raw = _requireRawLocal();
+        lastLocalProfile = putPartInBase(
+          lastLocalProfile,
+          raw,
+          '$_packagePrefix$schemeKey',
+        );
+      }
+    } else {
+      profileDirty = true;
+    }
   }
 
   void removePackage(String schemeKey) {
@@ -561,26 +618,132 @@ class FakeProfileSyncState {
     revision++;
   }
 
-  ({bool dirty, bool accountChanged}) acknowledge({
-    required int expectedRevision,
-    required int? expectedAccount,
-    String? syncAt,
-    Map<String, dynamic>? seenProfile,
+  void _firstContact({
+    required String? beforeSyncAt,
+    required Map<String, dynamic> cloud,
+    required String cloudAt,
+    required String kind,
+    required bool revMatches,
+    List<Map<String, Object?>>? packagesOverride,
+    String? activeSchemeOverride,
+    bool useOverride = false,
   }) {
-    if (expectedAccount == null || accountId != expectedAccount) {
-      return (dirty: profileDirty, accountChanged: true);
+    final raw = _requireRawLocal(
+      packagesOverride: packagesOverride,
+      activeSchemeOverride: activeSchemeOverride,
+      useOverride: useOverride,
+    );
+    final cloudNotMoved =
+        beforeSyncAt != null && !_cloudIsNewer(cloudAt, beforeSyncAt);
+    final upgradeSilentDirty =
+        kind == 'silent' && cloudNotMoved && profileDirty;
+    lastSyncAt = cloudAt;
+    lastCloudProfile = sanitizeProfile(cloud);
+    pendingApply = null;
+    if (upgradeSilentDirty) {
+      lastLocalProfile = cloudBaseForLocal(raw, lastCloudProfile!);
+      profileDirty = true;
+    } else {
+      lastLocalProfile = filterBase(raw, lastCloudProfile, null);
+      profileDirty = uploadWholeProfile || !revMatches;
     }
-    final trimmed = syncAt?.trim();
-    if (trimmed != null && trimmed.isNotEmpty) {
-      lastSyncAt = trimmed;
-      if (seenProfile != null) {
-        lastCloudProfile = sanitizeProfile(seenProfile);
+  }
+
+  void _acknowledgeState({
+    required bool beforeDirty,
+    required String? beforeSyncAt,
+    required Map<String, dynamic>? beforeSeen,
+    required Map<String, dynamic>? beforeBase,
+    Map<String, dynamic>? cloud,
+    String? cloudAt,
+    Map<String, dynamic>? offer,
+    required String kind,
+    required bool revMatches,
+    List<Map<String, Object?>>? packagesOverride,
+    String? activeSchemeOverride,
+    bool useOverride = false,
+  }) {
+    if (cloud != null && cloudAt != null) {
+      if (beforeSeen == null) {
+        _firstContact(
+          beforeSyncAt: beforeSyncAt,
+          cloud: cloud,
+          cloudAt: cloudAt,
+          kind: kind,
+          revMatches: revMatches,
+          packagesOverride: packagesOverride,
+          activeSchemeOverride: activeSchemeOverride,
+          useOverride: useOverride,
+        );
+        return;
       }
+      final sanitized = sanitizeProfile(cloud);
+      if (kind == 'accept') {
+        if (!beforeDirty && revMatches && !uploadWholeProfile) {
+          final raw = _requireRawLocal(
+            packagesOverride: packagesOverride,
+            activeSchemeOverride: activeSchemeOverride,
+            useOverride: useOverride,
+          );
+          lastSyncAt = cloudAt;
+          lastCloudProfile = sanitized;
+          pendingApply = null;
+          profileDirty = false;
+          lastLocalProfile = filterBase(raw, sanitized, beforeBase);
+        } else {
+          final nextBase = revMatches
+              ? updateBaseWithOffer(
+                  beforeBase,
+                  _requireRawLocal(
+                    packagesOverride: packagesOverride,
+                    activeSchemeOverride: activeSchemeOverride,
+                    useOverride: useOverride,
+                  ),
+                  offer ?? sanitized,
+                )
+              : beforeBase;
+          lastSyncAt = cloudAt;
+          lastCloudProfile = sanitized;
+          pendingApply = null;
+          profileDirty = true;
+          lastLocalProfile = nextBase;
+        }
+      } else {
+        if (uploadWholeProfile) profileDirty = true;
+        final nextBase = !profileDirty
+            ? filterBase(
+                _requireRawLocal(
+                  packagesOverride: packagesOverride,
+                  activeSchemeOverride: activeSchemeOverride,
+                  useOverride: useOverride,
+                ),
+                sanitized,
+                beforeBase,
+              )
+            : beforeBase;
+        lastSyncAt = cloudAt;
+        lastCloudProfile = sanitized;
+        pendingApply = null;
+        lastLocalProfile = nextBase;
+      }
+      return;
     }
-    if (revision == expectedRevision) {
+    if (kind == 'accept') {
+      pendingApply = null;
+      if (!beforeDirty && revMatches && !uploadWholeProfile) {
+        profileDirty = false;
+      }
+    } else if (revMatches && !uploadWholeProfile) {
       profileDirty = false;
     }
-    return (dirty: profileDirty, accountChanged: false);
+    if (!profileDirty && lastCloudProfile != null) {
+      final raw = _requireRawLocal(
+        packagesOverride: packagesOverride,
+        activeSchemeOverride: activeSchemeOverride,
+        useOverride: useOverride,
+      );
+      lastLocalProfile = filterBase(raw, lastCloudProfile, beforeBase);
+    }
   }
 
   Map<String, dynamic> syncStateJson() => {
@@ -591,6 +754,7 @@ class FakeProfileSyncState {
     'last_cloud_profile': lastCloudProfile == null
         ? null
         : _cloneMap(lastCloudProfile!),
+    'pending_apply': pendingApply == null ? null : _cloneMap(pendingApply!),
     'profile_dirty': profileDirty,
     'revision': revision,
   };
@@ -604,13 +768,27 @@ class FakeProfileSyncState {
     String? activeSchemeOverride,
     bool useOverride = false,
   }) {
-    final wasDirty = profileDirty;
-    final oldBase = lastLocalProfile == null ? null : _cloneMap(lastLocalProfile!);
-    var acked = false;
-    var applyBaseOffer = false;
-    Map<String, dynamic>? baseOffer;
+    final beforeDirty = profileDirty;
+    final beforeSyncAt = lastSyncAt;
+    final beforeSeen =
+        lastCloudProfile == null ? null : _cloneMap(lastCloudProfile!);
+    final beforeBase =
+        lastLocalProfile == null ? null : _cloneMap(lastLocalProfile!);
+    final beforeSettings = _cloneMap(settings);
+    final beforeRev = revision;
+    final beforeWhole = uploadWholeProfile;
+    final beforePending =
+        pendingApply == null ? null : _cloneMap(pendingApply!);
 
-    if (follow != null) followAccountSync = follow;
+    final ackAccount = (settingsPayload?['_ack_account'] as num?)?.toInt();
+    if (ackAccount != null && ackAccount > 0 && accountId != ackAccount) {
+      return {...syncStateJson(), 'was_dirty': beforeDirty};
+    }
+
+    if (follow != null) {
+      followAccountSync = follow;
+      if (!follow) pendingApply = null;
+    }
     if (schemeKey != null && sync != null) {
       if (sync) {
         syncedSchemes.add(schemeKey);
@@ -618,101 +796,120 @@ class FakeProfileSyncState {
         syncedSchemes.remove(schemeKey);
       }
     }
-    if (settingsPayload != null) {
-      final copy = Map<String, dynamic>.from(settingsPayload);
-      final markDirty = copy.remove('_sync_dirty') == true;
-      final dropBase = copy.remove('_drop_base') == true;
-      final ackSyncAt = (copy.remove('_ack_sync_at') as String?)?.trim();
-      final rawAckProfile = copy.remove('_ack_profile');
-      final ackProfile = rawAckProfile is Map
-          ? Map<String, dynamic>.from(rawAckProfile)
-          : null;
-      final rawBaseOffer = copy.remove('_base_offer');
-      baseOffer = rawBaseOffer is Map
-          ? sanitizeProfile(Map<String, dynamic>.from(rawBaseOffer))
-          : null;
-      final ackRevision = (copy.remove('_ack_revision') as num?)?.toInt();
-      final ackAccount = (copy.remove('_ack_account') as num?)?.toInt();
-      final metaOnly = copy.remove('_meta_only') == true;
-      if (metaOnly) {
-        if (ackRevision != null) {
-          final outcome = acknowledge(
-            expectedRevision: ackRevision,
-            expectedAccount: ackAccount,
-            syncAt: ackSyncAt,
-            seenProfile: ackProfile,
+    try {
+      if (settingsPayload != null) {
+        final copy = Map<String, dynamic>.from(settingsPayload);
+        final markDirty = copy.remove('_sync_dirty') == true;
+        final uploadWhole = copy.remove('_upload_whole') == true;
+        final clearPending = copy.remove('_clear_pending_apply') == true;
+        final ackSyncAt = (copy.remove('_ack_sync_at') as String?)?.trim();
+        final rawAckProfile = copy.remove('_ack_profile');
+        final ackProfile = rawAckProfile is Map
+            ? Map<String, dynamic>.from(rawAckProfile)
+            : null;
+        final rawBaseOffer = copy.remove('_base_offer');
+        final baseOffer = rawBaseOffer is Map
+            ? sanitizeProfile(Map<String, dynamic>.from(rawBaseOffer))
+            : null;
+        final ackRevision = (copy.remove('_ack_revision') as num?)?.toInt();
+        copy.remove('_ack_account');
+        final rawAckKind = copy.remove('_ack_kind') as String?;
+        final ackKind = rawAckKind == 'refusal'
+            ? 'refusal'
+            : rawAckKind == 'silent'
+                ? 'silent'
+                : (ackRevision != null ? 'refusal' : 'silent');
+        final metaOnly = copy.remove('_meta_only') == true;
+        final accountOk = ackAccount != null &&
+            ackAccount > 0 &&
+            accountId == ackAccount;
+
+        if (!metaOnly) {
+          final prevSynced = jsonEncode(
+            _canonical(sanitizeProfileSettings(settings)),
           );
-          if (!outcome.accountChanged) acked = true;
-        } else {
-          if (ackAccount != null && accountId != ackAccount) {
-            return {...syncStateJson(), 'was_dirty': wasDirty};
-          }
-          if (dropBase) {
-            lastLocalProfile = null;
+          final nextSynced = jsonEncode(
+            _canonical(sanitizeProfileSettings(copy)),
+          );
+          settings = copy;
+          if (nextSynced != prevSynced) {
             profileDirty = true;
             revision++;
           }
-          if (ackSyncAt != null && ackSyncAt.isNotEmpty && ackAccount != null) {
-            lastSyncAt = ackSyncAt;
-            if (ackProfile != null) {
-              lastCloudProfile = sanitizeProfile(ackProfile);
-            }
-            acked = true;
-          }
-          if (markDirty) {
-            profileDirty = true;
-            revision++;
-          }
-          if (baseOffer != null && ackAccount != null && accountId == ackAccount) {
-            applyBaseOffer = true;
-          }
         }
-      } else {
-        if (ackSyncAt != null &&
-            ackSyncAt.isNotEmpty &&
-            ackAccount != null &&
-            accountId == ackAccount) {
-          lastSyncAt = ackSyncAt;
-          if (ackProfile != null) {
-            lastCloudProfile = sanitizeProfile(ackProfile);
-          }
-          acked = true;
-        }
-        final prevSynced = jsonEncode(
-          _canonical(sanitizeProfileSettings(settings)),
-        );
-        final nextSynced = jsonEncode(
-          _canonical(sanitizeProfileSettings(copy)),
-        );
-        settings = copy;
-        if (nextSynced != prevSynced || markDirty) {
+        if (uploadWhole && accountOk) {
+          uploadWholeProfile = true;
           profileDirty = true;
           revision++;
         }
-        if (baseOffer != null && ackAccount != null && accountId == ackAccount) {
-          applyBaseOffer = true;
+        if (clearPending && accountOk) {
+          pendingApply = null;
+        }
+        if (markDirty) {
+          profileDirty = true;
+          revision++;
+        }
+
+        if (baseOffer != null && accountOk) {
+          if (beforeBase != null) {
+            final raw = _requireRawLocal(
+              packagesOverride: packagesOverride,
+              activeSchemeOverride: activeSchemeOverride,
+              useOverride: useOverride,
+            );
+            lastLocalProfile = updateBaseWithOffer(beforeBase, raw, baseOffer);
+          }
+        } else if (accountOk) {
+          if (ackSyncAt != null && ackSyncAt.isNotEmpty && ackProfile != null) {
+            final revMatches = ackRevision == null || beforeRev == ackRevision;
+            _acknowledgeState(
+              beforeDirty: beforeDirty,
+              beforeSyncAt: beforeSyncAt,
+              beforeSeen: beforeSeen,
+              beforeBase: beforeBase,
+              cloud: ackProfile,
+              cloudAt: ackSyncAt,
+              kind: ackKind,
+              revMatches: revMatches,
+              packagesOverride: packagesOverride,
+              activeSchemeOverride: activeSchemeOverride,
+              useOverride: useOverride,
+            );
+          } else if (ackRevision != null) {
+            if (ackSyncAt != null && ackSyncAt.isNotEmpty) {
+              lastSyncAt = ackSyncAt;
+            }
+            final revMatches =
+                beforeRev == ackRevision && (metaOnly || !beforeDirty);
+            _acknowledgeState(
+              beforeDirty: beforeDirty,
+              beforeSyncAt: beforeSyncAt,
+              beforeSeen: beforeSeen,
+              beforeBase: beforeBase,
+              kind: ackKind,
+              revMatches: revMatches,
+              packagesOverride: packagesOverride,
+              activeSchemeOverride: activeSchemeOverride,
+              useOverride: useOverride,
+            );
+          } else if (ackSyncAt != null && ackSyncAt.isNotEmpty) {
+            lastSyncAt = ackSyncAt;
+          }
         }
       }
+    } catch (_) {
+      lastSyncAt = beforeSyncAt;
+      lastCloudProfile = beforeSeen;
+      lastLocalProfile = beforeBase;
+      settings = beforeSettings;
+      profileDirty = beforeDirty;
+      revision = beforeRev;
+      uploadWholeProfile = beforeWhole;
+      pendingApply = beforePending;
+      rethrow;
     }
 
-    if (applyBaseOffer && baseOffer != null) {
-      _updateBaseWithOfferInState(
-        oldBase,
-        baseOffer,
-        packagesOverride: packagesOverride,
-        activeSchemeOverride: activeSchemeOverride,
-        useOverride: useOverride,
-      );
-    } else if (acked && !profileDirty) {
-      _refreshBaseAtCleanAck(
-        oldBase,
-        packagesOverride: packagesOverride,
-        activeSchemeOverride: activeSchemeOverride,
-        useOverride: useOverride,
-      );
-    }
-
-    return {...syncStateJson(), 'was_dirty': wasDirty};
+    return {...syncStateJson(), 'was_dirty': beforeDirty};
   }
 
   ({int revision, int? account}) snapshot() =>
@@ -725,6 +922,7 @@ class FakeProfileSyncState {
     Map<String, dynamic>? merged,
     Map<String, dynamic>? exported,
     required String? updateAt,
+    bool? wasWhole,
   }) {
     final sent = merged ?? exported!;
     final raw = rawLocal ?? exported ?? sent;
@@ -736,6 +934,10 @@ class FakeProfileSyncState {
         'account_changed': true,
       };
     }
+    if (wasWhole ?? uploadWholeProfile) {
+      uploadWholeProfile = false;
+    }
+    pendingApply = null;
     final trimmed = updateAt?.trim();
     if (trimmed != null && trimmed.isNotEmpty) {
       lastSyncAt = trimmed;
@@ -759,6 +961,7 @@ class FakeProfileSyncState {
     Map<String, dynamic> profile,
     Map<String, dynamic> fullProfile,
     Map<String, dynamic> offer,
+    Map<String, dynamic>? localSettings,
     String? cloudUpdateAt,
     bool wasDirty,
     bool packagesOnly,
@@ -768,11 +971,15 @@ class FakeProfileSyncState {
     final cloudUpdateAt = (copy.remove('_cloud_update_at') as String?)?.trim();
     final baseRevision = (copy.remove('_base_revision') as num?)?.toInt();
     final rawOffer = copy.remove('_offer');
+    final rawLocalSettings = copy.remove('_local_settings');
     final packagesOnly = copy.remove('_packages_only') == true;
     final full = sanitizeProfile(copy);
     final offer = rawOffer is Map
         ? sanitizeProfile(Map<String, dynamic>.from(rawOffer))
         : _cloneMap(full);
+    final localSettings = rawLocalSettings is Map
+        ? Map<String, dynamic>.from(rawLocalSettings)
+        : null;
     final wasDirty = profileDirty;
     return (
       expectedRevision: baseRevision ?? revision,
@@ -780,6 +987,7 @@ class FakeProfileSyncState {
       profile: full,
       fullProfile: full,
       offer: offer,
+      localSettings: localSettings,
       cloudUpdateAt: cloudUpdateAt,
       wasDirty: wasDirty,
       packagesOnly: packagesOnly,
@@ -792,9 +1000,11 @@ class FakeProfileSyncState {
     Map<String, dynamic>? profile,
     Map<String, dynamic>? fullProfile,
     Map<String, dynamic>? offer,
+    Map<String, dynamic>? localSettings,
     required String? cloudUpdateAt,
     bool wasDirty = false,
     bool packagesOnly = false,
+    int packageRevisionDelta = 0,
     List<Map<String, Object?>>? packagesOverride,
     String? activeSchemeOverride,
     bool useOverride = false,
@@ -812,16 +1022,19 @@ class FakeProfileSyncState {
           'account_changed': true,
         };
       }
-      final revMatches = revision == expectedRevision;
-      final concurrentChange = !revMatches;
-      if (!wasDirty && revMatches) {
-        profileDirty = false;
-      }
+      final nextExpected = expectedRevision + packageRevisionDelta;
+      final concurrentChange = revision != nextExpected;
+      final trimmed = cloudUpdateAt?.trim();
+      pendingApply = {
+        'profile': _cloneMap(full),
+        'offer': _cloneMap(effectiveOffer),
+        if (trimmed != null && trimmed.isNotEmpty) 'update_at': trimmed,
+      };
       return {
         'skipped': const <String>[],
         'dirty': profileDirty,
         'was_dirty': wasDirty,
-        'revision': expectedRevision,
+        'revision': nextExpected,
         'concurrent_change': concurrentChange,
         'account_changed': false,
       };
@@ -833,48 +1046,62 @@ class FakeProfileSyncState {
         'skipped': const <String>[],
         'dirty': profileDirty,
         'was_dirty': wasDirty,
+        'revision': revision,
         'concurrent_change': false,
         'account_changed': true,
       };
     }
-    final oldBase = lastLocalProfile == null ? null : _cloneMap(lastLocalProfile!);
-    final firstDecision = lastCloudProfile == null;
+    final beforeDirty = profileDirty;
+    final beforeSyncAt = lastSyncAt;
+    final beforeSeen =
+        lastCloudProfile == null ? null : _cloneMap(lastCloudProfile!);
+    final beforeBase =
+        lastLocalProfile == null ? null : _cloneMap(lastLocalProfile!);
+    final beforeSettings = _cloneMap(settings);
+    final beforeRev = revision;
+    final beforePending =
+        pendingApply == null ? null : _cloneMap(pendingApply!);
     final revMatches = revision == expectedRevision;
     final concurrentChange = !revMatches;
-    final nextSettings = overlayOfferSettings(settings, effectiveOffer);
-    final prevSynced = jsonEncode(_canonical(sanitizeProfileSettings(settings)));
-    final nextSynced = jsonEncode(
-      _canonical(sanitizeProfileSettings(nextSettings)),
-    );
-    settings = nextSettings;
-    if (nextSynced != prevSynced) {
-      profileDirty = true;
-      revision++;
-    }
-    final trimmed = cloudUpdateAt?.trim();
-    if (trimmed != null && trimmed.isNotEmpty) {
-      lastSyncAt = trimmed;
-      lastCloudProfile = sanitizeProfile(full);
-    }
-    final becameSeen = firstDecision && lastCloudProfile != null;
-    if ((!wasDirty || becameSeen) && revMatches) {
-      profileDirty = false;
-    }
-    if (!profileDirty) {
-      _refreshBaseAtCleanAck(
-        oldBase,
+    try {
+      final overlaid = overlayOfferSettings(settings, effectiveOffer);
+      final nextSettings = revMatches && localSettings != null
+          ? _mergeAppliedLocalSettings(localSettings, overlaid)
+          : overlaid;
+      final prevSynced =
+          jsonEncode(_canonical(sanitizeProfileSettings(settings)));
+      final nextSynced =
+          jsonEncode(_canonical(sanitizeProfileSettings(nextSettings)));
+      settings = nextSettings;
+      if (nextSynced != prevSynced) {
+        profileDirty = true;
+        revision++;
+      }
+      pendingApply = null;
+      final trimmed = cloudUpdateAt?.trim();
+      _acknowledgeState(
+        beforeDirty: beforeDirty,
+        beforeSyncAt: beforeSyncAt,
+        beforeSeen: beforeSeen,
+        beforeBase: beforeBase,
+        cloud: trimmed != null && trimmed.isNotEmpty ? full : null,
+        cloudAt: trimmed != null && trimmed.isNotEmpty ? trimmed : null,
+        offer: effectiveOffer,
+        kind: 'accept',
+        revMatches: revMatches,
         packagesOverride: packagesOverride,
         activeSchemeOverride: activeSchemeOverride,
         useOverride: useOverride,
       );
-    } else if (wasDirty && revMatches) {
-      _updateBaseWithOfferInState(
-        oldBase,
-        effectiveOffer,
-        packagesOverride: packagesOverride,
-        activeSchemeOverride: activeSchemeOverride,
-        useOverride: useOverride,
-      );
+    } catch (_) {
+      lastSyncAt = beforeSyncAt;
+      lastCloudProfile = beforeSeen;
+      lastLocalProfile = beforeBase;
+      settings = beforeSettings;
+      profileDirty = beforeDirty;
+      revision = beforeRev;
+      pendingApply = beforePending;
+      rethrow;
     }
     final installedKeys = useOverride
         ? {
@@ -894,6 +1121,7 @@ class FakeProfileSyncState {
       'skipped': const <String>[],
       'dirty': profileDirty,
       'was_dirty': wasDirty,
+      'revision': revision,
       'concurrent_change': concurrentChange,
       'account_changed': false,
     };

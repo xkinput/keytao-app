@@ -466,15 +466,38 @@ class SyncCore implements RustLibApi {
             'account_changed': true,
           });
         }
+        var pkgDelta = 0;
+        if (isPackagesOnly) {
+          final offerPkgs = begun!.offer['packages'];
+          if (offerPkgs is List) {
+            for (final entry in offerPkgs) {
+              if (entry is Map &&
+                  entry['scheme_key'] is String &&
+                  entry['source'] != 'local' &&
+                  !sync.installedPackages.containsKey(entry['scheme_key'])) {
+                final revBefore = sync.revision;
+                sync.installPackage(
+                  entry['scheme_key'] as String,
+                  entry['version'] as String?,
+                  source: entry['source'] as String?,
+                  fromSync: true,
+                );
+                pkgDelta += sync.revision - revBefore;
+              }
+            }
+          }
+        }
         return jsonEncode(
           sync.finishApply(
             expectedRevision: begun!.expectedRevision,
             expectedAccount: begun.account,
             fullProfile: begun.fullProfile,
             offer: begun.offer,
+            localSettings: begun.localSettings,
             cloudUpdateAt: begun.cloudUpdateAt,
             wasDirty: begun.wasDirty,
             packagesOnly: begun.packagesOnly,
+            packageRevisionDelta: pkgDelta,
             packagesOverride: _profilePackages,
             activeSchemeOverride: _profileActiveScheme,
             useOverride: exportFromSavedSettings,
@@ -543,11 +566,13 @@ class SyncCore implements RustLibApi {
       if (shouldFail) failNextUpload = false;
       if (clearSession) clearSessionOnNextUploadFailure = false;
       final rawLocal = _rawLocalProfile();
+      final wasWhole = sync.uploadWholeProfile;
       final merged = FakeProfileSyncState.buildUploadProfile(
         syncPlatform,
         rawLocal,
         sync.lastLocalProfile,
         sync.lastCloudProfile,
+        uploadWholeProfile: wasWhole,
       );
       final targetCloud =
           snap.account == null ? null : cloudsByAccount[snap.account];
@@ -564,6 +589,7 @@ class SyncCore implements RustLibApi {
             rawLocal: rawLocal,
             merged: merged,
             updateAt: ts,
+            wasWhole: wasWhole,
           ),
         );
       }
@@ -1321,6 +1347,7 @@ void main() {
               int? account,
               Map<String, dynamic> rawLocal,
               Map<String, dynamic> merged,
+              bool wasWhole,
             })
           >{};
       final steps = (testCase['steps'] as List).cast<Map<String, dynamic>>();
@@ -1330,6 +1357,10 @@ void main() {
         switch (step['op'] as String) {
           case 'snapshot':
             snaps[step['save_as'] as String] = fake.snapshot();
+          case 'set_follow':
+            fake.setPreferences(follow: step['follow'] as bool);
+          case 'corrupt_package_meta':
+            fake.failNextRawExport = true;
           case 'set_settings':
             final payload = Map<String, dynamic>.from(step['settings'] as Map);
             if (step.containsKey('sync_dirty')) {
@@ -1344,17 +1375,31 @@ void main() {
             if (step['ack_profile'] case final Map prof) {
               payload['_ack_profile'] = prof;
             }
-            final res = fake.setPreferences(settingsPayload: payload);
-            if (step.containsKey('expect_was_dirty')) {
-              expect(res['was_dirty'], step['expect_was_dirty'], reason: ctx);
+            if (step['ack_kind'] case final String kind) {
+              payload['_ack_kind'] = kind;
+            }
+            if (step['expect_error'] == true) {
+              expect(
+                () => fake.setPreferences(settingsPayload: payload),
+                throwsStateError,
+                reason: ctx,
+              );
+            } else {
+              final res = fake.setPreferences(settingsPayload: payload);
+              if (step.containsKey('expect_was_dirty')) {
+                expect(res['was_dirty'], step['expect_was_dirty'], reason: ctx);
+              }
             }
           case 'meta':
             final payload = <String, dynamic>{'_meta_only': true};
             if (step.containsKey('sync_dirty')) {
               payload['_sync_dirty'] = step['sync_dirty'];
             }
-            if (step['drop_base'] == true) {
-              payload['_drop_base'] = true;
+            if (step['upload_whole'] == true) {
+              payload['_upload_whole'] = true;
+            }
+            if (step['clear_pending_apply'] == true) {
+              payload['_clear_pending_apply'] = true;
             }
             if (step['ack_sync_at'] case final String ts) {
               payload['_ack_sync_at'] = ts;
@@ -1365,9 +1410,20 @@ void main() {
             if (step['ack_profile'] case final Map prof) {
               payload['_ack_profile'] = prof;
             }
-            final res = fake.setPreferences(settingsPayload: payload);
-            if (step.containsKey('expect_was_dirty')) {
-              expect(res['was_dirty'], step['expect_was_dirty'], reason: ctx);
+            if (step['ack_kind'] case final String kind) {
+              payload['_ack_kind'] = kind;
+            }
+            if (step['expect_error'] == true) {
+              expect(
+                () => fake.setPreferences(settingsPayload: payload),
+                throwsStateError,
+                reason: ctx,
+              );
+            } else {
+              final res = fake.setPreferences(settingsPayload: payload);
+              if (step.containsKey('expect_was_dirty')) {
+                expect(res['was_dirty'], step['expect_was_dirty'], reason: ctx);
+              }
             }
           case 'change_active_scheme':
             fake.setActiveScheme(step['scheme'] as String?);
@@ -1375,6 +1431,7 @@ void main() {
             fake.installPackage(
               step['scheme_key'] as String,
               step['version'] as String?,
+              fromSync: step['from_sync'] == true,
             );
           case 'switch_account':
             fake.switchAccount(step['account'] as int?);
@@ -1398,17 +1455,20 @@ void main() {
           case 'upload_begin':
             final snap = fake.snapshot();
             final rawLocal = fake.exportRawLocalProfile()!;
+            final wasWhole = fake.uploadWholeProfile;
             final merged = FakeProfileSyncState.buildUploadProfile(
               BridgePlatform.macOs,
               rawLocal,
               fake.lastLocalProfile,
               fake.lastCloudProfile,
+              uploadWholeProfile: wasWhole,
             );
             uploads[step['save_as'] as String] = (
               revision: snap.revision,
               account: snap.account,
               rawLocal: rawLocal,
               merged: merged,
+              wasWhole: wasWhole,
             );
           case 'upload_finish':
             final u = uploads[step['from'] as String]!;
@@ -1418,6 +1478,7 @@ void main() {
               rawLocal: u.rawLocal,
               merged: u.merged,
               updateAt: step['sync_at'] as String?,
+              wasWhole: u.wasWhole,
             );
           case 'apply':
             final rawProfile = <String, dynamic>{
@@ -1429,6 +1490,7 @@ void main() {
               if (step['base_from'] case final String tag)
                 '_base_revision': snaps[tag]!.revision,
               if (step['sync_at'] case final String ts) '_cloud_update_at': ts,
+              if (step['packages_only'] == true) '_packages_only': true,
             };
             final begun = fake.beginApply(rawProfile);
             fake.finishApply(
@@ -1436,13 +1498,34 @@ void main() {
               expectedAccount: begun.account,
               fullProfile: begun.fullProfile,
               offer: begun.offer,
+              localSettings: begun.localSettings,
               cloudUpdateAt: begun.cloudUpdateAt,
               wasDirty: begun.wasDirty,
+              packagesOnly: begun.packagesOnly,
             );
           case 'assert':
             final state = fake.syncStateJson();
+            expect(
+              fake.lastCloudProfile != null,
+              fake.lastLocalProfile != null,
+              reason: '$ctx: invariant seen iff base violated',
+            );
             expect(state['profile_dirty'], step['dirty'], reason: ctx);
             expect(state['last_sync_at'], step['last_sync_at'], reason: ctx);
+            if (step.containsKey('upload_whole_profile')) {
+              expect(
+                fake.uploadWholeProfile,
+                step['upload_whole_profile'],
+                reason: ctx,
+              );
+            }
+            if (step.containsKey('pending_apply')) {
+              expect(
+                state['pending_apply'],
+                step['pending_apply'],
+                reason: ctx,
+              );
+            }
             if (step.containsKey('last_cloud_profile')) {
               expect(
                 state['last_cloud_profile'],
@@ -1997,7 +2080,7 @@ void main() {
         ..cloudsByAccount[1] = cloud
         ..knownThemes = {'keytao.blank', 'keytao.macos'};
       api.sync.accountId = 1;
-      // Old-writer cloud profile (no theme_adjustments).
+      // Old-writer cloud profile (no theme_adjustments) already synced at same timestamp (upgrade case).
       cloud.put({
         'version': 1,
         'active_scheme': 'keytao',
@@ -2014,6 +2097,7 @@ void main() {
           },
         },
       });
+      api.sync.lastSyncAt = cloud.updateAt;
       final uploadsBefore = cloud.uploads;
 
       await controller.readStateForTest();
@@ -3602,6 +3686,332 @@ void main() {
         (cloud.profile!['settings'] as Map)['ime_ui']['theme_id'],
         'keytao.peach',
       );
+    },
+  );
+
+  testWidgets(
+    'A4-D6-FI3: Step c receives nextRevision after Step a package install bumps revision',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank', 'keytao.peach'};
+      api.sync.accountId = 1;
+      cloud.put({
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': [
+          {'scheme_key': 'keytao', 'version': '1', 'source': 'official'},
+          {'scheme_key': 'xmjd', 'version': '1', 'source': 'official'},
+        ],
+        'settings': {
+          'selected_scheme': 'keytao',
+          'ime_ui': {
+            'theme_id': 'keytao.peach',
+            'color_scheme': 'dark',
+            'theme_adjustments': <String, dynamic>{},
+          },
+        },
+      });
+      final uploadsBefore = cloud.uploads;
+
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+      expect(controller.pendingCloudProfile, isNotNull);
+
+      int? stepCBaseRevision;
+      int? revisionBeforeStepA;
+      api.onBeforeApplyProfile = (raw) {
+        if (raw['_packages_only'] == true) {
+          revisionBeforeStepA = (raw['_base_revision'] as num?)?.toInt();
+        } else {
+          stepCBaseRevision = (raw['_base_revision'] as num?)?.toInt();
+        }
+      };
+
+      expect(await controller.applyCloudProfile(), isTrue);
+      expect(revisionBeforeStepA, isNotNull);
+      expect(
+        stepCBaseRevision,
+        greaterThan(revisionBeforeStepA!),
+        reason: 'Step c must receive nextRevision from Step a after package install, not stale baseRevision (D6-FI3)',
+      );
+      expect(api.sync.profileDirty, isFalse);
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(
+        cloud.uploads,
+        uploadsBefore,
+        reason: 'matching revision in Step c must not trigger an unwanted upload',
+      );
+    },
+  );
+
+  testWidgets(
+    'A4-D6-FI4: failed Step a after package 1 bumps revision refreshes revision before first refusal',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank', 'keytao.peach'};
+      api.sync.accountId = 1;
+      cloud.put({
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': [
+          {'scheme_key': 'keytao', 'version': '1', 'source': 'official'},
+          {'scheme_key': 'xmjd', 'version': '1', 'source': 'official'},
+          {'scheme_key': 'txjx', 'version': '1', 'source': 'official'},
+        ],
+        'settings': {
+          'selected_scheme': 'keytao',
+          'ime_ui': {
+            'theme_id': 'keytao.peach',
+            'color_scheme': 'dark',
+            'theme_adjustments': <String, dynamic>{},
+          },
+        },
+      });
+      final uploadsBefore = cloud.uploads;
+
+      // Prior local change before first sync (dirty=true, seen=null).
+      api.sync.setPreferences(
+        settingsPayload: {'selected_scheme': 'xmjd', '_sync_dirty': true},
+      );
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+      expect(controller.pendingCloudProfile, isNotNull);
+
+      // Step a installs pkg 1 (bumping revision) then fails on pkg 2.
+      api.failNextApply = true;
+      api.nextApplyError = 'pkg2 download failed';
+      api.onBeforeApplyProfile = (raw) {
+        if (raw['_packages_only'] == true) {
+          api.sync.installPackage('xmjd', '1', fromSync: true);
+        }
+      };
+
+      expect(await controller.applyCloudProfile(), isFalse);
+      expect(controller.pendingCloudProfile, isNotNull);
+
+      // Refusal after failed Step a must use the refreshed revision from finally (D6-FI4).
+      controller.dismissCloudProfileOffer();
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(
+        api.sync.profileDirty,
+        isFalse,
+        reason: 'refusal must see refreshed revision and clear dirty on first contact',
+      );
+      expect(
+        cloud.uploads,
+        uploadsBefore,
+        reason: 'stale revision on refusal must not upload over cloud',
+      );
+    },
+  );
+
+  testWidgets(
+    'A4-R5: startup finishes saved pending_apply before hydration and clears it if finishing fails',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank', 'keytao.peach'};
+      api.sync.accountId = 1;
+
+      final cloudV1 = {
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': [
+          {'scheme_key': 'keytao', 'version': '1', 'source': 'official'},
+        ],
+        'settings': {
+          'selected_scheme': 'keytao',
+          'ime_ui': {
+            'theme_id': 'keytao.blank',
+            'color_scheme': 'light',
+            'theme_adjustments': <String, dynamic>{},
+          },
+        },
+      };
+      final cloudV2 = {
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': [
+          {'scheme_key': 'keytao', 'version': '1', 'source': 'official'},
+        ],
+        'settings': {
+          'selected_scheme': 'keytao',
+          'ime_ui': {
+            'theme_id': 'keytao.blank',
+            'color_scheme': 'dark',
+            'theme_adjustments': <String, dynamic>{},
+          },
+        },
+      };
+      final cloudV3 = {
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': [
+          {'scheme_key': 'keytao', 'version': '1', 'source': 'official'},
+        ],
+        'settings': {
+          'selected_scheme': 'keytao',
+          'ime_ui': {
+            'theme_id': 'keytao.blank',
+            'color_scheme': 'auto',
+            'theme_adjustments': <String, dynamic>{},
+          },
+        },
+      };
+
+      // Synced at v1 (light), Step a saved pending_apply(v2 dark), Step b wrote native dark, killed before Step c;
+      // meanwhile cloud moved to v3 (auto).
+      api.sync
+        ..lastSyncAt = '2026-12-29T01:00:00Z'
+        ..lastCloudProfile = cloudV1
+        ..lastLocalProfile = cloudV1
+        ..settings = Map<String, dynamic>.from(cloudV1['settings'] as Map)
+        ..profileDirty = false
+        ..pendingApply = {
+          'profile': cloudV2,
+          'offer': {
+            'version': 1,
+            'active_scheme': null,
+            'packages': const <dynamic>[],
+            'settings': {'ime_ui': {'color_scheme': 'dark'}},
+          },
+          'update_at': '2026-12-29T02:00:00Z',
+        };
+      api.colorScheme = UiColorSchemeDto.dark;
+      cloud.put(cloudV3);
+      final uploadsBefore = cloud.uploads;
+
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+      // Pending apply finished before hydration; now dialog asks for v3 (auto).
+      expect(api.sync.pendingApply, isNull);
+      expect(api.sync.profileDirty, isFalse);
+      expect(controller.pendingCloudProfile, isNotNull);
+
+      // Refusing v3 (auto) must NOT upload old dark over Mac's newer auto!
+      controller.dismissCloudProfileOffer();
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(cloud.uploads, uploadsBefore);
+      expect(
+        (cloud.profile!['settings'] as Map)['ime_ui']['color_scheme'],
+        'auto',
+      );
+    },
+  );
+
+  testWidgets(
+    'A4-R5b: failed pending_apply recovery at startup clears pending_apply and runs normal check',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank', 'keytao.peach'};
+      api.sync.accountId = 1;
+      final cloudProf = {
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': [
+          {'scheme_key': 'keytao', 'version': '1', 'source': 'official'},
+        ],
+        'settings': {
+          'selected_scheme': 'keytao',
+          'ime_ui': {
+            'theme_id': 'keytao.peach',
+            'color_scheme': 'dark',
+            'theme_adjustments': <String, dynamic>{},
+          },
+        },
+      };
+      cloud.put(cloudProf);
+      api.sync.pendingApply = {
+        'profile': cloudProf,
+        'offer': cloudProf,
+        'update_at': cloud.updateAt,
+      };
+      api.failNextApply = true;
+      api.nextApplyError = 'disk error in step c';
+
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+      expect(api.sync.pendingApply, isNull, reason: 'failed recovery must clear pending_apply');
+      expect(
+        controller.pendingCloudProfile,
+        isNotNull,
+        reason: 'normal check must still run after clearing failed pending_apply',
+      );
+    },
+  );
+
+  testWidgets(
+    'A4-R7: post-Step-c snapshot carries _ack_account and is refused when account switched',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = true
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank', 'keytao.peach'};
+      api.sync.accountId = 1;
+      cloud.put({
+        'version': 1,
+        'active_scheme': 'keytao',
+        'packages': [
+          {'scheme_key': 'keytao', 'version': '1', 'source': 'official'},
+        ],
+        'settings': {
+          'selected_scheme': 'keytao',
+          'ime_ui': {
+            'theme_id': 'keytao.peach',
+            'color_scheme': 'dark',
+            'theme_adjustments': <String, dynamic>{},
+          },
+        },
+      });
+
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+      expect(controller.pendingCloudProfile, isNotNull);
+
+      var switchedToAccountB = false;
+      api.onBeforeApplyProfile = (raw) {
+        if (raw['_packages_only'] != true) {
+          // Immediately after Step c finishes (before Dart post-c snapshot), core switches to account 2.
+          scheduleMicrotask(() {
+            if (!switchedToAccountB) {
+              switchedToAccountB = true;
+              api.sync.switchAccount(2);
+              api.sync.settings = {'selected_scheme': 'txjx'};
+            }
+          });
+        }
+      };
+
+      await controller.applyCloudProfile();
+      // Account 2's settings must stay untouched (refused by _ack_account check).
+      expect(api.sync.accountId, 2);
+      expect(api.sync.settings['selected_scheme'], 'txjx');
+      expect(api.sync.profileDirty, isFalse);
     },
   );
 }
