@@ -187,6 +187,33 @@ class KeytaoRimeInputTest {
         assertEquals(listOf("apply:/"), sink.log)
     }
 
+    @Test
+    fun `a rejected key that empties a floating code updates state without host composing`() {
+        val sink = RecordingSink(floatingLabel = true).apply { hasOpenComposition = true }
+
+        KeytaoRimeInput.applyRejectedResult(sink, rejected())
+
+        assertEquals(listOf("apply:/"), sink.log)
+        assertEquals(false, sink.hasOpenComposition)
+    }
+
+    @Test
+    fun `feedSequence clears an open floating code when a rejected key empties it`() {
+        val sink = RecordingSink(
+            "a" to accepted(preedit = "a"),
+            "b" to rejected(),
+            floatingLabel = true,
+        )
+
+        KeytaoRimeInput.feedSequence(sink, "ab", "ab")
+
+        assertEquals(
+            listOf("process:a", "apply:/a", "process:b", "apply:/", "reset", "commitDirect:b"),
+            sink.log,
+        )
+        assertEquals(false, sink.hasOpenComposition)
+    }
+
     private fun accepted(committed: String = "", preedit: String = "") =
         KeytaoImeState(preedit = preedit, committed = committed, accepted = true)
 
@@ -195,12 +222,14 @@ class KeytaoRimeInputTest {
 
     private class RecordingSink(
         vararg scripted: Pair<String, KeytaoImeState?>,
+        private val floatingLabel: Boolean = false,
     ) : KeytaoRimeKeySink {
         val log = mutableListOf<String>()
         val committed = StringBuilder()
         val mappingChecks = mutableListOf<String>()
         val unmappableTexts = mutableSetOf<String>()
         override var hostComposing: Boolean = false
+        override var hasOpenComposition: Boolean = false
         private val scriptedResults = scripted.toMap()
 
         override fun canProcessText(text: String): Boolean {
@@ -216,7 +245,8 @@ class KeytaoRimeInputTest {
         override fun applyState(state: KeytaoImeState) {
             log.add("apply:${state.committed}/${state.preedit}")
             committed.append(state.committed)
-            hostComposing = state.preedit.isNotEmpty()
+            hostComposing = !floatingLabel && state.preedit.isNotEmpty()
+            hasOpenComposition = state.hasComposition
         }
 
         override fun resetEngine() {
@@ -227,6 +257,7 @@ class KeytaoRimeInputTest {
             log.add("commitDirect:$text")
             committed.append(text)
             hostComposing = false
+            hasOpenComposition = false
         }
     }
 }
