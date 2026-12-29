@@ -462,4 +462,59 @@ class KeytaoRowLayoutTest {
         )
         assertTrue("editing customRows symbol layer under same keyboardId must be detected", !base.symbolLayersEqual(editedMath))
     }
+
+    @Test
+    fun `trailing rowSpan reserves right column so subsequent rows align without overlap`() {
+        val row0 = listOf(
+            KeySpec("123", "", weight = 0.70f),
+            KeySpec("あ", "a", weight = 1.0f),
+            KeySpec("か", "f", weight = 1.0f),
+            KeySpec("さ", "l", weight = 1.0f),
+            KeySpec("⌫", "", weight = 0.72f),
+        )
+        val row1 = listOf(
+            KeySpec("符", "", weight = 0.70f),
+            KeySpec("た", "q", weight = 1.0f),
+            KeySpec("な", "v", weight = 1.0f),
+            KeySpec("は", "A", weight = 1.0f),
+            KeySpec("空白", " ", weight = 0.72f),
+        )
+        val row2 = listOf(
+            KeySpec("英", "", weight = 0.70f),
+            KeySpec("ま", "F", weight = 1.0f),
+            KeySpec("や", "K", weight = 1.0f),
+            KeySpec("ら", "N", weight = 1.0f),
+            KeySpec("↵", "\n", weight = 0.72f, rowSpan = 2),
+        )
+        val row3 = listOf(
+            KeySpec("☺", "", weight = 0.70f),
+            KeySpec("゛゜小", "X", weight = 1.0f),
+            KeySpec("わ", "S", weight = 1.0f),
+            KeySpec("、", "、", weight = 1.0f),
+        )
+        val rows = listOf(row0, row1, row2, row3)
+        val viewWidth = 390f
+        val outerInset = 6f
+        val gap = 4f
+        val maxWidth = viewWidth - outerInset * 2f
+        val refUnit = KeytaoRowLayout.referenceUnitWidth(rows, viewWidth, outerInset, gap, 24f, 32f)
+
+        val p2 = KeytaoRowLayout.layoutRowHorizontally(row2, viewWidth, maxWidth, refUnit, gap, fillWidth = true)
+        val p3 = KeytaoRowLayout.layoutRowHorizontally(
+            row = row3,
+            viewWidth = viewWidth,
+            maximumRowWidth = maxWidth,
+            referenceUnitWidth = refUnit,
+            horizontalGap = gap,
+            fillWidth = true,
+            trailingSpanWeights = listOf(0.72f),
+        )
+        assertEquals(5, p2.size)
+        assertEquals(4, p3.size)
+        for (col in 0 until 4) {
+            assertEquals("col $col left", p2[col].left, p3[col].left, 0.01f)
+            assertEquals("col $col right", p2[col].right, p3[col].right, 0.01f)
+        }
+        assertTrue("row 3 rightmost key must stay left of spanning Enter", p3[3].right + gap <= p2[4].left + 0.01f)
+    }
 }
