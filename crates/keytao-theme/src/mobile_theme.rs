@@ -13,11 +13,6 @@ use crate::{
     mix_color, parse_color, with_alpha, FontWeight, ResolvedImeTheme, RgbaColor, DEFAULT_THEME_YAML,
 };
 
-/// Resolve validated, variant-merged source `mobile` overrides into appearance.
-///
-/// `is_dark` is the effective source appearance, not a background-luminance
-/// guess. `keyStates.selected.softBackground` is a resolved-only color for
-/// function/accent keys; an explicit selected background overrides both forms.
 /// Command types that inherit `mobile.keyboard.keyTypes.function` instead of
 /// `character`. Emitted on every resolved theme as `mobile.keyboard.functionCommands`
 /// so iOS, Android, and the Flutter preview share one source of truth.
@@ -36,6 +31,11 @@ pub fn is_function_key_command(command: &str) -> bool {
     FUNCTION_KEY_COMMANDS.contains(&command)
 }
 
+/// Resolve validated, variant-merged source `mobile` overrides into appearance.
+///
+/// `is_dark` is the effective source appearance, not a background-luminance
+/// guess. `keyStates.selected.softBackground` is a resolved-only color for
+/// function/accent keys; an explicit selected background overrides both forms.
 pub fn resolve_mobile_theme(pc: &ResolvedImeTheme, overrides: &Value, is_dark: bool) -> Value {
     resolve_mobile_theme_for_platform(pc, overrides, is_dark, cfg!(target_os = "ios"))
 }
