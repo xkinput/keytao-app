@@ -635,6 +635,42 @@ pub extern "C" fn keytao_engine_enabled_at(user_dir: *const c_char) -> bool {
     })
 }
 
+/// Read the installed offline SenseVoice speech model for an iOS `user_root`
+/// (typically `<AppGroup>/keytao`, with models stored beside it under
+/// `<AppGroup>/speech-models`). Returns JSON `{"path","version"}` or null.
+/// Free with `keytao_free_string()`.
+#[no_mangle]
+pub extern "C" fn keytao_speech_installed_model_json(user_root: *const c_char) -> *mut c_char {
+    guard(
+        "keytao_speech_installed_model_json",
+        std::ptr::null_mut(),
+        || {
+            let Ok(user_root) = c_string_arg(user_root, "user_root") else {
+                return std::ptr::null_mut();
+            };
+            let trimmed = user_root.trim();
+            if trimmed.is_empty() {
+                return std::ptr::null_mut();
+            }
+            let models_root = keytao_core::speech_models::ios_models_dir(Path::new(trimmed));
+            let Some(installed) = keytao_core::speech_models::read_installed(
+                &models_root,
+                keytao_core::speech_models::SENSEVOICE_SMALL_ID,
+            ) else {
+                return std::ptr::null_mut();
+            };
+            let payload = serde_json::json!({
+                "path": installed.model_path.to_string_lossy(),
+                "version": installed.version,
+            });
+            serde_json::to_string(&payload)
+                .ok()
+                .as_deref()
+                .map_or(std::ptr::null_mut(), to_cstring)
+        },
+    )
+}
+
 /// Read resolved macOS AI shortcuts for `user_dir` as JSON.
 /// Free with keytao_free_string().
 #[cfg(target_os = "macos")]
@@ -3474,5 +3510,99 @@ light:
         keytao_destroy_session(session);
         runtime.shutdown().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speech_installed_model_json_reads_ios_models_dir_and_rejects_invalid_records() {
+        use keytao_core::speech_models::{
+            InstalledSpeechModelManifest, SENSEVOICE_SMALL_FILE, SENSEVOICE_SMALL_FORMAT,
+            SENSEVOICE_SMALL_ID, ios_models_dir, manifest_path, version_dir,
+        };
+        use std::os::unix::fs::symlink;
+
+        assert!(keytao_speech_installed_model_json(std::ptr::null()).is_null());
+        let empty = CString::new("   ").unwrap();
+        assert!(keytao_speech_installed_model_json(empty.as_ptr()).is_null());
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let container = std::env::temp_dir().join(format!(
+            "keytao-ffi-ios-speech-model-{}-{now}",
+            std::process::id()
+        ));
+        let user_root = container.join("keytao");
+        std::fs::create_dir_all(&user_root).unwrap();
+        let models_root = ios_models_dir(&user_root);
+
+        let read_json = |root: &Path| -> Option<serde_json::Value> {
+            let c_root = CString::new(root.to_string_lossy().as_ref()).unwrap();
+            let ptr = keytao_speech_installed_model_json(c_root.as_ptr());
+            if ptr.is_null() {
+                return None;
+            }
+            let raw = c_string_arg(ptr, "speech_model_json").unwrap();
+            unsafe { keytao_free_string(ptr) };
+            Some(serde_json::from_str(&raw).unwrap())
+        };
+
+        // Missing model returns null.
+        assert!(read_json(&user_root).is_none());
+
+        // Partial download (model file without installed.json) returns null.
+        let version = "2026-12-29-test";
+        let ver_dir = version_dir(&models_root, SENSEVOICE_SMALL_ID, version).unwrap();
+        std::fs::create_dir_all(&ver_dir).unwrap();
+        let model_file = ver_dir.join(SENSEVOICE_SMALL_FILE);
+        let payload = b"fake-ios-sensevoice-model";
+        std::fs::write(&model_file, payload).unwrap();
+        assert!(read_json(&user_root).is_none());
+
+        // Valid installed.json returns {"path","version"}.
+        let manifest = InstalledSpeechModelManifest {
+            version: version.into(),
+            dir: version.into(),
+            file_name: SENSEVOICE_SMALL_FILE.into(),
+            size: payload.len() as u64,
+            sha256: "b".repeat(64),
+            format: SENSEVOICE_SMALL_FORMAT.into(),
+        };
+        let manifest_file = manifest_path(&models_root, SENSEVOICE_SMALL_ID).unwrap();
+        std::fs::write(&manifest_file, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        let parsed = read_json(&user_root).expect("installed model should return JSON");
+        assert_eq!(parsed["path"], model_file.to_string_lossy().as_ref());
+        assert_eq!(parsed["version"], version);
+
+        // Trailing slash on user_root resolves the same sibling speech-models folder.
+        let trailing = format!("{}/", user_root.to_string_lossy());
+        let c_trailing = CString::new(trailing).unwrap();
+        let ptr_trailing = keytao_speech_installed_model_json(c_trailing.as_ptr());
+        assert!(!ptr_trailing.is_null());
+        unsafe { keytao_free_string(ptr_trailing) };
+
+        // Wrong size returns null.
+        std::fs::write(&model_file, b"short").unwrap();
+        assert!(read_json(&user_root).is_none());
+
+        // Wrong format returns null.
+        std::fs::write(&model_file, payload).unwrap();
+        let bad_format = InstalledSpeechModelManifest {
+            format: "sensevoice-small-99".into(),
+            ..manifest.clone()
+        };
+        std::fs::write(&manifest_file, serde_json::to_vec(&bad_format).unwrap()).unwrap();
+        assert!(read_json(&user_root).is_none());
+
+        // Symlinked model file returns null.
+        std::fs::write(&manifest_file, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let outside = container.join("outside.gguf");
+        std::fs::write(&outside, payload).unwrap();
+        std::fs::remove_file(&model_file).unwrap();
+        symlink(&outside, &model_file).unwrap();
+        assert!(read_json(&user_root).is_none());
+
+        let _ = std::fs::remove_dir_all(&container);
     }
 }
