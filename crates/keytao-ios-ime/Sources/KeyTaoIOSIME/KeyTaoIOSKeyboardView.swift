@@ -2471,6 +2471,8 @@ final class KeyTaoIOSKeyboardView: UIView {
             keyboardFullRedrawCountForTesting += 1
         }
         super.setNeedsDisplay()
+        // Opening a panel or dragging the keyboard hides the preview without a touch event.
+        syncFeedbackOverlay()
     }
 
     override func setNeedsDisplay(_ rect: CGRect) {
