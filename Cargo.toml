@@ -34,3 +34,9 @@ librime-sys = { path = "crates/librime-sys" }
 
 [profile.dev.package.tinyasr]
 opt-level = 3
+
+# Every package carries this code several times (App, input method, helpers).
+# Panics keep unwinding: the FFI and JNI borders catch them.
+[profile.release]
+lto = "fat"
+codegen-units = 1
