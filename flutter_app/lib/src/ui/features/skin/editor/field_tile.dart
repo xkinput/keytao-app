@@ -349,7 +349,7 @@ Future<void> editThemeColor(
   hex == null ? draft.cancel() : draft.set(edit(hex));
 }
 
-class _ColorCell extends StatelessWidget {
+class _ColorCell extends StatefulWidget {
   const _ColorCell({
     required this.draft,
     required this.field,
@@ -360,11 +360,49 @@ class _ColorCell extends StatelessWidget {
   final String query;
 
   @override
+  State<_ColorCell> createState() => _ColorCellState();
+}
+
+class _ColorCellState extends State<_ColorCell> {
+  late String _value = widget.draft.color(widget.field.path);
+
+  @override
+  void initState() {
+    super.initState();
+    widget.draft.previewListenable.addListener(_onPreviewChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant _ColorCell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.draft != widget.draft) {
+      oldWidget.draft.previewListenable.removeListener(_onPreviewChanged);
+      widget.draft.previewListenable.addListener(_onPreviewChanged);
+    }
+    _value = widget.draft.color(widget.field.path);
+  }
+
+  @override
+  void dispose() {
+    widget.draft.previewListenable.removeListener(_onPreviewChanged);
+    super.dispose();
+  }
+
+  void _onPreviewChanged() {
+    if (!mounted || widget.draft.view == null) return;
+    final next = widget.draft.color(widget.field.path);
+    if (next != _value) {
+      setState(() => _value = next);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final draft = widget.draft, field = widget.field, query = widget.query;
     final palette = AppPalette.of(context), density = AppDensity.of(context);
     final supported = draft.supports(field.at);
     final hasReset = supported && draft.overrides(field.paths);
-    final value = draft.color(field.path);
+    final value = _value;
     final text = value.isEmpty
         ? '默认'
         : value.endsWith('FF')

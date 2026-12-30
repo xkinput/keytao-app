@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
@@ -69,13 +70,18 @@ class _UserWordsPageState extends _UserWordsLogic {
   Object? _filterCacheKey;
   List<UserWordComparisonDto> _cachedRows = const [];
   bool _cachedTicks = false;
-  bool _cachedUniformHeight = false;
   Object? _submissionCacheKey;
   List<UserWordDto> _cachedSubmission = const [];
+
+  // Memoized per-row extent measurement for SliverVariedExtentList so
+  // 20,000+ rows jump quickly while never overflowing at any width/textScale.
+  Object? _extentLayoutKey;
+  final Map<int, double> _measuredExtents = {};
 
   _View _view() {
     final c = widget.controller;
     final keytao = c.isKeytaoScheme(_scheme);
+    final canContribute = _canContribute;
     final editingBlocked =
         c.busyWithoutPendingUserWordDeletes ||
         _saving ||
@@ -83,17 +89,23 @@ class _UserWordsPageState extends _UserWordsLogic {
         _switching;
     final blocked = editingBlocked || _loading;
     final query = _search.text.toLowerCase();
-    final filterKey = Object.hash(
+    final filterKey = (
       _entries,
       _entries.length,
       _stockWords,
       _stockWords.length,
       query,
       _conflictsOnly,
-      _pendingDelete,
+      _scheme,
       keytao,
-      _submitted.length,
-      _pending.length,
+      c.accountUser?.id,
+      canContribute,
+      _comparisonAvailable,
+      _undoable,
+      _writeQueueRevision,
+      _pendingRevision,
+      _submittedRevision,
+      _publishedRevision,
     );
     if (_filterCacheKey != filterKey) {
       _filterCacheKey = filterKey;
@@ -105,7 +117,6 @@ class _UserWordsPageState extends _UserWordsLogic {
       }
       final rows = <UserWordComparisonDto>[];
       var ticks = false;
-      var uniform = true;
       void consider(UserWordComparisonDto row) {
         final entry = row.entry;
         // 撤销 stays in reach whatever is searched for.
@@ -116,7 +127,6 @@ class _UserWordsPageState extends _UserWordsLogic {
                     entry.code.toLowerCase().contains(query))) {
           rows.add(row);
           if (!ticks && _canSubmit(row)) ticks = true;
-          if (uniform && entry.word.length > 18) uniform = false;
         }
       }
 
@@ -137,14 +147,9 @@ class _UserWordsPageState extends _UserWordsLogic {
       }
       _cachedRows = rows;
       _cachedTicks = ticks;
-      _cachedUniformHeight = uniform;
     }
     final rows = _cachedRows;
-    final submissionKey = Object.hash(
-      filterKey,
-      _selected.length,
-      _selected.isEmpty ? 0 : Object.hashAllUnordered(_selected),
-    );
+    final submissionKey = (filterKey, _selectedRevision);
     if (_submissionCacheKey != submissionKey) {
       _submissionCacheKey = submissionKey;
       final source = _selected.isEmpty ? rows : _entries;
@@ -179,13 +184,13 @@ class _UserWordsPageState extends _UserWordsLogic {
           blocked || _opening || _pendingLoading || c.syncingDictionary,
       keytao: keytao,
       member: keytao && c.accountUser != null,
-      canContribute: _canContribute,
+      canContribute: canContribute,
     );
   }
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: widget.controller.libraryPageListenable,
+    listenable: widget.controller,
     builder: (context, _) {
       final view = _view();
       // Beside a list that keeps room for words, codes and marks.
@@ -383,9 +388,68 @@ class _UserWordsPageState extends _UserWordsLogic {
       builder: (context, box) {
         // The text size counts: larger words need the room of the columns.
         final scaler = MediaQuery.textScalerOf(context);
+        final boldText = MediaQuery.boldTextOf(context);
+        final density = AppDensity.of(context);
+        final direction = Directionality.of(context);
+        final defaults = DefaultTextStyle.of(context);
+        final locale = Localizations.maybeLocaleOf(context);
         final columns =
             box.crossAxisExtent >= scaler.scale(440).clamp(440, 640);
-        final head = columns ? 1 : 0;
+        final innerWidth = math.max(
+          1.0,
+          box.crossAxisExtent - 2 * AppDecoration.borderWidth,
+        );
+        final layoutKey = (
+          innerWidth,
+          columns,
+          ticks,
+          density,
+          scaler,
+          boldText,
+          direction,
+          locale,
+          _filterCacheKey,
+        );
+        if (_extentLayoutKey != layoutKey) {
+          _extentLayoutKey = layoutKey;
+          _measuredExtents.clear();
+        }
+        final metrics = _WordRowMetrics(
+          innerWidth: innerWidth,
+          columns: columns,
+          ticks: ticks,
+          density: density,
+          scaler: scaler,
+          boldText: boldText,
+          direction: direction,
+          defaults: defaults,
+          locale: locale,
+          codeTextStyle: codeStyle(context),
+        );
+
+        double extentFor(int index) {
+          final cached = _measuredExtents[index];
+          if (cached != null) return cached;
+          final row = rows[index];
+          final entry = row.entry;
+          if (_isPendingDelete(row)) {
+            return _measuredExtents[index] = metrics.measureDeleted(entry.word);
+          }
+          final badgeLabels = _badgeLabels(row, view);
+          final isButtonAction = entry.remove || row.status == 'stock';
+          final fast = metrics.fastSingleLineHeight(
+            entry.word,
+            badgeLabels,
+            isButtonAction: isButtonAction,
+          );
+          if (fast != null) return fast;
+          return _measuredExtents[index] = metrics.measureRow(
+            entry.word,
+            badgeLabels,
+            isButtonAction: isButtonAction,
+          );
+        }
+
         Widget buildLine(int index) {
           final row = rows[index];
           return SliverCardLine(
@@ -401,72 +465,44 @@ class _UserWordsPageState extends _UserWordsLogic {
           );
         }
 
-        // For large dictionaries (>= 100 rows), fixed/varied extent avoids
-        // O(N) widget materialization when jumping or scrolling deep into
-        // 20,000+ rows.
-        final density = AppDensity.of(context);
-        final baseRowHeight = columns ? density.row : density.rowTall;
-        final useExtentList = rows.length >= 100 && scaler.scale(1) <= 1.05;
-        if (useExtentList) {
-          final Widget rowsSliver = _cachedUniformHeight
-              ? SliverFixedExtentList.builder(
-                  itemExtent: baseRowHeight,
-                  itemCount: rows.length,
-                  itemBuilder: (context, index) => buildLine(index),
-                )
-              : SliverVariedExtentList.builder(
-                  itemCount: rows.length,
-                  itemExtentBuilder: (index, _) {
-                    final len = rows[index].entry.word.length;
-                    if (len <= 18) return baseRowHeight;
-                    final extraLines = ((len - 1) ~/ 18);
-                    return baseRowHeight + extraLines * 20.0;
-                  },
-                  itemBuilder: (context, index) => buildLine(index),
-                );
-          return SliverCard(
-            sliver: SliverMainAxisGroup(
-              slivers: [
-                if (columns)
-                  SliverToBoxAdapter(
-                    child: SliverCardLine(
-                      first: true,
-                      last: false,
-                      divider: false,
-                      child: UserWordsHead(ticks: ticks),
-                    ),
-                  ),
-                rowsSliver,
-              ],
-            ),
-          );
-        }
         return SliverCard(
-          sliver: SliverList.builder(
-            itemCount: rows.length + head,
-            itemBuilder: (context, index) => SliverCardLine(
-              key: index < head
-                  ? null
-                  : ValueKey((
-                      rows[index - head].status == 'stock',
-                      rows[index - head].entry.id,
-                      wordKey(
-                        rows[index - head].entry.word,
-                        rows[index - head].entry.code,
-                        rows[index - head].entry.remove,
-                      ),
-                    )),
-              first: index == 0,
-              last: index == rows.length + head - 1,
-              divider: index > 0 || !columns,
-              child: index < head
-                  ? UserWordsHead(ticks: ticks)
-                  : _row(rows[index - head], view, columns, ticks),
-            ),
+          sliver: SliverMainAxisGroup(
+            slivers: [
+              if (columns)
+                SliverToBoxAdapter(
+                  child: SliverCardLine(
+                    first: true,
+                    last: false,
+                    divider: false,
+                    child: UserWordsHead(ticks: ticks),
+                  ),
+                ),
+              SliverVariedExtentList.builder(
+                itemCount: rows.length,
+                itemExtentBuilder: (index, _) => extentFor(index),
+                itemBuilder: (context, index) => buildLine(index),
+              ),
+            ],
           ),
         );
       },
     );
+  }
+
+  List<String> _badgeLabels(UserWordComparisonDto row, _View view) {
+    final entry = row.entry;
+    final key = wordKey(entry.word, entry.code, entry.remove);
+    final canSubmit = _canSubmit(row);
+    return [
+      if (entry.remove) '已移除',
+      if (view.keytao && _submitted.contains(key))
+        '已提交审核'
+      else if (view.keytao && _pending.contains(key))
+        '审核中'
+      else if (canSubmit)
+        '可提交',
+      if (hasConflict(row)) '冲突',
+    ];
   }
 
   Widget _row(UserWordComparisonDto row, _View view, bool columns, bool ticks) {
@@ -488,9 +524,10 @@ class _UserWordsPageState extends _UserWordsLogic {
       selected: canSubmit ? _selected.contains(key) : null,
       onSelect: view.cloudBlocked
           ? null
-          : (value) => setState(
-              () => value ? _selected.add(key) : _selected.remove(key),
-            ),
+          : (value) => setState(() {
+              value ? _selected.add(key) : _selected.remove(key);
+              _selectedRevision++;
+            }),
       badges: [
         if (entry.remove) const StatusBadge('已移除'),
         if (view.keytao && _submitted.contains(key))
@@ -651,4 +688,189 @@ class _UserWordsPageState extends _UserWordsLogic {
         ],
     ],
   );
+}
+
+/// Computes exact [UserWordRow] / [DeletedWordRow] heights from real width,
+/// text scale, density, and badges, using an O(1) fast path for rows that
+/// surely fit on one line and cached [TextPainter] measurement for the rest.
+class _WordRowMetrics {
+  _WordRowMetrics({
+    required this.innerWidth,
+    required this.columns,
+    required this.ticks,
+    required this.density,
+    required this.scaler,
+    required this.boldText,
+    required this.direction,
+    required this.defaults,
+    required this.locale,
+    required TextStyle codeTextStyle,
+  }) : baseMinHeight = columns ? density.row : density.rowTall,
+       _wordStyle = _applyBold(
+         defaults.style.merge(
+           density.labelStyle.copyWith(fontWeight: FontWeight.w600),
+         ),
+         boldText,
+       ),
+       _codeStyle = _applyBold(
+         defaults.style.merge(codeTextStyle),
+         boldText,
+       ),
+       _badgeStyle = _applyBold(
+         defaults.style.merge(AppType.label),
+         boldText,
+       ),
+       _deletedStyle = _applyBold(
+         defaults.style.merge(AppType.body),
+         boldText,
+       ),
+       _buttonStyle = _applyBold(
+         defaults.style.merge(AppType.strong),
+         boldText,
+       ) {
+    final wordSample = _measureText('测', _wordStyle);
+    _wordLineHeight = wordSample.height;
+    final codeSample = _measureText('abcd', _codeStyle);
+    _codeLineHeight = codeSample.height;
+    final badgeSample = _measureText('测', _badgeStyle);
+    _badgeHeight = badgeSample.height + AppSpace.s2 * 2;
+    _maxCharWidth = math.max(
+      wordSample.width * 1.15,
+      scaler.scale(density.labelStyle.fontSize ?? 14.0) * 1.15,
+    );
+    final buttonPad = (density.isTouch ? AppSpace.s16 : AppSpace.s12) * 2 + 4.0;
+    final restoreW = _measureText('恢复', _buttonStyle).width + buttonPad;
+    final actionMinW = density.isTouch ? 72.0 : 56.0;
+    _iconActionW = columns ? math.max(actionMinW, density.control) : density.control;
+    _buttonActionW = columns ? math.max(actionMinW, restoreW) : restoreW;
+    _undoActionW = _measureText('撤销', _buttonStyle).width + buttonPad;
+    _leftInset = ticks ? AppSpace.s4 + density.control + AppSpace.s4 : AppSpace.s16;
+    _codeWidth = scaler.scale(120);
+  }
+
+  final double innerWidth;
+  final bool columns;
+  final bool ticks;
+  final AppDensity density;
+  final TextScaler scaler;
+  final bool boldText;
+  final TextDirection direction;
+  final DefaultTextStyle defaults;
+  final Locale? locale;
+  final double baseMinHeight;
+
+  final TextStyle _wordStyle;
+  final TextStyle _codeStyle;
+  final TextStyle _badgeStyle;
+  final TextStyle _deletedStyle;
+  final TextStyle _buttonStyle;
+
+  late final double _wordLineHeight;
+  late final double _codeLineHeight;
+  late final double _badgeHeight;
+  late final double _maxCharWidth;
+  late final double _iconActionW;
+  late final double _buttonActionW;
+  late final double _undoActionW;
+  late final double _leftInset;
+  late final double _codeWidth;
+  final Map<String, double> _badgeWidths = {};
+
+  static TextStyle _applyBold(TextStyle style, bool boldText) =>
+      boldText ? style.copyWith(fontWeight: FontWeight.bold) : style;
+
+  Size _measureText(String text, TextStyle style, {double maxWidth = double.infinity}) {
+    final painter = TextPainter(
+      text: TextSpan(text: text, style: style),
+      textDirection: direction,
+      textScaler: scaler,
+      textHeightBehavior: defaults.textHeightBehavior,
+      locale: locale,
+    )..layout(maxWidth: maxWidth);
+    final size = painter.size;
+    painter.dispose();
+    return size;
+  }
+
+  double _badgeWidth(String label) => _badgeWidths[label] ??=
+      (_measureText(label, _badgeStyle).width + AppSpace.s4 * 2 + 2.0)
+          .ceilToDouble();
+
+  double _wordMaxWidth({required bool isButtonAction}) {
+    final actionW = isButtonAction ? _buttonActionW : _iconActionW;
+    final codeSpace = columns ? AppSpace.s16 + _codeWidth : 0.0;
+    return math.max(
+      1.0,
+      innerWidth - _leftInset - AppSpace.s12 - actionW - AppSpace.s4 - codeSpace,
+    );
+  }
+
+  double _singleLineRowHeight({required bool hasBadges}) {
+    final wordH = hasBadges
+        ? math.max(_wordLineHeight, _badgeHeight)
+        : _wordLineHeight;
+    final contentH = columns
+        ? math.max(wordH, _codeLineHeight)
+        : wordH + _codeLineHeight;
+    return math.max(baseMinHeight, (contentH + AppSpace.s8).ceilToDouble());
+  }
+
+  /// Returns the exact single-line height in O(1) when [word] + [badges]
+  /// are guaranteed to fit on one line, or null when [TextPainter] is needed.
+  double? fastSingleLineHeight(
+    String word,
+    List<String> badges, {
+    required bool isButtonAction,
+  }) {
+    if (word.contains('\n')) return null;
+    final maxW = _wordMaxWidth(isButtonAction: isButtonAction);
+    var totalW = word.length * _maxCharWidth;
+    for (final badge in badges) {
+      totalW += AppSpace.s8 + _badgeWidth(badge);
+    }
+    if (totalW <= maxW - 4.0) {
+      return _singleLineRowHeight(hasBadges: badges.isNotEmpty);
+    }
+    return null;
+  }
+
+  /// Measures the true height of a [UserWordRow] including wrapped text and
+  /// [Wrap] badge runs.
+  double measureRow(
+    String word,
+    List<String> badges, {
+    required bool isButtonAction,
+  }) {
+    final maxW = _wordMaxWidth(isButtonAction: isButtonAction);
+    final wordSize = _measureText(word, _wordStyle, maxWidth: maxW);
+    var runW = wordSize.width;
+    var runH = wordSize.height;
+    var totalH = 0.0;
+    for (final badge in badges) {
+      final bw = math.min(_badgeWidth(badge), maxW);
+      if (runW + AppSpace.s8 + bw > maxW + 0.01) {
+        totalH += runH + AppSpace.s2;
+        runW = bw;
+        runH = _badgeHeight;
+      } else {
+        runW += AppSpace.s8 + bw;
+        runH = math.max(runH, _badgeHeight);
+      }
+    }
+    final wrapH = totalH + runH;
+    final contentH = columns
+        ? math.max(wrapH, _codeLineHeight)
+        : wrapH + _codeLineHeight;
+    return math.max(baseMinHeight, (contentH + AppSpace.s8).ceilToDouble());
+  }
+
+  /// Measures the true height of a [DeletedWordRow].
+  double measureDeleted(String word) {
+    final maxW = math.max(
+      1.0,
+      innerWidth - AppSpace.s16 - AppSpace.s4 - AppSpace.s8 - _undoActionW,
+    );
+    final textH = _measureText('已删除 $word', _deletedStyle, maxWidth: maxW).height;
+    return math.max(baseMinHeight, (textH + AppSpace.s8).ceilToDouble());
+  }
 }

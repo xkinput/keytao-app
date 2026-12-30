@@ -30,7 +30,7 @@ class ThemeDraft extends ChangeNotifier {
     if (settings?.effectiveColorScheme == EffectiveColorSchemeDto.dark) {
       _target = 'dark';
     }
-    controller.skinPageListenable.addListener(_changed);
+    controller.addListener(_changed);
     unawaited(_load());
   }
 
@@ -212,10 +212,16 @@ class ThemeDraft extends ChangeNotifier {
   void cancel() {
     if (_live == null && _queued == null) return;
     final hadLive = _live != null;
+    final hadError = error != null;
     _endLive();
-    if (!hadLive) return;
+    if (!hadLive && !hadError) return;
+    error = null;
     _resolve();
-    _notifyPreview();
+    if (hadError) {
+      _notify();
+    } else {
+      _notifyPreview();
+    }
   }
 
   void _endLive() {
@@ -564,7 +570,7 @@ class ThemeDraft extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _timer?.cancel();
-    controller.skinPageListenable.removeListener(_changed);
+    controller.removeListener(_changed);
     _preview.dispose();
     super.dispose();
   }
