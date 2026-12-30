@@ -10999,8 +10999,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   GrammarModelItemDto dco_decode_grammar_model_item_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 9)
-      throw Exception('unexpected arr length: expect 9 but see ${arr.length}');
+    if (arr.length != 10)
+      throw Exception('unexpected arr length: expect 10 but see ${arr.length}');
     return GrammarModelItemDto(
       id: dco_decode_String(arr[0]),
       name: dco_decode_String(arr[1]),
@@ -11008,9 +11008,10 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       description: dco_decode_String(arr[3]),
       repoUrl: dco_decode_String(arr[4]),
       installed: dco_decode_bool(arr[5]),
-      version: dco_decode_String(arr[6]),
-      size: dco_decode_u_64(arr[7]),
-      parameters: dco_decode_opt_list_grammar_model_parameter_dto(arr[8]),
+      damaged: dco_decode_opt_box_autoadd_bool(arr[6]),
+      version: dco_decode_String(arr[7]),
+      size: dco_decode_u_64(arr[8]),
+      parameters: dco_decode_opt_list_grammar_model_parameter_dto(arr[9]),
     );
   }
 
@@ -13013,14 +13014,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   WanxiangGrammarStatusDto dco_decode_wanxiang_grammar_status_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 5)
-      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    if (arr.length != 6)
+      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
     return WanxiangGrammarStatusDto(
       available: dco_decode_bool(arr[0]),
       installed: dco_decode_bool(arr[1]),
-      version: dco_decode_String(arr[2]),
-      size: dco_decode_u_64(arr[3]),
-      enabledPackages: dco_decode_list_String(arr[4]),
+      damaged: dco_decode_opt_box_autoadd_bool(arr[2]),
+      version: dco_decode_String(arr[3]),
+      size: dco_decode_u_64(arr[4]),
+      enabledPackages: dco_decode_list_String(arr[5]),
     );
   }
 
@@ -14032,6 +14034,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_description = sse_decode_String(deserializer);
     var var_repoUrl = sse_decode_String(deserializer);
     var var_installed = sse_decode_bool(deserializer);
+    var var_damaged = sse_decode_opt_box_autoadd_bool(deserializer);
     var var_version = sse_decode_String(deserializer);
     var var_size = sse_decode_u_64(deserializer);
     var var_parameters = sse_decode_opt_list_grammar_model_parameter_dto(
@@ -14044,6 +14047,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       description: var_description,
       repoUrl: var_repoUrl,
       installed: var_installed,
+      damaged: var_damaged,
       version: var_version,
       size: var_size,
       parameters: var_parameters,
@@ -16725,12 +16729,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_available = sse_decode_bool(deserializer);
     var var_installed = sse_decode_bool(deserializer);
+    var var_damaged = sse_decode_opt_box_autoadd_bool(deserializer);
     var var_version = sse_decode_String(deserializer);
     var var_size = sse_decode_u_64(deserializer);
     var var_enabledPackages = sse_decode_list_String(deserializer);
     return WanxiangGrammarStatusDto(
       available: var_available,
       installed: var_installed,
+      damaged: var_damaged,
       version: var_version,
       size: var_size,
       enabledPackages: var_enabledPackages,
@@ -17707,6 +17713,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_String(self.description, serializer);
     sse_encode_String(self.repoUrl, serializer);
     sse_encode_bool(self.installed, serializer);
+    sse_encode_opt_box_autoadd_bool(self.damaged, serializer);
     sse_encode_String(self.version, serializer);
     sse_encode_u_64(self.size, serializer);
     sse_encode_opt_list_grammar_model_parameter_dto(
@@ -19907,6 +19914,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_bool(self.available, serializer);
     sse_encode_bool(self.installed, serializer);
+    sse_encode_opt_box_autoadd_bool(self.damaged, serializer);
     sse_encode_String(self.version, serializer);
     sse_encode_u_64(self.size, serializer);
     sse_encode_list_String(self.enabledPackages, serializer);

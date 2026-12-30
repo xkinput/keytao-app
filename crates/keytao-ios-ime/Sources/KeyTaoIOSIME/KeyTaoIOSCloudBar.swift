@@ -34,7 +34,7 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
     private var chipPool: [KeyTaoIOSCloudChipButton] = []
     private var candidates: [KeyTaoCandidate] = []
     private var currentLayout: KeyTaoCandidateAiRowLayout = .hidden
-    private var currentTheme: KeyTaoImeTheme = .fallback
+    private var currentTheme: KeyTaoImeTheme?
     private var currentFontScale: CGFloat = 1.0
     private var contentCenterYOffset: CGFloat = 0
     private var lastStyleKey: StyleKey?

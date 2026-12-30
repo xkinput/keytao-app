@@ -15,6 +15,8 @@ import android.system.OsConstants
 import androidx.core.graphics.TypefaceCompat
 import androidx.core.provider.FontsContractCompat
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.roundToInt
 import org.json.JSONObject
@@ -65,16 +67,47 @@ internal object KeyboardBackgroundImage {
         return if (jpg.isFile) jpg else File(root, "theme-backgrounds/$id.png")
     }
 
-    fun decode(file: File): Bitmap? {
+    internal fun computeSampleSize(outWidth: Int, outHeight: Int, targetWidth: Int, targetHeight: Int): Int {
+        if (outWidth <= 0 || outHeight <= 0) return 1
+        var sample = 1
+        if (targetWidth > 0 && targetHeight > 0) {
+            while (
+                outWidth / (sample * 2) >= targetWidth &&
+                outHeight / (sample * 2) >= targetHeight
+            ) {
+                sample *= 2
+            }
+        } else {
+            val longest = max(outWidth, outHeight)
+            while (longest / sample > 1600) sample *= 2
+        }
+        return sample
+    }
+
+    fun decode(file: File, targetWidth: Int = 0, targetHeight: Int = 0): Bitmap? {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.path, options)
         if ((options.outMimeType != "image/png" && options.outMimeType != "image/jpeg") ||
             options.outWidth <= 0 || options.outHeight <= 0) return null
-        val longest = max(options.outWidth, options.outHeight)
-        options.inSampleSize = 1
-        while (longest / options.inSampleSize > 1600) options.inSampleSize *= 2
+        options.inSampleSize = computeSampleSize(options.outWidth, options.outHeight, targetWidth, targetHeight)
         options.inJustDecodeBounds = false
-        return BitmapFactory.decodeFile(file.path, options)
+        val decoded = BitmapFactory.decodeFile(file.path, options) ?: return null
+        if (targetWidth > 0 && targetHeight > 0) {
+            val coverScale = max(
+                targetWidth.toFloat() / decoded.width.toFloat(),
+                targetHeight.toFloat() / decoded.height.toFloat(),
+            )
+            // Only downscale when significantly larger than the keyboard surface (>1.25x in pixels)
+            // so built-in 1200x900 backgrounds stay pixel-identical while huge custom photos shrink.
+            if (coverScale < 0.8f) {
+                val scaledW = (decoded.width * coverScale).roundToInt().coerceAtLeast(targetWidth)
+                val scaledH = (decoded.height * coverScale).roundToInt().coerceAtLeast(targetHeight)
+                val scaled = Bitmap.createScaledBitmap(decoded, scaledW, scaledH, true)
+                if (scaled !== decoded) decoded.recycle()
+                return scaled
+            }
+        }
+        return decoded
     }
 }
 
@@ -268,12 +301,14 @@ class KeytaoImeTheme private constructor(
 ) {
     private val ui = root.getJSONObject("ui")
     private val font = root.getJSONObject("font")
+    internal val effectiveFontFilePath: String? =
+        if (font.isNull("effectiveFile")) null else font.optString("effectiveFile").takeIf { it.isNotEmpty() }
     private val fontFamily = if (font.isNull("effectiveFamily")) {
         if (font.optString("family") == "serif") Typeface.SERIF else Typeface.DEFAULT
     } else {
-        val file = if (font.isNull("effectiveFile")) null else font.optString("effectiveFile").takeIf { it.isNotEmpty() }
+        val file = effectiveFontFilePath
         val loaded = file?.let { path ->
-            val key = KeytaoFontLoadKey(path, font.optInt("effectiveIndex"), fontsDirSignature, reloadStamp)
+            val key = KeytaoFontLoadKey(path, font.optInt("effectiveIndex"), fontsDirSignature, reloadStamp, fileSignature(File(path)))
             fontLoadGate.load(key) { fontPath, index ->
                 val face = FontsContractCompat.FontInfo(Uri.fromFile(File(fontPath)), index, 400, false, 0)
                 TypefaceCompat.createFromFontInfo(context, null, arrayOf(face), Typeface.NORMAL)
@@ -554,8 +589,94 @@ object KeytaoSystemPalette {
     }
 }
 
+internal class KeytaoSystemFontWarmCoordinator(
+    private val submit: (() -> Unit) -> Unit,
+) {
+    private val inFlight = AtomicBoolean(false)
+
+    fun trigger(warm: () -> Boolean, onCompleted: (Boolean) -> Unit): Boolean {
+        if (!inFlight.compareAndSet(false, true)) return false
+        try {
+            submit {
+                var rebuilt = false
+                try {
+                    rebuilt = runCatching(warm).getOrDefault(false)
+                } finally {
+                    inFlight.set(false)
+                }
+                onCompleted(rebuilt)
+            }
+            return true
+        } catch (_: Throwable) {
+            inFlight.set(false)
+            return false
+        }
+    }
+}
+
+object KeytaoSystemFontCache {
+    private const val cacheFileName = "keytao-system-fonts-v2.json"
+    private val executor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "keytao-font-cache").apply { isDaemon = true }
+    }
+    private val coordinator = KeytaoSystemFontWarmCoordinator { task -> executor.execute(task) }
+    @Volatile
+    private var lastConfigured: Triple<String, String, Boolean>? = null
+
+    fun cacheFile(context: Context): File =
+        File(context.applicationContext.cacheDir, cacheFileName)
+
+    fun configure(context: Context, nonBlocking: Boolean) {
+        val path = cacheFile(context).absolutePath
+        val fingerprint = Build.FINGERPRINT.orEmpty()
+        val key = Triple(path, fingerprint, nonBlocking)
+        if (lastConfigured == key) return
+        if (!KeytaoNativeBridge.loaded) return
+        KeytaoNativeBridge.configureSystemFontCache(path, fingerprint, nonBlocking)
+        lastConfigured = key
+    }
+
+    /** Fill or refresh the shared system font cache off the UI thread at App start. */
+    fun warmAppAsync(context: Context) {
+        val appContext = context.applicationContext
+        coordinator.trigger(
+            warm = {
+                configure(appContext, nonBlocking = false)
+                KeytaoNativeBridge.warmSystemFontCache()
+            },
+            onCompleted = {},
+        )
+    }
+
+    /** Fill or refresh the shared system font cache off the IME UI thread after a miss. */
+    fun warmImeAsync(context: Context, onCompleted: () -> Unit) {
+        val appContext = context.applicationContext
+        coordinator.trigger(
+            warm = {
+                configure(appContext, nonBlocking = true)
+                KeytaoNativeBridge.warmSystemFontCache()
+            },
+            onCompleted = { onCompleted() },
+        )
+    }
+}
+
 object KeytaoThemeResolver {
     private val cache = KeytaoThemeCache<KeytaoImeTheme>()
+    private var cachedFontFileSignature: String? = null
+    @Volatile
+    private var imeNonBlocking = false
+    @Volatile
+    private var onSystemFontCacheWarmed: (() -> Unit)? = null
+
+    fun configureImeFontCache(onWarmed: () -> Unit) {
+        imeNonBlocking = true
+        onSystemFontCacheWarmed = onWarmed
+    }
+
+    fun clearImeFontCacheCallback() {
+        onSystemFontCacheWarmed = null
+    }
 
     @Synchronized
     fun resolve(context: Context): KeytaoImeTheme {
@@ -576,7 +697,9 @@ object KeytaoThemeResolver {
         val fontsDir = userRoot?.let { File(it, "fonts") }
         val stamp = effectiveReloadStamp(userRoot, reloadStamp)
         val signature = themeCacheSignature(userTheme, fontsDir, stamp, systemColorScheme(context))
-        return cache.isStale(signature)
+        if (cache.isStale(signature)) return true
+        val cached = cache.lastValue() ?: return true
+        return fileSignature(cached.effectiveFontFilePath?.let(::File)) != cachedFontFileSignature
     }
 
     private fun resolveLocked(context: Context, userTheme: File?, reloadStamp: String): KeytaoImeTheme {
@@ -586,8 +709,16 @@ object KeytaoThemeResolver {
         val fontsDirSig = directoryMtimeSignature(fontsDir)
         val scheme = systemColorScheme(context)
         val signature = themeCacheSignature(userTheme, fontsDirSig, reloadStamp, scheme)
-        cache.getIfMatching(signature)?.let { return it }
+        cache.getIfMatching(signature)?.let { cached ->
+            if (fileSignature(cached.effectiveFontFilePath?.let(::File)) == cachedFontFileSignature) return cached
+        }
+        KeytaoSystemFontCache.configure(context, nonBlocking = imeNonBlocking)
         val resolvedJson = KeytaoNativeBridge.resolveThemeJson(null, userTheme?.absolutePath, scheme)
+        if (imeNonBlocking && KeytaoNativeBridge.takeSystemFontCacheNeedsWarm()) {
+            KeytaoSystemFontCache.warmImeAsync(context) {
+                onSystemFontCacheWarmed?.invoke()
+            }
+        }
         if (resolvedJson == null && (userTheme?.isFile == true || userTheme == null)) {
             cache.lastValue()?.let { return it }
             return KeytaoImeTheme.fromJson(
@@ -604,12 +735,14 @@ object KeytaoThemeResolver {
             reloadStamp = reloadStamp,
         )
         cache.put(signature, theme)
+        cachedFontFileSignature = fileSignature(theme.effectiveFontFilePath?.let(::File))
         return theme
     }
 
     @Synchronized
     fun invalidate() {
         cache.invalidate()
+        cachedFontFileSignature = null
     }
 
     private fun effectiveReloadStamp(userRoot: File?, reloadStamp: String?): String = when {
@@ -630,6 +763,7 @@ internal data class KeytaoFontLoadKey(
     val index: Int,
     val fontsDirSignature: String,
     val reloadStamp: String,
+    val fontFileSignature: String = "",
 )
 
 internal class KeytaoFontLoadGate {

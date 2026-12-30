@@ -1633,6 +1633,7 @@ class GrammarModelItemDto {
   final String description;
   final String repoUrl;
   final bool installed;
+  final bool? damaged;
   final String version;
   final BigInt size;
   final List<GrammarModelParameterDto>? parameters;
@@ -1644,6 +1645,7 @@ class GrammarModelItemDto {
     required this.description,
     required this.repoUrl,
     required this.installed,
+    this.damaged,
     required this.version,
     required this.size,
     this.parameters,
@@ -1657,6 +1659,7 @@ class GrammarModelItemDto {
       description.hashCode ^
       repoUrl.hashCode ^
       installed.hashCode ^
+      damaged.hashCode ^
       version.hashCode ^
       size.hashCode ^
       parameters.hashCode;
@@ -1672,6 +1675,7 @@ class GrammarModelItemDto {
           description == other.description &&
           repoUrl == other.repoUrl &&
           installed == other.installed &&
+          damaged == other.damaged &&
           version == other.version &&
           size == other.size &&
           parameters == other.parameters;
@@ -1971,6 +1975,7 @@ class TinyAsrStatusDto {
 class WanxiangGrammarStatusDto {
   final bool available;
   final bool installed;
+  final bool? damaged;
   final String version;
   final BigInt size;
   final List<String> enabledPackages;
@@ -1978,6 +1983,7 @@ class WanxiangGrammarStatusDto {
   const WanxiangGrammarStatusDto({
     required this.available,
     required this.installed,
+    this.damaged,
     required this.version,
     required this.size,
     required this.enabledPackages,
@@ -1987,6 +1993,7 @@ class WanxiangGrammarStatusDto {
   int get hashCode =>
       available.hashCode ^
       installed.hashCode ^
+      damaged.hashCode ^
       version.hashCode ^
       size.hashCode ^
       enabledPackages.hashCode;
@@ -1998,6 +2005,7 @@ class WanxiangGrammarStatusDto {
           runtimeType == other.runtimeType &&
           available == other.available &&
           installed == other.installed &&
+          damaged == other.damaged &&
           version == other.version &&
           size == other.size &&
           enabledPackages == other.enabledPackages;

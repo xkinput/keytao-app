@@ -516,8 +516,41 @@ fn load_font_with_samples(
     None
 }
 
+#[cfg(any(test, not(target_os = "windows")))]
 fn font_database() -> &'static fontdb::Database {
-    keytao_theme::font_resolution::system_font_database()
+    static DATABASE: OnceLock<fontdb::Database> = OnceLock::new();
+    DATABASE.get_or_init(|| {
+        let mut database = fontdb::Database::new();
+        database.load_system_fonts();
+        #[cfg(target_os = "windows")]
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            database.load_fonts_dir(
+                std::path::PathBuf::from(local_app_data).join("Microsoft/Windows/Fonts"),
+            );
+        }
+        database
+    })
+}
+
+fn lookup_system_font_file(name: &str, wanted_weight: u16) -> Option<(PathBuf, u32)> {
+    #[cfg(target_os = "windows")]
+    {
+        keytao_theme::font_resolution::find_system_font_file(name, wanted_weight)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let database = font_database();
+        let id = database.query(&fontdb::Query {
+            families: &[fontdb::Family::Name(name)],
+            weight: fontdb::Weight(wanted_weight),
+            stretch: fontdb::Stretch::Normal,
+            style: fontdb::Style::Normal,
+        })?;
+        let (fontdb::Source::File(path), index) = database.face_source(id)? else {
+            return None;
+        };
+        Some((path, index))
+    }
 }
 
 fn font_cache() -> &'static Mutex<Option<Arc<FontSet>>> {
@@ -549,16 +582,7 @@ fn query_family_face(
     wanted_weight: u16,
     allow_synthetic_bold: bool,
 ) -> Option<OutlineFont> {
-    let database = font_database();
-    let id = database.query(&fontdb::Query {
-        families: &[fontdb::Family::Name(name)],
-        weight: fontdb::Weight(wanted_weight),
-        stretch: fontdb::Stretch::Normal,
-        style: fontdb::Style::Normal,
-    })?;
-    let (fontdb::Source::File(path), index) = database.face_source(id)? else {
-        return None;
-    };
+    let (path, index) = lookup_system_font_file(name, wanted_weight)?;
     let data = if is_system_font(&path) {
         map_system_font(&path)?
     } else {
@@ -4189,6 +4213,116 @@ mod tests {
         for (missing, default) in missing.fonts.iter().zip(&defaults.fonts) {
             assert!(Arc::ptr_eq(missing, default));
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn directwrite_family_and_weight_selection_matches_fontdb() {
+        let database = super::font_database();
+        let weights = [100u16, 200, 300, 400, 500, 600, 700, 800, 900];
+        let mut checked = 0usize;
+        let mut diffs = Vec::new();
+        for family in [
+            "Microsoft YaHei",
+            "Microsoft YaHei UI",
+            "Segoe UI",
+            "SimSun",
+            "宋体",
+            "NSimSun",
+            "新宋体",
+            "SimHei",
+            "黑体",
+            "Consolas",
+            "Courier New",
+            "Arial",
+        ] {
+            for &weight in &weights {
+                let expected = database
+                    .query(&fontdb::Query {
+                        families: &[fontdb::Family::Name(family)],
+                        weight: fontdb::Weight(weight),
+                        stretch: fontdb::Stretch::Normal,
+                        style: fontdb::Style::Normal,
+                    })
+                    .and_then(|id| match database.face_source(id)? {
+                        (fontdb::Source::File(path), idx) => Some((path, idx)),
+                        _ => None,
+                    });
+                let actual = keytao_theme::font_resolution::find_system_font_file(family, weight);
+                checked += 1;
+                let same = match (&expected, &actual) {
+                    (None, None) => true,
+                    (Some((ep, ei)), Some((ap, ai))) => {
+                        ei == ai && ep.as_os_str().eq_ignore_ascii_case(ap.as_os_str())
+                    }
+                    _ => false,
+                };
+                if !same {
+                    diffs.push((family, weight, expected, actual));
+                }
+            }
+        }
+        assert!(checked > 0);
+        assert!(
+            diffs.is_empty(),
+            "DirectWrite vs fontdb mismatches ({}/{checked}): {diffs:?}",
+            diffs.len()
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn directwrite_theme_resolution_matches_fontdb_for_all_installed_families() {
+        use std::collections::BTreeSet;
+        let database = super::font_database();
+        let all_families: Vec<String> = database
+            .faces()
+            .flat_map(|face| face.families.iter())
+            .map(|(name, _)| name.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let theme_path = dir.path().join("theme.yaml");
+        let mut diffs = Vec::new();
+        for family in &all_families {
+            if family.starts_with('.') || family.contains(',') {
+                continue;
+            }
+            let expected = all_families
+                .iter()
+                .find(|candidate| candidate.eq_ignore_ascii_case(family))
+                .cloned();
+            std::fs::write(
+                &theme_path,
+                format!(
+                    "font:\n  family: {}\n",
+                    serde_yaml::to_string(family).unwrap().trim()
+                ),
+            )
+            .unwrap();
+            let resolved = keytao_theme::resolve_theme_from_paths_with_system_scheme(
+                None,
+                Some(&theme_path),
+                keytao_theme::EffectiveColorScheme::Light,
+            );
+            if resolved.font.effective_family != expected {
+                diffs.push((family.clone(), expected, resolved.font.effective_family));
+            }
+        }
+        eprintln!(
+            "windows_font_parity_table: faces={} families={} diffs={}",
+            database.len(),
+            all_families.len(),
+            diffs.len()
+        );
+        assert!(
+            diffs.is_empty(),
+            "Windows DirectWrite theme resolution diffs ({}/{}): {:?}",
+            diffs.len(),
+            all_families.len(),
+            &diffs[..diffs.len().min(20)]
+        );
     }
 
     #[test]

@@ -59,13 +59,35 @@ enum KeyTaoIOSTextMetrics {
         let minSizeTenths: Int
     }
 
+    private struct LineCacheKey: Hashable {
+        let text: String
+        let font: UIFont
+        let color: CGColor
+    }
+
+    private struct CachedLine {
+        let line: CTLine
+        let width: CGFloat
+    }
+
     private static let lock = NSLock()
     private static var cache: [CacheKey: KeyTaoInkMetrics] = [:]
     private static let maxCacheEntries = 256
     private static var fittedFontCache: [FittedFontCacheKey: CGFloat] = [:]
     private static let maxFittedFontCacheEntries = 256
+    private static var lineCache: [LineCacheKey: CachedLine] = [:]
+    private static let maxLineCacheEntries = 384
     private(set) static var uncachedMeasureCount = 0
     private(set) static var uncachedFittedFontCount = 0
+    private(set) static var uncachedLineCreateCount = 0
+
+    static func clearCaches() {
+        lock.lock()
+        cache.removeAll(keepingCapacity: false)
+        fittedFontCache.removeAll(keepingCapacity: false)
+        lineCache.removeAll(keepingCapacity: false)
+        lock.unlock()
+    }
     private static let measurementContext: CGContext? = {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         return CGContext(
@@ -296,13 +318,34 @@ enum KeyTaoIOSTextMetrics {
         truncation: NSLineBreakMode? = nil
     ) -> CGFloat {
         guard !text.isEmpty, let context = UIGraphicsGetCurrentContext() else { return 0 }
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: color,
-            NSAttributedString.Key(kCTForegroundColorAttributeName as String): color.cgColor,
-        ]
-        let fullLine = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attrs))
-        let fullWidth = CGFloat(CTLineGetTypographicBounds(fullLine, nil, nil, nil))
+        let cgColor = color.cgColor
+        let lineKey = LineCacheKey(text: text, font: font, color: cgColor)
+        let fullLine: CTLine
+        let fullWidth: CGFloat
+        lock.lock()
+        if let hit = lineCache[lineKey] {
+            fullLine = hit.line
+            fullWidth = hit.width
+            lock.unlock()
+        } else {
+            lock.unlock()
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: color,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): cgColor,
+            ]
+            let created = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attrs))
+            let width = CGFloat(CTLineGetTypographicBounds(created, nil, nil, nil))
+            fullLine = created
+            fullWidth = width
+            lock.lock()
+            uncachedLineCreateCount += 1
+            if lineCache.count >= maxLineCacheEntries {
+                lineCache.removeAll(keepingCapacity: true)
+            }
+            lineCache[lineKey] = CachedLine(line: created, width: width)
+            lock.unlock()
+        }
 
         let line: CTLine
         let drawnWidth: CGFloat
@@ -313,6 +356,11 @@ enum KeyTaoIOSTextMetrics {
             case .byTruncatingMiddle: ctType = .middle
             default: ctType = .end
             }
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: color,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): cgColor,
+            ]
             let token = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: attrs))
             if let truncated = CTLineCreateTruncatedLine(fullLine, Double(rect.width), ctType, token) {
                 line = truncated

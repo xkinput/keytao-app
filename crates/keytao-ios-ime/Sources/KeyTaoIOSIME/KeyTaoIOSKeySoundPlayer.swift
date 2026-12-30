@@ -34,15 +34,31 @@ final class KeyTaoIOSKeySoundPlayer {
     private static let voicePoolSize: Int = 4
     private static let preferredIOBufferSeconds: TimeInterval = 0.005
 
+    private struct SavedUpdateRequest {
+        let userRoot: URL
+        let enabled: Bool
+        let profile: String
+        let customStandard: String?
+        let customDelete: String?
+        let customSpace: String?
+        let customReturn: String?
+        let fullAccess: Bool
+    }
+
     private let lock = NSLock()
+    private let metaLock = NSLock()
     private let audioQueue = DispatchQueue(label: "ink.rea.keytao.ios.keysound", qos: .userInteractive)
     private var engine: AVAudioEngine?
     private var players: [AVAudioPlayerNode] = []
     private var nextVoiceIndex: Int = 0
     private var buffers: [KeyTaoKeySoundSlot: AVAudioPCMBuffer] = [:]
     private var loadedSignature: String?
+    private var activeSignature: String?
+    private var configuredSlots: Set<KeyTaoKeySoundSlot> = []
+    private var isLoading: Bool = false
     private var keyboardVisible: Bool = false
     private var needsEngineRestart: Bool = false
+    private var savedRequest: SavedUpdateRequest?
     private var configChangeObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
 
@@ -103,20 +119,40 @@ final class KeyTaoIOSKeySoundPlayer {
 
     func update(userRoot: URL, config: KeyTaoIOSImeConfig, fullAccess: Bool) {
         #if canImport(AVFoundation) && canImport(UIKit)
-        lock.lock()
-        defer { lock.unlock() }
+        let request = SavedUpdateRequest(
+            userRoot: userRoot,
+            enabled: config.keySoundEnabled,
+            profile: config.keySoundProfile,
+            customStandard: config.keySoundCustomStandard,
+            customDelete: config.keySoundCustomDelete,
+            customSpace: config.keySoundCustomSpace,
+            customReturn: config.keySoundCustomReturn,
+            fullAccess: fullAccess
+        )
+        applyUpdateRequest(request)
+        #endif
+    }
 
-        guard fullAccess, config.keySoundEnabled else {
-            releaseLocked()
+    #if canImport(AVFoundation) && canImport(UIKit)
+    private func applyUpdateRequest(_ request: SavedUpdateRequest) {
+        guard request.fullAccess, request.enabled else {
+            metaLock.lock()
+            savedRequest = nil
+            activeSignature = nil
+            configuredSlots.removeAll()
+            systemSlots.removeAll()
+            isLoading = false
+            metaLock.unlock()
+            scheduleReleaseAsync()
             return
         }
 
-        let soundsDir = userRoot.appendingPathComponent("key-sounds", isDirectory: true)
+        let soundsDir = request.userRoot.appendingPathComponent("key-sounds", isDirectory: true)
         let overrides: [KeyTaoKeySoundSlot: String?] = [
-            .standard: Self.sanitizeFilename(config.keySoundCustomStandard),
-            .delete: Self.sanitizeFilename(config.keySoundCustomDelete),
-            .space: Self.sanitizeFilename(config.keySoundCustomSpace),
-            .return: Self.sanitizeFilename(config.keySoundCustomReturn),
+            .standard: Self.sanitizeFilename(request.customStandard),
+            .delete: Self.sanitizeFilename(request.customDelete),
+            .space: Self.sanitizeFilename(request.customSpace),
+            .return: Self.sanitizeFilename(request.customReturn),
         ]
         var rawSlots: [(KeyTaoKeySoundSlot, String?)] = []
         var nextSystemSlots: Set<KeyTaoKeySoundSlot> = []
@@ -128,7 +164,7 @@ final class KeyTaoIOSKeySoundPlayer {
                     nextSystemSlots.insert(slot)
                     rawSlots.append((slot, nil))
                 }
-            } else if config.keySoundProfile == "custom" {
+            } else if request.profile == "custom" {
                 if let stdOv = overrides[.standard] ?? nil,
                    let fname = Self.resolveSelection(stdOv, targetSlot: slot) {
                     rawSlots.append((slot, fname))
@@ -136,15 +172,14 @@ final class KeyTaoIOSKeySoundPlayer {
                     nextSystemSlots.insert(slot)
                     rawSlots.append((slot, nil))
                 }
-            } else if config.keySoundProfile != "system", Self.builtinProfiles.contains(config.keySoundProfile) {
-                rawSlots.append((slot, "builtin-\(config.keySoundProfile)-\(slot.rawValue).wav"))
+            } else if request.profile != "system", Self.builtinProfiles.contains(request.profile) {
+                rawSlots.append((slot, "builtin-\(request.profile)-\(slot.rawValue).wav"))
             } else {
                 nextSystemSlots.insert(slot)
                 rawSlots.append((slot, nil))
             }
         }
-        let fm = FileManager.default
-        var resolved: [KeyTaoKeySoundSlot: (URL, Int, Date)] = [:]
+        var resolved: [KeyTaoKeySoundSlot: URL] = [:]
         var sigParts: [String] = [soundsDir.path]
         for (slot, name) in rawSlots {
             guard let name else {
@@ -152,162 +187,249 @@ final class KeyTaoIOSKeySoundPlayer {
                 continue
             }
             let url = soundsDir.appendingPathComponent(name)
-            guard let attrs = try? fm.attributesOfItem(atPath: url.path),
-                  let size = (attrs[.size] as? NSNumber)?.intValue,
-                  size >= 12,
-                  size <= Self.maxAudioFileBytes else {
+            var st = stat()
+            guard stat(url.path, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFREG,
+                  st.st_size >= 12,
+                  st.st_size <= Self.maxAudioFileBytes else {
                 sigParts.append("\(slot.rawValue)=")
                 continue
             }
-            let mtime = (attrs[.modificationDate] as? Date) ?? Date(timeIntervalSince1970: 0)
-            resolved[slot] = (url, size, mtime)
-            sigParts.append("\(slot.rawValue)=\(name):\(size):\(Int(mtime.timeIntervalSince1970))")
+            resolved[slot] = url
+            sigParts.append("\(slot.rawValue)=\(name):\(st.st_ino):\(st.st_size):\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec):\(st.st_ctimespec.tv_sec).\(st.st_ctimespec.tv_nsec)")
         }
 
         guard !resolved.isEmpty else {
-            releaseLocked()
+            metaLock.lock()
+            savedRequest = nil
+            activeSignature = nil
+            configuredSlots.removeAll()
+            systemSlots.removeAll()
+            isLoading = false
+            metaLock.unlock()
+            scheduleReleaseAsync()
             return
         }
 
         let signature = sigParts.joined(separator: "|")
-        if signature == loadedSignature, engine != nil {
-            return
+        metaLock.lock()
+        savedRequest = request
+        let alreadyActive = (activeSignature == signature)
+        let alreadyLoading = isLoading
+        if !alreadyActive {
+            activeSignature = signature
+            configuredSlots = Set(resolved.keys)
+            systemSlots = nextSystemSlots
+            isLoading = true
         }
+        metaLock.unlock()
 
-        releaseLocked()
-
-        let session = AVAudioSession.sharedInstance()
-        do {
-            try session.setCategory(.ambient, options: [.mixWithOthers])
-        } catch {
-            return
-        }
-
-        var decoded: [KeyTaoKeySoundSlot: AVAudioPCMBuffer] = [:]
-        var cachedByPath: [String: AVAudioPCMBuffer] = [:]
-        var commonFormat: AVAudioFormat?
-
-        for (slot, entry) in resolved {
-            let path = entry.0.path
-            if let existing = cachedByPath[path] {
-                decoded[slot] = existing
-                continue
+        if alreadyActive {
+            if alreadyLoading {
+                return
             }
-            guard let buffer = Self.decodeBoundedBuffer(url: entry.0, targetFormat: commonFormat) else {
-                continue
+            if lock.try() {
+                let hasEngine = (loadedSignature == signature && engine != nil)
+                lock.unlock()
+                if hasEngine { return }
+                metaLock.lock()
+                isLoading = true
+                metaLock.unlock()
+            } else {
+                return
             }
-            if commonFormat == nil {
-                commonFormat = buffer.format
+        }
+
+        let capturedResolved = resolved
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            self.metaLock.lock()
+            let stillCurrent = (self.activeSignature == signature)
+            self.metaLock.unlock()
+            guard stillCurrent else { return }
+
+            var decoded: [KeyTaoKeySoundSlot: AVAudioPCMBuffer] = [:]
+            var cachedByPath: [String: AVAudioPCMBuffer] = [:]
+            var commonFormat: AVAudioFormat?
+
+            for (slot, url) in capturedResolved {
+                let path = url.path
+                if let existing = cachedByPath[path] {
+                    decoded[slot] = existing
+                    continue
+                }
+                guard let buffer = Self.decodeBoundedBuffer(url: url, targetFormat: commonFormat) else {
+                    continue
+                }
+                if commonFormat == nil {
+                    commonFormat = buffer.format
+                }
+                cachedByPath[path] = buffer
+                decoded[slot] = buffer
             }
-            cachedByPath[path] = buffer
-            decoded[slot] = buffer
-        }
 
-        guard !decoded.isEmpty, let format = commonFormat else {
-            return
-        }
+            guard !decoded.isEmpty, let format = commonFormat else {
+                self.lock.lock()
+                self.metaLock.lock()
+                let stillSame = (self.activeSignature == signature)
+                if stillSame {
+                    self.activeSignature = nil
+                    self.configuredSlots.removeAll()
+                    self.isLoading = false
+                }
+                self.metaLock.unlock()
+                if stillSame {
+                    self.releaseLocked()
+                }
+                self.lock.unlock()
+                return
+            }
 
-        let newEngine = AVAudioEngine()
-        var newPlayers: [AVAudioPlayerNode] = []
-        for _ in 0..<Self.voicePoolSize {
-            let node = AVAudioPlayerNode()
-            newEngine.attach(node)
-            newEngine.connect(node, to: newEngine.mainMixerNode, format: format)
-            newPlayers.append(node)
-        }
-        newEngine.prepare()
+            let newEngine = AVAudioEngine()
+            var newPlayers: [AVAudioPlayerNode] = []
+            for _ in 0..<Self.voicePoolSize {
+                let node = AVAudioPlayerNode()
+                newEngine.attach(node)
+                newEngine.connect(node, to: newEngine.mainMixerNode, format: format)
+                newPlayers.append(node)
+            }
+            newEngine.prepare()
 
-        self.engine = newEngine
-        self.players = newPlayers
-        self.buffers = decoded
-        self.systemSlots = nextSystemSlots
-        self.loadedSignature = signature
-        self.nextVoiceIndex = 0
-        self.needsEngineRestart = false
-        installObserversLocked(for: newEngine)
-        if keyboardVisible {
-            scheduleWarmUpAsync()
+            self.lock.lock()
+            self.metaLock.lock()
+            let currentAfterDecode = (self.activeSignature == signature)
+            let shouldWarm = self.keyboardVisible
+            if currentAfterDecode {
+                self.isLoading = false
+                self.configuredSlots = Set(decoded.keys)
+            }
+            self.metaLock.unlock()
+            guard currentAfterDecode else {
+                self.lock.unlock()
+                return
+            }
+            self.releaseLocked()
+            self.engine = newEngine
+            self.players = newPlayers
+            self.buffers = decoded
+            self.loadedSignature = signature
+            self.nextVoiceIndex = 0
+            self.needsEngineRestart = false
+            self.installObserversLocked(for: newEngine)
+            if shouldWarm {
+                self.warmUpLocked()
+            }
+            self.lock.unlock()
         }
-        #endif
     }
+    #endif
 
     func warmUp() {
         #if canImport(AVFoundation) && canImport(UIKit)
-        lock.lock()
+        metaLock.lock()
         keyboardVisible = true
-        let hasEngine = (engine != nil && !buffers.isEmpty)
-        lock.unlock()
-        guard hasEngine else { return }
+        let req = savedRequest
+        let hasActive = (activeSignature != nil)
+        let loading = isLoading
+        metaLock.unlock()
+
+        if !hasActive, !loading, let req {
+            applyUpdateRequest(req)
+            return
+        }
+        guard hasActive else { return }
         scheduleWarmUpAsync()
         #endif
     }
 
     func pause() {
         #if canImport(AVFoundation) && canImport(UIKit)
-        lock.lock()
+        metaLock.lock()
         keyboardVisible = false
-        let hasEngine = (engine != nil)
-        lock.unlock()
-        guard hasEngine else { return }
+        let hasActive = (activeSignature != nil)
+        metaLock.unlock()
+        guard hasActive else { return }
         audioQueue.async { [weak self] in
             guard let self else { return }
             self.lock.lock()
+            defer { self.lock.unlock() }
+            self.metaLock.lock()
             let shouldPause = !self.keyboardVisible
-            if shouldPause {
-                for player in self.players {
-                    player.stop()
-                }
-                self.engine?.pause()
+            self.metaLock.unlock()
+            guard shouldPause, let engine = self.engine else { return }
+            for player in self.players {
+                player.stop()
             }
-            self.lock.unlock()
-            if shouldPause {
-                try? AVAudioSession.sharedInstance().setActive(false, options: [])
-            }
+            engine.pause()
+            try? AVAudioSession.sharedInstance().setActive(false, options: [])
         }
         #endif
     }
 
     func play(slot: KeyTaoKeySoundSlot, volume: Float) -> Bool {
         #if canImport(AVFoundation) && canImport(UIKit)
-        lock.lock()
-        defer { lock.unlock() }
+        metaLock.lock()
+        let sig = activeSignature
+        let isSystem = systemSlots.contains(slot)
+        let hasSlot = configuredSlots.contains(slot) || configuredSlots.contains(.standard)
+        metaLock.unlock()
 
-        guard let engine, !players.isEmpty else {
-            return false
-        }
-        if systemSlots.contains(slot) {
-            return false
-        }
-        guard let buffer = buffers[slot] ?? buffers[.standard] else {
+        guard let sig, !isSystem, hasSlot else {
             return false
         }
         let clamped = max(0, min(1, volume))
         if clamped <= 0 {
             return true
         }
-        if !engine.isRunning || needsEngineRestart {
-            do {
-                let session = AVAudioSession.sharedInstance()
-                try session.setCategory(.ambient, options: [.mixWithOthers])
-                try? session.setPreferredIOBufferDuration(Self.preferredIOBufferSeconds)
-                try session.setActive(true)
-                if needsEngineRestart {
-                    engine.prepare()
+
+        // Fast non-blocking main-thread path when engine is already loaded & running.
+        if lock.try() {
+            if loadedSignature == sig,
+               let engine,
+               engine.isRunning,
+               !needsEngineRestart,
+               !players.isEmpty,
+               let buffer = buffers[slot] ?? buffers[.standard] {
+                let player = players[nextVoiceIndex % players.count]
+                nextVoiceIndex = (nextVoiceIndex + 1) % players.count
+                player.volume = clamped
+                player.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
+                if !player.isPlaying {
+                    player.play()
                 }
-                try engine.start()
-                needsEngineRestart = false
-            } catch {
-                return false
+                lock.unlock()
+                return true
             }
+            lock.unlock()
         }
-        let player = players[nextVoiceIndex % players.count]
-        nextVoiceIndex = (nextVoiceIndex + 1) % players.count
-        player.volume = clamped
-        // Schedule directly with `.interrupts` on a running player node instead of calling
-        // `player.stop()`, avoiding a 25-50 ms render-pipeline flush on every keystroke.
-        player.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
-        if !player.isPlaying {
-            player.play()
+
+        // Never block the main thread on WAV decoding, AVAudioSession, or AVAudioEngine.start():
+        // enqueue onto the serial audioQueue right behind any in-flight update/warmUp.
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            self.metaLock.lock()
+            let stillActive = (self.activeSignature == sig)
+            self.metaLock.unlock()
+            guard stillActive,
+                  self.loadedSignature == sig,
+                  let engine = self.engine,
+                  !self.players.isEmpty,
+                  let buffer = self.buffers[slot] ?? self.buffers[.standard] else {
+                return
+            }
+            if !engine.isRunning || self.needsEngineRestart {
+                self.warmUpLocked()
+                guard engine.isRunning else { return }
+            }
+            let player = self.players[self.nextVoiceIndex % self.players.count]
+            self.nextVoiceIndex = (self.nextVoiceIndex + 1) % self.players.count
+            player.volume = clamped
+            player.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
+            if !player.isPlaying {
+                player.play()
+            }
         }
         return true
         #else
@@ -317,45 +439,75 @@ final class KeyTaoIOSKeySoundPlayer {
 
     func release() {
         #if canImport(AVFoundation) && canImport(UIKit)
-        lock.lock()
-        defer { lock.unlock() }
-        releaseLocked()
+        metaLock.lock()
+        activeSignature = nil
+        configuredSlots.removeAll()
+        isLoading = false
+        metaLock.unlock()
+        if lock.try() {
+            releaseLocked()
+            lock.unlock()
+        } else {
+            scheduleReleaseAsync()
+        }
         #endif
     }
 
     #if canImport(AVFoundation) && canImport(UIKit)
-    private func scheduleWarmUpAsync() {
+    private func scheduleReleaseAsync() {
         audioQueue.async { [weak self] in
             guard let self else { return }
-            let session = AVAudioSession.sharedInstance()
+            self.lock.lock()
+            self.metaLock.lock()
+            let shouldKeep = (self.activeSignature != nil)
+            self.metaLock.unlock()
+            if !shouldKeep {
+                self.releaseLocked()
+            }
+            self.lock.unlock()
+        }
+    }
+
+    private func warmUpLocked() {
+        guard let engine = self.engine, !self.players.isEmpty else {
+            return
+        }
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.ambient, options: [.mixWithOthers])
+            try? session.setPreferredIOBufferDuration(Self.preferredIOBufferSeconds)
+            try session.setActive(true)
+        } catch {
+            return
+        }
+        if !engine.isRunning || self.needsEngineRestart {
+            if self.needsEngineRestart {
+                engine.prepare()
+            }
             do {
-                try session.setCategory(.ambient, options: [.mixWithOthers])
-                try? session.setPreferredIOBufferDuration(Self.preferredIOBufferSeconds)
-                try session.setActive(true)
+                try engine.start()
+                self.needsEngineRestart = false
             } catch {
                 return
             }
+        }
+        for player in self.players {
+            if !player.isPlaying {
+                player.play()
+            }
+        }
+    }
+
+    private func scheduleWarmUpAsync() {
+        audioQueue.async { [weak self] in
+            guard let self else { return }
             self.lock.lock()
             defer { self.lock.unlock() }
-            guard self.keyboardVisible, let engine = self.engine, !self.players.isEmpty else {
-                return
-            }
-            if !engine.isRunning || self.needsEngineRestart {
-                if self.needsEngineRestart {
-                    engine.prepare()
-                }
-                do {
-                    try engine.start()
-                    self.needsEngineRestart = false
-                } catch {
-                    return
-                }
-            }
-            for player in self.players {
-                if !player.isPlaying {
-                    player.play()
-                }
-            }
+            self.metaLock.lock()
+            let visible = self.keyboardVisible
+            self.metaLock.unlock()
+            guard visible else { return }
+            self.warmUpLocked()
         }
     }
 
@@ -369,8 +521,10 @@ final class KeyTaoIOSKeySoundPlayer {
             guard let self else { return }
             self.lock.lock()
             self.needsEngineRestart = true
-            let visible = self.keyboardVisible
             self.lock.unlock()
+            self.metaLock.lock()
+            let visible = self.keyboardVisible
+            self.metaLock.unlock()
             if visible {
                 self.scheduleWarmUpAsync()
             }
@@ -397,8 +551,10 @@ final class KeyTaoIOSKeySoundPlayer {
             case .ended:
                 self.lock.lock()
                 self.needsEngineRestart = true
-                let visible = self.keyboardVisible
                 self.lock.unlock()
+                self.metaLock.lock()
+                let visible = self.keyboardVisible
+                self.metaLock.unlock()
                 if visible {
                     self.scheduleWarmUpAsync()
                 }
@@ -428,7 +584,6 @@ final class KeyTaoIOSKeySoundPlayer {
         engine = nil
         players.removeAll()
         buffers.removeAll()
-        systemSlots.removeAll()
         loadedSignature = nil
         nextVoiceIndex = 0
         needsEngineRestart = false

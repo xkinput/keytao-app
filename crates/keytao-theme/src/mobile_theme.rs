@@ -46,15 +46,22 @@ pub(crate) fn resolve_mobile_theme_for_platform(
     is_dark: bool,
     ios: bool,
 ) -> Value {
-    static DEFAULTS: OnceLock<Value> = OnceLock::new();
-    let defaults = DEFAULTS.get_or_init(|| {
-        serde_yaml::from_str(DEFAULT_THEME_YAML).expect("the bundled theme must be valid YAML")
+    static DEFAULTS: OnceLock<(Value, Value)> = OnceLock::new();
+    let (light_default, dark_default) = DEFAULTS.get_or_init(|| {
+        let raw: Value =
+            serde_yaml::from_str(DEFAULT_THEME_YAML).expect("the bundled theme must be valid YAML");
+        let mut light = raw["mobile"].clone();
+        let mut dark = light.clone();
+        merge(&mut dark, &raw["dark"]["mobile"]);
+        normalize_colors(&mut light);
+        normalize_colors(&mut dark);
+        (light, dark)
     });
-    let mut mobile = defaults["mobile"].clone();
-    if is_dark {
-        merge(&mut mobile, &defaults["dark"]["mobile"]);
-    }
-    normalize_colors(&mut mobile);
+    let mut mobile = if is_dark {
+        dark_default.clone()
+    } else {
+        light_default.clone()
+    };
 
     let mut overrides = overrides.clone();
     normalize_colors(&mut overrides);

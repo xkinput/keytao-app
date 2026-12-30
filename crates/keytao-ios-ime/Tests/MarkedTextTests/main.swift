@@ -216,7 +216,7 @@ final class KeyboardViewStub {
     func appendEmojiSearchText(_ text: String) -> Bool { false }
     func applyEmojiSearchReplacement(deleteBefore: Int, replaceOriginal: String?, committed: String) -> Bool { false }
     func deleteEmojiSearchText() -> Bool { false }
-    func update(state: KeyTaoImeState, deferDisplay: Bool = false) {}
+    func update(state: KeyTaoImeState) {}
     func updateInputModeSwitchKey(visible: Bool) {}
     func showSwitchHint(_ message: String) {}
     func showBackspaceDeletionPreview(_ text: String) { lastBackspacePreview = text }
@@ -408,7 +408,7 @@ final class MarkedTextHarness {
         inputDocumentIdentifier = document
     }
 
-    func updateCloudBar(isAsyncPredictionUpdate: Bool = false, forceKeyboardDisplay: Bool = false) {}
+    func updateCloudBar(isAsyncPredictionUpdate: Bool = false) {}
     func recordEditForUndo(_ kind: EditUndoKind, text: String) {
         editUndoStack.append(EditUndoEntry(kind: kind, text: text))
         editRedoStack.removeAll()

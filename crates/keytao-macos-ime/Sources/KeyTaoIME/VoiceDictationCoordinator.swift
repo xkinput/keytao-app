@@ -1094,7 +1094,7 @@ final class VoiceDictationCoordinator {
             }
         }
 
-        // Show or hide the bar (hidden in `.hidden`/`.starting` or whenever a composition/marked text is open).
+        // Show or hide the bar (hidden in `.hidden` or whenever a composition/marked text is open).
         let barHiddenByComposition = snapshot.hasComposition || snapshot.hasMarkedText
         if VoiceSessionPolicy.shouldShowBar(phase: view.phase, hasComposition: barHiddenByComposition) {
             let panel = ensureBarPanel()
@@ -1108,7 +1108,7 @@ final class VoiceDictationCoordinator {
         } else {
             hideBarPanel(
                 animated: view.phase == .hidden,
-                releaseAfterHide: view.phase == .hidden || view.phase == .starting
+                releaseAfterHide: view.phase == .hidden
             )
         }
 

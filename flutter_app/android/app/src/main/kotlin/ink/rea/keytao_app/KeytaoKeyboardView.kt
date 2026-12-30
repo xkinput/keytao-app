@@ -4,6 +4,7 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.TimeInterpolator
 import android.animation.ValueAnimator
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -65,6 +66,8 @@ import java.util.Locale
 class KeytaoKeyboardView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,
+    initialConfig: KeytaoAndroidImeConfig? = null,
+    initialTheme: KeytaoImeTheme? = null,
 ) : View(context, attrs) {
     interface Listener {
         fun onUserInteraction()
@@ -413,6 +416,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private var resolvedCacheChordComposer: Boolean = false
     private var resolvedCacheKeyHintVisible: Boolean = true
     private var resolvedCacheIsSymbolLayer: Boolean = false
+    private var resolvedCacheSelectionMode: Boolean = false
+    private var resolvedCacheTemporaryEnglish: Boolean = false
+    private var resolvedCacheDensity: Float = -1f
+    private var resolvedCacheScaledDensity: Float = -1f
 
     private fun ensureResolvedKeyStates(layout: List<KeyRect>) {
         val english = isEnglishMode
@@ -428,6 +435,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val chordComposer = state.chordComposer
         val hintVisible = config.keyHintVisible
         val isSymLayer = keyboardLayer.isSymbolLayer()
+        val selectionMode = selectionModeActive
+        val temporaryEnglish = isTemporaryEnglishActive()
+        val dm = resources.displayMetrics
+        val density = dm.density
+        val scaledDensity = dm.scaledDensity
         if (resolvedCacheLayout === layout &&
             resolvedCacheEnglish == english &&
             resolvedCacheShift == shift &&
@@ -441,7 +453,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             resolvedCacheHasIconFont == hasIconFont &&
             resolvedCacheChordComposer == chordComposer &&
             resolvedCacheKeyHintVisible == hintVisible &&
-            resolvedCacheIsSymbolLayer == isSymLayer
+            resolvedCacheIsSymbolLayer == isSymLayer &&
+            resolvedCacheSelectionMode == selectionMode &&
+            resolvedCacheTemporaryEnglish == temporaryEnglish &&
+            resolvedCacheDensity == density &&
+            resolvedCacheScaledDensity == scaledDensity
         ) {
             return
         }
@@ -459,6 +475,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         resolvedCacheChordComposer = chordComposer
         resolvedCacheKeyHintVisible = hintVisible
         resolvedCacheIsSymbolLayer = isSymLayer
+        resolvedCacheSelectionMode = selectionMode
+        resolvedCacheTemporaryEnglish = temporaryEnglish
+        resolvedCacheDensity = density
+        resolvedCacheScaledDensity = scaledDensity
         val shiftActive = shift != KeyboardShiftState.OFF
         val shiftLocked = shift == KeyboardShiftState.LOCKED
         for (i in layout.indices) {
@@ -541,9 +561,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         )
     }
 
-    private var config: KeytaoAndroidImeConfig = KeytaoAndroidImeConfig.load(context)
+    private var config: KeytaoAndroidImeConfig = initialConfig ?: KeytaoAndroidImeConfig.load(context)
     private var settingsConfig: KeytaoAndroidImeConfig = config
-    private var theme: KeytaoImeTheme = KeytaoThemeResolver.resolve(context)
+    private var theme: KeytaoImeTheme = initialTheme ?: KeytaoThemeResolver.resolve(context)
     private var accentPreviewColor: KeytaoColor? = null
     private var keyboardLayoutMode = KeyboardLayoutMode.FULL
     private var oneHandedSide = KeyboardSide.RIGHT
@@ -879,13 +899,16 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private var searchBarPressedPart: SearchBarPart? = null
     private var lastSearchAnnouncement: String? = null
     private val shiftDoubleTapTimeoutMs = ViewConfiguration.getDoubleTapTimeout().toLong()
-    private val logoBitmap: Bitmap? = runCatching {
-        BitmapFactory.decodeResource(resources, R.drawable.ic_keytao_brand_logo)
-            ?: BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher_foreground)
-    }.getOrNull()
+    private val logoBitmap: Bitmap? by lazy {
+        runCatching {
+            BitmapFactory.decodeResource(resources, R.drawable.ic_keytao_brand_logo)
+                ?: BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher_foreground)
+        }.getOrNull()
+    }
     private var schemaLogoBitmap: Bitmap? = null
 
     fun updateSchemaLogo(bitmap: Bitmap?) {
+        if (schemaLogoBitmap === bitmap) return
         schemaLogoBitmap = bitmap
         invalidate()
     }
@@ -903,6 +926,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     )
     private val keyHighlightMatrix = Matrix()
     private var backgroundImageSignature: String? = null
+    private var backgroundImageTargetW: Int = 0
+    private var backgroundImageTargetH: Int = 0
+    private var backgroundImageGeneration: Long = 0L
+    private var pendingBackgroundSignature: String? = null
+    private var pendingBackgroundTargetW: Int = 0
+    private var pendingBackgroundTargetH: Int = 0
+    private var deferredKeySoundWarmUpRunnable: Runnable? = null
     private var keyboardImage: Bitmap? = null
     private val keyboardImagePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val keyboardImageMatrix = Matrix()
@@ -929,6 +959,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private val symbolInkBounds = android.graphics.Rect()
 
     fun updateConfig(next: KeytaoAndroidImeConfig) {
+        if (config == next) return
         if (config.layoutChangedFrom(next) ||
             activeKeyTouches.values.any { it.key.spec.stack.isNotEmpty() }) {
             clearActiveKeyTouches()
@@ -950,7 +981,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             cachedSymbolSearchIndex = KeytaoPreparedSearchIndex.EMPTY
             ensureKeywordAssetsLoadedAsync()
         }
-        customKeySoundPlayer.updateConfig(next)
+        backgroundImageExecutor.execute { customKeySoundPlayer.updateConfig(next) }
         refreshFeedbackSystemStateAsync(force = true)
         invalidateCandidateRowMeasureCaches()
         invalidateExpandedCandidateItemsCache()
@@ -985,6 +1016,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     fun updateSettingsConfig(next: KeytaoAndroidImeConfig) {
+        if (settingsConfig == next) return
         settingsConfig = next
         invalidateExpandedCandidateItemsCache()
         rebuildInteractiveRects()
@@ -1151,6 +1183,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     fun updateTheme(next: KeytaoImeTheme) {
         val themeChanged = theme !== next
+        if (!themeChanged) {
+            updateBackgroundImage()
+            return
+        }
         if (pressFx != null || next.hasPressFx) {
             clearLegacyPressFeedback()
             val fx = pressFx ?: KeytaoPressFx(this)
@@ -1159,7 +1195,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
         theme = next
         textPaint.typeface = next.typeface
-        if (themeChanged) updateBackgroundGradient()
+        updateBackgroundGradient()
         updateKeyboardTexture()
         updateBackgroundImage()
         accentPreviewColor = null
@@ -1176,17 +1212,68 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val file = id?.let { KeyboardBackgroundImage.file(KeytaoAndroidPaths.userRootOrNull(context), it) }
             ?.takeIf { it.isFile }
         val signature = file?.let(::fileSignature)
-        if (backgroundImageSignature == signature) return
-        backgroundImageSignature = signature
-        keyboardImage = null
-        keyboardImagePaint.shader = null
-        if (file == null) return
+        if (file == null || signature == null) {
+            val hadImage = keyboardImage != null || backgroundImageSignature != null || pendingBackgroundSignature != null
+            backgroundImageGeneration++
+            backgroundImageSignature = null
+            backgroundImageTargetW = 0
+            backgroundImageTargetH = 0
+            pendingBackgroundSignature = null
+            pendingBackgroundTargetW = 0
+            pendingBackgroundTargetH = 0
+            keyboardImage = null
+            keyboardImagePaint.shader = null
+            if (hadImage) invalidate()
+            return
+        }
+        val dm = resources.displayMetrics
+        val displayLong = max(dm.widthPixels, dm.heightPixels)
+        val displayShort = min(dm.widthPixels, dm.heightPixels)
+        val maxKeyboardHeight = min(displayLong, max(displayShort, (displayShort * 1.35f).roundToInt()))
+        val targetW = max(width, displayLong)
+        val targetH = max(height, maxKeyboardHeight)
+        if (backgroundImageSignature == signature &&
+            keyboardImage != null &&
+            targetW <= backgroundImageTargetW &&
+            targetH <= backgroundImageTargetH
+        ) {
+            pendingBackgroundSignature = null
+            pendingBackgroundTargetW = 0
+            pendingBackgroundTargetH = 0
+            return
+        }
+        if (pendingBackgroundSignature == signature &&
+            pendingBackgroundTargetW == targetW &&
+            pendingBackgroundTargetH == targetH
+        ) {
+            return
+        }
+        val generation = ++backgroundImageGeneration
+        pendingBackgroundSignature = signature
+        pendingBackgroundTargetW = targetW
+        pendingBackgroundTargetH = targetH
         backgroundImageExecutor.execute {
-            val image = runCatching { KeyboardBackgroundImage.decode(file) }.getOrNull() ?: return@execute
+            val image = runCatching { KeyboardBackgroundImage.decode(file, targetW, targetH) }.getOrNull()
             longPressHandler.post {
-                if (backgroundImageSignature == signature) {
+                if (backgroundImageGeneration != generation || pendingBackgroundSignature != signature) {
+                    return@post
+                }
+                pendingBackgroundSignature = null
+                pendingBackgroundTargetW = 0
+                pendingBackgroundTargetH = 0
+                if (image != null) {
                     keyboardImage = image
+                    backgroundImageSignature = signature
+                    backgroundImageTargetW = targetW
+                    backgroundImageTargetH = targetH
                     keyboardImagePaint.shader = BitmapShader(image, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                    invalidate()
+                } else if (keyboardImage != null) {
+                    keyboardImage = null
+                    keyboardImagePaint.shader = null
+                    backgroundImageSignature = null
+                    backgroundImageTargetW = 0
+                    backgroundImageTargetH = 0
                     invalidate()
                 }
             }
@@ -1271,6 +1358,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         clipToOutline = false
         elevation = 0f
         outlineProvider = if (compact) floatingOutlineProvider else ViewOutlineProvider.BACKGROUND
+        updateKeyboardOutline()
         invalidateOutline()
         rebuildInteractiveRects()
         invalidate()
@@ -1612,6 +1700,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     fun updateAvailability(ready: Boolean, message: String) {
         val wasReady = schemaReady
+        val previousStatus = statusMessage
+        val previousAllowed = aiRowModel.aiAllowed
+        val nextAllowed = listener?.isCloudSuggestionsAllowed() ?: previousAllowed
         schemaReady = ready
         if (!ready) {
             clearStatusMessageState()
@@ -1622,7 +1713,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             statusMessageActionLabel = null
         }
         listener?.let {
-            val allowed = it.isCloudSuggestionsAllowed()
+            val allowed = nextAllowed
             val wasAllowed = aiRowModel.aiAllowed
             aiRowModel.setAiAllowed(allowed)
             if (allowed && !wasAllowed) {
@@ -1632,6 +1723,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     }
                 }
             }
+        }
+        if (wasReady == ready && previousStatus == statusMessage && previousAllowed == nextAllowed && !rimePanelOpen) {
+            return
         }
         if (rimePanelOpen) invalidateExpandedCandidateItemsCache()
         rebuildInteractiveRects()
@@ -2254,6 +2348,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         aiAnimatedWidthPx = null
         updateBackgroundGradient()
         updateKeyboardTexture()
+        updateBackgroundImage()
         updateKeyboardOutline()
         invalidateKeyboardLayoutCache()
         coerceCandidateScroll()
@@ -3605,11 +3700,24 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
     }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration?) {
+        super.onConfigurationChanged(newConfig)
+        resolvedCacheLayout = null
+        invalidateCandidateRowMeasureCaches()
+        invalidateExpandedCandidateItemsCache()
+        invalidateKeyboardLayoutCache()
+        updateBackgroundImage()
+        invalidate()
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        customKeySoundPlayer.updateConfig(config)
+        customKeySoundPlayer.reopen()
+        val currentConfig = config
+        backgroundImageExecutor.execute { customKeySoundPlayer.updateConfig(currentConfig) }
         refreshFeedbackSystemStateAsync(force = true)
         ensureKeywordAssetsLoadedAsync()
+        if (keyboardImage == null) updateBackgroundImage()
     }
 
     override fun onDetachedFromWindow() {
@@ -3619,7 +3727,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         stopVerticalScrollAnimations()
         verticalVelocityTracker?.recycle()
         verticalVelocityTracker = null
-        longPressHandler.removeCallbacks(hideScrollIndicatorRunnable)
+        backgroundImageGeneration++
+        longPressHandler.removeCallbacksAndMessages(null)
         removeCallbacks(hideStatusMessage)
         clearRecentClipboardSuggestion()
         scrollIndicatorFadeAnimator?.cancel()
@@ -3632,6 +3741,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         aiPanelWorkingActive = false
         pressFx?.clear(keyRects.size)
         clearLegacyPressFeedback()
+        cancelDeferredKeySoundWarmUp()
+        trimCachesWhileHidden()
         customKeySoundPlayer.release()
         super.onDetachedFromWindow()
     }
@@ -8413,7 +8524,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 paint.color = pressedFill
                 canvas.drawRoundRect(keyRect.rect, dp(7f), dp(7f), paint)
             }
-            textPaint.typeface = if (selected) Typeface.create(theme.typeface, Typeface.BOLD) else theme.typeface
+            textPaint.typeface = if (selected) boldThemeTypeface() else theme.typeface
             textPaint.textAlign = Paint.Align.CENTER
             fitTextSize(sp(13f), keyRect.rect.height())
             textPaint.color = if (selected) activeTextColor else inactiveTextColor
@@ -9325,6 +9436,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun systemKeyAnimationsEnabled(): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(true)
+        }
         return runCatching {
             Settings.Global.getFloat(
                 context.contentResolver,
@@ -10140,7 +10254,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             append(emojiHistoryLearningAllowed).append(':')
             append(visibleRecentEmojis.size).append(',').append(visibleRecentSymbols.size).append(':')
             append(currentPageTabScrollX().roundToInt()).append(':')
-            append(resources.displayMetrics.density).append('|')
+            append(resources.displayMetrics.density).append(':')
+            append(resources.displayMetrics.scaledDensity).append('|')
             append(config.keyboardId)
             append('#')
             append(config.keyboardVariant.orEmpty())
@@ -11367,13 +11482,15 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         var animating = false
         if (expandedPanelScroller.computeScrollOffset()) {
             setExpandedCandidateScroll(expandedPanelScroller.currY.toFloat(), rubberBand = false)
-            rebuildInteractiveRects()
+            if (candidatePanelExpanded) rebuildExpandedCandidateLayout() else rebuildInteractiveRects()
+            accessibilityTargetCache = null
             scrollIndicatorSurface = VerticalScrollSurface.EXPANDED_PANEL
             scrollIndicatorAlpha = 1f
             animating = true
         } else if (expandedCandidateOverscrollY != 0f) {
             expandedCandidateOverscrollY = 0f
-            rebuildInteractiveRects()
+            if (candidatePanelExpanded) rebuildExpandedCandidateLayout() else rebuildInteractiveRects()
+            accessibilityTargetCache = null
         }
         if (symbolKeyboardScroller.computeScrollOffset()) {
             setKeyboardScroll(symbolKeyboardScroller.currY.toFloat(), rubberBand = false)
@@ -11692,7 +11809,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 }
                 if (expandedDragging) {
                     setExpandedCandidateScroll(expandedDownScrollY - deltaY, rubberBand = true)
-                    rebuildInteractiveRects()
+                    if (candidatePanelExpanded) rebuildExpandedCandidateLayout() else rebuildInteractiveRects()
+                    accessibilityTargetCache = null
                     showScrollIndicator(VerticalScrollSurface.EXPANDED_PANEL)
                     invalidate()
                 }
@@ -13236,9 +13354,32 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
     }
 
+    private fun cancelDeferredKeySoundWarmUp() {
+        deferredKeySoundWarmUpRunnable?.let { removeCallbacks(it) }
+        deferredKeySoundWarmUpRunnable = null
+    }
+
     fun warmUpKeySoundPlayer() {
         refreshFeedbackSystemStateSync()
+        customKeySoundPlayer.onKeyboardShown()
         customKeySoundPlayer.warmUp(config)
+    }
+
+    /** Runs audio/haptics warm-up off the UI thread after the first frame so opening never stalls on IPC/FUSE. */
+    fun warmUpKeySoundPlayerDeferred() {
+        customKeySoundPlayer.onKeyboardShown()
+        cancelDeferredKeySoundWarmUp()
+        val runnable = Runnable {
+            deferredKeySoundWarmUpRunnable = null
+            if (!isAttachedToWindow || visibility != VISIBLE) return@Runnable
+            val currentConfig = config
+            backgroundImageExecutor.execute {
+                refreshFeedbackSystemStateSync()
+                customKeySoundPlayer.warmUp(currentConfig)
+            }
+        }
+        deferredKeySoundWarmUpRunnable = runnable
+        postOnAnimation(runnable)
     }
 
     fun onKeyboardHidden() {
@@ -13247,10 +13388,38 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         aiAnimatedWidthPx = null
         resetAiTouch(cancelled = true)
         syncAiSparkleAnimator()
+        cancelDeferredKeySoundWarmUp()
         customKeySoundPlayer.onKeyboardHidden()
     }
 
+    /** Releases the decoded background photo: on detach, or hidden under memory pressure (a reopen would flash without it). */
+    fun trimCachesWhileHidden() {
+        backgroundImageGeneration++
+        pendingBackgroundSignature = null
+        pendingBackgroundTargetW = 0
+        pendingBackgroundTargetH = 0
+        if (keyboardImage != null) {
+            keyboardImage = null
+            keyboardImagePaint.shader = null
+            backgroundImageSignature = null
+            backgroundImageTargetW = 0
+            backgroundImageTargetH = 0
+        }
+    }
+
+    fun onTrimMemory(level: Int) {
+        val visible = isAttachedToWindow && visibility == VISIBLE && windowVisibility == VISIBLE
+        if (!visible && level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+            trimCachesWhileHidden()
+        }
+    }
+
+    fun trimKeySoundPlayer() {
+        customKeySoundPlayer.trimPool()
+    }
+
     fun releaseKeySoundPlayer() {
+        cancelDeferredKeySoundWarmUp()
         customKeySoundPlayer.release()
     }
 

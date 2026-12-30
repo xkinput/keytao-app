@@ -207,10 +207,13 @@ fn test_helper_auto_converting_and_no_speech() {
 fn test_cancel_at_each_phase() {
     let model = Path::new("/fake/model.gguf");
 
-    // Cancel during Starting.
+    // Cancel during Starting: bar is immediately visible in Phase::Starting with empty text.
     let mut d = Dictation::new(fake_spec("slow_ready", true));
     d.toggle(Some(model));
     assert!(d.is_active());
+    let starting_view = d.view();
+    assert_eq!(starting_view.phase, Phase::Starting);
+    assert!(starting_view.text.is_empty());
     d.cancel();
     assert_eq!(d.view().phase, Phase::Hidden);
     assert!(!d.is_active());

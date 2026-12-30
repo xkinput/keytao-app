@@ -745,6 +745,8 @@ fn strip_ephemeral_runtime_artifacts(dir: &Path, preserve_user_manifest: bool) {
     #[derive(serde::Deserialize)]
     struct RuntimeManifest {
         #[serde(default)]
+        package: String,
+        #[serde(default)]
         owned: BTreeMap<String, String>,
         #[serde(default)]
         generated: BTreeMap<String, String>,
@@ -759,8 +761,10 @@ fn strip_ephemeral_runtime_artifacts(dir: &Path, preserve_user_manifest: bool) {
         && let Ok(manifest) = serde_json::from_slice::<RuntimeManifest>(&bytes)
     {
         keep_manifest = preserve_user_manifest && !manifest.user_owned.is_empty();
+        let is_local_pkg = crate::scheme::is_local_scheme_key(&manifest.package);
         for (relative, expected) in manifest.owned.into_iter().chain(manifest.generated) {
             if manifest.user_owned.contains_key(&relative)
+                || (is_local_pkg && relative.to_ascii_lowercase().ends_with(".gram"))
                 || dir.join(&relative).starts_with(&sync_dir)
                 || Path::new(&relative)
                     .iter()
@@ -988,7 +992,7 @@ pub(crate) fn reclaim_pending_uninstall(root: &Path, key: &str, runtime: &Path) 
     let lease = crate::runtime_materialize::lock_runtime(runtime, false).map_err(|error| error.to_string())?;
     drop(lease);
     crate::package_fs::rename(runtime, &backup).map_err(|error| error.to_string())?;
-    finish_runtime_archive(&backup);
+    finish_runtime_archive(root, &backup);
     Ok(true)
 }
 
@@ -1103,15 +1107,116 @@ fn uninstall_runtime_with(
         })?;
         return Err(error);
     }
-    finish_runtime_archive(&backup);
+    finish_runtime_archive(root, &backup);
     Ok(())
 }
 
-fn finish_runtime_archive(backup: &Path) {
+fn finish_runtime_archive(root: &Path, backup: &Path) {
+    crate::grammar_models::strip_managed_models_in_backup(root, backup);
     strip_ephemeral_runtime_artifacts(backup, true);
     if !dir_has_any_file(backup) {
         let _ = crate::package_fs::remove_dir_all(backup);
     }
+}
+
+/// Returns `true` ONLY when `pkg_dir` is provably an unmodified official package
+/// recorded at download (never a user cloud-customized or locally modified package).
+fn is_verified_unmodified_official_store(pkg_dir: &Path, is_addon: bool, had_cloud_id: bool) -> bool {
+    if had_cloud_id {
+        return false;
+    }
+    let meta_path = pkg_dir.join("package.json");
+    let Ok(bytes) = fs::read(&meta_path) else {
+        return false;
+    };
+    let Ok(stored) = serde_json::from_slice::<crate::package_store::StoredPackage>(&bytes) else {
+        return false;
+    };
+    if stored.meta.git.is_some() {
+        return false;
+    }
+    let official_source = stored.meta.source == "official"
+        || (is_addon && stored.meta.source != "cloud" && stored.meta.source != "local");
+    if !official_source {
+        return false;
+    }
+    let files_dir = pkg_dir.join("files");
+    if !fs::symlink_metadata(&files_dir)
+        .is_ok_and(|m| m.is_dir() && !crate::package_fs::is_link(&m))
+    {
+        return false;
+    }
+    let expected: BTreeMap<&str, (&str, u64)> = stored
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), (f.sha256.as_str(), f.size)))
+        .collect();
+    let mut matched = 0usize;
+    let mut ok = true;
+    fn check_dir(
+        root: &Path,
+        dir: &Path,
+        expected: &BTreeMap<&str, (&str, u64)>,
+        matched: &mut usize,
+        ok: &mut bool,
+    ) {
+        if !*ok {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            *ok = false;
+            return;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                *ok = false;
+                return;
+            };
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                *ok = false;
+                return;
+            };
+            if crate::package_fs::is_link(&meta) {
+                *ok = false;
+                return;
+            }
+            if meta.is_dir() {
+                check_dir(root, &path, expected, matched, ok);
+                if !*ok {
+                    return;
+                }
+            } else if meta.is_file() {
+                let Ok(rel) = path.strip_prefix(root) else {
+                    *ok = false;
+                    return;
+                };
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                let Some(&(sha, size)) = expected.get(rel.as_str()) else {
+                    *ok = false;
+                    return;
+                };
+                if meta.len() != size {
+                    *ok = false;
+                    return;
+                }
+                let Ok(file) = fs::File::open(&path) else {
+                    *ok = false;
+                    return;
+                };
+                if sha256_reader(file).ok().as_deref() != Some(sha) {
+                    *ok = false;
+                    return;
+                }
+                *matched += 1;
+            } else {
+                *ok = false;
+                return;
+            }
+        }
+    }
+    check_dir(&files_dir, &files_dir, &expected, &mut matched, &mut ok);
+    ok && matched == expected.len()
 }
 
 type ActiveManifestBackup = (PathBuf, Option<Vec<u8>>);
@@ -1209,31 +1314,42 @@ fn backup_repair_path(
     }
 }
 
-fn prune_stale_repair_stages(cache: &Path) {
+pub(crate) fn prune_stale_repair_stages(cache: &Path) {
     const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+    if !fs::symlink_metadata(cache)
+        .is_ok_and(|meta| meta.is_dir() && !crate::package_fs::is_link(&meta))
+    {
+        return;
+    }
     let Ok(entries) = fs::read_dir(cache) else {
         return;
     };
     for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with(".repair-")
-            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
-            || !entry
-                .metadata()
-                .and_then(|meta| meta.modified())
+        if !entry.file_name().to_string_lossy().starts_with(".repair-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if crate::package_fs::is_link(&meta)
+            || !meta.is_dir()
+            || !meta
+                .modified()
                 .ok()
                 .and_then(|modified| modified.elapsed().ok())
                 .is_some_and(|age| age > MAX_AGE)
         {
             continue;
         }
-        let path = entry.path();
         let lease_path = path.join("lease");
         let lease = match fs::symlink_metadata(&lease_path) {
-            Ok(meta) if meta.is_file() => match fs::File::options().write(true).open(lease_path) {
-                Ok(lease) if keytao_core::lock_file(&lease, false).is_ok() => Some(lease),
-                _ => continue,
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Ok(meta) if meta.is_file() && !crate::package_fs::is_link(&meta) => {
+                match fs::File::options().write(true).open(&lease_path) {
+                    Ok(lease) if keytao_core::lock_file(&lease, false).is_ok() => lease,
+                    _ => continue,
+                }
+            }
             _ => continue,
         };
         drop(lease);
@@ -1468,6 +1584,7 @@ async fn repair_package_for_redeploy_inner(
         let projected = safe_path(root, &format!("scheme-packages/{proj_ns}/{key}"))?;
         sources.push((projected, PathBuf::from(format!("projected/{key}"))));
 
+        let had_cloud_id = core.state().scheme_cloud_ids.contains_key(key);
         let mut backup_root = None;
         let mut moves = Vec::new();
         let mut published = false;
@@ -1555,9 +1672,27 @@ async fn repair_package_for_redeploy_inner(
 
         for (runtime, relative) in runtimes {
             if let Some(path) = &backup_root {
-                strip_ephemeral_runtime_artifacts(&path.join(relative), false);
+                let backed_up = path.join(relative);
+                crate::grammar_models::strip_managed_models_in_backup(root, &backed_up);
+                strip_ephemeral_runtime_artifacts(&backed_up, false);
             }
             let _ = prune_runtime_dir(&runtime);
+        }
+        if let Some(path) = &backup_root {
+            let backed_up_store = path.join(format!("{namespace}/{key}"));
+            if is_verified_unmodified_official_store(&backed_up_store, is_addon, had_cloud_id) {
+                let _ = crate::package_fs::remove_dir_all(&backed_up_store);
+                let _ = fs::remove_dir(path.join(namespace));
+                let _ = crate::package_fs::remove_dir_all(&path.join(format!("projected/{key}")));
+                let _ = fs::remove_dir(path.join("projected"));
+                if key == crate::rime_snow::SCHEMA_ID {
+                    let addon_backup = path.join(format!("addon-store/{key}"));
+                    if is_verified_unmodified_official_store(&addon_backup, true, false) {
+                        let _ = crate::package_fs::remove_dir_all(&addon_backup);
+                        let _ = fs::remove_dir(path.join("addon-store"));
+                    }
+                }
+            }
         }
         Ok(backup_root)
     })

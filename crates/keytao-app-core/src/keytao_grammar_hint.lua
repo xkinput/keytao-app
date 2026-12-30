@@ -6,6 +6,11 @@ local function valid_language(language)
   if type(language) ~= "string" or language == "" then
     return false
   end
+  local name = language:match("^%.%./%.%./models/([^/\\\0]+)$")
+    or language:match("^%.%./%.%./%.%./models/([^/\\\0]+)$")
+  if name then
+    return name ~= "." and name ~= ".."
+  end
   if language == "." or language == ".." then
     return false
   end

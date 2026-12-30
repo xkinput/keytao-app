@@ -2325,6 +2325,12 @@ final class KeyTaoImmediateHitLayout<Element> {
         items = next
     }
 
+    func mutateEach(_ body: (inout Element) -> Void) {
+        for index in items.indices {
+            body(&items[index])
+        }
+    }
+
     func first(where predicate: (Element) -> Bool) -> Element? {
         items.first(where: predicate)
     }

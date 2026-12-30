@@ -611,7 +611,7 @@ fn keytao_ime_process_entries() -> Vec<KeytaoImeProcess> {
                         return None;
                     }
                     if std::fs::read(format!("/proc/{pid}/cmdline"))
-                        .is_ok_and(|args| is_upgrade_deploy_command_line(&args))
+                        .is_ok_and(|args| super::linux_proc::is_upgrade_deploy_command_line(&args))
                     {
                         return None;
                     }
@@ -625,19 +625,19 @@ fn keytao_ime_process_entries() -> Vec<KeytaoImeProcess> {
         .unwrap_or_default()
 }
 
-fn is_upgrade_deploy_command_line(args: &[u8]) -> bool {
-    args.split(|byte| *byte == 0).any(|arg| {
-        arg == keytao_core::LINUX_UPGRADE_DEPLOY_SUBCOMMAND.as_bytes()
-            || arg == keytao_core::deploy_child::DEPLOY_SUBCOMMAND.as_bytes()
-    })
-}
-
 fn is_keytao_ime_executable(pid: u32) -> bool {
     std::fs::read_link(format!("/proc/{pid}/exe"))
         .ok()
         .and_then(|path| path.file_name().map(|name| name.to_os_string()))
         .and_then(|name| name.into_string().ok())
         .is_some_and(|name| name.starts_with("keytao-ime"))
+}
+
+/// Returns true when a running `keytao-ime` daemon of the current user still
+/// executes an older (deleted or replaced) binary at the sibling `keytao-ime`
+/// path and no up-to-date daemon for this user is running.
+pub(crate) fn outdated_ime_running() -> bool {
+    super::linux_proc::outdated_ime_running()
 }
 
 fn process_has_wayland_socket(pid: u32) -> bool {
@@ -811,7 +811,11 @@ pub fn linux_ime_status(core: &Core, host: &impl ImeHost) -> LinuxImeStatus {
 
 #[cfg(test)]
 mod tests {
-    use super::{KeytaoImeProcess, is_upgrade_deploy_command_line, matching_ready_pid};
+    use super::{
+        KeytaoImeProcess,
+        matching_ready_pid,
+    };
+    use crate::ime_status::linux_proc::is_upgrade_deploy_command_line;
 
     #[test]
     fn executable_identity_detects_replacement_at_the_same_path() {
@@ -931,4 +935,5 @@ mod tests {
             Some(expected)
         );
     }
+
 }

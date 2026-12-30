@@ -248,7 +248,11 @@ class _ModelSettingsState extends State<_ModelSettings> {
     required Future<bool> Function() save,
   }) => _choice(
     id: id,
-    title: option.installed ? option.shortName : '${option.shortName} · 未下载',
+    title: option.installed
+        ? option.shortName
+        : option.damaged == true
+        ? '${option.shortName} · 文件已损坏'
+        : '${option.shortName} · 未下载',
     description: option.description,
     selected: selected,
     available: option.installed,

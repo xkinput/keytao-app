@@ -2,6 +2,7 @@ package ink.rea.keytao_app
 
 import android.animation.ValueAnimator
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -223,6 +224,8 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
         return super.onApplyWindowInsets(insets)
     }
 
+    private var lastTheme: KeytaoImeTheme? = null
+
     fun updatePresentation(
         nextState: KeyboardLayoutState,
         marginDp: Float,
@@ -231,21 +234,44 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
         isLandscape: Boolean,
         theme: KeytaoImeTheme,
     ) {
-        this.isLandscape = isLandscape
-        layoutState = nextState.normalized(
+        val nextNormalized = nextState.normalized(
             allowOneHanded = !isLandscape,
             isLandscape = isLandscape,
         )
-        marginPx = (marginDp.coerceIn(0f, 24f) * resources.displayMetrics.density).roundToInt()
-        normalHeightPx = (normalHeightDp.coerceAtLeast(1f) * resources.displayMetrics.density).roundToInt()
-        safeBottomInsetPx = (safeBottomInsetDp.coerceIn(0f, 80f) * resources.displayMetrics.density).roundToInt()
-        updateTheme(theme)
+        val nextMarginPx = (marginDp.coerceIn(0f, 24f) * resources.displayMetrics.density).roundToInt()
+        val nextNormalHeightPx = (normalHeightDp.coerceAtLeast(1f) * resources.displayMetrics.density).roundToInt()
+        val nextSafeBottomInsetPx = (safeBottomInsetDp.coerceIn(0f, 80f) * resources.displayMetrics.density).roundToInt()
+        val orientationChanged = this.isLandscape != isLandscape
+        val layoutChanged = orientationChanged ||
+            layoutState != nextNormalized ||
+            marginPx != nextMarginPx ||
+            normalHeightPx != nextNormalHeightPx ||
+            safeBottomInsetPx != nextSafeBottomInsetPx
+        this.isLandscape = isLandscape
+        layoutState = nextNormalized
+        marginPx = nextMarginPx
+        normalHeightPx = nextNormalHeightPx
+        safeBottomInsetPx = nextSafeBottomInsetPx
+        if (lastTheme !== theme) {
+            lastTheme = theme
+            updateTheme(theme)
+        }
         aiPanel?.updateBottomInset(effectiveAiBottomInsetPx())
         sideSwitchView.destination = layoutState.oneHandedSide.opposite
-        if (layoutState.mode != KeyboardLayoutMode.FLOATING) {
+        if (layoutState.mode != KeyboardLayoutMode.FLOATING || orientationChanged) {
             resetDragState()
         }
-        requestLayout()
+        if (layoutChanged) {
+            requestLayout()
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val nextLandscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
+        if (nextLandscape != isLandscape && dragMode != FloatingDragMode.NONE) {
+            cancelDrag()
+        }
     }
 
     fun updateTheme(theme: KeytaoImeTheme) {
@@ -552,6 +578,7 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
     private fun cancelDrag() {
         val finalState = layoutState
         resetDragState()
+        requestLayout()
         listener?.onLayoutStateChanged(finalState, true)
     }
 

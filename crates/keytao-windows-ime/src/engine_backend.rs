@@ -90,6 +90,9 @@ pub trait ImeEngineBackend: Send + Sync {
     fn supports_voice(&self) -> bool {
         false
     }
+    /// Register a wake callback fired when the backend's reaper notices a new
+    /// generation or a broken pipe.
+    fn set_reload_wake(&self, _wake: Arc<dyn Fn() + Send + Sync>) {}
     fn drop_session(&self);
     /// Take the consume decision for a written key that timed out, at most once.
     fn consume_failed_key(&self) -> bool {
@@ -240,6 +243,7 @@ pub struct InProcEngine {
     inner: Mutex<InProcState>,
     no_learning: bool,
     pipe_ready: AtomicBool,
+    reload_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 #[derive(Default)]
@@ -673,6 +677,14 @@ fn start_pipe_retry(engine: &Arc<InProcEngine>) -> Result<(), String> {
                 if pipe.build().is_ok() {
                     pipe.drop_session();
                     engine.pipe_ready.store(true, Ordering::Release);
+                    let wake = engine
+                        .reload_wake
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    if let Some(wake) = wake {
+                        wake();
+                    }
                     return;
                 }
                 failures = failures.saturating_add(1);
@@ -695,6 +707,16 @@ impl ImeEngineBackend for InProcEngine {
         } else {
             Self::try_build_engine(sandboxed, false)?
         })
+    }
+
+    fn set_reload_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .reload_wake
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&wake));
+        if self.pipe_ready.load(Ordering::Acquire) {
+            wake();
+        }
     }
 
     fn reload_needed(&self) -> bool {

@@ -167,7 +167,7 @@ enum VoiceBarLayoutEngine {
         text rawText: String,
         measureText: (String, CGFloat) -> NSSize
     ) -> VoiceBarComputedLayout? {
-        guard phase != .hidden && phase != .starting else { return nil }
+        guard phase != .hidden else { return nil }
 
         let barH = VoiceBarMetrics.barHeight
         let maxW = VoiceBarMetrics.barMaxWidth
@@ -192,8 +192,14 @@ enum VoiceBarLayoutEngine {
         let buttonAction: VoiceBarButtonAction?
 
         switch phase {
-        case .hidden, .starting:
+        case .hidden:
             return nil
+        case .starting:
+            iconKind = .loader
+            hasLevels = false
+            textStr = ""
+            buttonLabel = nil
+            buttonAction = nil
         case .listening:
             iconKind = .microphone
             hasLevels = true

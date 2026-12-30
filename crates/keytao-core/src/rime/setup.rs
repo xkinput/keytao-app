@@ -343,7 +343,8 @@ pub(super) fn setup_rime(
     grammar_user_dir: &Path,
 ) {
     let configured_log_dir = PathBuf::from(log_dir);
-    let use_octagram = !deployer_only && wanxiang_grammar_enabled(grammar_user_dir);
+    let use_octagram =
+        !deployer_only && wanxiang_grammar_enabled_for_dirs(dirs, grammar_user_dir);
     let log_dir = CString::new(log_dir).expect("valid log dir");
     let distribution_name = CString::new("KeyTao").unwrap();
     let distribution_code_name = CString::new("keytao").unwrap();

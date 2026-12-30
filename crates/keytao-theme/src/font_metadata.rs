@@ -166,6 +166,28 @@ pub fn parse_font_metadata_from_file(path: &Path) -> Result<ParsedFontFile, Font
     parse_font_metadata_from_reader(&mut file, file_len)
 }
 
+/// Read metadata from an OS-installed font file using bounded positioned reads.
+/// Follows symlinks (common in `/system/fonts`, `/usr/share/fonts`, and
+/// `/Library/Fonts`) while still rejecting non-files and oversized files.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub(crate) fn parse_system_font_metadata_from_file(
+    path: &Path,
+) -> Result<ParsedFontFile, FontMetadataError> {
+    let mut file = fs::File::open(path).map_err(|_| FontMetadataError::ReadFailed)?;
+    let handle_meta = file.metadata().map_err(|_| FontMetadataError::ReadFailed)?;
+    if !handle_meta.is_file() {
+        return Err(FontMetadataError::ReadFailed);
+    }
+    let file_len = handle_meta.len();
+    if file_len == 0 {
+        return Err(FontMetadataError::Corrupt);
+    }
+    if file_len > MAX_FONT_FILE_BYTES {
+        return Err(FontMetadataError::TooLarge);
+    }
+    parse_font_metadata_from_reader(&mut file, file_len)
+}
+
 struct PositionedReader<'a, R: Read + Seek> {
     inner: &'a mut R,
     file_len: u64,
@@ -603,6 +625,14 @@ impl NameRecord<'_> {
             None
         }
     }
+}
+
+/// Parse raw OpenType `name` table bytes and return `fontdb`-compatible family
+/// names (name ID 16 `TYPOGRAPHIC_FAMILY` when present, otherwise name ID 1
+/// `FAMILY`). Used by Windows DirectWrite fallback to match `fontdb` parity.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn parse_name_table_families(data: &[u8]) -> Result<Vec<String>, FontMetadataError> {
+    parse_name_table(data).map(|table| table.families)
 }
 
 fn parse_name_table(data: &[u8]) -> Result<ParsedNameTable, FontMetadataError> {

@@ -834,14 +834,8 @@ while True:
                 let qh = compositor.queue.handle();
                 compositor.app.tick_voice(&qh);
             }
-            if compositor.app.voice.voice_bar.is_some()
-                || compositor
-                    .app
-                    .voice
-                    .voice_aux_last
-                    .as_deref()
-                    .is_some_and(|t| t.starts_with("🎤"))
-            {
+            // The bar is already visible while the helper starts: ask for the phase.
+            if crate::voice::global().is_listening() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));

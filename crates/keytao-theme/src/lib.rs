@@ -1136,7 +1136,14 @@ pub fn resolve_theme_from_paths_with_system_scheme(
 /// Scale candidate spacing and secondary fonts from the default candidate size.
 pub fn scaled_candidate_panel(theme: &ResolvedImeTheme) -> ResolvedImeTheme {
     static DEFAULT_FONT_SIZE: OnceLock<f32> = OnceLock::new();
-    let default_size = DEFAULT_FONT_SIZE.get_or_init(|| ResolvedImeTheme::default().font.size);
+    let default_size = DEFAULT_FONT_SIZE.get_or_init(|| {
+        default_partial_theme()
+            .font
+            .as_ref()
+            .and_then(|font| font.size)
+            .map(|size| clamp(size, MIN_CANDIDATE_FONT_SIZE, MAX_CANDIDATE_FONT_SIZE))
+            .unwrap_or(17.0)
+    });
     let scale = theme.font.size / *default_size;
     let mut theme = theme.clone();
     theme.font.label_size *= scale;
@@ -1240,6 +1247,57 @@ pub fn resolve_candidate_panel_preview_from_paths(
     Ok(scaled_candidate_panel(&theme))
 }
 
+fn default_theme_yaml_value() -> &'static serde_yaml::Value {
+    static BASE: OnceLock<serde_yaml::Value> = OnceLock::new();
+    BASE.get_or_init(|| {
+        serde_yaml::from_str::<serde_yaml::Value>(DEFAULT_THEME_YAML)
+            .expect("bundled default-theme.yaml must be valid YAML")
+    })
+}
+
+fn default_partial_theme() -> &'static PartialTheme {
+    static PARTIAL: OnceLock<PartialTheme> = OnceLock::new();
+    PARTIAL.get_or_init(|| {
+        serde_yaml::from_str::<PartialTheme>(DEFAULT_THEME_YAML)
+            .expect("bundled default-theme.yaml must parse as PartialTheme")
+    })
+}
+
+pub(crate) fn default_legacy_theme(scheme: EffectiveColorScheme) -> &'static ResolvedImeTheme {
+    static LIGHT: OnceLock<ResolvedImeTheme> = OnceLock::new();
+    static DARK: OnceLock<ResolvedImeTheme> = OnceLock::new();
+    let slot = match scheme {
+        EffectiveColorScheme::Light => &LIGHT,
+        EffectiveColorScheme::Dark => &DARK,
+    };
+    slot.get_or_init(|| {
+        resolve_legacy_partials_in(vec![default_partial_theme().clone()], scheme, None)
+    })
+}
+
+pub(crate) fn resolve_local_ui_from_json(
+    base: &serde_json::Value,
+    system_scheme: EffectiveColorScheme,
+) -> UiTheme {
+    let mut ui = UiTheme::default();
+    if let Some(partial_ui) = default_partial_theme().ui.clone() {
+        ui.apply(partial_ui);
+    }
+    if base.as_object().is_some_and(|obj| !obj.is_empty()) {
+        if let Ok(partial) = serde_json::from_value::<PartialTheme>(base.clone()) {
+            if let Some(partial_ui) = partial.ui {
+                ui.apply(partial_ui);
+            }
+        }
+    }
+    ui.effective_color_scheme = match ui.color_scheme {
+        UiColorScheme::Auto => system_scheme,
+        UiColorScheme::Light => EffectiveColorScheme::Light,
+        UiColorScheme::Dark => EffectiveColorScheme::Dark,
+    };
+    ui
+}
+
 fn resolve_theme_with_pending_settings(
     default_theme_path: Option<&Path>,
     user_theme_path: Option<&Path>,
@@ -1251,8 +1309,11 @@ fn resolve_theme_with_pending_settings(
         source::parse_compilation_base_yaml(&content).ok().map(|(value, _)| value)
     });
     // Only a bundled file that somebody changed is a choice.
-    let base = serde_yaml::from_str::<serde_yaml::Value>(DEFAULT_THEME_YAML).ok();
-    if pending_settings.is_none() && (bundled.is_none() || bundled == base) {
+    if pending_settings.is_none()
+        && bundled
+            .as_ref()
+            .is_none_or(|value| value == default_theme_yaml_value())
+    {
         let user = user.as_ref().map_or(Ok(serde_json::json!({})), serde_json::to_value);
         let unchosen = user
             .ok()
@@ -1284,11 +1345,8 @@ fn resolve_runtime_theme_in(
     pending_settings: Option<PartialTheme>,
     user_fonts_dir: Option<&Path>,
 ) -> ResolvedImeTheme {
-    let mut partials = Vec::new();
+    let mut partials = vec![default_partial_theme().clone()];
     let mut compiled = None;
-    if let Ok(partial) = serde_yaml::from_str::<PartialTheme>(DEFAULT_THEME_YAML) {
-        partials.push(partial);
-    }
     for mut value in overlays {
         let partial = match PartialTheme::deserialize(&value) {
             Ok(partial) => partial,
@@ -1422,7 +1480,10 @@ pub(crate) fn resolve_legacy_theme_yaml(
     yaml: &str,
     scheme: EffectiveColorScheme,
 ) -> ResolvedImeTheme {
-    let mut partials = vec![serde_yaml::from_str(DEFAULT_THEME_YAML).expect("bundled theme")];
+    if yaml.trim().is_empty() {
+        return default_legacy_theme(scheme).clone();
+    }
+    let mut partials = vec![default_partial_theme().clone()];
     if let Ok(partial) = serde_yaml::from_str(yaml) {
         partials.push(partial);
     }
@@ -1808,40 +1869,85 @@ impl ResolvedImeTheme {
     fn sanitized(self) -> Self {
         self.sanitized_in(None)
     }
+}
 
+/// Single source of truth for PC numeric field clamp bounds shared by
+/// `ResolvedImeTheme::sanitized_in` and `source::sanitize_pc_number`.
+pub(crate) const PC_NUMBER_BOUNDS: &[(&str, f32, f32)] = &[
+    ("font.size", MIN_CANDIDATE_FONT_SIZE, MAX_CANDIDATE_FONT_SIZE),
+    ("font.labelSize", 9.0, 28.0),
+    ("font.commentSize", 9.0, 28.0),
+    ("font.preeditSize", 9.0, 28.0),
+    ("panel.borderWidth", 0.0, 4.0),
+    ("panel.cornerRadius", 0.0, 28.0),
+    ("panel.paddingX", 0.0, 32.0),
+    ("panel.paddingY", 0.0, 28.0),
+    ("panel.paddingTop", 0.0, 28.0),
+    ("panel.paddingRight", 0.0, 32.0),
+    ("panel.paddingBottom", 0.0, 28.0),
+    ("panel.paddingLeft", 0.0, 32.0),
+    ("panel.gap", 0.0, 24.0),
+    ("panel.preeditGap", 0.0, 48.0),
+    ("panel.preeditPaddingX", 0.0, 28.0),
+    ("panel.preeditMinHeight", 0.0, 48.0),
+    ("panel.minWidth", 0.0, 480.0),
+    ("panel.maxWidth", 160.0, 2400.0),
+    ("panel.maxHeight", 80.0, 1600.0),
+    ("panel.screenMargin", 0.0, 40.0),
+    ("candidate.borderWidth", 0.0, 3.0),
+    ("candidate.cornerRadius", 0.0, 24.0),
+    ("candidate.paddingX", 0.0, 28.0),
+    ("candidate.paddingY", 0.0, 24.0),
+    ("candidate.inlineGap", 0.0, 18.0),
+    ("candidate.minHeight", 20.0, 72.0),
+    ("candidate.maxWidth", 72.0, 640.0),
+    ("navigation.buttonSize", 18.0, 56.0),
+    ("navigation.cornerRadius", 0.0, 20.0),
+    ("modeHint.borderWidth", 0.0, 4.0),
+    ("modeHint.fontSize", 10.0, 42.0),
+    ("modeHint.width", 28.0, 180.0),
+    ("modeHint.height", 22.0, 140.0),
+    ("modeHint.cornerRadius", 0.0, 32.0),
+    ("modeHint.duration", 0.15, 4.0),
+];
+
+pub(crate) fn pc_number_bounds(path: &str) -> Option<(f32, f32)> {
+    PC_NUMBER_BOUNDS
+        .iter()
+        .find_map(|&(key, min, max)| (key == path).then_some((min, max)))
+}
+
+fn clamp_pc(value: f32, path: &str) -> f32 {
+    let (min, max) = pc_number_bounds(path).expect("known pc numeric field");
+    clamp(value, min, max)
+}
+
+impl ResolvedImeTheme {
     fn sanitized_in(mut self, user_fonts_dir: Option<&Path>) -> Self {
         self.version = THEME_SCHEMA_VERSION;
-        self.font.size = clamp(
-            self.font.size,
-            MIN_CANDIDATE_FONT_SIZE,
-            MAX_CANDIDATE_FONT_SIZE,
-        );
-        self.font.label_size = clamp(self.font.label_size, 9.0, 28.0);
-        self.font.comment_size = clamp(self.font.comment_size, 9.0, 28.0);
-        self.font.preedit_size = clamp(self.font.preedit_size, 9.0, 28.0);
-        self.panel.border_width = clamp(self.panel.border_width, 0.0, 4.0);
-        self.panel.corner_radius = clamp(self.panel.corner_radius, 0.0, 28.0);
-        self.panel.padding_x = clamp(self.panel.padding_x, 0.0, 32.0);
-        self.panel.padding_y = clamp(self.panel.padding_y, 0.0, 28.0);
-        self.panel.padding_top = clamp(
+        self.font.size = clamp_pc(self.font.size, "font.size");
+        self.font.label_size = clamp_pc(self.font.label_size, "font.labelSize");
+        self.font.comment_size = clamp_pc(self.font.comment_size, "font.commentSize");
+        self.font.preedit_size = clamp_pc(self.font.preedit_size, "font.preeditSize");
+        self.panel.border_width = clamp_pc(self.panel.border_width, "panel.borderWidth");
+        self.panel.corner_radius = clamp_pc(self.panel.corner_radius, "panel.cornerRadius");
+        self.panel.padding_x = clamp_pc(self.panel.padding_x, "panel.paddingX");
+        self.panel.padding_y = clamp_pc(self.panel.padding_y, "panel.paddingY");
+        self.panel.padding_top = clamp_pc(
             self.panel.padding_overrides[0].unwrap_or(self.panel.padding_y),
-            0.0,
-            28.0,
+            "panel.paddingTop",
         );
-        self.panel.padding_right = clamp(
+        self.panel.padding_right = clamp_pc(
             self.panel.padding_overrides[1].unwrap_or(self.panel.padding_x),
-            0.0,
-            32.0,
+            "panel.paddingRight",
         );
-        self.panel.padding_bottom = clamp(
+        self.panel.padding_bottom = clamp_pc(
             self.panel.padding_overrides[2].unwrap_or(self.panel.padding_y),
-            0.0,
-            28.0,
+            "panel.paddingBottom",
         );
-        self.panel.padding_left = clamp(
+        self.panel.padding_left = clamp_pc(
             self.panel.padding_overrides[3].unwrap_or(self.panel.padding_x),
-            0.0,
-            32.0,
+            "panel.paddingLeft",
         );
         for (stops, angle) in [
             (
@@ -1865,30 +1971,40 @@ impl ResolvedImeTheme {
             layer.offset_y = clamp(layer.offset_y, 0.0, MAX_SHADOW_OFFSET);
             layer.blur_radius = clamp(layer.blur_radius, 0.0, MAX_SHADOW_BLUR);
         }
-        self.panel.gap = clamp(self.panel.gap, 0.0, 24.0);
-        self.panel.preedit_gap = clamp(self.panel.preedit_gap, 0.0, 48.0);
+        self.panel.gap = clamp_pc(self.panel.gap, "panel.gap");
+        self.panel.preedit_gap = clamp_pc(self.panel.preedit_gap, "panel.preeditGap");
         let panel = &mut self.panel;
-        panel.preedit_padding_x = panel.preedit_padding_x.map(|value| clamp(value, 0.0, 28.0));
-        panel.preedit_min_height = panel.preedit_min_height.map(|value| clamp(value, 0.0, 48.0));
-        self.panel.min_width = clamp(self.panel.min_width, 0.0, 480.0);
-        self.panel.max_width = clamp(self.panel.max_width, 160.0, 2400.0);
-        self.panel.max_height = clamp(self.panel.max_height, 80.0, 1600.0);
-        self.panel.screen_margin = clamp(self.panel.screen_margin, 0.0, 40.0);
-        self.candidate.border_width = clamp(self.candidate.border_width, 0.0, 3.0);
-        self.candidate.corner_radius = clamp(self.candidate.corner_radius, 0.0, 24.0);
-        self.candidate.padding_x = clamp(self.candidate.padding_x, 0.0, 28.0);
-        self.candidate.padding_y = clamp(self.candidate.padding_y, 0.0, 24.0);
-        self.candidate.inline_gap = clamp(self.candidate.inline_gap, 0.0, 18.0);
-        self.candidate.min_height = clamp(self.candidate.min_height, 20.0, 72.0);
-        self.candidate.max_width = clamp(self.candidate.max_width, 72.0, 640.0);
-        self.navigation.button_size = clamp(self.navigation.button_size, 18.0, 56.0);
-        self.navigation.corner_radius = clamp(self.navigation.corner_radius, 0.0, 20.0);
-        self.mode_hint.border_width = clamp(self.mode_hint.border_width, 0.0, 4.0);
-        self.mode_hint.font_size = clamp(self.mode_hint.font_size, 10.0, 42.0);
-        self.mode_hint.width = clamp(self.mode_hint.width, 28.0, 180.0);
-        self.mode_hint.height = clamp(self.mode_hint.height, 22.0, 140.0);
-        self.mode_hint.corner_radius = clamp(self.mode_hint.corner_radius, 0.0, 32.0);
-        self.mode_hint.duration = clamp(self.mode_hint.duration, 0.15, 4.0);
+        panel.preedit_padding_x = panel
+            .preedit_padding_x
+            .map(|value| clamp_pc(value, "panel.preeditPaddingX"));
+        panel.preedit_min_height = panel
+            .preedit_min_height
+            .map(|value| clamp_pc(value, "panel.preeditMinHeight"));
+        self.panel.min_width = clamp_pc(self.panel.min_width, "panel.minWidth");
+        self.panel.max_width = clamp_pc(self.panel.max_width, "panel.maxWidth");
+        self.panel.max_height = clamp_pc(self.panel.max_height, "panel.maxHeight");
+        self.panel.screen_margin = clamp_pc(self.panel.screen_margin, "panel.screenMargin");
+        self.candidate.border_width =
+            clamp_pc(self.candidate.border_width, "candidate.borderWidth");
+        self.candidate.corner_radius =
+            clamp_pc(self.candidate.corner_radius, "candidate.cornerRadius");
+        self.candidate.padding_x = clamp_pc(self.candidate.padding_x, "candidate.paddingX");
+        self.candidate.padding_y = clamp_pc(self.candidate.padding_y, "candidate.paddingY");
+        self.candidate.inline_gap = clamp_pc(self.candidate.inline_gap, "candidate.inlineGap");
+        self.candidate.min_height = clamp_pc(self.candidate.min_height, "candidate.minHeight");
+        self.candidate.max_width = clamp_pc(self.candidate.max_width, "candidate.maxWidth");
+        self.navigation.button_size =
+            clamp_pc(self.navigation.button_size, "navigation.buttonSize");
+        self.navigation.corner_radius =
+            clamp_pc(self.navigation.corner_radius, "navigation.cornerRadius");
+        self.mode_hint.border_width =
+            clamp_pc(self.mode_hint.border_width, "modeHint.borderWidth");
+        self.mode_hint.font_size = clamp_pc(self.mode_hint.font_size, "modeHint.fontSize");
+        self.mode_hint.width = clamp_pc(self.mode_hint.width, "modeHint.width");
+        self.mode_hint.height = clamp_pc(self.mode_hint.height, "modeHint.height");
+        self.mode_hint.corner_radius =
+            clamp_pc(self.mode_hint.corner_radius, "modeHint.cornerRadius");
+        self.mode_hint.duration = clamp_pc(self.mode_hint.duration, "modeHint.duration");
         self.font.resolve_family_in(user_fonts_dir);
         self
     }
@@ -1897,7 +2013,7 @@ impl ResolvedImeTheme {
 /// The base below every theme file, not the look of a KeyTao without one.
 impl Default for ResolvedImeTheme {
     fn default() -> Self {
-        resolve_runtime_theme([], EffectiveColorScheme::Light, None)
+        default_legacy_theme(EffectiveColorScheme::Light).clone()
     }
 }
 

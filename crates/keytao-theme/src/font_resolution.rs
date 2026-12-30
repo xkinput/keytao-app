@@ -1,10 +1,12 @@
 //! Resolve portable theme family choices against imported and system fonts.
 #[path = "font_metadata.rs"]
 pub mod metadata;
+#[path = "system_font_lookup.rs"]
+mod system_font_lookup;
 
 use crate::FontTheme;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
@@ -131,11 +133,6 @@ pub fn resolve_font_family(
     platform_default.map(str::to_owned)
 }
 
-struct InstalledFonts {
-    families: Vec<String>,
-    database: fontdb::Database,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DirEntryStamp {
     name: OsString,
@@ -165,40 +162,62 @@ struct ResolvedFontFace {
     index: u32,
 }
 
-pub fn system_font_database() -> &'static fontdb::Database {
-    &installed_fonts().database
+/// Resolve a Windows system font family and CSS weight (100..=900) to its
+/// local font file path and TTC face index via DirectWrite, without scanning
+/// or retaining all system fonts in process memory.
+#[cfg(target_os = "windows")]
+pub fn find_system_font_file(family: &str, wanted_weight: u16) -> Option<(PathBuf, u32)> {
+    system_font_lookup::windows_dwrite::find_font_file(family, wanted_weight)
 }
 
-fn installed_fonts() -> &'static InstalledFonts {
-    static FONTS: OnceLock<InstalledFonts> = OnceLock::new();
-    FONTS.get_or_init(|| {
-        let mut database = fontdb::Database::new();
-        database.load_system_fonts();
-        #[cfg(target_os = "windows")]
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-            database.load_fonts_dir(
-                std::path::PathBuf::from(local_app_data).join("Microsoft/Windows/Fonts"),
-            );
-        }
-        #[cfg(target_os = "android")]
-        {
-            database.load_fonts_dir("/system/fonts");
-            database.load_fonts_dir("/product/fonts");
-        }
-        #[cfg(target_os = "ios")]
-        database.load_fonts_dir("/System/Library/Fonts");
-        let families = database
-            .faces()
-            .flat_map(|face| face.families.iter())
-            .map(|(family, _)| family.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        InstalledFonts {
-            families,
-            database,
-        }
-    })
+/// Configure the on-disk system font scan cache path, OS/build fingerprint
+/// override, and whether cache misses must return immediately without scanning
+/// on the caller's thread (used by the Android keyboard UI thread).
+pub fn configure_system_font_cache(
+    cache_path: PathBuf,
+    build_fingerprint: Option<String>,
+    non_blocking: bool,
+) {
+    system_font_lookup::cached_scan::configure_cache(cache_path, build_fingerprint, non_blocking);
+}
+
+/// Warm the platform system font scan cache if missing or stale (call off the
+/// UI thread). Returns `true` if the cache was rebuilt, `false` if already
+/// valid or unused on this platform.
+pub fn warm_system_font_cache() -> bool {
+    system_font_lookup::cached_scan::warm_platform_cache()
+}
+
+/// True if a non-blocking system font lookup missed the cache and needs a
+/// background warm followed by theme re-resolution.
+pub fn system_font_cache_needs_warm() -> bool {
+    system_font_lookup::cached_scan::needs_warm()
+}
+
+/// Atomically read and clear the `needs_warm` flag set by a non-blocking miss.
+pub fn take_system_font_cache_needs_warm() -> bool {
+    system_font_lookup::cached_scan::take_needs_warm()
+}
+
+/// Benchmark helper for measuring `cached_scan` on arbitrary font folders in
+/// release builds without exposing internal cache types.
+#[doc(hidden)]
+pub fn bench_cached_scan_lookup(
+    choice: &str,
+    dirs: &[PathBuf],
+    cache_path: Option<&Path>,
+    fingerprint: &str,
+) -> Option<(String, Option<String>, u32)> {
+    system_font_lookup::cached_scan::find_face_in_dirs_with_policy(
+        choice,
+        dirs,
+        cache_path,
+        fingerprint,
+        true,
+        false,
+    )
+    .0
+    .map(|face| (face.family, face.file, face.index))
 }
 
 fn is_dot_name(name: &OsStr) -> bool {
@@ -385,44 +404,9 @@ fn find_imported_face(choice: &str, imported: &[UserFontFace]) -> Option<Resolve
     })
 }
 
-fn find_system_face(choice: &str, system: &InstalledFonts) -> Option<ResolvedFontFace> {
-    let family = system
-        .families
-        .iter()
-        .find(|family| family.eq_ignore_ascii_case(choice))?
-        .clone();
-    #[cfg(target_os = "android")]
-    let (file, index) = system
-        .database
-        .faces()
-        .filter(|face| {
-            face.style == fontdb::Style::Normal
-                && face.families.iter().any(|(name, _)| name == &family)
-        })
-        .min_by_key(|face| face.weight.0.abs_diff(400))
-        .map(|face| {
-            let file = match &face.source {
-                fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => {
-                    Some(path.to_string_lossy().into_owned())
-                }
-                fontdb::Source::Binary(_) => None,
-            };
-            (file, face.index)
-        })
-        .unwrap_or((None, 0));
-    #[cfg(not(target_os = "android"))]
-    let (file, index) = (None, 0);
-    Some(ResolvedFontFace {
-        family,
-        file,
-        index,
-    })
-}
-
 fn resolve_font_face(
     family: Option<&str>,
     imported: &[UserFontFace],
-    system: &InstalledFonts,
 ) -> Option<ResolvedFontFace> {
     let choices: Vec<_> = family
         .unwrap_or_default()
@@ -430,8 +414,10 @@ fn resolve_font_face(
         .map(str::trim)
         .filter(|family| !family.is_empty())
         .collect();
-    let find = |choice: &str| {
-        find_imported_face(choice, imported).or_else(|| find_system_face(choice, system))
+    let mut session = system_font_lookup::LookupSession::new();
+    let mut find = |choice: &str| {
+        find_imported_face(choice, imported)
+            .or_else(|| system_font_lookup::find_system_face(choice, &mut session))
     };
     for choice in &choices {
         if let Some(face) = find(choice) {
@@ -464,8 +450,7 @@ impl FontTheme {
             return;
         }
         let imported = user_fonts_dir.map(cached_user_fonts).unwrap_or_default();
-        let system = installed_fonts();
-        match resolve_font_face(self.family.as_deref(), &imported, system) {
+        match resolve_font_face(self.family.as_deref(), &imported) {
             Some(face) => {
                 self.effective_family = Some(face.family);
                 self.effective_file = face.file;
@@ -487,7 +472,109 @@ mod tests {
         resolve_theme_from_paths_with_system_scheme, resolved_theme_json, EffectiveColorScheme,
         ThemeResolver,
     };
+    use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct LegacyInstalledFonts {
+        families: Vec<String>,
+        database: fontdb::Database,
+    }
+
+    /// Test-only reference scan used solely to prove parity between the targeted
+    /// per-platform lookup and the legacy full `fontdb` scan.
+    fn installed_fonts() -> &'static LegacyInstalledFonts {
+        static FONTS: OnceLock<LegacyInstalledFonts> = OnceLock::new();
+        FONTS.get_or_init(|| {
+            let mut database = fontdb::Database::new();
+            database.load_system_fonts();
+            #[cfg(target_os = "windows")]
+            if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+                database.load_fonts_dir(
+                    std::path::PathBuf::from(local_app_data).join("Microsoft/Windows/Fonts"),
+                );
+            }
+            #[cfg(target_os = "android")]
+            {
+                database.load_fonts_dir("/system/fonts");
+                database.load_fonts_dir("/product/fonts");
+            }
+            #[cfg(target_os = "ios")]
+            database.load_fonts_dir("/System/Library/Fonts");
+            let families = database
+                .faces()
+                .flat_map(|face| face.families.iter())
+                .map(|(family, _)| family.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            LegacyInstalledFonts { families, database }
+        })
+    }
+
+    fn legacy_find_system_face(
+        choice: &str,
+        system: &LegacyInstalledFonts,
+    ) -> Option<ResolvedFontFace> {
+        let family = system
+            .families
+            .iter()
+            .find(|family| family.eq_ignore_ascii_case(choice))?
+            .clone();
+        #[cfg(target_os = "android")]
+        let (file, index) = system
+            .database
+            .faces()
+            .filter(|face| {
+                face.style == fontdb::Style::Normal
+                    && face.families.iter().any(|(name, _)| name == &family)
+            })
+            .min_by_key(|face| face.weight.0.abs_diff(400))
+            .map(|face| {
+                let file = match &face.source {
+                    fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => {
+                        Some(path.to_string_lossy().into_owned())
+                    }
+                    fontdb::Source::Binary(_) => None,
+                };
+                (file, face.index)
+            })
+            .unwrap_or((None, 0));
+        #[cfg(not(target_os = "android"))]
+        let (file, index) = (None, 0);
+        Some(ResolvedFontFace {
+            family,
+            file,
+            index,
+        })
+    }
+
+    fn legacy_resolve_font_face(
+        family: Option<&str>,
+        system: &LegacyInstalledFonts,
+    ) -> Option<ResolvedFontFace> {
+        let choices: Vec<_> = family
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|family| !family.is_empty())
+            .collect();
+        for choice in &choices {
+            if let Some(face) = legacy_find_system_face(choice, system) {
+                return Some(face);
+            }
+        }
+        for choice in &choices {
+            let Some(class) = equivalent_font_families(choice) else {
+                continue;
+            };
+            for equivalent in class {
+                if let Some(face) = legacy_find_system_face(equivalent, system) {
+                    return Some(face);
+                }
+            }
+        }
+        None
+    }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -1260,5 +1347,1124 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir500);
+    }
+
+    #[test]
+    fn targeted_lookup_matches_legacy_fontdb_scan_for_all_installed_families() {
+        let system = installed_fonts();
+        let total_faces = system.database.len();
+
+        // Collect each family's primary family name and source path from fontdb.
+        let mut primary_families = BTreeSet::new();
+        let mut family_sources: HashMap<&str, (&str, String)> = HashMap::new();
+        for face in system.database.faces() {
+            let Some((primary, _)) = face.families.first() else {
+                continue;
+            };
+            primary_families.insert(primary.as_str());
+            let src = match &face.source {
+                fontdb::Source::File(p) | fontdb::Source::SharedFile(p, _) => {
+                    p.display().to_string()
+                }
+                fontdb::Source::Binary(_) => "<bin>".to_owned(),
+            };
+            for (name, _) in &face.families {
+                family_sources
+                    .entry(name.as_str())
+                    .or_insert((primary.as_str(), src.clone()));
+            }
+        }
+
+        let mut total_user_families = 0usize;
+        let mut primary_count = 0usize;
+        let mut primary_matched = 0usize;
+        let mut alias_count = 0usize;
+        let mut alias_matched = 0usize;
+        let mut dot_count = 0usize;
+        let mut unexpected_primary_diffs = Vec::new();
+        let mut alias_diffs = Vec::new();
+        let mut case_diffs = Vec::new();
+
+        for family in &system.families {
+            if family.starts_with('.') {
+                dot_count += 1;
+                continue;
+            }
+            total_user_families += 1;
+            let expected = legacy_find_system_face(family, system).map(|f| f.family);
+            let mut session = system_font_lookup::LookupSession::new();
+            let actual =
+                system_font_lookup::find_system_face(family, &mut session).map(|f| f.family);
+            let mut uncached_session = system_font_lookup::LookupSession::new();
+            let actual_uncached =
+                system_font_lookup::find_system_face_uncached(family, &mut uncached_session)
+                    .map(|f| f.family);
+            assert_eq!(
+                actual, actual_uncached,
+                "always_installed_family fast path diverged from OS query for {family:?}"
+            );
+
+            let is_primary = primary_families.contains(family.as_str());
+            let (primary, src) = family_sources
+                .get(family.as_str())
+                .map(|(p, s)| (*p, s.as_str()))
+                .unwrap_or(("", ""));
+            if is_primary {
+                primary_count += 1;
+                if actual == expected {
+                    primary_matched += 1;
+                } else {
+                    // On macOS, CoreText does not activate hidden System Font (SFNS.ttf)
+                    // or Linux CBDT/CBLC bitmap emoji fonts (NotoColorEmoji.ttf).
+                    let known_macos_unactivated = cfg!(target_os = "macos")
+                        && (primary == "System Font"
+                            || src.ends_with("SFNS.ttf")
+                            || src.ends_with("NotoColorEmoji.ttf"));
+                    if !known_macos_unactivated {
+                        unexpected_primary_diffs.push((
+                            family.clone(),
+                            expected.clone(),
+                            actual.clone(),
+                            src.to_owned(),
+                        ));
+                    }
+                }
+            } else {
+                alias_count += 1;
+                if actual == expected {
+                    alias_matched += 1;
+                } else {
+                    alias_diffs.push((
+                        family.clone(),
+                        primary.to_owned(),
+                        expected.clone(),
+                        actual.clone(),
+                    ));
+                }
+            }
+
+            // Whenever the targeted lookup matches an ASCII family, its upper/lowercase
+            // forms must return the exact same canonical casing as fontdb.
+            if actual.is_some() && family.is_ascii() {
+                for variant in [family.to_ascii_lowercase(), family.to_ascii_uppercase()] {
+                    let exp_var = legacy_find_system_face(&variant, system).map(|f| f.family);
+                    let mut var_session = system_font_lookup::LookupSession::new();
+                    let act_var = system_font_lookup::find_system_face(&variant, &mut var_session)
+                        .map(|f| f.family);
+                    if act_var != exp_var {
+                        case_diffs.push((variant, exp_var, act_var));
+                    }
+                }
+            }
+        }
+
+        // All 13 built-in themes + explicit comma lists + localized CJK names + unknowns.
+        let mut preset_and_comma_cases: Vec<String> = vec![
+            "".to_owned(),
+            "Noto Serif SC, Songti SC, STSong, SimSun, serif".to_owned(),
+            "Menlo, SF Mono, Cascadia Mono, Consolas, Droid Sans Mono, DejaVu Sans Mono, Noto Sans Mono, Courier New".to_owned(),
+            "Missing KeyTao Font, PingFang SC".to_owned(),
+            "Missing KeyTao Font, 楷体-简".to_owned(),
+            "Missing KeyTao Font, 宋体-简".to_owned(),
+            "Missing KeyTao Font, 微软雅黑".to_owned(),
+            "NoSuchKeyTaoFont, AnotherMissingFont".to_owned(),
+        ];
+        for class in EQUIVALENT_FAMILIES {
+            for &name in *class {
+                preset_and_comma_cases.push(name.to_owned());
+                if name.is_ascii() {
+                    preset_and_comma_cases.push(name.to_ascii_lowercase());
+                    preset_and_comma_cases.push(name.to_ascii_uppercase());
+                }
+            }
+        }
+
+        let mut probe_diffs = Vec::new();
+        for input in &preset_and_comma_cases {
+            let expected = legacy_resolve_font_face(Some(input), system);
+            let actual = resolve_font_face(Some(input), &[]);
+            if actual != expected {
+                // On macOS, CoreText cannot load third-party Chinese-only name records
+                // (思源黑体 / 思源宋体 / 文泉驿正黑) directly by their Chinese string so
+                // resolution falls through to the CoreText-loadable CJK equivalent; and
+                // CoreText DOES resolve 华文楷体 directly (which fontdb misses due to
+                // Mac-Chinese encoding).
+                let known_macos_localized = cfg!(target_os = "macos")
+                    && matches!(
+                        input.as_str(),
+                        "思源黑体" | "思源宋体" | "文泉驿正黑" | "华文楷体"
+                    )
+                    && actual.is_some();
+                if !known_macos_localized {
+                    probe_diffs.push((input.clone(), expected, actual));
+                }
+            }
+        }
+
+        eprintln!(
+            "font_parity_table({}): faces={total_faces} user_families={total_user_families} \
+             primary={primary_matched}/{primary_count} aliases={alias_matched}/{alias_count} \
+             dot_skipped={dot_count} unexpected_primary_diffs={} case_diffs={} probe_diffs={}",
+            std::env::consts::OS,
+            unexpected_primary_diffs.len(),
+            case_diffs.len(),
+            probe_diffs.len(),
+        );
+
+        assert!(
+            unexpected_primary_diffs.is_empty(),
+            "unexpected primary family mismatches ({}): {:?}",
+            unexpected_primary_diffs.len(),
+            &unexpected_primary_diffs[..unexpected_primary_diffs.len().min(20)]
+        );
+        assert!(
+            case_diffs.is_empty(),
+            "case-insensitive mismatches ({}): {:?}",
+            case_diffs.len(),
+            &case_diffs[..case_diffs.len().min(20)]
+        );
+        assert!(
+            probe_diffs.is_empty(),
+            "preset/equivalent/comma/unknown mismatches: {probe_diffs:?}"
+        );
+        // On macOS, explicitly verify the core Apple CJK localized names resolve directly.
+        #[cfg(target_os = "macos")]
+        for localized in ["苹方-简", "宋体-简", "楷体-简", "黑体-简", "圆体-简"] {
+            if legacy_find_system_face(localized, system).is_some() {
+                assert_eq!(
+                    resolve_font_face(Some(localized), &[]).map(|f| f.family),
+                    Some(localized.to_owned()),
+                    "macOS localized family {localized:?} must resolve directly"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_thirteen_built_in_themes_match_legacy_font_resolution() {
+        let system = installed_fonts();
+        let built_in_sources: &[(&str, &str)] = &[
+            ("keytao.blank", include_str!("../presets/blank.json")),
+            ("keytao.peach", include_str!("../presets/peach.json")),
+            ("keytao.phosphor", include_str!("../presets/phosphor.json")),
+            ("keytao.flow", include_str!("../presets/flow.json")),
+            ("keytao.keycap", include_str!("../presets/keycap.json")),
+            ("keytao.ridge", include_str!("../presets/ridge.json")),
+            ("keytao.sky", include_str!("../presets/sky.json")),
+            ("keytao.leaves", include_str!("../presets/leaves.json")),
+            (
+                "keytao.material-you",
+                r#"{"version":3,"meta":{"id":"keytao.material-you","name":"Material You","appearance":"both"}}"#,
+            ),
+            (
+                "keytao.liquid-glass",
+                include_str!("../presets/liquid-glass.yaml"),
+            ),
+            ("keytao.macos", include_str!("../presets/macos.yaml")),
+            ("keytao.windows", include_str!("../presets/windows.yaml")),
+            ("keytao.gnome", include_str!("../presets/gnome.yaml")),
+        ];
+        assert_eq!(built_in_sources.len(), 13);
+        for &(id, yaml) in built_in_sources {
+            let source = crate::source::parse_theme_source_yaml(yaml).unwrap();
+            for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
+                let resolved = crate::source::resolve_theme_source(&source, scheme);
+                let expected = legacy_resolve_font_face(resolved.font.family.as_deref(), system);
+                assert_eq!(
+                    resolved.font.effective_family,
+                    expected.as_ref().map(|f| f.family.clone()),
+                    "built-in theme {id} ({scheme:?}) effective_family mismatch"
+                );
+                assert_eq!(
+                    resolved.font.effective_file,
+                    expected.as_ref().and_then(|f| f.file.clone()),
+                    "built-in theme {id} ({scheme:?}) effective_file mismatch"
+                );
+                assert_eq!(
+                    resolved.font.effective_index,
+                    expected.as_ref().map_or(0, |f| f.index),
+                    "built-in theme {id} ({scheme:?}) effective_index mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cached_scan_selects_normal_style_nearest_400_weight_and_exact_ttc_index() {
+        let dir = unique_temp_dir("cached-scan-face-selection");
+        let sys_fonts = dir.join("system_fonts");
+        let prod_fonts = dir.join("product_fonts");
+        let cache_file = dir.join("cache/system-fonts-v2.json");
+        fs::create_dir_all(&sys_fonts).unwrap();
+        fs::create_dir_all(&prod_fonts).unwrap();
+
+        let roboto_reg = sys_fonts.join("Roboto-Regular.ttf");
+        let roboto_bold = sys_fonts.join("Roboto-Bold.ttf");
+        let roboto_italic = sys_fonts.join("Roboto-Italic.ttf");
+        let cjk_ttc = sys_fonts.join("NotoSansCJK-Regular.ttc");
+        let mono_ttf = sys_fonts.join("DroidSansMono.ttf");
+        let oem_ttf = prod_fonts.join("HarmonyOS_Sans_SC.ttf");
+
+        fs::write(&roboto_reg, build_minimal_ttf("Roboto", 400, false)).unwrap();
+        fs::write(&roboto_bold, build_minimal_ttf("Roboto", 700, false)).unwrap();
+        fs::write(&roboto_italic, build_minimal_ttf("Roboto", 400, true)).unwrap();
+        fs::write(
+            &cjk_ttc,
+            build_minimal_ttc(&[
+                ("Noto Sans CJK JP", 400, false),
+                ("Noto Sans CJK KR", 400, false),
+                ("Noto Sans CJK SC", 400, false),
+            ]),
+        )
+        .unwrap();
+        fs::write(&mono_ttf, build_minimal_ttf("Droid Sans Mono", 400, false)).unwrap();
+        fs::write(&oem_ttf, build_minimal_ttf("HarmonyOS Sans SC", 400, false)).unwrap();
+
+        #[cfg(unix)]
+        {
+            // Real Android has `DroidSans.ttf -> Roboto-Regular.ttf`; regular files
+            // must win over duplicate symlinks so `(file, index)` matches `fontdb`.
+            let _ = std::os::unix::fs::symlink("Roboto-Regular.ttf", sys_fonts.join("DroidSans.ttf"));
+        }
+
+        let dirs = [sys_fonts.clone(), prod_fonts.clone()];
+        let fp = "android-test-fp-1";
+
+        let (roboto, missed) = system_font_lookup::cached_scan::find_face_in_dirs_with_policy(
+            "roboto",
+            &dirs,
+            Some(&cache_file),
+            fp,
+            true,
+            false,
+        );
+        assert!(!missed);
+        let roboto = roboto.expect("Roboto resolved");
+        assert_eq!(roboto.family, "Roboto");
+        assert_eq!(roboto.file.as_deref(), Some(roboto_reg.to_string_lossy().as_ref()));
+        assert_eq!(roboto.index, 0);
+
+        let (cjk, _) = system_font_lookup::cached_scan::find_face_in_dirs_with_policy(
+            "Noto Sans CJK SC",
+            &dirs,
+            Some(&cache_file),
+            fp,
+            true,
+            false,
+        );
+        let cjk = cjk.expect("Noto Sans CJK SC resolved");
+        assert_eq!(cjk.family, "Noto Sans CJK SC");
+        assert_eq!(cjk.file.as_deref(), Some(cjk_ttc.to_string_lossy().as_ref()));
+        assert_eq!(cjk.index, 2);
+
+        let (mono, _) = system_font_lookup::cached_scan::find_face_in_dirs_with_policy(
+            "Droid Sans Mono",
+            &dirs,
+            Some(&cache_file),
+            fp,
+            true,
+            false,
+        );
+        let mono = mono.expect("Droid Sans Mono resolved");
+        assert_eq!(mono.family, "Droid Sans Mono");
+        assert_eq!(mono.file.as_deref(), Some(mono_ttf.to_string_lossy().as_ref()));
+        assert_eq!(mono.index, 0);
+
+        let (oem, _) = system_font_lookup::cached_scan::find_face_in_dirs_with_policy(
+            "HarmonyOS Sans SC",
+            &dirs,
+            Some(&cache_file),
+            fp,
+            true,
+            false,
+        );
+        let oem = oem.expect("HarmonyOS Sans SC resolved");
+        assert_eq!(oem.family, "HarmonyOS Sans SC");
+        assert_eq!(oem.file.as_deref(), Some(oem_ttf.to_string_lossy().as_ref()));
+
+        let (missing, _) = system_font_lookup::cached_scan::find_face_in_dirs_with_policy(
+            "Nonexistent Font",
+            &dirs,
+            Some(&cache_file),
+            fp,
+            true,
+            false,
+        );
+        assert_eq!(missing, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_lookup_matches_fontdb_for_unlisted_oem_fonts_and_mismatched_stems() {
+        let dir = unique_temp_dir("android-cached-scan-parity");
+        let sys_fonts = dir.join("system_fonts");
+        let prod_fonts = dir.join("product_fonts");
+        let sys_ext_fonts = dir.join("system_ext_fonts");
+        let cache_file = dir.join("cache/system-fonts-v2.json");
+        fs::create_dir_all(&sys_fonts).unwrap();
+        fs::create_dir_all(&prod_fonts).unwrap();
+        fs::create_dir_all(&sys_ext_fonts).unwrap();
+
+        fs::write(
+            prod_fonts.join("OEMSansSC.ttf"),
+            build_minimal_ttf("OEM Sans SC", 400, false),
+        )
+        .unwrap();
+        fs::write(
+            sys_fonts.join("RobotoStatic-Regular.ttf"),
+            build_minimal_ttf("RobotoStatic", 400, false),
+        )
+        .unwrap();
+        fs::write(
+            sys_fonts.join("MiSans.ttf"),
+            build_minimal_ttf("MiSans VF", 400, false),
+        )
+        .unwrap();
+        fs::write(
+            sys_fonts.join("MTLmr3m.ttf"),
+            build_minimal_ttf("MotoyaLMaru", 400, false),
+        )
+        .unwrap();
+        fs::write(
+            sys_fonts.join("SourceHanSerifCN-Regular.otf"),
+            build_minimal_ttf("Source Han Serif SC", 400, false),
+        )
+        .unwrap();
+        fs::write(
+            sys_fonts.join("NotoSansCJK-Regular.ttc"),
+            build_minimal_ttc(&[
+                ("Noto Sans CJK SC", 400, false),
+                ("Noto Sans Mono CJK SC", 400, false),
+            ]),
+        )
+        .unwrap();
+        fs::write(
+            prod_fonts.join("FZLanTing.ttf"),
+            build_minimal_ttf("方正兰亭黑", 400, false),
+        )
+        .unwrap();
+        fs::write(
+            sys_ext_fonts.join("ExtVendor.ttf"),
+            build_minimal_ttf("Ext Vendor Sans", 400, false),
+        )
+        .unwrap();
+
+        let mut db = fontdb::Database::new();
+        db.load_fonts_dir(&sys_fonts);
+        db.load_fonts_dir(&prod_fonts);
+        db.load_fonts_dir(&sys_ext_fonts);
+
+        let dirs = [sys_fonts, prod_fonts, sys_ext_fonts];
+        let fp = "google/aosp_arm64/emu:16/TEST";
+
+        let cases = [
+            "OEM Sans SC",
+            "RobotoStatic",
+            "MiSans VF",
+            "MotoyaLMaru",
+            "Source Han Serif SC",
+            "Noto Sans Mono CJK SC",
+            "方正兰亭黑",
+            "Ext Vendor Sans",
+        ];
+        for family in cases {
+            let expected = db
+                .faces()
+                .filter(|f| {
+                    f.style == fontdb::Style::Normal
+                        && f.families.iter().any(|(n, _)| n == family)
+                })
+                .min_by_key(|f| f.weight.0.abs_diff(400))
+                .map(|f| {
+                    let file = match &f.source {
+                        fontdb::Source::File(p) | fontdb::Source::SharedFile(p, _) => {
+                            Some(p.to_string_lossy().into_owned())
+                        }
+                        fontdb::Source::Binary(_) => None,
+                    };
+                    ResolvedFontFace {
+                        family: family.to_owned(),
+                        file,
+                        index: f.index,
+                    }
+                })
+                .expect("legacy fontdb scan must find family");
+
+            let (actual, missed) = system_font_lookup::cached_scan::find_face_in_dirs_with_policy(
+                family,
+                &dirs,
+                Some(&cache_file),
+                fp,
+                true,
+                false,
+            );
+            assert!(!missed);
+            assert_eq!(actual, Some(expected), "parity mismatch for {family:?}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_scan_valid_cache_hit_and_nonblocking_policy() {
+        let dir = unique_temp_dir("cached-scan-valid-nonblocking");
+        let fonts_dir = dir.join("sysfonts");
+        let cache_file = dir.join("cache/system-fonts-v2.json");
+        fs::create_dir_all(&fonts_dir).unwrap();
+        let alpha_path = fonts_dir.join("alpha.ttf");
+        fs::write(&alpha_path, build_minimal_ttf("Alpha Sans", 400, false)).unwrap();
+        let dirs = [fonts_dir.clone()];
+        let fp = "fp-v1";
+
+        // Cold cache in non-blocking mode returns None immediately and signals miss.
+        let (cold, missed) = system_font_lookup::cached_scan::find_face_in_dirs_with_policy(
+            "Alpha Sans",
+            &dirs,
+            Some(&cache_file),
+            fp,
+            true,
+            true,
+        );
+        assert_eq!(cold, None);
+        assert!(missed);
+        assert!(!cache_file.exists(), "non-blocking miss must not write cache synchronously");
+
+        // Off-UI-thread warm scans and writes the cache atomically.
+        assert!(system_font_lookup::cached_scan::warm_cache_in_dirs(
+            &dirs,
+            Some(&cache_file),
+            fp,
+        ));
+        assert!(cache_file.is_file());
+        // Second warm with unchanged stamps & fingerprint is a fast no-op.
+        assert!(!system_font_lookup::cached_scan::warm_cache_in_dirs(
+            &dirs,
+            Some(&cache_file),
+            fp,
+        ));
+
+        // Clear in-memory cache to force a disk cache file read in non-blocking mode.
+        system_font_lookup::cached_scan::clear_mem_cache_for_tests();
+        let (warm, missed_after) = system_font_lookup::cached_scan::find_face_in_dirs_with_policy(
+            "alpha sans",
+            &dirs,
+            Some(&cache_file),
+            fp,
+            true,
+            true,
+        );
+        assert!(!missed_after);
+        assert_eq!(
+            warm,
+            Some(ResolvedFontFace {
+                family: "Alpha Sans".to_owned(),
+                file: Some(alpha_path.to_string_lossy().into_owned()),
+                index: 0,
+            })
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_scan_invalidates_on_folder_subdir_and_fingerprint_change() {
+        let dir = unique_temp_dir("cached-scan-invalidation");
+        let fonts_dir = dir.join("sysfonts");
+        let sub_dir = fonts_dir.join("sub");
+        let cache_file = dir.join("cache/system-fonts-v2.json");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(
+            fonts_dir.join("a.ttf"),
+            build_minimal_ttf("Alpha Sans", 400, false),
+        )
+        .unwrap();
+        let dirs = [fonts_dir.clone()];
+
+        assert!(system_font_lookup::cached_scan::warm_cache_in_dirs(
+            &dirs,
+            Some(&cache_file),
+            "build-fp-1",
+        ));
+
+        // Adding a font inside a nested subdirectory changes subdir stamp and invalidates cache.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        fs::write(
+            sub_dir.join("b.ttf"),
+            build_minimal_ttf("Beta Subdir", 400, false),
+        )
+        .unwrap();
+        let (nonblock_miss, missed) =
+            system_font_lookup::cached_scan::find_face_in_dirs_with_policy(
+                "Beta Subdir",
+                &dirs,
+                Some(&cache_file),
+                "build-fp-1",
+                true,
+                true,
+            );
+        assert_eq!(nonblock_miss, None);
+        assert!(missed, "folder change must invalidate disk cache");
+
+        let (found, _) = system_font_lookup::cached_scan::find_face_in_dirs_with_policy(
+            "beta subdir",
+            &dirs,
+            Some(&cache_file),
+            "build-fp-1",
+            true,
+            false,
+        );
+        assert_eq!(found.as_ref().map(|f| f.family.as_str()), Some("Beta Subdir"));
+
+        // Changing the OS/build fingerprint invalidates the cache even with unchanged folder stamps.
+        system_font_lookup::cached_scan::clear_mem_cache_for_tests();
+        let (fp_miss, fp_missed) = system_font_lookup::cached_scan::find_face_in_dirs_with_policy(
+            "Alpha Sans",
+            &dirs,
+            Some(&cache_file),
+            "build-fp-2",
+            true,
+            true,
+        );
+        assert_eq!(fp_miss, None);
+        assert!(fp_missed, "build fingerprint change must invalidate disk cache");
+
+        assert!(system_font_lookup::cached_scan::warm_cache_in_dirs(
+            &dirs,
+            Some(&cache_file),
+            "build-fp-2",
+        ));
+        let (after_fp_warm, missed_after) =
+            system_font_lookup::cached_scan::find_face_in_dirs_with_policy(
+                "Alpha Sans",
+                &dirs,
+                Some(&cache_file),
+                "build-fp-2",
+                true,
+                true,
+            );
+        assert!(!missed_after);
+        assert_eq!(
+            after_fp_warm.as_ref().map(|f| f.family.as_str()),
+            Some("Alpha Sans")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_scan_ignores_damaged_half_written_and_foreign_cache_files() {
+        let dir = unique_temp_dir("cached-scan-corrupt-foreign");
+        let fonts_dir = dir.join("sysfonts");
+        let cache_file = dir.join("cache/system-fonts-v2.json");
+        fs::create_dir_all(&fonts_dir).unwrap();
+        fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
+        fs::write(
+            fonts_dir.join("a.ttf"),
+            build_minimal_ttf("Alpha Sans", 400, false),
+        )
+        .unwrap();
+        let dirs = [fonts_dir.clone()];
+        let fp = "fp-damaged";
+
+        // 1) Half-written / truncated JSON
+        fs::write(&cache_file, br#"{"magic":"keytao-system-fonts","version":2"#).unwrap();
+        system_font_lookup::cached_scan::clear_mem_cache_for_tests();
+        let (r, missed) = system_font_lookup::cached_scan::find_face_in_dirs_with_policy(
+            "Alpha Sans",
+            &dirs,
+            Some(&cache_file),
+            fp,
+            true,
+            true,
+        );
+        assert_eq!(r, None);
+        assert!(missed);
+
+        // 2) Foreign JSON (wrong magic / wrong schema version / wrong platform)
+        for foreign in [
+            r#"{"magic":"other-app","version":2,"platform":"x","fingerprint":"fp-damaged","stamps":[],"faces":[]}"#,
+            r#"{"magic":"keytao-system-fonts","version":1,"platform":"x","fingerprint":"fp-damaged","stamps":[],"faces":[]}"#,
+            r#"{"version":1,"os_version":"old","stamps":[],"families":["Fake"]}"#,
+        ] {
+            fs::write(&cache_file, foreign).unwrap();
+            system_font_lookup::cached_scan::clear_mem_cache_for_tests();
+            let (r, missed) = system_font_lookup::cached_scan::find_face_in_dirs_with_policy(
+                "Fake",
+                &dirs,
+                Some(&cache_file),
+                fp,
+                true,
+                true,
+            );
+            assert_eq!(r, None);
+            assert!(missed, "foreign cache must be rejected: {foreign}");
+        }
+
+        // 3) Symlink cache path must be ignored cleanly
+        #[cfg(unix)]
+        {
+            let decoy = dir.join("decoy.json");
+            fs::write(&decoy, b"{}").unwrap();
+            let _ = fs::remove_file(&cache_file);
+            std::os::unix::fs::symlink(&decoy, &cache_file).unwrap();
+            system_font_lookup::cached_scan::clear_mem_cache_for_tests();
+            let (r, missed) = system_font_lookup::cached_scan::find_face_in_dirs_with_policy(
+                "Alpha Sans",
+                &dirs,
+                Some(&cache_file),
+                fp,
+                true,
+                true,
+            );
+            assert_eq!(r, None);
+            assert!(missed, "symlink cache path must be ignored");
+            let _ = fs::remove_file(&cache_file);
+        }
+
+        // Blocking lookup repairs the damaged cache cleanly.
+        let (rebuilt, _) = system_font_lookup::cached_scan::find_face_in_dirs_with_policy(
+            "ALPHA SANS",
+            &dirs,
+            Some(&cache_file),
+            fp,
+            true,
+            false,
+        );
+        assert_eq!(rebuilt.as_ref().map(|f| f.family.as_str()), Some("Alpha Sans"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_scan_concurrent_writer_child() {
+        let Ok(fonts_dir) = std::env::var("KEYTAO_CONCURRENT_FONTS_DIR") else {
+            return;
+        };
+        let Ok(cache_file) = std::env::var("KEYTAO_CONCURRENT_CACHE_FILE") else {
+            return;
+        };
+        let dirs = [PathBuf::from(fonts_dir)];
+        let cache = PathBuf::from(cache_file);
+        for round in 0..25 {
+            system_font_lookup::cached_scan::clear_mem_cache_for_tests();
+            // Alternate fingerprint every few rounds so both processes actively rewrite via rename.
+            let fp = if round % 5 == 0 { "fp-alt" } else { "fp-shared" };
+            let (found, _) = system_font_lookup::cached_scan::find_face_in_dirs_with_policy(
+                "Concurrent Sans",
+                &dirs,
+                Some(&cache),
+                fp,
+                true,
+                false,
+            );
+            assert_eq!(
+                found.as_ref().map(|f| f.family.as_str()),
+                Some("Concurrent Sans")
+            );
+        }
+        // End on the shared fingerprint so final state is readable by the parent.
+        let _ = system_font_lookup::cached_scan::warm_cache_in_dirs(
+            &dirs,
+            Some(&cache),
+            "fp-shared",
+        );
+    }
+
+    #[test]
+    fn cached_scan_two_processes_write_concurrently_without_corruption() {
+        let dir = unique_temp_dir("cached-scan-two-procs");
+        let fonts_dir = dir.join("sysfonts");
+        let cache_file = dir.join("cache/system-fonts-v2.json");
+        fs::create_dir_all(&fonts_dir).unwrap();
+        fs::write(
+            fonts_dir.join("c.ttf"),
+            build_minimal_ttf("Concurrent Sans", 400, false),
+        )
+        .unwrap();
+
+        let exe = std::env::current_exe().expect("test binary path");
+        let spawn_child = || {
+            std::process::Command::new(&exe)
+                .arg("--exact")
+                .arg("font_resolution::tests::cached_scan_concurrent_writer_child")
+                .env("KEYTAO_CONCURRENT_FONTS_DIR", &fonts_dir)
+                .env("KEYTAO_CONCURRENT_CACHE_FILE", &cache_file)
+                .spawn()
+                .expect("spawn concurrent writer child")
+        };
+
+        let mut c1 = spawn_child();
+        let mut c2 = spawn_child();
+        assert!(c1.wait().unwrap().success(), "child writer 1 failed");
+        assert!(c2.wait().unwrap().success(), "child writer 2 failed");
+
+        // Final file on disk must be valid, uncorrupted JSON with no leftover temp files.
+        let bytes = fs::read(&cache_file).expect("cache file exists");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("cache file must be valid JSON");
+        assert_eq!(parsed["magic"].as_str(), Some("keytao-system-fonts"));
+        assert_eq!(parsed["version"].as_u64(), Some(2));
+        let leftover_tmps: Vec<_> = fs::read_dir(cache_file.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "no leftover temp files expected: {leftover_tmps:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_scan_survives_unwritable_cache_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = unique_temp_dir("cached-scan-readonly");
+        let fonts_dir = dir.join("sysfonts");
+        let ro_cache_dir = dir.join("ro_cache");
+        let cache_file = ro_cache_dir.join("system-fonts-v2.json");
+        fs::create_dir_all(&fonts_dir).unwrap();
+        fs::create_dir_all(&ro_cache_dir).unwrap();
+        fs::write(
+            fonts_dir.join("a.ttf"),
+            build_minimal_ttf("ReadOnly Sans", 400, false),
+        )
+        .unwrap();
+        fs::set_permissions(&ro_cache_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let (found, missed) = system_font_lookup::cached_scan::find_face_in_dirs_with_policy(
+            "ReadOnly Sans",
+            &[fonts_dir.clone()],
+            Some(&cache_file),
+            "fp-ro",
+            true,
+            false,
+        );
+        assert!(!missed);
+        assert_eq!(
+            found.as_ref().map(|f| f.family.as_str()),
+            Some("ReadOnly Sans")
+        );
+
+        let _ = fs::set_permissions(&ro_cache_dir, fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_fontconfig_dir_rules_match_fontdb() {
+        let dir = unique_temp_dir("linux-fonts-conf");
+        let etc_fonts = dir.join("etc/fonts");
+        let conf_d = etc_fonts.join("conf.d");
+        let home = dir.join("home/tester");
+        let xdg_data = dir.join("xdg_data");
+        fs::create_dir_all(&conf_d).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&xdg_data).unwrap();
+
+        fs::write(
+            etc_fonts.join("fonts.conf"),
+            r#"<?xml version="1.0"?>
+<!-- system fontconfig -->
+<fontconfig>
+  <dir>/usr/share/fonts</dir>
+  <dir prefix="xdg">fonts</dir>
+  <dir>~/.fonts</dir>
+  <include ignore_missing="yes">conf.d</include>
+</fontconfig>"#,
+        )
+        .unwrap();
+        fs::write(
+            conf_d.join("10-reset.conf"),
+            r#"<fontconfig><dir>/opt/custom-fonts</dir></fontconfig>"#,
+        )
+        .unwrap();
+        fs::write(
+            conf_d.join("readme.conf"),
+            r#"<fontconfig><dir>/should/be/ignored</dir></fontconfig>"#,
+        )
+        .unwrap();
+
+        let env = system_font_lookup::cached_scan::FontconfigEnv {
+            home: Some(home.clone()),
+            fontconfig_file: None,
+            fontconfig_path: Some(etc_fonts.clone()),
+            xdg_config_home: None,
+            xdg_data_home: Some(xdg_data.clone()),
+            etc_fonts_dir: etc_fonts.clone(),
+        };
+        let dirs = system_font_lookup::cached_scan::linux_font_dirs_with_env(&env);
+        assert!(dirs.contains(&PathBuf::from("/usr/share/fonts")));
+        assert!(dirs.contains(&xdg_data.join("fonts")));
+        assert!(dirs.contains(&home.join(".local/share/fonts")));
+        assert!(dirs.contains(&home.join(".fonts")));
+        assert!(dirs.contains(&PathBuf::from("/opt/custom-fonts")));
+        assert!(
+            !dirs.contains(&PathBuf::from("/should/be/ignored")),
+            "conf.d files not starting with ASCII digit must be ignored per fonts-conf(5)"
+        );
+
+        // `<reset-dirs/>` in a higher-numbered config clears earlier dirs.
+        fs::write(
+            conf_d.join("99-override.conf"),
+            r#"<fontconfig><reset-dirs/><dir prefix="relative">local-only</dir></fontconfig>"#,
+        )
+        .unwrap();
+        let explicit_env = system_font_lookup::cached_scan::FontconfigEnv {
+            home: Some(home.clone()),
+            fontconfig_file: Some(etc_fonts.join("fonts.conf")),
+            fontconfig_path: Some(etc_fonts.clone()),
+            xdg_config_home: None,
+            xdg_data_home: Some(xdg_data.clone()),
+            etc_fonts_dir: etc_fonts.clone(),
+        };
+        let reset_dirs = system_font_lookup::cached_scan::linux_font_dirs_with_env(&explicit_env);
+        assert_eq!(reset_dirs, vec![conf_d.join("local-only")]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn css_face_selection_matches_fontdb_weight_and_style_rules() {
+        use system_font_lookup::{FaceDescriptor, FaceStyle, select_best_face};
+        let faces = [
+            FaceDescriptor {
+                stretch: 5,
+                style: FaceStyle::Normal,
+                weight: 300,
+            },
+            FaceDescriptor {
+                stretch: 5,
+                style: FaceStyle::Normal,
+                weight: 400,
+            },
+            FaceDescriptor {
+                stretch: 5,
+                style: FaceStyle::Italic,
+                weight: 400,
+            },
+            FaceDescriptor {
+                stretch: 5,
+                style: FaceStyle::Normal,
+                weight: 700,
+            },
+        ];
+        assert_eq!(select_best_face(&faces, 100, 5, FaceStyle::Normal), Some(0));
+        assert_eq!(select_best_face(&faces, 300, 5, FaceStyle::Normal), Some(0));
+        assert_eq!(select_best_face(&faces, 400, 5, FaceStyle::Normal), Some(1));
+        assert_eq!(select_best_face(&faces, 500, 5, FaceStyle::Normal), Some(1));
+        assert_eq!(select_best_face(&faces, 600, 5, FaceStyle::Normal), Some(3));
+        assert_eq!(select_best_face(&faces, 700, 5, FaceStyle::Normal), Some(3));
+        assert_eq!(select_best_face(&faces, 900, 5, FaceStyle::Normal), Some(3));
+    }
+
+    fn build_name_table_with_records(records: &[(u16, &str)]) -> Vec<u8> {
+        let mut string_data = Vec::new();
+        let mut entries = Vec::new();
+        for &(name_id, text) in records {
+            let offset = string_data.len() as u16;
+            for unit in text.encode_utf16() {
+                string_data.extend_from_slice(&unit.to_be_bytes());
+            }
+            let len = (string_data.len() as u16) - offset;
+            entries.push((name_id, len, offset));
+        }
+        let header_len = 6 + entries.len() * 12;
+        let mut table = Vec::with_capacity(header_len + string_data.len());
+        table.extend_from_slice(&0u16.to_be_bytes());
+        table.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+        table.extend_from_slice(&(header_len as u16).to_be_bytes());
+        for (name_id, len, offset) in entries {
+            table.extend_from_slice(&3u16.to_be_bytes()); // Windows
+            table.extend_from_slice(&1u16.to_be_bytes()); // Unicode BMP
+            table.extend_from_slice(&0x0409u16.to_be_bytes()); // en-US
+            table.extend_from_slice(&name_id.to_be_bytes());
+            table.extend_from_slice(&len.to_be_bytes());
+            table.extend_from_slice(&offset.to_be_bytes());
+        }
+        table.extend_from_slice(&string_data);
+        table
+    }
+
+    fn build_ttf_with_name_table(name_table: Vec<u8>, weight: u16, width_class: u16) -> Vec<u8> {
+        let mut tables = build_minimal_ttf_tables("Placeholder", weight, false);
+        for (tag, data) in &mut tables {
+            if tag == b"name" {
+                *data = name_table.clone();
+            } else if tag == b"OS/2" {
+                data[6..8].copy_from_slice(&width_class.to_be_bytes());
+            }
+        }
+        let count = tables.len() as u16;
+        let selector = (u16::BITS - 1 - count.leading_zeros()) as u16;
+        let search_range = (1u16 << selector) * 16;
+        let range_shift = count * 16 - search_range;
+        let mut font = Vec::new();
+        font.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        font.extend_from_slice(&count.to_be_bytes());
+        font.extend_from_slice(&search_range.to_be_bytes());
+        font.extend_from_slice(&selector.to_be_bytes());
+        font.extend_from_slice(&range_shift.to_be_bytes());
+        let dir_start = font.len();
+        font.resize(dir_start + tables.len() * 16, 0);
+        let mut head_offset = None;
+        for (index, (tag, data)) in tables.iter().enumerate() {
+            let offset = font.len();
+            font.extend_from_slice(data);
+            while font.len() % 4 != 0 {
+                font.push(0);
+            }
+            if tag == b"head" {
+                head_offset = Some(offset);
+            }
+            let entry = dir_start + index * 16;
+            font[entry..entry + 4].copy_from_slice(tag);
+            font[entry + 4..entry + 8].copy_from_slice(&sfnt_checksum(data).to_be_bytes());
+            font[entry + 8..entry + 12].copy_from_slice(&(offset as u32).to_be_bytes());
+            font[entry + 12..entry + 16].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        }
+        if let Some(offset) = head_offset {
+            let adj = 0xB1B0_AFBAu32.wrapping_sub(sfnt_checksum(&font));
+            font[offset + 8..offset + 12].copy_from_slice(&adj.to_be_bytes());
+        }
+        font
+    }
+
+    #[test]
+    fn windows_win32_fallback_matches_fontdb_for_medium_and_condensed_fixtures() {
+        use system_font_lookup::{
+            select_win32_fallback_face, win32_name_table_accepts_family, FaceDescriptor, FaceStyle,
+        };
+
+        // 1) Fixture without name ID 16, ending in `Medium` in name ID 1
+        //    (same shape as Windows `Franklin Gothic Medium` / static CJK `... Medium`).
+        let medium_name = build_name_table_with_records(&[
+            (1, "Fixture Gothic Medium"),
+            (2, "Regular"),
+            (6, "FixtureGothicMedium-Regular"),
+        ]);
+        let medium_ttf = build_ttf_with_name_table(medium_name.clone(), 500, 5);
+
+        // 2) Fixture without name ID 16, ending in `Condensed` in name ID 1.
+        let condensed_name = build_name_table_with_records(&[
+            (1, "Fixture Sans Condensed"),
+            (2, "Regular"),
+            (6, "FixtureSansCondensed-Regular"),
+        ]);
+        let condensed_ttf = build_ttf_with_name_table(condensed_name.clone(), 400, 3);
+
+        // 3) Fixture WITH name ID 16 ("Fixture Pro") and a different name ID 1
+        //    ("Fixture Pro Medium" / "Fixture Pro Condensed") — like `Segoe UI Semibold`
+        //    or `Sitka Text`, which `fontdb` indexes only under name ID 16.
+        let with_id16_medium_name = build_name_table_with_records(&[
+            (1, "Fixture Pro Medium"),
+            (2, "Regular"),
+            (6, "FixturePro-Medium"),
+            (16, "Fixture Pro"),
+        ]);
+        let with_id16_medium_ttf =
+            build_ttf_with_name_table(with_id16_medium_name.clone(), 500, 5);
+
+        let with_id16_condensed_name = build_name_table_with_records(&[
+            (1, "Fixture Pro Condensed"),
+            (2, "Regular"),
+            (6, "FixturePro-Condensed"),
+            (16, "Fixture Pro"),
+        ]);
+        let with_id16_condensed_ttf =
+            build_ttf_with_name_table(with_id16_condensed_name.clone(), 400, 3);
+
+        let mut db = fontdb::Database::new();
+        db.load_font_data(medium_ttf);
+        db.load_font_data(condensed_ttf);
+        db.load_font_data(with_id16_medium_ttf);
+        db.load_font_data(with_id16_condensed_ttf);
+
+        let fontdb_has = |query: &str| {
+            db.faces()
+                .flat_map(|f| f.families.iter())
+                .map(|(n, _)| n.clone())
+                .filter(|n| n.eq_ignore_ascii_case(query))
+                .min()
+        };
+
+        // Without name 16: both fontdb and our Windows WIN32 fallback accept the full name 1.
+        for (table, query, expected) in [
+            (
+                &medium_name,
+                "fixture gothic medium",
+                Some("Fixture Gothic Medium"),
+            ),
+            (
+                &condensed_name,
+                "FIXTURE SANS CONDENSED",
+                Some("Fixture Sans Condensed"),
+            ),
+            // With name 16 differing from name 1: both fontdb and fallback reject name 1,
+            // and accept name 16.
+            (&with_id16_medium_name, "Fixture Pro Medium", None),
+            (&with_id16_condensed_name, "Fixture Pro Condensed", None),
+            (&with_id16_medium_name, "fixture pro", Some("Fixture Pro")),
+            (
+                &with_id16_condensed_name,
+                "fixture pro",
+                Some("Fixture Pro"),
+            ),
+        ] {
+            assert_eq!(
+                fontdb_has(query).as_deref(),
+                expected,
+                "fontdb fixture expectation for {query:?}"
+            );
+            assert_eq!(
+                win32_name_table_accepts_family(table, query).as_deref(),
+                expected,
+                "WIN32 fallback name-table decision diverged from fontdb for {query:?}"
+            );
+        }
+
+        // Pure face selection on WIN32 fallback prefers real faces over simulated ones.
+        let candidates = [
+            (
+                "simulated-bold",
+                FaceDescriptor {
+                    stretch: 5,
+                    style: FaceStyle::Normal,
+                    weight: 700,
+                },
+                false,
+            ),
+            (
+                "real-medium",
+                FaceDescriptor {
+                    stretch: 5,
+                    style: FaceStyle::Normal,
+                    weight: 500,
+                },
+                true,
+            ),
+            (
+                "real-condensed",
+                FaceDescriptor {
+                    stretch: 3,
+                    style: FaceStyle::Normal,
+                    weight: 400,
+                },
+                true,
+            ),
+        ];
+        assert_eq!(
+            select_win32_fallback_face(&candidates, 700).copied(),
+            Some("real-medium"),
+            "real face must beat simulated face even when simulated weight matches closer"
+        );
+        assert_eq!(
+            select_win32_fallback_face(&candidates, 400).copied(),
+            Some("real-medium"),
+            "Normal stretch (5) must beat Condensed stretch (3) per CSS step 4a"
+        );
     }
 }

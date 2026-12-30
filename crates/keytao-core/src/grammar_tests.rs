@@ -654,9 +654,20 @@ fn module_gate_resolves_nested_weights_inside_the_model_directory() {
         "weights//demo",
         "weights\\demo",
         "C:/demo",
+        "../models/demo",
+        "../../etc/passwd",
+        "../../models/../escape",
+        "../../models/sub/demo",
+        "../../../../models/demo",
     ] {
         assert!(!super::valid_grammar_language(invalid), "{invalid}");
         assert!(!enabled(invalid), "{invalid}");
+    }
+    for valid in [
+        "../../models/wanxiang-lts-zh-hans",
+        "../../../models/wanxiang-lts-zh-hans",
+    ] {
+        assert!(super::valid_grammar_language(valid), "{valid}");
     }
     #[cfg(unix)]
     {
@@ -968,4 +979,355 @@ use_preset_vocabulary: false\n...\n甲\ta\t1e9\n乙\tb\t1e9\n丙\tc\t1e9\n丁\td
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[cfg(target_os = "macos")]
+fn encode_octagram_unicode(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for ch in text.chars() {
+        let u = ch as u32;
+        if u < 0x80 {
+            out.push(if u == 0 { 0xE0 } else { u as u8 });
+        } else if (0x4000..0xA000).contains(&u) {
+            if (u & 0xFF) == 0 {
+                out.push(0xE1);
+                out.push(((u >> 8) + 0x40) as u8);
+            } else {
+                out.push(((u >> 8) + 0x40) as u8);
+                out.push((u & 0xFF) as u8);
+            }
+        } else {
+            panic!("test helper only encodes ASCII and U+4000..U+A000");
+        }
+    }
+    out
+}
+
+/// Build a real minimal Rime::Grammar/1.0 binary file containing a single
+/// Darts-clone double-array entry for `phrase` with raw integer weight `value`
+/// (where `Octagram::Query` adds `value / 10000.0 + collocation_penalty`).
+#[cfg(target_os = "macos")]
+fn build_minimal_gram_db(phrase: &str, value: u32) -> Vec<u8> {
+    let key = encode_octagram_unicode(phrase);
+    assert!(!key.is_empty());
+    // Allocate a 512-unit double array so every XOR offset fits in bits 10..31 without bit 9.
+    let mut units = vec![0u32; 512];
+    let mut used = vec![false; 512];
+    used[0] = true;
+    let mut prev_pos: usize = 0;
+    let mut prev_label: u8 = 0;
+    for (idx, &byte) in key.iter().enumerate() {
+        assert_ne!(byte, 0);
+        let next_pos = (1..512)
+            .find(|&slot| !used[slot] && ((prev_pos ^ (byte as usize) ^ slot) < 512))
+            .expect("free darts slot");
+        used[next_pos] = true;
+        let offset = (prev_pos ^ (byte as usize) ^ next_pos) as u32;
+        units[prev_pos] = (offset << 10) | u32::from(prev_label);
+        prev_pos = next_pos;
+        prev_label = byte;
+        if idx + 1 == key.len() {
+            let leaf_pos = (1..512)
+                .find(|&slot| !used[slot] && ((prev_pos ^ slot) < 512))
+                .expect("free darts leaf slot");
+            used[leaf_pos] = true;
+            let leaf_offset = (prev_pos ^ leaf_pos) as u32;
+            units[prev_pos] = (leaf_offset << 10) | (1 << 8) | u32::from(prev_label);
+            units[leaf_pos] = (1u32 << 31) | (value & 0x7FFF_FFFF);
+        }
+    }
+    let mut bytes = Vec::with_capacity(44 + units.len() * 4);
+    let mut format = [0u8; 32];
+    let tag = b"Rime::Grammar/1.0";
+    format[..tag.len()].copy_from_slice(tag);
+    bytes.extend_from_slice(&format);
+    bytes.extend_from_slice(&0u32.to_le_bytes()); // db_checksum
+    bytes.extend_from_slice(&(units.len() as u32).to_le_bytes()); // double_array_size
+    bytes.extend_from_slice(&4i32.to_le_bytes()); // OffsetPtr<char> relative to byte 40 -> byte 44
+    for unit in units {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn real_librime_octagram_loads_relative_models_across_depths_unicode_fallback_and_stage() {
+    const CHILD_CASE: &str = "KEYTAO_RELATIVE_GRAM_CASE";
+    const RESULT: &str = "KEYTAO_RELATIVE_GRAM_TOP=";
+    if let Ok(case) = std::env::var(CHILD_CASE) {
+        let base = scratch_dir();
+        let root = if case == "unicode" {
+            base.join("测试 目录 with spaces/用户 数据")
+        } else {
+            base.join("user")
+        };
+        let (runtime_rel, language) = match case.as_str() {
+            "builtin" => ("runtime/builtin/keytao", "../../../models/tiny-demo"),
+            "unicode" => ("runtime/wanxiang_cn", "../../models/tiny-demo"),
+            _ => ("runtime/wanxiang", "../../models/tiny-demo"),
+        };
+        let runtime_dir = root.join(runtime_rel);
+        fs::create_dir_all(root.join("models")).unwrap();
+        fs::create_dir_all(&runtime_dir).unwrap();
+        // Boost "甲丙" (score 10.0) over equal-frequency "甲乙" so we prove the real .gram was mmap'd and queried.
+        let mut gram_bytes = build_minimal_gram_db("甲丙", 100_000);
+        if case == "trailing_bytes" {
+            gram_bytes.extend_from_slice(b"EXTRA-TRAILING-BYTES");
+        }
+        if case != "baseline_no_gram" {
+            fs::write(root.join("models/tiny-demo.gram"), &gram_bytes).unwrap();
+        }
+        // Notice: NO .gram file anywhere inside runtime_dir!
+        let write_schema_files = |dir: &Path| {
+            fs::write(
+                dir.join("default.yaml"),
+                "config_version: '1'\nschema_list:\n  - schema: demo\n  - schema: sibling\n",
+            )
+            .unwrap();
+            fs::write(
+                dir.join("default.custom.yaml"),
+                "patch:\n  schema_list:\n    - schema: demo\n    - schema: sibling\n",
+            )
+            .unwrap();
+            fs::write(
+                dir.join("demo.schema.yaml"),
+                format!(
+                    "schema:\n  schema_id: demo\n  name: Demo\n  version: '1'\n\
+engine:\n  processors: [speller, selector, express_editor]\n  \
+segmentors: [abc_segmentor, fallback_segmentor]\n  translators: [script_translator]\n\
+speller:\n  alphabet: ab\n  delimiter: \" '\"\n\
+translator:\n  dictionary: demo\n  prism: demo\n  enable_sentence: true\n  enable_user_dict: false\n  max_homophones: 5\n\
+grammar:\n  language: {language}\n  collocation_min_length: 2\n  collocation_max_length: 4\n  collocation_penalty: -12\n  non_collocation_penalty: -12\n"
+                ),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("sibling.schema.yaml"),
+                "schema:\n  schema_id: sibling\n  name: Sibling\n  version: '1'\n\
+engine:\n  processors: [speller, selector, express_editor]\n  \
+segmentors: [abc_segmentor, fallback_segmentor]\n  translators: [table_translator]\n\
+speller:\n  alphabet: ab\n\
+translator:\n  dictionary: demo\n  enable_user_dict: false\n",
+            )
+            .unwrap();
+            // "乙" has slightly higher unigram weight than "丙" (200 vs 100), so WITHOUT the .gram
+            // "甲乙" wins; WITH the .gram boosting "甲丙" by +10.0, "甲丙" must win!
+            fs::write(
+                dir.join("demo.dict.yaml"),
+                "---\nname: demo\nversion: '1'\nsort: by_weight\nuse_preset_vocabulary: false\n...\n\
+甲\ta\t1000\n\
+乙\tb\t200\n\
+丙\tb\t100\n",
+            )
+            .unwrap();
+            fs::write(
+                dir.join(super::ACTIVE_SCHEME_MANIFEST),
+                serde_json::to_vec(&serde_json::json!({
+                    "root": dir.canonicalize().unwrap(),
+                    "scheme_key": "local-demo",
+                    "manifest": {
+                        "demo.schema.yaml": "fixture",
+                        "sibling.schema.yaml": "fixture",
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        write_schema_files(&runtime_dir);
+
+        if case == "fallback" {
+            // Exact preview.rs pattern: deploy in a separate process so this process starts fresh,
+            // then open a fresh ImeRuntime whose user_data_dir = snapshot dir (NO models/ above it)
+            // and shared_data_dir = runtime_dir -> FallbackResourceResolver resolves
+            // shared_data_dir / "../../models/tiny-demo.gram".
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "grammar_tests::real_librime_octagram_loads_relative_models_across_depths_unicode_fallback_and_stage",
+                ])
+                .env(CHILD_CASE, "fallback_deploy")
+                .env("KEYTAO_FALLBACK_DIR", &runtime_dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "fallback_deploy child failed");
+
+            let snap = scratch_dir();
+            for entry in fs::read_dir(runtime_dir.join("build")).unwrap().flatten() {
+                fs::copy(entry.path(), snap.join("build").join(entry.file_name())).unwrap();
+            }
+            fs::copy(
+                runtime_dir.join("default.custom.yaml"),
+                snap.join("default.custom.yaml"),
+            )
+            .unwrap();
+            fs::copy(
+                runtime_dir.join("demo.schema.yaml"),
+                snap.join("demo.schema.yaml"),
+            )
+            .unwrap();
+            fs::copy(
+                runtime_dir.join("sibling.schema.yaml"),
+                snap.join("sibling.schema.yaml"),
+            )
+            .unwrap();
+            fs::write(
+                snap.join(super::ACTIVE_SCHEME_MANIFEST),
+                serde_json::to_vec(&serde_json::json!({
+                    "root": snap.canonicalize().unwrap(),
+                    "scheme_key": "local-demo",
+                    "manifest": {
+                        "demo.schema.yaml": "fixture",
+                        "sibling.schema.yaml": "fixture",
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let runtime = super::ImeRuntime::with_dirs(
+                &snap,
+                runtime_dir.to_string_lossy().into_owned(),
+            );
+            runtime.init_without_deploy().unwrap();
+            let session = runtime.create_session().unwrap();
+            session.select_schema("demo").unwrap();
+            for key in b"ab" {
+                session.process_key_result(u32::from(*key), 0).unwrap();
+            }
+            let top = session.state().candidates.first().unwrap().text.clone();
+            println!("{RESULT}{top}");
+            drop(session);
+            runtime.shutdown().unwrap();
+            let _ = fs::remove_dir_all(&snap);
+            let _ = fs::remove_dir_all(&base);
+            return;
+        }
+        if case == "fallback_deploy" {
+            let dir = PathBuf::from(std::env::var_os("KEYTAO_FALLBACK_DIR").unwrap());
+            super::deploy(
+                dir.to_string_lossy().into_owned(),
+                dir.to_string_lossy().into_owned(),
+            )
+            .expect("deploy runtime for fallback");
+            let _ = fs::remove_dir_all(&base);
+            return;
+        }
+
+        if case == "staged" {
+            // Set up minimal isolated package store so isolated_deploy::deploy_packages runs
+            // the real staged deployment (inside runtime/wanxiang/.keytao-deploy-stage).
+            let store_files = root.join("scheme-packages/cloud/wanxiang/files");
+            fs::create_dir_all(&store_files).unwrap();
+            fs::write(
+                root.join("runtime/.keytao-migration.json"),
+                br#"{"version":1,"runtime_package":"wanxiang"}"#,
+            )
+            .unwrap();
+            fs::write(
+                root.join("scheme-packages/active-manifest.json"),
+                br#"{"active_package":"wanxiang","runtime_migration_version":1}"#,
+            )
+            .unwrap();
+            let target = crate::isolated_deploy::PackageDeployTarget {
+                package_key: "wanxiang".into(),
+                package_name: "Wanxiang".into(),
+                materialize_error: None,
+                staged_inputs: None,
+            };
+            crate::isolated_deploy::deploy_packages(
+                &root,
+                &root,
+                None,
+                &[target],
+                |_| {},
+            )
+            .expect("staged deploy_packages");
+            // Verify sibling got neutral grammar patched inside staged deploy before promotion!
+            let sibling_compiled: Value = serde_yaml::from_slice(
+                &fs::read(runtime_dir.join("build/sibling.schema.yaml")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                sibling_compiled["grammar"]["non_collocation_penalty"].as_f64(),
+                Some(NEUTRAL_GRAMMAR_PENALTY),
+                "staged deploy must patch neutral grammar for sibling schema"
+            );
+            // Verify no .gram was copied into runtime_dir!
+            assert!(!runtime_dir.join("tiny-demo.gram").exists());
+        } else {
+            super::deploy(
+                runtime_dir.to_string_lossy().into_owned(),
+                runtime_dir.to_string_lossy().into_owned(),
+            )
+            .expect("deploy runtime");
+            // Force fresh librime init for the session.
+            super::reinitialize(
+                runtime_dir.to_string_lossy().into_owned(),
+                runtime_dir.to_string_lossy().into_owned(),
+            )
+            .unwrap();
+        }
+
+        let runtime = if case == "staged" {
+            super::ImeRuntime::with_dirs(&root, root.to_string_lossy().into_owned())
+        } else {
+            super::ImeRuntime::with_dirs(&runtime_dir, runtime_dir.to_string_lossy().into_owned())
+        };
+        runtime.reload_without_deploy().unwrap();
+        let session = runtime.create_session().unwrap();
+        session.select_schema("demo").unwrap();
+        for key in b"ab" {
+            session.process_key_result(u32::from(*key), 0).unwrap();
+        }
+        let top = session.state().candidates.first().unwrap().text.clone();
+        println!("{RESULT}{top}");
+        let _ = fs::remove_dir_all(&base);
+        return;
+    }
+
+    let plugin = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../vendor/librime/macos-universal/lib/rime-plugins/librime-octagram.dylib");
+    if !plugin.is_file() {
+        eprintln!("skipping real-librime relative model proof: vendored octagram is absent");
+        return;
+    }
+
+    for (case, expected) in [
+        ("baseline_no_gram", "甲乙"),
+        ("depth2", "甲丙"),
+        ("trailing_bytes", "甲丙"),
+        ("builtin", "甲丙"),
+        ("unicode", "甲丙"),
+        ("staged", "甲丙"),
+        ("fallback", "甲丙"),
+    ] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "grammar_tests::real_librime_octagram_loads_relative_models_across_depths_unicode_fallback_and_stage",
+                "--nocapture",
+            ])
+            .env(CHILD_CASE, case)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "case {case} failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let top = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix(RESULT))
+            .unwrap_or_else(|| {
+                panic!(
+                    "case {case} missing result:\n{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            })
+            .to_owned();
+        assert_eq!(top, expected, "case {case}: expected {expected}, got {top}");
+    }
 }

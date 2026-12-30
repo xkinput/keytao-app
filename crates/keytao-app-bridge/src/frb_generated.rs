@@ -11006,6 +11006,7 @@ impl SseDecode for crate::api::core::GrammarModelItemDto {
         let mut var_description = <String>::sse_decode(deserializer);
         let mut var_repoUrl = <String>::sse_decode(deserializer);
         let mut var_installed = <bool>::sse_decode(deserializer);
+        let mut var_damaged = <Option<bool>>::sse_decode(deserializer);
         let mut var_version = <String>::sse_decode(deserializer);
         let mut var_size = <u64>::sse_decode(deserializer);
         let mut var_parameters =
@@ -11017,6 +11018,7 @@ impl SseDecode for crate::api::core::GrammarModelItemDto {
             description: var_description,
             repo_url: var_repoUrl,
             installed: var_installed,
+            damaged: var_damaged,
             version: var_version,
             size: var_size,
             parameters: var_parameters,
@@ -13755,12 +13757,14 @@ impl SseDecode for crate::api::core::WanxiangGrammarStatusDto {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_available = <bool>::sse_decode(deserializer);
         let mut var_installed = <bool>::sse_decode(deserializer);
+        let mut var_damaged = <Option<bool>>::sse_decode(deserializer);
         let mut var_version = <String>::sse_decode(deserializer);
         let mut var_size = <u64>::sse_decode(deserializer);
         let mut var_enabledPackages = <Vec<String>>::sse_decode(deserializer);
         return crate::api::core::WanxiangGrammarStatusDto {
             available: var_available,
             installed: var_installed,
+            damaged: var_damaged,
             version: var_version,
             size: var_size,
             enabled_packages: var_enabledPackages,
@@ -15416,6 +15420,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::core::GrammarModelItemDto {
             self.description.into_into_dart().into_dart(),
             self.repo_url.into_into_dart().into_dart(),
             self.installed.into_into_dart().into_dart(),
+            self.damaged.into_into_dart().into_dart(),
             self.version.into_into_dart().into_dart(),
             self.size.into_into_dart().into_dart(),
             self.parameters.into_into_dart().into_dart(),
@@ -17434,6 +17439,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::core::WanxiangGrammarStatusDt
         [
             self.available.into_into_dart().into_dart(),
             self.installed.into_into_dart().into_dart(),
+            self.damaged.into_into_dart().into_dart(),
             self.version.into_into_dart().into_dart(),
             self.size.into_into_dart().into_dart(),
             self.enabled_packages.into_into_dart().into_dart(),
@@ -18114,6 +18120,7 @@ impl SseEncode for crate::api::core::GrammarModelItemDto {
         <String>::sse_encode(self.description, serializer);
         <String>::sse_encode(self.repo_url, serializer);
         <bool>::sse_encode(self.installed, serializer);
+        <Option<bool>>::sse_encode(self.damaged, serializer);
         <String>::sse_encode(self.version, serializer);
         <u64>::sse_encode(self.size, serializer);
         <Option<Vec<crate::api::core::GrammarModelParameterDto>>>::sse_encode(
@@ -20111,6 +20118,7 @@ impl SseEncode for crate::api::core::WanxiangGrammarStatusDto {
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <bool>::sse_encode(self.available, serializer);
         <bool>::sse_encode(self.installed, serializer);
+        <Option<bool>>::sse_encode(self.damaged, serializer);
         <String>::sse_encode(self.version, serializer);
         <u64>::sse_encode(self.size, serializer);
         <Vec<String>>::sse_encode(self.enabled_packages, serializer);

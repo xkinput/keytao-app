@@ -630,9 +630,18 @@ async fn repair_package_backs_up_cloud_files() {
         fs::read(backup.join("runtime/keytao/keytao.userdb/words")).unwrap(),
         b"learned content"
     );
-    let (_, old_meta) =
-        PackageStore::read_files_at(&backup.join("package-store/keytao"), "keytao").unwrap();
-    assert_eq!(old_meta.version.as_deref(), Some("v1"));
+    assert_eq!(
+        fs::read(backup.join("runtime/keytao/keytao.custom.yaml")).unwrap(),
+        b"corrupted: [\n"
+    );
+    assert!(
+        !backup.join("package-store").exists(),
+        "unmodified official package store must not stay in repair backup"
+    );
+    assert!(
+        !backup.join("projected").exists(),
+        "projected official package copy must not stay in repair backup"
+    );
     assert_eq!(fs::read(snapshot).unwrap(), b"sync snapshot");
     assert!(!backup.join("runtime/keytao/sync").exists());
     assert!(!runtime.join("keytao.userdb").exists());

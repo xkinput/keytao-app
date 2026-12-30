@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/gestures.dart';
@@ -81,7 +82,21 @@ void main() {
   ) => tester.runAsync(() async {
     await File('${root.path}/.keytao-library-usage.json').writeAsString(json);
     await c.refreshSchemas();
-    await Future<void>.delayed(const Duration(milliseconds: 50));
+    // The counts are read in the background: wait for them, not for a fixed time.
+    final counts =
+        (jsonDecode(json) as Map<String, dynamic>)['schemes'] as Map;
+    for (
+      var i = 0;
+      i < 200 &&
+          !counts.entries.every(
+            (e) =>
+                c.hasSchemeUsage(e.key as String) &&
+                c.schemeUsageCount(e.key as String) == e.value,
+          );
+      i++
+    ) {
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+    }
   });
 
   testWidgets('removes the 全部/推荐 segmented switch and keeps recommended chips', (
