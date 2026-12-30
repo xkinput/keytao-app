@@ -23,6 +23,7 @@ class KeyPanel extends StatelessWidget {
     required this.onOpen,
     this.tools = const [],
     required this.withActions,
+    this.flickKeysEnabled = true,
   });
 
   final KeyboardDraft draft;
@@ -39,6 +40,9 @@ class KeyPanel extends StatelessWidget {
 
   /// Off on a wide page: the actions have their own place below the stage.
   final bool withActions;
+
+  /// Whether downward flicks repeat the long-press action on the phone.
+  final bool flickKeysEnabled;
 
   String _shared(String label) => draft.shared ? '$label（中英共用）' : label;
 
@@ -138,6 +142,7 @@ class KeyPanel extends StatelessWidget {
               edit: edit,
               open: open,
               onOpen: onOpen,
+              flickKeysEnabled: flickKeysEnabled,
             ),
           ),
           KeyTab.hold => _alternates(palette),
@@ -158,23 +163,39 @@ class KeyPanel extends StatelessWidget {
 
   Widget _faces(Map<String, dynamic> key) {
     final scope = draft.scope;
+    final isSymbolLayer =
+        draft.layer == 'symbols' || draft.layer.startsWith('symbols_');
+    final rawAction = KeyboardDraft.commandOf(key['action']);
+    final rawAsciiAction = KeyboardDraft.commandOf(key['asciiAction']);
+    final keyValue =
+        (key['value'] as String?) ?? (key['label'] as String?) ?? '';
+    final hasBlockingAction = draft.english && !draft.ownEnglishLayer
+        ? rawAsciiAction != null
+        : draft.english && draft.ownEnglishLayer
+        ? (rawAsciiAction != null || rawAction != null)
+        : isExplicitAction(rawAction, keyValue);
     return FieldGrid(
       children: [
-        for (final (field, label) in const [
-          ('label', '键面文字'),
-          ('value', '输入值'),
-        ])
+        DraftField(
+          scope: '$scope-label',
+          inputKey: const ValueKey('key-label-input'),
+          label: '键面文字',
+          value: (draft.value('label') as String?) ?? '',
+          onChanged: (text) => edit(() => draft.setValue('label', text)),
+        ),
+        if (!hasBlockingAction)
           DraftField(
-            scope: '$scope-$field',
-            inputKey: ValueKey('key-$field-input'),
-            label: label,
-            value: (draft.value(field) as String?) ?? '',
-            onChanged: (text) => edit(() => draft.setValue(field, text)),
+            scope: '$scope-value',
+            inputKey: const ValueKey('key-value-input'),
+            label: '输入值',
+            value: (draft.value('value') as String?) ?? '',
+            onChanged: (text) => edit(() => draft.setValue('value', text)),
           ),
         for (final (field, label, name) in [
           ('hint', _shared('上提示'), 'hint'),
           ('bottomHint', _shared('下提示'), 'bottom-hint'),
-          ('rimeValue', 'Rime 编码值', 'rime'),
+          if (!draft.english && !isSymbolLayer && !hasBlockingAction)
+            ('rimeValue', 'Rime 编码值', 'rime'),
         ])
           DraftField(
             scope: '$scope-$field',
@@ -197,9 +218,30 @@ class KeyPanel extends StatelessWidget {
     final gapLeft = _safeGap(key['gapLeft']);
     final gapRight = _safeGap(key['gapRight']);
     final rows = ((key['rowSpan'] as num?)?.toInt() ?? 1).clamp(1, 8);
-    final hasIcon = [key['action'], key['asciiAction']].whereType<Map>().any(
-      (action) => const {'shift', 'backspace'}.contains(action['type']),
-    );
+    final tapType =
+        resolveTapCommand(key, english: draft.english, layer: draft.layer)['type']
+            as String?;
+    final fnActionType = functionIconActionTypes.contains(tapType)
+        ? tapType
+        : [key['action'], key['asciiAction']]
+              .whereType<Map>()
+              .map((a) => a['type'] as String?)
+              .firstWhere(
+                functionIconActionTypes.contains,
+                orElse: () => null,
+              );
+    final hasIcon = fnActionType != null;
+    final supportsOutlineFilled =
+        fnActionType == 'shift' || fnActionType == 'backspace';
+    final rawLabel = (draft.value('label') as String?) ?? '';
+    final rawIcon = key['icon'] as String?;
+    final displayedIcon = switch (rawIcon) {
+      'label' => 'label',
+      'outline' || 'filled' when supportsOutlineFilled => rawIcon!,
+      null when hasIcon && !isDefaultFunctionKeyLabel(fnActionType, rawLabel) =>
+        'label',
+      _ => '',
+    };
     return [
       SettingTile.stacked(
         below: AppSlider(
@@ -273,9 +315,22 @@ class KeyPanel extends StatelessWidget {
           control: AppSelect<String>(
             key: const ValueKey('key-icon-select'),
             label: _shared('功能键图标'),
-            options: const {'outline': '线框', 'filled': '实心', 'label': '键面文字'},
-            value: (key['icon'] as String?) ?? 'outline',
-            onChanged: (value) => edit(() => draft.setKey('icon', value)),
+            options: supportsOutlineFilled
+                ? const {
+                    '': '默认',
+                    'outline': '线框',
+                    'filled': '实心',
+                    'label': '键面文字',
+                  }
+                : const {'': '默认', 'label': '键面文字'},
+            value: displayedIcon,
+            onChanged: (value) => edit(() {
+              draft.setKey('icon', value);
+              if (value.isEmpty &&
+                  !isDefaultFunctionKeyLabel(fnActionType, rawLabel)) {
+                draft.setValue('label', '');
+              }
+            }),
           ),
         ),
     ];
@@ -473,6 +528,13 @@ class KeyPanel extends StatelessWidget {
         ),
         FieldGrid(
           columns: 2,
+          children: [
+            field('centerLeft', '中左'),
+            field('centerRight', '中右'),
+          ],
+        ),
+        FieldGrid(
+          columns: 2,
           children: [field('labelSub', '副标题'), field('bottomCenter', '底部文字')],
         ),
       ],
@@ -529,8 +591,51 @@ class KeyPanel extends StatelessWidget {
     final stack = _stack(key);
     void save(List<Map<String, dynamic>> next) =>
         edit(() => draft.setKey('stack', next.isEmpty ? null : next));
+    String readStackField(Map<String, dynamic> item, String field) {
+      if (!draft.english) return (item[field] as String?) ?? '';
+      final asciiField = field == 'label' ? 'asciiLabel' : 'asciiValue';
+      final own = item[asciiField] as String?;
+      if (draft.ownEnglishLayer) return own ?? (item[field] as String?) ?? '';
+      return (own != null && own.isNotEmpty)
+          ? own
+          : ((item[field] as String?) ?? '');
+    }
+
+    Map<String, dynamic> writeStackField(
+      Map<String, dynamic> item,
+      String field,
+      String text,
+    ) {
+      final updated = Map<String, dynamic>.from(item);
+      final asciiField = field == 'label' ? 'asciiLabel' : 'asciiValue';
+      if (draft.ownEnglishLayer) {
+        updated.remove(asciiField);
+        updated[field] = text;
+      } else if (draft.english) {
+        if (text.isEmpty) {
+          updated.remove(asciiField);
+        } else {
+          updated[asciiField] = text;
+        }
+      } else {
+        if (field == 'value') {
+          final oldValue =
+              (item['value'] as String?) ?? (item['label'] as String?) ?? '';
+          if (updated['rimeValue'] == oldValue) {
+            updated.remove('rimeValue');
+          }
+          final rawAction = KeyboardDraft.commandOf(updated['action']);
+          if (rawAction != null && !isExplicitAction(rawAction, oldValue)) {
+            updated.remove('action');
+          }
+        }
+        updated[field] = text;
+      }
+      return updated;
+    }
+
     return _part(
-      _shared('常用符号栏 · ${stack.length} 项'),
+      '常用符号栏 · ${stack.length} 项',
       trailing: AppButton(
         '添加符号',
         key: const ValueKey('stack-add'),
@@ -557,9 +662,10 @@ class KeyPanel extends StatelessWidget {
                     label: label,
                     // The first line names the two columns.
                     hideLabel: index > 0,
-                    value: (item[field] as String?) ?? '',
-                    onChanged: (text) =>
-                        save([...stack]..[index] = {...item, field: text}),
+                    value: readStackField(item, field),
+                    onChanged: (text) => save(
+                      [...stack]..[index] = writeStackField(item, field, text),
+                    ),
                   ),
                 ),
               AppIconButton(
@@ -682,15 +788,27 @@ List<CommandRow> actionRows({
   required DraftEdit edit,
   required String? open,
   required ValueChanged<String?> onOpen,
+  bool flickKeysEnabled = true,
 }) {
   final key = draft.key;
   if (key == null) return const [];
   final choices = keyChoices(draft);
+  final effectiveTap = effectiveKeyCommand(
+    key,
+    KeyGesture.tap,
+    english: draft.english,
+    layer: draft.layer,
+    flickKeysEnabled: flickKeysEnabled,
+  );
+  final tapType = effectiveTap?['type'] as String?;
+  final isBackspace = tapType == 'backspace';
+  final isSpace = tapType == 'space';
   CommandRow row(
     String field,
     String label,
     IconData icon, {
     String says = '无',
+    String? summary,
     String none = '无',
     required Map<String, dynamic>? command,
     required ValueChanged<Map<String, dynamic>?> onChanged,
@@ -699,6 +817,7 @@ List<CommandRow> actionRows({
     label: label,
     icon: icon,
     says: says,
+    summary: summary,
     open: open == field,
     onOpen: () => onOpen(open == field ? null : field),
     fields: CommandFields(
@@ -711,16 +830,21 @@ List<CommandRow> actionRows({
     ),
   );
   // Space and backspace keep their built-in horizontal drags.
-  final horizontal = !const {
-    'space',
-    'backspace',
-  }.contains(draft.command('action')?['type']);
+  final horizontal = !isSpace && !isBackspace;
+  final effectiveLongPress = effectiveKeyCommand(
+    key,
+    KeyGesture.longPress,
+    english: draft.english,
+    layer: draft.layer,
+    flickKeysEnabled: flickKeysEnabled,
+  );
   return [
     row(
       'action',
       draft.english ? '英文主动作' : '主动作',
       AppIcons.pointer,
       says: '跟随默认',
+      summary: choices.describe(effectiveTap, none: '无'),
       none: '无 / 跟随默认',
       command: draft.command('action'),
       onChanged: (command) => edit(() => draft.setValue('action', command)),
@@ -729,21 +853,36 @@ List<CommandRow> actionRows({
       'longPress',
       '长按动作',
       AppIcons.handFinger,
+      says: isBackspace ? '连续删除' : '无',
+      summary: choices.describe(
+        effectiveLongPress,
+        none: isBackspace ? '连续删除' : '无',
+      ),
       command: draft.command('longPress'),
       onChanged: (command) => edit(() => draft.setValue('longPress', command)),
     ),
-    for (final (field, label, icon) in [
-      ('swipeUp', '上滑动作', AppIcons.chevronUp),
-      ('swipeDown', '下滑动作', AppIcons.chevronDown),
+    for (final (field, label, icon, gesture) in [
+      ('swipeUp', '上滑动作', AppIcons.chevronUp, KeyGesture.swipeUp),
+      ('swipeDown', '下滑动作', AppIcons.chevronDown, KeyGesture.swipeDown),
       if (horizontal) ...[
-        ('swipeLeft', '左滑动作', AppIcons.chevronLeft),
-        ('swipeRight', '右滑动作', AppIcons.chevronRight),
+        ('swipeLeft', '左滑动作', AppIcons.chevronLeft, KeyGesture.swipeLeft),
+        ('swipeRight', '右滑动作', AppIcons.chevronRight, KeyGesture.swipeRight),
       ],
     ])
       row(
         field,
         draft.shared ? '$label（中英共用）' : label,
         icon,
+        summary: choices.describe(
+          effectiveKeyCommand(
+            key,
+            gesture,
+            english: draft.english,
+            layer: draft.layer,
+            flickKeysEnabled: flickKeysEnabled,
+          ),
+          none: '无',
+        ),
         command: KeyboardDraft.commandOf(key[field]),
         onChanged: (command) => edit(() => draft.setSwipe(field, command)),
       ),

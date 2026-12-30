@@ -445,6 +445,326 @@ do {
     expect(allViolations, [], "iOS IME sources must not use SF Symbols or system icon characters")
 }
 
+// Edited keys: shared key_actions.json, generated edited_key_shapes.json, R3, R4, R5, C, D.
+do {
+    struct SharedTapCase: Decodable {
+        let name: String
+        let key: KeyTaoKeySpec
+        let language: String
+        let layer: String
+        let expected: KeyTaoKeyCommand
+    }
+    struct SharedStackCase: Decodable {
+        let name: String
+        let item: KeyTaoKeyStackItem
+        let language: String
+        let layer: String
+        let expected: KeyTaoKeyCommand
+    }
+    struct SharedAlternateCase: Decodable {
+        let name: String
+        let key: KeyTaoKeySpec
+        let language: String
+        let layer: String
+        let expectedFirst: KeyTaoKeyCommand?
+        let expectedCount: Int
+    }
+    struct SharedKeyActionsFixture: Decodable {
+        let tapCases: [SharedTapCase]
+        let stackCases: [SharedStackCase]
+        let alternateCases: [SharedAlternateCase]
+    }
+
+    let repoRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent() // KeyboardConfigTests
+        .deletingLastPathComponent() // Tests
+        .deletingLastPathComponent() // keytao-ios-ime
+        .deletingLastPathComponent() // crates
+        .deletingLastPathComponent() // repo root
+    let keyActionsURL = repoRoot.appendingPathComponent("crates/keytao-theme/fixtures/key_actions.json")
+    let keyActionsData = try Data(contentsOf: keyActionsURL)
+    let fixture = try JSONDecoder().decode(SharedKeyActionsFixture.self, from: keyActionsData)
+    expect(fixture.tapCases.count > 30, true, "key_actions.json tapCases loaded")
+
+    func isSym(_ layer: String) -> Bool { layer == "symbols" || layer.hasPrefix("symbols_") }
+
+    for tc in fixture.tapCases {
+        let actual = keyTaoResolveTapCommand(tc.key, english: tc.language == "en", isSymbolLayer: isSym(tc.layer))
+        expect(actual, tc.expected, "tapCase \(tc.name)")
+    }
+    for sc in fixture.stackCases {
+        let actual = keyTaoResolveStackItemCommand(sc.item, english: sc.language == "en", isSymbolLayer: isSym(sc.layer))
+        expect(actual, sc.expected, "stackCase \(sc.name)")
+    }
+    for ac in fixture.alternateCases {
+        let actual = keyTaoResolveExplicitAlternates(ac.key, english: ac.language == "en", isSymbolLayer: isSym(ac.layer))
+        expect(actual.count, ac.expectedCount, "altCase count \(ac.name)")
+        expect(actual.first?.command, ac.expectedFirst, "altCase first \(ac.name)")
+    }
+
+    // Generated edited_key_shapes.json from KeyboardDraft across all built-in key shapes.
+    struct EditedShapeExpected: Decodable {
+        let tap: KeyTaoKeyCommand
+        let longPress: KeyTaoKeyCommand?
+        let swipeUp: KeyTaoKeyCommand?
+        let swipeDown: KeyTaoKeyCommand?
+        let swipeLeft: KeyTaoKeyCommand?
+        let swipeRight: KeyTaoKeyCommand?
+        let drawnLabel: String
+        let alternatesCount: Int
+        let firstAlternate: KeyTaoKeyCommand?
+    }
+    struct EditedShapeCase: Decodable {
+        let name: String
+        let language: String
+        let layer: String
+        let key: KeyTaoKeySpec
+        let expected: EditedShapeExpected
+    }
+    struct EditedShapesFixture: Decodable {
+        let cases: [EditedShapeCase]
+    }
+    let shapesURL = repoRoot.appendingPathComponent("crates/keytao-theme/fixtures/edited_key_shapes.json")
+    let shapesData = try Data(contentsOf: shapesURL)
+    let shapesFixture = try JSONDecoder().decode(EditedShapesFixture.self, from: shapesData)
+    expect(shapesFixture.cases.count > 200, true, "edited_key_shapes.json loaded")
+
+    for c in shapesFixture.cases {
+        let english = c.language == "en"
+        let sym = isSym(c.layer)
+        let tap = keyTaoResolveTapCommand(c.key, english: english, isSymbolLayer: sym)
+        expect(tap, c.expected.tap, "shape tap \(c.name)")
+
+        let alts = keyTaoResolveExplicitAlternates(c.key, english: english, isSymbolLayer: sym)
+        expect(alts.count, c.expected.alternatesCount, "shape altsCount \(c.name)")
+        expect(alts.first?.command, c.expected.firstAlternate, "shape firstAlt \(c.name)")
+
+        let isBackspace = tap.type == KeyTaoCommandType.backspace
+        let effectiveLp: KeyTaoKeyCommand?
+        if let first = alts.first {
+            effectiveLp = first.command
+        } else if english, let alp = c.key.asciiLongPress {
+            effectiveLp = alp
+        } else if let lp = c.key.longPress {
+            effectiveLp = lp
+        } else if !isBackspace, let hint = c.key.hint, hint.count == 1 {
+            effectiveLp = .input(hint)
+        } else {
+            effectiveLp = nil
+        }
+        expect(effectiveLp, c.expected.longPress, "shape longPress \(c.name)")
+
+        let actualSwipeUp: KeyTaoKeyCommand? = c.key.swipeUp ?? (isBackspace ? nil : (
+            (english ? c.key.asciiLongPress : nil) ?? c.key.longPress ?? (c.key.hint?.count == 1 ? .input(c.key.hint!) : nil)
+        ))
+        expect(actualSwipeUp, c.expected.swipeUp, "shape swipeUp \(c.name)")
+        expect(c.key.swipeDown, c.expected.swipeDown, "shape swipeDown \(c.name)")
+        expect(c.key.swipeLeft, c.expected.swipeLeft, "shape swipeLeft \(c.name)")
+        expect(c.key.swipeRight, c.expected.swipeRight, "shape swipeRight \(c.name)")
+
+        let drawn = keyTaoDisplayLabel(
+            c.key,
+            command: tap,
+            english: english,
+            shiftState: .off,
+            schemaName: "方案名",
+            returnKeyLabel: "发送",
+            categorizedSymbolKeyboard: false,
+            emojiSearchEnglish: false,
+            modeHintEnglishText: "En",
+            modeHintChineseText: "中"
+        )
+        expect(drawn, c.expected.drawnLabel, "shape drawnLabel \(c.name)")
+    }
+
+    // R3: normalizeRows and normalizeNumberRows touch only unedited keys.
+    let norm = load(#"""
+    {
+      "rows": [[
+        {"label": "，", "value": "，"},
+        {"label": "，", "value": ";"},
+        {"label": "。", "value": "。", "action": {"type": "edit", "value": "paste"}}
+      ]],
+      "numberRows": [[
+        {"label": "#+="},
+        {"label": "#+=", "value": "custom"},
+        {"label": "#+=", "action": {"type": "edit", "value": "copy"}}
+      ]]
+    }
+    """#)!
+    expect(norm.rows[0][0].asciiValue, ",", "R3 unedited ， gets asciiValue")
+    expect(norm.rows[0][1].asciiValue, nil as String?, "R3 edited ， value keeps asciiValue nil")
+    expect(norm.rows[0][2].asciiValue, nil as String?, "R3 edited 。 action keeps asciiValue nil")
+    expect(norm.numberRows[0][0].action?.type, KeyTaoCommandType.keyboardMode, "R3 unedited #+= becomes keyboardMode")
+    expect(norm.numberRows[0][1].action, nil as KeyTaoKeyCommand?, "R3 edited #+= value stays input")
+    expect(norm.numberRows[0][2].action?.type, KeyTaoCommandType.edit, "R3 edited #+= action stays edit")
+
+    // R4 & D: Space, Enter, Shift, Backspace display & icon rules; ABC stays ABC.
+    func labelFor(
+        _ key: KeyTaoKeySpec,
+        english: Bool = false,
+        shiftState: KeyTaoShiftState = .off
+    ) -> String {
+        keyTaoDisplayLabel(
+            key,
+            command: keyTaoResolveTapCommand(key, english: english, isSymbolLayer: false),
+            english: english,
+            shiftState: shiftState,
+            schemaName: "键道6",
+            returnKeyLabel: "发送",
+            categorizedSymbolKeyboard: false,
+            emojiSearchEnglish: false,
+            modeHintEnglishText: "En",
+            modeHintChineseText: "中"
+        )
+    }
+    let spaceAct = KeyTaoKeyCommand(type: KeyTaoCommandType.space, value: nil, fallbackValue: nil)
+    let enterAct = KeyTaoKeyCommand(type: KeyTaoCommandType.enter, value: nil, fallbackValue: nil)
+    let shiftAct = KeyTaoKeyCommand(type: KeyTaoCommandType.shift, value: nil, fallbackValue: nil)
+    let bsAct = KeyTaoKeyCommand(type: KeyTaoCommandType.backspace, value: nil, fallbackValue: nil)
+
+    expect(labelFor(KeyTaoKeySpec(label: "空格", weight: 4.2, action: spaceAct)), "键道6", "R4 wide 空格 replaced")
+    expect(labelFor(KeyTaoKeySpec(label: "", weight: 1.0, action: spaceAct)), "键道6", "R4 empty space replaced")
+    expect(labelFor(KeyTaoKeySpec(label: "Space", weight: 1.0, action: spaceAct)), "键道6", "R4 Space replaced")
+    expect(labelFor(KeyTaoKeySpec(label: "スペース", weight: 1.0, action: spaceAct)), "键道6", "R4 スペース replaced")
+    expect(labelFor(KeyTaoKeySpec(label: "空白", weight: 3.0, action: spaceAct)), "键道6", "R4 wide 空白 replaced")
+    expect(labelFor(KeyTaoKeySpec(label: "空白", weight: 0.72, action: spaceAct)), "空白", "R4 narrow 空白 stays 空白")
+    expect(labelFor(KeyTaoKeySpec(label: "我的空格", weight: 4.2, action: spaceAct)), "我的空格", "R4 custom space label stays")
+
+    for def in ["", "\u{21B5}", "\u{21A9}", "\u{23CE}", "换行", "回车", "确认", "Return", "Enter"] {
+        expect(labelFor(KeyTaoKeySpec(label: def, action: enterAct)), "发送", "R4 default enter \(def) replaced")
+    }
+    expect(labelFor(KeyTaoKeySpec(label: "冲", action: enterAct)), "冲", "R4 custom enter label stays")
+
+    let abcKey = KeyTaoKeySpec(label: "ABC", action: KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: "letters", fallbackValue: nil))
+    expect(labelFor(abcKey), "ABC", "D: ABC targeting letters stays ABC")
+
+    let shiftCustom = KeyTaoKeySpec(label: "大写", action: shiftAct)
+    expect(keyTaoShouldUseShiftIcon(shiftCustom, label: "大写"), false, "R4 shift custom label shows text")
+    expect(labelFor(shiftCustom, shiftState: .locked), "大写", "R4 shift custom label stays when locked")
+    expect(keyTaoShouldUseShiftIcon(KeyTaoKeySpec(label: "", action: shiftAct), label: ""), true, "R4 shift empty label shows icon")
+    expect(keyTaoShouldUseShiftIcon(KeyTaoKeySpec(label: "大写", icon: "filled", action: shiftAct), label: "大写"), true, "R4 shift explicit filled icon")
+    expect(keyTaoShouldUseShiftIcon(KeyTaoKeySpec(label: "\u{21E7}", icon: "label", action: shiftAct), label: "\u{21E7}"), false, "R4 shift icon=label stays text")
+
+    let bsCustom = KeyTaoKeySpec(label: "删", action: bsAct)
+    expect(keyTaoShouldUseBackspaceIcon(bsCustom, label: "删"), false, "R4 backspace custom label shows text")
+    expect(keyTaoShouldUseBackspaceIcon(KeyTaoKeySpec(label: "", action: bsAct), label: ""), true, "R4 backspace empty label shows icon")
+    expect(keyTaoShouldUseBackspaceIcon(KeyTaoKeySpec(label: "删", icon: "outline", action: bsAct), label: "删"), true, "R4 backspace explicit outline icon")
+    expect(keyTaoShouldUseBackspaceIcon(KeyTaoKeySpec(label: "\u{232B}", icon: "label", action: bsAct), label: "\u{232B}"), false, "R4 backspace icon=label stays text")
+
+    // C: backspace longPress always activates when configured and ignores hint.
+    let bsHintOnly = KeyTaoKeySpec(label: "\u{232B}", hint: "行", action: bsAct, swipeUp: .edit("clearAll"))
+    expect(keyTaoHasConfiguredBackspaceLongPress(bsHintOnly, english: false), false, "C backspace hint does not activate longPress")
+    expect(keyTaoResolveExplicitAlternates(bsHintOnly, english: false, isSymbolLayer: false).isEmpty, true, "C backspace hint produces no alternates")
+    let bsWithLp = KeyTaoKeySpec(label: "\u{232B}", hint: "行", action: bsAct, swipeUp: .edit("clearAll"), longPress: .edit("clearAll"))
+    expect(keyTaoHasConfiguredBackspaceLongPress(bsWithLp, english: false), true, "C backspace explicit longPress activates even if == swipeUp")
+
+    // M1, M2, M4, M5, M8, Small 1, 2, 3, 5, 7 regression checks on iOS:
+    expect(
+        keyTaoNormalizeDispatchedCommand(.edit("clearAll"), isBackspaceKey: true),
+        KeyTaoKeyCommand(type: KeyTaoCommandType.backspaceGesture, value: "deleteAll", fallbackValue: "1"),
+        "M1: Backspace edit:clearAll normalizes to backspaceGesture deleteAll"
+    )
+    expect(
+        keyTaoNormalizeDispatchedCommand(.edit("clearAll"), isBackspaceKey: false),
+        .edit("clearAll"),
+        "M1: non-Backspace edit:clearAll keeps edit:clearAll"
+    )
+    expect(
+        keyTaoDisplayLabel(
+            KeyTaoKeySpec(label: "发送", action: enterAct),
+            command: enterAct,
+            english: false,
+            shiftState: .off,
+            schemaName: "键道6",
+            returnKeyLabel: "搜索",
+            categorizedSymbolKeyboard: false,
+            emojiSearchEnglish: false,
+            modeHintEnglishText: "En",
+            modeHintChineseText: "中"
+        ),
+        "搜索",
+        "M2: Enter 发送 adopts field returnKeyLabel 搜索"
+    )
+    let enterSendForced = KeyTaoKeySpec(label: "发送", icon: "label", action: enterAct)
+    expect(
+        keyTaoDisplayLabel(
+            enterSendForced,
+            command: enterAct,
+            english: false,
+            shiftState: .off,
+            schemaName: "键道6",
+            returnKeyLabel: "搜索",
+            categorizedSymbolKeyboard: false,
+            emojiSearchEnglish: false,
+            modeHintEnglishText: "En",
+            modeHintChineseText: "中"
+        ),
+        "发送",
+        "M2: Enter with icon=label keeps literal 发送"
+    )
+    expect(
+        keyTaoAccessibilityLabel(
+            enterSendForced,
+            command: enterAct,
+            displayLabel: "发送",
+            english: false,
+            shiftState: .off,
+            temporaryEnglishActive: false,
+            returnKeyLabel: "搜索"
+        ),
+        "发送",
+        "M2/Small 5: Enter with icon=label uses text for VoiceOver"
+    )
+    let pickerCustom = KeyTaoKeySpec(label: "切", icon: "label", action: KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardPicker, value: nil, fallbackValue: nil))
+    expect(keyTaoShowsCustomFunctionKeyText(pickerCustom, actionType: KeyTaoCommandType.keyboardPicker, rawLabel: "切"), true, "Small 2: keyboardPicker custom text")
+    expect(
+        keyTaoAccessibilityLabel(pickerCustom, command: pickerCustom.action!, displayLabel: "切", english: false, shiftState: .off, temporaryEnglishActive: false, returnKeyLabel: nil),
+        "切",
+        "Small 5: keyboardPicker custom accessibility label"
+    )
+    let dismissCustom = KeyTaoKeySpec(label: "藏", icon: "label", action: KeyTaoKeyCommand(type: KeyTaoCommandType.dismissKeyboard, value: nil, fallbackValue: nil))
+    expect(keyTaoShowsCustomFunctionKeyText(dismissCustom, actionType: KeyTaoCommandType.dismissKeyboard, rawLabel: "藏"), true, "Small 2: dismissKeyboard custom text")
+    let spaceCustom = KeyTaoKeySpec(label: "我的空格", weight: 4.0, action: spaceAct)
+    expect(
+        keyTaoAccessibilityLabel(spaceCustom, command: spaceAct, displayLabel: "我的空格", english: false, shiftState: .off, temporaryEnglishActive: false, returnKeyLabel: nil),
+        "我的空格",
+        "Small 5: custom Space label used for VoiceOver"
+    )
+    expect(
+        keyTaoResolveExplicitAlternates(KeyTaoKeySpec(label: "a", value: "a", hint: "   "), english: false, isSymbolLayer: false).isEmpty,
+        true,
+        "M4: space-only hint counts as none"
+    )
+    let m5Sym = KeyTaoKeySpec(label: "，", value: "，", action: .directInput("！"), asciiValue: ",")
+    expect(
+        keyTaoResolveTapCommand(m5Sym, english: true, isSymbolLayer: true),
+        .directInput(","),
+        "M5: English symbol key prefers asciiValue over Chinese action"
+    )
+    let enOnlyLp = KeyTaoKeySpec(label: "a", value: "a", asciiLongPress: .input("@"))
+    expect(keyTaoHasConfiguredLongPress(enOnlyLp, english: false), false, "M8: asciiLongPress ignored in Chinese")
+    expect(keyTaoHasConfiguredLongPress(enOnlyLp, english: true), true, "M8: asciiLongPress active in English")
+    let editedToPaste = KeyTaoKeySpec(label: "paste", value: "a", action: .edit("paste"))
+    expect(
+        keyTaoDisplayLabel(editedToPaste, command: .edit("paste"), english: false, shiftState: .once, schemaName: "键道6", returnKeyLabel: nil, categorizedSymbolKeyboard: false, emojiSearchEnglish: false, modeHintEnglishText: "En", modeHintChineseText: "中"),
+        "paste",
+        "Small 3: key edited to edit:paste does not uppercase under Shift"
+    )
+    let punctToA = KeyTaoKeySpec(label: "a", value: "，", action: .input("a"))
+    expect(
+        keyTaoDisplayLabel(punctToA, command: .input("a"), english: false, shiftState: .once, schemaName: "键道6", returnKeyLabel: nil, categorizedSymbolKeyboard: false, emojiSearchEnglish: false, modeHintEnglishText: "En", modeHintChineseText: "中"),
+        "A",
+        "Small 3: key edited to input(a) uppercases under Shift"
+    )
+    let bsSwipeKey = KeyTaoSwipeKey<KeyTaoKeyCommand>(swipeUp: nil, swipeDown: nil, swipeLeft: nil, swipeRight: nil, asciiLongPress: nil, longPress: .edit("paste"), hint: nil)
+    expect(
+        keyTaoSwipeCommand(.down, key: bsSwipeKey, english: false, flickKeysEnabled: true, tap: bsAct, isBackspace: true, input: KeyTaoKeyCommand.input),
+        bsAct,
+        "Small 7: Backspace swipeDown without swipeDown does not run longPress paste"
+    )
+}
+
 if failures.isEmpty {
     print("keyboard config tests passed (\(checks) checks)")
 } else {

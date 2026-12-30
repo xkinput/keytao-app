@@ -19,14 +19,16 @@ import '../../../rust/api/market.dart'
         MarketKindDto,
         MarketLoadedItemDto,
         MarketReportReasonDto,
+        MarketSchemeInfoDto,
         MarketSortDto;
 import '../../../rust/api/types.dart';
+import '../input/scheme_view.dart' show conversionJob;
 import '../skin/theme_thumbnail.dart' show ThemeLooks;
 import 'market_share_support.dart'
     show classifyMarketError, decodePreviewTheme, marketCatalogRevision;
 
 /// Loading status of a single market item's rendered preview.
-enum MarketPreviewStatus { idle, loading, ready, broken, needsUpdate }
+enum MarketPreviewStatus { idle, loading, ready, broken, offline, needsUpdate }
 
 @immutable
 class MarketPreviewEntry {
@@ -34,6 +36,7 @@ class MarketPreviewEntry {
     required this.status,
     this.themeLooks,
     this.keyboardPreview,
+    this.schemeInfo,
     this.contentHash,
   });
 
@@ -41,12 +44,15 @@ class MarketPreviewEntry {
   const MarketPreviewEntry.loading()
     : this(status: MarketPreviewStatus.loading);
   const MarketPreviewEntry.broken() : this(status: MarketPreviewStatus.broken);
+  const MarketPreviewEntry.offline()
+    : this(status: MarketPreviewStatus.offline);
   const MarketPreviewEntry.needsUpdate()
     : this(status: MarketPreviewStatus.needsUpdate);
 
   final MarketPreviewStatus status;
   final ThemeLooks? themeLooks;
   final KeyboardImportPreviewDto? keyboardPreview;
+  final MarketSchemeInfoDto? schemeInfo;
   final String? contentHash;
 }
 
@@ -57,6 +63,7 @@ class MarketState extends ChangeNotifier {
   MarketState._(this.controller) {
     _lastThemeRevision = controller.themeLibraryRevision;
     _lastKeyboards = controller.keyboards;
+    _lastInstalledPackages = controller.installedPackages;
     _cachedActiveThemeId = controller.activeThemeId;
     _lastAccountId = controller.accountUser?.id;
     controller.addListener(_onControllerChanged);
@@ -71,17 +78,19 @@ class MarketState extends ChangeNotifier {
       _all[controller] ??= MarketState._(controller);
 
   static const maxThemeFormatVersion = 3;
+  static const maxSchemeFormatVersion = 1;
   static const maxKeyboardFormatVersion = 2;
   static const searchDebounce = Duration(milliseconds: 300);
   static const maxConcurrentPreviews = 4;
 
-  /// Maximum number of resolved theme/keyboard previews kept in memory at once.
-  /// Scrolling through 200 items evicts the least-recently-used entries beyond
-  /// this bound while the Rust disk cache avoids redundant network fetches.
+  /// Maximum number of resolved theme/keyboard/scheme previews kept in memory at
+  /// once. Scrolling through 200 items evicts the least-recently-used entries
+  /// beyond this bound while the Rust disk cache avoids redundant fetches.
   static const maxCachedPreviews = 40;
 
   static bool needsAppUpdate(MarketItemDto item) => switch (item.kind) {
     MarketKindDto.theme => item.formatVersion > maxThemeFormatVersion,
+    MarketKindDto.scheme => item.formatVersion > maxSchemeFormatVersion,
     MarketKindDto.keyboard => item.formatVersion > maxKeyboardFormatVersion,
   };
 
@@ -112,10 +121,12 @@ class MarketState extends ChangeNotifier {
   final Map<String, String> _authorNames = {};
   final Map<String, double?> _downloads = {};
   final Map<String, String> _downloadErrors = {};
+  final Map<String, String> _activationErrors = {};
   String? _applyingId;
   String? _cachedActiveThemeId;
   int _lastThemeRevision = -1;
   List<KeyboardSummaryDto> _lastKeyboards = const [];
+  List<InstalledPackageDto> _lastInstalledPackages = const [];
   int? _lastAccountId;
 
   bool _listStatsSupported = true;
@@ -221,28 +232,105 @@ class MarketState extends ChangeNotifier {
         )) {
       return false;
     }
+    if (rec.kind == MarketKindDto.scheme &&
+        controller.installedPackages.isNotEmpty &&
+        !controller.installedPackages.any((p) => p.schemeKey == rec.localId)) {
+      return false;
+    }
     return true;
   }
+
+  /// Local package/theme/keyboard id when [item] is installed on this device.
+  String? installedLocalId(MarketItemDto item) =>
+      isInstalled(item) ? _installed[item.id]?.localId : null;
 
   /// Whether pressing 「使用」 for [item] can start immediately without waiting
   /// on an unrelated library operation.
   bool canUseItem(MarketItemDto item) {
     if (_applyingId != null) return false;
-    return item.kind == MarketKindDto.theme
-        ? controller.canSaveTheme
-        : !controller.busy;
+    return switch (item.kind) {
+      MarketKindDto.theme => controller.canSaveTheme,
+      MarketKindDto.scheme => !controller.busy,
+      MarketKindDto.keyboard => !controller.busy,
+    };
+  }
+
+  /// Active deploy/conversion progress label when a market scheme is being
+  /// activated or deployed.
+  String? schemeActivationLabel(MarketItemDto item) {
+    if (item.kind != MarketKindDto.scheme) return null;
+    final rec = _installed[item.id];
+    if (rec == null) return null;
+    final key = rec.localId;
+    final deployLabel = controller.hasPackageDeployProgress
+        ? controller.packageDeployLabel(key)
+        : controller.isDeploying && controller.deployingSchemeKey == key
+        ? '部署中…'
+        : null;
+    if (deployLabel != null) return deployLabel;
+    final conversion = conversionJob(controller, key);
+    if (conversion != null) return conversion.label;
+    if (_applyingId == item.id) return '正在启用…';
+    return null;
+  }
+
+  /// Optional 0..1 progress when a market scheme is being converted for ime-jd.
+  double? schemeActivationProgress(MarketItemDto item) {
+    if (item.kind != MarketKindDto.scheme) return null;
+    final rec = _installed[item.id];
+    if (rec == null) return null;
+    return conversionJob(controller, rec.localId)?.value;
+  }
+
+  /// Latest deployment/activation error for an installed market scheme.
+  String? schemeActivationError(MarketItemDto item) {
+    if (item.kind != MarketKindDto.scheme) return null;
+    final rec = _installed[item.id];
+    if (rec == null) return _activationErrors[item.id];
+    final key = rec.localId;
+    if (schemeActivationLabel(item) != null) return null;
+    final deployError = controller.packageDeployError(key);
+    if (deployError != null && deployError.isNotEmpty) {
+      return deployError.startsWith('部署失败') ? deployError : '部署失败：$deployError';
+    }
+    final failedStep = controller.deploySteps
+        .where(
+          (step) =>
+              step.state == DeployStepState.failed &&
+              (step.packageKey == key || step.packageKey == 'builtin/$key'),
+        )
+        .firstOrNull;
+    if (failedStep != null && failedStep.message.isNotEmpty) {
+      return failedStep.message;
+    }
+    return _activationErrors[item.id];
   }
 
   bool isActive(MarketItemDto item) {
     final rec = _installed[item.id];
     if (rec == null) return false;
-    if (rec.kind == MarketKindDto.theme) {
-      final activeId = controller.activeThemeId ?? _cachedActiveThemeId;
-      return activeId != null && rec.localId == activeId;
+    switch (rec.kind) {
+      case MarketKindDto.theme:
+        final activeId = controller.activeThemeId ?? _cachedActiveThemeId;
+        return activeId != null && rec.localId == activeId;
+      case MarketKindDto.keyboard:
+        return controller.keyboards.any(
+          (k) => k.id == keyboardBaseId(rec.localId) && k.current,
+        );
+      case MarketKindDto.scheme:
+        final key = rec.localId;
+        final package = controller.installedPackageFor(key);
+        if (controller.prefersLibjd) {
+          return controller.isUsingLibjd && controller.activeSchemeKey == key;
+        }
+        final local = controller.local;
+        final current =
+            local?.installedScheme == null || local?.installedScheme == key;
+        return package?.active == true &&
+            package!.inUse &&
+            current &&
+            (local == null || controller.hasUsableBuild);
     }
-    return controller.keyboards.any(
-      (k) => k.id == keyboardBaseId(rec.localId) && k.current,
-    );
   }
 
   void _onControllerChanged() {
@@ -253,12 +341,34 @@ class MarketState extends ChangeNotifier {
       _cachedActiveThemeId = controller.activeThemeId;
       dirty = true;
     }
+    final transfer = controller.cloudTransferProgress;
+    if (transfer != null &&
+        transfer.direction == 'download' &&
+        _downloads.containsKey(transfer.schemeKey)) {
+      final fraction = transfer.totalBytes > BigInt.zero
+          ? (transfer.bytesTransferred.toDouble() /
+                    transfer.totalBytes.toDouble())
+                .clamp(0.0, 1.0)
+          : null;
+      if (_downloads[transfer.schemeKey] != fraction) {
+        _downloads[transfer.schemeKey] = fraction;
+        dirty = true;
+      }
+    }
     final themesChanged = controller.themeLibraryRevision != _lastThemeRevision;
     final keyboardsChanged = !identical(controller.keyboards, _lastKeyboards);
-    if (themesChanged || keyboardsChanged) {
+    final packagesChanged = !identical(
+      controller.installedPackages,
+      _lastInstalledPackages,
+    );
+    if (themesChanged || keyboardsChanged || packagesChanged) {
       _lastThemeRevision = controller.themeLibraryRevision;
       _lastKeyboards = controller.keyboards;
+      _lastInstalledPackages = controller.installedPackages;
       unawaited(syncLocalState());
+      dirty = true;
+    }
+    if (_installed.values.any((e) => e.kind == MarketKindDto.scheme)) {
       dirty = true;
     }
     final nextAccountId = controller.accountUser?.id;
@@ -650,10 +760,11 @@ class MarketState extends ChangeNotifier {
     if (_brokenPreviews.contains(key)) {
       return _notifierFor(key, const MarketPreviewEntry.broken());
     }
-    final notifier = _notifierFor(key, const MarketPreviewEntry.idle());
-    if (!_offline) {
-      _enqueuePreview(item);
+    if (_offline) {
+      return _notifierFor(key, const MarketPreviewEntry.offline());
     }
+    final notifier = _notifierFor(key, const MarketPreviewEntry.idle());
+    _enqueuePreview(item);
     return notifier;
   }
 
@@ -751,9 +862,20 @@ class MarketState extends ChangeNotifier {
 
   Future<void> _loadOnePreview(MarketItemDto item, String key) async {
     try {
-      final loaded = await market.marketLoad(item: item);
-      if (_disposed) return;
-      final entry = _parseLoadedPreview(item, loaded);
+      final MarketPreviewEntry? entry;
+      if (item.kind == MarketKindDto.scheme) {
+        final info = await market.marketSchemeInfo(item: item);
+        if (_disposed) return;
+        entry = MarketPreviewEntry(
+          status: MarketPreviewStatus.ready,
+          schemeInfo: info,
+          contentHash: item.contentHash,
+        );
+      } else {
+        final loaded = await market.marketLoad(item: item);
+        if (_disposed) return;
+        entry = _parseLoadedPreview(item, loaded);
+      }
       if (entry == null) {
         _brokenPreviews.add(key);
         _setPreview(key, const MarketPreviewEntry.broken());
@@ -767,7 +889,7 @@ class MarketState extends ChangeNotifier {
           failure.code == MarketErrorCodeDto.needsAppUpdate) {
         _setPreview(key, const MarketPreviewEntry.needsUpdate());
       } else if (_isOfflineError(failure)) {
-        _setPreview(key, const MarketPreviewEntry.idle());
+        _setPreview(key, const MarketPreviewEntry.offline());
       } else {
         _brokenPreviews.add(key);
         _setPreview(key, const MarketPreviewEntry.broken());
@@ -784,6 +906,15 @@ class MarketState extends ChangeNotifier {
         _pumpPreviews();
       }
     }
+  }
+
+  /// Retries loading a previously failed or offline preview/detail entry.
+  void retryPreview(MarketItemDto item) {
+    if (needsAppUpdate(item)) return;
+    final key = previewKeyOf(item);
+    _brokenPreviews.remove(key);
+    _priorityKeys.add(key);
+    _enqueuePreview(item, front: true);
   }
 
   MarketPreviewEntry? _parseLoadedPreview(
@@ -859,15 +990,23 @@ class MarketState extends ChangeNotifier {
     try {
       final result = await market.marketInstall(item: item);
       if (_disposed) return result;
-      if (item.kind == MarketKindDto.theme) {
-        if (result.disposition != 'alreadyInstalled') {
-          controller.notifyThemeLibraryChanged();
-        }
-      } else if (result.disposition != 'alreadyInstalled' ||
-          !controller.keyboards.any(
-            (k) => k.id == keyboardBaseId(result.localId),
-          )) {
-        await controller.reloadKeyboardLibrary();
+      switch (item.kind) {
+        case MarketKindDto.theme:
+          if (result.disposition != 'alreadyInstalled') {
+            controller.notifyThemeLibraryChanged();
+          }
+        case MarketKindDto.scheme:
+          if (result.disposition != 'alreadyInstalled' ||
+              controller.installedPackageFor(result.localId) == null) {
+            await controller.reloadInstalledPackages();
+          }
+        case MarketKindDto.keyboard:
+          if (result.disposition != 'alreadyInstalled' ||
+              !controller.keyboards.any(
+                (k) => k.id == keyboardBaseId(result.localId),
+              )) {
+            await controller.reloadKeyboardLibrary();
+          }
       }
       if (_disposed) return result;
       _installed[item.id] = InstalledMarketItemDto(
@@ -875,6 +1014,7 @@ class MarketState extends ChangeNotifier {
         localId: result.localId,
         contentHash: result.contentHash,
       );
+      _activationErrors.remove(item.id);
       _downloads.remove(item.id);
       _notify();
       if (result.disposition != 'alreadyInstalled' ||
@@ -893,33 +1033,58 @@ class MarketState extends ChangeNotifier {
   }
 
   /// Applies an already-downloaded market item through the exact same path as
-  /// 皮肤与键盘 (`controller.themeLibraryAction` + `core.applyTheme`) and
+  /// 皮肤与键盘 (`controller.themeLibraryAction` + `core.applyTheme`),
+  /// 方案库 (`controller.activateSchemePackage`), and
   /// 键盘方案 (`controller.applyKeyboardProfile`).
   Future<bool> useItem(MarketItemDto item) async {
     final rec = _installed[item.id];
     if (rec == null || !canUseItem(item)) return false;
     _applyingId = item.id;
+    _activationErrors.remove(item.id);
     _notify();
     try {
-      if (item.kind == MarketKindDto.theme) {
-        await controller.themeLibraryAction(
-          () => core.applyTheme(id: rec.localId),
-          refresh: true,
-          appliedThemeId: rec.localId,
-        );
-        _cachedActiveThemeId = rec.localId;
-        return true;
-      } else {
-        final ok = await controller.applyKeyboardProfile(rec.localId);
-        if (!ok) {
-          if (controller.error != null) {
-            throw StateError(controller.error!);
+      switch (item.kind) {
+        case MarketKindDto.theme:
+          await controller.themeLibraryAction(
+            () => core.applyTheme(id: rec.localId),
+            refresh: true,
+            appliedThemeId: rec.localId,
+          );
+          _cachedActiveThemeId = rec.localId;
+          return true;
+        case MarketKindDto.scheme:
+          if (controller.installedPackageFor(rec.localId) == null) {
+            await controller.reloadInstalledPackages();
           }
-          return false;
-        }
-        return true;
+          final ok = await controller.activateSchemePackage(rec.localId);
+          if (!ok) {
+            if (controller.hasPendingSchemaSelectionPrompt) {
+              return false;
+            }
+            final err =
+                controller.packageDeployError(rec.localId) ??
+                controller.packageError;
+            if (err != null && err.isNotEmpty) {
+              _activationErrors[item.id] = err;
+              throw StateError(err);
+            }
+            return false;
+          }
+          return true;
+        case MarketKindDto.keyboard:
+          final ok = await controller.applyKeyboardProfile(rec.localId);
+          if (!ok) {
+            if (controller.error != null) {
+              throw StateError(controller.error!);
+            }
+            return false;
+          }
+          return true;
       }
-    } catch (_) {
+    } catch (failure) {
+      if (item.kind == MarketKindDto.scheme) {
+        _activationErrors[item.id] = classifyMarketError(failure).message;
+      }
       // If the local copy was deleted outside the market, re-sync so the card
       // reverts to 未安装 / 下载.
       unawaited(syncLocalState());
