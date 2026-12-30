@@ -728,10 +728,13 @@ final class KeyTaoIOSEngine {
         _ = refreshSharedUserRootIfReady()
         let userTheme = KeyTaoIOSPaths.themeFile(userRoot: userRoot)
         let themeSignature = fileSignature(userTheme)
+        let themesDirSignature = directoryEntriesSignature(
+            at: userRoot.appendingPathComponent("themes", isDirectory: true).path
+        )
         let fontsStamp = KeyTaoIOSImportedFontRegistry.directoryMtimeSignature(
             at: userRoot.appendingPathComponent("fonts", isDirectory: true).path
         )
-        let signature = "\(themeSignature)|\(fontsStamp)|\(systemColorScheme?.rawValue ?? "auto")"
+        let signature = "\(themeSignature)|\(themesDirSignature)|\(fontsStamp)|\(systemColorScheme?.rawValue ?? "auto")"
         if let lastTheme, lastThemeSignature == signature {
             return (lastTheme, signature)
         }
@@ -743,10 +746,7 @@ final class KeyTaoIOSEngine {
             if let lastTheme, lastThemeColorScheme == systemColorScheme {
                 return (lastTheme, lastThemeSignature)
             }
-            let fallback = KeyTaoIOSThemeResolver.resolve(
-                userThemePath: path,
-                systemColorScheme: systemColorScheme
-            )
+            let fallback = KeyTaoImeTheme.fallback
             KeyTaoIOSImportedFontRegistry.shared.activate(
                 family: fallback.font.effectiveFamily,
                 file: fallback.font.effectiveFile,
@@ -801,30 +801,31 @@ final class KeyTaoIOSEngine {
         let userKeyboard = KeyTaoIOSPaths.keyboardFile(userRoot: userRoot)
         let userConfig = KeyTaoIOSPaths.configFile(userRoot: userRoot)
         let keyboardSignature = fileSignature(userKeyboard)
+        let keyboardsDirSignature = directoryEntriesSignature(
+            at: userRoot.appendingPathComponent("keyboards", isDirectory: true).path
+        )
         let configSignature = fileSignature(userConfig)
-        let signature = "\(keyboardSignature)|\(configSignature)"
+        let signature = "\(keyboardSignature)|\(keyboardsDirSignature)|\(configSignature)"
         if let lastConfig, lastConfigSignature == signature {
             return lastConfig
         }
         let resolvedKeyboardJson = KeyTaoIOSKeyboardConfigResolver.resolveJson(
             userKeyboardPath: keyboardSignature == "missing" ? nil : userKeyboard.path
         )
-        if let resolvedKeyboardJson,
-           let data = resolvedKeyboardJson.data(using: .utf8),
-           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let problem = root["problem"] as? [String: Any] {
+        let decoded = KeyTaoIOSImeConfig.loadIfAvailableWithProblem(
+            resolvedKeyboardJson: resolvedKeyboardJson,
+            userConfigURL: configSignature == "missing" ? nil : userConfig
+        )
+        if let problem = decoded.problem {
             KeyTaoLog.event("warn", "keyboard_fallback") {
                 [
-                    "id": root["id"] as? String ?? "unknown",
-                    "code": problem["code"] as? String ?? "unknown",
-                    "reason": problem["message"] as? String ?? "unknown",
+                    "id": problem.id,
+                    "code": problem.code,
+                    "reason": problem.message,
                 ]
             }
         }
-        guard let config = KeyTaoIOSImeConfig.loadIfAvailable(
-            resolvedKeyboardJson: resolvedKeyboardJson,
-            userConfigURL: configSignature == "missing" ? nil : userConfig
-        ) else {
+        guard let config = decoded.config else {
             KeyTaoLog.event("error", "keyboard_resolve_failed") {
                 ["reason": "resolve_or_decode_failed", "kept_cached": lastConfig != nil]
             }
@@ -837,18 +838,59 @@ final class KeyTaoIOSEngine {
         }
         configLoadedFromSharedStorage = true
         clipboardConfigLoaded = true
-        lastConfig = config
-        lastConfigSignature = signature
+        if decoded.problem == nil {
+            lastConfig = config
+            lastConfigSignature = signature
+        } else {
+            // Never cache a fallback config produced from a missing/damaged library entry.
+            lastConfig = nil
+            lastConfigSignature = nil
+        }
         return config
     }
 
     private func fileSignature(_ url: URL) -> String {
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let modified = attributes[.modificationDate] as? Date,
-              let size = attributes[.size] as? NSNumber else {
+        var st = stat()
+        guard stat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
             return "missing"
         }
-        return "\(modified.timeIntervalSince1970):\(size.uint64Value)"
+        var sig = "\(st.st_dev):\(st.st_ino):\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec):\(st.st_ctimespec.tv_sec).\(st.st_ctimespec.tv_nsec):\(st.st_size)"
+        if st.st_size > 0, st.st_size <= 65_536, let data = try? Data(contentsOf: url) {
+            var hash: UInt64 = 0xcbf29ce484222325
+            for byte in data {
+                hash ^= UInt64(byte)
+                hash &*= 0x100000001b3
+            }
+            sig += ":\(String(hash, radix: 16))"
+        }
+        return sig
+    }
+
+    private func directoryEntriesSignature(at path: String) -> String {
+        var dirSt = stat()
+        guard stat(path, &dirSt) == 0, (dirSt.st_mode & S_IFMT) == S_IFDIR else {
+            return "missing"
+        }
+        guard let dir = opendir(path) else {
+            return "\(dirSt.st_ino):\(dirSt.st_mtimespec.tv_sec).\(dirSt.st_mtimespec.tv_nsec)"
+        }
+        defer { closedir(dir) }
+        var parts: [String] = ["\(dirSt.st_ino):\(dirSt.st_mtimespec.tv_sec).\(dirSt.st_mtimespec.tv_nsec)"]
+        while let entry = readdir(dir) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
+                    String(cString: $0)
+                }
+            }
+            if name == "." || name == ".." { continue }
+            var est = stat()
+            let fullPath = path + "/" + name
+            if stat(fullPath, &est) == 0 {
+                parts.append("\(name):\(est.st_ino):\(est.st_mtimespec.tv_sec).\(est.st_mtimespec.tv_nsec):\(est.st_ctimespec.tv_sec).\(est.st_ctimespec.tv_nsec):\(est.st_size)")
+            }
+        }
+        parts.sort()
+        return parts.joined(separator: ";")
     }
 
     private func sessionConfigurationSignature() -> [String] {
@@ -982,11 +1024,17 @@ final class KeyTaoIOSEngine {
 
     func applyTheme(id: String) -> Bool {
         let path = KeyTaoIOSPaths.themeFile(userRoot: userRoot).path
-        return path.withCString { pathPtr in
+        let applied = path.withCString { pathPtr in
             id.withCString { idPtr in
                 keytao_apply_theme(pathPtr, idPtr)
             }
         }
+        if applied {
+            lastTheme = nil
+            lastThemeSignature = nil
+            lastThemeColorScheme = nil
+        }
+        return applied
     }
 
     func persistThemeUi(colorScheme: String, accentHex: String?, resetAppearance: Bool = false) -> Bool {
@@ -1022,6 +1070,7 @@ final class KeyTaoIOSEngine {
         lastTheme = nil
         lastThemeSignature = nil
         lastThemeColorScheme = nil
+        lastConfig?.releaseDecodedLazyLayers()
         lastConfig = nil
         lastConfigSignature = nil
     }

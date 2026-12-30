@@ -570,6 +570,417 @@ public enum KeyTaoEnterKeyBehavior {
     }
 }
 
+public enum KeyTaoDecodeCounters {
+    public static var keyboardHeaderDecodes = 0
+    public static var lazyLayerDecodes = 0
+    public static var runtimeConfigDecodes = 0
+    public static var themeDecodes = 0
+    public static var stateDecodes = 0
+
+    public static func reset() {
+        keyboardHeaderDecodes = 0
+        lazyLayerDecodes = 0
+        runtimeConfigDecodes = 0
+        themeDecodes = 0
+        stateDecodes = 0
+    }
+}
+
+/// Strict single-pass RFC 8259 UTF-8 JSON slicer for core-produced resolved keyboards.
+/// Extracts raw slices for unopened `numberRows`, `symbolRows`, and `layers.*`.
+/// At the first surprise (invalid syntax, >64 nesting, duplicate keys, escaped keys,
+/// trailing bytes, `{"rows":...}` layers, or empty/unlabeled layer arrays), returns
+/// `nil` so Foundation's full `JSONDecoder` takes over with identical semantics.
+private enum KeyTaoRawJsonLayerExtractor {
+    struct Extracted {
+        let strippedHeader: Data
+        let rawNumberRows: Data?
+        let rawSymbolRows: Data?
+        let rawCustomLayers: [String: Data]
+    }
+
+    static func extract(from data: Data) -> Extracted? {
+        data.withUnsafeBytes { rawBuf -> Extracted? in
+            let bytes = rawBuf.bindMemory(to: UInt8.self)
+            let count = bytes.count
+            var i = 0
+            func skipWS() { while i < count && (bytes[i] == 0x20 || bytes[i] == 0x09 || bytes[i] == 0x0A || bytes[i] == 0x0D) { i += 1 } }
+            func hexVal(_ b: UInt8) -> UInt16? {
+                if b >= 0x30 && b <= 0x39 { return UInt16(b - 0x30) }
+                if b >= 0x41 && b <= 0x46 { return UInt16(b - 0x41 + 10) }
+                if b >= 0x61 && b <= 0x66 { return UInt16(b - 0x61 + 10) }
+                return nil
+            }
+            func parseHex4(at idx: Int) -> UInt16? {
+                guard idx + 3 < count,
+                      let h0 = hexVal(bytes[idx]),
+                      let h1 = hexVal(bytes[idx + 1]),
+                      let h2 = hexVal(bytes[idx + 2]),
+                      let h3 = hexVal(bytes[idx + 3]) else { return nil }
+                return (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+            }
+            func scanString(allowEscape: Bool = true) -> (Int, Int)? {
+                guard i < count, bytes[i] == 0x22 else { return nil }
+                let s = i; i += 1
+                while i < count {
+                    let b = bytes[i]
+                    if b < 0x20 { return nil }
+                    if b == 0x22 { i += 1; return (s, i) }
+                    if b == 0x5C {
+                        guard allowEscape, i + 1 < count else { return nil }
+                        let e = bytes[i + 1]
+                        if e == 0x75 {
+                            guard let u1 = parseHex4(at: i + 2) else { return nil }
+                            if u1 >= 0xD800 && u1 <= 0xDBFF {
+                                guard i + 11 < count, bytes[i + 6] == 0x5C, bytes[i + 7] == 0x75,
+                                      let u2 = parseHex4(at: i + 8), u2 >= 0xDC00, u2 <= 0xDFFF else { return nil }
+                                i += 12
+                            } else if u1 >= 0xDC00 && u1 <= 0xDFFF {
+                                return nil
+                            } else {
+                                i += 6
+                            }
+                        } else if e == 0x22 || e == 0x5C || e == 0x2F || e == 0x62 || e == 0x66 || e == 0x6E || e == 0x72 || e == 0x74 {
+                            i += 2
+                        } else { return nil }
+                        continue
+                    }
+                    i += 1
+                }
+                return nil
+            }
+            func scanValue(depth: Int) -> (Int, Int)? {
+                guard depth <= 64 else { return nil }
+                skipWS(); guard i < count else { return nil }
+                let s = i, b = bytes[i]
+                if b == 0x22 { return scanString() }
+                if b == 0x7B || b == 0x5B {
+                    let close: UInt8 = b == 0x7B ? 0x7D : 0x5D
+                    i += 1; skipWS()
+                    if i < count && bytes[i] == close { i += 1; return (s, i) }
+                    while true {
+                        if b == 0x7B {
+                            guard scanString() != nil else { return nil }
+                            skipWS(); guard i < count, bytes[i] == 0x3A else { return nil }; i += 1
+                        }
+                        guard scanValue(depth: depth + 1) != nil else { return nil }
+                        skipWS(); guard i < count else { return nil }
+                        if bytes[i] == 0x2C { i += 1; skipWS(); continue }
+                        if bytes[i] == close { i += 1; return (s, i) }
+                        return nil
+                    }
+                }
+                if b == 0x74 && i + 3 < count && bytes[i+1] == 0x72 && bytes[i+2] == 0x75 && bytes[i+3] == 0x65 { i += 4; return (s, i) }
+                if b == 0x66 && i + 4 < count && bytes[i+1] == 0x61 && bytes[i+2] == 0x6C && bytes[i+3] == 0x73 && bytes[i+4] == 0x65 { i += 5; return (s, i) }
+                if b == 0x6E && i + 3 < count && bytes[i+1] == 0x75 && bytes[i+2] == 0x6C && bytes[i+3] == 0x6C { i += 4; return (s, i) }
+                if b == 0x2D { i += 1; guard i < count else { return nil } }
+                var intDigits = 0
+                if bytes[i] == 0x30 { i += 1; intDigits = 1 }
+                else if bytes[i] >= 0x31 && bytes[i] <= 0x39 {
+                    while i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 {
+                        i += 1; intDigits += 1
+                        if intDigits > 15 { return nil }
+                    }
+                }
+                else { return nil }
+                if i < count && bytes[i] == 0x2E {
+                    i += 1; guard i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 else { return nil }
+                    while i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 { i += 1 }
+                }
+                if i < count && (bytes[i] == 0x65 || bytes[i] == 0x45) {
+                    // Exponents (including overflow/underflow forms) fall back to Foundation.
+                    return nil
+                }
+                return (s, i)
+            }
+            func plainKey(_ r: (Int, Int)) -> String { String(decoding: UnsafeBufferPointer(rebasing: bytes[(r.0 + 1)..<(r.1 - 1)]), as: UTF8.self) }
+            // Verifies a validated layer slice starts with `[[{...}]]` where the first key object has
+            // a direct, unescaped, non-duplicate `"label"` key with a string value (guaranteed non-empty).
+            func layerSliceHasLabeledKey(_ r: (Int, Int)) -> Bool {
+                let saved = i; defer { i = saved }; i = r.0
+                skipWS(); guard i < r.1, bytes[i] == 0x5B else { return false }; i += 1
+                skipWS(); guard i < r.1, bytes[i] == 0x5B else { return false }; i += 1
+                skipWS(); guard i < r.1, bytes[i] == 0x7B else { return false }; i += 1
+                skipWS(); if i < r.1 && bytes[i] == 0x7D { return false }
+                var seenKeys: Set<String> = []
+                var hasStringLabel = false
+                while true {
+                    skipWS(); guard let kr = scanString(allowEscape: false), kr.1 <= r.1 else { return false }
+                    let k = plainKey(kr)
+                    guard seenKeys.insert(k).inserted else { return false }
+                    skipWS(); guard i < r.1, bytes[i] == 0x3A else { return false }; i += 1
+                    guard let vr = scanValue(depth: 5), vr.1 <= r.1 else { return false }
+                    if k == "label" {
+                        guard bytes[vr.0] == 0x22 else { return false }
+                        hasStringLabel = true
+                    }
+                    skipWS(); guard i < r.1 else { return false }
+                    if bytes[i] == 0x2C { i += 1; continue }
+                    if bytes[i] == 0x7D { return hasStringLabel }
+                    return false
+                }
+            }
+            func parseLayers(_ r: (Int, Int)) -> [String: Data]? {
+                let saved = i; defer { i = saved }; i = r.0
+                skipWS(); guard i < r.1, bytes[i] == 0x7B else { return nil }; i += 1; skipWS()
+                var map: [String: Data] = [:]; var seen: Set<String> = []
+                if i < r.1 && bytes[i] == 0x7D { i += 1; return i == r.1 ? map : nil }
+                while true {
+                    skipWS(); guard let kr = scanString(allowEscape: false) else { return nil }
+                    let rawKey = plainKey(kr)
+                    let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !key.isEmpty, rawKey == key, seen.insert(key).inserted else { return nil }
+                    skipWS(); guard i < r.1, bytes[i] == 0x3A else { return nil }; i += 1
+                    guard let vr = scanValue(depth: 2), vr.1 <= r.1 else { return nil }
+                    if key != "letters" && key != "numbers" && key != "symbols" {
+                        // Any non-array (e.g. {"rows":...}) or empty/unlabeled array falls back to full JSONDecoder.
+                        guard layerSliceHasLabeledKey(vr) else { return nil }
+                        map[key] = data.subdata(in: vr.0..<vr.1)
+                    }
+                    skipWS(); guard i < r.1 else { return nil }
+                    if bytes[i] == 0x2C { i += 1; continue }
+                    if bytes[i] == 0x7D { i += 1; return i == r.1 ? map : nil }
+                    return nil
+                }
+            }
+            skipWS(); guard i < count, bytes[i] == 0x7B else { return nil }; i += 1
+            var stripped = Data(); stripped.reserveCapacity(min(count, 16384)); stripped.append(0x7B)
+            var firstKept = true; var seenTop: Set<String> = []
+            var rawNumberRows: Data?; var rawSymbolRows: Data?; var rawCustomLayers: [String: Data] = [:]
+            skipWS()
+            if i < count && bytes[i] == 0x7D { i += 1 }
+            else {
+                while true {
+                    skipWS(); guard let kr = scanString(allowEscape: false) else { return nil }
+                    let key = plainKey(kr); guard seenTop.insert(key).inserted else { return nil }
+                    skipWS(); guard i < count, bytes[i] == 0x3A else { return nil }; i += 1
+                    guard let vr = scanValue(depth: 1) else { return nil }
+                    if key == "numberRows" {
+                        if bytes[vr.0] == 0x5B { rawNumberRows = data.subdata(in: vr.0..<vr.1) }
+                        else if bytes[vr.0] != 0x6E { return nil }
+                    } else if key == "symbolRows" {
+                        if bytes[vr.0] == 0x5B { rawSymbolRows = data.subdata(in: vr.0..<vr.1) }
+                        else if bytes[vr.0] != 0x6E { return nil }
+                    } else if key == "layers" {
+                        if bytes[vr.0] == 0x7B { guard let p = parseLayers(vr) else { return nil }; rawCustomLayers = p }
+                        else if bytes[vr.0] != 0x6E { return nil }
+                    } else {
+                        if !firstKept { stripped.append(0x2C) }; firstKept = false
+                        stripped.append(data.subdata(in: kr.0..<kr.1)); stripped.append(0x3A); stripped.append(data.subdata(in: vr.0..<vr.1))
+                    }
+                    skipWS(); guard i < count else { return nil }
+                    if bytes[i] == 0x2C { i += 1; continue }
+                    if bytes[i] == 0x7D { i += 1; break }
+                    return nil
+                }
+            }
+            skipWS(); guard i == count else { return nil }
+            stripped.append(0x7D)
+            return Extracted(strippedHeader: stripped, rawNumberRows: rawNumberRows, rawSymbolRows: rawSymbolRows, rawCustomLayers: rawCustomLayers)
+        }
+    }
+}
+
+/// Copy-on-write lazy backing for unopened keyboard layers (`numberRows`,
+/// `symbolRows`, `customRows`). Keeps raw UTF-8 JSON slices until a layer is
+/// actually opened, and allows releasing decoded layers on memory warnings.
+final class KeyTaoLazyLayerStorage: Equatable {
+    private let lock = NSLock()
+    private var rawNumberRows: Data?
+    private var decodedNumberRows: [[KeyTaoKeySpec]]?
+    private var rawSymbolRows: Data?
+    private var decodedSymbolRows: [[KeyTaoKeySpec]]?
+    private var rawCustomLayers: [String: Data]
+    private var decodedCustomLayers: [String: [[KeyTaoKeySpec]]]
+
+    init(
+        numberRows: [[KeyTaoKeySpec]],
+        symbolRows: [[KeyTaoKeySpec]],
+        customRows: [String: [[KeyTaoKeySpec]]]
+    ) {
+        self.rawNumberRows = nil
+        self.decodedNumberRows = numberRows
+        self.rawSymbolRows = nil
+        self.decodedSymbolRows = symbolRows
+        self.rawCustomLayers = [:]
+        self.decodedCustomLayers = customRows
+    }
+
+    init(
+        rawNumberRows: Data?,
+        rawSymbolRows: Data?,
+        rawCustomLayers: [String: Data]
+    ) {
+        self.rawNumberRows = rawNumberRows
+        self.decodedNumberRows = rawNumberRows == nil ? [] : nil
+        self.rawSymbolRows = rawSymbolRows
+        self.decodedSymbolRows = rawSymbolRows == nil ? [] : nil
+        self.rawCustomLayers = rawCustomLayers
+        self.decodedCustomLayers = [:]
+    }
+
+    func copy() -> KeyTaoLazyLayerStorage {
+        lock.lock()
+        defer { lock.unlock() }
+        let clone = KeyTaoLazyLayerStorage(
+            rawNumberRows: rawNumberRows,
+            rawSymbolRows: rawSymbolRows,
+            rawCustomLayers: rawCustomLayers
+        )
+        clone.decodedNumberRows = decodedNumberRows
+        clone.decodedSymbolRows = decodedSymbolRows
+        clone.decodedCustomLayers = decodedCustomLayers
+        return clone
+    }
+
+    func getNumberRows() -> [[KeyTaoKeySpec]] {
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = decodedNumberRows { return cached }
+        guard let raw = rawNumberRows else {
+            decodedNumberRows = []
+            return []
+        }
+        KeyTaoDecodeCounters.lazyLayerDecodes += 1
+        let rows = (try? JSONDecoder().decode(KeyTaoLossyKeyMatrix.self, from: raw))?.rows ?? []
+        let normalized = KeyTaoIOSImeConfig.normalizeNumberRows(rows)
+        decodedNumberRows = normalized
+        return normalized
+    }
+
+    func setNumberRows(_ rows: [[KeyTaoKeySpec]]) {
+        lock.lock()
+        defer { lock.unlock() }
+        rawNumberRows = nil
+        decodedNumberRows = rows
+    }
+
+    func getSymbolRows() -> [[KeyTaoKeySpec]] {
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = decodedSymbolRows { return cached }
+        guard let raw = rawSymbolRows else {
+            decodedSymbolRows = []
+            return []
+        }
+        KeyTaoDecodeCounters.lazyLayerDecodes += 1
+        let rows = (try? JSONDecoder().decode(KeyTaoLossyKeyMatrix.self, from: raw))?.rows ?? []
+        let normalized = KeyTaoIOSImeConfig.normalizeRows(rows)
+        decodedSymbolRows = normalized
+        return normalized
+    }
+
+    func setSymbolRows(_ rows: [[KeyTaoKeySpec]]) {
+        lock.lock()
+        defer { lock.unlock() }
+        rawSymbolRows = nil
+        decodedSymbolRows = rows
+    }
+
+    func hasCustomLayer(_ id: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if decodedCustomLayers[id] != nil { return true }
+        guard let raw = rawCustomLayers[id] else { return false }
+        // Confirm non-empty if needed (rawCustomLayers already filtered empty arrays)
+        return !raw.isEmpty
+    }
+
+    func customLayerKeys() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        if rawCustomLayers.isEmpty { return Array(decodedCustomLayers.keys) }
+        var keys = Set(decodedCustomLayers.keys)
+        keys.formUnion(rawCustomLayers.keys)
+        return Array(keys)
+    }
+
+    func customLayerRows(_ id: String) -> [[KeyTaoKeySpec]]? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = decodedCustomLayers[id] { return cached }
+        guard let raw = rawCustomLayers[id] else { return nil }
+        KeyTaoDecodeCounters.lazyLayerDecodes += 1
+        let rows = (try? JSONDecoder().decode(KeyTaoLossyKeyMatrix.self, from: raw))?.rows ?? []
+        let normalized = KeyTaoIOSImeConfig.normalizeRows(rows)
+        if normalized.isEmpty {
+            rawCustomLayers.removeValue(forKey: id)
+            return nil
+        }
+        decodedCustomLayers[id] = normalized
+        return normalized
+    }
+
+    func getAllCustomRows() -> [String: [[KeyTaoKeySpec]]] {
+        lock.lock()
+        defer { lock.unlock() }
+        if !rawCustomLayers.isEmpty {
+            for (id, raw) in rawCustomLayers where decodedCustomLayers[id] == nil {
+                KeyTaoDecodeCounters.lazyLayerDecodes += 1
+                let rows = (try? JSONDecoder().decode(KeyTaoLossyKeyMatrix.self, from: raw))?.rows ?? []
+                let normalized = KeyTaoIOSImeConfig.normalizeRows(rows)
+                if !normalized.isEmpty {
+                    decodedCustomLayers[id] = normalized
+                }
+            }
+        }
+        return decodedCustomLayers
+    }
+
+    func setAllCustomRows(_ map: [String: [[KeyTaoKeySpec]]]) {
+        lock.lock()
+        defer { lock.unlock() }
+        rawCustomLayers.removeAll()
+        decodedCustomLayers = map
+    }
+
+    func releaseDecodedLayers(keeping layer: KeyTaoKeyboardLayer? = nil) {
+        lock.lock()
+        defer { lock.unlock() }
+        if rawNumberRows != nil, layer != .numbers { decodedNumberRows = nil }
+        if rawSymbolRows != nil, layer != .symbols { decodedSymbolRows = nil }
+        for id in rawCustomLayers.keys where layer?.id != id {
+            decodedCustomLayers.removeValue(forKey: id)
+        }
+    }
+
+    static func == (lhs: KeyTaoLazyLayerStorage, rhs: KeyTaoLazyLayerStorage) -> Bool {
+        if lhs === rhs { return true }
+        lhs.lock.lock()
+        let lNumRaw = lhs.rawNumberRows
+        let lNumDecEmpty = lhs.decodedNumberRows?.isEmpty == true
+        let lSymRaw = lhs.rawSymbolRows
+        let lSymDecEmpty = lhs.decodedSymbolRows?.isEmpty == true
+        let lCustRaw = lhs.rawCustomLayers
+        let lCustDecKeys = lhs.decodedCustomLayers.keys
+        lhs.lock.unlock()
+        rhs.lock.lock()
+        let rNumRaw = rhs.rawNumberRows
+        let rNumDecEmpty = rhs.decodedNumberRows?.isEmpty == true
+        let rSymRaw = rhs.rawSymbolRows
+        let rSymDecEmpty = rhs.decodedSymbolRows?.isEmpty == true
+        let rCustRaw = rhs.rawCustomLayers
+        let rCustDecKeys = rhs.decodedCustomLayers.keys
+        rhs.lock.unlock()
+
+        // Fast O(1) raw equality check when neither side was mutated away from raw slices.
+        // Only short-circuit on equality; differing formatting still falls back to semantic comparison.
+        let numSame = (lNumRaw != nil && lNumRaw == rNumRaw)
+            || (lNumRaw == nil && rNumRaw == nil && lNumDecEmpty && rNumDecEmpty)
+        let symSame = (lSymRaw != nil && lSymRaw == rSymRaw)
+            || (lSymRaw == nil && rSymRaw == nil && lSymDecEmpty && rSymDecEmpty)
+        if numSame && symSame
+            && lCustDecKeys.allSatisfy({ lCustRaw[$0] != nil })
+            && rCustDecKeys.allSatisfy({ rCustRaw[$0] != nil })
+            && lCustRaw == rCustRaw {
+            return true
+        }
+        return lhs.getNumberRows() == rhs.getNumberRows()
+            && lhs.getSymbolRows() == rhs.getSymbolRows()
+            && lhs.getAllCustomRows() == rhs.getAllCustomRows()
+    }
+}
+
 public struct KeyTaoIOSImeConfig: Codable, Equatable {
     public var keyboardHeightDp: CGFloat
     var hasCustomKeyboardHeight = false
@@ -619,9 +1030,49 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
     public var swipeThresholdDp: CGFloat
     public var rows: [[KeyTaoKeySpec]]
     public var asciiRows: [[KeyTaoKeySpec]]
-    public var numberRows: [[KeyTaoKeySpec]]
-    public var symbolRows: [[KeyTaoKeySpec]]
-    public var customRows: [String: [[KeyTaoKeySpec]]]
+    private var lazyLayers: KeyTaoLazyLayerStorage
+
+    public var numberRows: [[KeyTaoKeySpec]] {
+        get { lazyLayers.getNumberRows() }
+        set {
+            if !isKnownUniquelyReferenced(&lazyLayers) {
+                lazyLayers = lazyLayers.copy()
+            }
+            lazyLayers.setNumberRows(newValue)
+        }
+    }
+
+    public var symbolRows: [[KeyTaoKeySpec]] {
+        get { lazyLayers.getSymbolRows() }
+        set {
+            if !isKnownUniquelyReferenced(&lazyLayers) {
+                lazyLayers = lazyLayers.copy()
+            }
+            lazyLayers.setSymbolRows(newValue)
+        }
+    }
+
+    public var customRows: [String: [[KeyTaoKeySpec]]] {
+        get { lazyLayers.getAllCustomRows() }
+        set {
+            if !isKnownUniquelyReferenced(&lazyLayers) {
+                lazyLayers = lazyLayers.copy()
+            }
+            lazyLayers.setAllCustomRows(newValue)
+        }
+    }
+
+    public var customLayerKeys: [String] {
+        lazyLayers.customLayerKeys()
+    }
+
+    public func customLayerRows(_ id: String) -> [[KeyTaoKeySpec]]? {
+        lazyLayers.customLayerRows(id)
+    }
+
+    public func releaseDecodedLazyLayers(keeping layer: KeyTaoKeyboardLayer? = nil) {
+        lazyLayers.releaseDecodedLayers(keeping: layer)
+    }
     public var id: String
     public var variantId: String?
     public var name: String
@@ -660,9 +1111,7 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
             || numberRow != other.numberRow
             || rows != other.rows
             || asciiRows != other.asciiRows
-            || numberRows != other.numberRows
-            || symbolRows != other.symbolRows
-            || customRows != other.customRows
+            || lazyLayers != other.lazyLayers
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -849,9 +1298,11 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         self.swipeThresholdDp = swipeThresholdDp
         self.rows = Self.normalizeRows(rows)
         self.asciiRows = Self.normalizeRows(asciiRows)
-        self.numberRows = Self.normalizeNumberRows(numberRows)
-        self.symbolRows = Self.normalizeRows(symbolRows)
-        self.customRows = Self.normalizeCustomRows(customRows)
+        self.lazyLayers = KeyTaoLazyLayerStorage(
+            numberRows: Self.normalizeNumberRows(numberRows),
+            symbolRows: Self.normalizeRows(symbolRows),
+            customRows: Self.normalizeCustomRows(customRows)
+        )
         self.id = id.isEmpty ? "keytao.qwerty26" : id
         let trimmedVariantId = variantId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.variantId = trimmedVariantId.isEmpty ? nil : trimmedVariantId
@@ -1019,17 +1470,19 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
             (try? container.decode(KeyTaoLossyKeyMatrix.self, forKey: .asciiRows))?.rows ?? []
         )
         self.asciiRows = decodedAsciiRows.isEmpty ? self.rows : decodedAsciiRows
-        self.numberRows = Self.normalizeNumberRows(
-            (try? container.decode(KeyTaoLossyKeyMatrix.self, forKey: .numberRows))?.rows ?? Self.fallback.numberRows
-        )
-        self.symbolRows = Self.normalizeRows(
-            (try? container.decode(KeyTaoLossyKeyMatrix.self, forKey: .symbolRows))?.rows ?? Self.fallback.symbolRows
-        )
-        self.customRows = Self.normalizeCustomRows(
-            Self.decodeLayerRows(from: container, forKey: .layers)
-                ?? Self.decodeLayerRows(from: container, forKey: .pages)
-                ?? Self.decodeLayerRows(from: container, forKey: .keyboards)
-                ?? Self.fallback.customRows
+        self.lazyLayers = KeyTaoLazyLayerStorage(
+            numberRows: Self.normalizeNumberRows(
+                (try? container.decode(KeyTaoLossyKeyMatrix.self, forKey: .numberRows))?.rows ?? Self.fallback.numberRows
+            ),
+            symbolRows: Self.normalizeRows(
+                (try? container.decode(KeyTaoLossyKeyMatrix.self, forKey: .symbolRows))?.rows ?? Self.fallback.symbolRows
+            ),
+            customRows: Self.normalizeCustomRows(
+                Self.decodeLayerRows(from: container, forKey: .layers)
+                    ?? Self.decodeLayerRows(from: container, forKey: .pages)
+                    ?? Self.decodeLayerRows(from: container, forKey: .keyboards)
+                    ?? Self.fallback.customRows
+            )
         )
         let decodedId = (try? container.decode(String.self, forKey: .id)) ?? ""
         self.id = decodedId.isEmpty ? "keytao.qwerty26" : decodedId
@@ -1092,16 +1545,16 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
             return rows
         }
         if layer == .numbers {
-            return numberRows
+            return lazyLayers.getNumberRows()
         }
         if layer == .symbols {
-            return symbolRows
+            return lazyLayers.getSymbolRows()
         }
-        return customRows[layer.id] ?? rows
+        return lazyLayers.customLayerRows(layer.id) ?? rows
     }
 
     public func hasLayer(_ layer: KeyTaoKeyboardLayer) -> Bool {
-        layer == .letters || layer == .numbers || layer == .symbols || customRows[layer.id] != nil
+        layer == .letters || layer == .numbers || layer == .symbols || lazyLayers.hasCustomLayer(layer.id)
     }
 
     public func normalizedLayer(_ value: String?) -> KeyTaoKeyboardLayer {
@@ -1199,18 +1652,52 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         return try? JSONDecoder().decode(KeyTaoIOSImeConfig.self, from: data)
     }
 
-    private static func decodeKeyboard(json: String?) -> KeyTaoIOSImeConfig? {
-        guard let json,
-              let data = json.data(using: .utf8),
-              let keyboard = try? JSONDecoder().decode(KeyTaoThemeKeyboard.self, from: data),
-              let decodedRows = keyboard.rows,
-              !decodedRows.isEmpty else {
-            return nil
+    struct DecodedKeyboardProblem {
+        let id: String
+        let code: String
+        let message: String
+    }
+
+    static var disableRawLayerExtractorForTesting = false
+
+    static func decodeKeyboardWithProblem(json: String?) -> (config: KeyTaoIOSImeConfig?, problem: DecodedKeyboardProblem?) {
+        guard let json, let data = json.data(using: .utf8) else {
+            return (nil, nil)
         }
-        let preferences = try? JSONDecoder().decode(KeyTaoKeyboardPreferences.self, from: data)
+        let extracted = Self.disableRawLayerExtractorForTesting ? nil : KeyTaoRawJsonLayerExtractor.extract(from: data)
+        let headerData = extracted?.strippedHeader ?? data
+        KeyTaoDecodeCounters.keyboardHeaderDecodes += 1
+        guard let keyboard = try? JSONDecoder().decode(KeyTaoThemeKeyboard.self, from: headerData) else {
+            return (nil, nil)
+        }
+        let problem: DecodedKeyboardProblem? = keyboard.problem.map {
+            DecodedKeyboardProblem(
+                id: keyboard.id ?? "unknown",
+                code: $0.code ?? "unknown",
+                message: $0.message ?? "unknown"
+            )
+        }
+        guard let decodedRows = keyboard.rows, !decodedRows.isEmpty else {
+            return (nil, problem)
+        }
+        let preferences = keyboard.preferences
         let builtIn = keyboard.builtIn ?? false
+        let lazyStorage: KeyTaoLazyLayerStorage
+        if let extracted {
+            lazyStorage = KeyTaoLazyLayerStorage(
+                rawNumberRows: extracted.rawNumberRows,
+                rawSymbolRows: extracted.rawSymbolRows,
+                rawCustomLayers: extracted.rawCustomLayers
+            )
+        } else {
+            lazyStorage = KeyTaoLazyLayerStorage(
+                numberRows: Self.normalizeNumberRows(keyboard.numberRows ?? []),
+                symbolRows: Self.normalizeRows(keyboard.symbolRows ?? []),
+                customRows: Self.normalizeCustomRows(keyboard.layerRows ?? [:])
+            )
+        }
         // When a resolved layout is present, use it completely: never pull layers from the bundle.
-        return KeyTaoIOSImeConfig(
+        var config = KeyTaoIOSImeConfig(
             keyboardHeightDp: keyboard.height ?? Self.fallback.keyboardHeightDp,
             candidateBarHeightDp: keyboard.candidateBarHeight ?? Self.fallback.candidateBarHeightDp,
             clipboardRowHeightDp: keyboard.clipboardRowHeight ?? Self.fallback.clipboardRowHeightDp,
@@ -1249,9 +1736,9 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
             swipeThresholdDp: Self.fallback.swipeThresholdDp,
             rows: decodedRows,
             asciiRows: (keyboard.asciiRows?.isEmpty == false) ? keyboard.asciiRows! : decodedRows,
-            numberRows: keyboard.numberRows ?? [],
-            symbolRows: keyboard.symbolRows ?? [],
-            customRows: keyboard.layerRows ?? [:],
+            numberRows: [],
+            symbolRows: [],
+            customRows: [:],
             id: keyboard.id ?? Self.fallback.id,
             variantId: keyboard.variantId,
             name: keyboard.name ?? Self.fallback.name,
@@ -1263,6 +1750,21 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
             hintAlign: keyboard.hintAlign ?? "left",
             bottomHintAlign: keyboard.bottomHintAlign ?? "right"
         )
+        config.lazyLayers = lazyStorage
+        return (config, problem)
+    }
+
+    private static func decodeKeyboard(json: String?) -> KeyTaoIOSImeConfig? {
+        decodeKeyboardWithProblem(json: json).config
+    }
+
+    static func loadIfAvailableWithProblem(
+        resolvedKeyboardJson: String?,
+        userConfigURL: URL?
+    ) -> (config: KeyTaoIOSImeConfig?, problem: DecodedKeyboardProblem?) {
+        let decoded = decodeKeyboardWithProblem(json: resolvedKeyboardJson)
+        guard let base = decoded.config else { return (nil, decoded.problem) }
+        return (applyRuntimeSettings(base, url: userConfigURL), decoded.problem)
     }
 
     private static func bundledConfigURL() -> URL? {
@@ -1308,7 +1810,12 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
     }
 
     func fittedToCompactLandscape(screenHeight: CGFloat) -> KeyTaoIOSImeConfig {
-        let customRowCount = customRows.filter { $0.key != "symbols" && !$0.key.hasPrefix("symbols_") }.values.map(\.count).max() ?? 0
+        var customRowCount = 0
+        for key in customLayerKeys where key != "symbols" && !key.hasPrefix("symbols_") {
+            if let layerRows = customLayerRows(key) {
+                customRowCount = max(customRowCount, layerRows.count)
+            }
+        }
         let heights = KeyTaoIOSKeyboardSizing.compactLandscapeHeights(
             screenHeight: screenHeight,
             keyboardHeight: effectiveKeyboardHeightDp,
@@ -1341,10 +1848,11 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         // A missing file means defaults; only an unreadable existing file is unknown.
         guard FileManager.default.fileExists(atPath: url.path) else { return config }
         guard let data = try? Data(contentsOf: url) else { return nil }
+        KeyTaoDecodeCounters.runtimeConfigDecodes += 1
         guard let runtime = try? JSONDecoder().decode(KeyTaoIOSRuntimeSettings.self, from: data) else {
             return config
         }
-        let preferences = try? JSONDecoder().decode(KeyTaoKeyboardPreferences.self, from: data)
+        let preferences = runtime.preferences
         var next = config
         next.hapticsEnabled = runtime.haptics?.enabled ?? runtime.hapticsEnabled ?? next.hapticsEnabled
         next.hapticIntensity = Self.clampInt(
@@ -1473,7 +1981,7 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         return next
     }
 
-    private static func normalizeNumberRows(_ rows: [[KeyTaoKeySpec]]) -> [[KeyTaoKeySpec]] {
+    fileprivate static func normalizeNumberRows(_ rows: [[KeyTaoKeySpec]]) -> [[KeyTaoKeySpec]] {
         normalizeRows(rows).map { row in
             row.map { key in
                 let uneditedValue = key.value == nil || key.value == "" || key.value == "#+="
@@ -1492,7 +2000,7 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         }
     }
 
-    private static func normalizeRows(_ rows: [[KeyTaoKeySpec]]) -> [[KeyTaoKeySpec]] {
+    fileprivate static func normalizeRows(_ rows: [[KeyTaoKeySpec]]) -> [[KeyTaoKeySpec]] {
         rows.enumerated().map { index, row in
             row.map { source in
                 var key = source
@@ -1515,7 +2023,7 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
     }
 
     private static func normalizeCustomRows(_ rows: [String: [[KeyTaoKeySpec]]]) -> [String: [[KeyTaoKeySpec]]] {
-        rows.reduce(into: [:]) { result, entry in
+        rows.sorted { $0.key < $1.key }.reduce(into: [:]) { result, entry in
             let name = entry.key.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty,
                   name != KeyTaoKeyboardLayer.letters.id,
@@ -1723,6 +2231,11 @@ enum KeyTaoIOSKeyboardConfigResolver {
     }
 }
 
+private struct KeyTaoThemeKeyboardProblem: Decodable {
+    var code: String?
+    var message: String?
+}
+
 private struct KeyTaoThemeKeyboard: Decodable {
     var id: String?
     var variantId: String?
@@ -1750,6 +2263,8 @@ private struct KeyTaoThemeKeyboard: Decodable {
     var symbolRows: [[KeyTaoKeySpec]]?
     var layers: [String: [[KeyTaoKeySpec]]]?
     var toolbarButtons: [KeyTaoToolbarButtonSpec]?
+    var problem: KeyTaoThemeKeyboardProblem?
+    var preferences: KeyTaoKeyboardPreferences?
 
     var layerRows: [String: [[KeyTaoKeySpec]]]? {
         layers
@@ -1759,7 +2274,8 @@ private struct KeyTaoThemeKeyboard: Decodable {
         case id, variantId, name, builtIn, adaptiveHeight, hasMnemonics, numberRow, keyGroups,
              hintAlign, bottomHintAlign, height, candidateBarHeight, clipboardRowHeight,
              clipboardDeleteHitWidth, bottomInset, horizontalGap, verticalGap, outerInset,
-             maxKeyHeight, floating, rows, asciiRows, numberRows, symbolRows, layers, toolbarButtons
+             maxKeyHeight, floating, rows, asciiRows, numberRows, symbolRows, layers, toolbarButtons,
+             problem
     }
 
     init(from decoder: Decoder) throws {
@@ -1790,6 +2306,8 @@ private struct KeyTaoThemeKeyboard: Decodable {
         symbolRows = (try? container.decodeIfPresent(KeyTaoLossyKeyMatrix.self, forKey: .symbolRows))?.rows
         layers = (try? container.decodeIfPresent(KeyTaoLossyLayerMap.self, forKey: .layers))?.layers
         toolbarButtons = (try? container.decodeIfPresent(KeyTaoLossyArray<KeyTaoToolbarButtonSpec>.self, forKey: .toolbarButtons))?.elements
+        problem = try? container.decodeIfPresent(KeyTaoThemeKeyboardProblem.self, forKey: .problem)
+        preferences = try? KeyTaoKeyboardPreferences(from: decoder)
     }
 }
 
@@ -1888,6 +2406,7 @@ private struct KeyTaoIOSRuntimeSettings: Decodable {
     var candidateFontScale: CGFloat?
     var doubleSpacePeriodEnabled: Bool?
     var floating: KeyTaoPartialFloatingConfig?
+    var preferences: KeyTaoKeyboardPreferences?
 
     private enum CodingKeys: String, CodingKey {
         case haptics, hapticsEnabled, hapticIntensity, enterKeyBehavior, keyPreviewEnabled,
@@ -1931,6 +2450,7 @@ private struct KeyTaoIOSRuntimeSettings: Decodable {
         candidateFontScale = try? container.decodeIfPresent(CGFloat.self, forKey: .candidateFontScale)
         doubleSpacePeriodEnabled = try? container.decodeIfPresent(Bool.self, forKey: .doubleSpacePeriodEnabled)
         floating = try? container.decodeIfPresent(KeyTaoPartialFloatingConfig.self, forKey: .floating)
+        preferences = try? KeyTaoKeyboardPreferences(from: decoder)
     }
 }
 

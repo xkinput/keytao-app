@@ -17,7 +17,7 @@ final class KeyTaoIOSWordCardView: UIView {
     private let errorLabel = WordCardErrorView()
 
     private var model = KeyTaoWordCardModel()
-    private var theme: KeyTaoImeTheme = .fallback
+    private var theme: KeyTaoImeTheme?
     private var fontScale: CGFloat = 1.0
     private(set) var updateCountForTesting: Int = 0
 
