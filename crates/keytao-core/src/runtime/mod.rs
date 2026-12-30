@@ -85,6 +85,8 @@ struct PredictionCommits {
     bytes: usize,
     raw: Vec<std::ops::Range<usize>>,
     edited_at: Option<usize>,
+    deleted: bool,
+    break_habit_chain: bool,
     space: bool,
     had_space_press: bool,
     had_tab_press: bool,
@@ -163,24 +165,30 @@ impl PredictionCommits {
         self.bytes += state.committed.as_ref().map_or(0, String::len);
     }
 
-    fn record(self, context: &mut prediction::Context, text: &str) -> bool {
+    fn record_segments(&self, text: &str) -> Vec<(usize, usize)> {
         let mut start = self.edited_at.unwrap_or(0);
-        let mut recorded = false;
-        for raw in self.raw {
+        let mut segments = Vec::new();
+        for raw in &self.raw {
             if raw.end <= start {
                 continue;
             }
             if start < raw.start {
-                context.record(&text[start..raw.start]);
-                recorded = true;
+                segments.push((start, raw.start));
             }
             start = raw.end;
         }
         if start < text.len() {
-            context.record(&text[start..]);
-            recorded = true;
+            segments.push((start, text.len()));
         }
-        recorded
+        segments
+    }
+
+    fn record(&self, context: &mut prediction::Context, text: &str) -> bool {
+        let segments = self.record_segments(text);
+        for &(start, end) in &segments {
+            context.record(&text[start..end]);
+        }
+        !segments.is_empty()
     }
 }
 
@@ -365,12 +373,13 @@ impl ImeRuntime {
     }
 
     fn with_optional_dirs(user_data_dir: Option<PathBuf>, shared_data_dir: Option<String>) -> Self {
+        let habits_root = user_data_dir.clone().or_else(default_user_data_dir);
         Self(Arc::new(ImeRuntimeState {
             user_data_dir,
             shared_data_dir,
             ime_host: false,
             ai_shortcut_platform: ai_shortcuts::AiShortcutPlatform::current(),
-            prediction: Arc::new(prediction::PredictionRuntime::default()),
+            prediction: Arc::new(prediction::PredictionRuntime::for_root(habits_root)),
             #[cfg(windows)]
             libjd_server: false,
         }))
@@ -381,14 +390,45 @@ impl ImeRuntime {
         self.clear_prediction_context();
     }
 
+    pub fn input_habits_count(&self) -> usize {
+        self.0.prediction.habits_pair_count()
+    }
+
+    pub fn clear_input_habits(&self) -> Result<(), String> {
+        self.0.prediction.clear_habits()?;
+        self.clear_prediction_context();
+        Ok(())
+    }
+
+    pub fn flush_input_habits(&self) {
+        for session in lock_ignore_poison(&PROCESS_RIME.sessions).iter() {
+            if session.prediction.as_ptr() == Arc::as_ptr(&self.0.prediction) {
+                if let Some(pending) = session.pending.upgrade() {
+                    let finalized = lock_ignore_poison(&pending)
+                        .prediction
+                        .habit_chain
+                        .take_pending();
+                    if let Some(pair) = finalized {
+                        self.0.prediction.learn_pending_habit(pair);
+                    }
+                }
+            }
+        }
+        self.0.prediction.flush_habits_now();
+    }
+
     pub fn clear_prediction_context(&self) {
         self.0.prediction.cancel_all();
         let mut callbacks = Vec::new();
+        let mut finalized_pairs = Vec::new();
         for session in lock_ignore_poison(&PROCESS_RIME.sessions).iter() {
             if session.prediction.as_ptr() == Arc::as_ptr(&self.0.prediction) {
                 if let Some(pending) = session.pending.upgrade() {
                     let mut pending = lock_ignore_poison(&pending);
                     let had_loading = pending.prediction.loading.is_some();
+                    if let Some(pair) = pending.prediction.habit_chain.finalize_and_break() {
+                        finalized_pairs.push(pair);
+                    }
                     pending.prediction.clear();
                     if had_loading {
                         if let Some(callback) = pending.state_callback.clone() {
@@ -397,6 +437,13 @@ impl ImeRuntime {
                     }
                 }
             }
+        }
+        let had_pairs = !finalized_pairs.is_empty();
+        for pair in finalized_pairs {
+            self.0.prediction.learn_pending_habit(pair);
+        }
+        if had_pairs {
+            self.0.prediction.schedule_habit_flush(true);
         }
         for callback in callbacks {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback()));
@@ -1218,6 +1265,8 @@ impl ImeRuntime {
             }));
             let mut pending = PendingRuntimeInput::default();
             pending.prediction.settings = PredictionSettings::read(&dirs.user);
+            pending.prediction.habits_settings = InputHabitsSettings::read(&dirs.user);
+            self.0.prediction.set_habits_root(dirs.user.clone());
             let session = ImeRuntimeSession {
                 dirs,
                 inner,

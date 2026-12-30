@@ -121,16 +121,30 @@ impl ProcessRimeState {
 
     pub(super) fn refresh_prediction_settings(&self, root: &Path) {
         let settings = PredictionSettings::read(root);
+        let habits_settings = InputHabitsSettings::read(root);
         for session in lock_ignore_poison(&self.sessions).iter() {
             if session.dirs.user == root {
                 if let Some(pending_arc) = session.pending.upgrade() {
                     let mut pending = lock_ignore_poison(&pending_arc);
-                    if pending.prediction.settings != settings {
-                        if let Some(prediction) = session.prediction.upgrade() {
+                    let prediction = session.prediction.upgrade();
+                    if let Some(prediction) = &prediction {
+                        prediction.request_habit_sync();
+                    }
+                    if pending.prediction.settings != settings
+                        || pending.prediction.habits_settings != habits_settings
+                    {
+                        if let Some(prediction) = &prediction {
                             prediction.cancel_queued(&pending_arc);
+                        }
+                        if let Some(pair) = pending.prediction.habit_chain.finalize_and_break() {
+                            if let Some(prediction) = &prediction {
+                                prediction.learn_pending_habit(pair);
+                                prediction.schedule_habit_flush(true);
+                            }
                         }
                         pending.prediction.clear();
                         pending.prediction.settings = settings.clone();
+                        pending.prediction.habits_settings = habits_settings.clone();
                     }
                 }
             }

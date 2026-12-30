@@ -12,33 +12,63 @@ impl ImeRuntimeSession {
         if !key_policy::should_bypass_empty_composition(sym, mods, &self.state()) {
             return false;
         }
+        let mut finalized_pair = None;
         let callback = {
             let mut pending = lock_ignore_poison(&self.pending);
             let context = &mut pending.prediction;
-            if context.overlay.is_some()
+            let unfocused_habit = context
+                .overlay
+                .as_ref()
+                .is_some_and(ImeState::is_unfocused_habit_prediction);
+            if (context.overlay.is_some() && !unfocused_habit)
                 || (sym == key_policy::XK_SPACE && mods == 0 && context.armed.is_some())
+            {
+                return false;
+            }
+            if unfocused_habit
+                && mods & !RIME_RELEASE_MASK == 0
+                && matches!(sym, key_policy::XK_TAB | key_policy::XK_ESCAPE | key_policy::XK_DOWN)
             {
                 return false;
             }
             let pressed = mods & RIME_RELEASE_MASK == 0;
             let had_loading = context.loading.is_some();
+            let had_overlay = unfocused_habit && pressed;
             if pressed {
                 self.prediction.cancel_queued(&self.pending);
                 context.record_input(Instant::now());
                 context.navigated_native_candidates = false;
-            }
-            if pressed && Self::is_prediction_edit_key(sym) {
-                context.clear();
-            } else {
-                if pressed {
-                    context.armed = None;
+                if unfocused_habit {
+                    context.overlay = None;
                 }
+            }
+            if pressed && Self::is_prediction_delete_key(sym) {
+                context.habit_chain.discard_and_break();
+                context.clear();
+            } else if pressed
+                && (Self::is_prediction_edit_key(sym)
+                    || key_policy::is_enter_key(sym)
+                    || key_policy::is_system_reserved_modifier(mods))
+            {
+                finalized_pair = context.habit_chain.finalize_and_break();
+                if Self::is_prediction_edit_key(sym) {
+                    context.clear();
+                } else {
+                    context.armed = None;
+                    context.advance();
+                }
+            } else if pressed {
+                context.armed = None;
                 context.advance();
             }
-            (had_loading && context.loading.is_none())
+            ((had_loading && context.loading.is_none()) || had_overlay)
                 .then(|| pending.state_callback.clone())
                 .flatten()
         };
+        if let Some(pair) = finalized_pair {
+            self.prediction.learn_pending_habit(pair);
+            self.prediction.schedule_habit_flush(true);
+        }
         if let Some(callback) = callback {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback()));
         }
@@ -281,7 +311,7 @@ impl ImeRuntimeSession {
                     self.process_prediction_keys(keys, commits)
                 }
             },
-            |result| result.as_ref().map(|result| &result.state),
+            |result| result.as_mut().map(|result| &mut result.state),
         )
     }
 
@@ -554,9 +584,15 @@ impl ImeRuntimeSession {
                     && result.state.preedit.is_empty()
                     && result.state.candidates.is_empty()
                     && mask & RIME_RELEASE_MASK == 0
-                    && Self::is_prediction_edit_key(keycode)
                 {
-                    commits.edited_at = Some(commits.bytes);
+                    if Self::is_prediction_delete_key(keycode) {
+                        commits.edited_at = Some(commits.bytes);
+                        commits.deleted = true;
+                    } else if Self::is_prediction_edit_key(keycode) {
+                        commits.edited_at = Some(commits.bytes);
+                    } else if key_policy::is_enter_key(keycode) {
+                        commits.break_habit_chain = true;
+                    }
                 }
                 result
             })
@@ -880,11 +916,21 @@ impl ImeRuntimeSession {
     pub fn process_enter(&self) -> Option<KeyProcessResult> {
         self.observe(
             |commits| {
+                if let Some(result) = self.commit_focused_habit_enter() {
+                    return Some(result);
+                }
                 self.dismiss_prediction();
-                self.process_composing_cloud_key(key_policy::XK_RETURN, 0, commits)
-                    .or_else(|| self.process_enter_now(commits))
+                let result = self
+                    .process_composing_cloud_key(key_policy::XK_RETURN, 0, commits)
+                    .or_else(|| self.process_enter_now(commits));
+                if result.as_ref().is_some_and(|r| {
+                    !r.accepted && r.state.preedit.is_empty() && r.state.candidates.is_empty()
+                }) {
+                    commits.break_habit_chain = true;
+                }
+                result
             },
-            |result| result.as_ref().map(|result| &result.state),
+            |result| result.as_mut().map(|result| &mut result.state),
         )
     }
 
@@ -942,13 +988,19 @@ impl ImeRuntimeSession {
     /// context that turned sensitive while librime was down would come back as
     /// a composing one.
     pub fn set_input_policy(&self, policy: InputContextPolicy) -> Option<ImeState> {
+        let mut finalized_pair = None;
         {
             let mut pending = lock_ignore_poison(&self.pending);
             if self.input_policy() != policy {
                 self.prediction.cancel_queued(&self.pending);
+                finalized_pair = pending.prediction.habit_chain.finalize_and_break();
                 pending.prediction.clear();
             }
             self.policy.set(policy);
+        }
+        if let Some(pair) = finalized_pair {
+            self.prediction.learn_pending_habit(pair);
+            self.prediction.schedule_habit_flush(true);
         }
         if !policy.composing {
             self.close_package_menu();

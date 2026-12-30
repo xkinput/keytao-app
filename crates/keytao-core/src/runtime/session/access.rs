@@ -488,11 +488,15 @@ impl ImeRuntimeSession {
             let ai_shortcuts =
                 ai_shortcuts::read_ai_shortcuts_for_platform(root, inner.ai_shortcut_platform);
             let settings = PredictionSettings::read(root);
+            let habits_settings = InputHabitsSettings::read(root);
             {
                 let mut pending = lock_ignore_poison(pending);
-                if pending.prediction.settings != settings {
+                if pending.prediction.settings != settings
+                    || pending.prediction.habits_settings != habits_settings
+                {
                     pending.prediction.clear();
                     pending.prediction.settings = settings;
+                    pending.prediction.habits_settings = habits_settings;
                 }
             }
             let schema_english =

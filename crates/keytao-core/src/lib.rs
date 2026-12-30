@@ -37,6 +37,8 @@ pub mod library_usage;
     target_os = "ios"
 ))]
 pub use isolated_deploy::{package_build_ready, switch_ready_package};
+pub mod input_habits;
+pub use input_habits::InputHabitsSettings;
 pub mod key_batch;
 pub mod learning_rime;
 pub mod package_store;

@@ -5,14 +5,14 @@ impl ImeRuntimeSession {
     pub fn select_candidate_on_page(&self, index: usize) -> Option<ImeState> {
         self.observe(
             |commits| self.select_candidate(index, false, commits),
-            Option::as_ref,
+            Option::as_mut,
         )
     }
 
     pub fn select_candidate_global(&self, index: usize) -> Option<ImeState> {
         self.observe(
             |commits| self.select_candidate(index, true, commits),
-            Option::as_ref,
+            Option::as_mut,
         )
     }
 
@@ -29,8 +29,8 @@ impl ImeRuntimeSession {
             return self.select_composing_prediction(index, AiAcceptSource::Other, commits);
         }
         if select_cloud {
-            if let Some((state, is_correction)) = self.select_prediction_with_kind(index) {
-                if state.committed.is_some() {
+            if let Some((state, is_correction, is_ai)) = self.select_prediction_with_kind(index) {
+                if state.committed.is_some() && is_ai {
                     commits.record_ai_accept(AiAcceptSource::Other, is_correction);
                 }
                 commits.space = cfg!(target_os = "ios");
@@ -76,29 +76,31 @@ impl ImeRuntimeSession {
                 self.dismiss_prediction();
                 self.select_candidate(index, true, commits)
             },
-            Option::as_ref,
+            Option::as_mut,
         )
     }
 
     pub fn highlight_candidate_on_page(&self, index: usize) -> Option<ImeState> {
+        {
+            let mut pending = lock_ignore_poison(&self.pending);
+            let prediction = &mut pending.prediction;
+            if let Some(state) = prediction.overlay.as_mut() {
+                if index < state.candidates.len() {
+                    state.highlighted_candidate_index = index;
+                    prediction.selection_explicit = true;
+                }
+                return Some(state.clone());
+            }
+        }
         self.observe(
             |_| {
-                {
-                    let mut pending = lock_ignore_poison(&self.pending);
-                    if let Some(state) = pending.prediction.overlay.as_mut() {
-                        if index < state.candidates.len() {
-                            state.highlighted_candidate_index = index;
-                        }
-                        return Some(state.clone());
-                    }
-                }
                 self.with_package_menu(|menu| {
                     menu.highlight(index);
                     menu.state()
                 })
                 .or_else(|| self.with_engine(|engine| engine.highlight_candidate_on_page(index)))
             },
-            Option::as_ref,
+            Option::as_mut,
         )
     }
 
@@ -119,7 +121,7 @@ impl ImeRuntimeSession {
                         self.with_engine(|engine| engine.delete_candidate_on_page_result(index))
                     })
             },
-            |result| result.as_ref().map(|(state, _)| state),
+            |result| result.as_mut().map(|(state, _)| state),
         )
     }
 
@@ -131,7 +133,7 @@ impl ImeRuntimeSession {
                 self.dismiss_prediction()
                     .or_else(|| self.with_input_change(|engine| engine.commit_composition()))
             },
-            Option::as_ref,
+            Option::as_mut,
         )
     }
 
@@ -143,7 +145,7 @@ impl ImeRuntimeSession {
                 self.dismiss_prediction()
                     .or_else(|| self.with_input_change(|engine| engine.clear_composition()))
             },
-            Option::as_ref,
+            Option::as_mut,
         )
     }
 
@@ -158,7 +160,7 @@ impl ImeRuntimeSession {
                     })
                 })
             },
-            Option::as_ref,
+            Option::as_mut,
         )
     }
 
