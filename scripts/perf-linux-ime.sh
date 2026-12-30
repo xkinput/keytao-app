@@ -102,7 +102,8 @@ static unsigned long panel_picture(Display *dpy, Window self_win) {
         }
     }
     XDestroyImage(img);
-    fprintf(stderr, "panel %dx%d picture %lx\n", attr.width, attr.height, hash);
+    fprintf(stderr, "panel %dx%d+%d+%d depth %d first %lx picture %lx %s\n", attr.width,
+        attr.height, attr.x, attr.y, attr.depth, first, hash, differs ? "drawn" : "FLAT");
     return differs ? hash : 0;
 }
 
