@@ -672,7 +672,10 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             selectionModeActive = false
             navigationResetOnShow = false
         }
-        if (lastReadiness == Readiness.PERMISSION_MISSING || lastReadiness == Readiness.STORAGE_NOT_READY) {
+        if (!KeytaoAndroidPaths.isUserRootResolved() ||
+            lastReadiness == Readiness.PERMISSION_MISSING ||
+            lastReadiness == Readiness.STORAGE_NOT_READY
+        ) {
             KeytaoAndroidPaths.retryResolution()
         }
         val theme = resolvePresentationTheme()
@@ -1194,7 +1197,10 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (wasStripOnly != candidateStripOnly) {
             migrateOpenCompositionPresentation(defaultPreeditPresentation())
         }
-        if (lastReadiness == Readiness.PERMISSION_MISSING || lastReadiness == Readiness.STORAGE_NOT_READY) {
+        if (!KeytaoAndroidPaths.isUserRootResolved() ||
+            lastReadiness == Readiness.PERMISSION_MISSING ||
+            lastReadiness == Readiness.STORAGE_NOT_READY
+        ) {
             KeytaoAndroidPaths.retryResolution()
         }
         val theme = resolvePresentationTheme()

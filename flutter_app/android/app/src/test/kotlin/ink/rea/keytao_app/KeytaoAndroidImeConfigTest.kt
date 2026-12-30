@@ -7,6 +7,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.nio.file.Files
 
 class KeytaoAndroidImeConfigTest {
@@ -898,5 +899,72 @@ class KeytaoAndroidImeConfigTest {
         assertEquals(0f, row[2].gapLeft, 0.0001f)
         assertEquals(0f, row[2].gapRight, 0.0001f)
         assertEquals(1.2f, config.asciiRows.single().single().gapRight, 0.0001f)
+    }
+
+    @Test
+    fun `M4 and M6 empty keyboard yaml stays untouched when last-good or own keyboard exists and restore clears last-good`() {
+        val dir = Files.createTempDirectory("keytao-empty-kb-test").toFile()
+        try {
+            val kbFile = File(dir, "keyboard.yaml")
+            val lastGood = File(dir, ".keyboard.last-good.json")
+            val defaultYaml = "version: 2\nrows:\n  - - { label: q, value: q }\n"
+
+            // Case 1: empty keyboard.yaml with .keyboard.last-good.json must NOT be overwritten.
+            kbFile.writeText("")
+            lastGood.writeText("""{"id":"my.own"}""")
+            KeytaoAndroidImeConfig.ensureDefaultKeyboardConfig(kbFile, defaultYaml, restore = false)
+            assertEquals("", kbFile.readText())
+            assertTrue(lastGood.isFile)
+
+            // Case 2: empty keyboard.yaml with an own keyboard in keyboards/ must NOT be overwritten.
+            lastGood.delete()
+            val kbDir = File(dir, "keyboards").apply { mkdirs() }
+            File(kbDir, "my.own.yaml").writeText("version: 2\nmeta:\n  id: my.own\n")
+            kbFile.writeText("   \n")
+            KeytaoAndroidImeConfig.ensureDefaultKeyboardConfig(kbFile, defaultYaml, restore = false)
+            assertEquals("   \n", kbFile.readText())
+
+            // Case 3: explicit restore=true overwrites keyboard.yaml AND removes stale .keyboard.last-good.json.
+            lastGood.writeText("""{"id":"my.own"}""")
+            KeytaoAndroidImeConfig.ensureDefaultKeyboardConfig(kbFile, defaultYaml, restore = true)
+            assertEquals(defaultYaml, kbFile.readText())
+            assertFalse(lastGood.exists())
+
+            // Case 4: empty keyboard.yaml with neither last-good nor own keyboard is seeded.
+            File(kbDir, "my.own.yaml").delete()
+            kbFile.writeText("")
+            KeytaoAndroidImeConfig.ensureDefaultKeyboardConfig(kbFile, defaultYaml, restore = false)
+            assertEquals(defaultYaml, kbFile.readText())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `M8 and Small 1 empty asciiRows falls back to rows, parseKeyStack skips missing label, phraseList keeps valid strings`() {
+        val config = KeytaoAndroidImeConfig.parse(
+            """
+            {
+              "phrases": ["保留", 123],
+              "rows": [[
+                {
+                  "label": "自",
+                  "value": "z",
+                  "stack": [
+                    {"bad": 1},
+                    {"label": 999},
+                    {"label": "堆A", "value": "A"}
+                  ]
+                }
+              ]]
+            }
+            """.trimIndent(),
+        )
+        assertEquals(listOf("保留"), config.phrases)
+        assertEquals(1, config.rows.single().single().stack.size)
+        assertEquals("堆A", config.rows.single().single().stack.single().label)
+
+        val clearedAscii = config.copy(asciiRows = emptyList())
+        assertEquals("自", clearedAscii.rowsForLayer("letters", english = true).single().single().label)
     }
 }

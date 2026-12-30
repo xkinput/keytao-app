@@ -330,7 +330,7 @@ data class KeytaoAndroidImeConfig(
         return when (layer) {
             "numbers" -> numberRows
             "symbols" -> symbolRows
-            "letters" -> if (english) asciiRows else rows
+            "letters" -> if (english) asciiRows.ifEmpty { rows } else rows
             else -> customRows[layer] ?: rows
         }
     }
@@ -1084,8 +1084,14 @@ data class KeytaoAndroidImeConfig(
 
         private fun phraseList(value: Any?): List<String>? {
             val array = value as? JSONArray ?: return null
-            if ((0 until array.length()).any { array.opt(it) !is String }) return null
-            return (0 until array.length()).map { array.getString(it) }
+            if (array.length() == 0) return emptyList()
+            val valid = buildList {
+                for (index in 0 until array.length()) {
+                    val item = array.opt(index)
+                    if (item is String) add(item)
+                }
+            }
+            return valid.takeIf { it.isNotEmpty() }
         }
 
         private fun clipboardBoolean(root: JSONObject, fallbackRoot: JSONObject?, name: String): Boolean {
@@ -1222,6 +1228,18 @@ data class KeytaoAndroidImeConfig(
             runCatching { ensureDefaultKeyboardConfig(file, yaml) }
         }
 
+        private fun hasUserKeyboardOrLastGood(parentDir: File?): Boolean {
+            if (parentDir == null) return false
+            if (File(parentDir, ".keyboard.last-good.json").isFile) return true
+            val keyboardsDir = File(parentDir, "keyboards")
+            val files = keyboardsDir.takeIf { it.isDirectory }?.listFiles() ?: return false
+            return files.any { child ->
+                if (!child.isFile || child.name.startsWith(".")) return@any false
+                val ext = child.extension.lowercase()
+                ext == "yaml" || ext == "yml" || ext == "json"
+            }
+        }
+
         @Synchronized
         internal fun ensureDefaultKeyboardConfig(file: File, yaml: String, restore: Boolean = false) {
             val seedFile = File(file.parentFile, keyboardSeedFileName)
@@ -1234,6 +1252,9 @@ data class KeytaoAndroidImeConfig(
                 val existingHash = sha256(existing)
                 val refreshDefault = shouldRefreshDefaultKeyboard(existingHash, bundledHash, seededHashes)
                 val knownDefault = existingHash == bundledHash || refreshDefault
+                if (!restore && existing.isBlank() && hasUserKeyboardOrLastGood(file.parentFile)) {
+                    return
+                }
                 if (!restore && !existing.isBlank() && !refreshDefault) {
                     if (existingHash == bundledHash && bundledHash !in seededHashes) {
                         seedFile.writeText((seededHashes + bundledHash).joinToString("\n"))
@@ -1251,6 +1272,9 @@ data class KeytaoAndroidImeConfig(
             try {
                 temporary.writeText(yaml)
                 check(temporary.renameTo(file)) { "恢复默认键盘失败" }
+                if (restore) {
+                    File(file.parentFile, ".keyboard.last-good.json").delete()
+                }
                 seedFile.writeText((seededHashes + bundledHash).joinToString("\n"))
             } finally {
                 temporary.delete()
@@ -1655,7 +1679,7 @@ data class KeytaoAndroidImeConfig(
             return buildList {
                 for (index in 0 until stack.length()) {
                     val item = stack.optJSONObject(index) ?: continue
-                    val label = optJsonString(item, "label") ?: ""
+                    val label = (item.opt("label") as? String) ?: continue
                     val value = optJsonString(item, "value")
                     add(
                         KeyStackItem(
