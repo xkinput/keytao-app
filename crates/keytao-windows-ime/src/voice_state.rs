@@ -18,8 +18,8 @@ pub(crate) const VOICE_POLL_INTERVAL_MS: u32 = 33;
 pub(crate) const VOICE_ANIM_INTERVAL_MS: u32 = 16;
 pub(crate) const VOICE_COMMIT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const VOICE_FIELD_UNKNOWN_TIMEOUT: Duration = Duration::from_millis(300);
-pub(crate) const VOICE_START_ESC_TIMEOUT: Duration = Duration::from_secs(1);
 pub(crate) const VOICE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const VOICE_START_ESC_TIMEOUT: Duration = VOICE_REQUEST_TIMEOUT;
 pub(crate) const VOICE_LOCAL_ERROR_TIMEOUT: Duration = Duration::from_secs(4);
 pub(crate) const VOICE_START_FAILED_TEXT: &str = "语音输入没有启动";
 pub(crate) const VOICE_MENU_FOCUS_CANCEL_WINDOW: Duration = Duration::from_secs(1);
@@ -523,9 +523,15 @@ impl VoiceController {
     ) -> Vec<VoiceClientAction> {
         let mut actions = Vec::new();
         if matches!(result, VoiceRpcResult::Unsupported) {
+            let show_error =
+                self.is_active() && self.check_field(field, now) != FieldDecision::Cancel;
             self.unsupported = true;
             self.reset_active_state();
-            self.show_local_start_error(now);
+            if show_error {
+                self.show_local_start_error(now);
+            } else {
+                self.hide_immediately = true;
+            }
             actions.push(VoiceClientAction::CloseIdle);
             actions.push(VoiceClientAction::DisableVoiceForSession);
             return actions;

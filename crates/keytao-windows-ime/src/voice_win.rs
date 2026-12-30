@@ -37,7 +37,7 @@ use windows::{
             BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
         },
         UI::{
-            Input::KeyboardAndMouse::{GetAsyncKeyState, GetFocus},
+            Input::KeyboardAndMouse::GetFocus,
             TextServices::ITfContext,
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, GetAncestor, GetClassNameW,
@@ -1514,11 +1514,6 @@ pub(crate) fn on_voice_commit_refused(
 }
 
 fn handle_poll_timer(shared_state: &SharedState) {
-    {
-        let mut st = shared_state.borrow_mut();
-        st.preserved_repeat
-            .poll_key_state(|vk| unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 });
-    }
     let field = capture_field_snapshot(shared_state);
     let actions = {
         let mut st = shared_state.borrow_mut();
@@ -1529,12 +1524,7 @@ fn handle_poll_timer(shared_state: &SharedState) {
 }
 
 fn handle_anim_timer(shared_state: &SharedState) {
-    {
-        let mut st = shared_state.borrow_mut();
-        st.preserved_repeat
-            .poll_key_state(|vk| unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 });
-        st.voice_win.mark_anim_tick();
-    }
+    shared_state.borrow_mut().voice_win.mark_anim_tick();
     sync_voice_window(shared_state);
 }
 

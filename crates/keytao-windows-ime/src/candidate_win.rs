@@ -92,6 +92,7 @@ const CLASS_NAME: &str = "KeyTaoCandidate\0";
 const MODE_HINT_TIMER_ID: usize = 1;
 const LAYOUT_REPOSITION_TIMER_ID: usize = 3;
 const CARD_ENTRANCE_TIMER_ID: usize = 7;
+const CHORD_REPEAT_TIMER_ID: usize = 9;
 const CARD_ENTRANCE_TICK_MS: u32 = 16;
 const PENDING_IME_UI_MESSAGE: u32 = WM_APP + 0x4B;
 const CLEAR_HOST_BACKDROP_MESSAGE: u32 = WM_APP + 0x4C;
@@ -565,6 +566,15 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             }
             return LRESULT(0);
         }
+        WM_TIMER if wparam.0 == CHORD_REPEAT_TIMER_ID => {
+            let keep = click_target(hwnd)
+                .and_then(|t| t.state.upgrade())
+                .is_some_and(|state| crate::state::poll_chord_repeat(&state));
+            if !keep {
+                let _ = KillTimer(hwnd, CHORD_REPEAT_TIMER_ID);
+            }
+            return LRESULT(0);
+        }
         // Let clicks pass through transparent areas (gap, shadow halo, card header,
         // loading-only pill, and empty space beside the narrower box) while keeping
         // clickable candidate options and page buttons responsive.
@@ -645,6 +655,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             let _ = KillTimer(hwnd, LAYOUT_REPOSITION_TIMER_ID);
             let _ = KillTimer(hwnd, CARD_ENTRANCE_TIMER_ID);
             let _ = KillTimer(hwnd, VOICE_MENU_START_TIMER_ID);
+            let _ = KillTimer(hwnd, CHORD_REPEAT_TIMER_ID);
             let raw = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             if raw != 0 {
                 let target = Box::from_raw(raw as *mut ClickTarget);
@@ -1455,6 +1466,31 @@ impl CandidateWindow {
 
     pub(crate) fn arm_voice_menu_start(&mut self, state: &WeakState) -> bool {
         self.arm_managed_timer(VOICE_MENU_START_TIMER_ID, state)
+    }
+
+    pub(crate) fn arm_chord_repeat_poll(&mut self, state: &WeakState) -> bool {
+        if !self.has_live_window()
+            && !self.ensure_window(crate::state::fallback_focus_window(), state)
+        {
+            return false;
+        }
+        unsafe {
+            SetTimer(
+                self.hwnd,
+                CHORD_REPEAT_TIMER_ID,
+                crate::preserved_keys::CHORD_REPEAT_POLL_INTERVAL_MS,
+                None,
+            ) != 0
+        }
+    }
+
+    pub(crate) fn disarm_chord_repeat_poll(&mut self) {
+        if !self.has_live_window() {
+            return;
+        }
+        unsafe {
+            let _ = KillTimer(self.hwnd, CHORD_REPEAT_TIMER_ID);
+        }
     }
 
     pub(crate) fn disarm_prediction_poll(&mut self) {

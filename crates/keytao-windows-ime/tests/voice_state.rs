@@ -573,18 +573,20 @@ fn failed_voice_toggle_ends_start_immediately_without_poll_loop_and_keeps_waitin
     let t0 = Instant::now();
     let field = FieldSnapshot::same(1);
 
-    // 1. Hung server without any answer yet: Esc is swallowed for at most 1 s,
-    // and no redundant SendPoll { ack: 0 } is queued while VoiceToggle is in flight.
+    // 1. Hung server without any answer yet: Esc is swallowed for the full
+    // start-bar request timeout (2 s), including at 1.2 s, and no redundant
+    // SendPoll { ack: 0 } is queued while VoiceToggle is in flight.
     let actions = ctrl.on_toggle(1, false, t0);
     assert_eq!(actions, vec![VoiceClientAction::SendToggle]);
     assert!(ctrl.should_swallow_esc(false, t0));
+    assert!(ctrl.should_swallow_esc(false, t0 + Duration::from_millis(1200)));
     assert!(ctrl.should_swallow_esc(
         false,
         t0 + VOICE_START_ESC_TIMEOUT - Duration::from_millis(1)
     ));
     assert!(
         !ctrl.should_swallow_esc(false, t0 + VOICE_START_ESC_TIMEOUT),
-        "Esc must not be swallowed after 1 s without any answer"
+        "Esc must not be swallowed after start request timeout without any answer"
     );
     assert!(
         !ctrl
@@ -1039,5 +1041,26 @@ fn unsupported_rpc_after_focus_moves_to_password_field_must_not_show_start_faile
     assert!(
         ctrl2.visible_view(false).is_none() && !ctrl2.is_showing_error(),
         "late Unsupported after cancel must not show StartFailed over a password field"
+    );
+
+    // Case C: Focus moved to a different normal field before Unsupported arrived.
+    let mut ctrl3 = VoiceController::default();
+    let _ = ctrl3.on_toggle(1, false, t0);
+    let other_field = FieldSnapshot {
+        generation: 2,
+        context: FieldMatch::Different,
+        hwnd: FieldMatch::Different,
+        blocked_or_password: false,
+    };
+    let _ = ctrl3.on_rpc_result(
+        1,
+        VoiceRpcResult::Unsupported,
+        other_field,
+        false,
+        t0 + Duration::from_millis(70),
+    );
+    assert!(
+        ctrl3.visible_view(false).is_none() && !ctrl3.is_showing_error(),
+        "Unsupported after field change must not show StartFailed in the new field"
     );
 }

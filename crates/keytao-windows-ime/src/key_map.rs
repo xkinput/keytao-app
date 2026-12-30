@@ -530,18 +530,13 @@ pub fn is_application_shortcut(vk: u16, mods: u32, has_composition: bool) -> boo
     true
 }
 
-/// Probe whether a keyboard layout (`HKL`) defines any AltGr character (a key
-/// that produces a printable character or dead key when Ctrl+Alt is held),
-/// using `ToUnicodeEx` with bit 2 (`0x0004`) so dead-key state is untouched.
-/// Cached per `HKL`.
-pub fn layout_has_altgr(
-    hkl: windows::Win32::UI::Input::KeyboardAndMouse::HKL,
-) -> bool {
+/// Probe whether a keyboard layout (`HKL`) defines any AltGr character
+/// (any character in `U+0021..=U+05FF` or `€` requiring Ctrl+Alt via
+/// `VkKeyScanExW`). Side-effect free across all Windows versions; cached per
+/// non-zero `HKL` while `HKL == 0` counts as having AltGr and is never cached.
+pub fn layout_has_altgr(hkl: windows::Win32::UI::Input::KeyboardAndMouse::HKL) -> bool {
     use std::sync::{Mutex, OnceLock};
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        MapVirtualKeyExW, ToUnicodeEx, MAPVK_VK_TO_VSC_EX, VK_CONTROL, VK_LCONTROL, VK_MENU,
-        VK_RMENU,
-    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::VkKeyScanExW;
 
     static CACHE: OnceLock<Mutex<crate::preserved_keys::HklAltGrCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(crate::preserved_keys::HklAltGrCache::default()));
@@ -549,17 +544,7 @@ pub fn layout_has_altgr(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     guard.get_or_probe(hkl.0 as isize, || {
-        let mut keyboard_state = [0u8; 256];
-        keyboard_state[VK_CONTROL.0 as usize] = 0x80;
-        keyboard_state[VK_LCONTROL.0 as usize] = 0x80;
-        keyboard_state[VK_MENU.0 as usize] = 0x80;
-        keyboard_state[VK_RMENU.0 as usize] = 0x80;
-        crate::preserved_keys::layout_has_altgr_with_probe(|vk| {
-            let scan = unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC_EX, hkl) } & 0xFF;
-            let mut buf = [0u16; 4];
-            let count = unsafe { ToUnicodeEx(u32::from(vk), scan, &keyboard_state, &mut buf, 4, hkl) };
-            crate::preserved_keys::is_altgr_output(count, &buf)
-        })
+        crate::preserved_keys::layout_has_altgr_with_vk_scan(|ch| unsafe { VkKeyScanExW(ch, hkl) })
     })
 }
 
@@ -702,12 +687,7 @@ pub fn ai_shortcut_binding_with_alt_state_and_layout(
     let key = VIRTUAL_KEY(vk);
     let control = mods & RIME_MOD_CONTROL != 0;
     let alt = mods & RIME_MOD_ALT != 0;
-    let chord = mods & !RIME_MOD_LOCK;
-    if (chord == RIME_MOD_CONTROL && key == VK_SPACE)
-        || (chord == (RIME_MOD_CONTROL | RIME_MOD_SHIFT) && key == VK_ESCAPE)
-        || (chord == (RIME_MOD_CONTROL | RIME_MOD_ALT) && key == VK_DELETE)
-        || (alt && matches!(key, VK_F4 | VK_TAB | VK_ESCAPE | VK_SPACE))
-    {
+    if crate::preserved_keys::is_reserved_shortcut_chord(u32::from(vk), mods, false) {
         return None;
     }
 
@@ -816,12 +796,7 @@ pub fn voice_shortcut_key_with_alt_state_and_layout(
     let key = VIRTUAL_KEY(vk);
     let control = mods & RIME_MOD_CONTROL != 0;
     let alt = mods & RIME_MOD_ALT != 0;
-    let chord = mods & !RIME_MOD_LOCK;
-    if (chord == RIME_MOD_CONTROL && key == VK_SPACE)
-        || (chord == (RIME_MOD_CONTROL | RIME_MOD_SHIFT) && key == VK_ESCAPE)
-        || (chord == (RIME_MOD_CONTROL | RIME_MOD_ALT) && key == VK_DELETE)
-        || (alt && matches!(key, VK_F4 | VK_TAB | VK_ESCAPE | VK_SPACE))
-    {
+    if crate::preserved_keys::is_reserved_shortcut_chord(u32::from(vk), mods, false) {
         return None;
     }
 
@@ -874,12 +849,15 @@ pub fn schema_shortcut_key(
     let control = mods & RIME_MOD_CONTROL != 0;
     let alt = mods & RIME_MOD_ALT != 0;
     let chord = mods & !RIME_MOD_LOCK;
-    if (chord == RIME_MOD_CONTROL && key == VK_SPACE)
-        || (chord == (RIME_MOD_CONTROL | RIME_MOD_SHIFT) && key == VK_ESCAPE)
-        || (alt && matches!(key, VK_F4 | VK_TAB | VK_ESCAPE | VK_SPACE))
-        || (control && alt && (key == VK_DELETE || unsafe {
-            GetKeyState(VK_RMENU.0 as i32) as u16 & 0x8000 != 0
-        }))
+    let lmenu_down = unsafe { GetKeyState(VK_LMENU.0 as i32) as u16 & 0x8000 != 0 };
+    let rmenu_down = unsafe { GetKeyState(VK_RMENU.0 as i32) as u16 & 0x8000 != 0 };
+    if crate::preserved_keys::is_reserved_shortcut_chord(u32::from(vk), mods, true)
+        || crate::preserved_keys::is_altgr_chord_for_layout(
+            mods,
+            lmenu_down,
+            rmenu_down,
+            current_layout_has_altgr(),
+        )
     {
         return None;
     }

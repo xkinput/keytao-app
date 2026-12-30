@@ -16,13 +16,13 @@ use windows::{
     Win32::{
         Foundation::HWND,
         System::Threading::GetCurrentProcess,
-        UI::Input::KeyboardAndMouse::{GetFocus, GetKeyboardLayout},
+        UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetFocus, GetKeyboardLayout, HKL},
         UI::TextServices::{
-            ITfCompartmentMgr, ITfComposition, ITfContext, ITfDocumentMgr, ITfKeyEventSink,
-            ITfKeystrokeMgr, ITfSource, ITfTextLayoutSink, ITfThreadFocusSink, ITfThreadMgr,
-            ITfThreadMgrEventSink, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
-            GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, TF_CONVERSIONMODE_NATIVE, TF_PRESERVEDKEY,
-            TF_TMAE_UIELEMENTENABLEDONLY, TF_TMF_UIELEMENTENABLEDONLY,
+            GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
+            ITfActiveLanguageProfileNotifySink, ITfCompartmentMgr, ITfComposition, ITfContext,
+            ITfDocumentMgr, ITfKeyEventSink, ITfKeystrokeMgr, ITfSource, ITfTextLayoutSink,
+            ITfThreadFocusSink, ITfThreadMgr, ITfThreadMgrEventSink, TF_CONVERSIONMODE_NATIVE,
+            TF_PRESERVEDKEY, TF_TMAE_UIELEMENTENABLEDONLY, TF_TMF_UIELEMENTENABLEDONLY,
         },
     },
 };
@@ -136,6 +136,8 @@ pub struct TsfState {
     pub thread_mgr_sink_cookie: Option<u32>,
     pub thread_focus_sink: Option<ITfThreadFocusSink>,
     pub thread_focus_sink_cookie: Option<u32>,
+    pub lang_profile_sink: Option<ITfActiveLanguageProfileNotifySink>,
+    pub lang_profile_sink_cookie: Option<u32>,
     pub client_id: u32,
     pub activation_flags: u32,
     pub thread_mgr_flags: u32,
@@ -163,6 +165,10 @@ pub struct TsfState {
     pub(crate) prediction_poll_ticks: u16,
     pub(crate) prediction_context: Option<ITfContext>,
     pub ime_state: Option<ImeState>,
+    /// Last complete (`!schema_id.is_empty()`) shortcut snapshot; survives
+    /// `ime_state = None` so key callbacks and `PreserveKey` never need an RPC
+    /// or disk read to know active shortcuts.
+    pub known_shortcuts: Option<ImeState>,
     deployment_state: DeploymentState,
     pub(crate) deployment_hint: Option<String>,
     pub candidate_win: Option<crate::candidate_win::CandidateWindow>,
@@ -181,8 +187,10 @@ pub struct TsfState {
     pub(crate) voice_focus_cancelled_at: Option<Instant>,
     pub(crate) pending_voice_menu_start: Option<crate::voice_state::PendingVoiceMenuStart>,
     pub(crate) preserved_keys: crate::preserved_keys::PreservedKeyRegistry,
-    pub(crate) preserved_repeat: crate::preserved_keys::PreservedKeyRepeatGuard,
+    pub(crate) preserved_repeat: crate::preserved_keys::ChordRepeatGuard,
     pub(crate) preserved_keys_hkl: isize,
+    pub(crate) preserved_keys_sync_pending: bool,
+    preserved_keys_syncing: bool,
     applied_font_generation: u64,
     pub windows_dirty: bool,
     pub windows_hide_pending: bool,
@@ -222,7 +230,7 @@ pub struct TsfState {
     reload_stamp_changed: bool,
     deployment_loaded_checked_at: Option<Instant>,
     input_engine_enabled_checked_at: Option<Instant>,
-    input_engine_enabled: bool,
+    pub(crate) input_engine_enabled: bool,
     pub(crate) modifier_tap_press: Option<(u32, Instant)>,
     session_reset_pending: bool,
     focus_state_refresh_pending: bool,
@@ -360,6 +368,8 @@ impl TsfState {
             thread_mgr_sink_cookie: None,
             thread_focus_sink: None,
             thread_focus_sink_cookie: None,
+            lang_profile_sink: None,
+            lang_profile_sink_cookie: None,
             client_id: 0,
             activation_flags: 0,
             thread_mgr_flags: 0,
@@ -382,6 +392,7 @@ impl TsfState {
             prediction_poll_ticks: 0,
             prediction_context: None,
             ime_state: None,
+            known_shortcuts: None,
             deployment_state: DeploymentState::default(),
             deployment_hint: None,
             candidate_win: Some(crate::candidate_win::CandidateWindow::new()),
@@ -396,8 +407,10 @@ impl TsfState {
             voice_focus_cancelled_at: None,
             pending_voice_menu_start: None,
             preserved_keys: crate::preserved_keys::PreservedKeyRegistry::default(),
-            preserved_repeat: crate::preserved_keys::PreservedKeyRepeatGuard::default(),
+            preserved_repeat: crate::preserved_keys::ChordRepeatGuard::default(),
             preserved_keys_hkl: 0,
+            preserved_keys_sync_pending: false,
+            preserved_keys_syncing: false,
             applied_font_generation: 0,
             windows_dirty: false,
             windows_hide_pending: false,
@@ -517,6 +530,39 @@ impl TsfState {
         self.engine_install_sync_pending = true;
     }
 
+    pub(crate) fn remember_shortcuts(&mut self, ime: &ImeState) -> bool {
+        if ime.schema_id.is_empty() {
+            return false;
+        }
+        let changed = self.known_shortcuts.as_ref().is_none_or(|prev| {
+            prev.schema_shortcuts != ime.schema_shortcuts
+                || prev.ai_shortcuts != ime.ai_shortcuts
+                || prev.ai_bindings != ime.ai_bindings
+                || prev.voice_shortcut != ime.voice_shortcut
+        });
+        if changed {
+            self.known_shortcuts = Some(ImeState {
+                schema_id: ime.schema_id.clone(),
+                schema_shortcuts: ime.schema_shortcuts.clone(),
+                ai_shortcuts: ime.ai_shortcuts.clone(),
+                ai_bindings: ime.ai_bindings.clone(),
+                voice_shortcut: ime.voice_shortcut,
+                ..ImeState::empty()
+            });
+        }
+        changed
+    }
+
+    pub(crate) fn store_ime_state(&mut self, ime: ImeState) -> bool {
+        let changed = self.remember_shortcuts(&ime);
+        self.ime_state = Some(ime);
+        changed
+    }
+
+    pub(crate) fn shortcut_state(&self) -> Option<&ImeState> {
+        self.ime_state.as_ref().or(self.known_shortcuts.as_ref())
+    }
+
     fn finish_pending_engine_install(&mut self) -> bool {
         if !self.engine_install_sync_pending {
             return false;
@@ -531,7 +577,7 @@ impl TsfState {
                     self.english_mode = ime_state.is_english_mode();
                 }
             }
-            self.ime_state = Some(ime_state);
+            self.store_ime_state(ime_state);
             self.deployment_loaded();
             true
         } else {
@@ -609,10 +655,6 @@ impl TsfState {
             .as_ref()
             .is_some_and(|runtime| runtime.supports_voice());
         crate::voice_state::voice_shortcut_enabled(engine_supports, self.voice.is_unsupported())
-    }
-
-    pub(crate) fn has_pending_session_reset(&self) -> bool {
-        self.session_reset_pending
     }
 
     pub(crate) fn engine_ready(&self) -> bool {
@@ -850,13 +892,11 @@ pub(crate) fn voice_helper_beside_runtime_exists() -> bool {
     false
 }
 
-pub(crate) fn voice_client_refusal_reason(st: &TsfState) -> &'static str {
+pub(crate) fn voice_client_refusal_reason() -> &'static str {
     if !current_process_allows_voice() {
         "appcontainer"
     } else if !voice_helper_beside_runtime_exists() {
         "helper_missing"
-    } else if st.voice.is_unsupported() || st.runtime.as_ref().is_some_and(|r| !r.supports_voice()) {
-        "unsupported"
     } else {
         "unsupported"
     }
@@ -872,213 +912,223 @@ fn preserved_slot_guid(slot: usize) -> Option<GUID> {
     })
 }
 
-fn to_preserved_ai_action(
-    action: keytao_core::ai_shortcuts::AiShortcutAction,
-) -> crate::preserved_keys::PreservedAiAction {
-    use crate::preserved_keys::PreservedAiAction;
-    use keytao_core::ai_shortcuts::AiShortcutAction;
-    match action {
-        AiShortcutAction::Assistant => PreservedAiAction::Assistant,
-        AiShortcutAction::LiveTranslate => PreservedAiAction::LiveTranslate,
-        AiShortcutAction::LivePolish => PreservedAiAction::LivePolish,
+/// Single decision function for the set of `PreserveKey` registrations from
+/// `known_shortcuts` only (voice first, then AI, then switch/menu and
+/// empty-state schema shortcuts).
+fn decide_preserved_specs_for_state(
+    st: &TsfState,
+    hkl: HKL,
+    has_altgr: bool,
+) -> Vec<crate::preserved_keys::PreservedKeySpec> {
+    use crate::preserved_keys::{
+        PreservedSetConditions, ShortcutCandidate, decide_preserved_specs,
+    };
+
+    let conditions = PreservedSetConditions {
+        service_active: st.thread_mgr.is_some() && st.client_id != 0,
+        has_focused_context: st.input_context_source.is_some(),
+        keyboard_open: st.keyboard_open,
+        context_allowed: !st.input_context.is_sensitive()
+            && !st.input_context.uses_private_runtime(),
+        not_paused: st.input_engine_enabled,
+        engine_ready: st.engine_ready() && !st.reload_in_progress,
+        no_engine_error: st.engine_error.is_none(),
+        supports_voice: st.supports_voice(),
+    };
+    if !conditions.allows_any() {
+        return Vec::new();
     }
-}
-
-fn collect_preserved_candidates(st: &TsfState) -> Vec<crate::preserved_keys::ShortcutCandidate> {
-    use crate::preserved_keys::{PreservedShortcutKind, ShortcutCandidate};
-    use keytao_core::ai_shortcuts::{read_ai_shortcuts_for_platform, AiShortcutPlatform};
-
-    let mut out = Vec::new();
-    if !st.reload_in_progress {
-        if let Some(ime) = st.ime_state.as_ref() {
-            for s in &ime.schema_shortcuts {
-                out.push(ShortcutCandidate {
-                    keysym: s.key,
-                    modifiers: s.modifiers,
-                    kind: PreservedShortcutKind::Schema {
-                        keysym: s.key,
-                        rime_mods: s.modifiers,
-                    },
-                });
-            }
-            if !ime.ai_bindings.is_empty() {
-                for b in &ime.ai_bindings {
-                    out.push(ShortcutCandidate {
-                        keysym: b.shortcut.key,
-                        modifiers: b.shortcut.modifiers,
-                        kind: PreservedShortcutKind::Ai {
-                            action: Some(to_preserved_ai_action(b.action)),
-                            keysym: b.shortcut.key,
-                            rime_mods: b.shortcut.modifiers,
-                        },
-                    });
-                }
-            } else {
-                for s in &ime.ai_shortcuts {
-                    out.push(ShortcutCandidate {
-                        keysym: s.key,
-                        modifiers: s.modifiers,
-                        kind: PreservedShortcutKind::Ai {
-                            action: None,
-                            keysym: s.key,
-                            rime_mods: s.modifiers,
-                        },
-                    });
-                }
-            }
-            if st.supports_voice() {
-                if let Some(s) = ime.voice_shortcut {
-                    out.push(ShortcutCandidate {
-                        keysym: s.key,
-                        modifiers: s.modifiers,
-                        kind: PreservedShortcutKind::Voice {
-                            keysym: s.key,
-                            rime_mods: s.modifiers,
-                        },
-                    });
-                }
-            }
-            return out;
+    let Some(known) = st.known_shortcuts.as_ref() else {
+        return Vec::new();
+    };
+    let mut candidates = Vec::new();
+    if let Some(s) = known.voice_shortcut {
+        candidates.push(ShortcutCandidate {
+            keysym: s.key,
+            modifiers: s.modifiers,
+            is_voice: true,
+            allow_ctrl_alt_space: false,
+        });
+    }
+    if !known.ai_bindings.is_empty() {
+        for b in &known.ai_bindings {
+            candidates.push(ShortcutCandidate {
+                keysym: b.shortcut.key,
+                modifiers: b.shortcut.modifiers,
+                is_voice: false,
+                allow_ctrl_alt_space: false,
+            });
+        }
+    } else {
+        for s in &known.ai_shortcuts {
+            candidates.push(ShortcutCandidate {
+                keysym: s.key,
+                modifiers: s.modifiers,
+                is_voice: false,
+                allow_ctrl_alt_space: false,
+            });
         }
     }
-
-    // Before engine warmup returns `ImeState` (or while a settings reload is in
-    // progress), seed preserved keys from the persisted desktop shortcut
-    // settings so Alt shortcuts work on the very first key after activation,
-    // focus change, or settings save.
-    let Some(root) = default_user_data_dir() else {
-        return out;
-    };
-    let mut blocked = Vec::new();
-    if let Some(s) = keytao_core::english_mode::read_english_switch_key(&root).shortcut() {
-        blocked.push(s);
-        out.push(ShortcutCandidate {
+    // Switcher/menu shortcuts first, then other schema shortcuts valid for an empty state.
+    for s in known.schema_shortcuts.iter().filter(|s| s.is_switcher()) {
+        candidates.push(ShortcutCandidate {
             keysym: s.key,
             modifiers: s.modifiers,
-            kind: PreservedShortcutKind::Schema {
-                keysym: s.key,
-                rime_mods: s.modifiers,
-            },
+            is_voice: false,
+            allow_ctrl_alt_space: true,
         });
     }
-    if let keytao_core::switcher_model::SwitcherHotkey::Shortcut { shortcut, .. } =
-        keytao_core::switcher_model::read_switcher_hotkey(&root)
+    for s in known
+        .schema_shortcuts
+        .iter()
+        .filter(|s| !s.is_switcher() && s.applies(known))
     {
-        blocked.push(shortcut);
-        out.push(ShortcutCandidate {
-            keysym: shortcut.key,
-            modifiers: shortcut.modifiers,
-            kind: PreservedShortcutKind::Schema {
-                keysym: shortcut.key,
-                rime_mods: shortcut.modifiers,
-            },
-        });
-    }
-    let pre_warmup_voice = current_process_allows_voice()
-        && !st.voice.is_unsupported()
-        && !st.input_context.uses_private_runtime()
-        && voice_helper_beside_runtime_exists();
-    let effective = read_ai_shortcuts_for_platform(&root, AiShortcutPlatform::Windows)
-        .resolve_all_effective_with_voice(&blocked, pre_warmup_voice);
-    for (action, _, s) in effective.ai {
-        out.push(ShortcutCandidate {
+        candidates.push(ShortcutCandidate {
             keysym: s.key,
             modifiers: s.modifiers,
-            kind: PreservedShortcutKind::Ai {
-                action: Some(to_preserved_ai_action(action)),
-                keysym: s.key,
-                rime_mods: s.modifiers,
-            },
+            is_voice: false,
+            allow_ctrl_alt_space: true,
         });
     }
-    if let Some((_, s)) = effective.voice {
-        out.push(ShortcutCandidate {
-            keysym: s.key,
-            modifiers: s.modifiers,
-            kind: PreservedShortcutKind::Voice {
-                keysym: s.key,
-                rime_mods: s.modifiers,
-            },
-        });
-    }
-    out
+    decide_preserved_specs(conditions, &candidates, has_altgr, |ch| {
+        crate::key_map::vk_for_char_in_layout(ch, hkl)
+    })
 }
 
 pub(crate) fn sync_preserved_keys(shared_state: &SharedState) {
-    let hkl = unsafe { GetKeyboardLayout(0) };
-    let has_altgr = crate::key_map::layout_has_altgr(hkl);
-    let (thread_mgr, client_id, plan) = {
+    {
         let mut st = shared_state.borrow_mut();
         if st.thread_mgr.is_none() || st.client_id == 0 {
+            st.preserved_keys_sync_pending = false;
             return;
         }
-        let candidates = collect_preserved_candidates(&st);
-        let desired = crate::preserved_keys::build_preserved_specs_with_layout(
-            &candidates,
-            has_altgr,
-            |ch| crate::key_map::vk_for_char_in_layout(ch, hkl),
-        );
-        let plan = st.preserved_keys.plan_sync(&desired);
-        st.preserved_keys_hkl = hkl.0 as isize;
-        if plan.to_unpreserve.is_empty() && plan.to_preserve.is_empty() {
+        if st.ime_write_session_active
+            || st.caret_probe_session_in_progress
+            || st.voice_edit_session_active
+        {
+            st.preserved_keys_sync_pending = true;
+            st.windows_dirty = true;
             return;
         }
-        (st.thread_mgr.clone(), st.client_id, plan)
-    };
-    let Some(thread_mgr) = thread_mgr else {
-        return;
-    };
-    let Ok(km) = thread_mgr.cast::<ITfKeystrokeMgr>() else {
-        return;
-    };
-    for entry in &plan.to_unpreserve {
-        if let Some(guid) = preserved_slot_guid(entry.slot) {
-            let prekey = TF_PRESERVEDKEY {
-                uVKey: entry.spec.vk,
-                uModifiers: entry.spec.tf_mods,
-            };
-            unsafe {
-                let _ = km.UnpreserveKey(&guid, &prekey);
-            }
+        if st.preserved_keys_syncing {
+            st.preserved_keys_sync_pending = true;
+            return;
         }
+        st.preserved_keys_syncing = true;
+        st.preserved_keys_sync_pending = false;
     }
-    let desc: Vec<u16> = "KeyTao Shortcut".encode_utf16().collect();
-    let mut failed_slots = Vec::new();
-    for entry in &plan.to_preserve {
-        if let Some(guid) = preserved_slot_guid(entry.slot) {
-            let prekey = TF_PRESERVEDKEY {
-                uVKey: entry.spec.vk,
-                uModifiers: entry.spec.tf_mods,
-            };
-            let res = unsafe { km.PreserveKey(client_id, &guid, &prekey, &desc) };
-            if let Err(err) = res {
-                append_diagnostic(format!(
-                    "PreserveKey failed slot={} mods=0x{:02X}: {err}",
-                    entry.slot, entry.spec.tf_mods
-                ));
-                failed_slots.push(entry.slot);
-            }
-        }
-    }
-    if !failed_slots.is_empty() {
-        let mut st = shared_state.borrow_mut();
-        for slot in failed_slots {
-            st.preserved_keys.rollback_preserve(slot);
-        }
-    }
-    append_diagnostic(format!(
-        "sync_preserved_keys hkl=0x{:X} altgr={has_altgr} unpreserved={} preserved={} active={}",
-        hkl.0 as usize,
-        plan.to_unpreserve.len(),
-        plan.to_preserve.len(),
-        shared_state.borrow().preserved_keys.len(),
-    ));
-}
 
-pub(crate) fn sync_preserved_keys_if_layout_changed(shared_state: &SharedState) {
-    let hkl = unsafe { GetKeyboardLayout(0) }.0 as isize;
-    if shared_state.borrow().preserved_keys_hkl != hkl {
-        sync_preserved_keys(shared_state);
+    struct SyncGuard(SharedState);
+    impl Drop for SyncGuard {
+        fn drop(&mut self) {
+            self.0.borrow_mut().preserved_keys_syncing = false;
+        }
+    }
+    let _guard = SyncGuard(Rc::clone(shared_state));
+
+    loop {
+        let hkl = unsafe { GetKeyboardLayout(0) };
+        let has_altgr = crate::key_map::layout_has_altgr(hkl);
+        let (thread_mgr, client_id, plan) = {
+            let mut st = shared_state.borrow_mut();
+            if st.thread_mgr.is_none() || st.client_id == 0 {
+                st.preserved_keys_sync_pending = false;
+                return;
+            }
+            if st.ime_write_session_active
+                || st.caret_probe_session_in_progress
+                || st.voice_edit_session_active
+            {
+                st.preserved_keys_sync_pending = true;
+                st.windows_dirty = true;
+                return;
+            }
+            let _ = st.input_engine_enabled_cached();
+            let desired = decide_preserved_specs_for_state(&st, hkl, has_altgr);
+            let plan = st.preserved_keys.plan_sync(&desired, hkl.0 as isize);
+            st.preserved_keys_hkl = hkl.0 as isize;
+            if plan.to_unpreserve.is_empty() && plan.to_preserve.is_empty() {
+                if std::mem::take(&mut st.preserved_keys_sync_pending) {
+                    continue;
+                }
+                return;
+            }
+            (st.thread_mgr.clone(), st.client_id, plan)
+        };
+        let Some(thread_mgr) = thread_mgr else {
+            return;
+        };
+        let Ok(km) = thread_mgr.cast::<ITfKeystrokeMgr>() else {
+            return;
+        };
+        for entry in &plan.to_unpreserve {
+            if let Some(guid) = preserved_slot_guid(entry.slot) {
+                let prekey = TF_PRESERVEDKEY {
+                    uVKey: entry.spec.vk,
+                    uModifiers: entry.spec.tf_mods,
+                };
+                unsafe {
+                    let _ = km.UnpreserveKey(&guid, &prekey);
+                }
+            }
+        }
+        let desc: Vec<u16> = "KeyTao Shortcut".encode_utf16().collect();
+        let mut failed_slots = Vec::new();
+        let mut succeeded_preserves = Vec::new();
+        for entry in &plan.to_preserve {
+            if let Some(guid) = preserved_slot_guid(entry.slot) {
+                let prekey = TF_PRESERVEDKEY {
+                    uVKey: entry.spec.vk,
+                    uModifiers: entry.spec.tf_mods,
+                };
+                let res = unsafe { km.PreserveKey(client_id, &guid, &prekey, &desc) };
+                if let Err(err) = res {
+                    append_diagnostic(format!(
+                        "PreserveKey failed slot={} mods=0x{:02X}: {err}",
+                        entry.slot, entry.spec.tf_mods
+                    ));
+                    failed_slots.push(entry.slot);
+                } else {
+                    succeeded_preserves.push(*entry);
+                }
+            }
+        }
+        let (deactivated, rerun, active_count) = {
+            let mut st = shared_state.borrow_mut();
+            let deactivated = st.thread_mgr.is_none() || st.client_id == 0;
+            if !deactivated {
+                for slot in failed_slots {
+                    st.preserved_keys.rollback_preserve(slot);
+                }
+            }
+            let rerun = !deactivated && std::mem::take(&mut st.preserved_keys_sync_pending);
+            (deactivated, rerun, st.preserved_keys.len())
+        };
+        if deactivated {
+            // Deactivate ran while COM calls were in flight; clean up anything
+            // we just registered so no orphaned PreserveKey outlives the TIP.
+            for entry in &succeeded_preserves {
+                if let Some(guid) = preserved_slot_guid(entry.slot) {
+                    let prekey = TF_PRESERVEDKEY {
+                        uVKey: entry.spec.vk,
+                        uModifiers: entry.spec.tf_mods,
+                    };
+                    unsafe {
+                        let _ = km.UnpreserveKey(&guid, &prekey);
+                    }
+                }
+            }
+            return;
+        }
+        append_diagnostic(format!(
+            "sync_preserved_keys hkl=0x{:X} altgr={has_altgr} unpreserved={} preserved={} active={active_count}",
+            hkl.0 as usize,
+            plan.to_unpreserve.len(),
+            plan.to_preserve.len(),
+        ));
+        if !rerun {
+            return;
+        }
     }
 }
 
@@ -1087,8 +1137,12 @@ pub(crate) fn unpreserve_all_keys(shared_state: &SharedState, km: &ITfKeystrokeM
         let mut st = shared_state.borrow_mut();
         st.preserved_repeat.clear();
         st.preserved_keys_hkl = 0;
+        st.preserved_keys_sync_pending = false;
         st.preserved_keys.clear()
     };
+    let _ = with_detached_windows(shared_state, false, |win, _| {
+        win.disarm_chord_repeat_poll();
+    });
     for entry in entries {
         if let Some(guid) = preserved_slot_guid(entry.slot) {
             let prekey = TF_PRESERVEDKEY {
@@ -1100,6 +1154,41 @@ pub(crate) fn unpreserve_all_keys(shared_state: &SharedState, km: &ITfKeystrokeM
             }
         }
     }
+}
+
+pub(crate) fn mark_chord_handled(shared_state: &SharedState, generation: u64, vk: u32) {
+    shared_state
+        .borrow_mut()
+        .preserved_repeat
+        .mark_handled(generation, vk, Instant::now());
+    let weak = Rc::downgrade(shared_state);
+    let _ = with_detached_windows(shared_state, false, |win, _| {
+        win.arm_chord_repeat_poll(&weak);
+    });
+}
+
+pub(crate) fn clear_chord_repeat_on_key_up(shared_state: &SharedState, vk: u16) {
+    let stopped = {
+        let mut st = shared_state.borrow_mut();
+        let was_active = st.preserved_repeat.is_active();
+        let still_active = st.preserved_repeat.on_key_up(vk);
+        was_active && !still_active
+    };
+    if stopped {
+        let _ = with_detached_windows(shared_state, false, |win, _| {
+            win.disarm_chord_repeat_poll();
+        });
+    }
+}
+
+pub(crate) fn poll_chord_repeat(shared_state: &SharedState) -> bool {
+    let Ok(mut st) = shared_state.try_borrow_mut() else {
+        return true;
+    };
+    st.preserved_repeat
+        .on_poll_tick(Instant::now(), |vk| unsafe {
+            GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0
+        })
 }
 
 pub(crate) fn diagnostics_enabled() -> bool {
@@ -1265,6 +1354,7 @@ pub(crate) fn start_engine_warmup(shared_state: &SharedState) {
             msg = message,
         );
         shared_state.borrow_mut().finish_engine_build_error(message);
+        sync_preserved_keys(shared_state);
     }
 }
 
@@ -1349,6 +1439,7 @@ pub(crate) fn start_reload_if_needed(shared_state: &SharedState) -> bool {
             msg = message,
         );
         shared_state.borrow_mut().finish_reload(Err(message));
+        sync_preserved_keys(shared_state);
         return false;
     }
     true
@@ -1463,7 +1554,7 @@ fn refresh_pending_focus_state(shared_state: &SharedState) {
         st.ascii_mode = ime_state.ascii_mode;
         st.english_mode = english_mode;
         st.mode_synced = true;
-        st.ime_state = Some(ime_state);
+        st.store_ime_state(ime_state);
         if has_host_ascii {
             st.host_ascii_override_pending = false;
         }
@@ -1483,13 +1574,24 @@ pub(crate) fn apply_pending_session_reset(shared_state: &SharedState) -> bool {
     };
     let ime_state = session.and_then(|session| session.reset());
     let acknowledged = ime_state.is_some();
-    let mut state = shared_state.borrow_mut();
-    state.ime_state = ime_state;
-    // A busy pipe must not carry the previous context's preedit into the next key.
-    state.session_reset_pending |= !acknowledged;
-    drop(state);
+    let shortcuts_changed = {
+        let mut state = shared_state.borrow_mut();
+        let changed = match ime_state {
+            Some(ime) => state.store_ime_state(ime),
+            None => {
+                state.ime_state = None;
+                false
+            }
+        };
+        // A busy pipe must not carry the previous context's preedit into the next key.
+        state.session_reset_pending |= !acknowledged;
+        changed
+    };
     if acknowledged {
         append_diagnostic("session reset applied");
+        if shortcuts_changed {
+            sync_preserved_keys(shared_state);
+        }
     }
     acknowledged
 }
@@ -1522,6 +1624,8 @@ pub(crate) fn sync_input_policy(shared_state: &SharedState) {
     st.input_policy_applied = acknowledged.then_some(policy);
     if !policy.composing {
         st.ime_state = None;
+        drop(st);
+        sync_preserved_keys(shared_state);
     } else if let Some(ime_state) = ime_state {
         if st.host_ascii_override_pending {
             // `refresh_pending_focus_state` runs immediately after and will
@@ -1533,7 +1637,7 @@ pub(crate) fn sync_input_policy(shared_state: &SharedState) {
         }
         st.ascii_mode = ime_state.ascii_mode;
         st.english_mode = ime_state.is_english_mode();
-        st.ime_state = Some(ime_state);
+        st.store_ime_state(ime_state);
         let english_mode = st.english_mode;
         drop(st);
         update_language_bar_mode(shared_state, english_mode);
@@ -1696,6 +1800,7 @@ fn apply_input_context_state(
         let english_mode = shared_state.borrow().english_mode;
         update_language_bar_mode(shared_state, english_mode);
     }
+    sync_preserved_keys(shared_state);
     sensitive
 }
 
@@ -1955,7 +2060,7 @@ fn apply_external_conversion_mode(shared_state: &SharedState, ascii_mode: bool) 
             let mut st = shared_state.borrow_mut();
             st.ascii_mode = ime_state.ascii_mode;
             st.english_mode = english_mode;
-            st.ime_state = Some(ime_state);
+            st.store_ime_state(ime_state);
             st.host_ascii_override_pending = false;
             st.focus_state_refresh_pending = false;
             english_mode
@@ -2018,7 +2123,7 @@ fn apply_external_conversion_mode(shared_state: &SharedState, ascii_mode: bool) 
         st.ascii_mode = ime_state.ascii_mode;
         st.english_mode = english_mode;
         st.mode_synced = true;
-        st.ime_state = Some(ime_state);
+        st.store_ime_state(ime_state);
         st.focus_state_refresh_pending = false;
     }
     update_language_bar_mode(shared_state, english_mode);
@@ -2356,7 +2461,14 @@ pub(crate) fn set_english_mode_from_language_bar(shared_state: &SharedState, eng
         state.ascii_mode = ime_state.as_ref().is_some_and(|state| state.ascii_mode);
         state.english_mode = english_mode;
         state.mode_synced = true;
-        state.ime_state = ime_state;
+        match ime_state {
+            Some(ime) => {
+                state.store_ime_state(ime);
+            }
+            None => {
+                state.ime_state = None;
+            }
+        }
     }
     if session.is_none() {
         start_engine_warmup(shared_state);
@@ -2370,6 +2482,7 @@ pub(crate) fn set_english_mode_from_language_bar(shared_state: &SharedState, eng
         apply_open_close_change(shared_state);
     }
     update_language_bar_mode(shared_state, english_mode);
+    sync_preserved_keys(shared_state);
 }
 
 fn allow_candidate_window_for_state(
@@ -2712,7 +2825,7 @@ pub(crate) fn post_pending_ime_ui(shared_state: &SharedState) {
 }
 
 pub(crate) fn flush_pending_ime_ui(shared_state: &SharedState) {
-    let (hide_pending, rearm_pending) = {
+    let (hide_pending, rearm_pending, preserved_sync_pending) = {
         let mut st = shared_state.borrow_mut();
         // A failed PostMessage may reach this fallback from DoEditSession.
         // Keep the queued work until the document lock has been released;
@@ -2728,6 +2841,7 @@ pub(crate) fn flush_pending_ime_ui(shared_state: &SharedState) {
         (
             std::mem::take(&mut st.windows_hide_pending),
             std::mem::take(&mut st.caret_rearm_pending),
+            std::mem::take(&mut st.preserved_keys_sync_pending),
         )
     };
     if hide_pending {
@@ -2739,6 +2853,9 @@ pub(crate) fn flush_pending_ime_ui(shared_state: &SharedState) {
     crate::key_event_sink::flush_pending_window_update(shared_state);
     crate::voice_win::on_composition_state_changed(shared_state);
     crate::voice_win::sync_voice_window_if_dirty(shared_state);
+    if preserved_sync_pending {
+        sync_preserved_keys(shared_state);
+    }
     if rearm_pending && !hide_pending {
         rearm_caret_reprobe(shared_state);
     }
@@ -2790,10 +2907,12 @@ pub(crate) fn reset_input_for_focus_change(shared_state: &SharedState) {
         let mut st = shared_state.borrow_mut();
         st.prediction_poll_ticks = 0;
         st.prediction_context = None;
+        st.preserved_repeat.clear();
         (st.panel_anchor.take(), st.client_id)
     };
     let _ = with_detached_windows(shared_state, false, |win, _| {
         win.disarm_prediction_poll();
+        win.disarm_chord_repeat_poll();
     });
     let active_composition = take_active_composition(shared_state);
     if let Some(anchor) = anchor {

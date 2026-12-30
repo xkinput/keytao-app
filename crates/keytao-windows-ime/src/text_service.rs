@@ -226,12 +226,27 @@ fn activate_service(
             }
         };
 
+    let lang_profile_sink: ITfActiveLanguageProfileNotifySink = ActiveLanguageProfileNotifySink {
+        state: std::rc::Rc::downgrade(state),
+        _dll_guard: DllActivityGuard::new(),
+    }
+    .into();
+    let lang_profile_sink_cookie = unsafe {
+        source
+            .AdviseSink(&ITfActiveLanguageProfileNotifySink::IID, &lang_profile_sink)
+            .ok()
+    };
+
     let mut st = state.borrow_mut();
     st.key_sink = Some(key_sink_iface);
     st.thread_mgr_sink = Some(thread_sink_iface);
     st.thread_mgr_sink_cookie = Some(thread_sink_cookie);
     st.thread_focus_sink = Some(thread_focus_sink_iface);
     st.thread_focus_sink_cookie = Some(thread_focus_sink_cookie);
+    if let Some(cookie) = lang_profile_sink_cookie {
+        st.lang_profile_sink = Some(lang_profile_sink);
+        st.lang_profile_sink_cookie = Some(cookie);
+    }
     // Sinks can reenter during activation; register UI only after activation
     // has installed every required sink successfully.
     st.language_bar_enabled = true;
@@ -349,13 +364,21 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             terminate_input_now(&self.state);
             clear_compartment_sinks(&self.state);
             clear_context_compartment_sinks(&self.state);
-            let (thread_mgr, client_id, thread_sink_cookie, thread_focus_sink_cookie, language_bar) = {
+            let (
+                thread_mgr,
+                client_id,
+                thread_sink_cookie,
+                thread_focus_sink_cookie,
+                lang_profile_sink_cookie,
+                language_bar,
+            ) = {
                 let mut st = self.state.borrow_mut();
                 (
                     st.thread_mgr.clone(),
                     st.client_id,
                     st.thread_mgr_sink_cookie,
                     st.thread_focus_sink_cookie,
+                    st.lang_profile_sink_cookie,
                     st.language_bar.take(),
                 )
             };
@@ -371,15 +394,15 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
                         let _ = km.UnadviseKeyEventSink(client_id);
                     }
                 }
-                if let Some(cookie) = thread_sink_cookie {
-                    if let Ok(source) = thread_mgr.cast::<ITfSource>() {
-                        unsafe {
-                            let _ = source.UnadviseSink(cookie);
-                        }
-                    }
-                }
-                if let Some(cookie) = thread_focus_sink_cookie {
-                    if let Ok(source) = thread_mgr.cast::<ITfSource>() {
+                if let Ok(source) = thread_mgr.cast::<ITfSource>() {
+                    for cookie in [
+                        thread_sink_cookie,
+                        thread_focus_sink_cookie,
+                        lang_profile_sink_cookie,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
                         unsafe {
                             let _ = source.UnadviseSink(cookie);
                         }
@@ -398,6 +421,9 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             st.thread_mgr_sink_cookie = None;
             st.thread_focus_sink = None;
             st.thread_focus_sink_cookie = None;
+            st.lang_profile_sink = None;
+            st.lang_profile_sink_cookie = None;
+            st.preserved_keys_sync_pending = false;
             st.language_bar = None;
             st.thread_mgr = None;
             st.ime_state = None;
@@ -629,6 +655,28 @@ impl ITfThreadFocusSink_Impl for ThreadFocusSink_Impl {
                 terminate_input_now(&state);
             }
             append_diagnostic("ThreadFocusSink OnKillThreadFocus");
+            Ok(())
+        })
+    }
+}
+
+#[implement(ITfActiveLanguageProfileNotifySink)]
+struct ActiveLanguageProfileNotifySink {
+    state: WeakState,
+    _dll_guard: DllActivityGuard,
+}
+
+impl ITfActiveLanguageProfileNotifySink_Impl for ActiveLanguageProfileNotifySink_Impl {
+    fn OnActivated(
+        &self,
+        _clsid: *const GUID,
+        _guidprofile: *const GUID,
+        _factivated: BOOL,
+    ) -> Result<()> {
+        guard(|| {
+            if let Some(state) = self.state.upgrade() {
+                crate::state::sync_preserved_keys(&state);
+            }
             Ok(())
         })
     }

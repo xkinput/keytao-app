@@ -1,7 +1,10 @@
-//! Pure TSF `PreserveKey` slot planner, AltGr layout probe decision, and
-//! repeat-suppression guard. Compiled on Windows and tested directly on macOS.
+//! Pure TSF `PreserveKey` set selection, slot diffing, `VkKeyScanExW` AltGr
+//! detection, and key-release repeat guard. Compiled on Windows and tested
+//! directly on macOS.
 
 #![allow(dead_code)]
+
+use std::time::{Duration, Instant};
 
 pub const MAX_PRESERVED_SLOTS: usize = 32;
 
@@ -17,6 +20,9 @@ pub const MOD_LOCK: u32 = 1 << 1;
 pub const MOD_CONTROL: u32 = 1 << 2;
 pub const MOD_ALT: u32 = 1 << 3;
 pub const MOD_SUPER: u32 = 1 << 26;
+
+/// Release-poll interval while a carried-out chord key is still held down.
+pub const CHORD_REPEAT_POLL_INTERVAL_MS: u32 = 15;
 
 // Win32 virtual keys used by the pure planner and repeat guard.
 const VK_BACK: u32 = 0x08;
@@ -49,52 +55,45 @@ const SLOT_GUID_D2: u16 = 0x1A2B;
 const SLOT_GUID_D3: u16 = 0x4C3D;
 const SLOT_GUID_D4_PREFIX: [u8; 7] = [0x9E, 0x8F, 0x0A, 0x1B, 0x2C, 0x3D, 0x4E];
 
-/// Virtual keys probed with Ctrl+Alt to decide whether a keyboard layout has AltGr.
-pub const ALTGR_PROBE_VKS: &[u16] = &[
-    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, // 0..=9
-    0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, // A..=J
-    0x4B, 0x4C, 0x4D, 0x4E, 0x4F, 0x50, 0x51, 0x52, 0x53, 0x54, // K..=T
-    0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, // U..=Z
-    0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, // OEM_1..OEM_3
-    0xDB, 0xDC, 0xDD, 0xDE, 0xDF, 0xE2, // OEM_4..OEM_8, OEM_102
-];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PreservedAiAction {
-    Assistant,
-    LiveTranslate,
-    LivePolish,
+/// Conditions that must all hold before any shortcut is registered with `PreserveKey`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreservedSetConditions {
+    pub service_active: bool,
+    pub has_focused_context: bool,
+    pub keyboard_open: bool,
+    pub context_allowed: bool,
+    pub not_paused: bool,
+    pub engine_ready: bool,
+    pub no_engine_error: bool,
+    pub supports_voice: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PreservedShortcutKind {
-    Schema {
-        keysym: u32,
-        rime_mods: u32,
-    },
-    Ai {
-        action: Option<PreservedAiAction>,
-        keysym: u32,
-        rime_mods: u32,
-    },
-    Voice {
-        keysym: u32,
-        rime_mods: u32,
-    },
+impl PreservedSetConditions {
+    pub fn allows_any(self) -> bool {
+        self.service_active
+            && self.has_focused_context
+            && self.keyboard_open
+            && self.context_allowed
+            && self.not_paused
+            && self.engine_ready
+            && self.no_engine_error
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ShortcutCandidate {
     pub keysym: u32,
     pub modifiers: u32,
-    pub kind: PreservedShortcutKind,
+    pub is_voice: bool,
+    pub allow_ctrl_alt_space: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PreservedKeySpec {
     pub vk: u32,
     pub tf_mods: u32,
-    pub kind: PreservedShortcutKind,
+    pub keysym: u32,
+    pub rime_mods: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,21 +108,22 @@ pub struct PreserveSyncPlan {
     pub to_preserve: Vec<PreservedSlotEntry>,
 }
 
-/// True when a `ToUnicodeEx` probe with Ctrl+Alt produced a dead key or a
-/// printable (non-control) UTF-16 code unit, meaning the layout uses AltGr.
-pub fn is_altgr_output(count: i32, utf16_units: &[u16]) -> bool {
-    if count < 0 {
-        return true;
+/// True when a `VkKeyScanExW` return value needs Ctrl+Alt (AltGr):
+/// mapped (`scan != -1`) and high byte has both Ctrl (bit 1 = 2) and Alt (bit 2 = 4).
+pub fn vk_scan_needs_ctrl_alt(scan: i16) -> bool {
+    if scan == -1 {
+        return false;
     }
-    let len = (count as usize).min(utf16_units.len());
-    utf16_units[..len]
-        .iter()
-        .any(|&unit| unit >= 0x20 && unit != 0x7F)
+    let shift_state = ((scan as u16) >> 8) & 0xFF;
+    shift_state & (2 | 4) == (2 | 4)
 }
 
-/// Decide whether the active keyboard layout has AltGr by probing keys with Ctrl+Alt.
-pub fn layout_has_altgr_with_probe<F: FnMut(u16) -> bool>(mut produces_altgr_char: F) -> bool {
-    ALTGR_PROBE_VKS.iter().copied().any(|vk| produces_altgr_char(vk))
+/// Decide whether a keyboard layout has AltGr by checking whether any character
+/// in `U+0021..=U+05FF` or `€` (`U+20AC`) requires Ctrl+Alt via `VkKeyScanExW`.
+pub fn layout_has_altgr_with_vk_scan<F: FnMut(u16) -> i16>(mut scan_char: F) -> bool {
+    (0x0021u16..=0x05FFu16)
+        .chain(std::iter::once(0x20ACu16))
+        .any(|ch| vk_scan_needs_ctrl_alt(scan_char(ch)))
 }
 
 /// On layouts with AltGr, Ctrl+RightAlt (or Ctrl+Alt without Left Alt) is AltGr.
@@ -140,6 +140,7 @@ pub fn is_altgr_chord_for_layout(
 }
 
 /// Small per-HKL cache for the AltGr probe result.
+/// `HKL == 0` counts as "has AltGr" and is never stored.
 #[derive(Default, Debug)]
 pub struct HklAltGrCache {
     entries: Vec<(isize, bool)>,
@@ -149,6 +150,9 @@ impl HklAltGrCache {
     const MAX_ENTRIES: usize = 32;
 
     pub fn get_or_probe<F: FnOnce() -> bool>(&mut self, hkl: isize, probe: F) -> bool {
+        if hkl == 0 {
+            return true;
+        }
         if let Some(&(_, has_altgr)) = self.entries.iter().find(|&&(k, _)| k == hkl) {
             return has_altgr;
         }
@@ -158,6 +162,10 @@ impl HklAltGrCache {
         }
         self.entries.push((hkl, has_altgr));
         has_altgr
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
     }
 }
 
@@ -172,7 +180,11 @@ pub fn slot_guid_parts(slot: usize) -> Option<(u32, u16, u16, [u8; 8])> {
 }
 
 pub fn slot_from_guid_parts(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> Option<usize> {
-    if d1 != SLOT_GUID_D1 || d2 != SLOT_GUID_D2 || d3 != SLOT_GUID_D3 || d4[..7] != SLOT_GUID_D4_PREFIX {
+    if d1 != SLOT_GUID_D1
+        || d2 != SLOT_GUID_D2
+        || d3 != SLOT_GUID_D3
+        || d4[..7] != SLOT_GUID_D4_PREFIX
+    {
         return None;
     }
     let slot = d4[7] as usize;
@@ -232,47 +244,51 @@ pub fn keysym_to_vk_with_layout<F: Fn(char) -> Option<u32>>(
     }
 }
 
-fn is_reserved_alt_chord(vk: u32, mods: u32, is_schema: bool) -> bool {
+/// System-reserved chords shared between `PreserveKey` registration and the TSF
+/// key callbacks. Bare `Alt+Space` opens the window menu; `Ctrl+Alt+Space` is
+/// allowed only for schema/switch shortcuts (`allow_ctrl_alt_space == true`).
+pub fn is_reserved_shortcut_chord(vk: u32, mods: u32, allow_ctrl_alt_space: bool) -> bool {
     if mods & MOD_SUPER != 0 {
         return true;
     }
     let chord = mods & !MOD_LOCK;
-    if matches!(vk, VK_F4 | VK_TAB | VK_ESCAPE) {
+    let alt = mods & MOD_ALT != 0;
+    if (chord == MOD_CONTROL && vk == VK_SPACE)
+        || (chord == (MOD_CONTROL | MOD_SHIFT) && vk == VK_ESCAPE)
+        || (chord == (MOD_CONTROL | MOD_ALT) && vk == VK_DELETE)
+        || (alt && matches!(vk, VK_F4 | VK_TAB | VK_ESCAPE))
+    {
         return true;
     }
-    if chord == (MOD_CONTROL | MOD_ALT) && vk == VK_DELETE {
-        return true;
-    }
-    if vk == VK_SPACE {
-        // Bare Alt+Space opens the window system menu. AI/voice never bind Space with Alt,
-        // while schema/mode shortcuts such as Ctrl+Alt+Space are allowed.
-        return !is_schema || chord == MOD_ALT;
+    if alt && vk == VK_SPACE {
+        return !allow_ctrl_alt_space || chord == MOD_ALT;
     }
     false
 }
 
-pub fn build_preserved_specs(
-    candidates: &[ShortcutCandidate],
-    layout_has_altgr: bool,
-) -> Vec<PreservedKeySpec> {
-    build_preserved_specs_with_layout(candidates, layout_has_altgr, |_| None)
-}
-
-pub fn build_preserved_specs_with_layout<F: Fn(char) -> Option<u32>>(
+/// Single decision function for the set of `PreserveKey` registrations.
+/// `candidates` must be ordered by priority: voice first, then AI, then switch/menu/schema.
+pub fn decide_preserved_specs<F: Fn(char) -> Option<u32>>(
+    conditions: PreservedSetConditions,
     candidates: &[ShortcutCandidate],
     layout_has_altgr: bool,
     lookup_char_vk: F,
 ) -> Vec<PreservedKeySpec> {
+    if !conditions.allows_any() {
+        return Vec::new();
+    }
     let mut specs: Vec<PreservedKeySpec> = Vec::new();
     for candidate in candidates {
+        if candidate.is_voice && !conditions.supports_voice {
+            continue;
+        }
         if candidate.modifiers & MOD_ALT == 0 || candidate.modifiers & MOD_SUPER != 0 {
             continue;
         }
         let Some(vk) = keysym_to_vk_with_layout(candidate.keysym, &lookup_char_vk) else {
             continue;
         };
-        let is_schema = matches!(candidate.kind, PreservedShortcutKind::Schema { .. });
-        if is_reserved_alt_chord(vk, candidate.modifiers, is_schema) {
+        if is_reserved_shortcut_chord(vk, candidate.modifiers, candidate.allow_ctrl_alt_space) {
             continue;
         }
         let mut base_tf = 0u32;
@@ -299,7 +315,8 @@ pub fn build_preserved_specs_with_layout<F: Fn(char) -> Option<u32>>(
             specs.push(PreservedKeySpec {
                 vk,
                 tf_mods,
-                kind: candidate.kind,
+                keysym: candidate.keysym,
+                rime_mods: candidate.modifiers,
             });
         }
     }
@@ -309,15 +326,28 @@ pub fn build_preserved_specs_with_layout<F: Fn(char) -> Option<u32>>(
 #[derive(Default, Debug)]
 pub struct PreservedKeyRegistry {
     slots: [Option<PreservedKeySpec>; MAX_PRESERVED_SLOTS],
+    last_desired_keys: Vec<(u32, u32)>,
+    last_hkl: isize,
+    refused: Vec<(u32, u32)>,
 }
 
 impl PreservedKeyRegistry {
-    /// Diff `desired` against the currently registered slots.
-    /// Returns an empty plan (zero COM calls) when the registered `(vk, tf_mods)` set is unchanged.
-    pub fn plan_sync(&mut self, desired: &[PreservedKeySpec]) -> PreserveSyncPlan {
+    /// Diff `desired` against the currently registered slots for `hkl`.
+    /// Returns an empty plan (zero COM calls) when unchanged; refused keys are
+    /// not retried until the desired set or `hkl` changes.
+    pub fn plan_sync(&mut self, desired: &[PreservedKeySpec], hkl: isize) -> PreserveSyncPlan {
+        let mut desired_keys: Vec<(u32, u32)> = desired.iter().map(|s| (s.vk, s.tf_mods)).collect();
+        desired_keys.sort_unstable();
+        desired_keys.dedup();
+        if desired_keys != self.last_desired_keys || hkl != self.last_hkl {
+            self.refused.clear();
+            self.last_desired_keys = desired_keys;
+            self.last_hkl = hkl;
+        }
+
         let mut plan = PreserveSyncPlan::default();
 
-        // 1. Unpreserve slots no longer in `desired`; update `kind` in place when key stays.
+        // 1. Unpreserve slots no longer in `desired`; update metadata in place when key stays.
         for (slot, entry) in self.slots.iter_mut().enumerate() {
             let Some(current) = *entry else {
                 continue;
@@ -336,14 +366,16 @@ impl PreservedKeyRegistry {
             }
         }
 
-        // 2. Preserve newly added specs into free slots.
+        // 2. Preserve newly added specs into free slots (skipping refused keys).
         for &spec in desired {
-            let already_registered = self
-                .slots
-                .iter()
-                .flatten()
-                .any(|s| s.vk == spec.vk && s.tf_mods == spec.tf_mods);
-            if already_registered {
+            let key = (spec.vk, spec.tf_mods);
+            if self.refused.contains(&key)
+                || self
+                    .slots
+                    .iter()
+                    .flatten()
+                    .any(|s| s.vk == spec.vk && s.tf_mods == spec.tf_mods)
+            {
                 continue;
             }
             let Some(slot) = self.slots.iter().position(Option::is_none) else {
@@ -356,13 +388,20 @@ impl PreservedKeyRegistry {
         plan
     }
 
+    /// Undo a failed `PreserveKey` call and suppress retries until the desired set or HKL changes.
     pub fn rollback_preserve(&mut self, slot: usize) {
-        if let Some(entry) = self.slots.get_mut(slot) {
-            *entry = None;
+        if let Some(spec) = self.slots.get_mut(slot).and_then(Option::take) {
+            let key = (spec.vk, spec.tf_mods);
+            if !self.refused.contains(&key) {
+                self.refused.push(key);
+            }
         }
     }
 
     pub fn clear(&mut self) -> Vec<PreservedSlotEntry> {
+        self.refused.clear();
+        self.last_desired_keys.clear();
+        self.last_hkl = 0;
         let mut removed = Vec::new();
         for (slot, entry) in self.slots.iter_mut().enumerate() {
             if let Some(spec) = entry.take() {
@@ -381,78 +420,81 @@ impl PreservedKeyRegistry {
     }
 }
 
-/// Maximum gap between consecutive auto-repeat events while a key is held down.
-/// If no repeat arrives within this window and all key-up notifications were
-/// missed, the next press is treated as a fresh tap rather than a repeat.
-pub const PRESERVED_REPEAT_STALE_MS: u64 = 1200;
-
-/// Suppresses auto-repeat and sink/preserved double-delivery for a chord while
-/// its key is held down. Both `OnPreservedKey` and `OnKeyDown` mark the same
-/// latch so whichever path runs first claims the press and the other skips it.
-#[derive(Default, Debug)]
-pub struct PreservedKeyRepeatGuard {
-    held: Option<(u64, u32, std::time::Instant)>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeldChord {
+    generation: u64,
+    vk: u32,
+    next_poll_at: Instant,
 }
 
-impl PreservedKeyRepeatGuard {
-    pub fn check_and_refresh_repeat(
-        &mut self,
-        generation: u64,
-        vk: u32,
-        now: std::time::Instant,
-    ) -> bool {
-        let Some((gen, held_vk, last_seen)) = self.held else {
+/// Pure repeat and double-delivery guard for carried-out chords (both
+/// `OnPreservedKey` and `OnKeyDown`, covering voice, AI, and schema shortcuts).
+/// A press ends when the key is released: key-up clears it immediately and a
+/// short release timer (~15 ms) polls physical key state until up.
+#[derive(Default, Debug)]
+pub struct ChordRepeatGuard {
+    held: Option<HeldChord>,
+}
+
+impl ChordRepeatGuard {
+    pub fn is_swallowed(&mut self, generation: u64, vk: u32) -> bool {
+        let Some(held) = self.held else {
             return false;
         };
-        if gen == generation
-            && held_vk == vk
-            && now.saturating_duration_since(last_seen)
-                <= std::time::Duration::from_millis(PRESERVED_REPEAT_STALE_MS)
-        {
-            self.held = Some((gen, held_vk, now));
-            true
-        } else {
-            if gen == generation && held_vk == vk {
-                self.held = None;
-            }
-            false
+        if held.generation != generation {
+            self.held = None;
+            return false;
         }
+        held.vk == vk
     }
 
-    pub fn is_held_vk(&self, generation: u64, vk: u32, now: std::time::Instant) -> bool {
-        self.held.is_some_and(|(gen, held_vk, last_seen)| {
-            gen == generation
-                && held_vk == vk
-                && now.saturating_duration_since(last_seen)
-                    <= std::time::Duration::from_millis(PRESERVED_REPEAT_STALE_MS)
-        })
+    pub fn mark_handled(&mut self, generation: u64, vk: u32, now: Instant) {
+        self.held = Some(HeldChord {
+            generation,
+            vk,
+            next_poll_at: now + Duration::from_millis(u64::from(CHORD_REPEAT_POLL_INTERVAL_MS)),
+        });
     }
 
-    pub fn mark_handled(&mut self, generation: u64, vk: u32, now: std::time::Instant) {
-        self.held = Some((generation, vk, now));
-    }
-
-    pub fn on_key_up(&mut self, vk: u16) {
-        let Some((_, held_vk, _)) = self.held else {
-            return;
+    /// Returns `true` if a key is still remembered (timer stays armed),
+    /// `false` when forgotten (stop timer).
+    pub fn on_key_up(&mut self, vk: u16) -> bool {
+        let Some(held) = self.held else {
+            return false;
         };
-        if u32::from(vk) == held_vk
+        if u32::from(vk) == held.vk
             || matches!(
                 vk,
                 VK_MENU | VK_LMENU | VK_RMENU | VK_CONTROL | VK_LCONTROL | VK_RCONTROL
             )
         {
             self.held = None;
+            false
+        } else {
+            true
         }
     }
 
-    pub fn poll_key_state<F: FnOnce(u32) -> bool>(&mut self, is_down: F) {
-        let Some((_, held_vk, _)) = self.held else {
-            return;
+    /// Polls key-down state on timer tick. Returns `true` while still held
+    /// (keep timer running), `false` once released (stop timer).
+    pub fn on_poll_tick<F: FnOnce(u32) -> bool>(&mut self, now: Instant, is_down: F) -> bool {
+        let Some(held) = self.held.as_mut() else {
+            return false;
         };
-        if !is_down(held_vk) {
+        if !is_down(held.vk) {
             self.held = None;
+            return false;
         }
+        held.next_poll_at = now + Duration::from_millis(u64::from(CHORD_REPEAT_POLL_INTERVAL_MS));
+        true
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.held.is_some()
+    }
+
+    pub fn next_poll_at(&self) -> Option<Instant> {
+        self.held.map(|h| h.next_poll_at)
     }
 
     pub fn clear(&mut self) {

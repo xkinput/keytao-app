@@ -1202,3 +1202,81 @@ fn late_prediction_after_app_key_is_not_shown_and_plain_english_sends_zero_messa
     .join()
     .unwrap();
 }
+
+#[test]
+fn chords_match_known_shortcuts_when_ime_state_is_none_for_empty_composition() {
+    use keytao_core::ai_shortcuts::{AiShortcutPlatform, AiShortcuts};
+    use keytao_core::SchemaShortcut;
+
+    std::thread::spawn(|| {
+        let _altgr_guard = crate::key_map::set_test_layout_has_altgr(Some(true));
+        let keyboard = KeyboardStateGuard::save();
+        let calls = Calls::default();
+        let context: ITfContext = SpyContext {
+            calls: calls.clone(),
+            allow_input: true,
+        }
+        .into();
+
+        // Populate `known_shortcuts` from a complete state (with preedit/candidates
+        // and a composing-only schema shortcut), then clear `ime_state = None`.
+        let mut complete = composition(false);
+        AiShortcuts::for_platform(AiShortcutPlatform::Windows).apply_to_state(&mut complete, &[]);
+        complete.schema_shortcuts = keytao_core::switcher_model::default_hotkeys();
+        let composing_only = serde_yaml::from_str::<SchemaShortcut>(
+            "key: 107\nmodifiers: 12\ncondition: Composing\n",
+        )
+        .expect("deserialize composing-only shortcut");
+        complete.schema_shortcuts.push(composing_only);
+
+        let state = new_shared_state();
+        {
+            let mut st = state.borrow_mut();
+            st.client_id = 1;
+            st.input_context = ContextInputState::unrestricted();
+            st.adopt_input_context(&context);
+            assert!(st.store_ime_state(complete));
+            // Simulate focus reset / cleared ime_state: known_shortcuts must survive.
+            st.ime_state = None;
+            assert!(st.known_shortcuts.is_some());
+        }
+        let sink: ITfKeyEventSink =
+            KeyEventSink::new(Rc::downgrade(&state), DllActivityGuard::new()).into();
+
+        // AI shortcut (Ctrl+Alt+A) matches from known_shortcuts even when ime_state is None.
+        let ctrl_alt = RIME_MOD_CONTROL | RIME_MOD_ALT;
+        keyboard.set(VK_A, ctrl_alt);
+        let eaten_ai = unsafe { sink.OnTestKeyDown(&context, WPARAM(VK_A.0.into()), LPARAM(0)) }
+            .unwrap()
+            .as_bool();
+        assert!(
+            eaten_ai,
+            "AI shortcut must match known_shortcuts when ime_state is None"
+        );
+
+        // Switcher shortcut (F4) matches from known_shortcuts when ime_state is None.
+        keyboard.set(VK_F4, 0);
+        let eaten_switcher =
+            unsafe { sink.OnTestKeyDown(&context, WPARAM(VK_F4.0.into()), LPARAM(0)) }
+                .unwrap()
+                .as_bool();
+        assert!(
+            eaten_switcher,
+            "switcher shortcut must match known_shortcuts when ime_state is None"
+        );
+
+        // Composing-only shortcut (Ctrl+Alt+K) must NOT match when ime_state is None
+        // (conditions are evaluated for an empty composition).
+        keyboard.set(VK_K, ctrl_alt);
+        let eaten_composing =
+            unsafe { sink.OnTestKeyDown(&context, WPARAM(VK_K.0.into()), LPARAM(0)) }
+                .unwrap()
+                .as_bool();
+        assert!(
+            !eaten_composing,
+            "composing-only shortcut must not match known_shortcuts when ime_state is None"
+        );
+    })
+    .join()
+    .unwrap();
+}
