@@ -1740,7 +1740,7 @@ dependencies = [
 
 [[package]]
 name = "keytao-app-core"
-version = "4.0.0-alpha.3"
+version = "4.0.0-alpha.4"
 dependencies = [
  "brotli-decompressor",
  "crc32fast",
@@ -1814,7 +1814,7 @@ dependencies = [
 
 [[package]]
 name = "keytao-linux-ime"
-version = "4.0.0-alpha.3"
+version = "4.0.0-alpha.4"
 dependencies = [
  "dirs",
  "freetype-rs",
@@ -1841,7 +1841,7 @@ dependencies = [
 
 [[package]]
 name = "keytao-schema-logo"
-version = "4.0.0-alpha.3"
+version = "4.0.0-alpha.4"
 dependencies = [
  "image",
  "resvg",
@@ -1852,14 +1852,14 @@ dependencies = [
 
 [[package]]
 name = "keytao-setup-helper"
-version = "4.0.0-alpha.3"
+version = "4.0.0-alpha.4"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "keytao-speech"
-version = "4.0.0-alpha.3"
+version = "4.0.0-alpha.4"
 dependencies = [
  "cc",
  "jni",
@@ -1894,7 +1894,7 @@ dependencies = [
 
 [[package]]
 name = "keytao-voice"
-version = "4.0.0-alpha.3"
+version = "4.0.0-alpha.4"
 dependencies = [
  "libc",
  "serde",
@@ -1904,7 +1904,7 @@ dependencies = [
 
 [[package]]
 name = "keytao-voice-helper"
-version = "4.0.0-alpha.3"
+version = "4.0.0-alpha.4"
 dependencies = [
  "keytao-speech",
  "keytao-voice",
@@ -1914,7 +1914,7 @@ dependencies = [
 
 [[package]]
 name = "keytao-windows-ime"
-version = "4.0.0-alpha.3"
+version = "4.0.0-alpha.4"
 dependencies = [
  "ab_glyph_rasterizer",
  "embed-resource",
@@ -1936,7 +1936,7 @@ dependencies = [
 
 [[package]]
 name = "keytao-windows-ime-server"
-version = "4.0.0-alpha.3"
+version = "4.0.0-alpha.4"
 dependencies = [
  "keytao-app-core",
  "keytao-core",
