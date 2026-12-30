@@ -1323,6 +1323,8 @@ class AppController extends ChangeNotifier {
   bool mobileToolbarBusy = false;
   bool checkingAppUpdate = false;
   bool _checkingAppUpdateInFlight = false;
+  bool _appUpdateCheckInteractive = false;
+  Future<AppUpdateDto?>? _appUpdateCheckFuture;
   String? appUpdateError;
   bool appUpdateBusy = false;
   InstallProgressDto? appUpdateProgress;
@@ -5232,12 +5234,17 @@ class AppController extends ChangeNotifier {
     });
   }
 
-  Future<AppUpdateDto?> _checkAppUpdate({bool silent = false}) async {
-    if (_disposed ||
-        _checkingAppUpdateInFlight ||
-        checkingAppUpdate ||
-        appUpdateBusy) {
-      return null;
+  Future<AppUpdateDto?> _checkAppUpdate({bool silent = false}) {
+    if (_disposed || checkingAppUpdate || appUpdateBusy) {
+      return Future.value(null);
+    }
+    if (_checkingAppUpdateInFlight) {
+      if (silent || _appUpdateCheckFuture == null) return Future.value(null);
+      _appUpdateCheckInteractive = true;
+      checkingAppUpdate = true;
+      appUpdateError = null;
+      _changed();
+      return _appUpdateCheckFuture!;
     }
     _appUpdateRetryTimer?.cancel();
     _appUpdateRetryTimer = null;
@@ -5245,45 +5252,58 @@ class AppController extends ChangeNotifier {
     final previousUpdate = appUpdate;
     final previousActionError = appUpdateActionError;
     _checkingAppUpdateInFlight = true;
+    _appUpdateCheckInteractive = !silent;
     if (!silent) {
       checkingAppUpdate = true;
       appUpdateError = null;
       _changed();
     }
-    try {
-      final update = await core.checkAppUpdate();
-      if (isAndroid && update.hasUpdate) {
-        try {
-          _androidAppUpdateSource = await android.appUpdateSource();
-        } on PlatformException {
-          _androidAppUpdateSource = 'link';
-        } on MissingPluginException {
-          _androidAppUpdateSource = 'link';
+    final future = () async {
+      try {
+        final update = await core.checkAppUpdate();
+        if (isAndroid && update.hasUpdate) {
+          try {
+            _androidAppUpdateSource = await android.appUpdateSource();
+          } on PlatformException {
+            _androidAppUpdateSource = 'link';
+          } on MissingPluginException {
+            _androidAppUpdateSource = 'link';
+          }
+        }
+        if (_disposed) return null;
+        _lastAppUpdateSuccess = appUpdateClock();
+        if (appUpdate?.latestVersion != update.latestVersion) {
+          appUpdateActionError = null;
+        }
+        _appUpdateMissingPackageVersion = null;
+        appUpdate = !_appUpdateCheckInteractive && !update.hasUpdate
+            ? null
+            : update;
+        return update;
+      } catch (failure) {
+        if (!_disposed) {
+          if (_appUpdateCheckInteractive) {
+            appUpdateError = errorText(failure);
+          } else {
+            _scheduleAppUpdateRetry();
+          }
+        }
+        return null;
+      } finally {
+        final interactive = _appUpdateCheckInteractive;
+        _checkingAppUpdateInFlight = false;
+        _appUpdateCheckInteractive = false;
+        _appUpdateCheckFuture = null;
+        if (interactive) checkingAppUpdate = false;
+        if (interactive ||
+            appUpdate != previousUpdate ||
+            appUpdateActionError != previousActionError) {
+          _changed();
         }
       }
-      if (_disposed) return null;
-      _lastAppUpdateSuccess = appUpdateClock();
-      if (appUpdate?.latestVersion != update.latestVersion) {
-        appUpdateActionError = null;
-      }
-      _appUpdateMissingPackageVersion = null;
-      appUpdate = silent && !update.hasUpdate ? null : update;
-      return update;
-    } catch (failure) {
-      if (!_disposed) {
-        if (!silent) appUpdateError = errorText(failure);
-        if (silent) _scheduleAppUpdateRetry();
-      }
-      return null;
-    } finally {
-      _checkingAppUpdateInFlight = false;
-      if (!silent) checkingAppUpdate = false;
-      if (!silent ||
-          appUpdate != previousUpdate ||
-          appUpdateActionError != previousActionError) {
-        _changed();
-      }
-    }
+    }();
+    _appUpdateCheckFuture = future;
+    return future;
   }
 
   Future<bool> _readInstalledPackages() async {

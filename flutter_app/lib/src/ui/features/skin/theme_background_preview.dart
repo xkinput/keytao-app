@@ -71,7 +71,7 @@ class CoverResizeImage extends ImageProvider<CoverResizeImageKey> {
   @override
   Future<CoverResizeImageKey> obtainKey(ImageConfiguration configuration) {
     Completer<CoverResizeImageKey>? completer;
-    SynchronousFuture<CoverResizeImageKey>? result;
+    Future<CoverResizeImageKey>? result;
     imageProvider.obtainKey(configuration).then(
       (Object key) {
         final resolved = CoverResizeImageKey._(key, minWidth, minHeight);
@@ -82,7 +82,9 @@ class CoverResizeImage extends ImageProvider<CoverResizeImageKey> {
         }
       },
       onError: (Object error, StackTrace stack) {
-        if (completer != null) {
+        if (completer == null) {
+          result = Future<CoverResizeImageKey>.error(error, stack);
+        } else {
           completer.completeError(error, stack);
         }
       },

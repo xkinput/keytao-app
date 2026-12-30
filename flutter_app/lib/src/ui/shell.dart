@@ -584,12 +584,14 @@ class _PageDeckState extends State<_PageDeck>
         _incoming != null && !widget.builders.containsKey(_incoming);
     if (targetRemoved ||
         (!widget.animate && (switching || _outgoing != null))) {
+      _dragCancelGeneration++;
       _dragOwner = null;
       _outgoing = null;
       _incoming = null;
       _slide.value = 1;
     } else if (switching) {
       final progress = _incoming == _activePage ? _slide.value : 0.0;
+      _dragCancelGeneration++;
       _dragOwner = null;
       _incoming = null;
       _outgoing = previousPage;
@@ -627,8 +629,11 @@ class _PageDeckState extends State<_PageDeck>
     super.dispose();
   }
 
+  int _dragCancelGeneration = 0;
+
   void _startDrag(_PageDragOwner owner) {
     if (_dragOwner != null && _dragOwner != owner) return;
+    _dragCancelGeneration++;
     _dragOwner = owner;
     _dragDistance = 0;
     if (_outgoing != null || _incoming != null) {
@@ -686,8 +691,12 @@ class _PageDeckState extends State<_PageDeck>
       _syncVisibility();
       return;
     }
+    final generation = ++_dragCancelGeneration;
     _slide.animateBack(0, curve: Curves.easeOutCubic).then((_) {
-      if (mounted) {
+      if (mounted &&
+          generation == _dragCancelGeneration &&
+          _dragOwner == null &&
+          _outgoing == null) {
         _incoming = null;
         _syncVisibility();
       }
