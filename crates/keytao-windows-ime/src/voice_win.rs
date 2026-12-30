@@ -92,6 +92,18 @@ fn voice_class_name_wide() -> Vec<u16> {
     VOICE_CLASS_NAME.encode_utf16().collect()
 }
 
+fn voice_phase_name(phase: VoicePhase) -> &'static str {
+    match phase {
+        VoicePhase::Hidden => "Hidden",
+        VoicePhase::Listening => "Listening",
+        VoicePhase::Converting => "Converting",
+        VoicePhase::NoPermission => "NoPermission",
+        VoicePhase::NoMicrophone => "NoMicrophone",
+        VoicePhase::NoModel => "NoModel",
+        VoicePhase::Failed => "Failed",
+    }
+}
+
 fn map_bar_phase(view: &VoiceView) -> VoiceBarPhase {
     match view.phase {
         VoicePhase::Hidden => VoiceBarPhase::Hidden,
@@ -999,11 +1011,14 @@ impl VoiceSyncHost for TsfVoiceSyncHost<'_> {
         }
         let (display_or_dpi_changed, anim_tick) = st.voice_win.take_sync_flags();
         let composing = has_open_composition(&st);
+        let uiless = crate::state::host_is_uiless(&st);
         let desired = VoiceWindowDesired {
-            view: st.voice.visible_view(composing).cloned(),
+            view: (!uiless)
+                .then(|| st.voice.visible_view(composing).cloned())
+                .flatten(),
             caret: st.last_caret.or(st.last_shown_caret),
-            poll_timer_wanted: st.voice.wants_poll_timer(),
-            hide_immediately: st.voice.should_hide_immediately(composing),
+            poll_timer_wanted: !uiless && st.voice.wants_poll_timer(),
+            hide_immediately: uiless || st.voice.should_hide_immediately(composing),
             display_or_dpi_changed,
             anim_tick,
         };
@@ -1191,6 +1206,9 @@ pub(crate) fn refuse_voice_start(
     context: &ITfContext,
     reason: &'static str,
 ) {
+    if crate::state::host_is_uiless(&shared_state.borrow()) {
+        return;
+    }
     keytao_core::rt_log!(
         keytao_core::runtime_log::Level::Info,
         "input",
@@ -1207,6 +1225,9 @@ pub(crate) fn refuse_voice_start(
 }
 
 pub(crate) fn toggle_voice(shared_state: &SharedState, context: &ITfContext) {
+    if crate::state::host_is_uiless(&shared_state.borrow()) {
+        return;
+    }
     match inspect_voice_fresh_block(shared_state, context) {
         FreshBlockStatus::Password => return,
         FreshBlockStatus::BlockedField => {
@@ -1264,6 +1285,7 @@ pub(crate) fn cancel_voice(shared_state: &SharedState) {
         let mut st = shared_state.borrow_mut();
         let actions = st.voice.on_cancel();
         st.voice_hwnd = None;
+        st.last_logged_voice_phase = None;
         (actions, st.voice_context.take())
     };
     drop(old_context);
@@ -1453,6 +1475,7 @@ pub(crate) fn destroy_voice(shared_state: &SharedState) {
         st.voice_hwnd = None;
         st.voice_focus_cancelled_at = None;
         st.pending_voice_menu_start = None;
+        st.last_logged_voice_phase = None;
         (
             st.voice_worker.take(),
             st.voice_win.deactivate(),
@@ -1545,7 +1568,7 @@ fn drain_worker_results(shared_state: &SharedState, sync_now: bool) {
     };
     for (connection_id, result) in items {
         let field = capture_field_snapshot(shared_state);
-        let (actions, refusal_reason, start_latency) = {
+        let (actions, refusal_reason, start_latency, phase_to_log) = {
             let mut st = shared_state.borrow_mut();
             let was_awaiting_start = st.voice.is_awaiting_start();
             let refusal_reason = match &result {
@@ -1553,13 +1576,30 @@ fn drain_worker_results(shared_state: &SharedState, sync_now: bool) {
                 VoiceRpcResult::TransientError if was_awaiting_start => Some("request_timeout"),
                 _ => None,
             };
+            let phase_to_log = match &result {
+                VoiceRpcResult::View(view)
+                    if st.last_logged_voice_phase != Some(view.phase) =>
+                {
+                    st.last_logged_voice_phase = Some(view.phase);
+                    (view.phase != VoicePhase::Hidden).then_some(view.phase)
+                }
+                _ => None,
+            };
             let composing = has_open_composition(&st);
             let actions = st
                 .voice
                 .on_rpc_result(connection_id, result, field, composing, Instant::now());
             let start_latency = st.voice.take_start_latency();
-            (actions, refusal_reason, start_latency)
+            (actions, refusal_reason, start_latency, phase_to_log)
         };
+        if let Some(phase) = phase_to_log {
+            keytao_core::rt_log!(
+                keytao_core::runtime_log::Level::Info,
+                "input",
+                "voice_phase",
+                phase = voice_phase_name(phase),
+            );
+        }
         if let Some(reason) = refusal_reason {
             keytao_core::rt_log!(
                 keytao_core::runtime_log::Level::Info,

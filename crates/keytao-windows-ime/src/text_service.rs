@@ -162,6 +162,7 @@ fn activate_service(
         st.thread_mgr_flags = thread_mgr_flags;
         st.display_attribute_atom = display_attribute_atom;
         st.converted_display_attribute_atom = converted_display_attribute_atom;
+        st.engine_wake.activate();
     }
 
     let key_sink = KeyEventSink::new(std::rc::Rc::downgrade(state), DllActivityGuard::new());
@@ -272,6 +273,7 @@ fn activate_service(
     ));
     refresh_input_context(state, None);
     crate::state::sync_preserved_keys(state);
+    crate::state::latch_physically_down_preserved_chord(state);
     if unsafe { thread_mgr.GetFocus() }.is_ok() {
         start_engine_warmup(state);
     }
@@ -356,14 +358,22 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
     fn Deactivate(&self) -> Result<()> {
         guard(|| {
             // Cleanup calls into TSF and may synchronously deliver focus events.
-            // Close the recovery gate before removing any registrations.
-            self.state.borrow_mut().language_bar_enabled = false;
+            // Close the recovery gate and STA engine-wake handle before removing
+            // any registrations.
+            {
+                let mut st = self.state.borrow_mut();
+                st.language_bar_enabled = false;
+                st.engine_wake.deactivate();
+            }
             // TSF releases its last reference right after this returns, so a queued
             // edit session would never run — end the composition synchronously.
             crate::voice_win::destroy_voice(&self.state);
             terminate_input_now(&self.state);
             clear_compartment_sinks(&self.state);
             clear_context_compartment_sinks(&self.state);
+            // Clear `thread_mgr` and `client_id` BEFORE calling into TSF to remove
+            // UI / unadvise sinks so any re-entrant sink callback sees an inactive
+            // service and cannot re-preserve orphaned keys.
             let (
                 thread_mgr,
                 client_id,
@@ -373,14 +383,16 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
                 language_bar,
             ) = {
                 let mut st = self.state.borrow_mut();
-                (
-                    st.thread_mgr.clone(),
-                    st.client_id,
-                    st.thread_mgr_sink_cookie,
-                    st.thread_focus_sink_cookie,
-                    st.lang_profile_sink_cookie,
+                let result = (
+                    st.thread_mgr.take(),
+                    std::mem::replace(&mut st.client_id, 0),
+                    st.thread_mgr_sink_cookie.take(),
+                    st.thread_focus_sink_cookie.take(),
+                    st.lang_profile_sink_cookie.take(),
                     st.language_bar.take(),
-                )
+                );
+                st.preserved_keys_sync_pending = false;
+                result
             };
 
             if let Some(language_bar) = language_bar {
@@ -388,8 +400,8 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             }
 
             if let Some(thread_mgr) = thread_mgr {
-                if let Ok(km) = thread_mgr.cast::<ITfKeystrokeMgr>() {
-                    crate::state::unpreserve_all_keys(&self.state, &km);
+                let km = thread_mgr.cast::<ITfKeystrokeMgr>().ok();
+                if let Some(km) = km.as_ref() {
                     unsafe {
                         let _ = km.UnadviseKeyEventSink(client_id);
                     }
@@ -407,6 +419,9 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
                             let _ = source.UnadviseSink(cookie);
                         }
                     }
+                }
+                if let Some(km) = km.as_ref() {
+                    crate::state::unpreserve_all_keys(&self.state, km);
                 }
             }
 

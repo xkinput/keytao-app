@@ -354,6 +354,21 @@ impl VoiceManager {
                 .get_or_insert_with(|| Dictation::new(spec))
                 .toggle(model.as_deref());
             let view = inner.snapshot_for_owner(session_id, 0);
+            keytao_core::rt_log!(
+                keytao_core::runtime_log::Level::Info,
+                "input",
+                "voice_toggle",
+                phase = match view.phase {
+                    VoicePhase::Hidden => "Hidden",
+                    VoicePhase::Listening => "Listening",
+                    VoicePhase::Converting => "Converting",
+                    VoicePhase::NoPermission => "NoPermission",
+                    VoicePhase::NoMicrophone => "NoMicrophone",
+                    VoicePhase::NoModel => "NoModel",
+                    VoicePhase::Failed => "Failed",
+                },
+                has_model = model.is_some(),
+            );
             let needs = inner.needs_watchdog();
             let start = needs && !inner.watchdog_running;
             if start {

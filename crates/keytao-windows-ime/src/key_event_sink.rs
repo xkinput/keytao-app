@@ -5148,8 +5148,17 @@ impl KeyEventSink_Impl {
                 ime_state.map_or(st.ascii_mode, |ime| ime.ascii_mode),
             )
         };
-        let claimed_ai_action = ai_shortcut.and_then(|hit| hit.action).map(encode_ai_action);
-        if claimed_ai_action.is_some() || swallowed_repeat {
+        let swallow_shortcut_repeat = crate::preserved_keys::should_swallow_shortcut_repeat(
+            PhysicalKey::is_repeat(lparam.0),
+            ai_shortcut.is_some(),
+            voice_shortcut.is_some(),
+        );
+        let claimed_ai_action = if swallow_shortcut_repeat {
+            None
+        } else {
+            ai_shortcut.and_then(|hit| hit.action).map(encode_ai_action)
+        };
+        if claimed_ai_action.is_some() || swallow_shortcut_repeat || swallowed_repeat {
             if !engine_ready {
                 start_engine_warmup(&state);
             }
@@ -5356,7 +5365,7 @@ impl KeyEventSink_Impl {
         }
 
         // A key OnTestKeyDown already claimed for an AI action (or a repeat
-        // of an already swallowed AI key) never enters the engine or the
+        // of an already swallowed AI/voice key) never enters the engine or the
         // deferred queue: it launches the claimed action directly and leaves
         // composition untouched even if settings reloaded in between.
         if let Some(claimed) = claimed_ai {
@@ -5366,11 +5375,25 @@ impl KeyEventSink_Impl {
                 .borrow_mut()
                 .consume_claimed_key_down(gen, claimed, lparam.0)
             {
-                if let Some(action) = decode_ai_action(action_code) {
-                    crate::state::mark_chord_handled(&state, gen, u32::from(vk));
-                    let _ = crate::app_actions::launch_action(action.into());
+                if !is_repeat {
+                    if let Some(action) = decode_ai_action(action_code) {
+                        crate::state::mark_chord_handled(&state, gen, u32::from(vk));
+                        let _ = crate::app_actions::launch_action(action.into());
+                    }
                 }
             }
+            return Ok(true);
+        }
+
+        if crate::preserved_keys::should_swallow_shortcut_repeat(
+            is_repeat,
+            ai_shortcut.is_some(),
+            voice_shortcut.is_some(),
+        ) {
+            let gen = state.borrow().input_generation;
+            self.ai_tracker
+                .borrow_mut()
+                .record_swallowed(gen, physical_key);
             return Ok(true);
         }
 
@@ -5897,15 +5920,15 @@ impl KeyEventSink_Impl {
     ) -> Result<bool> {
         use crate::preserved_keys::{slot_from_guid_parts, TF_MOD_RALT};
 
-        let spec = if rguid.is_null() {
+        let slot_spec = if rguid.is_null() {
             None
         } else {
             let g = unsafe { *rguid };
             slot_from_guid_parts(g.data1, g.data2, g.data3, g.data4)
-                .and_then(|slot| state.borrow().preserved_keys.get(slot))
+                .and_then(|slot| state.borrow().preserved_keys.get(slot).map(|spec| (slot, spec)))
         };
 
-        let Some(spec) = spec else {
+        let Some((slot, spec)) = slot_spec else {
             state.borrow_mut().modifier_tap_press = None;
             crate::voice_win::cancel_voice(state);
             keytao_core::rt_log!(
@@ -5922,6 +5945,9 @@ impl KeyEventSink_Impl {
         let hkl = unsafe { GetKeyboardLayout(0) }.0 as isize;
         if state.borrow().preserved_keys_hkl != hkl {
             crate::state::sync_preserved_keys(state);
+            if state.borrow().preserved_keys.get(slot) != Some(spec) {
+                return Ok(false);
+            }
         }
         // Re-check Right Alt against the active layout before carrying out the chord.
         if spec.tf_mods & TF_MOD_RALT != 0 && crate::key_map::current_layout_has_altgr() {
@@ -6029,6 +6055,7 @@ impl KeyEventSink_Impl {
         let Some(result) = process_deferred_key(state, key, &before_state) else {
             hide_candidate_window(state);
             crate::state::refresh_deployment_hint(state);
+            start_reload_if_needed(state);
             crate::state::sync_preserved_keys(state);
             return Ok(false);
         };

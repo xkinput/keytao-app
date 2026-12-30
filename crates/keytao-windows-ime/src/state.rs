@@ -186,11 +186,14 @@ pub struct TsfState {
     pub(crate) voice_hwnd: Option<isize>,
     pub(crate) voice_focus_cancelled_at: Option<Instant>,
     pub(crate) pending_voice_menu_start: Option<crate::voice_state::PendingVoiceMenuStart>,
+    pub(crate) last_logged_voice_phase: Option<keytao_ime_ipc::VoicePhase>,
     pub(crate) preserved_keys: crate::preserved_keys::PreservedKeyRegistry,
     pub(crate) preserved_repeat: crate::preserved_keys::ChordRepeatGuard,
     pub(crate) preserved_keys_hkl: isize,
     pub(crate) preserved_keys_sync_pending: bool,
     preserved_keys_syncing: bool,
+    pub(crate) engine_wake: Arc<crate::candidate_win::EngineWakeHandle>,
+    pub(crate) probe_failed_retry: crate::preserved_keys::ProbeFailedRetry,
     applied_font_generation: u64,
     pub windows_dirty: bool,
     pub windows_hide_pending: bool,
@@ -355,6 +358,9 @@ impl EngineBuildMailbox {
 
 impl TsfState {
     pub fn new() -> Self {
+        let engine_wake = Arc::new(crate::candidate_win::EngineWakeHandle::new());
+        let mut candidate_win = crate::candidate_win::CandidateWindow::new();
+        candidate_win.set_engine_wake(Arc::clone(&engine_wake));
         Self {
             runtime: None,
             session: None,
@@ -395,7 +401,7 @@ impl TsfState {
             known_shortcuts: None,
             deployment_state: DeploymentState::default(),
             deployment_hint: None,
-            candidate_win: Some(crate::candidate_win::CandidateWindow::new()),
+            candidate_win: Some(candidate_win),
             mode_hint_win: Some(crate::candidate_win::CandidateWindow::new_mode_hint()),
             voice: crate::voice_state::VoiceController::default(),
             voice_worker: None,
@@ -406,11 +412,14 @@ impl TsfState {
             voice_hwnd: None,
             voice_focus_cancelled_at: None,
             pending_voice_menu_start: None,
+            last_logged_voice_phase: None,
             preserved_keys: crate::preserved_keys::PreservedKeyRegistry::default(),
             preserved_repeat: crate::preserved_keys::ChordRepeatGuard::default(),
             preserved_keys_hkl: 0,
             preserved_keys_sync_pending: false,
             preserved_keys_syncing: false,
+            engine_wake,
+            probe_failed_retry: crate::preserved_keys::ProbeFailedRetry::default(),
             applied_font_generation: 0,
             windows_dirty: false,
             windows_hide_pending: false,
@@ -512,6 +521,10 @@ impl TsfState {
     }
 
     fn install_engine_core(&mut self, bundle: EngineBundle) {
+        let wake = Arc::clone(&self.engine_wake);
+        bundle.runtime.set_reload_wake(Arc::new(move || {
+            let _ = wake.notify();
+        }));
         self.private_engine = bundle.private;
         self.runtime = Some(bundle.runtime);
         self.session = Some(bundle.session);
@@ -560,7 +573,10 @@ impl TsfState {
     }
 
     pub(crate) fn shortcut_state(&self) -> Option<&ImeState> {
-        self.ime_state.as_ref().or(self.known_shortcuts.as_ref())
+        self.ime_state
+            .as_ref()
+            .filter(|ime| !ime.schema_id.is_empty())
+            .or(self.known_shortcuts.as_ref())
     }
 
     fn finish_pending_engine_install(&mut self) -> bool {
@@ -647,7 +663,7 @@ impl TsfState {
     }
 
     pub(crate) fn supports_voice(&self) -> bool {
-        if !current_process_allows_voice() {
+        if !current_process_allows_voice() || host_is_uiless(self) {
             return false;
         }
         let engine_supports = self
@@ -655,6 +671,16 @@ impl TsfState {
             .as_ref()
             .is_some_and(|runtime| runtime.supports_voice());
         crate::voice_state::voice_shortcut_enabled(engine_supports, self.voice.is_unsupported())
+    }
+
+    pub(crate) fn deployment_in_progress(&self) -> bool {
+        self.deployment_hint
+            .as_deref()
+            .is_some_and(|hint| hint.starts_with("正在部署"))
+            || user_data_dir().is_some_and(|root| {
+                self.deployment_state.blocks_input(root)
+                    || keytao_core::deployment_in_progress(root)
+            })
     }
 
     pub(crate) fn engine_ready(&self) -> bool {
@@ -929,9 +955,14 @@ fn decide_preserved_specs_for_state(
         has_focused_context: st.input_context_source.is_some(),
         keyboard_open: st.keyboard_open,
         context_allowed: !st.input_context.is_sensitive()
-            && !st.input_context.uses_private_runtime(),
+            && !st.input_context.uses_private_runtime()
+            && st.input_context.password != ContextProbe::ProbeFailed
+            && !host_is_uiless(st),
         not_paused: st.input_engine_enabled,
-        engine_ready: st.engine_ready() && !st.reload_in_progress,
+        engine_ready: st.engine_ready()
+            && !st.reload_in_progress
+            && !st.reload_needed()
+            && !st.deployment_in_progress(),
         no_engine_error: st.engine_error.is_none(),
         supports_voice: st.supports_voice(),
     };
@@ -1120,6 +1151,10 @@ pub(crate) fn sync_preserved_keys(shared_state: &SharedState) {
             }
             return;
         }
+        if !succeeded_preserves.is_empty() {
+            let newly_registered: Vec<_> = succeeded_preserves.iter().map(|e| e.spec).collect();
+            latch_physically_down_specs(shared_state, &newly_registered);
+        }
         append_diagnostic(format!(
             "sync_preserved_keys hkl=0x{:X} altgr={has_altgr} unpreserved={} preserved={} active={active_count}",
             hkl.0 as usize,
@@ -1132,16 +1167,54 @@ pub(crate) fn sync_preserved_keys(shared_state: &SharedState) {
     }
 }
 
+fn is_vk_physically_down(vk: u32) -> bool {
+    unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 }
+}
+
+fn latch_physically_down_specs(
+    shared_state: &SharedState,
+    specs: &[crate::preserved_keys::PreservedKeySpec],
+) {
+    if specs.is_empty() {
+        return;
+    }
+    let generation = {
+        let st = shared_state.borrow();
+        if st.thread_mgr.is_none() || st.client_id == 0 || st.preserved_repeat.is_active() {
+            return;
+        }
+        st.input_generation
+    };
+    if let Some(spec) =
+        crate::preserved_keys::find_physically_down_preserved_spec(specs, is_vk_physically_down)
+    {
+        mark_chord_handled(shared_state, generation, spec.vk);
+    }
+}
+
+pub(crate) fn latch_physically_down_preserved_chord(shared_state: &SharedState) {
+    let specs = {
+        let st = shared_state.borrow();
+        if st.thread_mgr.is_none() || st.client_id == 0 || st.preserved_repeat.is_active() {
+            return;
+        }
+        st.preserved_keys.active_specs()
+    };
+    latch_physically_down_specs(shared_state, &specs);
+}
+
 pub(crate) fn unpreserve_all_keys(shared_state: &SharedState, km: &ITfKeystrokeMgr) {
     let entries = {
         let mut st = shared_state.borrow_mut();
         st.preserved_repeat.clear();
+        st.probe_failed_retry.clear();
         st.preserved_keys_hkl = 0;
         st.preserved_keys_sync_pending = false;
         st.preserved_keys.clear()
     };
     let _ = with_detached_windows(shared_state, false, |win, _| {
         win.disarm_chord_repeat_poll();
+        win.disarm_probe_retry();
     });
     for entry in entries {
         if let Some(guid) = preserved_slot_guid(entry.slot) {
@@ -1157,14 +1230,16 @@ pub(crate) fn unpreserve_all_keys(shared_state: &SharedState, km: &ITfKeystrokeM
 }
 
 pub(crate) fn mark_chord_handled(shared_state: &SharedState, generation: u64, vk: u32) {
-    shared_state
-        .borrow_mut()
-        .preserved_repeat
-        .mark_handled(generation, vk, Instant::now());
     let weak = Rc::downgrade(shared_state);
-    let _ = with_detached_windows(shared_state, false, |win, _| {
-        win.arm_chord_repeat_poll(&weak);
-    });
+    let armed = with_detached_windows(shared_state, false, |win, _| {
+        win.arm_chord_repeat_poll(&weak)
+    }) == Some(true);
+    let mut st = shared_state.borrow_mut();
+    if armed {
+        st.preserved_repeat.mark_handled(generation, vk);
+    } else {
+        st.preserved_repeat.clear();
+    }
 }
 
 pub(crate) fn clear_chord_repeat_on_key_up(shared_state: &SharedState, vk: u16) {
@@ -1185,10 +1260,7 @@ pub(crate) fn poll_chord_repeat(shared_state: &SharedState) -> bool {
     let Ok(mut st) = shared_state.try_borrow_mut() else {
         return true;
     };
-    st.preserved_repeat
-        .on_poll_tick(Instant::now(), |vk| unsafe {
-            GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0
-        })
+    st.preserved_repeat.on_poll_tick(is_vk_physically_down)
 }
 
 pub(crate) fn diagnostics_enabled() -> bool {
@@ -1286,17 +1358,26 @@ fn record_engine_status(error: Option<&str>, schema: Option<&str>) {
     }
 }
 
+fn ensure_engine_wake_window(shared_state: &SharedState) {
+    let weak = Rc::downgrade(shared_state);
+    let _ = with_detached_windows(shared_state, false, |win, _| {
+        win.ensure_wake_window(&weak);
+    });
+}
+
 pub(crate) fn start_engine_warmup(shared_state: &SharedState) {
-    let (mailbox, private) = {
+    let (mailbox, engine_wake, private) = {
         let mut st = shared_state.borrow_mut();
         if !st.begin_engine_build() {
             return;
         }
         (
             Arc::clone(&st.engine_build_mailbox),
+            Arc::clone(&st.engine_wake),
             st.input_context.uses_private_runtime(),
         )
     };
+    ensure_engine_wake_window(shared_state);
 
     let started = Instant::now();
     keytao_core::rt_log!(Level::Info, "lifecycle", "engine_warmup_start");
@@ -1337,7 +1418,9 @@ pub(crate) fn start_engine_warmup(shared_state: &SharedState) {
                 }
             }
             mailbox.store(private, result);
+            let _ = engine_wake.notify();
             drop(mailbox);
+            drop(engine_wake);
             drop(dll_guard);
         });
     if let Err(error) = spawn_result {
@@ -1376,13 +1459,15 @@ pub(crate) fn start_reload_if_needed(shared_state: &SharedState) -> bool {
     });
     crate::panel::clear_font_cache();
 
-    let (mailbox, private) = {
+    let (mailbox, engine_wake, private) = {
         let st = shared_state.borrow();
         (
             Arc::clone(&st.reload_mailbox),
+            Arc::clone(&st.engine_wake),
             st.input_context.uses_private_runtime(),
         )
     };
+    ensure_engine_wake_window(shared_state);
     let dll_guard = DllActivityGuard::new();
     let started = Instant::now();
     keytao_core::rt_log!(Level::Info, "lifecycle", "engine_reload_start");
@@ -1422,7 +1507,9 @@ pub(crate) fn start_reload_if_needed(shared_state: &SharedState) -> bool {
                 }
             }
             mailbox.store(private, bundle);
+            let _ = engine_wake.notify();
             drop(mailbox);
+            drop(engine_wake);
             drop(dll_guard);
         });
     if let Err(error) = spawn_result {
@@ -1471,12 +1558,15 @@ fn with_conversion_mode_write_guard<F: FnOnce()>(shared_state: &SharedState, f: 
 }
 
 pub(crate) fn poll_engine_builds(shared_state: &SharedState) {
-    let needs_mode_sync = {
+    let (needs_mode_sync, finished_install) = {
         let mut st = shared_state.borrow_mut();
         let was_ready = st.engine_ready();
         let finished_install = st.poll_engine_builds();
-        !was_ready || finished_install
+        (!was_ready || finished_install, finished_install)
     };
+    if finished_install {
+        ensure_engine_wake_window(shared_state);
+    }
     // A background build installs a session long after the focus change that
     // decided the policy, and `install_engine` clears the applied marker so this
     // pushes it onto the new session. It cannot wait for the key path: a
@@ -1497,6 +1587,28 @@ pub(crate) fn poll_engine_builds(shared_state: &SharedState) {
     }
 }
 
+pub(crate) fn handle_engine_wake(shared_state: &SharedState) {
+    let active = shared_state
+        .try_borrow()
+        .is_ok_and(|st| st.thread_mgr.is_some() && st.client_id != 0);
+    if !active {
+        return;
+    }
+    poll_engine_builds(shared_state);
+    let should_reload = shared_state.try_borrow().is_ok_and(|st| {
+        st.thread_mgr.is_some()
+            && st.client_id != 0
+            && !st.ime_write_session_active
+            && !st.caret_probe_session_in_progress
+            && !st.voice_edit_session_active
+            && !st.reload_in_progress
+            && st.reload_needed()
+    });
+    if should_reload {
+        start_reload_if_needed(shared_state);
+    }
+}
+
 pub(crate) fn refresh_engine_for_focus(shared_state: &SharedState) {
     {
         let mut st = shared_state.borrow_mut();
@@ -1510,6 +1622,7 @@ pub(crate) fn refresh_engine_for_focus(shared_state: &SharedState) {
     } else {
         start_engine_warmup(shared_state);
     }
+    latch_physically_down_preserved_chord(shared_state);
 }
 
 fn refresh_pending_focus_state(shared_state: &SharedState) {
@@ -1652,6 +1765,14 @@ pub(crate) fn sync_input_policy(shared_state: &SharedState) {
 /// that was just inspected, so a host that revokes the keyboard later on is
 /// heard without waiting for the next focus change.
 pub(crate) fn refresh_input_context(shared_state: &SharedState, context: Option<&ITfContext>) {
+    refresh_input_context_inner(shared_state, context, false);
+}
+
+fn refresh_input_context_inner(
+    shared_state: &SharedState,
+    context: Option<&ITfContext>,
+    force_probe: bool,
+) {
     let (thread_mgr, client_id) = {
         let st = shared_state.borrow();
         (st.thread_mgr.clone(), st.client_id)
@@ -1664,9 +1785,10 @@ pub(crate) fn refresh_input_context(shared_state: &SharedState, context: Option<
         let st = shared_state.borrow();
         (
             context.is_some()
-                && st
-                    .input_context_retry
-                    .due(context_identity, client_id, Instant::now()),
+                && (force_probe
+                    || st
+                        .input_context_retry
+                        .due(context_identity, client_id, Instant::now())),
             if same_context {
                 st.input_context
             } else {
@@ -1801,7 +1923,70 @@ fn apply_input_context_state(
         update_language_bar_mode(shared_state, english_mode);
     }
     sync_preserved_keys(shared_state);
+    let context_id = context.map(|ctx| ctx.as_raw() as usize);
+    schedule_probe_failed_retry(
+        shared_state,
+        context_id,
+        input_context.password == ContextProbe::ProbeFailed,
+    );
     sensitive
+}
+
+fn schedule_probe_failed_retry(
+    shared_state: &SharedState,
+    context_id: Option<usize>,
+    probe_failed: bool,
+) {
+    let delay = {
+        let mut st = shared_state.borrow_mut();
+        if st.thread_mgr.is_none() || st.client_id == 0 {
+            st.probe_failed_retry.clear();
+            None
+        } else {
+            st.probe_failed_retry
+                .on_probe_result(context_id, probe_failed)
+        }
+    };
+    if let Some(delay_ms) = delay {
+        let weak = Rc::downgrade(shared_state);
+        let armed = with_detached_windows(shared_state, false, |win, _| {
+            win.arm_probe_retry(&weak, delay_ms)
+        }) == Some(true);
+        if !armed {
+            shared_state.borrow_mut().probe_failed_retry.on_arm_failed();
+        }
+    } else if !probe_failed || context_id.is_none() {
+        let _ = with_detached_windows(shared_state, false, |win, _| {
+            win.disarm_probe_retry();
+        });
+    }
+}
+
+pub(crate) fn retry_password_probe_timer(shared_state: &SharedState) {
+    let (should_probe, edit_active, context_id) = {
+        let Ok(mut st) = shared_state.try_borrow_mut() else {
+            return;
+        };
+        if st.thread_mgr.is_none() || st.client_id == 0 {
+            st.probe_failed_retry.clear();
+            return;
+        }
+        let current_id = st.current_input_context_identity();
+        let belongs = st.probe_failed_retry.on_timer_fired(current_id);
+        let still_failed = st.input_context.password == ContextProbe::ProbeFailed;
+        let edit_active = st.ime_write_session_active
+            || st.caret_probe_session_in_progress
+            || st.voice_edit_session_active;
+        (belongs && still_failed, edit_active, current_id)
+    };
+    if !should_probe {
+        return;
+    }
+    if edit_active {
+        schedule_probe_failed_retry(shared_state, context_id, true);
+        return;
+    }
+    refresh_input_context_inner(shared_state, None, true);
 }
 
 /// Inspect the context again when the last attempt could not answer or a
@@ -2558,13 +2743,16 @@ pub(crate) fn update_ime_windows(
             candidate_ui.end();
             None
         } else {
-            if let Some(allows) = host_allows_window {
-                st.host_allows_ui_window = allows;
-            }
-            Some((allow, !host_is_uiless(&st)))
+            let host_allows_changed = host_allows_window.is_some_and(|allows| {
+                std::mem::replace(&mut st.host_allows_ui_window, allows) != allows
+            });
+            Some((allow, !host_is_uiless(&st), host_allows_changed))
         }
     });
-    let allow_candidate_window = ui_allowed.is_some_and(|(allowed, allow_fallback_window)| {
+    if ui_allowed.is_some_and(|(_, _, changed)| changed) {
+        sync_preserved_keys(shared_state);
+    }
+    let allow_candidate_window = ui_allowed.is_some_and(|(allowed, allow_fallback_window, _)| {
         allow_candidate_window_for_state(
             ime_state,
             allowed,
@@ -2751,6 +2939,9 @@ pub(crate) fn refresh_deployment_hint(shared_state: &SharedState) {
     if !has_hint && !changed {
         return;
     }
+    if changed {
+        sync_preserved_keys(shared_state);
+    }
     if !has_hint && !has_candidates {
         hide_candidate_window(shared_state);
     } else if let Some(context) = context {
@@ -2908,11 +3099,13 @@ pub(crate) fn reset_input_for_focus_change(shared_state: &SharedState) {
         st.prediction_poll_ticks = 0;
         st.prediction_context = None;
         st.preserved_repeat.clear();
+        st.probe_failed_retry.clear();
         (st.panel_anchor.take(), st.client_id)
     };
     let _ = with_detached_windows(shared_state, false, |win, _| {
         win.disarm_prediction_poll();
         win.disarm_chord_repeat_poll();
+        win.disarm_probe_retry();
     });
     let active_composition = take_active_composition(shared_state);
     if let Some(anchor) = anchor {
@@ -2929,8 +3122,14 @@ pub(crate) fn terminate_input_now(shared_state: &SharedState) {
     crate::voice_win::cancel_voice_for_focus_change(shared_state);
     let (anchor, client_id) = {
         let mut st = shared_state.borrow_mut();
+        st.preserved_repeat.clear();
+        st.probe_failed_retry.clear();
         (st.panel_anchor.take(), st.client_id)
     };
+    let _ = with_detached_windows(shared_state, false, |win, _| {
+        win.disarm_chord_repeat_poll();
+        win.disarm_probe_retry();
+    });
     let active_composition = take_active_composition(shared_state);
     if let Some(anchor) = anchor {
         request_panel_anchor_end(shared_state, anchor, client_id);
@@ -4197,11 +4396,53 @@ mod tests {
         state
             .borrow_mut()
             .preserved_repeat
-            .mark_handled(gen, u32::from(b'A'), Instant::now());
+            .mark_handled(gen, u32::from(b'A'));
         super::terminate_input_now(&state);
         assert!(
             !state.borrow().preserved_repeat.is_active(),
             "terminate_input_now (OnKillThreadFocus) must clear ChordRepeatGuard"
         );
+    }
+
+    #[test]
+    fn decide_preserved_specs_clears_during_deployment_and_on_uiless_hosts() {
+        let state = review_state_with_engine(false);
+        let hkl = windows::Win32::UI::Input::KeyboardAndMouse::HKL::default();
+
+        // Baseline: ready, non-deploying, non-uiless host preserves shortcuts.
+        assert!(
+            !super::decide_preserved_specs_for_state(&state.borrow(), hkl, true).is_empty(),
+            "baseline ready state must preserve active Alt shortcuts"
+        );
+
+        // Running deployment hint clears PreserveKey; finished success hint restores it.
+        state.borrow_mut().deployment_hint = Some("正在部署中".into());
+        assert!(
+            super::decide_preserved_specs_for_state(&state.borrow(), hkl, true).is_empty(),
+            "PreserveKey must be empty while deployment is running"
+        );
+        state.borrow_mut().deployment_hint = Some("部署成功".into());
+        assert!(
+            !super::decide_preserved_specs_for_state(&state.borrow(), hkl, true).is_empty(),
+            "transient success hint must not block PreserveKey"
+        );
+        state.borrow_mut().deployment_hint = None;
+
+        // UI-less hosts (fullscreen games via BeginUIElement denial or activation flag)
+        // must not preserve shortcuts and must not expose voice.
+        state.borrow_mut().host_allows_ui_window = false;
+        assert!(
+            super::decide_preserved_specs_for_state(&state.borrow(), hkl, true).is_empty(),
+            "PreserveKey must be empty when host_allows_ui_window is false"
+        );
+        assert!(!state.borrow().supports_voice());
+        state.borrow_mut().host_allows_ui_window = true;
+        state.borrow_mut().activation_flags =
+            windows::Win32::UI::TextServices::TF_TMAE_UIELEMENTENABLEDONLY;
+        assert!(
+            super::decide_preserved_specs_for_state(&state.borrow(), hkl, true).is_empty(),
+            "PreserveKey must be empty when TF_TMAE_UIELEMENTENABLEDONLY is set"
+        );
+        assert!(!state.borrow().supports_voice());
     }
 }

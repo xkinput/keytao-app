@@ -4,8 +4,6 @@
 
 #![allow(dead_code)]
 
-use std::time::{Duration, Instant};
-
 pub const MAX_PRESERVED_SLOTS: usize = 32;
 
 // Win32 `TF_MOD_*` constants (`msctf.h`).
@@ -24,10 +22,16 @@ pub const MOD_SUPER: u32 = 1 << 26;
 /// Release-poll interval while a carried-out chord key is still held down.
 pub const CHORD_REPEAT_POLL_INTERVAL_MS: u32 = 15;
 
+/// Bounded self-retry delays (ms) when a host refuses the initial password
+/// scope probe (`ContextProbe::ProbeFailed`). After these three attempts,
+/// retries happen only on the next keystroke or focus change.
+pub const PROBE_FAILED_RETRY_DELAYS_MS: [u32; 3] = [50, 200, 800];
+
 // Win32 virtual keys used by the pure planner and repeat guard.
 const VK_BACK: u32 = 0x08;
 const VK_TAB: u32 = 0x09;
 const VK_RETURN: u32 = 0x0D;
+const VK_SHIFT: u16 = 0x10;
 const VK_CONTROL: u16 = 0x11;
 const VK_MENU: u16 = 0x12;
 const VK_ESCAPE: u32 = 0x1B;
@@ -44,6 +48,8 @@ const VK_INSERT: u32 = 0x2D;
 const VK_DELETE: u32 = 0x2E;
 const VK_F1: u32 = 0x70;
 const VK_F4: u32 = 0x73;
+const VK_LSHIFT: u16 = 0xA0;
+const VK_RSHIFT: u16 = 0xA1;
 const VK_LCONTROL: u16 = 0xA2;
 const VK_RCONTROL: u16 = 0xA3;
 const VK_LMENU: u16 = 0xA4;
@@ -191,10 +197,6 @@ pub fn slot_from_guid_parts(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> Option<us
     (slot < MAX_PRESERVED_SLOTS).then_some(slot)
 }
 
-pub fn keysym_to_vk(keysym: u32) -> Option<u32> {
-    keysym_to_vk_with_layout(keysym, |_| None)
-}
-
 pub fn keysym_to_vk_with_layout<F: Fn(char) -> Option<u32>>(
     keysym: u32,
     lookup_char_vk: F,
@@ -219,27 +221,10 @@ pub fn keysym_to_vk_with_layout<F: Fn(char) -> Option<u32>>(
         0xFF56 => Some(VK_NEXT),
         0xFF57 => Some(VK_END),
         0xFFBE..=0xFFD5 => Some(VK_F1 + (keysym - 0xFFBE)), // F1..=F24
-        0x0021..=0x007E => {
-            if let Some(ch) = char::from_u32(keysym) {
-                if let Some(vk) = lookup_char_vk(ch) {
-                    return Some(vk);
-                }
-            }
-            match keysym as u8 {
-                b'-' | b'_' => Some(0xBD),  // VK_OEM_MINUS
-                b'=' | b'+' => Some(0xBB),  // VK_OEM_PLUS
-                b',' | b'<' => Some(0xBC),  // VK_OEM_COMMA
-                b'.' | b'>' => Some(0xBE),  // VK_OEM_PERIOD
-                b';' | b':' => Some(0xBA),  // VK_OEM_1
-                b'/' | b'?' => Some(0xBF),  // VK_OEM_2
-                b'`' | b'~' => Some(0xC0),  // VK_OEM_3
-                b'[' | b'{' => Some(0xDB),  // VK_OEM_4
-                b'\\' | b'|' => Some(0xDC), // VK_OEM_5
-                b']' | b'}' => Some(0xDD),  // VK_OEM_6
-                b'\'' | b'"' => Some(0xDE), // VK_OEM_7
-                _ => None,
-            }
-        }
+        // Layout-dependent ASCII punctuation must come from the active layout;
+        // if the layout has no direct key for it, skip registration instead of
+        // falling back to a US OEM virtual key that maps to another character.
+        0x0021..=0x007E => char::from_u32(keysym).and_then(lookup_char_vk),
         _ => None,
     }
 }
@@ -415,16 +400,77 @@ impl PreservedKeyRegistry {
         self.slots.get(slot).copied().flatten()
     }
 
+    pub fn active_specs(&self) -> Vec<PreservedKeySpec> {
+        self.slots.iter().flatten().copied().collect()
+    }
+
     pub fn len(&self) -> usize {
         self.slots.iter().filter(|s| s.is_some()).count()
     }
+}
+
+/// True only when both `spec.vk` AND every modifier required by `spec.tf_mods`
+/// are physically held down. Prevents plain keys or partial chords from being
+/// latched on focus arrival or registration.
+pub fn preserved_spec_physically_down<F: Fn(u32) -> bool>(
+    spec: PreservedKeySpec,
+    is_vk_down: F,
+) -> bool {
+    if !is_vk_down(spec.vk) {
+        return false;
+    }
+    if spec.tf_mods & TF_MOD_CONTROL != 0
+        && !is_vk_down(u32::from(VK_CONTROL))
+        && !is_vk_down(u32::from(VK_LCONTROL))
+        && !is_vk_down(u32::from(VK_RCONTROL))
+    {
+        return false;
+    }
+    if spec.tf_mods & TF_MOD_SHIFT != 0
+        && !is_vk_down(u32::from(VK_SHIFT))
+        && !is_vk_down(u32::from(VK_LSHIFT))
+        && !is_vk_down(u32::from(VK_RSHIFT))
+    {
+        return false;
+    }
+    if spec.tf_mods & TF_MOD_LALT != 0
+        && !is_vk_down(u32::from(VK_LMENU))
+        && !(is_vk_down(u32::from(VK_MENU)) && !is_vk_down(u32::from(VK_RMENU)))
+    {
+        return false;
+    }
+    if spec.tf_mods & TF_MOD_RALT != 0 && !is_vk_down(u32::from(VK_RMENU)) {
+        return false;
+    }
+    true
+}
+
+pub fn find_physically_down_preserved_spec<F: Fn(u32) -> bool>(
+    specs: &[PreservedKeySpec],
+    is_vk_down: F,
+) -> Option<PreservedKeySpec> {
+    specs
+        .iter()
+        .copied()
+        .find(|&spec| preserved_spec_physically_down(spec, &is_vk_down))
+}
+
+/// True when an `OnTestKeyDown` / `OnKeyDown` auto-repeat (`lParam` bit 30 set)
+/// matches an AI or voice shortcut and must be swallowed without carrying out
+/// any action. Schema shortcuts (e.g. candidate paging) and host keys keep
+/// repeating.
+pub fn should_swallow_shortcut_repeat(
+    is_repeat: bool,
+    matched_ai_shortcut: bool,
+    matched_voice_shortcut: bool,
+) -> bool {
+    is_repeat && (matched_ai_shortcut || matched_voice_shortcut)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HeldChord {
     generation: u64,
     vk: u32,
-    next_poll_at: Instant,
 }
 
 /// Pure repeat and double-delivery guard for carried-out chords (both
@@ -448,12 +494,8 @@ impl ChordRepeatGuard {
         held.vk == vk
     }
 
-    pub fn mark_handled(&mut self, generation: u64, vk: u32, now: Instant) {
-        self.held = Some(HeldChord {
-            generation,
-            vk,
-            next_poll_at: now + Duration::from_millis(u64::from(CHORD_REPEAT_POLL_INTERVAL_MS)),
-        });
+    pub fn mark_handled(&mut self, generation: u64, vk: u32) {
+        self.held = Some(HeldChord { generation, vk });
     }
 
     /// Returns `true` if a key is still remembered (timer stays armed),
@@ -477,15 +519,14 @@ impl ChordRepeatGuard {
 
     /// Polls key-down state on timer tick. Returns `true` while still held
     /// (keep timer running), `false` once released (stop timer).
-    pub fn on_poll_tick<F: FnOnce(u32) -> bool>(&mut self, now: Instant, is_down: F) -> bool {
-        let Some(held) = self.held.as_mut() else {
+    pub fn on_poll_tick<F: FnOnce(u32) -> bool>(&mut self, is_down: F) -> bool {
+        let Some(held) = self.held else {
             return false;
         };
         if !is_down(held.vk) {
             self.held = None;
             return false;
         }
-        held.next_poll_at = now + Duration::from_millis(u64::from(CHORD_REPEAT_POLL_INTERVAL_MS));
         true
     }
 
@@ -493,11 +534,134 @@ impl ChordRepeatGuard {
         self.held.is_some()
     }
 
-    pub fn next_poll_at(&self) -> Option<Instant> {
-        self.held.map(|h| h.next_poll_at)
+    pub fn clear(&mut self) {
+        self.held = None;
+    }
+}
+
+/// Pure synchronization gate between STA hidden-window lifetime and background
+/// engine/reaper wakeups. Always held under a `Mutex` on Windows so `WM_NCDESTROY`
+/// detaches the HWND before user32 can recycle the handle to another process.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct EngineWakeGate {
+    hwnd: isize,
+    pending: bool,
+    deactivated: bool,
+}
+
+impl EngineWakeGate {
+    pub fn activate(&mut self) {
+        self.deactivated = false;
+    }
+
+    pub fn deactivate(&mut self) {
+        self.deactivated = true;
+        self.hwnd = 0;
+        self.pending = false;
+    }
+
+    /// Bind a live hidden-window HWND. If a wakeup arrived before the window
+    /// existed or while it was being recreated, immediately posts to it.
+    pub fn attach_hwnd<F: FnOnce(isize) -> bool>(&mut self, hwnd: isize, post: F) -> bool {
+        if self.deactivated || hwnd == 0 {
+            return false;
+        }
+        self.hwnd = hwnd;
+        if self.pending {
+            if post(hwnd) {
+                self.pending = false;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Clear `hwnd` from `WM_NCDESTROY` before the OS frees the handle.
+    pub fn detach_hwnd(&mut self, hwnd: isize) {
+        if hwnd != 0 && self.hwnd == hwnd {
+            self.hwnd = 0;
+        }
+    }
+
+    /// Signal the STA thread from a background warmup, reload, or reaper thread.
+    pub fn notify<F: FnOnce(isize) -> bool>(&mut self, post: F) -> bool {
+        if self.deactivated {
+            return false;
+        }
+        if self.hwnd != 0 && post(self.hwnd) {
+            self.pending = false;
+            return true;
+        }
+        self.pending = true;
+        false
+    }
+
+    pub fn has_hwnd(&self) -> bool {
+        self.hwnd != 0
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending
+    }
+}
+
+/// Pure bounded retry scheduler for `ContextProbe::ProbeFailed` (50, 200, 800 ms).
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct ProbeFailedRetry {
+    context_id: Option<usize>,
+    attempts_scheduled: u8,
+    armed: bool,
+}
+
+impl ProbeFailedRetry {
+    /// Update after a context inspection. Returns `Some(delay_ms)` when a new
+    /// one-shot retry timer should be armed, or `None` when resolved, already
+    /// armed, or all 3 automatic retries are exhausted.
+    pub fn on_probe_result(
+        &mut self,
+        context_id: Option<usize>,
+        probe_failed: bool,
+    ) -> Option<u32> {
+        let Some(id) = context_id.filter(|_| probe_failed) else {
+            self.clear();
+            return None;
+        };
+        if self.context_id != Some(id) {
+            self.context_id = Some(id);
+            self.attempts_scheduled = 0;
+            self.armed = false;
+        }
+        if self.armed {
+            return None;
+        }
+        let delay = *PROBE_FAILED_RETRY_DELAYS_MS.get(self.attempts_scheduled as usize)?;
+        self.attempts_scheduled = self.attempts_scheduled.saturating_add(1);
+        self.armed = true;
+        Some(delay)
+    }
+
+    /// Roll back the last scheduled attempt if arming the timer failed.
+    pub fn on_arm_failed(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.attempts_scheduled = self.attempts_scheduled.saturating_sub(1);
+        }
+    }
+
+    /// Mark the one-shot timer as fired; returns whether this retry still
+    /// belongs to `current_context_id`.
+    pub fn on_timer_fired(&mut self, current_context_id: Option<usize>) -> bool {
+        self.armed = false;
+        self.context_id.is_some() && self.context_id == current_context_id
+    }
+
+    pub fn is_armed(&self) -> bool {
+        self.armed
     }
 
     pub fn clear(&mut self) {
-        self.held = None;
+        self.context_id = None;
+        self.attempts_scheduled = 0;
+        self.armed = false;
     }
 }

@@ -15,7 +15,7 @@ use std::{
     fmt::{self, Debug, Write},
     hash::Hasher,
     rc::Rc,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -45,6 +45,7 @@ use windows::{
         },
         System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
         System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
+        System::Threading::GetCurrentProcessId,
         UI::Accessibility::NotifyWinEvent,
         UI::Controls::{MARGINS, WM_MOUSELEAVE},
         UI::HiDpi::{MDT_EFFECTIVE_DPI, MONITOR_DPI_TYPE},
@@ -52,8 +53,9 @@ use windows::{
         UI::Shell::{FrameworkInputPane, IFrameworkInputPane},
         UI::WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-            DestroyWindow, GetAncestor, GetSystemMetrics, GetWindow, GetWindowLongPtrW, IsWindow,
-            IsWindowVisible, KillTimer, PostMessageW, RegisterClassExW, SetTimer,
+            DestroyWindow, GetAncestor, GetSystemMetrics, GetWindow, GetWindowLongPtrW,
+            GetWindowThreadProcessId, IsWindow, IsWindowVisible, KillTimer, PostMessageW,
+            RegisterClassExW, SetTimer,
             SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenuEx,
             UpdateLayeredWindowIndirect, CW_USEDEFAULT, EVENT_OBJECT_IME_CHANGE,
             EVENT_OBJECT_IME_HIDE, EVENT_OBJECT_IME_SHOW, GA_ROOT, GWL_EXSTYLE, GWLP_USERDATA,
@@ -93,9 +95,76 @@ const MODE_HINT_TIMER_ID: usize = 1;
 const LAYOUT_REPOSITION_TIMER_ID: usize = 3;
 const CARD_ENTRANCE_TIMER_ID: usize = 7;
 const CHORD_REPEAT_TIMER_ID: usize = 9;
+const PROBE_RETRY_TIMER_ID: usize = 10;
 const CARD_ENTRANCE_TICK_MS: u32 = 16;
 const PENDING_IME_UI_MESSAGE: u32 = WM_APP + 0x4B;
 const CLEAR_HOST_BACKDROP_MESSAGE: u32 = WM_APP + 0x4C;
+const ENGINE_WAKE_MESSAGE: u32 = WM_APP + 0x4D;
+
+/// Thread-safe handle used by warmup/reload workers and the pipe reaper to wake
+/// the STA thread. All `PostMessageW` calls run under the same mutex that
+/// `WM_NCDESTROY` acquires before user32 frees the HWND, preventing messages to
+/// handles later recycled by another process.
+#[derive(Default)]
+pub(crate) struct EngineWakeHandle {
+    gate: Mutex<crate::preserved_keys::EngineWakeGate>,
+}
+
+impl EngineWakeHandle {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn activate(&self) {
+        self.gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .activate();
+    }
+
+    pub(crate) fn deactivate(&self) {
+        self.gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .deactivate();
+    }
+
+    pub(crate) fn attach_hwnd(&self, hwnd: HWND) {
+        self.gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .attach_hwnd(hwnd.0 as isize, post_engine_wake_hwnd);
+    }
+
+    pub(crate) fn detach_hwnd(&self, hwnd: HWND) {
+        self.gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .detach_hwnd(hwnd.0 as isize);
+    }
+
+    pub(crate) fn notify(&self) -> bool {
+        self.gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .notify(post_engine_wake_hwnd)
+    }
+}
+
+fn post_engine_wake_hwnd(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        let mut pid = 0u32;
+        let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if tid == 0 || pid != GetCurrentProcessId() || !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        PostMessageW(hwnd, ENGINE_WAKE_MESSAGE, WPARAM(0), LPARAM(0)).is_ok()
+    }
+}
 const INPUT_PANE_VISIBLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const INPUT_PANE_HIDDEN_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const CARET_RETRY_DELAYS_MS: [u32; 5] = [16, 32, 64, 128, 256];
@@ -350,6 +419,7 @@ fn popup_position_in(
 struct ClickTarget {
     alive: Rc<Cell<bool>>,
     display_changed: Rc<Cell<bool>>,
+    engine_wake: Option<Arc<EngineWakeHandle>>,
     state: WeakState,
     hit_areas: RefCell<PanelHitAreas>,
     interactive_rects: RefCell<Vec<(f32, f32, f32, f32)>>,
@@ -479,6 +549,12 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             clear_host_backdrop(hwnd);
             return LRESULT(0);
         }
+        ENGINE_WAKE_MESSAGE => {
+            if let Some(state) = click_target(hwnd).and_then(|target| target.state.upgrade()) {
+                crate::state::handle_engine_wake(&state);
+            }
+            return LRESULT(0);
+        }
         PENDING_IME_UI_MESSAGE => {
             if let Some(state) = click_target(hwnd).and_then(|target| target.state.upgrade()) {
                 crate::key_event_sink::flush_deferred_keys(&state);
@@ -575,6 +651,13 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             }
             return LRESULT(0);
         }
+        WM_TIMER if wparam.0 == PROBE_RETRY_TIMER_ID => {
+            let _ = KillTimer(hwnd, PROBE_RETRY_TIMER_ID);
+            if let Some(state) = click_target(hwnd).and_then(|t| t.state.upgrade()) {
+                crate::state::retry_password_probe_timer(&state);
+            }
+            return LRESULT(0);
+        }
         // Let clicks pass through transparent areas (gap, shadow halo, card header,
         // loading-only pill, and empty space beside the narrower box) while keeping
         // clickable candidate options and page buttons responsive.
@@ -656,10 +739,14 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             let _ = KillTimer(hwnd, CARD_ENTRANCE_TIMER_ID);
             let _ = KillTimer(hwnd, VOICE_MENU_START_TIMER_ID);
             let _ = KillTimer(hwnd, CHORD_REPEAT_TIMER_ID);
+            let _ = KillTimer(hwnd, PROBE_RETRY_TIMER_ID);
             let raw = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             if raw != 0 {
                 let target = Box::from_raw(raw as *mut ClickTarget);
                 target.alive.set(false);
+                if let Some(wake) = &target.engine_wake {
+                    wake.detach_hwnd(hwnd);
+                }
             }
         }
         _ => {}
@@ -912,6 +999,7 @@ pub struct CandidateWindow {
     // IsWindow alone cannot detect a handle subsequently reused by Windows.
     alive: Rc<Cell<bool>>,
     display_changed: Rc<Cell<bool>>,
+    engine_wake: Option<Arc<EngineWakeHandle>>,
     last_display_topology: Option<DisplayTopologySignature>,
     owner_hwnd: HWND,
     renderer: Option<PanelRenderer>,
@@ -942,6 +1030,7 @@ impl CandidateWindow {
             hwnd: HWND(std::ptr::null_mut()),
             alive: Rc::new(Cell::new(false)),
             display_changed: Rc::new(Cell::new(false)),
+            engine_wake: None,
             last_display_topology: None,
             owner_hwnd: HWND(std::ptr::null_mut()),
             renderer: None,
@@ -965,6 +1054,13 @@ impl CandidateWindow {
             loading_gate: ComposingLoadingGate::default(),
             loading_epoch: Instant::now(),
         }
+    }
+
+    pub(crate) fn set_engine_wake(&mut self, wake: Arc<EngineWakeHandle>) {
+        if self.has_live_window() {
+            wake.attach_hwnd(self.hwnd);
+        }
+        self.engine_wake = Some(wake);
     }
 
     pub(crate) fn is_visible(&self) -> bool {
@@ -1104,6 +1200,7 @@ impl CandidateWindow {
                 let target = Box::new(ClickTarget {
                     alive: Rc::clone(&self.alive),
                     display_changed: Rc::clone(&self.display_changed),
+                    engine_wake: self.engine_wake.clone(),
                     state: state.clone(),
                     hit_areas: RefCell::new(PanelHitAreas::default()),
                     interactive_rects: RefCell::new(Vec::new()),
@@ -1116,6 +1213,9 @@ impl CandidateWindow {
                 }
                 self.hwnd = hwnd;
                 self.owner_hwnd = effective_owner;
+                if let Some(wake) = &self.engine_wake {
+                    wake.attach_hwnd(hwnd);
+                }
                 self.rearm_live_timers(state);
                 true
             }
@@ -1466,6 +1566,36 @@ impl CandidateWindow {
 
     pub(crate) fn arm_voice_menu_start(&mut self, state: &WeakState) -> bool {
         self.arm_managed_timer(VOICE_MENU_START_TIMER_ID, state)
+    }
+
+    pub(crate) fn ensure_wake_window(&mut self, state: &WeakState) -> bool {
+        if !self.has_live_window()
+            && !self.ensure_window(crate::state::fallback_focus_window(), state)
+        {
+            return false;
+        }
+        if let Some(wake) = &self.engine_wake {
+            wake.attach_hwnd(self.hwnd);
+        }
+        true
+    }
+
+    pub(crate) fn arm_probe_retry(&mut self, state: &WeakState, delay_ms: u32) -> bool {
+        if !self.has_live_window()
+            && !self.ensure_window(crate::state::fallback_focus_window(), state)
+        {
+            return false;
+        }
+        unsafe { SetTimer(self.hwnd, PROBE_RETRY_TIMER_ID, delay_ms, None) != 0 }
+    }
+
+    pub(crate) fn disarm_probe_retry(&mut self) {
+        if !self.has_live_window() {
+            return;
+        }
+        unsafe {
+            let _ = KillTimer(self.hwnd, PROBE_RETRY_TIMER_ID);
+        }
     }
 
     pub(crate) fn arm_chord_repeat_poll(&mut self, state: &WeakState) -> bool {

@@ -467,6 +467,11 @@ fn context_password_probe(context: &ITfContext, client_id: u32) -> (ContextProbe
     if client_id == 0 {
         return (ContextProbe::Unknown, false);
     }
+    // Native Edit/RichEdit password styles need no edit cookie; run before the
+    // read session so a synchronous refusal cannot hide an ES_PASSWORD field.
+    if unsafe { native_edit_password_probe(context) } == ContextProbe::Restricted {
+        return (ContextProbe::Restricted, false);
+    }
     let probe = Rc::new(Cell::new(ContextProbe::Unknown));
     let probe_for_session = Rc::clone(&probe);
     let result = with_read_session(context, client_id, move |ec, ctx| {
