@@ -1265,19 +1265,15 @@ impl KeyTaoHandler {
     }
 
     /// Single "this field has ended" entry point for X11/XIM.
-    fn end_voice_field(&mut self, field: FieldId, focus_out: bool) {
-        let ended = if focus_out {
-            self.voice.end_field_on_focus_out(field, voice::global())
-        } else {
-            self.voice.end_field(field, voice::global())
-        };
+    fn end_voice_field(&mut self, field: FieldId, reason: voice::FieldEnd) {
+        let ended = self.voice.end_field(field, reason, voice::global());
         if ended || self.voice_owner.as_ref().is_some_and(|o| o.field_id() == field) {
             self.hide_voice_bar();
             self.clear_voice_owner();
         }
     }
 
-    fn end_voice_for_ic(&mut self, ic: &InputContext, seq: u64, focus_out: bool) {
+    fn end_voice_for_ic(&mut self, ic: &InputContext, seq: u64, reason: voice::FieldEnd) {
         if self.focused_ic.as_ref().is_some_and(|o| o.is(ic)) {
             self.focused_ic = None;
             self.menu_voice_gate.on_focus_out();
@@ -1288,7 +1284,7 @@ impl KeyTaoHandler {
             .filter(|o| o.is(ic))
             .map(PanelOwner::field_id)
         {
-            self.end_voice_field(owner_field, focus_out);
+            self.end_voice_field(owner_field, reason);
         } else {
             let field = FieldId::X11 {
                 client_win: ic.client_win(),
@@ -1297,7 +1293,7 @@ impl KeyTaoHandler {
                 ic_id: ic.input_context_id().get(),
                 seq,
             };
-            self.end_voice_field(field, focus_out);
+            self.end_voice_field(field, reason);
         }
     }
 
@@ -1336,9 +1332,10 @@ impl KeyTaoHandler {
             return;
         };
         crate::engine::sync_voice_available(&owner.session, voice::global().is_available());
-        let Some(tick) = self.voice.handle_menu_toggle(
+        let Some(tick) = self.voice.handle_toggle(
             owner.field_id(),
-            clicked_at_ms,
+            voice_wiring::VoiceTrigger::Menu { clicked_at_ms },
+            None,
             reload_bus::engine_enabled(),
             voice::global(),
         ) else {
@@ -1390,7 +1387,7 @@ impl KeyTaoHandler {
             .is_some_and(|o| o.client_win == window || o.focus_win == window);
         if ended || owner_matched {
             if let Some(owner) = self.voice_owner.take() {
-                let _ = voice::global().end_field(owner.field_id());
+                let _ = voice::global().end_field(owner.field_id(), voice::FieldEnd::Other);
             }
             self.restore_voice_windows(Some(window));
             self.hide_voice_bar();
@@ -1622,7 +1619,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
             self.panel_owner = None;
             self.clicked_state = None;
         }
-        self.end_voice_for_ic(&user_ic.ic, user_ic.user_data.seq, false);
+        self.end_voice_for_ic(&user_ic.ic, user_ic.user_data.seq, voice::FieldEnd::Other);
         self.hide_panel();
         Ok(())
     }
@@ -1640,7 +1637,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         self.deployment_input_state = None;
         user_ic.user_data.session.clear_composition();
         user_ic.user_data.last_state = None;
-        self.end_voice_for_ic(&user_ic.ic, user_ic.user_data.seq, false);
+        self.end_voice_for_ic(&user_ic.ic, user_ic.user_data.seq, voice::FieldEnd::Other);
         self.hide_panel();
         Ok(String::new())
     }
@@ -1738,7 +1735,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         // "discard" half of the shared focus-loss contract.
         user_ic.user_data.session.clear_composition();
         user_ic.user_data.last_state = None;
-        self.end_voice_for_ic(&user_ic.ic, user_ic.user_data.seq, true);
+        self.end_voice_for_ic(&user_ic.ic, user_ic.user_data.seq, voice::FieldEnd::FocusOut);
         self.hide_panel();
         Ok(())
     }
@@ -1999,8 +1996,8 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         if result.state.voice_toggle {
             let Some(tick) = self.voice.handle_toggle(
                 field,
-                physical_key,
-                &user_ic.user_data.swallowed_ai_keys,
+                voice_wiring::VoiceTrigger::Key(physical_key),
+                Some(&user_ic.user_data.swallowed_ai_keys),
                 reload_bus::engine_enabled(),
                 voice::global(),
             ) else {

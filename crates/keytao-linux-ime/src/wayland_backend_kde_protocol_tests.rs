@@ -868,9 +868,9 @@ while True:
     compositor.app.menu_voice_gate.on_click_notified(settled);
     {
         let qh = compositor.queue.handle();
-        assert!(compositor.app.maybe_claim_menu_voice_toggle_at(&qh, settled));
+        assert!(compositor.app.maybe_claim_menu_voice_toggle(&qh, settled));
         // Second claim sees nothing left.
-        assert!(!compositor.app.maybe_claim_menu_voice_toggle_at(&qh, settled));
+        assert!(!compositor.app.maybe_claim_menu_voice_toggle(&qh, settled));
     }
     let field_active = compositor.app.field_id();
     assert!(crate::voice::global().is_active_for(field_active));
@@ -900,7 +900,7 @@ while True:
     compositor.app.menu_voice_gate.on_click_notified(settled2);
     {
         let qh = compositor.queue.handle();
-        assert!(compositor.app.maybe_claim_menu_voice_toggle_at(&qh, settled2));
+        assert!(compositor.app.maybe_claim_menu_voice_toggle(&qh, settled2));
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     let mut saw_voice_commit = false;
@@ -932,7 +932,9 @@ while True:
     {
         let qh = compositor.queue.handle();
         assert!(
-            !compositor.app.maybe_claim_menu_voice_toggle(&qh),
+            !compositor
+                .app
+                .maybe_claim_menu_voice_toggle(&qh, std::time::Instant::now()),
             "inactive KWin backend must not claim the request before refocus"
         );
     }
@@ -946,7 +948,7 @@ while True:
         assert!(
             !compositor
                 .app
-                .maybe_claim_menu_voice_toggle_at(&qh, before_activate_2),
+                .maybe_claim_menu_voice_toggle(&qh, before_activate_2),
             "must not claim immediately on Activate before 50 ms settle"
         );
         let timeout = compositor
@@ -960,7 +962,7 @@ while True:
         let after_settle = std::time::Instant::now() + Duration::from_millis(60);
         assert!(compositor
             .app
-            .maybe_claim_menu_voice_toggle_at(&qh, after_settle));
+            .maybe_claim_menu_voice_toggle(&qh, after_settle));
     }
     assert!(crate::voice::global().is_active_for(compositor.app.field_id()));
     wait_listening(&mut compositor);
@@ -981,7 +983,7 @@ while True:
         let after_settle = std::time::Instant::now() + Duration::from_millis(60);
         assert!(compositor
             .app
-            .maybe_claim_menu_voice_toggle_at(&qh, after_settle));
+            .maybe_claim_menu_voice_toggle(&qh, after_settle));
     }
     assert!(
         !crate::voice::global().is_active_for(compositor.app.field_id()),
@@ -1005,7 +1007,7 @@ while True:
         let qh = compositor.queue.handle();
         assert!(!compositor
             .app
-            .maybe_claim_menu_voice_toggle_at(&qh, before_activate_4));
+            .maybe_claim_menu_voice_toggle(&qh, before_activate_4));
     }
     // Delayed ContentType(hint=0, purpose=8 [password]) arrives in a separate packet before 50 ms.
     compositor.event(context_id_4, 2, &[0, 8]);
@@ -1016,7 +1018,7 @@ while True:
         let after_settle = std::time::Instant::now() + Duration::from_millis(60);
         assert!(!compositor
             .app
-            .maybe_claim_menu_voice_toggle_at(&qh, after_settle));
+            .maybe_claim_menu_voice_toggle(&qh, after_settle));
     }
     assert!(
         !crate::voice::global().is_active_for(compositor.app.field_id()),

@@ -223,7 +223,31 @@ impl IBusFactory {
         let voice_menu_task = signal_ctxt.clone().map(|ctxt| {
             let menu_voice = menu_voice.clone();
             tokio::spawn(async move {
-                watch_gnome_voice_toggle_requests(ctxt, menu_voice).await;
+                menu_voice
+                    .run_watcher(|| async {
+                        let Ok(iface) = ctxt
+                            .connection()
+                            .object_server()
+                            .interface::<_, IBusEngine>(ctxt.path())
+                            .await
+                        else {
+                            return std::ops::ControlFlow::Break(());
+                        };
+                        let guard = iface.get().await;
+                        let (clicked, wait) =
+                            menu_voice.try_claim(guard.session.input_policy().composing);
+                        if let Some(clicked_at_ms) = clicked {
+                            guard
+                                .toggle_voice(
+                                    &ctxt,
+                                    voice_wiring::VoiceTrigger::Menu { clicked_at_ms },
+                                    None,
+                                )
+                                .await;
+                        }
+                        std::ops::ControlFlow::Continue(wait)
+                    })
+                    .await;
             })
             .abort_handle()
         });
@@ -348,7 +372,7 @@ impl IBusEngine {
     fn rotate_field_id(&self) -> FieldId {
         let next = next_gnome_field_id();
         let prev = self.field_id.swap(next, Ordering::AcqRel);
-        let _ = voice::global().end_field(FieldId::GnomeEngine(prev));
+        let _ = voice::global().end_field(FieldId::GnomeEngine(prev), voice::FieldEnd::Other);
         FieldId::GnomeEngine(next)
     }
 
@@ -397,17 +421,9 @@ impl IBusEngine {
     }
 
     /// Single "this field has ended" entry point for GNOME IBus engine.
-    async fn end_voice_field(&self) {
-        self.end_voice_field_inner(false).await;
-    }
-
-    async fn end_voice_field_inner(&self, focus_out: bool) {
+    async fn end_voice_field(&self, reason: voice::FieldEnd) {
         let field = self.current_field_id();
-        let ended = if focus_out {
-            voice::global().end_field_on_focus_out(field)
-        } else {
-            voice::global().end_field(field)
-        };
+        let ended = voice::global().end_field(field, reason);
         let stopped = self.stop_voice_task();
         if ended || stopped {
             self.hide_voice_ui().await;
@@ -445,7 +461,7 @@ impl IBusEngine {
         match step {
             IbusCommitStep::None => {}
             IbusCommitStep::CancelSensitive => {
-                self.end_voice_field().await;
+                self.end_voice_field(voice::FieldEnd::Other).await;
                 return None;
             }
             IbusCommitStep::CancelDisabled => {
@@ -562,24 +578,31 @@ impl IBusEngine {
         }
     }
 
-    async fn trigger_menu_voice_toggle(&self, ctxt: &SignalContext<'_>, clicked_at_ms: u64) {
-        crate::engine::sync_voice_available(&self.session, voice::global().is_available());
-        let Some(tick) = voice_wiring::handle_ibus_voice_toggle_without_key(
+    async fn toggle_voice(
+        &self,
+        ctxt: &SignalContext<'_>,
+        trigger: voice_wiring::VoiceTrigger,
+        committed: Option<&str>,
+    ) -> bool {
+        let is_menu = matches!(trigger, voice_wiring::VoiceTrigger::Menu { .. });
+        if is_menu {
+            crate::engine::sync_voice_available(&self.session, voice::global().is_available());
+        }
+        let Some(tick) = voice_wiring::handle_ibus_voice_toggle(
             self.current_field_id(),
-            clicked_at_ms,
+            trigger,
+            Some(&self.swallowed_ai_keys),
             self.session.input_policy().composing,
             crate::reload_bus::engine_enabled(),
             voice::global(),
         ) else {
-            return;
+            return false;
         };
-        if let Some(text) = self
-            .session
-            .commit_composition()
-            .as_ref()
-            .and_then(|s| s.committed.as_deref())
-            .filter(|t| !t.is_empty())
-        {
+        let menu_comp = is_menu.then(|| self.session.commit_composition()).flatten();
+        let text = committed
+            .or_else(|| menu_comp.as_ref().and_then(|s| s.committed.as_deref()))
+            .filter(|t| !t.is_empty());
+        if let Some(text) = text {
             let _ = IBusEngine::update_preedit_text(
                 ctxt,
                 ibus_text_variant(""),
@@ -600,6 +623,7 @@ impl IBusEngine {
         if let Some(delay) = self.apply_voice_tick(tick, ctxt, None).await {
             self.ensure_voice_ticker(dictation, delay);
         }
+        true
     }
 
     fn overlay(&self, message: OverlayPanelMessage) {
@@ -813,7 +837,7 @@ impl IBusEngine {
         }
         if change.turned_sensitive {
             tracing::debug!("IBus Engine: sensitive content type, passing keys through");
-            self.end_voice_field().await;
+            self.end_voice_field(voice::FieldEnd::Other).await;
             if let Some(ctxt) = &self.signal_ctxt {
                 self.clear_ui(ctxt).await;
             }
@@ -939,40 +963,14 @@ impl IBusEngine {
                 state: ime_state,
                 physical_key,
             } => {
-                if let Some(tick) = voice_wiring::handle_ibus_voice_toggle(
-                    self.current_field_id(),
-                    physical_key,
-                    &self.swallowed_ai_keys,
-                    self.session.input_policy().composing,
-                    crate::reload_bus::engine_enabled(),
-                    voice::global(),
-                ) {
-                    if let Some(text) = ime_state
-                        .committed
-                        .as_deref()
-                        .filter(|t| !t.is_empty())
-                    {
-                        let _ = IBusEngine::update_preedit_text(
-                            &ctxt,
-                            ibus_text_variant(""),
-                            0,
-                            false,
-                            IBUS_ENGINE_PREEDIT_CLEAR,
-                        )
-                        .await;
-                        let _ = IBusEngine::commit_text(&ctxt, ibus_text_variant(text)).await;
-                        self.surrounding_text.apply_commit("", text);
-                        let _ = Self::require_surrounding_text(&ctxt).await;
-                    }
-                    self.clear_ui(&ctxt).await;
-                    self.deployment
-                        .apply_state(&ImeState::empty(), false, false)
-                        .await;
-                    let dictation = tick.dictation;
-                    if let Some(delay) = self.apply_voice_tick(tick, &ctxt, None).await {
-                        self.ensure_voice_ticker(dictation, delay);
-                    }
-                } else {
+                if !self
+                    .toggle_voice(
+                        &ctxt,
+                        voice_wiring::VoiceTrigger::Key(physical_key),
+                        ime_state.committed.as_deref(),
+                    )
+                    .await
+                {
                     return crate::hot_update::KeyReply::new(false, activity);
                 }
             }
@@ -1025,7 +1023,7 @@ impl IBusEngine {
 
     async fn focus_out(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
         self.menu_voice.on_focus_out();
-        self.end_voice_field_inner(true).await;
+        self.end_voice_field(voice::FieldEnd::FocusOut).await;
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
         self.surrounding_text.invalidate();
@@ -1037,7 +1035,7 @@ impl IBusEngine {
     }
 
     async fn reset(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
-        self.end_voice_field().await;
+        self.end_voice_field(voice::FieldEnd::Other).await;
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
         self.surrounding_text.invalidate();
@@ -1068,7 +1066,7 @@ impl IBusEngine {
 
     async fn disable(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
         self.menu_voice.on_focus_out();
-        self.end_voice_field().await;
+        self.end_voice_field(voice::FieldEnd::Other).await;
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
         self.surrounding_text.invalidate();
@@ -1170,34 +1168,6 @@ impl IBusEngine {
     }
 }
 
-async fn watch_gnome_voice_toggle_requests(
-    ctxt: SignalContext<'static>,
-    menu_voice: Arc<ibus_shared::MenuVoiceSync>,
-) {
-    menu_voice
-        .run_watcher(|| async {
-            let server = ctxt.connection().object_server();
-            let Ok(iface) = server.interface::<_, IBusEngine>(ctxt.path()).await else {
-                return std::ops::ControlFlow::Break(());
-            };
-            let guard = iface.get().await;
-            let wait = match menu_voice.decision(guard.session.input_policy().composing) {
-                voice_wiring::MenuClaimDecision::ClaimNow => {
-                    let clicked = crate::reload_bus::claim_voice_toggle_request();
-                    menu_voice.finish_claim_attempt();
-                    if let Some(clicked_at_ms) = clicked {
-                        guard.trigger_menu_voice_toggle(&ctxt, clicked_at_ms).await;
-                    }
-                    None
-                }
-                voice_wiring::MenuClaimDecision::Wait(delay) => Some(delay),
-                voice_wiring::MenuClaimDecision::Idle => None,
-            };
-            std::ops::ControlFlow::Continue(wait)
-        })
-        .await;
-}
-
 /// `org.freedesktop.IBus.Service` for an engine object.
 ///
 /// `ibus_proxy_real_destroy()` calls this when the daemon drops an engine; not
@@ -1245,9 +1215,10 @@ impl IBusEngineService {
             handle.abort();
         }
         runtime_log::drain_key_stats();
-        let _ = voice::global().end_field(FieldId::GnomeEngine(
-            self.field_id.load(Ordering::Acquire),
-        ));
+        let _ = voice::global().end_field(
+            FieldId::GnomeEngine(self.field_id.load(Ordering::Acquire)),
+            voice::FieldEnd::Other,
+        );
         if let Some(handle) = self
             .voice_task
             .lock()

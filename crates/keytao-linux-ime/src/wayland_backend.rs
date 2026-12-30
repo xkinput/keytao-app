@@ -250,7 +250,7 @@ impl App {
 
     /// Single "this field has ended" entry point for wlroots Wayland.
     fn end_voice_field(&mut self, qh: Option<&QueueHandle<Self>>) {
-        let ended = self.voice.end_field(voice::global());
+        let ended = self.voice.end_field(voice::global(), voice::FieldEnd::Other);
         self.voice_buttons.clear();
         self.voice_pressed = None;
         if ended {
@@ -382,30 +382,26 @@ impl App {
         self.apply_voice_tick(tick, qh);
     }
 
-    fn maybe_claim_menu_voice_toggle(&mut self, qh: &QueueHandle<Self>) -> bool {
+    fn maybe_claim_menu_voice_toggle(&mut self, qh: &QueueHandle<Self>) {
         let ready = self.voice.can_commit(self.input_method.is_some())
             && self.session.input_policy().composing;
-        if self.menu_voice_gate.decision(Instant::now(), ready)
-            != voice_wiring::MenuClaimDecision::ClaimNow
-        {
-            return false;
-        }
-        let clicked_at_ms = reload_bus::claim_voice_toggle_request();
-        self.menu_voice_gate.finish_claim_attempt();
-        let Some(clicked_at_ms) = clicked_at_ms else {
-            return false;
+        let Some(clicked_at_ms) = self.menu_voice_gate.try_claim(
+            Instant::now(),
+            ready,
+            reload_bus::claim_voice_toggle_request,
+        ) else {
+            return;
         };
         crate::engine::sync_voice_available(&self.session, voice::global().is_available());
         let has_open_comp = self.has_open_composition();
         self.with_voice_host(qh, |voice_state, host| {
-            let _ = voice_state.handle_menu_toggle(
-                clicked_at_ms,
+            let _ = voice_state.handle_toggle(
+                voice_wiring::VoiceTrigger::Menu { clicked_at_ms },
                 has_open_comp,
                 voice::global(),
                 host,
             );
         });
-        true
     }
 
     fn setup_ime(&mut self, qh: &QueueHandle<Self>) {
@@ -866,7 +862,7 @@ impl App {
             self.swallowed_ai_keys.clear();
             self.deployment.reset();
             self.deployment_text = None;
-            let ended = self.voice.end_field(voice::global());
+            let ended = self.voice.end_field(voice::global(), voice::FieldEnd::Other);
             self.voice_buttons.clear();
             self.voice_pressed = None;
             if ended {
@@ -1283,7 +1279,7 @@ impl App {
                     bar_sync: &mut bar_sync,
                 };
                 voice_state.handle_toggle(
-                    physical_key,
+                    voice_wiring::VoiceTrigger::Key(physical_key),
                     has_toggle_comp,
                     voice::global(),
                     &mut host,

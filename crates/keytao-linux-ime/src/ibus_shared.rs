@@ -58,13 +58,16 @@ impl MenuVoiceSync {
         }
     }
 
-    pub fn decision(&self, policy_composing: bool) -> crate::voice_wiring::MenuClaimDecision {
-        self.gate()
-            .decision(std::time::Instant::now(), policy_composing)
-    }
-
-    pub fn finish_claim_attempt(&self) {
-        self.gate().finish_claim_attempt();
+    pub fn try_claim(&self, ready: bool) -> (Option<u64>, Option<std::time::Duration>) {
+        match self.gate().decision(std::time::Instant::now(), ready) {
+            crate::voice_wiring::MenuClaimDecision::ClaimNow => {
+                let clicked = crate::reload_bus::claim_voice_toggle_request();
+                self.gate().finish_claim_attempt();
+                (clicked, None)
+            }
+            crate::voice_wiring::MenuClaimDecision::Wait(delay) => (None, Some(delay)),
+            crate::voice_wiring::MenuClaimDecision::Idle => (None, None),
+        }
     }
 
     /// Watch this backend's `inotify` `AsyncFd` and invoke `step` whenever a

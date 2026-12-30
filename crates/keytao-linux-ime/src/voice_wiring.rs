@@ -15,8 +15,25 @@ use std::{
 
 use crate::{
     ai_key_tracker::{LinuxPhysicalKey, SwallowedAiKeys},
-    voice::{DaemonVoice, FieldId, ToggleOutcome, VoiceBarFrame, VoiceCommitAction, VoiceTick},
+    voice::{
+        DaemonVoice, FieldEnd, FieldId, ToggleOutcome, VoiceBarFrame, VoiceCommitAction, VoiceTick,
+    },
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceTrigger {
+    Key(LinuxPhysicalKey),
+    Menu { clicked_at_ms: u64 },
+}
+
+impl VoiceTrigger {
+    fn clicked_at_ms(self) -> Option<u64> {
+        match self {
+            Self::Key(_) => None,
+            Self::Menu { clicked_at_ms } => Some(clicked_at_ms),
+        }
+    }
+}
 
 pub const VOICE_MENU_REQUEST_TTL: Duration = Duration::from_secs(3);
 pub const VOICE_MENU_FOCUS_SETTLE: Duration = Duration::from_millis(50);
@@ -123,37 +140,50 @@ impl MenuVoiceGate {
         if !self.has_waiting_click(now) {
             return MenuClaimDecision::Idle;
         }
-        self.peek_decision(now, policy_composing)
+        self.check(now, policy_composing)
     }
 
-    fn peek_decision(&self, now: Instant, policy_composing: bool) -> MenuClaimDecision {
-        if !policy_composing || !self.click_waiting_until.is_some_and(|until| now < until) {
+    fn check(&self, now: Instant, policy_composing: bool) -> MenuClaimDecision {
+        if !policy_composing || !self.click_waiting_until.is_some_and(|u| now < u) {
             return MenuClaimDecision::Idle;
         }
         let Some(since) = self.focused_since else {
             return MenuClaimDecision::Idle;
         };
-        let elapsed = now.saturating_duration_since(since);
-        if elapsed < VOICE_MENU_FOCUS_SETTLE {
-            MenuClaimDecision::Wait(VOICE_MENU_FOCUS_SETTLE - elapsed)
-        } else {
-            MenuClaimDecision::ClaimNow
+        match VOICE_MENU_FOCUS_SETTLE.checked_sub(now.saturating_duration_since(since)) {
+            Some(rem) if !rem.is_zero() => MenuClaimDecision::Wait(rem),
+            _ => MenuClaimDecision::ClaimNow,
         }
     }
 
     /// Poll timeout in ms while a click waits and focus is settling, else `-1`.
     pub fn poll_timeout_ms(&self, now: Instant, focused_and_composing: bool) -> i32 {
-        match self.peek_decision(now, focused_and_composing) {
+        match self.check(now, focused_and_composing) {
             MenuClaimDecision::Wait(d) => d.as_millis().clamp(1, i32::MAX as u128) as i32,
             MenuClaimDecision::ClaimNow => 0,
             MenuClaimDecision::Idle => -1,
         }
     }
 
-    /// Clear the local waiting flag after a claim attempt (whether it claimed a
-    /// click or found nothing).
+    /// Clear the local waiting flag after a claim attempt.
     pub fn finish_claim_attempt(&mut self) {
         self.click_waiting_until = None;
+    }
+
+    /// If focus is settled and ready, run `claim` once and clear the waiting flag.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn try_claim(
+        &mut self,
+        now: Instant,
+        ready: bool,
+        claim: impl FnOnce() -> Option<u64>,
+    ) -> Option<u64> {
+        if self.decision(now, ready) != MenuClaimDecision::ClaimNow {
+            return None;
+        }
+        let clicked = claim();
+        self.finish_claim_attempt();
+        clicked
     }
 }
 
@@ -239,18 +269,11 @@ pub trait VoiceController {
         field: FieldId,
         policy_composing: bool,
         engine_enabled: bool,
-    ) -> ToggleOutcome;
-    fn on_menu_voice_toggle(
-        &self,
-        field: FieldId,
-        policy_composing: bool,
-        engine_enabled: bool,
-        clicked_at_ms: u64,
+        menu_clicked_at_ms: Option<u64>,
     ) -> ToggleOutcome;
     fn report_commit_result(&self, field: FieldId, pending_id: u64, accepted: bool);
     fn on_focus_in(&self, field: FieldId) -> bool;
-    fn end_field(&self, field: FieldId) -> bool;
-    fn end_field_on_focus_out(&self, field: FieldId) -> bool;
+    fn end_field(&self, field: FieldId, reason: FieldEnd) -> bool;
     fn on_daemon_disabled(&self) -> bool;
 }
 
@@ -260,24 +283,18 @@ impl VoiceController for DaemonVoice {
         field: FieldId,
         policy_composing: bool,
         engine_enabled: bool,
+        menu_clicked_at_ms: Option<u64>,
     ) -> ToggleOutcome {
-        DaemonVoice::on_voice_toggle(self, field, policy_composing, engine_enabled)
-    }
-
-    fn on_menu_voice_toggle(
-        &self,
-        field: FieldId,
-        policy_composing: bool,
-        engine_enabled: bool,
-        clicked_at_ms: u64,
-    ) -> ToggleOutcome {
-        DaemonVoice::on_menu_voice_toggle(
-            self,
-            field,
-            policy_composing,
-            engine_enabled,
-            clicked_at_ms,
-        )
+        match menu_clicked_at_ms {
+            Some(ts) => DaemonVoice::on_menu_voice_toggle(
+                self,
+                field,
+                policy_composing,
+                engine_enabled,
+                ts,
+            ),
+            None => DaemonVoice::on_voice_toggle(self, field, policy_composing, engine_enabled),
+        }
     }
 
     fn report_commit_result(&self, field: FieldId, pending_id: u64, accepted: bool) {
@@ -288,12 +305,8 @@ impl VoiceController for DaemonVoice {
         DaemonVoice::on_focus_in(self, field)
     }
 
-    fn end_field(&self, field: FieldId) -> bool {
-        DaemonVoice::end_field(self, field)
-    }
-
-    fn end_field_on_focus_out(&self, field: FieldId) -> bool {
-        DaemonVoice::end_field_on_focus_out(self, field)
+    fn end_field(&self, field: FieldId, reason: FieldEnd) -> bool {
+        DaemonVoice::end_field(self, field, reason)
     }
 
     fn on_daemon_disabled(&self) -> bool {
@@ -529,21 +542,9 @@ impl WlrootsVoiceState {
     }
 
     /// Single "this field has ended" entry point for wlroots.
-    pub fn end_field(&mut self, voice: &dyn VoiceController) -> bool {
-        self.end_field_inner(voice, false)
-    }
-
-    pub fn end_field_on_focus_out(&mut self, voice: &dyn VoiceController) -> bool {
-        self.end_field_inner(voice, true)
-    }
-
-    fn end_field_inner(&mut self, voice: &dyn VoiceController, focus_out: bool) -> bool {
+    pub fn end_field(&mut self, voice: &dyn VoiceController, reason: FieldEnd) -> bool {
         let had_bar = self.voice_bar.is_some();
-        let cancelled = if focus_out {
-            voice.end_field_on_focus_out(self.field_id())
-        } else {
-            voice.end_field(self.field_id())
-        };
+        let cancelled = voice.end_field(self.field_id(), reason);
         self.field_epoch = self.field_epoch.wrapping_add(1);
         self.clear_voice_ui();
         had_bar || cancelled
@@ -600,7 +601,7 @@ impl WlrootsVoiceState {
                         continued_field: true,
                     }
                 } else {
-                    let voice_ended = self.end_field_on_focus_out(voice);
+                    let voice_ended = self.end_field(voice, FieldEnd::FocusOut);
                     let _ = voice.on_focus_in(self.field_id());
                     WlrootsDoneEffect {
                         next_active,
@@ -615,7 +616,7 @@ impl WlrootsVoiceState {
                 self.current_surrounding = new_surrounding;
                 let voice_ended =
                     if !wlroots_content_type_composing(new_content_type.0, new_content_type.1) {
-                        self.end_field(voice)
+                        self.end_field(voice, FieldEnd::Other)
                     } else {
                         false
                     };
@@ -639,7 +640,7 @@ impl WlrootsVoiceState {
         self.deactivated_snapshot = None;
         self.active = false;
         self.current_surrounding = None;
-        let _ = self.end_field_on_focus_out(voice);
+        let _ = self.end_field(voice, FieldEnd::FocusOut);
         true
     }
 
@@ -669,7 +670,7 @@ impl WlrootsVoiceState {
             }
             Some(VoiceCommitAction::WriteText { id, text }) => {
                 if !host.policy_composing() {
-                    let had = self.end_field(voice);
+                    let had = self.end_field(voice, FieldEnd::Other);
                     if had {
                         host.sync_voice_bar(false, true);
                     }
@@ -711,31 +712,21 @@ impl WlrootsVoiceState {
         }
     }
 
-    fn handle_toggle_inner<H: WlrootsVoiceHost + ?Sized>(
+    pub fn handle_toggle<H: WlrootsVoiceHost + ?Sized>(
         &mut self,
-        physical_key: Option<LinuxPhysicalKey>,
-        clicked_at_ms: Option<u64>,
+        trigger: VoiceTrigger,
         commit_open_composition: bool,
         voice: &dyn VoiceController,
         host: &mut H,
     ) -> bool {
-        let outcome = match clicked_at_ms {
-            Some(ts) => voice.on_menu_voice_toggle(
-                self.field_id(),
-                host.policy_composing(),
-                host.engine_enabled(),
-                ts,
-            ),
-            None => voice.on_voice_toggle(
-                self.field_id(),
-                host.policy_composing(),
-                host.engine_enabled(),
-            ),
-        };
-        match outcome {
+        match voice.on_voice_toggle(
+            self.field_id(),
+            host.policy_composing(),
+            host.engine_enabled(),
+            trigger.clicked_at_ms(),
+        ) {
             ToggleOutcome::Handled(tick) => {
-                // Finding 9: record swallowed key ONLY when voice took a physical press.
-                if let Some(key) = physical_key {
+                if let VoiceTrigger::Key(key) = trigger {
                     host.record_swallowed(key);
                 }
                 if commit_open_composition && self.can_commit(host.has_input_method()) {
@@ -746,28 +737,6 @@ impl WlrootsVoiceState {
             }
             ToggleOutcome::HelperMissing | ToggleOutcome::Ignored => false,
         }
-    }
-
-    pub fn handle_toggle<H: WlrootsVoiceHost>(
-        &mut self,
-        physical_key: LinuxPhysicalKey,
-        commit_open_composition: bool,
-        voice: &dyn VoiceController,
-        host: &mut H,
-    ) -> bool {
-        self.handle_toggle_inner(Some(physical_key), None, commit_open_composition, voice, host)
-    }
-
-    /// Trigger voice toggle from the tray menu (no physical key to swallow).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn handle_menu_toggle<H: WlrootsVoiceHost + ?Sized>(
-        &mut self,
-        clicked_at_ms: u64,
-        commit_open_composition: bool,
-        voice: &dyn VoiceController,
-        host: &mut H,
-    ) -> bool {
-        self.handle_toggle_inner(None, Some(clicked_at_ms), commit_open_composition, voice, host)
     }
 }
 
@@ -818,22 +787,9 @@ impl KdeVoiceState {
     /// Single "this field has ended" entry point for KDE Wayland (called by
     /// `Activate`, `Deactivate`, `Reset`, sensitive `ContentType`, and reload
     /// disable).
-    pub fn end_field(&mut self, voice: &dyn VoiceController) -> bool {
-        self.end_field_inner(voice, false)
-    }
-
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn end_field_on_focus_out(&mut self, voice: &dyn VoiceController) -> bool {
-        self.end_field_inner(voice, true)
-    }
-
-    fn end_field_inner(&mut self, voice: &dyn VoiceController, focus_out: bool) -> bool {
+    pub fn end_field(&mut self, voice: &dyn VoiceController, reason: FieldEnd) -> bool {
         let had_ui = self.voice_bar.is_some() || self.voice_aux_last.is_some();
-        let cancelled = if focus_out {
-            voice.end_field_on_focus_out(self.field_id())
-        } else {
-            voice.end_field(self.field_id())
-        };
+        let cancelled = voice.end_field(self.field_id(), reason);
         self.field_epoch = self.field_epoch.wrapping_add(1);
         self.voice_bar = None;
         self.voice_poll_ms = -1;
@@ -861,7 +817,7 @@ impl KdeVoiceState {
             Some(VoiceCommitAction::WriteText { id, text }) => {
                 if !host.policy_composing() {
                     let had_bar = self.voice_bar.is_some();
-                    self.end_field(voice);
+                    self.end_field(voice, FieldEnd::Other);
                     self.voice_aux_last = None;
                     host.sync_kimpanel_aux(None);
                     if had_bar {
@@ -912,30 +868,21 @@ impl KdeVoiceState {
         }
     }
 
-    fn handle_toggle_inner<H: KdeVoiceHost + ?Sized>(
+    pub fn handle_toggle<H: KdeVoiceHost + ?Sized>(
         &mut self,
-        physical_key: Option<LinuxPhysicalKey>,
-        clicked_at_ms: Option<u64>,
+        trigger: VoiceTrigger,
         commit_open_composition: bool,
         voice: &dyn VoiceController,
         host: &mut H,
     ) -> bool {
-        let outcome = match clicked_at_ms {
-            Some(ts) => voice.on_menu_voice_toggle(
-                self.field_id(),
-                host.policy_composing(),
-                host.engine_enabled(),
-                ts,
-            ),
-            None => voice.on_voice_toggle(
-                self.field_id(),
-                host.policy_composing(),
-                host.engine_enabled(),
-            ),
-        };
-        match outcome {
+        match voice.on_voice_toggle(
+            self.field_id(),
+            host.policy_composing(),
+            host.engine_enabled(),
+            trigger.clicked_at_ms(),
+        ) {
             ToggleOutcome::Handled(tick) => {
-                if let Some(key) = physical_key {
+                if let VoiceTrigger::Key(key) = trigger {
                     host.record_swallowed(key);
                 }
                 if commit_open_composition {
@@ -946,28 +893,6 @@ impl KdeVoiceState {
             }
             ToggleOutcome::HelperMissing | ToggleOutcome::Ignored => false,
         }
-    }
-
-    pub fn handle_toggle<H: KdeVoiceHost>(
-        &mut self,
-        physical_key: LinuxPhysicalKey,
-        commit_open_composition: bool,
-        voice: &dyn VoiceController,
-        host: &mut H,
-    ) -> bool {
-        self.handle_toggle_inner(Some(physical_key), None, commit_open_composition, voice, host)
-    }
-
-    /// Trigger voice toggle from the tray menu (no physical key to swallow).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn handle_menu_toggle<H: KdeVoiceHost + ?Sized>(
-        &mut self,
-        clicked_at_ms: u64,
-        commit_open_composition: bool,
-        voice: &dyn VoiceController,
-        host: &mut H,
-    ) -> bool {
-        self.handle_toggle_inner(None, Some(clicked_at_ms), commit_open_composition, voice, host)
     }
 }
 
@@ -1062,26 +987,8 @@ pub struct X11VoiceState {
 impl X11VoiceState {
     /// Single "this field has ended" entry point for X11/XIM (`DestroyIC`,
     /// `ResetIC`, `UnsetFocus`, `SetICValues` focus-window change, `DestroyNotify`).
-    pub fn end_field(&mut self, field: FieldId, voice: &dyn VoiceController) -> bool {
-        self.end_field_inner(field, voice, false)
-    }
-
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn end_field_on_focus_out(&mut self, field: FieldId, voice: &dyn VoiceController) -> bool {
-        self.end_field_inner(field, voice, true)
-    }
-
-    fn end_field_inner(
-        &mut self,
-        field: FieldId,
-        voice: &dyn VoiceController,
-        focus_out: bool,
-    ) -> bool {
-        let cancelled = if focus_out {
-            voice.end_field_on_focus_out(field)
-        } else {
-            voice.end_field(field)
-        };
+    pub fn end_field(&mut self, field: FieldId, reason: FieldEnd, voice: &dyn VoiceController) -> bool {
+        let cancelled = voice.end_field(field, reason);
         if cancelled || self.owner_field == Some(field) {
             self.owner_field = None;
             self.voice_poll_ms = -1;
@@ -1110,7 +1017,7 @@ impl X11VoiceState {
                 ..
             } if client_win == window || focus_win == window
         ) {
-            self.end_field(field, voice)
+            self.end_field(field, FieldEnd::Other, voice)
         } else {
             false
         }
@@ -1143,7 +1050,7 @@ impl X11VoiceState {
                 && owner_ic == ic_id =>
             {
                 if owner_focus != focus_win {
-                    self.end_field(owner, voice);
+                    self.end_field(owner, FieldEnd::Other, voice);
                     X11SetIcValuesAction::EndedField
                 } else {
                     X11SetIcValuesAction::Reposition
@@ -1214,33 +1121,17 @@ impl X11VoiceState {
     pub fn handle_toggle(
         &mut self,
         field: FieldId,
-        physical_key: LinuxPhysicalKey,
-        swallowed_ai_keys: &SwallowedAiKeys,
+        trigger: VoiceTrigger,
+        swallowed_ai_keys: Option<&SwallowedAiKeys>,
         engine_enabled: bool,
         voice: &dyn VoiceController,
     ) -> Option<VoiceTick> {
-        match voice.on_voice_toggle(field, true, engine_enabled) {
+        match voice.on_voice_toggle(field, true, engine_enabled, trigger.clicked_at_ms()) {
             ToggleOutcome::Handled(tick) => {
                 self.owner_field = Some(field);
-                swallowed_ai_keys.record_swallowed(physical_key);
-                Some(tick)
-            }
-            ToggleOutcome::HelperMissing | ToggleOutcome::Ignored => None,
-        }
-    }
-
-    /// Trigger voice toggle from the tray menu (no physical key to swallow).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn handle_menu_toggle(
-        &mut self,
-        field: FieldId,
-        clicked_at_ms: u64,
-        engine_enabled: bool,
-        voice: &dyn VoiceController,
-    ) -> Option<VoiceTick> {
-        match voice.on_menu_voice_toggle(field, true, engine_enabled, clicked_at_ms) {
-            ToggleOutcome::Handled(tick) => {
-                self.owner_field = Some(field);
+                if let (VoiceTrigger::Key(key), Some(swallowed)) = (trigger, swallowed_ai_keys) {
+                    swallowed.record_swallowed(key);
+                }
                 Some(tick)
             }
             ToggleOutcome::HelperMissing | ToggleOutcome::Ignored => None,
@@ -1413,37 +1304,28 @@ impl<H> VoiceTickerSlot<H> {
 }
 
 /// Toggle voice for IBus shim / GNOME IBus, recording the swallowed key ONLY
-/// when voice accepted the press (Finding 9).
+/// when voice accepted a physical shortcut press (Finding 9).
 pub fn handle_ibus_voice_toggle(
     field: FieldId,
-    physical_key: LinuxPhysicalKey,
-    swallowed_ai_keys: &SwallowedAiKeys,
+    trigger: VoiceTrigger,
+    swallowed_ai_keys: Option<&SwallowedAiKeys>,
     policy_composing: bool,
     engine_enabled: bool,
     voice: &dyn VoiceController,
 ) -> Option<VoiceTick> {
-    let tick = match voice.on_voice_toggle(field, policy_composing, engine_enabled) {
+    let tick = match voice.on_voice_toggle(
+        field,
+        policy_composing,
+        engine_enabled,
+        trigger.clicked_at_ms(),
+    ) {
         ToggleOutcome::Handled(tick) => tick,
         ToggleOutcome::HelperMissing | ToggleOutcome::Ignored => return None,
     };
-    swallowed_ai_keys.record_swallowed(physical_key);
-    Some(tick)
-}
-
-/// Toggle voice for IBus shim / GNOME IBus from the tray menu (no physical key
-/// to swallow).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn handle_ibus_voice_toggle_without_key(
-    field: FieldId,
-    clicked_at_ms: u64,
-    policy_composing: bool,
-    engine_enabled: bool,
-    voice: &dyn VoiceController,
-) -> Option<VoiceTick> {
-    match voice.on_menu_voice_toggle(field, policy_composing, engine_enabled, clicked_at_ms) {
-        ToggleOutcome::Handled(tick) => Some(tick),
-        ToggleOutcome::HelperMissing | ToggleOutcome::Ignored => None,
+    if let (VoiceTrigger::Key(key), Some(swallowed)) = (trigger, swallowed_ai_keys) {
+        swallowed.record_swallowed(key);
     }
+    Some(tick)
 }
 
 /// Whether `KeyOutcome::Forward | KeyOutcome::Consumed` should hide voice UI
@@ -1506,7 +1388,13 @@ mod tests {
     }
 
     impl VoiceController for FakeVoice {
-        fn on_voice_toggle(&self, _: FieldId, policy: bool, enabled: bool) -> ToggleOutcome {
+        fn on_voice_toggle(
+            &self,
+            _: FieldId,
+            policy: bool,
+            enabled: bool,
+            _menu_clicked_at_ms: Option<u64>,
+        ) -> ToggleOutcome {
             if !policy || !enabled {
                 return ToggleOutcome::Ignored;
             }
@@ -1517,16 +1405,6 @@ mod tests {
             g.toggle_outcome
                 .take()
                 .unwrap_or_else(|| ToggleOutcome::Handled(VoiceTick::idle()))
-        }
-
-        fn on_menu_voice_toggle(
-            &self,
-            field: FieldId,
-            policy: bool,
-            enabled: bool,
-            _clicked_at_ms: u64,
-        ) -> ToggleOutcome {
-            self.on_voice_toggle(field, policy, enabled)
         }
 
         fn report_commit_result(&self, field: FieldId, pending_id: u64, accepted: bool) {
@@ -1542,13 +1420,9 @@ mod tests {
             false
         }
 
-        fn end_field(&self, field: FieldId) -> bool {
+        fn end_field(&self, field: FieldId, _reason: FieldEnd) -> bool {
             self.0.lock().unwrap().ended_fields.push(field);
             true
-        }
-
-        fn end_field_on_focus_out(&self, field: FieldId) -> bool {
-            self.end_field(field)
         }
 
         fn on_daemon_disabled(&self) -> bool {
@@ -1615,8 +1489,15 @@ mod tests {
                 composition_open = false;
             }
 
-            let tick = handle_ibus_voice_toggle(field, key, &swallowed, true, true, &voice)
-                .expect("toggle handled");
+            let tick = handle_ibus_voice_toggle(
+                field,
+                VoiceTrigger::Key(key),
+                Some(&swallowed),
+                true,
+                true,
+                &voice,
+            )
+            .expect("toggle handled");
 
             // apply_voice_tick re-acquires `active_clone` briefly, releases it, then commits.
             let active_now = {
@@ -1928,7 +1809,7 @@ mod tests {
             }),
             next_poll: Some(Duration::from_millis(80)),
         }));
-        assert!(wl.handle_toggle(key, true, &voice, &mut host));
+        assert!(wl.handle_toggle(VoiceTrigger::Key(key), true, &voice, &mut host));
         assert_eq!(
             host.commits,
             vec![("TOGGLE_COMP".into(), s_stable), ("旧识别".into(), s_stable)]
@@ -2032,7 +1913,7 @@ mod tests {
         let f1 = kde.field_id();
 
         // KDE Reset calls end_field -> cancels dictation and rotates field_epoch.
-        assert!(kde.end_field(&voice));
+        assert!(kde.end_field(&voice, FieldEnd::Other));
         assert_eq!(voice.ended_fields(), vec![f1]);
         assert_ne!(kde.field_id(), f1);
 
@@ -2074,7 +1955,9 @@ mod tests {
         };
 
         // Finding 9: when toggle is Ignored (daemon disabled), key is NOT swallowed and owner NOT set.
-        assert!(x11.handle_toggle(field, key, &swallowed, false, &voice).is_none());
+        assert!(x11
+            .handle_toggle(field, VoiceTrigger::Key(key), Some(&swallowed), false, &voice)
+            .is_none());
         assert_eq!(x11.owner_field, None);
         assert!(
             !swallowed.take_release(key, None),
@@ -2089,7 +1972,9 @@ mod tests {
             commit: None,
             next_poll: Some(Duration::from_millis(80)),
         }));
-        assert!(x11.handle_toggle(field, key, &swallowed, true, &voice).is_some());
+        assert!(x11
+            .handle_toggle(field, VoiceTrigger::Key(key), Some(&swallowed), true, &voice)
+            .is_some());
         assert_eq!(x11.owner_field, Some(field));
         assert!(swallowed.take_release(key, None));
 
@@ -2244,7 +2129,7 @@ mod tests {
 
         let key = LinuxPhysicalKey::new(27, b'r' as u32);
         let swallowed_wl = SwallowedAiKeys::default();
-        assert!(!wl.handle_toggle(key, true, &voice, &mut host));
+        assert!(!wl.handle_toggle(VoiceTrigger::Key(key), true, &voice, &mut host));
         assert!(!swallowed_wl.take_release(key, None));
 
         // Now normal field with open composition AND waiting finished text (Rule 6):
@@ -2262,7 +2147,7 @@ mod tests {
             }),
             next_poll: Some(Duration::from_millis(80)),
         }));
-        assert!(wl.handle_toggle(key, true, &voice, &mut host));
+        assert!(wl.handle_toggle(VoiceTrigger::Key(key), true, &voice, &mut host));
         assert_eq!(
             host.commits,
             vec![("TOGGLE_COMP".into(), s_before), ("旧识别".into(), s_before)]
@@ -2283,7 +2168,7 @@ mod tests {
             policy_composing: false,
             ..FakeKdeHost::default()
         };
-        assert!(!kde.handle_toggle(key, true, &voice, &mut kde_host));
+        assert!(!kde.handle_toggle(VoiceTrigger::Key(key), true, &voice, &mut kde_host));
         assert!(kde_host.commits.is_empty());
 
         kde_host.policy_composing = true;
@@ -2295,7 +2180,7 @@ mod tests {
             commit: None,
             next_poll: Some(Duration::from_millis(80)),
         }));
-        assert!(kde.handle_toggle(key, true, &voice, &mut kde_host));
+        assert!(kde.handle_toggle(VoiceTrigger::Key(key), true, &voice, &mut kde_host));
         assert_eq!(kde_host.commits, vec!["TOGGLE_COMP"]);
     }
 
@@ -2522,7 +2407,10 @@ mod tests {
             commit: None,
             next_poll: Some(Duration::from_millis(80)),
         }));
-        assert!(wl.handle_menu_toggle(1_000, true, &voice, &mut wl_host));
+        let menu = VoiceTrigger::Menu {
+            clicked_at_ms: 1_000,
+        };
+        assert!(wl.handle_toggle(menu, true, &voice, &mut wl_host));
         assert!(
             wl_host.swallowed.is_empty(),
             "menu click has no physical key and must not swallow any key"
@@ -2534,7 +2422,7 @@ mod tests {
         wl_host.commits.clear();
         wl_host.policy_composing = false;
         wl_host.composition_open = true;
-        assert!(!wl.handle_menu_toggle(1_000, true, &voice, &mut wl_host));
+        assert!(!wl.handle_toggle(menu, true, &voice, &mut wl_host));
         assert!(wl_host.commits.is_empty());
         assert!(wl_host.swallowed.is_empty());
 
@@ -2551,7 +2439,7 @@ mod tests {
             commit: None,
             next_poll: Some(Duration::from_millis(80)),
         }));
-        assert!(kde.handle_menu_toggle(1_000, true, &voice, &mut kde_host));
+        assert!(kde.handle_toggle(menu, true, &voice, &mut kde_host));
         assert!(kde_host.swallowed.is_empty());
         assert_eq!(kde_host.commits, vec!["TOGGLE_COMP"]);
 
@@ -2559,7 +2447,7 @@ mod tests {
         kde_host.commits.clear();
         kde_host.engine_enabled = false;
         kde_host.composition_open = true;
-        assert!(!kde.handle_menu_toggle(1_000, true, &voice, &mut kde_host));
+        assert!(!kde.handle_toggle(menu, true, &voice, &mut kde_host));
         assert!(kde_host.commits.is_empty());
 
         // 3) X11 menu toggle sets owner only when handled and never touches SwallowedAiKeys.
@@ -2571,7 +2459,7 @@ mod tests {
             ic_id: 1,
             seq: 1,
         };
-        assert!(x11.handle_menu_toggle(x11_field, 1_000, false, &voice).is_none());
+        assert!(x11.handle_toggle(x11_field, menu, None, false, &voice).is_none());
         assert_eq!(x11.owner_field, None);
         voice.set_toggle(ToggleOutcome::Handled(VoiceTick {
             dictation: 3,
@@ -2580,29 +2468,22 @@ mod tests {
             commit: None,
             next_poll: Some(Duration::from_millis(80)),
         }));
-        assert!(x11.handle_menu_toggle(x11_field, 1_000, true, &voice).is_some());
+        assert!(x11.handle_toggle(x11_field, menu, None, true, &voice).is_some());
         assert_eq!(x11.owner_field, Some(x11_field));
 
         // 4) IBus / GNOME menu toggle honors password & disabled gates without swallowing any key.
         let ibus_field = FieldId::IbusContext(7);
-        assert!(
-            handle_ibus_voice_toggle_without_key(ibus_field, 1_000, false, true, &voice).is_none()
-        );
-        assert!(
-            handle_ibus_voice_toggle_without_key(ibus_field, 1_000, true, false, &voice).is_none()
-        );
+        assert!(handle_ibus_voice_toggle(ibus_field, menu, None, false, true, &voice).is_none());
+        assert!(handle_ibus_voice_toggle(ibus_field, menu, None, true, false, &voice).is_none());
         voice.set_toggle(ToggleOutcome::Handled(VoiceTick::idle()));
-        assert!(
-            handle_ibus_voice_toggle_without_key(ibus_field, 1_000, true, true, &voice).is_some()
-        );
+        assert!(handle_ibus_voice_toggle(ibus_field, menu, None, true, true, &voice).is_some());
 
         // Missing helper returns None across all menu toggles.
         let unavailable = FakeVoice::default();
         assert!(
-            handle_ibus_voice_toggle_without_key(ibus_field, 1_000, true, true, &unavailable)
-                .is_none()
+            handle_ibus_voice_toggle(ibus_field, menu, None, true, true, &unavailable).is_none()
         );
-        assert!(x11.handle_menu_toggle(x11_field, 1_000, true, &unavailable).is_none());
+        assert!(x11.handle_toggle(x11_field, menu, None, true, &unavailable).is_none());
     }
 
     #[test]
