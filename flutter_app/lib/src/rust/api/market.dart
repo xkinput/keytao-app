@@ -595,6 +595,8 @@ class MarketSchemeSharePreviewDto {
   final BigInt archiveBytes;
   final BigInt maxArchiveBytes;
   final String sha256;
+  final List<String> excludedFiles;
+  final int excludedCount;
 
   const MarketSchemeSharePreviewDto({
     required this.schemeKey,
@@ -604,6 +606,8 @@ class MarketSchemeSharePreviewDto {
     required this.archiveBytes,
     required this.maxArchiveBytes,
     required this.sha256,
+    this.excludedFiles = const [],
+    this.excludedCount = 0,
   });
 
   @override
@@ -614,7 +618,9 @@ class MarketSchemeSharePreviewDto {
       info.hashCode ^
       archiveBytes.hashCode ^
       maxArchiveBytes.hashCode ^
-      sha256.hashCode;
+      sha256.hashCode ^
+      excludedFiles.hashCode ^
+      excludedCount.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -627,7 +633,9 @@ class MarketSchemeSharePreviewDto {
           info == other.info &&
           archiveBytes == other.archiveBytes &&
           maxArchiveBytes == other.maxArchiveBytes &&
-          sha256 == other.sha256;
+          sha256 == other.sha256 &&
+          excludedFiles == other.excludedFiles &&
+          excludedCount == other.excludedCount;
 }
 
 class MarketSchemeSummaryDto {

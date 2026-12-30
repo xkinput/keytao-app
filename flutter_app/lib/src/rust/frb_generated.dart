@@ -11611,8 +11611,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 7)
-      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
+    if (arr.length != 9)
+      throw Exception('unexpected arr length: expect 9 but see ${arr.length}');
     return MarketSchemeSharePreviewDto(
       schemeKey: dco_decode_String(arr[0]),
       defaultName: dco_decode_String(arr[1]),
@@ -11621,6 +11621,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       archiveBytes: dco_decode_u_64(arr[4]),
       maxArchiveBytes: dco_decode_u_64(arr[5]),
       sha256: dco_decode_String(arr[6]),
+      excludedFiles: dco_decode_list_String(arr[7]),
+      excludedCount: dco_decode_u_32(arr[8]),
     );
   }
 
@@ -14970,6 +14972,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_archiveBytes = sse_decode_u_64(deserializer);
     var var_maxArchiveBytes = sse_decode_u_64(deserializer);
     var var_sha256 = sse_decode_String(deserializer);
+    var var_excludedFiles = sse_decode_list_String(deserializer);
+    var var_excludedCount = sse_decode_u_32(deserializer);
     return MarketSchemeSharePreviewDto(
       schemeKey: var_schemeKey,
       defaultName: var_defaultName,
@@ -14978,6 +14982,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       archiveBytes: var_archiveBytes,
       maxArchiveBytes: var_maxArchiveBytes,
       sha256: var_sha256,
+      excludedFiles: var_excludedFiles,
+      excludedCount: var_excludedCount,
     );
   }
 
@@ -18254,6 +18260,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_64(self.archiveBytes, serializer);
     sse_encode_u_64(self.maxArchiveBytes, serializer);
     sse_encode_String(self.sha256, serializer);
+    sse_encode_list_String(self.excludedFiles, serializer);
+    sse_encode_u_32(self.excludedCount, serializer);
   }
 
   @protected
