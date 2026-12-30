@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
-import 'package:flutter/rendering.dart' show PipelineOwner;
 import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -2517,7 +2516,12 @@ class MobileKeyboardPreview extends StatelessWidget {
         return SizedBox(
           height: configuredHeight,
           width: width,
-          child: _StaticKeyboardRows(keys: paintKeys, boldText: boldText),
+          child: CustomPaint(
+            painter: _StaticKeyboardRowsPainter(
+              keys: paintKeys,
+              boldText: boldText,
+            ),
+          ),
         );
       }
       if (!hasSpans) {
@@ -4159,46 +4163,27 @@ class _StaticKeyPaint {
   );
 }
 
-class _StaticKeyboardRows extends LeafRenderObjectWidget {
-  const _StaticKeyboardRows({required this.keys, required this.boldText});
+Listenable? _cachedSystemFonts;
+Listenable? _cachedStaticKeyboardRepaint;
+
+Listenable _staticKeyboardRepaintListenable() {
+  final fonts = PaintingBinding.instance.systemFonts;
+  if (!identical(_cachedSystemFonts, fonts)) {
+    _cachedSystemFonts = fonts;
+    _cachedStaticKeyboardRepaint = Listenable.merge([
+      ThemeFontInkCache.instance,
+      fonts,
+    ]);
+  }
+  return _cachedStaticKeyboardRepaint!;
+}
+
+class _StaticKeyboardRowsPainter extends CustomPainter {
+  _StaticKeyboardRowsPainter({required this.keys, required this.boldText})
+    : super(repaint: _staticKeyboardRepaintListenable());
 
   final List<_StaticKeyPaint> keys;
   final bool boldText;
-
-  @override
-  _RenderStaticKeyboardRows createRenderObject(BuildContext context) =>
-      _RenderStaticKeyboardRows(keys, boldText);
-
-  @override
-  void updateRenderObject(
-    BuildContext context,
-    _RenderStaticKeyboardRows renderObject,
-  ) {
-    renderObject
-      ..keys = keys
-      ..boldText = boldText;
-  }
-}
-
-class _RenderStaticKeyboardRows extends RenderBox {
-  _RenderStaticKeyboardRows(this._keys, this._boldText);
-
-  List<_StaticKeyPaint> _keys;
-  set keys(List<_StaticKeyPaint> value) {
-    if (_sameKeys(_keys, value)) return;
-    _keys = value;
-    _invalidatePicture();
-  }
-
-  bool _boldText;
-  set boldText(bool value) {
-    if (_boldText == value) return;
-    _boldText = value;
-    _invalidatePicture();
-  }
-
-  ui.Picture? _picture;
-  Size? _pictureSize;
 
   static bool _sameKeys(List<_StaticKeyPaint> a, List<_StaticKeyPaint> b) {
     if (identical(a, b)) return true;
@@ -4209,62 +4194,15 @@ class _RenderStaticKeyboardRows extends RenderBox {
     return true;
   }
 
-  void _invalidatePicture() {
-    _picture?.dispose();
-    _picture = null;
-    _pictureSize = null;
-    markNeedsPaint();
-  }
-
   @override
-  void attach(PipelineOwner owner) {
-    super.attach(owner);
-    ThemeFontInkCache.instance.addListener(_invalidatePicture);
-  }
-
-  @override
-  void detach() {
-    ThemeFontInkCache.instance.removeListener(_invalidatePicture);
-    super.detach();
-  }
-
-  @override
-  void dispose() {
-    _picture?.dispose();
-    _picture = null;
-    super.dispose();
-  }
-
-  @override
-  bool get sizedByParent => true;
-
-  @override
-  Size computeDryLayout(BoxConstraints constraints) => constraints.biggest;
-
-  @override
-  void paint(PaintingContext context, Offset offset) {
+  void paint(Canvas canvas, Size size) {
     if (size.isEmpty) return;
-    if (_picture == null || _pictureSize != size) {
-      _picture?.dispose();
-      final recorder = ui.PictureRecorder();
-      final canvas = Canvas(recorder, Offset.zero & size);
-      _StaticKeyboardRowsPainter.paintKeys(canvas, _keys, boldText: _boldText);
-      _picture = recorder.endRecording();
-      _pictureSize = size;
-    }
-    if (offset == Offset.zero) {
-      context.canvas.drawPicture(_picture!);
-    } else {
-      context.canvas
-        ..save()
-        ..translate(offset.dx, offset.dy)
-        ..drawPicture(_picture!)
-        ..restore();
-    }
+    paintKeys(canvas, keys, boldText: boldText);
   }
-}
 
-class _StaticKeyboardRowsPainter {
+  @override
+  bool shouldRepaint(covariant _StaticKeyboardRowsPainter oldDelegate) =>
+      boldText != oldDelegate.boldText || !_sameKeys(keys, oldDelegate.keys);
   static void _paintIcon(
     Canvas canvas,
     IconData icon,
