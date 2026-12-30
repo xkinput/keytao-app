@@ -617,11 +617,13 @@ final class KeyTaoIOSEngine {
             return nil
         }
         let initStarted = KeyTaoLog.now()
+        KeyTaoIOSAppGroup.excludeInputHabitsFromBackup(at: userRoot)
         let ok = userRoot.path.withCString { userPtr in
             sharedDir.path.withCString { sharedPtr in
                 keytao_init(userPtr, sharedPtr)
             }
         }
+        KeyTaoIOSAppGroup.excludeInputHabitsFromBackup(at: userRoot)
         let initDuration = (KeyTaoLog.now() - initStarted) * 1000
         KeyTaoLog.nativeDidInitialize()
         KeyTaoLog.event("rime", "keytao_init", duration: initDuration) { ["ok": ok] }
@@ -1379,6 +1381,36 @@ final class KeyTaoIOSEngine {
     func discardPredictionAfterDelete() {
         guard let session else { return }
         keytao_session_discard_prediction_after_delete(session)
+    }
+
+    /// Compare the in-memory habit store with disk off the key path (called
+    /// when the keyboard is shown). Also refreshes the backup-exclusion flag.
+    func syncInputHabits() {
+        let root = userRoot
+        startupQueue.async {
+            KeyTaoIOSAppGroup.excludeInputHabitsFromBackup(at: root)
+            keytao_sync_input_habits()
+        }
+    }
+
+    /// Mark the active prediction list as being touched/used by the user so an
+    /// in-flight AI reply will not swap or reorder it underneath the finger.
+    func markPredictionInUse() {
+        guard let session else { return }
+        keytao_session_mark_prediction_in_use(session)
+    }
+
+    /// Forget one habit suggestion for the current context and return the
+    /// updated engine state.
+    func forgetHabitSuggestion(_ text: String) -> KeyTaoImeState? {
+        guard let session, !text.isEmpty else { return nil }
+        let raw = text.withCString { ptr in
+            keytao_session_forget_habit_suggestion_json(session, ptr)
+        }
+        guard let state = decodeState(raw) else { return nil }
+        let stable = stableSchemaState(state)
+        lastState = stable.withoutTransientCommit()
+        return stable
     }
 
     /// Maps a single character to an X11 keysym through the common layer; 0

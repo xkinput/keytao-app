@@ -334,11 +334,14 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             if (canUseCloudBar()) {
                 val state = engine.state()
                 // This notification only changes suggestions or loading state. The key path owns the editor.
-                if (state.cloudCandidates.isNotEmpty() || currentState.cloudCandidates.isNotEmpty() ||
-                    state.predictionLoading != currentState.predictionLoading
+                if (state != currentState && (
+                    state.cloudCandidates.isNotEmpty() || currentState.cloudCandidates.isNotEmpty() ||
+                        state.predictionLoading != currentState.predictionLoading ||
+                        state.predictionSource != currentState.predictionSource
+                    )
                 ) {
                     currentState = state
-                    keyboardView?.updateState(state)
+                    keyboardView?.updateState(state, isAsyncPredictionUpdate = true)
                 }
             }
         }
@@ -756,6 +759,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         val started = System.nanoTime()
         super.onWindowShown()
         windowHiddenDuringConfigChange = false
+        if (::engine.isInitialized) engine.runInBackground { engine.syncInputHabits() }
         applyFullHeightImeWindow()
         applyNavigationBarAppearance(resolvePresentationTheme())
         drainPendingWordCardPlan()
@@ -2163,6 +2167,19 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         dismissPostCommitPrediction()
     }
 
+    override fun onPredictionInUse() {
+        if (::engine.isInitialized && engine.nativeReady) {
+            engine.markPredictionInUse()
+        }
+    }
+
+    override fun onForgetHabitSuggestion(text: String) {
+        if (text.isEmpty() || editorUpdatePending || !::engine.isInitialized || !engine.nativeReady) return
+        val next = engine.forgetHabitSuggestion(text) ?: return
+        currentState = next.withoutTransientCommit()
+        keyboardView?.updateState(currentState)
+    }
+
     override fun isCloudSuggestionsAllowed(): Boolean = canUseCloudBar()
 
     override fun onKeyboardSizeChanged() {
@@ -2187,13 +2204,15 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             editorUpdatePending = editorUpdatePending,
             inputAvailable = inputAvailable,
             hasInputConnection = currentInputConnection != null,
-            privacyAllowsAi = privacyMode.allowsAi,
+            privacyAllowsAi = privacyMode.allowsAi &&
+                (currentState.predictionSource != "habit" || privacyMode.allowsLearning),
             directInputEditor = directInputEditor,
             searchActive = emojiSearchQuery != null,
             aiPanelOpen = keyboardHost?.aiPanel != null,
             wordCardOpen = isWordCardVisible(),
             voiceBarOpen = voiceInput.state != KeytaoVoiceInput.State.IDLE,
             clipboardSuggestionsVisible = keyboardView?.hasRecentClipboardSuggestions() == true,
+            englishMode = isEnglishMode(),
         ),
     )
 

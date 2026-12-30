@@ -842,4 +842,134 @@ class KeytaoCloudPredictionTest {
                 a11yHandle.contains("clickable = handleInteractive"),
         )
     }
+
+    @Test
+    fun inputHabitsIconByPredictionSource() {
+        val model = AiCandidateRowModel()
+        model.setAiAllowed(true)
+
+        val habitState = postCommitAiState(listOf("下午", "开会", "见"))
+            .copy(predictionSource = "habit", predictionLoading = true)
+        model.syncFromEngineState(1_000L, habitState, rowWidth = 900f)
+        assertTrue(model.isPostCommitVisible())
+        assertTrue(model.usesHistoryIcon)
+        assertTrue(model.canForgetSuggestion)
+        assertFalse(model.shouldPulseSparkle(AiRowMode.POST_COMMIT))
+
+        val mixedState = postCommitAiState(listOf("下午三点", "开会", "都可以"))
+            .copy(predictionSource = "mixed", predictionLoading = false)
+        model.syncFromEngineState(1_100L, mixedState, rowWidth = 900f, isAsyncPredictionUpdate = true)
+        assertFalse(model.usesHistoryIcon)
+        assertTrue(model.canForgetSuggestion)
+
+        val aiState = postCommitAiState(listOf("好的", "收到"))
+            .copy(predictionSource = "ai", predictionLoading = true)
+        model.syncFromEngineState(1_200L, aiState, rowWidth = 900f)
+        assertFalse(model.usesHistoryIcon)
+        assertFalse(model.canForgetSuggestion)
+        assertTrue(model.shouldPulseSparkle(AiRowMode.POST_COMMIT))
+
+        assertEquals("\uebea", KeytaoTablerIcons.HISTORY)
+        val view = java.io.File("src/main/kotlin/ink/rea/keytao_app/KeytaoKeyboardView.kt").readText()
+        assertTrue(
+            "KeytaoKeyboardView must draw Tabler history icon when predictionSource is habit",
+            view.contains("if (aiRowModel.usesHistoryIcon)") && view.contains("KeytaoTablerIcons.HISTORY"),
+        )
+    }
+
+    @Test
+    fun inputHabitsTouchStopsAsyncSwapAndScrollResetsToStart() {
+        val model = AiCandidateRowModel()
+        model.setAiAllowed(true)
+
+        val habitState = postCommitAiState(listOf("下午", "开会", "见", "再联系"))
+            .copy(predictionSource = "habit")
+        model.syncFromEngineState(1_000L, habitState, rowWidth = 900f)
+        model.aiScrollX = 140f
+
+        // Before any touch: async AI arrival swaps once and resets scroll to start.
+        val mixedState = postCommitAiState(listOf("下午三点", "开会", "都可以"))
+            .copy(predictionSource = "mixed")
+        model.syncFromEngineState(1_200L, mixedState, rowWidth = 900f, isAsyncPredictionUpdate = true)
+        assertEquals(listOf("下午三点", "开会", "都可以"), model.suggestions.map { it.text })
+        assertEquals("mixed", model.predictionSource)
+        assertEquals(0f, model.aiScrollX, 0.001f)
+
+        // Fresh commit resets predictionInUse and shows habit suggestions again.
+        model.syncFromEngineState(2_000L, habitState, rowWidth = 900f, isAsyncPredictionUpdate = false)
+        assertFalse(model.predictionInUse)
+        assertTrue(model.usesHistoryIcon)
+
+        // First touch down marks prediction in use; even after finger lifts, async AI arrival must not swap.
+        assertTrue(model.markPredictionInUse())
+        assertFalse(model.markPredictionInUse())
+        model.beginAiTouch()
+        model.aiScrollX = 95f
+        model.endAiTouch(2_050L, rowWidth = 900f)
+        assertFalse(model.pointerActive)
+
+        model.syncFromEngineState(2_300L, mixedState, rowWidth = 900f, isAsyncPredictionUpdate = true)
+        assertEquals(listOf("下午", "开会", "见", "再联系"), model.suggestions.map { it.text })
+        assertEquals("habit", model.predictionSource)
+        assertTrue(model.usesHistoryIcon)
+        assertEquals(95f, model.aiScrollX, 0.001f)
+
+        // Forget or next commit (non-async) updates the row immediately.
+        val afterForget = postCommitAiState(listOf("开会", "见", "再联系")).copy(predictionSource = "habit")
+        model.syncFromEngineState(2_400L, afterForget, rowWidth = 900f, isAsyncPredictionUpdate = false)
+        assertEquals(listOf("开会", "见", "再联系"), model.suggestions.map { it.text })
+    }
+
+    @Test
+    fun inputHabitsPrivateFieldEnglishModePanelWordCardAndDismissalWiring() {
+        val base = AiRowAvailabilityInput(
+            inputViewShown = true,
+            editorUpdatePending = false,
+            inputAvailable = true,
+            hasInputConnection = true,
+            privacyAllowsAi = true,
+        )
+        assertTrue(canShowAiSuggestions(base))
+        assertFalse(canShowAiSuggestions(base.copy(privacyAllowsAi = false)))
+        assertFalse(canShowAiSuggestions(base.copy(englishMode = true)))
+        assertFalse(canShowAiSuggestions(base.copy(aiPanelOpen = true)))
+        assertFalse(canShowAiSuggestions(base.copy(wordCardOpen = true)))
+        assertFalse(canShowAiSuggestions(base.copy(clipboardSuggestionsVisible = true)))
+        assertFalse(canShowAiSuggestions(base.copy(voiceBarOpen = true)))
+        assertFalse(canShowAiSuggestions(base.copy(searchActive = true)))
+
+        val service = java.io.File("src/main/kotlin/ink/rea/keytao_app/KeytaoInputMethodService.kt").readText()
+        val dismissFn = service
+            .substringAfter("private fun dismissPostCommitPrediction()")
+            .substringBefore("private fun discardPredictionAfterHostDelete()")
+        assertTrue(
+            "Android dismissPostCommitPrediction must clear overlay without breaking habit chain",
+            dismissFn.contains("engine.clearComposition()") &&
+                !dismissFn.contains("invalidatePredictionContext") &&
+                !dismissFn.contains("discardPredictionAfterDelete"),
+        )
+        assertTrue(
+            "Android onWindowShown must sync input habits off the key path",
+            service.substringAfter("override fun onWindowShown()")
+                .substringBefore("override fun onWindowHidden()")
+                .contains("engine.syncInputHabits()"),
+        )
+        assertTrue(
+            "Android service must wire markPredictionInUse and forgetHabitSuggestion",
+            service.contains("engine.markPredictionInUse()") && service.contains("engine.forgetHabitSuggestion(text)"),
+        )
+        val engineSrc = java.io.File("src/main/kotlin/ink/rea/keytao_app/KeytaoImeEngine.kt").readText()
+        val channelSrc = java.io.File("src/main/kotlin/ink/rea/keytao_app/KeytaoAndroidChannel.kt").readText()
+        val deploySrc = java.io.File("src/main/kotlin/ink/rea/keytao_app/KeytaoRimeDeployWorkerService.kt").readText()
+        assertTrue(engineSrc.contains("setInputHabitsDir(appContext.noBackupFilesDir.absolutePath)"))
+        assertTrue(channelSrc.contains("setInputHabitsDir(inputHabitsDir)") && channelSrc.contains("\"inputHabitsDir\""))
+        assertTrue(deploySrc.contains("setInputHabitsDir(applicationContext.noBackupFilesDir.absolutePath)"))
+        val viewSrc = java.io.File("src/main/kotlin/ink/rea/keytao_app/KeytaoKeyboardView.kt").readText()
+        assertTrue(
+            "Android long press on habit suggestion must offer single action 忘记 and call onForgetHabitSuggestion",
+            viewSrc.contains("listOf(\"forget_habit\")") &&
+                viewSrc.contains("\"忘记\"") &&
+                viewSrc.contains("onForgetHabitSuggestion(menu.text)"),
+        )
+    }
 }

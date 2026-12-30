@@ -454,6 +454,79 @@ private func testSeededRandomWalks() {
     }
 }
 
+func testInputHabitsSourceTouchSwapAndForget() {
+    var model = KeyTaoCandidateAiRowModel(delayMs: 0)
+    model.setGeometry(rowWidth: 390, candidatesNaturalWidth: 0)
+
+    let habits = [
+        KeyTaoCandidateAiItem(index: 0, text: "下午"),
+        KeyTaoCandidateAiItem(index: 1, text: "开会"),
+        KeyTaoCandidateAiItem(index: 2, text: "见"),
+    ]
+    model.syncEngineState(
+        composing: false, code: "", postCommit: true,
+        suggestions: habits, loading: true, predictionSource: "habit", nowMs: 1_000
+    )
+    let habitLayout = model.currentLayout()
+    expect(habitLayout.placement == .afterCommit, "habit post-commit uses afterCommit placement")
+    expect(habitLayout.showsHistoryIcon, "habit source shows Tabler history icon")
+    expect(habitLayout.canForgetSuggestion, "habit source enables long-press forget")
+    expect(!habitLayout.shouldPulseSparkle, "habit history icon does not pulse sparkle")
+
+    let mixed = [
+        KeyTaoCandidateAiItem(index: 0, text: "下午三点"),
+        KeyTaoCandidateAiItem(index: 1, text: "开会"),
+        KeyTaoCandidateAiItem(index: 2, text: "都可以"),
+    ]
+    model.syncEngineState(
+        composing: false, code: "", postCommit: true,
+        suggestions: mixed, loading: false, predictionSource: "mixed", nowMs: 1_200,
+        isAsyncPredictionUpdate: true
+    )
+    let mixedLayout = model.currentLayout()
+    expect(!mixedLayout.showsHistoryIcon, "mixed source shows sparkle icon")
+    expect(mixedLayout.canForgetSuggestion, "mixed source still allows long-press forget")
+    expect(model.visibleSuggestions.map(\.text) == ["下午三点", "开会", "都可以"], "untouched habit row swaps on AI arrival")
+
+    let aiOnly = [KeyTaoCandidateAiItem(index: 0, text: "收到")]
+    model.syncEngineState(
+        composing: false, code: "", postCommit: true,
+        suggestions: aiOnly, loading: true, predictionSource: "ai", nowMs: 1_400
+    )
+    let aiLayout = model.currentLayout()
+    expect(!aiLayout.showsHistoryIcon, "ai source shows sparkle icon")
+    expect(!aiLayout.canForgetSuggestion, "ai-only source does not show habit forget")
+    expect(aiLayout.shouldPulseSparkle, "ai source keeps loading sparkle pulse")
+
+    // Fresh commit -> habit row -> first touch down marks in-use -> finger lifts -> async AI arrival must not swap.
+    model.syncEngineState(
+        composing: false, code: "", postCommit: true,
+        suggestions: habits, loading: false, predictionSource: "habit", nowMs: 2_000,
+        isAsyncPredictionUpdate: false
+    )
+    expect(model.markPredictionInUse(), "first touch down marks prediction in use")
+    expect(!model.markPredictionInUse(), "second markPredictionInUse returns false")
+    model.syncEngineState(
+        composing: false, code: "", postCommit: true,
+        suggestions: mixed, loading: false, predictionSource: "mixed", nowMs: 2_300,
+        isAsyncPredictionUpdate: true
+    )
+    expect(model.visibleSuggestions.map(\.text) == ["下午", "开会", "见"], "touch stops later async AI swap")
+    expect(model.currentLayout().showsHistoryIcon, "icon remains history after touch stopped swap")
+
+    // Forget (non-async) updates visible suggestions immediately.
+    let remaining = [
+        KeyTaoCandidateAiItem(index: 0, text: "开会"),
+        KeyTaoCandidateAiItem(index: 1, text: "见"),
+    ]
+    model.syncEngineState(
+        composing: false, code: "", postCommit: true,
+        suggestions: remaining, loading: false, predictionSource: "habit", nowMs: 2_400,
+        isAsyncPredictionUpdate: false
+    )
+    expect(model.visibleSuggestions.map(\.text) == ["开会", "见"], "forget replaces visible suggestions immediately")
+}
+
 testFreeRoomPlacement()
 testOverlayPlacementAndScrollReachability()
 testShrinkPersistsUntilCompositionEnds()
@@ -461,6 +534,7 @@ testHandleTapPullAndSnap()
 testGraceWindow300ms()
 testDelayStaleAndFingerLock()
 testLoadingWaitingAndAfterCommitAndHeightInvariance()
+testInputHabitsSourceTouchSwapAndForget()
 testSeededRandomWalks()
 
 if failures == 0 {
