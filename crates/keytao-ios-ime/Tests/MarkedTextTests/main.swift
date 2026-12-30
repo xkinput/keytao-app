@@ -306,13 +306,16 @@ final class MarkedTextHarness {
     func currentDocumentIdentifier() -> UUID? { document }
     func closeAiPanel() {}
     func releaseMemoryIfNeeded() {}
-    func resetClipboardState() {}
+    var resetClipboardStateCount = 0
+    var refreshClipboardSuggestionBarCount = 0
+    func resetClipboardState() { resetClipboardStateCount += 1 }
     func reloadIfNeeded() {}
     func applyHostTraits() {}
     func updateThemeForCurrentAppearance() {}
     func showMessage(_ msg: String) { lastMessage = msg }
     func currentClipboardText() -> String? { clipboardText }
-    func refreshCurrentClipboardText() {}
+    func checkClipboardChangeCount(automatic: Bool = false) {}
+    func refreshClipboardSuggestionBar(now: TimeInterval = 0) { refreshClipboardSuggestionBarCount += 1 }
     func cancelBackspaceSelection() {
         if backspaceSelectionActive {
             backspaceSelectionActive = false
@@ -643,6 +646,19 @@ do {
     bs.handleBackspaceGesture("deleteSegment", count: 1)
     bs.handleBackspaceGesture("end", count: 1)
     expect("backspace-gesture", "hold-to-delete crossing into deleteSegment does not stall", bs.deleteSegmentCount, 1)
+
+    // M10: Cursor tap in the same document must not reset clipboard state (preserving in-flight
+    // multi-image capture and visible suggestion bar), while switching documents resets clipboard state.
+    let clipHost = MarkedTextHarness(model: HostModel(name: "clipboard-selection"))
+    clipHost.selectionWillChange(nil)
+    clipHost.selectionDidChange(nil)
+    expect("clipboard-selection", "same-document selectionWillChange preserves clipboard state", clipHost.resetClipboardStateCount, 0)
+    expect("clipboard-selection", "selectionDidChange refreshes clipboard suggestion bar", clipHost.refreshClipboardSuggestionBarCount, 1)
+    clipHost.textWillChange(nil)
+    expect("clipboard-selection", "same-document textWillChange preserves clipboard state", clipHost.resetClipboardStateCount, 0)
+    clipHost.document = UUID()
+    clipHost.selectionWillChange(nil)
+    expect("clipboard-selection", "document change resets clipboard state", clipHost.resetClipboardStateCount, 1)
 }
 
 let idleCloud = KeyTaoImeState.decode(json: #"{"prediction":true,"candidates":[{"text":"next"}]}"#)!
