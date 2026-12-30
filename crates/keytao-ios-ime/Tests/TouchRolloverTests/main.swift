@@ -322,6 +322,7 @@ final class ContextResetHarness {
     var editUndoStack: [Int] = []
     var editRedoStack: [Int] = []
     func closeAiPanel() {}
+    func closeWordCard(clearComposition: Bool = true) {}
     var doubleSpacePeriodTracker = ContextResetTracker()
     var lastCommittedText: String?
     var textDocumentProxy = 0

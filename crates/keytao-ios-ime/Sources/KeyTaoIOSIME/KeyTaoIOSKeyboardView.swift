@@ -11186,7 +11186,14 @@ final class KeyTaoIOSKeyboardView: UIView {
             case "clipboard": return "剪贴板"
             case "phrases": return "短语"
             case "settings": return "设置"
+            case "addWord": return "加词"
             default: return command.value ?? "面板"
+            }
+        case KeyTaoCommandType.openPage:
+            switch command.value {
+            case "add-word": return "加词"
+            case "settings": return "设置"
+            default: return command.value ?? "页面"
             }
         case KeyTaoCommandType.keyboardMode:
             switch command.value {
@@ -11250,6 +11257,11 @@ final class KeyTaoIOSKeyboardView: UIView {
                 selected: isEmojiLayer,
                 icon: .emoji,
                 id: "emoji"
+            ),
+            ToolbarAction(
+                label: "加词",
+                command: KeyTaoKeyCommand(type: KeyTaoCommandType.openPage, value: "add-word", fallbackValue: nil),
+                id: "addWord"
             ),
             layout,
         ]

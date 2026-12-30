@@ -1085,6 +1085,18 @@ pub(crate) fn package_receipt_matches(control_root: &Path, dirs: &RuntimeDirs) -
     check_package_receipt(control_root, dirs, &dirs.staging_dir).is_ok_and(|(_, matches)| matches)
 }
 
+/// Mark the active isolated package as having undeployed source edits while keeping
+/// `build/.keytao-deployed` intact so the IME keeps using the last committed build
+/// until the containing app deploys on its next open.
+pub fn invalidate_package_receipt(control_root: &Path) {
+    if let Ok(dirs) = RuntimeDirs::resolve(control_root, control_root) {
+        if dirs.active_package_key.is_some() {
+            let _ = fs::remove_file(dirs.staging_dir.join(RECEIPT));
+            let _ = fs::remove_file(dirs.user_data_dir.join(INPUT_CACHE));
+        }
+    }
+}
+
 fn check_package_receipt(
     control_root: &Path,
     dirs: &RuntimeDirs,

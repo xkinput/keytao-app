@@ -264,6 +264,17 @@ final class MarkedTextHarness {
     var currentState = KeyTaoImeState.empty
     var keyboardView: KeyboardViewStub? = KeyboardViewStub()
     var aiPanel: AiPanelStub? = AiPanelStub()
+    var wordCardModel = KeyTaoWordCardModel()
+    func closeWordCard(clearComposition: Bool = true) {
+        _ = clearComposition
+        wordCardModel.close()
+    }
+    func appendWordCardText(_ text: String) {
+        wordCardModel.insertText(text)
+    }
+    func backspaceWordCard() {
+        _ = wordCardModel.backspace()
+    }
     var voiceManager: VoiceManagerStub? = VoiceManagerStub()
     var voiceProxyAdapter = 0
     var hostTraits = KeyTaoHostTraits()

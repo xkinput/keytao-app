@@ -536,6 +536,22 @@ char *keytao_session_set_input_policy_json(void *session, bool composing, bool l
 char *keytao_session_set_ascii_mode_json(void *session, bool enabled);
 
 /**
+ * Add a user word directly from the mobile IME word card without launching the containing app.
+ *
+ * Writes to the user dictionary under `.keytao-user-words.lock` using streaming O(1) memory,
+ * and invalidates the isolated deployment receipt when a new word is added so the containing
+ * app deploys it automatically on next launch.
+ *
+ * Returns a newly allocated JSON string (`{ok, word, code, alreadyExists, message, needsDeploy}`
+ * or `{ok: false, error}`). Free with `keytao_free_string()`.
+ */
+char *keytao_quick_add_user_word_json(const char *user_dir,
+                                      const char *package_key,
+                                      const char *schema_id,
+                                      const char *word,
+                                      const char *code);
+
+/**
  * Free a UTF-8 string returned by keytao-core-ffi.
  *
  * # Safety
