@@ -60,6 +60,8 @@ import {
   DEFAULT_FETCH_TIMEOUT_MS,
   DEFAULT_TINYASR_CONFIG,
   RERANKER_PINS,
+  RERANKER_REVIEWED_RELEASE,
+  findNewRerankers,
   SCHEMES_MANIFEST_KEY,
   SENSEVOICE_CREDIT,
   SENSEVOICE_FILE_NAME,
@@ -3176,6 +3178,30 @@ test("createZipFromDir is byte-deterministic across shifted file times and extra
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test("findNewRerankers reports newer models and stays quiet for the reviewed ones", async () => {
+  const upstream = (tag, oid) => async url =>
+    Response.json(
+      url.includes("api.github.com")
+        ? [
+            { tag_name: "tinyasr-v10", assets: [{ name: "tinyasr.tar.bz2" }] },
+            { tag_name: tag, assets: [{ name: "rerank.safetensors" }] },
+            { tag_name: "model-v1", assets: [{ name: "sentence-model.safetensors" }] },
+          ]
+        : [{ path: "README.md" }, { path: "sentence-model.safetensors", lfs: { oid } }]
+    )
+  const pinned = RERANKER_PINS["metasequoia-25m"].expectedSha256
+  assert.deepEqual(await findNewRerankers(upstream(RERANKER_REVIEWED_RELEASE, pinned)), [])
+  assert.deepEqual(await findNewRerankers(upstream("rerank-v3", "ab".repeat(32))), [
+    "chinese-ime-lm published rerank-v3",
+    "msime/pinyin-ime-reranker-25M has a new model abababababab",
+  ])
+})
+
+test("every scheduled CDN run checks the models", () => {
+  const workflow = fs.readFileSync(new URL("../.github/workflows/sync-cdn.yml", import.meta.url), "utf8")
+  assert.match(workflow, /SYNC_MODELS: \$\{\{ github\.event_name == 'schedule' \|\| inputs\.sync_models \}\}/)
 })
 
 test("the CDN workflow checks out every file the package builder needs", () => {

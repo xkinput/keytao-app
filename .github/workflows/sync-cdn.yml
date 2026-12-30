@@ -2,10 +2,10 @@ name: Sync CDN
 
 'on':
   schedule:
-    # Schemes and add-ons. A KeyTao release starts this workflow itself; the schedule is for the
-    # other schemes and a safety net, GitHub may start it late or not at all.
+    # Schemes, add-ons and models. A KeyTao release starts this workflow itself; the schedule is
+    # for everything else and a safety net, GitHub may start it late or not at all.
     - cron: '17 2-22/4 * * *'
-    # Everything, also models and app releases: Wednesday & Saturday 12:00 UTC+8 (04:00 UTC)
+    # Everything, also app releases: Wednesday & Saturday 12:00 UTC+8 (04:00 UTC)
     - cron: '0 4 * * 3,6'
   workflow_dispatch:
     inputs:
@@ -172,7 +172,7 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
           CDN_PUBLIC_BASE_URL: ${{ vars.CDN_PUBLIC_BASE_URL }}
-          SYNC_MODELS: ${{ github.event.schedule == '0 4 * * 3,6' || inputs.sync_models }}
+          SYNC_MODELS: ${{ github.event_name == 'schedule' || inputs.sync_models }}
         run: |
           extra_args=()
           if [ "$SYNC_MODELS" != "true" ]; then

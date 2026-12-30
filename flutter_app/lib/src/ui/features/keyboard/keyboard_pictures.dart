@@ -5,6 +5,7 @@ import '../../../app/keyboard_variants.dart'
     show activeVariantOf, keyboardBaseId;
 import '../../../app/options.dart';
 import '../../../rust/api/types.dart';
+import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../mobile_keyboard_preview.dart';
 import '../skin/candidate_panel_preview.dart';
@@ -190,6 +191,174 @@ class KeyboardThumb extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Variant switcher pill overlaid at the bottom-left of a keyboard picture.
+///
+/// With two variants, a tap toggles directly to the other one. With three or
+/// more, a tap opens a menu with a tick on the shown variant.
+class KeyboardVariantPill extends StatelessWidget {
+  const KeyboardVariantPill({
+    super.key,
+    required this.keyboardName,
+    required this.variants,
+    required this.current,
+    required this.enabled,
+    required this.onSelected,
+  });
+
+  final String keyboardName;
+  final List<KeyboardVariantSummaryDto> variants;
+  final KeyboardVariantSummaryDto current;
+  final bool enabled;
+  final ValueChanged<KeyboardVariantSummaryDto> onSelected;
+
+  /// Variant pill for a keyboard card (section or library), switching
+  /// immediately when [keyboard] is active and updating the shared preview
+  /// variant otherwise.
+  static Widget? forKeyboard({
+    required AppController controller,
+    required KeyboardSummaryDto keyboard,
+    required KeyboardVariantSummaryDto? current,
+    required bool enabled,
+    required ValueChanged<KeyboardVariantSummaryDto> onApply,
+  }) {
+    if (current == null || keyboard.variants.length < 2) return null;
+    return KeyboardVariantPill(
+      key: ValueKey('keyboard-variant-pill-${keyboard.id}'),
+      keyboardName: keyboard.name,
+      variants: keyboard.variants,
+      current: current,
+      enabled: enabled,
+      onSelected: (next) {
+        if (keyboard.current) {
+          onApply(next);
+        } else {
+          controller.setPreviewKeyboardVariant(keyboard.id, next.id);
+        }
+      },
+    );
+  }
+
+  Widget _buildPill(
+    BuildContext context, {
+    required String label,
+    required VoidCallback? onPress,
+    bool? expanded,
+    FocusNode? focusNode,
+  }) => GestureDetector(
+    behavior: HitTestBehavior.opaque,
+    excludeFromSemantics: true,
+    onTap: onPress,
+    child: ConstrainedBox(
+      constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
+      child: Padding(
+        padding: const EdgeInsetsDirectional.fromSTEB(
+          AppSpace.s8,
+          6,
+          0,
+          AppSpace.s8,
+        ),
+        child: Align(
+          alignment: AlignmentDirectional.bottomStart,
+          widthFactor: 1,
+          heightFactor: 1,
+          child: Pressable(
+            label: label,
+            radius: AppRadius.full,
+            expanded: expanded,
+            focusNode: focusNode,
+            onPress: onPress,
+            builder: (context, state) {
+              final palette = AppPalette.of(context);
+              final off = state == PressState.disabled;
+              final active =
+                  (expanded ?? false) ||
+                  state == PressState.hovered ||
+                  state == PressState.pressed;
+              final baseFill = palette.opaque.surfaceFill;
+              final fill = off
+                  ? baseFill
+                  : state == PressState.pressed
+                  ? Color.alphaBlend(palette.controlPress, baseFill)
+                  : active
+                  ? (palette.isDark
+                        ? Color.alphaBlend(palette.controlHover, baseFill)
+                        : palette.accentSoft)
+                  : baseFill;
+              final ink = off ? palette.unselected : palette.onAccentSoft;
+              return AnimatedContainer(
+                duration: AppMotion.of(context, AppMotion.fast),
+                curve: AppMotion.ease,
+                constraints: const BoxConstraints(minHeight: 26),
+                padding: const EdgeInsets.symmetric(horizontal: 9),
+                decoration: AppDecoration(
+                  color: fill,
+                  border: palette.line,
+                  shadows: palette.shadowThumb,
+                  radius: AppRadius.full,
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  spacing: 5,
+                  children: [
+                    Flexible(
+                      child: Text(
+                        current.name,
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppType.label.copyWith(color: ink),
+                      ),
+                    ),
+                    Icon(AppIcons.arrowsExchange, size: 13, color: ink),
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    if (variants.length < 2) return const SizedBox.shrink();
+    if (variants.length == 2) {
+      final other = variants.firstWhere(
+        (v) => v.id != current.id,
+        orElse: () => variants.last,
+      );
+      return _buildPill(
+        context,
+        label: '$keyboardName，变体：${current.name}，切换为${other.name}',
+        onPress: enabled ? () => onSelected(other) : null,
+      );
+    }
+    return AppMenu(
+      groups: [
+        [
+          for (final variant in variants)
+            MenuEntry(
+              variant.name,
+              checked: variant.id == current.id,
+              onPress: () {
+                if (variant.id != current.id) onSelected(variant);
+              },
+            ),
+        ],
+      ],
+      trigger: (context, {required open, required toggle, required focusNode}) =>
+          _buildPill(
+            context,
+            label: '$keyboardName，变体：${current.name}',
+            expanded: open,
+            focusNode: focusNode,
+            onPress: enabled ? toggle : null,
+          ),
     );
   }
 }

@@ -23,12 +23,18 @@ name: IME regressions
         required: false
         type: boolean
         default: false
+      flicker_trace:
+        description: 'Only run Windows desktop candidate-bar flicker capture test'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   linux:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.flicker_trace && !inputs.panel_pictures) }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -176,7 +182,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./scripts/fetch-librime-windows.ps1 -Arch x64
       - name: Test Windows IME
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.panel_pictures) }}
+        if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.panel_pictures || inputs.flicker_trace)) }}
         shell: pwsh
         run: |
           . ./vendor/librime/windows-x64/env.ps1
@@ -184,7 +190,7 @@ jobs:
       # Same compiler and CRT as scripts/build-windows-ime.ps1 -Arch arm64, in minutes
       # instead of a whole trial release.
       - name: Build the ARM64 voice helper
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.panel_pictures) }}
+        if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.panel_pictures || inputs.flicker_trace)) }}
         shell: pwsh
         run: |
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath | Select-Object -First 1
@@ -192,8 +198,14 @@ jobs:
           $env:CXX_aarch64_pc_windows_msvc = $env:CC_aarch64_pc_windows_msvc
           $env:RUSTFLAGS = "-C target-feature=+crt-static"
           cargo build --locked -p keytao-voice-helper --target aarch64-pc-windows-msvc
+      - name: Run Windows desktop flicker capture
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.flicker_trace }}
+        shell: pwsh
+        run: |
+          . ./vendor/librime/windows-x64/env.ps1
+          cargo test --locked -p keytao-windows-ime --lib candidate_win::flicker_screen_tests::desktop_candidate_bar_flicker_capture -- --exact --ignored --nocapture --test-threads=1
       - name: Render Windows panel pictures
-        if: ${{ github.event_name == 'workflow_dispatch' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && (!inputs.flicker_trace || inputs.panel_pictures) }}
         shell: pwsh
         env:
           KEYTAO_PANEL_SHOTS: ${{ runner.temp }}\panel-windows
@@ -202,7 +214,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $env:KEYTAO_PANEL_SHOTS | Out-Null
           cargo test --locked -p keytao-windows-ime --lib panel::tests::panel_pictures -- --exact --nocapture
       - name: Upload Windows panel pictures
-        if: ${{ github.event_name == 'workflow_dispatch' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && (!inputs.flicker_trace || inputs.panel_pictures) }}
         uses: actions/upload-artifact@v7
         with:
           name: panel-windows
@@ -210,7 +222,7 @@ jobs:
           if-no-files-found: error
 
   apple-policy:
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.panel_pictures) }}
+    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.panel_pictures || inputs.flicker_trace)) }}
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v7

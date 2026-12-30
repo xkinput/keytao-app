@@ -1,4 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
+import 'dart:ui' show PointerDeviceKind;
 
 import 'package:material_ui/material_ui.dart';
 
@@ -72,6 +75,12 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
   KeyboardDocumentDto? _doc;
   KeyboardDraft? _draft;
   bool _failed = false, _saving = false;
+  int _loadSeq = 0;
+  Completer<void>? _actionDone;
+  Completer<void>? _saveDone;
+
+  bool get _acting => _actionDone != null;
+  bool get _editingLocked => working || _acting;
 
   _Mode _mode = _Mode.keys;
   KeyTab _tab = KeyTab.show;
@@ -83,6 +92,8 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
     _load(_id);
   }
 
+  static const _maxNonMainVariants = 8;
+
   String get _baseId => keyboardBaseId(_id);
 
   String? get _variantId => keyboardVariantId(_id);
@@ -90,17 +101,31 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
   KeyboardSummaryDto? get _summary =>
       controller.keyboards.where((k) => k.id == _baseId).firstOrNull;
 
+  List<KeyboardVariantSummaryDto> get _variants =>
+      _summary?.variants ?? const [];
+
+  bool get _hasVariants => _variants.isNotEmpty;
+
   KeyboardVariantSummaryDto? get _variant {
     final summary = _summary;
     if (summary == null || summary.variants.isEmpty) return null;
     return variantOf(summary, _id);
   }
 
+  bool get _isMainVariant {
+    final variant = _variant;
+    if (variant == null) return true;
+    final suffix = keyboardVariantId(variant.id);
+    return suffix == null || suffix == 'main';
+  }
+
+  bool get _canAddVariant =>
+      !_hasVariants || _variants.length - 1 < _maxNonMainVariants;
+
   String get _title {
     final baseName = _draft?.name ?? _summary?.name ?? _doc?.name;
     if (baseName == null || baseName.isEmpty) return '键盘详情与编辑';
-    final variantName = _variant?.name;
-    return keyboardVariantDisplayName(baseName, variantName);
+    return baseName;
   }
 
   bool get _isCurrent =>
@@ -115,6 +140,7 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
 
   /// After a save, [sent] is the layout that was saved.
   Future<void> _load(String id, {String? sent}) async {
+    final seq = ++_loadSeq;
     _update(() {
       _id = id;
       _failed = false;
@@ -123,6 +149,7 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
     });
     try {
       final doc = await controller.getKeyboardDocument(id);
+      if (seq != _loadSeq) return;
       final resolvedId =
           keyboardVariantId(doc.id) == null &&
               keyboardVariantId(id) != null &&
@@ -140,6 +167,7 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
         }
       });
     } catch (failure) {
+      if (seq != _loadSeq) return;
       _update(() {
         problem = errorText(failure);
         _failed = _draft == null;
@@ -147,17 +175,25 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
     }
   }
 
-  void _edit(VoidCallback change) => setState(change);
+  void _edit(VoidCallback change) {
+    if (_editingLocked) return;
+    setState(change);
+  }
 
-  void _select(VoidCallback change) => setState(() {
-    final before = _draft!.scope;
-    change();
-    if (_draft!.scope != before) _open = null;
-  });
+  void _select(VoidCallback change) {
+    if (_editingLocked) return;
+    setState(() {
+      final before = _draft!.scope;
+      change();
+      if (_draft!.scope != before) _open = null;
+    });
+  }
 
   Future<bool> _save() async {
     final draft = _draft;
     if (draft == null || _saving) return false;
+    final done = Completer<void>();
+    _saveDone = done;
     _update(() {
       _saving = true;
       problem = null;
@@ -177,6 +213,7 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
               saved.variants.any((v) => keyboardVariantId(v.id) == suffix)
           ? '${saved.id}#$suffix'
           : saved.id;
+      draft.id = nextId;
       await _load(nextId, sent: sent);
       controller.showToast(
         keyboardBaseId(saved.id) == keyboardBaseId(id)
@@ -188,12 +225,142 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
       _update(() => problem = errorText(failure));
       return false;
     } finally {
+      _saveDone = null;
+      if (!done.isCompleted) done.complete();
       _update(() => _saving = false);
     }
   }
 
   Future<bool> _mayLeave() async =>
       !_dirty || await mayLeave(context, _draft!.name, save: _save);
+
+  Future<bool> _leave() async {
+    while (_acting || _saving || working) {
+      await Future.wait([
+        if (_actionDone case final done?) done.future,
+        if (_saveDone case final done?) done.future,
+        waitForWork(),
+      ]);
+      if (!mounted) return true;
+    }
+    return _mayLeave();
+  }
+
+  /// One guard for switch, add, rename, and delete: blocks concurrent variant
+  /// actions and editing while running, asks to save/discard first, and lets
+  /// leaving wait until it completes.
+  Future<void> _variantAction(Future<void> Function() action) async {
+    if (!_free) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    final done = Completer<void>();
+    setState(() => _actionDone = done);
+    try {
+      if (!await _mayLeave() || !mounted) return;
+      await action();
+    } finally {
+      _actionDone = null;
+      if (!done.isCompleted) done.complete();
+      if (mounted) setState(() {});
+    }
+  }
+
+  static String? _checkVariantName(
+    String text, {
+    required Iterable<String> usedNames,
+    String emptyMessage = '请填写名称',
+  }) {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) return emptyMessage;
+    if (trimmed.runes.length > 20) return '名称最多 20 个字符';
+    if (usedNames.any((used) => used.trim() == trimmed)) {
+      return '变体名称「$trimmed」已存在';
+    }
+    return null;
+  }
+
+  Future<void> _switchVariant(String nextId) async {
+    if (nextId == _variant?.id || nextId == _id) return;
+    final targetSuffix = keyboardVariantId(nextId);
+    await _variantAction(() async {
+      final target = targetSuffix != null ? '$_baseId#$targetSuffix' : nextId;
+      await _load(target);
+    });
+  }
+
+  Future<void> _addVariant() async {
+    if (!_canAddVariant) return;
+    await _variantAction(() async {
+      final variants = _variants;
+      final shown = _variant;
+      final input = await showAppDialog<_AddVariantInput>(
+        context,
+        builder: (_) => _AddVariantPane(variants: variants, current: shown),
+      );
+      if (input == null || !mounted) return;
+      await perform(() async {
+        final sourceId = input.sourceId ?? _id;
+        final result = await controller.addKeyboardVariant(
+          sourceId,
+          input.name,
+          mainVariantName: input.mainVariantName,
+          apply: false,
+        );
+        if (!mounted) return;
+        await _load(result.openId);
+        say('已添加变体「${input.name}」');
+      });
+    });
+  }
+
+  Future<void> _renameVariant() async {
+    if (_variant == null) return;
+    await _variantAction(() async {
+      final latest = _variant;
+      if (latest == null) return;
+      final otherNames = [
+        for (final v in _variants)
+          if (v.id != latest.id) v.name,
+      ];
+      final next = await askText(
+        context,
+        title: '重命名变体',
+        label: '名称',
+        ok: '确定',
+        value: latest.name,
+        check: (text) => _checkVariantName(text, usedNames: otherNames),
+      );
+      if (next == null || next == latest.name.trim() || !mounted) return;
+      await perform(() async {
+        final result = await controller.renameKeyboardVariant(latest.id, next);
+        if (!mounted) return;
+        await _load(result.openId);
+        say('已重命名为「$next」');
+      });
+    });
+  }
+
+  Future<void> _deleteVariant() async {
+    if (_variant == null || _isMainVariant) return;
+    await _variantAction(() async {
+      final latest = _variant;
+      if (latest == null || _isMainVariant) return;
+      if (!await confirm(
+        context,
+        title: '删除变体「${latest.name}」？',
+        ok: '删除',
+        danger: true,
+      )) {
+        return;
+      }
+      if (!mounted) return;
+      await perform(() async {
+        final result = await controller.deleteKeyboardVariant(latest.id);
+        if (!mounted) return;
+        await _load(result.openId);
+        say('已删除变体「${latest.name}」');
+      });
+    });
+  }
 
   Future<void> _duplicate() async {
     if (!await _mayLeave() || !mounted) return;
@@ -232,6 +399,7 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
   }
 
   Future<void> _editJson() async {
+    if (_editingLocked) return;
     final next = await showAppDialog<Map<String, dynamic>>(
       context,
       large: true,
@@ -245,6 +413,7 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
   // -------------------------------------------------------- keys and rows
 
   Future<void> _deleteKey() async {
+    if (_editingLocked) return;
     final draft = _draft!;
     if (await confirm(
       context,
@@ -257,6 +426,7 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
   }
 
   Future<void> _deleteRow() async {
+    if (_editingLocked) return;
     final draft = _draft!, row = draft.selected!.$1;
     if (await confirm(
       context,
@@ -352,7 +522,7 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
       tool.label,
       icon: tool.icon,
       danger: _deletes(tool),
-      onPress: tool.can() ? tool.run : null,
+      onPress: !_editingLocked && tool.can() ? tool.run : null,
     );
     return [
       for (final tool in _keyTools)
@@ -363,7 +533,7 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
             tool.icon,
             key: ValueKey('key-tool-${tool.id}'),
             label: tool.label,
-            onPress: tool.can() ? tool.run : null,
+            onPress: !_editingLocked && tool.can() ? tool.run : null,
           ),
       AppMenuButton(
         key: const ValueKey('key-tools'),
@@ -411,7 +581,7 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
                       rank: _deletes(tool)
                           ? ButtonRank.danger
                           : ButtonRank.secondary,
-                      onPress: tool.can() ? tool.run : null,
+                      onPress: !_editingLocked && tool.can() ? tool.run : null,
                     ),
                 ],
               ),
@@ -455,13 +625,19 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
     final width = WidthClass.of(context);
     final wide = width >= WidthClass.expanded;
     final draft = _draft;
-    final stage = EditorStage(
-      controller: controller,
-      draft: draft,
-      mnemonics: _doc?.hasMnemonics ?? true,
-      picking: _mode == _Mode.keys,
-      onSelect: _select,
-      onEdit: _change,
+    final stage = ExcludeFocus(
+      excluding: _editingLocked,
+      child: AbsorbPointer(
+        absorbing: _editingLocked,
+        child: EditorStage(
+          controller: controller,
+          draft: draft,
+          mnemonics: _doc?.hasMnemonics ?? true,
+          picking: _mode == _Mode.keys,
+          onSelect: _select,
+          onEdit: _change,
+        ),
+      ),
     );
     final modes = Segmented<_Mode>(
       key: const ValueKey('keyboard-editor-mode'),
@@ -469,31 +645,59 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
       full: wide,
       options: const {_Mode.keys: '编辑按键', _Mode.board: '整体布局'},
       value: _mode,
-      onChanged: draft == null ? null : (mode) => setState(() => _mode = mode),
+      onChanged: draft == null || _editingLocked
+          ? null
+          : (mode) => setState(() => _mode = mode),
     );
+    final variantStrip = !_hasVariants
+        ? null
+        : _VariantStrip(
+            keyboardId: _baseId,
+            keyboardName: _title,
+            variants: _variants,
+            current: _variant,
+            full: width == WidthClass.compact,
+            enabled: draft != null && _free,
+            canAdd: draft != null && _free && _canAddVariant,
+            onSelect: _switchVariant,
+            onAdd: _addVariant,
+          );
+    final phoneModesRow = Wrap(
+      alignment: WrapAlignment.spaceBetween,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      spacing: AppSpace.s8,
+      runSpacing: AppSpace.s8,
+      children: [modes, if (draft != null || _summary != null) _state()],
+    );
+    final banner = _failed
+        ? null
+        : wide
+        ? (variantStrip == null && problemBanner == null
+              ? null
+              : Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  spacing: AppSpace.s12,
+                  children: [?variantStrip, ?problemBanner],
+                ))
+        : variantStrip == null
+        ? phoneModesRow
+        : Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: AppSpace.s12,
+            children: [variantStrip, phoneModesRow],
+          );
     return LeaveGuard(
-      dirty: () => _dirty || _saving,
-      ask: () async => !_saving && await _mayLeave(),
+      dirty: () => _dirty || _saving || working || _acting,
+      ask: _leave,
       child: PageScaffold(
         key: const ValueKey('keyboard-detail-page'),
         title: _title,
         onBack: () => Navigator.maybePop(context),
         gap: AppSpace.s16,
         actions: _failed ? const [] : _actions(wide: wide),
-        banner: _failed
-            ? null
-            : wide
-            ? problemBanner
-            : Wrap(
-                alignment: WrapAlignment.spaceBetween,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                spacing: AppSpace.s8,
-                runSpacing: AppSpace.s8,
-                children: [
-                  modes,
-                  if (draft != null || _summary != null) _state(),
-                ],
-              ),
+        banner: banner,
         sticky: wide || _failed
             ? null
             : problemBanner == null
@@ -556,7 +760,7 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
           );
   }
 
-  bool get _free => !working && !_saving && !controller.busy;
+  bool get _free => !working && !_saving && !_acting && !controller.busy;
 
   List<Widget> _actions({required bool wide}) {
     final doc = _doc, summary = _summary;
@@ -568,35 +772,59 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
       AppMenuButton(
         key: const ValueKey('keyboard-more'),
         label: '更多',
-        groups: keyboardMenu(
-          free: ready && _free,
-          builtIn: builtIn,
-          onDuplicate: _duplicate,
-          onRename: _rename,
-          onShareToMarket: () => shareKeyboardToMarket(_baseId),
-          onCopy: () => perform(() => exportKeyboard(_baseId, copy: true)),
-          onExport: () => perform(() => exportKeyboard(_baseId)),
-          onDelete: _delete,
-          extra: [
+        groups: [
+          [
             MenuEntry(
-              '全部键盘',
-              icon: AppIcons.layoutGrid,
-              onPress: ready && _free ? _showLibrary : null,
+              '添加变体',
+              icon: AppIcons.plus,
+              onPress: ready && _free && _canAddVariant ? _addVariant : null,
             ),
-            MenuEntry(
-              '原始 JSON',
-              icon: AppIcons.code,
-              onPress: ready ? _editJson : null,
-            ),
+            if (_hasVariants) ...[
+              MenuEntry(
+                '重命名变体',
+                icon: AppIcons.pencil,
+                onPress: ready && _free ? _renameVariant : null,
+              ),
+              MenuEntry(
+                '删除变体',
+                icon: AppIcons.trash,
+                danger: true,
+                onPress: ready && _free && !_isMainVariant
+                    ? _deleteVariant
+                    : null,
+              ),
+            ],
           ],
-        ),
+          ...keyboardMenu(
+            free: ready && _free,
+            builtIn: builtIn,
+            onDuplicate: _duplicate,
+            onRename: _rename,
+            onShareToMarket: () => shareKeyboardToMarket(_baseId),
+            onCopy: () => perform(() => exportKeyboard(_baseId, copy: true)),
+            onExport: () => perform(() => exportKeyboard(_baseId)),
+            onDelete: _delete,
+            extra: [
+              MenuEntry(
+                '全部键盘',
+                icon: AppIcons.layoutGrid,
+                onPress: ready && _free ? _showLibrary : null,
+              ),
+              MenuEntry(
+                '原始 JSON',
+                icon: AppIcons.code,
+                onPress: ready && _free ? _editJson : null,
+              ),
+            ],
+          ),
+        ],
       ),
       AppButton(
         builtIn ? '保存为自定义' : '保存',
         key: const ValueKey('keyboard-save'),
         rank: ButtonRank.primary,
         busy: _saving,
-        onPress: ready && _dirty && !working ? _save : null,
+        onPress: ready && _dirty && _free ? _save : null,
       ),
     ];
   }
@@ -606,33 +834,36 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
       return const AppCard(children: [Skeleton(lines: 6, label: '正在加载键盘…')]);
     }
     final wide = width >= WidthClass.expanded;
-    if (_mode == _Mode.keys) {
-      return KeyPanel(
-        draft: draft,
-        edit: _edit,
-        tab: _tab,
-        onTab: (tab) => setState(() {
-          _tab = tab;
-          _open = null;
-        }),
-        open: _open,
-        onOpen: (open) => setState(() => _open = open),
-        tools: wide
-            ? const []
-            : _smallTools(phone: width == WidthClass.compact),
-        withActions: !wide,
-      );
-    }
-    final board = BoardPanel(draft: draft, edit: _edit);
-    if (wide) return board;
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: AppSpace.s24,
-      children: [
-        BoardSizes(draft: draft, edit: _edit),
-        board,
-      ],
+    final content = _mode == _Mode.keys
+        ? KeyPanel(
+            draft: draft,
+            edit: _edit,
+            tab: _tab,
+            onTab: (tab) => setState(() {
+              _tab = tab;
+              _open = null;
+            }),
+            open: _open,
+            onOpen: (open) => setState(() => _open = open),
+            tools: wide
+                ? const []
+                : _smallTools(phone: width == WidthClass.compact),
+            withActions: !wide,
+          )
+        : wide
+        ? BoardPanel(draft: draft, edit: _edit)
+        : Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: AppSpace.s24,
+            children: [
+              BoardSizes(draft: draft, edit: _edit),
+              BoardPanel(draft: draft, edit: _edit),
+            ],
+          );
+    return ExcludeFocus(
+      excluding: _editingLocked,
+      child: AbsorbPointer(absorbing: _editingLocked, child: content),
     );
   }
 
@@ -645,33 +876,254 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
       children: [
         stage,
         if (draft != null)
-          if (_mode == _Mode.board)
-            BoardSizes(draft: draft, edit: _edit)
-          else if (draft.key != null) ...[
-            _toolCard(),
-            Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              spacing: AppSpace.s8,
-              children: [
-                const SectionHeader(title: '动作'),
-                SurfaceCard(
-                  children: commandRowList(
-                    palette,
-                    actionRows(
-                      draft: draft,
-                      edit: _edit,
-                      open: _open,
-                      onOpen: (open) => setState(() => _open = open),
+          ExcludeFocus(
+            excluding: _editingLocked,
+            child: AbsorbPointer(
+              absorbing: _editingLocked,
+              child: _mode == _Mode.board
+                  ? BoardSizes(draft: draft, edit: _edit)
+                  : draft.key == null
+                  ? const SizedBox.shrink()
+                  : Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      spacing: AppSpace.s16,
+                      children: [
+                        _toolCard(),
+                        Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          spacing: AppSpace.s8,
+                          children: [
+                            const SectionHeader(title: '动作'),
+                            SurfaceCard(
+                              children: commandRowList(
+                                palette,
+                                actionRows(
+                                  draft: draft,
+                                  edit: _edit,
+                                  open: _open,
+                                  onOpen: (open) =>
+                                      setState(() => _open = open),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
                     ),
-                  ),
-                ),
-              ],
             ),
-          ],
+          ),
       ],
     );
   }
+}
+
+typedef _AddVariantInput = ({
+  String name,
+  String? sourceId,
+  String? mainVariantName,
+});
+
+/// Horizontal single-line variant switcher followed by the `+` add button.
+class _VariantStrip extends StatelessWidget {
+  const _VariantStrip({
+    required this.keyboardId,
+    required this.keyboardName,
+    required this.variants,
+    required this.current,
+    required this.full,
+    required this.enabled,
+    required this.canAdd,
+    required this.onSelect,
+    required this.onAdd,
+  });
+
+  final String keyboardId, keyboardName;
+  final List<KeyboardVariantSummaryDto> variants;
+  final KeyboardVariantSummaryDto? current;
+  final bool full, enabled, canAdd;
+  final ValueChanged<String> onSelect;
+  final VoidCallback onAdd;
+
+  @override
+  Widget build(BuildContext context) {
+    final options = {for (final v in variants) v.id: v.name};
+    final addButton = AppIconButton(
+      AppIcons.plus,
+      key: const ValueKey('keyboard-variant-add-button'),
+      label: '添加变体',
+      rank: ButtonRank.secondary,
+      onPress: canAdd ? onAdd : null,
+    );
+    return LayoutBuilder(
+      builder: (context, box) {
+        final density = AppDensity.of(context);
+        final availWidth = math.max(
+          0.0,
+          box.maxWidth - density.control - AppSpace.s8,
+        );
+        final naturalWidth = Segmented.widthOf(context, options.values);
+        final control = Segmented<String>(
+          key: ValueKey('keyboard-editor-variants-$keyboardId'),
+          label: '$keyboardName变体',
+          full: full && naturalWidth <= availWidth,
+          options: options,
+          value: current?.id,
+          onChanged: enabled ? onSelect : null,
+        );
+        final strip = ScrollConfiguration(
+          behavior: ScrollConfiguration.of(context).copyWith(
+            dragDevices: PointerDeviceKind.values.toSet(),
+            scrollbars: false,
+          ),
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: full && naturalWidth <= availWidth
+                ? SizedBox(width: availWidth, child: control)
+                : control,
+          ),
+        );
+        return Row(
+          spacing: AppSpace.s8,
+          children: [
+            if (full) Expanded(child: strip) else Flexible(child: strip),
+            addButton,
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _AddVariantPane extends StatefulWidget {
+  const _AddVariantPane({required this.variants, required this.current});
+
+  final List<KeyboardVariantSummaryDto> variants;
+  final KeyboardVariantSummaryDto? current;
+
+  @override
+  State<_AddVariantPane> createState() => _AddVariantPaneState();
+}
+
+class _AddVariantPaneState extends State<_AddVariantPane> {
+  final _name = TextEditingController();
+  final _mainName = TextEditingController();
+  late String? _sourceId = widget.current?.id ?? widget.variants.firstOrNull?.id;
+  String? _nameError;
+  String? _mainNameError;
+
+  bool get _hasVariants => widget.variants.isNotEmpty;
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _mainName.dispose();
+    super.dispose();
+  }
+
+  Map<String, String> get _orderedSourceOptions {
+    final ordered = <String, String>{};
+    if (widget.current case final shown?) {
+      ordered[shown.id] = shown.name;
+    }
+    for (final v in widget.variants) {
+      ordered.putIfAbsent(v.id, () => v.name);
+    }
+    return ordered;
+  }
+
+  void _submit() {
+    final name = _name.text.trim();
+    final mainName = _mainName.text.trim();
+    String? nameError;
+    String? mainError;
+
+    if (_hasVariants) {
+      nameError = _KeyboardDetailPageState._checkVariantName(
+        name,
+        usedNames: widget.variants.map((v) => v.name),
+      );
+    } else {
+      nameError = _KeyboardDetailPageState._checkVariantName(
+        name,
+        usedNames: const [],
+      );
+      mainError = _KeyboardDetailPageState._checkVariantName(
+        mainName,
+        usedNames: const [],
+        emptyMessage: '请填写现有布局的名称',
+      );
+      if (nameError == null && mainError == null && name == mainName) {
+        nameError = '变体名称不能与现有布局重名';
+      }
+    }
+
+    if (nameError != null || mainError != null) {
+      setState(() {
+        _nameError = nameError;
+        _mainNameError = mainError;
+      });
+      return;
+    }
+
+    Navigator.pop<_AddVariantInput>(context, (
+      name: name,
+      sourceId: _hasVariants ? _sourceId : null,
+      mainVariantName: _hasVariants ? null : mainName,
+    ));
+  }
+
+  @override
+  Widget build(BuildContext context) => DialogPane(
+    title: '添加变体',
+    actions: [
+      AppButton('取消', onPress: () => Navigator.pop(context)),
+      AppButton('添加', rank: ButtonRank.primary, onPress: _submit),
+    ],
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: AppSpace.s16,
+      children: [
+        AppTextField(
+          key: const ValueKey('variant-name-input'),
+          label: '名称',
+          controller: _name,
+          autofocus: true,
+          error: _nameError,
+          textInputAction: _hasVariants
+              ? TextInputAction.done
+              : TextInputAction.next,
+          onChanged: (_) {
+            if (_nameError != null) setState(() => _nameError = null);
+          },
+          onSubmitted: _hasVariants ? (_) => _submit() : null,
+        ),
+        if (_hasVariants)
+          AppSelect<String>(
+            key: const ValueKey('variant-source-select'),
+            label: '从哪个变体开始',
+            showLabel: true,
+            options: _orderedSourceOptions,
+            value: _sourceId,
+            onChanged: (value) => setState(() => _sourceId = value),
+          )
+        else
+          AppTextField(
+            key: const ValueKey('variant-main-name-input'),
+            label: '现有布局的名称',
+            controller: _mainName,
+            error: _mainNameError,
+            textInputAction: TextInputAction.done,
+            onChanged: (_) {
+              if (_mainNameError != null) setState(() => _mainNameError = null);
+            },
+            onSubmitted: (_) => _submit(),
+          ),
+      ],
+    ),
+  );
 }
 
 typedef _Tool = ({
