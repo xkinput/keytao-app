@@ -15,6 +15,7 @@ if (Test-Path -LiteralPath $OutputDir) {
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 $transcriptPath = Join-Path $OutputDir "trial.log"
 Start-Transcript -Path $transcriptPath -Force | Out-Null
+$script:ServerProc = $null
 
 function Write-Section([string]$Title) {
     Write-Host ""
@@ -70,11 +71,15 @@ function Deploy-TrialScheme([string]$RuntimeDir) {
     New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
 
     # Enable verbose runtime logging so TSF and IME server diagnostics are captured.
-    $logSettings = '{"enabled":true,"level":"verbose"}'
-    [System.IO.File]::WriteAllText((Join-Path $userRoot "runtime-log.json"), $logSettings, [System.Text.UTF8Encoding]::new($false))
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    [System.IO.File]::WriteAllText((Join-Path $userRoot "runtime-log.json"), '{"enabled":true,"level":"verbose"}', $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $runtimeRoot ".keytao-migration.json"), '{"version":1,"runtime_package":"builtin/keytao"}', $utf8NoBom)
 
-    $migrationJson = '{"version":1,"runtime_package":"builtin/keytao"}'
-    [System.IO.File]::WriteAllText((Join-Path $runtimeRoot ".keytao-migration.json"), $migrationJson, [System.Text.UTF8Encoding]::new($false))
+    # Clear any stale settings file so defaults apply before the control pass.
+    $settingsFile = Join-Path $userRoot "keytao-ime.json"
+    if (Test-Path -LiteralPath $settingsFile) {
+        Remove-Item -LiteralPath $settingsFile -Force
+    }
 
     $defaultCustom = @"
 patch:
@@ -131,7 +136,6 @@ use_preset_vocabulary: false
 丙`tfjv
 测试`tce
 "@
-    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
     [System.IO.File]::WriteAllText((Join-Path $pkgDir "default.custom.yaml"), $defaultCustom, $utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path $pkgDir "keytao.schema.yaml"), $schemaYaml, $utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path $pkgDir "keytao.extended.dict.yaml"), $dictYaml, $utf8NoBom)
@@ -158,6 +162,36 @@ use_preset_vocabulary: false
         Select-Object FullName, Length | Format-Table -AutoSize | Out-String | Write-Host
 }
 
+function Start-ImeServerAndWait([string]$RuntimeDir) {
+    $serverExe = Join-Path $RuntimeDir "current\keytao-windows-ime-server.exe"
+    if (-not (Test-Path -LiteralPath $serverExe -PathType Leaf)) {
+        throw "IME server executable missing: $serverExe"
+    }
+    $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $sessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+    $expectedPipe = "\\.\pipe\KeyTao.Ime.$sid.$sessionId.v1"
+    Write-Host "Starting IME server: $serverExe (expecting pipe $expectedPipe)"
+    $script:ServerProc = Start-Process -FilePath $serverExe -PassThru
+
+    $deadline = [DateTime]::UtcNow.AddSeconds(20)
+    $pipeReady = $false
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if ($script:ServerProc.HasExited) {
+            throw "keytao-windows-ime-server.exe exited early with code $($script:ServerProc.ExitCode)"
+        }
+        $pipes = [System.IO.Directory]::GetFiles("\\.\pipe\")
+        if ($pipes -contains $expectedPipe) {
+            $pipeReady = $true
+            break
+        }
+        Start-Sleep -Milliseconds 150
+    }
+    if (-not $pipeReady) {
+        throw "Timed out waiting 20 s for IME server pipe $expectedPipe (server pid=$($script:ServerProc.Id))"
+    }
+    Write-Host "IME server running (pid=$($script:ServerProc.Id)) and pipe ready: $expectedPipe"
+}
+
 function Copy-KeyTaoLogs {
     $logsOut = Join-Path $OutputDir "logs"
     New-Item -ItemType Directory -Force -Path $logsOut | Out-Null
@@ -166,7 +200,7 @@ function Copy-KeyTaoLogs {
     if (Test-Path -LiteralPath $logDir) {
         Copy-Item -Path (Join-Path $logDir "*") -Destination $logsOut -Recurse -Force -ErrorAction SilentlyContinue
     }
-    foreach ($extra in @("engine-status.json", "runtime-log.json")) {
+    foreach ($extra in @("engine-status.json", "runtime-log.json", "keytao-ime.json")) {
         $src = Join-Path $userRoot $extra
         if (Test-Path -LiteralPath $src) {
             Copy-Item -LiteralPath $src -Destination (Join-Path $logsOut $extra) -Force
@@ -180,7 +214,7 @@ function Copy-KeyTaoLogs {
     }
     foreach ($f in $files) {
         Write-Host "--- $($f.Name) ($($f.Length) bytes) ---"
-        Get-Content -LiteralPath $f.FullName -Tail 200 | ForEach-Object { Write-Host $_ }
+        Get-Content -LiteralPath $f.FullName -Tail 250 | ForEach-Object { Write-Host $_ }
     }
 }
 
@@ -225,8 +259,9 @@ try {
     Get-ChildItem -LiteralPath $runtimeDir -Recurse |
         Select-Object FullName, Length, LastWriteTime | Format-Table -AutoSize | Out-String | Write-Host
 
-    Write-Section "Deploy Scheme"
+    Write-Section "Deploy Scheme and Start IME Server"
     Deploy-TrialScheme -RuntimeDir $runtimeDir
+    Start-ImeServerAndWait -RuntimeDir $runtimeDir
 
     Write-Section "Compile and Run C# TSF Host Trial"
     $csharp = @'
@@ -249,7 +284,9 @@ public static class KeyTaoVoiceTrialHost {
     private static readonly Guid GUID_LBI_INPUTMODE = new Guid("2C77A81E-41CC-4178-A3A7-5F8A987568E6");
 
     private const ushort LANGID_ZH_CN = 0x0804;
+    private const ushort LANGID_EN_US = 0x0409;
     private const uint TF_PROFILETYPE_INPUTPROCESSOR = 1;
+    private const uint TF_PROFILETYPE_KEYBOARDLAYOUT = 2;
     private const uint TF_IPPMF_FORSESSION = 0x20000000;
     private const uint TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE = 0x00000004;
     private const int TF_LBI_CLK_LEFT = 2;
@@ -259,12 +296,20 @@ public static class KeyTaoVoiceTrialHost {
     private const uint KEYEVENTF_KEYUP = 0x0002;
     private const uint MAPVK_VK_TO_VSC = 0;
 
-    private const ushort VK_SHIFT = 0x10;
     private const ushort VK_LSHIFT = 0xA0;
     private const ushort VK_ESCAPE = 0x1B;
     private const ushort VK_LCONTROL = 0xA2;
     private const ushort VK_LMENU = 0xA4;
     private const ushort VK_RMENU = 0xA5;
+    private const ushort VK_F9 = 0x78;
+
+    private const uint WM_KEYDOWN = 0x0100;
+    private const uint WM_KEYUP = 0x0101;
+    private const uint WM_CHAR = 0x0102;
+    private const uint WM_SYSKEYDOWN = 0x0104;
+    private const uint WM_SYSKEYUP = 0x0105;
+    private const uint WM_SYSCHAR = 0x0106;
+    private const int GWLP_WNDPROC = -4;
 
     private const int SRCCOPY = 0x00CC0020;
     private const int CAPTUREBLT = 0x40000000;
@@ -340,6 +385,17 @@ public static class KeyTaoVoiceTrialHost {
         [PreserveSig] int Deactivate();
     }
 
+    [ComImport, Guid("AA80E7F0-2021-11D2-93E0-0060B067B86E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface ITfKeystrokeMgr {
+        [PreserveSig] int AdviseKeyEventSink(uint tid, IntPtr pSink, int fForeground);
+        [PreserveSig] int UnadviseKeyEventSink(uint tid);
+        [PreserveSig] int GetForeground(out Guid pclsid);
+        [PreserveSig] int TestKeyDown(UIntPtr wParam, IntPtr lParam, out int pfEaten);
+        [PreserveSig] int TestKeyUp(UIntPtr wParam, IntPtr lParam, out int pfEaten);
+        [PreserveSig] int KeyDown(UIntPtr wParam, IntPtr lParam, out int pfEaten);
+        [PreserveSig] int KeyUp(UIntPtr wParam, IntPtr lParam, out int pfEaten);
+    }
+
     [ComImport, Guid("71C6E74C-0F28-11D8-A82A-00065B84435C"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface ITfInputProcessorProfileMgr {
         [PreserveSig] int ActivateProfile(uint profileType, ushort langId, ref Guid clsid, ref Guid guidProfile, IntPtr hkl, uint flags);
@@ -365,12 +421,10 @@ public static class KeyTaoVoiceTrialHost {
 
     [ComImport, Guid("28C7F1D0-DE25-11D2-AFDD-00105A2799B5"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface ITfLangBarItemButton {
-        // ITfLangBarItem slots 3..6
         [PreserveSig] int GetInfo(IntPtr pInfo);
         [PreserveSig] int GetStatus(out uint pdwStatus);
         [PreserveSig] int Show(int fShow);
         [PreserveSig] int GetTooltipString(out IntPtr pbstrToolTip);
-        // ITfLangBarItemButton slots 7..11
         [PreserveSig] int OnClick(int click, POINT pt, ref RECT prcArea);
         [PreserveSig] int InitMenu(IntPtr pMenu);
         [PreserveSig] int OnMenuSelect(uint wID);
@@ -379,6 +433,11 @@ public static class KeyTaoVoiceTrialHost {
     }
 
     private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    private delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, UIntPtr wParam, IntPtr lParam);
+
+    private static readonly Dictionary<IntPtr, IntPtr> OrigWndProcs = new Dictionary<IntPtr, IntPtr>();
+    private static readonly WndProcDelegate SubclassDelegate = EditSubclassProc;
+    private static readonly List<string> EditKeyEvents = new List<string>();
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr GetModuleHandleW(string moduleName);
@@ -399,6 +458,12 @@ public static class KeyTaoVoiceTrialHost {
         uint dwExStyle, string lpClassName, string lpWindowName, uint dwStyle,
         int x, int y, int nWidth, int nHeight,
         IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr lpParam);
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
+    private static extern IntPtr SetWindowLongPtrW(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr CallWindowProcW(IntPtr lpPrevWndFunc, IntPtr hWnd, uint msg, UIntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll")]
     private static extern bool DestroyWindow(IntPtr hWnd);
@@ -471,6 +536,39 @@ public static class KeyTaoVoiceTrialHost {
         IntPtr hdcDest, int xDest, int yDest, int width, int height,
         IntPtr hdcSrc, int xSrc, int ySrc, int rop);
 
+    private static IntPtr EditSubclassProc(IntPtr hWnd, uint msg, UIntPtr wParam, IntPtr lParam) {
+        string label = null;
+        if (msg == WM_KEYDOWN) label = "WM_KEYDOWN";
+        else if (msg == WM_KEYUP) label = "WM_KEYUP";
+        else if (msg == WM_SYSKEYDOWN) label = "WM_SYSKEYDOWN";
+        else if (msg == WM_SYSKEYUP) label = "WM_SYSKEYUP";
+        else if (msg == WM_CHAR) label = "WM_CHAR";
+        else if (msg == WM_SYSCHAR) label = "WM_SYSCHAR";
+        if (label != null) {
+            EditKeyEvents.Add(string.Format("{0}(vk=0x{1:X2},lp=0x{2:X8})",
+                label, wParam.ToUInt64() & 0xFFFF, (uint)lParam.ToInt64()));
+        }
+        IntPtr prev;
+        if (OrigWndProcs.TryGetValue(hWnd, out prev)) {
+            return CallWindowProcW(prev, hWnd, msg, wParam, lParam);
+        }
+        return IntPtr.Zero;
+    }
+
+    private static void SubclassEdit(IntPtr hwnd) {
+        IntPtr fnPtr = Marshal.GetFunctionPointerForDelegate(SubclassDelegate);
+        IntPtr prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, fnPtr);
+        if (prev != IntPtr.Zero) {
+            OrigWndProcs[hwnd] = prev;
+        }
+    }
+
+    private static List<string> DrainEditKeyEvents() {
+        List<string> copy = new List<string>(EditKeyEvents);
+        EditKeyEvents.Clear();
+        return copy;
+    }
+
     private static void PumpFor(int ms) {
         Stopwatch sw = Stopwatch.StartNew();
         do {
@@ -499,6 +597,13 @@ public static class KeyTaoVoiceTrialHost {
         return inp;
     }
 
+    private static void SendSingle(INPUT inp) {
+        uint sent = SendInput(1, new[] { inp }, Marshal.SizeOf(typeof(INPUT)));
+        if (sent != 1) {
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "SendInput single failed");
+        }
+    }
+
     private static void SendKeyTap(ushort vk) {
         ushort scan = (ushort)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
         INPUT[] inputs = new[] {
@@ -511,31 +616,65 @@ public static class KeyTaoVoiceTrialHost {
         }
     }
 
-    private static void SendCtrlAltR(bool rightAlt) {
+    private static void SendCtrlAltKey(ushort keyVk, bool rightAlt) {
         ushort altVk = rightAlt ? VK_RMENU : VK_LMENU;
         ushort altScan = 0x38;
         ushort ctrlScan = 0x1D;
-        ushort rVk = 0x52;
-        ushort rScan = 0x13;
+        ushort keyScan = (ushort)MapVirtualKeyW(keyVk, MAPVK_VK_TO_VSC);
 
         SendSingle(MakeKeyInput(VK_LCONTROL, ctrlScan, false, false));
         PumpFor(30);
         SendSingle(MakeKeyInput(altVk, altScan, false, rightAlt));
         PumpFor(30);
-        SendSingle(MakeKeyInput(rVk, rScan, false, false));
+        SendSingle(MakeKeyInput(keyVk, keyScan, false, false));
         PumpFor(40);
-        SendSingle(MakeKeyInput(rVk, rScan, true, false));
+        SendSingle(MakeKeyInput(keyVk, keyScan, true, false));
         PumpFor(30);
         SendSingle(MakeKeyInput(altVk, altScan, true, rightAlt));
         PumpFor(30);
         SendSingle(MakeKeyInput(VK_LCONTROL, ctrlScan, true, false));
     }
 
-    private static void SendSingle(INPUT inp) {
-        uint sent = SendInput(1, new[] { inp }, Marshal.SizeOf(typeof(INPUT)));
-        if (sent != 1) {
-            throw new Win32Exception(Marshal.GetLastWin32Error(), "SendInput single failed");
+    private static void SendCtrlAltKeyHeld(ushort keyVk, int holdMs) {
+        ushort altScan = 0x38;
+        ushort ctrlScan = 0x1D;
+        ushort keyScan = (ushort)MapVirtualKeyW(keyVk, MAPVK_VK_TO_VSC);
+
+        SendSingle(MakeKeyInput(VK_LCONTROL, ctrlScan, false, false));
+        PumpFor(30);
+        SendSingle(MakeKeyInput(VK_LMENU, altScan, false, false));
+        PumpFor(30);
+        SendSingle(MakeKeyInput(keyVk, keyScan, false, false));
+        Stopwatch sw = Stopwatch.StartNew();
+        PumpFor(450);
+        while (sw.ElapsedMilliseconds < holdMs) {
+            // Simulate keyboard driver auto-repeat: repeated key-down without key-up.
+            SendSingle(MakeKeyInput(keyVk, keyScan, false, false));
+            PumpFor(40);
         }
+        SendSingle(MakeKeyInput(keyVk, keyScan, true, false));
+        PumpFor(30);
+        SendSingle(MakeKeyInput(VK_LMENU, altScan, true, false));
+        PumpFor(30);
+        SendSingle(MakeKeyInput(VK_LCONTROL, ctrlScan, true, false));
+    }
+
+    private static void SendCtrlShiftF9() {
+        ushort ctrlScan = 0x1D;
+        ushort shiftScan = 0x2A;
+        ushort f9Scan = (ushort)MapVirtualKeyW(VK_F9, MAPVK_VK_TO_VSC);
+
+        SendSingle(MakeKeyInput(VK_LCONTROL, ctrlScan, false, false));
+        PumpFor(30);
+        SendSingle(MakeKeyInput(VK_LSHIFT, shiftScan, false, false));
+        PumpFor(30);
+        SendSingle(MakeKeyInput(VK_F9, f9Scan, false, false));
+        PumpFor(40);
+        SendSingle(MakeKeyInput(VK_F9, f9Scan, true, false));
+        PumpFor(30);
+        SendSingle(MakeKeyInput(VK_LSHIFT, shiftScan, true, false));
+        PumpFor(30);
+        SendSingle(MakeKeyInput(VK_LCONTROL, ctrlScan, true, false));
     }
 
     private static void CaptureScreen(string path) {
@@ -648,12 +787,50 @@ public static class KeyTaoVoiceTrialHost {
         }
         current = GetInputModeChar(threadMgr);
         if (current != target) {
-            // Fallback: tap Left Shift once to toggle ascii_mode.
             SendKeyTap(VK_LSHIFT);
             PumpFor(200);
             current = GetInputModeChar(threadMgr);
         }
         return current;
+    }
+
+    private static void WriteImeSettings(string jsonOrNull) {
+        string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        string path = Path.Combine(appData, "keytao", "keytao-ime.json");
+        if (jsonOrNull == null) {
+            if (File.Exists(path)) File.Delete(path);
+        } else {
+            File.WriteAllText(path, jsonOrNull, new UTF8Encoding(false));
+        }
+    }
+
+    private static void VerifyCandidateControl(string label, string shotPath, StreamWriter summary) {
+        DrainEditKeyEvents();
+        SendKeyTap((ushort)'F');
+        PumpFor(120);
+        SendKeyTap((ushort)'J');
+        PumpFor(450);
+        List<string> candWindows = FindVisibleKeyTaoWindows();
+        CaptureScreen(shotPath);
+        List<string> editEvents = DrainEditKeyEvents();
+        bool hasCand = false;
+        foreach (string w in candWindows) {
+            if (w.StartsWith("KeyTaoCandidate", StringComparison.OrdinalIgnoreCase)) {
+                hasCand = true;
+                break;
+            }
+        }
+        string info = string.Format("CONTROL[{0}] candidate={1} windows=[{2}] editMsgs=[{3}] server=[{4}]",
+            label, hasCand, string.Join("; ", candWindows), string.Join(", ", editEvents),
+            DescribeProcesses("keytao-windows-ime-server"));
+        Console.WriteLine(info);
+        summary.WriteLine(info);
+        summary.Flush();
+        SendKeyTap(VK_ESCAPE);
+        PumpFor(350);
+        if (!hasCand) {
+            throw new InvalidOperationException("Control check failed (" + label + "): typing 'fj' did not show KeyTaoCandidate! " + info);
+        }
     }
 
     private static void WriteGgufStr(BinaryWriter w, string s) {
@@ -666,8 +843,8 @@ public static class KeyTaoVoiceTrialHost {
         ulong ne0 = dims[0];
         ulong rows = 1;
         for (int i = 1; i < dims.Length; i++) rows *= dims[i];
-        if (gtype == 0) return rows * ne0 * 4UL; // F32
-        if (gtype == 8) return rows * (ne0 / 32UL) * 34UL; // Q8_0
+        if (gtype == 0) return rows * ne0 * 4UL;
+        if (gtype == 8) return rows * (ne0 / 32UL) * 34UL;
         throw new InvalidOperationException("Unsupported gtype " + gtype);
     }
 
@@ -805,7 +982,7 @@ public static class KeyTaoVoiceTrialHost {
         Console.WriteLine("Installed synthetic SenseVoice model: {0} (logical size={1} bytes)", ggufPath, totalSize);
     }
 
-    private static void ObservePass(string name, string passDir, int durationMs, int intervalMs, StreamWriter summary) {
+    private static int ObservePass(string name, string passDir, int durationMs, int intervalMs, StreamWriter summary) {
         Directory.CreateDirectory(passDir);
         Stopwatch sw = Stopwatch.StartNew();
         int step = 0;
@@ -854,12 +1031,18 @@ public static class KeyTaoVoiceTrialHost {
             if (waitMs > 0) PumpFor(waitMs);
         }
 
+        List<string> editEvents = DrainEditKeyEvents();
+        string editLine = string.Format("EDIT_MSGS {0}: [{1}]", name, string.Join(", ", editEvents));
+        Console.WriteLine(editLine);
+        summary.WriteLine(editLine);
+
         string recap = string.Format(
             "SUMMARY {0}: voiceBarTicks={1} (first={2}ms, last={3}ms), helperTicks={4} (first={5}ms)",
             name, voiceBarCount, firstVoiceBarMs, lastVoiceBarMs, helperSeenCount, firstHelperMs);
         Console.WriteLine(recap);
         summary.WriteLine(recap);
         summary.Flush();
+        return voiceBarCount;
     }
 
     public static void Run(string outputDir) {
@@ -901,6 +1084,7 @@ public static class KeyTaoVoiceTrialHost {
                 if (edit1 == IntPtr.Zero) {
                     throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateWindowExW(edit1)");
                 }
+                SubclassEdit(edit1);
                 ShowWindow(edit1, SW_SHOW);
                 UpdateWindow(edit1);
                 SetForegroundWindow(edit1);
@@ -936,34 +1120,59 @@ public static class KeyTaoVoiceTrialHost {
                     mode, hkl.ToInt64(), GetForegroundWindow().ToInt64(), edit1.ToInt64());
                 summary.WriteLine("Initial mode='{0}', HKL=0x{1:X}", mode, hkl.ToInt64());
 
-                // Allow background engine warmup to connect to keytao-windows-ime-server.
+                // Allow background engine warmup to connect to running keytao-windows-ime-server.
                 PumpFor(2500);
 
-                // Prove IME works by typing 'f', 'j' and checking KeyTaoCandidate.
+                // Mandatory control check before shortcuts: typing 'fj' MUST show KeyTaoCandidate.
+                VerifyCandidateControl("before-shortcuts", Path.Combine(outputDir, "00-candidate-before.png"), summary);
+
+                // Control pass WITHOUT Alt: set voiceHotkey to Control+Shift+F9, refresh state, press Ctrl+Shift+F9.
+                Console.WriteLine("=== Control Pass 0: Non-Alt shortcut Control+Shift+F9 (no model) ===");
+                summary.WriteLine("=== Control Pass 0: Non-Alt shortcut Control+Shift+F9 (no model) ===");
+                WriteImeSettings("{\"voiceHotkey\":\"Control+Shift+F9\"}");
+                PumpFor(400);
+                // Refresh cached ImeState in TSF client from server.
                 SendKeyTap((ushort)'F');
                 PumpFor(120);
-                SendKeyTap((ushort)'J');
-                PumpFor(400);
-                List<string> candWindows = FindVisibleKeyTaoWindows();
-                CaptureScreen(Path.Combine(outputDir, "00-candidate.png"));
-                string candInfo = "IME candidate check after typing 'fj': " + (candWindows.Count == 0 ? "none" : string.Join("; ", candWindows));
-                Console.WriteLine(candInfo);
-                summary.WriteLine(candInfo);
                 SendKeyTap(VK_ESCAPE);
-                PumpFor(400);
+                PumpFor(300);
+                DrainEditKeyEvents();
+                SendCtrlShiftF9();
+                ObservePass("pass0-ctrl-shift-f9-control", Path.Combine(outputDir, "pass0-ctrl-shift-f9-control"), 7000, 250, summary);
 
-                // Pass 1: No model installed -> expect KeyTaoVoiceBar ("还没有 SenseVoice 模型").
+                // Restore default voiceHotkey (Control+Alt+r) and refresh cached ImeState.
+                WriteImeSettings(null);
+                PumpFor(400);
+                SendKeyTap((ushort)'F');
+                PumpFor(120);
+                SendKeyTap(VK_ESCAPE);
+                PumpFor(300);
+
+                // Pass 1: No model installed -> default Left Ctrl+Alt+R.
                 Console.WriteLine("=== Pass 1: No model, Chinese mode, Left Ctrl+Alt+R ===");
                 summary.WriteLine("=== Pass 1: No model, Chinese mode, Left Ctrl+Alt+R ===");
-                SendCtrlAltR(false);
+                DrainEditKeyEvents();
+                SendCtrlAltKey((ushort)'R', false);
                 ObservePass("pass1-no-model", Path.Combine(outputDir, "pass1-no-model"), 15000, 250, summary);
+
+                // Probe direct ITfKeystrokeMgr::TestKeyDown with KF_ALTDOWN for diagnostic comparison.
+                ITfKeystrokeMgr keyMgr = threadMgr as ITfKeystrokeMgr;
+                if (keyMgr != null) {
+                    int eatenTest = -1;
+                    // lParam with scan 0x13 ('R') and bit 29 (KF_ALTDOWN = 0x20000000).
+                    int hrTest = keyMgr.TestKeyDown((UIntPtr)'R', (IntPtr)0x20130001, out eatenTest);
+                    string probeLine = string.Format("PROBE ITfKeystrokeMgr::TestKeyDown(VK_R, KF_ALTDOWN): hr=0x{0:X8}, eaten={1}", hrTest, eatenTest);
+                    Console.WriteLine(probeLine);
+                    summary.WriteLine(probeLine);
+                }
 
                 // Pass 2: Install synthetic model passing check_model -> expect helper start + "没有找到麦克风".
                 Console.WriteLine("=== Pass 2: Synthetic model, Chinese mode, Left Ctrl+Alt+R ===");
                 summary.WriteLine("=== Pass 2: Synthetic model, Chinese mode, Left Ctrl+Alt+R ===");
                 InstallSyntheticSenseVoiceModel();
                 PumpFor(300);
-                SendCtrlAltR(false);
+                DrainEditKeyEvents();
+                SendCtrlAltKey((ushort)'R', false);
                 ObservePass("pass2-with-model", Path.Combine(outputDir, "pass2-with-model"), 15000, 250, summary);
 
                 // Pass 3: First key after focus change to a fresh window/edit box.
@@ -977,13 +1186,15 @@ public static class KeyTaoVoiceTrialHost {
                 if (edit2 == IntPtr.Zero) {
                     throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateWindowExW(edit2)");
                 }
+                SubclassEdit(edit2);
                 ShowWindow(edit2, SW_SHOW);
                 UpdateWindow(edit2);
                 SetForegroundWindow(edit2);
                 BringWindowToTop(edit2);
                 SetFocus(edit2);
                 PumpFor(350);
-                SendCtrlAltR(false);
+                DrainEditKeyEvents();
+                SendCtrlAltKey((ushort)'R', false);
                 ObservePass("pass3-first-key-after-focus", Path.Combine(outputDir, "pass3-first-key-after-focus"), 8000, 250, summary);
 
                 // Pass 4: English mode.
@@ -996,7 +1207,8 @@ public static class KeyTaoVoiceTrialHost {
                 GetWindowTextW(edit2, editText, editText.Capacity);
                 Console.WriteLine("English mode='{0}', edit2 text='{1}'", enMode, editText.ToString());
                 summary.WriteLine("English mode='{0}', edit2 text='{1}'", enMode, editText.ToString());
-                SendCtrlAltR(false);
+                DrainEditKeyEvents();
+                SendCtrlAltKey((ushort)'R', false);
                 ObservePass("pass4-english-mode", Path.Combine(outputDir, "pass4-english-mode"), 8000, 250, summary);
 
                 // Pass 5: Right Alt (Left Ctrl + Right Alt + R) in Chinese mode.
@@ -1005,8 +1217,59 @@ public static class KeyTaoVoiceTrialHost {
                 string zhMode = SetInputMode(threadMgr, false);
                 Console.WriteLine("Mode before Right Alt='{0}', HKL=0x{1:X}", zhMode, GetKeyboardLayout(0).ToInt64());
                 summary.WriteLine("Mode before Right Alt='{0}', HKL=0x{1:X}", zhMode, GetKeyboardLayout(0).ToInt64());
-                SendCtrlAltR(true);
+                DrainEditKeyEvents();
+                SendCtrlAltKey((ushort)'R', true);
                 ObservePass("pass5-right-alt", Path.Combine(outputDir, "pass5-right-alt"), 8000, 250, summary);
+
+                // Pass 6: Hold Left Ctrl+Alt+R down for 1.5 s (repeat suppression: exactly one toggle).
+                Console.WriteLine("=== Pass 6: Held Left Ctrl+Alt+R for 1.5 s ===");
+                summary.WriteLine("=== Pass 6: Held Left Ctrl+Alt+R for 1.5 s ===");
+                DrainEditKeyEvents();
+                SendCtrlAltKeyHeld((ushort)'R', 1500);
+                ObservePass("pass6-held-repeat", Path.Combine(outputDir, "pass6-held-repeat"), 6000, 250, summary);
+
+                // Pass 7: AI shortcuts Ctrl+Alt+A, Ctrl+Alt+T, Ctrl+Alt+P (check edit WM_SYSKEYDOWN + log lines).
+                Console.WriteLine("=== Pass 7: AI shortcuts Ctrl+Alt+A / T / P ===");
+                summary.WriteLine("=== Pass 7: AI shortcuts Ctrl+Alt+A / T / P ===");
+                foreach (char ch in new[] { 'A', 'T', 'P' }) {
+                    SetForegroundWindow(edit2);
+                    SetFocus(edit2);
+                    PumpFor(150);
+                    DrainEditKeyEvents();
+                    SendCtrlAltKey((ushort)ch, false);
+                    PumpFor(600);
+                    List<string> aiEditMsgs = DrainEditKeyEvents();
+                    string aiLine = string.Format("AI Ctrl+Alt+{0}: editMsgs=[{1}]", ch, string.Join(", ", aiEditMsgs));
+                    Console.WriteLine(aiLine);
+                    summary.WriteLine(aiLine);
+                }
+                foreach (Process appProc in Process.GetProcessesByName("keytao-app")) {
+                    try { appProc.Kill(); } catch {} finally { appProc.Dispose(); }
+                }
+                PumpFor(250);
+
+                // Mandatory control check AFTER all shortcut passes.
+                SetForegroundWindow(edit1);
+                SetFocus(edit1);
+                PumpFor(250);
+                VerifyCandidateControl("after-shortcuts", Path.Combine(outputDir, "99-candidate-after.png"), summary);
+
+                // Pass 8: Switch to another input profile (US keyboard layout 0x0409) and verify Ctrl+Alt+R is no longer eaten.
+                Console.WriteLine("=== Pass 8: Switch profile away from KeyTao -> Ctrl+Alt+R must reach edit control ===");
+                summary.WriteLine("=== Pass 8: Switch profile away from KeyTao -> Ctrl+Alt+R must reach edit control ===");
+                Guid emptyGuid = Guid.Empty;
+                int hrSwitch = profileMgr.ActivateProfile(
+                    TF_PROFILETYPE_KEYBOARDLAYOUT, LANGID_EN_US, ref emptyGuid, ref emptyGuid,
+                    (IntPtr)0x04090409, TF_IPPMF_FORSESSION | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE);
+                PumpFor(350);
+                DrainEditKeyEvents();
+                SendCtrlAltKey((ushort)'R', false);
+                PumpFor(300);
+                List<string> afterSwitchMsgs = DrainEditKeyEvents();
+                string switchLine = string.Format("AFTER_PROFILE_SWITCH hr=0x{0:X8} editMsgs=[{1}]", hrSwitch, string.Join(", ", afterSwitchMsgs));
+                Console.WriteLine(switchLine);
+                summary.WriteLine(switchLine);
+                summary.Flush();
             } finally {
                 if (edit2 != IntPtr.Zero) DestroyWindow(edit2);
                 if (edit1 != IntPtr.Zero) DestroyWindow(edit1);
@@ -1027,5 +1290,8 @@ public static class KeyTaoVoiceTrialHost {
     Start-Sleep -Milliseconds 600
 } finally {
     Copy-KeyTaoLogs
+    if ($script:ServerProc -and -not $script:ServerProc.HasExited) {
+        try { $script:ServerProc.Kill() } catch {}
+    }
     try { Stop-Transcript | Out-Null } catch {}
 }

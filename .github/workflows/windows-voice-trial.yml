@@ -1,6 +1,8 @@
 name: Windows voice trial
 
 'on':
+  push:
+    branches: ['check/windows-voice*']
   workflow_dispatch:
     inputs:
       release_tag:
@@ -68,7 +70,7 @@ jobs:
           } elseif ("${{ inputs.installer_url }}" -ne "") {
             $params.InstallerUrl = "${{ inputs.installer_url }}"
           } else {
-            $params.ReleaseTag = "${{ inputs.release_tag }}"
+            $params.ReleaseTag = "${{ inputs.release_tag || 'v4.0.0-alpha.4' }}"
           }
           & (Join-Path $env:GITHUB_WORKSPACE "scripts\trial-windows-voice.ps1") @params
 
