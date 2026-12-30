@@ -14,9 +14,33 @@ if (Test-Path -LiteralPath $OutputDir) {
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 
 $script:ServerProc = $null
+$script:ServerStdOut = Join-Path $OutputDir "server-stdout.txt"
+$script:ServerStdErr = Join-Path $OutputDir "server-stderr.txt"
 $script:RegisteredDll = $null
 $script:HostExe = Join-Path $OutputDir "keytao-perf-host.exe"
 $currentDir = Join-Path $RuntimeDir "current"
+
+function Show-FileIfNonEmpty([string]$Label, [string]$Path) {
+    if ($Path -and (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        $content = Get-Content -LiteralPath $Path -Raw -ErrorAction SilentlyContinue
+        if ($content) {
+            Write-Host "--- $Label ---"
+            Write-Host $content.TrimEnd()
+        }
+    }
+}
+
+function Show-FailureDiagnostics {
+    Show-FileIfNonEmpty "server stdout" $script:ServerStdOut
+    Show-FileIfNonEmpty "server stderr" $script:ServerStdErr
+    $logDir = Join-Path $env:APPDATA "keytao\log"
+    if (Test-Path -LiteralPath $logDir -PathType Container) {
+        foreach ($f in (Get-ChildItem -LiteralPath $logDir -File -ErrorAction SilentlyContinue)) {
+            Write-Host "--- log: $($f.Name) ---"
+            Get-Content -LiteralPath $f.FullName -Tail 80 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+        }
+    }
+}
 
 function Get-Stats([double[]]$Values) {
     $sorted = @($Values | Sort-Object)
@@ -43,8 +67,12 @@ function Stage-Runtime {
     if (-not $SkipBuild) {
         Push-Location $repoRoot
         try {
+            $prevPref = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
             & cargo build --release --locked -p keytao-windows-ime -p keytao-windows-ime-server
-            if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
+            $code = $LASTEXITCODE
+            $ErrorActionPreference = $prevPref
+            if ($code -ne 0) { throw "cargo build failed with exit code $code" }
         } finally {
             Pop-Location
         }
@@ -91,8 +119,8 @@ function Stage-Runtime {
     Set-ItemProperty -LiteralPath "HKLM:\SOFTWARE\KeyTao" -Name "WindowsImeRuntimeDir" -Value $RuntimeDir
 
     $dllPath = Join-Path $currentDir "keytao_windows_ime.dll"
-    $reg = Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/s", $dllPath) -Wait -PassThru
-    if ($reg.ExitCode -ne 0) { throw "regsvr32 failed with exit code $($reg.ExitCode)" }
+    $reg = Start-Process -FilePath "regsvr32.exe" -ArgumentList ('/s "' + $dllPath + '"') -Wait -PassThru
+    if ($reg.ExitCode -ne 0) { throw "regsvr32 failed with exit code $($reg.ExitCode) for $dllPath" }
     $script:RegisteredDll = $dllPath
 
     return [pscustomobject]@{
@@ -103,14 +131,14 @@ function Stage-Runtime {
     }
 }
 
-# Reuses the minimal 键道6-style trial scheme layout from scripts/trial-windows-voice.ps1.
+# Reuses the minimal trial scheme layout from scripts/trial-windows-voice.ps1.
 function Deploy-PerfScheme([string]$ServerExe) {
     $userRoot = Join-Path $env:APPDATA "keytao"
     $runtimeRoot = Join-Path $userRoot "runtime"
     $pkgDir = Join-Path $runtimeRoot "builtin\keytao"
     New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
 
-    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText((Join-Path $runtimeRoot ".keytao-migration.json"), '{"version":1,"runtime_package":"builtin/keytao"}', $utf8NoBom)
     foreach ($stale in @("keytao-ime.json", ".keytao-engine-enabled", "runtime-log.json")) {
         $p = Join-Path $userRoot $stale
@@ -184,7 +212,8 @@ translator:
     $proc = Start-Process -FilePath $ServerExe -ArgumentList "--deploy" -NoNewWindow -Wait -PassThru `
         -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
     if ($proc.ExitCode -ne 0) {
-        if (Test-Path -LiteralPath $stderrFile) { Write-Host (Get-Content -LiteralPath $stderrFile -Raw) }
+        Show-FileIfNonEmpty "deploy stdout" $stdoutFile
+        Show-FileIfNonEmpty "deploy stderr" $stderrFile
         throw "Scheme deployment failed with exit code $($proc.ExitCode)"
     }
 }
@@ -203,7 +232,8 @@ function Start-ImeServerTimed([string]$ServerExe) {
     $expectedPipe = "\\.\pipe\KeyTao.Ime.$sid.$sessionId.v1"
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $proc = Start-Process -FilePath $ServerExe -PassThru
+    $proc = Start-Process -FilePath $ServerExe -PassThru `
+        -RedirectStandardOutput $script:ServerStdOut -RedirectStandardError $script:ServerStdErr
     $script:ServerProc = $proc
     $deadline = [DateTime]::UtcNow.AddSeconds(20)
     while ([DateTime]::UtcNow -lt $deadline) {
@@ -546,7 +576,6 @@ public static class KeyTaoPerfHost {
             EnsureChineseMode(tm, pump);
             pump(100);
 
-            // Cold first panel latency
             Stopwatch swCold = Stopwatch.StartNew();
             SendKeyTap((ushort)'F');
             double waitCold = WaitForCandidateState(true, 5000, pumpOnce);
@@ -556,13 +585,11 @@ public static class KeyTaoPerfHost {
             double memAfterFirstPanel = PrivateBytesMB();
             int threadsAfterFirstPanel = ThreadCount();
 
-            // Commit first word and hide panel
             SendKeyTap((ushort)'J');
             pump(30);
             SendKeyTap(VK_SPACE);
             WaitForCandidateState(false, 2000, pumpOnce);
 
-            // Warm next panel latencies (20 words)
             List<double> warmNextMs = new List<double>();
             ushort[] wordsA = new ushort[] { (ushort)'F', (ushort)'C', (ushort)'X', (ushort)'S', (ushort)'Z' };
             ushort[] wordsB = new ushort[] { (ushort)'J', (ushort)'E', (ushort)'N', (ushort)'R', (ushort)'G' };
@@ -581,7 +608,6 @@ public static class KeyTaoPerfHost {
             }
 
             if (run500Keys) {
-                // ~500 keys total (125 cycles x 4 keys: letter, letter, down, space)
                 for (int i = 0; i < 125; i++) {
                     SendKeyTap(wordsA[i % wordsA.Length]);
                     pumpOnce();
@@ -596,7 +622,6 @@ public static class KeyTaoPerfHost {
                 WaitForCandidateState(false, 2000, pumpOnce);
             }
 
-            // Hide and wait 5 seconds for idle memory release
             SendKeyTap(VK_ESCAPE);
             WaitForCandidateState(false, 2000, pumpOnce);
             pump(5200);
@@ -697,22 +722,29 @@ public static class KeyTaoPerfHost {
         -OutputType ConsoleApplication
 }
 
-function Invoke-HostRun([string]$Mode, [bool]$Run500) {
-    $argList = if ($Run500) { @($Mode, "500") } else { @($Mode) }
-    $lines = & $script:HostExe @argList 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host ($lines -join "`n")
-        throw "Perf host ($Mode) failed with exit code $LASTEXITCODE"
+function Invoke-HostRun([string]$Mode, [bool]$Run500, [int]$RunIndex) {
+    $argStr = if ($Run500) { "$Mode 500" } else { "$Mode" }
+    $outFile = Join-Path $OutputDir "host-$Mode-$RunIndex-stdout.txt"
+    $errFile = Join-Path $OutputDir "host-$Mode-$RunIndex-stderr.txt"
+    $proc = Start-Process -FilePath $script:HostExe -ArgumentList $argStr -NoNewWindow -Wait -PassThru `
+        -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+    if ($proc.ExitCode -ne 0) {
+        Show-FileIfNonEmpty "host ($Mode #$RunIndex) stdout" $outFile
+        Show-FileIfNonEmpty "host ($Mode #$RunIndex) stderr" $errFile
+        throw "Perf host ($Mode #$RunIndex) failed with exit code $($proc.ExitCode)"
     }
     $metrics = @{}
-    foreach ($line in $lines) {
-        if ("$line" -match '^METRIC ([a-zA-Z0-9_]+)=(.+)$') {
-            $metrics[$Matches[1]] = [double]::Parse($Matches[2], [System.Globalization.CultureInfo]::InvariantCulture)
+    if (Test-Path -LiteralPath $outFile -PathType Leaf) {
+        foreach ($line in (Get-Content -LiteralPath $outFile)) {
+            if ("$line" -match '^METRIC ([a-zA-Z0-9_]+)=(.+)$') {
+                $metrics[$Matches[1]] = [double]::Parse($Matches[2], [System.Globalization.CultureInfo]::InvariantCulture)
+            }
         }
     }
     return $metrics
 }
 
+$failed = $false
 try {
     $commit = (& git -C $repoRoot rev-parse --short HEAD 2>$null)
     $cpuLoad = try { (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average } catch { "n/a" }
@@ -720,7 +752,7 @@ try {
     Deploy-PerfScheme -ServerExe $staged.ServerPath
     Build-HostExe
 
-    # 1. Server startup time & memory (3 runs)
+    # 1. Server startup time & memory (Runs times)
     $srvStartMs = @()
     $srvPrivStart = @()
     $srvWsStart = @()
@@ -742,7 +774,7 @@ try {
     foreach ($k in $editKeys) { $editData[$k] = @() }
     $srvPriv500 = @()
     for ($i = 0; $i -lt $Runs; $i++) {
-        $m = Invoke-HostRun -Mode "edit" -Run500 ($i -eq 0)
+        $m = Invoke-HostRun -Mode "edit" -Run500 ($i -eq 0) -RunIndex ($i + 1)
         foreach ($k in $editKeys) { $editData[$k] += $m[$k] }
         if ($script:ServerProc -and -not $script:ServerProc.HasExited) {
             $script:ServerProc.Refresh()
@@ -754,7 +786,7 @@ try {
     $wpfData = @{}
     foreach ($k in $editKeys) { $wpfData[$k] = @() }
     for ($i = 0; $i -lt $Runs; $i++) {
-        $m = Invoke-HostRun -Mode "wpf" -Run500 $false
+        $m = Invoke-HostRun -Mode "wpf" -Run500 $false -RunIndex ($i + 1)
         foreach ($k in $editKeys) { $wpfData[$k] += $m[$k] }
     }
 
@@ -795,9 +827,13 @@ try {
         Write-Host ("| {0} | {1:F2} | {2:F2} | {3} |" -f $r.Name, $st.Median, $st.Worst, $st.All)
     }
     Write-Host "================================================================"
+} catch {
+    $failed = $true
+    Show-FailureDiagnostics
+    throw
 } finally {
     Stop-ImeServer
     if ($script:RegisteredDll -and (Test-Path -LiteralPath $script:RegisteredDll -PathType Leaf)) {
-        try { Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/s", "/u", $script:RegisteredDll) -Wait | Out-Null } catch {}
+        try { Start-Process -FilePath "regsvr32.exe" -ArgumentList ('/s /u "' + $script:RegisteredDll + '"') -Wait | Out-Null } catch {}
     }
 }

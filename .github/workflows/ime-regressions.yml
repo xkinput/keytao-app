@@ -142,7 +142,7 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             sudo apt-get -o Acquire::Retries=5 update && sudo apt-get -o Acquire::Retries=5 install -y --fix-missing --no-install-recommends \
-              xvfb dbus-x11 libx11-dev fonts-noto-cjk weston && break
+              xvfb dbus-x11 libx11-dev xfonts-base fonts-noto-cjk weston && break
             [ "$attempt" -lt 3 ] || exit 1
             sleep $((attempt * 5))
           done
@@ -225,8 +225,9 @@ jobs:
           cargo test --locked -p keytao-windows-ime --lib candidate_win::flicker_screen_tests::desktop_candidate_bar_flicker_capture -- --exact --ignored --nocapture --test-threads=1
       - name: Run Windows desktop IME perf measurement
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.perf_measure }}
-        shell: pwsh
+        shell: powershell
         run: |
+          $ErrorActionPreference = "Stop"
           . ./vendor/librime/windows-x64/env.ps1
           ./scripts/perf-windows-ime.ps1
       - name: Render Windows panel pictures

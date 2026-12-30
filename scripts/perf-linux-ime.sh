@@ -9,13 +9,26 @@ SKIP_BUILD="${SKIP_BUILD:-0}"
 
 WORK_DIR="$(mktemp -d /tmp/keytao-linux-perf.XXXXXX)"
 PIDS=()
-cleanup() {
+LAST_DAEMON_LOG=""
+dump_logs_on_error() {
+  local rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    echo "=== perf-linux-ime.sh failed (exit $rc) ===" >&2
+    if [[ -n "$LAST_DAEMON_LOG" && -f "$LAST_DAEMON_LOG" ]]; then
+      echo "--- daemon log ($LAST_DAEMON_LOG) ---" >&2
+      tail -n 120 "$LAST_DAEMON_LOG" >&2 || true
+    fi
+    if [[ -f "$WORK_DIR/client.stderr" ]]; then
+      echo "--- xim_perf_client stderr ---" >&2
+      cat "$WORK_DIR/client.stderr" >&2 || true
+    fi
+  fi
   for pid in "${PIDS[@]:-}"; do
     kill "$pid" 2>/dev/null || true
   done
   rm -rf "$WORK_DIR"
 }
-trap cleanup EXIT
+trap dump_logs_on_error EXIT
 
 if [[ "$SKIP_BUILD" != "1" ]]; then
   (cd "$REPO_ROOT" && cargo build --release --locked -p keytao-linux-ime)
@@ -29,7 +42,10 @@ if [[ ! -x "$BIN" ]]; then
 fi
 BIN_SIZE_MB="$(python3 -c "import os; print(f'{os.path.getsize(\"$BIN\") / (1024*1024):.2f}')")"
 
-# Build a minimal X11 XIM client that sends real keys through XFilterEvent and watches the X11 candidate window.
+# Build a minimal X11 XIM client that queries XNQueryInputStyle (matching x11_backend.rs
+# PREEDIT_POSITION|STATUS_NOTHING, PREEDIT_NOTHING|STATUS_NOTHING, PREEDIT_NONE|STATUS_NONE),
+# supplies XNFontSet when using PREEDIT_POSITION, sends real keys via XFilterEvent, and
+# observes the override-redirect X11 candidate window.
 XIM_CLIENT="$WORK_DIR/xim_perf_client"
 cat > "$WORK_DIR/xim_perf_client.c" <<'EOF'
 #include <X11/Xlib.h>
@@ -121,9 +137,39 @@ static int cmp_double(const void *a, const void *b) {
     return (da > db) - (da < db);
 }
 
+static int style_supported(const XIMStyles *styles, XIMStyle want) {
+    if (!styles) return 0;
+    for (unsigned short i = 0; i < styles->count_styles; i++) {
+        if (styles->supported_styles[i] == want) return 1;
+    }
+    return 0;
+}
+
+static XFontSet create_any_fontset(Display *dpy) {
+    const char *patterns[] = {
+        "-misc-fixed-medium-r-normal--13-*-*-*-c-*-iso8859-1,fixed,*",
+        "fixed,*",
+        "*",
+    };
+    for (size_t i = 0; i < sizeof(patterns) / sizeof(patterns[0]); i++) {
+        char **missing = NULL;
+        int nmissing = 0;
+        char *def_str = NULL;
+        XFontSet fs = XCreateFontSet(dpy, patterns[i], &missing, &nmissing, &def_str);
+        if (missing) XFreeStringList(missing);
+        if (fs) return fs;
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     int total_cycles = argc > 1 ? atoi(argv[1]) : 125;
-    setlocale(LC_ALL, "");
+    if (!setlocale(LC_ALL, "C.UTF-8")) {
+        setlocale(LC_ALL, "");
+    }
+    if (!XSupportsLocale()) {
+        fprintf(stderr, "XSupportsLocale() returned false\n");
+    }
     XSetLocaleModifiers("@im=keytao");
     Display *dpy = XOpenDisplay(NULL);
     if (!dpy) { fprintf(stderr, "XOpenDisplay failed\n"); return 1; }
@@ -140,16 +186,58 @@ int main(int argc, char **argv) {
     }
     if (!im) { fprintf(stderr, "XOpenIM failed\n"); return 2; }
 
-    XPoint spot = { 120, 120 };
-    XVaNestedList preedit_attr = XVaCreateNestedList(0, XNSpotLocation, &spot, NULL);
-    XIC ic = XCreateIC(im,
-        XNInputStyle, XIMPreeditPosition | XIMStatusNothing,
-        XNClientWindow, win,
-        XNFocusWindow, win,
-        XNPreeditAttributes, preedit_attr,
-        NULL);
-    XFree(preedit_attr);
-    if (!ic) { fprintf(stderr, "XCreateIC failed\n"); return 3; }
+    XIMStyles *styles = NULL;
+    XGetIMValues(im, XNQueryInputStyle, &styles, NULL);
+    if (styles) {
+        fprintf(stderr, "XIM server styles (%u):", styles->count_styles);
+        for (unsigned short i = 0; i < styles->count_styles; i++) {
+            fprintf(stderr, " 0x%lx", (unsigned long)styles->supported_styles[i]);
+        }
+        fprintf(stderr, "\n");
+    } else {
+        fprintf(stderr, "XGetIMValues(XNQueryInputStyle) returned NULL\n");
+    }
+
+    XFontSet fontset = create_any_fontset(dpy);
+    XIC ic = NULL;
+    XIMStyle pos_style = XIMPreeditPosition | XIMStatusNothing;
+    XIMStyle nothing_style = XIMPreeditNothing | XIMStatusNothing;
+    XIMStyle none_style = XIMPreeditNone | XIMStatusNone;
+
+    if (fontset && (!styles || style_supported(styles, pos_style))) {
+        XPoint spot = { 120, 120 };
+        XVaNestedList preedit_attr = XVaCreateNestedList(
+            0, XNFontSet, fontset, XNSpotLocation, &spot, NULL);
+        ic = XCreateIC(im,
+            XNInputStyle, pos_style,
+            XNClientWindow, win,
+            XNFocusWindow, win,
+            XNPreeditAttributes, preedit_attr,
+            NULL);
+        XFree(preedit_attr);
+        if (ic) fprintf(stderr, "XCreateIC succeeded with XIMPreeditPosition|XIMStatusNothing\n");
+    }
+    if (!ic && (!styles || style_supported(styles, nothing_style))) {
+        ic = XCreateIC(im,
+            XNInputStyle, nothing_style,
+            XNClientWindow, win,
+            XNFocusWindow, win,
+            NULL);
+        if (ic) fprintf(stderr, "XCreateIC succeeded with XIMPreeditNothing|XIMStatusNothing\n");
+    }
+    if (!ic && (!styles || style_supported(styles, none_style))) {
+        ic = XCreateIC(im,
+            XNInputStyle, none_style,
+            XNClientWindow, win,
+            XNFocusWindow, win,
+            NULL);
+        if (ic) fprintf(stderr, "XCreateIC succeeded with XIMPreeditNone|XIMStatusNone\n");
+    }
+    if (styles) XFree(styles);
+    if (!ic) {
+        fprintf(stderr, "XCreateIC failed (fontset=%p)\n", (void *)fontset);
+        return 3;
+    }
 
     XSetICFocus(ic);
     pump_events(dpy, 150);
@@ -203,6 +291,7 @@ int main(int argc, char **argv) {
 
     XUnsetICFocus(ic);
     XDestroyIC(ic);
+    if (fontset) XFreeFontSet(dpy, fontset);
     XCloseIM(im);
     XDestroyWindow(dpy, win);
     XCloseDisplay(dpy);
@@ -212,6 +301,8 @@ EOF
 gcc -O2 "$WORK_DIR/xim_perf_client.c" -o "$XIM_CLIENT" -lX11
 
 # Isolated user data directory and minimal deployed scheme
+export LC_ALL=C.UTF-8
+export XMODIFIERS="@im=keytao"
 export HOME="$WORK_DIR/home"
 export XDG_DATA_HOME="$WORK_DIR/xdg-data"
 export XDG_CONFIG_HOME="$WORK_DIR/xdg-config"
@@ -335,8 +426,9 @@ METRICS_FILE="$WORK_DIR/metrics.tsv"
 
 for run in $(seq 1 "$RUNS"); do
   rm -f "$XDG_RUNTIME_DIR/keytao-ime.ready"
+  LAST_DAEMON_LOG="$WORK_DIR/daemon-$run.log"
   T0="$(python3 -c 'import time; print(time.monotonic())')"
-  "$BIN" --backend=xim >"$WORK_DIR/daemon-$run.log" 2>&1 &
+  "$BIN" --backend=xim >"$LAST_DAEMON_LOG" 2>&1 &
   DPID=$!
   PIDS+=("$DPID")
 
@@ -371,7 +463,7 @@ PY
   echo -e "idle_wakeups_per_sec_start\t$WAKE_IDLE" >> "$METRICS_FILE"
 
   # Drive 500 keys through real X11/XIM and X11Panel
-  CLIENT_OUT="$("$XIM_CLIENT" 125)"
+  CLIENT_OUT="$("$XIM_CLIENT" 125 2>"$WORK_DIR/client.stderr")"
   while IFS= read -r line; do
     if [[ "$line" == METRIC\ * ]]; then
       kv="${line#METRIC }"
@@ -409,8 +501,8 @@ if command -v weston >/dev/null 2>&1; then
     WAYLAND_NOTE="weston headless"
     for run in $(seq 1 "$RUNS"); do
       rm -f "$XDG_RUNTIME_DIR/keytao-ime.ready"
-      T0="$(python3 -c 'import time; print(time.monotonic())')"
-      WAYLAND_DISPLAY="$W_SOCK" "$BIN" --backend=wayland >"$WORK_DIR/wl-$run.log" 2>&1 &
+      LAST_DAEMON_LOG="$WORK_DIR/wl-$run.log"
+      WAYLAND_DISPLAY="$W_SOCK" "$BIN" --backend=wayland >"$LAST_DAEMON_LOG" 2>&1 &
       DPID=$!
       PIDS+=("$DPID")
       sleep 1.0
