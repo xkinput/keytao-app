@@ -323,11 +323,14 @@ class _PackageOrphansState extends State<_PackageOrphans> {
   Widget _migrationBackup(PackageOrphanFileDto file) {
     final c = widget.controller;
     final path = _backupPath(file);
+    final label = file.size > BigInt.zero
+        ? '${file.path} · ${formatLogBytes(file.size)}'
+        : file.path;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         SelectionArea(
-          child: Text(file.path, style: _mono(context), strutStyle: _monoStrut),
+          child: Text(label, style: _mono(context), strutStyle: _monoStrut),
         ),
         ActionBar(
           children: [

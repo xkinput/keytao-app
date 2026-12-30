@@ -15,17 +15,18 @@ sha2 = "0.10"
 unicode-normalization = "0.1"
 unicode-segmentation = "1"
 ryu-js = "1"
-fontdb = "0.18.0"
 
-[target.'cfg(target_os = "android")'.dependencies]
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
 libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.58", features = [
   "Win32_Foundation",
+  "Win32_Graphics_DirectWrite",
   "Win32_System_Registry",
 ] }
 
 [dev-dependencies]
+fontdb = "0.18.0"
 fontdue = "0.9"
 tiny-skia = "0.11"

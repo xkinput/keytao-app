@@ -1316,4 +1316,58 @@ void main() {
       expect(c.actions.last, 'cancel-scheme-download');
     },
   );
+
+  testWidgets(
+    'damaged grammar model shows damaged badge and supports delete or re-download',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(900, 1200);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      final c = _GrammarController(BridgePlatform.macOs)
+        ..grammarModels = GrammarModelsOverviewDto(
+          available: true,
+          packageModels: const {},
+          models: [
+            GrammarModelItemDto(
+              id: AppController.wanxiangHansModelId,
+              name: '万象语法模型（简体）',
+              shortName: '万象·简体',
+              description: '简体大语料模型。',
+              repoUrl: 'https://github.com/amzxyz/rime-wanxiang-data',
+              installed: false,
+              damaged: true,
+              version: '',
+              size: BigInt.from(390786092),
+            ),
+          ],
+        );
+      addTearDown(c.dispose);
+      await _pump(tester, c);
+      await tester.pumpAndSettle();
+
+      final card = find.byKey(rowKey);
+      expect(
+        find.descendant(of: card, matching: find.text('文件已损坏')),
+        findsOneWidget,
+      );
+      final redownload = find.descendant(
+        of: card,
+        matching: find.widgetWithText(AppButton, '下载'),
+      );
+      expect(redownload, findsOneWidget);
+      await tester.tap(redownload);
+      await tester.pumpAndSettle();
+      expect(c.actions.last, 'grammar:true');
+
+      final deleteBtn = find.byKey(
+        const ValueKey('delete-damaged-model-wanxiang-lts-zh-hans'),
+      );
+      expect(deleteBtn, findsOneWidget);
+      await tester.tap(deleteBtn);
+      await tester.pumpAndSettle();
+      await answer(tester, '卸载');
+      expect(c.actions.last, 'grammar:false');
+    },
+  );
 }

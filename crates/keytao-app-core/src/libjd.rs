@@ -58,6 +58,48 @@ pub(crate) fn converted_package_directory(data: &Path, key: &str) -> Result<Path
     crate::packages::safe_path(data, &format!("engines/libjd/dictionaries/{key}"))
 }
 
+/// Remove legacy downloaded `engines/libjd/v<major>.<minor>.<patch>` directories
+/// only after the bundled engine library is present and in use.
+/// Strictly preserves `engines/libjd/dictionaries/`, symlinks, and unknown entries.
+pub(crate) fn prune_legacy_engine_versions(data_dir: &Path) {
+    if bundled_library().is_none() {
+        return;
+    }
+    let Some(engine_root) = libjd::engine_root(data_dir) else {
+        return;
+    };
+    prune_legacy_engine_versions_at(&engine_root);
+}
+
+pub(crate) fn prune_legacy_engine_versions_at(engine_root: &Path) {
+    if !fs::symlink_metadata(engine_root)
+        .is_ok_and(|meta| meta.is_dir() && !crate::package_fs::is_link(&meta))
+    {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(engine_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(version) = name_str.strip_prefix('v') else {
+            continue;
+        };
+        if semver::Version::parse(version).is_err() {
+            continue;
+        }
+        let path = entry.path();
+        if fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.is_dir() && !crate::package_fs::is_link(&meta))
+        {
+            let _ = crate::package_fs::remove_dir_all(&path);
+        }
+    }
+}
+
 fn engine_settings(root: &Path) -> Result<(PathBuf, Option<Vec<u8>>), CoreError> {
     let path = crate::packages::safe_path(root, keytao_core::english_mode::SETTINGS_FILE)
         .map_err(CoreError::Other)?;

@@ -264,12 +264,17 @@ pub fn is_theme_offered_for(
 
 /// The default theme for the current platform at `theme_path`.
 pub fn default_theme_id(theme_path: Option<&Path>) -> &'static str {
-    let has_palette = theme_path.is_some_and(|path| system_source(path).is_some());
+    let has_palette = std::env::consts::OS == "android"
+        && theme_path.is_some_and(|path| system_source(path).is_some());
     default_theme_id_for(std::env::consts::OS, has_palette)
 }
 
 fn default_theme_source_for(theme_path: Option<&Path>, os: &str) -> ThemeSource {
-    let palette = theme_path.and_then(system_source);
+    let palette = if os == "android" {
+        theme_path.and_then(system_source)
+    } else {
+        None
+    };
     match default_theme_id_for(os, palette.is_some()) {
         SYSTEM_THEME_ID => palette.expect("system palette checked"),
         id => parse_built_in_theme(id, built_in_yaml(id).expect("default theme is built in")),
@@ -373,8 +378,12 @@ fn draws_old_default(draw: impl Fn(EffectiveColorScheme) -> ResolvedImeTheme) ->
         theme.mobile["isDark"].take();
         json!([resolved_to_flat(&theme), theme.mobile])
     };
-    let old = SCHEMES.map(|scheme| colors(crate::resolve_compiled_theme_yaml("", scheme)));
-    SCHEMES.into_iter().all(|scheme| old.contains(&colors(draw(scheme))))
+    static OLD_DEFAULT: OnceLock<[Value; 2]> = OnceLock::new();
+    let old = OLD_DEFAULT
+        .get_or_init(|| SCHEMES.map(|scheme| colors(crate::default_legacy_theme(scheme).clone())));
+    SCHEMES
+        .into_iter()
+        .all(|scheme| old.contains(&colors(draw(scheme))))
 }
 
 /// The default look while nobody chose a theme. An unreadable store counts as a choice.
@@ -387,7 +396,7 @@ pub(crate) fn unchosen_theme(
     if !unchosen.unwrap_or(false) {
         return None;
     }
-    let local = crate::resolve_legacy_theme_yaml(&value_yaml(base).ok()?, system_scheme).ui;
+    let local = crate::resolve_local_ui_from_json(base, system_scheme);
     let source = drawn_default_source(theme_path).ok()?;
     let mut theme = resolve_theme_source(&source, local.effective_color_scheme);
     if let Some(path) = theme_path {
@@ -400,27 +409,33 @@ pub(crate) fn unchosen_theme(
     Some(theme)
 }
 
+static BUILT_IN_SLOTS: [OnceLock<ThemeSource>; BUILT_IN_THEMES.len()] =
+    [const { OnceLock::new() }; BUILT_IN_THEMES.len()];
+
+/// Number of built-in theme presets parsed so far in this process (diagnostic / work-count check).
+#[doc(hidden)]
+pub fn built_in_presets_parsed_count() -> usize {
+    BUILT_IN_SLOTS
+        .iter()
+        .filter(|slot| slot.get().is_some())
+        .count()
+}
+
 fn parse_built_in_theme(id: &str, yaml: &str) -> ThemeSource {
-    static CACHE: OnceLock<std::collections::HashMap<&'static str, ThemeSource>> = OnceLock::new();
-    // The iPhone keyboard shares this code and must not keep every theme in its 60 MB.
-    if !cfg!(target_os = "ios") {
-        let map = CACHE.get_or_init(|| {
-            BUILT_IN_THEMES
-                .iter()
-                .filter(|(k, _)| *k != SYSTEM_THEME_ID)
-                .map(|&(k, y)| {
-                    let source =
-                        parse_theme_source_yaml(y).expect("built-in theme source is valid");
-                    assert_eq!(source.id(), k);
-                    (k, source)
-                })
-                .collect()
-        });
-        if let Some(cached) = map.get(id) {
-            return cached.clone();
-        }
+    // Parse each built-in preset lazily on demand so a new process (including
+    // the 60 MB iPhone keyboard) only parses and retains the one theme it uses.
+    if let Some(index) = BUILT_IN_THEMES.iter().position(|(k, _)| *k == id) {
+        return BUILT_IN_SLOTS[index]
+            .get_or_init(|| {
+                let source = crate::source::parse_built_in_theme_source(yaml)
+                    .expect("built-in theme source is valid");
+                assert_eq!(source.id(), id);
+                source
+            })
+            .clone();
     }
-    let source = parse_theme_source_yaml(yaml).expect("built-in theme source is valid");
+    let source =
+        crate::source::parse_built_in_theme_source(yaml).expect("built-in theme source is valid");
     assert_eq!(source.id(), id);
     source
 }

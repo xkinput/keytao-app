@@ -172,10 +172,87 @@ pub fn report(core: &Core, root: &Path) -> Result<OrphanReport, CoreError> {
         });
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
+    // Compute true reclaimable sizes across all reported files and backup dirs together:
+    // each file identity (Unix dev+ino, Windows GetFileInformationByHandle) counts at most
+    // once and only when deleting the reported items would drop its link count to zero.
+    compute_true_reclaimable_sizes(root, &mut files)?;
     Ok(OrphanReport {
         files,
         kept_backups,
     })
+}
+
+fn collect_regular_file_identities(
+    path: &Path,
+    out: &mut Vec<(Option<crate::wanxiang::FileIdentity>, u64, u64)>,
+) -> Result<(), CoreError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if is_link(&meta) {
+        return Ok(());
+    }
+    if meta.is_file() {
+        if let Some((id, nlink, size)) = crate::wanxiang::file_identity_with_links(path) {
+            out.push((Some(id), nlink, size));
+        } else {
+            out.push((None, 1, meta.len()));
+        }
+        return Ok(());
+    }
+    if meta.is_dir() {
+        let entries = match fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            collect_regular_file_identities(&entry.path(), out)?;
+        }
+    }
+    Ok(())
+}
+
+fn compute_true_reclaimable_sizes(root: &Path, files: &mut [OrphanFile]) -> Result<(), CoreError> {
+    let mut per_item: Vec<Vec<(Option<crate::wanxiang::FileIdentity>, u64, u64)>> =
+        Vec::with_capacity(files.len());
+    let mut global_counts =
+        std::collections::HashMap::<crate::wanxiang::FileIdentity, (u64, u64, u64)>::new();
+    for item in files.iter() {
+        let mut entries = Vec::new();
+        if let Ok(full) = safe_path(root, &item.path) {
+            collect_regular_file_identities(&full, &mut entries)?;
+        }
+        for &(id, nlink, size) in &entries {
+            if let Some(id) = id {
+                let slot = global_counts.entry(id).or_insert((nlink, size, 0));
+                slot.2 = slot.2.saturating_add(1);
+            }
+        }
+        per_item.push(entries);
+    }
+    let mut credited = std::collections::HashSet::<crate::wanxiang::FileIdentity>::new();
+    for (item, entries) in files.iter_mut().zip(per_item) {
+        let mut size = 0u64;
+        for (id, _, len) in entries {
+            match id {
+                Some(id) => {
+                    if let Some(&(nlink, file_size, seen)) = global_counts.get(&id)
+                        && seen >= nlink
+                        && credited.insert(id)
+                    {
+                        size = size.saturating_add(file_size);
+                    }
+                }
+                None => size = size.saturating_add(len),
+            }
+        }
+        item.size = size;
+    }
+    Ok(())
 }
 
 fn orphan_runtimes(core: &Core, root: &Path) -> Result<Vec<(String, PathBuf)>, CoreError> {

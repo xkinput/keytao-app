@@ -198,4 +198,37 @@ class KeytaoThemeCacheTest {
         assertTrue(shouldApplyLiveTheme(recovered = false, viewHasSameTheme = false))
         assertFalse(shouldApplyLiveTheme(recovered = false, viewHasSameTheme = true))
     }
+
+    @Test
+    fun `system font cache warm coordinator deduplicates concurrent runs and notifies completion`() {
+        val pending = ArrayDeque<() -> Unit>()
+        val coordinator = KeytaoSystemFontWarmCoordinator { pending.addLast(it) }
+        var warmRuns = 0
+        val completed = mutableListOf<Boolean>()
+
+        assertTrue(coordinator.trigger(warm = { warmRuns++; true }, onCompleted = { completed.add(it) }))
+        // Second trigger while the first scan is still queued/running must be coalesced.
+        assertFalse(coordinator.trigger(warm = { warmRuns++; true }, onCompleted = { completed.add(it) }))
+        assertEquals(1, pending.size)
+
+        pending.removeFirst().invoke()
+        assertEquals(1, warmRuns)
+        assertEquals(listOf(true), completed)
+
+        // After completion (even after a throwing warm), a subsequent trigger can run again.
+        assertTrue(
+            coordinator.trigger(
+                warm = { warmRuns++; throw IllegalStateException("unwritable") },
+                onCompleted = { completed.add(it) },
+            ),
+        )
+        pending.removeFirst().invoke()
+        assertEquals(2, warmRuns)
+        assertEquals(listOf(true, false), completed)
+
+        assertTrue(coordinator.trigger(warm = { warmRuns++; false }, onCompleted = { completed.add(it) }))
+        pending.removeFirst().invoke()
+        assertEquals(3, warmRuns)
+        assertEquals(listOf(true, false, false), completed)
+    }
 }

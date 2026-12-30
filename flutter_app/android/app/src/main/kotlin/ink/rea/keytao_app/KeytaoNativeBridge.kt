@@ -47,6 +47,25 @@ object KeytaoNativeBridge {
         runCatching { nativeLogEvent(level, cat, ev, durMs, kv) }
     }
 
+    fun configureSystemFontCache(
+        cachePath: String,
+        buildFingerprint: String?,
+        nonBlocking: Boolean,
+    ) {
+        if (!loaded || cachePath.isBlank()) return
+        runCatching { nativeConfigureSystemFontCache(cachePath, buildFingerprint, nonBlocking) }
+    }
+
+    fun warmSystemFontCache(): Boolean {
+        if (!loaded) return false
+        return runCatching { nativeWarmSystemFontCache() }.getOrDefault(false)
+    }
+
+    fun takeSystemFontCacheNeedsWarm(): Boolean {
+        if (!loaded) return false
+        return runCatching { nativeTakeSystemFontCacheNeedsWarm() }.getOrDefault(false)
+    }
+
     fun resolveThemeJson(
         defaultThemePath: String?,
         userThemePath: String?,
@@ -504,6 +523,16 @@ object KeytaoNativeBridge {
     external fun nativeLogDrainKeyStats()
 
     external fun nativeLogFlush(timeoutMs: Int)
+
+    external fun nativeConfigureSystemFontCache(
+        cachePath: String,
+        buildFingerprint: String?,
+        nonBlocking: Boolean,
+    )
+
+    external fun nativeWarmSystemFontCache(): Boolean
+
+    external fun nativeTakeSystemFontCacheNeedsWarm(): Boolean
 
     external fun nativeResolveThemeJson(
         defaultThemePath: String?,

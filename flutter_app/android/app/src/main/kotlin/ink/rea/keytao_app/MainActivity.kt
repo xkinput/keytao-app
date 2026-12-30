@@ -70,6 +70,7 @@ class MainActivity : FlutterActivity() {
         KeytaoAndroidPaths.retryResolution()
         super.onCreate(savedInstanceState)
         KeytaoRuntimeLog.adoptAppLoggerIfEnabled()
+        KeytaoSystemFontCache.warmAppAsync(applicationContext)
     }
 
     override fun onResume() {

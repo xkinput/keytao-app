@@ -15,6 +15,20 @@ pub fn init_core(config: BridgeConfig) -> Result<BridgeInfo, String> {
     let info = runtime::initialize(config)?;
     if let Ok(state) = runtime::state() {
         keytao_app_core::user_fonts::cleanup_trashed_fonts_for_host(&state.host);
+        #[cfg(target_os = "android")]
+        {
+            let cache_path = state
+                .core
+                .env()
+                .cache_dir
+                .join("keytao-system-fonts-v2.json");
+            keytao_theme::font_resolution::configure_system_font_cache(cache_path, None, false);
+            let _ = std::thread::Builder::new()
+                .name("keytao-font-cache".into())
+                .spawn(|| {
+                    let _ = keytao_theme::font_resolution::warm_system_font_cache();
+                });
+        }
     }
     Ok(info)
 }
@@ -2798,6 +2812,7 @@ pub fn wanxiang_status() -> Result<AddonStatusDto, String> {
 pub struct WanxiangGrammarStatusDto {
     pub available: bool,
     pub installed: bool,
+    pub damaged: Option<bool>,
     pub version: String,
     pub size: u64,
     #[serde(default)]
@@ -2871,6 +2886,7 @@ pub struct GrammarModelItemDto {
     pub description: String,
     pub repo_url: String,
     pub installed: bool,
+    pub damaged: Option<bool>,
     pub version: String,
     pub size: u64,
     pub parameters: Option<Vec<GrammarModelParameterDto>>,
@@ -2894,10 +2910,25 @@ pub async fn grammar_models_status(
     android_deploy: impl Fn() -> DartFnFuture<String> + Send + Sync,
 ) -> Result<GrammarModelsOverviewDto, String> {
     let state = runtime::state()?;
+    let root = state.host.user_root()?;
+    let core = state.core.clone();
+    let read_root = root.clone();
+    let (overview, has_pending) = tokio::task::spawn_blocking(move || {
+        let overview = keytao_app_core::grammar_models::status(&core, &read_root)?;
+        let pending =
+            keytao_app_core::grammar_models::has_pending_model_deployments(&read_root)?;
+        Ok::<_, keytao_app_core::CoreError>((overview, pending))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+    if !has_pending {
+        return runtime::dto(overview);
+    }
     let _guard = state.install_lock.lock().await;
     let host = InstallHost::new(state.host.clone(), android_deploy);
     runtime::dto(
-        keytao_app_core::grammar_models::refresh_schema_model_status(&state.core, &state.host.user_root()?, &host)
+        keytao_app_core::grammar_models::refresh_schema_model_status(&state.core, &root, &host)
             .await
             .map_err(|error| error.to_string())?,
     )

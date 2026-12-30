@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(any(target_os = "linux", all(unix, test)))]
+pub(crate) mod linux_proc;
 pub mod macos;
 #[cfg(any(target_os = "windows", test))]
 pub mod windows;

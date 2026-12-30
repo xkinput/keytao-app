@@ -152,10 +152,25 @@ class _ModelCard extends StatelessWidget {
     final cancel = managing && c.canCancelWanxiangGrammarDownload;
     final percent = c.wanxiangGrammarProgress?.percent ?? 0;
     final job = cancel ? downloadJob(percent) : null;
-    final done = model.installed && !managing
+    final damaged = !model.installed && model.damaged == true;
+    final done = managing
+        ? null
+        : model.installed
         ? const StatusBadge('已下载', tone: Tone.success)
+        : damaged
+        ? const StatusBadge('文件已损坏', tone: Tone.error)
         : null;
     final button = _button(context, managing: managing, cancel: cancel);
+    final deleteDamaged = damaged && !managing
+        ? AppIconButton(
+            AppIcons.trash,
+            key: ValueKey('delete-damaged-model-${model.id}'),
+            label: '${AppStrings.uninstall}，${_title(model)}',
+            onPress: c.canManageGrammarModel(model)
+                ? () => _uninstall(context)
+                : null,
+          )
+        : null;
     final text = Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -247,7 +262,14 @@ class _ModelCard extends StatelessWidget {
                   children: [
                     ...head,
                     const SizedBox(width: AppSpace.s12),
-                    if (wide) ...[button, const SizedBox(width: AppSpace.s4)],
+                    if (wide) ...[
+                      button,
+                      if (deleteDamaged != null) ...[
+                        const SizedBox(width: AppSpace.s4),
+                        deleteDamaged,
+                      ],
+                      const SizedBox(width: AppSpace.s4),
+                    ],
                     repository,
                   ],
                 ),
@@ -257,7 +279,11 @@ class _ModelCard extends StatelessWidget {
                   if (!wide)
                     Align(
                       alignment: AlignmentDirectional.centerStart,
-                      child: button,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        spacing: AppSpace.s4,
+                        children: [button, ?deleteDamaged],
+                      ),
                     ),
                 ])
                   Padding(
@@ -296,7 +322,14 @@ class _ModelCard extends StatelessWidget {
             crossAxisAlignment: WrapCrossAlignment.center,
             spacing: AppSpace.s8,
             runSpacing: AppSpace.s8,
-            children: [button, ?done],
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                spacing: AppSpace.s4,
+                children: [button, ?deleteDamaged],
+              ),
+              ?done,
+            ],
           ),
       ],
     );

@@ -32,7 +32,6 @@ windows-core = "0.58"
 
 # Panel rendering — same stack as Linux (software rasteriser, no GPU required)
 tiny-skia = "0.11"
-fontdb = "0.18.0"
 memmap2 = "0.9"
 form_urlencoded = "1"
 
@@ -71,6 +70,7 @@ features = [
 ]
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
+fontdb = "0.18.0"
 windows = { version = "0.58", features = [
   "Win32_Graphics_Direct3D",
   "Win32_Graphics_Direct3D11",

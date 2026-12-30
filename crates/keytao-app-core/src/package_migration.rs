@@ -42,7 +42,12 @@ pub(crate) async fn ensure_before_write_tracked(core: &Core, root: &Path) -> Res
 pub fn start_app(core: &Core, root: &Path) -> Result<(), CoreError> {
     let shared = crate::deploy::deploy_shared_data_dir(core, root);
     migrate_if_needed(core, root, &shared)?;
+    crate::grammar_models::retry_pending_model_deletes(root);
     crate::wanxiang::reclaim_abandoned_work(root);
+    crate::wanxiang::prune_stale_download_leftovers(root);
+    keytao_core::isolated_deploy::prune_stale_deploy_artifacts(root);
+    keytao_core::prune_rime_logs_for_root(root);
+    crate::libjd::prune_legacy_engine_versions(&core.env().data_dir);
     if let Err(error) = crate::package_orphans::prune_orphan_runtime_builds(core, root) {
         tracing::warn!(%error, "Could not prune orphan runtime builds");
     }
@@ -253,6 +258,16 @@ fn backup_and_reset_to_isolated(core: &Core, root: &Path) -> Result<u64, CoreErr
 
     marker.version = RuntimeDirs::MIGRATION_VERSION;
     crate::scheme_files::write_file_atomic(&marker_file, &serde_json::to_vec(&marker)?)?;
+
+    // Only strip compiled build/ and KeyTao-owned models from the migration backup
+    // AFTER the migration marker has committed, so any failure keeps build/ intact.
+    let backed_up_build = backup_dir.join("build");
+    if fs::symlink_metadata(&backed_up_build)
+        .is_ok_and(|meta| meta.is_dir() && !crate::package_fs::is_link(&meta))
+    {
+        let _ = crate::package_fs::remove_dir_all(&backed_up_build);
+    }
+    crate::grammar_models::strip_managed_models_in_backup(root, &backup_dir);
     Ok(revision_delta)
 }
 
@@ -1006,7 +1021,7 @@ mod tests {
         assert!(backup.join("xmjd6.schema.yaml").is_file());
         assert!(backup.join("default.custom.yaml").is_file());
         assert!(backup.join("rime.lua").is_file());
-        assert!(backup.join("build/xmjd6.table.bin").is_file());
+        assert!(!backup.join("build").exists());
         assert!(backup.join("scheme-packages/cloud/xmjd/files/xmjd6.schema.yaml").is_file());
 
         // Notice is returned until dismissed, and never prompts again after dismissal.
