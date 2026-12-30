@@ -47,7 +47,7 @@ Map<String, dynamic>? _asCommand(Object? raw) =>
         ? Map<String, dynamic>.from(raw)
         : null;
 
-bool _isExplicitAction(Map<String, dynamic>? action, String keyValue) {
+bool isExplicitAction(Map<String, dynamic>? action, String keyValue) {
   if (action == null) return false;
   final type = action['type'] as String?;
   if (!_isTextCommandType(type)) return true;
@@ -55,10 +55,95 @@ bool _isExplicitAction(Map<String, dynamic>? action, String keyValue) {
   return value != null && value.isNotEmpty && value != keyValue;
 }
 
+bool isSingleAsciiLetter(String? text) {
+  if (text == null || text.length != 1) return false;
+  final c = text.codeUnitAt(0);
+  return (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A);
+}
+
+bool isSingleHintScalar(String? hint) {
+  if (hint == null || hint.trim().isEmpty) return false;
+  var count = 0;
+  for (final rune in hint.runes) {
+    if (rune != 0xFE0E && rune != 0xFE0F) {
+      count++;
+      if (count > 1) return false;
+    }
+  }
+  return count == 1;
+}
+
+const functionIconActionTypes = <String>{
+  'enter',
+  'mode',
+  'shift',
+  'backspace',
+  'keyboardPicker',
+  'dismissKeyboard',
+};
+
+const _defaultEnterLabels = <String>{
+  '↵',
+  '↩',
+  '⏎',
+  '换行',
+  '回车',
+  '确认',
+  '发送',
+};
+
+const _defaultModeLabels = <String>{
+  '中',
+  '英',
+  'En',
+  'en',
+  'EN',
+  '中/英',
+  '中/En',
+};
+
+String _stripVariationSelectors(String text) =>
+    text.replaceAll('\uFE0E', '').replaceAll('\uFE0F', '').trim();
+
+bool isDefaultEnterLabel(String label) {
+  final cleaned = _stripVariationSelectors(label);
+  if (cleaned.isEmpty || _defaultEnterLabels.contains(cleaned)) return true;
+  final lower = cleaned.toLowerCase();
+  return lower == 'return' || lower == 'enter';
+}
+
+bool isDefaultModeLabel(String label) {
+  final cleaned = _stripVariationSelectors(label);
+  return cleaned.isEmpty || _defaultModeLabels.contains(cleaned);
+}
+
+bool isDefaultFunctionKeyLabel(String? actionType, String label) {
+  final cleaned = _stripVariationSelectors(label);
+  return switch (actionType) {
+    'enter' => isDefaultEnterLabel(label),
+    'mode' => isDefaultModeLabel(label),
+    'shift' => cleaned.isEmpty || cleaned == '⇧' || cleaned == '⇪',
+    'backspace' => cleaned.isEmpty || cleaned == '⌫',
+    'keyboardPicker' => cleaned.isEmpty || cleaned == '🌐',
+    'dismissKeyboard' => cleaned.isEmpty || cleaned == '▾' || cleaned == '⌄',
+    _ => false,
+  };
+}
+
+bool showsCustomFunctionKeyText(
+  String? icon,
+  String? actionType,
+  String rawLabel,
+) {
+  if (icon == 'label') return true;
+  if (icon == 'outline' || icon == 'filled') return false;
+  return !isDefaultFunctionKeyLabel(actionType, rawLabel);
+}
+
 bool _isSymbolLayer(String layer) =>
     layer == 'symbols' || layer.startsWith('symbols_');
 
-/// R1 + R2 tap resolution, matching Rust, Android, and iOS.
+/// R1 + R2 + M5 tap resolution, matching Rust, Android, and iOS.
 Map<String, dynamic> resolveTapCommand(
   Map<String, dynamic> key, {
   required bool english,
@@ -67,32 +152,34 @@ Map<String, dynamic> resolveTapCommand(
   final label = (key['label'] as String?) ?? '';
   final keyValue = (key['value'] as String?) ?? label;
   final rawAction = _asCommand(key['action']);
-  final activeAction =
-      english ? (_asCommand(key['asciiAction']) ?? rawAction) : rawAction;
-  final isTextKey =
-      activeAction == null ||
-      _isTextCommandType(activeAction['type'] as String?);
-  if (_isSymbolLayer(layer) && isTextKey) {
-    final asciiValue = key['asciiValue'] as String?;
-    final value = english && asciiValue != null && asciiValue.isNotEmpty
-        ? asciiValue
-        : keyValue;
-    if (activeAction != null && _isExplicitAction(activeAction, value)) {
-      return activeAction;
-    }
-    return {'type': 'directInput', 'value': value};
-  }
+  final isSym = _isSymbolLayer(layer);
   if (english) {
     final asciiAction = _asCommand(key['asciiAction']);
     if (asciiAction != null) return asciiAction;
     final asciiValue = key['asciiValue'] as String?;
     if (asciiValue != null && asciiValue.isNotEmpty) {
-      return {'type': 'input', 'value': asciiValue};
+      return {'type': isSym ? 'directInput' : 'input', 'value': asciiValue};
+    }
+    if (isSym) {
+      if (rawAction != null &&
+          (!_isTextCommandType(rawAction['type'] as String?) ||
+              isExplicitAction(rawAction, keyValue))) {
+        return rawAction;
+      }
+      return {'type': 'directInput', 'value': keyValue};
     }
     if (rawAction != null) return rawAction;
     return {'type': 'input', 'value': keyValue};
   }
-  if (_isExplicitAction(rawAction, keyValue)) return rawAction!;
+  final isTextKey =
+      rawAction == null || _isTextCommandType(rawAction['type'] as String?);
+  if (isSym && isTextKey) {
+    if (rawAction != null && isExplicitAction(rawAction, keyValue)) {
+      return rawAction;
+    }
+    return {'type': 'directInput', 'value': keyValue};
+  }
+  if (isExplicitAction(rawAction, keyValue)) return rawAction!;
   final rimeValue = key['rimeValue'] as String?;
   if (rimeValue != null && rimeValue.isNotEmpty) {
     return {'type': 'rimeInput', 'value': rimeValue, 'fallbackValue': keyValue};
@@ -110,7 +197,7 @@ Map<String, dynamic> resolveTapCommand(
   return {'type': 'input', 'value': keyValue};
 }
 
-/// R1 + R2 stack-item resolution, matching Rust, Android, and iOS.
+/// R1 + R2 + M5 stack-item resolution, matching Rust, Android, and iOS.
 Map<String, dynamic> resolveStackItemCommand(
   Map<String, dynamic> item, {
   required bool english,
@@ -132,7 +219,7 @@ bool commandsMatchForAlternate(
   return ta == tb && a['value'] == b['value'];
 }
 
-/// R5 alternates resolution, matching Rust, Android, and iOS.
+/// R5 + M4 alternates resolution, matching Rust, Android, and iOS.
 List<Map<String, dynamic>> resolveExplicitAlternates(
   Map<String, dynamic> key, {
   required bool english,
@@ -152,10 +239,11 @@ List<Map<String, dynamic>> resolveExplicitAlternates(
   if (source.isEmpty) {
     final hint = key['hint'] as String?;
     final hasLegacyLp =
-        configuredLp != null || (!isBackspace && hint != null && hint.isNotEmpty);
+        configuredLp != null ||
+        (!isBackspace && hint != null && hint.trim().isNotEmpty);
     if (!hasLegacyLp) return const [];
     if (configuredLp != null) return [configuredLp];
-    if (hint != null && hint.runes.length == 1) {
+    if (isSingleHintScalar(hint)) {
       return [
         {'type': 'input', 'value': hint},
       ];
@@ -208,7 +296,7 @@ Map<String, dynamic>? effectiveKeyCommand(
       _asCommand(key['longPress']);
   final hint = key['hint'] as String?;
   Map<String, dynamic>? hintFallback() =>
-      !isBackspace && hint != null && hint.runes.length == 1
+      !isBackspace && isSingleHintScalar(hint)
           ? {'type': 'input', 'value': hint}
           : null;
   Map<String, dynamic>? swipeFallback() => configuredLp ?? hintFallback();

@@ -2,11 +2,13 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/features/keyboard/key_commands.dart';
 import 'package:keytao/src/ui/features/keyboard/key_panel.dart';
 import 'package:keytao/src/ui/features/keyboard/keyboard_draft.dart';
 import 'package:keytao/src/ui/mobile_keyboard_preview.dart';
+import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
 
 Map<String, dynamic> _normalizeCommand(Map<String, dynamic> cmd) {
@@ -43,20 +45,21 @@ String _expectedDrawnLabel(
     return isDefault ? '方案名' : rawLabel;
   }
   if (type == 'enter') {
-    final trimmed = rawLabel.trim();
-    final lower = trimmed.toLowerCase();
-    final isDefault = trimmed.isEmpty ||
-        const {'↵', '↩', '⏎', '换行', '回车', '确认'}.contains(trimmed) ||
-        lower == 'return' ||
-        lower == 'enter';
-    return isDefault ? '发送' : rawLabel;
+    return showsCustomFunctionKeyText(key['icon'] as String?, 'enter', rawLabel)
+        ? rawLabel
+        : '发送';
   }
   if (type == 'mode') {
-    final trimmed = rawLabel.trim();
-    if (trimmed.isNotEmpty) {
+    if (showsCustomFunctionKeyText(key['icon'] as String?, 'mode', rawLabel) &&
+        rawLabel.isNotEmpty) {
       return rawLabel;
     }
-    return english ? 'En' : '中';
+    final targetEnglish = switch ((tap['value'] as String?)?.toLowerCase()) {
+      'chinese' => false,
+      'ascii' || 'english' => true,
+      _ => english,
+    };
+    return targetEnglish ? 'En' : '中';
   }
   return rawLabel;
 }
@@ -111,8 +114,9 @@ void main() {
       final key = Map<String, dynamic>.from(ac['key'] as Map);
       final english = ac['language'] == 'en';
       final layer = ac['layer'] as String;
-      final expectedFirst =
-          Map<String, dynamic>.from(ac['expectedFirst'] as Map);
+      final expectedFirst = ac['expectedFirst'] == null
+          ? null
+          : Map<String, dynamic>.from(ac['expectedFirst'] as Map);
       final expectedCount = ac['expectedCount'] as int;
       final actual = resolveExplicitAlternates(
         key,
@@ -121,7 +125,7 @@ void main() {
       );
       expect(actual.length, expectedCount, reason: 'alt count ${ac['name']}');
       expect(
-        _normalizeCommand(actual.first),
+        actual.isEmpty ? null : _normalizeCommand(actual.first),
         expectedFirst,
         reason: 'alt first ${ac['name']}',
       );
@@ -404,7 +408,9 @@ void main() {
                       const {'input', 'directInput', 'rimeInput'}
                           .contains(rawActType);
                   final expectedType =
-                      isSymbolLayer && isTextBase ? 'directInput' : 'input';
+                      isSymbolLayer && (spec.english || isTextBase)
+                          ? 'directInput'
+                          : 'input';
                   // If rimeValue existed and differed from old value, it stays (visible field).
                   final remainingRime = after['rimeValue'] as String?;
                   if (!spec.english &&
@@ -582,11 +588,19 @@ void main() {
       final outFile = File(
         '../crates/keytao-theme/fixtures/edited_key_shapes.json',
       );
-      final encoded = const JsonEncoder.withIndent('  ').convert({
-        'shapeCount': seenShapes.length,
-        'caseCount': cases.length,
-        'cases': cases,
-      });
+      final buf = StringBuffer()
+        ..writeln('{')
+        ..writeln('  "shapeCount": ${seenShapes.length},')
+        ..writeln('  "caseCount": ${cases.length},')
+        ..writeln('  "cases": [');
+      for (var i = 0; i < cases.length; i++) {
+        final comma = i + 1 < cases.length ? ',' : '';
+        buf.writeln('    ${jsonEncode(cases[i])}$comma');
+      }
+      buf
+        ..writeln('  ]')
+        ..write('}');
+      final encoded = buf.toString();
       if (Platform.environment['UPDATE_EDITED_SHAPES'] == '1' ||
           !outFile.existsSync()) {
         outFile.writeAsStringSync('$encoded\n');
@@ -826,5 +840,226 @@ void main() {
         expect(find.text('回退'), findsNothing);
       },
     );
+  });
+
+  group('Repair M2/M4/M5/M7/M8 failing-first regression checks', () {
+    test('M4: space-only hint counts as none and VS16 emoji counts as one character', () {
+      expect(
+        resolveExplicitAlternates({'label': 'a', 'value': 'a', 'hint': '   '}, english: false),
+        isEmpty,
+      );
+      final vs16 = resolveExplicitAlternates({'label': 'a', 'value': 'a', 'hint': '❤️'}, english: false);
+      expect(vs16.length, 1);
+      expect(vs16.first['value'], '❤️');
+    });
+
+    test('M5: English symbol layer prefers asciiValue over Chinese action', () {
+      final key = {
+        'label': '，',
+        'value': '，',
+        'asciiValue': ',',
+        'action': {'type': 'directInput', 'value': '！'},
+      };
+      expect(
+        resolveTapCommand(key, english: true, layer: 'symbols'),
+        {'type': 'directInput', 'value': ','},
+      );
+      expect(
+        resolveStackItemCommand(key, english: true, layer: 'symbols'),
+        {'type': 'directInput', 'value': ','},
+      );
+    });
+
+    test('M7.4: empty asciiValue on shared layer falls back to Chinese value in draft', () {
+      final draft = KeyboardDraft(
+        'my.test',
+        jsonEncode({
+          'id': 'my.test',
+          'name': 'Test',
+          'rows': [
+            [
+              {'label': '，', 'value': '，', 'asciiValue': ''},
+            ],
+          ],
+        }),
+      );
+      draft.setEnglish(true);
+      expect(draft.value('value'), '，');
+    });
+
+    test('M2/M7.2: editing 键面文字 on function keys auto-manages icon: label', () {
+      final draft = KeyboardDraft(
+        'my.fn',
+        jsonEncode({
+          'id': 'my.fn',
+          'name': 'Fn',
+          'rows': [
+            [
+              {'label': '⇧', 'action': {'type': 'shift'}},
+              {'label': '发送', 'action': {'type': 'enter'}},
+              {'label': '中/英', 'action': {'type': 'mode', 'value': 'toggle'}},
+            ],
+          ],
+        }),
+      );
+      draft.select(0, 0);
+      draft.setValue('label', '大写');
+      expect(draft.key!['icon'], 'label');
+      draft.setValue('label', '⇧');
+      expect(draft.key!['icon'], isNull);
+
+      draft.select(0, 1);
+      draft.setValue('label', '冲');
+      expect(draft.key!['icon'], 'label');
+      draft.setValue('label', '发送');
+      expect(draft.key!['icon'], isNull);
+
+      draft.select(0, 2);
+      draft.setValue('label', '切');
+      expect(draft.key!['icon'], 'label');
+      draft.setValue('label', '');
+      expect(draft.key!['icon'], isNull);
+    });
+
+    testWidgets('M7.1, M7.2, M7.3: non-explicit action shows fields; icon select has 默认; stack edits English & clears rimeValue', (tester) async {
+      final draft = KeyboardDraft(
+        'my.m7',
+        jsonEncode({
+          'id': 'my.m7',
+          'name': 'M7',
+          'rows': [
+            [
+              {
+                'label': '，',
+                'value': '，',
+                'rimeValue': 'a',
+                'action': {'type': 'input', 'value': '，'},
+              },
+              {
+                'label': '发送',
+                'action': {'type': 'enter'},
+              },
+              {
+                'label': '符号',
+                'value': '，',
+                'stack': [
+                  {
+                    'label': '，',
+                    'value': '，',
+                    'rimeValue': '，',
+                    'asciiLabel': ',',
+                    'asciiValue': ',',
+                  },
+                ],
+              },
+            ],
+          ],
+        }),
+      );
+
+      Widget buildPanel(KeyTab tab) => KeyTaoTheme(
+        platform: BridgePlatform.macOs,
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: StatefulBuilder(
+              builder: (context, setState) => KeyPanel(
+                draft: draft,
+                edit: (fn) => setState(fn),
+                tab: tab,
+                onTab: (_) {},
+                open: null,
+                onOpen: (_) {},
+                withActions: true,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // M7.1: non-explicit input action must NOT hide 输入值 or Rime 编码值.
+      draft.select(0, 0);
+      await tester.pumpWidget(buildPanel(KeyTab.show));
+      expect(find.byKey(const ValueKey('key-value-input')), findsOneWidget);
+      expect(find.byKey(const ValueKey('key-rime-input')), findsOneWidget);
+
+      // M7.2: Enter key offers 功能键图标 with 默认.
+      draft.select(0, 1);
+      await tester.pumpWidget(buildPanel(KeyTab.show));
+      expect(find.byKey(const ValueKey('key-icon-select')), findsOneWidget);
+
+      // M7.3 + Small 6: Stack item edits asciiLabel/asciiValue in English,
+      // clears matching rimeValue in Chinese, and centerLeft/centerRight slots exist.
+      draft.select(0, 2);
+      draft.setEnglish(true);
+      await tester.pumpWidget(buildPanel(KeyTab.more));
+      expect(find.byKey(const ValueKey('slot-centerLeft')), findsOneWidget);
+      expect(find.byKey(const ValueKey('slot-centerRight')), findsOneWidget);
+      await tester.enterText(find.byKey(const ValueKey('stack-value-0')), ';');
+      await tester.pump();
+      expect((draft.key!['stack'] as List).first['asciiValue'], ';');
+      expect((draft.key!['stack'] as List).first['value'], '，');
+
+      draft.setEnglish(false);
+      await tester.pumpWidget(buildPanel(KeyTab.more));
+      await tester.enterText(find.byKey(const ValueKey('stack-value-0')), '！');
+      await tester.pump();
+      expect((draft.key!['stack'] as List).first['value'], '！');
+      expect((draft.key!['stack'] as List).first['rimeValue'], isNull);
+    });
+
+    testWidgets('M8 preview: asciiLongPress on Space hides voice icon only in English mode', (tester) async {
+      final themes = jsonDecode(
+        File('test/fixtures/candidate_panel_themes.json').readAsStringSync(),
+      ) as Map<String, dynamic>;
+      final theme = Map<String, dynamic>.from(themes.values.first as Map);
+      final layout = {
+        'id': 'my.m8_voice',
+        'name': 'M8 Voice',
+        'rows': [
+          [
+            {
+              'label': '空格',
+              'weight': 4.0,
+              'action': {'type': 'space'},
+              'asciiLongPress': {'type': 'input', 'value': '@'},
+            },
+          ],
+        ],
+      };
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: MobileKeyboardPreview(
+              theme: theme,
+              schemeName: '键道6',
+              fullHeight: true,
+              asciiMode: false,
+              spaceVoiceAvailable: true,
+              layoutOverride: layout,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.byIcon(AppIcons.microphone), findsOneWidget);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: MobileKeyboardPreview(
+              theme: theme,
+              schemeName: '键道6',
+              fullHeight: true,
+              asciiMode: true,
+              spaceVoiceAvailable: true,
+              layoutOverride: layout,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.byIcon(AppIcons.microphone), findsNothing);
+    });
   });
 }

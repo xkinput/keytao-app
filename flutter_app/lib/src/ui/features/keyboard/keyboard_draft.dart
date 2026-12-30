@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:math' as math;
 
+import 'key_commands.dart';
+
 import '../../mobile_keyboard_preview.dart'
     show editActionHintSigns, editIconGlyphFor;
 
@@ -153,7 +155,11 @@ class KeyboardDraft {
     if (key.containsKey(ascii)) {
       final own = key[ascii];
       if (_ownEnglishLayer) return own;
-      return own == null || own is List && own.isEmpty ? key[field] : own;
+      return own == null ||
+              (own is String && own.isEmpty) ||
+              (own is List && own.isEmpty)
+          ? key[field]
+          : own;
     }
     return key[field];
   }
@@ -389,12 +395,18 @@ class KeyboardDraft {
     if (field == 'label') {
       key.remove('accessibilityLabel');
     }
-    // R6: editing 输入值 in Chinese removes rimeValue if it matched the old value.
+    // R6 + M7.1: editing 输入值 in Chinese removes rimeValue if it matched the
+    // old value, and drops a redundant non-explicit text action so it cannot
+    // hijack the new value.
     if (!english && field == 'value') {
       final oldValue =
           (key['value'] as String?) ?? (key['label'] as String?) ?? '';
       if (key['rimeValue'] == oldValue) {
         key.remove('rimeValue');
+      }
+      final rawAction = commandOf(key['action']);
+      if (rawAction != null && !isExplicitAction(rawAction, oldValue)) {
+        key.remove('action');
       }
     }
     var target = field;
@@ -418,6 +430,21 @@ class KeyboardDraft {
       key[target] = '';
     } else {
       key.remove(target);
+    }
+    // M2/M7.2: typing custom 键面文字 on a function key auto-writes icon: "label",
+    // and clearing or restoring a default label removes it.
+    if (field == 'label') {
+      final tapType =
+          resolveTapCommand(key, english: english, layer: _layer)['type']
+              as String?;
+      if (functionIconActionTypes.contains(tapType)) {
+        final text = (value as String?) ?? '';
+        if (text.isNotEmpty && !isDefaultFunctionKeyLabel(tapType, text)) {
+          key['icon'] = 'label';
+        } else if (key['icon'] == 'label') {
+          key.remove('icon');
+        }
+      }
     }
     if (field == 'longPress') {
       final owner = (id, _layer, english, _selected);
