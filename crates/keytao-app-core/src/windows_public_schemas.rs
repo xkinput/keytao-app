@@ -22,7 +22,9 @@ const PUBLIC_BUILD_KEY_FILE: &str = "public-build-key.txt";
 #[cfg(any(target_os = "windows", test))]
 const PUBLIC_SOURCE_STATS_FILE: &str = ".public-source-stats.json";
 #[cfg(any(target_os = "windows", test))]
-const PUBLIC_SOURCE_STATS_VERSION: u32 = 2;
+const PUBLIC_SOURCE_STATS_VERSION: u32 = 3;
+#[cfg(target_os = "windows")]
+const STARTUP_PUBLIC_DEPLOY_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 const PREBUILT_TABLES_FILE: &str = ".keytao-prebuilt-tables.json";
 const LEGACY_LAYOUT_FILE: &str = ".legacy-layout.json";
 const LUA_SNAPSHOTS: &str = ".keytao-package-lua";
@@ -378,12 +380,41 @@ fn collect_cacheable_dir_stats(
 }
 
 #[cfg(any(target_os = "windows", test))]
+fn hash_optional_package_json(hash: &mut Sha256, dir: &Path, cutoff: i64) -> Option<()> {
+    let Some(parent) = dir.parent() else {
+        hash.update([0]);
+        return Some(());
+    };
+    let meta_path = parent.join("package.json");
+    match std::fs::symlink_metadata(&meta_path) {
+        Ok(meta) if meta.is_file() => {
+            let (stat, true) =
+                keytao_core::isolated_deploy::input_stat_for_cache(&meta_path, Some(cutoff)).ok()?
+            else {
+                return None;
+            };
+            hash.update([1]);
+            hash.update(serde_json::to_vec(&stat).ok()?);
+        }
+        Ok(_) => return None,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => hash.update([0]),
+        Err(_) => return None,
+    }
+    Some(())
+}
+
+#[cfg(any(target_os = "windows", test))]
 fn compute_public_source_stats_digest(
     package_dir: &Path,
     english_dir: Option<&Path>,
     shared_dir: &Path,
 ) -> Option<[u8; 32]> {
-    if !keytao_core::isolated_deploy::dir_keeps_ctime(package_dir) {
+    if !keytao_core::isolated_deploy::dir_keeps_ctime(package_dir)
+        || (english_dir.is_some_and(|dir| dir.is_dir() && !keytao_core::isolated_deploy::dir_keeps_ctime(dir)))
+        || (!shared_dir.as_os_str().is_empty()
+            && shared_dir.is_dir()
+            && !keytao_core::isolated_deploy::dir_keeps_ctime(shared_dir))
+    {
         return None;
     }
     let cutoff = keytao_core::isolated_deploy::input_stat_cutoff_secs()?;
@@ -394,10 +425,16 @@ fn compute_public_source_stats_digest(
     };
     let shared = collect_cacheable_dir_stats(shared_dir, cutoff)?;
     let mut hash = Sha256::new();
-    hash.update(b"keytao-windows-public-source-stats/v1\0");
+    hash.update(b"keytao-windows-public-source-stats/v2\0");
     hash.update(serde_json::to_vec(&pkg).ok()?);
+    hash_optional_package_json(&mut hash, package_dir, cutoff)?;
     hash.update([0]);
     hash.update(serde_json::to_vec(&eng).ok()?);
+    if let Some(dir) = english_dir {
+        hash_optional_package_json(&mut hash, dir, cutoff)?;
+    } else {
+        hash.update([0]);
+    }
     hash.update([0]);
     hash.update(serde_json::to_vec(&shared).ok()?);
     Some(hash.finalize().into())
@@ -467,6 +504,7 @@ fn public_cache_up_to_date_fast(
 }
 
 #[cfg(any(target_os = "windows", test))]
+#[allow(clippy::too_many_arguments)]
 fn write_public_source_stats(
     cache: &Path,
     package_dir: &Path,
@@ -474,7 +512,11 @@ fn write_public_source_stats(
     shared_dir: &Path,
     librime_version: &str,
     app_version: &str,
+    expected_digest: Option<[u8; 32]>,
 ) {
+    let Some(expected) = expected_digest else {
+        return;
+    };
     let Some(recorded_at) = current_unix_secs() else {
         return;
     };
@@ -483,6 +525,9 @@ fn write_public_source_stats(
     else {
         return;
     };
+    if stats_digest != expected {
+        return;
+    }
     let Ok(Some(generation)) = read_generation_pointer(cache, "current.txt") else {
         return;
     };
@@ -505,11 +550,9 @@ fn write_public_source_stats(
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn public_deploy_lock_paths(root: &Path, key: &str) -> (PathBuf, PathBuf) {
+fn public_deploy_lock_path(root: &Path, key: &str) -> PathBuf {
     let digest = format!("{:x}", Sha256::digest(key));
-    let worker = root.join(format!(".public-deploy-{digest}.lock"));
-    let starter = root.join(format!(".public-deploy-{digest}.starter.lock"));
-    (worker, starter)
+    root.join(format!(".public-deploy-{digest}.lock"))
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -526,88 +569,85 @@ fn open_lock_file(path: &Path) -> Result<std::fs::File, String> {
         .map_err(|e| format!("open public deploy lock {}: {e}", path.display()))
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn wait_for_lock(file: &std::fs::File, timeout: std::time::Duration) -> std::io::Result<bool> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match keytao_core::lock_file(file, false) {
+            Ok(()) => return Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Ok(false);
+                }
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(50)));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn acquire_public_worker_lock(root: &Path, key: &str) -> Result<std::fs::File, String> {
-    let (worker_path, _) = public_deploy_lock_paths(root, key);
-    let file = open_lock_file(&worker_path)?;
-    keytao_core::lock_file(&file, true)
-        .map_err(|e| format!("acquire public deploy worker lock: {e}"))?;
+    let file = open_lock_file(&public_deploy_lock_path(root, key))?;
+    if !wait_for_lock(&file, std::time::Duration::from_secs(600))
+        .map_err(|e| format!("acquire public deploy worker lock: {e}"))?
+    {
+        return Err("timed out acquiring public deploy worker lock".into());
+    }
     Ok(file)
 }
 
-/// Cross-process single-flight coordinator for public schema deployment:
-/// - Returns immediately when `is_up_to_date()` is true (<2ms, no child spawn).
-/// - If another process already holds the worker lock (e.g. an earlier App launch
-///   that closed before finishing), joins by waiting for that lock to release instead
-///   of spawning a second competing child process.
-/// - Re-checks `is_up_to_date()` (and optional `activate_cached`) after joining; only
-///   starts a fresh worker if the joined deployment failed or inputs changed.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SingleflightOutcome {
+    Completed,
+    TimedOut,
+}
+
+/// Cross-process single-flight coordinator for public schema deployment using one lock file
+/// and a bounded wait. A caller that joined a running worker re-checks with its own selection
+/// and starts its own run if the finished result does not fit.
 #[cfg(any(target_os = "windows", test))]
 fn singleflight_public_deploy(
     root: &Path,
     key: &str,
+    wait_limit: std::time::Duration,
     mut is_up_to_date: impl FnMut() -> bool,
     mut try_activate_cached: impl FnMut() -> Result<bool, String>,
-    mut run_worker: impl FnMut(&Path, std::fs::File) -> Result<(), String>,
-) -> Result<(), String> {
-    if is_up_to_date() {
-        return Ok(());
+    mut run_worker: impl FnMut(&Path) -> Result<(), String>,
+) -> Result<SingleflightOutcome, String> {
+    if is_up_to_date() || (try_activate_cached()? && is_up_to_date()) {
+        return Ok(SingleflightOutcome::Completed);
     }
-    if try_activate_cached()? && is_up_to_date() {
-        return Ok(());
-    }
-    let (worker_path, starter_path) = public_deploy_lock_paths(root, key);
+    let lock_path = public_deploy_lock_path(root, key);
+    let deadline = std::time::Instant::now() + wait_limit;
 
-    for attempt in 0..2 {
-        // First check non-blocking whether a worker is already active (even if its parent exited).
-        let worker_file = open_lock_file(&worker_path)?;
-        match keytao_core::lock_file(&worker_file, false) {
+    for attempt in 0..3 {
+        let file = open_lock_file(&lock_path)?;
+        match keytao_core::lock_file(&file, false) {
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                // Join the running deployment instead of queueing a second worker process.
-                keytao_core::lock_file(&worker_file, true)
-                    .map_err(|e| format!("join running public deployment: {e}"))?;
-                drop(worker_file);
-                if is_up_to_date() || (try_activate_cached()? && is_up_to_date()) {
-                    return Ok(());
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if !wait_for_lock(&file, remaining)
+                    .map_err(|e| format!("join running public deployment: {e}"))?
+                {
+                    return Ok(SingleflightOutcome::TimedOut);
                 }
-                if attempt == 1 {
+                drop(file);
+                if is_up_to_date() || (try_activate_cached()? && is_up_to_date()) {
+                    return Ok(SingleflightOutcome::Completed);
+                }
+                if attempt == 2 {
                     break;
                 }
-                continue;
             }
-            Ok(()) => drop(worker_file),
-            Err(err) => return Err(format!("probe public deploy worker lock: {err}")),
-        }
-
-        // Coordinate starting a new worker with any concurrent caller.
-        let starter_file = open_lock_file(&starter_path)?;
-        keytao_core::lock_file(&starter_file, true)
-            .map_err(|e| format!("acquire public deploy starter lock: {e}"))?;
-        if is_up_to_date() || (try_activate_cached()? && is_up_to_date()) {
-            return Ok(());
-        }
-        // Re-check worker lock under starter lock to prevent double-start race.
-        let worker_file = open_lock_file(&worker_path)?;
-        match keytao_core::lock_file(&worker_file, false) {
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                drop(starter_file);
-                keytao_core::lock_file(&worker_file, true)
-                    .map_err(|e| format!("join running public deployment: {e}"))?;
-                drop(worker_file);
-                if is_up_to_date() || (try_activate_cached()? && is_up_to_date()) {
-                    return Ok(());
-                }
-                if attempt == 1 {
-                    break;
-                }
-                continue;
+            Ok(()) => {
+                drop(file);
+                run_worker(&lock_path)?;
+                return Ok(SingleflightOutcome::Completed);
             }
-            Ok(()) => drop(worker_file),
-            Err(err) => return Err(format!("probe public deploy worker lock: {err}")),
+            Err(err) => return Err(format!("probe public deploy lock: {err}")),
         }
-        // Run the worker; `run_worker` drops `starter_file` once the child has claimed `worker_path`
-        // (or holds it for in-process callers in tests).
-        return run_worker(&worker_path, starter_file);
     }
 
     Err("public schema deployment did not produce a ready build".into())
@@ -665,11 +705,16 @@ pub(crate) fn all_public_packages_up_to_date(
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn publish_isolated_package(key: &str, activate: bool) -> Result<(), String> {
+fn publish_isolated_package_with_limit(
+    key: &str,
+    activate: bool,
+    wait_limit: std::time::Duration,
+) -> Result<SingleflightOutcome, String> {
     let root = public_root()?;
     singleflight_public_deploy(
         &root,
         key,
+        wait_limit,
         || is_isolated_public_package_up_to_date(key, activate),
         || {
             if activate && is_isolated_public_package_up_to_date(key, false) {
@@ -679,41 +724,27 @@ pub(crate) fn publish_isolated_package(key: &str, activate: bool) -> Result<(), 
                 Ok(false)
             }
         },
-        |worker_lock_path, starter_guard| {
+        |_lock_path| {
             let exe = crate::ime_status::windows::windows_server_executable()?;
             let mut command = std::process::Command::new(exe);
             command.env(PACKAGE_ENV, key);
             command.env(ACTIVATE_PACKAGE_ENV, if activate { "1" } else { "0" });
-            // Release starter_guard as soon as the child acquires worker_lock_path (or emits
-            // its first progress line), so a concurrent caller can immediately join the child.
-            let mut starter = Some(starter_guard);
-            let worker_path = worker_lock_path.to_path_buf();
             keytao_core::deploy_child::run_deploy_child_command_with_subcommand(
                 &mut command,
                 "--deploy-public",
                 std::time::Duration::from_secs(600),
-                |_| {
-                    if starter.is_some() {
-                        // Wait briefly until child holds worker lock before releasing starter lock.
-                        let deadline =
-                            std::time::Instant::now() + std::time::Duration::from_millis(500);
-                        while std::time::Instant::now() < deadline {
-                            if let Ok(f) = open_lock_file(&worker_path) {
-                                if matches!(
-                                    keytao_core::lock_file(&f, false),
-                                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
-                                ) {
-                                    break;
-                                }
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(5));
-                        }
-                        drop(starter.take());
-                    }
-                },
+                |_| {},
             )
         },
     )
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn publish_isolated_package(key: &str, activate: bool) -> Result<(), String> {
+    match publish_isolated_package_with_limit(key, activate, std::time::Duration::from_secs(600))? {
+        SingleflightOutcome::Completed => Ok(()),
+        SingleflightOutcome::TimedOut => Err("timed out waiting for public schema deployment".into()),
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -756,6 +787,11 @@ fn deploy_isolated_public_package(
         }
         return Ok(());
     }
+    let pre_digest = compute_public_source_stats_digest(
+        &dirs.shared_data_dir,
+        english_dir.as_deref(),
+        shared,
+    );
     // Generate from package source only. The desktop build may contain private custom dictionaries.
     let mut sources = public_activation_files(
         BTreeMap::new(),
@@ -810,6 +846,7 @@ fn deploy_isolated_public_package(
         shared,
         version,
         env!("CARGO_PKG_VERSION"),
+        pre_digest,
     );
     if activate {
         activate_isolated_snapshot(root, &control_root, key)?;
@@ -1181,7 +1218,18 @@ pub fn publish_active_if_needed(root: &Path) -> Result<(), String> {
     if has_compiled_package_at(&public_root()?, &key)? {
         return Ok(());
     }
-    publish_isolated_package(&key, true)
+    if publish_isolated_package_with_limit(&key, true, STARTUP_PUBLIC_DEPLOY_WAIT_LIMIT)?
+        == SingleflightOutcome::TimedOut
+    {
+        keytao_core::rt_log!(
+            keytao_core::runtime_log::Level::Warn,
+            "app",
+            "windows_public_deploy_wait_timeout",
+            package = key,
+            wait_secs = STARTUP_PUBLIC_DEPLOY_WAIT_LIMIT.as_secs()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -4056,7 +4104,8 @@ mod tests {
 
         // Wait past the 2s stat cacheability cutoff so stats are cacheable.
         std::thread::sleep(std::time::Duration::from_secs(3));
-        write_public_source_stats(&cache, &pkg_dir, None, &shared, "1.19.0", "4.0.0");
+        let pre = compute_public_source_stats_digest(&pkg_dir, None, &shared);
+        write_public_source_stats(&cache, &pkg_dir, None, &shared, "1.19.0", "4.0.0", pre);
 
         let t = std::time::Instant::now();
         assert!(public_cache_up_to_date_fast(
@@ -4105,7 +4154,6 @@ mod tests {
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
 
-        // Caller 1 starts the worker and holds the worker lock until released.
         let t1 = std::thread::spawn({
             let root = root.clone();
             let ready = ready.clone();
@@ -4114,14 +4162,13 @@ mod tests {
                 singleflight_public_deploy(
                     &root,
                     "keytao",
+                    std::time::Duration::from_secs(5),
                     || ready.load(Ordering::SeqCst),
                     || Ok(false),
-                    |worker_path, starter_guard| {
-                        let worker_lock = open_lock_file(worker_path)?;
+                    |lock_path| {
+                        let worker_lock = open_lock_file(lock_path)?;
                         keytao_core::lock_file(&worker_lock, true)
                             .map_err(|e| e.to_string())?;
-                        // Release starter lock once worker holds its lock (mirrors spawned child).
-                        drop(starter_guard);
                         worker_runs.fetch_add(1, Ordering::SeqCst);
                         started_tx.send(()).unwrap();
                         release_rx.recv().unwrap();
@@ -4135,8 +4182,6 @@ mod tests {
 
         started_rx.recv().unwrap();
 
-        // Caller 2 arrives while Caller 1's worker is running (e.g. App restarted early):
-        // must join the running worker and NOT run a second worker.
         let t2 = std::thread::spawn({
             let root = root.clone();
             let ready = ready.clone();
@@ -4145,9 +4190,10 @@ mod tests {
                 singleflight_public_deploy(
                     &root,
                     "keytao",
+                    std::time::Duration::from_secs(5),
                     || ready.load(Ordering::SeqCst),
                     || Ok(false),
-                    |_worker_path, _starter| {
+                    |_lock_path| {
                         worker_runs.fetch_add(1, Ordering::SeqCst);
                         Err("second worker must not be spawned when joining".into())
                     },
@@ -4159,37 +4205,149 @@ mod tests {
         assert_eq!(worker_runs.load(Ordering::SeqCst), 1);
         release_tx.send(()).unwrap();
 
-        t1.join().unwrap().unwrap();
-        t2.join().unwrap().unwrap();
+        assert_eq!(t1.join().unwrap().unwrap(), SingleflightOutcome::Completed);
+        assert_eq!(t2.join().unwrap().unwrap(), SingleflightOutcome::Completed);
         assert_eq!(worker_runs.load(Ordering::SeqCst), 1);
     }
 
     #[test]
-    fn review_q2_q6_public_fast_check_must_detect_package_json_selection_change() {
+    fn singleflight_joined_caller_with_different_selection_runs_own_worker() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let published_selection = Arc::new(Mutex::new(String::new()));
+        let worker_runs = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        // Worker 1 publishes selection "a".
+        let t1 = std::thread::spawn({
+            let root = root.clone();
+            let published = published_selection.clone();
+            let worker_runs = worker_runs.clone();
+            move || {
+                singleflight_public_deploy(
+                    &root,
+                    "keytao",
+                    std::time::Duration::from_secs(5),
+                    || *published.lock().unwrap() == "a",
+                    || Ok(false),
+                    |lock_path| {
+                        let lock = open_lock_file(lock_path)?;
+                        keytao_core::lock_file(&lock, true).map_err(|e| e.to_string())?;
+                        worker_runs.fetch_add(1, Ordering::SeqCst);
+                        started_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        *published.lock().unwrap() = "a".into();
+                        drop(lock);
+                        Ok(())
+                    },
+                )
+            }
+        });
+
+        started_rx.recv().unwrap();
+
+        // Caller 2 joins Worker 1, but wants selection "b"; when Worker 1 finishes with "a",
+        // Caller 2 must re-check its own selection and run its own worker for "b".
+        let t2 = std::thread::spawn({
+            let root = root.clone();
+            let published = published_selection.clone();
+            let worker_runs = worker_runs.clone();
+            move || {
+                singleflight_public_deploy(
+                    &root,
+                    "keytao",
+                    std::time::Duration::from_secs(5),
+                    || *published.lock().unwrap() == "b",
+                    || Ok(false),
+                    |lock_path| {
+                        let lock = open_lock_file(lock_path)?;
+                        keytao_core::lock_file(&lock, true).map_err(|e| e.to_string())?;
+                        worker_runs.fetch_add(1, Ordering::SeqCst);
+                        *published.lock().unwrap() = "b".into();
+                        drop(lock);
+                        Ok(())
+                    },
+                )
+            }
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert_eq!(worker_runs.load(Ordering::SeqCst), 1);
+        release_tx.send(()).unwrap();
+
+        assert_eq!(t1.join().unwrap().unwrap(), SingleflightOutcome::Completed);
+        assert_eq!(t2.join().unwrap().unwrap(), SingleflightOutcome::Completed);
+        assert_eq!(worker_runs.load(Ordering::SeqCst), 2);
+        assert_eq!(*published_selection.lock().unwrap(), "b");
+    }
+
+    #[test]
+    fn singleflight_wait_respects_timeout_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let lock_path = public_deploy_lock_path(root, "keytao");
+        let held = open_lock_file(&lock_path).unwrap();
+        keytao_core::lock_file(&held, true).unwrap();
+
+        let started = std::time::Instant::now();
+        let mut ran = false;
+        let outcome = singleflight_public_deploy(
+            root,
+            "keytao",
+            std::time::Duration::from_millis(150),
+            || false,
+            || Ok(false),
+            |_| {
+                ran = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, SingleflightOutcome::TimedOut);
+        assert!(!ran, "timed-out caller must not spawn a competing worker");
+        assert!(started.elapsed() >= std::time::Duration::from_millis(120));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        drop(held);
+    }
+
+    #[test]
+    fn public_fast_check_detects_package_json_selection_change() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("public");
         let cache = root.join(".package-cache/keytao");
         let pkg_parent = dir.path().join("pkg");
         let pkg_dir = pkg_parent.join("files");
+        let eng_parent = dir.path().join("eng");
+        let eng_dir = eng_parent.join("files");
         let shared = dir.path().join("shared");
         std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::create_dir_all(&eng_dir).unwrap();
         std::fs::create_dir_all(&shared).unwrap();
         std::fs::write(pkg_dir.join("a.schema.yaml"), b"schema: {schema_id: a}\n").unwrap();
         std::fs::write(pkg_dir.join("b.schema.yaml"), b"schema: {schema_id: b}\n").unwrap();
+        std::fs::write(eng_dir.join("easy_en.schema.yaml"), b"schema: {schema_id: easy_en}\n")
+            .unwrap();
         std::fs::write(shared.join("default.yaml"), b"config_version: '1'\n").unwrap();
-        let write_pkg_json = |selected: &[&str]| {
+        let write_pkg_json = |parent: &Path, key: &str, selected: &[&str]| {
             std::fs::write(
-                pkg_parent.join("package.json"),
+                parent.join("package.json"),
                 serde_json::to_vec(&serde_json::json!({
-                    "key": "keytao", "origin": null, "installed_at": 0, "files": [],
-                    "selected_schemas": selected, "scheme_key": "keytao", "version": "v1",
+                    "key": key, "origin": null, "installed_at": 0, "files": [],
+                    "selected_schemas": selected, "scheme_key": key, "version": "v1",
                     "installed_at_unix": 0, "source": "official", "manifest": {}, "zip_sha256": "0".repeat(64)
                 }))
                 .unwrap(),
             )
             .unwrap();
         };
-        write_pkg_json(&["a"]);
+        write_pkg_json(&pkg_parent, "keytao", &["a"]);
+        write_pkg_json(&eng_parent, "easy_en", &["easy_en"]);
 
         let mut files = BTreeMap::new();
         files.insert(PathBuf::from("a.schema.yaml"), b"schema: {schema_id: a}\n".to_vec());
@@ -4206,23 +4364,39 @@ mod tests {
         store_snapshot(&root, &files, false).unwrap();
 
         std::thread::sleep(std::time::Duration::from_secs(3));
-        write_public_source_stats(&cache, &pkg_dir, None, &shared, "1.19.0", "4.0.0");
+        let pre = compute_public_source_stats_digest(&pkg_dir, Some(&eng_dir), &shared);
+        write_public_source_stats(&cache, &pkg_dir, Some(&eng_dir), &shared, "1.19.0", "4.0.0", pre);
         assert!(public_cache_up_to_date_fast(
-            &root, &cache, &pkg_dir, None, &shared, "1.19.0", "4.0.0", "keytao", true,
+            &root, &cache, &pkg_dir, Some(&eng_dir), &shared, "1.19.0", "4.0.0", "keytao", true,
         ));
 
-        // Change selected_schemas in package.json (which public_activation_files reads!).
-        write_pkg_json(&["b"]);
+        // Change selected_schemas in main package.json.
+        write_pkg_json(&pkg_parent, "keytao", &["b"]);
         assert!(
             !public_cache_up_to_date_fast(
-                &root, &cache, &pkg_dir, None, &shared, "1.19.0", "4.0.0", "keytao", true,
+                &root, &cache, &pkg_dir, Some(&eng_dir), &shared, "1.19.0", "4.0.0", "keytao", true,
             ),
             "changing selected_schemas in package.json must invalidate .public-source-stats.json"
+        );
+
+        // Re-record with current package.json, then verify English package.json edits also invalidate.
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let pre2 = compute_public_source_stats_digest(&pkg_dir, Some(&eng_dir), &shared);
+        write_public_source_stats(&cache, &pkg_dir, Some(&eng_dir), &shared, "1.19.0", "4.0.0", pre2);
+        assert!(public_cache_up_to_date_fast(
+            &root, &cache, &pkg_dir, Some(&eng_dir), &shared, "1.19.0", "4.0.0", "keytao", true,
+        ));
+        write_pkg_json(&eng_parent, "easy_en", &["easy_en_v2"]);
+        assert!(
+            !public_cache_up_to_date_fast(
+                &root, &cache, &pkg_dir, Some(&eng_dir), &shared, "1.19.0", "4.0.0", "keytao", true,
+            ),
+            "changing English package.json must also invalidate .public-source-stats.json"
         );
     }
 
     #[test]
-    fn review_q6_public_source_stats_toctou_must_not_poison_cache_on_concurrent_edit() {
+    fn public_source_stats_toctou_does_not_poison_cache_on_concurrent_edit() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("public");
         let cache = root.join(".package-cache/keytao");
@@ -4234,7 +4408,12 @@ mod tests {
             .unwrap();
         std::fs::write(shared.join("default.yaml"), b"config_version: '1'\n").unwrap();
 
-        // Worker starts and compiles V1 into `cache` and `root`.
+        // Settle V1 so pre_digest is Some(v1_digest) before reading sources.
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let pre_digest = compute_public_source_stats_digest(&pkg_dir, None, &shared);
+        assert!(pre_digest.is_some());
+
+        // Worker compiles V1 into `cache` and `root`.
         let mut v1_files = BTreeMap::new();
         v1_files.insert(
             PathBuf::from("keytao.schema.yaml"),
@@ -4255,8 +4434,7 @@ mod tests {
         store_snapshot(&cache, &v1_files, false).unwrap();
         store_snapshot(&root, &v1_files, false).unwrap();
 
-        // While worker was compiling V1 (~4-8s), package sources on disk changed to V2
-        // more than 2 seconds before compile finished.
+        // While worker compiled V1, package sources on disk changed to V2 and settled >2s.
         std::fs::write(
             pkg_dir.join("keytao.schema.yaml"),
             b"schema: {schema_id: keytao, name: V2}\n",
@@ -4264,18 +4442,14 @@ mod tests {
         .unwrap();
         std::thread::sleep(std::time::Duration::from_secs(3));
 
-        // Mirrors deploy_isolated_public_package lines 805-814: write_public_source_stats
-        // runs AFTER compile using live post-compile directory stats!
-        write_public_source_stats(&cache, &pkg_dir, None, &shared, "1.19.0", "4.0.0");
+        // Post-publish write_public_source_stats sees digest changed (V2 != V1) and refuses to write.
+        write_public_source_stats(&cache, &pkg_dir, None, &shared, "1.19.0", "4.0.0", pre_digest);
 
-        // The snapshot on disk still holds V1, NOT V2!
         let snapshot = read_snapshot(&cache).unwrap();
         assert_eq!(
             snapshot.get(&PathBuf::from("keytao.schema.yaml")).unwrap(),
             b"schema: {schema_id: keytao, name: V1}\n"
         );
-        // Yet a joined caller checking public_cache_up_to_date_fast now sees V2's stats matched
-        // against the stale V1 generation!
         assert!(
             !public_cache_up_to_date_fast(
                 &root, &cache, &pkg_dir, None, &shared, "1.19.0", "4.0.0", "keytao", true,
