@@ -193,17 +193,11 @@ class _ImageBlockState extends State<ImageBlock> {
                   width: tileWidth,
                   child: _Picture(
                     name: name,
-                    image: switch (themeBackgroundImage(
+                    image: themeBackgroundImage(
                       draft.controller.info.userRoot,
                       id,
-                    )) {
-                      final file? => ResizeImage.resizeIfNeeded(
-                        cacheWidth,
-                        null,
-                        file,
-                      ),
-                      null => null,
-                    },
+                    ),
+                    cacheWidth: cacheWidth,
                     chosen: id == chosen,
                     onPress: on ? () => draft.set({path: id}) : null,
                   ),
@@ -220,11 +214,13 @@ class _Picture extends StatelessWidget {
   const _Picture({
     required this.name,
     required this.image,
+    required this.cacheWidth,
     required this.chosen,
     required this.onPress,
   });
   final String name;
   final ImageProvider? image;
+  final int? cacheWidth;
   final bool chosen;
   final VoidCallback? onPress;
 
@@ -277,7 +273,7 @@ class _Picture extends StatelessWidget {
                   ),
                   final image => Image(
                     // A tile does not need the whole picture in memory.
-                    image: ResizeImage(image, width: 320),
+                    image: ResizeImage.resizeIfNeeded(cacheWidth, null, image),
                     fit: BoxFit.cover,
                     excludeFromSemantics: true,
                     errorBuilder: (_, _, _) => const SizedBox.shrink(),

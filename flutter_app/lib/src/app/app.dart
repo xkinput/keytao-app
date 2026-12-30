@@ -23,9 +23,10 @@ import 'controller.dart';
 import 'options.dart';
 
 /// Bounds the Flutter decoded-image cache so high-resolution theme backgrounds
-/// cannot grow GPU and heap memory toward the default 100 MB ceiling.
-const int appImageCacheMaxEntries = 48;
-const int appImageCacheMaxBytes = 20 << 20;
+/// cannot grow GPU and heap memory toward the default 100 MB ceiling, while
+/// keeping enough headroom for the built-in background presets and thumbnails.
+const int appImageCacheMaxEntries = 64;
+const int appImageCacheMaxBytes = 48 << 20;
 
 void configureAppImageCache() {
   final cache = PaintingBinding.instance.imageCache;
