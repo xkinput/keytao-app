@@ -3719,20 +3719,7 @@ mod tests {
 
     #[tokio::test]
     async fn language_addon_bridge_status_and_update_dispatch() {
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().join("data");
-        let cache = dir.path().join("cache");
-        let resources = dir.path().join("resources");
-        let user = dir.path().join("rime");
-        std::fs::create_dir_all(&user).unwrap();
-        let _ = init_core(BridgeConfig {
-            platform: BridgePlatform::MacOs,
-            app_version: "test".into(),
-            data_dir: data.to_string_lossy().into_owned(),
-            cache_dir: cache.to_string_lossy().into_owned(),
-            resource_dir: resources.to_string_lossy().into_owned(),
-            user_root_override: Some(user.to_string_lossy().into_owned()),
-        });
+        init_core(config()).unwrap();
         for status in [kagiroi_status(), jaroomaji_status(), bopomofo_status()] {
             let status = status.unwrap();
             assert!(!status.installed);
