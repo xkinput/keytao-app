@@ -119,14 +119,18 @@ void _shots(Future<void> Function(_Skin skin) body) => shots((s) async {
     for (final id in themeBackgroundPresets.keys) {
       final image = themeBackgroundImage(_root, id)!;
       await precacheImage(image, context);
-      for (final width in const [320, 480, 640]) {
-        for (final height in const [240, 320, 480]) {
-          if (context.mounted) {
-            await precacheImage(
-              CoverResizeImage(image, minWidth: width, minHeight: height),
-              context,
-            );
-          }
+      for (final (width, height) in const [
+        (320, 240),
+        (480, 240),
+        (480, 320),
+        (640, 240),
+        (640, 320),
+      ]) {
+        if (context.mounted) {
+          await precacheImage(
+            CoverResizeImage(image, minWidth: width, minHeight: height),
+            context,
+          );
         }
       }
     }
