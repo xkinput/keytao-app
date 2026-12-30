@@ -379,6 +379,8 @@ fn run() -> Result<(), String> {
     let mut seed = 0x5EED_2026_1230u64;
     let mut new_field_every = 30usize;
     let mut skip_deploy = false;
+    let mut wait_spare = false;
+    let mut mem_500 = false;
     let mut dump_trace: Option<PathBuf> = None;
     let mut verify_trace: Option<PathBuf> = None;
 
@@ -404,6 +406,12 @@ fn run() -> Result<(), String> {
             "--skip-deploy" => {
                 skip_deploy = true;
             }
+            "--wait-spare" => {
+                wait_spare = true;
+            }
+            "--mem-500" => {
+                mem_500 = true;
+            }
             "--dump-trace" => {
                 i += 1;
                 dump_trace = Some(PathBuf::from(&args[i]));
@@ -417,6 +425,9 @@ fn run() -> Result<(), String> {
         i += 1;
     }
 
+    if wait_spare {
+        ImeRuntime::set_spare_fill_delay_for_test(std::time::Duration::ZERO);
+    }
     let runtime = ImeRuntime::with_dirs(&user_dir, shared_dir).with_ime_host();
     let t_init = Instant::now();
     if skip_deploy {
@@ -456,7 +467,9 @@ fn run() -> Result<(), String> {
 
     let t_first_session = Instant::now();
     let mut session = runtime.create_session()?;
-    create_stats.push_ns(t_first_session.elapsed().as_nanos());
+    let first_session_ms = t_first_session.elapsed().as_secs_f64() * 1000.0;
+    let mut first_key_after_start_ms: Option<f64> = None;
+    let mut rss_one_field_mb: Option<f64> = None;
 
     let mut key_idx = 0usize;
     let mut mismatches = 0usize;
@@ -465,7 +478,13 @@ fn run() -> Result<(), String> {
     for &action in &actions {
         match action {
             KeyAction::NewField => {
+                if rss_one_field_mb.is_none() {
+                    rss_one_field_mb = Some(phys_footprint_mb());
+                }
                 drop(session);
+                if wait_spare {
+                    let _ = runtime.wait_for_spare_session_for_test(std::time::Duration::from_secs(5));
+                }
                 let t = Instant::now();
                 session = runtime.create_session()?;
                 create_stats.push_ns(t.elapsed().as_nanos());
@@ -474,6 +493,9 @@ fn run() -> Result<(), String> {
                 let t = Instant::now();
                 let res = session.process_key_result(code, mask);
                 let ns = t.elapsed().as_nanos();
+                if first_key_after_start_ms.is_none() {
+                    first_key_after_start_ms = Some(ns as f64 / 1_000_000.0);
+                }
                 session_key_stats.push_ns(ns);
                 if let Some(ref r) = res {
                     let pre_chars = r.state.preedit.chars().count();
@@ -543,8 +565,28 @@ fn run() -> Result<(), String> {
     if let Some(mut w) = trace_writer {
         w.flush().map_err(|e| e.to_string())?;
     }
+    if rss_one_field_mb.is_none() {
+        rss_one_field_mb = Some(phys_footprint_mb());
+    }
     drop(session);
     let rss_after = phys_footprint_mb();
+    let rss_after_500 = if mem_500 {
+        for _ in 0..500 {
+            if wait_spare {
+                let _ = runtime.wait_for_spare_session_for_test(std::time::Duration::from_secs(5));
+            }
+            let s = runtime.create_session()?;
+            let _ = s.process_key_result(b'a' as u32, 0);
+            let _ = s.process_key_result(XK_SPACE, 0);
+            drop(s);
+        }
+        Some(phys_footprint_mb())
+    } else {
+        None
+    };
+
+    // Drain any background spare before calling raw librime directly without RIME_API_LOCK.
+    runtime.release_spare_session();
 
     // Run raw librime breakdown only when not in trace-only mode
     let (raw_engine, raw_state, raw_option) = if dump_trace.is_none() && verify_trace.is_none() {
@@ -554,8 +596,10 @@ fn run() -> Result<(), String> {
     };
 
     println!(
-        "=== scheme={scheme} keys={key_idx} init={init_ms:.2}ms rss_before={rss_before:.1}MB rss_after={rss_after:.1}MB rss_delta={:+.1}MB ===",
-        rss_after - rss_before
+        "=== scheme={scheme} keys={key_idx} init={init_ms:.2}ms first_sess={first_session_ms:.2}ms first_key={:.3}ms rss_before={rss_before:.1}MB rss_1field={:.1}MB rss_after={rss_after:.1}MB rss_500fields={} ===",
+        first_key_after_start_ms.unwrap_or(0.0),
+        rss_one_field_mb.unwrap_or(rss_after),
+        rss_after_500.map_or_else(|| "n/a".into(), |v| format!("{v:.1}MB")),
     );
     print_row("session_key (total)", &session_key_stats);
     print_row("  first_keys (pre 1..3)", &first_key_stats);

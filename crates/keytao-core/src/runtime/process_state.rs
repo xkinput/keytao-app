@@ -329,6 +329,12 @@ impl ProcessRimeState {
             state.pending_fill = None;
             state.cancel_epoch = state.cancel_epoch.wrapping_add(1);
             SPARE_WORKER.wake.notify_all();
+            while state.creating {
+                state = SPARE_WORKER
+                    .wake
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
         }
         let _barrier = self
             .reload_barrier
