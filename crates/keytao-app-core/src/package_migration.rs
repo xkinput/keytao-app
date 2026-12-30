@@ -1017,7 +1017,7 @@ mod tests {
         assert!(!root.join("xmjd6.schema.yaml").exists());
         assert!(!root.join("default.custom.yaml").exists());
         assert!(!root.join("build").exists());
-        let backup = root.join("migrations/1.2.15-alpha.7");
+        let backup = root.join("migrations").join("1.2.15-alpha.7");
         assert!(backup.join("xmjd6.schema.yaml").is_file());
         assert!(backup.join("default.custom.yaml").is_file());
         assert!(backup.join("rime.lua").is_file());

@@ -967,18 +967,35 @@ async fn shared_profile_sync_state_json_cases() {
     }
 }
 
-#[cfg(unix)]
 struct DirModeGuard {
+    #[cfg(unix)]
     path: std::path::PathBuf,
+    #[cfg(windows)]
+    _held: std::fs::File,
 }
 
-#[cfg(unix)]
 impl DirModeGuard {
     fn read_only(path: &std::path::Path) -> Self {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555)).unwrap();
-        Self {
-            path: path.to_path_buf(),
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555)).unwrap();
+            Self {
+                path: path.to_path_buf(),
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+            // Directory read-only bits do not block file creation on Windows; holding
+            // app-state.json without write/delete sharing makes `AppState::save` fail.
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ.0)
+                .open(path.join(crate::state::STATE_FILE))
+                .unwrap();
+            Self { _held: file }
         }
     }
 }
@@ -1107,7 +1124,6 @@ async fn profile_sync_moment_phase_matrix_persists_to_disk() {
         let upload_task = tokio::spawn(async move { upload_profile_at(&core_upload, &url_upload).await });
         arrived_rx.await.unwrap();
 
-        #[cfg(unix)]
         let mut _ro_guard = None;
         match moment {
             Moment::None | Moment::FailedRequest => {}
@@ -1132,16 +1148,12 @@ async fn profile_sync_moment_phase_matrix_persists_to_disk() {
                 core.clear_auth().unwrap();
             }
             Moment::FailedWrite => {
-                #[cfg(unix)]
-                {
-                    _ro_guard = Some(DirModeGuard::read_only(&core.env().data_dir));
-                }
+                _ro_guard = Some(DirModeGuard::read_only(&core.env().data_dir));
             }
         }
         let _ = release_tx.send(());
         let result = upload_task.await.unwrap();
         server.await.unwrap();
-        #[cfg(unix)]
         drop(_ro_guard);
 
         let disk = crate::AppState::load(&core.env().data_dir).unwrap();
@@ -1234,7 +1246,6 @@ async fn profile_sync_moment_phase_matrix_persists_to_disk() {
         let account_before = core.state().authenticated_account_id().unwrap();
         let _local = export_profile(&core).unwrap();
 
-        #[cfg(unix)]
         let mut _ro_guard = None;
         match moment {
             Moment::None | Moment::FailedRequest => {}
@@ -1259,10 +1270,7 @@ async fn profile_sync_moment_phase_matrix_persists_to_disk() {
                 core.clear_auth().unwrap();
             }
             Moment::FailedWrite => {
-                #[cfg(unix)]
-                {
-                    _ro_guard = Some(DirModeGuard::read_only(&core.env().data_dir));
-                }
+                _ro_guard = Some(DirModeGuard::read_only(&core.env().data_dir));
             }
         }
 
@@ -1278,7 +1286,6 @@ async fn profile_sync_moment_phase_matrix_persists_to_disk() {
                 "_ack_account": account_before,
             })),
         );
-        #[cfg(unix)]
         drop(_ro_guard);
 
         let disk = crate::AppState::load(&core.env().data_dir).unwrap();
@@ -1423,7 +1430,6 @@ async fn profile_sync_moment_phase_matrix_persists_to_disk() {
         });
         arrived_rx.await.unwrap();
 
-        #[cfg(unix)]
         let mut _ro_guard = None;
         match moment {
             Moment::None | Moment::FailedRequest => {}
@@ -1448,16 +1454,12 @@ async fn profile_sync_moment_phase_matrix_persists_to_disk() {
                 core.clear_auth().unwrap();
             }
             Moment::FailedWrite => {
-                #[cfg(unix)]
-                {
-                    _ro_guard = Some(DirModeGuard::read_only(&core.env().data_dir));
-                }
+                _ro_guard = Some(DirModeGuard::read_only(&core.env().data_dir));
             }
         }
         let _ = release_tx.send(());
         let result = apply_task.await.unwrap();
         server.await.unwrap();
-        #[cfg(unix)]
         drop(_ro_guard);
 
         let disk = crate::AppState::load(&core.env().data_dir).unwrap();
@@ -1947,7 +1949,6 @@ async fn seen_profile_set_by_upload_apply_and_meta_and_protected_on_failed_write
     assert_eq!(disk.last_cloud_profile.as_ref(), Some(&expected_applied));
 
     // 3. Failed disk write leaves previous last_cloud_profile and last_scheme_sync_at untouched.
-    #[cfg(unix)]
     {
         let _ro = DirModeGuard::read_only(&core.env().data_dir);
         let failed = set_preferences(

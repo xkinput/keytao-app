@@ -4937,25 +4937,51 @@ mod tests {
 
         let held =
             crate::package_fs::file_lease(&runtime_dir.join(USER_WORDS_LOCK_FILE), false).unwrap();
-        let root_clone = root.clone();
-        let waiter = std::thread::spawn(move || {
-            quick_add_ime_user_word(&root_clone, Some("txjx"), Some("txjx"), "不建半目录", "bjbml")
-        });
-
-        std::thread::sleep(std::time::Duration::from_millis(60));
         let backup = dir.path().join("moved-runtime");
-        fs::rename(&runtime_dir, &backup).unwrap();
-        drop(held);
+        #[cfg(windows)]
+        {
+            // On Windows, `file_lease` omits FILE_SHARE_DELETE so an active lease blocks
+            // renaming the runtime directory; once released and moved, a writer still fails
+            // without recreating the directory.
+            assert_eq!(
+                fs::rename(&runtime_dir, &backup).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            drop(held);
+            fs::rename(&runtime_dir, &backup).unwrap();
+            let result =
+                quick_add_ime_user_word(&root, Some("txjx"), Some("txjx"), "不建半目录", "bjbml");
+            assert!(
+                result.is_err(),
+                "quick_add must not succeed into a removed runtime dir: {result:?}"
+            );
+            assert!(
+                !runtime_dir.exists(),
+                "writer must never recreate a half runtime directory"
+            );
+            return;
+        }
+        #[cfg(not(windows))]
+        {
+            let root_clone = root.clone();
+            let waiter = std::thread::spawn(move || {
+                quick_add_ime_user_word(&root_clone, Some("txjx"), Some("txjx"), "不建半目录", "bjbml")
+            });
 
-        let result = waiter.join().unwrap();
-        assert!(
-            result.is_err(),
-            "quick_add must not succeed into a removed runtime dir: {result:?}"
-        );
-        assert!(
-            !runtime_dir.exists(),
-            "waiting writer must never recreate a half runtime directory"
-        );
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            fs::rename(&runtime_dir, &backup).unwrap();
+            drop(held);
+
+            let result = waiter.join().unwrap();
+            assert!(
+                result.is_err(),
+                "quick_add must not succeed into a removed runtime dir: {result:?}"
+            );
+            assert!(
+                !runtime_dir.exists(),
+                "waiting writer must never recreate a half runtime directory"
+            );
+        }
     }
 
     #[test]
