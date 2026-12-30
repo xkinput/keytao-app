@@ -2023,7 +2023,7 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
     }
 
     private static func normalizeCustomRows(_ rows: [String: [[KeyTaoKeySpec]]]) -> [String: [[KeyTaoKeySpec]]] {
-        rows.reduce(into: [:]) { result, entry in
+        rows.sorted { $0.key < $1.key }.reduce(into: [:]) { result, entry in
             let name = entry.key.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty,
                   name != KeyTaoKeyboardLayer.letters.id,
