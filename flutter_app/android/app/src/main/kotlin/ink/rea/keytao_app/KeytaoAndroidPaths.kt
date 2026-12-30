@@ -41,6 +41,19 @@ object KeytaoAndroidPaths {
     @Volatile
     internal var testRootOverride: File? = null
         private set
+    private val scopedOpeningRoot = ThreadLocal<Any?>()
+    private val scopedNullSentinel = Any()
+
+    internal inline fun <T> withSingleStorageCheck(context: Context, block: (File?) -> T): T {
+        val root = userRootOrNull(context)
+        val previous = scopedOpeningRoot.get()
+        scopedOpeningRoot.set(root ?: scopedNullSentinel)
+        return try {
+            block(root)
+        } finally {
+            if (previous == null) scopedOpeningRoot.remove() else scopedOpeningRoot.set(previous)
+        }
+    }
 
     /** Throw at command boundaries; background IME consumers use [userRootOrNull]. */
     fun userRoot(context: Context): File = userRootOrNull(context)
@@ -73,6 +86,9 @@ object KeytaoAndroidPaths {
     }
 
     fun userRootOrNull(context: Context): File? {
+        scopedOpeningRoot.get()?.let { scoped ->
+            return if (scoped === scopedNullSentinel) null else scoped as File
+        }
         val appContext = context.applicationContext
         val override = testRootOverride
         cachedRoot?.let { cached ->
@@ -122,9 +138,7 @@ object KeytaoAndroidPaths {
     fun appDataDir(context: Context): File = context.dataDir
 
     @Synchronized
-    internal fun retryResolution() {
-        lastFailedRootAttemptNs = null
-    }
+    internal fun retryResolution() { lastFailedRootAttemptNs = null }
 
     internal fun resolveUserRoot(
         nowNs: () -> Long = System::nanoTime,

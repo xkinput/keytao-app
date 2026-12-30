@@ -59,7 +59,6 @@ import java.io.InputStream
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import org.json.JSONArray
@@ -291,18 +290,12 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private var lastReloadStampSignature: String? = null
     private var lastHardwareStampCheckMs = -1_000L
     private var reloadStampObserver: FileObserver? = null
-    private var reloadStampObserverStopped: java.util.concurrent.atomic.AtomicBoolean? = null
-    private var reloadStampObservedDirSignature: String? = null
+    private var reloadStampObservedDir: String? = null
     private var reloadStampRefreshPending = false
-    @Volatile private var presentationFilesDirty = true
-    private var verifiedRootForCurrentOpen: File? = null
-    private var storageCheckedForCurrentOpen = false
     private var presentedTheme: KeytaoImeTheme? = null
     private var lastNavBarTheme: KeytaoImeTheme? = null
-    private val voicePrewarmLatch = CountDownLatch(1)
-    @Volatile private var voiceAvailabilityPrewarmed = false
     private var voiceAvailabilityRefreshPending = false
-    private var voicePermissionRequested = false
+    private var voiceAvailabilityRefreshQueued = false
     @Volatile private var cachedVoicePermanentlyDenied = false
     private var hiddenTrimRunnable: Runnable? = null
     private val readinessRetry = Runnable {
@@ -340,7 +333,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     override fun onCreate() {
         createdAtMs = SystemClock.elapsedRealtime()
         super.onCreate()
-        startVoiceAvailabilityPrewarm()
+        scheduleVoiceAvailabilityRefresh()
         configuredKeyboard = resources.configuration.keyboard
         configuredHardKeyboardHidden = resources.configuration.hardKeyboardHidden
         KeytaoRuntimeLog.event("lifecycle", "ime_create")
@@ -487,8 +480,8 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         )
         view.updateInputMethodSwitching(canOfferNextInputMethod())
         applyAvailability()
-        awaitVoiceAvailabilityPrewarm()
         refreshVoiceInput()
+        scheduleVoiceAvailabilityRefresh()
         KeytaoRuntimeLog.event("lifecycle", "ime_create_input_view", KeytaoRuntimeLog.elapsedMs(started))
         return host
     }
@@ -578,6 +571,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         }
         resetDeploymentInput()
         val voiceFinishedConnection = leaveVoiceInput()
+        scheduleVoiceAvailabilityRefresh()
         val started = System.nanoTime()
         super.onStartInput(attribute, restarting)
         inputStarted = true
@@ -741,25 +735,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         keyboardView?.setCloudSuggestionsAllowed(canUseCloudBar())
         keyboardView?.updateState(currentState)
         syncFloatingCodeView()
-        awaitVoiceAvailabilityPrewarm()
-        val voiceForceRefresh = voicePermissionRequested
-        voicePermissionRequested = false
         refreshVoiceInput()
-        if (voiceForceRefresh) {
-            scheduleVoiceAvailabilityRefresh(force = true)
-        }
-        if (!configurationChanging) {
-            if (lastReadiness == Readiness.READY && !presentationFilesDirty && keyboardView != null) {
-                keyboardView?.postOnAnimation {
-                    if (!serviceDestroyed) {
-                        scheduleAvailabilityRefresh()
-                        scheduleVoiceAvailabilityRefresh(force = true)
-                    }
-                }
-            } else {
-                scheduleAvailabilityRefresh()
-            }
-        }
+        scheduleVoiceAvailabilityRefresh()
+        if (!configurationChanging) scheduleAvailabilityRefresh()
         drainPendingWordCardPlan()
         logStartInput("input_view", info, restarting, started)
         logMemorySnapshot("start_input_view")
@@ -1382,7 +1360,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         ) {
             KeytaoAndroidPaths.retryResolution()
         }
-        presentationFilesDirty = true
         lastNavBarTheme = null
         withSingleStorageCheckForOpening {
             val theme = resolvePresentationTheme()
@@ -1395,20 +1372,8 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (!inputViewShown) scheduleReadinessRetry()
     }
 
-    private inline fun <T> withSingleStorageCheckForOpening(block: (File?) -> T): T {
-        val root = KeytaoAndroidPaths.userRootOrNull(this)
-        verifiedRootForCurrentOpen = root
-        storageCheckedForCurrentOpen = true
-        try {
-            return block(root)
-        } finally {
-            verifiedRootForCurrentOpen = null
-            storageCheckedForCurrentOpen = false
-        }
-    }
-
-    private fun currentOpeningUserRoot(): File? =
-        if (storageCheckedForCurrentOpen) verifiedRootForCurrentOpen else KeytaoAndroidPaths.userRootOrNull(this)
+    private inline fun <T> withSingleStorageCheckForOpening(block: (File?) -> T): T =
+        KeytaoAndroidPaths.withSingleStorageCheck(this, block)
 
     private fun markPresentationLoad() {
         // Main thread only. Check before loading: resolving the root is irreversible.
@@ -1417,16 +1382,8 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     private fun loadPresentationConfig(): KeytaoAndroidImeConfig {
         markPresentationLoad()
-        val root = currentOpeningUserRoot()
-        val rootAvailable = root != null
-        if (!rootAvailable) {
-            presentationLoadedWithoutRoot = true
-        } else if (!presentationFilesDirty) {
-            KeytaoAndroidImeConfig.cachedOrNull()?.let { cached ->
-                clipboardConfigLoaded = true
-                return cached
-            }
-        }
+        val rootAvailable = KeytaoAndroidPaths.userRootOrNull(this) != null
+        if (!rootAvailable) presentationLoadedWithoutRoot = true
         val config = KeytaoAndroidImeConfig.load(this)
         clipboardConfigLoaded = rootAvailable
         return config
@@ -1434,12 +1391,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     private fun resolvePresentationTheme(): KeytaoImeTheme {
         markPresentationLoad()
-        val root = currentOpeningUserRoot()
-        if (root == null) {
-            presentationLoadedWithoutRoot = true
-        } else if (!presentationFilesDirty) {
-            KeytaoThemeResolver.cachedForCurrentSchemeOrNull(this)?.let { return it }
-        }
+        if (KeytaoAndroidPaths.userRootOrNull(this) == null) presentationLoadedWithoutRoot = true
         return KeytaoThemeResolver.resolve(this)
     }
 
@@ -2674,7 +2626,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 mainHandler.post {
                     if (serviceDestroyed) return@post
                     if (applied) {
-                        presentationFilesDirty = true
                         KeytaoThemeResolver.invalidate()
                         updatePresentedTheme(resolvePresentationTheme())
                         keyboardView?.markCurrentTheme(value)
@@ -5043,28 +4994,24 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             val rootAvailable = readiness != null && readiness != Readiness.STORAGE_NOT_READY &&
                 readiness != Readiness.PERMISSION_MISSING
             val recovered = reloadPresentation && rootAvailable
-            val currentRoot = KeytaoAndroidPaths.userRootOrNull(this)
-            val rootDirSig = currentRoot?.let(::directoryIdentitySignature)
-            val rootDirChanged = rootDirSig != null && rootDirSig != reloadStampObservedDirSignature
-            val configSignature = currentRoot?.let { fileSignature(File(it, "android_ime.json")) }
+            val configSignature = if (KeytaoAndroidPaths.isUserRootResolved()) {
+                KeytaoAndroidPaths.imeConfigFileOrNull(this)?.let { file ->
+                    if (file.isFile) "${file.lastModified()}:${file.length()}" else "missing"
+                }
+            } else null
             val configChanged = configSignature != null && configSignature != lastImeConfigSignature
             lastImeConfigSignature = configSignature
-            val configStale = currentRoot != null && KeytaoAndroidImeConfig.isStale(this, reloadStamp = signature)
-            val shouldLoadConfig = currentRoot != null && (
-                configChanged || configStale || (rootAvailable && (!clipboardConfigLoaded || recovered || stampChanged || !pollReloadStamp))
+            val shouldLoadConfig = KeytaoAndroidPaths.isUserRootResolved() && (
+                configChanged || (rootAvailable && (!clipboardConfigLoaded || recovered || stampChanged || !pollReloadStamp))
             )
             val config = if (shouldLoadConfig) {
                 runCatching { KeytaoAndroidImeConfig.load(this) }.getOrNull()
             } else null
-            val themeStale = currentRoot != null &&
+            val themeStale = KeytaoAndroidPaths.isUserRootResolved() &&
                 KeytaoThemeResolver.isStale(this, reloadStamp = signature)
             val theme = if (shouldRefreshThemeOnAvailability(recovered, stampChanged, themeStale)) {
                 runCatching { KeytaoThemeResolver.resolve(this, reloadStamp = signature) }.getOrNull()
             } else null
-            val activeSoundConfig = config ?: baseKeyboardConfig
-            if (activeSoundConfig != null && currentRoot != null) {
-                keyboardView?.refreshKeySoundPlayerOffThread(activeSoundConfig)
-            }
             mainHandler.post {
                 availabilityRefreshPending = false
                 if (reloadStampRefreshPending) {
@@ -5089,17 +5036,13 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                         applyClipboardConfigWhileHidden(loaded)
                     }
                 }
-                if (rootAvailable || rootDirChanged) updateReloadStampObserver()
+                if (rootAvailable) updateReloadStampObserver()
                 theme?.let { nextTheme ->
                     if (shouldApplyLiveTheme(recovered, keyboardView?.hasTheme(nextTheme) == true)) {
                         updatePresentedTheme(nextTheme)
                     }
-                    keyboardView?.refreshBackgroundImageIfChanged()
                 }
                 if (config != null && theme != null) presentationLoadedWithoutRoot = false
-                if (!reloadStampRefreshPending && rootAvailable) {
-                    presentationFilesDirty = false
-                }
                 showDeploymentHint()
                 val schemeWorkFinished = optionsView != null && optionsView === keyboardView &&
                     optionsGeneration == rimeOptionsGeneration && inputViewShown &&
@@ -5189,27 +5132,15 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             stopReloadStampObserver()
             return
         }
-        val dirSig = directoryIdentitySignature(dir)
-        if (reloadStampObservedDirSignature == dirSig && reloadStampObserver != null) return
+        if (reloadStampObservedDir == dir.absolutePath && reloadStampObserver != null) return
         stopReloadStampObserver()
-        val stopped = java.util.concurrent.atomic.AtomicBoolean(false)
-        val mask = FileObserver.CLOSE_WRITE or FileObserver.MOVED_TO or FileObserver.MOVED_FROM or
-            FileObserver.CREATE or FileObserver.DELETE or FileObserver.DELETE_SELF or FileObserver.MOVE_SELF
-        val onEvent: (Int, String?) -> Unit = { event, path ->
-            if (!stopped.get()) {
-                val dirReplaced = (event and (FileObserver.DELETE_SELF or FileObserver.MOVE_SELF or 0x00008000)) != 0
-                if (dirReplaced || path == "keytao-ime.reload" || path == "android_ime.json" ||
-                    path == "keyboard.yaml" || path == "theme.yaml" || path == "keyboards" ||
-                    path == "themes" || path == "theme-backgrounds" || path == "fonts" || path == "key-sounds"
-                ) {
-                    presentationFilesDirty = true
-                    if (dirReplaced) reloadStampObservedDirSignature = null
-                    mainHandler.post {
-                        keyboardView?.invalidateKeySoundFileCache()
-                        if (shouldObserveReloadStamp()) {
-                            if (availabilityRefreshPending) reloadStampRefreshPending = true
-                            else scheduleAvailabilityRefresh()
-                        }
+        val mask = FileObserver.CLOSE_WRITE or FileObserver.MOVED_TO or FileObserver.CREATE or FileObserver.DELETE
+        val onEvent: (Int, String?) -> Unit = { _, path ->
+            if (path == null || path == "keytao-ime.reload" || path == "android_ime.json") {
+                mainHandler.post {
+                    if (shouldObserveReloadStamp()) {
+                        if (availabilityRefreshPending) reloadStampRefreshPending = true
+                        else scheduleAvailabilityRefresh()
                     }
                 }
             }
@@ -5227,17 +5158,14 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         runCatching {
             observer.startWatching()
             reloadStampObserver = observer
-            reloadStampObserverStopped = stopped
-            reloadStampObservedDirSignature = dirSig
+            reloadStampObservedDir = dir.absolutePath
         }
     }
 
     private fun stopReloadStampObserver() {
-        reloadStampObserverStopped?.set(true)
-        reloadStampObserverStopped = null
         runCatching { reloadStampObserver?.stopWatching() }
         reloadStampObserver = null
-        reloadStampObservedDirSignature = null
+        reloadStampObservedDir = null
     }
 
     private fun scheduleReadinessRetry() {
@@ -5350,37 +5278,12 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (voiceInput.state != KeytaoVoiceInput.State.IDLE) leaveVoiceInput()
     }
 
-    private fun refreshVoiceRecognitionAvailability() {
-        val available = KeytaoVoiceSupport.isVoiceInputEnabled(this) &&
-            KeytaoVoiceSupport.isRecognitionAvailable(this)
-        val denied = KeytaoVoicePermissionActivity.isPermanentlyDenied(this)
-        voiceRecognitionAvailable = available
-        cachedVoicePermanentlyDenied = denied
-        voiceAvailabilityPrewarmed = true
-    }
-
-    private fun startVoiceAvailabilityPrewarm() {
-        runCatching {
-            ioExecutor.execute {
-                try {
-                    refreshVoiceRecognitionAvailability()
-                } finally {
-                    voicePrewarmLatch.countDown()
-                }
-            }
-        }.onFailure {
-            voicePrewarmLatch.countDown()
+    private fun scheduleVoiceAvailabilityRefresh() {
+        if (serviceDestroyed) return
+        if (voiceAvailabilityRefreshPending) {
+            voiceAvailabilityRefreshQueued = true
+            return
         }
-    }
-
-    private fun awaitVoiceAvailabilityPrewarm() {
-        if (voiceAvailabilityPrewarmed) return
-        runCatching { voicePrewarmLatch.await(150L, TimeUnit.MILLISECONDS) }
-    }
-
-    private fun scheduleVoiceAvailabilityRefresh(force: Boolean = false) {
-        if (serviceDestroyed || voiceAvailabilityRefreshPending) return
-        if (!force && !voiceAvailabilityPrewarmed) return
         voiceAvailabilityRefreshPending = true
         runCatching {
             ioExecutor.execute {
@@ -5389,17 +5292,21 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 val denied = KeytaoVoicePermissionActivity.isPermanentlyDenied(this)
                 mainHandler.post {
                     voiceAvailabilityRefreshPending = false
-                    voiceAvailabilityPrewarmed = true
                     val changed = voiceRecognitionAvailable != available || cachedVoicePermanentlyDenied != denied
                     voiceRecognitionAvailable = available
                     cachedVoicePermanentlyDenied = denied
                     if (!serviceDestroyed && changed) {
                         refreshVoiceInput()
                     }
+                    if (!serviceDestroyed && voiceAvailabilityRefreshQueued) {
+                        voiceAvailabilityRefreshQueued = false
+                        scheduleVoiceAvailabilityRefresh()
+                    }
                 }
             }
         }.onFailure {
             voiceAvailabilityRefreshPending = false
+            voiceAvailabilityRefreshQueued = false
         }
     }
 
@@ -5553,7 +5460,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         dismissQuickAddPopup()
         if (emojiSearchQuery != null) return false
         if (voiceInput.state != KeytaoVoiceInput.State.IDLE || !inputViewShown || serviceDestroyed || currentInputConnection == null) return false
-        awaitVoiceAvailabilityPrewarm()
+        scheduleVoiceAvailabilityRefresh()
         val hasAudioPermission = KeytaoVoicePermissionActivity.hasRecordAudioPermissionOnly(this)
         if (hasAudioPermission && cachedVoicePermanentlyDenied) {
             cachedVoicePermanentlyDenied = false
@@ -5575,7 +5482,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             return false
         }
         if (!hasAudioPermission) {
-            voicePermissionRequested = true
             runCatching {
                 startActivity(Intent(this, KeytaoVoicePermissionActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }
@@ -5645,7 +5551,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                     }
                     leaveVoiceInput()
                     if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
-                        scheduleVoiceAvailabilityRefresh(force = true)
+                        scheduleVoiceAvailabilityRefresh()
                     }
                     if (!isSilenceOrNoMatch) {
                         Toast.makeText(this@KeytaoInputMethodService, "语音输入失败", Toast.LENGTH_SHORT).show()

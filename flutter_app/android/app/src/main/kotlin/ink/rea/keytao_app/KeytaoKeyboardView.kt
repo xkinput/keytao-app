@@ -697,21 +697,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private var clipboardSuggestionFadeEnd = Float.NaN
     private var cachedBoldTypefaceSource: Typeface? = null
     private var cachedBoldTypefaceValue: Typeface = Typeface.DEFAULT_BOLD
-
-    // Pre-allocated scratch geometry for zero-allocation onDraw frames.
-    private val scratchKeyRect = RectF()
-    private val scratchOutlineRect = RectF()
-    private val scratchBorderRect = RectF()
-    private val scratchBubbleRect = RectF()
-    private val scratchPanelRect = RectF()
-    private val scratchShadowPanelRect = RectF()
-    private val scratchToolbarViewport = RectF()
-    private val scratchScrollThumbRect = RectF()
-    private val scratchVisibleRect = RectF()
-    private val scratchFillRect = RectF()
-    private val scratchShiftBarRect = RectF()
-    private val scratchCellPressedRect = RectF()
-    private val scratchSegmentShadowRect = RectF()
     private var relativeTimeCacheMinute: Long = Long.MIN_VALUE
     private val relativeTimeCache = HashMap<Long, String>()
     private var expandedCandidateScrollY = 0f
@@ -944,7 +929,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private var backgroundImageTargetW: Int = 0
     private var backgroundImageTargetH: Int = 0
     private var backgroundImageGeneration: Long = 0L
-    private var keywordAssetGeneration: Long = 0L
     private var keyboardImage: Bitmap? = null
     private val keyboardImagePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val keyboardImageMatrix = Matrix()
@@ -1196,10 +1180,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     fun updateTheme(next: KeytaoImeTheme) {
         val themeChanged = theme !== next
         if (!themeChanged) {
-            val bgId = theme.keyboard.optString("backgroundImage").takeIf(String::isNotEmpty)
-            if (bgId != null && keyboardImage == null) {
-                updateBackgroundImage()
-            }
+            updateBackgroundImage()
             return
         }
         if (pressFx != null || next.hasPressFx) {
@@ -1220,10 +1201,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         updateKeyboardOutline()
         invalidateOutline()
         invalidate()
-    }
-
-    fun refreshBackgroundImageIfChanged() {
-        updateBackgroundImage()
     }
 
     private fun updateBackgroundImage() {
@@ -2153,46 +2130,33 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun ensureKeywordAssetsLoadedAsync() {
         val appContext = context.applicationContext
         val configSnapshot = config
-        val existingEmojiIndex = cachedEmojiSearchIndex
-        val existingSymbolMap = cachedSymbolKeywordMap
-        if (existingEmojiIndex != null && existingSymbolMap != null && cachedSymbolSearchSignature == configSnapshot.keyboardId) {
+        if (cachedEmojiSearchIndex != null && cachedSymbolKeywordMap != null && cachedSymbolSearchSignature == configSnapshot.keyboardId) {
             return
         }
-        val generation = keywordAssetGeneration
         keywordExecutor.execute {
-            val loadedEmojiMap: Map<String, List<String>>?
-            val loadedEmojiIndex: KeytaoPreparedSearchIndex?
-            if (existingEmojiIndex == null) {
+            if (cachedEmojiSearchIndex == null) {
                 val emojiMap = runCatching {
                     appContext.assets.open("emoji-keywords-zh.json").bufferedReader().use {
                         KeytaoUnifiedSearch.parseKeywordJson(it.readText())
                     }
                 }.getOrDefault(LinkedHashMap())
-                loadedEmojiMap = emojiMap
-                loadedEmojiIndex = KeytaoPreparedSearchIndex.build(
+                cachedEmojiKeywordIndex = emojiMap
+                cachedEmojiSearchIndex = KeytaoPreparedSearchIndex.build(
                     emojiMap.entries.map { (k, v) -> KeytaoSearchIndexEntry(k, v) },
                 )
-            } else {
-                loadedEmojiMap = null
-                loadedEmojiIndex = null
             }
-            val symbolMap = existingSymbolMap ?: runCatching {
-                appContext.assets.open("symbol-keywords.json").bufferedReader().use {
-                    KeytaoUnifiedSearch.parseKeywordJson(it.readText())
-                }
-            }.getOrDefault(LinkedHashMap())
+            if (cachedSymbolKeywordMap == null) {
+                val symbolMap = runCatching {
+                    appContext.assets.open("symbol-keywords.json").bufferedReader().use {
+                        KeytaoUnifiedSearch.parseKeywordJson(it.readText())
+                    }
+                }.getOrDefault(LinkedHashMap())
+                cachedSymbolKeywordMap = symbolMap
+            }
             val builtSymbolIndex = KeytaoPreparedSearchIndex.build(
-                buildSymbolSearchEntriesForConfig(configSnapshot, symbolMap),
+                buildSymbolSearchEntriesForConfig(configSnapshot, cachedSymbolKeywordMap.orEmpty()),
             )
-            longPressHandler.post {
-                if (keywordAssetGeneration != generation || !isAttachedToWindow) return@post
-                if (loadedEmojiMap != null && loadedEmojiIndex != null) {
-                    cachedEmojiKeywordIndex = loadedEmojiMap
-                    cachedEmojiSearchIndex = loadedEmojiIndex
-                }
-                if (existingSymbolMap == null) {
-                    cachedSymbolKeywordMap = symbolMap
-                }
+            post {
                 cachedSymbolSearchSignature = configSnapshot.keyboardId
                 cachedSymbolSearchIndex = builtSymbolIndex
                 if (emojiSearchQuery != null) {
@@ -3732,7 +3696,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         verticalVelocityTracker?.recycle()
         verticalVelocityTracker = null
         backgroundImageGeneration++
-        keywordAssetGeneration++
         longPressHandler.removeCallbacksAndMessages(null)
         removeCallbacks(hideStatusMessage)
         clearRecentClipboardSuggestion()
@@ -4264,8 +4227,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         if (keyboardLayoutMode != KeyboardLayoutMode.FULL) {
             val strokeWidth = max(1f, dp(1f))
             val halfStroke = strokeWidth / 2f
-            val panelRect = scratchPanelRect
-            panelRect.set(
+            val panelRect = RectF(
                 halfStroke,
                 halfStroke,
                 width.toFloat() - halfStroke,
@@ -4274,9 +4236,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             val radius = dp(theme.panelCornerRadiusDp)
             paint.style = Paint.Style.FILL
             paint.color = theme.floating.themeColor("shadowColor").toArgb()
-            val shadow = scratchShadowPanelRect
-            shadow.set(panelRect)
-            shadow.offset(0f, dp(theme.key.shadowOffsetY))
+            val shadow = RectF(panelRect).apply { offset(0f, dp(theme.key.shadowOffsetY)) }
             canvas.save()
             @Suppress("DEPRECATION")
             canvas.clipPath(keyboardOutline, Region.Op.DIFFERENCE)
@@ -4399,11 +4359,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
 
         candidateExpandRect?.let { drawCandidateExpandButton(canvas, candidateControlSurface(it)) }
-        for (i in toolbarRects.indices) {
-            val item = toolbarRects[i]
+        toolbarRects.forEach {
             canvas.save()
-            canvas.clipRect(item.rect)
-            drawToolbarChip(canvas, item, item.drawingRect)
+            canvas.clipRect(it.rect)
+            drawToolbarChip(canvas, it.copy(rect = it.drawingRect))
             canvas.restore()
         }
         val items = inlineCandidateItems()
@@ -4431,11 +4390,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 paint.style = Paint.Style.FILL
                 paint.color = separator.toArgb()
                 val x = (plainEnd + rect.left) / 2f
-                val sepWidth = max(1f, dp(1f)).roundToInt().toFloat()
-                val sepLeft = (x - sepWidth / 2f).roundToInt().toFloat()
-                val sepTop = (rect.centerY() - dp(11f)).roundToInt().toFloat()
-                val sepBottom = (rect.centerY() + dp(11f)).roundToInt().toFloat()
-                canvas.drawRect(sepLeft, sepTop, sepLeft + sepWidth, sepBottom, paint)
+                canvas.drawRect(x - dp(0.5f), rect.centerY() - dp(11f), x + dp(0.5f), rect.centerY() + dp(11f), paint)
             }
             plainEnd = if (plain) rect.right else Float.NaN
             drawCandidateOption(canvas, item, rect, pressed, stacked)
@@ -5139,8 +5094,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
         val top = dp(config.candidateBarHeightDp)
         val bottom = keyboardBottom()
-        val visibleRect = scratchVisibleRect.apply { set(0f, top, width.toFloat(), bottom) }
-        val fillRect = scratchFillRect.apply { set(0f, top, width.toFloat(), height.toFloat()) }
+        val visibleRect = RectF(0f, top, width.toFloat(), bottom)
+        val fillRect = RectF(0f, top, width.toFloat(), height.toFloat())
         val items = expandedCandidateItems()
 
         drawContentLayer(canvas, top) {
@@ -6422,14 +6377,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = borderWidth
             paint.color = (if (selected) theme.candidateSelectedBorderColor else theme.candidateBorderColor).toArgb()
-            val borderRect = scratchBorderRect.apply {
-                set(rect)
-                inset(borderWidth / 2f, borderWidth / 2f)
-            }
+            val borderRect = RectF(rect).apply { inset(borderWidth / 2f, borderWidth / 2f) }
             canvas.drawRoundRect(borderRect, radius, radius, paint)
         }
 
-        val displayItem = if (pressed && !item.selected && item.style != PanelItemStyle.DEFAULT) item.copy(selected = true) else item
+        val displayItem = if (pressed && !item.selected) item.copy(selected = true) else item
         when (item.style) {
             PanelItemStyle.SCHEMA -> drawRimeSchemaRow(canvas, displayItem, rect)
             PanelItemStyle.OPTION -> drawRimeOptionPill(canvas, displayItem, rect)
@@ -6438,8 +6390,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             PanelItemStyle.SWATCHES -> drawSettingsSwatches(canvas, displayItem, rect)
             PanelItemStyle.MEDIA -> drawClipboardMediaRow(canvas, displayItem, rect)
             else -> when (panelColumns(if (functionPanelActive) functionPanelMode else FunctionPanelMode.RIME)) {
-                4 -> drawCandidateGridCell(canvas, if (pressed && !item.selected) item.copy(selected = true) else item, rect)
-                1 -> drawClipboardCandidateRow(canvas, if (pressed && !item.selected) item.copy(selected = true) else item, rect)
+                4 -> drawCandidateGridCell(canvas, displayItem, rect)
+                1 -> drawClipboardCandidateRow(canvas, displayItem, rect)
                 else -> {
                     val indicator = theme.candidateSelectedIndicatorColor
                     if (item.selected && item.command == null && indicator != null && indicator.alpha > 0) {
@@ -6457,7 +6409,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                             )
                         }
                     }
-                    drawInlineCandidateOption(canvas, item, rect, stacked, selectedOverride = selected)
+                    drawInlineCandidateOption(canvas, displayItem, rect, stacked)
                 }
             }
         }
@@ -7264,16 +7216,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         )
     }
 
-    private fun drawInlineCandidateOption(
-        canvas: Canvas,
-        item: CandidateDrawItem,
-        rect: RectF,
-        stacked: Boolean = false,
-        selectedOverride: Boolean = item.selected,
-    ) {
+    private fun drawInlineCandidateOption(canvas: Canvas, item: CandidateDrawItem, rect: RectF, stacked: Boolean = false) {
         val stackedComment = belowComment(item)
         if (stacked || stackedComment != null) {
-            drawStackedCandidateOption(canvas, item, stackedComment, rect, selectedOverride)
+            drawStackedCandidateOption(canvas, item, stackedComment, rect)
             return
         }
         textPaint.textAlign = Paint.Align.LEFT
@@ -7283,29 +7229,23 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         canvas.clipRect(rect.left + dp(4f), rect.top, rect.right - dp(4f), rect.bottom)
         if (item.label.isNotBlank()) {
             fitTextSize(sp(candidateLabelSizeSp()), rect.height())
-            textPaint.color = if (selectedOverride) theme.selectedLabelColor.toArgb() else theme.labelColor.toArgb()
+            textPaint.color = if (item.selected) theme.selectedLabelColor.toArgb() else theme.labelColor.toArgb()
             canvas.drawText(item.label, textX, rect.centerY() + textBaselineOffset(textPaint), textPaint)
             textX += textPaint.measureText(item.label) + inlineGap
         }
         fitTextSize(sp(candidateTextSizeSp()), rect.height())
-        textPaint.color = if (selectedOverride) theme.candidateSelectedForeground.toArgb() else theme.candidateForeground.toArgb()
+        textPaint.color = if (item.selected) theme.candidateSelectedForeground.toArgb() else theme.candidateForeground.toArgb()
         canvas.drawText(item.text, textX, rect.centerY() + textBaselineOffset(textPaint), textPaint)
         textX += textPaint.measureText(item.text) + inlineGap
         item.comment?.takeIf { theme.showComment && it.isNotBlank() }?.let { comment ->
             fitTextSize(sp(candidateCommentSizeSp()), rect.height())
-            textPaint.color = if (selectedOverride) theme.selectedCommentColor.toArgb() else theme.commentColor.toArgb()
+            textPaint.color = if (item.selected) theme.selectedCommentColor.toArgb() else theme.commentColor.toArgb()
             canvas.drawText(comment, textX, rect.centerY() + textBaselineOffset(textPaint), textPaint)
         }
         canvas.restore()
     }
 
-    private fun drawStackedCandidateOption(
-        canvas: Canvas,
-        item: CandidateDrawItem,
-        comment: String?,
-        rect: RectF,
-        selectedOverride: Boolean = item.selected,
-    ) {
+    private fun drawStackedCandidateOption(canvas: Canvas, item: CandidateDrawItem, comment: String?, rect: RectF) {
         canvas.save()
         canvas.clipRect(rect)
         textPaint.textAlign = Paint.Align.LEFT
@@ -7321,18 +7261,18 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         var x = rect.left + padding
         if (item.label.isNotBlank()) {
             textPaint.textSize = sp(candidateLabelSizeSp() * stacked.scale)
-            textPaint.color = if (selectedOverride) theme.selectedLabelColor.toArgb() else theme.labelColor.toArgb()
+            textPaint.color = if (item.selected) theme.selectedLabelColor.toArgb() else theme.labelColor.toArgb()
             canvas.drawText(item.label, x, rect.centerY() + stacked.topBaselineOffsetPx, textPaint)
             x += textPaint.measureText(item.label) + dp(candidateInlineGapDp())
         }
         val bodyWidth = (rect.right - padding - x).coerceAtLeast(0f)
         textPaint.textSize = stacked.topSizePx
-        textPaint.color = if (selectedOverride) theme.candidateSelectedForeground.toArgb() else theme.candidateForeground.toArgb()
+        textPaint.color = if (item.selected) theme.candidateSelectedForeground.toArgb() else theme.candidateForeground.toArgb()
         val word = TextUtils.ellipsize(item.text, textPaint, bodyWidth, TextUtils.TruncateAt.END).toString()
         canvas.drawText(word, x, rect.centerY() + stacked.topBaselineOffsetPx, textPaint)
         if (comment != null) {
             textPaint.textSize = stacked.bottomSizePx
-            textPaint.color = if (selectedOverride) theme.selectedCommentColor.toArgb() else theme.commentColor.toArgb()
+            textPaint.color = if (item.selected) theme.selectedCommentColor.toArgb() else theme.commentColor.toArgb()
             val annotation = TextUtils.ellipsize(comment, textPaint, bodyWidth, TextUtils.TruncateAt.END).toString()
             canvas.drawText(annotation, x, rect.centerY() + stacked.bottomBaselineOffsetPx, textPaint)
         }
@@ -7340,13 +7280,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun drawToolbar(canvas: Canvas, barHeight: Float, leftPadding: Float) {
-        val viewport = scratchToolbarViewport.apply { set(leftPadding, 0f, leftPadding + toolbarViewportWidth, barHeight) }
+        val viewport = RectF(leftPadding, 0f, leftPadding + toolbarViewportWidth, barHeight)
         canvas.save()
         canvas.clipRect(viewport)
-        for (i in toolbarRects.indices) {
-            val toolbar = toolbarRects[i]
-            drawToolbarChip(canvas, toolbar, toolbar.drawingRect)
-        }
+        toolbarRects.forEach { toolbar -> drawToolbarChip(canvas, toolbar.copy(rect = toolbar.drawingRect)) }
         canvas.restore()
         drawKeytaoLogo(canvas, barHeight, leftPadding, toolbarLogoSize)
     }
@@ -8086,17 +8023,17 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
     }
 
-    private fun drawToolbarChip(canvas: Canvas, item: ToolbarRect, drawRect: RectF = item.rect) {
+    private fun drawToolbarChip(canvas: Canvas, item: ToolbarRect) {
         val pressed = isToolbarPressed(item)
         val aiActive = item.icon == ToolbarIcon.AI && aiWorkingActive
         val active = isSoftAccentToolbar(item) || aiActive
-        drawToolbarSurface(canvas, drawRect, pressed, active, item.selected)
+        drawToolbarSurface(canvas, item.rect, pressed, active, item.selected)
 
         textPaint.textAlign = Paint.Align.CENTER
         val color = toolbarForegroundColor(pressed = pressed, active = active, selected = item.selected)
         val hasIconFont = iconPaint.typeface != null
         if (item.icon == ToolbarIcon.AI) {
-            drawToolbarIcon(canvas, item.icon, drawRect, color, fallbackLabel = item.label)
+            drawToolbarIcon(canvas, item.icon, item.rect, color, fallbackLabel = item.label)
         } else {
             val resolved = KeytaoEditIcons.resolveToolbarSignDraw(
                 iconGlyph = item.icon?.glyph,
@@ -8104,12 +8041,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 hasIconFont = hasIconFont,
             )
             if (resolved.useIconFont && item.icon != null) {
-                drawToolbarIcon(canvas, item.icon, drawRect, color, fallbackLabel = item.label)
+                drawToolbarIcon(canvas, item.icon, item.rect, color, fallbackLabel = item.label)
             } else {
                 textPaint.typeface = theme.typeface
-                fitTextSize(sp(labelSizeSp), drawRect.height())
+                fitTextSize(sp(labelSizeSp), item.rect.height())
                 textPaint.color = color
-                canvas.drawText(resolved.text, drawRect.centerX(), drawRect.centerY() + textBaselineOffset(textPaint), textPaint)
+                canvas.drawText(resolved.text, item.rect.centerX(), item.rect.centerY() + textBaselineOffset(textPaint), textPaint)
             }
         }
     }
@@ -8383,9 +8320,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 } else if (fx != null) {
                     drawPressFxKeys(canvas, layout, fx)
                 } else {
-                    for (index in layout.indices) {
+                    for ((index, keyRect) in layout.withIndex()) {
                         val pressed = activeKeyTouches.values.any { it.keyIndex == index }
-                        drawKey(canvas, index, layout[index], keyPressProgress(index, pressed))
+                        drawKey(canvas, index, keyRect, keyPressProgress(index, pressed))
                     }
                 }
             }
@@ -8441,10 +8378,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val isEmojiPage = keyboardLayer.isEmojiLayer()
         textPaint.typeface = theme.typeface
         textPaint.textAlign = Paint.Align.CENTER
-        val cellInset = dp(1f)
-        val cellRadius = dp(8f)
-        for (index in layout.indices) {
-            val keyRect = layout[index]
+        for ((index, keyRect) in layout.withIndex()) {
             if (keyRect.sticky) continue
             if (keyRect.rect.bottom <= keyboardScrollViewportTop || keyRect.rect.top >= keyboardScrollViewportBottom) continue
             if (keyRect.role == KeyVisualRole.PAGE_CELL) {
@@ -8452,13 +8386,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 if (pressed) {
                     paint.style = Paint.Style.FILL
                     paint.color = pressedFill
-                    scratchCellPressedRect.set(
-                        keyRect.rect.left + cellInset,
-                        keyRect.rect.top + cellInset,
-                        keyRect.rect.right - cellInset,
-                        keyRect.rect.bottom - cellInset,
+                    canvas.drawRoundRect(
+                        RectF(keyRect.rect.left + dp(1f), keyRect.rect.top + dp(1f), keyRect.rect.right - dp(1f), keyRect.rect.bottom - dp(1f)),
+                        dp(8f),
+                        dp(8f),
+                        paint,
                     )
-                    canvas.drawRoundRect(scratchCellPressedRect, cellRadius, cellRadius, paint)
                 }
                 val label = displayLabel(keyRect.spec)
                 fitTextSize(
@@ -8543,14 +8476,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 if (!theme.isDark) {
                     paint.style = Paint.Style.FILL
                     paint.color = Color.argb(36, 40, 60, 110)
-                    scratchSegmentShadowRect.set(
-                        keyRect.rect.left,
-                        keyRect.rect.top + dp(0.8f),
-                        keyRect.rect.right,
-                        keyRect.rect.bottom + dp(0.8f),
-                    )
                     canvas.drawRoundRect(
-                        scratchSegmentShadowRect,
+                        RectF(keyRect.rect.left, keyRect.rect.top + dp(0.8f), keyRect.rect.right, keyRect.rect.bottom + dp(0.8f)),
                         dp(7f),
                         dp(7f),
                         paint,
@@ -8811,7 +8738,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             return
         }
 
-        val keyRect = fx?.rect?.apply { set(rect) } ?: scratchKeyRect.apply { set(rect) }
+        val keyRect = fx?.rect?.apply { set(rect) } ?: RectF(rect)
         keyRect.inset(dp(theme.keyInsetXDp), dp(theme.keyInsetYDp))
         val drawState = bounds.resolved ?: buildResolvedKeyDrawState(
             key = key,
@@ -8852,7 +8779,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
         textPaint.typeface = style.typeface
         drawKeySurface(canvas, keyRect, style, pressProgress, fx, slot)
-        if (command.type == KeyCommandTypes.SHIFT) drawShiftStateDecoration(canvas, keyRect, style, fx?.detailRect ?: scratchOutlineRect)
+        if (command.type == KeyCommandTypes.SHIFT) drawShiftStateDecoration(canvas, keyRect, style, fx?.detailRect)
 
         val foregroundProgress = if (slot?.swapForeground == true) 1f else pressProgress
         if (slot?.body == KeytaoPressBody.LABEL_POP) {
@@ -9253,17 +9180,16 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     ) {
         val swap = slot?.swapFill ?: (pressProgress > 0f)
         val radius = clampedCornerRadius(dp(style.cornerRadius), rect.width(), rect.height())
-        val tint = if (slot?.body == KeytaoPressBody.COLOR_CYCLE) slot.color else null
-        val fill = (if (swap) style.pressedBackground else style.background).toArgb()
-        val effectiveFill = if (slot != null && tint != null) pressColorMix(tint, fill, slot.decay) else fill
         if (fx != null && slot != null) {
             drawShadowLayers(canvas, rect, radius, keyShadowLayers(style, if (swap) 1f else 0f, fx, slot))
             if (slot.body == KeytaoPressBody.GLOW && Build.VERSION.SDK_INT < 28) fx.drawHalo(canvas, rect, radius, slot)
         } else {
             drawKeyShadow(canvas, rect, style, pressAmount = pressProgress, sinkAmount = pressProgress)
         }
+        val tint = if (slot?.body == KeytaoPressBody.COLOR_CYCLE) slot.color else null
         paint.style = Paint.Style.FILL
-        paint.color = effectiveFill
+        val fill = (if (swap) style.pressedBackground else style.background).toArgb()
+        paint.color = if (slot != null && tint != null) pressColorMix(tint, fill, slot.decay) else fill
         val gradient = style.backgroundGradientShader
         if (gradient != null && !swap && tint == null && !theme.hasLiquidMaterial) {
             drawGradient(canvas, rect, radius, gradient, style.backgroundGradientAngle)
@@ -9287,7 +9213,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 )
             }
         }
-        drawKeyOutline(canvas, rect, style, fx?.detailRect ?: scratchOutlineRect)
+        drawKeyOutline(canvas, rect, style, fx?.detailRect)
     }
 
     /** CSS angle: stretch the unit vertical shader to 2L, then turn it from "to bottom" (180°). */
@@ -9341,14 +9267,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             paint.style = Paint.Style.FILL
             val barWidth = rect.width() * 0.36f
             val barHeight = dp(2.5f)
-            scratchShiftBarRect.set(
-                rect.centerX() - barWidth / 2f,
-                rect.bottom - dp(7f),
-                rect.centerX() + barWidth / 2f,
-                rect.bottom - dp(7f) + barHeight,
-            )
             canvas.drawRoundRect(
-                scratchShiftBarRect,
+                RectF(
+                    rect.centerX() - barWidth / 2f,
+                    rect.bottom - dp(7f),
+                    rect.centerX() + barWidth / 2f,
+                    rect.bottom - dp(7f) + barHeight,
+                ),
                 barHeight / 2f,
                 barHeight / 2f,
                 paint,
@@ -9553,7 +9478,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             .coerceIn(margin, width.toFloat() - margin - bubbleWidth)
         val keyTop = key.rect.top + dp(theme.keyInsetYDp)
         val top = (keyTop - bubbleHeight - dp(look?.gap ?: -keyPreviewKeyOverlapDp)).coerceAtLeast(margin)
-        val bubble = scratchBubbleRect.apply { set(left, top, left + bubbleWidth, top + bubbleHeight) }
+        val bubble = RectF(left, top, left + bubbleWidth, top + bubbleHeight)
         if (look == null) {
             val bubbleRadius = clampedCornerRadius(dp(style.cornerRadius), bubble.width(), bubble.height())
             drawKeyShadow(canvas, bubble, style, pressAmount = 1f)
@@ -9563,7 +9488,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 effectiveKeyboardBackgroundRgba(),
             ).toArgb()
             canvas.drawRoundRect(bubble, bubbleRadius, bubbleRadius, paint)
-            drawKeyOutline(canvas, bubble, style, scratchOutlineRect)
+            drawKeyOutline(canvas, bubble, style)
         } else {
             drawBubbleSurface(canvas, bubble, look)
         }
@@ -11519,30 +11444,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         invalidateKeyboardLayoutCache()
     }
 
-    /** Zero-rebuild in-place vertical scroll refresh for emoji/symbol pages. */
-    private fun refreshSymbolKeyboardScrollFrame() {
-        val cache = keyboardLayoutCache
-        val bodyLayout = cache?.pageBodyLayout
-        if (cache == null || bodyLayout == null || !cache.categorizedSymbols) {
-            invalidateKeyboardLayoutCache()
-            return
-        }
-        val visualScrollY = keyboardVisualScrollY()
-        val cells = bodyLayout.allCells
-        val keys = cache.keys
-        var cellIdx = 0
-        for (i in keys.indices) {
-            val kr = keys[i]
-            if (!kr.sticky && kr.role == KeyVisualRole.PAGE_CELL && cellIdx < cells.size) {
-                val cell = cells[cellIdx++]
-                val screenTop = keyboardScrollViewportTop + cell.top - visualScrollY
-                val screenBottom = keyboardScrollViewportTop + cell.bottom - visualScrollY
-                kr.rect.set(cell.left, screenTop, cell.right, screenBottom)
-            }
-        }
-        accessibilityTargetCache = null
-    }
-
     override fun computeScroll() {
         super.computeScroll()
         var animating = false
@@ -11562,11 +11463,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             setKeyboardScroll(symbolKeyboardScroller.currY.toFloat(), rubberBand = false)
             scrollIndicatorSurface = VerticalScrollSurface.SYMBOL_KEYBOARD
             scrollIndicatorAlpha = 1f
-            refreshSymbolKeyboardScrollFrame()
+            invalidateKeyboardLayoutCache()
             animating = true
         } else if (keyboardOverscrollY != 0f) {
             keyboardOverscrollY = 0f
-            refreshSymbolKeyboardScrollFrame()
+            invalidateKeyboardLayoutCache()
         }
         if (animating) {
             postInvalidateOnAnimation()
@@ -11612,9 +11513,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val right = width.toFloat() - dp(2f)
         paint.style = Paint.Style.FILL
         paint.color = theme.commentColor.toArgb()
-        scratchScrollThumbRect.set(right - dp(scrollIndicatorWidthDp), thumbTop, right, thumbTop + thumbHeight)
         canvas.drawRoundRect(
-            scratchScrollThumbRect,
+            RectF(right - dp(scrollIndicatorWidthDp), thumbTop, right, thumbTop + thumbHeight),
             dp(scrollIndicatorWidthDp / 2f),
             dp(scrollIndicatorWidthDp / 2f),
             paint,
@@ -11982,7 +11882,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 if (keyboardDragging) {
                     setKeyboardScroll(keyboardDownScrollY - deltaY, rubberBand = true)
                     showScrollIndicator(VerticalScrollSurface.SYMBOL_KEYBOARD)
-                    refreshSymbolKeyboardScrollFrame()
+                    invalidateKeyboardLayoutCache()
                     invalidate()
                 }
             }
@@ -13437,14 +13337,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
     }
 
-    fun invalidateKeySoundFileCache() {
-        customKeySoundPlayer.invalidateFileCache()
-    }
-
-    internal fun refreshKeySoundPlayerOffThread(nextConfig: KeytaoAndroidImeConfig) {
-        customKeySoundPlayer.updateConfig(nextConfig)
-    }
-
     fun onKeyboardHidden() {
         aiWidthAnimator?.cancel()
         aiWidthAnimator = null
@@ -13454,16 +13346,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         customKeySoundPlayer.onKeyboardHidden()
     }
 
-    /** Releases decoded background bitmaps and transient caches while hidden or detached. */
+    /** Releases decoded background photo while hidden or detached. */
     fun trimCachesWhileHidden() {
         backgroundImageGeneration++
-        shadowBlurFilters.clear()
-        relativeTimeCache.clear()
-        candidateWidthCache.clear()
-        if (!candidatePanelExpanded) {
-            expandedCandidates = emptyList()
-            invalidateExpandedCandidateItemsCache()
-        }
         if (keyboardImage != null) {
             keyboardImage = null
             keyboardImagePaint.shader = null
@@ -13475,31 +13360,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     fun onTrimMemory(level: Int) {
         val visible = isAttachedToWindow && visibility == VISIBLE && windowVisibility == VISIBLE
-        relativeTimeCache.clear()
-        candidateWidthCache.clear()
-        if (!candidatePanelExpanded) {
-            expandedCandidates = emptyList()
-            invalidateExpandedCandidateItemsCache()
-        }
-        if (!visible) {
-            if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
-                trimCachesWhileHidden()
-            } else {
-                shadowBlurFilters.clear()
-            }
-        }
-        if (emojiSearchQuery == null && (
-            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
-                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
-                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
-            )
-        ) {
-            keywordAssetGeneration++
-            cachedEmojiKeywordIndex = null
-            cachedEmojiSearchIndex = null
-            cachedSymbolKeywordMap = null
-            cachedSymbolSearchSignature = null
-            cachedSymbolSearchIndex = KeytaoPreparedSearchIndex.EMPTY
+        if (!visible && level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+            trimCachesWhileHidden()
         }
     }
 

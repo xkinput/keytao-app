@@ -533,54 +533,8 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
             allowOneHanded = !isLandscape,
             isLandscape = isLandscape,
         )
-        if (dragMode == FloatingDragMode.MOVE && offsetFloatingChildrenInPlace()) {
-            listener?.onLayoutStateChanged(layoutState, false)
-            return
-        }
         requestLayout()
         listener?.onLayoutStateChanged(layoutState, false)
-    }
-
-    /** Moves floating children without triggering full measure/layout traversals on every drag frame. */
-    private fun offsetFloatingChildrenInPlace(): Boolean {
-        val child = getChildAt(0) ?: return false
-        if (child.width <= 0 || child.height <= 0 || width <= 0 || height <= 0) return false
-        val bounds = availableBounds()
-        val horizontalSpace = (bounds.width() - child.width).coerceAtLeast(0f)
-        val verticalSpace = (bounds.height() - child.height).coerceAtLeast(0f)
-        val targetLeft = (bounds.left + horizontalSpace * layoutState.floatingHorizontalPosition).roundToInt()
-        val targetTop = (bounds.top + verticalSpace * layoutState.floatingVerticalPosition).roundToInt()
-        val dx = targetLeft - child.left
-        val dy = targetTop - child.top
-        if (dx == 0 && dy == 0) return true
-        child.offsetLeftAndRight(dx)
-        child.offsetTopAndBottom(dy)
-        if (voiceBarView.visibility != GONE) {
-            voiceBarView.offsetLeftAndRight(child.left - voiceBarView.left)
-            voiceBarView.offsetTopAndBottom(child.top - voiceBarView.top)
-        }
-        aiBounds = aiPanel?.let { panel ->
-            val panelTop = if (panel.live) (child.top - aiLiveBarHeight).coerceAtLeast(0) else child.top
-            panel.offsetLeftAndRight(child.left - panel.left)
-            panel.offsetTopAndBottom(panelTop - panel.top)
-            CloudBarBounds(panel.left, panel.top, panel.right, panel.bottom)
-        }
-        val aiBarTop = if (aiPanel?.live == true && aiBounds != null) aiBounds!!.top else null
-        val codeBounds = floatingCodeBounds(
-            visible = floatingCodeView.visibility == VISIBLE,
-            keyboardLeft = child.left,
-            keyboardTop = child.top,
-            keyboardRight = child.right,
-            aiBarTop = aiBarTop,
-            measuredWidth = floatingCodeView.measuredWidth,
-            height = floatingCodeHeight,
-        )
-        if (codeBounds != null) {
-            floatingCodeView.offsetLeftAndRight(codeBounds.left - floatingCodeView.left)
-            floatingCodeView.offsetTopAndBottom(codeBounds.top - floatingCodeView.top)
-        }
-        invalidate()
-        return true
     }
 
     private fun finishDrag(event: MotionEvent) {
