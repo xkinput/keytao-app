@@ -236,6 +236,7 @@ class _UserWordsPageState extends _UserWordsLogic {
           : null;
       final page = PageScaffold(
         title: '自造词',
+        cacheExtent: 96,
         onBack: () => Navigator.maybePop(context),
         actions: [
           if (view.keytao && !side) _more(context, view),
@@ -514,7 +515,9 @@ class _UserWordsPageState extends _UserWordsLogic {
               codeTextStyle: codeTextStyle,
               codeWidth: codeWidth,
               topDividerColor: palette.line,
-              widgetKey: ValueKey(rowKey),
+              widgetKey: row.status == 'stock'
+                  ? ValueKey(rowKey)
+                  : ValueKey(row.entry.id),
             );
           }
           final child = _row(

@@ -155,6 +155,7 @@ class PageScaffold extends StatefulWidget {
     this.gap = AppSpace.s32,
     this.children = const [],
     this.sliver,
+    this.cacheExtent,
     this.onRefresh,
   });
 
@@ -183,6 +184,9 @@ class PageScaffold extends StatefulWidget {
 
   /// A long list that is built while it scrolls, below [children].
   final Widget? sliver;
+
+  /// Optional scroll cache extent override for high-count virtualized lists.
+  final double? cacheExtent;
 
   /// Pull-to-refresh callback for touch pages.
   final Future<void> Function()? onRefresh;
@@ -282,6 +286,9 @@ class _PageScaffoldState extends State<PageScaffold> {
                             (widget.key! as PageStorageKey).value,
                           ))
                         : null,
+                    scrollCacheExtent: widget.cacheExtent == null
+                        ? null
+                        : ScrollCacheExtent.pixels(widget.cacheExtent!),
                     physics: widget.onRefresh == null
                         ? null
                         : const AlwaysScrollableScrollPhysics(),
