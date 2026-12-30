@@ -2181,8 +2181,10 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeCandida
         let new_code = optional_jni_raw_text(&mut env, new_code);
         let restore_words = optional_jni_raw_text(&mut env, restore_chain_json)
             .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok());
+        let data_dir = keytao_core::android_libjd_data_root();
         let payload = match crate::dictionary_editor::ime_candidate_word_action(
             &user_dir,
+            data_dir.as_deref(),
             &package_key,
             &schema_id,
             &action,

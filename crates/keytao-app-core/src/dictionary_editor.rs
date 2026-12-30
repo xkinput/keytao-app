@@ -674,6 +674,11 @@ pub fn browse_filtered(
     Ok(page)
 }
 
+enum EditAccountBinding<'a> {
+    App(&'a crate::Core, Option<i64>),
+    Ime(&'a Path),
+}
+
 pub fn edit(
     core: &crate::Core,
     expected_account_id: Option<i64>,
@@ -687,7 +692,7 @@ pub fn edit(
     restore: bool,
 ) -> Result<(), CoreError> {
     edit_inner(
-        Some((core, expected_account_id)),
+        Some(EditAccountBinding::App(core, expected_account_id)),
         root,
         package,
         schema,
@@ -710,8 +715,12 @@ pub struct ImeCandidateActionResult {
 
 /// Runs Android IME candidate actions (`pin_candidate`, `hide_candidate`, `replace_candidate`,
 /// `restore_chain`) directly against the same dictionary overlay editor used by the App.
+/// When `data_dir` is provided, binds the edit to the signed-in account in `app-state.json`
+/// (or leaves it unowned when nobody is signed in), matching App edits.
+#[allow(clippy::too_many_arguments)]
 pub fn ime_candidate_word_action(
     root: &Path,
+    data_dir: Option<&Path>,
     package: &str,
     schema: &str,
     action: &str,
@@ -721,6 +730,7 @@ pub fn ime_candidate_word_action(
     new_code: Option<&str>,
     restore_words: Option<&[String]>,
 ) -> Result<ImeCandidateActionResult, CoreError> {
+    let binding = data_dir.map(EditAccountBinding::Ime);
     let package = package.trim();
     let schema = schema.trim();
     let code_input = code.trim().to_ascii_lowercase();
@@ -732,7 +742,7 @@ pub fn ime_candidate_word_action(
         let target_words = restore_words.ok_or_else(|| error("缺少撤销数据"))?;
         let current = chain_words_local(root, package, schema, &code_input)?;
         edit_inner(
-            None,
+            binding,
             root,
             package,
             schema,
@@ -772,7 +782,7 @@ pub fn ime_candidate_word_action(
             ordered.push(word.to_owned());
             ordered.extend(words.iter().filter(|w| w.as_str() != word).cloned());
             edit_inner(
-                None,
+                binding,
                 root,
                 package,
                 schema,
@@ -792,7 +802,7 @@ pub fn ime_candidate_word_action(
         "hide_candidate" => {
             let ordered: Vec<String> = words.iter().filter(|w| w.as_str() != word).cloned().collect();
             edit_inner(
-                None,
+                binding,
                 root,
                 package,
                 schema,
@@ -839,7 +849,7 @@ pub fn ime_candidate_word_action(
                     }
                 }
                 edit_inner(
-                    None,
+                    binding,
                     root,
                     package,
                     schema,
@@ -851,7 +861,7 @@ pub fn ime_candidate_word_action(
                 )?;
             } else {
                 edit_inner(
-                    None,
+                    binding,
                     root,
                     package,
                     schema,
@@ -921,7 +931,7 @@ fn resolve_candidate_chain_local(
 
 #[allow(clippy::too_many_arguments)]
 fn edit_inner(
-    account_binding: Option<(&crate::Core, Option<i64>)>,
+    account_binding: Option<EditAccountBinding<'_>>,
     root: &Path,
     package: &str,
     schema: &str,
@@ -1021,16 +1031,29 @@ fn edit_inner(
         if overrides == HEADER { "" } else { &overrides },
         removals.as_str(),
     );
-    if let Some((core, expected_account_id)) = account_binding {
-        crate::account::dictionary_overlays::bind_edit(
-            core,
-            expected_account_id,
-            package,
-            schema,
-            &dir,
-            &snapshot,
-            edited,
-        )?;
+    match account_binding {
+        Some(EditAccountBinding::App(core, expected_account_id)) => {
+            crate::account::dictionary_overlays::bind_edit(
+                core,
+                expected_account_id,
+                package,
+                schema,
+                &dir,
+                &snapshot,
+                edited,
+            )?;
+        }
+        Some(EditAccountBinding::Ime(data_dir)) => {
+            crate::account::dictionary_overlays::bind_ime_edit(
+                data_dir,
+                package,
+                schema,
+                &dir,
+                &snapshot,
+                edited,
+            )?;
+        }
+        None => {}
     }
     write_pair(&dir, &snapshot, overrides, removals)
 }
@@ -1267,7 +1290,7 @@ mod tests {
 
         // Pin 丙 to front of aa
         let pinned = ime_candidate_word_action(
-            root, "keytao", "keytao", "pin_candidate", "丙", "aa", None, None, None,
+            root, None, "keytao", "keytao", "pin_candidate", "丙", "aa", None, None, None,
         )
         .unwrap();
         assert!(pinned.needs_deploy);
@@ -1279,7 +1302,7 @@ mod tests {
 
         // Undo pin via restore_chain
         let undone = ime_candidate_word_action(
-            root, "keytao", "keytao", "restore_chain", "", "aa", None, None, pinned.previous_chain.as_deref(),
+            root, None, "keytao", "keytao", "restore_chain", "", "aa", None, None, pinned.previous_chain.as_deref(),
         )
         .unwrap();
         assert!(undone.needs_deploy);
@@ -1290,7 +1313,7 @@ mod tests {
 
         // Hide 乙 from aa, then undo
         let hidden = ime_candidate_word_action(
-            root, "keytao", "keytao", "hide_candidate", "乙", "aa", None, None, None,
+            root, None, "keytao", "keytao", "hide_candidate", "乙", "aa", None, None, None,
         )
         .unwrap();
         assert_eq!(
@@ -1298,7 +1321,7 @@ mod tests {
             vec!["甲", "丙"]
         );
         ime_candidate_word_action(
-            root, "keytao", "keytao", "restore_chain", "", "aa", None, None, hidden.previous_chain.as_deref(),
+            root, None, "keytao", "keytao", "restore_chain", "", "aa", None, None, hidden.previous_chain.as_deref(),
         )
         .unwrap();
         assert_eq!(
@@ -1308,7 +1331,7 @@ mod tests {
 
         // Replace same code (乙 -> 戊 on aa)
         ime_candidate_word_action(
-            root, "keytao", "keytao", "replace_candidate", "乙", "aa", Some("戊"), Some("aa"), None,
+            root, None, "keytao", "keytao", "replace_candidate", "乙", "aa", Some("戊"), Some("aa"), None,
         )
         .unwrap();
         assert_eq!(
@@ -1318,7 +1341,7 @@ mod tests {
 
         // Replace with recode (戊 on aa -> 己 on bb)
         ime_candidate_word_action(
-            root, "keytao", "keytao", "replace_candidate", "戊", "aa", Some("己"), Some("bb"), None,
+            root, None, "keytao", "keytao", "replace_candidate", "戊", "aa", Some("己"), Some("bb"), None,
         )
         .unwrap();
         assert_eq!(

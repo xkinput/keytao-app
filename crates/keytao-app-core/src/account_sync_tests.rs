@@ -455,6 +455,172 @@ async fn private_overlays_acknowledge_upload_while_owner_keeps_editing() {
     assert!(requests[4].starts_with("PUT ") && requests[4].contains("修订"));
 }
 
+#[tokio::test]
+async fn ime_word_action_provenance_signed_in_signed_out_and_concurrent_sync() {
+    let (_dir, core, host) = fixture();
+    let data_dir = core.env().data_dir.clone();
+    let runtime = host.0.join("runtime/keytao");
+    std::fs::create_dir_all(&runtime).unwrap();
+    std::fs::write(runtime.join("keytao.schema.yaml"), "translator: {dictionary: keytao}\n").unwrap();
+    std::fs::write(
+        runtime.join("keytao.dict.yaml"),
+        "name: keytao\nsort: original\n...\n甲\taa\n乙\taa\n丙\taa\n",
+    )
+    .unwrap();
+
+    // Case 1: Account 7 is signed in in the App. Keyboard hides 乙 -> cloud sync uploads without question.
+    crate::dictionary_editor::ime_candidate_word_action(
+        &host.0,
+        Some(&data_dir),
+        "keytao",
+        "keytao",
+        "hide_candidate",
+        "乙",
+        "aa",
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let overlay_dir = runtime.join(".keytao-dictionary/keytao");
+    let first_remove = std::fs::read_to_string(overlay_dir.join("remove.txt")).unwrap();
+    let first_override = std::fs::read_to_string(overlay_dir.join("override.dict.yaml")).unwrap();
+    let v1 = json!({"schema":"keytao","version":1,"override":first_override,"remove":first_remove});
+    let mock = server(vec![
+        ("200 OK", json!({"overlays":[]})),
+        ("200 OK", json!({"overlay":v1.clone()})),
+    ])
+    .await;
+    let api = ApiClient::new(&core, &mock.url);
+    let mut result = overlay_result();
+    dictionary_overlays::sync(&api, &host, &mut result).await.unwrap();
+    assert!(
+        !result.message.contains("无法确认") && !result.message.contains("未完成"),
+        "signed-in keyboard edit must sync without question: {}",
+        result.message
+    );
+    let reqs = mock.finish().await;
+    assert_eq!(reqs.iter().filter(|r| r.starts_with("PUT ")).count(), 1);
+
+    // Case 2: Keyboard makes a second edit (pin 丙) WHILE App is mid-PUT uploading a first edit (hide 甲).
+    // First sync acknowledges v2 without losing the concurrent edit; next sync uploads v3 cleanly.
+    crate::dictionary_editor::ime_candidate_word_action(
+        &host.0,
+        Some(&data_dir),
+        "keytao",
+        "keytao",
+        "hide_candidate",
+        "甲",
+        "aa",
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let mid_remove = std::fs::read_to_string(overlay_dir.join("remove.txt")).unwrap();
+    let mid_override = std::fs::read_to_string(overlay_dir.join("override.dict.yaml")).unwrap();
+    let v2 = json!({"schema":"keytao","version":2,"override":mid_override,"remove":mid_remove});
+    let concurrent_root = host.0.clone();
+    let concurrent_data = data_dir.clone();
+    let after_concurrent = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, String)>));
+    let after_slot = after_concurrent.clone();
+    let overlay_dir_hook = overlay_dir.clone();
+    let mock_concurrent = server_with_hook(
+        vec![
+            ("200 OK", json!({"overlays":[v1.clone()]})),
+            ("200 OK", json!({"overlay":v2.clone()})),
+        ],
+        move |request| {
+            if request.starts_with("PUT ") {
+                crate::dictionary_editor::ime_candidate_word_action(
+                    &concurrent_root,
+                    Some(&concurrent_data),
+                    "keytao",
+                    "keytao",
+                    "replace_candidate",
+                    "丙",
+                    "aa",
+                    Some("丁"),
+                    Some("aa"),
+                    None,
+                )
+                .unwrap();
+                let ov = std::fs::read_to_string(overlay_dir_hook.join("override.dict.yaml")).unwrap();
+                let rm = std::fs::read_to_string(overlay_dir_hook.join("remove.txt")).unwrap();
+                *after_slot.lock().unwrap() = Some((ov, rm));
+            }
+        },
+    )
+    .await;
+    let mut r1 = overlay_result();
+    dictionary_overlays::sync(&ApiClient::new(&core, &mock_concurrent.url), &host, &mut r1)
+        .await
+        .unwrap();
+    assert!(!r1.message.contains("未完成"), "mid-PUT sync must succeed: {}", r1.message);
+    let _ = mock_concurrent.finish().await;
+    let (ov_v3, rm_v3) = after_concurrent.lock().unwrap().clone().expect("hook ran");
+    assert!(ov_v3.contains("丁\taa"), "concurrent keyboard edit must be preserved on disk");
+    let v3 = json!({"schema":"keytao","version":3,"override":ov_v3,"remove":rm_v3});
+    let mock_followup = server(vec![
+        ("200 OK", json!({"overlays":[v2.clone()]})),
+        ("200 OK", json!({"overlay":v3.clone()})),
+    ])
+    .await;
+    let mut r2 = overlay_result();
+    dictionary_overlays::sync(&ApiClient::new(&core, &mock_followup.url), &host, &mut r2)
+        .await
+        .unwrap();
+    assert!(
+        !r2.message.contains("无法确认") && !r2.message.contains("未完成"),
+        "follow-up sync after concurrent keyboard edit must upload cleanly: {}",
+        r2.message
+    );
+    let reqs_followup = mock_followup.finish().await;
+    assert_eq!(reqs_followup.iter().filter(|r| r.starts_with("PUT ")).count(), 1);
+    assert!(reqs_followup[1].contains("丁\\taa"));
+
+    // Case 3: Nobody is signed in in the App -> keyboard edit belongs to nobody (same as App edit).
+    // If account 7 signs back in later, sync must NOT blindly claim/upload or lose the unowned edit.
+    core.clear_auth().unwrap();
+    crate::dictionary_editor::ime_candidate_word_action(
+        &host.0,
+        Some(&data_dir),
+        "keytao",
+        "keytao",
+        "replace_candidate",
+        "丁",
+        "aa",
+        Some("未登录词"),
+        Some("aa"),
+        None,
+    )
+    .unwrap();
+    core.update_state(|s| {
+        s.user = Some(json!({"id": 7}));
+        s.auth_token = Some("signed-back-in-token".into());
+    })
+    .unwrap();
+    let mock_unowned = server(vec![("200 OK", json!({"overlays":[v3]}))]).await;
+    let mut r_unowned = overlay_result();
+    dictionary_overlays::sync(&ApiClient::new(&core, &mock_unowned.url), &host, &mut r_unowned)
+        .await
+        .unwrap();
+    assert!(
+        r_unowned.message.contains("无法确认本地修改"),
+        "unowned keyboard edit must stay local and not be silently claimed: {}",
+        r_unowned.message
+    );
+    assert!(
+        std::fs::read_to_string(overlay_dir.join("override.dict.yaml"))
+            .unwrap()
+            .contains("未登录词\taa"),
+        "unowned keyboard edit must not be lost",
+    );
+    let reqs_unowned = mock_unowned.finish().await;
+    assert_eq!(reqs_unowned.len(), 1);
+    assert!(reqs_unowned[0].starts_with("GET "));
+}
+
 #[test]
 fn old_remote_entries_and_sync_bases_default_to_personal_words() {
     let entry: RemoteEntry = serde_json::from_value(remote("word", "aaaa", 12)).unwrap();
