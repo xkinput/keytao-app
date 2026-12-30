@@ -790,6 +790,20 @@ List<SearchEntry> buildSearchIndex(
       }
       addMainSetting(
         AppPage.settings,
+        '记住输入习惯',
+        '输入设置 › 输入习惯',
+        AppIcons.language,
+        '习惯 联想 下一词',
+      );
+      addMainSetting(
+        AppPage.settings,
+        '已记住的习惯',
+        '输入设置 › 输入习惯',
+        AppIcons.language,
+        '清空 输入习惯',
+      );
+      addMainSetting(
+        AppPage.settings,
         '减少动画',
         '输入设置 › 应用',
         AppIcons.settings,
@@ -806,6 +820,8 @@ List<SearchEntry> buildSearchIndex(
         (AppStrings.englishMode, 'ASCII 英文方案'),
         ('候选个数', '数量'),
         (AppStrings.embedded, '内嵌'),
+        ('记住输入习惯', '输入习惯 联想 下一词'),
+        ('已记住的习惯', '清空 输入习惯'),
         (AppStrings.doubleSpacePeriod, '标点'),
         (AppStrings.symbolAutoReturn, '符号'),
         (AppStrings.enterKey, '换行'),

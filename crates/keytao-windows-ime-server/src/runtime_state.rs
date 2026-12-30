@@ -245,6 +245,13 @@ pub(crate) fn dispatch_request<E: ServerSessionEngine>(
                     engine.key_left_to_application(*keysym, *mask);
                     Response::Ok
                 }
+                Request::MarkPredictionInUse => {
+                    engine.mark_prediction_in_use();
+                    Response::Ok
+                }
+                Request::ForgetHabitSuggestion { text } => {
+                    Response::State(engine.forget_habit_suggestion(text))
+                }
                 _ => unreachable!(),
             }
         }

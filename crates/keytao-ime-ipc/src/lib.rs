@@ -74,6 +74,12 @@ pub enum Request {
         keysym: u32,
         mask: u32,
     },
+    /// Tell the overlay that the user is actively interacting with the list.
+    MarkPredictionInUse,
+    /// Forget one habit suggestion for the current context and return updated state.
+    ForgetHabitSuggestion {
+        text: String,
+    },
     VoiceToggle,
     VoiceCancel,
     VoicePoll {
