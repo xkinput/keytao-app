@@ -563,7 +563,32 @@ pub fn layout_has_altgr(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_ALTGR_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub struct AltGrOverrideGuard(Option<bool>);
+
+#[cfg(test)]
+impl Drop for AltGrOverrideGuard {
+    fn drop(&mut self) {
+        TEST_ALTGR_OVERRIDE.with(|cell| cell.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub fn set_test_layout_has_altgr(value: Option<bool>) -> AltGrOverrideGuard {
+    let prev = TEST_ALTGR_OVERRIDE.with(|cell| cell.replace(value));
+    AltGrOverrideGuard(prev)
+}
+
 pub fn current_layout_has_altgr() -> bool {
+    #[cfg(test)]
+    if let Some(override_val) = TEST_ALTGR_OVERRIDE.with(|cell| cell.get()) {
+        return override_val;
+    }
     use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
     layout_has_altgr(unsafe { GetKeyboardLayout(0) })
 }
@@ -590,6 +615,7 @@ pub fn vk_for_char_in_layout(
 /// `VK_RMENU`). On layouts with AltGr, reject any Ctrl+Alt chord where Right
 /// Alt is held or Left Alt is not held so Polish and other AltGr layouts keep
 /// typing their letters.
+#[cfg(test)]
 pub fn is_altgr_chord(mods: u32, lmenu_down: bool, rmenu_down: bool) -> bool {
     crate::preserved_keys::is_altgr_chord_for_layout(mods, lmenu_down, rmenu_down, true)
 }
@@ -637,6 +663,7 @@ pub fn ai_shortcut_key_with_alt_state(
         .map(|hit| (hit.keysym, hit.mods))
 }
 
+#[cfg(test)]
 pub fn ai_shortcut_binding_with_alt_state(
     vk: u16,
     lparam: isize,
@@ -748,6 +775,7 @@ pub fn voice_shortcut_key(
     )
 }
 
+#[cfg(test)]
 pub fn voice_shortcut_key_with_alt_state(
     vk: u16,
     lparam: isize,
@@ -1338,10 +1366,11 @@ mod tests {
         AiShortcuts::for_platform(AiShortcutPlatform::Windows).apply_to_state(&mut state, &[]);
         let ctrl_alt = RIME_MOD_CONTROL | RIME_MOD_ALT;
 
-        // AltGr (Ctrl + Right Alt) must pass through for Polish and other layouts.
+        // AltGr (Ctrl + Right Alt) must pass through on layouts with AltGr,
+        // while layouts without AltGr (US, zh-CN) accept Right Alt like Left Alt.
         assert!(super::is_altgr_chord(ctrl_alt, false, true));
         assert!(!super::is_altgr_chord(ctrl_alt, true, false));
-        for vk in [VK_A, VK_T, VK_P] {
+        for (vk, letter) in [(VK_A, b'a'), (VK_T, b't'), (VK_P, b'p')] {
             assert_eq!(
                 super::ai_shortcut_key_with_alt_state(vk.0, 0, ctrl_alt, false, true, &state),
                 None
@@ -1350,7 +1379,20 @@ mod tests {
                 super::ai_shortcut_key_with_alt_state(vk.0, 0, ctrl_alt, true, true, &state),
                 None
             );
+            assert_eq!(
+                super::ai_shortcut_binding_with_alt_state_and_layout(
+                    vk.0, 0, ctrl_alt, false, true, false, &state
+                )
+                .map(|hit| (hit.keysym, hit.mods)),
+                Some((u32::from(letter), ctrl_alt))
+            );
         }
+        assert_eq!(
+            super::ai_shortcut_binding_with_alt_state_and_layout(
+                VK_B.0, 0, ctrl_alt, false, true, false, &state
+            ),
+            None
+        );
 
         // Left Ctrl + Left Alt matches the three defaults even with CapsLock on.
         for (vk, letter) in [(VK_A, b'a'), (VK_T, b't'), (VK_P, b'p')] {
@@ -1393,8 +1435,21 @@ mod tests {
         AiShortcuts::for_platform(AiShortcutPlatform::Windows).apply_to_state(&mut state, &[]);
         let ctrl_alt = RIME_MOD_CONTROL | RIME_MOD_ALT;
 
+        // Layout WITH AltGr rejects Right Alt; layout WITHOUT AltGr accepts it.
         assert_eq!(
             super::voice_shortcut_key_with_alt_state(VK_R.0, 0, ctrl_alt, false, true, &state),
+            None
+        );
+        assert_eq!(
+            super::voice_shortcut_key_with_alt_state_and_layout(
+                VK_R.0, 0, ctrl_alt, false, true, false, &state
+            ),
+            Some((u32::from(b'r'), ctrl_alt))
+        );
+        assert_eq!(
+            super::voice_shortcut_key_with_alt_state_and_layout(
+                VK_B.0, 0, ctrl_alt, false, true, false, &state
+            ),
             None
         );
         assert_eq!(

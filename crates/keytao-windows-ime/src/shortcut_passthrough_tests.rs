@@ -611,62 +611,106 @@ fn ai_shortcuts_let_altgr_through_and_claim_only_configured_left_alt_chords() {
         let mut ime = ImeState::empty();
         AiShortcuts::for_platform(AiShortcutPlatform::Windows).apply_to_state(&mut ime, &[]);
 
-        // AltGr = VK_LCONTROL + VK_RMENU must never probe context or be eaten.
-        let mut altgr_table = [0u8; 256];
-        altgr_table[VK_CONTROL.0 as usize] = 0x80;
-        altgr_table[VK_LCONTROL.0 as usize] = 0x80;
-        altgr_table[VK_MENU.0 as usize] = 0x80;
-        altgr_table[VK_RMENU.0 as usize] = 0x80;
-        altgr_table[VK_A.0 as usize] = 0x80;
-        unsafe { SetKeyboardState(&altgr_table).unwrap() };
-        for test_callback in [true, false] {
-            let (_state, sink) = state_and_sink(ime.clone());
-            let calls = Calls::default();
-            let context: ITfContext = SpyContext {
-                calls: calls.clone(),
-                allow_input: false,
-            }
-            .into();
-            let eaten = unsafe {
-                if test_callback {
-                    sink.OnTestKeyDown(&context, WPARAM(VK_A.0.into()), LPARAM(0))
-                } else {
-                    sink.OnKeyDown(&context, WPARAM(VK_A.0.into()), LPARAM(0))
+        let make_right_alt_table = |vk: VIRTUAL_KEY| {
+            let mut table = [0u8; 256];
+            table[VK_CONTROL.0 as usize] = 0x80;
+            table[VK_LCONTROL.0 as usize] = 0x80;
+            table[VK_MENU.0 as usize] = 0x80;
+            table[VK_RMENU.0 as usize] = 0x80;
+            table[vk.0 as usize] = 0x80;
+            table
+        };
+
+        // On an AltGr layout, VK_LCONTROL + VK_RMENU + A must never probe context or be eaten.
+        {
+            let _altgr = crate::key_map::set_test_layout_has_altgr(Some(true));
+            let altgr_table = make_right_alt_table(VK_A);
+            unsafe { SetKeyboardState(&altgr_table).unwrap() };
+            for test_callback in [true, false] {
+                let (_state, sink) = state_and_sink(ime.clone());
+                let calls = Calls::default();
+                let context: ITfContext = SpyContext {
+                    calls: calls.clone(),
+                    allow_input: false,
                 }
+                .into();
+                let eaten = unsafe {
+                    if test_callback {
+                        sink.OnTestKeyDown(&context, WPARAM(VK_A.0.into()), LPARAM(0))
+                    } else {
+                        sink.OnKeyDown(&context, WPARAM(VK_A.0.into()), LPARAM(0))
+                    }
+                }
+                .unwrap()
+                .as_bool();
+                assert!(!eaten, "AltGr+A must not be swallowed on an AltGr layout");
+                assert!(
+                    calls.borrow().is_empty(),
+                    "AltGr+A must not probe context on an AltGr layout"
+                );
             }
-            .unwrap()
-            .as_bool();
-            assert!(!eaten, "AltGr+A must not be swallowed");
-            assert!(calls.borrow().is_empty(), "AltGr+A must not probe context");
         }
 
-        // Left Ctrl + Left Alt + A probes context; Left Ctrl + Left Alt + B passes through.
-        for (key, should_probe) in [
-            (VK_A, true),
-            (VK_T, true),
-            (VK_P, true),
-            (VK_B, false),
-        ] {
-            keyboard.set(key, RIME_MOD_CONTROL | RIME_MOD_ALT);
-            let (_state, sink) = state_and_sink(ime.clone());
-            let calls = Calls::default();
-            let context: ITfContext = SpyContext {
-                calls: calls.clone(),
-                allow_input: false,
+        // On a layout without AltGr (e.g. US / zh-CN), Ctrl + Right Alt + A is claimed like
+        // Left Alt (probes context), while unbound Ctrl + Right Alt + B passes untouched.
+        {
+            let _no_altgr = crate::key_map::set_test_layout_has_altgr(Some(false));
+            for (key, should_probe) in [(VK_A, true), (VK_T, true), (VK_P, true), (VK_B, false)] {
+                let table = make_right_alt_table(key);
+                unsafe { SetKeyboardState(&table).unwrap() };
+                let (_state, sink) = state_and_sink(ime.clone());
+                let calls = Calls::default();
+                let context: ITfContext = SpyContext {
+                    calls: calls.clone(),
+                    allow_input: false,
+                }
+                .into();
+                let eaten = unsafe {
+                    sink.OnTestKeyDown(&context, WPARAM(key.0.into()), LPARAM(0))
+                }
+                .unwrap()
+                .as_bool();
+                assert!(!eaten, "spy refuses context");
+                assert_eq!(
+                    !calls.borrow().is_empty(),
+                    should_probe,
+                    "non-AltGr right-Alt vk={}",
+                    key.0
+                );
             }
-            .into();
-            let eaten = unsafe {
-                sink.OnTestKeyDown(&context, WPARAM(key.0.into()), LPARAM(0))
+        }
+
+        // Left Ctrl + Left Alt + A/T/P probe context; Left Ctrl + Left Alt + B passes through,
+        // regardless of whether the layout has AltGr.
+        for has_altgr in [true, false] {
+            let _guard = crate::key_map::set_test_layout_has_altgr(Some(has_altgr));
+            for (key, should_probe) in [
+                (VK_A, true),
+                (VK_T, true),
+                (VK_P, true),
+                (VK_B, false),
+            ] {
+                keyboard.set(key, RIME_MOD_CONTROL | RIME_MOD_ALT);
+                let (_state, sink) = state_and_sink(ime.clone());
+                let calls = Calls::default();
+                let context: ITfContext = SpyContext {
+                    calls: calls.clone(),
+                    allow_input: false,
+                }
+                .into();
+                let eaten = unsafe {
+                    sink.OnTestKeyDown(&context, WPARAM(key.0.into()), LPARAM(0))
+                }
+                .unwrap()
+                .as_bool();
+                assert!(!eaten, "spy refuses context");
+                assert_eq!(
+                    !calls.borrow().is_empty(),
+                    should_probe,
+                    "left-Alt has_altgr={has_altgr} vk={}",
+                    key.0
+                );
             }
-            .unwrap()
-            .as_bool();
-            assert!(!eaten, "spy refuses context");
-            assert_eq!(
-                !calls.borrow().is_empty(),
-                should_probe,
-                "vk={}",
-                key.0
-            );
         }
     })
     .join()
