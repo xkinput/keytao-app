@@ -813,9 +813,9 @@ pub fn linux_ime_status(core: &Core, host: &impl ImeHost) -> LinuxImeStatus {
 mod tests {
     use super::{
         KeytaoImeProcess,
-        linux_proc::is_upgrade_deploy_command_line,
         matching_ready_pid,
     };
+    use crate::ime_status::linux_proc::is_upgrade_deploy_command_line;
 
     #[test]
     fn executable_identity_detects_replacement_at_the_same_path() {
