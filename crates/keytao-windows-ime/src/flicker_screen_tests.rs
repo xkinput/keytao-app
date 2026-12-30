@@ -227,7 +227,7 @@ impl GdiCapturer {
         }
     }
 
-    fn capture(&mut self, out: &mut Vec<u8>) -> bool {
+    fn capture(&mut self, out: &mut Vec<u8>) -> Option<Instant> {
         let len = self.width * self.height * 4;
         out.resize(len, 0);
         unsafe {
@@ -244,11 +244,12 @@ impl GdiCapturer {
             )
             .is_err()
             {
-                return false;
+                return None;
             }
+            let captured_at = Instant::now();
             std::ptr::copy_nonoverlapping(self.bits, out.as_mut_ptr(), len);
+            Some(captured_at)
         }
-        true
     }
 }
 
@@ -318,7 +319,7 @@ impl DxgiCapturer {
         }
     }
 
-    fn capture(&mut self, timeout_ms: u32, out: &mut Vec<u8>) -> Option<bool> {
+    fn capture(&mut self, timeout_ms: u32, out: &mut Vec<u8>) -> Option<Option<Instant>> {
         unsafe {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
@@ -327,10 +328,11 @@ impl DxgiCapturer {
                 .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource)
             {
                 Ok(()) => {}
-                Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => return Some(false),
+                Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => return Some(None),
                 Err(_) => return None,
             }
-            let result = (|| -> Option<bool> {
+            let acquired_at = Instant::now();
+            let result = (|| -> Option<Option<Instant>> {
                 let resource = resource?;
                 let tex: ID3D11Texture2D = resource.cast().ok()?;
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -368,7 +370,7 @@ impl DxgiCapturer {
                     std::ptr::copy_nonoverlapping(src, dst, roi_w * 4);
                 }
                 self.context.Unmap(staging, 0);
-                Some(true)
+                Some(Some(acquired_at))
             })();
             let _ = self.duplication.ReleaseFrame();
             result
@@ -391,12 +393,12 @@ impl ScreenCapturer {
         }
     }
 
-    fn capture_blocking(&mut self, out: &mut Vec<u8>) -> bool {
+    fn capture_blocking(&mut self, out: &mut Vec<u8>) -> Option<Instant> {
         match self {
             Self::Dxgi(dxgi) => {
                 // Keep timeout strictly below step_interval so at most one
                 // transition can occur during a single capture call.
-                matches!(dxgi.capture(15, out), Some(true))
+                dxgi.capture(15, out).flatten()
             }
             Self::Gdi(gdi) => gdi.capture(out),
         }
@@ -408,7 +410,7 @@ impl ScreenCapturer {
                 let deadline = Instant::now() + Duration::from_millis(250);
                 let mut got = false;
                 while Instant::now() < deadline {
-                    if matches!(dxgi.capture(40, out), Some(true)) {
+                    if matches!(dxgi.capture(40, out), Some(Some(_))) {
                         got = true;
                     } else if got {
                         break;
@@ -416,7 +418,7 @@ impl ScreenCapturer {
                 }
                 got
             }
-            Self::Gdi(gdi) => gdi.capture(out),
+            Self::Gdi(gdi) => gdi.capture(out).is_some(),
         }
     }
 }
@@ -462,24 +464,31 @@ fn frames_match_masked(a: &[u8], b: &[u8], width: usize, mask: Option<PixelBox>)
     true
 }
 
-fn detect_sparkle_box(a: &[u8], b: &[u8], width: usize, height: usize) -> Option<PixelBox> {
+fn detect_sparkle_box(
+    base: &[u8],
+    samples: &[Vec<u8>],
+    width: usize,
+    height: usize,
+) -> Option<PixelBox> {
     let mut min_x = usize::MAX;
     let mut min_y = usize::MAX;
     let mut max_x = 0usize;
     let mut max_y = 0usize;
     let mut count = 0usize;
-    for (idx, (pa, pb)) in a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate() {
-        if pa[0].abs_diff(pb[0]) > CHANNEL_TOLERANCE
-            || pa[1].abs_diff(pb[1]) > CHANNEL_TOLERANCE
-            || pa[2].abs_diff(pb[2]) > CHANNEL_TOLERANCE
-        {
-            let x = idx % width;
-            let y = idx / width;
-            min_x = min_x.min(x);
-            min_y = min_y.min(y);
-            max_x = max_x.max(x);
-            max_y = max_y.max(y);
-            count += 1;
+    for sample in samples {
+        for (idx, (pa, pb)) in base.chunks_exact(4).zip(sample.chunks_exact(4)).enumerate() {
+            if pa[0].abs_diff(pb[0]) > CHANNEL_TOLERANCE
+                || pa[1].abs_diff(pb[1]) > CHANNEL_TOLERANCE
+                || pa[2].abs_diff(pb[2]) > CHANNEL_TOLERANCE
+            {
+                let x = idx % width;
+                let y = idx / width;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+                count += 1;
+            }
         }
     }
     if count == 0 {
@@ -653,6 +662,7 @@ struct ScenarioResult {
     blank_frames: usize,
     torn_frames: usize,
     distinct_refs: usize,
+    expected_distinct_refs: usize,
     backdrop_pixels_changed: usize,
     hide_residual_pixels: usize,
 }
@@ -661,6 +671,7 @@ fn run_scenario(
     name: &'static str,
     backdrop: &BackdropWindow,
     steps: &[ScenarioStep],
+    expected_distinct_refs: usize,
     duration: Duration,
     step_interval: Duration,
 ) -> ScenarioResult {
@@ -676,7 +687,7 @@ fn run_scenario(
     let mut backdrop_frame = Vec::new();
     let mut gdi_fallback = GdiCapturer::new(backdrop.rect).expect("GDI fallback for refs");
     if !ref_capturer.capture_settled(&mut backdrop_frame) {
-        assert!(gdi_fallback.capture(&mut backdrop_frame));
+        assert!(gdi_fallback.capture(&mut backdrop_frame).is_some());
     }
 
     // Capture settled reference frames for every step.
@@ -688,17 +699,23 @@ fn run_scenario(
         pump_messages_for(Duration::from_millis(240));
         let mut buf = Vec::new();
         if !ref_capturer.capture_settled(&mut buf) {
-            assert!(gdi_fallback.capture(&mut buf));
+            assert!(gdi_fallback.capture(&mut buf).is_some());
         }
+        // Sample 5 more phases (6 total across the 1.3 s twinkle cycle) so the
+        // sparkle mask covers peak halo pixels without missing outer fringes.
         let sparkle_box = if step.is_loading() && animations_enabled {
-            pump_messages_for(Duration::from_millis(200));
-            apply_step(&mut window, step, backdrop.hwnd, &weak);
-            pump_messages_for(Duration::from_millis(80));
-            let mut buf2 = Vec::new();
-            if !ref_capturer.capture_settled(&mut buf2) {
-                assert!(gdi_fallback.capture(&mut buf2));
+            let mut phase_samples = Vec::with_capacity(5);
+            for _ in 0..5 {
+                pump_messages_for(Duration::from_millis(60));
+                apply_step(&mut window, step, backdrop.hwnd, &weak);
+                pump_messages_for(Duration::from_millis(40));
+                let mut sample = Vec::new();
+                if !ref_capturer.capture_settled(&mut sample) {
+                    assert!(gdi_fallback.capture(&mut sample).is_some());
+                }
+                phase_samples.push(sample);
             }
-            detect_sparkle_box(&buf, &buf2, roi_width, roi_height)
+            detect_sparkle_box(&buf, &phase_samples, roi_width, roi_height)
         } else {
             None
         };
@@ -738,10 +755,10 @@ fn run_scenario(
         let (mut capturer, _) = ScreenCapturer::new(roi);
         let mut buf = Vec::new();
         while !stop_cap.load(Ordering::Relaxed) {
-            let got = capturer.capture_blocking(&mut buf);
-            let t1 = Instant::now();
-            if got && !buf.is_empty() {
-                captured_cap.lock().unwrap().push((t1, buf.clone()));
+            if let Some(acquired_at) = capturer.capture_blocking(&mut buf) {
+                if !buf.is_empty() {
+                    captured_cap.lock().unwrap().push((acquired_at, buf.clone()));
+                }
             }
             // Yield briefly when using GDI so we do not starve the UI thread.
             if matches!(capturer, ScreenCapturer::Gdi(_)) {
@@ -802,6 +819,7 @@ fn run_scenario(
         blank_frames,
         torn_frames,
         distinct_refs,
+        expected_distinct_refs,
         backdrop_pixels_changed: if min_backdrop_diff == usize::MAX {
             0
         } else {
@@ -860,11 +878,11 @@ fn desktop_candidate_bar_flicker_capture() {
     ];
 
     let scenarios = [
-        run_scenario("below_caret_typing", &backdrop, &below_steps, Duration::from_secs(3), Duration::from_millis(45)),
-        run_scenario("above_caret_typing", &backdrop, &above_steps, Duration::from_secs(3), Duration::from_millis(45)),
-        run_scenario("embedded_caret_advance", &backdrop, &embedded_steps, Duration::from_secs(3), Duration::from_millis(45)),
-        run_scenario("hide_then_show_moved", &backdrop, &hide_show_steps, Duration::from_secs(3), Duration::from_millis(50)),
-        run_scenario("ai_loading_appear_and_clear", &backdrop, &ai_loading_steps, Duration::from_secs(3), Duration::from_millis(50)),
+        run_scenario("below_caret_typing", &backdrop, &below_steps, 4, Duration::from_secs(3), Duration::from_millis(45)),
+        run_scenario("above_caret_typing", &backdrop, &above_steps, 3, Duration::from_secs(3), Duration::from_millis(45)),
+        run_scenario("embedded_caret_advance", &backdrop, &embedded_steps, 6, Duration::from_secs(3), Duration::from_millis(45)),
+        run_scenario("hide_then_show_moved", &backdrop, &hide_show_steps, 4, Duration::from_secs(3), Duration::from_millis(50)),
+        run_scenario("ai_loading_appear_and_clear", &backdrop, &ai_loading_steps, 4, Duration::from_secs(3), Duration::from_millis(50)),
     ];
 
     let mut total_captured = 0usize;
@@ -875,7 +893,7 @@ fn desktop_candidate_bar_flicker_capture() {
         total_captured += r.captured_frames;
         total_invalid += invalid;
         println!(
-            "scenario={} backend={} transitions={} captured={} valid={} invalid={} (blank={} torn={}) distinct_refs={} min_backdrop_diff_px={} hide_residual_px={}",
+            "scenario={} backend={} transitions={} captured={} valid={} invalid={} (blank={} torn={}) distinct_refs={}/{} min_backdrop_diff_px={} hide_residual_px={}",
             r.name,
             r.backend,
             r.transitions,
@@ -885,6 +903,7 @@ fn desktop_candidate_bar_flicker_capture() {
             r.blank_frames,
             r.torn_frames,
             r.distinct_refs,
+            r.expected_distinct_refs,
             r.backdrop_pixels_changed,
             r.hide_residual_pixels,
         );
@@ -906,6 +925,11 @@ fn desktop_candidate_bar_flicker_capture() {
     );
     for r in &scenarios {
         assert!(
+            r.captured_frames > 0,
+            "scenario {} captured 0 frames (backend={})",
+            r.name, r.backend
+        );
+        assert!(
             r.backdrop_pixels_changed > 0,
             "scenario {} captured no candidate bar pixels over backdrop (min_backdrop_diff_px=0)",
             r.name
@@ -915,11 +939,10 @@ fn desktop_candidate_bar_flicker_capture() {
             "scenario {} left visible pixels after hide (hide_residual_px={})",
             r.name, r.hide_residual_pixels
         );
-        assert!(
-            r.distinct_refs >= 2,
-            "scenario {} references were not visually distinct (distinct_refs={})",
-            r.name,
-            r.distinct_refs
+        assert_eq!(
+            r.distinct_refs, r.expected_distinct_refs,
+            "scenario {} references were not all distinct (distinct_refs={}, expected={})",
+            r.name, r.distinct_refs, r.expected_distinct_refs
         );
     }
     assert_eq!(
