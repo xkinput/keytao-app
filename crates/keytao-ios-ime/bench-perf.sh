@@ -282,40 +282,133 @@ cp "$SOURCES/Resources/default-theme-light.json" \
    "$SOURCES/Resources/keytao-logo.png" \
    "$BUILD_DIR/"
 
+REAL_RESOLVE=0
+PASS_ARGS=()
+for arg in "$@"; do
+    if [ "$arg" = "--real-resolve" ]; then
+        REAL_RESOLVE=1
+    else
+        PASS_ARGS+=("$arg")
+    fi
+done
+set -- "${PASS_ARGS[@]+"${PASS_ARGS[@]}"}"
+
+REAL_RESOLVE_DYLIB=""
+if [ "$REAL_RESOLVE" -eq 1 ]; then
+    RR_CRATE="$BUILD_DIR/real-resolve"
+    mkdir -p "$RR_CRATE/src"
+    cat > "$RR_CRATE/Cargo.toml" <<EOF
+[package]
+name = "keytao-real-resolve"
+version = "0.1.0"
+edition = "2021"
+[lib]
+crate-type = ["cdylib"]
+[dependencies]
+keytao-theme = { path = "$IOS_IME_DIR/../keytao-theme" }
+[workspace]
+EOF
+    cat > "$RR_CRATE/src/lib.rs" <<'EOF'
+use std::ffi::{CStr, CString};
+use std::os::raw::c_char;
+use std::path::PathBuf;
+use keytao_theme::{
+    resolve_keyboard_from_paths, resolve_theme_from_paths, resolve_theme_from_paths_with_system_scheme,
+    resolved_keyboard_json, resolved_theme_json, EffectiveColorScheme,
+};
+
+fn opt_path(p: *const c_char) -> Option<PathBuf> {
+    if p.is_null() { return None; }
+    let s = unsafe { CStr::from_ptr(p) }.to_str().ok()?.trim();
+    if s.is_empty() { None } else { Some(PathBuf::from(s)) }
+}
+
+#[no_mangle]
+pub extern "C" fn kt_real_resolve_theme_json_with_system_scheme(
+    default_path: *const c_char,
+    user_path: *const c_char,
+    scheme: *const c_char,
+) -> *mut c_char {
+    let dp = opt_path(default_path);
+    let up = opt_path(user_path);
+    let eff = if scheme.is_null() { None } else {
+        match unsafe { CStr::from_ptr(scheme) }.to_str().ok() {
+            Some("dark") => Some(EffectiveColorScheme::Dark),
+            Some("light") => Some(EffectiveColorScheme::Light),
+            _ => None,
+        }
+    };
+    let theme = match eff {
+        Some(s) => resolve_theme_from_paths_with_system_scheme(dp.as_deref(), up.as_deref(), s),
+        None => resolve_theme_from_paths(dp.as_deref(), up.as_deref()),
+    };
+    resolved_theme_json(&theme).ok().and_then(|j| CString::new(j).ok()).map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+#[no_mangle]
+pub extern "C" fn kt_real_resolve_keyboard_json(
+    default_path: *const c_char,
+    user_path: *const c_char,
+) -> *mut c_char {
+    let dp = opt_path(default_path);
+    let up = opt_path(user_path);
+    let Ok(kb) = resolve_keyboard_from_paths(dp.as_deref(), up.as_deref()) else {
+        return std::ptr::null_mut();
+    };
+    resolved_keyboard_json(&kb).ok().and_then(|j| CString::new(j).ok()).map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+#[no_mangle]
+pub extern "C" fn kt_real_free_string(p: *mut c_char) {
+    if !p.is_null() { unsafe { drop(CString::from_raw(p)); } }
+}
+EOF
+    cargo build --release --quiet --manifest-path "$RR_CRATE/Cargo.toml"
+    REAL_RESOLVE_DYLIB="$RR_CRATE/target/release/libkeytao_real_resolve.dylib"
+fi
+
 if [ "${1:-}" = "--bench-and-save-golden" ]; then
     KEYTAO_IOS_USER_DATA_DIR="$BUILD_DIR/user-data" \
     KEYTAO_IO_FILTER_PREFIX="$BUILD_DIR" \
+    KEYTAO_REAL_RESOLVE_DYLIB="$REAL_RESOLVE_DYLIB" \
     DYLD_INSERT_LIBRARIES="$BUILD_DIR/libio_interpose.dylib" \
         "$BUILD_DIR/perf-tests" "$FIXTURES_DIR"
     KEYTAO_IOS_USER_DATA_DIR="$BUILD_DIR/user-data" \
+    KEYTAO_REAL_RESOLVE_DYLIB="$REAL_RESOLVE_DYLIB" \
         "$BUILD_DIR/perf-tests" "$FIXTURES_DIR" --memory-only
     KEYTAO_IOS_USER_DATA_DIR="$BUILD_DIR/user-data" \
         "$BUILD_DIR/perf-tests" "$FIXTURES_DIR" --save-golden "$2"
 elif [ "${1:-}" = "--bench-and-verify-pixels" ]; then
     KEYTAO_IOS_USER_DATA_DIR="$BUILD_DIR/user-data" \
     KEYTAO_IO_FILTER_PREFIX="$BUILD_DIR" \
+    KEYTAO_REAL_RESOLVE_DYLIB="$REAL_RESOLVE_DYLIB" \
     DYLD_INSERT_LIBRARIES="$BUILD_DIR/libio_interpose.dylib" \
         "$BUILD_DIR/perf-tests" "$FIXTURES_DIR"
     KEYTAO_IOS_USER_DATA_DIR="$BUILD_DIR/user-data" \
+    KEYTAO_REAL_RESOLVE_DYLIB="$REAL_RESOLVE_DYLIB" \
         "$BUILD_DIR/perf-tests" "$FIXTURES_DIR" --memory-only
     KEYTAO_IOS_USER_DATA_DIR="$BUILD_DIR/user-data" \
         "$BUILD_DIR/perf-tests" "$FIXTURES_DIR" --verify-pixels
 elif [ "${1:-}" = "--bench-and-verify-golden" ]; then
     KEYTAO_IOS_USER_DATA_DIR="$BUILD_DIR/user-data" \
     KEYTAO_IO_FILTER_PREFIX="$BUILD_DIR" \
+    KEYTAO_REAL_RESOLVE_DYLIB="$REAL_RESOLVE_DYLIB" \
     DYLD_INSERT_LIBRARIES="$BUILD_DIR/libio_interpose.dylib" \
         "$BUILD_DIR/perf-tests" "$FIXTURES_DIR"
     KEYTAO_IOS_USER_DATA_DIR="$BUILD_DIR/user-data" \
+    KEYTAO_REAL_RESOLVE_DYLIB="$REAL_RESOLVE_DYLIB" \
         "$BUILD_DIR/perf-tests" "$FIXTURES_DIR" --memory-only
     KEYTAO_IOS_USER_DATA_DIR="$BUILD_DIR/user-data" \
         "$BUILD_DIR/perf-tests" "$FIXTURES_DIR" --verify-golden "$2"
 else
     KEYTAO_IOS_USER_DATA_DIR="$BUILD_DIR/user-data" \
     KEYTAO_IO_FILTER_PREFIX="$BUILD_DIR" \
+    KEYTAO_REAL_RESOLVE_DYLIB="$REAL_RESOLVE_DYLIB" \
     DYLD_INSERT_LIBRARIES="$BUILD_DIR/libio_interpose.dylib" \
         "$BUILD_DIR/perf-tests" "$FIXTURES_DIR" "$@"
     if [ "$#" -eq 0 ]; then
         KEYTAO_IOS_USER_DATA_DIR="$BUILD_DIR/user-data" \
+        KEYTAO_REAL_RESOLVE_DYLIB="$REAL_RESOLVE_DYLIB" \
             "$BUILD_DIR/perf-tests" "$FIXTURES_DIR" --memory-only
     fi
 fi

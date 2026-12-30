@@ -401,6 +401,8 @@ expect(!openIoSummary.contains("history.json"), "1st open must not synchronously
 RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
 
 // MARK: - 2. Second Opening (Fresh VC in Same Process) Budgets
+// No process cache: a fresh VC resolves theme and keyboard cleanly through the core
+// (1 header decode, 0 unopened lazy layers decoded) so App edits are never stale.
 
 KeyTaoDecodeCounters.reset()
 BudgetStubRuntime.shared.resetCounters()
@@ -421,11 +423,11 @@ do {
 }
 kt_io_set_enabled(false)
 
-expect(kt_io_open_count() == 0, "2nd open (fresh VC) file opens == 0 (got \(kt_io_open_count()))")
-expect(BudgetStubRuntime.shared.resolveThemeCalls == 0, "2nd open theme FFI calls == 0 (got \(BudgetStubRuntime.shared.resolveThemeCalls))")
-expect(BudgetStubRuntime.shared.resolveKeyboardCalls == 0, "2nd open keyboard FFI calls == 0 (got \(BudgetStubRuntime.shared.resolveKeyboardCalls))")
-expect(KeyTaoDecodeCounters.keyboardHeaderDecodes == 0, "2nd open keyboard header decodes == 0 (got \(KeyTaoDecodeCounters.keyboardHeaderDecodes))")
-expect(KeyTaoDecodeCounters.themeDecodes == 0, "2nd open theme decodes == 0 (got \(KeyTaoDecodeCounters.themeDecodes))")
+expect(BudgetStubRuntime.shared.resolveThemeCalls == 1, "2nd open (fresh VC) theme FFI calls == 1 (got \(BudgetStubRuntime.shared.resolveThemeCalls))")
+expect(BudgetStubRuntime.shared.resolveKeyboardCalls == 1, "2nd open (fresh VC) keyboard FFI calls == 1 (got \(BudgetStubRuntime.shared.resolveKeyboardCalls))")
+expect(KeyTaoDecodeCounters.keyboardHeaderDecodes == 1, "2nd open (fresh VC) keyboard header decodes == 1 (got \(KeyTaoDecodeCounters.keyboardHeaderDecodes))")
+expect(KeyTaoDecodeCounters.lazyLayerDecodes == 0, "2nd open (fresh VC) unopened lazy layers decoded == 0 (got \(KeyTaoDecodeCounters.lazyLayerDecodes))")
+expect(KeyTaoDecodeCounters.themeDecodes == 1, "2nd open (fresh VC) theme decodes == 1 (got \(KeyTaoDecodeCounters.themeDecodes))")
 
 // MARK: - 3. Per-Key Budgets (Touch Down & Touch Up -> Candidates)
 
@@ -532,6 +534,9 @@ kbView.touchUpForTesting(id: scrollId, at: CGPoint(x: screenWidth * 0.5, y: star
 
 // MARK: - 5. Memory Warning Cache Reclamation Budget
 
+// Return to letters before firing memory warning so emoji is an inactive cached layer.
+kbView.dispatchKeyCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: "letters"))
+kbView.layoutIfNeeded()
 let cachedBeforeWarn = kbView.cachedDrawObjectCountForTesting
 expect(cachedBeforeWarn > 0, "Warm draw caches populated before memory warning (got \(cachedBeforeWarn))")
 kbView.delegate = vc
@@ -539,10 +544,9 @@ vc.didReceiveMemoryWarning()
 let cachedAfterWarn = kbView.cachedDrawObjectCountForTesting
 expect(cachedAfterWarn == 0, "didReceiveMemoryWarning clears all draw caches (got \(cachedAfterWarn))")
 
-// Re-accessing emoji after warning must lazily re-decode (proving lazy layer storage was freed)
+// Re-accessing emoji after warning must lazily re-decode (proving inactive lazy layer storage was freed)
 let lazyBeforeReopen = KeyTaoDecodeCounters.lazyLayerDecodes
 kbView.delegate = browseDelegate
-kbView.dispatchKeyCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: "letters"))
 kbView.dispatchKeyCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardMode, value: "symbols_emoji_face"))
 let lazyAfterReopen = KeyTaoDecodeCounters.lazyLayerDecodes
 expect(lazyAfterReopen > lazyBeforeReopen, "didReceiveMemoryWarning released decoded lazy layers (re-decode delta=\(lazyAfterReopen - lazyBeforeReopen))")

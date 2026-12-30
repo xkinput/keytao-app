@@ -8,6 +8,15 @@ trap 'rm -rf "$BUILD_DIR"' EXIT
 
 # Dump all built-in keyboards (and all their variants) + built-in themes from keytao-theme
 # so differential tests cover every real layout & theme in the repo.
+# Optional --fixtures <dir> reuses a pre-dumped fixture directory for fast iteration.
+FIXTURES_DIR=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --fixtures) FIXTURES_DIR="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+if [ -z "$FIXTURES_DIR" ]; then
 FIXTURES_DIR="$BUILD_DIR/fixtures"
 mkdir -p "$FIXTURES_DIR/themes" "$FIXTURES_DIR/keyboards"
 
@@ -96,6 +105,7 @@ fn main() {
 EOF
 
 cargo run --quiet --manifest-path "$DUMPER/Cargo.toml" -- "$FIXTURES_DIR"
+fi
 
 python3 - "$IOS_IME_DIR/../keytao-core-ffi/include/keytao_core.h" "$BUILD_DIR/stubs.c" <<'PY'
 import re, sys

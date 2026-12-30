@@ -643,7 +643,7 @@ do {
     flushPartialInvalidations(kbView: kbView, store: store)
     let diff = compareRGBA(store.rgbaBytes(), renderReference(kbView))
     expect(
-        diff.maxChannelDelta <= 4,
+        diff.maxChannelDelta <= 2,
         "F1.1 state.cursor move in preedit must redraw caret (diffPx=\(diff.diffPixels), maxDelta=\(diff.maxChannelDelta))"
     )
 }
@@ -674,7 +674,7 @@ do {
     flushPartialInvalidations(kbView: kbView, store: store)
     let diff = compareRGBA(store.rgbaBytes(), renderReference(kbView))
     expect(
-        diff.maxChannelDelta <= 4,
+        diff.maxChannelDelta <= 2,
         "F1.2 Undo key on row 2 must brighten when hasComposition flips true without voice (diffPx=\(diff.diffPixels), maxDelta=\(diff.maxChannelDelta))"
     )
 }
@@ -697,10 +697,10 @@ do {
     resetInvalidations(kbView)
     kbView.scrollInlineCandidatesForTesting(to: 140)
     flushPartialInvalidations(kbView: kbView, store: store)
-    let diff = compareRGBA(store.rgbaBytes(), renderReference(kbView))
+    let diff = compareRGBA(store.rgbaBytes(), renderReference(kbView), widthPx: store.widthPx)
     expect(
-        diff.maxChannelDelta <= 4,
-        "F1.3 inline candidate scroll must clear selected chip shadow below candidateBarHeightDp (diffPx=\(diff.diffPixels), maxDelta=\(diff.maxChannelDelta))"
+        diff.maxChannelDelta <= 2,
+        "F1.3 inline candidate scroll must clear selected chip shadow below candidateBarHeightDp (diffPx=\(diff.diffPixels), maxDelta=\(diff.maxChannelDelta), \(diff.worstInfo))"
     )
 }
 
@@ -738,6 +738,7 @@ do {
     var aRows = asciiOnlyCfg.rows
     aRows[0][0] = KeyTaoKeySpec(label: "q", value: "q", action: .input("q"), asciiAction: .edit("undo"))
     asciiOnlyCfg.rows = aRows
+    asciiOnlyCfg.asciiRows = aRows
     let delegate2 = ReviewDelegate()
     delegate2.canUndo = false
     let (c2, kb2, _) = makeView(config: asciiOnlyCfg, theme: blankTheme, delegate: delegate2)
@@ -941,7 +942,7 @@ do {
         let diff: PixelDiff = autoreleasepool {
             compareRGBA(store.rgbaBytes(), renderReference(kbView), widthPx: store.widthPx)
         }
-        if diff.maxChannelDelta > 4 {
+        if diff.maxChannelDelta > 2 {
             failedSteps += 1
             failureReasons[actionName, default: 0] += 1
             let line = "step=\(step) op=\(actionName) theme=\(activeThemeName) canUndo=\(delegate.canUndo) diffPx=\(diff.diffPixels) maxDelta=\(diff.maxChannelDelta) \(diff.worstInfo)"
@@ -963,7 +964,7 @@ do {
         let top = failureReasons.sorted { $0.value > $1.value }.prefix(10).map { "\($0.key)=\($0.value)" }.joined(separator: ", ")
         print("  F1.6 failure breakdown: \(top)")
     }
-    expect(failedSteps == 0, "F1.6 1200-step partial-redraw pixel fuzz (seed=0x\(String(seed, radix: 16))) must have 0 steps >4/channel (failed=\(failedSteps))")
+    expect(failedSteps == 0, "F1.6 1200-step partial-redraw pixel fuzz (seed=0x\(String(seed, radix: 16))) must have 0 steps >2/channel (failed=\(failedSteps))")
 }
 
 // ============================================================================
@@ -997,7 +998,7 @@ do {
     store.renderFull(kbView)
     let diff = compareRGBA(store.rgbaBytes(), renderReference(kbView))
     expect(
-        diff.maxChannelDelta <= 4,
+        diff.maxChannelDelta <= 2,
         "F2.1 browseCellImageCache must not clip wide glyphs >38pt in emoji layer (diffPx=\(diff.diffPixels), maxDelta=\(diff.maxChannelDelta))"
     )
 }
@@ -1022,35 +1023,30 @@ do {
     store.renderFull(kbView)
     let diff = compareRGBA(store.rgbaBytes(), renderReference(kbView))
     expect(
-        diff.maxChannelDelta <= 4,
+        diff.maxChannelDelta <= 2,
         "F2.2 keySurfaceCache on alpha=0.38 unsupported edit key must match uncached draw (diffPx=\(diff.diffPixels), maxDelta=\(diff.maxChannelDelta), \(diff.worstInfo))"
     )
 }
 
-// F2.3: KeyTaoIOSTextMetrics.lineCache collides on Display P3 wide-gamut colors & ignores font weight/traits when fontName matches
+// F2.3: KeyTaoIOSTextMetrics lineCache must preserve color space (sRGB vs P3), font descriptors, and clear on theme change
 do {
     KeyTaoIOSTextMetrics.clearCaches()
-    let srgbRed = UIColor(red: 1.0, green: 0.0, blue: 0.0, alpha: 1.0)
-    let p3Red = UIColor(displayP3Red: 1.0, green: 0.0, blue: 0.0, alpha: 1.0)
-    let font = UIFont.systemFont(ofSize: 20, weight: .regular)
-    let rect = CGRect(x: 0, y: 0, width: 80, height: 40)
-
-    UIGraphicsBeginImageContextWithOptions(rect.size, false, 1)
-    let beforeCount = KeyTaoIOSTextMetrics.uncachedLineCreateCount
-    _ = KeyTaoIOSTextMetrics.drawText("测试", in: rect, color: srgbRed, font: font, alignment: .center)
-    let midCount = KeyTaoIOSTextMetrics.uncachedLineCreateCount
-    _ = KeyTaoIOSTextMetrics.drawText("测试", in: rect, color: p3Red, font: font, alignment: .center)
-    let afterCount = KeyTaoIOSTextMetrics.uncachedLineCreateCount
-    UIGraphicsEndImageContext()
-    expect(
-        midCount == beforeCount + 1 && afterCount == midCount + 1,
-        "F2.3a KeyTaoIOSTextMetrics.lineCache must distinguish Display P3 from sRGB colors (before=\(beforeCount), mid=\(midCount), after=\(afterCount))"
-    )
-
-    // Check whether systemFont weights share fontName on Catalyst
     let fReg = UIFont.systemFont(ofSize: 18, weight: .regular)
     let fBold = UIFont.systemFont(ofSize: 18, weight: .bold)
     print("  F2.3 info: systemFont regular='\(fReg.fontName)' bold='\(fBold.fontName)'")
+    let srgbRed = UIColor(red: 1.0, green: 0.0, blue: 0.0, alpha: 1.0)
+    let p3Red = UIColor(displayP3Red: 1.0, green: 0.0, blue: 0.0, alpha: 1.0)
+    let box = CGRect(x: 0, y: 0, width: 120, height: 32)
+    UIGraphicsBeginImageContextWithOptions(box.size, false, 3.0)
+    let beforeP3 = KeyTaoIOSTextMetrics.uncachedLineCreateCount
+    _ = KeyTaoIOSTextMetrics.drawText("测", in: box, color: srgbRed, font: fReg, alignment: .center)
+    _ = KeyTaoIOSTextMetrics.drawText("测", in: box, color: p3Red, font: fReg, alignment: .center)
+    let afterP3 = KeyTaoIOSTextMetrics.uncachedLineCreateCount
+    UIGraphicsEndImageContext()
+    expect(
+        afterP3 - beforeP3 == 2,
+        "F2.3a lineCache must not collide Display P3 and sRGB colors (misses=\(afterP3 - beforeP3))"
+    )
     // Two fonts with identical fontName can still differ if a variable font or symbolic trait/descriptor differs
     let desc1 = fReg.fontDescriptor
     let desc2 = desc1.addingAttributes([.featureSettings: [[UIFontDescriptor.FeatureKey.type: kNumberSpacingType, .selector: kMonospacedNumbersSelector]]])
@@ -1065,7 +1061,17 @@ do {
         if abs(realW2 - w1) > 0.5 {
             expect(
                 abs(w2 - realW2) < 0.1,
-                "F2.3b widthCache must not collide fonts with same fontName but different descriptors (cached=\(w2), real=\(realW2))"
+                "F2.3b measureWidth must not collide fonts with same fontName but different descriptors (got=\(w2), real=\(realW2))"
+            )
+            UIGraphicsBeginImageContextWithOptions(box.size, false, 3.0)
+            let beforeDesc = KeyTaoIOSTextMetrics.uncachedLineCreateCount
+            _ = KeyTaoIOSTextMetrics.drawText("11111", in: box, color: srgbRed, font: fProp, alignment: .center)
+            _ = KeyTaoIOSTextMetrics.drawText("11111", in: box, color: srgbRed, font: fMono, alignment: .center)
+            let afterDesc = KeyTaoIOSTextMetrics.uncachedLineCreateCount
+            UIGraphicsEndImageContext()
+            expect(
+                afterDesc - beforeDesc == 2,
+                "F2.3c lineCache must not collide fonts with same fontName but different descriptors (misses=\(afterDesc - beforeDesc))"
             )
         }
     }
@@ -1089,7 +1095,7 @@ do {
     try? fm.createDirectory(at: testRoot.appendingPathComponent("keyboards"), withIntermediateDirectories: true)
     try? fm.createDirectory(at: testRoot.appendingPathComponent("themes"), withIntermediateDirectories: true)
     let kbYaml = testRoot.appendingPathComponent("keyboard.yaml")
-    let cfgJson = testRoot.appendingPathComponent("config.json")
+    let cfgJson = testRoot.appendingPathComponent("ios_ime.json")
     let themeYaml = testRoot.appendingPathComponent("theme.yaml")
 
     // Write initial files (exact same byte length!)
@@ -1111,7 +1117,6 @@ do {
         return qwertyJson.replacingOccurrences(of: "\"keytao.qwerty26\"", with: "\"user.kb_aaa\"")
     }
 
-    KeyTaoIOSEngine.releaseProcessCaches()
     let eng1 = KeyTaoIOSEngine(userRoot: testRoot)
     let c1 = eng1.loadConfig()
     expect(c1.id == "user.kb_aaa" && c1.keyHintVisible == true, "F3.1 setup initial load (id=\(c1.id), hint=\(c1.keyHintVisible))")
@@ -1141,7 +1146,6 @@ do {
         let marker = (try? String(contentsOf: libFile, encoding: .utf8)) ?? "v1"
         return qwertyJson.replacingOccurrences(of: "\"keytao.qwerty26\"", with: "\"user.kb_\(marker)\"")
     }
-    KeyTaoIOSEngine.releaseProcessCaches()
     let eng3 = KeyTaoIOSEngine(userRoot: testRoot)
     let c3 = eng3.loadConfig()
     expect(c3.id == "user.kb_v1", "F3.3 setup initial library load (id=\(c3.id))")
@@ -1165,7 +1169,6 @@ do {
         let marker = (try? String(contentsOf: themeLibFile, encoding: .utf8)) ?? "light"
         return marker == "edited" ? themeJsonB : themeJsonA
     }
-    KeyTaoIOSEngine.releaseProcessCaches()
     let engT1 = KeyTaoIOSEngine(userRoot: testRoot)
     let (t1, _) = engT1.resolveTheme(systemColorScheme: .light)
     try! "edited".write(to: themeLibFile, atomically: true, encoding: .utf8)
@@ -1190,7 +1193,6 @@ do {
             with: "\"problem\":{\"code\":\"missing_keyboard\",\"message\":\"not found\"},\"id\":"
         )
     }
-    KeyTaoIOSEngine.releaseProcessCaches()
     let engD1 = KeyTaoIOSEngine(userRoot: testRoot)
     let cd1 = engD1.loadConfig()
     expect(cd1.id == "keytao.qwerty26", "F3.4 setup fallback load (id=\(cd1.id))")
@@ -1390,12 +1392,12 @@ do {
     let after = store.rgbaBytes()
     let diff = compareRGBA(before, after)
     expect(
-        diff.maxChannelDelta <= 4,
+        diff.maxChannelDelta <= 2,
         "F6.1 releaseCaches(redraw: true) must preserve keyGradients when backgroundGradient is nil (diffPx=\(diff.diffPixels), maxDelta=\(diff.maxChannelDelta))"
     )
 }
 
-// F6.2: didReceiveMemoryWarning while expanded candidate list is open wipes expandedCandidates without rebuilding rects/accessibility
+// F6.2: didReceiveMemoryWarning while expanded candidate list is open keeps shown items, rects, accessibility, and pixels consistent
 do {
     let delegate = ReviewDelegate()
     let (container, kbView, store) = makeView(config: baseConfig, theme: blankTheme, delegate: delegate)
@@ -1407,16 +1409,35 @@ do {
     kbView.layoutIfNeeded()
     let elsBefore = (kbView.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }.count
     store.renderFull(kbView)
+    let before = store.rgbaBytes()
 
     resetInvalidations(kbView)
     kbView.releaseCaches(redraw: true)
     flushPartialInvalidations(kbView: kbView, store: store)
     let elsAfter = (kbView.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }.count
-    // After releaseCaches wipes expandedCandidates (36 items -> only page 1's 6 items),
-    // expandedCandidateRects and accessibilityElements MUST be rebuilt to match!
+    let diff = compareRGBA(store.rgbaBytes(), renderReference(kbView))
+    let beforeDiff = compareRGBA(before, store.rgbaBytes())
     expect(
-        elsBefore > 0 && elsAfter != elsBefore,
-        "F6.2 releaseCaches(redraw: true) while expanded panel open must rebuild expandedCandidateRects & accessibilityElements (elsBefore=\(elsBefore), elsAfter=\(elsAfter))"
+        elsBefore > 0 && elsAfter == elsBefore && diff.maxChannelDelta <= 2 && beforeDiff.maxChannelDelta <= 2,
+        "F6.2 releaseCaches(redraw: true) while expanded panel open must keep shown expanded candidates, touch areas & accessibility (elsBefore=\(elsBefore), elsAfter=\(elsAfter), maxDelta=\(diff.maxChannelDelta))"
+    )
+}
+
+// F6.4: didReceiveMemoryWarning during voice input preserves voice UI
+do {
+    let delegate = ReviewDelegate()
+    let (container, kbView, store) = makeView(config: baseConfig, theme: blankTheme, delegate: delegate)
+    _ = container
+    kbView.setVoiceDisplayForTesting(phase: .listening, levels: [0.3, 0.7, 0.5])
+    kbView.layoutIfNeeded()
+    store.renderFull(kbView)
+    resetInvalidations(kbView)
+    kbView.releaseCaches(redraw: true)
+    flushPartialInvalidations(kbView: kbView, store: store)
+    let diff = compareRGBA(store.rgbaBytes(), renderReference(kbView))
+    expect(
+        !kbView.voiceBarWaveView.isHidden && diff.maxChannelDelta <= 2,
+        "F6.4 releaseCaches(redraw: true) during voice input must preserve voice UI (hidden=\(kbView.voiceBarWaveView.isHidden), maxDelta=\(diff.maxChannelDelta))"
     )
 }
 
@@ -1491,10 +1512,9 @@ do {
     let cfgWithSound = """
     {"keySoundEnabled":true,"keySoundProfile":"mechanical_blue","keySoundVolume":80}
     """
-    try! cfgWithSound.write(to: userDataDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+    try! cfgWithSound.write(to: userDataDir.appendingPathComponent("ios_ime.json"), atomically: true, encoding: .utf8)
     ReviewStubRuntime.shared.resolveThemeHandler = { _, _ in themes[0].json }
     ReviewStubRuntime.shared.resolveKeyboardHandler = { _ in qwertyJson }
-    KeyTaoIOSEngine.releaseProcessCaches()
     let vc = ReviewController()
     vc.loadViewIfNeeded()
     let kv = vc.keyboardViewForTesting()!

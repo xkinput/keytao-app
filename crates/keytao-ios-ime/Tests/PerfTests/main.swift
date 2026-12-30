@@ -50,9 +50,47 @@ final class PerfStubRuntime {
     }
 }
 
+private final class RealResolveBridge {
+    typealias ThemeFn = @convention(c) (UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+    typealias KeyboardFn = @convention(c) (UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+    typealias FreeFn = @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
+
+    static let shared: RealResolveBridge? = {
+        guard let path = ProcessInfo.processInfo.environment["KEYTAO_REAL_RESOLVE_DYLIB"],
+              !path.isEmpty,
+              let handle = dlopen(path, RTLD_NOW),
+              let tSym = dlsym(handle, "kt_real_resolve_theme_json_with_system_scheme"),
+              let kSym = dlsym(handle, "kt_real_resolve_keyboard_json"),
+              let fSym = dlsym(handle, "kt_real_free_string") else {
+            return nil
+        }
+        return RealResolveBridge(
+            resolveTheme: unsafeBitCast(tSym, to: ThemeFn.self),
+            resolveKeyboard: unsafeBitCast(kSym, to: KeyboardFn.self),
+            freeString: unsafeBitCast(fSym, to: FreeFn.self)
+        )
+    }()
+
+    let resolveTheme: ThemeFn
+    let resolveKeyboard: KeyboardFn
+    let freeString: FreeFn
+
+    init(resolveTheme: @escaping ThemeFn, resolveKeyboard: @escaping KeyboardFn, freeString: @escaping FreeFn) {
+        self.resolveTheme = resolveTheme
+        self.resolveKeyboard = resolveKeyboard
+        self.freeString = freeString
+    }
+}
+
 @_cdecl("keytao_resolve_theme_json_with_system_scheme")
-func perf_resolve_theme(_: UnsafePointer<CChar>?, _: UnsafePointer<CChar>?, _ scheme: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+func perf_resolve_theme(_ defaultPath: UnsafePointer<CChar>?, _ userPath: UnsafePointer<CChar>?, _ scheme: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
     PerfStubRuntime.shared.resolveThemeCalls += 1
+    if let real = RealResolveBridge.shared {
+        guard let raw = real.resolveTheme(defaultPath, userPath, scheme) else { return nil }
+        let copy = strdup(raw)
+        real.freeString(raw)
+        return copy
+    }
     let key = scheme.map { String(cString: $0) } ?? "light"
     if let json = PerfStubRuntime.shared.themeJsonByScheme[key] ?? PerfStubRuntime.shared.themeJsonByScheme["light"] {
         return strdup(json)
@@ -61,8 +99,14 @@ func perf_resolve_theme(_: UnsafePointer<CChar>?, _: UnsafePointer<CChar>?, _ sc
 }
 
 @_cdecl("keytao_resolve_keyboard_json")
-func perf_resolve_keyboard(_: UnsafePointer<CChar>?, _: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+func perf_resolve_keyboard(_ defaultPath: UnsafePointer<CChar>?, _ userPath: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
     PerfStubRuntime.shared.resolveKeyboardCalls += 1
+    if let real = RealResolveBridge.shared {
+        guard let raw = real.resolveKeyboard(defaultPath, userPath) else { return nil }
+        let copy = strdup(raw)
+        real.freeString(raw)
+        return copy
+    }
     let json = PerfStubRuntime.shared.keyboardJson
     return json.isEmpty ? nil : strdup(json)
 }
