@@ -315,6 +315,10 @@ impl RuntimeDirs {
         }
     }
 
+    pub fn build_dir(user_dir: &Path) -> Result<PathBuf, String> {
+        runtime_build_dir(user_dir)
+    }
+
     #[cfg(any(
         target_os = "linux",
         target_os = "windows",

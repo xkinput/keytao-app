@@ -1735,7 +1735,11 @@ fn verify_explicit_patches(
         };
         if read(&format!("{id}.schema.yaml"))?.get("__patch").is_none() { continue; }
         // An explicit root patch disables Rime's automatic schema.custom dependency.
-        let compiled = read(&format!("build/{id}.schema.yaml"))?;
+        let build_dir = RuntimeDirs::build_dir(&runtime)?;
+        let compiled_path = crate::packages::safe_path(&build_dir, &format!("{id}.schema.yaml"))?;
+        let compiled_bytes = fs::read(compiled_path).map_err(|error| error.to_string())?;
+        let compiled =
+            crate::upload_bundle::read_rime_yaml(&compiled_bytes).map_err(|error| error.to_string())?;
         let linked = compiled["__build_info"]["timestamps"].get(format!("{id}.custom")).is_some();
         let grammar = compiled["grammar"]["language"].as_str().unwrap_or_default();
         let wrong_reranker = next.rerankers.get(id).is_some_and(|model| {
