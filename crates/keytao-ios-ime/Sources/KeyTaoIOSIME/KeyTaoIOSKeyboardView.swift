@@ -1000,14 +1000,10 @@ final class KeyTaoIOSKeyboardView: UIView {
         let scale: CGFloat
     }
 
-    private struct CachedShadowBands {
-        let padLeft: CGFloat
-        let padTop: CGFloat
-        let canvasWidth: CGFloat
-        let canvasHeight: CGFloat
-        let full: CGImage
-        // Zero-copy cropped edge bands excluding the empty key interior.
-        let bands: [(image: CGImage, localRect: CGRect)]
+    private struct CachedShadowImage {
+        let image: CGImage
+        let width: CGFloat
+        let height: CGFloat
     }
 
     private struct BackgroundGradientCacheKey: Hashable {
@@ -1066,7 +1062,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         let isEmojiSearching: Bool
     }
 
-    private var shadowImageCache: [ShadowCacheKey: CachedShadowBands] = [:]
+    private var shadowImageCache: [ShadowCacheKey: CachedShadowImage] = [:]
     private static let maxShadowImageCacheEntries = 160
     private var backgroundGradientCacheKey: BackgroundGradientCacheKey?
     private var backgroundGradientImage: CGImage?
@@ -10043,7 +10039,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                     opacity: layer.opacity,
                     scale: scale
                 )
-                let cached: CachedShadowBands?
+                let cached: CachedShadowImage?
                 if let hit = shadowImageCache[key] {
                     cached = hit
                 } else {
@@ -10075,44 +10071,10 @@ final class KeyTaoIOSKeyboardView: UIView {
                         body.fill()
                         ctx.restoreGState()
                     }) {
-                        let cw = CGFloat(img.width) / scale
-                        let ch = CGFloat(img.height) / scale
-                        // Split into 4 non-overlapping zero-copy edge bands around the inner opaque cutout
-                        // so we skip blending the empty interior of the key.
-                        let innerInset = min(radius, min(localRect.width, localRect.height) * 0.45) + 1
-                        let holeMinX = Int(ceil((localRect.minX + innerInset) * scale))
-                        let holeMaxX = Int(floor((localRect.maxX - innerInset) * scale))
-                        let holeMinY = Int(ceil((localRect.minY + innerInset) * scale))
-                        let holeMaxY = Int(floor((localRect.maxY - innerInset) * scale))
-                        var bands: [(CGImage, CGRect)] = []
-                        if holeMaxX > holeMinX + 4 && holeMaxY > holeMinY + 4 {
-                            let iw = img.width
-                            let ih = img.height
-                            let pxRects = [
-                                CGRect(x: 0, y: 0, width: iw, height: holeMinY),
-                                CGRect(x: 0, y: holeMaxY, width: iw, height: ih - holeMaxY),
-                                CGRect(x: 0, y: holeMinY, width: holeMinX, height: holeMaxY - holeMinY),
-                                CGRect(x: holeMaxX, y: holeMinY, width: iw - holeMaxX, height: holeMaxY - holeMinY),
-                            ]
-                            for pr in pxRects where pr.width > 0 && pr.height > 0 {
-                                if let sub = img.cropping(to: pr) {
-                                    let ptRect = CGRect(
-                                        x: pr.minX / scale,
-                                        y: pr.minY / scale,
-                                        width: pr.width / scale,
-                                        height: pr.height / scale
-                                    )
-                                    bands.append((sub, ptRect))
-                                }
-                            }
-                        }
-                        let entry = CachedShadowBands(
-                            padLeft: padLeft,
-                            padTop: padTop,
-                            canvasWidth: cw,
-                            canvasHeight: ch,
-                            full: img,
-                            bands: bands
+                        let entry = CachedShadowImage(
+                            image: img,
+                            width: CGFloat(img.width) / scale,
+                            height: CGFloat(img.height) / scale
                         )
                         if shadowImageCache.count >= Self.maxShadowImageCacheEntries {
                             shadowImageCache.removeAll(keepingCapacity: true)
@@ -10126,25 +10088,13 @@ final class KeyTaoIOSKeyboardView: UIView {
                 if let cached {
                     context.saveGState()
                     context.interpolationQuality = .none
-                    if !cached.bands.isEmpty {
-                        for (subImg, localR) in cached.bands {
-                            let drawRect = CGRect(
-                                x: snappedX + localR.minX,
-                                y: snappedY + localR.minY,
-                                width: localR.width,
-                                height: localR.height
-                            )
-                            Self.drawFlippedCGImage(subImg, in: drawRect, context: context)
-                        }
-                    } else {
-                        let drawRect = CGRect(
-                            x: snappedX,
-                            y: snappedY,
-                            width: cached.canvasWidth,
-                            height: cached.canvasHeight
-                        )
-                        Self.drawFlippedCGImage(cached.full, in: drawRect, context: context)
-                    }
+                    let drawRect = CGRect(
+                        x: snappedX,
+                        y: snappedY,
+                        width: cached.width,
+                        height: cached.height
+                    )
+                    Self.drawFlippedCGImage(cached.image, in: drawRect, context: context)
                     context.restoreGState()
                     continue
                 }
