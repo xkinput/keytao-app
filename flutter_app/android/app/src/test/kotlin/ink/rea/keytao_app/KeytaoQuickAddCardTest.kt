@@ -144,7 +144,7 @@ class KeytaoQuickAddCardTest {
         assertEquals(1504, withBubble.cardBottom)
         assertEquals(1354, withBubble.cardTop)
 
-        // 5. Floating keyboard in middle of screen + narrow screen
+        // 5. Floating keyboard in middle of screen + moved horizontally -> card follows both X and Y
         val floating = resolveQuickAddCardPlacement(
             windowHeight = 2000,
             safeTopInset = 60,
@@ -152,9 +152,80 @@ class KeytaoQuickAddCardTest {
             anchorHeight = 600,
             cardHeight = 140,
             marginPx = 16,
+            windowWidth = 1080,
+            anchorLeftInWindow = 320,
+            anchorWidth = 680,
+            cardWidth = 800,
         )
         assertEquals(884, floating.cardBottom)
         assertEquals(744, floating.cardTop)
+        assertEquals(120, floating.xOffsetFromCenter)
+
+        // Moved further left near edge -> clamped inside window margins
+        val floatingLeft = resolveQuickAddCardPlacement(
+            windowHeight = 2000,
+            safeTopInset = 60,
+            anchorTopInWindow = 1050,
+            anchorHeight = 600,
+            cardHeight = 140,
+            marginPx = 16,
+            windowWidth = 1080,
+            anchorLeftInWindow = 20,
+            anchorWidth = 680,
+            cardWidth = 800,
+        )
+        assertEquals(1034, floatingLeft.cardBottom)
+        assertEquals(-124, floatingLeft.xOffsetFromCenter)
+    }
+
+    @Test
+    fun `hostInputGate blocks all host InputConnection writes while word card is open`() {
+        val hostCalls = mutableListOf<String>()
+        val hostIc = java.lang.reflect.Proxy.newProxyInstance(
+            android.view.inputmethod.InputConnection::class.java.classLoader,
+            arrayOf(android.view.inputmethod.InputConnection::class.java),
+        ) { _, method, args ->
+            hostCalls.add(method.name)
+            when (method.returnType) {
+                Boolean::class.javaPrimitiveType -> true
+                else -> null
+            }
+        } as android.view.inputmethod.InputConnection
+
+        var cardOpen = true
+        var cardText = ""
+        val gate = KeytaoHostInputGate(
+            isSearchActive = { false },
+            onSearchAppend = {},
+            isWordCardActive = { cardOpen },
+            onWordCardAppend = { cardText += it },
+            onWordCardDeleteBefore = { n, orig ->
+                cardText = KeytaoHostInputGate.applyDeleteBeforeToQuery(cardText, n, orig)
+            },
+        )
+
+        assertNull(gate.hostConnection(hostIc))
+        assertFalse(gate.allowsHostKeyEvent())
+        assertTrue(gate.commitText(hostIc, "高铁站"))
+        assertTrue(gate.commitSearchResult(hostIc, "🚄"))
+        assertTrue(gate.applyEngineState(hostIc, 0, null, "好") { it.commitText("LEAK", 1) })
+        assertTrue(gate.applyEngineState(hostIc, 1, "好", "站") { it.commitText("LEAK", 1) })
+        assertFalse(gate.setVoiceComposingText(hostIc, "语音"))
+        assertFalse(gate.commitVoiceText(hostIc, "语音"))
+        assertFalse(gate.commitLineBreak(hostIc))
+        assertFalse(gate.finishComposingText(hostIc))
+        assertFalse(gate.deleteSurroundingText(hostIc, 1, 0))
+        assertFalse(gate.deleteSurroundingTextInCodePoints(hostIc, 1, 0))
+        assertFalse(gate.setSelection(hostIc, 0, 0))
+        assertFalse(gate.performEditorAction(hostIc, 0))
+        assertFalse(gate.performContextMenuAction(hostIc, 0))
+        assertFalse(gate.clearMetaKeyStates(hostIc, 0))
+        assertEquals("高铁站🚄站", cardText)
+        assertTrue("Host InputConnection must receive zero calls while word card is open, got $hostCalls", hostCalls.isEmpty())
+
+        cardOpen = false
+        assertTrue(gate.allowsHostKeyEvent())
+        assertTrue(gate.hostConnection(hostIc) === hostIc)
     }
 
     @Test
@@ -209,5 +280,43 @@ class KeytaoQuickAddCardTest {
         popup.appendText("z")
         popup.submit()
         assertEquals(listOf("高铁站" to "gtz", "高铁站" to "gtz"), submitted)
+    }
+
+    @Test
+    fun `word card owns all input via hostInputGate and closes on lifecycle and modal changes`() {
+        val serviceSource = java.io.File("src/main/kotlin/ink/rea/keytao_app/KeytaoInputMethodService.kt").readText()
+        // 1. Single gate: hostInputGate must know about quickAddPopup
+        val gateDecl = serviceSource.substringAfter("private val hostInputGate = KeytaoHostInputGate(").substringBefore("override fun onCreate(")
+        assertTrue("hostInputGate must gate quickAddPopup", gateDecl.contains("isWordCardActive"))
+
+        // 2. Hardware keys, backspace gesture, chord, rime input, clipboard media must not leak to host
+        val onKeyDownBody = serviceSource.substringAfter("override fun onKeyDown(").substringBefore("override fun onKeyUp(")
+        assertTrue("onKeyDown must handle word card before passKeyDownToHost", onKeyDownBody.substringBefore("passKeyDownToHost").contains("quickAddPopup?.isShowing"))
+        val gestureBody = serviceSource.substringAfter("private fun handleBackspaceGesture(").substringBefore("private fun updateBackspaceSelection(")
+        assertTrue("handleBackspaceGesture must guard quickAddPopup", gestureBody.contains("quickAddPopup?.isShowing"))
+        val allowsChordBody = serviceSource.substringAfter("override fun allowsChordInput()").substringBefore("private fun passKeyDownToHost(")
+        assertTrue("allowsChordInput must exclude quickAddPopup?.isEditingCode", allowsChordBody.contains("quickAddPopup?.isEditingCode"))
+        val rimeInputBody = serviceSource.substringAfter("private fun handleRimeInput(").substringBefore("private val rimeKeySink")
+        assertTrue("handleRimeInput must route code edits to quickAddPopup", rimeInputBody.contains("quickAddPopup?.isEditingCode"))
+        val editActionBody = serviceSource.substringAfter("private fun handleEditAction(").substringBefore("private fun handleCompositionEditAction(")
+        assertTrue("handleEditAction must accept pasteText while quickAddPopup is showing", editActionBody.substringBefore("if (emojiSearchQuery != null)").contains("pasteText"))
+
+        // 3. Opening search, AI panel, or voice closes the card
+        val openAiBody = serviceSource.substringAfter("private fun openAiPanel(").substringBefore("override fun onKeyCommand(")
+        assertTrue("openAiPanel must dismiss quickAddPopup", openAiBody.contains("dismissQuickAddPopup()"))
+        val searchBody = serviceSource.substringAfter("override fun onEmojiSearchRequested(").substringBefore("override fun onUnifiedSearchClearQuery(")
+        assertTrue("onEmojiSearchRequested(true) must dismiss quickAddPopup", searchBody.contains("dismissQuickAddPopup()"))
+        val voiceBody = serviceSource.substringAfter("override fun onVoiceInputRequested(").substringBefore("private fun commitCompositionBeforeDirectInput(")
+        assertTrue("onVoiceInputRequested must dismiss quickAddPopup", voiceBody.contains("dismissQuickAddPopup()"))
+
+        // 4. Lifecycle: onStartInput, onFinishInput, onDestroy, onConfigurationChanged all close the card
+        val onStartInputBody = serviceSource.substringAfter("override fun onStartInput(").substringBefore("private fun editorIdentity(")
+        assertTrue("onStartInput must dismiss quickAddPopup on field change", onStartInputBody.contains("dismissQuickAddPopup()"))
+        val onFinishInputBody = serviceSource.substringAfter("override fun onFinishInput(").substringBefore("override fun onEvaluateFullscreenMode(")
+        assertTrue("onFinishInput must dismiss quickAddPopup", onFinishInputBody.contains("dismissQuickAddPopup()"))
+        val onDestroyBody = serviceSource.substringAfter("override fun onDestroy(").substringBefore("override fun onCreateInputView(")
+        assertTrue("onDestroy must dismiss quickAddPopup", onDestroyBody.contains("dismissQuickAddPopup()"))
+        val onConfigBody = serviceSource.substringAfter("override fun onConfigurationChanged(").substringBefore("private fun markPresentationLoad(")
+        assertTrue("onConfigurationChanged must dismiss quickAddPopup", onConfigBody.contains("dismissQuickAddPopup()"))
     }
 }

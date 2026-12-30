@@ -99,6 +99,7 @@ internal data class QuickAddCardPlacement(
     val cardTop: Int,
     val cardBottom: Int,
     val movedAboveCursorLine: Boolean,
+    val xOffsetFromCenter: Int = 0,
 )
 
 internal fun resolveQuickAddPopupYOffset(
@@ -127,6 +128,10 @@ internal fun resolveQuickAddCardPlacement(
     cursorLineTop: Int? = null,
     cursorLineBottom: Int? = null,
     floatingCodeTop: Int? = null,
+    windowWidth: Int = 0,
+    anchorLeftInWindow: Int = 0,
+    anchorWidth: Int = 0,
+    cardWidth: Int = 0,
 ): QuickAddCardPlacement {
     val safeMargin = marginPx.coerceAtLeast(0)
     val safeCardHeight = cardHeight.coerceAtLeast(1)
@@ -165,11 +170,21 @@ internal fun resolveQuickAddCardPlacement(
         }
     }
     val yOffsetFromBottom = (effectiveWindowHeight - chosenBottom).coerceAtLeast(0)
+    val xOffsetFromCenter = if (windowWidth > 0 && anchorWidth > 0 && cardWidth > 0) {
+        val anchorCenterX = anchorLeftInWindow + anchorWidth / 2
+        val halfCard = cardWidth / 2
+        val minCenter = (halfCard + safeMargin).coerceAtMost(windowWidth / 2)
+        val maxCenter = (windowWidth - halfCard - safeMargin).coerceAtLeast(minCenter)
+        anchorCenterX.coerceIn(minCenter, maxCenter) - windowWidth / 2
+    } else {
+        0
+    }
     return QuickAddCardPlacement(
         yOffsetFromBottom = yOffsetFromBottom,
         cardTop = chosenTop,
         cardBottom = chosenBottom,
         movedAboveCursorLine = moved,
+        xOffsetFromCenter = xOffsetFromCenter,
     )
 }
 
@@ -274,7 +289,12 @@ class KeytaoQuickAddPopup(
         renderState()
         val placement = computePlacement(anchor, content, width, cursorLineTop, cursorLineBottom, floatingCodeTop)
         return runCatching {
-            popup.showAtLocation(anchor, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL, 0, placement.yOffsetFromBottom)
+            popup.showAtLocation(
+                anchor,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+                placement.xOffsetFromCenter,
+                placement.yOffsetFromBottom,
+            )
             announceFocusedField()
             true
         }.getOrElse {
@@ -296,7 +316,7 @@ class KeytaoQuickAddPopup(
         if (!popup.isShowing || anchor.windowToken == null) return
         val placement = computePlacement(anchor, content, cardWidthPx, cursorLineTop, cursorLineBottom, floatingCodeTop)
         runCatching {
-            popup.update(0, placement.yOffsetFromBottom, cardWidthPx, ViewGroup.LayoutParams.WRAP_CONTENT)
+            popup.update(placement.xOffsetFromCenter, placement.yOffsetFromBottom, cardWidthPx, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
     }
 
@@ -317,6 +337,8 @@ class KeytaoQuickAddPopup(
         anchor.getLocationInWindow(anchorLocation)
         val windowHeight = anchor.rootView?.height?.takeIf { it > 0 }
             ?: context.resources.displayMetrics.heightPixels
+        val windowWidth = anchor.rootView?.width?.takeIf { it > 0 }
+            ?: context.resources.displayMetrics.widthPixels
         val safeTop = dp(8f)
         return resolveQuickAddCardPlacement(
             windowHeight = windowHeight,
@@ -328,6 +350,10 @@ class KeytaoQuickAddPopup(
             cursorLineTop = cursorLineTop,
             cursorLineBottom = cursorLineBottom,
             floatingCodeTop = floatingCodeTop,
+            windowWidth = windowWidth,
+            anchorLeftInWindow = anchorLocation[0],
+            anchorWidth = anchor.width,
+            cardWidth = widthPx,
         )
     }
 
@@ -363,6 +389,26 @@ class KeytaoQuickAddPopup(
         when (activeField) {
             Field.WORD -> if (wordText.isNotEmpty()) wordText = dropUnit(wordText)
             Field.CODE -> if (codeText.isNotEmpty()) codeText = dropUnit(codeText)
+        }
+        renderState()
+    }
+
+    fun deleteBefore(deleteCodePoints: Int, replaceOriginal: String?) {
+        if (busy || deleteCodePoints <= 0) return
+        errorText = null
+        when (activeField) {
+            Field.WORD -> wordText = KeytaoHostInputGate.applyDeleteBeforeToQuery(wordText, deleteCodePoints, replaceOriginal)
+            Field.CODE -> codeText = KeytaoHostInputGate.applyDeleteBeforeToQuery(codeText, deleteCodePoints, replaceOriginal)
+        }
+        renderState()
+    }
+
+    fun clearActiveField() {
+        if (busy) return
+        errorText = null
+        when (activeField) {
+            Field.WORD -> wordText = ""
+            Field.CODE -> codeText = ""
         }
         renderState()
     }
