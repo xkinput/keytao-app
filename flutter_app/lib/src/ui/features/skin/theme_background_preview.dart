@@ -31,8 +31,13 @@ FileImage? themeBackgroundImage(String? root, Object? id) {
           _customBackgroundId.hasMatch(id))) {
     return null;
   }
+  final dir = Directory(root).uri;
+  if (themeBackgroundPresets.containsKey(id)) {
+    final jpg = File.fromUri(dir.resolve('theme-backgrounds/$id.jpg'));
+    if (jpg.existsSync()) return FileImage(jpg);
+  }
   return FileImage(
-    File.fromUri(Directory(root).uri.resolve('theme-backgrounds/$id.png')),
+    File.fromUri(dir.resolve('theme-backgrounds/$id.png')),
   );
 }
 

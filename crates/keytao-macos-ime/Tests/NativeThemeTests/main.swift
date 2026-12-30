@@ -379,11 +379,12 @@ if let shotsDir = ProcessInfo.processInfo.environment["KEYTAO_NATIVE_THEME_SHOTS
     let outURL = URL(fileURLWithPath: shotsDir, isDirectory: true)
     try! FileManager.default.createDirectory(at: outURL, withIntermediateDirectories: true)
 
-    // Copy all real bundled background PNGs into temp theme-backgrounds dir.
+    // Copy all real bundled background JPEGs into temp theme-backgrounds dir.
     let bundledBGDir = URL(fileURLWithPath: "\(workspaceDir)/crates/keytao-theme/backgrounds", isDirectory: true)
     for id in newBuiltinIDs {
-        let src = bundledBGDir.appendingPathComponent("\(id).png")
-        let dst = bgDir.appendingPathComponent("\(id).png")
+        let src = bundledBGDir.appendingPathComponent("\(id).jpg")
+        let dst = bgDir.appendingPathComponent("\(id).jpg")
+        try? FileManager.default.removeItem(at: bgDir.appendingPathComponent("\(id).png"))
         try? FileManager.default.removeItem(at: dst)
         try! FileManager.default.copyItem(at: src, to: dst)
     }

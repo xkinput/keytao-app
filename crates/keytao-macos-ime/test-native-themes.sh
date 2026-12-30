@@ -12,7 +12,7 @@ if command -v xcrun >/dev/null 2>&1; then
 fi
 
 VENDOR_DIR="$WORKSPACE_DIR/vendor/librime/macos-universal"
-if [ -f "$VENDOR_DIR/env.sh" ]; then
+if { [ -z "${RIME_INCLUDE_DIR:-}" ] || [ -z "${RIME_LIB_DIR:-}" ]; } && [ -f "$VENDOR_DIR/env.sh" ]; then
     # shellcheck disable=SC1090
     source "$VENDOR_DIR/env.sh"
 fi

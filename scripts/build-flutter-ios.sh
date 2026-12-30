@@ -129,6 +129,8 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 mkdir -p "$WORK_DIR/Payload"
 TEMPLATE_APP="$WORK_DIR/Payload/KeyTao.app"
 ditto "$APP" "$TEMPLATE_APP"
+python3 "$PROJECT_DIR/scripts/prune-unused-flutter-fonts.py" \
+    "$TEMPLATE_APP/Frameworks/App.framework/flutter_assets"
 # Sideloaders read requested App Groups from the binaries' entitlements.
 codesign --sign - --generate-entitlement-der \
     --entitlements "$PROJECT_DIR/flutter_app/ios/KeyTaoKeyboard/KeyTaoKeyboard.entitlements" \

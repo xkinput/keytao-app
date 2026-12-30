@@ -3108,7 +3108,7 @@ mod tests {
             ime_ui_settings_from_paths(path, None, String::new()).unwrap();
             assert_eq!(images.is_dir(), bundled, "{name}");
             assert_eq!(
-                images.join(format!("{id}.png")).is_file(),
+                images.join(format!("{id}.jpg")).is_file(),
                 bundled,
                 "{name}"
             );
