@@ -635,3 +635,6 @@ mod package_files_tests;
 
 #[cfg(test)]
 mod storage_lifecycle_tests;
+
+#[cfg(test)]
+mod review_storage_3_tests;
