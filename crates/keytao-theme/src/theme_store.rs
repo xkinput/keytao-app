@@ -1284,40 +1284,44 @@ pub fn has_adjustments_file(theme_path: &Path) -> bool {
         && fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file())
 }
 
-fn read_adjustments_map(theme_path: &Path) -> BTreeMap<String, ThemeAdjustments> {
+fn read_adjustments_map_for_write(
+    theme_path: &Path,
+) -> Result<BTreeMap<String, ThemeAdjustments>, String> {
     let path = adjustments_path(theme_path);
-    if check_store_path(theme_path, &path).is_err() {
-        return BTreeMap::new();
-    }
+    check_store_path(theme_path, &path)?;
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return BTreeMap::new(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(error) => {
-            eprintln!("Warning: inspect theme adjustments {}: {error}", path.display());
-            return BTreeMap::new();
+            return Err(format!(
+                "Inspect theme adjustments {}: {error}",
+                path.display()
+            ))
         }
     };
     if !metadata.is_file() || metadata.len() >= MAX_ADJUSTMENTS_BYTES as u64 {
-        eprintln!(
-            "Warning: ignoring invalid or oversized theme adjustments {}",
+        return Err(format!(
+            "Invalid or oversized theme adjustments {}",
             path.display()
-        );
-        return BTreeMap::new();
+        ));
     }
     let mut bytes = Vec::new();
-    let read = fs::File::open(&path)
-        .and_then(|file| file.take(MAX_ADJUSTMENTS_BYTES as u64).read_to_end(&mut bytes));
-    if let Err(error) = read {
-        eprintln!("Warning: read theme adjustments {}: {error}", path.display());
-        return BTreeMap::new();
-    }
+    fs::File::open(&path)
+        .and_then(|file| file.take(MAX_ADJUSTMENTS_BYTES as u64).read_to_end(&mut bytes))
+        .map_err(|error| format!("Read theme adjustments {}: {error}", path.display()))?;
     if bytes.len() >= MAX_ADJUSTMENTS_BYTES {
-        eprintln!("Warning: ignoring oversized theme adjustments {}", path.display());
-        return BTreeMap::new();
+        return Err(format!(
+            "Theme adjustments exceed 64 KiB: {}",
+            path.display()
+        ));
     }
-    let Ok(Value::Object(entries)) = serde_json::from_slice::<Value>(&bytes) else {
-        eprintln!("Warning: ignoring malformed theme adjustments {}", path.display());
-        return BTreeMap::new();
+    let Value::Object(entries) = serde_json::from_slice::<Value>(&bytes)
+        .map_err(|error| format!("Parse theme adjustments {}: {error}", path.display()))?
+    else {
+        return Err(format!(
+            "Theme adjustments root must be a JSON object: {}",
+            path.display()
+        ));
     };
     let mut out = BTreeMap::new();
     for (key, val) in entries {
@@ -1329,7 +1333,14 @@ fn read_adjustments_map(theme_path: &Path) -> BTreeMap<String, ThemeAdjustments>
             out.insert(key, record);
         }
     }
-    out
+    Ok(out)
+}
+
+fn read_adjustments_map(theme_path: &Path) -> BTreeMap<String, ThemeAdjustments> {
+    read_adjustments_map_for_write(theme_path).unwrap_or_else(|error| {
+        eprintln!("Warning: {error}");
+        BTreeMap::new()
+    })
 }
 
 fn read_adjustments_for(theme_path: &Path, key: &str) -> ThemeAdjustments {
@@ -1376,7 +1387,7 @@ fn write_adjustments_for(
     key: &str,
     record: &ThemeAdjustments,
 ) -> Result<(), String> {
-    let mut map = read_adjustments_map(theme_path);
+    let mut map = read_adjustments_map_for_write(theme_path)?;
     let current = map.get(key).cloned().unwrap_or_default();
     if &current == record {
         return Ok(());
@@ -1390,7 +1401,7 @@ fn write_adjustments_for(
 }
 
 fn remove_adjustments_for(theme_path: &Path, key: &str) -> Result<(), String> {
-    let mut map = read_adjustments_map(theme_path);
+    let mut map = read_adjustments_map_for_write(theme_path)?;
     if map.remove(key).is_none() {
         return Ok(());
     }
@@ -8560,5 +8571,27 @@ pub(crate) mod tests {
             serde_json::to_string(&sheet_rows).unwrap(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn corrupt_theme_adjustments_write_errors_without_wiping_file() {
+        let dir = TempDir::new();
+        let path = dir.0.join("theme.yaml");
+        let adj_path = adjustments_path(&path);
+        fs::create_dir_all(adj_path.parent().unwrap()).unwrap();
+        let corrupt = r#"{"my.keep": {"fontSize": 20"#;
+        fs::write(&adj_path, corrupt).unwrap();
+
+        let rec = ThemeAdjustments {
+            font_size: Some(22.0),
+            ..Default::default()
+        };
+        assert!(write_adjustments_for(&path, "my.other", &rec).is_err());
+        assert!(remove_adjustments_for(&path, "my.other").is_err());
+        assert_eq!(
+            fs::read_to_string(&adj_path).unwrap(),
+            corrupt,
+            "failed write/remove must not wipe existing .theme-adjustments.json"
+        );
     }
 }
