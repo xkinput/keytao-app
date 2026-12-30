@@ -8,7 +8,8 @@ import 'package:material_ui/material_ui.dart';
 import '../../../app/controller.dart';
 import '../../../rust/api/core.dart' as core;
 import '../../../rust/api/types.dart';
-import '../../components/preview_raster_cache.dart' show CachedPreviewPicture;
+import '../../components/preview_raster_cache.dart'
+    show CachedPreviewPicture, PreviewRasterCache;
 import '../../components/preview_stage.dart' show StageDots;
 import '../../mobile_keyboard_preview.dart';
 import '../../theme/palette.dart';
@@ -440,7 +441,9 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
                         candidateCount: 3,
                         selectedIndex: 1,
                         candidates: _previewCandidates,
-                        backgroundCacheWidth: 320,
+                        backgroundCacheWidth: PreviewRasterCache.enabled
+                            ? 640
+                            : null,
                       ),
               ),
             ),
@@ -504,7 +507,7 @@ class _FontLoadedKeyboard extends StatelessWidget {
     showToolbar: false,
     fullHeight: true,
     fontFamily: family,
-    backgroundCacheWidth: 320,
+    backgroundCacheWidth: PreviewRasterCache.enabled ? 640 : null,
   );
 
   @override

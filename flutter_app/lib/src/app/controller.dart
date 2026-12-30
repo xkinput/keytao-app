@@ -634,6 +634,7 @@ class AppController extends ChangeNotifier {
   };
 
   PendingAppRoute? _pendingRoute;
+  int _actionEventNonce = 0;
   bool _onboardingBlocking = false;
   int _routeConsumerCount = 0;
 
@@ -660,6 +661,7 @@ class AppController extends ChangeNotifier {
 
   void requestVoiceSettingsRoute() {
     _pendingRoute = const PendingAppRoute.voiceSettings();
+    _actionEventNonce++;
     _changed();
   }
 
@@ -669,6 +671,7 @@ class AppController extends ChangeNotifier {
         cloudProfileBlocking ||
         !bridgeReady) {
       _pendingRoute = PendingAppRoute.page(page);
+      _actionEventNonce++;
       _changed();
       return;
     }
@@ -780,6 +783,7 @@ class AppController extends ChangeNotifier {
       word: nonEmpty(uri.queryParameters['word']),
       code: nonEmpty(uri.queryParameters['code']),
     ));
+    _actionEventNonce++;
     _changed();
     return true;
   }
@@ -978,6 +982,7 @@ class AppController extends ChangeNotifier {
       if (wordWindowPaths.containsValue(action.action) ||
           CandidateQuickAction.fromWire(action.action) != null) {
         _pendingLuaActions.add(action);
+        _actionEventNonce++;
         _changed();
       }
     } catch (_) {
@@ -1007,6 +1012,7 @@ class AppController extends ChangeNotifier {
 
   void showToast(String message) {
     _pendingToast = message;
+    _actionEventNonce++;
     _changed();
   }
 
@@ -1030,6 +1036,7 @@ class AppController extends ChangeNotifier {
       activateOnConfirm: activateOnConfirm,
       convert: convert,
     );
+    _actionEventNonce++;
     _changed();
   }
 
@@ -1066,6 +1073,7 @@ class AppController extends ChangeNotifier {
       activateOnConfirm: activateOnConfirm,
       convert: convert,
     );
+    _actionEventNonce++;
     return true;
   }
 
@@ -6001,6 +6009,7 @@ class AppController extends ChangeNotifier {
   void requestAccountLogin({String? username}) {
     _loginRequested = true;
     _pendingLoginUsername = username;
+    _actionEventNonce++;
     _changed();
   }
 
@@ -6016,6 +6025,7 @@ class AppController extends ChangeNotifier {
     AiSubscriptionEntryReason reason = AiSubscriptionEntryReason.general,
   }) {
     _aiSubscriptionRequested = reason;
+    _actionEventNonce++;
     _changed();
   }
 

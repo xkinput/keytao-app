@@ -96,6 +96,7 @@ class _ControllerSignals {
   );
 
   static int _actionsFingerprint(AppController c) => Object.hash(
+    c._actionEventNonce,
     c.hasPendingToast,
     c.hasPendingSchemaSelectionPrompt,
     c.hasPendingLuaAction,

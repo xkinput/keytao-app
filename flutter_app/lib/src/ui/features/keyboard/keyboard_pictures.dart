@@ -205,7 +205,7 @@ class KeyboardThumb extends StatelessWidget {
               layoutJson: layoutJson,
               mnemonics: mnemonics,
               radius: 24,
-              backgroundCacheWidth: 320,
+              backgroundCacheWidth: PreviewRasterCache.enabled ? 640 : null,
             ),
           ),
         ),
