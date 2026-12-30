@@ -1800,6 +1800,7 @@ dependencies = [
  "keytao-core",
  "keytao-theme",
  "keytao-voice",
+ "serde",
  "serde_json",
 ]
 

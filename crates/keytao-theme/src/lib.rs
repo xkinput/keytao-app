@@ -32,7 +32,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -900,14 +900,16 @@ pub struct ThemeResolver {
 #[derive(Clone, Debug)]
 struct ThemeCache {
     signature: String,
-    theme: ResolvedImeTheme,
+    theme: Arc<ResolvedImeTheme>,
+    checked_at: Option<Instant>,
 }
 
 impl Default for ThemeCache {
     fn default() -> Self {
         Self {
             signature: String::new(),
-            theme: ResolvedImeTheme::default(),
+            theme: Arc::new(ResolvedImeTheme::default()),
+            checked_at: None,
         }
     }
 }
@@ -934,17 +936,40 @@ impl ThemeResolver {
         Self::new(default_bundled_theme_path(), default_user_theme_path())
     }
 
+    pub fn invalidate(&self) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.checked_at = None;
+            cache.signature.clear();
+        }
+    }
+
     pub fn current(&self) -> ResolvedImeTheme {
-        self.current_with_system_probe(resolver_system_effective_color_scheme)
+        (*self.current_arc()).clone()
+    }
+
+    pub fn current_arc(&self) -> Arc<ResolvedImeTheme> {
+        self.current_with_system_probe(resolver_system_effective_color_scheme, None)
+    }
+
+    /// Key-path fast lookup: reuses the cached `Arc<ResolvedImeTheme>` without
+    /// hitting the filesystem when checked within `max_age`.
+    pub fn current_cached_within(&self, max_age: Duration) -> Arc<ResolvedImeTheme> {
+        self.current_with_system_probe(resolver_system_effective_color_scheme, Some(max_age))
+    }
+
+    /// Hot-path theme lookup for desktop IME keystrokes (500 ms stat cooldown).
+    pub fn current_for_key_path(&self) -> Arc<ResolvedImeTheme> {
+        self.current_cached_within(Duration::from_millis(500))
     }
 
     fn current_with_system_probe(
         &self,
         probe: impl FnOnce() -> EffectiveColorScheme,
-    ) -> ResolvedImeTheme {
-        self.current_with_known_system_scheme(self.system_scheme)
+        max_age: Option<Duration>,
+    ) -> Arc<ResolvedImeTheme> {
+        self.current_with_known_system_scheme(self.system_scheme, max_age)
             .unwrap_or_else(|| {
-                self.current_with_known_system_scheme(Some(probe()))
+                self.current_with_known_system_scheme(Some(probe()), max_age)
                     .expect("system color scheme is known")
             })
     }
@@ -952,10 +977,16 @@ impl ThemeResolver {
     fn current_with_known_system_scheme(
         &self,
         system_scheme: Option<EffectiveColorScheme>,
-    ) -> Option<ResolvedImeTheme> {
+        max_age: Option<Duration>,
+    ) -> Option<Arc<ResolvedImeTheme>> {
         let Ok(mut cache) = self.cache.lock() else {
-            return Some(self.resolve(system_scheme?));
+            return Some(Arc::new(self.resolve(system_scheme?)));
         };
+        if let (Some(max_age), Some(checked_at)) = (max_age, cache.checked_at) {
+            if !cache.signature.is_empty() && checked_at.elapsed() < max_age {
+                return Some(Arc::clone(&cache.theme));
+            }
+        }
         let mut scheme = match cache.theme.ui.color_scheme {
             UiColorScheme::Auto => system_scheme?,
             UiColorScheme::Light => EffectiveColorScheme::Light,
@@ -963,7 +994,8 @@ impl ThemeResolver {
         };
         let mut signature = self.signature(scheme);
         if cache.signature == signature {
-            return Some(cache.theme.clone());
+            cache.checked_at = Some(Instant::now());
+            return Some(Arc::clone(&cache.theme));
         }
         let mut theme = self.resolve(scheme);
         if theme.ui.color_scheme == UiColorScheme::Auto
@@ -976,8 +1008,10 @@ impl ThemeResolver {
                 theme = self.resolve(scheme);
             }
         }
+        let theme = Arc::new(theme);
         cache.signature = signature;
-        cache.theme = theme.clone();
+        cache.theme = Arc::clone(&theme);
+        cache.checked_at = Some(Instant::now());
         Some(theme)
     }
 
@@ -3413,14 +3447,17 @@ mod tests {
         let (scheme_tx, scheme_rx) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
             let resolver = ThemeResolver::new(None, None);
-            let theme = resolver.current_with_system_probe(|| {
-                assert!(resolver.cache.try_lock().is_ok());
-                background_system_effective_color_scheme(cache, move || {
-                    started_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
-                    EffectiveColorScheme::Dark
-                })
-            });
+            let theme = resolver.current_with_system_probe(
+                || {
+                    assert!(resolver.cache.try_lock().is_ok());
+                    background_system_effective_color_scheme(cache, move || {
+                        started_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        EffectiveColorScheme::Dark
+                    })
+                },
+                None,
+            );
             scheme_tx.send(theme.ui.effective_color_scheme).unwrap();
         });
 
@@ -3951,5 +3988,40 @@ mod tests {
         assert_eq!(remove_attempts, 2);
         assert_eq!(remove_sleeps, vec![Duration::from_millis(10)]);
         assert!(fs::read_dir(&dir).unwrap().count() == 1); // only target remains, no leftover .tmp
+    }
+
+    #[test]
+    fn theme_resolver_cached_within_reuses_arc_and_invalidates() {
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-theme-resolver-cache-ttl-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let theme_path = dir.join("theme.yaml");
+        theme_store::apply_theme(&theme_path, "keytao.ridge").unwrap();
+
+        let resolver = ThemeResolver::with_system_scheme(
+            None,
+            Some(theme_path.clone()),
+            Some(EffectiveColorScheme::Light),
+        );
+        let first = resolver.current_cached_within(Duration::from_secs(60));
+        // Overwrite file within TTL: cached_within must reuse the exact Arc without disk I/O.
+        theme_store::apply_theme(&theme_path, "keytao.sky").unwrap();
+        for _ in 0..100 {
+            let next = resolver.current_cached_within(Duration::from_secs(60));
+            assert!(
+                Arc::ptr_eq(&first, &next),
+                "current_cached_within must reuse cached Arc during cooldown"
+            );
+        }
+
+        // Invalidation immediately reloads the updated theme on the next call.
+        resolver.invalidate();
+        let reloaded = resolver.current_cached_within(Duration::from_secs(60));
+        assert!(!Arc::ptr_eq(&first, &reloaded));
+        assert_ne!(first.panel.background, reloaded.panel.background);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

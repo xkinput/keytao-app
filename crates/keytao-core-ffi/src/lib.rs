@@ -1770,14 +1770,18 @@ fn write_theme_appearance(
     ) else {
         return false;
     };
-    keytao_theme::write_theme_appearance_to_path(
+    let ok = keytao_theme::write_theme_appearance_to_path(
         &path,
         color_scheme,
         accent_hex,
         corner_radius,
         background_hex,
     )
-    .is_ok()
+    .is_ok();
+    if ok {
+        invalidate_cached_theme();
+    }
+    ok
 }
 
 /// Fit measured candidate widths into a horizontal row.
@@ -1916,7 +1920,10 @@ pub extern "C" fn keytao_apply_theme(theme_path: *const c_char, theme_id: *const
         };
         // ponytail: App and IME theme writes are last-writer-wins across processes.
         match keytao_theme::theme_store::apply_theme(&path, &id) {
-            Ok(()) => true,
+            Ok(()) => {
+                invalidate_cached_theme();
+                true
+            }
             Err(e) => {
                 log_error(format_args!("keytao_apply_theme failed: {e}"));
                 false
@@ -1938,7 +1945,12 @@ pub extern "C" fn keytao_refresh_current_theme(theme_path: *const c_char) -> boo
             return false;
         }
         match keytao_theme::theme_store::refresh_current_theme(&path) {
-            Ok(changed) => changed,
+            Ok(changed) => {
+                if changed {
+                    invalidate_cached_theme();
+                }
+                changed
+            }
             Err(e) => {
                 log_error(format_args!("keytao_refresh_current_theme failed: {e}"));
                 false
@@ -2365,46 +2377,101 @@ fn state_json(state: ImeState, accepted: bool) -> String {
     {
         mode_hint.text = hint.into();
     }
-    let value = serde_json::json!({
-        "preedit": state.preedit,
-        "commitPreview": state.commit_preview,
-        "cursor": state.cursor,
-        "selStart": state.sel_start,
-        "selEnd": state.sel_end,
-        "candidates": state.candidates,
-        "prediction": state.prediction,
-        "prediction_loading": state.prediction_loading,
-        "cloud_start": state.cloud_start,
-        "cloud_focused": state.cloud_focused,
-        "highlightedCandidateIndex": state.highlighted_candidate_index,
-        "pageSize": state.page_size,
-        "page": state.page,
-        "isLastPage": state.is_last_page,
-        "committed": state.committed.unwrap_or_default(),
-        "delete_before": state.delete_before,
-        "replace_original": state.replace_original,
-        "selectKeys": state.select_keys.unwrap_or_default(),
-        "asciiMode": state.ascii_mode,
-        "chordComposer": state.chord_composer,
-        "englishMode": english_mode,
-        "schemaId": state.schema_id,
-        "schemaName": state.schema_name,
-        "switchHint": state.switch_hint,
-        "accepted": accepted,
-        "candidatePanel": candidate_panel,
-        "modeHint": mode_hint,
-    });
-    serde_json::to_string(&value).unwrap_or_else(|_| "{}".into())
+
+    #[derive(serde::Serialize)]
+    struct SerializedImeState<'a> {
+        preedit: &'a str,
+        #[serde(rename = "commitPreview")]
+        commit_preview: &'a str,
+        cursor: usize,
+        #[serde(rename = "selStart")]
+        sel_start: usize,
+        #[serde(rename = "selEnd")]
+        sel_end: usize,
+        candidates: &'a [keytao_core::Candidate],
+        prediction: bool,
+        prediction_loading: bool,
+        cloud_start: Option<usize>,
+        cloud_focused: bool,
+        #[serde(rename = "highlightedCandidateIndex")]
+        highlighted_candidate_index: usize,
+        #[serde(rename = "pageSize")]
+        page_size: usize,
+        page: usize,
+        #[serde(rename = "isLastPage")]
+        is_last_page: bool,
+        committed: &'a str,
+        delete_before: usize,
+        replace_original: Option<&'a str>,
+        #[serde(rename = "selectKeys")]
+        select_keys: &'a str,
+        #[serde(rename = "asciiMode")]
+        ascii_mode: bool,
+        #[serde(rename = "chordComposer")]
+        chord_composer: bool,
+        #[serde(rename = "englishMode")]
+        english_mode: bool,
+        #[serde(rename = "schemaId")]
+        schema_id: &'a str,
+        #[serde(rename = "schemaName")]
+        schema_name: &'a str,
+        #[serde(rename = "switchHint")]
+        switch_hint: Option<&'a str>,
+        accepted: bool,
+        #[serde(rename = "candidatePanel")]
+        candidate_panel: keytao_theme::CandidatePanelModel,
+        #[serde(rename = "modeHint")]
+        mode_hint: keytao_theme::ModeHintModel,
+    }
+
+    let payload = SerializedImeState {
+        preedit: &state.preedit,
+        commit_preview: &state.commit_preview,
+        cursor: state.cursor,
+        sel_start: state.sel_start,
+        sel_end: state.sel_end,
+        candidates: &state.candidates,
+        prediction: state.prediction,
+        prediction_loading: state.prediction_loading,
+        cloud_start: state.cloud_start,
+        cloud_focused: state.cloud_focused,
+        highlighted_candidate_index: state.highlighted_candidate_index,
+        page_size: state.page_size,
+        page: state.page,
+        is_last_page: state.is_last_page,
+        committed: state.committed.as_deref().unwrap_or(""),
+        delete_before: state.delete_before,
+        replace_original: state.replace_original.as_deref(),
+        select_keys: state.select_keys.as_deref().unwrap_or(""),
+        ascii_mode: state.ascii_mode,
+        chord_composer: state.chord_composer,
+        english_mode,
+        schema_id: &state.schema_id,
+        schema_name: &state.schema_name,
+        switch_hint: state.switch_hint.as_deref(),
+        accepted,
+        candidate_panel,
+        mode_hint,
+    };
+    serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into())
 }
 
-fn current_theme() -> keytao_theme::ResolvedImeTheme {
+const FFI_THEME_STAT_TTL: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn invalidate_cached_theme() {
+    if let Some(sources) = lock_ignore_poison(&THEME_SOURCES).as_ref() {
+        sources.resolver.invalidate();
+    }
+}
+
+fn current_theme() -> Arc<keytao_theme::ResolvedImeTheme> {
     let mut sources = lock_ignore_poison(&THEME_SOURCES);
     // Without keytao_set_theme_paths() the bundled theme is the whole story, but
     // it still goes through a resolver so the key path never re-parses the YAML.
     sources
         .get_or_insert_with(|| ThemeSources::new(None, None, None))
         .resolver
-        .current()
+        .current_cached_within(FFI_THEME_STAT_TTL)
 }
 
 fn c_string_arg(ptr: *const c_char, name: &str) -> Result<String, String> {
