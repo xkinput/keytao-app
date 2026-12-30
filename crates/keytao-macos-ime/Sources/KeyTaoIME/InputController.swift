@@ -2048,6 +2048,13 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         }
     }
 
+    @objc func toggleVoiceDictation(_ sender: Any? = nil) {
+        VoiceDictationCoordinator.shared.handleMenuToggle(
+            controller: self,
+            client: activeClient ?? liveVoiceClient()
+        )
+    }
+
     private var cachedInputMenu: NSMenu?
 
     private func updateCachedInputMenuTitles() {
@@ -2056,7 +2063,10 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
             to: menu,
             assistantAction: #selector(openAiAssistant(_:)),
             liveTranslateAction: #selector(toggleLiveTranslate(_:)),
-            livePolishAction: #selector(toggleLivePolish(_:))
+            livePolishAction: #selector(toggleLivePolish(_:)),
+            voiceAction: #selector(toggleVoiceDictation(_:)),
+            voiceAvailable: VoiceDictationCoordinator.shared.isVoiceMenuEntryAvailable(),
+            voiceTarget: self
         )
     }
 
@@ -2093,6 +2103,17 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         livePolish.isEnabled = true
         livePolish.state = (Self.aiLiveBar?.isVisible == true && Self.aiLiveBar?.liveMode == .polish) ? .on : .off
         menu.addItem(livePolish)
+
+        if VoiceDictationCoordinator.shared.isVoiceMenuEntryAvailable() {
+            let voice = NSMenuItem(
+                title: aiShortcuts.menuTitle(base: "语音输入", binding: aiShortcuts.voice),
+                action: #selector(toggleVoiceDictation(_:)),
+                keyEquivalent: ""
+            )
+            voice.target = self
+            voice.isEnabled = true
+            menu.addItem(voice)
+        }
 
         menu.addItem(.separator())
 

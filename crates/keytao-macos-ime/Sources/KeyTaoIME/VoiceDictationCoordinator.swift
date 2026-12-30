@@ -264,6 +264,48 @@ final class VoiceDictationCoordinator {
         pollTimer != nil
     }
 
+    /// Returns whether the input menu should include the voice dictation entry.
+    /// Keeps the entry present while a dictation is running so clicking can end it;
+    /// otherwise refreshes the configured engine via the stat-cached store and checks
+    /// availability without touching audio, Speech framework, or spawning the helper.
+    func isVoiceMenuEntryAvailable() -> Bool {
+        if sessionActive && currentEffectivePhase().isDictating {
+            return true
+        }
+        let engineChoice = engineChoiceProvider(true)
+        return isVoiceAvailable(for: engineChoice)
+    }
+
+    /// Handles a click on the input menu's voice dictation entry.
+    /// Goes through the same fresh secure-input, engine-refresh/availability,
+    /// error-dismissal, and toggle decision as `handleKeyDown` without a key code,
+    /// so no key is marked as swallowed.
+    @discardableResult
+    func handleMenuToggle(
+        controller: VoiceTextClientController,
+        client: AnyObject?
+    ) -> Bool {
+        let isSecure = isSecureInput()
+        let engineChoice = engineChoiceProvider(true)
+        let voiceAvailable = isVoiceAvailable(for: engineChoice)
+        let phase = currentEffectivePhase()
+
+        let decision = policy.decideVoiceTrigger(
+            isSecureInput: isSecure,
+            voiceAvailable: voiceAvailable,
+            activePhase: phase
+        )
+        return executeDecision(
+            decision,
+            isSecure: isSecure,
+            phase: phase,
+            controller: controller,
+            client: client,
+            engineChoice: engineChoice,
+            fromKeyDown: false
+        )
+    }
+
     /// Evaluates a keyDown `NSEvent` from `KeyTaoInputController`.
     func handleKeyDown(
         _ event: NSEvent,
@@ -309,7 +351,26 @@ final class VoiceDictationCoordinator {
             voiceAvailable: voiceAvailable,
             activePhase: phase
         )
+        return executeDecision(
+            decision,
+            isSecure: isSecure,
+            phase: phase,
+            controller: controller,
+            client: client,
+            engineChoice: engineChoice,
+            fromKeyDown: true
+        )
+    }
 
+    private func executeDecision(
+        _ decision: VoiceSessionPolicy.KeyDecision,
+        isSecure: Bool,
+        phase: VoicePhase,
+        controller: VoiceTextClientController,
+        client: AnyObject?,
+        engineChoice: KeyTaoVoiceEngine,
+        fromKeyDown: Bool
+    ) -> Bool {
         switch decision {
         case .passThrough:
             if phase.isError {
@@ -318,19 +379,23 @@ final class VoiceDictationCoordinator {
             return false
 
         case .swallow:
-            swallowedKeyController = controller
+            if fromKeyDown {
+                swallowedKeyController = controller
+            }
             return true
 
         case .cancelVoice:
-            if !isSecure {
+            if fromKeyDown && !isSecure {
                 swallowedKeyController = controller
             }
             cancelAll(animated: true)
             return !isSecure
 
         case .toggleVoice:
-            swallowedKeyController = controller
-            guard let client else { return true }
+            if fromKeyDown {
+                swallowedKeyController = controller
+            }
+            guard let client else { return fromKeyDown }
             toggle(controller: controller, client: client, engineChoice: engineChoice)
             return true
         }

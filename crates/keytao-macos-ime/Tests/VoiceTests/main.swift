@@ -3663,6 +3663,270 @@ func testTinyAsrMacEngineSelectionMissingModelAndTakeover() {
     print("  ok: TinyASR macOS engine selection, missing model text, switch & takeover")
 }
 
+// MARK: - Input Menu Toggle & Availability Tests
+
+func testMenuToggleAndAvailability() {
+    var now: TimeInterval = 7000.0
+    var secureInput = false
+    var secureQueries = 0
+    let frontPID: Int32? = 4242
+    var engineChoice: KeyTaoVoiceEngine = .system
+    var engineRefreshFlags: [Bool] = []
+    var helperAvailable = true
+    var shortcuts = KeyTaoAiShortcuts.defaults
+
+    let perms = FakePermissionChecker()
+    let sysEvents = FakeSystemEventsObserver()
+    let recorder = FakeAudioCapture()
+    let speechDriver = FakeSpeechRecognizerDriver()
+    let senseFFI = FakeSenseVoiceFFI()
+    var createdPanels: [FakeBarPanel] = []
+    var recorderCreated = false
+    var systemBackendCreated = false
+    var offlineBackendCreated = false
+
+    let coordinator = VoiceDictationCoordinator(
+        permissionChecker: perms,
+        systemEvents: sysEvents,
+        clock: { now },
+        isSecureInput: {
+            secureQueries += 1
+            return secureInput
+        },
+        frontmostHostPID: { frontPID },
+        currentProcessPID: 100,
+        shortcutsProvider: { shortcuts },
+        engineChoiceProvider: { refreshFromDisk in
+            engineRefreshFlags.append(refreshFromDisk)
+            return engineChoice
+        },
+        helperAvailableProvider: { helperAvailable },
+        recorderFactory: {
+            recorderCreated = true
+            return recorder
+        },
+        systemBackendFactory: {
+            systemBackendCreated = true
+            return SystemVoiceEngine(driverFactory: { speechDriver }, clock: { now })
+        },
+        senseVoiceBackendFactory: {
+            offlineBackendCreated = true
+            return SenseVoiceEngine(helperPathProvider: { "/tmp/fake-helper" }, ffi: senseFFI, clock: { now })
+        },
+        barPanelFactory: {
+            let panel = FakeBarPanel()
+            createdPanels.append(panel)
+            return panel
+        },
+        themeProvider: { makeTheme(dark: false) },
+        reduceMotionProvider: { true },
+        openURL: { _ in },
+        openAppAction: { _ in },
+        autoScheduleTimer: false
+    )
+
+    let controller = FakeTextClientController()
+    let client = NSObject()
+    controller.currentClient = client
+
+    // 1. Availability check: missing offline helper hides menu entry for offline engines only,
+    //    refreshes engine choice, and never allocates audio/backend/panel.
+    helperAvailable = false
+    engineChoice = .senseVoice
+    check(!coordinator.isVoiceMenuEntryAvailable(),
+          "menu entry must be omitted when SenseVoice is selected and helper is missing")
+    check(engineRefreshFlags.last == true,
+          "menu availability check must refresh engine choice")
+    engineChoice = .tinyasr
+    check(!coordinator.isVoiceMenuEntryAvailable(),
+          "menu entry must be omitted when TinyASR is selected and helper is missing")
+    engineChoice = .system
+    check(coordinator.isVoiceMenuEntryAvailable(),
+          "menu entry must stay available for system speech even when offline helper is missing")
+    check(!recorderCreated && !systemBackendCreated && !offlineBackendCreated && createdPanels.isEmpty,
+          "menu availability check must not allocate recorder, backend, or panel")
+
+    // 2. Clicking without a client does nothing and swallows no keys.
+    check(!coordinator.handleMenuToggle(controller: controller, client: nil),
+          "menu click without a client must be a no-op")
+    check(!coordinator.isHandlingSession && !recorderCreated && !systemBackendCreated && createdPanels.isEmpty)
+    check(!coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)),
+          "menu click must not mark any key as swallowed")
+
+    // 3. Clicking in a password field when idle does nothing and swallows no keys.
+    secureInput = true
+    let queriesBeforeSecure = secureQueries
+    check(!coordinator.handleMenuToggle(controller: controller, client: client),
+          "menu click in password field must do nothing")
+    check(secureQueries > queriesBeforeSecure,
+          "menu click must ask secure input state freshly")
+    check(!coordinator.isHandlingSession && !recorderCreated && !systemBackendCreated && createdPanels.isEmpty)
+    check(perms.calls == 0, "menu click in password field must not request permissions")
+    check(!coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+    secureInput = false
+
+    // 4. Clicking when voice shortcut is turned off (voice == nil) still starts dictation,
+    //    commits open composition first, marks NO key swallowed, and clicking again while
+    //    listening ends via the 150 ms manual-stop tail and writes the final text.
+    shortcuts = KeyTaoAiShortcuts.decode(
+        json: #"{"assistant":null,"liveTranslate":null,"livePolish":null,"voice":null}"#
+    )!
+    controller.hasComposition = true
+    check(coordinator.handleMenuToggle(controller: controller, client: client),
+          "menu click must start dictation even when voice shortcut is turned off")
+    check(controller.commitCompositionCount == 1 && !controller.hasComposition,
+          "menu click must commit open composition before starting dictation")
+    check(coordinator.isRecordingAudio && coordinator.isHandlingSession && sysEvents.isObserving)
+    check(!coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)),
+          "menu click must not swallow voice shortcut keyUp")
+    check(!coordinator.handleKeyUp(keyCode: UInt16(kVK_Escape)),
+          "menu click must not swallow Esc keyUp")
+    let task1 = speechDriver.tasks.last!
+
+    // Opening the menu while listening keeps the dictation alive (availability + poll tick).
+    check(coordinator.isVoiceMenuEntryAvailable())
+    recorder.emitAudio([10, 20], now: 7000.5)
+    now = 7000.6
+    coordinator.pollTick()
+    check(coordinator.isRecordingAudio && coordinator.isHandlingSession && task1.endAudioCalls == 0,
+          "checking menu availability / polling while menu opens must not end dictation")
+
+    // Clicking the menu entry while listening ends dictation through the same manual-stop tail.
+    now = 7001.0
+    check(coordinator.handleMenuToggle(controller: controller, client: client),
+          "menu click while listening must trigger stop")
+    check(!coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)),
+          "menu stop must not swallow any key")
+    check(coordinator.isRecordingAudio && createdPanels.last?.lastView?.phase == .converting && task1.endAudioCalls == 0,
+          "menu click while listening must enter converting and keep 150 ms stop tail")
+    now = 7001.15
+    coordinator.pollTick()
+    check(!coordinator.isRecordingAudio && task1.endAudioCalls == 1,
+          "menu stop must close audio and endAudio after 150 ms tail")
+    task1.onResult(task1.id, "菜单结束听写", true)
+    now = 7001.2
+    coordinator.pollTick()
+    check(controller.insertedTexts == ["菜单结束听写"])
+    check(!coordinator.isHandlingSession)
+
+    // 5. Clicking in a password field while listening cancels the active dictation immediately.
+    now = 7010.0
+    check(coordinator.handleMenuToggle(controller: controller, client: client))
+    check(coordinator.isRecordingAudio && coordinator.isHandlingSession)
+    secureInput = true
+    now = 7010.5
+    check(!coordinator.handleMenuToggle(controller: controller, client: client),
+          "menu click in password field during active dictation must cancel")
+    check(!coordinator.isRecordingAudio && !coordinator.isHandlingSession)
+    check(createdPanels.last?.isVisible == false)
+    check(!coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R)))
+    secureInput = false
+
+    // 6. Engine changed in the App just before clicking the menu:
+    //    switch to TinyASR (with helper present) -> refreshes engine and starts offline helper.
+    helperAvailable = true
+    engineChoice = .tinyasr
+    engineRefreshFlags.removeAll()
+    now = 7020.0
+    check(coordinator.handleMenuToggle(controller: controller, client: client))
+    check(engineRefreshFlags.contains(true),
+          "menu click must refresh voice engine from disk")
+    check(offlineBackendCreated && senseFFI.toggleCount == 1,
+          "engine switched to TinyASR before menu click must invoke offline helper")
+    senseFFI.emitReady()
+    senseFFI.emitUpdate("刚切引擎")
+    now = 7020.5
+    coordinator.pollTick()
+    check(coordinator.isRecordingAudio)
+    // Click menu again to stop offline dictation cleanly.
+    now = 7021.0
+    check(coordinator.handleMenuToggle(controller: controller, client: client))
+    now = 7021.15
+    coordinator.pollTick()
+    check(!coordinator.isRecordingAudio && senseFFI.toggleCount == 2)
+    senseFFI.emitDone("刚切引擎")
+    now = 7021.2
+    coordinator.pollTick()
+    check(controller.insertedTexts == ["菜单结束听写", "刚切引擎"])
+    check(!coordinator.isHandlingSession)
+
+    // 7. While listening on system, user switches engine to SenseVoice whose helper is missing:
+    //    menu entry stays available so user can end the running dictation, then hides once idle.
+    engineChoice = .system
+    now = 7030.0
+    check(coordinator.handleMenuToggle(controller: controller, client: client))
+    check(coordinator.isRecordingAudio)
+    let task2 = speechDriver.tasks.last!
+    engineChoice = .senseVoice
+    helperAvailable = false
+    check(coordinator.isVoiceMenuEntryAvailable(),
+          "menu entry must remain available while a dictation is running even if switched engine helper is missing")
+    now = 7031.0
+    check(coordinator.handleMenuToggle(controller: controller, client: client))
+    now = 7031.15
+    coordinator.pollTick()
+    check(!coordinator.isRecordingAudio && task2.endAudioCalls == 1)
+    task2.onResult(task2.id, "切离线缺助手仍可结束", true)
+    now = 7031.2
+    coordinator.pollTick()
+    check(controller.insertedTexts == ["菜单结束听写", "刚切引擎", "切离线缺助手仍可结束"])
+    check(!coordinator.isHandlingSession)
+    check(!coordinator.isVoiceMenuEntryAvailable(),
+          "once idle with missing helper, menu entry must be omitted")
+    check(!coordinator.handleMenuToggle(controller: controller, client: client),
+          "clicking menu when idle and offline helper is missing must do nothing")
+
+    // 8. Menu clicked while error bar shows (same behavior as shortcut):
+    // 8a. Error bar (.noModel on SenseVoice) -> switch to system (.requestSpeechRecognition) ->
+    //     hides & releases bar immediately and requests permission.
+    helperAvailable = true
+    engineChoice = .senseVoice
+    senseFFI.missingModel = true
+    now = 7040.0
+    check(coordinator.handleMenuToggle(controller: controller, client: client))
+    check(createdPanels.last?.isVisible == true && createdPanels.last?.lastView?.phase == .noModel)
+    engineChoice = .system
+    perms.decision = .requestSpeechRecognition
+    now = 7040.5
+    check(coordinator.handleMenuToggle(controller: controller, client: client))
+    check(createdPanels.last?.isVisible == false,
+          "error bar must hide immediately when menu triggers permission request")
+    check(!coordinator.hasBarPanelAllocated && !coordinator.isHandlingSession)
+    perms.decision = .grant
+
+    // 8b. Error bar (.noModel on SenseVoice) -> switch to system (.grant) ->
+    //     clears error and starts system dictation.
+    engineChoice = .senseVoice
+    now = 7050.0
+    check(coordinator.handleMenuToggle(controller: controller, client: client))
+    check(createdPanels.last?.isVisible == true && createdPanels.last?.lastView?.phase == .noModel)
+    engineChoice = .system
+    now = 7050.5
+    check(coordinator.handleMenuToggle(controller: controller, client: client))
+    check(coordinator.isRecordingAudio && createdPanels.last?.lastView?.phase == .listening,
+          "menu click while error bar shows must clear error and start dictation like shortcut")
+    coordinator.cancelForDeactivate(controller: controller)
+    check(!coordinator.isHandlingSession)
+    senseFFI.missingModel = false
+
+    // 8c. Error bar (.noMicrophone on system) -> switch to SenseVoice with missing helper ->
+    //     menu click dismisses the error bar cleanly without starting dictation.
+    engineChoice = .system
+    recorder.hasDevice = false
+    now = 7060.0
+    check(coordinator.handleMenuToggle(controller: controller, client: client))
+    check(createdPanels.last?.isVisible == true && createdPanels.last?.lastView?.phase == .noMicrophone)
+    engineChoice = .senseVoice
+    helperAvailable = false
+    now = 7060.5
+    check(!coordinator.handleMenuToggle(controller: controller, client: client))
+    check(createdPanels.last?.isVisible == false && !coordinator.isHandlingSession,
+          "menu click while error bar shows and voice became unavailable must dismiss error bar")
+    recorder.hasDevice = true
+
+    print("  ok: input menu toggle, availability, error bar, password field & engine switch")
+}
+
 // MARK: - Main
 
 testRustConstantsMirror()
@@ -3680,5 +3944,6 @@ testRepair3_4_ReentrantNewDictationAfterWrite()
 testRepair3_5_ErrorBarPermissionAndEngineSwitch()
 testManualStopTail()
 testTinyAsrMacEngineSelectionMissingModelAndTakeover()
+testMenuToggleAndAvailability()
 testLayoutPlacementAndRendering()
 print("macOS voice tests passed")

@@ -681,6 +681,28 @@ struct VoiceSessionPolicy {
         unknownFieldSince = nil
     }
 
+    /// Evaluates a voice trigger (shortcut or input menu click) without touching
+    /// `swallowedKeyCodes`.
+    func decideVoiceTrigger(
+        isSecureInput: Bool,
+        voiceAvailable: Bool,
+        activePhase: VoicePhase
+    ) -> KeyDecision {
+        if isSecureInput {
+            // Password/PIN field: trigger does nothing; active dictation must cancel.
+            if activePhase != .hidden || pendingCommit != nil {
+                return .cancelVoice
+            }
+            return .passThrough
+        }
+
+        guard voiceAvailable || activePhase.isDictating else {
+            // Helper missing and no active dictation -> voice does not exist.
+            return .passThrough
+        }
+        return .toggleVoice
+    }
+
     /// Evaluates a keyDown event against active dictation / error / secure input state.
     mutating func handleKeyDown(
         keyCode: UInt16,
@@ -697,21 +719,25 @@ struct VoiceSessionPolicy {
             return .swallow
         }
 
+        if isVoiceShortcut {
+            let decision = decideVoiceTrigger(
+                isSecureInput: isSecureInput,
+                voiceAvailable: voiceAvailable,
+                activePhase: activePhase
+            )
+            if decision == .toggleVoice {
+                swallowedKeyCodes.insert(keyCode)
+                return isRepeat ? .swallow : .toggleVoice
+            }
+            return decision
+        }
+
         if isSecureInput {
             // Password/PIN field: shortcut does nothing; active dictation must cancel.
             if activePhase != .hidden || pendingCommit != nil {
                 return .cancelVoice
             }
             return .passThrough
-        }
-
-        if isVoiceShortcut {
-            guard voiceAvailable || activePhase.isDictating else {
-                // Helper missing and no active dictation -> voice does not exist; key goes to host program.
-                return .passThrough
-            }
-            swallowedKeyCodes.insert(keyCode)
-            return isRepeat ? .swallow : .toggleVoice
         }
 
         if isEscape && activePhase.isDictating {
