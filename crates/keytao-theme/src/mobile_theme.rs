@@ -852,25 +852,7 @@ pub(crate) fn sanitize_mobile_number(field: &str, value: f64) -> Option<f64> {
 }
 
 fn effective_command_type(key: &crate::mobile_layout::MobileKey, ascii_mode: bool) -> &str {
-    if ascii_mode {
-        if let Some(action) = &key.ascii_action {
-            return &action.command_type;
-        }
-        if key.ascii_value.is_some() {
-            return "input";
-        }
-    } else if key.rime_value.is_some()
-        || key
-            .ascii_value
-            .as_deref()
-            .is_some_and(|value| value != key.value.as_deref().unwrap_or(&key.label))
-    {
-        return "rimeInput";
-    }
-    key.action
-        .as_ref()
-        .map(|action| action.command_type.as_str())
-        .unwrap_or("input")
+    crate::mobile_layout::effective_tap_command_type(key, ascii_mode)
 }
 
 fn color(value: RgbaColor) -> Value {
@@ -2333,22 +2315,35 @@ mod tests {
             resolve_mobile_key_style(&mobile, &key, true, false, false)["foreground"],
             color(parse_color("#111111").unwrap())
         );
-        for value in [
-            json!({"label":"a"}),
-            json!({"label":"a", "action":{"type":"space"}, "asciiValue":"b"}),
-            json!({"label":"a", "action":{"type":"space"}, "rimeValue":"b"}),
-        ] {
-            let key = self::key(value);
-            for ascii_mode in [false, true] {
-                if ascii_mode && key.rime_value.is_some() {
-                    continue;
-                }
-                assert_eq!(
-                    resolve_mobile_key_style(&mobile, &key, ascii_mode, false, false)["foreground"],
-                    color(parse_color("#111111").unwrap())
-                );
-            }
+        let plain = self::key(json!({"label":"a"}));
+        for ascii_mode in [false, true] {
+            assert_eq!(
+                resolve_mobile_key_style(&mobile, &plain, ascii_mode, false, false)["foreground"],
+                color(parse_color("#111111").unwrap())
+            );
         }
+        // R1: in Chinese mode an explicit non-text action wins over rimeValue and asciiValue;
+        // in English mode asciiValue still wins over action.
+        let space_with_ascii =
+            self::key(json!({"label":"a", "action":{"type":"space"}, "asciiValue":"b"}));
+        assert_eq!(
+            resolve_mobile_key_style(&mobile, &space_with_ascii, false, false, false)["foreground"],
+            color(parse_color("#222222").unwrap())
+        );
+        assert_eq!(
+            resolve_mobile_key_style(&mobile, &space_with_ascii, true, false, false)["foreground"],
+            color(parse_color("#111111").unwrap())
+        );
+        let space_with_rime =
+            self::key(json!({"label":"a", "action":{"type":"space"}, "rimeValue":"b"}));
+        assert_eq!(
+            resolve_mobile_key_style(&mobile, &space_with_rime, false, false, false)["foreground"],
+            color(parse_color("#222222").unwrap())
+        );
+        assert_eq!(
+            resolve_mobile_key_style(&mobile, &space_with_rime, true, false, false)["foreground"],
+            color(parse_color("#222222").unwrap())
+        );
     }
 
     #[test]
@@ -2773,5 +2768,35 @@ mod tests {
             highlight(json!({"label": "ABC", "value": "2"}), 3),
             row("#030303")
         );
+    }
+
+    #[test]
+    fn effective_command_type_respects_edited_keys_and_explicit_actions() {
+        let owner_key = key(json!({
+            "label": "s",
+            "value": ";",
+            "asciiLabel": ".",
+            "asciiValue": "."
+        }));
+        assert_eq!(effective_command_type(&owner_key, false), "input");
+        assert_eq!(effective_command_type(&owner_key, true), "input");
+
+        let edited_punct = key(json!({
+            "label": "，",
+            "value": "，",
+            "asciiLabel": ",",
+            "asciiValue": ",",
+            "action": {"type": "edit", "value": "paste"}
+        }));
+        assert_eq!(effective_command_type(&edited_punct, false), "edit");
+        assert_eq!(effective_command_type(&edited_punct, true), "input");
+
+        let partner_punct = key(json!({
+            "label": "。",
+            "value": "。",
+            "asciiLabel": ".",
+            "asciiValue": "."
+        }));
+        assert_eq!(effective_command_type(&partner_punct, false), "rimeInput");
     }
 }
