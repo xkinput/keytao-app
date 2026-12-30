@@ -36,9 +36,8 @@ use windows::{
     core::PCWSTR,
     Win32::{
         Foundation::{
-            LocalFree, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
-            ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, WAIT_EVENT,
-            WAIT_OBJECT_0, WAIT_TIMEOUT,
+            LocalFree, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ,
+            GENERIC_WRITE, HANDLE, HLOCAL, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Security::{
             Authorization::{
@@ -48,13 +47,12 @@ use windows::{
         },
         Storage::FileSystem::{
             CreateFileW, FindCloseChangeNotification, FindFirstChangeNotificationW,
-            FindNextChangeNotification, FlushFileBuffers, ReadFile, WriteFile,
-            FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_NOTIFY_CHANGE_FILE_NAME,
-            FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_MODE,
-            OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+            FindNextChangeNotification, FlushFileBuffers, ReadFile, FILE_FLAG_FIRST_PIPE_INSTANCE,
+            FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+            FILE_SHARE_MODE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
+            SECURITY_SQOS_PRESENT,
         },
         System::{
-            IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
             JobObjects::{
                 AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
                 SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -66,20 +64,12 @@ use windows::{
                 PIPE_NOWAIT, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
             },
             Threading::{
-                CreateEventW, GetCurrentProcess, OpenProcess, ResetEvent, SetEvent,
-                WaitForMultipleObjects, WaitForSingleObject, INFINITE,
-                PROCESS_QUERY_LIMITED_INFORMATION,
+                CreateEventW, GetCurrentProcess, OpenProcess, SetEvent, WaitForMultipleObjects,
+                INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
             },
         },
     },
 };
-
-/// Shrink per-pipe kernel buffers from 64 KB to 8 KB (messages are < 4 KB).
-const PIPE_BUFFER_BYTES: u32 = 8 * 1024;
-/// Hibernate an idle client's Rime/Lua session after 30 s with no open composition.
-const SESSION_IDLE_HIBERNATE_MS: u32 = 30_000;
-/// Worker thread stack size (512 KB vs 1 MB default; safe for librime + Lua).
-const SERVER_THREAD_STACK_BYTES: usize = 512 * 1024;
 
 struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
 impl Drop for SecurityDescriptor {
@@ -111,7 +101,7 @@ fn create_pipe(name: &str, sid: &str, first: bool) -> windows::core::Result<Owne
         bInheritHandle: false.into(),
     };
     let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
-    let mut flags = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+    let mut flags = PIPE_ACCESS_DUPLEX;
     if first {
         flags |= FILE_FLAG_FIRST_PIPE_INSTANCE;
     }
@@ -121,8 +111,8 @@ fn create_pipe(name: &str, sid: &str, first: bool) -> windows::core::Result<Owne
             flags,
             PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
-            PIPE_BUFFER_BYTES,
-            PIPE_BUFFER_BYTES,
+            64 * 1024,
+            64 * 1024,
             0,
             Some(&attributes),
         )
@@ -515,211 +505,6 @@ fn wakes_claims(request: &Request) -> bool {
     )
 }
 
-fn win32_io_error(error: windows::core::Error) -> io::Error {
-    io::Error::from_raw_os_error((error.code().0 & 0xffff) as i32)
-}
-
-/// Overlapped byte-mode named pipe wrapper with small read buffering and an
-/// idle-timeout wait that runs a hook once before sleeping `INFINITE` on the
-/// same pending `ReadFile` (zero polling wake-ups after hibernation).
-struct OverlappedPipe {
-    handle: OwnedHandle,
-    read_event: OwnedHandle,
-    write_event: OwnedHandle,
-    read_buf: [u8; 4096],
-    read_pos: usize,
-    read_len: usize,
-    read_timeout_ms: Option<u32>,
-}
-
-impl OverlappedPipe {
-    fn new(handle: OwnedHandle) -> Result<Self, String> {
-        let read_event = OwnedHandle(
-            unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
-                .map_err(|error| format!("create pipe read event: {error}"))?,
-        );
-        let write_event = OwnedHandle(
-            unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
-                .map_err(|error| format!("create pipe write event: {error}"))?,
-        );
-        Ok(Self {
-            handle,
-            read_event,
-            write_event,
-            read_buf: [0u8; 4096],
-            read_pos: 0,
-            read_len: 0,
-            read_timeout_ms: None,
-        })
-    }
-
-    fn raw_handle(&self) -> HANDLE {
-        self.handle.0
-    }
-
-    /// Ensure at least one byte is buffered. When idle for `idle_timeout_ms`,
-    /// invokes `on_idle` once while the kernel `ReadFile` stays pending and then
-    /// waits `INFINITE` until data or EOF arrives.
-    fn wait_for_data_or_idle(
-        &mut self,
-        idle_timeout_ms: u32,
-        on_idle: impl FnOnce(),
-    ) -> io::Result<()> {
-        if self.read_pos < self.read_len {
-            return Ok(());
-        }
-        let _ = unsafe { ResetEvent(self.read_event.0) };
-        let mut overlapped = OVERLAPPED {
-            hEvent: self.read_event.0,
-            ..Default::default()
-        };
-        let mut bytes_read = 0u32;
-        let result = unsafe {
-            ReadFile(
-                self.handle.0,
-                Some(&mut self.read_buf),
-                Some(&mut bytes_read),
-                Some(&mut overlapped),
-            )
-        };
-        match result {
-            Ok(()) => {}
-            Err(error) if error.code() == ERROR_IO_PENDING.to_hresult() => {
-                if idle_timeout_ms != INFINITE {
-                    let wait = unsafe { WaitForSingleObject(self.read_event.0, idle_timeout_ms) };
-                    if wait == WAIT_TIMEOUT {
-                        on_idle();
-                    }
-                }
-                unsafe {
-                    GetOverlappedResult(self.handle.0, &overlapped, &mut bytes_read, true)
-                }
-                .map_err(win32_io_error)?;
-            }
-            Err(error) => return Err(win32_io_error(error)),
-        }
-        if bytes_read == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "pipe closed",
-            ));
-        }
-        self.read_pos = 0;
-        self.read_len = bytes_read as usize;
-        Ok(())
-    }
-
-    fn read_overlapped(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let _ = unsafe { ResetEvent(self.read_event.0) };
-        let mut overlapped = OVERLAPPED {
-            hEvent: self.read_event.0,
-            ..Default::default()
-        };
-        let mut bytes_read = 0u32;
-        let result = unsafe {
-            ReadFile(
-                self.handle.0,
-                Some(buffer),
-                Some(&mut bytes_read),
-                Some(&mut overlapped),
-            )
-        };
-        match result {
-            Ok(()) => Ok(bytes_read as usize),
-            Err(error) if error.code() == ERROR_IO_PENDING.to_hresult() => {
-                if let Some(timeout_ms) = self.read_timeout_ms {
-                    let wait = unsafe { WaitForSingleObject(self.read_event.0, timeout_ms) };
-                    if wait == WAIT_TIMEOUT {
-                        let _ = unsafe { CancelIoEx(self.handle.0, Some(&overlapped)) };
-                        let _ = unsafe {
-                            GetOverlappedResult(self.handle.0, &overlapped, &mut bytes_read, true)
-                        };
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "pipe read timed out",
-                        ));
-                    }
-                }
-                unsafe {
-                    GetOverlappedResult(self.handle.0, &overlapped, &mut bytes_read, true)
-                }
-                .map_err(win32_io_error)?;
-                Ok(bytes_read as usize)
-            }
-            Err(error) => Err(win32_io_error(error)),
-        }
-    }
-}
-
-impl Read for OverlappedPipe {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if buffer.is_empty() {
-            return Ok(0);
-        }
-        if self.read_pos < self.read_len {
-            let available = self.read_len - self.read_pos;
-            let count = available.min(buffer.len());
-            buffer[..count].copy_from_slice(&self.read_buf[self.read_pos..self.read_pos + count]);
-            self.read_pos += count;
-            return Ok(count);
-        }
-        if buffer.len() < self.read_buf.len() {
-            let mut tmp = [0u8; 4096];
-            let count = self.read_overlapped(&mut tmp)?;
-            if count == 0 {
-                return Ok(0);
-            }
-            let copy = count.min(buffer.len());
-            buffer[..copy].copy_from_slice(&tmp[..copy]);
-            if count > copy {
-                let rem = count - copy;
-                self.read_buf[..rem].copy_from_slice(&tmp[copy..count]);
-                self.read_pos = 0;
-                self.read_len = rem;
-            }
-            return Ok(copy);
-        }
-        self.read_overlapped(buffer)
-    }
-}
-
-impl Write for OverlappedPipe {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        if buffer.is_empty() {
-            return Ok(0);
-        }
-        let _ = unsafe { ResetEvent(self.write_event.0) };
-        let mut overlapped = OVERLAPPED {
-            hEvent: self.write_event.0,
-            ..Default::default()
-        };
-        let mut written = 0u32;
-        let result = unsafe {
-            WriteFile(
-                self.handle.0,
-                Some(buffer),
-                Some(&mut written),
-                Some(&mut overlapped),
-            )
-        };
-        match result {
-            Ok(()) => Ok(written as usize),
-            Err(error) if error.code() == ERROR_IO_PENDING.to_hresult() => {
-                unsafe {
-                    GetOverlappedResult(self.handle.0, &overlapped, &mut written, true)
-                }
-                .map_err(win32_io_error)?;
-                Ok(written as usize)
-            }
-            Err(error) => Err(win32_io_error(error)),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 struct ReloadNotification {
     root: HANDLE,
     runtime_dir: PathBuf,
@@ -752,8 +537,6 @@ impl ReloadNotification {
         })
     }
 
-    /// True when both the root directory and `runtime/` subtree are watched so
-    /// the reload thread can sleep `INFINITE` with zero idle wake-ups.
     fn covers_runtime_subtree(&self) -> bool {
         self.runtime.is_some()
     }
@@ -841,12 +624,11 @@ pub fn run() -> Result<(), String> {
         let _ = CLAIM_WAKE.set(OwnedHandle(event));
     }
     // Pre-warm Rime/Lua in the background right after binding the pipe so the
-    // first program to focus after login does not pay cold init on its first key.
+    // first host after login does not block on cold engine init on its first key.
     {
         let warmup_runtime = Arc::clone(&runtime);
         let _ = std::thread::Builder::new()
             .name("ime-runtime-warmup".into())
-            .stack_size(SERVER_THREAD_STACK_BYTES)
             .spawn(move || {
                 let _maintenance = MAINTENANCE_LOCK.lock();
                 if warmup_runtime.lock().engine.is_none() {
@@ -868,7 +650,6 @@ pub fn run() -> Result<(), String> {
         let mut stamp = keytao_core::ReloadStampGate::new(&watched_dir);
         let started = std::thread::Builder::new()
             .name("ime-runtime-reload".into())
-            .stack_size(SERVER_THREAD_STACK_BYTES)
             .spawn(move || {
                 let mut notification = ReloadNotification::new(&watched_dir);
                 let mut retry_soon = false;
@@ -981,36 +762,10 @@ pub fn run() -> Result<(), String> {
             }
         }
     }
-    let accept_event = OwnedHandle(
-        unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
-            .map_err(|error| format!("create accept event: {error}"))?,
-    );
     loop {
-        let _ = unsafe { ResetEvent(accept_event.0) };
-        let mut accept_overlapped = OVERLAPPED {
-            hEvent: accept_event.0,
-            ..Default::default()
-        };
-        let connected = unsafe { ConnectNamedPipe(listener.0, Some(&mut accept_overlapped)) };
+        let connected = unsafe { ConnectNamedPipe(listener.0, None) };
         if let Err(error) = connected {
-            let code = error.code();
-            if code == ERROR_IO_PENDING.to_hresult() {
-                let mut transferred = 0u32;
-                if let Err(wait_error) = unsafe {
-                    GetOverlappedResult(listener.0, &accept_overlapped, &mut transferred, true)
-                } {
-                    keytao_core::rt_log!(
-                        Level::Info,
-                        "ipc",
-                        "accept_failed",
-                        severity = "warn",
-                        msg = wait_error.to_string()
-                    );
-                    let _ = unsafe { DisconnectNamedPipe(listener.0) };
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
-                }
-            } else if code != ERROR_PIPE_CONNECTED.to_hresult() {
+            if error.code() != ERROR_PIPE_CONNECTED.to_hresult() {
                 keytao_core::rt_log!(
                     Level::Info,
                     "ipc",
@@ -1046,7 +801,6 @@ pub fn run() -> Result<(), String> {
         let voice = Arc::clone(&voice);
         if let Err(error) = std::thread::Builder::new()
             .name("ime-pipe-client".into())
-            .stack_size(SERVER_THREAD_STACK_BYTES)
             .spawn(move || {
                 let connection = client_connection
                     .lock()
@@ -1073,10 +827,15 @@ pub fn run() -> Result<(), String> {
 }
 
 fn reject_busy_connection(pipe: OwnedHandle, reason: &str) {
-    let Ok(mut pipe) = OverlappedPipe::new(pipe) else {
+    if unsafe { SetNamedPipeHandleState(pipe.0, Some(&PIPE_NOWAIT), None, None) }.is_err() {
         return;
+    }
+    let file = unsafe { File::from_raw_handle(pipe.0 .0) };
+    std::mem::forget(pipe);
+    let mut pipe = DeadlinePipe {
+        file,
+        deadline: Instant::now() + Duration::from_millis(250),
     };
-    pipe.read_timeout_ms = Some(250);
     let Ok(hello) = read_frame::<_, RequestEnvelope>(&mut pipe) else {
         return;
     };
@@ -1110,11 +869,12 @@ fn serve(
     runtime: &Mutex<Runtime>,
     voice: &Arc<VoiceManager>,
 ) -> Result<(), String> {
-    let mut pipe = OverlappedPipe::new(pipe)?;
-    let handle = pipe.raw_handle();
+    let handle = pipe.0;
+    let mut file = unsafe { File::from_raw_handle(handle.0) };
+    std::mem::forget(pipe);
     let mut pid = 0;
     let authenticated = crate::handshake::accept(
-        &mut pipe,
+        &mut file,
         || {
             unsafe { GetNamedPipeClientProcessId(handle, &mut pid) }
                 .map_err(|error| format!("read pipe client pid: {error}"))?;
@@ -1175,16 +935,7 @@ fn serve(
     );
     let mut sequence = hello.seq;
     loop {
-        let idle_timeout = if session.has_live_engine() {
-            SESSION_IDLE_HIBERNATE_MS
-        } else {
-            INFINITE
-        };
-        pipe.wait_for_data_or_idle(idle_timeout, || {
-            let _ = session.hibernate_if_idle();
-        })
-        .map_err(|e| e.to_string())?;
-        let request: RequestEnvelope = read_request(&mut pipe).map_err(|e| e.to_string())?;
+        let request: RequestEnvelope = read_request(&mut file).map_err(|e| e.to_string())?;
         if request.seq <= sequence {
             return Err("non-increasing request sequence".into());
         }
@@ -1234,7 +985,7 @@ fn serve(
                     if package_plan.is_some() {
                         // A disconnected App must not interrupt the deployment or engine reload.
                         let _ = write_frame(
-                            &mut pipe,
+                            &mut file,
                             &request.reply(Response::DeployProgress(progress.clone())),
                         );
                     }
@@ -1248,12 +999,12 @@ fn serve(
             dispatch(&request.message, &mut session, runtime, voice)
         };
         let exit = shutdown && matches!(response, Response::Ok);
-        let written = write_frame(&mut pipe, &request.reply(response));
+        let written = write_frame(&mut file, &request.reply(response));
         if exit {
             voice.shutdown();
             // Flush waits until the replacement consumes the acknowledgment.
             if written.is_ok() {
-                let _ = unsafe { FlushFileBuffers(pipe.raw_handle()) };
+                let _ = unsafe { FlushFileBuffers(HANDLE(file.as_raw_handle())) };
             }
             std::process::exit(0);
         }
