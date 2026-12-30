@@ -601,12 +601,9 @@ impl Collector<'_> {
             files(&config, &mut names);
             for dependency in names {
                 let dependency = dependency.trim_start_matches("./");
-                let relative = Path::new(&name)
-                    .parent()
-                    .unwrap()
-                    .join(dependency)
-                    .to_string_lossy()
-                    .into_owned();
+                // Package paths always use `/`; `Path::join` gives `\` on Windows.
+                let folder = name.rsplit_once('/').map_or("opencc", |(folder, _)| folder);
+                let relative = format!("{folder}/{dependency}");
                 let root_relative = format!("opencc/{dependency}");
                 let file = if self.source(&relative)?.is_file() {
                     &relative

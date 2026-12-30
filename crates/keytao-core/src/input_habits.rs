@@ -2604,7 +2604,7 @@ fn append_with_writer(
     file: &mut File,
     write_fn: impl FnOnce(&mut File) -> std::io::Result<()>,
 ) -> std::io::Result<u64> {
-    let old_len = file.metadata()?.len();
+    let old_len = file.seek(SeekFrom::End(0))?;
     if let Err(err) = write_fn(file) {
         let _ = file.set_len(old_len);
         return Err(err);
@@ -2623,7 +2623,8 @@ fn open_owner_only(path: &Path, append: bool) -> std::io::Result<File> {
     check_path_before_open(path, true)?;
     let mut opts = OpenOptions::new();
     if append {
-        opts.write(true).create(true).append(true);
+        // Not `append(true)`: on Windows such a handle cannot be truncated after a failed write.
+        opts.write(true).create(true).truncate(false);
     } else {
         opts.read(true).write(true).create(true).truncate(false);
     }
