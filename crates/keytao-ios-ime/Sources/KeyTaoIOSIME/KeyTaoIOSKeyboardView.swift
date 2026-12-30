@@ -972,6 +972,169 @@ final class KeyTaoIOSKeyboardView: UIView {
             keyRectsGeneration &+= 1
         }
     }
+    private struct ShadowCacheKey: Hashable {
+        let widthEighthPx: Int
+        let heightEighthPx: Int
+        let subXEighthPx: Int
+        let subYEighthPx: Int
+        let radiusTenths: Int
+        let colorRGBA: UInt32
+        let offsetXTenths: Int
+        let offsetYTenths: Int
+        let blurTenths: Int
+        let opacityHundredths: Int
+        let scaleTenths: Int
+    }
+
+    private struct CachedShadowBands {
+        let padLeft: CGFloat
+        let padTop: CGFloat
+        let canvasWidth: CGFloat
+        let canvasHeight: CGFloat
+        let full: CGImage
+        // Zero-copy cropped edge bands excluding the empty key interior.
+        let bands: [(image: CGImage, localRect: CGRect)]
+    }
+
+    private struct BrowseCellImageKey: Hashable {
+        let text: String
+        let widthTenths: Int
+        let heightTenths: Int
+        let subXTenths: Int
+        let subYTenths: Int
+        let rgba: UInt32
+        let scaleTenths: Int
+    }
+
+    private struct BackgroundGradientCacheKey: Hashable {
+        let widthTenths: Int
+        let heightTenths: Int
+        let angleTenths: Int
+        let stops: [KeyTaoThemeColor]
+        let scaleTenths: Int
+    }
+
+    private struct KeySurfaceStyleKey: Hashable {
+        let backgroundRGBA: UInt32
+        let backgroundGradient: [KeyTaoThemeColor]?
+        let backgroundGradientAngleTenths: Int
+        let borderRGBA: UInt32
+        let borderWidthTenths: Int
+        let cornerRadiusTenths: Int
+        let shadowRGBA: UInt32
+        let shadowOffsetXTenths: Int
+        let shadowOffsetYTenths: Int
+        let shadowBlurTenths: Int
+        let highlightRGBA: UInt32
+        let highlightOffsetXTenths: Int
+        let highlightOffsetYTenths: Int
+        let highlightBlurTenths: Int
+    }
+
+    private struct KeySurfaceCacheKey: Hashable {
+        let widthEighthPx: Int
+        let heightEighthPx: Int
+        let subXEighthPx: Int
+        let subYEighthPx: Int
+        let style: KeySurfaceStyleKey
+        let scaleTenths: Int
+    }
+
+    private struct CachedKeySurface {
+        let padLeft: CGFloat
+        let padTop: CGFloat
+        let widthPt: CGFloat
+        let heightPt: CGFloat
+        let image: CGImage
+    }
+
+    private var shadowImageCache: [ShadowCacheKey: CachedShadowBands] = [:]
+    private static let maxShadowImageCacheEntries = 48
+    private var keySurfaceCache: [KeySurfaceCacheKey: CachedKeySurface] = [:]
+    private static let maxKeySurfaceCacheEntries = 96
+    private var browseCellImageCache: [BrowseCellImageKey: CGImage] = [:]
+    private static let maxBrowseCellImageCacheEntries = 96
+    private var backgroundGradientCacheKey: BackgroundGradientCacheKey?
+    private var backgroundGradientImage: CGImage?
+    private var keyboardTextureTileImage: CGImage?
+    private var keyboardTextureTilePtSize: CGFloat = 0
+    private var lastBrowseScrollYApplied: CGFloat = 0
+    private var activeDrawBackingScale: CGFloat?
+
+    /// Test-only switch to compare cached drawing output against uncached reference drawing.
+    static var bypassDrawCachesForTesting = false
+
+    var cachedDrawObjectCountForTesting: Int {
+        keySurfaceCache.count
+            + shadowImageCache.count
+            + browseCellImageCache.count
+            + (backgroundGradientImage != nil ? 1 : 0)
+            + (keyboardTextureTileImage != nil ? 1 : 0)
+    }
+
+    private static let deviceRGBColorSpace = CGColorSpaceCreateDeviceRGB()
+
+    private static func packThemeRGBA(_ color: KeyTaoThemeColor?) -> UInt32 {
+        guard let c = color else { return 0 }
+        return (UInt32(c.red & 0xFF) << 24)
+            | (UInt32(c.green & 0xFF) << 16)
+            | (UInt32(c.blue & 0xFF) << 8)
+            | UInt32(c.alpha & 0xFF)
+    }
+
+    private func currentDrawingScale(in context: CGContext?) -> CGFloat {
+        if let activeDrawBackingScale {
+            return activeDrawBackingScale
+        }
+        if let context {
+            let sx = hypot(context.ctm.a, context.ctm.b)
+            if sx.isFinite, sx >= 1 {
+                return sx
+            }
+        }
+        return max(traitCollection.displayScale, 1)
+    }
+
+    /// Renders `draw` into a `DeviceRGB` `CGImage` using UIKit's `UIGraphicsBeginImageContextWithOptions`
+    /// so `BaseCTM`, shadow coordinates, and color space match UIKit's backing store bit-for-bit
+    /// without per-blit sRGB-to-DeviceRGB color conversion.
+    private static func renderUIKitCGImage(
+        size: CGSize,
+        opaque: Bool,
+        scale: CGFloat,
+        draw: (CGContext) -> Void
+    ) -> CGImage? {
+        guard size.width > 0, size.height > 0 else { return nil }
+        return autoreleasepool {
+            UIGraphicsBeginImageContextWithOptions(size, opaque, scale)
+            guard let ctx = UIGraphicsGetCurrentContext() else {
+                UIGraphicsEndImageContext()
+                return nil
+            }
+            draw(ctx)
+            let image = UIGraphicsGetImageFromCurrentImageContext()?.cgImage
+            UIGraphicsEndImageContext()
+            return image
+        }
+    }
+
+    /// Draws a flipped-origin `CGImage` into a flipped UIKit `CGContext`.
+    private static func drawFlippedCGImage(_ image: CGImage, in rect: CGRect, context: CGContext) {
+        context.saveGState()
+        context.translateBy(x: rect.minX, y: rect.maxY)
+        context.scaleBy(x: 1, y: -1)
+        context.draw(image, in: CGRect(origin: .zero, size: rect.size))
+        context.restoreGState()
+    }
+
+    private func clearSurfaceAndGlyphCaches() {
+        shadowImageCache.removeAll(keepingCapacity: false)
+        keySurfaceCache.removeAll(keepingCapacity: false)
+        browseCellImageCache.removeAll(keepingCapacity: false)
+        backgroundGradientCacheKey = nil
+        backgroundGradientImage = nil
+    }
+
     private var keyRectsCategorized = false
     private var activeRowVerticalGap: CGFloat?
     private var accessibilityElementsDirty = true
@@ -1021,6 +1184,8 @@ final class KeyTaoIOSKeyboardView: UIView {
     ) {
         let timestampMs = nowMs ?? Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
         let previousLayout = aiRowModel.currentLayout()
+        let previousSuggestions = aiRowModel.visibleSuggestions
+        let previousMode = aiRowModel.mode
         let clipboardBlocksAi = !visibleClipboardSuggestions.isEmpty
         let effectiveCandidates = clipboardBlocksAi ? [] : candidates
         let effectivePostCommit = clipboardBlocksAi ? false : postCommit
@@ -1046,13 +1211,24 @@ final class KeyTaoIOSKeyboardView: UIView {
             nowMs: timestampMs
         )
         let nextLayout = aiRowModel.currentLayout()
+        let layoutChanged = previousLayout != nextLayout
+        let contentChanged = previousSuggestions != aiRowModel.visibleSuggestions
+            || previousMode != aiRowModel.mode
+        guard layoutChanged || contentChanged else {
+            return
+        }
         if previousLayout.isVisible != nextLayout.isVisible
             || previousLayout.isCollapsed != nextLayout.isCollapsed
             || previousLayout.placement != nextLayout.placement {
             animateNextAiBarTransition = true
         }
         syncAiSparkleAnimation()
-        invalidateLayoutAndDisplay()
+        if !candidatePanelExpanded, !bounds.isEmpty, !keyRects.isEmpty {
+            rebuildCandidateBarOnly()
+            setNeedsDisplay(candidateBarDrawingBounds)
+        } else {
+            invalidateLayoutAndDisplay()
+        }
     }
 
     func collapseCloudAiRowForTesting() {
@@ -1089,12 +1265,16 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     func scrollInlineCandidatesForTesting(to offset: CGFloat) {
         let collapsed = aiRowModel.onCandidateScrollStarted()
+        let prevScrollX = candidateScrollX
         candidateScrollX = KeyTaoInlineCandidateBarLayout.offset(
             offset,
             contentWidth: candidateContentWidth,
             viewportWidth: candidateViewportWidth
         )
-        refreshInlineCandidateBarForScrollOrDrag(aiStateChanged: collapsed)
+        refreshInlineCandidateBarForScrollOrDrag(
+            aiStateChanged: collapsed,
+            scrollChanged: abs(candidateScrollX - prevScrollX) > 0.01
+        )
     }
 
     func beginAiHandleDragForTesting(atX x: CGFloat) {
@@ -1355,8 +1535,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         var map: [String: String] = [:]
         let sourceRows: [[KeyTaoKeySpec]]
         if emoji {
-            let firstEmoji = config.customRows["symbols_emoji_face"]
-                ?? config.customRows.keys.sorted().first(where: { $0.hasPrefix("symbols_emoji_") && $0 != "symbols_emoji_recent" }).flatMap { config.customRows[$0] }
+            let firstEmoji = config.customLayerRows("symbols_emoji_face")
+                ?? config.customLayerKeys.sorted().first(where: { $0.hasPrefix("symbols_emoji_") && $0 != "symbols_emoji_recent" }).flatMap { config.customLayerRows($0) }
             sourceRows = firstEmoji ?? []
         } else {
             sourceRows = config.symbolRows
@@ -1378,8 +1558,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         let headerRows: [[KeyTaoKeySpec]]
         if emoji {
-            headerRows = config.customRows["symbols_emoji_face"]
-                ?? config.customRows.keys.sorted().first(where: { $0.hasPrefix("symbols_emoji_") && $0 != "symbols_emoji_recent" }).flatMap { config.customRows[$0] }
+            headerRows = config.customLayerRows("symbols_emoji_face")
+                ?? config.customLayerKeys.sorted().first(where: { $0.hasPrefix("symbols_emoji_") && $0 != "symbols_emoji_recent" }).flatMap { config.customLayerRows($0) }
                 ?? []
         } else {
             headerRows = config.symbolRows
@@ -1395,12 +1575,12 @@ final class KeyTaoIOSKeyboardView: UIView {
             }
         }
         if emoji {
-            for id in config.customRows.keys.sorted() where id.hasPrefix("symbols_emoji_") && id != "symbols_emoji_recent" {
+            for id in config.customLayerKeys.sorted() where id.hasPrefix("symbols_emoji_") && id != "symbols_emoji_recent" {
                 add(id)
             }
         } else {
             add("symbols")
-            for id in config.customRows.keys.sorted() where id.isSymbolLayer && !id.hasPrefix("symbols_emoji_") {
+            for id in config.customLayerKeys.sorted() where id.isSymbolLayer && !id.hasPrefix("symbols_emoji_") {
                 add(id)
             }
         }
@@ -1408,10 +1588,10 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
     private var touchStartScrollY: CGFloat = 0
     private var pendingExpandedCandidateWorkItem: DispatchWorkItem?
-    private let lightHapticGenerator = UIImpactFeedbackGenerator(style: .light)
-    private let mediumHapticGenerator = UIImpactFeedbackGenerator(style: .medium)
-    private let selectionHapticGenerator = UISelectionFeedbackGenerator()
-    private let notificationHapticGenerator = UINotificationFeedbackGenerator()
+    private lazy var lightHapticGenerator = UIImpactFeedbackGenerator(style: .light)
+    private lazy var mediumHapticGenerator = UIImpactFeedbackGenerator(style: .medium)
+    private lazy var selectionHapticGenerator = UISelectionFeedbackGenerator()
+    private lazy var notificationHapticGenerator = UINotificationFeedbackGenerator()
     private var cachedLogoImage: UIImage?
     private var schemaLogoImage: UIImage?
     private var logoImage: UIImage? {
@@ -1451,10 +1631,14 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     func update(config: KeyTaoIOSImeConfig) {
+        if self.config == config {
+            return
+        }
         if self.config.requiresTouchReset(for: config) {
             clearActiveTouches()
             keyRects = []
             keyRectsCategorized = false
+            browseCellImageCache.removeAll(keepingCapacity: false)
         }
         if self.config.clipboardHistoryEnabled != config.clipboardHistoryEnabled {
             clearCandidateOrPanelTouchState()
@@ -1484,6 +1668,9 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     func update(settingsConfig: KeyTaoIOSImeConfig) {
+        if self.settingsConfig == settingsConfig {
+            return
+        }
         self.settingsConfig = settingsConfig
         expandedCandidateItemsCacheSignature = ""
         expandedCandidateItemsCache = []
@@ -1494,12 +1681,14 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     func previewAccent(_ value: String) {
         theme.ui.accentColor = KeyTaoThemeColor.from(hex: value)
+        clearSurfaceAndGlyphCaches()
         setNeedsDisplay()
     }
 
     func update(theme: KeyTaoImeTheme) {
         cancelPressEffects()
         pressFxStyles.removeAll()
+        clearSurfaceAndGlyphCaches()
         self.theme = theme
         refreshThemeDrawingCache()
         dismissKeyboardButton.setTitleColor(theme.mobile.keyboard.toolbar.foreground.uiColor, for: .normal)
@@ -1567,11 +1756,13 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     /// The texture tile at the display scale, premultiplied once.
-    private func refreshKeyboardTexture() {
+    private func refreshKeyboardTexture(scale explicitScale: CGFloat? = nil) {
         let keyboard = theme.mobile.keyboard
-        let scale = max(traitCollection.displayScale, 1)
+        let scale = max(explicitScale ?? traitCollection.displayScale, 1)
         keyboardTextureScale = scale
         keyboardTexture = nil
+        keyboardTextureTileImage = nil
+        keyboardTextureTilePtSize = 0
         guard let pattern = keyboard.backgroundTexture, let color = keyboard.backgroundTextureColor,
               let tile = KeyTaoIOSTexture.tile(
                   pattern: pattern, scale: keyboard.backgroundTextureScale.map { Double($0) }, density: Double(scale),
@@ -1585,6 +1776,36 @@ final class KeyTaoIOSKeyboardView: UIView {
                   provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
               ) else { return }
         keyboardTexture = UIColor(patternImage: UIImage(cgImage: image, scale: scale, orientation: .up))
+        // Pre-tile into a compact super-tile (<= 256x256 px, <= 256 KB) for fast CGContext tiling.
+        let reps = max(1, min(8, 256 / max(1, tile.size)))
+        let superPx = tile.size * reps
+        if let ctx = CGContext(
+            data: nil,
+            width: superPx,
+            height: superPx,
+            bitsPerComponent: 8,
+            bytesPerRow: superPx * 4,
+            space: Self.deviceRGBColorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) {
+            ctx.interpolationQuality = .none
+            // Flip tile vertically so CGContext.draw(byTiling: true) in a flipped UIKit context
+            // places pixel row 0 at y = 0, matching UIColor(patternImage:) bit-for-bit.
+            for ty in 0..<reps {
+                for tx in 0..<reps {
+                    let r = CGRect(x: tx * tile.size, y: ty * tile.size, width: tile.size, height: tile.size)
+                    ctx.saveGState()
+                    ctx.translateBy(x: r.minX, y: r.maxY)
+                    ctx.scaleBy(x: 1, y: -1)
+                    ctx.draw(image, in: CGRect(x: 0, y: 0, width: tile.size, height: tile.size))
+                    ctx.restoreGState()
+                }
+            }
+            if let superImg = ctx.makeImage() {
+                keyboardTextureTileImage = superImg
+                keyboardTextureTilePtSize = CGFloat(superPx) / scale
+            }
+        }
     }
 
     func refreshBackgroundImage() {
@@ -1620,13 +1841,28 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     func update(state: KeyTaoImeState) {
+        let hadSwitchHint = switchHintMessage != nil
         switchHintHideWorkItem?.cancel()
         switchHintHideWorkItem = nil
         switchHintMessage = nil
+        let prevEnglish = isEnglishMode
+        let prevExpanded = candidatePanelExpanded
+        let prevLayer = layerMode
+        let prevTempEnglish = isTemporaryEnglishActive
+        let prevSchemaName = self.state.schemaName
+        let prevChordComposer = self.state.chordComposer
+        let prevPackageSwitcher = self.state.isPackageSwitcher
+        let prevHasComposition = hasActiveComposition
+        let prevFullHeightSym = usesFullHeightSymbolKeyboard()
+        let prevSig = candidateSignature(self.state)
+        let prevDisplayedPreedit = displayedBarPreedit
+        let prevStateSame = self.state == state
+
         if !state.isPackageSwitcher && state.hasComposition {
             clearClipboardSuggestion(consume: true)
         }
-        if candidateSignature(state) != candidateSignature(self.state) {
+        let nextSig = candidateSignature(state)
+        if nextSig != prevSig {
             if let button = pressedToolbar, isCandidatePageCommand(button.action.command) {
                 pressedToolbar = nil
             }
@@ -1644,16 +1880,41 @@ final class KeyTaoIOSKeyboardView: UIView {
         if state.candidatePanel.candidates.isEmpty && !functionPanelActive {
             navigate(to: .emptyCandidates)
         }
-        let prevSig = candidateSignature(self.state)
         self.state = state
         if isEmojiSearching {
-            if candidateSignature(state) != prevSig {
+            if nextSig != prevSig {
                 searchCandidateScrollX = 0
                 searchResultScrollX = 0
             }
             refreshSearchResults()
         }
         syncAiSparkleAnimation()
+
+        let keysUnchanged = !isEmojiSearching
+            && prevEnglish == isEnglishMode
+            && prevExpanded == candidatePanelExpanded
+            && !candidatePanelExpanded
+            && prevLayer == layerMode
+            && prevTempEnglish == isTemporaryEnglishActive
+            && prevSchemaName == state.schemaName
+            && prevChordComposer == state.chordComposer
+            && prevPackageSwitcher == state.isPackageSwitcher
+            && prevFullHeightSym == usesFullHeightSymbolKeyboard()
+            && !(voiceFeatureAvailable && voiceFieldAllowed && prevHasComposition != hasActiveComposition)
+
+        if prevStateSame && !hadSwitchHint && keysUnchanged {
+            return
+        }
+
+        if keysUnchanged && !bounds.isEmpty && !keyRects.isEmpty {
+            if nextSig != prevSig || prevDisplayedPreedit != displayedBarPreedit || hadSwitchHint {
+                rebuildCandidateBarOnly()
+                setNeedsDisplay(candidateBarDrawingBounds)
+            }
+            prunePressFxSnapshots()
+            return
+        }
+
         invalidateLayoutAndDisplay()
         prunePressFxSnapshots()
         if pressFxLayer?.markSnapshotsStale() == true { startPressFxDisplayLink() }
@@ -2064,9 +2325,35 @@ final class KeyTaoIOSKeyboardView: UIView {
         accessibilityElementsDirty = true
     }
 
-    func releaseCaches() {
+    func invalidateEditAvailabilityIfNeeded() {
+        let hasEditKey = keyRects.contains { item in
+            let type = item.spec.action?.type
+            return type == KeyTaoCommandType.edit
+        }
+        if hasEditKey {
+            setNeedsDisplay()
+        }
+    }
+
+    func releaseTransientCachesOnDisappear() {
+        clearSurfaceAndGlyphCaches()
+        config.releaseDecodedLazyLayers()
+        settingsConfig.releaseDecodedLazyLayers()
+        feedbackOverlayView.layer.contents = nil
+    }
+
+    func releaseCaches(redraw: Bool = false) {
         cancelPressEffects()
         pressFxStyles.removeAll()
+        clearSurfaceAndGlyphCaches()
+        keyGradients.removeAll(keepingCapacity: false)
+        keyboardBackgroundGradient = nil
+        keyboardTexture = nil
+        keyboardTextureTileImage = nil
+        keyboardTextureTilePtSize = 0
+        keyboardTextureScale = 0
+        keyboardBackgroundImage = nil
+        backgroundImageSignature = nil
         cancelExpandedCandidateRequest()
         expandedCandidates = []
         expandedCandidatesLoading = false
@@ -2074,12 +2361,20 @@ final class KeyTaoIOSKeyboardView: UIView {
         clipboardClearConfirmationPending = false
         expandedCandidateItemsCacheSignature = ""
         expandedCandidateItemsCache = []
+        inlineCandidateMetricsCache = InlineCandidateMetricsCache()
         cachedLogoImage = nil
         schemaLogoImage = nil
         releaseKeywordCaches()
+        config.releaseDecodedLazyLayers()
+        settingsConfig.releaseDecodedLazyLayers()
         customKeySoundPlayer.release()
         layer.contents = nil
-        invalidateLayoutAndDisplay()
+        feedbackOverlayView.layer.contents = nil
+        if redraw {
+            setNeedsDisplay()
+        } else {
+            lastInteractiveRectsBounds = .zero
+        }
     }
 
     var isClipboardPanelOpen: Bool {
@@ -2283,8 +2578,6 @@ final class KeyTaoIOSKeyboardView: UIView {
         customKeySoundPlayer.warmUp()
         if config.hapticsEnabled && hapticsAvailable {
             lightHapticGenerator.prepare()
-            mediumHapticGenerator.prepare()
-            selectionHapticGenerator.prepare()
         }
     }
 
@@ -2982,20 +3275,35 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     override func draw(_ rect: CGRect) {
         let started = runtimeMetricsEnabled ? KeyTaoLog.now() : nil
+        let previousBackingScale = activeDrawBackingScale
+        if let ctx = UIGraphicsGetCurrentContext() {
+            let sx = hypot(ctx.ctm.a, ctx.ctm.b)
+            activeDrawBackingScale = (sx.isFinite && sx >= 1) ? sx : max(traitCollection.displayScale, 1)
+        } else {
+            activeDrawBackingScale = max(traitCollection.displayScale, 1)
+        }
         defer {
+            activeDrawBackingScale = previousBackingScale
             if let started { drawHistogram.record((KeyTaoLog.now() - started) * 1000) }
         }
+        if keyboardBackgroundGradient == nil && theme.mobile.keyboard.backgroundGradient != nil {
+            refreshThemeDrawingCache()
+        }
         ensureResolvedKeyStates()
-        drawBackground()
-        if !hasPressFx || rect.intersects(candidateBarDrawingBounds) {
-            drawCandidateBar()
+        drawBackground(in: rect)
+        if rect.intersects(candidateBarDrawingBounds) {
+            drawCandidateBar(in: rect)
         }
         if candidatePanelExpanded {
-            drawExpandedCandidatePanel()
-        } else {
+            if rect.intersects(expandedPanelRect) {
+                drawExpandedCandidatePanel(in: rect)
+            }
+        } else if keyRectsCategorized || isEmojiSearching || rect.maxY > keyboardTop() - keyDrawingPadding.height {
             drawKeyboard(in: rect)
         }
-        drawLayoutInteractionHints()
+        if layoutPresentation.isCompact {
+            drawLayoutInteractionHints()
+        }
     }
 
     func flushRuntimeMetrics() {
@@ -3333,10 +3641,6 @@ final class KeyTaoIOSKeyboardView: UIView {
         secondaryClick.buttonMaskRequired = .secondary
         secondaryClick.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
         addGestureRecognizer(secondaryClick)
-        lightHapticGenerator.prepare()
-        mediumHapticGenerator.prepare()
-        selectionHapticGenerator.prepare()
-        notificationHapticGenerator.prepare()
     }
 
     @objc private func dismissKeyboard() {
@@ -3358,7 +3662,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
     }
 
-    private func invalidateLayoutAndDisplay() {
+    private func invalidateLayoutAndDisplay(in dirtyRect: CGRect? = nil) {
         if lastLayoutWasEnglish != isEnglishMode {
             lastLayoutWasEnglish = isEnglishMode
             if !isEmojiSearching {
@@ -3368,10 +3672,18 @@ final class KeyTaoIOSKeyboardView: UIView {
             clearActiveTouches()
         }
         backgroundColor = .clear
+        guard !bounds.isEmpty else {
+            lastInteractiveRectsBounds = .zero
+            return
+        }
         rebuildInteractiveRects()
         layoutCandidateBackdrop()
         syncFeedbackOverlay()
-        setNeedsDisplay()
+        if let dirtyRect {
+            setNeedsDisplay(dirtyRect)
+        } else {
+            setNeedsDisplay()
+        }
     }
 
     private func clearCandidateOrPanelTouchState() {
@@ -3790,9 +4102,13 @@ final class KeyTaoIOSKeyboardView: UIView {
                 }
             }
             if candidateDragging {
+                let prevScrollX = candidateScrollX
                 candidateScrollX = KeyTaoInlineCandidateBarLayout.offset(candidateTouchStartScrollX - deltaX,
                     contentWidth: candidateContentWidth, viewportWidth: candidateViewportWidth)
-                refreshInlineCandidateBarForScrollOrDrag(aiStateChanged: aiCollapsedNow)
+                refreshInlineCandidateBarForScrollOrDrag(
+                    aiStateChanged: aiCollapsedNow,
+                    scrollChanged: abs(candidateScrollX - prevScrollX) > 0.01
+                )
             }
             return
         }
@@ -3824,7 +4140,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                 updateVerticalScrollGesture(at: point.y)
                 setExpandedCandidateScroll(touchStartScrollY - deltaY, rubberBand: true)
                 showScrollIndicator(.expandedPanel)
-                refreshScrollLayoutAndDisplay()
+                refreshExpandedPanelScrollAndDisplay()
             }
         }
     }
@@ -3839,7 +4155,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             updateVerticalScrollGesture(at: point.y)
             setKeyboardScroll(keyboardTouchStartScrollY - deltaY, rubberBand: true)
             showScrollIndicator(.symbolKeyboard)
-            refreshScrollLayoutAndDisplay()
+            refreshBrowseKeyboardScrollAndDisplay()
         }
     }
 
@@ -4968,6 +5284,17 @@ final class KeyTaoIOSKeyboardView: UIView {
             reconcilePressFxLayout(previousKeys)
         }
         accessibilityElementsDirty = true
+        rebuildCandidateBarAndAuxiliaryRects()
+        layoutKeyGlass()
+        delegate?.keyboardViewDidUpdateInteractiveRects(self)
+    }
+
+    private func rebuildCandidateBarOnly() {
+        accessibilityElementsDirty = true
+        rebuildCandidateBarAndAuxiliaryRects()
+    }
+
+    private func rebuildCandidateBarAndAuxiliaryRects() {
         let barContent = candidateBarContent()
         let showsPostCommitCloud = barContent == .toolbar && hasValidPostCommitCloudBar
         dismissKeyboardButton.frame = CGRect(
@@ -5033,8 +5360,6 @@ final class KeyTaoIOSKeyboardView: UIView {
             backspacePreviewDismissRect = nil
         }
         statusMessageDismissRect = barContent == .statusMessage ? statusMessageDismissLayout() : nil
-        layoutKeyGlass()
-        delegate?.keyboardViewDidUpdateInteractiveRects(self)
     }
 
     private var candidateBarMessage: String? {
@@ -5571,16 +5896,29 @@ final class KeyTaoIOSKeyboardView: UIView {
         return true
     }
 
-    private func drawBackground() {
+    private func drawBackground(in dirtyRect: CGRect) {
         guard keyGlassBackdrop?.isHidden != false,
               !bounds.isEmpty, let context = UIGraphicsGetCurrentContext() else { return }
         let borderWidth = theme.mobile.keyboard.key.borderWidth
         let inset = borderWidth / 2
+        let hasBackdrop = candidateBackdrop?.isHidden == false
+        if !layoutPresentation.isCompact,
+           keyboardBackgroundImage == nil,
+           (candidatePanelExpanded || keyboardBackgroundGradient == nil),
+           (candidatePanelExpanded || theme.mobile.keyboard.backgroundTexture == nil) {
+            if !hasBackdrop || !showsFunctionPage {
+                context.saveGState()
+                if hasBackdrop { context.clip(to: expandedPanelRect) }
+                theme.mobile.keyboard.background.uiColor.setFill()
+                context.fill(dirtyRect)
+                context.restoreGState()
+            }
+            return
+        }
         let path = layoutPresentation.isCompact
             ? UIBezierPath(roundedRect: bounds.insetBy(dx: inset, dy: inset), cornerRadius: theme.mobile.keyboard.key.cornerRadius)
             : UIBezierPath(rect: bounds)
         context.saveGState()
-        let hasBackdrop = candidateBackdrop?.isHidden == false
         if hasBackdrop { context.clip(to: expandedPanelRect) }
         if let image = keyboardBackgroundImage {
             path.addClip()
@@ -5589,19 +5927,78 @@ final class KeyTaoIOSKeyboardView: UIView {
             let rect = CGRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2, width: size.width, height: size.height)
             image.draw(in: rect, blendMode: .normal, alpha: CGFloat(theme.mobile.keyboard.background.alpha) / 255)
         } else if !candidatePanelExpanded, let gradient = keyboardBackgroundGradient {
-            let (start, end) = gradientEndpoints(angle: theme.mobile.keyboard.backgroundGradientAngle ?? 180, rect: bounds)
-            path.addClip()
-            context.drawLinearGradient(gradient, start: start, end: end, options: [])
+            if layoutPresentation.isCompact {
+                path.addClip()
+            } else {
+                context.clip(to: dirtyRect)
+            }
+            let angle = theme.mobile.keyboard.backgroundGradientAngle ?? 180
+            if !Self.bypassDrawCachesForTesting,
+               let stops = theme.mobile.keyboard.backgroundGradient,
+               bounds.width > 0, bounds.height > 0 {
+                let scale = currentDrawingScale(in: context)
+                let key = BackgroundGradientCacheKey(
+                    widthTenths: Int((bounds.width * 10).rounded()),
+                    heightTenths: Int((bounds.height * 10).rounded()),
+                    angleTenths: Int((angle * 10).rounded()),
+                    stops: stops,
+                    scaleTenths: Int((scale * 10).rounded())
+                )
+                let img: CGImage?
+                if backgroundGradientCacheKey == key, let existing = backgroundGradientImage {
+                    img = existing
+                } else {
+                    let isVertical = abs(angle.truncatingRemainder(dividingBy: 180)) < 0.01
+                    let renderScale: CGFloat = isVertical ? scale : max(1, scale / 4)
+                    let renderSize = isVertical ? CGSize(width: 1 / scale, height: bounds.height) : bounds.size
+                    let isOpaqueGrad = stops.allSatisfy { $0.alpha == 255 }
+                    let rendered = Self.renderUIKitCGImage(size: renderSize, opaque: isOpaqueGrad, scale: renderScale) { rctx in
+                        let refRect = CGRect(origin: .zero, size: renderSize)
+                        let (s, e) = self.gradientEndpoints(angle: angle, rect: refRect)
+                        rctx.drawLinearGradient(gradient, start: s, end: e, options: [])
+                    }
+                    backgroundGradientCacheKey = key
+                    backgroundGradientImage = rendered
+                    img = rendered
+                }
+                if let img {
+                    context.interpolationQuality = .low
+                    Self.drawFlippedCGImage(img, in: bounds, context: context)
+                } else {
+                    let (start, end) = gradientEndpoints(angle: angle, rect: bounds)
+                    context.drawLinearGradient(gradient, start: start, end: end, options: [])
+                }
+            } else {
+                let (start, end) = gradientEndpoints(angle: angle, rect: bounds)
+                context.drawLinearGradient(gradient, start: start, end: end, options: [])
+            }
         } else if !hasBackdrop || !showsFunctionPage {
             theme.mobile.keyboard.background.uiColor.setFill()
             path.fill()
         }
         if !candidatePanelExpanded, theme.mobile.keyboard.backgroundTexture != nil {
-            if keyboardTextureScale != max(traitCollection.displayScale, 1) { refreshKeyboardTexture() }
-            if let texture = keyboardTexture {
+            let drawScale = currentDrawingScale(in: context)
+            if keyboardTextureScale != drawScale { refreshKeyboardTexture(scale: drawScale) }
+            if !Self.bypassDrawCachesForTesting,
+               let tileImg = keyboardTextureTileImage,
+               keyboardTextureTilePtSize > 0 {
+                context.saveGState()
+                if layoutPresentation.isCompact {
+                    path.addClip()
+                } else {
+                    context.clip(to: dirtyRect)
+                }
+                context.interpolationQuality = .none
+                context.draw(tileImg, in: CGRect(x: 0, y: 0, width: keyboardTextureTilePtSize, height: keyboardTextureTilePtSize), byTiling: true)
+                context.restoreGState()
+            } else if let texture = keyboardTexture {
                 context.interpolationQuality = .none
                 texture.setFill()
-                path.fill()
+                if layoutPresentation.isCompact {
+                    path.fill()
+                } else {
+                    context.fill(dirtyRect)
+                }
             }
         }
         context.restoreGState()
@@ -5631,18 +6028,23 @@ final class KeyTaoIOSKeyboardView: UIView {
         return CGRect(x: 0, y: 0, width: bounds.width, height: config.candidateBarHeightDp + shadow)
     }
 
-    private func drawCandidateBar() {
+    private func drawCandidateBar(in dirtyRect: CGRect) {
         guard !replacesToolbarWithCloudBar else { return }
         let barHeight = config.candidateBarHeightDp
         let content = candidateBarContent()
         if candidateBackdrop?.isHidden != false && keyGlassBackdrop?.isHidden != false {
             let background = content == .toolbar || content == .functionPanel || content == .clipboardSuggestion || content == .voiceInput
                 ? theme.mobile.keyboard.toolbar.background : theme.mobile.candidateBar.background
-            background.uiColor.setFill()
-            UIBezierPath(rect: CGRect(x: 0, y: 0, width: bounds.width, height: barHeight)).fill()
+            if background.alpha > 0 {
+                background.uiColor.setFill()
+                UIRectFillUsingBlendMode(CGRect(x: 0, y: 0, width: bounds.width, height: barHeight).intersection(dirtyRect), .normal)
+            }
         }
         if !dismissKeyboardButton.isHidden {
-            drawToolbarSurface(dismissKeyboardChipRect, pressed: false, active: true, selected: false)
+            let dismissBounds = dismissKeyboardChipRect.insetBy(dx: -keyDrawingPadding.width, dy: -keyDrawingPadding.height)
+            if dismissBounds.intersects(dirtyRect) {
+                drawToolbarSurface(dismissKeyboardChipRect, pressed: false, active: true, selected: false)
+            }
         }
         let leftPadding = panelGap * 1.5
         let message = candidateBarMessage
@@ -5696,9 +6098,14 @@ final class KeyTaoIOSKeyboardView: UIView {
                 let items = candidateDrawItems(inlineOnly: true)
                 let stacked = items.contains { belowComment($0) != nil }
                 let separator = theme.mobile.candidateBar.separatorColor?.uiColor
+                var layoutById: [Int: CandidateRect] = [:]
+                layoutById.reserveCapacity(inlineCandidateRects.count)
+                for layout in inlineCandidateRects {
+                    layoutById[layout.identifierIndex] = layout
+                }
                 var plainEnd: CGFloat?
                 for candidate in items {
-                    guard let layout = inlineCandidateRects.first(where: { $0.identifierIndex == candidate.identifierIndex }) else {
+                    guard let layout = layoutById[candidate.identifierIndex] else {
                         continue
                     }
                     let pressed = pressedCandidate?.pageIndex == candidate.identifierIndex &&
@@ -5707,15 +6114,16 @@ final class KeyTaoIOSKeyboardView: UIView {
                     // A line in the middle of the gap, but not beside a candidate that is filled.
                     let plain = !candidate.selected && !pressed
                     if let separator, plain, let end = plainEnd {
-                        separator.setFill()
-                        let sepHeight = min(22, max(8, option.height - 6))
-                        UIRectFillUsingBlendMode(
-                            CGRect(x: (end + option.minX) / 2 - 0.5, y: option.midY - sepHeight / 2, width: 1, height: sepHeight),
-                            .normal
-                        )
+                        let sepRect = CGRect(x: (end + option.minX) / 2 - 0.5, y: option.midY - min(22, max(8, option.height - 6)) / 2, width: 1, height: min(22, max(8, option.height - 6)))
+                        if sepRect.intersects(dirtyRect) {
+                            separator.setFill()
+                            UIRectFillUsingBlendMode(sepRect, .normal)
+                        }
                     }
                     plainEnd = plain ? option.maxX : nil
-                    drawCandidateOption(candidate, rect: option, pressed: pressed, stacked: stacked)
+                    if option.intersects(dirtyRect) {
+                        drawCandidateOption(candidate, rect: option, pressed: pressed, stacked: stacked)
+                    }
                 }
                 context.restoreGState()
             }
@@ -5755,14 +6163,20 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
 
         if let context = UIGraphicsGetCurrentContext() {
-            context.saveGState()
-            UIBezierPath(rect: toolbarViewportRect()).addClip()
-            for toolbar in toolbarRects {
-                drawToolbarChip(toolbar)
+            let vp = toolbarViewportRect()
+            if vp.insetBy(dx: -keyDrawingPadding.width, dy: -keyDrawingPadding.height).intersects(dirtyRect) {
+                context.saveGState()
+                UIBezierPath(rect: vp).addClip()
+                for toolbar in toolbarRects {
+                    let tb = (toolbar.drawingRect ?? toolbar.rect).insetBy(dx: -keyDrawingPadding.width, dy: -keyDrawingPadding.height)
+                    guard tb.intersects(dirtyRect) else { continue }
+                    drawToolbarChip(toolbar)
+                }
+                context.restoreGState()
             }
-            context.restoreGState()
         }
-        if !isEmojiSearching { drawLogo(in: logoRect()) }
+        let lRect = logoRect()
+        if !isEmojiSearching, lRect.intersects(dirtyRect) { drawLogo(in: lRect) }
     }
 
     private func drawInlineBarPreedit(in rect: CGRect) {
@@ -6473,20 +6887,30 @@ final class KeyTaoIOSKeyboardView: UIView {
                 context.setAlpha(0.25 + 0.75 * eased)
                 context.translateBy(x: slideX, y: 0)
             }
-            drawBrowseBodyChrome(context: context, viewport: viewport)
-            drawBrowseCells(in: tabBodyAnimating ? viewport : dirtyRect.intersection(viewport), activeTouches: activeTouchSnapshot)
+            if dirtyRect.intersects(viewport) || tabBodyAnimating {
+                drawBrowseBodyChrome(context: context, viewport: viewport)
+                drawBrowseCells(in: tabBodyAnimating ? viewport : dirtyRect.intersection(viewport), activeTouches: activeTouchSnapshot)
+            }
             context.restoreGState()
             // Footer & top tab bar remain motionless during tab switches
-            drawKeys(in: dirtyRect, sticky: true, role: .key)
-            drawBrowseSegment(context: context, activeTouches: activeTouchSnapshot)
-            drawCategoryTabBar(context: context, activeTouches: activeTouchSnapshot)
-            drawVerticalScrollIndicator(
-                viewportTop: keyboardScrollViewportTop,
-                viewportBottom: keyboardScrollViewportBottom,
-                contentHeight: keyboardScrollContentHeight,
-                scrollY: keyboardScrollY,
-                surface: .symbolKeyboard
-            )
+            if dirtyRect.maxY > keyboardScrollViewportBottom - keyDrawingPadding.height {
+                drawKeys(in: dirtyRect, sticky: true, role: .key)
+                if let seg = browseSegmentRect, seg.insetBy(dx: -keyDrawingPadding.width, dy: -keyDrawingPadding.height).intersects(dirtyRect) {
+                    drawBrowseSegment(context: context, activeTouches: activeTouchSnapshot)
+                }
+            }
+            if dirtyRect.minY < keyboardScrollViewportTop + 1 {
+                drawCategoryTabBar(context: context, activeTouches: activeTouchSnapshot)
+            }
+            if dirtyRect.intersects(viewport) {
+                drawVerticalScrollIndicator(
+                    viewportTop: keyboardScrollViewportTop,
+                    viewportBottom: keyboardScrollViewportBottom,
+                    contentHeight: keyboardScrollContentHeight,
+                    scrollY: keyboardScrollY,
+                    surface: .symbolKeyboard
+                )
+            }
         } else {
             drawKeys(in: dirtyRect, role: .key)
             if isEmojiSearching {
@@ -6552,12 +6976,17 @@ final class KeyTaoIOSKeyboardView: UIView {
         guard !rect.isEmpty else { return }
         let keyStyle = theme.mobile.keyboard.key
         let effectiveKbBg = effectiveKeyboardBackgroundRgba()
-        let textColor = KeyTaoColorMath.readableForeground(
+        let textRgba = KeyTaoColorMath.readableForeground(
             preferred: keyStyle.foreground.rgba,
             over: effectiveKbBg,
             fallbacks: [theme.mobile.keyboard.toolbar.foreground.rgba],
             minRatio: 4.5
-        ).uiColor
+        )
+        let textColor = textRgba.uiColor
+        let textPacked = (UInt32(textRgba.red & 0xFF) << 24)
+            | (UInt32(textRgba.green & 0xFF) << 16)
+            | (UInt32(textRgba.blue & 0xFF) << 8)
+            | UInt32(textRgba.alpha & 0xFF)
         let pressedFill = keyStyle.pressedBackground.uiColor
         let pressedColor = KeyTaoColorMath.readableForeground(
             preferred: keyStyle.pressedForeground.rgba,
@@ -6565,6 +6994,9 @@ final class KeyTaoIOSKeyboardView: UIView {
             fallbacks: [keyStyle.foreground.rgba],
             minRatio: 4.5
         ).uiColor
+        let scale = currentDrawingScale(in: UIGraphicsGetCurrentContext())
+        let scaleTenths = Int((scale * 10).rounded())
+        let drawCtx = UIGraphicsGetCurrentContext()
 
         for (index, item) in keyRects.enumerated() where item.role == .browseCell {
             guard item.rect.intersects(rect) else { continue }
@@ -6575,17 +7007,78 @@ final class KeyTaoIOSKeyboardView: UIView {
             }
             let text = displayLabel(item.spec)
             let color = pressed ? pressedColor : textColor
-            if item.isWideBrowseCell {
-                drawTruncatedText(text, in: item.rect.insetBy(dx: 4, dy: 0), color: color, size: 14, alignment: .center)
+            if pressed || item.isWideBrowseCell || !isEmojiLayer || Self.bypassDrawCachesForTesting || drawCtx == nil {
+                if item.isWideBrowseCell {
+                    drawTruncatedText(text, in: item.rect.insetBy(dx: 4, dy: 0), color: color, size: 14, alignment: .center)
+                } else {
+                    let size: CGFloat = isEmojiLayer ? 26 : 21
+                    drawText(
+                        text,
+                        in: item.rect.insetBy(dx: 2, dy: 0),
+                        color: color,
+                        font: fittedFont(for: text, size: size, maxWidth: max(8, item.rect.width - 4), weight: .regular),
+                        alignment: .center
+                    )
+                }
             } else {
-                let size: CGFloat = isEmojiLayer ? 26 : 21
-                drawText(
-                    text,
-                    in: item.rect.insetBy(dx: 2, dy: 0),
-                    color: color,
-                    font: fittedFont(for: text, size: size, maxWidth: max(8, item.rect.width - 4), weight: .regular),
-                    alignment: .center
+                let cellRect = item.rect.insetBy(dx: 2, dy: 0)
+                guard cellRect.width > 0, cellRect.height > 0, let drawCtx else { continue }
+                // Crop the cached emoji tile tightly around the centered 26pt glyph (~38x38pt)
+                // to cut cache memory and blit bandwidth by >2x without clipping ink.
+                let boxW = min(cellRect.width, 38)
+                let boxH = min(cellRect.height, 38)
+                let boxRect = CGRect(
+                    x: cellRect.midX - boxW / 2,
+                    y: cellRect.midY - boxH / 2,
+                    width: boxW,
+                    height: boxH
                 )
+                let snappedX = floor(boxRect.minX * scale) / scale
+                let snappedY = floor(boxRect.minY * scale) / scale
+                let subX = boxRect.minX - snappedX
+                let subY = boxRect.minY - snappedY
+                let cacheKey = BrowseCellImageKey(
+                    text: text,
+                    widthTenths: Int((boxW * 10).rounded()),
+                    heightTenths: Int((boxH * 10).rounded()),
+                    subXTenths: Int((subX * scale * 4).rounded()),
+                    subYTenths: Int((subY * scale * 4).rounded()),
+                    rgba: textPacked,
+                    scaleTenths: scaleTenths
+                )
+                let cached: CGImage?
+                if let hit = browseCellImageCache[cacheKey] {
+                    cached = hit
+                } else {
+                    let size: CGFloat = 26
+                    let font = fittedFont(for: text, size: size, maxWidth: max(8, cellRect.width), weight: .regular)
+                    let canvasSize = CGSize(width: boxW + 1 / scale, height: boxH + 1 / scale)
+                    let rendered = Self.renderUIKitCGImage(size: canvasSize, opaque: false, scale: scale) { _ in
+                        self.drawText(
+                            text,
+                            in: CGRect(x: subX, y: subY, width: boxW, height: boxH),
+                            color: color,
+                            font: font,
+                            alignment: .center
+                        )
+                    }
+                    if let rendered {
+                        if browseCellImageCache.count >= Self.maxBrowseCellImageCacheEntries {
+                            browseCellImageCache.removeAll(keepingCapacity: true)
+                        }
+                        browseCellImageCache[cacheKey] = rendered
+                    }
+                    cached = rendered
+                }
+                if let cached {
+                    let drawRect = CGRect(
+                        x: snappedX,
+                        y: snappedY,
+                        width: CGFloat(cached.width) / scale,
+                        height: CGFloat(cached.height) / scale
+                    )
+                    Self.drawFlippedCGImage(cached, in: drawRect, context: drawCtx)
+                }
             }
         }
     }
@@ -6805,7 +7298,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
     }
 
-    private func drawExpandedCandidatePanel() {
+    private func drawExpandedCandidatePanel(in dirtyRect: CGRect) {
         guard let context = UIGraphicsGetCurrentContext() else {
             return
         }
@@ -6873,14 +7366,16 @@ final class KeyTaoIOSKeyboardView: UIView {
                 UIBezierPath(roundedRect: trackRect, cornerRadius: trackRadius).fill()
             }
         }
+        var rectById: [Int: CGRect] = [:]
+        rectById.reserveCapacity(expandedCandidateRects.count)
+        for layout in expandedCandidateRects {
+            rectById[layout.identifierIndex] = layout.drawingRect ?? layout.rect
+        }
         for item in items {
-            let drawingRect = expandedCandidateRects
-                .first(where: { $0.identifierIndex == item.identifierIndex })
-                .map { $0.drawingRect ?? $0.rect }
-                ?? expandedSectionRects[item.identifierIndex]
-            guard let drawingRect else {
+            guard let drawingRect = rectById[item.identifierIndex] ?? expandedSectionRects[item.identifierIndex] else {
                 continue
             }
+            guard drawingRect.intersects(dirtyRect) else { continue }
             drawCandidateOption(item, rect: drawingRect, stacked: stacked)
         }
         drawVerticalScrollIndicator(
@@ -8357,6 +8852,9 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     static let iconFont: UIFont? = {
+        if let existing = UIFont(name: "KeyTaoIcons", size: 20) {
+            return existing
+        }
         guard let url = KeyTaoIOSBundle.url(forResource: "keytao_icons", withExtension: "ttf") else { return nil }
         CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
         return UIFont(name: "KeyTaoIcons", size: 20)
@@ -8926,6 +9424,25 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
     }
 
+    private static func keySurfaceStyleKey(_ style: KeyTaoImeTheme.KeyStyle) -> KeySurfaceStyleKey {
+        KeySurfaceStyleKey(
+            backgroundRGBA: packThemeRGBA(style.background),
+            backgroundGradient: style.backgroundGradient,
+            backgroundGradientAngleTenths: Int(((style.backgroundGradientAngle ?? 180) * 10).rounded()),
+            borderRGBA: packThemeRGBA(style.borderColor),
+            borderWidthTenths: Int((style.borderWidth * 10).rounded()),
+            cornerRadiusTenths: Int((style.cornerRadius * 10).rounded()),
+            shadowRGBA: packThemeRGBA(style.shadowColor),
+            shadowOffsetXTenths: Int((Self.clamped(style.shadowOffsetX, -4...4) * 10).rounded()),
+            shadowOffsetYTenths: Int((style.shadowOffsetY * 10).rounded()),
+            shadowBlurTenths: Int(((style.shadowBlur ?? 0) * 10).rounded()),
+            highlightRGBA: packThemeRGBA(style.highlightColor),
+            highlightOffsetXTenths: Int((Self.clamped(style.highlightOffsetX, -4...4) * 10).rounded()),
+            highlightOffsetYTenths: Int((Self.clamped(style.highlightOffsetY, -4...4) * 10).rounded()),
+            highlightBlurTenths: Int((Self.clamped(style.highlightBlur, 0...8) * 10).rounded())
+        )
+    }
+
     private func drawKeySurface(
         _ rect: CGRect,
         style: KeyTaoImeTheme.KeyStyle,
@@ -8933,19 +9450,94 @@ final class KeyTaoIOSKeyboardView: UIView {
         fx: KeyTaoIOSPressFrame? = nil,
         motionless: Bool = false
     ) {
-        let path = UIBezierPath(roundedRect: rect, cornerRadius: style.cornerRadius)
         if let fx {
+            let path = UIBezierPath(roundedRect: rect, cornerRadius: style.cornerRadius)
             drawPressFxSurface(rect, path: path, style: style, fx: fx)
             return
         }
         if keyGlassGroup?.isHidden == false {
             if pressProgress > 0 {
+                let path = UIBezierPath(roundedRect: rect, cornerRadius: style.cornerRadius)
                 let color = style.pressedBackground.uiColor
                 color.withAlphaComponent(color.cgColor.alpha * pressProgress * 0.48).setFill()
                 path.fill()
             }
             return
         }
+        if !Self.bypassDrawCachesForTesting,
+           pressProgress <= 0,
+           rect.width > 0, rect.height > 0,
+           let context = UIGraphicsGetCurrentContext() {
+            let scale = currentDrawingScale(in: context)
+            let layers = keyShadowLayers(style: style, pressAmount: 0, highlight: true, sinkAmount: 0)
+            var padLeft: CGFloat = ceil(style.borderWidth) + 1
+            var padRight = padLeft
+            var padTop = padLeft
+            var padBottom = padLeft
+            for layer in layers where layer.offsetX != 0 || layer.offsetY != 0 || layer.blur > 0 {
+                let spread = layer.blur > 0 ? ceil(2 * layer.blur) + 1 : 1
+                padLeft = max(padLeft, ceil(max(0, -layer.offsetX)) + spread)
+                padRight = max(padRight, ceil(max(0, layer.offsetX)) + spread)
+                padTop = max(padTop, ceil(max(0, -layer.offsetY)) + spread)
+                padBottom = max(padBottom, ceil(max(0, layer.offsetY)) + spread)
+            }
+            let rawOriginX = rect.minX - padLeft
+            let rawOriginY = rect.minY - padTop
+            let snappedX = floor(rawOriginX * scale) / scale
+            let snappedY = floor(rawOriginY * scale) / scale
+            let subX = rawOriginX - snappedX
+            let subY = rawOriginY - snappedY
+            let cacheKey = KeySurfaceCacheKey(
+                widthEighthPx: Int((rect.width * scale * 8).rounded()),
+                heightEighthPx: Int((rect.height * scale * 8).rounded()),
+                subXEighthPx: Int((subX * scale * 8).rounded()),
+                subYEighthPx: Int((subY * scale * 8).rounded()),
+                style: Self.keySurfaceStyleKey(style),
+                scaleTenths: Int((scale * 10).rounded())
+            )
+            let cached: CachedKeySurface?
+            if let hit = keySurfaceCache[cacheKey] {
+                cached = hit
+            } else {
+                let canvasSize = CGSize(
+                    width: rect.width + padLeft + padRight + 1 / scale,
+                    height: rect.height + padTop + padBottom + 1 / scale
+                )
+                let localRect = CGRect(x: padLeft + subX, y: padTop + subY, width: rect.width, height: rect.height)
+                if let img = Self.renderUIKitCGImage(size: canvasSize, opaque: false, scale: scale, draw: { _ in
+                    self.drawShadowLayers(localRect, radius: style.cornerRadius, layers: layers, allowCache: false)
+                    let localPath = UIBezierPath(roundedRect: localRect, cornerRadius: style.cornerRadius)
+                    self.fillKeyFace(localPath, rect: localRect, style: style, pressProgress: 0)
+                    self.drawKeyOutline(style, rect: localRect)
+                }) {
+                    let entry = CachedKeySurface(
+                        padLeft: padLeft,
+                        padTop: padTop,
+                        widthPt: CGFloat(img.width) / scale,
+                        heightPt: CGFloat(img.height) / scale,
+                        image: img
+                    )
+                    if keySurfaceCache.count >= Self.maxKeySurfaceCacheEntries {
+                        keySurfaceCache.removeAll(keepingCapacity: true)
+                    }
+                    keySurfaceCache[cacheKey] = entry
+                    cached = entry
+                } else {
+                    cached = nil
+                }
+            }
+            if let cached {
+                let drawRect = CGRect(
+                    x: snappedX,
+                    y: snappedY,
+                    width: cached.widthPt,
+                    height: cached.heightPt
+                )
+                Self.drawFlippedCGImage(cached.image, in: drawRect, context: context)
+                return
+            }
+        }
+        let path = UIBezierPath(roundedRect: rect, cornerRadius: style.cornerRadius)
         drawSurfaceShadow(rect, pressed: pressProgress > 0, style: style, sinkAmount: motionless ? 0 : pressProgress)
         fillKeyFace(path, rect: rect, style: style, pressProgress: pressProgress)
         drawKeyOutline(style, rect: rect)
@@ -8954,16 +9546,17 @@ final class KeyTaoIOSKeyboardView: UIView {
     /// A raised key may show a cached gradient face; a pressed key stays solid (D2).
     private func fillKeyFace(_ path: UIBezierPath, rect: CGRect, style: KeyTaoImeTheme.KeyStyle, pressProgress: CGFloat) {
         if pressProgress <= 0, let stops = style.backgroundGradient, let gradient = keyGradients[stops] {
-            fillGradient(gradient, angle: style.backgroundGradientAngle, rect: rect, path: path)
+            fillGradient(gradient, stops: stops, angle: style.backgroundGradientAngle, rect: rect, path: path)
             return
         }
         keySurfaceColor(style, pressProgress: pressProgress).setFill()
         path.fill()
     }
 
-    private func fillGradient(_ gradient: CGGradient, angle: CGFloat?, rect: CGRect, path: UIBezierPath) {
+    private func fillGradient(_ gradient: CGGradient, stops: [KeyTaoThemeColor]? = nil, angle: CGFloat?, rect: CGRect, path: UIBezierPath) {
         guard let context = UIGraphicsGetCurrentContext() else { return }
-        let (start, end) = gradientEndpoints(angle: angle.map { $0.isNaN ? 180 : min(max($0, 0), 360) } ?? 180, rect: rect)
+        let clampedAngle = angle.map { $0.isNaN ? 180 : min(max($0, 0), 360) } ?? 180
+        let (start, end) = gradientEndpoints(angle: clampedAngle, rect: rect)
         context.saveGState()
         path.addClip()
         context.drawLinearGradient(gradient, start: start, end: end,
@@ -9421,11 +10014,131 @@ final class KeyTaoIOSKeyboardView: UIView {
         return layers
     }
 
-    private func drawShadowLayers(_ rect: CGRect, radius: CGFloat, layers: [ShadowLayer]) {
+    private func drawShadowLayers(_ rect: CGRect, radius: CGFloat, layers: [ShadowLayer], allowCache: Bool = true) {
+        guard let context = UIGraphicsGetCurrentContext() else { return }
         for layer in layers where layer.offsetX != 0 || layer.offsetY != 0 || layer.blur > 0 {
             var color = layer.color.uiColor
             if layer.opacity != 1 { color = color.withAlphaComponent(color.cgColor.alpha * layer.opacity) }
-            guard color.cgColor.alpha > 0, let context = UIGraphicsGetCurrentContext() else { continue }
+            guard color.cgColor.alpha > 0 else { continue }
+            if allowCache, !Self.bypassDrawCachesForTesting, layer.blur > 0, rect.width > 0, rect.height > 0 {
+                let scale = currentDrawingScale(in: context)
+                let spread = ceil(2 * layer.blur) + 1
+                let padLeft = ceil(max(0, -layer.offsetX)) + spread
+                let padRight = ceil(max(0, layer.offsetX)) + spread
+                let padTop = ceil(max(0, -layer.offsetY)) + spread
+                let padBottom = ceil(max(0, layer.offsetY)) + spread
+                let rawOriginX = rect.minX - padLeft
+                let rawOriginY = rect.minY - padTop
+                let snappedX = floor(rawOriginX * scale) / scale
+                let snappedY = floor(rawOriginY * scale) / scale
+                let subX = rawOriginX - snappedX
+                let subY = rawOriginY - snappedY
+                let key = ShadowCacheKey(
+                    widthEighthPx: Int((rect.width * scale * 16).rounded()),
+                    heightEighthPx: Int((rect.height * scale * 16).rounded()),
+                    subXEighthPx: Int((subX * scale * 16).rounded()),
+                    subYEighthPx: Int((subY * scale * 16).rounded()),
+                    radiusTenths: Int((radius * 10).rounded()),
+                    colorRGBA: Self.packThemeRGBA(layer.color),
+                    offsetXTenths: Int((layer.offsetX * 10).rounded()),
+                    offsetYTenths: Int((layer.offsetY * 10).rounded()),
+                    blurTenths: Int((layer.blur * 10).rounded()),
+                    opacityHundredths: Int((layer.opacity * 100).rounded()),
+                    scaleTenths: Int((scale * 10).rounded())
+                )
+                let cached: CachedShadowBands?
+                if let hit = shadowImageCache[key] {
+                    cached = hit
+                } else {
+                    let canvasSize = CGSize(
+                        width: rect.width + padLeft + padRight + 1 / scale,
+                        height: rect.height + padTop + padBottom + 1 / scale
+                    )
+                    let localRect = CGRect(x: padLeft + subX, y: padTop + subY, width: rect.width, height: rect.height)
+                    let localShadow = localRect.offsetBy(dx: layer.offsetX, dy: layer.offsetY)
+                    if let img = Self.renderUIKitCGImage(size: canvasSize, opaque: false, scale: scale, draw: { ctx in
+                        let body = UIBezierPath(roundedRect: localRect, cornerRadius: radius)
+                        let outside = UIBezierPath(rect: localRect.union(localShadow).insetBy(dx: -2 * layer.blur, dy: -2 * layer.blur))
+                        outside.append(body)
+                        outside.usesEvenOddFillRule = true
+                        ctx.saveGState()
+                        outside.addClip()
+                        ctx.setShadow(offset: CGSize(width: layer.offsetX, height: layer.offsetY), blur: layer.blur, color: color.cgColor)
+                        color.withAlphaComponent(1).setFill()
+                        body.fill()
+                        ctx.restoreGState()
+                    }) {
+                        let cw = CGFloat(img.width) / scale
+                        let ch = CGFloat(img.height) / scale
+                        // Split into 4 non-overlapping zero-copy edge bands around the inner opaque cutout
+                        // so we skip blending the empty interior of the key.
+                        let innerInset = min(radius, min(localRect.width, localRect.height) * 0.45) + 1
+                        let holeMinX = Int(ceil((localRect.minX + innerInset) * scale))
+                        let holeMaxX = Int(floor((localRect.maxX - innerInset) * scale))
+                        let holeMinY = Int(ceil((localRect.minY + innerInset) * scale))
+                        let holeMaxY = Int(floor((localRect.maxY - innerInset) * scale))
+                        var bands: [(CGImage, CGRect)] = []
+                        if holeMaxX > holeMinX + 4 && holeMaxY > holeMinY + 4 {
+                            let iw = img.width
+                            let ih = img.height
+                            let pxRects = [
+                                CGRect(x: 0, y: 0, width: iw, height: holeMinY),
+                                CGRect(x: 0, y: holeMaxY, width: iw, height: ih - holeMaxY),
+                                CGRect(x: 0, y: holeMinY, width: holeMinX, height: holeMaxY - holeMinY),
+                                CGRect(x: holeMaxX, y: holeMinY, width: iw - holeMaxX, height: holeMaxY - holeMinY),
+                            ]
+                            for pr in pxRects where pr.width > 0 && pr.height > 0 {
+                                if let sub = img.cropping(to: pr) {
+                                    let ptRect = CGRect(
+                                        x: pr.minX / scale,
+                                        y: pr.minY / scale,
+                                        width: pr.width / scale,
+                                        height: pr.height / scale
+                                    )
+                                    bands.append((sub, ptRect))
+                                }
+                            }
+                        }
+                        let entry = CachedShadowBands(
+                            padLeft: padLeft,
+                            padTop: padTop,
+                            canvasWidth: cw,
+                            canvasHeight: ch,
+                            full: img,
+                            bands: bands
+                        )
+                        if shadowImageCache.count >= Self.maxShadowImageCacheEntries {
+                            shadowImageCache.removeAll(keepingCapacity: true)
+                        }
+                        shadowImageCache[key] = entry
+                        cached = entry
+                    } else {
+                        cached = nil
+                    }
+                }
+                if let cached {
+                    if !cached.bands.isEmpty {
+                        for (subImg, localR) in cached.bands {
+                            let drawRect = CGRect(
+                                x: snappedX + localR.minX,
+                                y: snappedY + localR.minY,
+                                width: localR.width,
+                                height: localR.height
+                            )
+                            Self.drawFlippedCGImage(subImg, in: drawRect, context: context)
+                        }
+                    } else {
+                        let drawRect = CGRect(
+                            x: snappedX,
+                            y: snappedY,
+                            width: cached.canvasWidth,
+                            height: cached.canvasHeight
+                        )
+                        Self.drawFlippedCGImage(cached.full, in: drawRect, context: context)
+                    }
+                    continue
+                }
+            }
             let shadow = rect.offsetBy(dx: layer.offsetX, dy: layer.offsetY)
             let body = UIBezierPath(roundedRect: rect, cornerRadius: radius)
             let outside = UIBezierPath(rect: rect.union(shadow).insetBy(dx: -2 * layer.blur, dy: -2 * layer.blur))
@@ -9847,6 +10560,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             keyboardScrollContentHeight = grid.contentHeight
             keyboardScrollY = max(0, min(maxKeyboardScroll(), keyboardScrollY))
             let visualScrollY = keyboardVisualScrollY()
+            lastBrowseScrollYApplied = visualScrollY
 
             for cell in grid.recentCells {
                 let text = recentEntries[cell.index]
@@ -10095,7 +10809,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         return rects
     }
 
-    private func refreshInlineCandidateBarForScrollOrDrag(aiStateChanged: Bool) {
+    private func refreshInlineCandidateBarForScrollOrDrag(aiStateChanged: Bool, scrollChanged: Bool = false) {
         guard candidateBarContent() == .candidates else {
             invalidateLayoutAndDisplay()
             return
@@ -10107,7 +10821,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         let preeditNeedsRedraw = inlinePreeditRect != prevPreeditRect
             && (inlinePreeditRect.width < inlineCandidateMetricsCache.preeditWidth
                 || prevPreeditRect.width < inlineCandidateMetricsCache.preeditWidth)
-        if abs(candidateScrollX - prevScrollX) > 0.01 || preeditNeedsRedraw || aiStateChanged {
+        if scrollChanged || abs(candidateScrollX - prevScrollX) > 0.01 || preeditNeedsRedraw || aiStateChanged {
             setNeedsDisplay(CGRect(x: 0, y: 0, width: bounds.width, height: config.candidateBarHeightDp))
         }
     }
@@ -12273,6 +12987,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         if !isEmojiSearching && action.requiresCompositionCommit {
             guard delegate?.keyboardViewWillEnterDirectInputPage(self) == true else { return }
         }
+        let previousBarContent = candidateBarContent()
         navigation.navigate(to: action)
         ensureKeywordsLoadedIfNeeded()
         if let restoreEnglish = restoredSearchEndEnglish {
@@ -12337,7 +13052,25 @@ final class KeyTaoIOSKeyboardView: UIView {
         } else if clipboardItemsLoading {
             requestClipboardItemsAsync()
         }
-        invalidateLayoutAndDisplay()
+        let keyboardOnlyLayerSwitch = previousPanel == nil
+            && navigation.panel == nil
+            && !wasEmojiSearching
+            && !isEmojiSearching
+            && !previousLayer.isSymbol
+            && !layerMode.isSymbol
+            && !layoutPresentation.isCompact
+            && previousBarContent == candidateBarContent()
+            && !bounds.isEmpty
+        if keyboardOnlyLayerSwitch {
+            invalidateLayoutAndDisplay(in: CGRect(
+                x: 0,
+                y: max(0, keyboardTop() - keyDrawingPadding.height),
+                width: bounds.width,
+                height: max(0, bounds.height - max(0, keyboardTop() - keyDrawingPadding.height))
+            ))
+        } else {
+            invalidateLayoutAndDisplay()
+        }
         let isReset: Bool
         if case .reset = action { isReset = true } else { isReset = false }
         if !isReset && (previousLayer != layerMode || previousPanel != navigation.panel || wasEmojiSearching != isEmojiSearching) {
@@ -12744,7 +13477,13 @@ final class KeyTaoIOSKeyboardView: UIView {
             keyboardOverscrollY = 0
             coerceExpandedCandidateScroll()
             keyboardScrollY = max(0, min(maxKeyboardScroll(), keyboardScrollY))
-            refreshScrollLayoutAndDisplay()
+            if candidatePanelExpanded {
+                refreshExpandedPanelScrollAndDisplay()
+            } else if keyRectsCategorized {
+                refreshBrowseKeyboardScrollAndDisplay()
+            } else {
+                refreshScrollLayoutAndDisplay()
+            }
         }
     }
 
@@ -12790,16 +13529,55 @@ final class KeyTaoIOSKeyboardView: UIView {
                 verticalScrollSurface = nil
                 verticalScrollVelocityY = 0
             }
-            refreshScrollLayoutAndDisplay()
+            if surface == .expandedPanel {
+                refreshExpandedPanelScrollAndDisplay()
+            } else {
+                refreshBrowseKeyboardScrollAndDisplay()
+            }
         } else if scrollIndicatorHoldRemaining > 0 {
             scrollIndicatorHoldRemaining = max(0, scrollIndicatorHoldRemaining - elapsed)
         } else if scrollIndicatorAlpha > 0 {
             scrollIndicatorAlpha = max(0, scrollIndicatorAlpha - CGFloat(elapsed / Self.scrollIndicatorFadeDuration))
-            setNeedsDisplay()
+            if scrollIndicatorSurface == .expandedPanel {
+                setNeedsDisplay(expandedPanelRect)
+            } else if scrollIndicatorSurface == .symbolKeyboard {
+                setNeedsDisplay(CGRect(x: 0, y: keyboardScrollViewportTop, width: bounds.width, height: keyboardScrollViewportHeight))
+            } else {
+                setNeedsDisplay()
+            }
         }
         if verticalScrollSurface == nil && scrollIndicatorAlpha <= 0 {
             stopVerticalScrollAnimation()
         }
+    }
+
+    private func refreshExpandedPanelScrollAndDisplay() {
+        guard candidatePanelExpanded else {
+            refreshScrollLayoutAndDisplay()
+            return
+        }
+        expandedCandidateRects = expandedCandidateLayout()
+        accessibilityElementsDirty = true
+        setNeedsDisplay(expandedPanelRect)
+    }
+
+    private func refreshBrowseKeyboardScrollAndDisplay() {
+        guard keyRectsCategorized else {
+            refreshScrollLayoutAndDisplay()
+            return
+        }
+        let nextScrollY = keyboardVisualScrollY()
+        let deltaY = lastBrowseScrollYApplied - nextScrollY
+        if abs(deltaY) > 0.0001 {
+            keyHitLayout.mutateEach { item in
+                if item.role == .browseCell {
+                    item.rect.origin.y += deltaY
+                }
+            }
+            lastBrowseScrollYApplied = nextScrollY
+            accessibilityElementsDirty = true
+        }
+        setNeedsDisplay(CGRect(x: 0, y: keyboardScrollViewportTop, width: bounds.width, height: keyboardScrollViewportHeight))
     }
 
     private func refreshScrollLayoutAndDisplay() {
@@ -13871,14 +14649,17 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private var hasEmojiBrowsePage: Bool {
-        config.customRows.keys.contains(where: { $0.hasPrefix("symbols_emoji_") && $0 != "symbols_emoji_recent" })
+        config.customLayerKeys.contains(where: { $0.hasPrefix("symbols_emoji_") && $0 != "symbols_emoji_recent" })
     }
 
     private var hasSymbolBrowsePage: Bool {
-        hasCategoryTabs(config.symbolRows)
-            || config.customRows.contains(where: {
-                $0.key.isSymbolLayer && !$0.key.hasPrefix("symbols_emoji_") && hasCategoryTabs($0.value)
-            })
+        if hasCategoryTabs(config.symbolRows) { return true }
+        for key in config.customLayerKeys where key.isSymbolLayer && !key.hasPrefix("symbols_emoji_") {
+            if let rows = config.customLayerRows(key), hasCategoryTabs(rows) {
+                return true
+            }
+        }
+        return false
     }
 
     private var hasBothBrowsePages: Bool {
