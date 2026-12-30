@@ -718,8 +718,6 @@ enum KeyTaoIOSBundledData {
     }
     var noBackup = URLResourceValues()
     noBackup.isExcludedFromBackup = true
-    var mutableUserRoot = userRoot
-    try? mutableUserRoot.setResourceValues(noBackup)
     var habitsFile = userRoot.appendingPathComponent(".keytao-input-habits", isDirectory: false)
     if manager.fileExists(atPath: habitsFile.path) {
       try? habitsFile.setResourceValues(noBackup)

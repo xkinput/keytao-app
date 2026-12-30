@@ -1267,7 +1267,7 @@ func test14_InputHabitsFullFlowAndMemory() {
         KeyTaoIOSAppGroup.excludeInputHabitsFromBackup(at: tmpDir)
         let dirExcluded = (try? tmpDir.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup) ?? false
         let fileExcluded = (try? habitsFile.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup) ?? false
-        expect(dirExcluded, "T14: userRoot must have isExcludedFromBackup = true")
+        expect(!dirExcluded, "T14: userRoot holds the user's own files and must stay in the backup")
         expect(fileExcluded, "T14: .keytao-input-habits file must have isExcludedFromBackup = true")
     }
 

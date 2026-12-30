@@ -31,10 +31,9 @@ struct KeyTaoIOSAppGroup {
     }
 
     static func excludeInputHabitsFromBackup(at userRoot: URL) {
+        // Only this file: the folder also holds the user's words, keyboards and themes.
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
-        var dirURL = userRoot
-        try? dirURL.setResourceValues(values)
         var fileURL = userRoot.appendingPathComponent(".keytao-input-habits", isDirectory: false)
         if FileManager.default.fileExists(atPath: fileURL.path) {
             try? fileURL.setResourceValues(values)

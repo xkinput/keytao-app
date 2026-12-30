@@ -3746,14 +3746,15 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func dismissCloudPrediction() {
         guard !resettingInputContext else { return }
-        if currentState.prediction {
-            if engine.nativeReady {
-                currentState = engine.clearComposition().withoutTransientCommit()
-            } else {
-                currentState.prediction = false
-                currentState.predictionSource = nil
-                currentState.candidates = []
-            }
+        if engine.nativeReady, !currentState.hasComposition {
+            // Also ends a request that is still running, so a late answer cannot bring the row
+            // back. The habit chain stays: the next word is still learned.
+            currentState = engine.clearComposition().withoutTransientCommit()
+            updateKeyboardState()
+        } else if currentState.prediction {
+            currentState.prediction = false
+            currentState.predictionSource = nil
+            currentState.candidates = []
             updateKeyboardState()
         } else if currentState.cloudStart != nil || currentState.predictionLoading {
             if let start = currentState.cloudStart {
