@@ -900,4 +900,268 @@ void main() {
       },
     );
   });
+
+  group('Repair 3: R5 auto-reload on changed scheme, R6 offline detail, R7 stop upload, SM2 limit switch, SM5 logged-out double tap', () {
+    testWidgets(
+      'R5: changed scheme package reloads preview automatically, preserves typed text, shows 方案已更新，请再次确认, and retries with new sha256',
+      (tester) async {
+        final core = MarketShareCore();
+        final oldPreview = core.schemeSharePreviews['local-wubi86-plus']!;
+        final newSha = marketHash('share:local-wubi86-plus:v2');
+        final newPreview = MarketSchemeSharePreviewDto(
+          schemeKey: oldPreview.schemeKey,
+          defaultName: oldPreview.defaultName,
+          defaultSource: oldPreview.defaultSource,
+          info: oldPreview.info,
+          archiveBytes: BigInt.from(4194304),
+          maxArchiveBytes: oldPreview.maxArchiveBytes,
+          sha256: newSha,
+          excludedFiles: oldPreview.excludedFiles,
+          excludedCount: oldPreview.excludedCount,
+        );
+        final controller = MarketShareController(BridgePlatform.macOs, core);
+
+        await pumpMarketWidget(
+          tester,
+          core: core,
+          controller: controller,
+          child: MarketSharePage(
+            controller: controller,
+            kind: MarketKindDto.scheme,
+            localId: 'local-wubi86-plus',
+          ),
+        );
+
+        await tester.enterText(
+          find.byKey(const ValueKey('market-share-name')),
+          '我编辑的名称',
+        );
+        await tester.enterText(
+          find.byKey(const ValueKey('market-share-desc')),
+          '我编辑的介绍内容',
+        );
+        await tester.enterText(
+          find.byKey(const ValueKey('market-share-source')),
+          'https://github.com/me/wubi86',
+        );
+        await settleMarket(tester);
+
+        // Package changes before upload; Rust rejects old sha256 and next preview returns newSha.
+        core.schemeSharePreviews['local-wubi86-plus'] = newPreview;
+        core.shareError = const MarketErrorDto(
+          code: MarketErrorCodeDto.invalid,
+          message: '本地方案包已更改，请重新预览后再分享',
+        );
+
+        await tester.ensureVisible(find.byKey(const ValueKey('market-share-submit')));
+        await tester.tap(find.byKey(const ValueKey('market-share-submit')));
+        await settleMarket(tester);
+
+        // Preview reloaded automatically; short notice shown; typed text kept verbatim!
+        expect(find.text('方案已更新，请再次确认'), findsOneWidget);
+        expect(find.byKey(const ValueKey('market-share-error-banner')), findsNothing);
+        expect(
+          tester.widget<AppTextField>(find.byKey(const ValueKey('market-share-name'))).controller.text,
+          '我编辑的名称',
+        );
+        expect(
+          tester.widget<AppTextField>(find.byKey(const ValueKey('market-share-desc'))).controller.text,
+          '我编辑的介绍内容',
+        );
+        expect(
+          tester.widget<AppTextField>(find.byKey(const ValueKey('market-share-source'))).controller.text,
+          'https://github.com/me/wubi86',
+        );
+
+        // Second tap sends the NEW sha256 and succeeds.
+        core.shareError = null;
+        await tester.ensureVisible(find.byKey(const ValueKey('market-share-submit')));
+        await tester.tap(find.byKey(const ValueKey('market-share-submit')));
+        await settleMarket(tester);
+
+        expect(core.shareRequests, hasLength(2));
+        expect(core.shareRequests[0].expectedSha256, oldPreview.sha256);
+        expect(core.shareRequests[1].expectedSha256, newSha);
+      },
+    );
+
+    testWidgets(
+      'R6: offline scheme detail shows offline warning notice with 重试 instead of infinite skeleton, and retry recovers',
+      (tester) async {
+        final (:core, :app, :state) = await _pumpMarket(tester);
+        await _selectSchemeTab(tester);
+
+        // Network drops after list loaded; open uncached scheme detail s-01.
+        core.offline = true;
+        await tester.tap(find.byKey(const ValueKey('market-card-open-s-01')));
+        await settleMarket(tester);
+
+        expect(find.byKey(const ValueKey('market-scheme-detail-offline')), findsOneWidget);
+        expect(find.text('当前离线，无法加载方案信息'), findsOneWidget);
+        expect(find.byKey(const ValueKey('market-scheme-detail-retry')), findsOneWidget);
+        expect(find.byType(Skeleton), findsNothing);
+
+        // Back online -> tap 重试 -> scheme info loads!
+        core.offline = false;
+        await tester.tap(find.byKey(const ValueKey('market-scheme-detail-retry')));
+        await settleMarket(tester);
+
+        expect(find.byKey(const ValueKey('market-scheme-detail-offline')), findsNothing);
+        expect(find.textContaining('发明人 王永民'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'R7: Back during upload asks 正在分享，确定要停止吗？ with 继续分享/停止, and 停止 cancels upload without publishing',
+      (tester) async {
+        final core = MarketShareCore();
+        final controller = MarketShareController(BridgePlatform.macOs, core);
+        final rev = marketCatalogRevision(controller);
+        final revBefore = rev.value;
+
+        await pumpMarketWidget(
+          tester,
+          core: core,
+          controller: controller,
+          child: Builder(
+            builder: (context) => AppButton(
+              '打开分享',
+              key: const ValueKey('open-share-host'),
+              onPress: () => unawaited(
+                openMarketShare(
+                  context,
+                  controller,
+                  kind: MarketKindDto.scheme,
+                  localId: 'local-zrm-git',
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.byKey(const ValueKey('open-share-host')));
+        await settleMarket(tester);
+        expect(find.byKey(const ValueKey('market-share-page')), findsOneWidget);
+
+        final hold = Completer<void>();
+        core.shareHold = hold;
+        await tester.ensureVisible(find.byKey(const ValueKey('market-share-submit')));
+        await tester.tap(find.byKey(const ValueKey('market-share-submit')));
+        await tester.pump();
+
+        // Press Back while uploading -> dialog appears, page does NOT pop.
+        await tester.tap(find.byIcon(AppIcons.arrowLeft));
+        await settleMarket(tester);
+        expect(find.text('正在分享，确定要停止吗？'), findsOneWidget);
+        expect(find.text('继续分享'), findsOneWidget);
+        expect(find.text('停止'), findsOneWidget);
+        expect(find.byKey(const ValueKey('market-share-page')), findsOneWidget);
+
+        // Tap 继续分享 -> stays on share page, upload still active.
+        await tester.tap(find.text('继续分享'));
+        await settleMarket(tester);
+        expect(find.text('正在分享，确定要停止吗？'), findsNothing);
+        expect(find.byKey(const ValueKey('market-share-page')), findsOneWidget);
+        expect(core.cancelSchemeShareCalls, 0);
+
+        // Press Back again -> tap 停止 -> calls cancel, publishes nothing, pops page!
+        await tester.tap(find.byIcon(AppIcons.arrowLeft));
+        await settleMarket(tester);
+        await tester.tap(find.text('停止'));
+        await settleMarket(tester);
+
+        expect(core.cancelSchemeShareCalls, 1);
+        expect(core.mineItems, isEmpty, reason: 'R7: stopped upload must publish nothing');
+        expect(rev.value, revBefore);
+        expect(find.byKey(const ValueKey('market-share-page')), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'SM2: limitReached on scheme resets when switching to 主题 or 键盘',
+      (tester) async {
+        final core = MarketShareCore();
+        final controller = MarketShareController(BridgePlatform.macOs, core);
+        core.addOwnKeyboard(controller);
+
+        await pumpMarketWidget(
+          tester,
+          core: core,
+          controller: controller,
+          child: MarketSharePage(
+            controller: controller,
+            kind: MarketKindDto.scheme,
+          ),
+        );
+
+        await tester.enterText(
+          find.byKey(const ValueKey('market-share-source')),
+          'https://github.com/org/demo',
+        );
+        core.shareError = const MarketErrorDto(
+          code: MarketErrorCodeDto.limitReached,
+          message: '已达到 10 项方案分享上限',
+        );
+        final submitBtn = find.byKey(const ValueKey('market-share-submit'));
+        await tester.dragUntilVisible(
+          submitBtn,
+          find.byType(Scrollable).first,
+          const Offset(0, -250),
+        );
+        await settleMarket(tester);
+        await tester.tap(submitBtn);
+        await settleMarket(tester);
+
+        expect(
+          tester.widget<AppButton>(submitBtn).onPress,
+          isNull,
+        );
+
+        // Switch kind to 主题 -> _limitReached & banner clear and 分享 is enabled again!
+        final kindSeg = find.byKey(const ValueKey('market-share-kind'));
+        await tester.dragUntilVisible(
+          kindSeg,
+          find.byType(Scrollable).first,
+          const Offset(0, 250),
+        );
+        await settleMarket(tester);
+        await tester.tap(find.byKey(const ValueKey(MarketKindDto.theme)));
+        await settleMarket(tester);
+
+        expect(find.byKey(const ValueKey('market-share-error-banner')), findsNothing);
+        expect(
+          tester.widget<AppButton>(submitBtn).onPress,
+          isNotNull,
+        );
+      },
+    );
+
+    testWidgets(
+      'SM5: double-tapping 分享 while logged out opens only one login dialog',
+      (tester) async {
+        final core = MarketShareCore(signedIn: false);
+        final controller = MarketShareController(
+          BridgePlatform.macOs,
+          core,
+          signedIn: false,
+        );
+
+        await pumpMarketWidget(
+          tester,
+          core: core,
+          controller: controller,
+          child: MarketSharePage(controller: controller),
+        );
+
+        final shareBtn = find.byKey(const ValueKey('market-share-submit'));
+        await tester.ensureVisible(shareBtn);
+        // Two taps in the same frame before modal barrier mounts.
+        await tester.tap(shareBtn);
+        await tester.tap(shareBtn, warnIfMissed: false);
+        await settleMarket(tester);
+
+        expect(find.byType(DialogPane), findsOneWidget);
+      },
+    );
+  });
 }

@@ -685,6 +685,23 @@ class _MarketSchemeDetailContentState
         title: '需要更新 App 后才能查看此方案的详细信息',
       );
     }
+    if (entry.status == MarketPreviewStatus.offline ||
+        (entry.status == MarketPreviewStatus.idle && widget.state.offline)) {
+      return NoticeBanner(
+        key: const ValueKey('market-scheme-detail-offline'),
+        tone: Tone.warning,
+        icon: AppIcons.cloudOff,
+        title: '当前离线，无法加载方案信息',
+        actions: [
+          AppButton(
+            '重试',
+            key: const ValueKey('market-scheme-detail-retry'),
+            icon: AppIcons.refresh,
+            onPress: () => widget.state.retryPreview(widget.item),
+          ),
+        ],
+      );
+    }
     if (entry.status == MarketPreviewStatus.idle ||
         entry.status == MarketPreviewStatus.loading) {
       return const AppCard(
