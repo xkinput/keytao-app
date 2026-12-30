@@ -1,8 +1,16 @@
-//! Heap memory and lookup/learn latency measurements for `HabitStore` at full capacity
-//! (4,000 pairs for iOS < 1.5 MB; 20,000 pairs for desktop/Android; lookup & learn < 0.1 ms).
+//! Heap memory and lookup/learn/load/key-path latency measurements for
+//! `HabitStore` and `ImeRuntimeSession` at full capacity (4,000 pairs for iOS
+//! < 1.5 MB; 20,000 pairs for desktop/Android; lookup & learn < 0.1 ms).
+
+#[path = "support/smoke_fixture.rs"]
+mod smoke_fixture;
 
 use keytao_core::input_habits::{HabitStore, LookupContext};
+use keytao_core::key_policy::XK_LEFT;
+use keytao_core::{english_mode, ImeRuntime};
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::fs;
+use std::path::Path;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Instant;
 
@@ -215,5 +223,84 @@ fn measure_ios_4000_store_heap_below_1_5_mb_and_20000_latency_below_0_1_ms() {
             learn_max_us < 100.0,
             "release learn max {learn_max_us:.2} us must be < 100 us (0.1 ms)"
         );
+    }
+
+    // 3. Measure full disk load of 20,000 entries.
+    let load_dir = std::env::temp_dir().join(format!("keytao-perf-load20k-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&load_dir);
+    fs::create_dir_all(&load_dir).unwrap();
+    store_20k.flush_to_disk(&load_dir, now + 1_000);
+    drop(store_20k);
+
+    let before_load = LIVE_BYTES.load(Ordering::SeqCst);
+    let t_load = Instant::now();
+    let mut reloaded = HabitStore::with_limit(20_000);
+    reloaded.load_from_disk(&load_dir, now + 1_000);
+    let load_20k_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+    let after_load = LIVE_BYTES.load(Ordering::SeqCst);
+    let load_20k_heap = (after_load - before_load).max(0) as usize;
+    assert_eq!(reloaded.pair_count(), 20_000);
+    println!(
+        "LOAD_20K  | pairs={} | load_ms={:.2}ms | live_heap_bytes={} ({:.2} MB) | release={}",
+        reloaded.pair_count(),
+        load_20k_ms,
+        load_20k_heap,
+        load_20k_heap as f64 / (1024.0 * 1024.0),
+        !cfg!(debug_assertions),
+    );
+    drop(reloaded);
+    let _ = fs::remove_dir_all(&load_dir);
+
+    // 4. Measure key path with inputHabits ON vs OFF (release timing, zero disk I/O).
+    for enabled in [false, true] {
+        let worktree = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap();
+        let scratch = smoke_fixture::scratch_dir(if enabled { "perf-key-on" } else { "perf-key-off" });
+        let dir = worktree.join("target").join(scratch.file_name().unwrap());
+        smoke_fixture::write(&dir).unwrap();
+        fs::write(
+            dir.join(english_mode::SETTINGS_FILE),
+            format!(
+                r#"{{"inputHabits":{{"enabled":{enabled}}},"cloudPrediction":{{"enabled":false}}}}"#
+            ),
+        )
+        .unwrap();
+        let runtime = ImeRuntime::with_dirs(&dir, dir.to_string_lossy());
+        runtime.init().unwrap();
+        let session = runtime.create_session().unwrap();
+        session.set_instant_habits(true);
+        if enabled {
+            // Seed a full 20,000-entry store on disk and load on focus.
+            let mut seed = populate_store(20_000, keytao_core::input_habits::unix_now_secs());
+            seed.flush_to_disk(&dir, keytao_core::input_habits::unix_now_secs());
+            session.sync_input_habits();
+        }
+
+        let iters = 200usize;
+        let mut key_left_us = Vec::with_capacity(iters);
+        let mut bypass_us = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            session.key_left_to_application(XK_LEFT, 0);
+            key_left_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+
+            let t1 = Instant::now();
+            let _ = session.should_bypass_key(XK_LEFT, 0);
+            bypass_us.push(t1.elapsed().as_secs_f64() * 1_000_000.0);
+        }
+        key_left_us.sort_by(f64::total_cmp);
+        bypass_us.sort_by(f64::total_cmp);
+        let kl_avg = key_left_us.iter().sum::<f64>() / iters as f64;
+        let kl_p99 = key_left_us[(iters * 99) / 100];
+        let bp_avg = bypass_us.iter().sum::<f64>() / iters as f64;
+        let bp_p99 = bypass_us[(iters * 99) / 100];
+        println!(
+            "KEY_PATH  | enabled={enabled:<5} | key_left_avg={kl_avg:.2}us p99={kl_p99:.2}us | bypass_avg={bp_avg:.2}us p99={bp_p99:.2}us | release={}",
+            !cfg!(debug_assertions),
+        );
+        let _ = runtime.shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

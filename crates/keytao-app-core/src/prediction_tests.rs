@@ -681,3 +681,33 @@ fn review_fault_http_400_unrelated_reason_permanently_disables_habits() {
         "an unrelated HTTP 400 permanently turned off habits for the entire process life!"
     );
 }
+
+#[test]
+fn small_7_http_400_body_read_is_bounded_to_4_kib() {
+    let (_state, listener, provider) = fixture();
+    write_token(&provider, Some("test-token"), 1);
+
+    let with_habits = PredictionRequest {
+        context: "明天".into(),
+        composing: None,
+        habits: vec!["下午".into()],
+    };
+
+    // Place "habits" past the 4 KiB read bound: must NOT disable habits.
+    let mut padded = "x".repeat(5_000);
+    padded.push_str(" habits");
+    let padded: &'static str = Box::leak(padded.into_boxed_str());
+    let server = respond(&listener, "400 Bad Request", padded);
+    assert!(provider.predict(&with_habits).unwrap().is_empty());
+    let _ = server.join().unwrap();
+
+    // Next request must STILL include `habits` because reading stopped at 4 KiB.
+    let server = respond(
+        &listener,
+        "200 OK",
+        r#"{"items":[{"text":"下午三点","kind":"phrase"}]}"#,
+    );
+    assert_eq!(provider.predict(&with_habits).unwrap().len(), 1);
+    let (_, body) = server.join().unwrap();
+    assert_eq!(body.get("habits"), Some(&json!(["下午"])));
+}

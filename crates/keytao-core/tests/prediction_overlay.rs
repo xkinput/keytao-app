@@ -1432,6 +1432,9 @@ fn default_settings_show_habit_first_send_habits_to_ai_and_reorder_without_flick
     fixture.commit_word(1); // 乙 (pending pair: 甲 -> 乙)
     let second_req = fixture.requests.recv_timeout(TIMEOUT).unwrap();
     second_req.reply.send(Vec::new()).unwrap();
+    // Wait for `clear_loading` callback from `second_req` before draining so it
+    // cannot arrive after the next commit.
+    let _ = fixture.arrivals.recv_timeout(Duration::from_millis(200));
     while fixture.arrivals.try_recv().is_ok() {}
 
     // Third commit 甲 finalizes 甲 -> 乙 and schedules habit at 400 ms, AI at >= 650 ms.
