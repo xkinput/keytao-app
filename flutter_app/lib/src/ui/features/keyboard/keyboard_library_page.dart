@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
 import '../../../app/keyboard_variants.dart';
+import '../../../app/strings.dart';
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
@@ -114,7 +115,16 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
   @override
   Widget build(BuildContext context) {
     final free = !working && !controller.busy;
-    final keyboards = controller.keyboards;
+    final keyboards = controller.displayedKeyboards;
+    final fallbackProblem = controller.activeKeyboardFallbackProblem;
+    final iosAccessHint =
+        controller.iosKeyboardCannotReadSharedData &&
+        controller.keyboards.any((k) => k.current && !k.builtIn);
+    final reapplyTarget = fallbackProblem?.requestedId == null
+        ? null
+        : fallbackProblem!.requestedVariant?.isNotEmpty == true
+        ? '${fallbackProblem.requestedId}#${fallbackProblem.requestedVariant}'
+        : fallbackProblem.requestedId;
     final theme = keyboardPreviewTheme(context, controller);
     final schemeName = keyboardSchemeName(controller);
     final notice =
@@ -163,6 +173,37 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
       ],
       children: [
         ?notice,
+        if (fallbackProblem != null)
+          NoticeBanner(
+            key: const ValueKey('keyboard-library-fallback-notice'),
+            tone: Tone.warning,
+            title: fallbackProblem.message,
+            actions: [
+              if (fallbackProblem.canReapply && reapplyTarget != null)
+                AppButton(
+                  '重新应用',
+                  key: const ValueKey('keyboard-library-fallback-reapply'),
+                  onPress: free
+                      ? () => perform(() async {
+                          await applyKeyboard(reapplyTarget);
+                          say('已重新应用键盘');
+                        })
+                      : null,
+                ),
+            ],
+          ),
+        if (iosAccessHint)
+          NoticeBanner(
+            key: const ValueKey('keyboard-library-ios-access-notice'),
+            tone: Tone.warning,
+            title: '开启「允许完全访问」后，键盘才能使用自定义键盘与主题',
+            actions: [
+              AppButton(
+                AppStrings.openSystemSettings,
+                onPress: free ? controller.openInputMethodSettings : null,
+              ),
+            ],
+          ),
         if (_importing) const AppCard(children: [AppProgress(label: '正在导入')]),
         _LibraryGrid(
           children: [

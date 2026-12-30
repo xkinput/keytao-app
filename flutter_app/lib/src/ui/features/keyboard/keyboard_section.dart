@@ -155,6 +155,14 @@ class _KeyboardsState extends State<_Keyboards> {
     if (done) showToast(context, '已切换为 $label');
   }
 
+  Future<void> _reapply(String targetId) async {
+    setState(() => _applying = keyboardBaseId(targetId));
+    final done = await widget.controller.applyKeyboardProfile(targetId);
+    if (!mounted) return;
+    setState(() => _applying = null);
+    if (done) showToast(context, '已重新应用键盘');
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = widget.controller;
@@ -162,9 +170,18 @@ class _KeyboardsState extends State<_Keyboards> {
     final recommended = {
       for (final board in c.recommendedKeyboards) keyboardBaseId(board.id),
     };
-    final boards = c.keyboards;
+    final boards = c.displayedKeyboards;
+    final fallbackProblem = c.activeKeyboardFallbackProblem;
+    final iosAccessHint =
+        c.iosKeyboardCannotReadSharedData &&
+        c.keyboards.any((k) => k.current && !k.builtIn);
     final theme = keyboardPreviewTheme(context, c);
     final schemeName = keyboardSchemeName(c);
+    final reapplyTarget = fallbackProblem?.requestedId == null
+        ? null
+        : fallbackProblem!.requestedVariant?.isNotEmpty == true
+        ? '${fallbackProblem.requestedId}#${fallbackProblem.requestedVariant}'
+        : fallbackProblem.requestedId;
     return PageSection(
       key: const ValueKey('mobile-keyboard-library'),
       title: '键盘方案',
@@ -176,6 +193,32 @@ class _KeyboardsState extends State<_Keyboards> {
         ),
       ],
       children: [
+        if (fallbackProblem != null)
+          NoticeBanner(
+            key: const ValueKey('keyboard-fallback-notice'),
+            tone: Tone.warning,
+            title: fallbackProblem.message,
+            actions: [
+              if (fallbackProblem.canReapply && reapplyTarget != null)
+                AppButton(
+                  '重新应用',
+                  key: const ValueKey('keyboard-fallback-reapply'),
+                  onPress: free ? () => _reapply(reapplyTarget) : null,
+                ),
+            ],
+          ),
+        if (iosAccessHint)
+          NoticeBanner(
+            key: const ValueKey('ios-keyboard-access-notice'),
+            tone: Tone.warning,
+            title: '开启「允许完全访问」后，键盘才能使用自定义键盘与主题',
+            actions: [
+              AppButton(
+                AppStrings.openSystemSettings,
+                onPress: free ? c.openInputMethodSettings : null,
+              ),
+            ],
+          ),
         if (boards.isEmpty)
           // The list also stays empty when it could not be read, and then an
           // endless animation would keep the App busy.

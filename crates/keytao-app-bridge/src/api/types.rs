@@ -722,6 +722,28 @@ pub struct KeyboardVariantSummaryDto {
 #[flutter_rust_bridge::frb]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct KeyboardProblemDto {
+    pub code: String,
+    pub message: String,
+    pub requested_id: Option<String>,
+    pub requested_variant: Option<String>,
+    pub can_reapply: bool,
+    pub fell_back_to_default: bool,
+}
+
+#[flutter_rust_bridge::frb]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveKeyboardStatusDto {
+    pub id: String,
+    pub variant: Option<String>,
+    pub name: String,
+    pub problem: Option<KeyboardProblemDto>,
+}
+
+#[flutter_rust_bridge::frb]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct KeyboardSummaryDto {
     pub id: String,
     pub name: String,

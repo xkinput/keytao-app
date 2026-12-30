@@ -183,7 +183,12 @@ SchemeView _view(
                 : '使用',
             icon: AppIcons.playerPlay,
             busy: false,
-            onPress: c.busy ? null : () => c.switchPackage(key),
+            onPress: c.busy
+                ? null
+                : () => c.switchPackage(
+                    key,
+                    userChoseScheme: key != c.activeSchemeKey,
+                  ),
           ),
       ],
     ],
