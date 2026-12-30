@@ -11,15 +11,17 @@ import '../../components/components.dart';
 import '../../notices.dart';
 import '../../shell_frame.dart' show PageIcon;
 import '../account/login.dart' show showAccountDialog;
+import '../input/schema_selection.dart' show showPackageSchemaSelection;
 import 'market_card.dart';
 import 'market_detail.dart';
 import 'market_mine_page.dart';
 import 'market_share_page.dart';
+import 'market_share_support.dart' show marketKindLabel;
 import 'market_state.dart';
 
-/// 在线市场 browse page: 主题 / 键盘, debounced search, responsive card grid,
-/// infinite scroll, phone pull-to-refresh, skeleton, empty, no-result, offline
-/// with 重试, and failed-page recovery.
+/// 在线市场 browse page: 主题 / 方案 / 键盘, debounced search, responsive card
+/// grid, infinite scroll, phone pull-to-refresh, skeleton, empty, no-result,
+/// offline with 重试, and failed-page recovery.
 class MarketPage extends StatefulWidget {
   const MarketPage({super.key, required this.controller});
 
@@ -72,6 +74,12 @@ class _MarketPageState extends State<MarketPage> {
   }
 
   @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_onControllerChanged);
+  }
+
+  @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     _inFront = ModalRoute.isCurrentOf(context) ?? true;
@@ -82,6 +90,8 @@ class _MarketPageState extends State<MarketPage> {
   void didUpdateWidget(MarketPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onControllerChanged);
+      widget.controller.addListener(_onControllerChanged);
       _state?.removeListener(_syncSearchText);
       _state = null;
       _wasActive = false;
@@ -91,9 +101,30 @@ class _MarketPageState extends State<MarketPage> {
 
   @override
   void dispose() {
+    widget.controller.removeListener(_onControllerChanged);
     _state?.removeListener(_syncSearchText);
     _search.dispose();
     super.dispose();
+  }
+
+  void _onControllerChanged() {
+    if (!mounted || !_active || !widget.controller.hasPendingSchemaSelectionPrompt) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_active) return;
+      final prompt = widget.controller.takePendingSchemaSelectionPrompt();
+      if (prompt == null) return;
+      unawaited(
+        showPackageSchemaSelection(
+          context,
+          widget.controller,
+          prompt.packageKey,
+          activateOnConfirm: prompt.activateOnConfirm,
+          convert: prompt.convert,
+        ),
+      );
+    });
   }
 
   void _syncSearchText() {
@@ -198,12 +229,22 @@ class _MarketPageState extends State<MarketPage> {
     MarketSortDto.likes => '喜欢最多',
   };
 
-  static int _columnsFor(double windowWidth) => switch (windowWidth) {
-    >= 1360 => 5,
-    >= 1080 => 4,
-    >= 600 => 3,
-    _ => 2,
-  };
+  static int _columnsFor(MarketKindDto kind, double windowWidth) {
+    if (kind == MarketKindDto.scheme) {
+      return switch (windowWidth) {
+        >= 1360 => 4,
+        >= 960 => 3,
+        >= 600 => 2,
+        _ => 1,
+      };
+    }
+    return switch (windowWidth) {
+      >= 1360 => 5,
+      >= 1080 => 4,
+      >= 600 => 3,
+      _ => 2,
+    };
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -219,17 +260,22 @@ class _MarketPageState extends State<MarketPage> {
         gap: AppSpace.s16,
         banner: notices,
         actions: _headerActions(touch: touch),
+        wrapActions: true,
       );
     }
     final windowWidth = MediaQuery.sizeOf(context).width;
-    final columns = _columnsFor(windowWidth);
-    final gridGap = windowWidth >= 600 ? AppSpace.s16 : AppSpace.s12;
 
     return ListenableBuilder(
       listenable: Listenable.merge([widget.controller, state]),
       builder: (context, _) {
         final items = state.visibleItems;
-        final kindLabel = state.kind == MarketKindDto.theme ? '主题' : '键盘';
+        final kindLabel = marketKindLabel(state.kind);
+        final columns = _columnsFor(state.kind, windowWidth);
+        final gridGap = state.kind == MarketKindDto.scheme && windowWidth < 600
+            ? 10.0
+            : windowWidth >= 600
+            ? AppSpace.s16
+            : AppSpace.s12;
         final query = state.submittedQuery;
         final pageNotices =
             PageNotices.any(widget.controller, quota: true, updates: true)
@@ -340,6 +386,7 @@ class _MarketPageState extends State<MarketPage> {
                 ? state.refresh
                 : null,
             actions: _headerActions(touch: touch),
+            wrapActions: true,
             sliver: gridSliver,
             children: topChildren,
           ),
@@ -359,6 +406,7 @@ class _MarketPageState extends State<MarketPage> {
       full: touch,
       options: const {
         MarketKindDto.theme: '主题',
+        MarketKindDto.scheme: '方案',
         MarketKindDto.keyboard: '键盘',
       },
       value: state.kind,
@@ -509,29 +557,38 @@ class _MarketPageState extends State<MarketPage> {
 
     return SliverMainAxisGroup(
       slivers: [
-        SliverList.builder(
-          itemCount: rowCount,
-          itemBuilder: (context, row) {
-            final start = row * columns;
-            return Padding(
-              padding: EdgeInsets.only(bottom: row == rowCount - 1 ? 0 : gap),
-              child: IntrinsicHeight(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  spacing: gap,
-                  children: [
-                    for (var col = 0; col < columns; col++)
-                      Expanded(
-                        child: _buildCell(
-                          state,
-                          items: items,
-                          index: start + col,
-                          totalCells: totalCells,
-                        ),
-                      ),
-                  ],
-                ),
-              ),
+        SliverLayoutBuilder(
+          builder: (context, constraints) {
+            final cellWidth =
+                (constraints.crossAxisExtent - gap * (columns - 1)) / columns;
+            return SliverList.builder(
+              itemCount: rowCount,
+              itemBuilder: (context, row) {
+                final start = row * columns;
+                return Padding(
+                  padding: EdgeInsets.only(
+                    bottom: row == rowCount - 1 ? 0 : gap,
+                  ),
+                  child: IntrinsicHeight(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      spacing: gap,
+                      children: [
+                        for (var col = 0; col < columns; col++)
+                          Expanded(
+                            child: _buildCell(
+                              state,
+                              items: items,
+                              index: start + col,
+                              totalCells: totalCells,
+                              cellWidth: cellWidth,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                );
+              },
             );
           },
         ),
@@ -598,14 +655,30 @@ class _MarketPageState extends State<MarketPage> {
     required List<MarketItemDto> items,
     required int index,
     required int totalCells,
+    required double cellWidth,
   }) {
     if (index < items.length) {
       final item = items[index];
+      if (item.kind == MarketKindDto.scheme) {
+        return MarketSchemeCard(
+          key: ValueKey('market-cell-${item.id}'),
+          controller: widget.controller,
+          state: state,
+          item: item,
+          cellWidth: cellWidth,
+          onOpen: () =>
+              unawaited(openMarketDetail(context, widget.controller, item)),
+          onDownload: () => unawaited(_download(item)),
+          onUse: () => unawaited(_use(item)),
+          onLike: () => unawaited(_like(item)),
+        );
+      }
       return MarketCard(
         key: ValueKey('market-cell-${item.id}'),
         controller: widget.controller,
         state: state,
         item: item,
+        cellWidth: cellWidth,
         onOpen: () => unawaited(openMarketDetail(context, widget.controller, item)),
         onDownload: () => unawaited(_download(item)),
         onUse: () => unawaited(_use(item)),

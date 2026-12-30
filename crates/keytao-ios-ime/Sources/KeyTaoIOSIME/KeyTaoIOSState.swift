@@ -11,6 +11,34 @@ struct ClipboardEntry {
     var height: Int = 0
     var thumb: UIImage? = nil
     var pinned: Bool = false
+    var timestamp: TimeInterval = 0
+    var preview: String = ""
+
+    init(
+        key: String,
+        text: String? = nil,
+        mime: String? = nil,
+        name: String? = nil,
+        size: Int = 0,
+        width: Int = 0,
+        height: Int = 0,
+        thumb: UIImage? = nil,
+        pinned: Bool = false,
+        timestamp: TimeInterval = 0,
+        preview: String? = nil
+    ) {
+        self.key = key
+        self.text = text
+        self.mime = mime
+        self.name = name
+        self.size = size
+        self.width = width
+        self.height = height
+        self.thumb = thumb
+        self.pinned = pinned
+        self.timestamp = timestamp
+        self.preview = preview ?? text.map { keyTaoBuildClipboardPreview($0) } ?? ""
+    }
 }
 
 struct KeyTaoQuickAddWordResult: Decodable, Equatable {
