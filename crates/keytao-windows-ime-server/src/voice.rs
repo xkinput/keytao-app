@@ -307,7 +307,7 @@ impl VoiceManager {
             if inner.shutting_down {
                 keytao_core::rt_log!(
                     keytao_core::runtime_log::Level::Info,
-                    "voice",
+                    "input",
                     "voice_start_refused",
                     reason = "unsupported"
                 );
@@ -322,7 +322,7 @@ impl VoiceManager {
         else {
             keytao_core::rt_log!(
                 keytao_core::runtime_log::Level::Info,
-                "voice",
+                "input",
                 "voice_start_refused",
                 reason = "helper_missing"
             );

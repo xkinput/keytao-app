@@ -1502,9 +1502,9 @@ pub(crate) fn refresh_engine_for_focus(shared_state: &SharedState) {
         let mut st = shared_state.borrow_mut();
         st.reconcile_host_ascii_override();
         st.focus_state_refresh_pending = true;
+        st.invalidate_reload_stamp_cache();
     }
     poll_engine_builds(shared_state);
-    shared_state.borrow_mut().invalidate_reload_stamp_cache();
     if shared_state.borrow().engine_ready() {
         start_reload_if_needed(shared_state);
     } else {

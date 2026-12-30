@@ -174,7 +174,7 @@ pub(crate) fn dispatch_request<E: ServerSessionEngine>(
                 };
                 keytao_core::rt_log!(
                     keytao_core::runtime_log::Level::Info,
-                    "voice",
+                    "input",
                     "voice_start_refused",
                     reason = reason
                 );

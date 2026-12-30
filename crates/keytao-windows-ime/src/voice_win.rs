@@ -1110,7 +1110,7 @@ fn execute_actions(shared_state: &SharedState, actions: Vec<VoiceClientAction>, 
                 } else {
                     keytao_core::rt_log!(
                         keytao_core::runtime_log::Level::Info,
-                        "voice",
+                        "input",
                         "voice_start_refused",
                         reason = "unsupported"
                     );
@@ -1144,6 +1144,9 @@ fn execute_actions(shared_state: &SharedState, actions: Vec<VoiceClientAction>, 
                     if let Some(ime_state) = st.ime_state.as_mut() {
                         ime_state.voice_shortcut = None;
                         ime_state.voice_toggle = false;
+                    }
+                    if let Some(known) = st.known_shortcuts.as_mut() {
+                        known.voice_shortcut = None;
                     }
                 }
                 crate::state::sync_preserved_keys(shared_state);
@@ -1190,7 +1193,7 @@ pub(crate) fn refuse_voice_start(
 ) {
     keytao_core::rt_log!(
         keytao_core::runtime_log::Level::Info,
-        "voice",
+        "input",
         "voice_start_refused",
         reason = reason
     );
@@ -1560,7 +1563,7 @@ fn drain_worker_results(shared_state: &SharedState, sync_now: bool) {
         if let Some(reason) = refusal_reason {
             keytao_core::rt_log!(
                 keytao_core::runtime_log::Level::Info,
-                "voice",
+                "input",
                 "voice_start_refused",
                 reason = reason
             );
@@ -1568,7 +1571,7 @@ fn drain_worker_results(shared_state: &SharedState, sync_now: bool) {
         if let Some(dur) = start_latency {
             keytao_core::rt_log!(
                 keytao_core::runtime_log::Level::Info,
-                "voice",
+                "input",
                 "voice_started",
                 dur_ms = dur.as_secs_f64() * 1000.0
             );

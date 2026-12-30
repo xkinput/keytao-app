@@ -4978,7 +4978,7 @@ impl KeyEventSink_Impl {
         {
             keytao_core::rt_log!(
                 Level::Verbose,
-                "key",
+                "input",
                 "chord_event",
                 path = "test_key_down",
                 mods = mods,
@@ -5013,7 +5013,7 @@ impl KeyEventSink_Impl {
         if is_ctrl_or_alt {
             keytao_core::rt_log!(
                 Level::Verbose,
-                "key",
+                "input",
                 "chord_event",
                 path = "test_key_down",
                 mods = mods,
@@ -5526,7 +5526,7 @@ impl KeyEventSink_Impl {
                     if !is_repeat && voice_toggle {
                         keytao_core::rt_log!(
                             Level::Info,
-                            "voice",
+                            "input",
                             "voice_start_refused",
                             reason = "blocked_field"
                         );
@@ -5910,7 +5910,7 @@ impl KeyEventSink_Impl {
             crate::voice_win::cancel_voice(state);
             keytao_core::rt_log!(
                 Level::Verbose,
-                "key",
+                "input",
                 "chord_event",
                 path = "preserved",
                 mods = 0u32,
@@ -5932,7 +5932,7 @@ impl KeyEventSink_Impl {
         let eaten = self.dispatch_preserved_spec(state, pic, spec)?;
         keytao_core::rt_log!(
             Level::Verbose,
-            "key",
+            "input",
             "chord_event",
             path = "preserved",
             mods = spec.tf_mods,
