@@ -135,7 +135,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         card.onSubmit = { [weak self] in self?.submitWordCardFromButton() }
         card.onClose = { [weak self] in self?.closeWordCard() }
         if let container = keyboardContainer {
-            container.addSubview(card)
+            if let overlay = keyboardView?.feedbackOverlayViewForTesting, overlay.superview === container {
+                container.insertSubview(card, belowSubview: overlay)
+            } else {
+                container.addSubview(card)
+            }
             let height = card.heightAnchor.constraint(equalToConstant: 0)
             self.wordCardHeightConstraint = height
             NSLayoutConstraint.activate([
@@ -175,6 +179,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private var rimeOptionsReloadStamp: String?
     private var lastPresentationLandscape: Bool?
     private var lastPresentationWideTablet = false
+    private var lastPresentationHorizontalSizeClass: UIUserInterfaceSizeClass?
+    private var lastPresentationVerticalSizeClass: UIUserInterfaceSizeClass?
+    private var presentationNeedsReapply = false
     private var currentState = KeyTaoImeState.empty
     private var bypassAsciiActive = false
     private var asciiModeBeforeBypass = false
@@ -319,6 +326,13 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         if let clipboardChangeObserver { NotificationCenter.default.removeObserver(clipboardChangeObserver) }
         stopClipboardPolling()
         clipboardMediaLifetime.cancel()
+        // UIInputView itself may outlive the controller in UIKit; detach our subviews so
+        // KeyTaoIOSKeyboardView, KeyTaoIOSEngine, and caches deallocate immediately.
+        keyboardContainer?.onStateChanged = nil
+        keyboardContainer?.onLayoutSubviews = nil
+        keyboardContainer?.hitTestOverride = nil
+        keyboardView?.delegate = nil
+        viewIfLoaded?.subviews.forEach { $0.removeFromSuperview() }
     }
 
     public override func loadView() {
@@ -450,12 +464,24 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         keyboardView?.updateInputModeSwitchKey(visible: needsInputModeSwitchKey)
         let config = engine.loadConfig()
         let isLandscape = currentInterfaceIsLandscape()
-        if config != baseKeyboardConfig
+        let persistedLayout = layoutStateStore.load(
+            isLandscape: isLandscape,
+            fallback: config.floating.profile(isLandscape: isLandscape)
+        ).normalized()
+        let needsPresentation = presentationNeedsReapply
+            || config != baseKeyboardConfig
+            || persistedLayout != layoutState
             || lastPresentationLandscape != isLandscape
-            || lastPresentationWideTablet != isWideTabletKeyboard {
+            || lastPresentationWideTablet != isWideTabletKeyboard
+            || lastPresentationHorizontalSizeClass != traitCollection.horizontalSizeClass
+            || lastPresentationVerticalSizeClass != traitCollection.verticalSizeClass
+        if needsPresentation {
+            presentationNeedsReapply = false
             applyKeyboardPresentation(config: config)
         } else {
+            updateHostMarkedText()
             syncClipboardPolling()
+            keyboardView?.refreshKeySoundPlayer()
         }
         keyboardView?.warmUpKeySoundPlayer()
         updateThemeForCurrentAppearance(systemColorScheme: systemColorScheme)
@@ -500,6 +526,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         // Equivalent of macOS deactivateServer / Android onFinishInput: the
         // input context is over, so nothing may survive into the next one.
         resetInputContextCaches(resetNavigation: true)
+        engine.invalidateResolvedSignatures()
         keyboardView?.releaseTransientCachesOnDisappear()
         keyboardView?.releaseKeywordCaches()
     }
@@ -582,11 +609,16 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         KeyTaoLog.event("memory", "mem_warning")
         KeyTaoLog.memorySnapshot("memory_warning")
         autoreleasepool {
-            resetClipboardState()
-            for index in clipboardMedia.indices { clipboardMedia[index].thumb = nil }
+            if !keyboardVisible {
+                resetClipboardState()
+                for index in clipboardMedia.indices { clipboardMedia[index].thumb = nil }
+            } else if keyboardView?.isClipboardPanelOpen != true {
+                for index in clipboardMedia.indices { clipboardMedia[index].thumb = nil }
+            }
             baseKeyboardConfig?.releaseDecodedLazyLayers()
             engine.releaseCaches()
             currentThemeCacheKey = nil
+            presentationNeedsReapply = !keyboardVisible
             KeyTaoIOSTextMetrics.clearCaches()
             if !wordCardModel.isOpen, let card = wordCardViewStorage {
                 card.removeFromSuperview()
@@ -616,7 +648,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             let completions = clipboardMediaCompletions
             clipboardMediaCompletions.removeAll()
             for index in clipboardMedia.indices { clipboardMedia[index].thumb = nil }
-            keyboardView?.releaseCaches(redraw: false)
+            keyboardView?.releaseCaches(redraw: keyboardVisible)
             completions.forEach { $0([]) }
             currentThemeCacheKey = nil
             KeyTaoIOSTextMetrics.clearCaches()
@@ -4625,6 +4657,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         let state = layoutStateStore.load(isLandscape: isLandscape, fallback: fallbackProfile)
         lastPresentationLandscape = isLandscape
         lastPresentationWideTablet = isWideTabletKeyboard
+        lastPresentationHorizontalSizeClass = traitCollection.horizontalSizeClass
+        lastPresentationVerticalSizeClass = traitCollection.verticalSizeClass
         applyKeyboardPresentation(config: config, state: state)
     }
 
