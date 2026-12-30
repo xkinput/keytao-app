@@ -251,6 +251,16 @@ fn opencc_version(core: &Core, embedded_version: Option<&str>) -> Option<String>
         .or_else(|| nix_store_package_version("opencc"))
 }
 
+type VersionCacheKey = (PathBuf, Option<String>, Option<String>);
+type VersionCacheValue = (Option<String>, Option<String>, Option<String>);
+
+fn version_cache() -> &'static std::sync::Mutex<std::collections::HashMap<VersionCacheKey, VersionCacheValue>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<VersionCacheKey, VersionCacheValue>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 #[cfg_attr(
     not(any(target_os = "android", target_os = "ios")),
     allow(unused_variables)
@@ -268,12 +278,38 @@ pub fn get_component_versions(
     #[cfg(target_os = "ios")]
     let data_dir = host.user_root().ok().map(path_string);
 
+    let key = (
+        core.env().resource_dir.clone(),
+        rime_version.map(str::to_owned),
+        opencc_version_hint.map(str::to_owned),
+    );
+    let cached = version_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned();
+    let (librime_ver, lua_ver, opencc_ver) = match cached {
+        Some(value) => value,
+        None => {
+            let value = (
+                librime_version(core, rime_version),
+                keytao_core::librime_lua_available()
+                    .then(|| env!("KEYTAO_LIBRIME_LUA_VERSION").to_owned()),
+                opencc_version(core, opencc_version_hint),
+            );
+            version_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, value.clone());
+            value
+        }
+    };
+
     ComponentVersions {
         app_version: core.env().app_version.clone(),
-        librime_version: librime_version(&core, rime_version),
-        librime_lua_version: keytao_core::librime_lua_available()
-            .then(|| env!("KEYTAO_LIBRIME_LUA_VERSION").to_owned()),
-        opencc_version: opencc_version(&core, opencc_version_hint),
+        librime_version: librime_ver,
+        librime_lua_version: lua_ver,
+        opencc_version: opencc_ver,
         data_dir,
     }
 }

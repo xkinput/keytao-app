@@ -356,6 +356,15 @@ impl<'a> PackageStore<'a> {
         Ok((entries, stored.meta))
     }
 
+    pub(crate) fn read_stored_at(path: &Path, key: &str) -> Result<StoredPackage, CoreError> {
+        let metadata_path = safe_path(path, "package.json").map_err(CoreError::Other)?;
+        let stored: StoredPackage = serde_json::from_slice(
+            &fs::read(&metadata_path).map_err(|error| context("读取", &metadata_path, error))?,
+        )?;
+        validate_metadata(key, &stored)?;
+        Ok(stored)
+    }
+
     pub(crate) fn file_inventory_at(
         path: &Path,
         key: &str,

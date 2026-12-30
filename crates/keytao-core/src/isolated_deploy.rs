@@ -20,7 +20,52 @@ pub const STAGED_INPUTS_PREFIX: &str = ".keytao-inputs-";
 pub const STAGED_INPUTS_MANIFEST: &str = ".edits.json";
 const RECEIPT: &str = ".keytao-desktop-inputs.json";
 const INPUT_CACHE: &str = ".keytao-package-input-cache.json";
+const INPUT_FILES_CACHE: &str = ".keytao-package-input-files.json";
+const INPUT_CACHE_VERSION: u32 = 2;
 const SCHEMA_RECEIPT: &str = ".keytao-schema-inputs.json";
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputCheckCounters {
+    pub files_hashed: u64,
+    pub bytes_hashed: u64,
+    pub dict_files_hashed: u64,
+    pub full_checks: u64,
+}
+
+thread_local! {
+    static FILES_HASHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static BYTES_HASHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static DICT_FILES_HASHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static FULL_CHECKS_LOCAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[doc(hidden)]
+pub fn reset_input_check_counters() {
+    FILES_HASHED.with(|c| c.set(0));
+    BYTES_HASHED.with(|c| c.set(0));
+    DICT_FILES_HASHED.with(|c| c.set(0));
+    FULL_CHECKS_LOCAL.with(|c| c.set(0));
+}
+
+#[doc(hidden)]
+pub fn input_check_counters() -> InputCheckCounters {
+    InputCheckCounters {
+        files_hashed: FILES_HASHED.with(|c| c.get()),
+        bytes_hashed: BYTES_HASHED.with(|c| c.get()),
+        dict_files_hashed: DICT_FILES_HASHED.with(|c| c.get()),
+        full_checks: FULL_CHECKS_LOCAL.with(|c| c.get()),
+    }
+}
+
+fn is_dict_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with(".dict.yaml") || lower.ends_with(".dict.yml")
+        })
+}
 const DEPLOY_LOCK: &str = ".keytao-package-deploy.lock";
 const MIGRATION_LOCK: &str = ".keytao-migration.lock";
 const MATERIALIZE_LOCK: &str = ".keytao-materialize.lock";
@@ -639,6 +684,16 @@ fn deploy_package(
             );
         }
     }
+    if publish.is_ok() && !skip {
+        let final_build = if versioned_build {
+            runtime_build_dir(user).ok()
+        } else {
+            Some(build.clone())
+        };
+        if let Some(final_build) = final_build {
+            persist_deploy_input_cache(control_root, dirs, &final_build, inputs, &file_hashes);
+        }
+    }
     publish
 }
 
@@ -1085,18 +1140,87 @@ pub(crate) fn package_receipt_matches(control_root: &Path, dirs: &RuntimeDirs) -
     check_package_receipt(control_root, dirs, &dirs.staging_dir).is_ok_and(|(_, matches)| matches)
 }
 
+fn read_regular_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::other(format!(
+            "not a regular file: {}",
+            path.display()
+        )));
+    }
+    fs::read(path)
+}
+
 fn check_package_receipt(
     control_root: &Path,
     dirs: &RuntimeDirs,
     build: &Path,
 ) -> Result<([u8; 32], bool), String> {
-    check_package_receipt_with(
-        control_root,
-        dirs,
-        build,
-        input_stat_signature(control_root, dirs).ok(),
-        || input_signature(control_root, dirs, file_hash),
-    )
+    let cache_path = dirs.user_data_dir.join(INPUT_CACHE);
+    let existing_cache = read_regular_bytes(&cache_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<InputCache>(&bytes).ok());
+    let cutoff = input_stat_cutoff().ok();
+    let walked = walk_input_stats(control_root, dirs, cutoff);
+
+    // Fast path: every file stat is cacheable and the aggregate stat digest matches.
+    if let (Ok(ref walked), Some(cache)) = (&walked, &existing_cache) {
+        if let Some(stats) = walked.aggregate_stats {
+            if cache.stats == stats && receipt_matches_with_cache(build, &cache.inputs, Some(cache), cutoff) {
+                return Ok((cache.inputs, true));
+            }
+        }
+    }
+
+    // Incremental path: load per-file cache only when the fast aggregate check misses.
+    let files_cache_path = dirs.user_data_dir.join(INPUT_FILES_CACHE);
+    let cached_files_map = read_regular_bytes(&files_cache_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<InputFilesCache>(&bytes).ok())
+        .filter(|fc| fc.version == INPUT_CACHE_VERSION)
+        .map(|fc| fc.files);
+    let mut next_files = BTreeMap::<String, CachedFile>::new();
+    let inputs = match walked {
+        Ok(ref walked) => {
+            record_full_input_check();
+            compute_signature_from_walked(control_root, walked, cached_files_map.as_ref(), &mut next_files)?
+        }
+        Err(_) => input_signature(control_root, dirs, file_hash)?,
+    };
+
+    let matched = receipt_matches_with_cache(build, &inputs, existing_cache.as_ref(), cutoff);
+    if !next_files.is_empty() {
+        if let Ok(bytes) = serde_json::to_vec(&InputFilesCache {
+            version: INPUT_CACHE_VERSION,
+            files: next_files,
+        }) {
+            let _ = crate::write_file_atomic(&files_cache_path, &bytes);
+        }
+    }
+    if matched {
+        if let Some(stats) = walked
+            .as_ref()
+            .ok()
+            .and_then(|w| w.aggregate_stats)
+            .filter(|stats| {
+                // Never pair the content digest with metadata from a concurrent edit.
+                input_stat_signature(control_root, dirs).is_ok_and(|current| current == *stats)
+            })
+        {
+            let (schema_receipt_stat, schema_receipt_sha256) =
+                cached_schema_receipt_entry(build, existing_cache.as_ref(), cutoff);
+            let updated = InputCache {
+                version: INPUT_CACHE_VERSION,
+                stats,
+                inputs,
+                schema_receipt_stat,
+                schema_receipt_sha256,
+            };
+            if let Ok(bytes) = serde_json::to_vec(&updated) {
+                let _ = crate::write_file_atomic(&cache_path, &bytes);
+            }
+        }
+    }
+    Ok((inputs, matched))
 }
 
 fn check_package_receipt_with(
@@ -1107,23 +1231,31 @@ fn check_package_receipt_with(
     content_signature: impl FnOnce() -> Result<[u8; 32], String>,
 ) -> Result<([u8; 32], bool), String> {
     let cache_path = dirs.user_data_dir.join(INPUT_CACHE);
-    if let Some(stats) = stats.as_ref() {
-        if let Some(cache) = regular_file(&cache_path)
-            .ok()
-            .and_then(|file| serde_json::from_reader::<_, InputCache>(file).ok())
-            .filter(|cache| cache.stats == *stats && receipt_matches(build, &cache.inputs))
-        {
+    let cutoff = input_stat_cutoff().ok();
+    let existing_cache = read_regular_bytes(&cache_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<InputCache>(&bytes).ok());
+    if let (Some(stats), Some(cache)) = (stats.as_ref(), existing_cache.as_ref()) {
+        if cache.stats == *stats && receipt_matches_with_cache(build, &cache.inputs, Some(cache), cutoff) {
             return Ok((cache.inputs, true));
         }
     }
     let inputs = content_signature()?;
-    if !receipt_matches(build, &inputs) {
+    if !receipt_matches_with_cache(build, &inputs, existing_cache.as_ref(), cutoff) {
         return Ok((inputs, false));
     }
     if let Some(stats) = stats {
         // Never pair the content digest with metadata from a concurrent edit.
         if input_stat_signature(control_root, dirs).is_ok_and(|current| current == stats) {
-            if let Ok(bytes) = serde_json::to_vec(&InputCache { stats, inputs }) {
+            let (schema_receipt_stat, schema_receipt_sha256) =
+                cached_schema_receipt_entry(build, existing_cache.as_ref(), cutoff);
+            if let Ok(bytes) = serde_json::to_vec(&InputCache {
+                version: INPUT_CACHE_VERSION,
+                stats,
+                inputs,
+                schema_receipt_stat,
+                schema_receipt_sha256,
+            }) {
                 let _ = crate::write_file_atomic(&cache_path, &bytes);
             }
         }
@@ -1131,23 +1263,336 @@ fn check_package_receipt_with(
     Ok((inputs, true))
 }
 
+fn persist_deploy_input_cache(
+    control_root: &Path,
+    dirs: &RuntimeDirs,
+    build: &Path,
+    inputs: [u8; 32],
+    file_hashes: &HashMap<PathBuf, (InputStat, [u8; 32])>,
+) {
+    let cutoff = input_stat_cutoff().ok();
+    let Ok(walked) = walk_input_stats(control_root, dirs, cutoff) else {
+        return;
+    };
+    let mut files = BTreeMap::new();
+    for (bucket, entries) in walked.buckets() {
+        for (rel, entry) in entries {
+            if entry.cacheable {
+                if let Some((stat, sha)) = file_hashes.get(&entry.path) {
+                    if *stat == entry.stat {
+                        files.insert(
+                            cache_file_key(bucket, rel),
+                            CachedFile {
+                                stat: entry.stat.clone(),
+                                sha256: *sha,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if !files.is_empty() {
+        if let Ok(bytes) = serde_json::to_vec(&InputFilesCache {
+            version: INPUT_CACHE_VERSION,
+            files,
+        }) {
+            let _ = crate::write_file_atomic(&dirs.user_data_dir.join(INPUT_FILES_CACHE), &bytes);
+        }
+    }
+    if let Some(stats) = walked
+        .aggregate_stats
+        .filter(|s| input_stat_signature(control_root, dirs).is_ok_and(|c| c == *s))
+    {
+        let (schema_receipt_stat, schema_receipt_sha256) =
+            cached_schema_receipt_entry(build, None, cutoff);
+        let cache = InputCache {
+            version: INPUT_CACHE_VERSION,
+            stats,
+            inputs,
+            schema_receipt_stat,
+            schema_receipt_sha256,
+        };
+        if let Ok(bytes) = serde_json::to_vec(&cache) {
+            let _ = crate::write_file_atomic(&dirs.user_data_dir.join(INPUT_CACHE), &bytes);
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct CachedFile {
+    stat: InputStat,
+    sha256: [u8; 32],
+}
+
+#[derive(Deserialize, Serialize)]
+struct InputFilesCache {
+    version: u32,
+    files: BTreeMap<String, CachedFile>,
+}
+
 #[derive(Deserialize, Serialize)]
 struct InputCache {
+    #[serde(default)]
+    version: u32,
     stats: [u8; 32],
     inputs: [u8; 32],
+    #[serde(default)]
+    schema_receipt_stat: Option<InputStat>,
+    #[serde(default)]
+    schema_receipt_sha256: Option<[u8; 32]>,
+}
+
+fn cache_file_key(bucket: &str, relative: &Path) -> String {
+    format!("{bucket}/{}", relative.to_string_lossy().replace('\\', "/"))
+}
+
+struct WalkedFile {
+    path: PathBuf,
+    stat: InputStat,
+    cacheable: bool,
+}
+
+struct WalkedInputs {
+    shared: BTreeMap<PathBuf, WalkedFile>,
+    user: BTreeMap<PathBuf, WalkedFile>,
+    prebuilt: Option<BTreeMap<PathBuf, WalkedFile>>,
+    aggregate_stats: Option<[u8; 32]>,
+}
+
+impl WalkedInputs {
+    fn buckets(&self) -> Vec<(&'static str, &BTreeMap<PathBuf, WalkedFile>)> {
+        let mut out = vec![("user", &self.user), ("shared", &self.shared)];
+        if let Some(ref prebuilt) = self.prebuilt {
+            out.push(("prebuilt", prebuilt));
+        }
+        out
+    }
+}
+
+fn is_stat_cacheable(stat: &InputStat, cutoff: Option<i64>) -> bool {
+    cutoff.is_some_and(|cutoff| {
+        stat.changed[0] > 0 && stat.changed[0] < cutoff && stat.modified[0] < cutoff
+    })
+}
+
+fn walk_input_stats(
+    control_root: &Path,
+    dirs: &RuntimeDirs,
+    cutoff: Option<i64>,
+) -> Result<WalkedInputs, String> {
+    let mut all_cacheable = cutoff.is_some();
+    let mut collect = |root: &Path, shared: bool| -> Result<BTreeMap<PathBuf, WalkedFile>, String> {
+        let mut files = BTreeMap::new();
+        walk_files(root, shared, &mut |relative, path| {
+            if shared || !LUA_RUNTIME_STATE.iter().any(|name| relative == Path::new(name)) {
+                let stat = input_stat(path)?;
+                let cacheable = is_stat_cacheable(&stat, cutoff);
+                if !cacheable {
+                    all_cacheable = false;
+                }
+                files.insert(
+                    relative.to_path_buf(),
+                    WalkedFile {
+                        path: path.to_path_buf(),
+                        stat,
+                        cacheable,
+                    },
+                );
+            }
+            Ok(())
+        })
+        .map_err(|error| format!("read deployment inputs: {error}"))?;
+        Ok(files)
+    };
+    let shared = collect(&dirs.shared_data_dir, true)?;
+    let mut user = collect(&dirs.user_data_dir, false)?;
+    for name in LUA_RUNTIME_STATE {
+        if let Some((path, template)) = shared.get_key_value(Path::new(name)) {
+            user.insert(
+                path.clone(),
+                WalkedFile {
+                    path: template.path.clone(),
+                    stat: template.stat.clone(),
+                    cacheable: template.cacheable,
+                },
+            );
+        }
+    }
+    let prebuilt = (dirs.prebuilt_data_dir != dirs.shared_data_dir.join("build")
+        && dirs.prebuilt_data_dir.is_dir())
+    .then(|| collect(&dirs.prebuilt_data_dir, true))
+    .transpose()?;
+
+    let aggregate_stats = if all_cacheable {
+        let mut hash = Sha256::new();
+        hash.update(b"keytao-package-input-stats/v1\0");
+        hash.update(crate::deployment_fingerprint(control_root)?);
+        hash.update([0]);
+        hash.update(crate::librime_runtime_version().ok_or("librime version is unavailable")?);
+        fn to_stat_map<'a>(m: &'a BTreeMap<PathBuf, WalkedFile>) -> BTreeMap<&'a PathBuf, &'a InputStat> {
+            m.iter().map(|(k, v)| (k, &v.stat)).collect()
+        }
+        for (index, map) in [to_stat_map(&user), to_stat_map(&shared)]
+            .into_iter()
+            .chain(prebuilt.as_ref().map(to_stat_map))
+            .enumerate()
+        {
+            hash.update([index as u8]);
+            hash.update(serde_json::to_vec(&map).map_err(|error| error.to_string())?);
+        }
+        Some(hash.finalize().into())
+    } else {
+        None
+    };
+
+    Ok(WalkedInputs {
+        shared,
+        user,
+        prebuilt,
+        aggregate_stats,
+    })
+}
+
+fn compute_signature_from_walked(
+    control_root: &Path,
+    walked: &WalkedInputs,
+    cached_files: Option<&BTreeMap<String, CachedFile>>,
+    next_files: &mut BTreeMap<String, CachedFile>,
+) -> Result<[u8; 32], String> {
+    let mut hash = Sha256::new();
+    hash.update(b"keytao-package-inputs/v1\0");
+    hash.update(crate::deployment_fingerprint(control_root)?);
+    hash.update([0]);
+    hash.update(crate::librime_runtime_version().ok_or("librime version is unavailable")?);
+
+    let mut path_hashes = HashMap::<PathBuf, [u8; 32]>::new();
+    let mut resolve_bucket = |bucket: &str,
+                              entries: &BTreeMap<PathBuf, WalkedFile>|
+     -> Result<BTreeMap<PathBuf, [u8; 32]>, String> {
+        let mut out = BTreeMap::new();
+        for (relative, entry) in entries {
+            let key = cache_file_key(bucket, relative);
+            let cached_hit = if entry.cacheable {
+                cached_files
+                    .and_then(|m| m.get(&key))
+                    .filter(|cached| cached.stat == entry.stat)
+            } else {
+                None
+            };
+            let digest = if let Some(cached) = cached_hit {
+                next_files.insert(key, cached.clone());
+                cached.sha256
+            } else if let Some(&already) = path_hashes.get(&entry.path) {
+                if entry.cacheable {
+                    next_files.insert(
+                        key,
+                        CachedFile {
+                            stat: entry.stat.clone(),
+                            sha256: already,
+                        },
+                    );
+                }
+                already
+            } else {
+                let sha = file_hash(&entry.path)
+                    .map_err(|error| format!("read deployment inputs: {error}"))?;
+                path_hashes.insert(entry.path.clone(), sha);
+                if entry.cacheable && input_stat(&entry.path).is_ok_and(|after| after == entry.stat) {
+                    next_files.insert(
+                        key,
+                        CachedFile {
+                            stat: entry.stat.clone(),
+                            sha256: sha,
+                        },
+                    );
+                }
+                sha
+            };
+            out.insert(relative.clone(), digest);
+        }
+        Ok(out)
+    };
+
+    let shared_hashes = resolve_bucket("shared", &walked.shared)?;
+    let user_hashes = resolve_bucket("user", &walked.user)?;
+    let prebuilt_hashes = walked
+        .prebuilt
+        .as_ref()
+        .map(|p| resolve_bucket("prebuilt", p))
+        .transpose()?;
+
+    for (index, files) in [user_hashes, shared_hashes]
+        .into_iter()
+        .chain(prebuilt_hashes)
+        .enumerate()
+    {
+        hash.update([index as u8]);
+        hash.update(serde_json::to_vec(&files).map_err(|error| error.to_string())?);
+    }
+    Ok(hash.finalize().into())
+}
+
+fn cached_schema_receipt_entry(
+    build: &Path,
+    existing: Option<&InputCache>,
+    cutoff: Option<i64>,
+) -> (Option<InputStat>, Option<[u8; 32]>) {
+    let path = build.join(SCHEMA_RECEIPT);
+    let Ok(stat) = input_stat(&path) else {
+        return (None, None);
+    };
+    if !is_stat_cacheable(&stat, cutoff) {
+        return (None, None);
+    }
+    if let Some(cache) = existing {
+        if cache.schema_receipt_stat.as_ref() == Some(&stat) {
+            if let Some(sha) = cache.schema_receipt_sha256 {
+                return (Some(stat), Some(sha));
+            }
+        }
+    }
+    let Ok(sha) = file_hash(&path) else {
+        return (None, None);
+    };
+    if input_stat(&path).is_ok_and(|after| after == stat) {
+        (Some(stat), Some(sha))
+    } else {
+        (None, None)
+    }
 }
 
 fn receipt_matches(build: &Path, inputs: &[u8; 32]) -> bool {
+    receipt_matches_with_cache(build, inputs, None, None)
+}
+
+fn receipt_matches_with_cache(
+    build: &Path,
+    inputs: &[u8; 32],
+    cache: Option<&InputCache>,
+    cutoff: Option<i64>,
+) -> bool {
     (|| {
         let receipt: Receipt =
-            serde_json::from_reader(regular_file(&build.join(RECEIPT)).ok()?).ok()?;
-        let schema_receipt = file_hash(&build.join(SCHEMA_RECEIPT)).ok()?;
+            serde_json::from_slice(&read_regular_bytes(&build.join(RECEIPT)).ok()?).ok()?;
+        if receipt.package_inputs != *inputs {
+            return Some(false);
+        }
+        let schema_path = build.join(SCHEMA_RECEIPT);
+        let schema_receipt = match cache.and_then(|c| {
+            let cached_stat = c.schema_receipt_stat.as_ref()?;
+            let cached_sha = c.schema_receipt_sha256?;
+            let cur = input_stat(&schema_path).ok()?;
+            (cur == *cached_stat && is_stat_cacheable(&cur, cutoff)).then_some(cached_sha)
+        }) {
+            Some(sha) => sha,
+            None => file_hash(&schema_path).ok()?,
+        };
+        if receipt.schema_receipt != schema_receipt {
+            return Some(false);
+        }
         let outputs = outputs(build).ok()?;
-        Some(
-            receipt.package_inputs == *inputs
-                && receipt.schema_receipt == schema_receipt
-                && receipt.outputs == outputs,
-        )
+        Some(receipt.outputs == outputs)
     })() == Some(true)
 }
 
@@ -1187,8 +1632,19 @@ fn outputs(build: &Path) -> io::Result<BTreeMap<PathBuf, u64>> {
 
 fn file_hash(path: &Path) -> io::Result<[u8; 32]> {
     let mut hash = Sha256::new();
-    io::copy(&mut io::BufReader::new(regular_file(path)?), &mut hash)?;
+    let bytes = io::copy(&mut io::BufReader::new(regular_file(path)?), &mut hash)?;
+    FILES_HASHED.with(|c| c.set(c.get() + 1));
+    BYTES_HASHED.with(|c| c.set(c.get() + bytes));
+    if is_dict_path(path) {
+        DICT_FILES_HASHED.with(|c| c.set(c.get() + 1));
+    }
     Ok(hash.finalize().into())
+}
+
+fn record_full_input_check() {
+    FULL_CHECKS_LOCAL.with(|c| c.set(c.get() + 1));
+    #[cfg(test)]
+    FULL_INPUT_CHECKS.with(|checks| checks.set(checks.get() + 1));
 }
 
 fn input_signature(
@@ -1196,8 +1652,7 @@ fn input_signature(
     dirs: &RuntimeDirs,
     hash_file: impl FnMut(&Path) -> io::Result<[u8; 32]>,
 ) -> Result<[u8; 32], String> {
-    #[cfg(test)]
-    FULL_INPUT_CHECKS.with(|checks| checks.set(checks.get() + 1));
+    record_full_input_check();
     input_signature_with(control_root, dirs, b"keytao-package-inputs/v1\0", hash_file)
 }
 
@@ -1240,7 +1695,7 @@ pub fn stable_input_stat(path: &Path) -> io::Result<InputStat> {
 }
 
 #[doc(hidden)]
-#[derive(Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputStat {
     volume: u64,
     file_id: [u8; 16],
@@ -2078,5 +2533,118 @@ mod tests {
             fs::read(broken.staging_dir.join("default.yaml")).unwrap(),
             b"replaced build"
         );
+    }
+
+    #[test]
+    fn unchanged_start_hashes_nothing_and_notices_every_mutation_without_hashing_dict() {
+        let fixture = crate::preview::PreviewDirectory::create().unwrap();
+        let root = fixture.path();
+        let shared = root.join("shared");
+        let user = root.join("runtime/local-work");
+        let build = user.join("build");
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&build).unwrap();
+
+        let schema_orig = b"schema: {schema_id: demo, name: Demo}\n";
+        let dict_orig = b"---\nname: demo\n...\nword1\taa\nword2\tbb\n";
+        let extra_orig = b"extra: 1\n";
+        let schema_path = user.join("demo.schema.yaml");
+        let dict_path = user.join("demo.dict.yaml");
+        let extra_path = user.join("extra.yaml");
+        fs::write(&schema_path, schema_orig).unwrap();
+        fs::write(&dict_path, dict_orig).unwrap();
+        fs::write(&extra_path, extra_orig).unwrap();
+        fs::write(shared.join("default.yaml"), b"schema_list: [{schema: demo}]\n").unwrap();
+
+        let dirs = RuntimeDirs {
+            user_data_dir: user.clone(),
+            shared_data_dir: shared.clone(),
+            staging_dir: build.clone(),
+            prebuilt_data_dir: shared.join("build"),
+            active_package_key: Some("local-work".into()),
+        };
+
+        // Write valid build outputs and receipt.
+        fs::write(build.join("default.yaml"), b"schema_list: [{schema: demo}]\n").unwrap();
+        fs::write(build.join("demo.schema.yaml"), schema_orig).unwrap();
+        fs::write(build.join(crate::DEPLOYED_FILE), b"{}").unwrap();
+        fs::write(build.join(SCHEMA_RECEIPT), b"{}").unwrap();
+        let inputs = input_signature(root, &dirs, file_hash).unwrap();
+        write_receipt(&build, inputs).unwrap();
+
+        // Wait past the 2-second ctime cutoff so stats become cacheable.
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        // First check warms the per-file and aggregate stat caches.
+        assert!(package_receipt_matches(root, &dirs));
+
+        // 1. Unchanged files: opens no dictionary and hashes nothing.
+        reset_input_check_counters();
+        assert!(package_receipt_matches(root, &dirs));
+        let c = input_check_counters();
+        assert_eq!(c.files_hashed, 0, "unchanged start must hash nothing: {c:?}");
+        assert_eq!(c.bytes_hashed, 0, "unchanged start must read 0 hash bytes: {c:?}");
+        assert_eq!(c.dict_files_hashed, 0, "unchanged start must not hash dictionaries: {c:?}");
+
+        // 2. Same size, new time (mtime + ctime changed): noticed, dictionary NOT hashed.
+        let same_size = b"schema: {schema_id: xemo, name: Demo}\n";
+        assert_eq!(same_size.len(), schema_orig.len());
+        fs::write(&schema_path, same_size).unwrap();
+        reset_input_check_counters();
+        assert!(!package_receipt_matches(root, &dirs));
+        let c = input_check_counters();
+        assert_eq!(c.dict_files_hashed, 0, "unchanged dict must not be hashed: {c:?}");
+        assert_eq!(c.files_hashed, 1, "only the 1 changed file should be hashed: {c:?}");
+
+        // Restore original bytes & sleep past cutoff, re-warm cache.
+        fs::write(&schema_path, schema_orig).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        assert!(package_receipt_matches(root, &dirs));
+
+        // 3. Same mtime, new size: noticed, dictionary NOT hashed.
+        let saved_mtime = fs::metadata(&schema_path).unwrap().modified().unwrap();
+        {
+            let mut f = fs::File::create(&schema_path).unwrap();
+            io::Write::write_all(&mut f, b"schema: {schema_id: demo, name: Longer}\n").unwrap();
+            f.set_modified(saved_mtime).unwrap();
+        }
+        reset_input_check_counters();
+        assert!(!package_receipt_matches(root, &dirs));
+        let c = input_check_counters();
+        assert_eq!(c.dict_files_hashed, 0, "unchanged dict must not be hashed: {c:?}");
+        assert_eq!(c.files_hashed, 1, "only the resized file should be hashed: {c:?}");
+
+        // Restore and re-warm.
+        fs::write(&schema_path, schema_orig).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        assert!(package_receipt_matches(root, &dirs));
+
+        // 4. File removed: noticed, dictionary NOT hashed.
+        fs::remove_file(&extra_path).unwrap();
+        reset_input_check_counters();
+        assert!(!package_receipt_matches(root, &dirs));
+        let c = input_check_counters();
+        assert_eq!(c.dict_files_hashed, 0, "unchanged dict must not be hashed on removal: {c:?}");
+        assert_eq!(c.files_hashed, 0, "removal needs no re-hashing of unchanged files: {c:?}");
+
+        // Restore and re-warm.
+        fs::write(&extra_path, extra_orig).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        assert!(package_receipt_matches(root, &dirs));
+
+        // 5. Package file replaced by another process (new inode via atomic rename, same size & mtime):
+        let orig_mtime = fs::metadata(&extra_path).unwrap().modified().unwrap();
+        let replacement = user.join(".replacement-tmp");
+        {
+            let mut f = fs::File::create(&replacement).unwrap();
+            io::Write::write_all(&mut f, b"extra: 2\n").unwrap();
+            f.set_modified(orig_mtime).unwrap();
+        }
+        fs::rename(&replacement, &extra_path).unwrap();
+        reset_input_check_counters();
+        assert!(!package_receipt_matches(root, &dirs));
+        let c = input_check_counters();
+        assert_eq!(c.dict_files_hashed, 0, "unchanged dict must not be hashed on replace: {c:?}");
+        assert_eq!(c.files_hashed, 1, "only replaced file should be hashed: {c:?}");
     }
 }

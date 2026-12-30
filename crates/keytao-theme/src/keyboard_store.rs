@@ -246,21 +246,28 @@ fn compiled_value_hash(merged_value: &Value) -> Option<String> {
 fn load_builtin_keyboards(
     default_rows_cache: &mut Option<Vec<Vec<MobileKey>>>,
 ) -> Vec<StoredKeyboard> {
-    BUILT_IN_KEYBOARDS
-        .iter()
-        .filter_map(|&(id, yaml)| {
-            parse_stored_keyboard_inner(
-                Cow::Borrowed(yaml),
-                id,
-                None,
-                true,
-                false,
-                default_rows_cache,
-            )
-            .ok()
-            .map(|(kb, _, _)| kb)
+    static CACHE: std::sync::OnceLock<Vec<StoredKeyboard>> = std::sync::OnceLock::new();
+    let _ = default_rows_cache;
+    CACHE
+        .get_or_init(|| {
+            let mut rows_cache = None;
+            BUILT_IN_KEYBOARDS
+                .iter()
+                .filter_map(|&(id, yaml)| {
+                    parse_stored_keyboard_inner(
+                        Cow::Borrowed(yaml),
+                        id,
+                        None,
+                        true,
+                        false,
+                        &mut rows_cache,
+                    )
+                    .ok()
+                    .map(|(kb, _, _)| kb)
+                })
+                .collect()
         })
-        .collect()
+        .clone()
 }
 
 impl StoredKeyboard {

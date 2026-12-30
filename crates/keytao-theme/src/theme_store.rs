@@ -401,6 +401,21 @@ pub(crate) fn unchosen_theme(
 }
 
 fn parse_built_in_theme(id: &str, yaml: &str) -> ThemeSource {
+    static CACHE: OnceLock<std::collections::HashMap<&'static str, ThemeSource>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| {
+        BUILT_IN_THEMES
+            .iter()
+            .filter(|(k, _)| *k != SYSTEM_THEME_ID)
+            .map(|&(k, y)| {
+                let source = parse_theme_source_yaml(y).expect("built-in theme source is valid");
+                assert_eq!(source.id(), k);
+                (k, source)
+            })
+            .collect()
+    });
+    if let Some(cached) = map.get(id) {
+        return cached.clone();
+    }
     let source = parse_theme_source_yaml(yaml).expect("built-in theme source is valid");
     assert_eq!(source.id(), id);
     source

@@ -4,7 +4,7 @@ use crate::{
     packages::sha256_reader,
 };
 use keytao_core::isolated_deploy::{InputStat, stable_input_stat};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -355,6 +355,7 @@ pub fn package_schemas(core: &Core, key: &str) -> Result<Vec<PackageSchema>, Cor
     })
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct PackageWordSupport {
     manifest: InputStat,
     sources: Vec<(PathBuf, Option<InputStat>)>,
@@ -369,6 +370,18 @@ impl PackageWordSupport {
                     .is_some_and(|stat| stable_input_stat(path).is_ok_and(|current| current == *stat))
             })
     }
+}
+
+fn word_support_cache_path(core: &Core, key: &str) -> PathBuf {
+    core.env()
+        .cache_dir
+        .join("word-support")
+        .join(format!("{key}.json"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static WORD_SUPPORT_DICT_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) fn supports_user_words(core: &Core, key: &str) -> Result<bool, CoreError> {
@@ -388,7 +401,6 @@ pub(crate) fn supports_user_words(core: &Core, key: &str) -> Result<bool, CoreEr
     }
     let metadata = store.checked_metadata_path(key)?;
     let manifest = stable_input_stat(&metadata).ok();
-    let (stored, paths) = PackageStore::file_inventory_at(&path, key, false)?;
     let mut cache = core
         .package_word_support
         .lock()
@@ -400,6 +412,21 @@ pub(crate) fn supports_user_words(core: &Core, key: &str) -> Result<bool, CoreEr
         return Ok(cached.supported);
     }
     cache.remove(key);
+
+    // Check persisted on-disk cache before touching package inventory or dictionaries.
+    let disk_cache_path = word_support_cache_path(core, key);
+    if let Some(ref manifest_stat) = manifest
+        && let Ok(bytes) = fs::read(&disk_cache_path)
+        && let Ok(cached) = serde_json::from_slice::<PackageWordSupport>(&bytes)
+        && cached.manifest == *manifest_stat
+        && cached.matches(&metadata)
+    {
+        let supported = cached.supported;
+        cache.insert(key.to_owned(), cached);
+        return Ok(supported);
+    }
+
+    let (stored, paths) = PackageStore::file_inventory_at(&path, key, false)?;
 
     let base = match key {
         "xmjd" | "xmjd-feiding" => "xmjd6",
@@ -426,6 +453,8 @@ pub(crate) fn supports_user_words(core: &Core, key: &str) -> Result<bool, CoreEr
             continue;
         };
         sources.push((path.to_owned(), stable_input_stat(path).ok()));
+        #[cfg(test)]
+        WORD_SUPPORT_DICT_OPENS.with(|c| c.set(c.get() + 1));
         let input = fs::File::open(path)?;
         let mut input = BufReader::new(input.take(file.size.saturating_add(1)));
         let header = header_bytes(&mut input)?;
@@ -470,6 +499,12 @@ pub(crate) fn supports_user_words(core: &Core, key: &str) -> Result<bool, CoreEr
             supported,
         };
         if cached.matches(&metadata) {
+            if let Ok(bytes) = serde_json::to_vec(&cached) {
+                if let Some(parent) = disk_cache_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = crate::scheme_files::write_file_atomic(&disk_cache_path, &bytes);
+            }
             cache.insert(key.to_owned(), cached);
         }
     }
@@ -631,6 +666,68 @@ mod tests {
         changed[0] = b'S';
         fs::write(files.join("xmjd6.schema.yaml"), changed).unwrap();
         assert!(package_schemas(&core, "xmjd").is_err());
+    }
+
+    #[test]
+    fn supports_user_words_persists_stat_cache_across_restarts_without_reopening_dict() {
+        struct Sink;
+        impl crate::EventSink for Sink {
+            fn emit(&self, _: crate::CoreEvent) {}
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let make_core = || {
+            Core::new(
+                crate::AppEnv {
+                    data_dir: root.join("data"),
+                    cache_dir: root.join("cache"),
+                    resource_dir: root.join("resources"),
+                    app_version: "test".into(),
+                    platform: crate::Platform::Android,
+                },
+                std::sync::Arc::new(Sink),
+            )
+            .unwrap()
+        };
+        let core1 = make_core();
+        let schema = b"schema: {schema_id: xmjd6, name: XMJD}\ntranslator: {dictionary: xmjd6}\n";
+        let dictionary = b"---\nname: xmjd6\nimport_tables: [xmjd6.user]\n...\nword\tab\n";
+        let files = vec![
+            ("xmjd6.schema.yaml".into(), schema.to_vec()),
+            ("xmjd6.dict.yaml".into(), dictionary.to_vec()),
+        ];
+        let archive = crate::packages::archive_from_files(&files).unwrap();
+        crate::packages::store_cloud_archive(
+            &core1,
+            "xmjd",
+            Some("v1"),
+            "official",
+            None,
+            &archive,
+            root,
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        assert!(supports_user_words(&core1, "xmjd").unwrap());
+        let cache_file = word_support_cache_path(&core1, "xmjd");
+        assert!(cache_file.is_file());
+
+        // Fresh Core process: warm on-disk stat cache returns true with 0 dictionary opens!
+        let core2 = make_core();
+        WORD_SUPPORT_DICT_OPENS.with(|c| c.set(0));
+        assert!(supports_user_words(&core2, "xmjd").unwrap());
+        assert_eq!(WORD_SUPPORT_DICT_OPENS.with(|c| c.get()), 0);
+
+        // Mutating the dictionary updates ctime/mtime -> invalidates cache and detects tampering!
+        let dict_path = PackageStore::new(&core2)
+            .package_path("xmjd")
+            .join("files/xmjd6.dict.yaml");
+        let mut tampered = dictionary.to_vec();
+        let last = tampered.len() - 2;
+        tampered[last] = b'z';
+        fs::write(&dict_path, tampered).unwrap();
+        assert!(supports_user_words(&core2, "xmjd").is_err());
+        assert_eq!(WORD_SUPPORT_DICT_OPENS.with(|c| c.get()), 1);
     }
 
     fn fixture() -> Vec<(String, Vec<u8>)> {
