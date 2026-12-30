@@ -6,11 +6,13 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.TextView
@@ -118,6 +120,48 @@ internal fun resolveQuickAddPopupYOffset(
  * covered by the card, moves the card above that line if there is room below [safeTopInset];
  * otherwise keeps it at the default spot above the keyboard.
  */
+internal fun isWordCardReallyVisible(
+    popupShowing: Boolean,
+    isInputViewShown: Boolean,
+    anchorAttached: Boolean,
+    anchorShown: Boolean,
+    hasWindowToken: Boolean,
+): Boolean = popupShowing && isInputViewShown && anchorAttached && anchorShown && hasWindowToken
+
+internal class PendingWordCardQueue<F : Any> {
+    private data class Entry<F : Any>(val plan: WordCardActionPlan, val field: F)
+
+    private var pending: Entry<F>? = null
+
+    fun hasPending(): Boolean = pending != null
+
+    fun enqueue(plan: WordCardActionPlan, field: F) {
+        pending = Entry(plan, field)
+    }
+
+    fun onFieldChanged(nextField: F) {
+        val current = pending ?: return
+        if (current.field != nextField) {
+            pending = null
+        }
+    }
+
+    fun clear() {
+        pending = null
+    }
+
+    fun drainIfReady(currentField: F, windowReallyVisible: Boolean): WordCardActionPlan? {
+        val current = pending ?: return null
+        if (current.field != currentField) {
+            pending = null
+            return null
+        }
+        if (!windowReallyVisible) return null
+        pending = null
+        return current.plan
+    }
+}
+
 internal fun resolveQuickAddCardPlacement(
     windowHeight: Int,
     safeTopInset: Int,
@@ -137,7 +181,7 @@ internal fun resolveQuickAddCardPlacement(
     val safeCardHeight = cardHeight.coerceAtLeast(1)
     val safeTop = safeTopInset.coerceAtLeast(0)
     val effectiveWindowHeight = windowHeight.takeIf { it > 0 } ?: (anchorHeight.coerceAtLeast(0) + safeCardHeight + safeMargin * 2)
-    val defaultAnchorTop = if (windowHeight > 0 && anchorTopInWindow > 0) {
+    val defaultAnchorTop = if (windowHeight > 0 && anchorTopInWindow >= 0) {
         minOf(anchorTopInWindow, (effectiveWindowHeight - anchorHeight).coerceAtLeast(0))
     } else {
         (effectiveWindowHeight - anchorHeight.coerceAtLeast(0)).coerceAtLeast(0)
@@ -221,6 +265,7 @@ class KeytaoQuickAddPopup(
     private var anchorView: View? = null
     private var contentRoot: LinearLayout? = null
     private var cardWidthPx: Int = 0
+    private var dismissNotified: Boolean = false
     private lateinit var wordBox: LinearLayout
     private lateinit var codeBox: LinearLayout
     private lateinit var wordLabelView: TextView
@@ -268,6 +313,7 @@ class KeytaoQuickAddPopup(
         floatingCodeTop: Int? = null,
     ): Boolean {
         if (isShowing || anchor.windowToken == null) return false
+        dismissNotified = false
         anchorView = anchor
         val content = buildContentView()
         contentRoot = content
@@ -282,7 +328,7 @@ class KeytaoQuickAddPopup(
             setOnDismissListener {
                 popupWindow = null
                 anchorView = null
-                onDismissed()
+                notifyDismissedOnce()
             }
         }
         popupWindow = popup
@@ -300,7 +346,7 @@ class KeytaoQuickAddPopup(
         }.getOrElse {
             popupWindow = null
             anchorView = null
-            onDismissed()
+            notifyDismissedOnce()
             false
         }
     }
@@ -339,7 +385,21 @@ class KeytaoQuickAddPopup(
             ?: context.resources.displayMetrics.heightPixels
         val windowWidth = anchor.rootView?.width?.takeIf { it > 0 }
             ?: context.resources.displayMetrics.widthPixels
-        val safeTop = dp(8f)
+        val topSystemInset = anchor.rootWindowInsets?.let { insets ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                insets.getInsets(WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout()).top
+            } else {
+                @Suppress("DEPRECATION")
+                val statusTop = insets.systemWindowInsetTop
+                val cutoutTop = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    insets.displayCutout?.safeInsetTop ?: 0
+                } else {
+                    0
+                }
+                maxOf(statusTop, cutoutTop)
+            }
+        } ?: 0
+        val safeTop = topSystemInset + dp(8f)
         return resolveQuickAddCardPlacement(
             windowHeight = windowHeight,
             safeTopInset = safeTop,
@@ -357,11 +417,18 @@ class KeytaoQuickAddPopup(
         )
     }
 
+    private fun notifyDismissedOnce() {
+        if (dismissNotified) return
+        dismissNotified = true
+        onDismissed()
+    }
+
     fun dismiss() {
         val current = popupWindow ?: return
         popupWindow = null
         anchorView = null
         runCatching { current.dismiss() }
+        notifyDismissedOnce()
     }
 
     fun setPreedit(preedit: String) {
