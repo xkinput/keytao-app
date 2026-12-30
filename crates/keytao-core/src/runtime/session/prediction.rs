@@ -400,8 +400,15 @@ impl ImeRuntimeSession {
             .and_then(|candidate| candidate.replace.as_deref())
             .is_some();
         let cloud_index = digit
-            .map(|index| if focused { start + index } else { index })
-            .filter(|index| (start..count).contains(index))
+            .and_then(|index| {
+                composing_cloud_digit_index(
+                    index,
+                    start,
+                    count,
+                    focused,
+                    !cfg!(any(target_os = "android", target_os = "ios")),
+                )
+            })
             .or_else(|| {
                 (mask == 0 && (start == 0 || has_first_correction) && key == XK_TAB)
                     .then_some(if focused { highlighted } else { start })
@@ -710,5 +717,49 @@ impl ImeRuntimeSession {
         pending.prediction.advance();
         pending.prediction.armed = None;
         pending.prediction.overlay = None;
+    }
+}
+
+/// Resolves whether a 0-based digit key (`0..=8` for keys `1..=9`) commits a
+/// composing AI candidate. A digit may only commit an AI entry when the host
+/// renders digit labels on AI entries (desktop); phones draw no digit labels on
+/// AI chips so digits never commit them.
+fn composing_cloud_digit_index(
+    digit: usize,
+    start: usize,
+    count: usize,
+    focused: bool,
+    cloud_has_digit_labels: bool,
+) -> Option<usize> {
+    if !cloud_has_digit_labels {
+        return None;
+    }
+    let index = if focused { start + digit } else { digit };
+    (start..count).contains(&index).then_some(index)
+}
+
+#[cfg(test)]
+mod composing_digit_tests {
+    use super::composing_cloud_digit_index;
+
+    #[test]
+    fn digit_never_commits_unlabeled_ai_entry_while_desktop_keeps_labels() {
+        // Desktop draws digit labels on AI entries: with 2 native candidates (start=2)
+        // and 2 AI entries (count=4), digit '3' (0-based 2) commits AI index 2 when unfocused,
+        // and digit '1' (0-based 0) commits AI index 2 when cloud-focused.
+        assert_eq!(composing_cloud_digit_index(0, 2, 4, false, true), None);
+        assert_eq!(composing_cloud_digit_index(1, 2, 4, false, true), None);
+        assert_eq!(composing_cloud_digit_index(2, 2, 4, false, true), Some(2));
+        assert_eq!(composing_cloud_digit_index(3, 2, 4, false, true), Some(3));
+        assert_eq!(composing_cloud_digit_index(0, 2, 4, true, true), Some(2));
+        assert_eq!(composing_cloud_digit_index(1, 2, 4, true, true), Some(3));
+        assert_eq!(composing_cloud_digit_index(2, 2, 4, true, true), None);
+
+        // Mobile draws NO digit labels on AI entries: digits must NEVER commit AI entries,
+        // neither unfocused nor focused.
+        assert_eq!(composing_cloud_digit_index(2, 2, 4, false, false), None);
+        assert_eq!(composing_cloud_digit_index(3, 2, 4, false, false), None);
+        assert_eq!(composing_cloud_digit_index(0, 2, 4, true, false), None);
+        assert_eq!(composing_cloud_digit_index(1, 2, 4, true, false), None);
     }
 }
