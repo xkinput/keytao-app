@@ -318,5 +318,89 @@ class KeytaoQuickAddCardTest {
         assertTrue("onDestroy must dismiss quickAddPopup", onDestroyBody.contains("dismissQuickAddPopup()"))
         val onConfigBody = serviceSource.substringAfter("override fun onConfigurationChanged(").substringBefore("private fun markPresentationLoad(")
         assertTrue("onConfigurationChanged must dismiss quickAddPopup", onConfigBody.contains("dismissQuickAddPopup()"))
+        assertTrue(
+            "onConfigurationChanged must dismiss quickAddPopup before super.onConfigurationChanged (Small 4)",
+            onConfigBody.indexOf("dismissQuickAddPopup()") in 0 until onConfigBody.indexOf("super.onConfigurationChanged"),
+        )
+
+        // 5. Small 1 & Small 7: pasteSuggestionText accepted and hardware Shift toggles language while word card is open
+        val cardEditBranch = editActionBody.substringBefore("if (emojiSearchQuery != null)")
+        assertTrue("handleEditAction must accept pasteSuggestionText while word card is open (Small 1)", cardEditBranch.contains("pasteSuggestionText"))
+        val onKeyUpCardBranch = serviceSource
+            .substringAfter("override fun onKeyUp(")
+            .substringBefore("private fun logHardwareDevice(")
+            .substringAfter("if (quickAddPopup?.isShowing == true) {")
+            .substringBefore("if (emojiSearchQuery != null) {")
+        assertTrue("onKeyUp must allow hardware Shift tap to toggle language while word card is open (Small 7)", onKeyUpCardBranch.contains("if (shift) handleMode(null)"))
+
+        // 6. Decision 3: single shared close cleanup helper used by dismissQuickAddPopup, onDismissed, and failed show
+        val dismissHelper = serviceSource.substringAfter("private fun dismissQuickAddPopup()").substringBefore("private fun drainPendingWordCardPlan()")
+        val onDismissedCallback = serviceSource.substringAfter("onDismissed = {").substringBefore("popupRef = popup")
+        assertTrue(dismissHelper.contains("clearCompositionAndFinishQuickAddDismiss"))
+        assertTrue(onDismissedCallback.contains("clearCompositionAndFinishQuickAddDismiss"))
+    }
+
+    @Test
+    fun `pending word card waits for same field visibility, drops on field change, and gate requires real visibility`() {
+        val queue = PendingWordCardQueue<String>()
+        val plan = WordCardActionPlan.OpenAddCard("keytao", "keytao", "高铁站", "gtz")
+
+        // Asked while hidden -> waits while window stays hidden
+        queue.enqueue(plan, "fieldA")
+        assertTrue(queue.hasPending())
+        assertNull(queue.drainIfReady(currentField = "fieldA", windowReallyVisible = false))
+        assertTrue(queue.hasPending())
+
+        // Window becomes really visible for the same field -> opens once
+        assertEquals(plan, queue.drainIfReady(currentField = "fieldA", windowReallyVisible = true))
+        assertFalse(queue.hasPending())
+
+        // Asked while hidden, then field changes before window shows -> dropped
+        queue.enqueue(plan, "fieldA")
+        queue.onFieldChanged("fieldB")
+        assertFalse(queue.hasPending())
+        assertNull(queue.drainIfReady(currentField = "fieldB", windowReallyVisible = true))
+
+        // Gate depends on real visibility, never a sticky flag alone
+        assertTrue(isWordCardReallyVisible(popupShowing = true, isInputViewShown = true, anchorAttached = true, anchorShown = true, hasWindowToken = true))
+        assertFalse(isWordCardReallyVisible(popupShowing = true, isInputViewShown = false, anchorAttached = true, anchorShown = true, hasWindowToken = true))
+        assertFalse(isWordCardReallyVisible(popupShowing = true, isInputViewShown = true, anchorAttached = true, anchorShown = false, hasWindowToken = true))
+        assertFalse(isWordCardReallyVisible(popupShowing = true, isInputViewShown = true, anchorAttached = false, anchorShown = true, hasWindowToken = true))
+        assertFalse(isWordCardReallyVisible(popupShowing = true, isInputViewShown = true, anchorAttached = true, anchorShown = true, hasWindowToken = false))
+    }
+
+    @Test
+    fun `floating anchor at top edge stays at top and status bar inset guards cursor avoidance`() {
+        // Small 2: anchorTopInWindow == 0 must NOT jump to bottom of window
+        val atTop = resolveQuickAddCardPlacement(
+            windowHeight = 2000,
+            safeTopInset = 80,
+            anchorTopInWindow = 0,
+            anchorHeight = 600,
+            cardHeight = 140,
+            marginPx = 16,
+        )
+        assertEquals(80, atTop.cardTop)
+        assertEquals(220, atTop.cardBottom)
+
+        // Small 3: cursor line near top with status bar/cutout inset (safeTopInset = 120) must not move card into cutout
+        val nearStatusBar = resolveQuickAddCardPlacement(
+            windowHeight = 2000,
+            safeTopInset = 120,
+            anchorTopInWindow = 1200,
+            anchorHeight = 800,
+            cardHeight = 150,
+            marginPx = 16,
+            cursorLineTop = 200,
+            cursorLineBottom = 260,
+        )
+        assertFalse("Card must not move into status bar/cutout region", nearStatusBar.movedAboveCursorLine)
+        assertTrue("Card top must stay at or below safeTopInset", nearStatusBar.cardTop >= 120)
+
+        val popupSource = java.io.File("src/main/kotlin/ink/rea/keytao_app/KeytaoQuickAddPopup.kt").readText()
+        assertTrue(
+            "computePlacement must read status bar / display cutout insets (Small 3)",
+            popupSource.contains("rootWindowInsets") && popupSource.contains("displayCutout"),
+        )
     }
 }

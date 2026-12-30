@@ -756,4 +756,90 @@ class KeytaoCloudPredictionTest {
         assertTrue(extremeImported.lineHeightPx <= chipHeightPx * 0.90f)
         assertEquals(chipHeightPx / 2f, (extremeImported.topOffsetPx + extremeImported.bottomOffsetPx) / 2f, 0.5f)
     }
+
+    @Test
+    fun candidateRowMeasureKeyChangesOnEveryWidthDependency() {
+        val base = CandidateRowMeasureKey(
+            density = 3f,
+            scaledDensity = 3f,
+            configCandidateFontScale = 1f,
+            barHeightPx = 132f,
+            controlHeightPx = 108f,
+            typefaceIdentity = 101,
+            themeCandidateFontScale = 1f,
+            candidateLabelFontSize = 14f,
+            candidateCommentFontSize = null,
+            showComment = true,
+            commentBelow = false,
+            candidatePaddingXDp = 10f,
+            candidateInlineGapDp = 4f,
+            candidateLabelFormat = "1.",
+        )
+        val mutated = listOf(
+            base.copy(density = 2.75f),
+            base.copy(scaledDensity = 3.9f),
+            base.copy(configCandidateFontScale = 1.25f),
+            base.copy(barHeightPx = 150f),
+            base.copy(controlHeightPx = 120f),
+            base.copy(typefaceIdentity = 202),
+            base.copy(themeCandidateFontScale = 1.15f),
+            base.copy(candidateLabelFontSize = 16f),
+            base.copy(candidateCommentFontSize = 11f),
+            base.copy(showComment = false),
+            base.copy(commentBelow = true),
+            base.copy(candidatePaddingXDp = 14f),
+            base.copy(candidateInlineGapDp = 6f),
+            base.copy(candidateLabelFormat = "1 "),
+        )
+        mutated.forEach { variant ->
+            assertFalse("CandidateRowMeasureKey must change for $variant", base == variant)
+        }
+    }
+
+    @Test
+    fun clipboardSuggestionsSuppressAiRowAndDismissedPostCommitAiDoesNotResurface() {
+        val base = AiRowAvailabilityInput(
+            inputViewShown = true,
+            editorUpdatePending = false,
+            inputAvailable = true,
+            hasInputConnection = true,
+            privacyAllowsAi = true,
+        )
+        assertTrue(canShowAiSuggestions(base))
+        assertFalse(canShowAiSuggestions(base.copy(clipboardSuggestionsVisible = true)))
+
+        val model = AiCandidateRowModel()
+        model.setAiAllowed(true)
+        model.syncFromEngineState(1_000L, postCommitAiState(listOf("你好", "不错")), rowWidth = 900f)
+        assertTrue(model.isPostCommitVisible())
+
+        // A new copy ends the post-commit AI row; later re-allowing AI does not bring it back.
+        model.onDismissPostCommit()
+        model.setAiAllowed(false)
+        assertFalse(model.isPostCommitVisible())
+        model.setAiAllowed(true)
+        assertFalse(model.isPostCommitVisible())
+        assertTrue(model.suggestions.isEmpty())
+    }
+
+    @Test
+    fun aiChipTextScalesWithConfigAndTalkBackHandleOnlyClickableInOverlayModes() {
+        val view = java.io.File("src/main/kotlin/ink/rea/keytao_app/KeytaoKeyboardView.kt").readText()
+        val ensureAi = view
+            .substringAfter("private fun ensureAiChipMeasurements(")
+            .substringBefore("private fun buildAiChipRects(")
+        assertTrue(
+            "AI chip text size must multiply by config.candidateFontScale (Small 5)",
+            ensureAi.contains("config.candidateFontScale * theme.candidateFontScale"),
+        )
+        val a11yHandle = view
+            .substringAfter("val handleInteractive =")
+            .substringBefore("aiChipRects.forEachIndexed")
+        assertTrue(
+            "TalkBack AI sparkle handle must only be clickable in overlay modes, not FREE_ROOM/POST_COMMIT (Small 6)",
+            a11yHandle.contains("AiRowMode.OVERLAY_EXPANDED") &&
+                a11yHandle.contains("AiRowMode.OVERLAY_SHRUNK") &&
+                a11yHandle.contains("clickable = handleInteractive"),
+        )
+    }
 }
