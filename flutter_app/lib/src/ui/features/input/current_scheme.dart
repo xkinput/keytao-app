@@ -356,7 +356,7 @@ class _Heading extends StatelessWidget {
 
   Widget _nameMenu(BuildContext context, String title, String? caption) {
     final c = controller;
-    final choices = schemaChoices(c);
+    final hasChoices = hasSchemaChoices(c);
     final logoPath = schemaLogoPath(c);
     final logo = logoPath == null
         ? null
@@ -378,7 +378,7 @@ class _Heading extends StatelessWidget {
         strutStyle: AppType.displayStrut,
       ),
     );
-    if (choices.isEmpty) {
+    if (!hasChoices) {
       return KeyedSubtree(
         key: const ValueKey('current-schema-selector'),
         child: Row(mainAxisSize: MainAxisSize.min, children: [?logo, text]),
@@ -451,7 +451,7 @@ class _Heading extends StatelessWidget {
       );
     }
     return AppMenu(
-      groups: [choices],
+      groups: [schemaChoices(c)],
       trigger: (context, {required open, required toggle, required focusNode}) =>
           trigger(
             context,

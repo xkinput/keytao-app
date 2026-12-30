@@ -178,7 +178,8 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
     final c = _c;
     final waiting =
         c.startupStatus != null ||
-        (bundled.connectionState == ConnectionState.waiting &&
+        (!c.showingCachedStartup &&
+            bundled.connectionState == ConnectionState.waiting &&
             !bundled.hasData);
     final touch = AppDensity.of(context).isTouch;
     final compact = WidthClass.of(context) == WidthClass.compact;

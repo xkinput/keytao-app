@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'src/app/app.dart';
 import 'src/app/bootstrap.dart';
 import 'src/app/controller.dart';
+import 'src/app/startup_snapshot.dart';
 import 'src/rust/api/core.dart' as core;
 import 'src/rust/api/types.dart' show BridgeInfo, UiColorSchemeDto;
 import 'src/rust/frb_generated.dart';
@@ -28,9 +29,27 @@ Future<void> main(List<String> args) async {
     exit(status);
   }
   final platform = hostPlatform();
+  String? snapshotPath;
+  StartupSnapshot? initialSnapshot;
+  try {
+    snapshotPath = await resolveStartupSnapshotPath(platform)
+        .timeout(const Duration(milliseconds: 50));
+    final raw = await readStartupSnapshotFile(snapshotPath)
+        .timeout(const Duration(milliseconds: 50));
+    initialSnapshot = StartupSnapshot.tryDecode(raw);
+  } catch (_) {}
   final controller = AppController(
     info: BridgeInfo(platform: platform, appVersion: appVersion, userRoot: ''),
     initializeBridge: () => initializeBridge(platform),
+    initialStartupSnapshot: initialSnapshot,
+    readStartupSnapshot: () async => readStartupSnapshotFile(
+      snapshotPath ??= await resolveStartupSnapshotPath(platform),
+    ),
+    writeStartupSnapshot: (content) async => writeStartupSnapshotFile(
+      snapshotPath ??= await resolveStartupSnapshotPath(platform),
+      content,
+    ),
+    readWorkspaceStampSignature: AppController.readWorkspaceStampSignatureAsync,
     launchArgs: args,
     xdgCurrentDesktop: Platform.environment['XDG_CURRENT_DESKTOP'],
   );

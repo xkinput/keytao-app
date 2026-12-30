@@ -60,6 +60,7 @@ class _CandidatePanelPreviewCache {
           settings != controller.uiSettings ||
           skinRevision != controller.skinRevision) {
         themes.clear();
+        controller.clearPrewarmedCandidatePanelPreviews();
       }
       savingTheme = controller.savingTheme;
       settings = controller.uiSettings;
@@ -75,6 +76,16 @@ class _CandidatePanelPreviewCache {
 }
 
 extension CandidatePanelPreviewCache on AppController {
+  static String candidatePreviewCacheKey({
+    required UiColorSchemeDto colorScheme,
+    required String accentColor,
+    required double? cornerRadius,
+    required String backgroundColor,
+    required double fontSize,
+    required bool systemDark,
+  }) =>
+      '${colorScheme.name}|$accentColor|$cornerRadius|$backgroundColor|$fontSize|$systemDark';
+
   bool get previewSpaceVoiceAvailable {
     if (isAndroid) {
       return voiceInput?['enabled'] == true &&
@@ -88,6 +99,53 @@ extension CandidatePanelPreviewCache on AppController {
           voiceInput?['permission'] != 'denied';
     }
     return false;
+  }
+
+  Map<String, dynamic>? peekCandidatePanelPreview({
+    required UiColorSchemeDto colorScheme,
+    required String accentColor,
+    required double? cornerRadius,
+    required String backgroundColor,
+    required double fontSize,
+    required bool systemDark,
+  }) {
+    final themes = _candidatePanelPreviews[this]?.themes;
+    final key = (
+      colorScheme,
+      accentColor,
+      cornerRadius,
+      backgroundColor,
+      fontSize,
+      systemDark,
+    );
+    return themes?[key];
+  }
+
+  void primeCandidatePanelPreview({
+    required UiColorSchemeDto colorScheme,
+    required String accentColor,
+    required double? cornerRadius,
+    required String backgroundColor,
+    required double fontSize,
+    required bool systemDark,
+    required Map<String, dynamic> theme,
+  }) {
+    final themes =
+        (_candidatePanelPreviews[this] ??= _CandidatePanelPreviewCache(
+          this,
+        )).themes;
+    final key = (
+      colorScheme,
+      accentColor,
+      cornerRadius,
+      backgroundColor,
+      fontSize,
+      systemDark,
+    );
+    if (themes.length >= 4 && !themes.containsKey(key)) {
+      themes.remove(themes.keys.first);
+    }
+    themes[key] = theme;
   }
 
   Map<String, dynamic> cachedCandidatePanelPreview({
@@ -110,8 +168,23 @@ extension CandidatePanelPreviewCache on AppController {
       fontSize,
       systemDark,
     );
+    final cached = themes.remove(key);
+    if (cached != null) {
+      return themes[key] = cached;
+    }
+    final cacheKey = candidatePreviewCacheKey(
+      colorScheme: colorScheme,
+      accentColor: accentColor,
+      cornerRadius: cornerRadius,
+      backgroundColor: backgroundColor,
+      fontSize: fontSize,
+      systemDark: systemDark,
+    );
+    final prewarmed =
+        takePrewarmedCandidatePanelPreview(cacheKey) ??
+        (!bridgeReady ? fallbackPrewarmedCandidatePanelPreview : null);
     final theme =
-        themes.remove(key) ??
+        prewarmed ??
         resolveCandidatePanelPreview(
           colorScheme: colorScheme,
           accentColor: accentColor,
@@ -120,6 +193,9 @@ extension CandidatePanelPreviewCache on AppController {
           fontSize: fontSize,
           systemDark: systemDark,
         );
+    if (prewarmed == null) {
+      rememberResolvedCandidatePanelPreview(cacheKey, theme);
+    }
     if (themes.length == 4) themes.remove(themes.keys.first);
     return themes[key] = theme;
   }
