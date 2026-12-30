@@ -496,6 +496,7 @@ fn import_local_archive_scheme(
             git: None,
             selected_schemas,
             recommended_key: None,
+            ..Default::default()
         },
     )
 }
@@ -1216,6 +1217,36 @@ pub(super) struct LocalImportOptions<'a> {
     pub git: Option<super::GitSchemeConfig>,
     pub selected_schemas: Option<&'a [String]>,
     pub recommended_key: Option<&'a str>,
+    pub keep_single_package: bool,
+    pub source_override: Option<&'a str>,
+}
+
+/// Import an already-verified and extracted market scheme staging directory as ONE
+/// new package with `source = "market"`, never overwriting an existing package.
+pub(crate) fn import_market_scheme_from_stage(
+    core: &Core,
+    stage_dir: &Path,
+    display_name: &str,
+    version: Option<&str>,
+    origin: &str,
+    slug_hint: Option<&str>,
+) -> Result<String, CoreError> {
+    import_local_scheme_with(
+        core,
+        stage_dir,
+        display_name,
+        None,
+        LocalImportOptions {
+            slug_hint,
+            version_override: version,
+            origin: Some(origin),
+            git: None,
+            selected_schemas: None,
+            recommended_key: None,
+            keep_single_package: true,
+            source_override: Some("market"),
+        },
+    )
 }
 
 pub fn import_local_scheme(
@@ -1294,11 +1325,18 @@ fn scan_directory_schemas(
         ));
     }
     files.retain(|name, _| {
-        is_custom_directory_entry(name)
-            || name.strip_suffix(".custom.yaml").is_none_or(|schema| {
-                !matches!(name.as_str(), "squirrel.custom.yaml" | "weasel.custom.yaml")
-                    && (from_git || (!name.contains('/') && schemas.iter().any(|id| id == schema)))
-            })
+        if is_custom_directory_entry(name) {
+            return true;
+        }
+        let lower = name.to_ascii_lowercase();
+        lower.strip_suffix(".custom.yaml").is_none_or(|schema| {
+            !matches!(
+                lower.as_str(),
+                "squirrel.custom.yaml" | "weasel.custom.yaml"
+            ) && (from_git
+                || (!lower.contains('/')
+                    && schemas.iter().any(|id| id.eq_ignore_ascii_case(schema))))
+        })
     });
     let defaults = ["default.yaml", "default-custom.yaml", "default.custom.yaml"]
         .into_iter()
@@ -1453,7 +1491,7 @@ fn import_local_scheme_with_inner(
     // distinct scheme families into separate local packages.
     // Git imports always stay in a single package so multi-schema repos (e.g. snow-pinyin)
     // are not fractured into separate entries.
-    if scheme_key.is_none() && options.git.is_none() {
+    if scheme_key.is_none() && options.git.is_none() && !options.keep_single_package {
         let selected_groups: Vec<(&[String], Vec<String>)> = groups
             .iter()
             .filter_map(|group| {
@@ -1489,6 +1527,8 @@ fn import_local_scheme_with_inner(
                     }),
                     selected_schemas: None,
                     recommended_key: None,
+                    keep_single_package: false,
+                    source_override: options.source_override,
                 };
                 let imported_key = write_single_imported_package(
                     core,
@@ -1576,6 +1616,7 @@ fn write_single_imported_package(
     if package_bytes > DEFAULT_MAX_EXPANDED_BYTES {
         return Err(oversized_local_error("default.custom.yaml", package_bytes));
     }
+    files.retain(|name, _| !name.eq_ignore_ascii_case("default.custom.yaml"));
     files.insert("default.custom.yaml".into(), ImportFile::Bytes(config));
     let store = PackageStore::new(core);
     let existing_meta = scheme_key.and_then(|key| store.read_meta(key).ok().flatten());
@@ -1650,7 +1691,10 @@ fn write_single_imported_package(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs(),
-        source: if options.git.is_some() { "git" } else { "local" }.into(),
+        source: options
+            .source_override
+            .unwrap_or(if options.git.is_some() { "git" } else { "local" })
+            .into(),
         display_name: Some(resolved_name),
         selection_base_version: None,
         git: options

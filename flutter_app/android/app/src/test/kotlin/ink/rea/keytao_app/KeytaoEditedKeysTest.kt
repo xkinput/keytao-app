@@ -72,11 +72,11 @@ class KeytaoEditedKeysTest {
             val key = KeytaoAndroidImeConfig.parseKeyJsonForTest(c.getJSONObject("key"))
             val english = c.getString("language") == "en"
             val isSym = isSymbolLayer(c.getString("layer"))
-            val expectedFirst = parseExpectedCommand(c.getJSONObject("expectedFirst"))!!
+            val expectedFirst = if (c.isNull("expectedFirst")) null else parseExpectedCommand(c.getJSONObject("expectedFirst"))
             val expectedCount = c.getInt("expectedCount")
             val actual = resolveExplicitAlternates(key, english, isSym)
             assertEquals("altCase count $name", expectedCount, actual.size)
-            assertEquals("altCase first $name", expectedFirst, actual.first().second)
+            assertEquals("altCase first $name", expectedFirst, actual.firstOrNull()?.second)
         }
     }
 
@@ -147,14 +147,7 @@ class KeytaoEditedKeysTest {
                 modeHintChineseText = "中",
                 defaultModeLabels = defaultModeLabels,
             )
-            val expectedDrawn = if (tap.type == KeyCommandTypes.MODE &&
-                key.icon != "label" &&
-                labelForKeyMode(key, english).trim() in defaultModeLabels
-            ) {
-                if (english) "En" else "中"
-            } else {
-                expected.getString("drawnLabel")
-            }
+            val expectedDrawn = expected.getString("drawnLabel")
             assertEquals("drawnLabel $name", expectedDrawn, drawn)
         }
     }
@@ -278,5 +271,164 @@ class KeytaoEditedKeysTest {
         val alts = resolveExplicitAlternates(bsSameAsSwipe, english = false, isSymbolLayer = false)
         assertEquals(1, alts.size)
         assertEquals(KeyCommand.edit("clearAll"), alts.first().second)
+    }
+
+    @Test
+    fun `M10 benchmark per-frame draw resolution`() {
+        val cfg = KeytaoAndroidImeConfig.parse("{}")
+        val keys = cfg.rows.flatten()
+        val defaultModeLabels = setOf("中", "英", "En", "en", "EN", "中/英", "中/En")
+        val frames = 5000
+        // Precompute once (mirrors ensureResolvedKeyStates on layout/state change).
+        val cached = keys.map { key ->
+            val cmd = resolveTapCommand(key, false, false)
+            val lbl = resolveKeyDisplayLabel(key, cmd, false, KeyboardShiftState.ONCE, "键道6", "搜索", false, false, "En", "中", defaultModeLabels)
+            val sign = KeytaoEditIcons.resolveKeySignDraw(lbl, key, true, cmd, filled = false, shiftLocked = false, enterIcon = false, allowIcon = key.icon != "label", englishMode = false)
+            ResolvedKeyDrawState(cmd, lbl, sign, cmd.type == KeyCommandTypes.BACKSPACE, cmd.type == KeyCommandTypes.SPACE, hasConfiguredKeyLongPress(key, false), !key.hint.isNullOrBlank(), !key.bottomHint.isNullOrBlank())
+        }
+        var sink = 0
+        repeat(500) {
+            for (i in cached.indices) {
+                val st = cached[i]
+                sink += st.displayLabel.length + st.tapCommand.type.length + st.signDraw.text.length
+            }
+        }
+        val t0 = System.nanoTime()
+        repeat(frames) {
+            for (i in cached.indices) {
+                val st = cached[i]
+                sink += st.displayLabel.length + st.tapCommand.type.length + st.tapCommand.type.length + st.signDraw.text.length
+            }
+        }
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
+        println("ANDROID_AFTER frames=$frames keys=${keys.size} total_ms=${"%.2f".format(elapsedMs)} us_per_frame=${"%.2f".format(elapsedMs * 1000.0 / frames)} sink=$sink")
+    }
+
+    @Test
+    fun `M1 M2 M3 M4 M5 M8 small 1 3 5 7 regression checks on Android`() {
+        // M1: edit: clearAll from Backspace key normalizes to backspaceGesture deleteAll; other keys keep edit: clearAll.
+        assertEquals(
+            KeyCommand(KeyCommandTypes.BACKSPACE_GESTURE, "deleteAll", "1"),
+            normalizeDispatchedKeyCommand(KeyCommand.edit("clearAll"), isBackspaceKey = true),
+        )
+        assertEquals(
+            KeyCommand.edit("clearAll"),
+            normalizeDispatchedKeyCommand(KeyCommand.edit("clearAll"), isBackspaceKey = false),
+        )
+
+        // M2: 发送 counts as default Enter label; icon=label always shows text even for default labels.
+        val enterSend = KeySpec("发送", "", action = KeyCommand(KeyCommandTypes.ENTER))
+        val enterLabel = resolveKeyDisplayLabel(
+            key = enterSend,
+            command = enterSend.action,
+            english = false,
+            shiftState = KeyboardShiftState.OFF,
+            schemaName = "键道6",
+            enterLabelOverride = "搜索",
+            usesCategorizedSymbolKeyboard = false,
+            emojiSearchEnglish = false,
+            modeHintEnglishText = "En",
+            modeHintChineseText = "中",
+        )
+        assertEquals("M2: default Enter 发送 should adopt field override 搜索", "搜索", enterLabel)
+
+        val enterSendForced = enterSend.copy(icon = "label")
+        assertEquals(
+            "M2: Enter with icon=label keeps literal 发送",
+            "发送",
+            resolveKeyDisplayLabel(enterSendForced, enterSendForced.action, false, KeyboardShiftState.OFF, "键道6", "搜索", false, false, "En", "中"),
+        )
+        assertEquals(
+            "M2/Small 5: Enter with icon=label uses text for screen reader",
+            "发送",
+            resolveKeyAccessibilityLabel(enterSendForced, enterSendForced.action, "发送", false, KeyboardShiftState.OFF, false, "搜索", false, false),
+        )
+
+        // Small 5: Space, Shift, Backspace, keyboardPicker, dismissKeyboard custom text accessibility labels.
+        val spaceCustom = KeySpec("我的空格", "", weight = 4.0f, action = KeyCommand(KeyCommandTypes.SPACE))
+        assertEquals("我的空格", resolveKeyAccessibilityLabel(spaceCustom, spaceCustom.action, "我的空格", false, KeyboardShiftState.OFF, false, null, false, false))
+        val bsCustom = KeySpec("删", "", icon = "label", action = KeyCommand(KeyCommandTypes.BACKSPACE))
+        assertEquals("删", resolveKeyAccessibilityLabel(bsCustom, bsCustom.action, "删", false, KeyboardShiftState.OFF, false, null, false, false))
+        val pickerCustom = KeySpec("切", "", icon = "label", action = KeyCommand(KeyCommandTypes.KEYBOARD_PICKER))
+        assertNull(KeytaoEditIcons.resolveKeySignGlyph("切", pickerCustom, pickerCustom.action))
+        assertEquals("切", resolveKeyAccessibilityLabel(pickerCustom, pickerCustom.action, "切", false, KeyboardShiftState.OFF, false, null, false, false))
+        val pickerDefault = KeySpec("", "", action = KeyCommand(KeyCommandTypes.KEYBOARD_PICKER))
+        assertEquals(KeytaoTablerIcons.WORLD, KeytaoEditIcons.resolveKeySignGlyph("", pickerDefault, pickerDefault.action))
+        val dismissCustom = KeySpec("藏", "", icon = "label", action = KeyCommand(KeyCommandTypes.DISMISS_KEYBOARD))
+        assertNull(KeytaoEditIcons.resolveKeySignGlyph("藏", dismissCustom, dismissCustom.action))
+        assertEquals("藏", resolveKeyAccessibilityLabel(dismissCustom, dismissCustom.action, "藏", false, KeyboardShiftState.OFF, false, null, false, false))
+        val dismissDefault = KeySpec("", "", action = KeyCommand(KeyCommandTypes.DISMISS_KEYBOARD))
+        assertEquals(KeytaoTablerIcons.CHEVRON_DOWN, KeytaoEditIcons.resolveKeySignGlyph("", dismissDefault, dismissDefault.action))
+
+        // M3: space action value, AOSP null subclass, AND source check preventing optString regressions.
+        val spaceKey = KeytaoAndroidImeConfig.parseKeyJsonForTest(
+            JSONObject("""{"label":"sp","value":"x","action":{"type":"directInput","value":" "}}"""),
+        )
+        assertEquals("M3: space action value preserved", KeyCommand.directInput(" "), resolveTapCommand(spaceKey, false, false))
+
+        class AospNullJsonObject(source: String) : JSONObject(source) {
+            override fun optString(key: String?): String = if (isNull(key)) "null" else super.optString(key)
+            override fun optString(key: String?, defaultValue: String?): String =
+                if (isNull(key)) "null" else super.optString(key, defaultValue)
+        }
+        val nullActionJson = AospNullJsonObject("""{"label":"，","value":"，","asciiValue":",","hint":null,"icon":null,"action":{"type":"input","value":null}}""")
+        val parsedNull = KeytaoAndroidImeConfig.parseKeyJsonForTest(nullActionJson)
+        assertNull("M3: JSON null hint must stay null under AOSP org.json", parsedNull.hint)
+        assertNull("M3: JSON null icon must stay null under AOSP org.json", parsedNull.icon)
+        assertNull("M3: JSON null action.value must stay null under AOSP org.json", parsedNull.action.value)
+        val configSource = File("src/main/kotlin/ink/rea/keytao_app/KeytaoAndroidImeConfig.kt").readText()
+        assertFalse(
+            "M3: KeytaoAndroidImeConfig.kt must not call .optString( directly",
+            Regex("""\.optString\s*\(""").containsMatchIn(configSource),
+        )
+
+        // M4: supplementary emoji 😀 and VS16 emoji ❤️ count as one scalar; space-only hint is none.
+        val supEmoji = KeySpec("a", "a", hint = "😀")
+        assertEquals("M4: 😀 hint", KeyCommand.input("😀"), resolveExplicitAlternates(supEmoji, false, false).first().second)
+        val vs16Emoji = KeySpec("a", "a", hint = "❤️")
+        assertEquals("M4: ❤️ hint", KeyCommand.input("❤️"), resolveExplicitAlternates(vs16Emoji, false, false).first().second)
+        assertTrue("M4: space-only hint", resolveExplicitAlternates(KeySpec("a", "a", hint = " "), false, false).isEmpty())
+
+        // M5: English symbol layer prefers asciiValue over Chinese action.
+        val symKey = KeytaoAndroidImeConfig.parseKeyJsonForTest(
+            JSONObject("""{"label":"，","value":"，","asciiValue":",","action":{"type":"directInput","value":"！"}}"""),
+        )
+        assertEquals("M5: English symbol key prefers asciiValue", KeyCommand.directInput(","), resolveTapCommand(symKey, true, true))
+
+        // M8: asciiLongPress and asciiAlternates count only in English mode.
+        val enOnlyLp = KeySpec("a", "a", asciiLongPress = KeyCommand.input("@"))
+        assertFalse("M8: asciiLongPress ignored in Chinese", hasConfiguredKeyLongPress(enOnlyLp, english = false))
+        assertTrue("M8: asciiLongPress active in English", hasConfiguredKeyLongPress(enOnlyLp, english = true))
+        val enOnlyAlts = KeySpec("空格", "", action = KeyCommand(KeyCommandTypes.SPACE), asciiAlternates = listOf(KeyAlternate("1", "1")))
+        assertFalse("M8: asciiAlternates ignored on Space in Chinese", hasConfiguredKeyLongPress(enOnlyAlts, english = false))
+        assertTrue("M8: asciiAlternates active on Space in English", hasConfiguredKeyLongPress(enOnlyAlts, english = true))
+
+        // Small 3: Shift case-folding checks resolved command.value ASCII letter only (not CJK, not overridden action).
+        val editedLetterToPaste = KeySpec("paste", "a", action = KeyCommand.edit("paste"), hasExplicitAction = true)
+        assertEquals(
+            "Small 3: letter edited to edit:paste must not uppercase under Shift",
+            "paste",
+            resolveKeyDisplayLabel(editedLetterToPaste, editedLetterToPaste.action, false, KeyboardShiftState.ONCE, "键道6", null, false, false, "En", "中"),
+        )
+        val punctEditedToA = KeySpec("a", "，", action = KeyCommand.input("a"), hasExplicitAction = true)
+        assertEquals(
+            "Small 3: key edited to input(a) uppercases under Shift",
+            "A",
+            resolveKeyDisplayLabel(punctEditedToA, punctEditedToA.action, false, KeyboardShiftState.ONCE, "键道6", null, false, false, "En", "中"),
+        )
+        val cjkKey = KeySpec("中", "中")
+        assertEquals(
+            "Small 3: CJK value does not count as ASCII letter for Shift",
+            "中",
+            resolveKeyDisplayLabel(cjkKey, cjkKey.action, false, KeyboardShiftState.ONCE, "键道6", null, false, false, "En", "中"),
+        )
+
+        // Small 7: Backspace swipeDown without swipeDown does not run longPress when flickKeysEnabled=true.
+        val bsWithPasteLp = KeySpec("⌫", "", action = KeyCommand(KeyCommandTypes.BACKSPACE), longPress = KeyCommand.edit("paste"))
+        assertEquals(
+            "Small 7: Backspace swipeDown without swipeDown must not run longPress paste",
+            KeyCommand(KeyCommandTypes.BACKSPACE),
+            resolveKeyCommand(bsWithPasteLp, SwipeDirection.DOWN, english = false, flickKeysEnabled = true, modeAction = bsWithPasteLp.action),
+        )
     }
 }

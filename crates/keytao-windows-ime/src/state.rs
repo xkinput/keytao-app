@@ -2244,7 +2244,10 @@ pub(crate) fn update_ime_windows(
         if let Some((caret, _)) = caret.filter(|(_, source)| {
             deployment_hint.is_none()
                 && show_mode_hint
-                && !matches!(source, CaretSource::View | CaretSource::Window)
+                && !matches!(
+                    source,
+                    CaretSource::Clipped | CaretSource::View | CaretSource::Window
+                )
         }) {
             mode_hint_win.show_mode_hint(
                 ime_state,
@@ -3087,6 +3090,7 @@ mod tests {
             Some(CaretSource::Cache),
             Some(CaretSource::System),
             Some(CaretSource::Accessibility),
+            Some(CaretSource::Clipped),
             Some(CaretSource::View),
             Some(CaretSource::Window),
         ] {

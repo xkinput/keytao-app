@@ -138,8 +138,39 @@ do {
 struct TouchKeySpec {
     var command: KeyTaoKeyCommand
     var stack: [Int]? = nil
+    var hasCustomBackspaceLongPress = false
 }
 typealias KeyTaoKeySpec = TouchKeySpec
+func keyTaoIsTextCommandType(_ type: String) -> Bool {
+    type == KeyTaoCommandType.input || type == KeyTaoCommandType.directInput || type == KeyTaoCommandType.rimeInput
+}
+func keyTaoApplyShift(_ command: KeyTaoKeyCommand, shiftActive: Bool, chordComposer: Bool) -> KeyTaoKeyCommand {
+    guard shiftActive,
+          command.type == KeyTaoCommandType.input || (chordComposer && command.type == KeyTaoCommandType.rimeInput),
+          let value = command.value, value.count == 1,
+          let s = value.unicodeScalars.first,
+          (s.value >= 0x41 && s.value <= 0x5A) || (s.value >= 0x61 && s.value <= 0x7A) else {
+        return command
+    }
+    var out = command
+    out.value = value.uppercased()
+    if chordComposer, command.type == KeyTaoCommandType.rimeInput,
+       let fb = command.fallbackValue, fb.count == 1,
+       let fs = fb.unicodeScalars.first,
+       (fs.value >= 0x41 && fs.value <= 0x5A) || (fs.value >= 0x61 && fs.value <= 0x7A) {
+        out.fallbackValue = fb.uppercased()
+    }
+    return out
+}
+func keyTaoHasConfiguredBackspaceLongPress(_ key: KeyTaoKeySpec, english: Bool) -> Bool {
+    key.hasCustomBackspaceLongPress
+}
+func keyTaoNormalizeDispatchedCommand(_ command: KeyTaoKeyCommand, isBackspaceKey: Bool) -> KeyTaoKeyCommand {
+    if isBackspaceKey, command.type == KeyTaoCommandType.edit, command.value == "clearAll" {
+        return KeyTaoKeyCommand(type: KeyTaoCommandType.backspaceGesture, value: "deleteAll", fallbackValue: "1")
+    }
+    return command
+}
 struct KeyRect {
     var spec: TouchKeySpec
     var rect = CGRect(x: 0, y: 0, width: 40, height: 40)
@@ -158,6 +189,7 @@ struct ActiveTouch {
     var stackDrag: KeyTaoSymbolStackDrag? = nil
     var cursorGesture: KeyTaoCursorGestureTracker?
     var backspaceGestureConsumed = false
+    var backspaceGestureBegan = false
     var alternatePanel: AlternatePanel? = nil
 }
 struct AlternateOption {

@@ -9068,6 +9068,16 @@ class AppController extends ChangeNotifier {
     } catch (_) {}
   }
 
+  Future<void> reloadInstalledPackages() async {
+    if (_disposed) return;
+    try {
+      final packages = await core.listInstalledPackages();
+      if (_disposed) return;
+      installedPackages = packages;
+      _changed();
+    } catch (_) {}
+  }
+
   Future<void> _refreshKeyboardLibrary() async {
     try {
       await _readKeyboardLibrary(_recommendationSchemaKey);

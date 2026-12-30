@@ -165,9 +165,15 @@ class KeyPanel extends StatelessWidget {
     final scope = draft.scope;
     final isSymbolLayer =
         draft.layer == 'symbols' || draft.layer.startsWith('symbols_');
+    final rawAction = KeyboardDraft.commandOf(key['action']);
+    final rawAsciiAction = KeyboardDraft.commandOf(key['asciiAction']);
+    final keyValue =
+        (key['value'] as String?) ?? (key['label'] as String?) ?? '';
     final hasBlockingAction = draft.english && !draft.ownEnglishLayer
-        ? KeyboardDraft.commandOf(key['asciiAction']) != null
-        : draft.command('action') != null;
+        ? rawAsciiAction != null
+        : draft.english && draft.ownEnglishLayer
+        ? (rawAsciiAction != null || rawAction != null)
+        : isExplicitAction(rawAction, keyValue);
     return FieldGrid(
       children: [
         DraftField(
@@ -212,9 +218,30 @@ class KeyPanel extends StatelessWidget {
     final gapLeft = _safeGap(key['gapLeft']);
     final gapRight = _safeGap(key['gapRight']);
     final rows = ((key['rowSpan'] as num?)?.toInt() ?? 1).clamp(1, 8);
-    final hasIcon = [key['action'], key['asciiAction']].whereType<Map>().any(
-      (action) => const {'shift', 'backspace'}.contains(action['type']),
-    );
+    final tapType =
+        resolveTapCommand(key, english: draft.english, layer: draft.layer)['type']
+            as String?;
+    final fnActionType = functionIconActionTypes.contains(tapType)
+        ? tapType
+        : [key['action'], key['asciiAction']]
+              .whereType<Map>()
+              .map((a) => a['type'] as String?)
+              .firstWhere(
+                functionIconActionTypes.contains,
+                orElse: () => null,
+              );
+    final hasIcon = fnActionType != null;
+    final supportsOutlineFilled =
+        fnActionType == 'shift' || fnActionType == 'backspace';
+    final rawLabel = (draft.value('label') as String?) ?? '';
+    final rawIcon = key['icon'] as String?;
+    final displayedIcon = switch (rawIcon) {
+      'label' => 'label',
+      'outline' || 'filled' when supportsOutlineFilled => rawIcon!,
+      null when hasIcon && !isDefaultFunctionKeyLabel(fnActionType, rawLabel) =>
+        'label',
+      _ => '',
+    };
     return [
       SettingTile.stacked(
         below: AppSlider(
@@ -288,9 +315,22 @@ class KeyPanel extends StatelessWidget {
           control: AppSelect<String>(
             key: const ValueKey('key-icon-select'),
             label: _shared('功能键图标'),
-            options: const {'outline': '线框', 'filled': '实心', 'label': '键面文字'},
-            value: (key['icon'] as String?) ?? 'outline',
-            onChanged: (value) => edit(() => draft.setKey('icon', value)),
+            options: supportsOutlineFilled
+                ? const {
+                    '': '默认',
+                    'outline': '线框',
+                    'filled': '实心',
+                    'label': '键面文字',
+                  }
+                : const {'': '默认', 'label': '键面文字'},
+            value: displayedIcon,
+            onChanged: (value) => edit(() {
+              draft.setKey('icon', value);
+              if (value.isEmpty &&
+                  !isDefaultFunctionKeyLabel(fnActionType, rawLabel)) {
+                draft.setValue('label', '');
+              }
+            }),
           ),
         ),
     ];
@@ -488,6 +528,13 @@ class KeyPanel extends StatelessWidget {
         ),
         FieldGrid(
           columns: 2,
+          children: [
+            field('centerLeft', '中左'),
+            field('centerRight', '中右'),
+          ],
+        ),
+        FieldGrid(
+          columns: 2,
           children: [field('labelSub', '副标题'), field('bottomCenter', '底部文字')],
         ),
       ],
@@ -544,8 +591,51 @@ class KeyPanel extends StatelessWidget {
     final stack = _stack(key);
     void save(List<Map<String, dynamic>> next) =>
         edit(() => draft.setKey('stack', next.isEmpty ? null : next));
+    String readStackField(Map<String, dynamic> item, String field) {
+      if (!draft.english) return (item[field] as String?) ?? '';
+      final asciiField = field == 'label' ? 'asciiLabel' : 'asciiValue';
+      final own = item[asciiField] as String?;
+      if (draft.ownEnglishLayer) return own ?? (item[field] as String?) ?? '';
+      return (own != null && own.isNotEmpty)
+          ? own
+          : ((item[field] as String?) ?? '');
+    }
+
+    Map<String, dynamic> writeStackField(
+      Map<String, dynamic> item,
+      String field,
+      String text,
+    ) {
+      final updated = Map<String, dynamic>.from(item);
+      final asciiField = field == 'label' ? 'asciiLabel' : 'asciiValue';
+      if (draft.ownEnglishLayer) {
+        updated.remove(asciiField);
+        updated[field] = text;
+      } else if (draft.english) {
+        if (text.isEmpty) {
+          updated.remove(asciiField);
+        } else {
+          updated[asciiField] = text;
+        }
+      } else {
+        if (field == 'value') {
+          final oldValue =
+              (item['value'] as String?) ?? (item['label'] as String?) ?? '';
+          if (updated['rimeValue'] == oldValue) {
+            updated.remove('rimeValue');
+          }
+          final rawAction = KeyboardDraft.commandOf(updated['action']);
+          if (rawAction != null && !isExplicitAction(rawAction, oldValue)) {
+            updated.remove('action');
+          }
+        }
+        updated[field] = text;
+      }
+      return updated;
+    }
+
     return _part(
-      _shared('常用符号栏 · ${stack.length} 项'),
+      '常用符号栏 · ${stack.length} 项',
       trailing: AppButton(
         '添加符号',
         key: const ValueKey('stack-add'),
@@ -572,9 +662,10 @@ class KeyPanel extends StatelessWidget {
                     label: label,
                     // The first line names the two columns.
                     hideLabel: index > 0,
-                    value: (item[field] as String?) ?? '',
-                    onChanged: (text) =>
-                        save([...stack]..[index] = {...item, field: text}),
+                    value: readStackField(item, field),
+                    onChanged: (text) => save(
+                      [...stack]..[index] = writeStackField(item, field, text),
+                    ),
                   ),
                 ),
               AppIconButton(

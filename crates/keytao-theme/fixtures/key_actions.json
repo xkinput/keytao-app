@@ -492,6 +492,62 @@
       "language": "zh",
       "layer": "letters",
       "expected": { "type": "rimeInput", "value": "}", "fallbackValue": "】" }
+    },
+    {
+      "name": "m3_space_action_value_zh",
+      "key": { "label": "sp", "value": "x", "action": { "type": "directInput", "value": " " } },
+      "language": "zh",
+      "layer": "letters",
+      "expected": { "type": "directInput", "value": " " }
+    },
+    {
+      "name": "m3_multispace_ascii_action_value_en",
+      "key": { "label": "sp", "value": "x", "asciiAction": { "type": "input", "value": "   " } },
+      "language": "en",
+      "layer": "letters",
+      "expected": { "type": "input", "value": "   " }
+    },
+    {
+      "name": "m3_empty_action_value_en",
+      "key": { "label": "a", "value": "a", "action": { "type": "input", "value": "" } },
+      "language": "en",
+      "layer": "letters",
+      "expected": { "type": "input", "value": "" }
+    },
+    {
+      "name": "m3_empty_ascii_action_value_en",
+      "key": { "label": "a", "value": "a", "asciiAction": { "type": "input", "value": "" } },
+      "language": "en",
+      "layer": "letters",
+      "expected": { "type": "input", "value": "" }
+    },
+    {
+      "name": "m3_null_action_value_zh_not_explicit",
+      "key": { "label": "，", "value": "，", "asciiValue": ",", "action": { "type": "input", "value": null } },
+      "language": "zh",
+      "layer": "letters",
+      "expected": { "type": "rimeInput", "value": ",", "fallbackValue": "，" }
+    },
+    {
+      "name": "m5_symbol_layer_ascii_value_beats_chinese_action_en",
+      "key": { "label": "，", "value": "，", "asciiValue": ",", "action": { "type": "directInput", "value": "！" } },
+      "language": "en",
+      "layer": "symbols",
+      "expected": { "type": "directInput", "value": "," }
+    },
+    {
+      "name": "m5_symbol_layer_ascii_value_beats_same_chinese_action_en",
+      "key": { "label": "，", "value": "，", "asciiValue": ",", "action": { "type": "input", "value": "，" } },
+      "language": "en",
+      "layer": "symbols",
+      "expected": { "type": "directInput", "value": "," }
+    },
+    {
+      "name": "m5_symbol_layer_ascii_action_beats_ascii_value_en",
+      "key": { "label": "，", "value": "，", "asciiValue": ",", "asciiAction": { "type": "directInput", "value": "!" } },
+      "language": "en",
+      "layer": "symbols",
+      "expected": { "type": "directInput", "value": "!" }
     }
   ],
   "stackCases": [
@@ -542,6 +598,13 @@
       "language": "zh",
       "layer": "symbols",
       "expected": { "type": "directInput", "value": "，" }
+    },
+    {
+      "name": "m5_stack_symbol_ascii_value_beats_chinese_action_en",
+      "item": { "label": "，", "value": "，", "asciiValue": ",", "action": { "type": "directInput", "value": "！" } },
+      "language": "en",
+      "layer": "symbols",
+      "expected": { "type": "directInput", "value": "," }
     }
   ],
   "alternateCases": [
@@ -642,6 +705,110 @@
       "layer": "letters",
       "expectedFirst": { "type": "edit", "value": "selectAll" },
       "expectedCount": 2
+    },
+    {
+      "name": "m3_space_alternate_preserved_zh",
+      "key": {
+        "label": "a",
+        "value": "a",
+        "alternates": [
+          { "label": " ", "value": " " }
+        ]
+      },
+      "language": "zh",
+      "layer": "letters",
+      "expectedFirst": { "type": "input", "value": " " },
+      "expectedCount": 1
+    },
+    {
+      "name": "m3_space_long_press_prepended_zh",
+      "key": {
+        "label": "a",
+        "value": "a",
+        "longPress": { "type": "input", "value": " " },
+        "alternates": [
+          { "label": "1", "value": "1" }
+        ]
+      },
+      "language": "zh",
+      "layer": "letters",
+      "expectedFirst": { "type": "input", "value": " " },
+      "expectedCount": 2
+    },
+    {
+      "name": "m3_empty_value_alternate_preserved_zh",
+      "key": {
+        "label": "a",
+        "value": "a",
+        "alternates": [
+          { "label": "x", "value": "" }
+        ]
+      },
+      "language": "zh",
+      "layer": "letters",
+      "expectedFirst": { "type": "input", "value": "" },
+      "expectedCount": 1
+    },
+    {
+      "name": "m4_backspace_hint_only_no_alternates_zh",
+      "key": {
+        "label": "⌫",
+        "hint": "行",
+        "action": { "type": "backspace" },
+        "swipeUp": { "type": "edit", "value": "clearAll" }
+      },
+      "language": "zh",
+      "layer": "letters",
+      "expectedFirst": null,
+      "expectedCount": 0
+    },
+    {
+      "name": "m4_space_only_hint_counts_as_none_zh",
+      "key": {
+        "label": "a",
+        "value": "a",
+        "hint": " "
+      },
+      "language": "zh",
+      "layer": "letters",
+      "expectedFirst": null,
+      "expectedCount": 0
+    },
+    {
+      "name": "m4_supplementary_emoji_hint_single_scalar_zh",
+      "key": {
+        "label": "a",
+        "value": "a",
+        "hint": "😀"
+      },
+      "language": "zh",
+      "layer": "letters",
+      "expectedFirst": { "type": "input", "value": "😀" },
+      "expectedCount": 1
+    },
+    {
+      "name": "m4_vs16_emoji_hint_single_scalar_zh",
+      "key": {
+        "label": "a",
+        "value": "a",
+        "hint": "❤️"
+      },
+      "language": "zh",
+      "layer": "letters",
+      "expectedFirst": { "type": "input", "value": "❤️" },
+      "expectedCount": 1
+    },
+    {
+      "name": "m4_zwj_emoji_hint_multi_scalar_falls_back_to_tap_zh",
+      "key": {
+        "label": "a",
+        "value": "a",
+        "hint": "👨‍👩‍👧"
+      },
+      "language": "zh",
+      "layer": "letters",
+      "expectedFirst": { "type": "input", "value": "a" },
+      "expectedCount": 1
     }
   ]
 }
