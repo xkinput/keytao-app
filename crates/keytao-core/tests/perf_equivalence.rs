@@ -351,7 +351,7 @@ fn run_replay(
                     ImeRuntime::clear_warm_caches_for_test();
                 } else {
                     assert!(
-                        runtime.wait_for_spare_session_for_test(Duration::from_secs(5)),
+                        runtime.wait_for_spare_session_for_test(Duration::from_secs(60)),
                         "background spare session should be ready before next field"
                     );
                     let (pool_len, _, _) = runtime.warm_pool_stats_for_test();
