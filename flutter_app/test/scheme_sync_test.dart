@@ -4254,4 +4254,34 @@ void main() {
       expect(api.sync.profileDirty, isFalse);
     },
   );
+
+  for (final platform in [BridgePlatform.android, BridgePlatform.ios]) {
+    testWidgets(
+      '$platform applyCloudProfile ignores android.embedded_composition so cloud never overrides phone embedded mode',
+      (tester) async {
+        controller.dispose();
+        api.androidInput = SyncCore.defaultAndroidInput;
+        controller = AppController(
+          info: BridgeInfo(
+            platform: platform,
+            appVersion: 'test',
+            userRoot: '/local/rime',
+          ),
+          android: SyncAndroidHost(),
+        );
+        controller.pendingCloudProfile = {
+          ...api.profile,
+          'settings': {
+            'android': {
+              'haptics_enabled': false,
+              'embedded_composition': true,
+            },
+          },
+        };
+        expect(await controller.applyCloudProfile(), isTrue);
+        expect(controller.androidSettings?.hapticsEnabled, isFalse);
+        expect(controller.androidSettings?.embeddedComposition, isFalse);
+      },
+    );
+  }
 }
