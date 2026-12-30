@@ -83,9 +83,9 @@ const functionIconActionTypes = <String>{
 };
 
 const _defaultEnterLabels = <String>{
-  '↵',
-  '↩',
-  '⏎',
+  '\u21B5',
+  '\u21A9',
+  '\u23CE',
   '换行',
   '回车',
   '确认',
@@ -122,10 +122,11 @@ bool isDefaultFunctionKeyLabel(String? actionType, String label) {
   return switch (actionType) {
     'enter' => isDefaultEnterLabel(label),
     'mode' => isDefaultModeLabel(label),
-    'shift' => cleaned.isEmpty || cleaned == '⇧' || cleaned == '⇪',
-    'backspace' => cleaned.isEmpty || cleaned == '⌫',
-    'keyboardPicker' => cleaned.isEmpty || cleaned == '🌐',
-    'dismissKeyboard' => cleaned.isEmpty || cleaned == '▾' || cleaned == '⌄',
+    'shift' => cleaned.isEmpty || cleaned == '\u21E7' || cleaned == '\u21EA',
+    'backspace' => cleaned.isEmpty || cleaned == '\u232B',
+    'keyboardPicker' => cleaned.isEmpty || cleaned == '\u{1F310}',
+    'dismissKeyboard' =>
+      cleaned.isEmpty || cleaned == '\u25BE' || cleaned == '\u2304',
     _ => false,
   };
 }
