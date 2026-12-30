@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../../app/controller.dart';
 import '../../../rust/api/core.dart' as core;
 import '../../../rust/api/types.dart';
+import '../../components/preview_raster_cache.dart' show CachedPreviewPicture;
 import '../../components/preview_stage.dart' show StageDots;
 import '../../mobile_keyboard_preview.dart';
 import '../../theme/palette.dart';
@@ -25,6 +26,8 @@ class ThemePictures extends ChangeNotifier {
   static ThemePictures of(AppController controller) =>
       _all[controller] ??= ThemePictures._(controller);
 
+  static const _maxLooks = 40;
+
   final AppController _controller;
   final _looks = <String, ThemeLooks>{};
   final _notifiers = <String, ValueNotifier<ThemeLooks?>>{};
@@ -32,18 +35,25 @@ class ThemePictures extends ChangeNotifier {
   final _queue = <String>[];
   bool _loading = false;
 
+  ThemeLooks? _touchLook(String id) {
+    final existing = _looks.remove(id);
+    if (existing != null) _looks[id] = existing;
+    return existing;
+  }
+
   /// Asks for a theme that is not loaded, or may have changed.
   ThemeLooks? show(String id) {
     _request(id);
-    return _looks[id];
+    return _touchLook(id);
   }
 
   /// Listens only to updates of [id] so loading one theme does not rebuild
   /// every other card on the page.
   ValueListenable<ThemeLooks?> watch(String id) {
+    final existing = _touchLook(id);
     final notifier = _notifiers.putIfAbsent(
       id,
-      () => ValueNotifier<ThemeLooks?>(_looks[id]),
+      () => ValueNotifier<ThemeLooks?>(existing),
     );
     _request(id);
     return notifier;
@@ -84,9 +94,14 @@ class ThemePictures extends ChangeNotifier {
         Map<String, dynamic> look(bool dark) =>
             _controller.resolveThemeEditorPreview(source: source, dark: dark);
         final resolved = (light: look(false), dark: look(true));
+        _looks.remove(id);
         _looks[id] = resolved;
+        while (_looks.length > _maxLooks) {
+          final oldest = _looks.keys.first;
+          _looks.remove(oldest);
+          _fresh.remove(oldest);
+        }
         _notifiers[id]?.value = resolved;
-        notifyListeners();
       } catch (failure) {
         // The card keeps the colours of the summary.
         debugPrint('Theme picture $id failed: ${errorText(failure)}');
@@ -326,12 +341,27 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
   }
 
   @override
-  Widget build(BuildContext context) => RepaintBoundary(
-    child: AspectRatio(
+  Widget build(BuildContext context) {
+    final looks = widget.looks;
+    final fontCatalog = SystemFontCatalog.forController(widget.controller);
+    final userRoot = widget.controller.info.userRoot;
+    final schemeName = keyboardSchemeName(widget.controller);
+    return AspectRatio(
       aspectRatio: ThemeThumbnail.ratio,
-      child: _content(),
-    ),
-  );
+      child: CachedPreviewPicture(
+        cacheable: looks != null,
+        cacheKey: (
+          'theme-thumb',
+          looks?.light,
+          looks?.dark,
+          userRoot,
+          schemeName,
+          fontCatalog.revision,
+        ),
+        builder: (_) => _content(),
+      ),
+    );
+  }
 
   Widget _side(
     Map<String, dynamic>? look,
@@ -410,6 +440,7 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
                         candidateCount: 3,
                         selectedIndex: 1,
                         candidates: _previewCandidates,
+                        backgroundCacheWidth: 320,
                       ),
               ),
             ),
@@ -473,6 +504,7 @@ class _FontLoadedKeyboard extends StatelessWidget {
     showToolbar: false,
     fullHeight: true,
     fontFamily: family,
+    backgroundCacheWidth: 320,
   );
 
   @override

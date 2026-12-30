@@ -61,6 +61,7 @@ class KeyboardPicture extends StatefulWidget {
     required this.layoutJson,
     required this.mnemonics,
     this.radius = AppRadius.md,
+    this.backgroundCacheWidth,
   });
 
   final AppController controller;
@@ -68,6 +69,7 @@ class KeyboardPicture extends StatefulWidget {
   final String schemeName, layoutJson;
   final bool mnemonics;
   final double radius;
+  final int? backgroundCacheWidth;
 
   @override
   State<KeyboardPicture> createState() => _KeyboardPictureState();
@@ -83,7 +85,8 @@ class _KeyboardPictureState extends State<KeyboardPicture> {
         old.schemeName != widget.schemeName ||
         old.layoutJson != widget.layoutJson ||
         old.mnemonics != widget.mnemonics ||
-        old.radius != widget.radius) {
+        old.radius != widget.radius ||
+        old.backgroundCacheWidth != widget.backgroundCacheWidth) {
       _drawn = null;
     }
   }
@@ -101,6 +104,7 @@ class _KeyboardPictureState extends State<KeyboardPicture> {
         mnemonicHintsOverride: widget.mnemonics,
         showToolbar: false,
         fullHeight: true,
+        backgroundCacheWidth: widget.backgroundCacheWidth,
       ),
     ),
   );
@@ -176,17 +180,33 @@ class KeyboardThumb extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final shown = variant ?? activeVariantOf(keyboard);
+    final layoutJson = shown?.previewLayoutJson ?? keyboard.previewLayoutJson;
+    final mnemonics = showsMnemonics(keyboard, variant: shown);
+    final dots = AppPalette.of(context).dots;
     return ExcludeSemantics(
-      child: CustomPaint(
-        painter: StageDots(AppPalette.of(context).dots),
-        child: FittedBox(
-          child: KeyboardPicture(
-            controller: controller,
-            theme: theme,
-            schemeName: schemeName,
-            layoutJson: shown?.previewLayoutJson ?? keyboard.previewLayoutJson,
-            mnemonics: showsMnemonics(keyboard, variant: shown),
-            radius: 24,
+      child: CachedPreviewPicture(
+        cacheKey: (
+          'keyboard-thumb',
+          theme,
+          schemeName,
+          layoutJson,
+          mnemonics,
+          controller.previewSpaceVoiceAvailable,
+          controller.info.userRoot,
+          dots,
+        ),
+        builder: (_) => CustomPaint(
+          painter: StageDots(dots),
+          child: FittedBox(
+            child: KeyboardPicture(
+              controller: controller,
+              theme: theme,
+              schemeName: schemeName,
+              layoutJson: layoutJson,
+              mnemonics: mnemonics,
+              radius: 24,
+              backgroundCacheWidth: 320,
+            ),
           ),
         ),
       ),

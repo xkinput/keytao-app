@@ -3616,6 +3616,21 @@ class AppController extends ChangeNotifier {
     });
   }
 
+  int _liveSchemaSwitchesHash() => Object.hashAll([
+    currentSchemaId,
+    Object.hashAll(schemas),
+    Object.hashAll(schemaSwitches),
+    schemaSwitchError,
+    activeSchemaLogoPath,
+    desktopEnglishSwitchKey,
+    Object.hashAll(desktopSchemaEnglishSwitchKeys),
+    desktopSwitcherHotkey,
+    Object.hashAll(desktopSchemaSwitcherHotkeys),
+    _desktopAiAssistantHotkey,
+    _desktopAiLiveTranslateHotkey,
+    _desktopAiLivePolishHotkey,
+  ]);
+
   Future<void> _refreshLiveSchemaSwitches() async {
     if (_disposed || !_foreground) return;
     if (busy || setupInstalling) {
@@ -3625,13 +3640,16 @@ class AppController extends ChangeNotifier {
     final span = beginAppOperation(AppOperationName.refreshLiveSchemaSwitches);
     try {
       final previous = _activePreviewTarget;
+      final beforeHash = _liveSchemaSwitchesHash();
       await _readSchemas(refreshKeyboardOnChange: true);
       await _readSchemaSwitches();
       await _readActiveSchemaLogo();
       if (previous != _activePreviewTarget) {
         unawaited(refreshCandidatePreview());
       }
-      _changed();
+      if (beforeHash != _liveSchemaSwitchesHash()) {
+        _changed();
+      }
     } catch (failure) {
       debugPrint('Live schema refresh failed: ${errorText(failure)}');
     } finally {

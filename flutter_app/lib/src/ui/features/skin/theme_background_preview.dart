@@ -41,9 +41,13 @@ Widget? themePreviewImage(
   Object? id,
   Color background, {
   BoxFit fit = BoxFit.cover,
+  int? cacheWidth,
 }) {
-  final image = themeBackgroundImage(root, id);
-  if (image == null) return null;
+  final file = themeBackgroundImage(root, id);
+  if (file == null) return null;
+  final ImageProvider image = cacheWidth == null
+      ? file
+      : ResizeImage(file, width: cacheWidth);
   Widget fallback() => ColoredBox(color: background);
   return Image(
     image: image,
@@ -62,8 +66,15 @@ Widget? themePreviewPanelBackdrop(
   Object? material, {
   Gradient? gradient,
   BoxFit fit = BoxFit.cover,
+  int? cacheWidth,
 }) {
-  final image = themePreviewImage(root, id, background, fit: fit);
+  final image = themePreviewImage(
+    root,
+    id,
+    background,
+    fit: fit,
+    cacheWidth: cacheWidth,
+  );
   final sigma = switch (material) {
     'frosted' => 12.0,
     'liquid' => 6.0,

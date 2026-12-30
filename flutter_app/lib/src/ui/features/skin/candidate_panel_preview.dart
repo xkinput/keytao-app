@@ -416,6 +416,7 @@ class CandidatePanelPreview extends StatelessWidget {
     this.focusedPreviewKey,
     this.onFocusPreviewKey,
     this.pressedKey,
+    this.backgroundCacheWidth,
   }) : assert(candidateCount >= 1 && candidateCount <= 255);
 
   final Map<String, dynamic> theme;
@@ -445,6 +446,7 @@ class CandidatePanelPreview extends StatelessWidget {
   final bool showPreedit;
   final bool showNavigation;
   final String? preedit;
+  final int? backgroundCacheWidth;
 
   static const _editorCandidates = [
     (text: '只能', comment: '~a'),
@@ -535,6 +537,7 @@ class CandidatePanelPreview extends StatelessWidget {
           focusedPreviewKey: focusedPreviewKey,
           onFocusPreviewKey: onFocusPreviewKey,
           pressedKey: pressedKey,
+          backgroundCacheWidth: backgroundCacheWidth,
         ),
       );
     }
@@ -548,6 +551,7 @@ class CandidatePanelPreview extends StatelessWidget {
       background,
       panel['material'],
       gradient: gradient,
+      cacheWidth: backgroundCacheWidth,
     );
     final option = theme['candidate'] as Map<String, dynamic>;
     final selectedGradient = themePreviewGradient(option, 'selectedBackground');

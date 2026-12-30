@@ -634,6 +634,7 @@ class MobileKeyboardPreview extends StatelessWidget {
     this.focusedPreviewKey,
     this.onFocusPreviewKey,
     this.pressedKey,
+    this.backgroundCacheWidth,
   });
 
   final Map<String, dynamic> theme;
@@ -670,6 +671,7 @@ class MobileKeyboardPreview extends StatelessWidget {
 
   /// The value of a letter key that is shown pressed, with its bubble.
   final String? pressedKey;
+  final int? backgroundCacheWidth;
 
   static const _letterRows = [
     ('qwertyuiop', '1234567890'),
@@ -3154,6 +3156,7 @@ class MobileKeyboardPreview extends StatelessWidget {
       userRoot,
       keyboard['backgroundImage'],
       background,
+      cacheWidth: backgroundCacheWidth,
     );
     final gradient = image == null && candidateField != 'expandedBackground'
         ? themePreviewGradient(keyboard)

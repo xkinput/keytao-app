@@ -9,6 +9,10 @@ import '../system_font_picker.dart';
 import 'theme_fields.dart';
 import 'theme_view.dart';
 
+class _PreviewSignal extends ChangeNotifier {
+  void fire() => notifyListeners();
+}
+
 /// The open theme and the changes that are not saved yet. They belong to one
 /// theme and to one appearance each.
 ///
@@ -18,18 +22,25 @@ class ThemeDraft extends ChangeNotifier {
   ThemeDraft(this.controller)
     : mobile = controller.isMobile,
       _revision = controller.themeLibraryRevision,
-      _skinRevision = controller.skinRevision {
+      _skinRevision = controller.skinRevision,
+      _canSaveTheme = controller.canSaveTheme {
     final settings = _settings = controller.uiSettings;
     previewEmbedded = settings?.effectiveEmbeddedComposition ?? false;
     _storage = storageReady;
     if (settings?.effectiveColorScheme == EffectiveColorSchemeDto.dark) {
       _target = 'dark';
     }
-    controller.addListener(_changed);
+    controller.skinPageListenable.addListener(_changed);
     unawaited(_load());
   }
 
   final AppController controller;
+  final _preview = _PreviewSignal();
+
+  /// Fires on preview-only updates (live slider/color drag, hover, touch,
+  /// key-press demo) so only [ThemeEditorStage] rebuilds instead of the entire
+  /// field grid.
+  Listenable get previewListenable => _preview;
   Json? _snapshot;
   ThemeView? _view;
   final _saved = <String, ThemeView>{};
@@ -45,6 +56,7 @@ class ThemeDraft extends ChangeNotifier {
   ImeUiSettingsDto? _settings;
   int _revision;
   int _skinRevision;
+  bool _canSaveTheme;
   bool _storage = false, _loading = false, _pending = false, _disposed = false;
   Future<void>? _saving;
   String _target = 'light';
@@ -145,13 +157,15 @@ class ThemeDraft extends ChangeNotifier {
   void touch(String path) {
     if (_active == path) return;
     _active = path;
-    _notify();
+    _notifyPreview();
   }
 
   void hover(String path, {required bool over}) {
     if (!over && _hovered != path) return;
-    _hovered = over ? path : null;
-    _notify();
+    final next = over ? path : null;
+    if (_hovered == next) return;
+    _hovered = next;
+    _notifyPreview();
   }
 
   /// Marks a field that was opened from the preview, or none.
@@ -164,12 +178,12 @@ class ThemeDraft extends ChangeNotifier {
   void press((int, int) key) {
     if (pressedKey == key) return;
     pressedKey = key;
-    _notify();
+    _notifyPreview();
   }
 
   void playDemo() {
     demo++;
-    _notify();
+    _notifyPreview();
   }
 
   void showEmbedded(bool embedded) {
@@ -186,17 +200,22 @@ class ThemeDraft extends ChangeNotifier {
       final live = _live = _queued!;
       _queued = null;
       _touchAll(live);
-      _resolve();
-      _notify();
+      if (_resolve()) {
+        _notifyPreview();
+      } else {
+        _notify();
+      }
     });
   }
 
   /// Ends [show] without a change.
   void cancel() {
     if (_live == null && _queued == null) return;
+    final hadLive = _live != null;
     _endLive();
+    if (!hadLive) return;
     _resolve();
-    _notify();
+    _notifyPreview();
   }
 
   void _endLive() {
@@ -349,12 +368,18 @@ class ThemeDraft extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
+  void _notifyPreview() {
+    if (!_disposed) _preview.fire();
+  }
+
   void _changed() {
     var reResolve = false;
+    var changed = false;
     if (_skinRevision != controller.skinRevision) {
       _skinRevision = controller.skinRevision;
       _saved.clear();
       reResolve = true;
+      changed = true;
     }
     if (!identical(_settings, controller.uiSettings) ||
         _revision != controller.themeLibraryRevision ||
@@ -364,6 +389,11 @@ class ThemeDraft extends ChangeNotifier {
       _revision = controller.themeLibraryRevision;
       _storage = storageReady;
       _pending = true;
+      changed = true;
+    }
+    if (_canSaveTheme != controller.canSaveTheme) {
+      _canSaveTheme = controller.canSaveTheme;
+      changed = true;
     }
     if (reResolve && _snapshot != null) {
       _resolve();
@@ -371,8 +401,13 @@ class ThemeDraft extends ChangeNotifier {
     if (_pending && !_loading && !saving && !controller.savingTheme) {
       unawaited(_load());
     }
-    // Whether the draft can be saved may have changed.
-    _notify();
+    if (changed) {
+      _notify();
+    } else {
+      // Preview-only controller updates (e.g. candidate preview or voice toggle)
+      // refresh the stage without rebuilding the entire field grid.
+      _notifyPreview();
+    }
   }
 
   void retry() {
@@ -529,7 +564,8 @@ class ThemeDraft extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _timer?.cancel();
-    controller.removeListener(_changed);
+    controller.skinPageListenable.removeListener(_changed);
+    _preview.dispose();
     super.dispose();
   }
 }
