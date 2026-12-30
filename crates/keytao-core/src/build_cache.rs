@@ -16,28 +16,26 @@ use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, BufRead, BufReader, Read},
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Instant, SystemTime},
 };
 
-thread_local! {
-    static SYNC_BARRIER_NS: Cell<u64> = const { Cell::new(0) };
-    static SYNC_BARRIER_FILES: Cell<u64> = const { Cell::new(0) };
-}
+static SYNC_BARRIER_NS: AtomicU64 = AtomicU64::new(0);
+static SYNC_BARRIER_FILES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn reset_sync_barrier_counters() {
-    SYNC_BARRIER_NS.with(|c| c.set(0));
-    SYNC_BARRIER_FILES.with(|c| c.set(0));
+    SYNC_BARRIER_NS.store(0, Ordering::Relaxed);
+    SYNC_BARRIER_FILES.store(0, Ordering::Relaxed);
 }
 
 pub(crate) fn sync_barrier_counters() -> (u64, u64) {
     (
-        SYNC_BARRIER_NS.with(Cell::get),
-        SYNC_BARRIER_FILES.with(Cell::get),
+        SYNC_BARRIER_NS.load(Ordering::Relaxed),
+        SYNC_BARRIER_FILES.load(Ordering::Relaxed),
     )
 }
 
@@ -53,8 +51,8 @@ pub fn sync_written_files(dir: &Path, files: &[PathBuf]) -> io::Result<()> {
     let started = Instant::now();
     let result = sync_written_files_platform(dir, files);
     let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    SYNC_BARRIER_NS.with(|c| c.set(c.get().saturating_add(elapsed_ns)));
-    SYNC_BARRIER_FILES.with(|c| c.set(c.get().saturating_add(files.len() as u64)));
+    SYNC_BARRIER_NS.fetch_add(elapsed_ns, Ordering::Relaxed);
+    SYNC_BARRIER_FILES.fetch_add(files.len() as u64, Ordering::Relaxed);
     result
 }
 
