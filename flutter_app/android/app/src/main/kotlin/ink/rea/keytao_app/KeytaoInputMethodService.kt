@@ -193,6 +193,8 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
      * make ourselves.
      */
     private var composingRegionStart = -1
+    private val hostComposingTracker = KeytaoHostComposingTracker()
+    private var lastImeConfigSignature: String? = null
     private var composing = false
         set(value) {
             field = value
@@ -585,6 +587,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         keptFloatingRestart = false
         lastEditorIdentity = nextIdentity
         discardPendingHostBackspace(resetOutstanding = true)
+        hostComposingTracker.reset(initialSelStart, initialSelEnd)
         preeditPresentation = defaultPreeditPresentation()
         hasKnownCursor = initialSelStart >= 0 && initialSelEnd >= 0
         closeAiPanel()
@@ -1037,6 +1040,23 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             hasComposition = composing || currentState.hasComposition ||
                 candidatesStart >= 0 || candidatesEnd >= 0,
         )
+        val selectionOutcome = if (emojiSearchQuery == null) {
+            hostComposingTracker.onUpdateSelection(
+                oldSelStart = oldSelStart,
+                oldSelEnd = oldSelEnd,
+                newSelStart = newSelStart,
+                newSelEnd = newSelEnd,
+                candidatesStart = candidatesStart,
+                candidatesEnd = candidatesEnd,
+                hostComposing = composing,
+            )
+        } else {
+            HostSelectionUpdateOutcome.EXTERNAL
+        }
+        if (selectionOutcome == HostSelectionUpdateOutcome.OWN_STALE) {
+            if (newSelStart >= 0 && newSelEnd >= 0) hasKnownCursor = true
+            return
+        }
         // A valid report makes buffer editing available for this input session.
         if (newSelStart >= 0 && newSelEnd >= 0) hasKnownCursor = true
         knownSelectionEnd = newSelEnd
@@ -1044,19 +1064,12 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         keyboardHost?.aiPanel?.editorChanged()
         if (emojiSearchQuery != null) return
         selectionModeActive = selectionModeLocked || newSelStart != newSelEnd
-        composingRegionStart = if (candidatesStart >= 0 && candidatesEnd >= candidatesStart) {
-            candidatesStart
-        } else {
-            -1
+        composingRegionStart = when {
+            candidatesStart >= 0 && candidatesEnd >= candidatesStart -> candidatesStart
+            selectionOutcome == HostSelectionUpdateOutcome.OWN_CURRENT && composing -> hostComposingTracker.spanStart
+            else -> -1
         }
-        if (KeytaoEditorPolicy.shouldAbandonCompositionOnSelectionUpdate(
-                hostComposing = composing,
-                newSelStart = newSelStart,
-                newSelEnd = newSelEnd,
-                candidatesStart = candidatesStart,
-                candidatesEnd = candidatesEnd,
-            )
-        ) {
+        if (composing && selectionOutcome == HostSelectionUpdateOutcome.EXTERNAL) {
             abandonCompositionAfterExternalEdit(newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         }
     }
@@ -1069,26 +1082,45 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     ) {
         if (composing) {
             val connection = hostInputGate.hostConnection(currentInputConnection)
-            if (connection != null && candidatesStart >= 0 && candidatesEnd > candidatesStart) {
+            val spanStart = if (candidatesStart >= 0 && candidatesEnd > candidatesStart) {
+                candidatesStart
+            } else {
+                hostComposingTracker.spanStart
+            }
+            val spanEnd = if (candidatesStart >= 0 && candidatesEnd > candidatesStart) {
+                candidatesEnd
+            } else {
+                hostComposingTracker.spanEnd
+            }
+            val adjStart = if (newSelStart >= 0 && newSelEnd >= 0) {
+                KeytaoEditorPolicy.adjustOffsetAfterRemovingSpan(newSelStart, spanStart, spanEnd)
+            } else -1
+            val adjEnd = if (newSelStart >= 0 && newSelEnd >= 0) {
+                KeytaoEditorPolicy.adjustOffsetAfterRemovingSpan(newSelEnd, spanStart, spanEnd)
+            } else -1
+            if (connection != null) {
                 connection.beginBatchEdit()
                 try {
+                    // Collapse an active range selection before clearing when the editor omitted
+                    // candidatesStart/End so commitText("", 1) can never delete user-selected text
+                    // if the editor already removed the composing span.
+                    if (candidatesStart < 0 && newSelStart >= 0 && newSelEnd >= 0 && newSelStart != newSelEnd) {
+                        connection.setSelection(newSelStart, newSelStart)
+                    }
                     connection.commitText("", 1)
                     if (newSelStart >= 0 && newSelEnd >= 0) {
-                        val adjStart = KeytaoEditorPolicy.adjustOffsetAfterRemovingSpan(
-                            newSelStart, candidatesStart, candidatesEnd,
-                        )
-                        val adjEnd = KeytaoEditorPolicy.adjustOffsetAfterRemovingSpan(
-                            newSelEnd, candidatesStart, candidatesEnd,
-                        )
-                        connection.setSelection(adjStart, adjEnd)
+                        if (spanStart >= 0 && spanEnd > spanStart) {
+                            connection.setSelection(adjStart, adjEnd)
+                        } else if (newSelStart != newSelEnd) {
+                            connection.setSelection(newSelStart, newSelEnd)
+                        }
                     }
                 } finally {
                     connection.endBatchEdit()
                 }
-            } else {
-                hostInputGate.finishComposingText(currentInputConnection)
             }
             composing = false
+            hostComposingTracker.reset(adjStart, adjEnd)
         }
         backspaceRestoreStack.clear()
         editUndoStack.clear()
@@ -1143,7 +1175,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private fun dropFloatingCompositionIfOpen() {
         if (!composing && !currentState.hasComposition) return
         if (composing) {
-            hostInputGate.hostConnection(currentInputConnection)?.commitText("", 1)
+            if (hostInputGate.hostConnection(currentInputConnection)?.commitText("", 1) == true) {
+                hostComposingTracker.onClearComposing()
+            }
             composing = false
         }
         currentState = if (::engine.isInitialized && engine.nativeReady && !editorUpdatePending) {
@@ -1170,11 +1204,13 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 if (connection.setComposingText(currentState.preedit, 1)) {
                     composing = true
                     val regionStart = if (composingRegionStart >= 0) composingRegionStart else aiSelectionStart
-                    applyPreeditCaret(connection, currentState, regionStart)
+                    val caretUtf16 = applyPreeditCaret(connection, currentState, regionStart)
+                    hostComposingTracker.onSetComposing(currentState.preedit.length, caretUtf16)
                 }
             }
         } else if (composing && connection != null) {
             connection.commitText("", 1)
+            hostComposingTracker.onClearComposing()
             composing = false
         }
         syncFloatingCodeView()
@@ -1478,6 +1514,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             currentInputConnection?.commitText("", 1)
         }
         composing = false
+        hostComposingTracker.reset()
         inputStarted = false
         privacyMode = InputPrivacyMode()
         lastEditorIdentity = null
@@ -1845,6 +1882,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             return AiSource(text, selection.isNotEmpty(), before, after, aiSelectionStart, knownSelectionEnd)
         }
         val anchor = keyboardView?.aiToolbarAnchorCenter()
+        dropFloatingCompositionIfOpen()
         closeAiPanel(animated = false)
         val panel = KeytaoAiPanel(this, aiExecutor, ::capture, { source, result, replace ->
             val target = hostInputGate.hostConnection(connection) ?: return@KeytaoAiPanel false
@@ -2719,22 +2757,21 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             val result = engine.processKey(AndroidKeyMapper.XK_BACK_SPACE, 0)
             if (result.accepted || result.hasComposition) {
                 applyState(result)
-            } else if (preeditPresentation == PreeditPresentation.FLOATING_LABEL && !composing) {
+            } else {
+                // Engine no longer holds a composition: clear our own open letters
+                // (if any) without ever deleting committed user text.
                 KeytaoRimeInput.applyRejectedResult(rimeKeySink, result)
                 currentState = engine.clearComposition().withoutTransientCommit()
                 keyboardView?.updateState(currentState)
                 syncFloatingCodeView()
-            } else {
-                // Same order as every other fallback: whatever Rime flushed before
-                // declining the key goes in first, and the stale composing region is
-                // cleared before the host is asked to delete anything.
-                KeytaoRimeInput.applyRejectedResult(rimeKeySink, result)
-                deleteOneBeforeCursorForRestore()
-                composing = false
-                currentState = engine.reset().withoutTransientCommit()
-                keyboardView?.updateState(currentState)
-                syncFloatingCodeView()
             }
+            return
+        }
+        if (composing) {
+            hostInputGate.hostConnection(currentInputConnection)?.commitText("", 1)
+            hostComposingTracker.onClearComposing()
+            composing = false
+            syncFloatingCodeView()
             return
         }
         if (outstandingHostBackspaces > 0) {
@@ -4645,8 +4682,16 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             val rootAvailable = readiness != null && readiness != Readiness.STORAGE_NOT_READY &&
                 readiness != Readiness.PERMISSION_MISSING
             val recovered = reloadPresentation && rootAvailable
-            val shouldLoadConfig = rootAvailable && KeytaoAndroidPaths.isUserRootResolved() &&
-                (!clipboardConfigLoaded || recovered || stampChanged || !pollReloadStamp)
+            val configSignature = if (KeytaoAndroidPaths.isUserRootResolved()) {
+                KeytaoAndroidPaths.imeConfigFileOrNull(this)?.let { file ->
+                    if (file.isFile) "${file.lastModified()}:${file.length()}" else "missing"
+                }
+            } else null
+            val configChanged = configSignature != null && configSignature != lastImeConfigSignature
+            lastImeConfigSignature = configSignature
+            val shouldLoadConfig = KeytaoAndroidPaths.isUserRootResolved() && (
+                configChanged || (rootAvailable && (!clipboardConfigLoaded || recovered || stampChanged || !pollReloadStamp))
+            )
             val config = if (shouldLoadConfig) {
                 runCatching { KeytaoAndroidImeConfig.load(this) }.getOrNull()
             } else null
@@ -5267,6 +5312,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         restoreAllOnNextDirectionalRestore = false
         connection.beginBatchEdit()
         hostInputGate.commitText(connection, text, routeToSearch = false)
+        hostComposingTracker.onCommit(text.length)
         rememberCommittedText(text)
         lastCommittedText = text.takeIf { it.isNotEmpty() && privacyMode.allowsTextRecall }
         composing = false
@@ -5392,6 +5438,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                             didCommit = true
                             composing = false
                             selectionModeActive = false
+                            hostComposingTracker.onCommit(plan.commitText.length, plan.deleteUtf16)
                             if (regionStart >= 0) {
                                 regionStart = (regionStart - plan.deleteUtf16 + plan.commitText.length).coerceAtLeast(0)
                             }
@@ -5401,12 +5448,14 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                             if (connection.setComposingText(editorAction.setComposingText, 1)) {
                                 composing = true
                                 composingRegionStart = regionStart
-                                applyPreeditCaret(connection, state, regionStart)
+                                val caretUtf16 = applyPreeditCaret(connection, state, regionStart)
+                                hostComposingTracker.onSetComposing(editorAction.setComposingText.length, caretUtf16)
                             } else {
                                 composing = false
                             }
                         } else if (editorAction.clearHostComposing && !didCommit) {
                             connection.commitText("", 1)
+                            hostComposingTracker.onClearComposing()
                             composing = false
                         } else if (!editorAction.nextHostComposing) {
                             composing = false
@@ -5457,17 +5506,19 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
      * counts Unicode scalars and `InputConnection` counts UTF-16 units, hence
      * the conversion through keytao-core.
      */
-    private fun applyPreeditCaret(connection: InputConnection, state: KeytaoImeState, regionStart: Int) {
-        if (regionStart < 0) return
+    private fun applyPreeditCaret(connection: InputConnection, state: KeytaoImeState, regionStart: Int): Int {
         val preedit = state.preedit
+        if (regionStart < 0) return preedit.length
         val caret = KeytaoEditorPolicy.resolveComposingCaret(
             preeditCharCount = preedit.codePointCount(0, preedit.length),
             cursor = state.cursor,
             selStart = state.selStart,
             selEnd = state.selEnd,
-        ) ?: return
-        val offset = regionStart + KeytaoNativeBridge.utf16OffsetFromChars(preedit, caret)
+        ) ?: return preedit.length
+        val utf16Offset = KeytaoNativeBridge.utf16OffsetFromChars(preedit, caret)
+        val offset = regionStart + utf16Offset
         connection.setSelection(offset, offset)
+        return utf16Offset
     }
 
     private fun openAppPage(page: String?, aiReason: String? = null) {
@@ -5477,6 +5528,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         }
         if (composing) {
             hostInputGate.hostConnection(currentInputConnection)?.commitText("", 1)
+            hostComposingTracker.onClearComposing()
             composing = false
         }
         if (currentState.hasComposition) {
@@ -5521,6 +5573,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             )
             return true
         }
+        dropFloatingCompositionIfOpen()
         return runCatching { QuickAddActivity.open(this, request) }.onFailure {
             keyboardView?.showMessage("无法打开词条窗口")
         }.isSuccess

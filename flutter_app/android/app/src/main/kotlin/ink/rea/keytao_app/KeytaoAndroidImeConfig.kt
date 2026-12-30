@@ -536,8 +536,9 @@ data class KeytaoAndroidImeConfig(
                 val fallbackRoot = if (root === defaultRoot) null else defaultRoot
                 parseRoot(root, fallbackRoot, onEmptyRows)
             }.getOrElse { parseRoot(defaultRoot, null, onEmptyRows) }
+            val base = if (userKeyboard != null) parsed.copy(embeddedComposition = false) else parsed
             return applyRuntimeSettings(
-                parsed,
+                base,
                 userJson?.let { runCatching { JSONObject(it) }.getOrNull() },
             )
         }

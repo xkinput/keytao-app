@@ -457,12 +457,20 @@ class KeytaoAndroidImeConfigTest {
                 """{"embeddedComposition": {}}""",
             )) {
                 val parsed = KeytaoAndroidImeConfig.parseSources(
-                    userKeyboard = bundled,
+                    userKeyboard = JSONObject(bundled.toString()).put("embeddedComposition", true),
                     userJson = raw,
                     defaultRoot = bundled,
                 )
                 assertEquals("Expected false for $raw", false, parsed.embeddedComposition)
             }
+            assertEquals(
+                false,
+                KeytaoAndroidImeConfig.parseSources(
+                    userKeyboard = JSONObject(bundled.toString()).put("embeddedComposition", true),
+                    userJson = null,
+                    defaultRoot = bundled,
+                ).embeddedComposition,
+            )
             file.writeText("""{"unknownKeep": {"flag": 7}}""")
             for (enabled in listOf(true, false)) {
                 assertTrue(KeytaoAndroidImeConfig.persistSettings(file, mapOf("embeddedComposition" to enabled)))
