@@ -245,7 +245,6 @@ class KeytaoPerfAndroidReviewInstrumentedTest {
         for (kr in keys) {
             if (kr != null) {
                 setPrivateFieldIfPresent(kr, "resolved", null)
-                setPrivateFieldIfPresent(kr, "cachedMetrics", null)
             }
         }
     }
@@ -584,7 +583,7 @@ class KeytaoPerfAndroidReviewInstrumentedTest {
                 view.setKeyboardLayer("editor")
                 setPrivateField(view, "contentTransitionStartMs", 0L)
                 view.updateSelectionMode(false)
-                // Prime staticSurfaceNode + CachedSimpleKeyMetrics
+                // Prime resolved key state cache
                 capture.capture(view, 1080, 860)
                 // Toggle selectionMode -> true without changing layer/layout
                 view.updateSelectionMode(true)

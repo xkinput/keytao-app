@@ -118,46 +118,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
     private enum class SearchBarPart { BACK, CLEAR, LANG }
     private enum class ContentTransitionMode { PANEL, TAB_BODY }
-    private data class CachedHintDraw(
-        val text: String,
-        val useIconFont: Boolean,
-        val color: Int,
-        val align: Paint.Align,
-        val textSizePx: Float,
-        val x: Float,
-        val y: Float,
-    )
-    private data class CachedSimpleKeyKey(
-        val theme: KeytaoImeTheme,
-        val keyW: Float,
-        val keyH: Float,
-        val density: Float,
-        val scaledDensity: Float,
-        val voiceHint: Boolean,
-        val isEnglishMode: Boolean,
-        val shiftState: KeyboardShiftState,
-        val temporaryEnglish: Boolean,
-        val selectionModeActive: Boolean,
-        val keyHintVisible: Boolean,
-        val hintAlign: HintAlign,
-        val bottomHintAlign: HintAlign,
-        val hasIconFont: Boolean,
-        val keyboardLayer: String,
-        val groupName: String?,
-        val groupStyle: KeyGroupStyle?,
-        val hasPressFx: Boolean,
-    )
-    private data class CachedSimpleKeyMetrics(
-        val key: CachedSimpleKeyKey,
-        val style: KeytaoKeyStyle,
-        val fittedLabel: String,
-        val labelSizePx: Float,
-        val labelBaselineOffsetPx: Float,
-        val iconSizePx: Float,
-        val voiceHint: Boolean,
-        val topHint: CachedHintDraw?,
-        val bottomHint: CachedHintDraw?,
-    )
     private data class KeyRect(
         val spec: KeySpec,
         val rect: RectF,
@@ -172,7 +132,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             isRowSpan = spec.rowSpan.coerceIn(1, 8) > 1,
         ),
         var resolved: ResolvedKeyDrawState? = null,
-        var cachedMetrics: CachedSimpleKeyMetrics? = null,
     )
     private data class SearchStripItem(
         val text: String,
@@ -542,7 +501,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 chordComposer = chordComposer,
                 keyHintVisible = hintVisible,
             )
-            kr.cachedMetrics = null
         }
     }
 
@@ -739,11 +697,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private var clipboardSuggestionFadeEnd = Float.NaN
     private var cachedBoldTypefaceSource: Typeface? = null
     private var cachedBoldTypefaceValue: Typeface = Typeface.DEFAULT_BOLD
-
-    internal var keyDrawCount: Int = 0
-        private set
-    internal var keyTextMeasureCount: Int = 0
-        private set
 
     // Pre-allocated scratch geometry for zero-allocation onDraw frames.
     private val scratchKeyRect = RectF()
@@ -8839,80 +8792,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
     }
 
-    private fun computeCachedHintDraw(
-        key: KeySpec,
-        hint: String?,
-        align: HintAlign,
-        keyW: Float,
-        keyH: Float,
-        style: KeytaoKeyStyle,
-        top: Boolean,
-    ): CachedHintDraw? {
-        if (hint == null || !config.keyHintVisible) return null
-        val resolved = KeytaoEditIcons.resolveKeySignDraw(
-            text = hint,
-            key = key,
-            hasIconFont = iconPaint.typeface != null,
-        )
-        val stripped = KeytaoEditIcons.stripVariationSelectors(hint)
-        val swipeHint = resolved.useIconFont || stripped.codePointCount(0, stripped.length) == 1
-        if (swipeHint && !style.swipeHintVisible) return null
-        val paint = if (resolved.useIconFont) iconPaint else textPaint
-        val desiredHintPx = sp(keyHintSizeSp(keyH) * style.hintFontScale)
-        val color = (if (swipeHint) style.swipeHintForeground else style.hintForeground).toArgb()
-        val inset = keyHintInsetDp(style.cornerRadius, keyW / resources.displayMetrics.density)
-        val hintX = dp(inset.x)
-        val hintY = dp(inset.y)
-        val relX = when (align) {
-            HintAlign.LEFT -> hintX
-            HintAlign.CENTER -> keyW * 0.5f
-            HintAlign.RIGHT -> keyW - hintX
-        }
-        val paintAlign = when (align) {
-            HintAlign.LEFT -> Paint.Align.LEFT
-            HintAlign.CENTER -> Paint.Align.CENTER
-            HintAlign.RIGHT -> Paint.Align.RIGHT
-        }
-        val sizePx: Float
-        val relY: Float
-        if (resolved.useIconFont) {
-            sizePx = min(desiredHintPx, (keyH * 0.30f).coerceAtLeast(dp(10f)))
-            paint.textSize = sizePx
-            relY = if (top) hintY - paint.ascent() else keyH - hintY - paint.descent()
-        } else {
-            val bandHeight = (keyH * 0.30f).coerceAtLeast(dp(10f))
-            if (top) {
-                val fitted = KeytaoInkText.fitTopAligned(paint, desiredHintPx, bandHeight, hintY)
-                sizePx = fitted.textSizePx
-                relY = fitted.baselineOffsetPx
-            } else {
-                val fitted = KeytaoInkText.fitBottomAligned(paint, desiredHintPx, bandHeight, hintY)
-                sizePx = fitted.textSizePx
-                relY = keyH + fitted.baselineOffsetPx
-            }
-        }
-        return CachedHintDraw(
-            text = resolved.text,
-            useIconFont = resolved.useIconFont,
-            color = color,
-            align = paintAlign,
-            textSizePx = sizePx,
-            x = relX,
-            y = relY,
-        )
-    }
-
-    private fun drawCachedHint(canvas: Canvas, hint: CachedHintDraw, keyRect: RectF, textTypeface: Typeface) {
-        val paint = if (hint.useIconFont) iconPaint else textPaint
-        if (!hint.useIconFont) textPaint.typeface = textTypeface
-        val previousAlign = paint.textAlign
-        paint.textAlign = hint.align
-        paint.textSize = hint.textSizePx
-        paint.color = hint.color
-        canvas.drawText(hint.text, keyRect.left + hint.x, keyRect.top + hint.y, paint)
-        paint.textAlign = previousAlign
-    }
-
     private fun drawKey(
         canvas: Canvas,
         index: Int,
@@ -8921,7 +8800,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         fx: KeytaoPressFx? = null,
         slot: KeytaoPressSlots.Slot? = null,
     ) {
-        keyDrawCount++
         val key = bounds.spec
         val rect = bounds.rect
         if (key.stack.isNotEmpty()) {
@@ -8956,111 +8834,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             keyboardLayer == "letters" &&
             !isEnglishMode
         val activeMnemonic = if (mnemonicActive) KeytaoMnemonicHints.forKey(key) else null
-        val slots = key.slots
-        val voiceHint = isVoiceInputOfferedFor(drawState.isSpaceKey, drawState.hasConfiguredLongPress)
-        val isSimpleKey = (activeMnemonic == null || (activeMnemonic.topText == null && activeMnemonic.bottomLines.isEmpty())) &&
-            (slots == null || !slots.hasContent() || isEnglishMode)
-        val keyW = keyRect.width()
-        val keyH = keyRect.height()
-
-        val cachedSimple = if (isSimpleKey && bounds.resolved != null) {
-            val groupName = activeMnemonic?.group ?: key.group
-            val groupStyle = groupName?.let { config.keyGroups[it]?.resolve(theme.isDark) }
-            val dm = resources.displayMetrics
-            val cacheKey = CachedSimpleKeyKey(
-                theme = theme,
-                keyW = keyW,
-                keyH = keyH,
-                density = dm.density,
-                scaledDensity = dm.scaledDensity,
-                voiceHint = voiceHint,
-                isEnglishMode = isEnglishMode,
-                shiftState = shiftState,
-                temporaryEnglish = isTemporaryEnglishActive(),
-                selectionModeActive = selectionModeActive,
-                keyHintVisible = config.keyHintVisible,
-                hintAlign = config.hintAlign,
-                bottomHintAlign = config.bottomHintAlign,
-                hasIconFont = iconPaint.typeface != null,
-                keyboardLayer = keyboardLayer,
-                groupName = groupName,
-                groupStyle = groupStyle,
-                hasPressFx = fx != null,
-            )
-            val existing = bounds.cachedMetrics
-            if (existing != null && existing.key == cacheKey) {
-                existing
-            } else {
-                val style = if (fx == null) {
-                    resolvedKeyStyle(key, command, groupName = groupName).withGroupStyle(groupStyle, theme.backgroundOpacity)
-                } else {
-                    resolvedKeyStyle(key, command, groupStyle, groupName = groupName)
-                }
-                textPaint.typeface = style.typeface
-                val resolved = drawState.signDraw
-                val iconSizePx: Float
-                val labelSizePx: Float
-                val labelBaselineOffsetPx: Float
-                val fittedLabel: String
-                if (resolved.useIconFont) {
-                    iconSizePx = minOf(dp(24f) * style.fontScale, keyW * 0.63f, keyH * 0.5f)
-                    labelSizePx = 0f
-                    labelBaselineOffsetPx = 0f
-                    fittedLabel = resolved.text
-                } else {
-                    iconSizePx = 0f
-                    val maxRatio = if (drawState.hasTopHint || drawState.hasBottomHint) 0.68f else 0.80f
-                    textPaint.textAlign = Paint.Align.CENTER
-                    val nominalSp = keyLabelSizeSp(resolved.text)
-                    val verticalFitted = fitTextSize(sp(nominalSp * style.fontScale), keyH, maxFillRatio = maxRatio)
-                    var labelSize = verticalFitted.textSizePx
-                    val minHorizontalSize = min(sp(12f), labelSize * 0.65f).coerceAtLeast(dp(8f))
-                    val maxLabelWidth = (keyW - dp(if (voiceHint) 32f else 10f)).coerceAtLeast(0f)
-                    keyTextMeasureCount++
-                    while (labelSize > minHorizontalSize && textPaint.measureText(resolved.text) > maxLabelWidth) {
-                        labelSize -= dp(1f)
-                        textPaint.textSize = labelSize
-                        keyTextMeasureCount++
-                    }
-                    labelSizePx = labelSize
-                    labelBaselineOffsetPx = textBaselineOffset(textPaint)
-                    fittedLabel = if (voiceHint) {
-                        TextUtils.ellipsize(resolved.text, textPaint, maxLabelWidth, TextUtils.TruncateAt.END).toString()
-                    } else {
-                        resolved.text
-                    }
-                }
-                val topHint = if (voiceHint) null else {
-                    val topAlign = if (key.slots?.topRight.isNullOrBlank()) config.hintAlign else HintAlign.RIGHT
-                    computeCachedHintDraw(key, key.slots?.topRight ?: key.hint, topAlign, keyW, keyH, style, top = true)
-                }
-                val bottomHint = if (voiceHint) null else {
-                    computeCachedHintDraw(key, key.bottomHint, config.bottomHintAlign, keyW, keyH, style, top = false)
-                }
-                CachedSimpleKeyMetrics(
-                    key = cacheKey,
-                    style = style,
-                    fittedLabel = fittedLabel,
-                    labelSizePx = labelSizePx,
-                    labelBaselineOffsetPx = labelBaselineOffsetPx,
-                    iconSizePx = iconSizePx,
-                    voiceHint = voiceHint,
-                    topHint = topHint,
-                    bottomHint = bottomHint,
-                ).also {
-                    bounds.cachedMetrics = it
-                }
-            }
-        } else null
-
-        val style = cachedSimple?.style ?: run {
-            val groupName = activeMnemonic?.group ?: key.group
-            val groupStyle = groupName?.let { config.keyGroups[it]?.resolve(theme.isDark) }
-            if (fx == null) {
-                resolvedKeyStyle(key, command, groupName = groupName).withGroupStyle(groupStyle, theme.backgroundOpacity)
-            } else {
-                resolvedKeyStyle(key, command, groupStyle, groupName = groupName)
-            }
+        val groupName = activeMnemonic?.group ?: key.group
+        val groupStyle = groupName?.let { config.keyGroups[it]?.resolve(theme.isDark) }
+        val style = if (fx == null) {
+            resolvedKeyStyle(key, command, groupName = groupName).withGroupStyle(groupStyle, theme.backgroundOpacity)
+        } else {
+            resolvedKeyStyle(key, command, groupStyle, groupName = groupName)
         }
         if (slot != null) {
             keyRect.offset(0f, dp(slot.offsetY(style.shadowBlur, style.shadowOffsetY)))
@@ -9079,45 +8858,14 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             try {
                 canvas.translate(0f, dp(-3f * envelope))
                 canvas.scale(scale, scale, keyRect.centerX(), keyRect.centerY())
-                if (cachedSimple != null) {
-                    drawCachedSimpleKeyContent(canvas, keyRect, drawState, cachedSimple, foregroundProgress)
-                } else {
-                    drawKeyContent(canvas, key, keyRect, label, command, drawState, activeMnemonic, style, foregroundProgress)
-                }
+                drawKeyContent(canvas, key, keyRect, label, command, drawState, activeMnemonic, style, foregroundProgress)
             } finally {
                 canvas.restoreToCount(checkpoint)
             }
-        } else if (cachedSimple != null) {
-            drawCachedSimpleKeyContent(canvas, keyRect, drawState, cachedSimple, foregroundProgress)
         } else {
             drawKeyContent(canvas, key, keyRect, label, command, drawState, activeMnemonic, style, foregroundProgress)
         }
         if (fx != null && slot != null) fx.drawCoating(canvas, keyRect, dp(style.cornerRadius), slot)
-    }
-
-    private fun drawCachedSimpleKeyContent(
-        canvas: Canvas,
-        keyRect: RectF,
-        drawState: ResolvedKeyDrawState,
-        metrics: CachedSimpleKeyMetrics,
-        pressProgress: Float,
-    ) {
-        val style = metrics.style
-        val foreground = keyForegroundColor(style, pressProgress)
-        if (drawState.signDraw.useIconFont) {
-            drawIcon(canvas, metrics.fittedLabel, keyRect.centerX(), keyRect.centerY(), metrics.iconSizePx, foreground)
-        } else {
-            textPaint.textAlign = Paint.Align.CENTER
-            textPaint.textSize = metrics.labelSizePx
-            textPaint.color = foreground
-            canvas.drawText(metrics.fittedLabel, keyRect.centerX(), keyRect.centerY() + metrics.labelBaselineOffsetPx, textPaint)
-        }
-        if (metrics.voiceHint) {
-            drawVoiceHintIcon(canvas, keyRect, style)
-            return
-        }
-        metrics.topHint?.let { drawCachedHint(canvas, it, keyRect, style.typeface) }
-        metrics.bottomHint?.let { drawCachedHint(canvas, it, keyRect, style.typeface) }
     }
 
     private fun drawKeyContent(
