@@ -59,25 +59,84 @@ fn is_busy_lock_error(error: &io::Error) -> bool {
 
 fn acquire_lock_until(parent: &Path, deadline: Instant) -> Result<UserWordsLock, String> {
     let lock_path = parent.join(USER_WORDS_LOCK_FILE);
+    let mut reopens = 0usize;
     loop {
-        let opened = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path);
-        match opened {
-            Ok(file) => match crate::lock_file(&file, false) {
-                Ok(()) => return Ok(UserWordsLock { _file: file }),
-                Err(error) if is_busy_lock_error(&error) => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return Err(USER_WORDS_LOCK_BUSY_MESSAGE.into());
-                    }
-                    std::thread::sleep((deadline - now).min(QUICK_ADD_LOCK_RETRY_STEP));
+        match fs::symlink_metadata(&lock_path) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("检查用户词典锁文件失败: {error}")),
+            _ => return Err("用户词典锁文件无效".into()),
+        }
+
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::{
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            };
+            options
+                .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+        }
+
+        match options.open(&lock_path) {
+            Ok(file) => {
+                let metadata = file
+                    .metadata()
+                    .map_err(|error| format!("读取用户词典锁文件属性失败: {error}"))?;
+                if !metadata.is_file() || metadata.file_type().is_symlink() {
+                    return Err("用户词典锁文件无效".into());
                 }
-                Err(error) => return Err(format!("锁定用户词典失败: {error}")),
-            },
+                match crate::lock_file(&file, false) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            match fs::symlink_metadata(&lock_path) {
+                                Ok(path_meta)
+                                    if path_meta.is_file()
+                                        && !path_meta.file_type().is_symlink()
+                                        && path_meta.dev() == metadata.dev()
+                                        && path_meta.ino() == metadata.ino() =>
+                                {
+                                    return Ok(UserWordsLock { _file: file });
+                                }
+                                Ok(path_meta)
+                                    if !path_meta.is_file()
+                                        || path_meta.file_type().is_symlink() =>
+                                {
+                                    return Err("用户词典锁文件无效".into());
+                                }
+                                Ok(_) | Err(_) => {
+                                    drop(file);
+                                    reopens += 1;
+                                    if reopens >= 64 || Instant::now() >= deadline {
+                                        return Err(USER_WORDS_LOCK_BUSY_MESSAGE.into());
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        #[cfg(not(unix))]
+                        return Ok(UserWordsLock { _file: file });
+                    }
+                    Err(error) if is_busy_lock_error(&error) => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return Err(USER_WORDS_LOCK_BUSY_MESSAGE.into());
+                        }
+                        std::thread::sleep((deadline - now).min(QUICK_ADD_LOCK_RETRY_STEP));
+                    }
+                    Err(error) => return Err(format!("锁定用户词典失败: {error}")),
+                }
+            }
             Err(error) if is_busy_lock_error(&error) => {
                 let now = Instant::now();
                 if now >= deadline {
@@ -225,7 +284,13 @@ fn append_quick_add_file_streaming(
     reject_symlink(path)?;
     let parent = lock_dir_for(path);
 
-    if !path.try_exists().map_err(|e| format!("检查用户词典失败: {e}"))? {
+    let exists = path.try_exists().map_err(|e| format!("检查用户词典失败: {e}"))?;
+    let is_empty_existing = exists
+        && fs::metadata(path)
+            .map_err(|e| format!("读取用户词典属性失败: {e}"))?
+            .len()
+            == 0;
+    if !exists || is_empty_existing {
         let tmp_path = next_temp_path(parent);
         let guard = TempFileGuard::new(tmp_path.clone());
         let file = OpenOptions::new()
@@ -233,6 +298,9 @@ fn append_quick_add_file_streaming(
             .create_new(true)
             .open(&tmp_path)
             .map_err(|e| format!("创建临时词典失败: {e}"))?;
+        if is_empty_existing {
+            copy_existing_permissions(path, &file);
+        }
         let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, file);
         writer
             .write_all(default_user_dict_header(dict_name).as_bytes())
@@ -257,6 +325,7 @@ fn append_quick_add_file_streaming(
     let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
     let mut line = String::with_capacity(256);
     let mut header = String::new();
+    let mut first_line = true;
     let mut saw_header_end = false;
     let mut uses_crlf = false;
     let mut ends_with_newline = true;
@@ -275,19 +344,25 @@ fn append_quick_add_file_streaming(
         if line.ends_with("\r\n") {
             uses_crlf = true;
         }
-        let body = line.trim_end_matches(['\r', '\n']);
+        let line_slice = if first_line {
+            first_line = false;
+            line.strip_prefix('\u{feff}').unwrap_or(&line)
+        } else {
+            line.as_str()
+        };
+        let body = line_slice.trim_end_matches(['\r', '\n']);
 
         if !saw_header_end {
-            if body == "..." {
+            if body.trim() == "..." {
                 saw_header_end = true;
                 (text_col, code_col) = parse_header_columns(&header)?;
                 header.clear();
                 header.shrink_to_fit();
             } else {
-                if header.len() + line.len() > 64 * 1024 {
+                if header.len() + line_slice.len() > 64 * 1024 {
                     return Err("用户词典表头过大或缺少结束标记".into());
                 }
-                header.push_str(&line);
+                header.push_str(line_slice);
             }
             continue;
         }
@@ -507,4 +582,84 @@ pub fn quick_add_ime_user_word(
         message,
         needs_deploy,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-user-words-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn quick_add_handles_end_marker_with_spaces_bom_and_empty_file() {
+        // 1. End marker with trailing spaces and tabs
+        let dir1 = scratch_dir("spaces");
+        let dict1 = dir1.join(USER_DICTIONARY);
+        fs::write(
+            &dict1,
+            "---\nname: keytao.user\nversion: \"1.0\"\nsort: original\ncolumns:\n  - text\n  - code\n  - weight\n...   \t\n旧词\tjc\n",
+        )
+        .unwrap();
+        let res1 = quick_add_ime_user_word(&dir1, Some("keytao"), Some("keytao"), "新词", "xc")
+            .expect("end marker with spaces should succeed");
+        assert!(!res1.already_exists);
+        let content1 = fs::read_to_string(&dict1).unwrap();
+        assert!(content1.contains("新词\txc\n"), "got: {content1}");
+        let _ = fs::remove_dir_all(&dir1);
+
+        // 2. Leading UTF-8 BOM
+        let dir2 = scratch_dir("bom");
+        let dict2 = dir2.join(USER_DICTIONARY);
+        fs::write(
+            &dict2,
+            "\u{feff}---\nname: keytao.user\nversion: \"1.0\"\nsort: original\ncolumns:\n  - text\n  - code\n  - weight\n...\n旧词\tjc\n",
+        )
+        .unwrap();
+        let res2 = quick_add_ime_user_word(&dir2, Some("keytao"), Some("keytao"), "高铁站", "gtz")
+            .expect("UTF-8 BOM header should succeed");
+        assert!(!res2.already_exists);
+        let dup2 = quick_add_ime_user_word(&dir2, Some("keytao"), Some("keytao"), "旧词", "jc")
+            .expect("duplicate check under BOM file should succeed");
+        assert!(dup2.already_exists);
+        let _ = fs::remove_dir_all(&dir2);
+
+        // 3. Existing 0-byte empty file
+        let dir3 = scratch_dir("empty");
+        let dict3 = dir3.join(USER_DICTIONARY);
+        fs::write(&dict3, "").unwrap();
+        let res3 = quick_add_ime_user_word(&dir3, Some("keytao"), Some("keytao"), "空文件词", "kwjc")
+            .expect("0-byte empty file should be initialized cleanly");
+        assert!(!res3.already_exists);
+        let content3 = fs::read_to_string(&dict3).unwrap();
+        assert!(content3.contains("...\n空文件词\tkwjc\n"), "got: {content3}");
+        let _ = fs::remove_dir_all(&dir3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quick_add_lock_rejects_symlink_and_verifies_inode() {
+        use std::os::unix::fs::symlink;
+
+        let dir = scratch_dir("symlink-lock");
+        let target = dir.join("decoy.txt");
+        fs::write(&target, "decoy").unwrap();
+        symlink(&target, dir.join(USER_WORDS_LOCK_FILE)).unwrap();
+
+        let err = quick_add_ime_user_word(&dir, Some("keytao"), Some("keytao"), "词条", "ct")
+            .expect_err("symlink lock file must be rejected");
+        assert!(
+            err.contains("锁") || err.contains("symlink") || err.contains("无效"),
+            "unexpected error: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
