@@ -398,6 +398,13 @@ class _PageDeck extends StatefulWidget {
 
 enum _PageDragOwner { touch, precise }
 
+typedef _DeckSlotState = ({
+  bool active,
+  bool entering,
+  bool leaving,
+  double direction,
+});
+
 class _PageDeckState extends State<_PageDeck>
     with SingleTickerProviderStateMixin {
   late final _slide =
@@ -407,10 +414,8 @@ class _PageDeckState extends State<_PageDeck>
         value: 1,
       )..addStatusListener((status) {
         if (status == AnimationStatus.completed && _outgoing != null) {
-          setState(() {
-            _outgoing = null;
-            _syncVisibility();
-          });
+          _outgoing = null;
+          _syncVisibility();
         }
       });
   late AppPage _activePage = widget.activePageListenable.value;
@@ -424,11 +429,21 @@ class _PageDeckState extends State<_PageDeck>
   final _settled = {
     for (final page in AppPage.values) page: ValueNotifier<bool>(false),
   };
+  final _slotState = {
+    for (final page in AppPage.values)
+      page: ValueNotifier<_DeckSlotState>((
+        active: false,
+        entering: false,
+        leaving: false,
+        direction: 1,
+      )),
+  };
   double _direction = 1;
   double _dragDistance = 0;
   _PageDragOwner? _dragOwner;
 
   bool _warmUpScheduled = false;
+  int _warmUpDelayFrames = 2;
 
   @override
   void initState() {
@@ -443,39 +458,41 @@ class _PageDeckState extends State<_PageDeck>
     final next = widget.activePageListenable.value;
     if (next == _activePage || !mounted) return;
     final previous = _activePage;
-    setState(() {
-      _activePage = next;
-      if (!widget.animate) {
-        _dragOwner = null;
+    _activePage = next;
+    if (!widget.animate) {
+      _dragOwner = null;
+      _outgoing = null;
+      _incoming = null;
+      _slide.value = 1;
+    } else {
+      final progress = _incoming == _activePage ? _slide.value : 0.0;
+      _dragOwner = null;
+      _incoming = null;
+      _outgoing = previous;
+      final pages = widget.builders.keys.toList(growable: false);
+      _direction = pages.indexOf(_activePage) > pages.indexOf(previous)
+          ? 1
+          : -1;
+      _slide.value = progress;
+      if (progress == 1) {
         _outgoing = null;
-        _incoming = null;
-        _slide.value = 1;
       } else {
-        final progress = _incoming == _activePage ? _slide.value : 0.0;
-        _dragOwner = null;
-        _incoming = null;
-        _outgoing = previous;
-        final pages = widget.builders.keys.toList(growable: false);
-        _direction = pages.indexOf(_activePage) > pages.indexOf(previous)
-            ? 1
-            : -1;
-        _slide.value = progress;
-        if (progress == 1) {
-          _outgoing = null;
-        } else {
-          _slide.animateTo(1, curve: Curves.easeOutCubic);
-        }
+        _slide.animateTo(1, curve: Curves.easeOutCubic);
       }
-      _ensureMounted(_activePage);
-      _ensureMounted(_outgoing);
-      _ensureMounted(_incoming);
-      _syncVisibility();
-    });
+    }
+    final mountedBefore = _mountedPages.length;
+    _ensureMounted(_activePage);
+    _ensureMounted(_outgoing);
+    _ensureMounted(_incoming);
+    _syncVisibility();
+    if (_mountedPages.length != mountedBefore) {
+      setState(() {});
+    }
     _scheduleWarmUp();
   }
 
-  /// Mounts remaining pages offstage one per frame after the first frame so
-  /// startup pays only for the active page while keeping hidden pages ready
+  /// Mounts remaining pages offstage one per frame after startup frames settle
+  /// so Frame 1 pays only for the active page while keeping hidden pages ready
   /// for instant swipes and offstage layout retention.
   void _scheduleWarmUp() {
     if (_warmUpScheduled) return;
@@ -484,6 +501,12 @@ class _PageDeckState extends State<_PageDeck>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _warmUpScheduled = false;
       if (!mounted) return;
+      if (_warmUpDelayFrames > 0) {
+        _warmUpDelayFrames--;
+        _scheduleWarmUp();
+        WidgetsBinding.instance.scheduleFrame();
+        return;
+      }
       for (final page in widget.builders.keys) {
         if (!_mountedPages.containsKey(page)) {
           setState(() {
@@ -504,21 +527,27 @@ class _PageDeckState extends State<_PageDeck>
     _mountedPages.putIfAbsent(page, builder);
   }
 
-  bool _isVisible(AppPage page) {
-    final active = page == _activePage;
+  void _syncVisibility() {
     final entering = _incoming ?? (_outgoing == null ? null : _activePage);
     final leaving = _incoming == null ? _outgoing : _activePage;
-    return active || page == entering || page == leaving;
-  }
-
-  void _syncVisibility() {
     final settledPage = _outgoing == null && _incoming == null
         ? _activePage
         : null;
     for (final page in AppPage.values) {
-      final next = _isVisible(page);
+      final active = page == _activePage;
+      final isEntering = page == entering;
+      final isLeaving = page == leaving;
+      final visible = active || isEntering || isLeaving;
+      final nextSlot = (
+        active: active,
+        entering: isEntering,
+        leaving: isLeaving,
+        direction: isEntering || isLeaving ? _direction : 1.0,
+      );
+      final slot = _slotState[page]!;
+      if (slot.value != nextSlot) slot.value = nextSlot;
       final notifier = _visibility[page]!;
-      if (notifier.value != next) notifier.value = next;
+      if (notifier.value != visible) notifier.value = visible;
       final isSettled = page == settledPage;
       final settledNotifier = _settled[page]!;
       if (settledNotifier.value != isSettled) settledNotifier.value = isSettled;
@@ -589,6 +618,9 @@ class _PageDeckState extends State<_PageDeck>
     for (final notifier in _settled.values) {
       notifier.dispose();
     }
+    for (final notifier in _slotState.values) {
+      notifier.dispose();
+    }
     super.dispose();
   }
 
@@ -597,11 +629,9 @@ class _PageDeckState extends State<_PageDeck>
     _dragOwner = owner;
     _dragDistance = 0;
     if (_outgoing != null || _incoming != null) {
-      setState(() {
-        _outgoing = null;
-        _incoming = null;
-        _syncVisibility();
-      });
+      _outgoing = null;
+      _incoming = null;
+      _syncVisibility();
       _slide.value = 0;
     }
   }
@@ -619,12 +649,12 @@ class _PageDeckState extends State<_PageDeck>
         ? pages[adjacent]
         : null;
     if (_incoming != target) {
-      setState(() {
-        _incoming = target;
-        _direction = direction.toDouble();
-        _ensureMounted(target);
-        _syncVisibility();
-      });
+      final mountedBefore = _mountedPages.length;
+      _incoming = target;
+      _direction = direction.toDouble();
+      _ensureMounted(target);
+      _syncVisibility();
+      if (_mountedPages.length != mountedBefore) setState(() {});
     }
     _slide.value = target == null
         ? 0
@@ -649,78 +679,72 @@ class _PageDeckState extends State<_PageDeck>
     _dragOwner = null;
     if (_incoming == null) return;
     if (!widget.animate || _slide.value == 0) {
-      setState(() {
-        _incoming = null;
-        _syncVisibility();
-      });
+      _incoming = null;
+      _syncVisibility();
       return;
     }
     _slide.animateBack(0, curve: Curves.easeOutCubic).then((_) {
       if (mounted) {
-        setState(() {
-          _incoming = null;
-          _syncVisibility();
-        });
+        _incoming = null;
+        _syncVisibility();
       }
     });
   }
 
-  Widget _page(AppPage page, Widget child) {
-    final active = page == _activePage;
-    final entering = _incoming ?? (_outgoing == null ? null : _activePage);
-    final leaving = _incoming == null ? _outgoing : _activePage;
-    final moving = page == entering || page == leaving;
-    final visible = active || moving;
-    final offset = Offset(_direction, 0);
-    return Positioned.fill(
-      key: ValueKey(page),
-      child: PageVisibilityScope(
-        visible: _visibility[page]!,
-        settled: _settled[page]!,
-        child: PageChrome(
-          collapse: widget.collapse[page]!,
-          child: Visibility(
-            visible: visible,
-            maintainState: true,
-            child: ConstraintsTransformBox(
-              constraintsTransform: (constraints) {
-                // Keep hidden pages from relaying out with every change in height.
-                final previous = _retainedConstraints[page];
-                if (visible || previous == null) {
-                  return _retainedConstraints[page] = constraints;
-                }
-                if (previous.minWidth == constraints.minWidth &&
-                    previous.maxWidth == constraints.maxWidth) {
-                  return previous;
-                }
-                return _retainedConstraints[page] = previous.copyWith(
-                  minWidth: constraints.minWidth,
-                  maxWidth: constraints.maxWidth,
-                );
-              },
-              child: ExcludeSemantics(
-                excluding: !active,
-                child: ExcludeFocus(
+  Widget _page(AppPage page, Widget child) => Positioned.fill(
+    key: ValueKey(page),
+    child: PageVisibilityScope(
+      visible: _visibility[page]!,
+      settled: _settled[page]!,
+      child: PageChrome(
+        collapse: widget.collapse[page]!,
+        child: ValueListenableBuilder<_DeckSlotState>(
+          valueListenable: _slotState[page]!,
+          child: RepaintBoundary(child: child),
+          builder: (context, slot, cachedChild) {
+            final active = slot.active;
+            final moving = slot.entering || slot.leaving;
+            final visible = active || moving;
+            final offset = Offset(slot.direction, 0);
+            return Visibility(
+              visible: visible,
+              maintainState: true,
+              child: ConstraintsTransformBox(
+                constraintsTransform: (constraints) {
+                  // Keep hidden pages from relaying out with every change in height.
+                  final previous = _retainedConstraints[page];
+                  if (visible || previous == null) {
+                    return _retainedConstraints[page] = constraints;
+                  }
+                  if (previous.minWidth == constraints.minWidth &&
+                      previous.maxWidth == constraints.maxWidth) {
+                    return previous;
+                  }
+                  return _retainedConstraints[page] = previous.copyWith(
+                    minWidth: constraints.minWidth,
+                    maxWidth: constraints.maxWidth,
+                  );
+                },
+                child: ExcludeSemantics(
                   excluding: !active,
-                  child: IgnorePointer(
-                    ignoring: !active,
-                    child: TickerMode(
-                      enabled: visible,
-                      child: SlideTransition(
-                        key: ValueKey('page-slide-${page.id}'),
-                        position: moving
-                            ? Tween(
-                                begin: page == entering ? offset : Offset.zero,
-                                end: page == leaving ? -offset : Offset.zero,
-                              ).animate(_slide)
-                            : const AlwaysStoppedAnimation(Offset.zero),
-                        child: RepaintBoundary(
-                          // A page that is not shown stays as it is while the
-                          // keyboard moves.
+                  child: ExcludeFocus(
+                    excluding: !active,
+                    child: IgnorePointer(
+                      ignoring: !active,
+                      child: TickerMode(
+                        enabled: visible,
+                        child: SlideTransition(
+                          key: ValueKey('page-slide-${page.id}'),
+                          position: moving
+                              ? Tween(
+                                  begin: slot.entering ? offset : Offset.zero,
+                                  end: slot.leaving ? -offset : Offset.zero,
+                                ).animate(_slide)
+                              : const AlwaysStoppedAnimation(Offset.zero),
                           child: MediaQuery.removeViewInsets(
                             context: context,
                             removeBottom: !visible,
-                            child: child,
+                            child: cachedChild!,
                           ),
                         ),
                       ),
@@ -728,12 +752,12 @@ class _PageDeckState extends State<_PageDeck>
                   ),
                 ),
               ),
-            ),
-          ),
+            );
+          },
         ),
       ),
-    );
-  }
+    ),
+  );
 
   @override
   Widget build(BuildContext context) {
