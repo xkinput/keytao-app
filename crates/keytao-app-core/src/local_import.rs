@@ -1221,20 +1221,19 @@ pub(super) struct LocalImportOptions<'a> {
     pub source_override: Option<&'a str>,
 }
 
-/// Import a verified market scheme ZIP through the bounded archive extractor as ONE
+/// Import an already-verified and extracted market scheme staging directory as ONE
 /// new package with `source = "market"`, never overwriting an existing package.
-pub(crate) fn import_market_scheme_zip(
+pub(crate) fn import_market_scheme_from_stage(
     core: &Core,
-    archive_path: &Path,
+    stage_dir: &Path,
     display_name: &str,
     version: Option<&str>,
     origin: &str,
     slug_hint: Option<&str>,
 ) -> Result<String, CoreError> {
-    let stage = extract_local_archive_to_temp(core, archive_path)?;
     import_local_scheme_with(
         core,
-        stage.path(),
+        stage_dir,
         display_name,
         None,
         LocalImportOptions {

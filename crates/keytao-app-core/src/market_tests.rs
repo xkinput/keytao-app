@@ -1089,23 +1089,48 @@ async fn owner_can_load_hidden_item_with_auth_and_refresh_clears_expired_session
     assert!(core.state().auth_token.is_none());
     server.abort();
 
-    // 2. Signed-in owner loads HIDDEN scheme info with bearer header.
+    // 2. Signed-in owner loads HIDDEN scheme info AND HIDDEN theme with bearer header (not cached).
     core.update_state(|state| {
         state.auth_token = Some("valid-owner-token".into());
         state.user = Some(json!({"id": 7}));
     })
     .unwrap();
+    let theme_json = sample_theme_json("my.ownhidden", "Own Hidden Theme", "#1D4ED8");
+    let mut hidden_theme = sample_item("item-hidden-theme", MarketKind::Theme, &theme_json);
+    hidden_theme.status = Some(MarketItemStatus::Hidden);
+    hidden_theme.file_url = None;
+
     let body = scheme_info_json.clone();
+    let t_body = theme_json.clone();
     let (url, server) = start_fake_server(move |req| {
-        if req.headers.get("authorization").map(String::as_str) == Some("Bearer valid-owner-token") {
-            FakeAction::text("200 OK", body.clone())
-        } else {
-            FakeAction::json("404 Not Found", json!({ "error": "不存在", "code": "not_found" }))
+        if req.headers.get("authorization").map(String::as_str) != Some("Bearer valid-owner-token") {
+            return FakeAction::json("404 Not Found", json!({ "error": "不存在", "code": "not_found" }));
+        }
+        match req.path.as_str() {
+            "/api/market/items/item-hidden/content" => FakeAction::text("200 OK", body.clone()),
+            "/api/market/items/item-hidden-theme/content" => {
+                FakeAction::text("200 OK", t_body.clone())
+            }
+            _ => FakeAction::json("404 Not Found", json!({ "error": "不存在", "code": "not_found" })),
         }
     })
     .await;
     let loaded = load_at(&core, &url, &paths, &item).await.unwrap();
     assert!(matches!(loaded, MarketLoadedItem::Scheme(_)));
+    let loaded_theme = load_at(&core, &url, &paths, &hidden_theme).await.unwrap();
+    assert!(matches!(
+        loaded_theme,
+        MarketLoadedItem::Theme(MarketLoadedTheme { from_cache: false, .. })
+    ));
+    assert!(
+        read_cached_content(
+            &cache_dir_for(&core),
+            &hidden_theme.content_hash,
+            MAX_THEME_SOURCE_BYTES
+        )
+        .is_none(),
+        "hidden own theme must not be cached"
+    );
     server.abort();
 }
 
@@ -2891,7 +2916,7 @@ async fn share_scheme_over_30mb_preview_reports_size_and_share_refuses_before_up
         None,
         &[
             ("huge.schema.yaml", b"schema:\n  schema_id: huge\n  name: Huge\n"),
-            ("huge.bin", &big),
+            ("huge.gram", &big),
         ],
     );
 
@@ -3156,6 +3181,411 @@ async fn install_scheme_single_package_no_overwrite_dedup_deletion_origin_and_ho
         count_before_rb,
         "state write failure must roll back imported scheme package"
     );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn proof_m1_polyglot_7z_zip_refused_and_never_installs_lua() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+
+    let fixture_7z = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/local_import/fixtures/wrapped-solid.7z");
+    let mut polyglot = fs::read(&fixture_7z).expect("7z fixture must exist");
+    let clean_zip = make_test_zip(&[(
+        "clean.schema.yaml",
+        b"schema:\n  schema_id: clean\n  name: Clean\n",
+    )]);
+    polyglot.extend_from_slice(&clean_zip);
+
+    // 1. Direct inspection must refuse non-ZIP start / prepended bytes.
+    assert!(
+        scheme_info::read_scheme_info_from_zip_reader(std::io::Cursor::new(&polyglot)).is_err(),
+        "M1: 7z+ZIP polyglot must be refused by read_scheme_info_from_zip_reader"
+    );
+
+    // 2. Market install must refuse the polyglot and install nothing.
+    let poly_bytes = polyglot.clone();
+    let (url, server) = start_fake_server(move |req| {
+        if req.path == "/market/schemes/poly.zip" {
+            FakeAction::Response {
+                status: "200 OK",
+                headers: vec![("Content-Type", "application/zip".into())],
+                body: poly_bytes.clone(),
+            }
+        } else {
+            FakeAction::json("404 Not Found", json!({ "error": "not found", "code": "not_found" }))
+        }
+    })
+    .await;
+
+    let item = MarketItem {
+        id: "poly-1".into(),
+        kind: MarketKind::Scheme,
+        name: "Polyglot".into(),
+        description: String::new(),
+        author: MarketAuthor { id: "a1".into(), name: "Tester".into() },
+        format_version: 1,
+        content_hash: sha256_hex(&polyglot),
+        content_bytes: polyglot.len() as u64,
+        published_at: "2026-12-30T00:00:00Z".into(),
+        download_count: 0,
+        like_count: 0,
+        status: Some(MarketItemStatus::Published),
+        note: None,
+        file_url: Some(format!("{url}/market/schemes/poly.zip")),
+        source: Some("https://github.com/org/poly".into()),
+        scheme: Some(MarketSchemeSummary {
+            version: None,
+            author: None,
+            schema_count: 1,
+            entry_count: 0,
+            has_scripts: false,
+        }),
+    };
+    assert!(
+        install_at(&core, &url, &paths, &item).await.is_err(),
+        "M1: install_at must refuse 7z+ZIP polyglot"
+    );
+    assert!(
+        core.state().installed_packages.is_empty(),
+        "M1: polyglot install must leave zero installed packages"
+    );
+    server.abort();
+}
+
+#[test]
+fn proof_m3_private_user_files_dropped_and_default_custom_stripped() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+
+    let schema = concat!(
+        "schema:\n",
+        "  schema_id: demo\n",
+        "  name: Demo\n",
+        "custom_phrase:\n",
+        "  user_dict: my_phrases\n",
+        "  db_class: stabledb\n",
+    );
+    let default_custom = concat!(
+        "patch:\n",
+        "  schema_list:\n",
+        "    - schema: demo\n",
+        "  menu/page_size: 9\n",
+        "  punctuator/symbols:\n",
+        "    '/email': 'me@private.example'\n",
+    );
+    seed_stored_package(
+        &core,
+        "local-m3",
+        "local",
+        "M3 Demo",
+        None,
+        &[
+            ("demo.schema.yaml", schema.as_bytes()),
+            ("demo.dict.yaml", b"---\nname: demo\n...\n\xe4\xb8\x80\ta\n"),
+            ("default.custom.yaml", default_custom.as_bytes()),
+            ("demo.custom.yaml", b"patch:\n  personal_secret: top-secret\n"),
+            ("my_phrases.txt", b"secret phrase\tsp\n"),
+            ("user.dict.yaml", b"---\nname: user\n...\nprivate\tp\n"),
+            ("user.txt", b"private line\n"),
+            ("rime.squirrel.INFO", b"I2026 log\n"),
+            ("userdb/000001.ldb", b"ldb"),
+            ("userdb/CURRENT", b"MANIFEST-000001\n"),
+            ("local.sqlite", b"sqlite"),
+            ("Hamster.yaml", b"keyboard: personal\n"),
+            ("trime.custom.yaml", b"patch: {}\n"),
+            ("fcitx5.yaml", b"style: {}\n"),
+            ("ibus_rime.yaml", b"style: {}\n"),
+            ("notes.txt", b"my personal password notes\n"),
+        ],
+    );
+
+    let built = scheme_info::build_market_scheme_from_store(&core, "local-m3", true, None).unwrap();
+    let zip_file = built.zip_file.unwrap();
+    let mut archive = zip::ZipArchive::new(zip_file.as_file()).unwrap();
+    let mut names = BTreeSet::new();
+    for i in 0..archive.len() {
+        names.insert(archive.by_index(i).unwrap().name().to_owned());
+    }
+    for leaked in [
+        "demo.custom.yaml",
+        "my_phrases.txt",
+        "user.dict.yaml",
+        "user.txt",
+        "rime.squirrel.INFO",
+        "userdb/000001.ldb",
+        "userdb/CURRENT",
+        "local.sqlite",
+        "Hamster.yaml",
+        "trime.custom.yaml",
+        "fcitx5.yaml",
+        "ibus_rime.yaml",
+        "notes.txt",
+    ] {
+        assert!(
+            !names.contains(leaked),
+            "M3: private file {leaked} must NOT be in uploaded ZIP; got {names:?}"
+        );
+    }
+    assert!(names.contains("demo.schema.yaml"));
+    assert!(names.contains("demo.dict.yaml"));
+    assert!(names.contains("default.custom.yaml"));
+    let mut dc = String::new();
+    archive
+        .by_name("default.custom.yaml")
+        .unwrap()
+        .read_to_string(&mut dc)
+        .unwrap();
+    assert!(dc.contains("demo"), "default.custom.yaml must keep schema_list");
+    assert!(!dc.contains("me@private.example"), "M3: personal symbols must be stripped from default.custom.yaml");
+    assert!(!dc.contains("page_size"), "M3: personal page_size must be stripped from default.custom.yaml");
+}
+
+#[tokio::test]
+async fn proof_m4_owner_hidden_theme_and_keyboard_preview_loads_via_auth_without_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+    core.import_legacy_state(Some("owner-tok".into()), Some(json!({"id": 7})), false)
+        .unwrap();
+
+    let theme_json = sample_theme_json("my.hiddentheme", "Hidden Theme", "#2563EB");
+    let kb_json = sample_keyboard_json("my.hiddenkb", "Hidden Keyboard");
+
+    let mut hidden_theme = sample_item("mk-hidden-theme", MarketKind::Theme, &theme_json);
+    hidden_theme.status = Some(MarketItemStatus::Hidden);
+    hidden_theme.file_url = None;
+
+    let mut hidden_kb = sample_item("mk-hidden-kb", MarketKind::Keyboard, &kb_json);
+    hidden_kb.status = Some(MarketItemStatus::Hidden);
+    hidden_kb.file_url = None;
+
+    let t_body = theme_json.clone();
+    let k_body = kb_json.clone();
+    let (url, server) = start_fake_server(move |req| {
+        if req.headers.get("authorization").map(String::as_str) != Some("Bearer owner-tok") {
+            return FakeAction::json("401 Unauthorized", json!({ "error": "未登录", "code": "unauthorized" }));
+        }
+        match req.path.as_str() {
+            "/api/market/items/mk-hidden-theme/content" => FakeAction::text("200 OK", t_body.clone()),
+            "/api/market/items/mk-hidden-kb/content" => FakeAction::text("200 OK", k_body.clone()),
+            _ => FakeAction::json("404 Not Found", json!({ "error": "不存在", "code": "not_found" })),
+        }
+    })
+    .await;
+
+    let loaded_theme = load_at(&core, &url, &paths, &hidden_theme)
+        .await
+        .expect("M4: signed-in owner must be able to preview HIDDEN theme");
+    assert!(matches!(
+        loaded_theme,
+        MarketLoadedItem::Theme(MarketLoadedTheme { from_cache: false, .. })
+    ));
+
+    let loaded_kb = load_at(&core, &url, &paths, &hidden_kb)
+        .await
+        .expect("M4: signed-in owner must be able to preview HIDDEN keyboard");
+    assert!(matches!(
+        loaded_kb,
+        MarketLoadedItem::Keyboard(MarketLoadedKeyboard { from_cache: false, .. })
+    ));
+
+    // Hidden items must NOT be cached on disk.
+    let cache_dir = cache_dir_for(&core);
+    assert!(
+        read_cached_content(&cache_dir, &hidden_theme.content_hash, MAX_THEME_SOURCE_BYTES)
+            .is_none(),
+        "M4: hidden theme must not be written to local cache"
+    );
+    assert!(
+        read_cached_content(&cache_dir, &hidden_kb.content_hash, MAX_KEYBOARD_CONTENT_BYTES)
+            .is_none(),
+        "M4: hidden keyboard must not be written to local cache"
+    );
+    server.abort();
+}
+
+#[test]
+fn share_preview_reports_sorted_excluded_files_capped_at_50_and_refuses_m6_collisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+
+    let mut files: Vec<(String, Vec<u8>)> = vec![
+        ("demo.schema.yaml".into(), b"schema:\n  schema_id: demo\n  name: Demo\n".to_vec()),
+        ("demo.dict.yaml".into(), b"---\nname: demo\n...\n\xe4\xb8\x80\ta\n".to_vec()),
+    ];
+    for i in 0..60 {
+        files.push((format!("stray_{i:02}.txt"), b"personal\n".to_vec()));
+    }
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    seed_stored_package(&core, "local-excl", "local", "Excl", None, &refs);
+
+    let preview = share_scheme_preview(&core, "local-excl").unwrap();
+    assert_eq!(preview.excluded_count, 60);
+    assert_eq!(preview.excluded_files.len(), 50);
+    assert_eq!(preview.excluded_files[0], "stray_00.txt");
+    assert_eq!(preview.excluded_files[49], "stray_49.txt");
+    assert_eq!(preview.info.file_count, 2);
+
+    // M6 on the sharing side: reserved Windows name refused cleanly with offending file name,
+    // and cross-platform Unicode case / NFC-NFD collision keys detect conflicts identically.
+    seed_stored_package(
+        &core,
+        "local-win-reserved",
+        "local",
+        "Win Reserved",
+        None,
+        &[
+            ("demo.schema.yaml", b"schema:\n  schema_id: demo\n  name: Demo\n"),
+            ("lua/CON.lua", b"return {}"),
+        ],
+    );
+    let err_win = share_scheme_preview(&core, "local-win-reserved").unwrap_err();
+    assert!(
+        err_win.message.contains("lua/CON.lua"),
+        "expected offending file name in error, got: {}",
+        err_win.message
+    );
+    assert_eq!(
+        scheme_info::market_collision_key("lua/caf\u{00E9}.lua"),
+        scheme_info::market_collision_key("lua/cafe\u{0301}.lua")
+    );
+    assert_eq!(
+        scheme_info::market_collision_key("lua/\u{00C9}.lua"),
+        scheme_info::market_collision_key("lua/\u{00E9}.lua")
+    );
+}
+
+#[test]
+fn s3_market_state_preserves_unknown_top_level_fields_and_unknown_installed_kinds() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let state_path = core.env().data_dir.join(MARKET_STATE_FILE);
+    fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+    let seed = json!({
+        "schemaVersion": 2,
+        "futureFlag": { "enabled": true },
+        "installed": {
+            "mk-font-1": {
+                "kind": "font",
+                "localId": "font-sarasa",
+                "contentHash": "a".repeat(64)
+            },
+            "mk-theme-1": {
+                "kind": "theme",
+                "localId": "my.theme",
+                "contentHash": "b".repeat(64)
+            }
+        },
+        "blockedAuthors": ["bad-1"]
+    });
+    fs::write(&state_path, serde_json::to_vec_pretty(&seed).unwrap()).unwrap();
+
+    block_author(&core, "bad-2").unwrap();
+    unblock_author(&core, "bad-1").unwrap();
+
+    let after: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(after["schemaVersion"], json!(2));
+    assert_eq!(after["futureFlag"], json!({ "enabled": true }));
+    assert_eq!(after["installed"]["mk-font-1"]["kind"], json!("font"));
+    assert_eq!(after["installed"]["mk-font-1"]["localId"], json!("font-sarasa"));
+    assert_eq!(after["installed"]["mk-theme-1"]["kind"], json!("theme"));
+    assert_eq!(after["blockedAuthors"], json!(["bad-2"]));
+}
+
+#[tokio::test]
+async fn s5_and_s6_nullable_description_unknown_status_lossy_marks_declared_cap_and_https_git() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    core.import_legacy_state(Some("tok-s5".into()), Some(json!({"id": 7})), false)
+        .unwrap();
+
+    // S6: sanitize_git_source_url rejects http:// URLs.
+    assert!(sanitize_git_source_url("http://token:pass@127.0.0.1:8080/org/repo").is_none());
+    assert!(sanitize_git_source_url("http://github.com/org/repo").is_none());
+    assert_eq!(
+        sanitize_git_source_url("https://user:pass@github.com/org/repo?t=1#frag").as_deref(),
+        Some("https://github.com/org/repo")
+    );
+
+    let list_payload = json!({
+        "items": [
+            {
+                "id": "null-desc",
+                "kind": "theme",
+                "name": "Null Desc",
+                "description": null,
+                "author": { "id": "a1", "name": "A" },
+                "formatVersion": 3,
+                "contentHash": "a".repeat(64),
+                "contentBytes": 64,
+                "publishedAt": "2026-12-30T00:00:00Z",
+                "status": "ARCHIVED"
+            }
+        ],
+        "nextCursor": null
+    });
+    let marks_payload = json!({
+        "items": [
+            { "id": "ok-1", "liked": true },
+            { "broken": 123 },
+            { "id": "ok-2", "liked": false }
+        ]
+    });
+    let oversized_body = vec![b'x'; 512 * 1024];
+
+    let (url, server) = start_fake_server(move |req| match req.path.as_str() {
+        p if p.starts_with("/api/market/items?") => FakeAction::json("200 OK", list_payload.clone()),
+        "/api/market/marks" => FakeAction::json("200 OK", marks_payload.clone()),
+        "/market/schemes/oversize.zip" => FakeAction::Response {
+            status: "200 OK",
+            headers: vec![("Content-Type", "application/zip".into())],
+            body: oversized_body.clone(),
+        },
+        _ => FakeAction::json("404 Not Found", json!({ "error": "not found", "code": "not_found" })),
+    })
+    .await;
+
+    let page = list_at(&core, &url, MarketKind::Theme, None, None, MarketSort::Downloads)
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, "null-desc");
+    assert_eq!(page.items[0].description, "");
+    assert_eq!(page.items[0].status, None);
+
+    let marks_list = marks_at(&core, &url).await.unwrap();
+    assert_eq!(marks_list.len(), 2);
+    assert_eq!(marks_list[0].id, "ok-1");
+    assert!(marks_list[0].liked);
+    assert_eq!(marks_list[1].id, "ok-2");
+
+    // S5: download_verified_scheme_zip stops at item.content_bytes (100 bytes), not 30 MiB.
+    let small_declared = MarketItem {
+        id: "oversize".into(),
+        kind: MarketKind::Scheme,
+        name: "Oversize".into(),
+        description: String::new(),
+        author: MarketAuthor { id: "a1".into(), name: "A".into() },
+        format_version: 1,
+        content_hash: "a".repeat(64),
+        content_bytes: 100,
+        published_at: "2026-12-30T00:00:00Z".into(),
+        download_count: 0,
+        like_count: 0,
+        status: Some(MarketItemStatus::Published),
+        note: None,
+        file_url: Some(format!("{url}/market/schemes/oversize.zip")),
+        source: Some("https://github.com/org/repo".into()),
+        scheme: None,
+    };
+    let dl_err = download_verified_scheme_zip(&core, &url, &small_declared, &"a".repeat(64))
+        .await
+        .unwrap_err();
+    assert_eq!(dl_err.code, MarketErrorCode::Invalid);
 
     server.abort();
 }
