@@ -37,6 +37,7 @@ class PageScaffold extends StatefulWidget {
     required this.title,
     this.onBack,
     this.actions = const [],
+    this.wrapActions = false,
     this.banner,
     this.sticky,
     this.form = false,
@@ -51,6 +52,10 @@ class PageScaffold extends StatefulWidget {
   /// Set on sub-pages: shows the back button.
   final VoidCallback? onBack;
   final List<Widget> actions;
+
+  /// Puts [actions] below the title when both do not fit in one line, for
+  /// short fixed titles that must stay readable.
+  final bool wrapActions;
 
   /// A `NoticeBanner` for the whole page.
   final Widget? banner;
@@ -137,43 +142,18 @@ class _PageScaffoldState extends State<PageScaffold> {
                 width.margin,
                 (box.maxWidth - AppWidth.page) / 2,
               );
-              final scaler = MediaQuery.textScalerOf(context);
-              final titleStyle = phone ? AppType.pagePhone : AppType.page;
-              final titlePainter = TextPainter(
-                text: TextSpan(text: widget.title, style: titleStyle),
-                maxLines: 1,
-                textDirection: Directionality.of(context),
-                textScaler: scaler,
-              )..layout();
-              final innerWidth = math.max(0.0, box.maxWidth - side * 2);
-              final backWidth = widget.onBack == null ? 0.0 : 44.0 + AppSpace.s8;
-              final actionsNeed = widget.actions.isEmpty
-                  ? 0.0
-                  : widget.actions.fold<double>(
-                          0.0,
-                          (sum, action) =>
-                              sum +
-                              ((action is AppIconButton ||
-                                      action is AppMenuButton)
-                                  ? 44.0
-                                  : scaler.scale(72.0)),
-                        ) +
-                        AppSpace.s8 * widget.actions.length;
-              final hasNonIconAction = widget.actions.any(
-                (action) =>
-                    action is! AppIconButton && action is! AppMenuButton,
-              );
-              // At narrow widths + large text scale (e.g. 320 px @ 200%),
-              // wrapping text actions below the title keeps the title legible
-              // without altering normal sizes.
+              final titleSize = widget.wrapActions ? _titleSize(phone) : null;
               final wrapActions =
-                  hasNonIconAction &&
-                  innerWidth - backWidth - titlePainter.width < actionsNeed;
+                  titleSize != null &&
+                  box.maxWidth - side * 2 - titleSize.width <
+                      MediaQuery.textScalerOf(context).scale(72.0) *
+                              widget.actions.length +
+                          AppSpace.s8 * widget.actions.length;
               final bar = squeezed
                   ? 0.0
                   : math.max(
                       phone ? 56.0 : 72.0,
-                      titlePainter.height + AppSpace.s12,
+                      wrapActions ? titleSize.height + AppSpace.s12 : 0.0,
                     );
               // A pinned stage would leave a low window no room for the page.
               final pinned = widget.sticky != null && box.maxHeight >= 600;
@@ -237,6 +217,21 @@ class _PageScaffoldState extends State<PageScaffold> {
       ),
     ),
     );
+  }
+
+  Size _titleSize(bool phone) {
+    final painter = TextPainter(
+      text: TextSpan(
+        text: widget.title,
+        style: phone ? AppType.pagePhone : AppType.page,
+      ),
+      maxLines: 1,
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+    )..layout();
+    final size = painter.size;
+    painter.dispose();
+    return size;
   }
 
   List<Widget> _slivers({
