@@ -297,7 +297,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private var voiceAvailabilityRefreshPending = false
     private var voiceAvailabilityRefreshQueued = false
     @Volatile private var cachedVoicePermanentlyDenied = false
-    private var hiddenTrimRunnable: Runnable? = null
     private val readinessRetry = Runnable {
         scheduleAvailabilityRefresh(pollReloadStamp = true)
     }
@@ -398,7 +397,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         dismissQuickAddPopup()
         stopCursorAnchorMonitoring()
         stopReloadStampObserver()
-        cancelHiddenTrim()
         cancelVoiceNoSpeechTimeout()
         mainHandler.removeCallbacksAndMessages(null)
         editorUpdateGeneration++
@@ -671,7 +669,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         if (voiceInput.state != KeytaoVoiceInput.State.IDLE) leaveVoiceInput()
         val started = System.nanoTime()
-        cancelHiddenTrim()
         super.onStartInputView(info, restarting)
         applyFullHeightImeWindow()
         onEvaluateInputViewShown()
@@ -788,7 +785,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     override fun onWindowShown() {
         val started = System.nanoTime()
-        cancelHiddenTrim()
         super.onWindowShown()
         windowHiddenDuringConfigChange = false
         if (::engine.isInitialized) engine.runInBackground { engine.syncInputHabits() }
@@ -847,27 +843,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         val started = System.nanoTime()
         discardPendingHostBackspace(resetOutstanding = true)
         super.onWindowHidden()
-        scheduleHiddenTrim()
         KeytaoRuntimeLog.event("lifecycle", "window_hidden", KeytaoRuntimeLog.elapsedMs(started))
-    }
-
-    private fun cancelHiddenTrim() {
-        hiddenTrimRunnable?.let { mainHandler.removeCallbacks(it) }
-        hiddenTrimRunnable = null
-    }
-
-    private fun scheduleHiddenTrim() {
-        cancelHiddenTrim()
-        if (serviceDestroyed) return
-        val task = Runnable {
-            hiddenTrimRunnable = null
-            if (!serviceDestroyed && !inputViewShown) {
-                keyboardView?.trimCachesWhileHidden()
-                releaseClipboardMediaThumbnails()
-            }
-        }
-        hiddenTrimRunnable = task
-        mainHandler.postDelayed(task, hiddenTrimDelayMs)
     }
 
     override fun onTrimMemory(level: Int) {
@@ -6393,7 +6369,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         private const val hostBackspaceTimeoutMs = 300L
         private const val maxBackspaceGestureBatchCount = 96
         private const val recentCommittedUnitLimit = 2048
-        private const val hiddenTrimDelayMs = 10_000L
     }
 
     private fun KeyCommand.requiresInstalledSchema(): Boolean {

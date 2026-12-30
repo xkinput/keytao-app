@@ -194,6 +194,12 @@ internal class KeytaoKeySoundPlayer(private val context: Context) {
         releasePoolLocked()
     }
 
+    /** The view was attached again after [release]. */
+    @Synchronized
+    fun reopen() {
+        released = false
+    }
+
     @Synchronized
     fun release() {
         released = true

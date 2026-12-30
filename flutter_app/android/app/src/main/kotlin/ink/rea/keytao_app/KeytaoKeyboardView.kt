@@ -3712,6 +3712,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        customKeySoundPlayer.reopen()
         val currentConfig = config
         backgroundImageExecutor.execute { customKeySoundPlayer.updateConfig(currentConfig) }
         refreshFeedbackSystemStateAsync(force = true)
@@ -13391,7 +13392,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         customKeySoundPlayer.onKeyboardHidden()
     }
 
-    /** Releases decoded background photo while hidden or detached. */
+    /** Releases the decoded background photo: on detach, or hidden under memory pressure (a reopen would flash without it). */
     fun trimCachesWhileHidden() {
         backgroundImageGeneration++
         pendingBackgroundSignature = null
