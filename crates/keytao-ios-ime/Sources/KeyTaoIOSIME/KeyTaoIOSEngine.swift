@@ -491,24 +491,6 @@ final class KeyTaoIOSEngine {
         var generation: UInt64
     }
 
-    private struct ProcessCache {
-        var themeUserRoot: String?
-        var themeSignature: String?
-        var themeColorScheme: KeyTaoEffectiveColorScheme?
-        var theme: KeyTaoImeTheme?
-        var configUserRoot: String?
-        var configSignature: String?
-        var config: KeyTaoIOSImeConfig?
-    }
-    private static let processCacheLock = NSLock()
-    private static var processCache = ProcessCache()
-
-    static func releaseProcessCaches() {
-        processCacheLock.lock()
-        processCache = ProcessCache()
-        processCacheLock.unlock()
-    }
-
     var userRoot: URL
     private var schemaLogoGeneration: UInt64 = 0
     private var schemaLogoKey: SchemaLogoKey?
@@ -746,29 +728,15 @@ final class KeyTaoIOSEngine {
         _ = refreshSharedUserRootIfReady()
         let userTheme = KeyTaoIOSPaths.themeFile(userRoot: userRoot)
         let themeSignature = fileSignature(userTheme)
+        let themesDirSignature = directoryEntriesSignature(
+            at: userRoot.appendingPathComponent("themes", isDirectory: true).path
+        )
         let fontsStamp = KeyTaoIOSImportedFontRegistry.directoryMtimeSignature(
             at: userRoot.appendingPathComponent("fonts", isDirectory: true).path
         )
-        let signature = "\(themeSignature)|\(fontsStamp)|\(systemColorScheme?.rawValue ?? "auto")"
+        let signature = "\(themeSignature)|\(themesDirSignature)|\(fontsStamp)|\(systemColorScheme?.rawValue ?? "auto")"
         if let lastTheme, lastThemeSignature == signature {
             return (lastTheme, signature)
-        }
-        let rootPath = userRoot.path
-        Self.processCacheLock.lock()
-        let cachedTheme: KeyTaoImeTheme? = (Self.processCache.themeUserRoot == rootPath
-            && Self.processCache.themeSignature == signature) ? Self.processCache.theme : nil
-        Self.processCacheLock.unlock()
-        if let cachedTheme {
-            KeyTaoIOSImportedFontRegistry.shared.activate(
-                family: cachedTheme.font.effectiveFamily,
-                file: cachedTheme.font.effectiveFile,
-                index: cachedTheme.font.effectiveIndex,
-                directoryStamp: fontsStamp
-            )
-            lastTheme = cachedTheme
-            lastThemeSignature = signature
-            lastThemeColorScheme = systemColorScheme
-            return (cachedTheme, signature)
         }
         let path = themeSignature == "missing" ? nil : userTheme.path
         guard let json = KeyTaoIOSThemeResolver.resolveJson(
@@ -796,12 +764,6 @@ final class KeyTaoIOSEngine {
         lastTheme = theme
         lastThemeSignature = signature
         lastThemeColorScheme = systemColorScheme
-        Self.processCacheLock.lock()
-        Self.processCache.themeUserRoot = rootPath
-        Self.processCache.themeSignature = signature
-        Self.processCache.themeColorScheme = systemColorScheme
-        Self.processCache.theme = theme
-        Self.processCacheLock.unlock()
         return (theme, signature)
     }
 
@@ -839,22 +801,13 @@ final class KeyTaoIOSEngine {
         let userKeyboard = KeyTaoIOSPaths.keyboardFile(userRoot: userRoot)
         let userConfig = KeyTaoIOSPaths.configFile(userRoot: userRoot)
         let keyboardSignature = fileSignature(userKeyboard)
+        let keyboardsDirSignature = directoryEntriesSignature(
+            at: userRoot.appendingPathComponent("keyboards", isDirectory: true).path
+        )
         let configSignature = fileSignature(userConfig)
-        let signature = "\(keyboardSignature)|\(configSignature)"
+        let signature = "\(keyboardSignature)|\(keyboardsDirSignature)|\(configSignature)"
         if let lastConfig, lastConfigSignature == signature {
             return lastConfig
-        }
-        let rootPath = userRoot.path
-        Self.processCacheLock.lock()
-        let cachedConfig: KeyTaoIOSImeConfig? = (Self.processCache.configUserRoot == rootPath
-            && Self.processCache.configSignature == signature) ? Self.processCache.config : nil
-        Self.processCacheLock.unlock()
-        if let cachedConfig {
-            configLoadedFromSharedStorage = true
-            clipboardConfigLoaded = true
-            lastConfig = cachedConfig
-            lastConfigSignature = signature
-            return cachedConfig
         }
         let resolvedKeyboardJson = KeyTaoIOSKeyboardConfigResolver.resolveJson(
             userKeyboardPath: keyboardSignature == "missing" ? nil : userKeyboard.path
@@ -885,23 +838,64 @@ final class KeyTaoIOSEngine {
         }
         configLoadedFromSharedStorage = true
         clipboardConfigLoaded = true
-        lastConfig = config
-        lastConfigSignature = signature
-        Self.processCacheLock.lock()
-        Self.processCache.configUserRoot = rootPath
-        Self.processCache.configSignature = signature
-        Self.processCache.config = config
-        Self.processCacheLock.unlock()
+        if decoded.problem == nil {
+            lastConfig = config
+            lastConfigSignature = signature
+        } else {
+            // Never cache a fallback config produced from a missing/damaged library entry.
+            lastConfig = nil
+            lastConfigSignature = nil
+        }
         return config
     }
 
+    func invalidateResolvedSignatures() {
+        lastThemeSignature = nil
+        lastConfigSignature = nil
+    }
+
     private func fileSignature(_ url: URL) -> String {
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let modified = attributes[.modificationDate] as? Date,
-              let size = attributes[.size] as? NSNumber else {
+        var st = stat()
+        guard stat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
             return "missing"
         }
-        return "\(modified.timeIntervalSince1970):\(size.uint64Value)"
+        var sig = "\(st.st_dev):\(st.st_ino):\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec):\(st.st_ctimespec.tv_sec).\(st.st_ctimespec.tv_nsec):\(st.st_size)"
+        if st.st_size > 0, st.st_size <= 65_536, let data = try? Data(contentsOf: url) {
+            var hash: UInt64 = 0xcbf29ce484222325
+            for byte in data {
+                hash ^= UInt64(byte)
+                hash &*= 0x100000001b3
+            }
+            sig += ":\(String(hash, radix: 16))"
+        }
+        return sig
+    }
+
+    private func directoryEntriesSignature(at path: String) -> String {
+        var dirSt = stat()
+        guard stat(path, &dirSt) == 0, (dirSt.st_mode & S_IFMT) == S_IFDIR else {
+            return "missing"
+        }
+        guard let dir = opendir(path) else {
+            return "\(dirSt.st_ino):\(dirSt.st_mtimespec.tv_sec).\(dirSt.st_mtimespec.tv_nsec)"
+        }
+        defer { closedir(dir) }
+        var parts: [String] = ["\(dirSt.st_ino):\(dirSt.st_mtimespec.tv_sec).\(dirSt.st_mtimespec.tv_nsec)"]
+        while let entry = readdir(dir) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
+                    String(cString: $0)
+                }
+            }
+            if name == "." || name == ".." { continue }
+            var est = stat()
+            let fullPath = path + "/" + name
+            if stat(fullPath, &est) == 0 {
+                parts.append("\(name):\(est.st_ino):\(est.st_mtimespec.tv_sec).\(est.st_mtimespec.tv_nsec):\(est.st_ctimespec.tv_sec).\(est.st_ctimespec.tv_nsec):\(est.st_size)")
+            }
+        }
+        parts.sort()
+        return parts.joined(separator: ";")
     }
 
     private func sessionConfigurationSignature() -> [String] {
@@ -941,10 +935,6 @@ final class KeyTaoIOSEngine {
             try data.write(to: url, options: .atomic)
             lastConfig = nil
             lastConfigSignature = nil
-            Self.processCacheLock.lock()
-            Self.processCache.config = nil
-            Self.processCache.configSignature = nil
-            Self.processCacheLock.unlock()
             return true
         } catch {
             KeyTaoLog.configWriteFailed("settings")
@@ -1025,10 +1015,6 @@ final class KeyTaoIOSEngine {
         if applied {
             lastConfig = nil
             lastConfigSignature = nil
-            Self.processCacheLock.lock()
-            Self.processCache.config = nil
-            Self.processCache.configSignature = nil
-            Self.processCacheLock.unlock()
         }
         return applied
     }
@@ -1052,10 +1038,6 @@ final class KeyTaoIOSEngine {
             lastTheme = nil
             lastThemeSignature = nil
             lastThemeColorScheme = nil
-            Self.processCacheLock.lock()
-            Self.processCache.theme = nil
-            Self.processCache.themeSignature = nil
-            Self.processCacheLock.unlock()
         }
         return applied
     }
@@ -1081,10 +1063,6 @@ final class KeyTaoIOSEngine {
             lastTheme = nil
             lastThemeSignature = nil
             lastThemeColorScheme = nil
-            Self.processCacheLock.lock()
-            Self.processCache.theme = nil
-            Self.processCache.themeSignature = nil
-            Self.processCacheLock.unlock()
         } else {
             KeyTaoLog.configWriteFailed("theme_ui")
         }
@@ -1100,7 +1078,6 @@ final class KeyTaoIOSEngine {
         lastConfig?.releaseDecodedLazyLayers()
         lastConfig = nil
         lastConfigSignature = nil
-        Self.releaseProcessCaches()
     }
 
     @discardableResult

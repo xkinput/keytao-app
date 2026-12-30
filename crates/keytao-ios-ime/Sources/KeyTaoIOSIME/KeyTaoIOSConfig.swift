@@ -586,10 +586,11 @@ public enum KeyTaoDecodeCounters {
     }
 }
 
-/// Fast single-pass UTF-8 JSON scanner that extracts raw slices for heavy
-/// unopened keyboard layers (`numberRows`, `symbolRows`, `layers.*`) so
-/// startup only decodes the active `rows` (~6 KB) instead of all 15+
-/// symbol/emoji pages (~112 KB).
+/// Strict single-pass RFC 8259 UTF-8 JSON slicer for core-produced resolved keyboards.
+/// Extracts raw slices for unopened `numberRows`, `symbolRows`, and `layers.*`.
+/// At the first surprise (invalid syntax, >64 nesting, duplicate keys, escaped keys,
+/// trailing bytes, `{"rows":...}` layers, or empty/unlabeled layer arrays), returns
+/// `nil` so Foundation's full `JSONDecoder` takes over with identical semantics.
 private enum KeyTaoRawJsonLayerExtractor {
     struct Extracted {
         let strippedHeader: Data
@@ -603,188 +604,146 @@ private enum KeyTaoRawJsonLayerExtractor {
             let bytes = rawBuf.bindMemory(to: UInt8.self)
             let count = bytes.count
             var i = 0
-
-            func skipWS() {
+            func skipWS() { while i < count && (bytes[i] == 0x20 || bytes[i] == 0x09 || bytes[i] == 0x0A || bytes[i] == 0x0D) { i += 1 } }
+            func isHex(_ b: UInt8) -> Bool { (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66) }
+            func scanString(allowEscape: Bool = true) -> (Int, Int)? {
+                guard i < count, bytes[i] == 0x22 else { return nil }
+                let s = i; i += 1
                 while i < count {
                     let b = bytes[i]
-                    if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D { i += 1 } else { break }
-                }
-            }
-
-            func scanString() -> (start: Int, end: Int)? {
-                guard i < count, bytes[i] == 0x22 else { return nil } // "
-                let start = i
-                i += 1
-                while i < count {
-                    let b = bytes[i]
-                    if b == 0x5C { // backslash
-                        i += 2
+                    if b < 0x20 { return nil }
+                    if b == 0x22 { i += 1; return (s, i) }
+                    if b == 0x5C {
+                        guard allowEscape, i + 1 < count else { return nil }
+                        let e = bytes[i + 1]
+                        if e == 0x75 {
+                            guard i + 5 < count, isHex(bytes[i + 2]), isHex(bytes[i + 3]), isHex(bytes[i + 4]), isHex(bytes[i + 5]) else { return nil }
+                            i += 6
+                        } else if e == 0x22 || e == 0x5C || e == 0x2F || e == 0x62 || e == 0x66 || e == 0x6E || e == 0x72 || e == 0x74 {
+                            i += 2
+                        } else { return nil }
                         continue
-                    }
-                    if b == 0x22 {
-                        i += 1
-                        return (start, i)
                     }
                     i += 1
                 }
                 return nil
             }
-
-            func scanValue() -> (start: Int, end: Int)? {
-                skipWS()
-                guard i < count else { return nil }
-                let start = i
-                let b = bytes[i]
-                if b == 0x22 {
-                    return scanString()
-                } else if b == 0x7B || b == 0x5B { // { or [
-                    var depth = 0
-                    while i < count {
-                        let c = bytes[i]
-                        if c == 0x22 {
+            func scanValue(depth: Int) -> (Int, Int)? {
+                guard depth <= 64 else { return nil }
+                skipWS(); guard i < count else { return nil }
+                let s = i, b = bytes[i]
+                if b == 0x22 { return scanString() }
+                if b == 0x7B || b == 0x5B {
+                    let close: UInt8 = b == 0x7B ? 0x7D : 0x5D
+                    i += 1; skipWS()
+                    if i < count && bytes[i] == close { i += 1; return (s, i) }
+                    while true {
+                        if b == 0x7B {
                             guard scanString() != nil else { return nil }
-                            continue
+                            skipWS(); guard i < count, bytes[i] == 0x3A else { return nil }; i += 1
                         }
-                        if c == 0x7B || c == 0x5B {
-                            depth += 1
-                        } else if c == 0x7D || c == 0x5D {
-                            depth -= 1
-                            if depth == 0 {
-                                i += 1
-                                return (start, i)
-                            }
-                        }
-                        i += 1
+                        guard scanValue(depth: depth + 1) != nil else { return nil }
+                        skipWS(); guard i < count else { return nil }
+                        if bytes[i] == 0x2C { i += 1; skipWS(); continue }
+                        if bytes[i] == close { i += 1; return (s, i) }
+                        return nil
                     }
-                    return nil
-                } else {
-                    while i < count {
-                        let c = bytes[i]
-                        if c == 0x2C || c == 0x7D || c == 0x5D || c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D {
-                            break
+                }
+                if b == 0x74 && i + 3 < count && bytes[i+1] == 0x72 && bytes[i+2] == 0x75 && bytes[i+3] == 0x65 { i += 4; return (s, i) }
+                if b == 0x66 && i + 4 < count && bytes[i+1] == 0x61 && bytes[i+2] == 0x6C && bytes[i+3] == 0x73 && bytes[i+4] == 0x65 { i += 5; return (s, i) }
+                if b == 0x6E && i + 3 < count && bytes[i+1] == 0x75 && bytes[i+2] == 0x6C && bytes[i+3] == 0x6C { i += 4; return (s, i) }
+                if b == 0x2D { i += 1; guard i < count else { return nil } }
+                if bytes[i] == 0x30 { i += 1 }
+                else if bytes[i] >= 0x31 && bytes[i] <= 0x39 { while i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 { i += 1 } }
+                else { return nil }
+                if i < count && bytes[i] == 0x2E { i += 1; guard i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 else { return nil }; while i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 { i += 1 } }
+                if i < count && (bytes[i] == 0x65 || bytes[i] == 0x45) {
+                    i += 1; if i < count && (bytes[i] == 0x2B || bytes[i] == 0x2D) { i += 1 }
+                    guard i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 else { return nil }
+                    while i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 { i += 1 }
+                }
+                return (s, i)
+            }
+            func plainKey(_ r: (Int, Int)) -> String { String(decoding: UnsafeBufferPointer(rebasing: bytes[(r.0 + 1)..<(r.1 - 1)]), as: UTF8.self) }
+            // Verifies a validated layer slice starts with `[[{..."label":"...` (guaranteed non-empty after normalization).
+            func layerSliceHasLabeledKey(_ r: (Int, Int)) -> Bool {
+                var p = r.0; func ws() { while p < r.1 && (bytes[p] == 0x20 || bytes[p] == 0x09 || bytes[p] == 0x0A || bytes[p] == 0x0D) { p += 1 } }
+                ws(); guard p < r.1, bytes[p] == 0x5B else { return false }; p += 1
+                ws(); guard p < r.1, bytes[p] == 0x5B else { return false }; p += 1
+                ws(); guard p < r.1, bytes[p] == 0x7B else { return false }
+                let needle: [UInt8] = [0x22, 0x6C, 0x61, 0x62, 0x65, 0x6C, 0x22] // "label"
+                let limit = min(r.1, p + 512)
+                var q = p
+                while q + needle.count + 2 < limit {
+                    if bytes[q] == 0x22 && (0..<needle.count).allSatisfy({ bytes[q + $0] == needle[$0] }) {
+                        var k = q + needle.count
+                        while k < limit && (bytes[k] == 0x20 || bytes[k] == 0x09 || bytes[k] == 0x0A || bytes[k] == 0x0D) { k += 1 }
+                        if k < limit && bytes[k] == 0x3A {
+                            k += 1
+                            while k < limit && (bytes[k] == 0x20 || bytes[k] == 0x09 || bytes[k] == 0x0A || bytes[k] == 0x0D) { k += 1 }
+                            if k < limit && bytes[k] == 0x22 { return true }
                         }
-                        i += 1
                     }
-                    return i > start ? (start, i) : nil
+                    q += 1
                 }
+                return false
             }
-
-            func decodeJsonString(_ range: (start: Int, end: Int)) -> String? {
-                // Fast path: no escapes
-                var hasEscape = false
-                for idx in (range.start + 1)..<(range.end - 1) where bytes[idx] == 0x5C {
-                    hasEscape = true
-                    break
-                }
-                if !hasEscape {
-                    let slice = UnsafeBufferPointer(rebasing: bytes[(range.start + 1)..<(range.end - 1)])
-                    return String(decoding: slice, as: UTF8.self)
-                }
-                let sliceData = data.subdata(in: range.start..<range.end)
-                return try? JSONDecoder().decode(String.self, from: sliceData)
-            }
-
-            func parseLayersObject(start: Int, end: Int) -> [String: Data]? {
-                let savedI = i
-                defer { i = savedI }
-                i = start
-                skipWS()
-                guard i < end, bytes[i] == 0x7B else { return nil }
-                i += 1
-                var map: [String: Data] = [:]
+            func parseLayers(_ r: (Int, Int)) -> [String: Data]? {
+                let saved = i; defer { i = saved }; i = r.0
+                skipWS(); guard i < r.1, bytes[i] == 0x7B else { return nil }; i += 1; skipWS()
+                var map: [String: Data] = [:]; var seen: Set<String> = []
+                if i < r.1 && bytes[i] == 0x7D { return map }
                 while true {
-                    skipWS()
-                    guard i < end else { return nil }
-                    if bytes[i] == 0x7D { break }
-                    guard let kRange = scanString(), let rawKey = decodeJsonString(kRange) else { return nil }
-                    skipWS()
-                    guard i < end, bytes[i] == 0x3A else { return nil } // :
-                    i += 1
-                    guard let vRange = scanValue(), vRange.end <= end else { return nil }
+                    skipWS(); guard let kr = scanString(allowEscape: false) else { return nil }
+                    let rawKey = plainKey(kr); guard seen.insert(rawKey).inserted else { return nil }
+                    skipWS(); guard i < r.1, bytes[i] == 0x3A else { return nil }; i += 1
+                    guard let vr = scanValue(depth: 2), vr.1 <= r.1 else { return nil }
                     let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !key.isEmpty && key != "letters" && key != "numbers" && key != "symbols" {
-                        // Only accept array values (matching KeyTaoLossyLayerMap / normalizeCustomRows)
-                        if bytes[vRange.start] == 0x5B {
-                            // Quick empty-array check (`[]` with optional whitespace)
-                            var p = vRange.start + 1
-                            while p < vRange.end && (bytes[p] == 0x20 || bytes[p] == 0x09 || bytes[p] == 0x0A || bytes[p] == 0x0D) { p += 1 }
-                            if p < vRange.end && bytes[p] != 0x5D {
-                                map[key] = data.subdata(in: vRange.start..<vRange.end)
-                            }
-                        }
+                        // Any non-array (e.g. {"rows":...}) or empty/unlabeled array falls back to full JSONDecoder.
+                        guard layerSliceHasLabeledKey(vr) else { return nil }
+                        map[key] = data.subdata(in: vr.0..<vr.1)
                     }
-                    skipWS()
-                    if i < end && bytes[i] == 0x2C {
-                        i += 1
-                        continue
-                    }
-                    if i < end && bytes[i] == 0x7D {
-                        break
-                    }
+                    skipWS(); guard i < r.1 else { return nil }
+                    if bytes[i] == 0x2C { i += 1; continue }
+                    if bytes[i] == 0x7D { i += 1; return i == r.1 ? map : nil }
                     return nil
                 }
-                return map
             }
-
+            skipWS(); guard i < count, bytes[i] == 0x7B else { return nil }; i += 1
+            var stripped = Data(); stripped.reserveCapacity(min(count, 16384)); stripped.append(0x7B)
+            var firstKept = true; var seenTop: Set<String> = []
+            var rawNumberRows: Data?; var rawSymbolRows: Data?; var rawCustomLayers: [String: Data] = [:]
             skipWS()
-            guard i < count, bytes[i] == 0x7B else { return nil }
-            i += 1
-            var stripped = Data()
-            stripped.reserveCapacity(min(count, 16384))
-            stripped.append(0x7B) // {
-            var firstKept = true
-            var rawNumberRows: Data?
-            var rawSymbolRows: Data?
-            var rawCustomLayers: [String: Data] = [:]
-
-            while true {
-                skipWS()
-                guard i < count else { return nil }
-                if bytes[i] == 0x7D { break }
-                guard let kRange = scanString(), let key = decodeJsonString(kRange) else { return nil }
-                skipWS()
-                guard i < count, bytes[i] == 0x3A else { return nil }
-                i += 1
-                guard let vRange = scanValue() else { return nil }
-
-                if key == "numberRows" {
-                    if bytes[vRange.start] == 0x5B {
-                        rawNumberRows = data.subdata(in: vRange.start..<vRange.end)
+            if i < count && bytes[i] == 0x7D { i += 1 }
+            else {
+                while true {
+                    skipWS(); guard let kr = scanString(allowEscape: false) else { return nil }
+                    let key = plainKey(kr); guard seenTop.insert(key).inserted else { return nil }
+                    skipWS(); guard i < count, bytes[i] == 0x3A else { return nil }; i += 1
+                    guard let vr = scanValue(depth: 1) else { return nil }
+                    if key == "numberRows" {
+                        if bytes[vr.0] == 0x5B { rawNumberRows = data.subdata(in: vr.0..<vr.1) }
+                        else if bytes[vr.0] != 0x6E { return nil }
+                    } else if key == "symbolRows" {
+                        if bytes[vr.0] == 0x5B { rawSymbolRows = data.subdata(in: vr.0..<vr.1) }
+                        else if bytes[vr.0] != 0x6E { return nil }
+                    } else if key == "layers" {
+                        if bytes[vr.0] == 0x7B { guard let p = parseLayers(vr) else { return nil }; rawCustomLayers = p }
+                        else if bytes[vr.0] != 0x6E { return nil }
+                    } else {
+                        if !firstKept { stripped.append(0x2C) }; firstKept = false
+                        stripped.append(data.subdata(in: kr.0..<kr.1)); stripped.append(0x3A); stripped.append(data.subdata(in: vr.0..<vr.1))
                     }
-                } else if key == "symbolRows" {
-                    if bytes[vRange.start] == 0x5B {
-                        rawSymbolRows = data.subdata(in: vRange.start..<vRange.end)
-                    }
-                } else if key == "layers" {
-                    if bytes[vRange.start] == 0x7B,
-                       let parsed = parseLayersObject(start: vRange.start, end: vRange.end) {
-                        rawCustomLayers = parsed
-                    }
-                } else {
-                    if !firstKept { stripped.append(0x2C) }
-                    firstKept = false
-                    stripped.append(data.subdata(in: kRange.start..<kRange.end))
-                    stripped.append(0x3A)
-                    stripped.append(data.subdata(in: vRange.start..<vRange.end))
+                    skipWS(); guard i < count else { return nil }
+                    if bytes[i] == 0x2C { i += 1; continue }
+                    if bytes[i] == 0x7D { i += 1; break }
+                    return nil
                 }
-
-                skipWS()
-                if i < count && bytes[i] == 0x2C {
-                    i += 1
-                    continue
-                }
-                if i < count && bytes[i] == 0x7D {
-                    break
-                }
-                return nil
             }
-            stripped.append(0x7D) // }
-            return Extracted(
-                strippedHeader: stripped,
-                rawNumberRows: rawNumberRows,
-                rawSymbolRows: rawSymbolRows,
-                rawCustomLayers: rawCustomLayers
-            )
+            skipWS(); guard i == count else { return nil }
+            stripped.append(0x7D)
+            return Extracted(strippedHeader: stripped, rawNumberRows: rawNumberRows, rawSymbolRows: rawSymbolRows, rawCustomLayers: rawCustomLayers)
         }
     }
 }
@@ -942,12 +901,12 @@ final class KeyTaoLazyLayerStorage: Equatable {
         decodedCustomLayers = map
     }
 
-    func releaseDecodedLayers() {
+    func releaseDecodedLayers(keeping layer: KeyTaoKeyboardLayer? = nil) {
         lock.lock()
         defer { lock.unlock() }
-        if rawNumberRows != nil { decodedNumberRows = nil }
-        if rawSymbolRows != nil { decodedSymbolRows = nil }
-        for id in rawCustomLayers.keys {
+        if rawNumberRows != nil, layer != .numbers { decodedNumberRows = nil }
+        if rawSymbolRows != nil, layer != .symbols { decodedSymbolRows = nil }
+        for id in rawCustomLayers.keys where layer?.id != id {
             decodedCustomLayers.removeValue(forKey: id)
         }
     }
@@ -967,12 +926,14 @@ final class KeyTaoLazyLayerStorage: Equatable {
         let rCustDecKeys = rhs.decodedCustomLayers.keys
         rhs.lock.unlock()
 
-        // Fast O(1) raw comparison when neither side was mutated away from raw slices.
+        // Fast O(1) raw equality check when neither side was mutated away from raw slices.
+        // Only short-circuit on equality; differing formatting still falls back to semantic comparison.
         if lNumRaw != nil && rNumRaw != nil && lSymRaw != nil && rSymRaw != nil
             && !lCustRaw.isEmpty && !rCustRaw.isEmpty
             && lCustDecKeys.allSatisfy({ lCustRaw[$0] != nil })
-            && rCustDecKeys.allSatisfy({ rCustRaw[$0] != nil }) {
-            return lNumRaw == rNumRaw && lSymRaw == rSymRaw && lCustRaw == rCustRaw
+            && rCustDecKeys.allSatisfy({ rCustRaw[$0] != nil })
+            && lNumRaw == rNumRaw && lSymRaw == rSymRaw && lCustRaw == rCustRaw {
+            return true
         }
         return lhs.getNumberRows() == rhs.getNumberRows()
             && lhs.getSymbolRows() == rhs.getSymbolRows()
@@ -1069,8 +1030,8 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         lazyLayers.customLayerRows(id)
     }
 
-    public func releaseDecodedLazyLayers() {
-        lazyLayers.releaseDecodedLayers()
+    public func releaseDecodedLazyLayers(keeping layer: KeyTaoKeyboardLayer? = nil) {
+        lazyLayers.releaseDecodedLayers(keeping: layer)
     }
     public var id: String
     public var variantId: String?

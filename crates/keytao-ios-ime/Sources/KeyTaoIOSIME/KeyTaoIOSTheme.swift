@@ -638,13 +638,32 @@ final class KeyTaoIOSImportedFontRegistry {
         CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor]
     }
 
-    /// Single `stat` of the fonts directory's modification time; never lists entries.
+    /// `stat` of the fonts directory and any font files inside it so in-place
+    /// font edits (which do not change directory mtime) are always detected.
     static func directoryMtimeSignature(at path: String) -> String {
         var st = stat()
         guard stat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
             return "missing"
         }
-        return "\(st.st_mtimespec.tv_sec):\(st.st_mtimespec.tv_nsec)"
+        guard let dir = opendir(path) else {
+            return "\(st.st_mtimespec.tv_sec):\(st.st_mtimespec.tv_nsec)"
+        }
+        defer { closedir(dir) }
+        var parts: [String] = ["\(st.st_ino):\(st.st_mtimespec.tv_sec):\(st.st_mtimespec.tv_nsec)"]
+        while let entry = readdir(dir) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
+                    String(cString: $0)
+                }
+            }
+            if name == "." || name == ".." { continue }
+            var est = stat()
+            if stat(path + "/" + name, &est) == 0 {
+                parts.append("\(name):\(est.st_ino):\(est.st_mtimespec.tv_sec).\(est.st_mtimespec.tv_nsec):\(est.st_ctimespec.tv_sec).\(est.st_ctimespec.tv_nsec):\(est.st_size)")
+            }
+        }
+        parts.sort()
+        return parts.joined(separator: ";")
     }
 
     @discardableResult
@@ -743,6 +762,7 @@ final class KeyTaoIOSImportedFontRegistry {
 
         let faces = Self.buildKeptFaces(from: selectedDescriptors)
         state = .active(key: request, url: url, faces: faces)
+        KeyTaoIOSTextMetrics.clearCaches()
         return true
     }
 
