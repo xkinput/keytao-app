@@ -242,26 +242,21 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
         if (current) const StatusBadge('使用中', tone: Tone.accent),
         if (!keyboard.builtIn) const StatusBadge('自定义'),
       ],
-      variants: variants.isEmpty
+      variantPill: shownVariant == null
           ? null
-          : Segmented<String>(
-              key: ValueKey('keyboard-variants-$id'),
-              label: '$name变体',
-              full: true,
-              options: {for (final v in variants) v.id: v.name},
-              value: shownVariant?.id,
-              onChanged: !free
-                  ? null
-                  : (nextId) {
-                      if (nextId == shownVariant?.id) return;
-                      final next = variantOf(keyboard, nextId);
-                      if (next == null) return;
-                      if (current) {
-                        _apply(keyboard, variant: next);
-                      } else {
-                        setState(() => _previewVariants[id] = next.id);
-                      }
-                    },
+          : KeyboardVariantPill(
+              key: ValueKey('keyboard-variant-pill-$id'),
+              keyboardName: name,
+              variants: variants,
+              current: shownVariant,
+              enabled: free,
+              onSelected: (next) {
+                if (current) {
+                  _apply(keyboard, variant: next);
+                } else {
+                  setState(() => _previewVariants[id] = next.id);
+                }
+              },
             ),
       recommended: recommendedLine.isEmpty
           ? null
@@ -469,8 +464,8 @@ List<List<MenuEntry>> keyboardMenu({
     ],
 ];
 
-/// Picture above the title, optional variant control, recommended schemes line,
-/// and action bar.
+/// Picture above the title, optional variant pill on the picture, recommended
+/// schemes line, and action bar.
 class _KeyboardCard extends StatelessWidget {
   const _KeyboardCard({
     super.key,
@@ -479,7 +474,7 @@ class _KeyboardCard extends StatelessWidget {
     required this.picture,
     required this.title,
     this.tags = const [],
-    this.variants,
+    this.variantPill,
     this.recommended,
     this.actions = const [],
     this.more,
@@ -488,7 +483,7 @@ class _KeyboardCard extends StatelessWidget {
   final bool selected;
   final Widget picture, title;
   final List<Widget> tags, actions;
-  final Widget? variants, recommended, more;
+  final Widget? variantPill, recommended, more;
 
   @override
   Widget build(BuildContext context) {
@@ -498,7 +493,26 @@ class _KeyboardCard extends StatelessWidget {
     final innerWidth = width - 2 * padding - 2 * AppDecoration.borderWidth;
     final thumb = ClipRRect(
       borderRadius: BorderRadius.circular(AppRadius.md),
-      child: SizedBox(width: double.infinity, height: 176, child: picture),
+      child: SizedBox(
+        width: double.infinity,
+        height: 176,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            picture,
+            if (variantPill case final pill?)
+              PositionedDirectional(
+                start: 0,
+                bottom: 0,
+                end: AppSpace.s8,
+                child: Align(
+                  alignment: AlignmentDirectional.bottomStart,
+                  child: pill,
+                ),
+              ),
+          ],
+        ),
+      ),
     );
     final buttons = more == null
         ? null
@@ -556,7 +570,6 @@ class _KeyboardCard extends StatelessWidget {
               title,
               ?badges,
             ],
-            ?variants,
             ?recommended,
           ],
         ),

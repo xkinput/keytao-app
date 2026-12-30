@@ -9040,6 +9040,52 @@ class AppController extends ChangeNotifier {
     return renamed;
   }
 
+  Future<KeyboardVariantEditResultDto> addKeyboardVariant(
+    String sourceId,
+    String name, {
+    String? mainVariantName,
+    bool apply = false,
+  }) async {
+    if (isAndroid) await _requireStorage();
+    final result = await core.addKeyboardVariant(
+      sourceId: sourceId,
+      name: name,
+      mainVariantName: mainVariantName,
+      apply: apply,
+    );
+    if (result.summary.current && (isIos || (isAndroid && storageReady))) {
+      androidSettings = await core.getAndroidImeInputSettings();
+    }
+    await _refreshKeyboardLibrary();
+    _changed();
+    return result;
+  }
+
+  Future<KeyboardVariantEditResultDto> renameKeyboardVariant(
+    String id,
+    String newName,
+  ) async {
+    if (isAndroid) await _requireStorage();
+    final result = await core.renameKeyboardVariant(id: id, newName: newName);
+    if (result.summary.current && (isIos || (isAndroid && storageReady))) {
+      androidSettings = await core.getAndroidImeInputSettings();
+    }
+    await _refreshKeyboardLibrary();
+    _changed();
+    return result;
+  }
+
+  Future<KeyboardVariantEditResultDto> deleteKeyboardVariant(String id) async {
+    if (isAndroid) await _requireStorage();
+    final result = await core.deleteKeyboardVariant(id: id);
+    if (isIos || (isAndroid && storageReady)) {
+      androidSettings = await core.getAndroidImeInputSettings();
+    }
+    await _refreshKeyboardLibrary();
+    _changed();
+    return result;
+  }
+
   Future<void> shareKeyboardFile(
     KeyboardExportDto keyboard,
   ) => themeLibraryAction(() async {

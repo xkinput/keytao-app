@@ -9,6 +9,7 @@ import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/core.dart' show AddonStatusDto;
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
+import 'package:keytao/src/ui/components/components.dart' show Pressable;
 import 'package:keytao/src/ui/features/input/scheme_library.dart';
 import 'package:keytao/src/ui/features/keyboard/keyboard_editor.dart';
 import 'package:keytao/src/ui/features/keyboard/keyboard_library_page.dart';
@@ -524,32 +525,35 @@ void main() {
           'keytao.japanese',
         ]);
 
-        // Active keyboard (键道6): clicking 分号键盘 switches immediately.
-        await press(
-          tester,
-          segment('keyboard-variants-keytao.keytao26', 'keytao.keytao26#semicolon'),
-        );
+        // Active keyboard (键道6): tapping the 2-variant pill switches immediately.
+        expect(byKey('keyboard-variants-keytao.keytao26'), findsNothing);
+        await press(tester, byKey('keyboard-variant-pill-keytao.keytao26'));
         expect(c.applied, ['keytao.keytao26#semicolon']);
 
-        // Inactive keyboard (日语): clicking 26 键 changes recommendation without applying.
+        // Inactive keyboard (日语): tapping the 2-variant pill changes recommendation without applying.
         expect(find.text('推荐用于：カギロイ~フリック'), findsOneWidget);
-        await press(
-          tester,
-          segment('keyboard-variants-keytao.japanese', 'keytao.japanese#romaji'),
-        );
+        await press(tester, byKey('keyboard-variant-pill-keytao.japanese'));
         expect(c.applied, ['keytao.keytao26#semicolon']);
         expect(find.text('推荐用于：カギロイ、日本語ローマ字'), findsOneWidget);
 
-        // Editing 日语 opens the shown variant (26 键) and says so in its title.
+        // Editing 日语 opens the shown variant (26 键); title is only keyboard name.
         await press(tester, byKey('keyboard-edit-keytao.japanese'));
         expect(byKey('keyboard-detail-page'), findsOneWidget);
-        expect(find.text('日语 · 26 键'), findsOneWidget);
+        expect(find.text('日语'), findsWidgets);
+        expect(find.text('日语 · 26 键'), findsNothing);
+        expect(
+          segment('keyboard-editor-variants-keytao.japanese', 'keytao.japanese#romaji'),
+          findsOneWidget,
+        );
         await press(tester, button('返回'));
 
-        // Previewing 26 键 again and pressing 使用 applies keytao.japanese#romaji.
-        await press(
-          tester,
-          segment('keyboard-variants-keytao.japanese', 'keytao.japanese#romaji'),
+        // After returning from editor, 日语 still previews 26 键; pressing 使用 applies keytao.japanese#romaji.
+        expect(
+          find.descendant(
+            of: byKey('keyboard-variant-pill-keytao.japanese'),
+            matching: find.text('26 键'),
+          ),
+          findsOneWidget,
         );
         await press(tester, byKey('keyboard-use-keytao.japanese'));
         expect(c.applied.last, 'keytao.japanese#romaji');
@@ -715,14 +719,314 @@ void main() {
         await tester.binding.handlePopRoute();
         await tester.pumpAndSettle();
 
-        // Open editor on variant.
+        // Open editor on variant: title is keyboard name, variant strip shows 分号键盘.
         unawaited(
           openKeyboardEditor(ctx, c, id: 'keytao.keytao26#semicolon'),
         );
         await tester.pumpAndSettle();
-        expect(find.text('键道6 · 分号键盘'), findsOneWidget);
+        expect(find.text('键道6'), findsWidgets);
+        expect(find.text('键道6 · 分号键盘'), findsNothing);
+        expect(
+          byKey('keyboard-editor-variants-keytao.keytao26'),
+          findsOneWidget,
+        );
         expect(tester.takeException(), isNull);
       });
     }
+  });
+
+  group('variant pill on cards & variant editing in editor', () {
+    testWidgets(
+      'pill handles 2 and 3+ variants, active vs inactive, touch target >=40, ellipsis clearance, and no grid switch below',
+      (tester) async {
+        final c = _VariantController(BridgePlatform.macOs);
+        // Make 日语 have 3 variants including a long variant name.
+        final jp = c.keyboards.last;
+        const longName = '超长变体名称测试一二三四五六七八';
+        c.keyboards = [
+          for (final k in c.keyboards)
+            if (k.id == 'keytao.japanese')
+              KeyboardCalls.summary(
+                jp,
+                variants: [
+                  ...jp.variants,
+                  KeyboardVariantSummaryDto(
+                    id: 'keytao.japanese#v3',
+                    name: longName,
+                    current: false,
+                    hasMnemonics: false,
+                    recommendedSchemas: const ['jaroomaji'],
+                    previewLayoutJson: jp.variants.last.previewLayoutJson,
+                  ),
+                ],
+              )
+            else
+              k,
+        ];
+
+        await openSections(tester, c, const Size(1200, 900));
+
+        // Separate switch below the grid is gone.
+        expect(byKey('keyboard-section-variants-keytao.keytao26'), findsNothing);
+
+        // Active 2-variant card (键道6): tapping pill applies semicolon immediately.
+        final activePill = byKey('keyboard-variant-pill-keytao.keytao26');
+        final activePillRect = tester.getRect(activePill);
+        expect(activePillRect.height, greaterThanOrEqualTo(40));
+        expect(activePillRect.width, greaterThanOrEqualTo(40));
+        await press(tester, activePill);
+        expect(c.applied, ['keytao.keytao26#semicolon']);
+        expect(
+          find.descendant(of: activePill, matching: find.text('分号键盘')),
+          findsOneWidget,
+        );
+
+        // Inactive 3-variant card (日语): tapping pill opens menu with tick, picks longName without applying.
+        final jpPill = byKey('keyboard-variant-pill-keytao.japanese');
+        await press(tester, jpPill);
+        expect(entry('12 键'), findsOneWidget);
+        expect(entry('26 键'), findsOneWidget);
+        expect(entry(longName), findsOneWidget);
+        await press(tester, entry(longName));
+        expect(c.applied, ['keytao.keytao26#semicolon']);
+        expect(
+          find.descendant(of: jpPill, matching: find.text(longName)),
+          findsOneWidget,
+        );
+
+        // Long variant pill stays clear of the right-side pencil / tick column.
+        final jpCardRect = tester.getRect(byKey('keyboard-card-keytao.japanese'));
+        final jpPillRect = tester.getRect(jpPill);
+        expect(jpPillRect.right, lessThanOrEqualTo(jpCardRect.right - 35));
+
+        // Tapping the pencil opens the shown variant (keytao.japanese#v3).
+        await press(tester, button('日语，详情与编辑'));
+        expect(byKey('keyboard-detail-page'), findsOneWidget);
+        expect(
+          tester
+              .widget<Pressable>(
+                find.descendant(
+                  of: segment('keyboard-editor-variants-keytao.japanese', 'keytao.japanese#v3'),
+                  matching: find.byType(Pressable),
+                ),
+              )
+              .checked,
+          isTrue,
+        );
+        await press(tester, button('返回'));
+
+        // Tapping the inactive card applies the previewed variant (keytao.japanese#v3).
+        await press(
+          tester,
+          find
+              .descendant(
+                of: byKey('keyboard-card-keytao.japanese'),
+                matching: find.text('日语'),
+              )
+              .last,
+        );
+        expect(c.applied.last, 'keytao.japanese#v3');
+        await tester.pump(const Duration(seconds: 5));
+      },
+    );
+
+    testWidgets(
+      'editor supports add (with and without variants), rename, delete, menu rules, and scrollable strip',
+      (tester) async {
+        final c = _VariantController(BridgePlatform.macOs);
+        await openSections(tester, c, const Size(1200, 900));
+
+        // 1. Keyboard WITHOUT variants (标准 26 键): no strip; menu has only 添加变体.
+        await press(tester, button('标准 26 键，详情与编辑'));
+        expect(byKey('keyboard-variant-add-button'), findsNothing);
+        await press(tester, byKey('keyboard-more'));
+        expect(entry('添加变体'), findsOneWidget);
+        expect(entry('重命名变体'), findsNothing);
+        expect(entry('删除变体'), findsNothing);
+
+        // Dialog for keyboard without variants asks for 名称 and 现有布局的名称.
+        await press(tester, entry('添加变体'));
+        expect(byKey('variant-name-input'), findsOneWidget);
+        expect(byKey('variant-main-name-input'), findsOneWidget);
+        expect(byKey('variant-source-select'), findsNothing);
+        await tester.enterText(byKey('variant-name-input'), '单手');
+        await tester.enterText(byKey('variant-main-name-input'), '标准');
+        await pressText(tester, '添加');
+
+        // Built-in forked, new variant v2 is open (apply=false), variant strip appears.
+        expect(c.addedVariants.single.name, '单手');
+        expect(c.addedVariants.single.mainVariantName, '标准');
+        expect(c.addedVariants.single.apply, isFalse);
+        expect(byKey('keyboard-variant-add-button'), findsOneWidget);
+        expect(find.text('标准 26 键（自定义）'), findsWidgets);
+
+        // 2. Add another variant via `+` button: dialog shows 从哪个变体开始 with shown one first.
+        await press(tester, byKey('keyboard-variant-add-button'));
+        expect(byKey('variant-source-select'), findsOneWidget);
+        expect(byKey('variant-main-name-input'), findsNothing);
+        expect(find.text('单手'), findsWidgets);
+        await tester.enterText(byKey('variant-name-input'), '紧凑');
+        await pressText(tester, '添加');
+        expect(c.addedVariants.last.sourceId, 'my.qwerty26#v2');
+        expect(c.addedVariants.last.name, '紧凑');
+
+        // 3. Rename current variant (紧凑 -> 超紧凑).
+        await press(tester, byKey('keyboard-more'));
+        expect(entry('重命名变体'), findsOneWidget);
+        expect(entry('删除变体'), findsOneWidget);
+        await press(tester, entry('重命名变体'));
+        await tester.enterText(find.byType(EditableText).last, '超紧凑');
+        await pressText(tester, '确定');
+        expect(c.renamedVariants.single, ('my.qwerty26#v3', '超紧凑'));
+
+        // 4. Switch to main: 删除变体 is disabled in menu.
+        await press(
+          tester,
+          segment('keyboard-editor-variants-my.qwerty26', 'my.qwerty26#main'),
+        );
+        await press(tester, byKey('keyboard-more'));
+        expect(
+          tester.widget<Pressable>(entry('删除变体')).onPress,
+          isNull,
+        );
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pumpAndSettle();
+
+        // 5. Switch to v3 and delete it -> asks confirmation first, then returns to main.
+        await press(
+          tester,
+          segment('keyboard-editor-variants-my.qwerty26', 'my.qwerty26#v3'),
+        );
+        await press(tester, byKey('keyboard-more'));
+        await press(tester, entry('删除变体'));
+        expect(find.text('删除变体「超紧凑」？'), findsOneWidget);
+        await pressText(tester, '删除');
+        expect(c.deletedVariants, ['my.qwerty26#v3']);
+
+        // 6. Delete last remaining non-main variant (v2) -> strip disappears.
+        await press(
+          tester,
+          segment('keyboard-editor-variants-my.qwerty26', 'my.qwerty26#v2'),
+        );
+        await press(tester, byKey('keyboard-more'));
+        await press(tester, entry('删除变体'));
+        await pressText(tester, '删除');
+        expect(byKey('keyboard-variant-add-button'), findsNothing);
+        await tester.pump(const Duration(seconds: 5));
+      },
+    );
+
+    testWidgets(
+      'editor variant strip scrolls horizontally on narrow phone when many variants do not fit',
+      (tester) async {
+        final c = _VariantController(BridgePlatform.ios);
+        final base = c.keyboards[1]; // keytao.keytao26
+        c.keyboards = [
+          for (final k in c.keyboards)
+            if (k.id == 'keytao.keytao26')
+              KeyboardCalls.summary(
+                k,
+                variants: [
+                  ...k.variants,
+                  for (var i = 2; i <= 6; i++)
+                    KeyboardVariantSummaryDto(
+                      id: 'keytao.keytao26#v$i',
+                      name: '自定义变体$i',
+                      current: false,
+                      hasMnemonics: true,
+                      recommendedSchemas: const ['keytao'],
+                      previewLayoutJson: k.variants.first.previewLayoutJson,
+                    ),
+                ],
+              )
+            else
+              k,
+        ];
+        await openSections(tester, c, const Size(390, 844));
+        await press(tester, button('${base.name}，详情与编辑'));
+        expect(tester.takeException(), isNull);
+
+        final lastSeg = segment(
+          'keyboard-editor-variants-keytao.keytao26',
+          'keytao.keytao26#v6',
+        );
+        expect(lastSeg, findsOneWidget);
+        await tester.ensureVisible(lastSeg);
+        await tester.pumpAndSettle();
+        await tester.tap(lastSeg);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(
+          tester
+              .widget<Pressable>(
+                find.descendant(of: lastSeg, matching: find.byType(Pressable)),
+              )
+              .checked,
+          isTrue,
+        );
+      },
+    );
+
+    testWidgets(
+      'unsaved changes ask save / discard / cancel before switch, add, rename, and delete',
+      (tester) async {
+        final c = _VariantController(BridgePlatform.macOs);
+        await openSections(tester, c, const Size(1200, 900));
+
+        // Open 键道6 (active on #main) and make an unsaved edit.
+        await press(tester, button('键道6，详情与编辑'));
+        await press(tester, byKey('keyboard-editable-key-0-0'));
+        await tester.enterText(byKey('key-label-input'), 'Z');
+        await tester.pumpAndSettle();
+        expect(find.text('未保存'), findsOneWidget);
+
+        // Switching variant asks and Cancel keeps dirty state on #main.
+        await press(
+          tester,
+          segment('keyboard-editor-variants-keytao.keytao26', 'keytao.keytao26#semicolon'),
+        );
+        expect(find.text('保存修改？'), findsOneWidget);
+        await pressText(tester, '取消');
+        expect(find.text('未保存'), findsOneWidget);
+
+        // Adding variant asks and Cancel keeps dirty state.
+        await press(tester, byKey('keyboard-variant-add-button'));
+        expect(find.text('保存修改？'), findsOneWidget);
+        await pressText(tester, '取消');
+        expect(c.addedVariants, isEmpty);
+
+        // Renaming variant asks and Cancel keeps dirty state.
+        await press(tester, byKey('keyboard-more'));
+        await press(tester, entry('重命名变体'));
+        expect(find.text('保存修改？'), findsOneWidget);
+        await pressText(tester, '取消');
+        expect(c.renamedVariants, isEmpty);
+
+        // Switching variant and choosing 保存 forks & saves first, then switches inside the fork!
+        await press(
+          tester,
+          segment('keyboard-editor-variants-keytao.keytao26', 'keytao.keytao26#semicolon'),
+        );
+        expect(find.text('保存修改？'), findsOneWidget);
+        await pressText(tester, '保存');
+        expect(c.saved, hasLength(1));
+        expect(find.text('键道6（自定义）'), findsWidgets);
+        expect(find.text('未保存'), findsNothing);
+
+        // Make an unsaved edit on semicolon, then Delete variant -> asks -> Discard -> confirms delete.
+        await press(tester, byKey('keyboard-editable-key-0-0'));
+        await tester.enterText(byKey('key-label-input'), 'Y');
+        await tester.pumpAndSettle();
+        expect(find.text('未保存'), findsOneWidget);
+        await press(tester, byKey('keyboard-more'));
+        await press(tester, entry('删除变体'));
+        expect(find.text('保存修改？'), findsOneWidget);
+        await pressText(tester, '放弃修改');
+        expect(find.text('删除变体「分号键盘」？'), findsOneWidget);
+        await pressText(tester, '删除');
+        expect(c.deletedVariants, ['my.keytao26#semicolon']);
+        await tester.pump(const Duration(seconds: 5));
+      },
+    );
   });
 }
