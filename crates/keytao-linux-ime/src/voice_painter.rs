@@ -742,9 +742,9 @@ mod tests {
         // background picture (`sky-day-panel`) so `PanelBackground::draw` loads it
         // through the exact production path (`KEYTAO_IME_THEME_PATH`).
         let bg_id = "sky-day-panel";
-        let picture_png = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("../keytao-theme/backgrounds/{bg_id}.png"));
-        assert!(picture_png.is_file(), "missing {}", picture_png.display());
+        let picture_jpg = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../keytao-theme/backgrounds/{bg_id}.jpg"));
+        assert!(picture_jpg.is_file(), "missing {}", picture_jpg.display());
         assert!(keytao_theme::is_theme_background_id(bg_id));
         let tmp_theme_dir = std::env::temp_dir().join(format!(
             "keytao-linux-voice-sheet-{}",
@@ -752,7 +752,7 @@ mod tests {
         ));
         let tmp_bg_dir = tmp_theme_dir.join("theme-backgrounds");
         std::fs::create_dir_all(&tmp_bg_dir).unwrap();
-        std::fs::copy(&picture_png, tmp_bg_dir.join(format!("{bg_id}.png"))).unwrap();
+        std::fs::copy(&picture_jpg, tmp_bg_dir.join(format!("{bg_id}.jpg"))).unwrap();
         let fake_theme_yaml = tmp_theme_dir.join("theme.yaml");
         std::fs::write(&fake_theme_yaml, "").unwrap();
         std::env::set_var("KEYTAO_IME_THEME_PATH", &fake_theme_yaml);

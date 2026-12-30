@@ -12,7 +12,7 @@ use tiny_skia::*;
 #[derive(Default)]
 pub(super) struct PanelBackground {
     id: String,
-    stamp: Option<(u64, SystemTime)>,
+    stamp: Option<(PathBuf, u64, SystemTime)>,
     checked: Option<Instant>,
     image: Option<Pixmap>,
 }
@@ -145,16 +145,20 @@ impl PanelBackground {
                 .checked
                 .is_none_or(|checked| checked.elapsed() >= Duration::from_secs(2))
         {
-            let path = theme_path()?
-                .with_file_name("theme-backgrounds")
-                .join(format!("{id}.png"));
-            let stamp = fs::symlink_metadata(&path)
-                .ok()
-                .filter(|m| m.is_file())
-                .and_then(|m| Some((m.len(), m.modified().ok()?)));
-            if changed || stamp != self.stamp {
-                self.image = stamp.and_then(|(len, _)| load_png(&path, len));
-                self.stamp = stamp;
+            let dir = theme_path()?.with_file_name("theme-backgrounds");
+            let found = ["jpg", "png"].into_iter().find_map(|ext| {
+                let path = dir.join(format!("{id}.{ext}"));
+                let meta = fs::symlink_metadata(&path).ok()?;
+                if !meta.is_file() {
+                    return None;
+                }
+                Some((path, meta.len(), meta.modified().ok()?))
+            });
+            if changed || found != self.stamp {
+                self.image = found
+                    .as_ref()
+                    .and_then(|(path, len, _)| load_background_image(path, *len));
+                self.stamp = found;
                 self.id = id.to_owned();
             }
             self.checked = Some(Instant::now());
@@ -163,7 +167,7 @@ impl PanelBackground {
     }
 }
 
-fn load_png(path: &FilePath, len: u64) -> Option<Pixmap> {
+fn load_background_image(path: &FilePath, len: u64) -> Option<Pixmap> {
     const MAX_BYTES: u64 = 16 * 1024 * 1024;
     if !(24..=MAX_BYTES).contains(&len) {
         return None;
@@ -174,15 +178,477 @@ fn load_png(path: &FilePath, len: u64) -> Option<Pixmap> {
         .take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.len() as u64 != len || bytes.get(..16)? != b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" {
+    if bytes.len() as u64 != len {
         return None;
     }
-    let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
-    let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
-    if !(1..=1600).contains(&width) || !(1..=1600).contains(&height) {
+    if bytes.get(..16) == Some(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".as_slice()) {
+        let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+        let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+        if !(1..=1600).contains(&width) || !(1..=1600).contains(&height) {
+            return None;
+        }
+        return Pixmap::decode_png(&bytes).ok();
+    }
+    if bytes.get(..2) == Some(&[0xFF, 0xD8]) {
+        return decode_baseline_jpeg(&bytes);
+    }
+    None
+}
+
+/// Minimal safe baseline sequential JPEG (SOF0, 8-bit) decoder so Windows and
+/// Linux panels decode bundled `.jpg` backgrounds without adding a new crate.
+fn decode_baseline_jpeg(data: &[u8]) -> Option<Pixmap> {
+    const ZIGZAG: [usize; 64] = [
+        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34,
+        27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44,
+        51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    ];
+
+    #[derive(Clone, Default)]
+    struct HuffTable {
+        defined: bool,
+        max_code: [i32; 17],
+        val_offset: [i32; 17],
+        values: Vec<u8>,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct Comp {
+        id: u8,
+        h: usize,
+        v: usize,
+        q: usize,
+        dc_t: usize,
+        ac_t: usize,
+    }
+
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
         return None;
     }
-    Pixmap::decode_png(&bytes).ok()
+    let mut pos = 2usize;
+    let mut qtables = [[0u16; 64]; 4];
+    let mut qdefined = [false; 4];
+    let mut dc_tables: [HuffTable; 4] = std::array::from_fn(|_| HuffTable::default());
+    let mut ac_tables: [HuffTable; 4] = std::array::from_fn(|_| HuffTable::default());
+    let mut width = 0usize;
+    let mut height = 0usize;
+    let mut ncomp = 0usize;
+    let mut comps = [Comp::default(); 3];
+    let mut restart_interval = 0usize;
+    let mut scan_start = None;
+
+    while pos < data.len() {
+        while pos < data.len() && data[pos] != 0xFF {
+            pos += 1;
+        }
+        while pos < data.len() && data[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= data.len() {
+            break;
+        }
+        let marker = data[pos];
+        pos += 1;
+        if marker == 0xD9 {
+            break;
+        }
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([*data.get(pos)?, *data.get(pos + 1)?]));
+        if seg_len < 2 || pos + seg_len > data.len() {
+            return None;
+        }
+        let payload = &data[pos + 2..pos + seg_len];
+        pos += seg_len;
+        match marker {
+            0xDB => {
+                let mut i = 0;
+                while i < payload.len() {
+                    let info = payload[i];
+                    i += 1;
+                    let pq = info >> 4;
+                    let tq = usize::from(info & 0x0F);
+                    if tq >= 4 || pq > 1 {
+                        return None;
+                    }
+                    if pq == 0 {
+                        let slice = payload.get(i..i + 64)?;
+                        for (dst, &src) in qtables[tq].iter_mut().zip(slice) {
+                            *dst = u16::from(src);
+                        }
+                        i += 64;
+                    } else {
+                        let slice = payload.get(i..i + 128)?;
+                        for (k, dst) in qtables[tq].iter_mut().enumerate() {
+                            *dst = u16::from_be_bytes([slice[2 * k], slice[2 * k + 1]]);
+                        }
+                        i += 128;
+                    }
+                    qdefined[tq] = true;
+                }
+            }
+            0xC4 => {
+                let mut i = 0;
+                while i < payload.len() {
+                    let info = payload[i];
+                    i += 1;
+                    let tc = info >> 4;
+                    let th = usize::from(info & 0x0F);
+                    if tc > 1 || th >= 4 {
+                        return None;
+                    }
+                    let counts = payload.get(i..i + 16)?;
+                    i += 16;
+                    let total: usize = counts.iter().map(|&c| usize::from(c)).sum();
+                    if total > 256 {
+                        return None;
+                    }
+                    let vals = payload.get(i..i + total)?;
+                    i += total;
+                    let mut table = HuffTable {
+                        defined: true,
+                        max_code: [-1; 17],
+                        val_offset: [0; 17],
+                        values: vals.to_vec(),
+                    };
+                    let mut code = 0i32;
+                    let mut offset = 0i32;
+                    for bits in 1..=16 {
+                        let count = i32::from(counts[bits - 1]);
+                        if count > 0 {
+                            table.val_offset[bits] = offset - code;
+                            code += count;
+                            table.max_code[bits] = code - 1;
+                            offset += count;
+                        }
+                        code <<= 1;
+                    }
+                    if tc == 0 {
+                        dc_tables[th] = table;
+                    } else {
+                        ac_tables[th] = table;
+                    }
+                }
+            }
+            0xDD => {
+                if payload.len() != 2 {
+                    return None;
+                }
+                restart_interval = usize::from(u16::from_be_bytes([payload[0], payload[1]]));
+            }
+            0xC0 => {
+                if payload.len() < 6 || payload[0] != 8 {
+                    return None;
+                }
+                height = usize::from(u16::from_be_bytes([payload[1], payload[2]]));
+                width = usize::from(u16::from_be_bytes([payload[3], payload[4]]));
+                ncomp = usize::from(payload[5]);
+                if !(1..=1600).contains(&width)
+                    || !(1..=1600).contains(&height)
+                    || (ncomp != 1 && ncomp != 3)
+                    || payload.len() != 6 + 3 * ncomp
+                {
+                    return None;
+                }
+                for c in 0..ncomp {
+                    let id = payload[6 + 3 * c];
+                    let hv = payload[7 + 3 * c];
+                    let q = usize::from(payload[8 + 3 * c]);
+                    let h = usize::from(hv >> 4);
+                    let v = usize::from(hv & 0x0F);
+                    if !(1..=4).contains(&h) || !(1..=4).contains(&v) || q >= 4 {
+                        return None;
+                    }
+                    comps[c] = Comp {
+                        id,
+                        h,
+                        v,
+                        q,
+                        dc_t: 0,
+                        ac_t: 0,
+                    };
+                }
+            }
+            0xC1..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return None,
+            0xDA => {
+                if ncomp == 0 || payload.len() != 1 + 2 * ncomp + 3 {
+                    return None;
+                }
+                if usize::from(payload[0]) != ncomp {
+                    return None;
+                }
+                let mut seen = [false; 3];
+                for s in 0..ncomp {
+                    let sel = payload[1 + 2 * s];
+                    let td_ta = payload[2 + 2 * s];
+                    let td = usize::from(td_ta >> 4);
+                    let ta = usize::from(td_ta & 0x0F);
+                    if td >= 4 || ta >= 4 {
+                        return None;
+                    }
+                    let idx = (0..ncomp).find(|&c| comps[c].id == sel)?;
+                    if seen[idx] {
+                        return None;
+                    }
+                    seen[idx] = true;
+                    comps[idx].dc_t = td;
+                    comps[idx].ac_t = ta;
+                }
+                if payload[1 + 2 * ncomp] != 0
+                    || payload[2 + 2 * ncomp] != 63
+                    || payload[3 + 2 * ncomp] != 0
+                {
+                    return None;
+                }
+                scan_start = Some(pos);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let scan_pos = scan_start?;
+    for c in 0..ncomp {
+        if !qdefined[comps[c].q]
+            || !dc_tables[comps[c].dc_t].defined
+            || !ac_tables[comps[c].ac_t].defined
+        {
+            return None;
+        }
+    }
+    let max_h = comps[..ncomp].iter().map(|c| c.h).max()?;
+    let max_v = comps[..ncomp].iter().map(|c| c.v).max()?;
+    let mcu_w = max_h * 8;
+    let mcu_h = max_v * 8;
+    let mcus_x = width.div_ceil(mcu_w);
+    let mcus_y = height.div_ceil(mcu_h);
+
+    struct BitReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        buf: u32,
+        bits: u8,
+    }
+
+    impl<'a> BitReader<'a> {
+        fn refill(&mut self) {
+            while self.bits <= 24 && self.pos < self.data.len() {
+                let b = self.data[self.pos];
+                if b == 0xFF {
+                    if self.pos + 1 >= self.data.len() {
+                        break;
+                    }
+                    let next = self.data[self.pos + 1];
+                    if next == 0x00 {
+                        self.pos += 2;
+                    } else {
+                        break;
+                    }
+                } else {
+                    self.pos += 1;
+                }
+                self.buf = (self.buf << 8) | u32::from(b);
+                self.bits += 8;
+            }
+        }
+
+        fn read_bits(&mut self, n: u8) -> Option<i32> {
+            if n == 0 {
+                return Some(0);
+            }
+            if self.bits < n {
+                self.refill();
+            }
+            if self.bits < n {
+                return None;
+            }
+            self.bits -= n;
+            Some(((self.buf >> self.bits) & ((1u32 << n) - 1)) as i32)
+        }
+
+        fn decode_huff(&mut self, table: &HuffTable) -> Option<u8> {
+            let mut code = 0i32;
+            for len in 1..=16usize {
+                code = (code << 1) | self.read_bits(1)?;
+                if code <= table.max_code[len] {
+                    let idx = usize::try_from(code + table.val_offset[len]).ok()?;
+                    return table.values.get(idx).copied();
+                }
+            }
+            None
+        }
+
+        fn receive_extend(&mut self, n: u8) -> Option<i32> {
+            if n == 0 {
+                return Some(0);
+            }
+            let v = self.read_bits(n)?;
+            let half = 1i32 << (n - 1);
+            Some(if v < half { v - ((1i32 << n) - 1) } else { v })
+        }
+
+        fn consume_restart(&mut self) -> Option<()> {
+            // Rewind any unread whole bytes sitting in the bit buffer.
+            let whole = usize::from(self.bits / 8);
+            for _ in 0..whole {
+                self.pos = self.pos.checked_sub(1)?;
+                if self.pos > 0 && self.data[self.pos] == 0x00 && self.data[self.pos - 1] == 0xFF {
+                    self.pos -= 1;
+                }
+            }
+            self.bits = 0;
+            self.buf = 0;
+            while self.pos < self.data.len() && self.data[self.pos] != 0xFF {
+                self.pos += 1;
+            }
+            while self.pos < self.data.len() && self.data[self.pos] == 0xFF {
+                self.pos += 1;
+            }
+            let marker = *self.data.get(self.pos)?;
+            if !(0xD0..=0xD7).contains(&marker) {
+                return None;
+            }
+            self.pos += 1;
+            Some(())
+        }
+    }
+
+    // Separable 1D IDCT basis: cos((2*x + 1) * u * pi / 16) * alpha(u) / 2.
+    let mut cos_tab = [[0.0f32; 8]; 8];
+    for x in 0..8 {
+        for u in 0..8 {
+            let alpha = if u == 0 {
+                std::f32::consts::FRAC_1_SQRT_2
+            } else {
+                1.0
+            };
+            cos_tab[x][u] =
+                (((2 * x + 1) * u) as f32 * std::f32::consts::PI / 16.0).cos() * alpha * 0.5;
+        }
+    }
+    let idct = |coeffs: &[f32; 64], out: &mut [f32; 64]| {
+        let mut tmp = [0.0f32; 64];
+        for r in 0..8 {
+            let row = r * 8;
+            for x in 0..8 {
+                let mut sum = 0.0f32;
+                for u in 0..8 {
+                    sum += coeffs[row + u] * cos_tab[x][u];
+                }
+                tmp[row + x] = sum;
+            }
+        }
+        for y in 0..8 {
+            for x in 0..8 {
+                let mut sum = 0.0f32;
+                for r in 0..8 {
+                    sum += tmp[r * 8 + x] * cos_tab[y][r];
+                }
+                out[y * 8 + x] = (sum + 128.0).clamp(0.0, 255.0);
+            }
+        }
+    };
+
+    let mut pixmap = Pixmap::new(width as u32, height as u32)?;
+    let pixels = pixmap.data_mut();
+    let mut reader = BitReader {
+        data,
+        pos: scan_pos,
+        buf: 0,
+        bits: 0,
+    };
+    let mut dc_pred = [0i32; 3];
+    let mut mcu_index = 0usize;
+    let mut comp_blocks = [[[0.0f32; 64]; 16]; 3];
+
+    for mcu_y in 0..mcus_y {
+        for mcu_x in 0..mcus_x {
+            if restart_interval > 0 && mcu_index > 0 && mcu_index % restart_interval == 0 {
+                reader.consume_restart()?;
+                dc_pred = [0; 3];
+            }
+            mcu_index += 1;
+
+            for c in 0..ncomp {
+                let comp = comps[c];
+                let qtable = &qtables[comp.q];
+                let dc_t = &dc_tables[comp.dc_t];
+                let ac_t = &ac_tables[comp.ac_t];
+                for blk in 0..(comp.h * comp.v) {
+                    let mut coeffs = [0.0f32; 64];
+                    let s = reader.decode_huff(dc_t)?;
+                    if s > 11 {
+                        return None;
+                    }
+                    let diff = reader.receive_extend(s)?;
+                    dc_pred[c] = dc_pred[c].wrapping_add(diff);
+                    coeffs[0] = (dc_pred[c] * i32::from(qtable[0])) as f32;
+
+                    let mut k = 1usize;
+                    while k < 64 {
+                        let rs = reader.decode_huff(ac_t)?;
+                        let run = usize::from(rs >> 4);
+                        let size = rs & 0x0F;
+                        if size == 0 {
+                            if run == 15 {
+                                k += 16;
+                                continue;
+                            }
+                            break;
+                        }
+                        if size > 10 {
+                            return None;
+                        }
+                        k += run;
+                        if k >= 64 {
+                            return None;
+                        }
+                        let val = reader.receive_extend(size)?;
+                        coeffs[ZIGZAG[k]] = (val * i32::from(qtable[k])) as f32;
+                        k += 1;
+                    }
+                    idct(&coeffs, &mut comp_blocks[c][blk]);
+                }
+            }
+
+            let y_base = mcu_y * mcu_h;
+            let x_base = mcu_x * mcu_w;
+            let y_limit = mcu_h.min(height - y_base);
+            let x_limit = mcu_w.min(width - x_base);
+            for py in 0..y_limit {
+                let row_offset = (y_base + py) * width + x_base;
+                for px in 0..x_limit {
+                    let sample = |c: usize| {
+                        let comp = comps[c];
+                        let cy = py * comp.v / max_v;
+                        let cx = px * comp.h / max_h;
+                        comp_blocks[c][(cy / 8) * comp.h + (cx / 8)][(cy % 8) * 8 + (cx % 8)]
+                    };
+                    let (r, g, b) = if ncomp == 1 {
+                        let y = sample(0).round() as u8;
+                        (y, y, y)
+                    } else {
+                        let y = sample(0);
+                        let cb = sample(1) - 128.0;
+                        let cr = sample(2) - 128.0;
+                        let r = (y + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
+                        let g = (y - 0.344136 * cb - 0.714136 * cr)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        let b = (y + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
+                        (r, g, b)
+                    };
+                    let dst = (row_offset + px) * 4;
+                    pixels[dst] = r;
+                    pixels[dst + 1] = g;
+                    pixels[dst + 2] = b;
+                    pixels[dst + 3] = 255;
+                }
+            }
+        }
+    }
+    Some(pixmap)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -854,6 +1320,32 @@ mod tests {
         let px = fallback.pixel(8, 8).unwrap();
         assert_eq!((px.red(), px.green(), px.blue(), px.alpha()), (200, 20, 30, 255));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_jpeg_backgrounds_decode_cleanly() {
+        let cases: &[(&str, &[u8], u32, u32)] = &[
+            ("ridge-day", include_bytes!("../backgrounds/ridge-day.jpg"), 1200, 900),
+            ("ridge-day-panel", include_bytes!("../backgrounds/ridge-day-panel.jpg"), 600, 828),
+            ("ridge-night", include_bytes!("../backgrounds/ridge-night.jpg"), 1200, 900),
+            ("ridge-night-panel", include_bytes!("../backgrounds/ridge-night-panel.jpg"), 600, 828),
+            ("sky-day", include_bytes!("../backgrounds/sky-day.jpg"), 1200, 900),
+            ("sky-day-panel", include_bytes!("../backgrounds/sky-day-panel.jpg"), 1200, 324),
+            ("sky-night", include_bytes!("../backgrounds/sky-night.jpg"), 1200, 900),
+            ("sky-night-panel", include_bytes!("../backgrounds/sky-night-panel.jpg"), 1200, 324),
+            ("leaves-day", include_bytes!("../backgrounds/leaves-day.jpg"), 1200, 900),
+            ("leaves-day-panel", include_bytes!("../backgrounds/leaves-day-panel.jpg"), 1128, 324),
+            ("leaves-night", include_bytes!("../backgrounds/leaves-night.jpg"), 1200, 900),
+            ("leaves-night-panel", include_bytes!("../backgrounds/leaves-night-panel.jpg"), 1152, 324),
+        ];
+        for &(id, bytes, width, height) in cases {
+            let pm = decode_baseline_jpeg(bytes)
+                .unwrap_or_else(|| panic!("failed to decode {id}.jpg"));
+            assert_eq!((pm.width(), pm.height()), (width, height), "{id}");
+            assert_eq!(pm.pixel(width / 2, height / 2).unwrap().alpha(), 255, "{id}");
+        }
+        assert!(decode_baseline_jpeg(b"\xff\xd8\xff\xd9").is_none());
+        assert!(decode_baseline_jpeg(b"not a jpeg").is_none());
     }
 
     #[test]

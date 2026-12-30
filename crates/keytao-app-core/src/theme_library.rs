@@ -12,7 +12,7 @@ macro_rules! bundled_image {
             include_bytes!(concat!(
                 "../../keytao-theme/backgrounds/",
                 $id,
-                ".png"
+                ".jpg"
             )),
         )
     };
@@ -44,18 +44,29 @@ pub(crate) fn install_theme_backgrounds(theme_path: &Path) -> Result<(), String>
         return Err("Invalid theme background directory".into());
     }
     for &(id, bytes) in IMAGES {
-        let path = directory.join(format!("{id}.png"));
+        let path = directory.join(format!("{id}.jpg"));
+        let mut needs_write = true;
         match std::fs::symlink_metadata(&path) {
             Ok(metadata) if !metadata.is_file() => {
                 return Err("Invalid theme background file".into())
             }
-            Ok(metadata) if metadata.len() == bytes.len() as u64 => continue,
+            Ok(metadata) if metadata.len() == bytes.len() as u64 => {
+                needs_write = false;
+            }
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 return Err(error.to_string())
             }
             _ => (),
         }
-        keytao_core::write_file_atomic(&path, bytes).map_err(|error| error.to_string())?;
+        if needs_write {
+            keytao_core::write_file_atomic(&path, bytes).map_err(|error| error.to_string())?;
+        }
+        // Remove the legacy bundled PNG once the JPEG replacement is in place;
+        // never touch symlinks, retired images, or user-added files.
+        let legacy = directory.join(format!("{id}.png"));
+        if std::fs::symlink_metadata(&legacy).is_ok_and(|metadata| metadata.file_type().is_file()) {
+            let _ = std::fs::remove_file(&legacy);
+        }
     }
     Ok(())
 }
@@ -278,8 +289,8 @@ mod tests {
         install_theme_backgrounds(&theme).unwrap();
         let images = root.path().join("theme-backgrounds");
         for &(id, embedded) in IMAGES {
-            let bytes = std::fs::read(images.join(format!("{id}.png"))).unwrap();
-            assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+            let bytes = std::fs::read(images.join(format!("{id}.jpg"))).unwrap();
+            assert_eq!(&bytes[..3], b"\xff\xd8\xff");
             assert_eq!(bytes.as_slice(), embedded);
             assert!(is_bundled_background(id));
         }
@@ -298,8 +309,8 @@ mod tests {
                 let kb_id = source[variant]["mobile"]["keyboard"]["backgroundImage"]
                     .as_str()
                     .unwrap();
-                assert!(images.join(format!("{panel_id}.png")).is_file());
-                assert!(images.join(format!("{kb_id}.png")).is_file());
+                assert!(images.join(format!("{panel_id}.jpg")).is_file());
+                assert!(images.join(format!("{kb_id}.jpg")).is_file());
                 assert!(preset_images.insert(panel_id.to_owned()));
                 assert!(preset_images.insert(kb_id.to_owned()));
             }
@@ -307,11 +318,14 @@ mod tests {
         assert_eq!(preset_images.len(), 12);
         let custom = images.join("custom-image.png");
         let old_installed = images.join("ink-mist.png");
+        let legacy_bundled = images.join("ridge-day.png");
         std::fs::write(&custom, b"personal").unwrap();
         std::fs::write(&old_installed, b"old-installed").unwrap();
-        std::fs::remove_file(images.join("ridge-day.png")).unwrap();
+        std::fs::write(&legacy_bundled, b"legacy-png").unwrap();
+        std::fs::remove_file(images.join("ridge-day.jpg")).unwrap();
         install_theme_backgrounds(&theme).unwrap();
-        assert!(images.join("ridge-day.png").is_file());
+        assert!(images.join("ridge-day.jpg").is_file());
+        assert!(!legacy_bundled.exists(), "upgrade must not leave legacy bundled PNG behind");
         assert_eq!(std::fs::read(custom).unwrap(), b"personal");
         assert_eq!(std::fs::read(old_installed).unwrap(), b"old-installed");
     }
