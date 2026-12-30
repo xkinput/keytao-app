@@ -44,6 +44,10 @@ pub fn start_app(core: &Core, root: &Path) -> Result<(), CoreError> {
     migrate_if_needed(core, root, &shared)?;
     crate::grammar_models::retry_pending_model_deletes(root);
     crate::wanxiang::reclaim_abandoned_work(root);
+    crate::wanxiang::prune_stale_download_leftovers(root);
+    keytao_core::isolated_deploy::prune_stale_deploy_artifacts(root);
+    keytao_core::prune_rime_logs_for_root(root);
+    crate::libjd::prune_legacy_engine_versions(&core.env().data_dir);
     if let Err(error) = crate::package_orphans::prune_orphan_runtime_builds(core, root) {
         tracing::warn!(%error, "Could not prune orphan runtime builds");
     }

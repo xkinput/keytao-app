@@ -1005,6 +1005,78 @@ fn reclaim_abandoned_work_locked(root: &Path) {
     }
 }
 
+/// Remove KeyTao-prefixed download/staging leftovers older than a day from
+/// `root`, `root/models`, and `root/cache` without following symlinks.
+pub(crate) fn prune_stale_download_leftovers(root: &Path) {
+    prune_stale_download_leftovers_at(
+        root,
+        std::time::SystemTime::now(),
+        Duration::from_secs(24 * 60 * 60),
+    );
+}
+
+pub(crate) fn prune_stale_download_leftovers_at(
+    root: &Path,
+    now: std::time::SystemTime,
+    max_age: Duration,
+) {
+    let dirs = [root.to_path_buf(), root.join("models"), root.join("cache")];
+    for dir in dirs {
+        if !fs::symlink_metadata(&dir)
+            .is_ok_and(|meta| meta.is_dir() && !crate::package_fs::is_link(&meta))
+        {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if crate::package_fs::is_link(&meta) {
+                continue;
+            }
+            let old_enough = meta
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= max_age);
+            if !old_enough {
+                continue;
+            }
+            let is_temp_file = meta.is_file()
+                && (name.starts_with(".keytao-wanxiang-grammar-")
+                    || name.starts_with(".keytao-wanxiang-gram-")
+                    || name.starts_with(".keytao-gram-")
+                    || name.starts_with(".keytao-download-"));
+            if is_temp_file {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            if meta.is_dir() && name.starts_with(".repair-") {
+                let lease_path = path.join("lease");
+                let unlocked = match fs::symlink_metadata(&lease_path) {
+                    Ok(m) if m.is_file() && !crate::package_fs::is_link(&m) => {
+                        fs::File::options()
+                            .write(true)
+                            .open(&lease_path)
+                            .is_ok_and(|f| keytao_core::lock_file(&f, false).is_ok())
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+                    _ => false,
+                };
+                if unlocked {
+                    let _ = crate::package_fs::remove_dir_all(&path);
+                }
+            }
+        }
+    }
+}
+
 /// Must survive until deployment succeeds. An unfinished receipt restores the
 /// old source files, including on async command cancellation/unwinding.
 pub struct InstallReceipt {

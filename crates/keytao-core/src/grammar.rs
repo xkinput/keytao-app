@@ -20,6 +20,48 @@ pub(crate) fn rime_log_dir(user_data_dir: &Path) -> PathBuf {
     user_data_dir.join("log")
 }
 
+const MAX_RIME_LOG_FILES: usize = 20;
+const MAX_RIME_LOG_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_RIME_LOG_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+
+pub fn prune_rime_logs_for_root(user_data_dir: &Path) {
+    prune_rime_logs(&rime_log_dir(user_data_dir));
+}
+
+fn shorten_log_file_in_place(path: &Path, keep_tail: u64) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    if len <= keep_tail {
+        return Some(len);
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .ok()?;
+    let start = len - keep_tail;
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut tail = Vec::with_capacity(keep_tail as usize);
+    file.read_to_end(&mut tail).ok()?;
+    // Start cleanly after the first newline when present so we don't split a UTF-8 line.
+    let offset = tail
+        .iter()
+        .position(|&b| b == b'\n')
+        .map(|pos| pos + 1)
+        .filter(|&pos| pos < tail.len())
+        .unwrap_or(0);
+    let kept = &tail[offset..];
+    file.seek(SeekFrom::Start(0)).ok()?;
+    file.write_all(kept).ok()?;
+    file.set_len(kept.len() as u64).ok()?;
+    let _ = file.flush();
+    Some(kept.len() as u64)
+}
+
 pub(crate) fn prune_rime_logs(log_dir: &Path) {
     let Ok(entries) = std::fs::read_dir(log_dir) else {
         return;
@@ -41,12 +83,34 @@ pub(crate) fn prune_rime_logs(log_dir: &Path) {
             {
                 return None;
             }
-            Some((entry.metadata().ok()?.modified().ok()?, entry.path()))
+            let meta = entry.metadata().ok()?;
+            Some((meta.modified().ok()?, meta.len(), entry.path()))
         })
         .collect();
-    logs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    for (_, path) in logs.into_iter().skip(20) {
-        let _ = std::fs::remove_file(path);
+    logs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
+    let mut kept = 0usize;
+    let mut total_bytes = 0u64;
+    for (index, (_, size, path)) in logs.into_iter().enumerate() {
+        if index == 0 {
+            // Never delete the newest log file; shorten it in place if it grew past the limit.
+            let final_size = if size > MAX_RIME_LOG_FILE_BYTES {
+                shorten_log_file_in_place(&path, MAX_RIME_LOG_FILE_BYTES / 2).unwrap_or(size)
+            } else {
+                size
+            };
+            kept = 1;
+            total_bytes = total_bytes.saturating_add(final_size);
+            continue;
+        }
+        let within_count = kept < MAX_RIME_LOG_FILES;
+        let within_file = size <= MAX_RIME_LOG_FILE_BYTES;
+        let within_total = total_bytes.saturating_add(size) <= MAX_RIME_LOG_TOTAL_BYTES;
+        if within_count && within_file && within_total {
+            kept += 1;
+            total_bytes = total_bytes.saturating_add(size);
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -509,6 +573,61 @@ mod tests {
         let (staging, prebuilt) = rime_build_dirs(root, root);
         assert_eq!(staging, Path::new("/tmp/keytao/build"));
         assert_eq!(prebuilt, Path::new("/tmp/keytao/prebuilt"));
+    }
+
+    #[test]
+    fn prune_rime_logs_shortens_oversized_newest_instead_of_deleting_and_caps_total() {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("keytao-rime-log-cap-{suffix}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let newest = dir.join("rime.keytao.20261230.newest.INFO.log");
+        let line = "log line entry 0123456789abcdef\n";
+        let mut big = Vec::with_capacity((MAX_RIME_LOG_FILE_BYTES as usize) + 64 * 1024);
+        while big.len() < (MAX_RIME_LOG_FILE_BYTES as usize) + 32 * 1024 {
+            big.extend_from_slice(line.as_bytes());
+        }
+        big.extend_from_slice(b"TAIL_MARKER_KEPT\n");
+        std::fs::write(&newest, &big).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&newest)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(100))
+            .unwrap();
+
+        // Add 6 older 3.5 MiB logs (21 MiB total) so total exceeds 16 MiB cap.
+        let chunk = vec![b'x'; 3_500_000];
+        let mut older = Vec::new();
+        for i in 0..6 {
+            let path = dir.join(format!("rime.keytao.20261230.old{i}.INFO.log"));
+            std::fs::write(&path, &chunk).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(10 + i as u64))
+                .unwrap();
+            older.push(path);
+        }
+
+        super::prune_rime_logs(&dir);
+
+        assert!(newest.is_file(), "newest log must never be deleted");
+        let newest_bytes = std::fs::read(&newest).unwrap();
+        assert!(
+            (newest_bytes.len() as u64) <= MAX_RIME_LOG_FILE_BYTES / 2,
+            "oversized newest log should be shortened in place, got {} bytes",
+            newest_bytes.len()
+        );
+        assert!(newest_bytes.ends_with(b"TAIL_MARKER_KEPT\n"));
+        // Newest (~2 MiB) + 4 older 3.5 MiB logs (~16 MiB) fit; oldest 2 must be deleted.
+        assert!(!older[0].exists());
+        assert!(!older[1].exists());
+        assert!(older[5].is_file());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
