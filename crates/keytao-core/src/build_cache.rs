@@ -1069,6 +1069,110 @@ fn evict_artifact_cache_lru(cache_root: &Path) {
     }
 }
 
+/// Return files inside `runtime/.artifact-cache/` that are exclusively hardlinked to
+/// `build_files` (no other package holds a link to the same inode), so `cache_sizes`
+/// reports reclaimable bytes accurately and `release_rime_build_cache` frees disk space.
+pub(crate) fn exclusive_artifact_cache_files(
+    control_root: &Path,
+    build_files: &[PathBuf],
+) -> Vec<PathBuf> {
+    #[cfg(not(unix))]
+    {
+        let _ = (control_root, build_files);
+        Vec::new()
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let cache_root = artifact_cache_root(control_root);
+        let Ok(entries) = fs::read_dir(&cache_root) else {
+            return Vec::new();
+        };
+        let mut build_inodes: std::collections::HashMap<(u64, u64), u64> =
+            std::collections::HashMap::new();
+        for file in build_files {
+            if let Ok(meta) = fs::symlink_metadata(file) {
+                if meta.is_file() {
+                    *build_inodes.entry((meta.dev(), meta.ino())).or_insert(0) += 1;
+                }
+            }
+        }
+        if build_inodes.is_empty() {
+            return Vec::new();
+        }
+        let mut exclusive = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_str().is_none_or(|s| s.starts_with('.')) {
+                continue;
+            }
+            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            let dir = entry.path();
+            let table = dir.join("table.bin");
+            let Ok(table_meta) = fs::symlink_metadata(&table) else {
+                continue;
+            };
+            if !table_meta.is_file() {
+                continue;
+            }
+            let table_links = build_inodes
+                .get(&(table_meta.dev(), table_meta.ino()))
+                .copied()
+                .unwrap_or(0);
+            if table_links == 0 || table_links + 1 != table_meta.nlink() {
+                continue;
+            }
+            let rev = dir.join("reverse.bin");
+            let rev_meta = fs::symlink_metadata(&rev).ok().filter(|m| m.is_file());
+            if let Some(rm) = &rev_meta {
+                let rev_links = build_inodes
+                    .get(&(rm.dev(), rm.ino()))
+                    .copied()
+                    .unwrap_or(0);
+                if rev_links == 0 || rev_links + 1 != rm.nlink() {
+                    continue;
+                }
+            }
+            exclusive.push(table);
+            if rev_meta.is_some() {
+                exclusive.push(rev);
+            }
+            let meta_path = dir.join("meta.json");
+            if fs::symlink_metadata(&meta_path).is_ok_and(|m| m.is_file()) {
+                exclusive.push(meta_path);
+            }
+        }
+        exclusive
+    }
+}
+
+/// Remove empty or incomplete entry directories under `runtime/.artifact-cache/`
+/// after `release_rime_build_cache` deletes their files.
+pub(crate) fn prune_empty_artifact_cache_entries(control_root: &Path) {
+    let cache_root = artifact_cache_root(control_root);
+    let Some(_lock) = lock_artifact_cache(&cache_root) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(&cache_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_str().is_none_or(|s| s.starts_with('.')) {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let dir = entry.path();
+        if !dir.join("table.bin").exists() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
 /// Optional `prebuilt/manifest.json` shipped by a CDN/local package alongside
 /// `prebuilt/*.table.bin` and `prebuilt/*.reverse.bin`.
 #[derive(Deserialize, Serialize)]

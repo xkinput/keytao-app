@@ -833,13 +833,17 @@ pub fn rime_build_cache_files(
                 });
                 let generated = compiled || matches!(name, RECEIPT | SCHEMA_RECEIPT | "default.yaml"
                     | crate::DEPLOYED_FILE | crate::DEPLOYING_FILE | crate::SKIPPED_SCHEMAS_FILE
-                    | ".keytao-deploy-failed");
+                    | ".keytao-deploy-failed" | crate::build_cache::ARTIFACT_INDEX_FILE);
                 if !generated || !entry.file_type()?.is_file() {
                     return Ok(None);
                 }
                 files.push(entry.path());
             }
         }
+        files.extend(crate::build_cache::exclusive_artifact_cache_files(
+            control_root,
+            &files,
+        ));
         files.sort_unstable_by_key(|path| {
             !matches!(path.file_name().and_then(|name| name.to_str()), Some(RECEIPT | crate::DEPLOYED_FILE))
         });
@@ -863,6 +867,7 @@ pub fn release_rime_build_cache(control_root: &Path, key: &str) -> Result<(), St
         }
         crate::remove_rime_build_artifact(&file)?;
     }
+    crate::build_cache::prune_empty_artifact_cache_entries(control_root);
     for directory in flat_builds {
         match fs::remove_dir(&directory) {
             Ok(()) => {}
