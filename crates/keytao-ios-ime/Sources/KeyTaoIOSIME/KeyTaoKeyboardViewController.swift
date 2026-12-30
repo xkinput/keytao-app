@@ -579,6 +579,10 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         applyKeyboardPresentationIfOrientationChanged(
             force: previousTraitCollection?.verticalSizeClass != traitCollection.verticalSizeClass
         )
+        if previousTraitCollection?.preferredContentSizeCategory != traitCollection.preferredContentSizeCategory,
+           wordCardModel.isOpen {
+            updateCloudBar()
+        }
     }
 
     public override func viewWillTransition(
@@ -1066,6 +1070,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     var wordCardWordForTesting: String { wordCardModel.word }
     var wordCardCodeForTesting: String { wordCardModel.code }
     var wordCardActiveFieldForTesting: KeyTaoWordCardField { wordCardModel.activeField }
+    var wordCardUpdateCountForTesting: Int { wordCardView.updateCountForTesting }
 
     func selectWordCardFieldForTesting(_ field: KeyTaoWordCardField) {
         selectWordCardField(field)
@@ -1549,10 +1554,16 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     /// punctuation, `ascii_composer` and `key_binder` rules still apply, and
     /// librime rejects whatever it does not want so the host path below runs.
     private static func digitTargetsUnlabeledAiEntry(_ text: String, state: KeyTaoImeState) -> Bool {
-        guard text.count == 1, let ascii = text.utf8.first, ascii >= 0x31, ascii <= 0x39 else {
+        guard let first = text.first, first.isASCII, let ascii = first.asciiValue,
+              ascii >= 0x30, ascii <= 0x39 else {
             return false
         }
-        let digitIndex = Int(ascii - 0x31)
+        let digitIndex: Int
+        if let keyPos = state.selectKeys.firstIndex(of: first) {
+            digitIndex = state.selectKeys.distance(from: state.selectKeys.startIndex, to: keyPos)
+        } else {
+            digitIndex = ascii == 0x30 ? 9 : Int(ascii - 0x31)
+        }
         if state.prediction {
             return digitIndex < state.candidates.count
         }
@@ -1569,7 +1580,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
         let fallbackText = fallbackValue ?? text
         if wordCardModel.isOpen && !wordCardModel.usesNormalScheme {
-            appendWordCardText(fallbackText)
+            appendWordCardText(text)
             return
         }
         if keyboardView?.isSearchEnglish == true {
@@ -1611,7 +1622,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
         let fallbackText = fallbackValue ?? sequence
         if wordCardModel.isOpen && !wordCardModel.usesNormalScheme {
-            appendWordCardText(fallbackText)
+            appendWordCardText(sequence)
             return
         }
         if keyboardView?.isSearchEnglish == true {
@@ -1627,10 +1638,13 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         if Self.digitTargetsUnlabeledAiEntry(sequence, state: currentState) {
             if currentState.prediction {
                 invalidatePredictionBeforeHostEdit()
-                commitDirect(fallbackText)
-                return
+                if sequence.count == 1 {
+                    commitDirect(fallbackText)
+                    return
+                }
+            } else {
+                invalidateCloudPredictionContext()
             }
-            invalidateCloudPredictionContext()
         }
 
         // The key falls back as a whole only while nothing has been sent yet:
@@ -3561,7 +3575,13 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         // Finger-locked suggestion whose live list refreshed or cleared mid-touch:
         // commit exactly what the finger touched.
         if let replace = candidate.replace, !replace.isEmpty {
-            var synthetic = engine.state().withoutTransientCommit()
+            invalidateCloudPredictionContext()
+            var synthetic = (engine.nativeReady ? engine.clearComposition() : engine.state()).withoutTransientCommit()
+            synthetic.prediction = false
+            synthetic.predictionLoading = false
+            synthetic.cloudStart = nil
+            synthetic.cloudFocused = false
+            synthetic.candidates = []
             synthetic.committed = candidate.text
             synthetic.deleteBefore = candidate.deleteChars ?? replace.unicodeScalars.count
             synthetic.replaceOriginal = replace
@@ -3620,7 +3640,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             wordCardView.update(
                 model: wordCardModel,
                 theme: currentTheme,
-                fontScale: keyboardView.currentConfig().candidateFontScale
+                fontScale: keyboardView.currentConfig().candidateFontScale,
+                traitCollection: traitCollection
             )
         }
         let canShowCloud = isCloudPredictionAllowedNow() && !keyboardView.hasVisibleClipboardSuggestions

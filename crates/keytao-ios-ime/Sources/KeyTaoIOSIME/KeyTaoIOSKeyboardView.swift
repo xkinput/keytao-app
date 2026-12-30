@@ -12118,7 +12118,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             case "rime":
                 openFunctionPanel(.rime)
                 delegate?.keyboardView(self, didTrigger: KeyTaoKeyCommand(type: KeyTaoCommandType.rimeMenu, value: nil, fallbackValue: nil))
-            case "ai":
+            case "ai", "addWord":
                 delegate?.keyboardView(self, didTrigger: command)
             case "clipboard":
                 openFunctionPanel(.clipboard)

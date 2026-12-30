@@ -19,6 +19,7 @@ final class KeyTaoIOSWordCardView: UIView {
     private var model = KeyTaoWordCardModel()
     private var theme: KeyTaoImeTheme = .fallback
     private var fontScale: CGFloat = 1.0
+    private(set) var updateCountForTesting: Int = 0
 
     private var stripBackgroundColor: UIColor = .clear
     private var cardBackgroundColor: UIColor = .white
@@ -63,7 +64,13 @@ final class KeyTaoIOSWordCardView: UIView {
 
     required init?(coder: NSCoder) { nil }
 
-    func update(model: KeyTaoWordCardModel, theme: KeyTaoImeTheme, fontScale: CGFloat = 1.0) {
+    func update(
+        model: KeyTaoWordCardModel,
+        theme: KeyTaoImeTheme,
+        fontScale: CGFloat = 1.0,
+        traitCollection: UITraitCollection? = nil
+    ) {
+        updateCountForTesting += 1
         self.model = model
         self.theme = theme
         self.fontScale = max(0.85, min(1.5, fontScale))
@@ -145,7 +152,11 @@ final class KeyTaoIOSWordCardView: UIView {
         cardBorderColor = fgRgba.uiColor.withAlphaComponent(isDark ? 0.18 : 0.14)
         cardCornerRadius = max(8, min(14, style.cornerRadius + 2))
 
-        let dynamicMultiplier = min(1.35, max(1.0, UIFontMetrics.default.scaledValue(for: 14) / 14.0))
+        let effectiveTraits = traitCollection ?? self.traitCollection
+        let dynamicMultiplier = min(
+            1.35,
+            max(1.0, UIFontMetrics.default.scaledValue(for: 14, compatibleWith: effectiveTraits) / 14.0)
+        )
         let effectiveScale = max(0.85, min(1.35, self.fontScale * dynamicMultiplier))
         let textFont = UIFont.keytaoThemeFont(
             family: theme.font.effectiveFamily,
