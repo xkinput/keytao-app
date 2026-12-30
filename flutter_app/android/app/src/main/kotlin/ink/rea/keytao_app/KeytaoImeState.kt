@@ -13,6 +13,16 @@ data class ClipboardEntry(
     val width: Int = 0,
     val height: Int = 0,
     val thumb: Bitmap? = null,
+    val timestamp: Long = 0L,
+)
+
+data class ClipboardSuggestionChip(
+    val id: String,
+    val key: String,
+    val text: String? = null,
+    val timestamp: Long,
+    val isMedia: Boolean = false,
+    val thumb: Bitmap? = null,
 )
 
 data class KeytaoCandidate(

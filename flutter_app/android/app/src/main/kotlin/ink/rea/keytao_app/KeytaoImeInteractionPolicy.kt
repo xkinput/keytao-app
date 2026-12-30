@@ -4,7 +4,10 @@ import android.view.MotionEvent
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.BreakIterator
+import java.util.Calendar
 import java.util.Locale
+import java.util.TimeZone
+import kotlin.math.abs
 
 internal fun candidateWordActions(hasTarget: Boolean, hasPackage: Boolean, canDelete: Boolean): List<String> =
     buildList {
@@ -435,6 +438,102 @@ internal fun shouldOfferClipboardSuggestion(
     }
     if (timestamp <= 0L) return lastOffered?.text != text
     return now - timestamp in 0L..windowMs
+}
+
+internal fun selectClipboardSuggestionOffers(
+    items: List<StoredClipboardItem>,
+    now: Long,
+    windowMs: Long,
+    consumedKeys: Set<Pair<String, Long>>,
+    maxCount: Int = 5,
+    mediaCommitAccepted: (String?) -> Boolean = { false },
+): List<StoredClipboardItem> {
+    if (maxCount <= 0 || windowMs <= 0L) return emptyList()
+    return items
+        .asSequence()
+        .filter { item ->
+            item.timestamp > 0L &&
+                (now - item.timestamp) in 0L..windowMs &&
+                (item.key to item.timestamp) !in consumedKeys &&
+                if (item.isMedia) {
+                    item.mime?.startsWith("image/") == true && mediaCommitAccepted(item.mime)
+                } else {
+                    !item.text.isNullOrBlank()
+                }
+        }
+        .sortedByDescending { it.timestamp }
+        .take(maxCount)
+        .toList()
+}
+
+internal fun formatClipboardRelativeTime(
+    timestampMs: Long,
+    nowMs: Long,
+    timeZone: TimeZone = TimeZone.getDefault(),
+): String {
+    if (timestampMs <= 0L) return ""
+    val diffMs = nowMs - timestampMs
+    if (diffMs < -5_000L) return ""
+    if (diffMs < 60_000L) return "刚刚"
+    if (diffMs < 3_600_000L) return "${diffMs / 60_000L} 分钟前"
+    val nowCal = Calendar.getInstance(timeZone).apply { timeInMillis = nowMs }
+    val tsCal = Calendar.getInstance(timeZone).apply { timeInMillis = timestampMs }
+    val nowYear = nowCal.get(Calendar.YEAR)
+    val tsYear = tsCal.get(Calendar.YEAR)
+    val nowDayOfYear = nowCal.get(Calendar.DAY_OF_YEAR)
+    val tsDayOfYear = tsCal.get(Calendar.DAY_OF_YEAR)
+    if (nowYear == tsYear && nowDayOfYear == tsDayOfYear) {
+        return "${(diffMs / 3_600_000L).coerceAtLeast(1L)} 小时前"
+    }
+    val yesterdayCal = Calendar.getInstance(timeZone).apply {
+        timeInMillis = nowMs
+        add(Calendar.DAY_OF_YEAR, -1)
+    }
+    if (yesterdayCal.get(Calendar.YEAR) == tsYear &&
+        yesterdayCal.get(Calendar.DAY_OF_YEAR) == tsDayOfYear
+    ) {
+        return "昨天"
+    }
+    val month = tsCal.get(Calendar.MONTH) + 1
+    val day = tsCal.get(Calendar.DAY_OF_MONTH)
+    return if (nowYear == tsYear) "${month}月${day}日" else "$tsYear/$month/$day"
+}
+
+/**
+ * Ensures a tap on the clipboard suggestion strip never hits a chip that has
+ * just slid under the finger due to expiry, live insertion, or removal.
+ */
+internal class ClipboardSuggestionTouchGuard(
+    private val shiftLockoutMs: Long = 240L,
+) {
+    private var pressedChipId: String? = null
+    private var pressedChipLeftPx: Float = 0f
+    private var lastShiftMs: Long = -10_000L
+
+    fun recordShift(nowMs: Long) {
+        lastShiftMs = nowMs
+        pressedChipId = null
+    }
+
+    fun invalidatePress() {
+        pressedChipId = null
+    }
+
+    fun beginPress(chipId: String, chipLeftPx: Float, nowMs: Long): Boolean {
+        if (nowMs - lastShiftMs in 0L until shiftLockoutMs) {
+            pressedChipId = null
+            return false
+        }
+        pressedChipId = chipId
+        pressedChipLeftPx = chipLeftPx
+        return true
+    }
+
+    fun canActivate(chipId: String, currentChipLeftPx: Float, positionTolerancePx: Float = 2f): Boolean {
+        val active = pressedChipId == chipId && abs(currentChipLeftPx - pressedChipLeftPx) <= positionTolerancePx
+        pressedChipId = null
+        return active
+    }
 }
 
 /**

@@ -270,6 +270,85 @@ class KeytaoImeInteractionPolicyTest {
     }
 
     @Test
+    fun `selectClipboardSuggestionOffers returns up to 5 recent unconsumed items newest first`() {
+        val now = 1_000_000L
+        val windowMs = 30_000L
+        val items = listOf(
+            StoredClipboardItem("old-pin", now - 60_000L, pinned = true, text = "old-pin"),
+            StoredClipboardItem("c1", now - 25_000L, text = "c1"),
+            StoredClipboardItem("c2", now - 20_000L, text = "c2"),
+            StoredClipboardItem("c3", now - 15_000L, text = "c3"),
+            StoredClipboardItem("c4", now - 10_000L, text = "c4"),
+            StoredClipboardItem("c5", now - 5_000L, text = "c5"),
+            StoredClipboardItem("c6", now - 1_000L, text = "c6"),
+            StoredClipboardItem("media:img", now - 2_000L, fileName = "a.png", mime = "image/png", size = 100),
+            StoredClipboardItem("media:pdf", now - 1_500L, fileName = "a.pdf", mime = "application/pdf", size = 100),
+        )
+
+        val textOnly = selectClipboardSuggestionOffers(
+            items = items,
+            now = now,
+            windowMs = windowMs,
+            consumedKeys = setOf("c5" to (now - 5_000L)),
+            maxCount = 5,
+            mediaCommitAccepted = { false },
+        )
+        assertEquals(listOf("c6", "c4", "c3", "c2", "c1"), textOnly.map { it.key })
+
+        val withImage = selectClipboardSuggestionOffers(
+            items = items,
+            now = now,
+            windowMs = windowMs,
+            consumedKeys = emptySet(),
+            maxCount = 5,
+            mediaCommitAccepted = { it == "image/png" },
+        )
+        assertEquals(listOf("c6", "media:img", "c5", "c4", "c3"), withImage.map { it.key })
+    }
+
+    @Test
+    fun `formatClipboardRelativeTime renders Chinese relative timestamps`() {
+        val tz = java.util.TimeZone.getTimeZone("Asia/Shanghai")
+        val nowCal = java.util.Calendar.getInstance(tz).apply {
+            set(2026, java.util.Calendar.DECEMBER, 30, 14, 30, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        val now = nowCal.timeInMillis
+
+        assertEquals("", formatClipboardRelativeTime(0L, now, tz))
+        assertEquals("刚刚", formatClipboardRelativeTime(now - 10_000L, now, tz))
+        assertEquals("1 分钟前", formatClipboardRelativeTime(now - 60_000L, now, tz))
+        assertEquals("2 分钟前", formatClipboardRelativeTime(now - 150_000L, now, tz))
+        assertEquals("3 小时前", formatClipboardRelativeTime(now - 3 * 3_600_000L, now, tz))
+        assertEquals("昨天", formatClipboardRelativeTime(now - 24 * 3_600_000L, now, tz))
+        assertEquals("12月20日", formatClipboardRelativeTime(now - 10L * 24 * 3_600_000L, now, tz))
+    }
+
+    @Test
+    fun `ClipboardSuggestionTouchGuard prevents tapping a chip that just moved under the finger`() {
+        val guard = ClipboardSuggestionTouchGuard(shiftLockoutMs = 240L)
+
+        // Normal stationary tap succeeds.
+        assertTrue(guard.beginPress("chip-a", 100f, nowMs = 1_000L))
+        assertTrue(guard.canActivate("chip-a", 100f))
+
+        // Chip shifted between down and up: tap is rejected.
+        assertTrue(guard.beginPress("chip-b", 120f, nowMs = 1_500L))
+        assertFalse(guard.canActivate("chip-b", 40f))
+
+        // Different chip slid into the spot: tap is rejected.
+        assertTrue(guard.beginPress("chip-b", 120f, nowMs = 2_000L))
+        assertFalse(guard.canActivate("chip-c", 120f))
+
+        // Immediately after a removal shift, rapid tap during lockout is rejected; after lockout succeeds.
+        guard.recordShift(nowMs = 3_000L)
+        assertFalse(guard.beginPress("chip-c", 120f, nowMs = 3_100L))
+        assertFalse(guard.canActivate("chip-c", 120f))
+        assertTrue(guard.beginPress("chip-c", 120f, nowMs = 3_250L))
+        assertTrue(guard.canActivate("chip-c", 120f))
+    }
+
+    @Test
     fun `standard backspace cadence matches the mobile UX contract`() {
         val profile = KeytaoImeInteractionTuning.backspaceProfile(DeleteSpeed.STANDARD)
         val policy = BackspaceRepeatPolicy(profile)

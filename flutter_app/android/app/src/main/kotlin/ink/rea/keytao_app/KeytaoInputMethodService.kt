@@ -130,6 +130,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private var clipboardSuppression: ClipboardSnapshot? = null
     private var lastOfferedClip: ClipboardSuggestionOffer? = null
     private var lastCapturedTextOffer: ClipboardSuggestionOffer? = null
+    private val consumedClipboardOffers = LinkedHashSet<Pair<String, Long>>()
     private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
         if (serviceDestroyed || !clipboardConfigLoaded) return@OnPrimaryClipChangedListener
         if (!canReadClipboardForRecording(ClipboardCaptureSource.CLIP_CHANGED)) {
@@ -2270,6 +2271,14 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         )
     }
 
+    override fun onConsumeClipboardSuggestion(key: String, timestamp: Long) {
+        recordConsumedClipboardOffer(key, timestamp)
+    }
+
+    override fun onDismissClipboardSuggestions(offers: List<Pair<String, Long>>) {
+        offers.forEach { (key, timestamp) -> recordConsumedClipboardOffer(key, timestamp) }
+    }
+
     override fun onSettingPreview(key: String, value: String) {
         val next = applySettingToConfig(baseKeyboardConfig ?: loadPresentationConfig(), key, value)
             ?: return
@@ -3425,6 +3434,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 keyboardView?.clearRecentClipboardSuggestion()
                 commitDirect(it)
             }
+            "pasteSuggestionText" -> value?.takeIf { it.isNotEmpty() }?.let {
+                commitDirect(it)
+            }
         }
     }
 
@@ -3996,11 +4008,10 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             if (clipboardHistoryLoaded && historyMutated) {
                 keyboardView?.refreshClipboardItems(clipboardEntries())
             }
-            if (anyMediaInClip && recordedTexts.isEmpty()) {
+            if (suggestIfVisible) {
+                offerCurrentClipboardSuggestionOnShow()
+            } else if (anyMediaInClip && recordedTexts.isEmpty() && !editorAcceptsAnyClipboardImage()) {
                 keyboardView?.clearRecentClipboardSuggestion()
-            } else if (suggestIfVisible && recordedTexts.isNotEmpty() && !anyMediaInClip) {
-                val newest = recordedTexts.first()
-                offerClipboardSuggestion(newest)
             }
         }
     }
@@ -4011,10 +4022,11 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (!clipboardHistoryVisible) return emptyList()
         return clipboardHistory.items.mapNotNull { stored ->
             if (baseKeyboardConfig?.clipboardHistoryEnabled == false && !stored.pinned) return@mapNotNull null
-            stored.text?.let { return@mapNotNull ClipboardEntry(key = stored.key, text = it) }
+            stored.text?.let { return@mapNotNull ClipboardEntry(key = stored.key, text = it, timestamp = stored.timestamp) }
             val media = clipboardMedia.firstOrNull { "media:${it.id}" == stored.key } ?: return@mapNotNull null
             ClipboardEntry(stored.key, mime = media.mime, name = media.name,
-                size = media.size, width = media.width, height = media.height, thumb = media.thumb)
+                size = media.size, width = media.width, height = media.height, thumb = media.thumb,
+                timestamp = stored.timestamp)
         }
     }
 
@@ -4105,7 +4117,12 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                             enforceClipboardMediaTotalBytes()
                             lastClipboardMediaFingerprint = fingerprint
                             persistClipboardHistory()
-                            if (inputViewShown) keyboardView?.refreshClipboardItems(clipboardEntries())
+                            if (inputViewShown) {
+                                keyboardView?.refreshClipboardItems(clipboardEntries())
+                                if (currentEditorAcceptsMime(media.mime)) {
+                                    offerCurrentClipboardSuggestionOnShow()
+                                }
+                            }
                         }
                     }
                     logClipboardMedia()
@@ -4370,15 +4387,80 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         persistClipboardHistory()
     }
 
+    private fun recordConsumedClipboardOffer(key: String, timestamp: Long) {
+        consumedClipboardOffers.add(key to timestamp)
+        while (consumedClipboardOffers.size > 64) {
+            consumedClipboardOffers.iterator().apply {
+                if (hasNext()) {
+                    next()
+                    remove()
+                }
+            }
+        }
+    }
+
+    private fun currentEditorAcceptsMime(mime: String?): Boolean {
+        if (mime.isNullOrBlank() || Build.VERSION.SDK_INT < Build.VERSION_CODES.N_MR1) return false
+        val editor = currentInputEditorInfo ?: return false
+        if (currentInputConnection == null) return false
+        return mimeAccepted(mime, EditorInfoCompat.getContentMimeTypes(editor))
+    }
+
+    private fun editorAcceptsAnyClipboardImage(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N_MR1) return false
+        val editor = currentInputEditorInfo ?: return false
+        if (currentInputConnection == null) return false
+        return EditorInfoCompat.getContentMimeTypes(editor).any { it == "*/*" || it.startsWith("image/") }
+    }
+
     private fun offerCurrentClipboardSuggestionOnShow() {
         if (!inputViewShown || serviceDestroyed || !clipboardHistoryLoaded || !clipboardSuggestionAllowed) return
-        val snapshot = currentUnsuppressedClipboardSnapshot() ?: return
-        val effective = if (snapshot.timestamp <= 0L && lastCapturedTextOffer?.text == snapshot.text) {
-            snapshot.copy(timestamp = lastCapturedTextOffer!!.timestamp)
-        } else {
-            snapshot
+        val now = System.currentTimeMillis()
+        val timeoutMs = (baseKeyboardConfig?.clipboardSuggestionTimeoutSec ?: 30).coerceIn(5, 120) * 1_000L
+        val selected = selectClipboardSuggestionOffers(
+            items = clipboardHistory.items,
+            now = now,
+            windowMs = timeoutMs,
+            consumedKeys = consumedClipboardOffers,
+            maxCount = 5,
+            mediaCommitAccepted = ::currentEditorAcceptsMime,
+        )
+        if (selected.isEmpty()) {
+            val snapshot = currentUnsuppressedClipboardSnapshot() ?: return
+            val effective = if (snapshot.timestamp <= 0L && lastCapturedTextOffer?.text == snapshot.text) {
+                snapshot.copy(timestamp = lastCapturedTextOffer!!.timestamp)
+            } else {
+                snapshot
+            }
+            offerClipboardSuggestion(effective)
+            return
         }
-        offerClipboardSuggestion(effective)
+        val chips = selected.mapNotNull { item ->
+            if (item.isMedia) {
+                val media = clipboardMedia.firstOrNull { "media:${it.id}" == item.key } ?: return@mapNotNull null
+                ClipboardSuggestionChip(
+                    id = "${item.key}@${item.timestamp}",
+                    key = item.key,
+                    text = null,
+                    timestamp = item.timestamp,
+                    isMedia = true,
+                    thumb = media.thumb,
+                )
+            } else {
+                val text = item.text ?: return@mapNotNull null
+                ClipboardSuggestionChip(
+                    id = "${item.key}@${item.timestamp}",
+                    key = item.key,
+                    text = text,
+                    timestamp = item.timestamp,
+                    isMedia = false,
+                )
+            }
+        }
+        if (chips.isEmpty()) return
+        val newest = chips.first()
+        newest.text?.let { lastOfferedClip = ClipboardSuggestionOffer(it, newest.timestamp) }
+        keyboardView?.showRecentClipboardSuggestions(chips, timeoutMs)
     }
 
     private fun offerClipboardSuggestion(snapshot: ClipboardSnapshot) {
@@ -4396,8 +4478,14 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             return
         }
         lastOfferedClip = ClipboardSuggestionOffer(snapshot.text, snapshot.timestamp)
-        val remainingMs = if (snapshot.timestamp > 0L) timeoutMs - (now - snapshot.timestamp) else timeoutMs
-        keyboardView?.showRecentClipboardSuggestion(snapshot.text, remainingMs)
+        val effectiveTs = if (snapshot.timestamp > 0L) snapshot.timestamp else now
+        val chip = ClipboardSuggestionChip(
+            id = "${snapshot.text}@$effectiveTs",
+            key = snapshot.text,
+            text = snapshot.text,
+            timestamp = effectiveTs,
+        )
+        keyboardView?.showRecentClipboardSuggestions(listOf(chip), timeoutMs)
     }
 
     private fun currentUnsuppressedClipboardSnapshot(): ClipboardSnapshot? {
