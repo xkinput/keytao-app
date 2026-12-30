@@ -103,9 +103,16 @@ fn measure_ios_4000_store_heap_below_1_5_mb_and_20000_latency_below_0_1_ms() {
         heap_4k < 1_500_000,
         "4,000-pair iPhone store heap {heap_4k} bytes must stay below 1.5 MB"
     );
+    // Small 8: `estimated_heap_bytes()` should track actual live heap closely (within 25%).
+    let ratio = est_4k as f64 / heap_4k.max(1) as f64;
+    assert!(
+        (0.75..=1.25).contains(&ratio),
+        "estimated_heap_bytes ({est_4k}) drifted too far from live_heap_bytes ({heap_4k}), ratio={ratio:.2}"
+    );
     drop(store_4k);
 
-    // 2. Measure full 20,000-pair desktop/Android store heap, lookup latency, and learn latency.
+    // 2. Measure full 20,000-pair desktop/Android store heap, lookup latency (avg & max),
+    //    hot 1k-follower lookup, and learn latency (avg & max) at the limit edge.
     let before_20k = LIVE_BYTES.load(Ordering::SeqCst);
     let mut store_20k = populate_store(20_000, now);
     let after_20k = LIVE_BYTES.load(Ordering::SeqCst);
@@ -134,44 +141,79 @@ fn measure_ios_4000_store_heap_below_1_5_mb_and_20000_latency_below_0_1_ms() {
         .collect();
 
     let lookup_iters = 2_000usize;
-    let t_lookup = Instant::now();
+    let mut lookup_samples_us = Vec::with_capacity(lookup_iters);
     let mut found_total = 0usize;
     for i in 0..lookup_iters {
+        let t0 = Instant::now();
         let res = store_20k.suggest(&contexts[i % contexts.len()], now);
+        lookup_samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
         found_total += res.len();
     }
-    let lookup_avg_ms = t_lookup.elapsed().as_secs_f64() * 1000.0 / lookup_iters as f64;
     assert!(found_total > 0);
+    lookup_samples_us.sort_by(f64::total_cmp);
+    let lookup_avg_us: f64 = lookup_samples_us.iter().sum::<f64>() / lookup_iters as f64;
+    let lookup_p99_us = lookup_samples_us[(lookup_iters * 99) / 100];
+    let lookup_max_us = *lookup_samples_us.last().unwrap();
 
-    // Measure learning latency at full 20,000 capacity (triggers eviction on every new pair).
+    // Hot key with 1,000 followers.
+    let mut hot_store = populate_store(19_000, now);
+    for i in 0..1_000usize {
+        hot_store.learn_pair(None, "热词", &cjk_word('热', i), now - (i as u64 % 30) * 86_400);
+    }
+    let hot_ctx = LookupContext {
+        prev_commit: None,
+        last_commit: "热词".into(),
+        recent_text: "热词".into(),
+    };
+    let t_hot = Instant::now();
+    let hot_res = hot_store.suggest(&hot_ctx, now);
+    let hot_1k_us = t_hot.elapsed().as_secs_f64() * 1_000_000.0;
+    assert_eq!(hot_res.len(), 5);
+    drop(hot_store);
+
+    // Measure learning latency at full 20,000 capacity (every insert forces O(log N) eviction).
     let learn_iters = 500usize;
-    let t_learn = Instant::now();
+    let mut learn_samples_us = Vec::with_capacity(learn_iters);
     for i in 0..learn_iters {
         let a = cjk_word('新', i);
         let b = cjk_word('续', i % 50);
+        let t0 = Instant::now();
         store_20k.learn_pair(None, &a, &b, now + 100 + i as u64);
+        learn_samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
     }
-    let learn_avg_ms = t_learn.elapsed().as_secs_f64() * 1000.0 / learn_iters as f64;
     assert_eq!(store_20k.pair_count(), 20_000);
+    learn_samples_us.sort_by(f64::total_cmp);
+    let learn_avg_us: f64 = learn_samples_us.iter().sum::<f64>() / learn_iters as f64;
+    let learn_p99_us = learn_samples_us[(learn_iters * 99) / 100];
+    let learn_max_us = *learn_samples_us.last().unwrap();
 
     println!(
-        "PERF_20K  | pairs={} | live_heap_bytes={} ({:.2} MB) | lookup_avg_ms={:.5} ms | learn_avg_ms={:.5} ms | release={}",
+        "PERF_20K  | pairs={} | live_heap_bytes={} ({:.2} MB) | lookup_avg={:.2}us p99={:.2}us max={:.2}us | hot_1k={:.2}us | learn_avg={:.2}us p99={:.2}us max={:.2}us | release={}",
         store_20k.pair_count(),
         heap_20k,
         heap_20k as f64 / (1024.0 * 1024.0),
-        lookup_avg_ms,
-        learn_avg_ms,
+        lookup_avg_us,
+        lookup_p99_us,
+        lookup_max_us,
+        hot_1k_us,
+        learn_avg_us,
+        learn_p99_us,
+        learn_max_us,
         !cfg!(debug_assertions),
     );
 
     if !cfg!(debug_assertions) {
         assert!(
-            lookup_avg_ms < 0.1,
-            "release lookup avg {lookup_avg_ms:.5} ms must be < 0.1 ms"
+            lookup_max_us < 100.0,
+            "release lookup max {lookup_max_us:.2} us must be < 100 us (0.1 ms)"
         );
         assert!(
-            learn_avg_ms < 0.1,
-            "release learn avg {learn_avg_ms:.5} ms must be < 0.1 ms"
+            hot_1k_us < 100.0,
+            "release hot 1k lookup {hot_1k_us:.2} us must be < 100 us (0.1 ms)"
+        );
+        assert!(
+            learn_max_us < 100.0,
+            "release learn max {learn_max_us:.2} us must be < 100 us (0.1 ms)"
         );
     }
 }
