@@ -60,7 +60,7 @@ bool FlutterWindow::OnCreate() {
           }
           const int64_t modifiers = mod_it->second.LongValue();
           const int64_t vk = vk_it->second.LongValue();
-          if (modifiers <= 0 || vk <= 0) {
+          if (modifiers < 0 || vk <= 0) {
             result->Success(flutter::EncodableValue(false));
             return;
           }

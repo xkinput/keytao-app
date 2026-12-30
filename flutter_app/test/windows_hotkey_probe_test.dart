@@ -12,6 +12,7 @@ import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'controller_parity_test.dart' show FakeAndroid, FakeCore, deployedLocal;
+import 'screenshots/shots.dart' show loadShotFonts;
 import 'view_fixture.dart' show linuxStatus, windowsStatus;
 
 (AppController, FakeCore) _makeController(BridgePlatform platform) {
@@ -106,8 +107,9 @@ void main() {
     final takenSpecs = <String>{'Control+Alt+a', 'Control+Alt+r'};
 
     await tester.pumpWidget(
-      App(
-        theme: appTheme(Brightness.light),
+      KeyTaoTheme(
+        platform: BridgePlatform.windows,
+        scheme: UiColorSchemeDto.light,
         home: Scaffold(
           body: SingleChildScrollView(
             padding: const EdgeInsets.all(24),
@@ -145,26 +147,30 @@ void main() {
     // Optional screenshot export when KEYTAO_WINDOWS_VOICE_SHOTS is set.
     final shotsDir = Platform.environment['KEYTAO_WINDOWS_VOICE_SHOTS'];
     if (shotsDir != null && shotsDir.isNotEmpty) {
-      Directory(shotsDir).createSync(recursive: true);
-      for (final (name, brightness) in [
-        ('settings-row-light.png', Brightness.light),
-        ('settings-row-dark.png', Brightness.dark),
+      await tester.runAsync(() async {
+        await loadShotFonts();
+        Directory(shotsDir).createSync(recursive: true);
+      });
+      tester.view.physicalSize = const Size(760 * 2, 920 * 2);
+      tester.view.devicePixelRatio = 2.0;
+      for (final (name, scheme) in [
+        ('settings-row-light.png', UiColorSchemeDto.light),
+        ('settings-row-dark.png', UiColorSchemeDto.dark),
       ]) {
         final boundaryKey = GlobalKey();
         await tester.pumpWidget(
-          App(
-            theme: appTheme(brightness),
-            home: Scaffold(
-              body: RepaintBoundary(
-                key: boundaryKey,
-                child: Padding(
-                  padding: const EdgeInsets.all(20),
-                  child: SingleChildScrollView(
-                    child: DesktopSettings(
-                      controller: c,
-                      probeWindowsHotkey: (spec) async =>
-                          spec == 'Control+Alt+a' || spec == 'Control+Shift+v',
-                    ),
+          RepaintBoundary(
+            key: boundaryKey,
+            child: KeyTaoTheme(
+              platform: BridgePlatform.windows,
+              scheme: scheme,
+              home: Scaffold(
+                body: SingleChildScrollView(
+                  padding: const EdgeInsets.all(24),
+                  child: DesktopSettings(
+                    controller: c,
+                    probeWindowsHotkey: (spec) async =>
+                        spec == 'Control+Alt+a' || spec == 'Control+Shift+v',
                   ),
                 ),
               ),
@@ -174,26 +180,33 @@ void main() {
         await tester.pumpAndSettle();
         final boundary =
             boundaryKey.currentContext!.findRenderObject()! as RenderRepaintBoundary;
-        final image = await boundary.toImage(pixelRatio: 2.0);
-        final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+        final bytes = await tester.runAsync(() async {
+          final image = await boundary.toImage(pixelRatio: 2.0);
+          try {
+            return await image.toByteData(format: ui.ImageByteFormat.png);
+          } finally {
+            image.dispose();
+          }
+        });
         File('$shotsDir/$name').writeAsBytesSync(bytes!.buffer.asUint8List());
       }
     }
   });
 
-  testWidgets('macOS and Linux settings never probe or show Windows hotkey warning', (
-    tester,
-  ) async {
-    tester.view.physicalSize = const Size(1280, 1200);
-    tester.view.devicePixelRatio = 1.0;
-    addTearDown(tester.view.reset);
+  for (final platform in [BridgePlatform.macOs, BridgePlatform.linux]) {
+    testWidgets('${platform.name} settings never probe or show Windows hotkey warning', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1280, 1200);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
 
-    for (final platform in [BridgePlatform.macOs, BridgePlatform.linux]) {
       final (c, _) = _makeController(platform);
       var probeCalls = 0;
       await tester.pumpWidget(
-        App(
-          theme: appTheme(Brightness.light),
+        KeyTaoTheme(
+          platform: platform,
+          scheme: UiColorSchemeDto.light,
           home: Scaffold(
             body: SingleChildScrollView(
               child: DesktopSettings(
@@ -208,8 +221,8 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(probeCalls, 0, reason: '$platform must not probe Windows hotkeys');
+      expect(probeCalls, 0, reason: '${platform.name} must not probe Windows hotkeys');
       expect(find.text(windowsHotkeyTakenNote), findsNothing);
-    }
-  });
+    });
+  }
 }

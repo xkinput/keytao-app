@@ -8,6 +8,7 @@ import '../features/search/search_reveal.dart' show SearchMark;
 import '../theme/palette.dart';
 import '../theme/tokens.dart';
 import 'controls.dart';
+import 'status.dart';
 import 'surface.dart';
 
 /// A titled card with [SettingTile]s, parted by inset lines.
