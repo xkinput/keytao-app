@@ -27,6 +27,7 @@ protocol KeyTaoIOSKeyboardViewDelegate: AnyObject {
     func keyboardViewCanRedo(_ view: KeyTaoIOSKeyboardView) -> Bool
     func keyboardViewNeedsFullAccessForHaptics(_ view: KeyTaoIOSKeyboardView)
     func keyboardViewDidDismissClipboardSuggestion(_ view: KeyTaoIOSKeyboardView)
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, didConsumeClipboardSuggestions items: [KeyTaoClipboardSuggestionItem])
     func keyboardViewDidUserInteract(_ view: KeyTaoIOSKeyboardView)
     func keyboardViewDidRequestVoiceInput(_ view: KeyTaoIOSKeyboardView) -> Bool
     func keyboardViewDidRequestVoiceFinish(_ view: KeyTaoIOSKeyboardView)
@@ -35,6 +36,7 @@ protocol KeyTaoIOSKeyboardViewDelegate: AnyObject {
 }
 
 extension KeyTaoIOSKeyboardViewDelegate {
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, didConsumeClipboardSuggestions items: [KeyTaoClipboardSuggestionItem]) {}
     func keyboardViewDidUserInteract(_ view: KeyTaoIOSKeyboardView) {}
     func keyboardViewDidRequestVoiceInput(_ view: KeyTaoIOSKeyboardView) -> Bool { false }
     func keyboardViewDidRequestVoiceFinish(_ view: KeyTaoIOSKeyboardView) {}
@@ -258,6 +260,7 @@ private enum KeyTaoToolbarIcon {
     case emoji
     case layout
     case back
+    case close
     case previousPage
     case nextPage
     case edit
@@ -660,6 +663,8 @@ final class KeyTaoIOSKeyboardView: UIView {
         var action: ToolbarAction
         var rect: CGRect
         var drawingRect: CGRect? = nil
+        var suggestionItem: KeyTaoClipboardSuggestionItem? = nil
+        var fixedButton: Bool = false
     }
 
     private struct KeyPressAnimationState {
@@ -864,9 +869,13 @@ final class KeyTaoIOSKeyboardView: UIView {
     private var clipboardItems: [ClipboardEntry] = []
     private var clipboardClearConfirmationPending = false
     private var clipboardFullAccess = false
-    private var clipboardSuggestion: String?
-    private var clipboardSuggestionCopiedAt: TimeInterval = 0
-    private var consumedClipboardSuggestionCopiedAt: TimeInterval?
+    private var clipboardSuggestionItems: [KeyTaoClipboardSuggestionItem] = []
+    private var clipboardSuggestionScrollX: CGFloat = 0
+    private var clipboardSuggestionContentWidth: CGFloat = 0
+    private var clipboardSuggestionViewport: CGRect = .zero
+    private var clipboardSuggestionTouchStartScrollX: CGFloat = 0
+    private var clipboardSuggestionTouchGuard = KeyTaoClipboardSuggestionTouchGuard()
+    private var clipboardSuggestionPrunePending = false
     private var clipboardSuggestionExpiryWorkItem: DispatchWorkItem?
     private var expandedCandidateItemsCacheSignature = ""
     private var expandedCandidateItemsCache: [CandidateDrawItem] = []
@@ -1882,6 +1891,22 @@ final class KeyTaoIOSKeyboardView: UIView {
         invalidateLayoutAndDisplay()
     }
 
+    var isClipboardPanelOpen: Bool {
+        candidatePanelExpanded && functionPanelMode == .clipboard
+    }
+
+    func refreshClipboardItems(_ items: [ClipboardEntry]) {
+        guard isClipboardPanelOpen else { return }
+        clipboardItems = items
+        clipboardItemsLoading = false
+        if items.isEmpty {
+            clipboardClearConfirmationPending = false
+        }
+        expandedCandidateItemsCacheSignature = ""
+        expandedCandidateItemsCache = []
+        invalidateLayoutAndDisplay()
+    }
+
     func clearClipboardItems() {
         if functionPanelMode == .clipboard {
             cancelExpandedCandidateRequest()
@@ -1903,61 +1928,145 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     func update(clipboardSuggestion: String?, copiedAt: TimeInterval) {
-        if let suggestion = clipboardSuggestion, !suggestion.isEmpty, copiedAt != consumedClipboardSuggestionCopiedAt {
-            guard self.clipboardSuggestion != suggestion || clipboardSuggestionCopiedAt != copiedAt else { return }
-            self.clipboardSuggestion = suggestion
-            clipboardSuggestionCopiedAt = copiedAt
-            scheduleClipboardSuggestionExpiry()
-            invalidateLayoutAndDisplay()
+        if let suggestion = clipboardSuggestion, !suggestion.isEmpty {
+            update(clipboardSuggestions: [KeyTaoClipboardSuggestionItem(key: suggestion, text: suggestion, copiedAt: copiedAt)])
         } else {
             clearClipboardSuggestion(consume: false)
         }
     }
 
+    func update(clipboardSuggestions items: [KeyTaoClipboardSuggestionItem]) {
+        let now = Date().timeIntervalSince1970
+        let window = TimeInterval(max(5, min(120, config.clipboardSuggestionTimeoutSec)))
+        let valid = Array(items.filter { item in
+            let elapsed = now - item.copiedAt
+            return !item.preview.isEmpty && elapsed >= 0 && elapsed < window
+        }.prefix(5))
+        guard !valid.isEmpty else {
+            clearClipboardSuggestion(consume: false)
+            return
+        }
+        let changed = valid.map(\.id) != clipboardSuggestionItems.map(\.id)
+        if !changed {
+            clipboardSuggestionItems = valid
+            if clipboardSuggestionExpiryWorkItem == nil {
+                scheduleClipboardSuggestionExpiry()
+            }
+            return
+        }
+        if !clipboardSuggestionItems.isEmpty {
+            clipboardSuggestionTouchGuard.recordShift(now: ProcessInfo.processInfo.systemUptime)
+        } else {
+            clipboardSuggestionTouchGuard.invalidatePress()
+        }
+        if pressedToolbar?.suggestionItem != nil {
+            pressedToolbar = nil
+        }
+        clipboardSuggestionItems = valid
+        clipboardSuggestionScrollX = 0
+        scheduleClipboardSuggestionExpiry()
+        invalidateLayoutAndDisplay()
+    }
+
     func clearClipboardSuggestion(consume: Bool = true) {
         clipboardSuggestionExpiryWorkItem?.cancel()
         clipboardSuggestionExpiryWorkItem = nil
-        if consume, clipboardSuggestionCopiedAt > 0 {
-            consumedClipboardSuggestionCopiedAt = clipboardSuggestionCopiedAt
+        clipboardSuggestionPrunePending = false
+        let previous = clipboardSuggestionItems
+        guard !previous.isEmpty else { return }
+        clipboardSuggestionItems = []
+        clipboardSuggestionScrollX = 0
+        clipboardSuggestionContentWidth = 0
+        clipboardSuggestionTouchGuard.recordShift(now: ProcessInfo.processInfo.systemUptime)
+        if pressedToolbar?.suggestionItem != nil {
+            pressedToolbar = nil
         }
-        let hadSuggestion = clipboardSuggestion != nil
-        clipboardSuggestion = nil
-        clipboardSuggestionCopiedAt = 0
-        if hadSuggestion {
-            if consume {
-                delegate?.keyboardViewDidDismissClipboardSuggestion(self)
+        if consume {
+            delegate?.keyboardView(self, didConsumeClipboardSuggestions: previous)
+            delegate?.keyboardViewDidDismissClipboardSuggestion(self)
+        }
+        invalidateLayoutAndDisplay()
+    }
+
+    private func removeClipboardSuggestionItem(_ item: KeyTaoClipboardSuggestionItem) {
+        let next = clipboardSuggestionItems.filter { $0.id != item.id }
+        clipboardSuggestionTouchGuard.recordShift(now: ProcessInfo.processInfo.systemUptime)
+        if next.isEmpty {
+            clipboardSuggestionItems = []
+            clipboardSuggestionScrollX = 0
+            clipboardSuggestionContentWidth = 0
+            clipboardSuggestionExpiryWorkItem?.cancel()
+            clipboardSuggestionExpiryWorkItem = nil
+        } else {
+            clipboardSuggestionItems = next
+            scheduleClipboardSuggestionExpiry()
+        }
+        invalidateLayoutAndDisplay()
+    }
+
+    private func pruneExpiredClipboardSuggestions() {
+        if toolbarTouchActive && candidateBarContent() == .clipboardSuggestion {
+            clipboardSuggestionPrunePending = true
+            return
+        }
+        clipboardSuggestionPrunePending = false
+        guard !clipboardSuggestionItems.isEmpty else { return }
+        let now = Date().timeIntervalSince1970
+        let window = TimeInterval(max(5, min(120, config.clipboardSuggestionTimeoutSec)))
+        let remaining = clipboardSuggestionItems.filter {
+            let elapsed = now - $0.copiedAt
+            return elapsed >= 0 && elapsed < window
+        }
+        if remaining.count != clipboardSuggestionItems.count {
+            clipboardSuggestionTouchGuard.recordShift(now: ProcessInfo.processInfo.systemUptime)
+            if pressedToolbar?.suggestionItem != nil {
+                pressedToolbar = nil
+            }
+            clipboardSuggestionItems = remaining
+            if remaining.isEmpty {
+                clipboardSuggestionScrollX = 0
+                clipboardSuggestionContentWidth = 0
             }
             invalidateLayoutAndDisplay()
         }
+        scheduleClipboardSuggestionExpiry()
     }
 
     private func scheduleClipboardSuggestionExpiry() {
         clipboardSuggestionExpiryWorkItem?.cancel()
         clipboardSuggestionExpiryWorkItem = nil
-        guard clipboardSuggestion != nil else { return }
-        let remaining = clipboardSuggestionCopiedAt + TimeInterval(max(5, min(120, config.clipboardSuggestionTimeoutSec)))
-            - Date().timeIntervalSince1970
-        guard remaining > 0 else {
-            clearClipboardSuggestion(consume: true)
+        guard !clipboardSuggestionItems.isEmpty else { return }
+        let now = Date().timeIntervalSince1970
+        let window = TimeInterval(max(5, min(120, config.clipboardSuggestionTimeoutSec)))
+        guard let nextRemaining = clipboardSuggestionItems.map({ $0.copiedAt + window - now }).min() else { return }
+        if nextRemaining <= 0 {
+            pruneExpiredClipboardSuggestions()
             return
         }
         let workItem = DispatchWorkItem { [weak self] in
-            self?.clearClipboardSuggestion(consume: true)
+            self?.pruneExpiredClipboardSuggestions()
         }
         clipboardSuggestionExpiryWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: workItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + nextRemaining, execute: workItem)
     }
 
-    private var visibleClipboardSuggestion: String? {
+    private var visibleClipboardSuggestions: [KeyTaoClipboardSuggestionItem] {
         let access = KeyTaoClipboardAccessPolicy(
             historyEnabled: config.clipboardHistoryEnabled,
             hideSensitive: config.clipboardHideSensitive,
             isSensitive: hostTraits.isSensitive
         )
-        guard access.canSuggest(enabled: config.clipboardSuggestionEnabled), clipboardFullAccess,
-              Date().timeIntervalSince1970 - clipboardSuggestionCopiedAt
-                < TimeInterval(max(5, min(120, config.clipboardSuggestionTimeoutSec))) else { return nil }
-        return clipboardSuggestion
+        guard access.canSuggest(enabled: config.clipboardSuggestionEnabled), clipboardFullAccess else { return [] }
+        let now = Date().timeIntervalSince1970
+        let window = TimeInterval(max(5, min(120, config.clipboardSuggestionTimeoutSec)))
+        return clipboardSuggestionItems.filter {
+            let elapsed = now - $0.copiedAt
+            return elapsed >= 0 && elapsed < window
+        }
+    }
+
+    private func maxClipboardSuggestionScroll() -> CGFloat {
+        max(0, clipboardSuggestionContentWidth - clipboardSuggestionViewport.width)
     }
 
     func warmUpKeySoundPlayer() {
@@ -2474,13 +2583,21 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     func toolbarGlassSpecs() -> [ToolbarGlassSpec] {
-        let isUnifiedSearchBar = candidateBarContent() == .unifiedSearch
+        let barContent = candidateBarContent()
+        let isUnifiedSearchBar = barContent == .unifiedSearch
         var result: [ToolbarGlassSpec] = []
         for chip in toolbarRects {
             if isUnifiedSearchBar && chip.action.icon == .back { continue }
+            var frame = (chip.drawingRect ?? chip.rect).intersection(chip.rect)
+            if chip.suggestionItem != nil {
+                guard let clipped = keyTaoClipRectToViewport(frame, viewport: clipboardSuggestionViewport) else {
+                    continue
+                }
+                frame = clipped
+            }
             result.append(ToolbarGlassSpec(
-                frame: (chip.drawingRect ?? chip.rect).intersection(chip.rect),
-                active: isAccentToolbar(chip.action),
+                frame: frame,
+                active: (chip.suggestionItem != nil || chip.fixedButton) ? false : isAccentToolbar(chip.action),
                 selected: chip.action.selected,
                 isSearchField: false
             ))
@@ -2518,6 +2635,20 @@ final class KeyTaoIOSKeyboardView: UIView {
             if offset != candidateScrollX {
                 candidateScrollX = offset
                 invalidateLayoutAndDisplay()
+                UIAccessibility.post(notification: .pageScrolled, argument: nil)
+                return true
+            }
+        }
+        if candidateBarContent() == .clipboardSuggestion, !clipboardSuggestionItems.isEmpty,
+           direction == .left || direction == .right {
+            let target = keyTaoNextClipboardSuggestionScrollOffset(
+                current: clipboardSuggestionScrollX,
+                maxScroll: maxClipboardSuggestionScroll(),
+                viewportWidth: clipboardSuggestionViewport.width,
+                minStep: 44,
+                forward: direction == .left
+            )
+            if scrollClipboardSuggestions(to: target) {
                 UIAccessibility.post(notification: .pageScrolled, argument: nil)
                 return true
             }
@@ -2906,6 +3037,9 @@ final class KeyTaoIOSKeyboardView: UIView {
             _ = finishSettingControl(at: .zero, cancelled: true)
             settleVerticalScrollAfterCancellation()
             clearCandidateOrPanelTouchState()
+            if clipboardSuggestionTouchGuard.onTouchCancelled(prunePending: clipboardSuggestionPrunePending) {
+                pruneExpiredClipboardSuggestions()
+            }
             return
         }
         if identifier == browseTabTouchIdentifier {
@@ -3010,6 +3144,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         toolbarTouchActive = false
         toolbarDragging = false
         toolbarLongPressConsumed = false
+        clipboardSuggestionTouchGuard.invalidatePress()
         searchClearPressed = false
         searchCandidateTouchActive = false
         searchCandidateDragging = false
@@ -3223,6 +3358,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         candidateTouchStartScrollX = candidateScrollX
         toolbarTouchStartScrollX = toolbarScrollX
+        clipboardSuggestionTouchStartScrollX = clipboardSuggestionScrollX
         expandedDragging = false
         candidateDragging = false
         toolbarDragging = false
@@ -3232,12 +3368,28 @@ final class KeyTaoIOSKeyboardView: UIView {
             && !state.candidatePanel.candidates.isEmpty
             && point.y < config.candidateBarHeightDp
             && candidateExpandRect?.contains(point) == true
-        pressedToolbar = point.y < config.candidateBarHeightDp ? toolbarRects.first {
-            $0.rect.contains(point)
-        } : nil
-        toolbarTouchActive = candidateBarContent() == .toolbar
-            && !toolbarRects.isEmpty
-            && toolbarViewportRect().contains(point)
+        let rawToolbar: ToolbarRect? = {
+            guard point.y < config.candidateBarHeightDp else { return nil }
+            if barContent == .clipboardSuggestion {
+                if let fixed = toolbarRects.first(where: { $0.fixedButton && $0.rect.contains(point) }) {
+                    return fixed
+                }
+                guard clipboardSuggestionViewport.contains(point) else { return nil }
+                return toolbarRects.first(where: { $0.suggestionItem != nil && $0.rect.contains(point) })
+            }
+            return toolbarRects.first { $0.rect.contains(point) }
+        }()
+        if let rawToolbar, let chip = rawToolbar.suggestionItem {
+            pressedToolbar = clipboardSuggestionTouchGuard.beginPress(
+                chipID: chip.id,
+                chipMinX: rawToolbar.rect.minX,
+                now: ProcessInfo.processInfo.systemUptime
+            ) ? rawToolbar : nil
+        } else {
+            pressedToolbar = rawToolbar
+        }
+        toolbarTouchActive = (barContent == .toolbar && !toolbarRects.isEmpty && toolbarViewportRect().contains(point))
+            || (barContent == .clipboardSuggestion && !toolbarRects.isEmpty && (pressedToolbar != nil || clipboardSuggestionViewport.contains(point)))
         pressedCandidate = nil
         toolbarLongPressConsumed = false
         if pressedToolbar?.action.longPressCommand != nil {
@@ -3354,10 +3506,18 @@ final class KeyTaoIOSKeyboardView: UIView {
                 pressedToolbar = nil
             }
             if toolbarDragging {
-                scrollToolbar(to: toolbarTouchStartScrollX - deltaX)
+                if candidateBarContent() == .clipboardSuggestion {
+                    clipboardSuggestionTouchGuard.invalidatePress()
+                    scrollClipboardSuggestions(to: clipboardSuggestionTouchStartScrollX - deltaX)
+                } else {
+                    scrollToolbar(to: toolbarTouchStartScrollX - deltaX)
+                }
             } else if let toolbar = pressedToolbar, !toolbar.rect.contains(point) {
                 toolbarLongPressWorkItem?.cancel()
                 toolbarLongPressWorkItem = nil
+                if toolbar.suggestionItem != nil {
+                    clipboardSuggestionTouchGuard.invalidatePress()
+                }
                 pressedToolbar = nil
             }
             setNeedsDisplay()
@@ -3500,9 +3660,21 @@ final class KeyTaoIOSKeyboardView: UIView {
         if toolbarTouchActive {
             let toolbar = pressedToolbar
             let canTap = !toolbarDragging && !toolbarLongPressConsumed
+            let allowSuggestionTap: Bool = {
+                guard let chip = toolbar?.suggestionItem else { return true }
+                guard let live = toolbarRects.first(where: { $0.suggestionItem?.id == chip.id }),
+                      live.rect.contains(point),
+                      clipboardSuggestionViewport.contains(point) else {
+                    return false
+                }
+                return clipboardSuggestionTouchGuard.canActivate(chipID: chip.id, currentChipMinX: live.rect.minX)
+            }()
             clearCandidateOrPanelTouchState()
-            if canTap, let toolbar, toolbar.rect.contains(point) {
+            if canTap, allowSuggestionTap, let toolbar, toolbar.rect.contains(point) {
                 handleToolbarCommand(toolbar.action.command)
+            }
+            if clipboardSuggestionPrunePending {
+                pruneExpiredClipboardSuggestions()
             }
             return
         }
@@ -4547,6 +4719,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             || barContent == .fullHeightSymbolKeyboard
             || barContent == .unifiedSearch
             || barContent == .voiceInput
+            || barContent == .clipboardSuggestion
         candidateExpandRect = barContent == .candidates ? expandButtonRect() : nil
         searchFieldRect = .zero
         searchClearRect = nil
@@ -4677,7 +4850,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         if !state.isPackageSwitcher && usesFullHeightSymbolKeyboard() { return .fullHeightSymbolKeyboard }
         if !state.candidatePanel.candidates.isEmpty || !displayedBarPreedit.isEmpty { return .candidates }
         if backspacePreviewText?.isEmpty == false { return .backspaceHint }
-        if !candidatePanelExpanded, !hasActiveComposition, visibleClipboardSuggestion != nil {
+        if !candidatePanelExpanded, !hasActiveComposition, !visibleClipboardSuggestions.isEmpty {
             return .clipboardSuggestion
         }
         return .toolbar
@@ -5055,8 +5228,17 @@ final class KeyTaoIOSKeyboardView: UIView {
             }
         }
         for toolbar in toolbarRects {
+            let frame: CGRect
+            if toolbar.suggestionItem != nil {
+                guard let clipped = keyTaoClipRectToViewport(toolbar.rect, viewport: clipboardSuggestionViewport) else {
+                    continue
+                }
+                frame = clipped
+            } else {
+                frame = toolbar.rect
+            }
             let element = KeyTaoActivatingAccessibilityElement(accessibilityContainer: self)
-            element.accessibilityFrameInContainerSpace = toolbar.rect
+            element.accessibilityFrameInContainerSpace = frame
             element.accessibilityTraits = .button
             if toolbar.action.selected { element.accessibilityTraits.insert(.selected) }
             element.accessibilityIdentifier = commandAccessibilityIdentifier(toolbar.action.command, prefix: "keytao-toolbar")
@@ -5294,14 +5476,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             drawBackspaceDeletionPreview()
             return
         case .clipboardSuggestion:
-            if let paste = toolbarRects.first {
-                drawClipboardPasteChip(paste)
-            }
-            if toolbarRects.count > 1 {
-                let back = toolbarRects[1]
-                let pressed = pressedToolbar?.action.command == back.action.command && pressedToolbar?.action.label == back.action.label
-                drawBannerBackButton(back.drawingRect ?? back.rect, pressed: pressed)
-            }
+            drawClipboardSuggestionBar()
             return
         case .toolbar:
             break
@@ -7417,10 +7592,28 @@ final class KeyTaoIOSKeyboardView: UIView {
                 maxHeight: rect.height
             ) + inlineGap
         }
+        var rightLimit = (item.clipboardKey == nil ? rect.maxX : actions.pin.minX) - paddingX
+        if let ts = item.clipboardEntry?.timestamp, ts > 0 {
+            let timeText = keyTaoFormatClipboardRelativeTime(timestamp: ts, now: Date().timeIntervalSince1970)
+            if !timeText.isEmpty {
+                let timeFont = themedFont(size: panelSecondaryTextSize(), weight: theme.font.weight)
+                let timeWidth = ceil((timeText as NSString).size(withAttributes: [.font: timeFont]).width)
+                if rightLimit - x > timeWidth + 36 {
+                    drawText(
+                        timeText,
+                        in: CGRect(x: rightLimit - timeWidth, y: rect.minY, width: timeWidth, height: rect.height),
+                        color: (selected ? theme.mobile.candidateBar.selectedCommentColor : theme.mobile.candidateBar.commentColor).uiColor,
+                        font: timeFont,
+                        alignment: .right
+                    )
+                    rightLimit -= timeWidth + 8
+                }
+            }
+        }
         drawTruncatedText(
             item.text,
             in: CGRect(x: x, y: rect.minY,
-                       width: max(0, (item.clipboardKey == nil ? rect.maxX : actions.pin.minX) - paddingX - x),
+                       width: max(0, rightLimit - x),
                        height: rect.height),
             color: selected ? theme.mobile.candidateBar.selectedForeground.uiColor : theme.mobile.candidateBar.foreground.uiColor,
             size: panelPrimaryTextSize(),
@@ -7457,7 +7650,25 @@ final class KeyTaoIOSKeyboardView: UIView {
                      size: panelSecondaryTextSize(), weight: theme.font.weight, alignment: .center)
         }
         let textX = previewRect.maxX + inset
-        let textWidth = max(0, actions.pin.minX - inset - textX)
+        var rightLimit = actions.pin.minX - inset
+        if entry.timestamp > 0 {
+            let timeText = keyTaoFormatClipboardRelativeTime(timestamp: entry.timestamp, now: Date().timeIntervalSince1970)
+            if !timeText.isEmpty {
+                let timeFont = themedFont(size: panelSecondaryTextSize(), weight: theme.font.weight)
+                let timeWidth = ceil((timeText as NSString).size(withAttributes: [.font: timeFont]).width)
+                if rightLimit - textX > timeWidth + 36 {
+                    drawText(
+                        timeText,
+                        in: CGRect(x: rightLimit - timeWidth, y: rect.minY, width: timeWidth, height: rect.height),
+                        color: (selected ? theme.mobile.candidateBar.selectedCommentColor : theme.mobile.candidateBar.commentColor).uiColor,
+                        font: timeFont,
+                        alignment: .right
+                    )
+                    rightLimit -= timeWidth + 8
+                }
+            }
+        }
+        let textWidth = max(0, rightLimit - textX)
         drawTruncatedText(item.text, in: CGRect(x: textX, y: rect.midY - 21, width: textWidth, height: 22),
                           color: (selected ? theme.mobile.candidateBar.selectedForeground : theme.mobile.candidateBar.foreground).uiColor,
                           size: panelPrimaryTextSize(), alignment: .left)
@@ -7582,58 +7793,196 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func clipboardSuggestionToolbarLayout() -> [ToolbarRect] {
-        guard let text = visibleClipboardSuggestion else { return [] }
+        let offers = visibleClipboardSuggestions
+        guard !offers.isEmpty else {
+            clipboardSuggestionContentWidth = 0
+            clipboardSuggestionViewport = .zero
+            return []
+        }
         let bar = candidateBarItemMetrics()
         let leftPadding = panelGap * 1.5
         let chipHeight = bar.itemHeight
         let top = bar.itemTop
         let gap: CGFloat = 6
-        let contentRight = max(leftPadding, candidateBarContentWidth - leftPadding)
-        let backWidth = min(40, max(0, contentRight - leftPadding))
-        let backLeft = max(leftPadding, contentRight - backWidth)
-        let pasteWidth = max(0, backLeft - gap - leftPadding)
-        let pasteRect = CGRect(x: leftPadding, y: top, width: pasteWidth, height: chipHeight)
-        let backRect = CGRect(x: backLeft, y: top, width: backWidth, height: chipHeight)
-        let preview = text
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let paste = ToolbarRect(
-            action: ToolbarAction(
-                label: "粘贴",
-                command: .panel("pasteClipboardSuggestion"),
-                secondaryLabel: preview
-            ),
-            rect: pasteRect
-        )
-        let back = ToolbarRect(
-            action: ToolbarAction(label: "返回", command: .panel("dismissClipboardSuggestion"), icon: .back),
-            rect: backRect
-        )
-        return [paste, back]
+        let contentRight = max(leftPadding, bounds.width - leftPadding)
+        let buttonWidth = min(36, max(0, (contentRight - leftPadding) / 3))
+        let closeLeft = max(leftPadding, contentRight - buttonWidth)
+        let clipboardLeft = max(leftPadding, closeLeft - gap - buttonWidth)
+        let viewportRight = max(leftPadding, clipboardLeft - gap)
+        clipboardSuggestionViewport = CGRect(x: leftPadding, y: top, width: max(0, viewportRight - leftPadding), height: chipHeight)
+
+        let single = offers.count == 1
+        let maxChipWidth: CGFloat = single
+            ? clipboardSuggestionViewport.width
+            : min(max(96, bounds.width * 0.40), max(96, clipboardSuggestionViewport.width))
+        let minChipWidth = min(56, maxChipWidth)
+        let paddingX: CGFloat = 11
+        let inlineGap: CGFloat = 6
+        let labelFont = themedFont(size: min(labelSize, max(11, chipHeight * 0.46)), weight: .semiBold)
+        let previewFont = themedFont(size: min(commentSize, max(11, chipHeight * 0.44)), weight: theme.font.weight)
+        let pasteLabelWidth = ceil(("粘贴" as NSString).size(withAttributes: [.font: labelFont]).width)
+
+        let previews = offers.map(\.preview)
+        let chipWidths: [CGFloat] = offers.enumerated().map { index, _ in
+            if single { return clipboardSuggestionViewport.width }
+            let previewWidth = ceil((previews[index] as NSString).size(withAttributes: [.font: previewFont]).width)
+            let contentWidth = (index == 0 ? pasteLabelWidth + inlineGap : 0) + previewWidth
+            return max(minChipWidth, min(maxChipWidth, contentWidth + paddingX * 2))
+        }
+        clipboardSuggestionContentWidth = chipWidths.isEmpty ? 0 : chipWidths.reduce(0, +) + gap * CGFloat(chipWidths.count - 1)
+        clipboardSuggestionScrollX = max(0, min(maxClipboardSuggestionScroll(), clipboardSuggestionScrollX))
+
+        var rects: [ToolbarRect] = []
+        var x = leftPadding - clipboardSuggestionScrollX
+        for (index, item) in offers.enumerated() {
+            let width = chipWidths[index]
+            let preview = previews[index]
+            rects.append(ToolbarRect(
+                action: ToolbarAction(
+                    label: index == 0 ? "粘贴" : preview,
+                    command: .panel("pasteClipboardSuggestion:\(item.id)"),
+                    secondaryLabel: preview,
+                    accessibilityLabel: "粘贴 \(preview)"
+                ),
+                rect: CGRect(x: x, y: top, width: width, height: chipHeight),
+                suggestionItem: item
+            ))
+            x += width + gap
+        }
+        rects.append(ToolbarRect(
+            action: ToolbarAction(label: "剪贴板", command: .panel("clipboard"), icon: .clipboard, accessibilityLabel: "打开剪贴板"),
+            rect: CGRect(x: clipboardLeft, y: top, width: buttonWidth, height: chipHeight),
+            fixedButton: true
+        ))
+        rects.append(ToolbarRect(
+            action: ToolbarAction(label: "关闭", command: .panel("dismissClipboardSuggestion"), icon: .close, accessibilityLabel: "关闭粘贴提示"),
+            rect: CGRect(x: closeLeft, y: top, width: buttonWidth, height: chipHeight),
+            fixedButton: true
+        ))
+        return rects
     }
 
-    private func drawClipboardPasteChip(_ item: ToolbarRect) {
+    private func drawClipboardSuggestionBar() {
+        let chips = toolbarRects.filter { $0.suggestionItem != nil }
+        let fixed = toolbarRects.filter { $0.fixedButton }
+        let viewport = clipboardSuggestionViewport
+        if !chips.isEmpty, viewport.width > 1, let context = UIGraphicsGetCurrentContext() {
+            let hasRightOverflow = maxClipboardSuggestionScroll() - clipboardSuggestionScrollX > 1
+            if hasRightOverflow {
+                context.saveGState()
+                context.clip(to: viewport)
+                context.beginTransparencyLayer(in: viewport, auxiliaryInfo: nil)
+                for (index, chip) in chips.enumerated() where chip.rect.maxX > viewport.minX && chip.rect.minX < viewport.maxX {
+                    drawClipboardPasteChip(chip, isFirst: index == 0)
+                }
+                let fadeWidth = min(24, viewport.width * 0.25)
+                let colorSpace = CGColorSpaceCreateDeviceRGB()
+                if let gradient = CGGradient(
+                    colorsSpace: colorSpace,
+                    colors: [UIColor.black.cgColor, UIColor.clear.cgColor] as CFArray,
+                    locations: [0, 1]
+                ) {
+                    context.setBlendMode(.destinationIn)
+                    context.drawLinearGradient(
+                        gradient,
+                        start: CGPoint(x: viewport.maxX - fadeWidth, y: viewport.midY),
+                        end: CGPoint(x: viewport.maxX, y: viewport.midY),
+                        options: [.drawsBeforeStartLocation]
+                    )
+                }
+                context.endTransparencyLayer()
+                context.restoreGState()
+            } else {
+                context.saveGState()
+                context.clip(to: viewport)
+                for (index, chip) in chips.enumerated() where chip.rect.maxX > viewport.minX && chip.rect.minX < viewport.maxX {
+                    drawClipboardPasteChip(chip, isFirst: index == 0)
+                }
+                context.restoreGState()
+            }
+        }
+        for button in fixed {
+            let pressed = pressedToolbar?.action.command == button.action.command && pressedToolbar?.action.label == button.action.label
+            let rect = button.drawingRect ?? button.rect
+            if pressed {
+                drawToolbarSurface(rect, pressed: true, active: false, selected: false)
+            }
+            let color = toolbarForegroundColor(pressed: pressed, active: false, selected: false)
+            if let icon = button.action.icon {
+                drawToolbarIcon(icon, in: rect, color: color)
+            }
+        }
+    }
+
+    private func drawClipboardPasteChip(_ item: ToolbarRect, isFirst: Bool) {
         let pressed = pressedToolbar?.action.command == item.action.command && pressedToolbar?.action.label == item.action.label
         let rect = item.drawingRect ?? item.rect
-        drawToolbarSurface(rect, pressed: pressed, active: true, selected: false)
-        let color = toolbarForegroundColor(pressed: pressed, active: true, selected: false)
-        let padding: CGFloat = 13
-        let inlineGap: CGFloat = 8
-        let labelFont = themedFont(size: labelSize, weight: theme.font.weight)
-        let labelWidth = ceil((item.action.label as NSString).size(withAttributes: [.font: labelFont]).width)
-        let labelRect = CGRect(
-            x: rect.minX + padding,
-            y: rect.minY,
-            width: min(labelWidth, max(0, rect.width - padding * 2)),
-            height: rect.height
+        let toolbar = theme.mobile.keyboard.toolbar
+        let keyStyle = theme.mobile.keyboard.key
+        let spaceStyle = keyStyle.applying(theme.mobile.keyboard.keyTypes["space"])
+        let surface = keyTaoResolveClipboardChipSurface(
+            toolbarButtonBg: toolbar.buttonBackground.rgba,
+            toolbarButtonBorder: toolbar.buttonBorderColor.rgba,
+            toolbarButtonBorderWidth: toolbar.buttonBorderWidth,
+            toolbarPressedBg: toolbar.pressedBackground.rgba,
+            toolbarActiveBorder: toolbar.activeBorderColor.rgba,
+            toolbarCornerRadius: toolbar.buttonCornerRadius,
+            toolbarForeground: toolbar.foreground.rgba,
+            toolbarSelectedForeground: toolbar.selectedForeground.rgba,
+            keyBg: keyStyle.background.rgba,
+            keyPressedBg: keyStyle.pressedBackground.rgba,
+            keyBorder: keyStyle.borderColor.rgba,
+            keyBorderWidth: keyStyle.borderWidth,
+            keyCornerRadius: keyStyle.cornerRadius,
+            keyForeground: keyStyle.foreground.rgba,
+            spaceKeyBg: spaceStyle.background.rgba,
+            spaceKeyPressedBg: spaceStyle.pressedBackground.rgba,
+            spaceKeyBorder: spaceStyle.borderColor.rgba,
+            spaceKeyBorderWidth: spaceStyle.borderWidth,
+            barBackground: effectiveCandidateBarBackgroundRgba(),
+            pressed: pressed
         )
-        drawText(item.action.label, in: labelRect, color: color, font: labelFont, alignment: .left)
-        let preview = item.action.secondaryLabel ?? ""
-        let previewX = labelRect.maxX + inlineGap
-        let previewWidth = rect.maxX - padding - previewX
+        let glass = keyGlassGroup?.isHidden == false
+        let cornerRadius = min(surface.cornerRadius, min(rect.width, rect.height) / 2)
+        let path = UIBezierPath(roundedRect: rect, cornerRadius: cornerRadius)
+        if !glass {
+            drawSurfaceShadow(rect, pressed: pressed, cornerRadius: surface.cornerRadius)
+            surface.fill.uiColor.setFill()
+            path.fill()
+            if surface.borderWidth > 0 && surface.borderColor.alpha > 0 {
+                let outline = rect.insetBy(dx: surface.borderWidth / 2, dy: surface.borderWidth / 2)
+                let borderPath = UIBezierPath(roundedRect: outline, cornerRadius: cornerRadius)
+                borderPath.lineWidth = surface.borderWidth
+                surface.borderColor.uiColor.setStroke()
+                borderPath.stroke()
+            }
+        } else if pressed {
+            let tint = surface.fill.uiColor
+            tint.withAlphaComponent(tint.cgColor.alpha * 0.32).setFill()
+            path.fill()
+            UIColor.black.withAlphaComponent(0.18).setFill()
+            path.fill()
+        }
+        let fgColor = surface.foreground.uiColor
+        let accentColor = readableAccentColor(over: surface.compositedFill)
+        let padding: CGFloat = 11
+        let inlineGap: CGFloat = 6
+        var cursorX = rect.minX + padding
+        let maxRight = max(cursorX, rect.maxX - padding)
+
+        if isFirst {
+            let labelFont = themedFont(size: min(labelSize, max(11, rect.height * 0.46)), weight: .semiBold)
+            let labelWidth = ceil(("粘贴" as NSString).size(withAttributes: [.font: labelFont]).width)
+            let labelRect = CGRect(x: cursorX, y: rect.minY, width: min(labelWidth, max(0, maxRight - cursorX)), height: rect.height)
+            drawText("粘贴", in: labelRect, color: accentColor, font: labelFont, alignment: .left)
+            cursorX = labelRect.maxX + inlineGap
+        }
+
+        let preview = item.action.secondaryLabel ?? item.suggestionItem?.preview ?? ""
+        let previewWidth = maxRight - cursorX
         if !preview.isEmpty, previewWidth > 4 {
-            let previewRect = CGRect(x: previewX, y: rect.minY, width: previewWidth, height: rect.height)
-            drawTruncatedText(preview, in: previewRect, color: color, size: commentSize, alignment: .left)
+            let previewRect = CGRect(x: cursorX, y: rect.minY, width: previewWidth, height: rect.height)
+            drawTruncatedText(preview, in: previewRect, color: fgColor, size: min(commentSize, max(11, rect.height * 0.44)), alignment: .left)
         }
     }
 
@@ -7842,6 +8191,18 @@ final class KeyTaoIOSKeyboardView: UIView {
             case .full: (glyph, fallback) = ("\u{ebd6}", "•")
             }
         case .back: (glyph, fallback) = (KeyTaoTablerIcons.chevronLeft, "‹")
+        case .close:
+            let half = max(5, min(rect.width, rect.height) * 0.22)
+            let path = UIBezierPath()
+            path.move(to: CGPoint(x: rect.midX - half, y: rect.midY - half))
+            path.addLine(to: CGPoint(x: rect.midX + half, y: rect.midY + half))
+            path.move(to: CGPoint(x: rect.midX + half, y: rect.midY - half))
+            path.addLine(to: CGPoint(x: rect.midX - half, y: rect.midY + half))
+            path.lineWidth = 1.8
+            path.lineCapStyle = .round
+            color.setStroke()
+            path.stroke()
+            return
         case .previousPage: (glyph, fallback) = ("\u{ea60}", "•")
         case .nextPage: (glyph, fallback) = ("\u{ea61}", "•")
         case .edit: (glyph, fallback) = ("\u{ea98}", "•")
@@ -10498,7 +10859,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                 identifierIndex: -1000 - index,
                 selectIndex: -1000 - index,
                 label: entry.pinned ? "已置顶" : "剪贴 \(index + 1)",
-                text: isMedia ? "\(title) · \(size)" : String((entry.text ?? "").prefix(120)),
+                text: isMedia ? "\(title) · \(size)" : entry.preview,
                 comment: isMedia ? "复制到剪贴板" : nil,
                 selected: false,
                 global: false,
@@ -11112,9 +11473,11 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func dispatchKeyCommand(_ command: KeyTaoKeyCommand) {
         let isClipboardSuggestionCommand = command.type == KeyTaoCommandType.panel
-            && (command.value == "pasteClipboardSuggestion" || command.value == "dismissClipboardSuggestion")
+            && (command.value == "pasteClipboardSuggestion"
+                || command.value?.hasPrefix("pasteClipboardSuggestion:") == true
+                || command.value == "dismissClipboardSuggestion")
         if command.type != KeyTaoCommandType.shift && !isClipboardSuggestionCommand {
-            clearClipboardSuggestion()
+            clearClipboardSuggestion(consume: false)
         }
         let returnsAfterPaste = functionPanelActive && functionPanelMode == .clipboard
             && config.clipboardReturnAfterPaste && command.type == KeyTaoCommandType.edit && command.value == "paste"
@@ -11191,6 +11554,15 @@ final class KeyTaoIOSKeyboardView: UIView {
                 if config.clipboardReturnAfterPaste { closeCandidatePanel() }
                 return true
             }
+            if let value = command.value, value.hasPrefix("pasteClipboardSuggestion:") {
+                let id = String(value.dropFirst("pasteClipboardSuggestion:".count))
+                if let item = visibleClipboardSuggestions.first(where: { $0.id == id }) {
+                    delegate?.keyboardView(self, didConsumeClipboardSuggestions: [item])
+                    removeClipboardSuggestionItem(item)
+                    delegate?.keyboardView(self, didTrigger: .directInput(item.text))
+                }
+                return true
+            }
             switch command.value {
             case "emojiSearch", "symbolSearch":
                 navigate(to: .beginSearch)
@@ -11210,11 +11582,12 @@ final class KeyTaoIOSKeyboardView: UIView {
             case "clipboard":
                 openFunctionPanel(.clipboard)
             case "dismissClipboardSuggestion":
-                clearClipboardSuggestion()
+                clearClipboardSuggestion(consume: true)
             case "pasteClipboardSuggestion":
-                if let text = visibleClipboardSuggestion {
-                    clearClipboardSuggestion()
-                    delegate?.keyboardView(self, didTrigger: .directInput(text))
+                if let first = visibleClipboardSuggestions.first {
+                    delegate?.keyboardView(self, didConsumeClipboardSuggestions: [first])
+                    removeClipboardSuggestionItem(first)
+                    delegate?.keyboardView(self, didTrigger: .directInput(first.text))
                 }
             case "phrases":
                 openFunctionPanel(.phrases)
@@ -11680,6 +12053,18 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func maxToolbarScroll() -> CGFloat {
         max(0, toolbarContentWidth - toolbarViewportRect().width)
+    }
+
+    @discardableResult
+    private func scrollClipboardSuggestions(to offset: CGFloat) -> Bool {
+        let scrollX = max(0, min(maxClipboardSuggestionScroll(), offset))
+        guard scrollX != clipboardSuggestionScrollX else { return false }
+        clipboardSuggestionScrollX = scrollX
+        toolbarRects = clipboardSuggestionToolbarLayout()
+        layoutKeyGlass()
+        accessibilityElementsDirty = true
+        setNeedsDisplay()
+        return true
     }
 
     @discardableResult

@@ -539,6 +539,7 @@ fn fallback_inset_stays_inside_small_negative_and_extreme_rectangles() {
 fn fallback_sources_keep_the_bounded_caret_retry_active() {
     for source in [
         super::CaretSource::Accessibility,
+        super::CaretSource::Clipped,
         super::CaretSource::View,
         super::CaretSource::Window,
     ] {
@@ -606,6 +607,7 @@ fn returning_to_the_same_context_after_focus_reset_does_not_revive_old_ui() {
         show_mode_hint: false,
         embedded: false,
         reposition_only: false,
+        preedit_changed: false,
         key_started: None,
     };
     let generation = super::next_window_update_generation();

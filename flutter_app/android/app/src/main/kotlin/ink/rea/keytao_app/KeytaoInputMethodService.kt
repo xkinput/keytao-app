@@ -17,6 +17,7 @@ import android.graphics.Region
 import android.graphics.drawable.ColorDrawable
 import android.inputmethodservice.InputMethodService
 import android.icu.text.BreakIterator
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Debug
@@ -58,6 +59,7 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.max
@@ -93,14 +95,16 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         val items: List<StoredClipboardItem>,
         val historyLimit: Int,
         val captureSuppressed: Boolean,
-        val suppressedFingerprint: String?,
+        val deletedFingerprints: List<String>,
         val lastMediaFingerprint: String?,
+        val lastObservedClipTimestamp: Long,
     )
     private val clipboardPersistenceLock = Any()
     private var pendingClipboardPersistence: ClipboardPersistence? = null
     private var clipboardPersistenceRunning = false
     private var clipboardCaptureSuppressed = false
-    private var clipboardSuppressionFingerprint: String? = null
+    private val deletedClipboardMarks = ClipboardDeletedMarks(capacity = 64)
+    private var lastObservedClipTimestamp = 0L
     private var lastClipboardMediaFingerprint: String? = null
     private data class ClipboardMedia(
         val id: String,
@@ -112,27 +116,32 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         val height: Int,
         val ts: Long,
         val thumb: Bitmap?,
+        val sourceFingerprint: String? = null,
     )
     private val clipboardMedia = mutableListOf<ClipboardMedia>()
+    private val pendingClipboardQueue = PendingClipboardQueue<StoredClipboardItem>(capacity = 200)
+    private val pendingClipboardMediaLock = Any()
+    private val pendingClipboardMedia = mutableMapOf<String, ClipboardMedia>()
+    private val lastSeenClipboardMediaFingerprints = mutableSetOf<String>()
     private data class ClipboardMediaSnapshot(val uri: String, val timestamp: Long)
     private var lastSeenClipboardMedia: ClipboardMediaSnapshot? = null
     @Volatile private var clipboardMediaGeneration = 0L
     private val clipboardMediaFileLock = Any()
     private val clipboardMediaStreams = mutableMapOf<String, InputStream>()
+    private val clipboardMediaReservedBytes = mutableMapOf<String, Long>()
     private data class ClipboardSnapshot(val text: String, val timestamp: Long)
-    private var clipboardSuppression: ClipboardSnapshot? = null
     private var lastOfferedClip: ClipboardSuggestionOffer? = null
+    private var lastCapturedTextOffer: ClipboardSuggestionOffer? = null
+    private val consumedClipboardOffers = LinkedHashSet<Pair<String, Long>>()
     private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
-        if (!clipboardHistoryLoaded || !clipboardHistoryVisible) return@OnPrimaryClipChangedListener
-        clipboardCaptureSuppressed = false
-        // A clipboard change is a new user/system event even when it writes the
-        // same text again, so a deletion suppression cannot survive it.
-        clipboardSuppression = null
-        clipboardSuppressionFingerprint = null
-        lastSeenClipboardMedia = null
-        lastClipboardMediaFingerprint = null
-        persistClipboardHistory()
-        rememberCurrentClipboard(suggest = true)
+        if (serviceDestroyed || !clipboardConfigLoaded) return@OnPrimaryClipChangedListener
+        if (!canReadClipboardForRecording(ClipboardCaptureSource.CLIP_CHANGED)) {
+            if (clipboardActiveSensitiveField && baseKeyboardConfig?.clipboardHideSensitive != false) {
+                suppressSensitiveClipboardCapture()
+            }
+            return@OnPrimaryClipChangedListener
+        }
+        handleClipData(source = ClipboardCaptureSource.CLIP_CHANGED, suggestIfVisible = inputViewShown)
     }
     private var clipboardManager: ClipboardManager? = null
     private var keyboardView: KeytaoKeyboardView? = null
@@ -142,23 +151,25 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private val keyboardLayoutStateStore by lazy { KeytaoKeyboardLayoutStateStore(applicationContext) }
     private var baseKeyboardConfig: KeytaoAndroidImeConfig? = null
     private var clipboardConfigLoaded = false
+    private val clipboardActiveSensitiveField: Boolean
+        get() = (inputViewShown || inputStarted) && !privacyMode.allowsClipboard
     private val clipboardHistoryVisible: Boolean
         get() = clipboardConfigLoaded && shouldShowClipboardHistory(
             hideSensitive = baseKeyboardConfig?.clipboardHideSensitive ?: true,
-            sensitiveField = !privacyMode.allowsClipboard,
+            sensitiveField = clipboardActiveSensitiveField,
         )
     private val clipboardRecordingAllowed: Boolean
         get() = clipboardConfigLoaded && clipboardCaptureAllowed && shouldRecordClipboard(
             historyEnabled = baseKeyboardConfig?.clipboardHistoryEnabled ?: true,
             hideSensitive = baseKeyboardConfig?.clipboardHideSensitive ?: true,
-            sensitiveField = !privacyMode.allowsClipboard,
+            sensitiveField = clipboardActiveSensitiveField,
         )
     private val clipboardSuggestionAllowed: Boolean
         get() = clipboardConfigLoaded && clipboardCaptureAllowed && shouldSuggestClipboard(
             historyEnabled = baseKeyboardConfig?.clipboardHistoryEnabled ?: true,
             suggestionEnabled = baseKeyboardConfig?.clipboardSuggestionEnabled ?: true,
             hideSensitive = baseKeyboardConfig?.clipboardHideSensitive ?: true,
-            sensitiveField = !privacyMode.allowsClipboard,
+            sensitiveField = clipboardActiveSensitiveField,
         )
     private val clipboardCaptureAllowed: Boolean
         get() = !clipboardCaptureSuppressed || baseKeyboardConfig?.clipboardHideSensitive == false
@@ -243,6 +254,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private var lastCommittedText: String? = null
     private var restoreAllOnNextDirectionalRestore = false
     private var privacyMode = InputPrivacyMode()
+    private var inputStarted = false
     private var directInputEditor = false
     private var clipboardListenerRegistered = false
     private var availabilityRefreshPending = false
@@ -346,12 +358,14 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         discardPendingHostBackspace(resetOutstanding = true)
         serviceDestroyed = true
         inputViewShown = false
+        inputStarted = false
         stopReloadStampObserver()
         mainHandler.removeCallbacks(readinessRetry)
         editorUpdateGeneration++
         rimeOptionsGeneration++
         unregisterClipboardListener()
         cancelClipboardCaptures()
+        clearPendingClipboardQueue()
         if (::engine.isInitialized) {
             engine.close()
         }
@@ -359,6 +373,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         aiExecutor.shutdownNow()
         candidateExecutor.shutdownNow()
         clipboardExecutor.shutdown()
+        runCatching { clipboardExecutor.awaitTermination(250, TimeUnit.MILLISECONDS) }
         super.onDestroy()
         KeytaoRuntimeLog.flush(200)
     }
@@ -530,6 +545,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         refreshVoiceRecognitionAvailability()
         val started = System.nanoTime()
         super.onStartInput(attribute, restarting)
+        inputStarted = true
         onEvaluateInputViewShown()
         pendingModifierTap = null
         if (restarting && configurationChanging) {
@@ -660,7 +676,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         applyNavigationBarAppearance(theme)
         applyKeyboardPresentation(loadPresentationConfig())
         keyboardView?.warmUpKeySoundPlayer()
-        registerClipboardListener()
+        syncClipboardListener()
         rememberCurrentClipboard(suggest = false)
         if (resetNavigationForShow) offerCurrentClipboardSuggestionOnShow()
         keyboardView?.updateInputMethodSwitching(canOfferNextInputMethod())
@@ -700,7 +716,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (!configurationChanging) navigationResetOnShow = true
         leaveVoiceInput()
         mainHandler.removeCallbacks(readinessRetry)
-        unregisterClipboardListener()
         if (!configurationChanging) {
             keyboardView?.clearRecentClipboardSuggestion()
             keyboardView?.resetClipboardClearConfirmation()
@@ -881,13 +896,10 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             suppressSensitiveClipboardCapture()
             refreshVoiceInput()
             if (!clipboardHistoryVisible) {
-                unregisterClipboardListener()
                 cancelClipboardCaptures()
-                keyboardView?.clearRecentClipboardSuggestion()
-            } else if (inputViewShown) {
-                registerClipboardListener()
+                if (inputViewShown) keyboardView?.clearRecentClipboardSuggestion()
             }
-            keyboardView?.refreshClipboardItems(clipboardEntries())
+            if (inputViewShown) keyboardView?.refreshClipboardItems(clipboardEntries())
             if (!nextPrivacy.allowsTextRecall) {
                 discardPendingHostBackspace()
                 cancelBackspaceSelection()
@@ -1320,13 +1332,16 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             clipboardHistory.updateLimit(config.clipboardHistoryLimit)
             if (previousLimit != clipboardHistory.limit) persistClipboardHistory()
         }
+        if (config.clipboardHistoryEnabled == false) {
+            clearPendingClipboardQueue()
+            lastCapturedTextOffer = null
+        }
         if (!clipboardRecordingAllowed) cancelClipboardCaptures()
-        if (!clipboardSuggestionAllowed) {
+        if (!clipboardSuggestionAllowed && inputViewShown) {
             keyboardView?.clearRecentClipboardSuggestion()
         }
-        if (inputViewShown && clipboardHistoryVisible) registerClipboardListener()
-        else unregisterClipboardListener()
-        keyboardView?.refreshClipboardItems(clipboardEntries())
+        syncClipboardListener()
+        if (inputViewShown) keyboardView?.refreshClipboardItems(clipboardEntries())
         if (!configurationChanging && !creatingInputView) {
             applySearchLifecycleAction(
                 KeytaoUnifiedSearchLifecycle.onPresentationReload(
@@ -1425,6 +1440,8 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             currentInputConnection?.finishComposingText()
         }
         composing = false
+        inputStarted = false
+        privacyMode = InputPrivacyMode()
         lastEditorIdentity = null
         keptFloatingRestart = false
         engine.runInBackground {
@@ -2148,35 +2165,59 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             clipboardMedia.remove(item)
             item.file.delete()
             clipboardHistory.remove(key, media = true)
+            item.sourceFingerprint?.let { fp ->
+                deletedClipboardMarks.markDeleted(fp)
+                lastSeenClipboardMediaFingerprints.add(fp)
+                lastClipboardMediaFingerprint = fp
+            }
             persistClipboardHistory()
             logClipboardMedia()
+            if (inputViewShown) {
+                keyboardView?.clearRecentClipboardSuggestion()
+                offerCurrentClipboardSuggestionOnShow()
+            }
             return
         }
         // History is de-duplicated on insert, so text identity is stable while
         // the asynchronously rendered panel index may already be stale.
         clipboardHistory.remove(key)
-        currentClipboardSnapshot()?.takeIf { it.text == key }?.let { clipboardSuppression = it }
-        clipboardSuppression?.let { clipboardSuppressionFingerprint = clipboardFingerprint(it.text, it.timestamp) }
+        if (lastCapturedTextOffer?.text == key) lastCapturedTextOffer = null
+        // Never call primaryClip on delete: record the content fingerprint directly.
+        deletedClipboardMarks.markDeleted(clipboardTextFingerprint(key))
         persistClipboardHistory()
-        keyboardView?.clearRecentClipboardSuggestion()
+        if (inputViewShown) {
+            keyboardView?.clearRecentClipboardSuggestion()
+            offerCurrentClipboardSuggestionOnShow()
+        }
     }
 
     override fun onClearClipboardHistory() {
         if (!clipboardHistoryVisible) return
-        val clip = runCatching { clipboardManager?.primaryClip }.getOrNull()
         cancelClipboardCaptures()
-        clipboardHistory.clearUnpinned()
-        // Only an explicit clear suppresses re-capturing the current media clip.
-        lastSeenClipboardMedia = clip?.takeIf { it.itemCount > 0 }?.let {
-            val uri = it.getItemAt(0).uri ?: return@let null
-            val timestamp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) it.description.timestamp else 0L
-            ClipboardMediaSnapshot(uri.toString(), timestamp)
+        clearPendingClipboardQueue()
+        lastCapturedTextOffer = null
+        // Record fingerprints of all unpinned entries being cleared without reading primaryClip.
+        val unpinnedMarks = mutableListOf<String>()
+        clipboardHistory.items.filterNot { it.pinned }.forEach { item ->
+            if (item.isMedia) {
+                val fp = item.sourceFingerprint
+                    ?: clipboardMedia.firstOrNull { "media:${it.id}" == item.key }?.sourceFingerprint
+                if (!fp.isNullOrBlank()) unpinnedMarks.add(fp)
+            } else {
+                item.text?.let { unpinnedMarks.add(clipboardTextFingerprint(it)) }
+            }
         }
-        clipboardSuppression = currentClipboardSnapshot()
-        clipboardSuppressionFingerprint = clipboardSuppression?.let { clipboardFingerprint(it.text, it.timestamp) }
-        lastClipboardMediaFingerprint = lastSeenClipboardMedia?.let { clipboardFingerprint(it.uri, it.timestamp) }
+        deletedClipboardMarks.markDeletedAll(unpinnedMarks)
+        val desc = runCatching { clipboardManager?.primaryClipDescription }.getOrNull()
+        val descTimestamp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) desc?.timestamp ?: 0L else 0L
+        if (descTimestamp > 0L) {
+            lastObservedClipTimestamp = descTimestamp
+        }
+        clipboardHistory.clearUnpinned()
+        lastSeenClipboardMediaFingerprints.clear()
+        lastSeenClipboardMedia = null
         persistClipboardHistory()
-        keyboardView?.clearRecentClipboardSuggestion()
+        if (inputViewShown) keyboardView?.clearRecentClipboardSuggestion()
     }
 
     override fun onIsClipboardEntryPinned(key: String, media: Boolean): Boolean =
@@ -2222,6 +2263,14 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         keyboardView?.showMessage(
             if (copied) "已复制到系统剪贴板，请在输入框长按粘贴" else "复制到系统剪贴板失败",
         )
+    }
+
+    override fun onConsumeClipboardSuggestion(key: String, timestamp: Long) {
+        recordConsumedClipboardOffer(key, timestamp)
+    }
+
+    override fun onDismissClipboardSuggestions(offers: List<Pair<String, Long>>) {
+        offers.forEach { (key, timestamp) -> recordConsumedClipboardOffer(key, timestamp) }
     }
 
     override fun onSettingPreview(key: String, value: String) {
@@ -3379,6 +3428,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 keyboardView?.clearRecentClipboardSuggestion()
                 commitDirect(it)
             }
+            "pasteSuggestionText" -> value?.takeIf { it.isNotEmpty() }?.let {
+                commitDirect(it)
+            }
         }
     }
 
@@ -3653,9 +3705,88 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         invalidatePredictionBeforeHostEdit()
     }
 
-    /** Clipboard access follows the user's sensitive-field preference while the keyboard is visible. */
+    private fun canReadClipboardForRecording(source: ClipboardCaptureSource): Boolean =
+        shouldReadClipboardForRecording(
+            configLoaded = clipboardConfigLoaded,
+            historyEnabled = baseKeyboardConfig?.clipboardHistoryEnabled ?: true,
+            hideSensitive = baseKeyboardConfig?.clipboardHideSensitive ?: true,
+            inputViewShown = inputViewShown,
+            hasActiveEditor = inputStarted,
+            sensitiveField = !privacyMode.allowsClipboard,
+            captureSuppressedFromSensitiveField = clipboardCaptureSuppressed,
+            source = source,
+        )
+
+    private fun canRecordClipNow(
+        clipMarkedSensitive: Boolean,
+        clearedOrDeleted: Boolean,
+        source: ClipboardCaptureSource,
+    ): Boolean = shouldRecordClipboardNow(
+        ClipboardRecordDecisionInput(
+            configLoaded = clipboardConfigLoaded,
+            historyEnabled = baseKeyboardConfig?.clipboardHistoryEnabled ?: true,
+            hideSensitive = baseKeyboardConfig?.clipboardHideSensitive ?: true,
+            inputViewShown = inputViewShown,
+            hasActiveEditor = inputStarted,
+            sensitiveField = !privacyMode.allowsClipboard,
+            clipMarkedSensitive = clipMarkedSensitive,
+            captureSuppressedFromSensitiveField = clipboardCaptureSuppressed,
+            clearedOrDeletedCurrentClip = clearedOrDeleted,
+            source = source,
+        ),
+    )
+
+    private fun applyClipboardConfigWhileHidden(config: KeytaoAndroidImeConfig) {
+        baseKeyboardConfig = config
+        if (clipboardConfigLoaded) {
+            val previousLimit = clipboardHistory.limit
+            clipboardHistory.updateLimit(config.clipboardHistoryLimit)
+            if (previousLimit != clipboardHistory.limit) persistClipboardHistory()
+        }
+        suppressSensitiveClipboardCapture()
+        if (!config.clipboardHistoryEnabled) {
+            cancelClipboardCaptures()
+            clearPendingClipboardQueue()
+            lastCapturedTextOffer = null
+        } else if (!clipboardRecordingAllowed) {
+            cancelClipboardCaptures()
+        }
+        syncClipboardListener()
+    }
+
+    private fun clearPendingClipboardQueue() {
+        pendingClipboardQueue.clear()
+        val orphaned = synchronized(pendingClipboardMediaLock) {
+            if (pendingClipboardMedia.isEmpty()) emptyList()
+            else pendingClipboardMedia.values.toList().also { pendingClipboardMedia.clear() }
+        }
+        if (orphaned.isNotEmpty()) {
+            runCatching { clipboardExecutor.execute { orphaned.forEach { it.file.delete() } } }
+        }
+    }
+
+    private fun enqueuePendingClipboardItem(item: StoredClipboardItem) {
+        val evicted = pendingClipboardQueue.enqueue(item)
+        if (evicted != null && evicted.isMedia) {
+            val evictedMedia = synchronized(pendingClipboardMediaLock) {
+                pendingClipboardMedia.remove(evicted.key)
+            }
+            if (evictedMedia != null) {
+                runCatching { clipboardExecutor.execute { evictedMedia.file.delete() } }
+            }
+        }
+    }
+
+    /** Listener stays active for the service lifetime whenever clipboard history is enabled. */
+    private fun syncClipboardListener() {
+        val shouldListen = !serviceDestroyed &&
+            clipboardConfigLoaded &&
+            baseKeyboardConfig?.clipboardHistoryEnabled == true
+        if (shouldListen) registerClipboardListener() else unregisterClipboardListener()
+    }
+
     private fun registerClipboardListener() {
-        if (clipboardListenerRegistered || !clipboardHistoryVisible) return
+        if (clipboardListenerRegistered || serviceDestroyed) return
         val manager = clipboardManager ?: return
         manager.addPrimaryClipChangedListener(clipboardListener)
         clipboardListenerRegistered = true
@@ -3671,32 +3802,67 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         return currentClipboardSnapshot()?.text
     }
 
+    private fun resolveItemMimeType(clip: ClipData, uri: Uri): String? = runCatching {
+        contentResolver.getType(uri) ?: clip.description?.takeIf { it.mimeTypeCount > 0 }?.let { desc ->
+            (0 until desc.mimeTypeCount)
+                .map { desc.getMimeType(it) }
+                .firstOrNull { !it.startsWith("text/") }
+                ?: desc.getMimeType(0)
+        }
+    }.getOrNull()
+
+    private fun extractClipTextSnapshots(clip: ClipData): List<ClipboardSnapshot> {
+        if (clip.itemCount <= 0 || isSensitiveClip(clip.description)) return emptyList()
+        val timestamp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) clip.description?.timestamp ?: 0L else 0L
+        val limit = minOf(clip.itemCount, clipboardMaxItemsPerClip)
+        val result = mutableListOf<ClipboardSnapshot>()
+        for (index in 0 until limit) {
+            val item = clip.getItemAt(index)
+            val uri = item.uri
+            var mime: String? = null
+            if (uri != null) {
+                if (uri.authority == "$packageName.fileprovider") continue
+                mime = resolveItemMimeType(clip, uri)
+                if (mime != null && !mime.startsWith("text/")) continue
+            }
+            // Reject oversized text and URI coercion before allocating or retaining a history copy.
+            val value = item.text ?: continue
+            if (value.isEmpty() || value.length > clipboardTextMaxChars) continue
+            val text = value.toString()
+            if (text.isBlank()) continue
+            if (isCoercedUriText(text, uri?.toString(), uri?.scheme, mime)) continue
+            result.add(ClipboardSnapshot(text, timestamp))
+        }
+        return result
+    }
+
+    private fun extractClipMediaUris(clip: ClipData): List<Uri> {
+        if (clip.itemCount <= 0 || isSensitiveClip(clip.description)) return emptyList()
+        val limit = minOf(clip.itemCount, clipboardMaxItemsPerClip)
+        val result = mutableListOf<Uri>()
+        for (index in 0 until limit) {
+            val uri = clip.getItemAt(index).uri ?: continue
+            if (uri.authority == "$packageName.fileprovider") continue
+            val mime = resolveItemMimeType(clip, uri) ?: continue
+            if (!mime.startsWith("text/") && uri.scheme == "content") {
+                result.add(uri)
+            }
+        }
+        return result
+    }
+
     private fun currentClipboardSnapshot(): ClipboardSnapshot? {
-        inputCounts.record("clipboard_read")
         if (!clipboardHistoryVisible || !clipboardCaptureAllowed) return null
+        val description = runCatching { clipboardManager?.primaryClipDescription }.getOrNull() ?: return null
+        if (isSensitiveClip(description)) return null
+        inputCounts.record("clipboard_read")
         val clip = runCatching { clipboardManager?.primaryClip }.getOrNull() ?: return null
-        if (clip.itemCount <= 0) return null
-        if (isSensitiveClip(clip.description)) return null
-        // Never coerce a media URI into a literal content:// text-history entry.
-        clip.getItemAt(0).uri?.let { uri ->
-            if (uri.authority == "$packageName.fileprovider") return null
-            val mime = runCatching {
-                contentResolver.getType(uri) ?: clip.description.getMimeType(0)
-            }.getOrNull() ?: return null
-            if (!mime.startsWith("text/")) return null
-        }
-        // Reject oversized text and URI coercion before allocating or retaining a history copy.
-        val value = clip.getItemAt(0).text ?: return null
-        if (value.isEmpty() || value.length > clipboardTextMaxChars) return null
-        val text = value.toString()
-        val uri = clip.getItemAt(0).uri
-        if (uri?.scheme == "content" && text == uri.toString()) return null
-        val timestamp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            clip.description?.timestamp ?: 0L
-        } else {
-            0L
-        }
-        return ClipboardSnapshot(text, timestamp)
+        if (clip.itemCount <= 0 || isSensitiveClip(clip.description)) return null
+        // Preserve media-only clip behavior: do not offer a text snapshot if the clip is media-only.
+        val texts = extractClipTextSnapshots(clip)
+        if (texts.isEmpty()) return null
+        if (extractClipMediaUris(clip).isNotEmpty()) return null
+        return texts.first()
     }
 
     /**
@@ -3709,13 +3875,175 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     private fun rememberCurrentClipboard(suggest: Boolean) {
-        if (!clipboardHistoryLoaded || !clipboardRecordingAllowed) return
+        if (!clipboardHistoryLoaded) return
+        if (!canReadClipboardForRecording(ClipboardCaptureSource.EXISTING_CLIP)) return
+        handleClipData(source = ClipboardCaptureSource.EXISTING_CLIP, suggestIfVisible = suggest && inputViewShown)
+    }
+
+    private fun handleClipData(source: ClipboardCaptureSource, suggestIfVisible: Boolean) {
+        val description = runCatching { clipboardManager?.primaryClipDescription }.getOrNull()
+        val descTimestamp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) description?.timestamp ?: 0L else 0L
+        val hideSensitive = baseKeyboardConfig?.clipboardHideSensitive != false
+        val descSensitive = description?.extras?.getBoolean("android.content.extra.IS_SENSITIVE") == true
+        when (evaluateClipboardDescription(
+            hasDescription = description != null,
+            markedSensitive = descSensitive,
+            hideSensitive = hideSensitive,
+            clipTimestamp = descTimestamp,
+            lastObservedTimestamp = lastObservedClipTimestamp,
+            source = source,
+        )) {
+            ClipboardDescriptionAction.SKIP_EMPTY,
+            ClipboardDescriptionAction.SKIP_UNCHANGED -> return
+            ClipboardDescriptionAction.SKIP_SENSITIVE -> {
+                if (source == ClipboardCaptureSource.CLIP_CHANGED) {
+                    lastCapturedTextOffer = null
+                    if (inputViewShown) keyboardView?.clearRecentClipboardSuggestion()
+                }
+                return
+            }
+            ClipboardDescriptionAction.READ -> Unit
+        }
+
+        inputCounts.record("clipboard_read")
         val clip = runCatching { clipboardManager?.primaryClip }.getOrNull() ?: return
-        if (clipboardRecordingAllowed && captureClipboardMedia(clip)) return
-        val snapshot = currentUnsuppressedClipboardSnapshot() ?: return
-        val timestamp = snapshot.timestamp.takeIf { it > 0L }
-            ?: if (suggest) System.currentTimeMillis() else 0L
-        rememberClipboardText(snapshot.text, suggest, timestamp)
+        if (clip.itemCount <= 0) return
+        val sensitiveClip = isSensitiveClip(clip.description)
+        if (!canRecordClipNow(clipMarkedSensitive = sensitiveClip, clearedOrDeleted = false, source = source)) {
+            if (source == ClipboardCaptureSource.CLIP_CHANGED && sensitiveClip) {
+                lastCapturedTextOffer = null
+                if (inputViewShown) keyboardView?.clearRecentClipboardSuggestion()
+            }
+            return
+        }
+
+        val clipTimestamp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) clip.description?.timestamp ?: 0L else 0L
+        val baseTimestamp = clipTimestamp.takeIf { it > 0L } ?: System.currentTimeMillis()
+        val itemCount = minOf(clip.itemCount, clipboardMaxItemsPerClip)
+
+        // Classify items once so self-copy (our own fileprovider URI) never mutates history,
+        // clears deleted marks, or triggers suggestions.
+        val textItems = mutableListOf<Pair<Int, String>>()
+        val mediaItems = mutableListOf<Triple<Int, Uri, String>>()
+        var sawSelfCopyUri = false
+        for (index in 0 until itemCount) {
+            val item = clip.getItemAt(index)
+            val uri = item.uri
+            var mime: String? = null
+            if (uri != null) {
+                if (uri.authority == "$packageName.fileprovider") {
+                    sawSelfCopyUri = true
+                    continue
+                }
+                mime = resolveItemMimeType(clip, uri)
+                if (mime != null && !mime.startsWith("text/")) {
+                    if (uri.scheme == "content") {
+                        mediaItems.add(Triple(index, uri, mime))
+                    }
+                    continue
+                }
+            }
+            val value = item.text ?: continue
+            if (value.isEmpty() || value.length > clipboardTextMaxChars) continue
+            val text = value.toString()
+            if (text.isBlank()) continue
+            if (isCoercedUriText(text, uri?.toString(), uri?.scheme, mime)) continue
+            textItems.add(index to text)
+        }
+
+        if (textItems.isEmpty() && mediaItems.isEmpty()) {
+            if (sawSelfCopyUri && clipTimestamp > 0L) {
+                lastObservedClipTimestamp = clipTimestamp
+            }
+            return
+        }
+
+        // Deleted marks stay active while the clipboard still holds the deleted copy.
+        val endsDeletedMarks = isNewClipboardCopy(source, clipTimestamp, lastObservedClipTimestamp) ||
+            textItems.any { (_, text) ->
+                !deletedClipboardMarks.isDeleted(clipboardTextFingerprint(text)) &&
+                    (!clipboardHistoryLoaded || clipboardHistory.items.none { !it.isMedia && it.key == text })
+            } || mediaItems.any { (_, uri, _) ->
+                val fp = clipboardMediaFingerprint(uri.toString())
+                !deletedClipboardMarks.isDeleted(fp) &&
+                    (!clipboardHistoryLoaded || clipboardMedia.none { it.sourceFingerprint == fp })
+            }
+
+        var stateMutated = false
+        if (source == ClipboardCaptureSource.CLIP_CHANGED && clipboardCaptureSuppressed) {
+            clipboardCaptureSuppressed = false
+            stateMutated = true
+        }
+        if (endsDeletedMarks) {
+            if (deletedClipboardMarks.clear()) stateMutated = true
+            lastSeenClipboardMedia = null
+            lastSeenClipboardMediaFingerprints.clear()
+            lastClipboardMediaFingerprint = null
+        }
+        if (clipTimestamp > 0L && clipTimestamp != lastObservedClipTimestamp) {
+            lastObservedClipTimestamp = clipTimestamp
+            stateMutated = true
+        }
+
+        val recordedTexts = mutableListOf<ClipboardSnapshot>()
+        val anyMediaInClip = mediaItems.isNotEmpty()
+        var historyMutated = false
+
+        for ((index, uri, mime) in mediaItems) {
+            val itemTimestamp = clipboardItemTimestamp(baseTimestamp, index)
+            captureClipboardMediaItem(
+                uri = uri,
+                mime = mime,
+                clipTimestamp = clipTimestamp,
+                capturedAt = itemTimestamp,
+            )
+        }
+
+        for ((index, text) in textItems) {
+            val itemTimestamp = clipboardItemTimestamp(baseTimestamp, index)
+            val textFp = clipboardTextFingerprint(text)
+            if (deletedClipboardMarks.isDeleted(textFp)) {
+                continue
+            }
+            val previous = if (clipboardHistoryLoaded) {
+                clipboardHistory.items.firstOrNull { !it.isMedia && it.key == text }
+            } else null
+            val finalTimestamp = when {
+                source == ClipboardCaptureSource.CLIP_CHANGED -> itemTimestamp
+                clipTimestamp > 0L -> itemTimestamp
+                else -> previous?.timestamp ?: itemTimestamp
+            }
+            val stored = StoredClipboardItem(key = text, text = text, timestamp = finalTimestamp)
+            if (!clipboardHistoryLoaded) {
+                enqueuePendingClipboardItem(stored)
+            } else {
+                if (clipboardHistory.remember(stored)) {
+                    historyMutated = true
+                }
+            }
+            recordedTexts.add(ClipboardSnapshot(text, finalTimestamp))
+        }
+
+        if (recordedTexts.isNotEmpty() && !anyMediaInClip) {
+            val newest = recordedTexts.first()
+            lastCapturedTextOffer = ClipboardSuggestionOffer(newest.text, newest.timestamp)
+        } else if (anyMediaInClip && recordedTexts.isEmpty()) {
+            lastCapturedTextOffer = null
+        }
+
+        if (clipboardHistoryLoaded && (historyMutated || stateMutated)) {
+            persistClipboardHistory()
+        }
+        if (inputViewShown && !serviceDestroyed) {
+            if (clipboardHistoryLoaded && historyMutated) {
+                keyboardView?.refreshClipboardItems(clipboardEntries())
+            }
+            if (suggestIfVisible && (historyMutated || (source == ClipboardCaptureSource.CLIP_CHANGED && recordedTexts.isNotEmpty()))) {
+                offerCurrentClipboardSuggestionOnShow()
+            } else if (anyMediaInClip && recordedTexts.isEmpty() && !editorAcceptsAnyClipboardImage()) {
+                keyboardView?.clearRecentClipboardSuggestion()
+            }
+        }
     }
 
     private fun clipboardDirectory(): File = File(filesDir, "clipboard-history")
@@ -3724,40 +4052,65 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (!clipboardHistoryVisible) return emptyList()
         return clipboardHistory.items.mapNotNull { stored ->
             if (baseKeyboardConfig?.clipboardHistoryEnabled == false && !stored.pinned) return@mapNotNull null
-            stored.text?.let { return@mapNotNull ClipboardEntry(key = stored.key, text = it) }
+            stored.text?.let {
+                return@mapNotNull ClipboardEntry(
+                    key = stored.key,
+                    text = it,
+                    timestamp = stored.timestamp,
+                    preview = stored.preview,
+                )
+            }
             val media = clipboardMedia.firstOrNull { "media:${it.id}" == stored.key } ?: return@mapNotNull null
             ClipboardEntry(stored.key, mime = media.mime, name = media.name,
-                size = media.size, width = media.width, height = media.height, thumb = media.thumb)
+                size = media.size, width = media.width, height = media.height, thumb = media.thumb,
+                timestamp = stored.timestamp)
         }
     }
 
-    /** Open the provider stream during the focused IME's clipboard callback grant window. */
-    private fun captureClipboardMedia(clip: ClipData): Boolean {
-        if (!clipboardRecordingAllowed || isSensitiveClip(clip.description)) return true
-        if (clip.itemCount == 0) return false
-        val uri = clip.getItemAt(0).uri ?: return false
-        if (uri.authority == "$packageName.fileprovider") return true
-        val mime = runCatching {
-            contentResolver.getType(uri) ?: clip.description.getMimeType(0)
-        }.getOrNull() ?: return false
-        if (mime.startsWith("text/")) return false
-        if (uri.scheme != "content") return true
-        keyboardView?.clearRecentClipboardSuggestion()
-        val timestamp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) clip.description.timestamp else 0L
-        val snapshot = ClipboardMediaSnapshot(uri.toString(), timestamp)
-        val fingerprint = clipboardFingerprint(snapshot.uri, snapshot.timestamp)
-        if (snapshot == lastSeenClipboardMedia || fingerprint == lastClipboardMediaFingerprint) return true
-        val reservedBytes = (clipboardMediaStreams.size + 1L) * clipboardMediaMaxBytes
+    /** Open the provider stream during the IME's clipboard callback grant window (works while hidden too). */
+    private fun captureClipboardMediaItem(
+        uri: Uri,
+        mime: String,
+        clipTimestamp: Long,
+        capturedAt: Long,
+    ): Boolean {
+        val snapshot = ClipboardMediaSnapshot(uri.toString(), clipTimestamp)
+        val contentFingerprint = clipboardMediaFingerprint(snapshot.uri)
+        val legacyFingerprint = clipboardFingerprint(snapshot.uri, snapshot.timestamp)
+        if (snapshot == lastSeenClipboardMedia ||
+            contentFingerprint in lastSeenClipboardMediaFingerprints ||
+            contentFingerprint == lastClipboardMediaFingerprint ||
+            deletedClipboardMarks.isDeleted(contentFingerprint) ||
+            deletedClipboardMarks.isDeleted(legacyFingerprint)
+        ) {
+            return true
+        }
+        var displayName: String? = null
+        var reportedSize = -1L
+        runCatching {
+            contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) displayName = cursor.getString(nameIdx)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) reportedSize = cursor.getLong(sizeIdx)
+                }
+            }
+        }
+        if (reportedSize > clipboardMediaMaxBytes) return true
+        val itemReservation = if (reportedSize in 1..clipboardMediaMaxBytes) reportedSize else clipboardMediaMaxBytes
+        val reservedBytes = clipboardMediaReservedBytes.values.sum() + itemReservation
         val pinnedBytes = clipboardMedia.filter { clipboardHistory.isPinned("media:${it.id}", media = true) }.sumOf { it.size }
         if (clipboardMediaStreams.size >= clipboardMediaLimit || pinnedBytes + reservedBytes > clipboardMediaTotalBytes) return true
-        val name = runCatching {
-            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) cursor.getString(0) else null
-            }
-        }.getOrNull()?.take(160)?.takeIf { it.isNotBlank() } ?: "剪贴板文件"
+        val name = displayName?.take(160)?.takeIf { it.isNotBlank() } ?: "剪贴板文件"
         val stream = runCatching { contentResolver.openInputStream(uri) }.getOrNull() ?: return true
-        // Reserve a full item budget for every opened stream, including jobs awaiting main completion.
-        // This bounds backing files during capture as well as after insertion.
+        // Reserve budget for every opened stream, including jobs awaiting main completion.
         while (clipboardMedia.sumOf { it.size } + reservedBytes > clipboardMediaTotalBytes) {
             val oldest = clipboardMedia.lastOrNull { !clipboardHistory.isPinned("media:${it.id}", media = true) }
                 ?: break
@@ -3765,44 +4118,77 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             clipboardHistory.remove("media:${oldest.id}", media = true)
             oldest.file.delete()
         }
-        persistClipboardHistory()
-        keyboardView?.refreshClipboardItems(clipboardEntries())
+        if (clipboardHistoryLoaded) {
+            persistClipboardHistory()
+            if (inputViewShown && !serviceDestroyed) keyboardView?.refreshClipboardItems(clipboardEntries())
+        }
         val id = UUID.randomUUID().toString()
         val generation = clipboardMediaGeneration
-        val capturedAt = timestamp.takeIf { it > 0 } ?: System.currentTimeMillis()
         val extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
             ?.takeIf { it.matches(Regex("[a-zA-Z0-9]{1,10}")) } ?: "bin"
         clipboardMediaStreams[id] = stream
+        clipboardMediaReservedBytes[id] = itemReservation
         try {
             clipboardExecutor.execute {
                 val media = snapshotClipboardStream(stream, id, extension, mime, name, capturedAt, generation)
+                    ?.copy(sourceFingerprint = contentFingerprint)
                 mainHandler.post {
                     clipboardMediaStreams.remove(id)
-                    if (generation != clipboardMediaGeneration || !clipboardRecordingAllowed) {
+                    clipboardMediaReservedBytes.remove(id)
+                    if (serviceDestroyed || generation != clipboardMediaGeneration ||
+                        baseKeyboardConfig?.clipboardHistoryEnabled != true
+                    ) {
                         media?.file?.delete()
                         return@post
                     }
                     if (media != null) {
-                        clipboardMedia.add(0, media)
-                        clipboardMedia.sortByDescending { it.ts }
-                        clipboardHistory.remember(StoredClipboardItem(
+                        val stored = StoredClipboardItem(
                             key = "media:${media.id}", timestamp = media.ts, fileName = media.file.name,
                             mime = media.mime, name = media.name, size = media.size, width = media.width, height = media.height,
-                        ))
-                        lastClipboardMediaFingerprint = fingerprint
-                        persistClipboardHistory()
-                        keyboardView?.refreshClipboardItems(clipboardEntries())
+                            sourceFingerprint = contentFingerprint,
+                        )
+                        if (!clipboardHistoryLoaded) {
+                            synchronized(pendingClipboardMediaLock) {
+                                pendingClipboardMedia[stored.key] = media
+                            }
+                            enqueuePendingClipboardItem(stored)
+                        } else {
+                            clipboardMedia.add(0, media)
+                            clipboardMedia.sortByDescending { it.ts }
+                            clipboardHistory.remember(stored)
+                            enforceClipboardMediaTotalBytes()
+                            lastClipboardMediaFingerprint = contentFingerprint
+                            persistClipboardHistory()
+                            if (inputViewShown) {
+                                keyboardView?.refreshClipboardItems(clipboardEntries())
+                                if (currentEditorAcceptsMime(media.mime)) {
+                                    offerCurrentClipboardSuggestionOnShow()
+                                }
+                            }
+                        }
                     }
                     logClipboardMedia()
                 }
             }
             lastSeenClipboardMedia = snapshot
+            lastSeenClipboardMediaFingerprints.add(contentFingerprint)
         } catch (_: java.util.concurrent.RejectedExecutionException) {
             clipboardMediaStreams.remove(id)
+            clipboardMediaReservedBytes.remove(id)
             runCatching { stream.close() }
             if (lastSeenClipboardMedia == snapshot) lastSeenClipboardMedia = null
         }
         return true
+    }
+
+    private fun enforceClipboardMediaTotalBytes() {
+        while (clipboardMedia.sumOf { it.size } > clipboardMediaTotalBytes) {
+            val oldest = clipboardMedia.lastOrNull { !clipboardHistory.isPinned("media:${it.id}", media = true) }
+                ?: break
+            clipboardMedia.remove(oldest)
+            clipboardHistory.remove("media:${oldest.id}", media = true)
+            oldest.file.delete()
+        }
     }
 
     private fun snapshotClipboardStream(
@@ -3861,7 +4247,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     private fun releaseClipboardMediaThumbnails() {
         clipboardMedia.replaceAll { it.copy(thumb = null) }
-        keyboardView?.refreshClipboardItems(clipboardEntries())
+        if (inputViewShown && !serviceDestroyed) keyboardView?.refreshClipboardItems(clipboardEntries())
     }
 
     private fun cancelClipboardCaptures() {
@@ -3870,11 +4256,18 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         }
         clipboardMediaStreams.values.forEach { runCatching { it.close() } }
         clipboardMediaStreams.clear()
+        clipboardMediaReservedBytes.clear()
         lastSeenClipboardMedia = null
+        lastSeenClipboardMediaFingerprints.clear()
     }
 
     private fun restoreClipboardHistory() {
         clipboardExecutor.execute {
+            // Load settings alongside history so background clipboard capture can activate
+            // as soon as the service starts, even before the keyboard view is ever opened.
+            val loadedConfig = if (KeytaoAndroidPaths.userRootOrNull(this) != null) {
+                runCatching { KeytaoAndroidImeConfig.load(this) }.getOrNull()
+            } else null
             // Keep up to the supported maximum until the current config is available on the main thread.
             val restored = ClipboardHistoryState(200)
             val media = mutableListOf<ClipboardMedia>()
@@ -3920,29 +4313,85 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 else media.add(ClipboardMedia(
                     stored.key.removePrefix("media:"), file, stored.mime ?: return@forEach,
                     stored.name ?: "剪贴板文件", stored.size, stored.width, stored.height, stored.timestamp, null,
+                    sourceFingerprint = stored.sourceFingerprint,
                 ))
             }
             val retained = media.map { it.file.name }.toSet()
             runCatching {
-                clipboardDirectory().listFiles()?.filter { it.isFile && it.name !in retained }?.forEach { it.delete() }
+                val pendingFiles = synchronized(pendingClipboardMediaLock) {
+                    pendingClipboardMedia.values.map { it.file.name }.toSet()
+                }
+                clipboardDirectory().listFiles()?.filter { it.isFile && it.name !in retained && it.name !in pendingFiles }?.forEach { it.delete() }
             }
             // Legacy plaintext history is discarded rather than reintroducing unencrypted records.
             if (payload == null) runCatching { deleteSharedPreferences("keytao_ime_clipboard") }
             mainHandler.post {
                 if (serviceDestroyed) return@post
+                if (loadedConfig != null && !clipboardConfigLoaded) {
+                    clipboardConfigLoaded = true
+                    baseKeyboardConfig = loadedConfig
+                    updateReloadStampObserver()
+                }
                 if (clipboardConfigLoaded) baseKeyboardConfig?.let { restored.updateLimit(it.clipboardHistoryLimit) }
                 clipboardHistory = restored
                 clipboardMedia.addAll(media.sortedByDescending { it.ts })
                 clipboardCaptureSuppressed = clipboardCaptureSuppressed || (payload?.optBoolean("captureSuppressed", false) ?: false)
-                clipboardSuppressionFingerprint = payload?.opt("suppressedFingerprint") as? String
-                lastClipboardMediaFingerprint = payload?.opt("lastMediaFingerprint") as? String
-                clipboardHistoryLoaded = true
-                persistClipboardHistory()
-                if (inputViewShown) {
-                    rememberCurrentClipboard(suggest = false)
-                    offerCurrentClipboardSuggestionOnShow()
+                if (deletedClipboardMarks.isEmpty()) {
+                    val persistedMarks = mutableListOf<String>()
+                    payload?.optJSONArray("deletedFingerprints")?.let { arr ->
+                        for (i in 0 until arr.length()) {
+                            (arr.opt(i) as? String)?.takeIf { it.isNotBlank() }?.let(persistedMarks::add)
+                        }
+                    }
+                    (payload?.opt("suppressedFingerprint") as? String)?.takeIf { it.isNotBlank() }?.let(persistedMarks::add)
+                    if (persistedMarks.isNotEmpty()) deletedClipboardMarks.restore(persistedMarks)
                 }
-                keyboardView?.refreshClipboardItems(clipboardEntries())
+                if (lastClipboardMediaFingerprint == null) {
+                    lastClipboardMediaFingerprint = payload?.opt("lastMediaFingerprint") as? String
+                }
+                if (lastObservedClipTimestamp == 0L) {
+                    lastObservedClipTimestamp = payload?.optLong("lastObservedClipTimestamp", 0L)?.coerceAtLeast(0L) ?: 0L
+                }
+                clipboardHistoryLoaded = true
+                val queued = pendingClipboardQueue.drain()
+                if (queued.isNotEmpty() && baseKeyboardConfig?.clipboardHistoryEnabled == true) {
+                    for (item in queued) {
+                        if (item.isMedia) {
+                            val queuedMedia = synchronized(pendingClipboardMediaLock) {
+                                pendingClipboardMedia.remove(item.key)
+                            } ?: continue
+                            clipboardMedia.add(0, queuedMedia)
+                            clipboardMedia.sortByDescending { it.ts }
+                            clipboardHistory.remember(item)
+                            queuedMedia.sourceFingerprint?.let { lastClipboardMediaFingerprint = it }
+                        } else {
+                            clipboardHistory.remember(item)
+                        }
+                    }
+                    enforceClipboardMediaTotalBytes()
+                } else {
+                    clearPendingClipboardQueue()
+                }
+                persistClipboardHistory()
+                syncClipboardListener()
+                // Capture any copy made during startup before config/history finished loading,
+                // even if the keyboard is currently hidden.
+                if (shouldCaptureExistingClipboardAfterRestore(
+                        configLoaded = clipboardConfigLoaded,
+                        historyEnabled = baseKeyboardConfig?.clipboardHistoryEnabled == true,
+                        hideSensitive = baseKeyboardConfig?.clipboardHideSensitive != false,
+                        inputViewShown = inputViewShown,
+                        hasActiveEditor = inputStarted,
+                        sensitiveField = !privacyMode.allowsClipboard,
+                        captureSuppressedFromSensitiveField = clipboardCaptureSuppressed,
+                    )
+                ) {
+                    rememberCurrentClipboard(suggest = false)
+                }
+                if (inputViewShown) {
+                    offerCurrentClipboardSuggestionOnShow()
+                    keyboardView?.refreshClipboardItems(clipboardEntries())
+                }
             }
         }
     }
@@ -3957,7 +4406,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             pendingClipboardPersistence = ClipboardPersistence(
                 clipboardHistory.items, clipboardHistory.limit,
                 clipboardCaptureSuppressed,
-                clipboardSuppressionFingerprint, lastClipboardMediaFingerprint,
+                deletedClipboardMarks.snapshot(),
+                lastClipboardMediaFingerprint,
+                lastObservedClipTimestamp,
             )
             if (clipboardPersistenceRunning) return
             clipboardPersistenceRunning = true
@@ -3976,8 +4427,10 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                     val payload = JSONObject().apply {
                         put("history", JSONArray(history.encode(clipboardHistoryItemsMaxBytes)))
                         put("captureSuppressed", snapshot.captureSuppressed)
-                        put("suppressedFingerprint", snapshot.suppressedFingerprint)
+                        put("deletedFingerprints", JSONArray(snapshot.deletedFingerprints))
+                        put("suppressedFingerprint", snapshot.deletedFingerprints.lastOrNull())
                         put("lastMediaFingerprint", snapshot.lastMediaFingerprint)
+                        put("lastObservedClipTimestamp", snapshot.lastObservedClipTimestamp)
                     }.toString().toByteArray(Charsets.UTF_8)
                     require(payload.size <= clipboardHistoryMaxBytes)
                     val encrypted = Base64.encodeToString(ClipboardEncryption.encrypt(payload), Base64.NO_WRAP)
@@ -3993,6 +4446,14 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         MessageDigest.getInstance("SHA-256").digest("$timestamp\u0000$value".toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
+    private fun clipboardTextFingerprint(text: String): String =
+        MessageDigest.getInstance("SHA-256").digest("t\u0000$text".toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+    private fun clipboardMediaFingerprint(uriString: String): String =
+        MessageDigest.getInstance("SHA-256").digest("m\u0000$uriString".toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
     private fun logClipboardMedia() {
         val count = clipboardMedia.size
         val bytes = clipboardMedia.sumOf { it.size }
@@ -4003,58 +4464,78 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     private fun suppressSensitiveClipboardCapture() {
-        if (privacyMode.allowsClipboard || baseKeyboardConfig?.clipboardHideSensitive == false || clipboardCaptureSuppressed) return
+        if (!clipboardActiveSensitiveField || baseKeyboardConfig?.clipboardHideSensitive == false || clipboardCaptureSuppressed) return
         clipboardCaptureSuppressed = true
         persistClipboardHistory()
     }
 
-    private fun offerCurrentClipboardSuggestionOnShow() {
-        if (!clipboardHistoryLoaded || !clipboardSuggestionAllowed) return
-        val snapshot = currentUnsuppressedClipboardSnapshot() ?: return
-        offerClipboardSuggestion(snapshot)
+    private fun recordConsumedClipboardOffer(key: String, timestamp: Long) {
+        consumedClipboardOffers.add(key to timestamp)
+        while (consumedClipboardOffers.size > 64) {
+            consumedClipboardOffers.iterator().apply {
+                if (hasNext()) {
+                    next()
+                    remove()
+                }
+            }
+        }
     }
 
-    private fun offerClipboardSuggestion(snapshot: ClipboardSnapshot) {
-        if (!clipboardSuggestionAllowed) return
+    private fun currentEditorAcceptsMime(mime: String?): Boolean {
+        if (mime.isNullOrBlank() || Build.VERSION.SDK_INT < Build.VERSION_CODES.N_MR1) return false
+        val editor = currentInputEditorInfo ?: return false
+        if (currentInputConnection == null) return false
+        return mimeAccepted(mime, EditorInfoCompat.getContentMimeTypes(editor))
+    }
+
+    private fun editorAcceptsAnyClipboardImage(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N_MR1) return false
+        val editor = currentInputEditorInfo ?: return false
+        if (currentInputConnection == null) return false
+        return EditorInfoCompat.getContentMimeTypes(editor).any { it == "*/*" || it.startsWith("image/") }
+    }
+
+    private fun offerCurrentClipboardSuggestionOnShow() {
+        if (!inputViewShown || serviceDestroyed || !clipboardHistoryLoaded || !clipboardSuggestionAllowed) return
         val now = System.currentTimeMillis()
         val timeoutMs = (baseKeyboardConfig?.clipboardSuggestionTimeoutSec ?: 30).coerceIn(5, 120) * 1_000L
-        if (!shouldOfferClipboardSuggestion(
-                text = snapshot.text,
-                timestamp = snapshot.timestamp,
-                now = now,
-                lastOffered = lastOfferedClip,
-                windowMs = timeoutMs,
-            )
-        ) {
-            return
+        val selected = selectClipboardSuggestionOffers(
+            items = clipboardHistory.items,
+            now = now,
+            windowMs = timeoutMs,
+            consumedKeys = consumedClipboardOffers,
+            maxCount = 5,
+            mediaCommitAccepted = ::currentEditorAcceptsMime,
+        )
+        if (selected.isEmpty()) return
+        val chips = selected.mapNotNull { item ->
+            if (item.isMedia) {
+                val media = clipboardMedia.firstOrNull { "media:${it.id}" == item.key } ?: return@mapNotNull null
+                ClipboardSuggestionChip(
+                    id = "${item.key}@${item.timestamp}",
+                    key = item.key,
+                    text = null,
+                    timestamp = item.timestamp,
+                    isMedia = true,
+                    thumb = media.thumb,
+                    preview = "",
+                )
+            } else {
+                val text = item.text ?: return@mapNotNull null
+                ClipboardSuggestionChip(
+                    id = "${item.key}@${item.timestamp}",
+                    key = item.key,
+                    text = text,
+                    timestamp = item.timestamp,
+                    isMedia = false,
+                    preview = item.preview,
+                )
+            }
         }
-        lastOfferedClip = ClipboardSuggestionOffer(snapshot.text, snapshot.timestamp)
-        val remainingMs = if (snapshot.timestamp > 0L) timeoutMs - (now - snapshot.timestamp) else timeoutMs
-        keyboardView?.showRecentClipboardSuggestion(snapshot.text, remainingMs)
-    }
-
-    private fun currentUnsuppressedClipboardSnapshot(): ClipboardSnapshot? {
-        val snapshot = currentClipboardSnapshot()
-        if (snapshot != null && clipboardFingerprint(snapshot.text, snapshot.timestamp) == clipboardSuppressionFingerprint) return null
-        clipboardSuppression?.let { suppressed ->
-            val sameClipboardWrite = snapshot?.text == suppressed.text &&
-                (suppressed.timestamp == 0L || snapshot.timestamp == suppressed.timestamp)
-            if (sameClipboardWrite) return null
-            clipboardSuppression = null
-        }
-        return snapshot
-    }
-
-    private fun rememberClipboardText(text: String, suggest: Boolean, timestamp: Long = 0L) {
-        // Reject copies over 20K UTF-16 units instead of keeping or persisting a truncated secret.
-        if (!clipboardHistoryLoaded || text.length > clipboardTextMaxChars || text.isBlank() || !clipboardRecordingAllowed) return
-        val previous = clipboardHistory.items.firstOrNull { !it.isMedia && it.key == text }
-        clipboardHistory.remember(StoredClipboardItem(
-            key = text, text = text,
-            timestamp = timestamp.takeIf { it > 0 } ?: previous?.timestamp ?: System.currentTimeMillis(),
-        ))
-        persistClipboardHistory()
-        if (suggest) offerClipboardSuggestion(ClipboardSnapshot(text, timestamp))
+        if (chips.isEmpty()) return
+        val newest = chips.first()
+        newest.text?.let { lastOfferedClip = ClipboardSuggestionOffer(it, newest.timestamp) }
+        keyboardView?.showRecentClipboardSuggestions(chips, timeoutMs)
     }
 
     /**
@@ -4124,7 +4605,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             val rootAvailable = readiness != null && readiness != Readiness.STORAGE_NOT_READY &&
                 readiness != Readiness.PERMISSION_MISSING
             val recovered = reloadPresentation && rootAvailable
-            val config = if (recovered && KeytaoAndroidPaths.isUserRootResolved()) {
+            val shouldLoadConfig = rootAvailable && KeytaoAndroidPaths.isUserRootResolved() &&
+                (!clipboardConfigLoaded || recovered || stampChanged || !pollReloadStamp)
+            val config = if (shouldLoadConfig) {
                 runCatching { KeytaoAndroidImeConfig.load(this) }.getOrNull()
             } else null
             val themeStale = KeytaoAndroidPaths.isUserRootResolved() &&
@@ -4143,14 +4626,20 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                     readinessRetryCount = 0
                     readinessRetryDelayMs = 500L
                 }
-                config?.let {
+                config?.let { loaded ->
+                    val firstConfigLoad = !clipboardConfigLoaded
                     clipboardConfigLoaded = true
-                    applyKeyboardPresentation(it)
                     if (inputViewShown) {
-                        rememberCurrentClipboard(suggest = false)
-                        offerCurrentClipboardSuggestionOnShow()
+                        applyKeyboardPresentation(loaded)
+                        if (firstConfigLoad || recovered) {
+                            rememberCurrentClipboard(suggest = false)
+                            offerCurrentClipboardSuggestionOnShow()
+                        }
+                    } else {
+                        applyClipboardConfigWhileHidden(loaded)
                     }
                 }
+                if (rootAvailable) updateReloadStampObserver()
                 theme?.let { nextTheme ->
                     if (shouldApplyLiveTheme(recovered, keyboardView?.hasTheme(nextTheme) == true)) {
                         updatePresentedTheme(nextTheme)
@@ -4234,7 +4723,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             resources.configuration.keyboard > Configuration.KEYBOARD_NOKEYS
 
     private fun shouldObserveReloadStamp(): Boolean =
-        !serviceDestroyed && (engine.nativeReady || hardwareKeyboardActive())
+        !serviceDestroyed && (engine.nativeReady || hardwareKeyboardActive() || KeytaoAndroidPaths.isUserRootResolved())
 
     private fun updateReloadStampObserver() {
         if (!shouldObserveReloadStamp()) {
@@ -4249,7 +4738,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         stopReloadStampObserver()
         val mask = FileObserver.CLOSE_WRITE or FileObserver.MOVED_TO or FileObserver.CREATE or FileObserver.DELETE
         val onEvent: (Int, String?) -> Unit = { _, path ->
-            if (path == null || path == "keytao-ime.reload") {
+            if (path == null || path == "keytao-ime.reload" || path == "android_ime.json") {
                 mainHandler.post {
                     if (shouldObserveReloadStamp()) {
                         if (availabilityRefreshPending) reloadStampRefreshPending = true
@@ -5129,6 +5618,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         private const val clipboardHistoryItemsMaxBytes = clipboardHistoryMaxBytes - 1024
         private const val clipboardPrefsMaxBytes = 512 * 1024L
         private const val clipboardMediaLimit = 50
+        private const val clipboardMaxItemsPerClip = 200
         private const val clipboardMediaMaxBytes = 8L * 1024 * 1024
         private const val clipboardMediaTotalBytes = 48L * 1024 * 1024
         private const val clipboardThumbPx = 176

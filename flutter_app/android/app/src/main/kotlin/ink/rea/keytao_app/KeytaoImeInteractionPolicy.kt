@@ -4,7 +4,10 @@ import android.view.MotionEvent
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.BreakIterator
+import java.util.Calendar
 import java.util.Locale
+import java.util.TimeZone
+import kotlin.math.abs
 
 internal fun candidateWordActions(hasTarget: Boolean, hasPackage: Boolean, canDelete: Boolean): List<String> =
     buildList {
@@ -714,6 +717,269 @@ internal data class ClipboardSuggestionOffer(
     val timestamp: Long,
 )
 
+internal enum class ClipboardCaptureSource {
+    CLIP_CHANGED,
+    EXISTING_CLIP,
+}
+
+internal data class ClipboardRecordDecisionInput(
+    val configLoaded: Boolean,
+    val historyEnabled: Boolean,
+    val hideSensitive: Boolean,
+    val inputViewShown: Boolean,
+    val hasActiveEditor: Boolean,
+    val sensitiveField: Boolean,
+    val clipMarkedSensitive: Boolean,
+    val captureSuppressedFromSensitiveField: Boolean,
+    val clearedOrDeletedCurrentClip: Boolean,
+    val source: ClipboardCaptureSource,
+)
+
+internal fun shouldRecordClipboardNow(input: ClipboardRecordDecisionInput): Boolean {
+    if (!input.configLoaded || !input.historyEnabled) return false
+    if (input.hideSensitive) {
+        // While hidden with no active editor, the last field must not decide.
+        // If the service knows a sensitive field is still focused (even without a keyboard),
+        // take the stricter choice and do not record.
+        val activeSensitiveField = (input.inputViewShown || input.hasActiveEditor) && input.sensitiveField
+        if (activeSensitiveField) return false
+        if (input.clipMarkedSensitive) return false
+        if (input.source == ClipboardCaptureSource.EXISTING_CLIP && input.captureSuppressedFromSensitiveField) {
+            return false
+        }
+    }
+    if (input.source == ClipboardCaptureSource.EXISTING_CLIP && input.clearedOrDeletedCurrentClip) {
+        return false
+    }
+    return true
+}
+
+internal fun shouldReadClipboardForRecording(
+    configLoaded: Boolean,
+    historyEnabled: Boolean,
+    hideSensitive: Boolean,
+    inputViewShown: Boolean,
+    hasActiveEditor: Boolean,
+    sensitiveField: Boolean,
+    captureSuppressedFromSensitiveField: Boolean,
+    source: ClipboardCaptureSource,
+): Boolean = shouldRecordClipboardNow(
+    ClipboardRecordDecisionInput(
+        configLoaded = configLoaded,
+        historyEnabled = historyEnabled,
+        hideSensitive = hideSensitive,
+        inputViewShown = inputViewShown,
+        hasActiveEditor = hasActiveEditor,
+        sensitiveField = sensitiveField,
+        clipMarkedSensitive = false,
+        captureSuppressedFromSensitiveField = captureSuppressedFromSensitiveField,
+        clearedOrDeletedCurrentClip = false,
+        source = source,
+    ),
+)
+
+internal enum class ClipboardDescriptionAction {
+    READ,
+    SKIP_SENSITIVE,
+    SKIP_UNCHANGED,
+    SKIP_EMPTY,
+}
+
+internal fun evaluateClipboardDescription(
+    hasDescription: Boolean,
+    markedSensitive: Boolean,
+    hideSensitive: Boolean,
+    clipTimestamp: Long,
+    lastObservedTimestamp: Long,
+    source: ClipboardCaptureSource,
+): ClipboardDescriptionAction {
+    if (!hasDescription) return ClipboardDescriptionAction.SKIP_EMPTY
+    if (hideSensitive && markedSensitive) return ClipboardDescriptionAction.SKIP_SENSITIVE
+    if (source == ClipboardCaptureSource.EXISTING_CLIP &&
+        clipTimestamp > 0L &&
+        lastObservedTimestamp > 0L &&
+        clipTimestamp == lastObservedTimestamp
+    ) {
+        return ClipboardDescriptionAction.SKIP_UNCHANGED
+    }
+    return ClipboardDescriptionAction.READ
+}
+
+/** A new copy ends the marks of deleted entries, also when it brings the same content again. */
+internal fun isNewClipboardCopy(
+    source: ClipboardCaptureSource,
+    clipTimestamp: Long,
+    lastObservedTimestamp: Long,
+): Boolean =
+    if (clipTimestamp > 0L && lastObservedTimestamp > 0L) clipTimestamp != lastObservedTimestamp
+    else source == ClipboardCaptureSource.CLIP_CHANGED
+
+internal fun shouldCaptureExistingClipboardAfterRestore(
+    configLoaded: Boolean,
+    historyEnabled: Boolean,
+    hideSensitive: Boolean,
+    inputViewShown: Boolean,
+    hasActiveEditor: Boolean,
+    sensitiveField: Boolean,
+    captureSuppressedFromSensitiveField: Boolean,
+): Boolean = shouldReadClipboardForRecording(
+    configLoaded = configLoaded,
+    historyEnabled = historyEnabled,
+    hideSensitive = hideSensitive,
+    inputViewShown = inputViewShown,
+    hasActiveEditor = hasActiveEditor,
+    sensitiveField = sensitiveField,
+    captureSuppressedFromSensitiveField = captureSuppressedFromSensitiveField,
+    source = ClipboardCaptureSource.EXISTING_CLIP,
+)
+
+internal fun isCoercedUriText(
+    text: String,
+    uriString: String?,
+    uriScheme: String?,
+    mimeType: String?,
+): Boolean {
+    if (uriString == null) return false
+    if (mimeType != null && !mimeType.startsWith("text/")) return true
+    val trimmedText = text.trim()
+    val trimmedUri = uriString.trim()
+    val isContentScheme = uriScheme?.equals("content", ignoreCase = true) == true ||
+        trimmedUri.startsWith("content:", ignoreCase = true)
+    return isContentScheme && trimmedText == trimmedUri
+}
+
+internal const val CLIPBOARD_PREVIEW_MAX_CODE_POINTS = 120
+
+/**
+ * Builds a single-line bounded preview (up to [maxCodePoints] Unicode code points,
+ * runs of whitespace collapsed into a single space, trimmed) without scanning past
+ * the cap on huge clipboard strings.
+ */
+internal fun buildClipboardPreview(
+    text: String,
+    maxCodePoints: Int = CLIPBOARD_PREVIEW_MAX_CODE_POINTS,
+): String {
+    if (text.isEmpty() || maxCodePoints <= 0) return ""
+    val sb = StringBuilder(minOf(text.length, maxCodePoints))
+    var count = 0
+    var pendingSpace = false
+    var i = 0
+    val len = text.length
+    while (i < len) {
+        val cp = text.codePointAt(i)
+        i += Character.charCount(cp)
+        if (Character.isWhitespace(cp)) {
+            if (count > 0) pendingSpace = true
+            continue
+        }
+        if (pendingSpace) {
+            if (count >= maxCodePoints) break
+            sb.append(' ')
+            count++
+            pendingSpace = false
+        }
+        if (count >= maxCodePoints) break
+        sb.appendCodePoint(cp)
+        count++
+    }
+    return sb.toString()
+}
+
+/**
+ * Bounded persistent set of deleted/cleared content fingerprints.
+ * Deleted items stay deleted until the clipboard changes to other content.
+ */
+internal class ClipboardDeletedMarks(
+    val capacity: Int = 64,
+) {
+    private val marks = LinkedHashSet<String>()
+
+    val size: Int get() = marks.size
+
+    fun isEmpty(): Boolean = marks.isEmpty()
+
+    fun isDeleted(fingerprint: String): Boolean = fingerprint in marks
+
+    fun markDeleted(fingerprint: String): Boolean {
+        if (fingerprint.isBlank() || capacity <= 0) return false
+        val removed = marks.remove(fingerprint)
+        marks.add(fingerprint)
+        trimToCapacity()
+        return !removed
+    }
+
+    fun markDeletedAll(fingerprints: Iterable<String>): Boolean {
+        var changed = false
+        for (fp in fingerprints) {
+            if (markDeleted(fp)) changed = true
+        }
+        return changed
+    }
+
+    fun clear(): Boolean {
+        if (marks.isEmpty()) return false
+        marks.clear()
+        return true
+    }
+
+    fun snapshot(): List<String> = marks.toList()
+
+    fun restore(values: Iterable<String>) {
+        marks.clear()
+        for (fp in values) {
+            if (fp.isNotBlank()) marks.add(fp)
+        }
+        trimToCapacity()
+    }
+
+    private fun trimToCapacity() {
+        while (marks.size > capacity) {
+            val it = marks.iterator()
+            if (it.hasNext()) {
+                it.next()
+                it.remove()
+            } else {
+                break
+            }
+        }
+    }
+}
+
+internal fun clipboardItemTimestamp(baseTimestamp: Long, index: Int): Long =
+    if (index <= 0) baseTimestamp else (baseTimestamp - index).coerceAtLeast(1L)
+
+internal class PendingClipboardQueue<T>(
+    val capacity: Int = 50,
+) {
+    private val queue = ArrayDeque<T>()
+
+    val size: Int get() = queue.size
+
+    fun isEmpty(): Boolean = queue.isEmpty()
+
+    /** Enqueues [item], returning the oldest evicted item if the queue was at capacity. */
+    fun enqueue(item: T): T? {
+        if (capacity <= 0) return item
+        var evicted: T? = null
+        while (queue.size >= capacity) {
+            evicted = queue.removeFirst()
+        }
+        queue.addLast(item)
+        return evicted
+    }
+
+    fun drain(): List<T> {
+        if (queue.isEmpty()) return emptyList()
+        val drained = queue.toList()
+        queue.clear()
+        return drained
+    }
+
+    fun clear() {
+        queue.clear()
+    }
+}
+
 internal fun shouldShowClipboardHistory(hideSensitive: Boolean, sensitiveField: Boolean): Boolean =
     !hideSensitive || !sensitiveField
 
@@ -740,6 +1006,254 @@ internal fun shouldOfferClipboardSuggestion(
     }
     if (timestamp <= 0L) return lastOffered?.text != text
     return now - timestamp in 0L..windowMs
+}
+
+internal fun selectClipboardSuggestionOffers(
+    items: List<StoredClipboardItem>,
+    now: Long,
+    windowMs: Long,
+    consumedKeys: Set<Pair<String, Long>>,
+    maxCount: Int = 5,
+    mediaCommitAccepted: (String?) -> Boolean = { false },
+): List<StoredClipboardItem> {
+    if (maxCount <= 0 || windowMs <= 0L) return emptyList()
+    return items
+        .asSequence()
+        .filter { item ->
+            item.timestamp > 0L &&
+                (now - item.timestamp) in 0L..windowMs &&
+                (item.key to item.timestamp) !in consumedKeys &&
+                if (item.isMedia) {
+                    item.mime?.startsWith("image/") == true && mediaCommitAccepted(item.mime)
+                } else {
+                    !item.text.isNullOrBlank()
+                }
+        }
+        .sortedByDescending { it.timestamp }
+        .take(maxCount)
+        .toList()
+}
+
+internal fun formatClipboardRelativeTime(
+    timestampMs: Long,
+    nowMs: Long,
+    timeZone: TimeZone = TimeZone.getDefault(),
+): String {
+    if (timestampMs <= 0L) return ""
+    val diffMs = nowMs - timestampMs
+    if (diffMs < -5_000L) return ""
+    if (diffMs < 60_000L) return "刚刚"
+    if (diffMs < 3_600_000L) return "${diffMs / 60_000L} 分钟前"
+    val cal = Calendar.getInstance(timeZone)
+    cal.timeInMillis = nowMs
+    val nowYear = cal.get(Calendar.YEAR)
+    val nowDayOfYear = cal.get(Calendar.DAY_OF_YEAR)
+    cal.add(Calendar.DAY_OF_YEAR, -1)
+    val yesterdayYear = cal.get(Calendar.YEAR)
+    val yesterdayDayOfYear = cal.get(Calendar.DAY_OF_YEAR)
+    cal.timeInMillis = timestampMs
+    val tsYear = cal.get(Calendar.YEAR)
+    val tsDayOfYear = cal.get(Calendar.DAY_OF_YEAR)
+    if (nowYear == tsYear && nowDayOfYear == tsDayOfYear) {
+        return "${(diffMs / 3_600_000L).coerceAtLeast(1L)} 小时前"
+    }
+    if (yesterdayYear == tsYear && yesterdayDayOfYear == tsDayOfYear) {
+        return "昨天"
+    }
+    val month = cal.get(Calendar.MONTH) + 1
+    val day = cal.get(Calendar.DAY_OF_MONTH)
+    return if (nowYear == tsYear) "${month}月${day}日" else "$tsYear/$month/$day"
+}
+
+internal fun shouldShowClipboardSuggestionBar(
+    hasCandidates: Boolean,
+    hasComposition: Boolean,
+    hasBackspacePreview: Boolean,
+    expanded: Boolean,
+    hasSuggestions: Boolean,
+): Boolean = !hasCandidates && !hasComposition && !hasBackspacePreview && !expanded && hasSuggestions
+
+internal data class ClipboardChipSurface(
+    val fill: KeytaoRgba,
+    val borderColor: KeytaoRgba,
+    val borderWidthDp: Float,
+    val cornerRadiusDp: Float,
+    val foreground: KeytaoRgba,
+    val compositedFill: KeytaoRgba,
+)
+
+/**
+ * Resolves a guaranteed-visible chip surface for clipboard suggestion chips.
+ * When the theme's toolbar button surface is transparent, falls back to the
+ * theme's key surface (with its border), then space-key surface (for frameless
+ * themes such as `blank`), and finally a readable translucent scrim.
+ */
+internal fun resolveClipboardChipSurface(
+    toolbarButtonBg: KeytaoRgba,
+    toolbarButtonBorder: KeytaoRgba,
+    toolbarButtonBorderWidthDp: Float,
+    toolbarPressedBg: KeytaoRgba,
+    toolbarActiveBorder: KeytaoRgba,
+    toolbarCornerRadiusDp: Float,
+    toolbarForeground: KeytaoRgba,
+    toolbarSelectedForeground: KeytaoRgba,
+    keyBg: KeytaoRgba,
+    keyPressedBg: KeytaoRgba,
+    keyBorder: KeytaoRgba,
+    keyBorderWidthDp: Float,
+    keyCornerRadiusDp: Float,
+    keyForeground: KeytaoRgba,
+    spaceKeyBg: KeytaoRgba,
+    spaceKeyPressedBg: KeytaoRgba,
+    spaceKeyBorder: KeytaoRgba,
+    spaceKeyBorderWidthDp: Float,
+    barBackground: KeytaoRgba,
+    pressed: Boolean,
+): ClipboardChipSurface {
+    val idleBg: KeytaoRgba
+    val activeBg: KeytaoRgba
+    val border: KeytaoRgba
+    val borderWidth: Float
+    val cornerRadius: Float
+    when {
+        toolbarButtonBg.alpha > 0 -> {
+            idleBg = toolbarButtonBg
+            activeBg = if (toolbarPressedBg.alpha > 0) darkenRgba(toolbarPressedBg, 0.14f) else darkenRgba(toolbarButtonBg, 0.14f)
+            border = if (pressed && toolbarActiveBorder.alpha > 0) toolbarActiveBorder else toolbarButtonBorder
+            borderWidth = toolbarButtonBorderWidthDp
+            cornerRadius = toolbarCornerRadiusDp
+        }
+        keyBg.alpha > 0 -> {
+            idleBg = keyBg
+            activeBg = when {
+                keyPressedBg.alpha > 0 -> darkenRgba(keyPressedBg, 0.08f)
+                toolbarPressedBg.alpha > 0 -> darkenRgba(toolbarPressedBg, 0.14f)
+                else -> darkenRgba(keyBg, 0.12f)
+            }
+            border = keyBorder
+            borderWidth = keyBorderWidthDp
+            cornerRadius = if (toolbarCornerRadiusDp > 0f) toolbarCornerRadiusDp else keyCornerRadiusDp
+        }
+        spaceKeyBg.alpha > 0 -> {
+            idleBg = spaceKeyBg
+            activeBg = when {
+                spaceKeyPressedBg.alpha > 0 -> darkenRgba(spaceKeyPressedBg, 0.08f)
+                toolbarPressedBg.alpha > 0 -> darkenRgba(toolbarPressedBg, 0.14f)
+                else -> darkenRgba(spaceKeyBg, 0.12f)
+            }
+            border = spaceKeyBorder
+            borderWidth = spaceKeyBorderWidthDp
+            cornerRadius = if (toolbarCornerRadiusDp > 0f) toolbarCornerRadiusDp else keyCornerRadiusDp
+        }
+        else -> {
+            idleBg = if (toolbarPressedBg.alpha > 0) toolbarPressedBg else toolbarForeground.copy(alpha = 28)
+            activeBg = darkenRgba(idleBg, 0.14f)
+            border = toolbarForeground.copy(alpha = 36)
+            borderWidth = 1f
+            cornerRadius = if (toolbarCornerRadiusDp > 0f) toolbarCornerRadiusDp else keyCornerRadiusDp
+        }
+    }
+    val fill = if (pressed) activeBg else idleBg
+    val composited = KeytaoColorMath.compositeOver(fill, barBackground)
+    val fg = KeytaoColorMath.readableForeground(
+        preferred = toolbarForeground,
+        over = composited,
+        fallbacks = listOf(keyForeground, toolbarSelectedForeground),
+        minRatio = 4.5,
+    )
+    return ClipboardChipSurface(
+        fill = fill,
+        borderColor = border,
+        borderWidthDp = borderWidth,
+        cornerRadiusDp = cornerRadius,
+        foreground = fg,
+        compositedFill = composited,
+    )
+}
+
+internal data class ClippedRectBounds(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+)
+
+internal fun clipRectToViewport(
+    left: Float,
+    top: Float,
+    right: Float,
+    bottom: Float,
+    viewportLeft: Float,
+    viewportTop: Float,
+    viewportRight: Float,
+    viewportBottom: Float,
+    minVisiblePx: Float = 1f,
+): ClippedRectBounds? {
+    val l = maxOf(left, viewportLeft)
+    val t = maxOf(top, viewportTop)
+    val r = minOf(right, viewportRight)
+    val b = minOf(bottom, viewportBottom)
+    if (r - l <= minVisiblePx || b - t <= minVisiblePx) return null
+    return ClippedRectBounds(l, t, r, b)
+}
+
+internal fun nextClipboardSuggestionScrollOffset(
+    currentScrollX: Float,
+    maxScrollX: Float,
+    viewportWidth: Float,
+    minStepPx: Float,
+    forward: Boolean,
+): Float {
+    if (maxScrollX <= 0f) return 0f
+    val step = maxOf(minStepPx, viewportWidth)
+    val delta = if (forward) step else -step
+    return (currentScrollX + delta).coerceIn(0f, maxScrollX)
+}
+
+/**
+ * Ensures a tap on the clipboard suggestion strip never hits a chip that has
+ * just slid under the finger due to expiry, live insertion, or removal.
+ */
+internal class ClipboardSuggestionTouchGuard(
+    private val shiftLockoutMs: Long = 240L,
+) {
+    private var pressedChipId: String? = null
+    private var pressedChipLeftPx: Float = 0f
+    private var lastShiftMs: Long = -10_000L
+
+    fun recordShift(nowMs: Long) {
+        lastShiftMs = nowMs
+        pressedChipId = null
+    }
+
+    fun invalidatePress() {
+        pressedChipId = null
+    }
+
+    /**
+     * Handles OS touch cancellation (`ACTION_CANCEL`). Invalidates any active press
+     * and returns `true` if a deferred expiry prune must run immediately.
+     */
+    fun onTouchCancelled(prunePending: Boolean): Boolean {
+        invalidatePress()
+        return prunePending
+    }
+
+    fun beginPress(chipId: String, chipLeftPx: Float, nowMs: Long): Boolean {
+        if (nowMs - lastShiftMs in 0L until shiftLockoutMs) {
+            pressedChipId = null
+            return false
+        }
+        pressedChipId = chipId
+        pressedChipLeftPx = chipLeftPx
+        return true
+    }
+
+    fun canActivate(chipId: String, currentChipLeftPx: Float, positionTolerancePx: Float = 2f): Boolean {
+        val active = pressedChipId == chipId && abs(currentChipLeftPx - pressedChipLeftPx) <= positionTolerancePx
+        pressedChipId = null
+        return active
+    }
 }
 
 /**
@@ -1199,6 +1713,7 @@ internal object KeytaoColorMath {
     ): KeytaoRgba {
         val opaqueBg = over.copy(alpha = 255)
         for (candidate in candidates) {
+            if (candidate.alpha <= 0) continue
             val opaque = candidate.copy(alpha = 255)
             if (contrastRatio(opaque, opaqueBg) >= minRatio) {
                 return opaque
@@ -1416,6 +1931,8 @@ internal data class StoredClipboardItem(
     val size: Long = 0,
     val width: Int = 0,
     val height: Int = 0,
+    val sourceFingerprint: String? = null,
+    val preview: String = text?.let(::buildClipboardPreview).orEmpty(),
 ) {
     val isMedia: Boolean get() = fileName != null
 
@@ -1441,12 +1958,14 @@ internal class ClipboardHistoryState(historyLimit: Int = 50) {
         replace(items)
     }
 
-    fun remember(item: StoredClipboardItem) {
-        if (!item.isValid()) return
+    fun remember(item: StoredClipboardItem): Boolean {
+        if (!item.isValid()) return false
+        val previousItems = items
         val previous = items.firstOrNull { it.key == item.key && it.isMedia == item.isMedia }
         replace(listOf(item.copy(pinned = previous?.pinned ?: item.pinned)) + items.filterNot {
             it.key == item.key && it.isMedia == item.isMedia
         })
+        return items != previousItems
     }
 
     fun isPinned(key: String, media: Boolean = false): Boolean {
@@ -1498,6 +2017,7 @@ internal class ClipboardHistoryState(historyLimit: Int = 50) {
         put("size", item.size)
         put("width", item.width)
         put("height", item.height)
+        if (!item.sourceFingerprint.isNullOrBlank()) put("sourceFingerprint", item.sourceFingerprint)
     }.toString()
 
     fun restore(encoded: String) {
@@ -1507,17 +2027,19 @@ internal class ClipboardHistoryState(historyLimit: Int = 50) {
                 val item = array.optJSONObject(index) ?: return@mapNotNull null
                 val key = item.opt("key") as? String ?: return@mapNotNull null
                 val fileName = item.opt("fileName") as? String
+                val text = item.opt("text") as? String ?: key.takeIf { fileName == null }
                 StoredClipboardItem(
                     key = key,
                     timestamp = item.optLong("timestamp", 0L).coerceAtLeast(0L),
                     pinned = item.optBoolean("pinned", false),
-                    text = item.opt("text") as? String ?: key.takeIf { fileName == null },
+                    text = text,
                     fileName = fileName,
                     mime = item.opt("mime") as? String,
                     name = item.opt("name") as? String,
                     size = item.optLong("size", 0L).coerceAtLeast(0L),
                     width = item.optInt("width", 0).coerceAtLeast(0),
                     height = item.optInt("height", 0).coerceAtLeast(0),
+                    sourceFingerprint = (item.opt("sourceFingerprint") as? String)?.takeIf { it.isNotBlank() },
                 ).takeIf { it.isValid() }
             }
         }.getOrDefault(emptyList())
