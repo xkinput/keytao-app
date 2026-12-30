@@ -72,12 +72,55 @@ pub(crate) fn bind_edit(
             "登录状态已更改，请重新打开词条编辑器".into(),
         ));
     }
+    bind_edit_for_account(
+        account_id,
+        state.account_generation,
+        package,
+        schema,
+        dir,
+        local,
+        edited,
+    )
+}
+
+/// Same provenance binding as [`bind_edit`] for the out-of-process IME, which
+/// reads the signed-in account and generation directly from `app-state.json`
+/// under the package runtime lock.
+pub(crate) fn bind_ime_edit(
+    data_dir: &Path,
+    package: &str,
+    schema: &str,
+    dir: &Path,
+    local: &(String, String),
+    edited: (&str, &str),
+) -> Result<(), CoreError> {
+    if package != PACKAGE || !SCHEMAS.contains(&schema) {
+        return Ok(());
+    }
+    let state = crate::AppState::load_if_present(data_dir).ok().flatten();
+    let account_id = state.as_ref().and_then(|s| s.authenticated_account_id());
+    let generation = state.as_ref().map_or(0, |s| s.account_generation);
+    bind_edit_for_account(account_id, generation, package, schema, dir, local, edited)
+}
+
+fn bind_edit_for_account(
+    account_id: Option<i64>,
+    account_generation: u64,
+    package: &str,
+    schema: &str,
+    dir: &Path,
+    local: &(String, String),
+    edited: (&str, &str),
+) -> Result<(), CoreError> {
+    if package != PACKAGE || !SCHEMAS.contains(&schema) {
+        return Ok(());
+    }
     let Some(owner) = account_id else {
         return Ok(());
     };
     let path =
         crate::packages::safe_path(dir, "private-sync-base.json").map_err(CoreError::Other)?;
-    let generation = Some(state.account_generation);
+    let generation = Some(account_generation);
     let local_digest = digest(&local.0, &local.1);
     let mut base = match read_base(&path)? {
         Some(mut base) if base.owner == owner => {

@@ -647,11 +647,33 @@ struct ThemeFontInkMetrics: Equatable {
         let weightRaw: Int
     }
 
+    private struct RetainedFontKey: Hashable {
+        let font: NSFont
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(ObjectIdentifier(font))
+        }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.font === rhs.font
+        }
+    }
+
     private static let cacheLock = NSLock()
     private static var cache: [CacheKey: ThemeFontInkMetrics] = [:]
+    private static var fastFontCache: [RetainedFontKey: ThemeFontInkMetrics] = [:]
     private static let maxCacheEntries = 512
+    private static let maxFastFontEntries = 64
 
     static func metrics(for font: NSFont) -> ThemeFontInkMetrics {
+        let fontKey = RetainedFontKey(font: font)
+        cacheLock.lock()
+        if let hit = fastFontCache[fontKey] {
+            cacheLock.unlock()
+            return hit
+        }
+        cacheLock.unlock()
+
         let ctFont = font as CTFont
         let psName = CTFontCopyPostScriptName(ctFont) as String
         let sizeMilli = Int((font.pointSize * 1000).rounded())
@@ -665,6 +687,10 @@ struct ThemeFontInkMetrics: Equatable {
 
         cacheLock.lock()
         if let hit = cache[key] {
+            if fastFontCache.count >= maxFastFontEntries {
+                fastFontCache.removeAll(keepingCapacity: true)
+            }
+            fastFontCache[fontKey] = hit
             cacheLock.unlock()
             return hit
         }
@@ -676,7 +702,11 @@ struct ThemeFontInkMetrics: Equatable {
         if cache.count >= maxCacheEntries {
             cache.removeAll(keepingCapacity: true)
         }
+        if fastFontCache.count >= maxFastFontEntries {
+            fastFontCache.removeAll(keepingCapacity: true)
+        }
         cache[key] = measured
+        fastFontCache[fontKey] = measured
         cacheLock.unlock()
         return measured
     }
@@ -783,7 +813,49 @@ final class ThemeInkTextView: NSView {
     /// When true, shrinks the font if `bounds.height` is smaller than ink height.
     var shrinksToFitHeight: Bool = false
 
+    private struct PlainLineCacheKey: Hashable {
+        let text: String
+        let font: NSFont
+        let colorKey: UInt32
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(text)
+            hasher.combine(ObjectIdentifier(font))
+            hasher.combine(colorKey)
+        }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.colorKey == rhs.colorKey
+                && lhs.font === rhs.font
+                && lhs.text == rhs.text
+        }
+    }
+
+    private struct PlainLineEntry {
+        let line: CTLine
+        let width: CGFloat
+        let attributed: NSAttributedString
+    }
+
+    // Bounded main-thread cache for shaped single-line CTLine objects (labels,
+    // recurring candidates, comments). Prevents repeated CoreText shaping per key.
+    private static var plainLineCache: [PlainLineCacheKey: PlainLineEntry] = [:]
+    private static let maxPlainLineCacheEntries = 512
+    static var plainLineCacheHits: Int = 0
+    static var plainLineCacheMisses: Int = 0
+    private var isPlainText: Bool = true
+
+    private static func colorKey(_ color: NSColor) -> UInt32? {
+        guard let srgb = color.usingColorSpace(.sRGB) else { return nil }
+        let r = UInt32(min(max((srgb.redComponent * 255).rounded(), 0), 255))
+        let g = UInt32(min(max((srgb.greenComponent * 255).rounded(), 0), 255))
+        let b = UInt32(min(max((srgb.blueComponent * 255).rounded(), 0), 255))
+        let a = UInt32(min(max((srgb.alphaComponent * 255).rounded(), 0), 255))
+        return (r << 24) | (g << 16) | (b << 8) | a
+    }
+
     private var cachedSingleLine: CTLine?
+    private var cachedSingleLineWidth: CGFloat = 0
     private var cachedStrokeLine: CTLine?
     private var cachedWrappedLines: [CTLine] = []
     private(set) var naturalSize: NSSize = .zero
@@ -814,14 +886,15 @@ final class ThemeInkTextView: NSView {
         strokeColor: NSColor? = nil,
         strokeWidth: CGFloat = 0
     ) {
-        let changed = self.text != string
+        let changed = !self.isPlainText
+            || self.text != string
             || self.font != font
             || self.textColor != color
             || self.alignment != alignment
             || self.strokeColor != strokeColor
             || self.strokeWidth != strokeWidth
             || self.maxWidthForWrapping != nil
-            || self.attributedText.string != string
+        self.isPlainText = true
         self.text = string
         self.font = font
         self.textColor = color
@@ -830,15 +903,78 @@ final class ThemeInkTextView: NSView {
         self.strokeWidth = strokeWidth
         self.maxWidthForWrapping = nil
         if changed {
+            self.inkMetrics = ThemeFontInkMetrics.metrics(for: font)
+            rebuildPlainLine(string: string, font: font, color: color)
+            needsDisplay = true
+        }
+    }
+
+    private func rebuildPlainLine(string: String, font: NSFont, color: NSColor) {
+        cachedSingleLine = nil
+        cachedSingleLineWidth = 0
+        cachedStrokeLine = nil
+        cachedWrappedLines = []
+
+        guard !string.isEmpty else {
+            attributedText = NSAttributedString()
+            naturalSize = .zero
+            return
+        }
+
+        let extraStroke = strokeColor != nil ? ceil(strokeWidth * 0.5) : 0
+        if strokeColor == nil, Thread.isMainThread, let cKey = Self.colorKey(color) {
+            let key = PlainLineCacheKey(text: string, font: font, colorKey: cKey)
+            if let hit = Self.plainLineCache[key] {
+                Self.plainLineCacheHits += 1
+                self.attributedText = hit.attributed
+                cachedSingleLine = hit.line
+                cachedSingleLineWidth = hit.width
+                naturalSize = NSSize(width: ceil(hit.width), height: inkMetrics.lineHeight)
+                return
+            }
+            Self.plainLineCacheMisses += 1
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: font,
                 .foregroundColor: color,
             ]
-            self.attributedText = NSAttributedString(string: string, attributes: attrs)
-            self.inkMetrics = ThemeFontInkMetrics.metrics(for: font)
-            rebuildLines()
-            needsDisplay = true
+            let attributed = NSAttributedString(string: string, attributes: attrs)
+            self.attributedText = attributed
+            let line = CTLineCreateWithAttributedString(attributed)
+            let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+            if Self.plainLineCache.count >= Self.maxPlainLineCacheEntries {
+                Self.plainLineCache.removeAll(keepingCapacity: true)
+            }
+            Self.plainLineCache[key] = PlainLineEntry(line: line, width: width, attributed: attributed)
+            cachedSingleLine = line
+            cachedSingleLineWidth = width
+            naturalSize = NSSize(width: ceil(width), height: inkMetrics.lineHeight)
+            return
         }
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: color,
+        ]
+        let attributed = NSAttributedString(string: string, attributes: attrs)
+        self.attributedText = attributed
+        let line = CTLineCreateWithAttributedString(attributed)
+        cachedSingleLine = line
+        let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        cachedSingleLineWidth = width
+        if let strokeColor, strokeWidth > 0 {
+            let strokeAttrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .strokeColor: strokeColor,
+                .strokeWidth: strokeWidth,
+            ]
+            cachedStrokeLine = CTLineCreateWithAttributedString(
+                NSAttributedString(string: text, attributes: strokeAttrs)
+            )
+        }
+        naturalSize = NSSize(
+            width: ceil(width) + extraStroke * 2,
+            height: inkMetrics.lineHeight + extraStroke * 2
+        )
     }
 
     func setAttributedText(
@@ -847,6 +983,17 @@ final class ThemeInkTextView: NSView {
         wrapWidth: CGFloat? = nil,
         alignment: Alignment = .leading
     ) {
+        if !self.isPlainText
+            && self.font == primaryFont
+            && self.alignment == alignment
+            && self.strokeColor == nil
+            && self.strokeWidth == 0
+            && self.maxWidthForWrapping == wrapWidth
+            && self.attributedText.isEqual(to: attributed)
+        {
+            return
+        }
+        self.isPlainText = false
         self.text = attributed.string
         self.attributedText = attributed
         self.font = primaryFont
@@ -888,6 +1035,7 @@ final class ThemeInkTextView: NSView {
 
     private func rebuildLines() {
         cachedSingleLine = nil
+        cachedSingleLineWidth = 0
         cachedStrokeLine = nil
         cachedWrappedLines = []
 
@@ -919,6 +1067,7 @@ final class ThemeInkTextView: NSView {
         let line = CTLineCreateWithAttributedString(attributedText)
         cachedSingleLine = line
         let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        cachedSingleLineWidth = width
         let extraStroke = strokeColor != nil ? ceil(strokeWidth * 0.5) : 0
         if let strokeColor, strokeWidth > 0 {
             let strokeAttrs: [NSAttributedString.Key: Any] = [
@@ -960,7 +1109,7 @@ final class ThemeInkTextView: NSView {
     }
 
     func resolvedAuditLines() -> [(font: NSFont, baselineY: CGFloat, inkRect: CGRect)] {
-        guard attributedText.length > 0 else { return [] }
+        guard !text.isEmpty else { return [] }
         if isMultiLine {
             let firstBase = resolvedDrawBaselineY()
             let step = inkMetrics.lineAdvance
@@ -986,7 +1135,7 @@ final class ThemeInkTextView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard attributedText.length > 0, !bounds.isEmpty,
+        guard !text.isEmpty, !bounds.isEmpty,
               let context = NSGraphicsContext.current?.cgContext else { return }
 
         context.saveGState()
@@ -1032,7 +1181,7 @@ final class ThemeInkTextView: NSView {
         }
 
         let drawLine: CTLine
-        let lineW = CGFloat(CTLineGetTypographicBounds(baseLine, nil, nil, nil))
+        let lineW = cachedSingleLineWidth
         if bounds.width > 1 && lineW > bounds.width + 0.5 && strokeColor == nil {
             let token = CTLineCreateWithAttributedString(
                 NSAttributedString(string: "…", attributes: [.font: font, .foregroundColor: textColor])
@@ -1048,7 +1197,7 @@ final class ThemeInkTextView: NSView {
             let ink = CTLineGetBoundsWithOptions(drawLine, .useGlyphPathBounds)
             drawX = ((bounds.width - ink.width) * 0.5 - ink.origin.x).rounded()
         } else if alignment == .center {
-            let w = CGFloat(CTLineGetTypographicBounds(drawLine, nil, nil, nil))
+            let w = drawLine === baseLine ? lineW : CGFloat(CTLineGetTypographicBounds(drawLine, nil, nil, nil))
             drawX = ((bounds.width - w) * 0.5).rounded()
         } else {
             drawX = 0

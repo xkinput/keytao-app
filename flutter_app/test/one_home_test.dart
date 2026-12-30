@@ -15,7 +15,6 @@ const _candidate = {
   '候选模式',
   AppStrings.candidatePanelMaxWidth,
   AppStrings.candidateFontSize,
-  AppStrings.embedded,
   '托盘显示中英状态',
 };
 const _phonePages = ['输入与候选', '手势与删除', '键盘尺寸与布局', '工具栏、剪贴板与语音', '系统与应用'];
@@ -75,7 +74,7 @@ void main() {
           SkinTab.keyboard: _keyboard,
           SkinTab.feedback: _feedback,
         } else
-          SkinTab.candidate: {..._candidate, '候选个数'}
+          SkinTab.candidate: {..._candidate, '候选个数', AppStrings.embedded}
             ..removeWhere((name) => name == '托盘显示中英状态' && !c.isWindows),
       };
       final all = {..._keyboard, ..._feedback, ..._candidate};
@@ -152,7 +151,7 @@ void main() {
     expect(_settings(tester).intersection(_candidate), isEmpty);
     await press(tester, find.text('候选设置'));
     expect(c.activePage, AppPage.skin);
-    expect(_settings(tester).intersection({..._candidate, '候选个数'}), {
+    expect(_settings(tester).intersection({..._candidate, '候选个数', AppStrings.embedded}), {
       '候选模式',
       '候选个数',
       AppStrings.embedded,

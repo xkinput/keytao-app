@@ -1598,6 +1598,7 @@ pub async fn windows_ime_ensure_registered(core: Arc<Core>) -> Result<WindowsIme
             };
 
             WINDOWS_IME_REGISTRATION_IN_PROGRESS.store(false, Ordering::SeqCst);
+            crate::component_versions::invalidate_external_version_cache();
             emit_windows_ime_status(&task_app, final_status);
         });
 

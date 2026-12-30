@@ -249,6 +249,9 @@ pub(crate) fn prune_orphan_runtime_builds(core: &Core, root: &Path) -> Result<()
     {
         return Ok(());
     }
+    if orphan_runtimes(core, root)?.is_empty() {
+        return Ok(());
+    }
     let _plan = crate::deploy::isolated_plan_lock(root).map_err(CoreError::Other)?;
     with_isolated_package_lock(root, || {
         for (key, runtime) in orphan_runtimes(core, root).map_err(|error| error.to_string())? {

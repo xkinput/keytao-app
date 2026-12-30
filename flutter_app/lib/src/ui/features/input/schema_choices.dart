@@ -19,6 +19,10 @@ typedef _Schema = ({
 const _menuLogoSize = 20.0;
 final _unsafeLogoName = RegExp(r'[/\\:\x00]|^\.\.?$|[. ]$');
 
+/// Whether the current scheme selector has any selectable schema choices,
+/// without touching the filesystem or building menu widgets.
+bool hasSchemaChoices(AppController c) => _schemas(c).isNotEmpty;
+
 /// Logo path for a schema (or the active schema when omitted): rendered schema
 /// logo first, then package logo, else null.
 String? schemaLogoPath(
@@ -41,19 +45,20 @@ String? schemaLogoPath(
         ? File(activePath).parent.path
         : '${c.info.userRoot}$sep.keytao-logo';
     final rendered = '$dir$sep$id.png';
-    if (File(rendered).existsSync()) return rendered;
+    if (activePath == rendered) return rendered;
+    if (c.cachedFileExists(rendered)) return rendered;
   }
   if (active &&
       !inLogoDir &&
       (schemaId == null || schemaId == c.currentSchemaId) &&
       activePath != null &&
       activePath.isNotEmpty &&
-      File(activePath).existsSync()) {
+      c.cachedFileExists(activePath)) {
     return activePath;
   }
   final key = pkg.isNotEmpty ? pkg : (id ?? '');
   final pkgLogo = key.isEmpty ? null : c.effectiveSchemeLogoPath(key);
-  return pkgLogo != null && pkgLogo.isNotEmpty && File(pkgLogo).existsSync()
+  return pkgLogo != null && pkgLogo.isNotEmpty && c.cachedFileExists(pkgLogo)
       ? pkgLogo
       : null;
 }

@@ -318,6 +318,7 @@ pub struct AndroidImeInputSettings {
     pub number_row_enabled: bool,
     pub candidate_font_scale: f32,
     pub double_space_period_enabled: bool,
+    pub embedded_composition: bool,
     pub symbol_auto_return: bool,
     pub phrases: Vec<String>,
     pub clipboard_history_enabled: bool,
@@ -334,6 +335,31 @@ pub struct AndroidImeInputSettings {
     pub config_path: Option<String>,
     pub reload_stamp_path: Option<String>,
     pub message: String,
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn mobile_embedded_composition(config: &serde_json::Map<String, serde_json::Value>) -> bool {
+    config
+        .get("embeddedComposition")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn read_mobile_embedded_composition(path: &Path) -> bool {
+    let config = read_json_object(path);
+    mobile_embedded_composition(&config)
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn write_mobile_embedded_composition(
+    config: &mut serde_json::Map<String, serde_json::Value>,
+    embedded_composition: bool,
+) {
+    config.insert(
+        "embeddedComposition".into(),
+        serde_json::Value::Bool(embedded_composition),
+    );
 }
 
 #[cfg(any(target_os = "android", target_os = "ios", test))]
@@ -430,7 +456,7 @@ fn write_clipboard_preferences(
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 fn normalize_enter_key_behavior(value: Option<&str>) -> String {
     match value
         .unwrap_or_default()
@@ -443,7 +469,7 @@ fn normalize_enter_key_behavior(value: Option<&str>) -> String {
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 fn normalize_mobile_ime_delete_speed(value: Option<&str>) -> String {
     match value
         .unwrap_or_default()
@@ -457,7 +483,7 @@ fn normalize_mobile_ime_delete_speed(value: Option<&str>) -> String {
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 fn normalize_mobile_ime_english_mode(value: Option<&str>) -> String {
     if value.is_none_or(|value| value.trim().eq_ignore_ascii_case("schema")) {
         "schema".into()
@@ -466,7 +492,7 @@ fn normalize_mobile_ime_english_mode(value: Option<&str>) -> String {
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 fn normalize_mobile_ime_backspace_gesture_mode(value: Option<&str>) -> String {
     if value.is_some_and(|value| value.eq_ignore_ascii_case("selectThenDelete")) {
         "selectThenDelete".into()
@@ -475,7 +501,55 @@ fn normalize_mobile_ime_backspace_gesture_mode(value: Option<&str>) -> String {
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+/// The height set on the phone keyboard itself, which wins over the one in keyboard.yaml.
+///
+/// Older versions stored 238, the standard height, along with every other setting, so 238 says
+/// nothing; the keyboards store 239 for it.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn stored_keyboard_height(config: &serde_json::Map<String, serde_json::Value>) -> Option<u64> {
+    config
+        .get("keyboardHeightDp")
+        .and_then(|value| value.as_u64())
+        .filter(|height| *height != 238)
+}
+
+/// Stores a size only where it differs from the keyboard's own, so that later edits of the
+/// keyboard still show.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn store_size(
+    config: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    value: u64,
+    of_keyboard: f32,
+) {
+    if value == of_keyboard.round() as u64 {
+        config.remove(key);
+    } else {
+        config.insert(key.into(), value.into());
+    }
+}
+
+/// Forgets the height set on the phone keyboard, or only [height] if one is given.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub(crate) fn forget_stored_keyboard_height(
+    path: &Path,
+    height: Option<f64>,
+) -> Result<(), String> {
+    let mut config = read_json_object(path);
+    let stored = config
+        .get("keyboardHeightDp")
+        .and_then(|value| value.as_f64());
+    if stored.is_none() || height.is_some_and(|height| stored != Some(height.round())) {
+        return Ok(());
+    }
+    config.remove("keyboardHeightDp");
+    let content = serde_json::to_string_pretty(&serde_json::Value::Object(config))
+        .map_err(|e| format!("序列化移动端输入法配置失败: {e}"))?;
+    write_file_atomic(path, format!("{content}\n").as_bytes())
+        .map_err(|e| format!("写入移动端输入法配置失败 {}: {e}", path.display()))
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 fn normalize_mobile_ime_keyboard_height_scale(value: Option<u64>) -> u8 {
     match value {
         Some(value) if (85..=130).contains(&value) && value % 5 == 0 => value as u8,
@@ -558,9 +632,7 @@ fn android_ime_haptics_settings_from_config(
     let keyboard = resolved
         .or_else(|_| keytao_theme::resolve_keyboard_from_paths(None, None))
         .unwrap_or_default();
-    let keyboard_height_dp = config
-        .get("keyboardHeightDp")
-        .and_then(|value| value.as_u64())
+    let keyboard_height_dp = stored_keyboard_height(&config)
         .unwrap_or(keyboard.height.round() as u64)
         .clamp(160, 420) as u16;
     let candidate_bar_height_dp = config
@@ -607,6 +679,7 @@ fn android_ime_haptics_settings_from_config(
         .get("doubleSpacePeriodEnabled")
         .and_then(|value| value.as_bool())
         .unwrap_or(true);
+    let embedded_composition = mobile_embedded_composition(&config);
     let (symbol_auto_return, phrases) = mobile_keyboard_preferences(&config, &keyboard);
     let clipboard = clipboard_preferences(&config);
     let floating = config.get("floating").and_then(|value| value.as_object());
@@ -660,6 +733,7 @@ fn android_ime_haptics_settings_from_config(
         number_row_enabled,
         candidate_font_scale,
         double_space_period_enabled,
+        embedded_composition,
         symbol_auto_return,
         phrases,
         clipboard_history_enabled: clipboard.history_enabled,
@@ -725,6 +799,200 @@ pub async fn get_android_ime_input_settings(
     result.map_err(CoreError::Other)
 }
 
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+#[allow(clippy::too_many_arguments)]
+fn save_mobile_ime_input_settings_file(
+    path: &Path,
+    haptics_enabled: bool,
+    haptic_intensity: u8,
+    enter_key_behavior: &str,
+    key_preview_enabled: bool,
+    long_press_delay_ms: u16,
+    keyboard_height_scale: u8,
+    delete_speed: &str,
+    english_mode: &str,
+    backspace_gesture_mode: &str,
+    keyboard_height_dp: u16,
+    candidate_bar_height_dp: u8,
+    swipe_threshold_dp: f32,
+    key_sound_enabled: bool,
+    key_sound_volume: u8,
+    key_hint_visible: bool,
+    mnemonic_hints_enabled: bool,
+    flick_keys_enabled: bool,
+    number_row_enabled: bool,
+    candidate_font_scale: f32,
+    double_space_period_enabled: bool,
+    embedded_composition: bool,
+    symbol_auto_return: bool,
+    phrases: Vec<String>,
+    clipboard_history_enabled: bool,
+    clipboard_history_limit: u16,
+    clipboard_suggestion_enabled: bool,
+    clipboard_suggestion_timeout_sec: u16,
+    clipboard_return_after_paste: bool,
+    clipboard_hide_sensitive: bool,
+    floating_portrait_enabled: bool,
+    floating_portrait_scale: u8,
+    floating_landscape_enabled: bool,
+    floating_landscape_scale: u8,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建移动端输入法配置目录失败: {e}"))?;
+    }
+    let mut config = read_json_object(path);
+    let mut haptics = config
+        .get("haptics")
+        .and_then(|value| value.as_object())
+        .cloned()
+        .unwrap_or_default();
+    haptics.insert("enabled".into(), serde_json::Value::Bool(haptics_enabled));
+    haptics.insert(
+        "intensity".into(),
+        serde_json::Value::from(haptic_intensity.clamp(1, 100)),
+    );
+    config.insert("haptics".into(), serde_json::Value::Object(haptics));
+    config.insert(
+        "enterKeyBehavior".into(),
+        serde_json::Value::String(normalize_enter_key_behavior(Some(enter_key_behavior))),
+    );
+    config.insert(
+        "keyPreviewEnabled".into(),
+        serde_json::Value::Bool(key_preview_enabled),
+    );
+    config.insert(
+        "longPressDelayMs".into(),
+        serde_json::Value::from(long_press_delay_ms.clamp(100, 700)),
+    );
+    config.insert(
+        "keyboardHeightScale".into(),
+        serde_json::Value::from(normalize_mobile_ime_keyboard_height_scale(Some(
+            keyboard_height_scale.into(),
+        ))),
+    );
+    config.insert(
+        "deleteSpeed".into(),
+        serde_json::Value::String(normalize_mobile_ime_delete_speed(Some(delete_speed))),
+    );
+    config.insert(
+        "englishMode".into(),
+        serde_json::Value::String(normalize_mobile_ime_english_mode(Some(english_mode))),
+    );
+    config.insert(
+        "backspaceGestureMode".into(),
+        serde_json::Value::String(normalize_mobile_ime_backspace_gesture_mode(Some(
+            backspace_gesture_mode,
+        ))),
+    );
+    let keyboard_path = path.with_file_name("keyboard.yaml");
+    let keyboard = keytao_theme::resolve_keyboard_from_paths(
+        None,
+        keyboard_path.is_file().then_some(keyboard_path.as_path()),
+    )
+    .unwrap_or_default();
+    store_size(
+        &mut config,
+        "keyboardHeightDp",
+        keyboard_height_dp.clamp(160, 420).into(),
+        keyboard.height,
+    );
+    store_size(
+        &mut config,
+        "candidateBarHeightDp",
+        candidate_bar_height_dp.clamp(36, 96).into(),
+        keyboard.candidate_bar_height,
+    );
+    config.insert(
+        "swipeThresholdDp".into(),
+        serde_json::Value::from(swipe_threshold_dp.clamp(12.0, 96.0)),
+    );
+    config.insert(
+        "keySoundEnabled".into(),
+        serde_json::Value::Bool(key_sound_enabled),
+    );
+    config.insert(
+        "keySoundVolume".into(),
+        serde_json::Value::from(key_sound_volume.clamp(0, 100)),
+    );
+    config.insert(
+        "keyHintVisible".into(),
+        serde_json::Value::Bool(key_hint_visible),
+    );
+    config.insert(
+        "mnemonicHintsEnabled".into(),
+        serde_json::Value::Bool(mnemonic_hints_enabled),
+    );
+    config.insert(
+        "flickKeysEnabled".into(),
+        serde_json::Value::Bool(flick_keys_enabled),
+    );
+    config.insert(
+        "numberRowEnabled".into(),
+        serde_json::Value::Bool(number_row_enabled),
+    );
+    config.insert(
+        "candidateFontScale".into(),
+        serde_json::Value::from(candidate_font_scale.clamp(0.8, 1.4)),
+    );
+    config.insert(
+        "doubleSpacePeriodEnabled".into(),
+        serde_json::Value::Bool(double_space_period_enabled),
+    );
+    write_mobile_embedded_composition(&mut config, embedded_composition);
+    write_mobile_keyboard_preferences(&mut config, symbol_auto_return, phrases);
+    write_clipboard_preferences(
+        &mut config,
+        ClipboardPreferences {
+            history_enabled: clipboard_history_enabled,
+            history_limit: clipboard_history_limit,
+            suggestion_enabled: clipboard_suggestion_enabled,
+            suggestion_timeout_sec: clipboard_suggestion_timeout_sec,
+            return_after_paste: clipboard_return_after_paste,
+            hide_sensitive: clipboard_hide_sensitive,
+        },
+    );
+    let mut floating = config
+        .get("floating")
+        .and_then(|value| value.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let mut portrait = floating
+        .get("portrait")
+        .and_then(|value| value.as_object())
+        .cloned()
+        .unwrap_or_default();
+    portrait.insert(
+        "enabled".into(),
+        serde_json::Value::Bool(floating_portrait_enabled),
+    );
+    portrait.insert(
+        "scale".into(),
+        serde_json::Value::from(floating_portrait_scale.clamp(70, 100) as f64 / 100.0),
+    );
+    floating.insert("portrait".into(), serde_json::Value::Object(portrait));
+    let mut landscape = floating
+        .get("landscape")
+        .and_then(|value| value.as_object())
+        .cloned()
+        .unwrap_or_default();
+    landscape.insert(
+        "enabled".into(),
+        serde_json::Value::Bool(floating_landscape_enabled),
+    );
+    landscape.insert(
+        "scale".into(),
+        serde_json::Value::from(floating_landscape_scale.clamp(45, 100) as f64 / 100.0),
+    );
+    floating.insert("landscape".into(), serde_json::Value::Object(landscape));
+    config.insert("floating".into(), serde_json::Value::Object(floating));
+
+    let content = serde_json::to_string_pretty(&serde_json::Value::Object(config))
+        .map_err(|e| format!("序列化移动端输入法配置失败: {e}"))?;
+    write_file_atomic(path, format!("{content}\n").as_bytes())
+        .map_err(|e| format!("写入移动端输入法配置失败 {}: {e}", path.display()))
+}
+
 #[cfg_attr(
     not(any(target_os = "android", target_os = "ios")),
     allow(unused_variables)
@@ -751,6 +1019,7 @@ pub async fn set_android_ime_input_settings(
     number_row_enabled: bool,
     candidate_font_scale: f32,
     double_space_period_enabled: bool,
+    embedded_composition: bool,
     symbol_auto_return: bool,
     phrases: Vec<String>,
     clipboard_history_enabled: bool,
@@ -767,159 +1036,44 @@ pub async fn set_android_ime_input_settings(
     let result: Result<_, String> = async {
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
-            #[cfg(target_os = "android")]
-            let root = host.user_root()?;
-            #[cfg(target_os = "ios")]
             let root = host.user_root()?;
             let path = android_ime_config_path(&root);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("创建移动端输入法配置目录失败: {e}"))?;
-            }
-            let mut config = read_json_object(&path);
-            let mut haptics = config
-                .get("haptics")
-                .and_then(|value| value.as_object())
-                .cloned()
-                .unwrap_or_default();
-            haptics.insert("enabled".into(), serde_json::Value::Bool(haptics_enabled));
-            haptics.insert(
-                "intensity".into(),
-                serde_json::Value::from(haptic_intensity.clamp(1, 100)),
-            );
-            config.insert("haptics".into(), serde_json::Value::Object(haptics));
-            config.insert(
-                "enterKeyBehavior".into(),
-                serde_json::Value::String(normalize_enter_key_behavior(Some(&enter_key_behavior))),
-            );
-            config.insert(
-                "keyPreviewEnabled".into(),
-                serde_json::Value::Bool(key_preview_enabled),
-            );
-            config.insert(
-                "longPressDelayMs".into(),
-                serde_json::Value::from(long_press_delay_ms.clamp(100, 700)),
-            );
-            config.insert(
-                "keyboardHeightScale".into(),
-                serde_json::Value::from(normalize_mobile_ime_keyboard_height_scale(Some(
-                    keyboard_height_scale.into(),
-                ))),
-            );
-            config.insert(
-                "deleteSpeed".into(),
-                serde_json::Value::String(normalize_mobile_ime_delete_speed(Some(&delete_speed))),
-            );
-            config.insert(
-                "englishMode".into(),
-                serde_json::Value::String(normalize_mobile_ime_english_mode(Some(&english_mode))),
-            );
-            config.insert(
-                "backspaceGestureMode".into(),
-                serde_json::Value::String(normalize_mobile_ime_backspace_gesture_mode(Some(
-                    &backspace_gesture_mode,
-                ))),
-            );
-            config.insert(
-                "keyboardHeightDp".into(),
-                serde_json::Value::from(keyboard_height_dp.clamp(160, 420)),
-            );
-            config.insert(
-                "candidateBarHeightDp".into(),
-                serde_json::Value::from(candidate_bar_height_dp.clamp(36, 96)),
-            );
-            config.insert(
-                "swipeThresholdDp".into(),
-                serde_json::Value::from(swipe_threshold_dp.clamp(12.0, 96.0)),
-            );
-            config.insert(
-                "keySoundEnabled".into(),
-                serde_json::Value::Bool(key_sound_enabled),
-            );
-            config.insert(
-                "keySoundVolume".into(),
-                serde_json::Value::from(key_sound_volume.clamp(0, 100)),
-            );
-            config.insert(
-                "keyHintVisible".into(),
-                serde_json::Value::Bool(key_hint_visible),
-            );
-            config.insert(
-                "mnemonicHintsEnabled".into(),
-                serde_json::Value::Bool(mnemonic_hints_enabled),
-            );
-            config.insert(
-                "flickKeysEnabled".into(),
-                serde_json::Value::Bool(flick_keys_enabled),
-            );
-            config.insert(
-                "numberRowEnabled".into(),
-                serde_json::Value::Bool(number_row_enabled),
-            );
-            config.insert(
-                "candidateFontScale".into(),
-                serde_json::Value::from(candidate_font_scale.clamp(0.8, 1.4)),
-            );
-            config.insert(
-                "doubleSpacePeriodEnabled".into(),
-                serde_json::Value::Bool(double_space_period_enabled),
-            );
-            write_mobile_keyboard_preferences(&mut config, symbol_auto_return, phrases);
-            write_clipboard_preferences(
-                &mut config,
-                ClipboardPreferences {
-                    history_enabled: clipboard_history_enabled,
-                    history_limit: clipboard_history_limit,
-                    suggestion_enabled: clipboard_suggestion_enabled,
-                    suggestion_timeout_sec: clipboard_suggestion_timeout_sec,
-                    return_after_paste: clipboard_return_after_paste,
-                    hide_sensitive: clipboard_hide_sensitive,
-                },
-            );
-            let mut floating = config
-                .get("floating")
-                .and_then(|value| value.as_object())
-                .cloned()
-                .unwrap_or_default();
-            let mut portrait = floating
-                .get("portrait")
-                .and_then(|value| value.as_object())
-                .cloned()
-                .unwrap_or_default();
-            portrait.insert(
-                "enabled".into(),
-                serde_json::Value::Bool(floating_portrait_enabled),
-            );
-            portrait.insert(
-                "scale".into(),
-                serde_json::Value::from(floating_portrait_scale.clamp(70, 100) as f64 / 100.0),
-            );
-            floating.insert("portrait".into(), serde_json::Value::Object(portrait));
-            let mut landscape = floating
-                .get("landscape")
-                .and_then(|value| value.as_object())
-                .cloned()
-                .unwrap_or_default();
-            landscape.insert(
-                "enabled".into(),
-                serde_json::Value::Bool(floating_landscape_enabled),
-            );
-            landscape.insert(
-                "scale".into(),
-                serde_json::Value::from(floating_landscape_scale.clamp(45, 100) as f64 / 100.0),
-            );
-            floating.insert("landscape".into(), serde_json::Value::Object(landscape));
-            config.insert("floating".into(), serde_json::Value::Object(floating));
-
-            let content = serde_json::to_string_pretty(&serde_json::Value::Object(config))
-                .map_err(|e| format!("序列化移动端输入法配置失败: {e}"))?;
-            write_file_atomic(&path, format!("{content}\n").as_bytes())
-                .map_err(|e| format!("写入移动端输入法配置失败 {}: {e}", path.display()))?;
-
-            #[cfg(target_os = "android")]
-            let reload_result = write_android_reload_stamp(&root);
-            #[cfg(target_os = "ios")]
-            let reload_result = write_ios_reload_stamp(&root);
+            save_mobile_ime_input_settings_file(
+                &path,
+                haptics_enabled,
+                haptic_intensity,
+                &enter_key_behavior,
+                key_preview_enabled,
+                long_press_delay_ms,
+                keyboard_height_scale,
+                &delete_speed,
+                &english_mode,
+                &backspace_gesture_mode,
+                keyboard_height_dp,
+                candidate_bar_height_dp,
+                swipe_threshold_dp,
+                key_sound_enabled,
+                key_sound_volume,
+                key_hint_visible,
+                mnemonic_hints_enabled,
+                flick_keys_enabled,
+                number_row_enabled,
+                candidate_font_scale,
+                double_space_period_enabled,
+                embedded_composition,
+                symbol_auto_return,
+                phrases,
+                clipboard_history_enabled,
+                clipboard_history_limit,
+                clipboard_suggestion_enabled,
+                clipboard_suggestion_timeout_sec,
+                clipboard_return_after_paste,
+                clipboard_hide_sensitive,
+                floating_portrait_enabled,
+                floating_portrait_scale,
+                floating_landscape_enabled,
+                floating_landscape_scale,
+            )?;
             let platform = {
                 #[cfg(target_os = "android")]
                 {
@@ -930,13 +1084,10 @@ pub async fn set_android_ime_input_settings(
                     "iOS"
                 }
             };
-            let message = match reload_result {
-                Ok(stamp) => format!(
-                    "已保存 {platform} 输入反馈配置并通知输入法重载：{}",
-                    stamp.display()
-                ),
-                Err(e) => format!("已保存 {platform} 输入反馈配置，但输入法重载通知失败：{e}"),
-            };
+            // Mobile interface settings live in android_ime.json / ios_ime.json and are
+            // picked up directly by the IME's file watcher; never touch keytao-ime.reload,
+            // which would reload librime and wipe any open composition.
+            let message = format!("已保存 {platform} 输入反馈配置");
             Ok(android_ime_haptics_settings_from_config(&root, message))
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -953,6 +1104,7 @@ pub async fn set_android_ime_input_settings(
             let _ = key_hint_visible;
             let _ = mnemonic_hints_enabled;
             let _ = flick_keys_enabled;
+            let _ = embedded_composition;
             let _ = floating_portrait_enabled;
             let _ = floating_portrait_scale;
             let _ = floating_landscape_enabled;
@@ -3196,6 +3348,106 @@ mod tests {
     }
 
     #[test]
+    fn mobile_embedded_composition_defaults_off_ignores_theme_yaml_and_preserves_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        // Theme trap: desktop or upgraded theme.yaml carries embeddedComposition: true.
+        std::fs::write(
+            dir.path().join("theme.yaml"),
+            "version: 2\nui:\n  embeddedComposition: true\n",
+        )
+        .unwrap();
+        let phone_path = dir.path().join("android_ime.json");
+        assert!(!read_mobile_embedded_composition(&phone_path));
+
+        // Missing key and unreadable values all default to false.
+        for raw in [
+            "{}",
+            "{not valid json",
+            r#"{"embeddedComposition": null}"#,
+            r#"{"embeddedComposition": "true"}"#,
+            r#"{"embeddedComposition": 1}"#,
+            r#"{"embeddedComposition": []}"#,
+            r#"{"embeddedComposition": {}}"#,
+        ] {
+            std::fs::write(&phone_path, raw).unwrap();
+            assert!(!read_mobile_embedded_composition(&phone_path), "{raw}");
+        }
+
+        // Round-trip preserves unknown fields and never alters theme.yaml.
+        std::fs::write(&phone_path, r#"{"unknownKeep": {"a": 1}}"#).unwrap();
+        let mut config = read_json_object(&phone_path);
+        assert!(!mobile_embedded_composition(&config));
+        for enabled in [true, false] {
+            write_mobile_embedded_composition(&mut config, enabled);
+            let serialized = serde_json::to_vec(&config).unwrap();
+            std::fs::write(&phone_path, &serialized).unwrap();
+            assert_eq!(read_mobile_embedded_composition(&phone_path), enabled);
+            let restored = read_json_object(&phone_path);
+            assert_eq!(restored["unknownKeep"]["a"], 1);
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("theme.yaml")).unwrap(),
+            "version: 2\nui:\n  embeddedComposition: true\n"
+        );
+    }
+
+    #[test]
+    fn mobile_interface_settings_save_leaves_reload_stamp_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let stamp = dir.path().join("keytao-ime.reload");
+        std::fs::write(&stamp, "unchanged").unwrap();
+        let initial_sig = file_signature(&stamp);
+
+        for filename in ["android_ime.json", "ios_ime.json"] {
+            let path = dir.path().join(filename);
+            std::fs::write(&path, r#"{"unknownKeep": 42}"#).unwrap();
+            for enabled in [true, false] {
+                save_mobile_ime_input_settings_file(
+                    &path,
+                    true,
+                    50,
+                    "system",
+                    true,
+                    300,
+                    100,
+                    "standard",
+                    "schema",
+                    "immediate",
+                    240,
+                    50,
+                    28.0,
+                    false,
+                    50,
+                    true,
+                    false,
+                    true,
+                    false,
+                    1.0,
+                    true,
+                    enabled,
+                    false,
+                    vec![],
+                    true,
+                    50,
+                    true,
+                    30,
+                    true,
+                    true,
+                    false,
+                    85,
+                    false,
+                    70,
+                )
+                .unwrap();
+                assert_eq!(read_mobile_embedded_composition(&path), enabled);
+                assert_eq!(read_json_object(&path)["unknownKeep"], 42);
+                assert_eq!(file_signature(&stamp), initial_sig);
+                assert_eq!(std::fs::read_to_string(&stamp).unwrap(), "unchanged");
+            }
+        }
+    }
+
+    #[test]
     fn candidate_page_size_defaults_and_preserves_other_settings() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(keytao_core::english_mode::SETTINGS_FILE);
@@ -3668,6 +3920,33 @@ mod tests {
         .unwrap();
         let settings = ime_ui_settings_from_paths(path.clone(), None, String::new()).unwrap();
         assert_eq!(settings.accent_color_override.as_deref(), Some("#D87A32"));
+    }
+
+    #[test]
+    fn a_phone_setting_never_freezes_the_height_of_the_keyboard() {
+        let mut config = serde_json::Map::new();
+        config.insert("keyboardHeightDp".into(), 238.into());
+        assert_eq!(stored_keyboard_height(&config), None);
+        // Saved unchanged, the size of the keyboard is not stored; a set one is.
+        store_size(&mut config, "keyboardHeightDp", 300, 300.0);
+        assert!(!config.contains_key("keyboardHeightDp"));
+        store_size(&mut config, "keyboardHeightDp", 260, 300.0);
+        assert_eq!(stored_keyboard_height(&config), Some(260));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("android_ime.json");
+        let write = |height: u64| {
+            std::fs::write(&path, format!(r#"{{"keyboardHeightDp":{height},"x":1}}"#)).unwrap()
+        };
+        write(260);
+        forget_stored_keyboard_height(&path, Some(300.0)).unwrap();
+        assert_eq!(stored_keyboard_height(&read_json_object(&path)), Some(260));
+        forget_stored_keyboard_height(&path, None).unwrap();
+        let left = read_json_object(&path);
+        assert!(!left.contains_key("keyboardHeightDp") && left["x"] == 1);
+        write(300);
+        forget_stored_keyboard_height(&path, Some(300.0)).unwrap();
+        assert_eq!(stored_keyboard_height(&read_json_object(&path)), None);
     }
 
     #[test]

@@ -174,6 +174,16 @@ int32_t keytao_isolated_schema_state_at(const char *user_dir, const char *shared
 bool keytao_deployment_blocks_input(void);
 
 /**
+ * Whether the process currently holds a live usable input session for the active root.
+ */
+bool keytao_has_usable_input_session(void);
+
+/**
+ * Release any idle background spare session (for example before system sleep).
+ */
+void keytao_release_spare_session(void);
+
+/**
  * Whether the deployment sentinel belongs to a live deployer. This reads the filesystem.
  */
 bool keytao_deployment_in_progress_at(const char *user_dir);
@@ -534,6 +544,22 @@ char *keytao_session_clear_composition_json(void *session);
 char *keytao_session_set_input_policy_json(void *session, bool composing, bool learning);
 
 char *keytao_session_set_ascii_mode_json(void *session, bool enabled);
+
+/**
+ * Add a user word directly from the mobile IME word card without launching the containing app.
+ *
+ * Writes to the user dictionary under `.keytao-user-words.lock` using streaming O(1) memory,
+ * and invalidates the isolated deployment receipt when a new word is added so the containing
+ * app deploys it automatically on next launch.
+ *
+ * Returns a newly allocated JSON string (`{ok, word, code, alreadyExists, message, needsDeploy}`
+ * or `{ok: false, error}`). Free with `keytao_free_string()`.
+ */
+char *keytao_quick_add_user_word_json(const char *user_dir,
+                                      const char *package_key,
+                                      const char *schema_id,
+                                      const char *word,
+                                      const char *code);
 
 /**
  * Free a UTF-8 string returned by keytao-core-ffi.

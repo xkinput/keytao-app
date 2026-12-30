@@ -182,8 +182,57 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Component, Path, PathBuf},
-    sync::{atomic::AtomicBool, Mutex},
+    sync::{atomic::AtomicBool, LazyLock, Mutex},
+    time::SystemTime,
 };
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    win_times: (u64, u64),
+}
+
+impl FileStamp {
+    fn read_symlink_safe(path: &Path) -> Result<Option<Self>, String> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                Err(format!("refuse symbolic link: {}", path.display()))
+            }
+            Ok(meta) if meta.is_file() => {
+                #[cfg(unix)]
+                let identity = {
+                    use std::os::unix::fs::MetadataExt;
+                    (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+                };
+                #[cfg(windows)]
+                let win_times = {
+                    use std::os::windows::fs::MetadataExt;
+                    (meta.creation_time(), meta.last_write_time())
+                };
+                Ok(Some(Self {
+                    len: meta.len(),
+                    modified: meta.modified().ok(),
+                    #[cfg(unix)]
+                    identity,
+                    #[cfg(windows)]
+                    win_times,
+                }))
+            }
+            Ok(_) => Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+}
+
+static FLAT_LUA_SIG_CACHE: LazyLock<Mutex<Option<(PathBuf, Option<FileStamp>, Option<String>)>>> =
+    LazyLock::new(|| Mutex::new(None));
+static PKG_LUA_SIG_CACHE: LazyLock<Mutex<Option<(PathBuf, String, Option<FileStamp>, String)>>> =
+    LazyLock::new(|| Mutex::new(None));
 
 pub(crate) static RELOAD_PENDING: AtomicBool = AtomicBool::new(false);
 pub(crate) static SAVE_RETRY: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
@@ -239,17 +288,48 @@ pub(crate) fn signature_for_runtime(
 ) -> Result<Option<String>, String> {
     if let Some(key) = &dirs.active_package_key {
         let manifest = dirs.user_data_dir.join(crate::RuntimeDirs::MANIFEST_FILE);
+        let stamp = FileStamp::read_symlink_safe(&manifest).ok().flatten();
+        {
+            let cache = crate::lock_ignore_poison(&PKG_LUA_SIG_CACHE);
+            if let Some((cached_path, cached_key, cached_stamp, cached_sig)) = cache.as_ref() {
+                if cached_path == &manifest && cached_key == key && cached_stamp == &stamp {
+                    return Ok(Some(cached_sig.clone()));
+                }
+            }
+        }
         let signature = crate::ReloadStamp::signature_at(&manifest).unwrap_or_default();
-        return Ok(Some(format!("{key}:{signature}")));
+        let formatted = format!("{key}:{signature}");
+        *crate::lock_ignore_poison(&PKG_LUA_SIG_CACHE) =
+            Some((manifest, key.clone(), stamp, formatted.clone()));
+        return Ok(Some(formatted));
     }
-    Ok(read_manifest(root)?.and_then(|manifest| {
+    flat_signature_cached(root)
+}
+
+pub(crate) fn flat_signature_cached(root: &Path) -> Result<Option<String>, String> {
+    let path = root.join(ACTIVE_SCHEME_MANIFEST);
+    let stamp = FileStamp::read_symlink_safe(&path)?;
+    if stamp.is_none() {
+        return Ok(None);
+    }
+    {
+        let cache = crate::lock_ignore_poison(&FLAT_LUA_SIG_CACHE);
+        if let Some((cached_path, cached_stamp, cached_sig)) = cache.as_ref() {
+            if cached_path == &path && cached_stamp == &stamp {
+                return Ok(cached_sig.clone());
+            }
+        }
+    }
+    let sig = read_manifest(root)?.and_then(|manifest| {
         let owner = manifest.get("lua_owner")?;
         Some(format!(
             "{}:{}",
             owner["sha256"].as_str()?,
             owner["modules_sha256"].as_str().unwrap_or_default()
         ))
-    }))
+    });
+    *crate::lock_ignore_poison(&FLAT_LUA_SIG_CACHE) = Some((path, stamp, sig.clone()));
+    Ok(sig)
 }
 
 pub(crate) fn rebase_manifest(root: &Path) -> Result<(), String> {

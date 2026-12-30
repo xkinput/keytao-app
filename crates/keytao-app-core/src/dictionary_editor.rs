@@ -674,9 +674,264 @@ pub fn browse_filtered(
     Ok(page)
 }
 
+enum EditAccountBinding<'a> {
+    App(&'a crate::Core, Option<i64>),
+    Ime(&'a Path),
+}
+
 pub fn edit(
     core: &crate::Core,
     expected_account_id: Option<i64>,
+    root: &Path,
+    package: &str,
+    schema: &str,
+    code: &str,
+    expected: &[String],
+    ordered: &[String],
+    recode: Option<(&str, &str, &str)>,
+    restore: bool,
+) -> Result<(), CoreError> {
+    edit_inner(
+        Some(EditAccountBinding::App(core, expected_account_id)),
+        root,
+        package,
+        schema,
+        code,
+        expected,
+        ordered,
+        recode,
+        restore,
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImeCandidateActionResult {
+    pub message: String,
+    pub resolved_code: String,
+    pub needs_deploy: bool,
+    pub previous_chain: Option<Vec<String>>,
+}
+
+/// Runs Android IME candidate actions (`pin_candidate`, `hide_candidate`, `replace_candidate`,
+/// `restore_chain`) directly against the same dictionary overlay editor used by the App.
+/// When `data_dir` is provided, binds the edit to the signed-in account in `app-state.json`
+/// (or leaves it unowned when nobody is signed in), matching App edits.
+#[allow(clippy::too_many_arguments)]
+pub fn ime_candidate_word_action(
+    root: &Path,
+    data_dir: Option<&Path>,
+    package: &str,
+    schema: &str,
+    action: &str,
+    word: &str,
+    code: &str,
+    new_word: Option<&str>,
+    new_code: Option<&str>,
+    restore_words: Option<&[String]>,
+) -> Result<ImeCandidateActionResult, CoreError> {
+    let binding = data_dir.map(EditAccountBinding::Ime);
+    let package = package.trim();
+    let schema = schema.trim();
+    let code_input = code.trim().to_ascii_lowercase();
+    if package.is_empty() || schema.is_empty() || code_input.is_empty() {
+        return Err(error("缺少方案或编码"));
+    }
+
+    if action == "restore_chain" {
+        let target_words = restore_words.ok_or_else(|| error("缺少撤销数据"))?;
+        let current = chain_words_local(root, package, schema, &code_input)?;
+        edit_inner(
+            binding,
+            root,
+            package,
+            schema,
+            &code_input,
+            &current,
+            target_words,
+            None,
+            false,
+        )?;
+        return Ok(ImeCandidateActionResult {
+            message: "已撤销".into(),
+            resolved_code: code_input,
+            needs_deploy: true,
+            previous_chain: None,
+        });
+    }
+
+    let word = word.trim();
+    if word.is_empty() {
+        return Err(error("缺少候选词"));
+    }
+
+    let (resolved_code, words, first_overridden) =
+        resolve_candidate_chain_local(root, package, schema, word, &code_input)?;
+
+    match action {
+        "pin_candidate" => {
+            if words.first().map(String::as_str) == Some(word) {
+                return Ok(ImeCandidateActionResult {
+                    message: format!("「{word}」已在首位"),
+                    resolved_code,
+                    needs_deploy: first_overridden,
+                    previous_chain: None,
+                });
+            }
+            let mut ordered = Vec::with_capacity(words.len());
+            ordered.push(word.to_owned());
+            ordered.extend(words.iter().filter(|w| w.as_str() != word).cloned());
+            edit_inner(
+                binding,
+                root,
+                package,
+                schema,
+                &resolved_code,
+                &words,
+                &ordered,
+                None,
+                false,
+            )?;
+            Ok(ImeCandidateActionResult {
+                message: format!("已置顶「{word}」"),
+                resolved_code,
+                needs_deploy: true,
+                previous_chain: Some(words),
+            })
+        }
+        "hide_candidate" => {
+            let ordered: Vec<String> = words.iter().filter(|w| w.as_str() != word).cloned().collect();
+            edit_inner(
+                binding,
+                root,
+                package,
+                schema,
+                &resolved_code,
+                &words,
+                &ordered,
+                None,
+                false,
+            )?;
+            Ok(ImeCandidateActionResult {
+                message: format!("已隐藏「{word}」"),
+                resolved_code,
+                needs_deploy: true,
+                previous_chain: Some(words),
+            })
+        }
+        "replace_candidate" => {
+            let replacement = new_word.unwrap_or("").trim();
+            let target_code = new_code.unwrap_or(&resolved_code).trim().to_ascii_lowercase();
+            if replacement.is_empty() {
+                return Err(error("请输入词条"));
+            }
+            if target_code.is_empty() {
+                return Err(error("请输入编码"));
+            }
+            validate(replacement, &target_code)?;
+            if target_code == resolved_code {
+                if replacement == word {
+                    return Ok(ImeCandidateActionResult {
+                        message: format!("已保存「{replacement}」({target_code})"),
+                        resolved_code: target_code,
+                        needs_deploy: false,
+                        previous_chain: None,
+                    });
+                }
+                let mut ordered = Vec::with_capacity(words.len());
+                for existing in &words {
+                    if existing == word {
+                        if !ordered.iter().any(|w| w == replacement) {
+                            ordered.push(replacement.to_owned());
+                        }
+                    } else if existing != replacement {
+                        ordered.push(existing.clone());
+                    }
+                }
+                edit_inner(
+                    binding,
+                    root,
+                    package,
+                    schema,
+                    &resolved_code,
+                    &words,
+                    &ordered,
+                    None,
+                    false,
+                )?;
+            } else {
+                edit_inner(
+                    binding,
+                    root,
+                    package,
+                    schema,
+                    &resolved_code,
+                    &words,
+                    &words,
+                    Some((word, &target_code, replacement)),
+                    false,
+                )?;
+            }
+            Ok(ImeCandidateActionResult {
+                message: format!("已更新「{replacement}」({target_code})"),
+                resolved_code: target_code,
+                needs_deploy: true,
+                previous_chain: Some(words),
+            })
+        }
+        _ => Err(error("不支持的词条操作")),
+    }
+}
+
+fn chain_words_local(
+    root: &Path,
+    package: &str,
+    schema: &str,
+    code: &str,
+) -> Result<Vec<String>, CoreError> {
+    let runtime = runtime(root, package)?;
+    let _lock = crate::runtime_materialize::lock_runtime(&runtime, true)?;
+    let idx = index(&runtime, schema)?;
+    Ok(chain(&idx.rows, code).iter().map(|r| r.word.clone()).collect())
+}
+
+fn resolve_candidate_chain_local(
+    root: &Path,
+    package: &str,
+    schema: &str,
+    word: &str,
+    code: &str,
+) -> Result<(String, Vec<String>, bool), CoreError> {
+    let runtime = runtime(root, package)?;
+    let _lock = crate::runtime_materialize::lock_runtime(&runtime, true)?;
+    let idx = index(&runtime, schema)?;
+    let exact = chain(&idx.rows, code);
+    if exact.iter().any(|r| r.word == word) {
+        let words = exact.iter().map(|r| r.word.clone()).collect();
+        let first_overridden = exact.first().is_some_and(|r| r.overridden);
+        return Ok((code.to_owned(), words, first_overridden));
+    }
+    let mut completions: Vec<String> = idx
+        .rows
+        .iter()
+        .filter(|r| r.word == word && r.code.starts_with(code))
+        .map(|r| r.code.clone())
+        .collect();
+    completions.dedup();
+    let chosen = match completions.len() {
+        1 => completions.remove(0),
+        0 => return Err(error(format!("当前方案的可编辑词库中没有「{word}」"))),
+        _ => return Err(error(format!("「{word}」对应多个编码，请输入完整编码后操作"))),
+    };
+    let rows = chain(&idx.rows, &chosen);
+    let words = rows.iter().map(|r| r.word.clone()).collect();
+    let first_overridden = rows.first().is_some_and(|r| r.overridden);
+    Ok((chosen, words, first_overridden))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edit_inner(
+    account_binding: Option<EditAccountBinding<'_>>,
     root: &Path,
     package: &str,
     schema: &str,
@@ -776,15 +1031,30 @@ pub fn edit(
         if overrides == HEADER { "" } else { &overrides },
         removals.as_str(),
     );
-    crate::account::dictionary_overlays::bind_edit(
-        core,
-        expected_account_id,
-        package,
-        schema,
-        &dir,
-        &snapshot,
-        edited,
-    )?;
+    match account_binding {
+        Some(EditAccountBinding::App(core, expected_account_id)) => {
+            crate::account::dictionary_overlays::bind_edit(
+                core,
+                expected_account_id,
+                package,
+                schema,
+                &dir,
+                &snapshot,
+                edited,
+            )?;
+        }
+        Some(EditAccountBinding::Ime(data_dir)) => {
+            crate::account::dictionary_overlays::bind_ime_edit(
+                data_dir,
+                package,
+                schema,
+                &dir,
+                &snapshot,
+                edited,
+            )?;
+        }
+        None => {}
+    }
     write_pair(&dir, &snapshot, overrides, removals)
 }
 
@@ -1003,6 +1273,85 @@ mod tests {
         let page = browse(root, "builtin/keytao", "simple", "yue", true, 0, 10).unwrap();
         assert_eq!(page.rows[0].word, "月");
         assert_eq!(page.tables, ["luna"]);
+    }
+
+    #[test]
+    fn ime_candidate_word_actions_pin_hide_restore_and_replace() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let runtime = root.join("runtime/keytao");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::write(runtime.join("keytao.schema.yaml"), "translator: {dictionary: keytao}\n").unwrap();
+        fs::write(
+            runtime.join("keytao.dict.yaml"),
+            "name: keytao\nsort: original\n...\n甲\taa\n乙\taa\n丙\taa\n丁\tbb\n",
+        )
+        .unwrap();
+
+        // Pin 丙 to front of aa
+        let pinned = ime_candidate_word_action(
+            root, None, "keytao", "keytao", "pin_candidate", "丙", "aa", None, None, None,
+        )
+        .unwrap();
+        assert!(pinned.needs_deploy);
+        assert_eq!(pinned.previous_chain, Some(vec!["甲".into(), "乙".into(), "丙".into()]));
+        assert_eq!(
+            browse(root, "keytao", "keytao", "aa", true, 0, 10).unwrap().rows.iter().map(|r| r.word.as_str()).collect::<Vec<_>>(),
+            vec!["丙", "甲", "乙"]
+        );
+
+        // Undo pin via restore_chain
+        let undone = ime_candidate_word_action(
+            root, None, "keytao", "keytao", "restore_chain", "", "aa", None, None, pinned.previous_chain.as_deref(),
+        )
+        .unwrap();
+        assert!(undone.needs_deploy);
+        assert_eq!(
+            browse(root, "keytao", "keytao", "aa", true, 0, 10).unwrap().rows.iter().map(|r| r.word.as_str()).collect::<Vec<_>>(),
+            vec!["甲", "乙", "丙"]
+        );
+
+        // Hide 乙 from aa, then undo
+        let hidden = ime_candidate_word_action(
+            root, None, "keytao", "keytao", "hide_candidate", "乙", "aa", None, None, None,
+        )
+        .unwrap();
+        assert_eq!(
+            browse(root, "keytao", "keytao", "aa", true, 0, 10).unwrap().rows.iter().map(|r| r.word.as_str()).collect::<Vec<_>>(),
+            vec!["甲", "丙"]
+        );
+        ime_candidate_word_action(
+            root, None, "keytao", "keytao", "restore_chain", "", "aa", None, None, hidden.previous_chain.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(
+            browse(root, "keytao", "keytao", "aa", true, 0, 10).unwrap().rows.iter().map(|r| r.word.as_str()).collect::<Vec<_>>(),
+            vec!["甲", "乙", "丙"]
+        );
+
+        // Replace same code (乙 -> 戊 on aa)
+        ime_candidate_word_action(
+            root, None, "keytao", "keytao", "replace_candidate", "乙", "aa", Some("戊"), Some("aa"), None,
+        )
+        .unwrap();
+        assert_eq!(
+            browse(root, "keytao", "keytao", "aa", true, 0, 10).unwrap().rows.iter().map(|r| r.word.as_str()).collect::<Vec<_>>(),
+            vec!["甲", "戊", "丙"]
+        );
+
+        // Replace with recode (戊 on aa -> 己 on bb)
+        ime_candidate_word_action(
+            root, None, "keytao", "keytao", "replace_candidate", "戊", "aa", Some("己"), Some("bb"), None,
+        )
+        .unwrap();
+        assert_eq!(
+            browse(root, "keytao", "keytao", "aa", true, 0, 10).unwrap().rows.iter().map(|r| r.word.as_str()).collect::<Vec<_>>(),
+            vec!["甲", "丙"]
+        );
+        assert_eq!(
+            browse(root, "keytao", "keytao", "bb", true, 0, 10).unwrap().rows.iter().map(|r| r.word.as_str()).collect::<Vec<_>>(),
+            vec!["丁", "己"]
+        );
     }
 
     #[test]

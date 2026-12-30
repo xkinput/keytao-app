@@ -213,7 +213,7 @@ fn engine_generation() -> u64 {
     0
 }
 
-pub(crate) fn has_usable_input_session(root: &Path) -> bool {
+pub fn has_usable_input_session(root: &Path) -> bool {
     crate::lock_ignore_poison(&USABLE_SESSIONS)
         .iter()
         .any(|(loaded_root, generation, session)| {
@@ -241,15 +241,49 @@ fn track_input_session(root: &Path, generation: Option<u64>) -> Arc<()> {
 }
 
 pub(crate) fn engine_loaded(root: &Path) -> Arc<()> {
-    let session = track_input_session(root, Some(engine_generation()));
-    let marker = staging_dir(root).ok().and_then(|staging_dir| {
+    let generation = engine_generation();
+    let session = track_input_session(root, Some(generation));
+    {
+        let loaded = crate::lock_ignore_poison(&LOADED_BUILD);
+        if loaded.as_ref().is_some_and(|(loaded_root, marker, loaded_gen)| {
+            loaded_root == root && *loaded_gen == generation && marker.is_some()
+        }) && !cached_deployment_in_progress(root)
+        {
+            return session;
+        }
+    }
+    let resolved_staging = {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "android",
+            target_os = "ios"
+        ))]
+        {
+            crate::rime::loaded_runtime()
+                .filter(|dirs| dirs.active_package_key.is_some() || dirs.user_data_dir == root)
+                .map(|dirs| dirs.staging_dir)
+                .or_else(|| staging_dir(root).ok())
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "android",
+            target_os = "ios"
+        )))]
+        {
+            staging_dir(root).ok()
+        }
+    };
+    let marker = resolved_staging.and_then(|staging_dir| {
         sentinel(&staging_dir)
             .is_none()
             .then(|| marker(&staging_dir))
             .flatten()
     });
-    *crate::lock_ignore_poison(&LOADED_BUILD) =
-        Some((root.to_path_buf(), marker, engine_generation()));
+    *crate::lock_ignore_poison(&LOADED_BUILD) = Some((root.to_path_buf(), marker, generation));
     session
 }
 

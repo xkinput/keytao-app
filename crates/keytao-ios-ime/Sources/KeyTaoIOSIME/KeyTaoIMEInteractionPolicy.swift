@@ -2520,16 +2520,27 @@ func keyTaoBackwardDeletionBatch(_ text: String, remainingLimit: Int) -> [String
     return text.suffix(remainingLimit).reversed().map(String.init)
 }
 
+/// librime's selStart..selEnd is the active segment (the whole raw code), not a caret.
+/// UIKit selects whatever range setMarkedText gets, so only ever pass a caret, as macOS and Android do.
+func keyTaoMarkedTextSelectedRange(preedit: String, cursor: Int) -> NSRange {
+    let caret = String(preedit.unicodeScalars.prefix(max(0, cursor))).utf16.count
+    return NSRange(location: caret, length: 0)
+}
+
 /// Marked text belongs to one document, even though a keyboard controller and
 /// its text proxy can survive a field switch. Release ownership before invoking
 /// the host so a synchronous callback cannot clear the same region twice.
 struct KeyTaoMarkedTextOwnership {
     private var documentIdentifier: UUID?
+    /// The marked typing code, so a commit can select it before replacing it.
+    /// Empty when marked text belongs to backspace select-then-delete.
+    private(set) var text = ""
 
     init() {}
 
-    mutating func claim(_ documentIdentifier: UUID?) {
+    mutating func claim(_ documentIdentifier: UUID?, text: String = "") {
         self.documentIdentifier = documentIdentifier
+        self.text = text
     }
 
     func belongs(to currentDocument: UUID?) -> Bool {
@@ -2541,6 +2552,7 @@ struct KeyTaoMarkedTextOwnership {
     mutating func release(for currentDocument: UUID?) -> Bool {
         let ownedCurrentDocument = belongs(to: currentDocument)
         documentIdentifier = nil
+        text = ""
         return ownedCurrentDocument
     }
 }

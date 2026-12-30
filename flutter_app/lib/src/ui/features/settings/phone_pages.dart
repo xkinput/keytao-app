@@ -82,6 +82,11 @@ class InputPage extends StatelessWidget {
                     : null,
               ),
             ),
+            fields.toggle(
+              AppStrings.embedded,
+              'embeddedComposition',
+              s?.embeddedComposition ?? false,
+            ),
           ],
         ),
         SettingGroup(

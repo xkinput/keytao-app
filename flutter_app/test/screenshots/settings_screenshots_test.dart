@@ -77,6 +77,7 @@ class _Phone extends ShotController {
         numberRowEnabled: s.numberRowEnabled,
         candidateFontScale: s.candidateFontScale,
         doubleSpacePeriodEnabled: s.doubleSpacePeriodEnabled,
+        embeddedComposition: s.embeddedComposition,
         symbolAutoReturn: s.symbolAutoReturn,
         phrases: s.phrases,
         clipboardHistoryEnabled: s.clipboardHistoryEnabled,

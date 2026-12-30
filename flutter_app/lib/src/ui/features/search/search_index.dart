@@ -805,6 +805,7 @@ List<SearchEntry> buildSearchIndex(
       for (final (label, extra) in const [
         (AppStrings.englishMode, 'ASCII 英文方案'),
         ('候选个数', '数量'),
+        (AppStrings.embedded, '内嵌'),
         (AppStrings.doubleSpacePeriod, '标点'),
         (AppStrings.symbolAutoReturn, '符号'),
         (AppStrings.enterKey, '换行'),

@@ -1691,7 +1691,7 @@ impl X11OverlayPanel {
     }
 
     pub fn show(&mut self, state: &ImeState, anchor: CursorAnchor) {
-        let theme = self.renderer.theme_resolver.current();
+        let theme = self.renderer.theme_resolver.current_for_key_path();
         if !crate::engine::panel_has_composition(state, &theme.ui) {
             self.hide();
             return;
@@ -2486,15 +2486,15 @@ impl PanelRenderer {
     }
 
     pub fn hide_candidate_panel(&self) -> bool {
-        self.theme_resolver.current().ui.hide_candidate_panel
+        self.theme_resolver.current_for_key_path().ui.hide_candidate_panel
     }
 
     pub fn candidate_panel_layout(&self) -> keytao_core::key_policy::CandidatePanelLayout {
-        crate::engine::candidate_panel_layout(&self.theme_resolver.current())
+        crate::engine::candidate_panel_layout(&self.theme_resolver.current_for_key_path())
     }
 
     pub fn screen_margin(&self) -> i32 {
-        self.s(self.theme_resolver.current().panel.screen_margin)
+        self.s(self.theme_resolver.current_for_key_path().panel.screen_margin)
             .ceil() as i32
     }
 
@@ -2503,17 +2503,17 @@ impl PanelRenderer {
     }
 
     pub(crate) fn fallback_line_height(&self) -> i32 {
-        let font_size = self.theme_resolver.current().font.size;
+        let font_size = self.theme_resolver.current_for_key_path().font.size;
         ((font_size * 1.4).max(20.0) * self.scale).round().max(1.0) as i32
     }
 
     pub(crate) fn panel_shadow_inset(&self) -> i32 {
-        let theme = self.theme_resolver.current();
+        let theme = self.theme_resolver.current_for_key_path();
         self.shadow_inset(&theme, theme.panel.shadow)
     }
 
     pub fn hint_shadow_inset(&self) -> i32 {
-        let theme = self.theme_resolver.current();
+        let theme = self.theme_resolver.current_for_key_path();
         self.shadow_inset(&theme, theme.mode_hint.shadow)
     }
 
@@ -2664,7 +2664,7 @@ impl PanelRenderer {
     /// Render the floating voice bar to a BGRA buffer for X11/XIM/X11OverlayPanel
     /// (includes the panel's normal Gaussian shadow when `supports_alpha`).
     pub fn render_voice_bar(&mut self, frame: &crate::voice::VoiceBarFrame) -> RenderedVoiceBar {
-        let theme = self.theme_resolver.current();
+        let theme = self.theme_resolver.current_for_key_path();
         self.render_voice_bar_themed(frame, &theme, true)
     }
 
@@ -2833,7 +2833,7 @@ impl PanelRenderer {
         pointer: PanelPointerState,
         card_entrance: Option<(f32, f32)>,
     ) -> RenderedPanel {
-        let theme = self.theme_resolver.current();
+        let theme = self.theme_resolver.current_for_key_path();
         self.render_panel_in_bounds(
             state,
             screen_width,
@@ -4248,13 +4248,13 @@ impl PanelRenderer {
     }
 
     pub fn render_mode_hint(&mut self, ascii_mode: bool) -> (Vec<u8>, u32, u32) {
-        let theme = self.theme_resolver.current();
+        let theme = self.theme_resolver.current_for_key_path();
         let model = theme.mode_hint_model(ascii_mode);
         self.render_text_hint_themed(&model.text, &theme)
     }
 
     pub fn render_text_hint(&mut self, label: &str) -> (Vec<u8>, u32, u32) {
-        let theme = self.theme_resolver.current();
+        let theme = self.theme_resolver.current_for_key_path();
         self.render_text_hint_themed(label, &theme)
     }
 
@@ -4348,7 +4348,7 @@ impl PanelRenderer {
     }
 
     pub fn mode_hint_duration(&self) -> Duration {
-        let theme = self.theme_resolver.current();
+        let theme = self.theme_resolver.current_for_key_path();
         Duration::from_secs_f32(theme.mode_hint.duration)
     }
 
@@ -5105,67 +5105,71 @@ impl PanelRenderer {
             let buffer = &layout.bitmap;
             let gx = (x + layout.left).round() as i32;
             let gy = (baseline - layout.top).round() as i32;
+            let pm_w = pm.width() as i32;
+            let pm_h = pm.height() as i32;
+            let row_start = (-gy).max(0) as usize;
+            let row_end = (pm_h - gy).max(0).min(layout.rows as i32) as usize;
+            let col_start = (-gx).max(0) as usize;
+            let col_end = (pm_w - gx).max(0).min(layout.width as i32) as usize;
+            let draw_a = draw_color[3] as f32 / 255.0;
+            let is_bgra = layout.pixel_mode == Some(PixelMode::Bgra);
+            let inv_scale = 1.0 / layout.scale;
 
-            for row in 0..layout.rows {
-                let scaled_row = (row as f32 / layout.scale).floor() as usize;
+            for row in row_start..row_end {
+                let scaled_row = (row as f32 * inv_scale).floor() as usize;
                 let source_row = if layout.pitch >= 0 {
                     scaled_row.min(layout.bitmap_rows - 1)
                 } else {
                     layout.bitmap_rows - scaled_row.min(layout.bitmap_rows - 1) - 1
                 };
-                for col in 0..layout.width {
-                    let source_col = (col as f32 / layout.scale).floor() as usize;
-                    let source_col = source_col.min(layout.bitmap_width - 1);
-                    let (r, g, b, alpha) = match layout.pixel_mode {
-                        Some(PixelMode::Bgra) => {
-                            let offset = source_row * pitch + source_col * 4;
-                            if offset + 3 >= buffer.len() {
-                                continue;
-                            }
-                            (
-                                buffer[offset + 2],
-                                buffer[offset + 1],
-                                buffer[offset],
-                                buffer[offset + 3],
-                            )
+                let row_offset = source_row * pitch;
+                let py = gy + row as i32;
+                if is_bgra {
+                    for col in col_start..col_end {
+                        let source_col = ((col as f32 * inv_scale).floor() as usize)
+                            .min(layout.bitmap_width - 1);
+                        let offset = row_offset + source_col * 4;
+                        if offset + 3 >= buffer.len() {
+                            continue;
                         }
-                        _ => {
-                            let offset = source_row * pitch + source_col;
-                            if offset >= buffer.len() {
-                                continue;
-                            }
-                            let alpha = buffer[offset];
-                            (draw_color[2], draw_color[1], draw_color[0], alpha)
+                        let alpha = buffer[offset + 3];
+                        if alpha == 0 {
+                            continue;
                         }
-                    };
-                    if alpha == 0 {
-                        continue;
-                    }
-                    let px = gx + col as i32;
-                    let py = gy + row as i32;
-                    if px < 0 || py < 0 || px >= pm.width() as i32 || py >= pm.height() as i32 {
-                        continue;
-                    }
-                    if layout.pixel_mode == Some(PixelMode::Bgra) {
                         blend_premultiplied_pixel(
                             pm,
-                            px,
+                            gx + col as i32,
                             py,
-                            r,
-                            g,
-                            b,
+                            buffer[offset + 2],
+                            buffer[offset + 1],
+                            buffer[offset],
                             alpha,
-                            draw_color[3] as f32 / 255.0,
+                            draw_a,
                         );
-                    } else {
+                    }
+                } else {
+                    let r = draw_color[2];
+                    let g = draw_color[1];
+                    let b = draw_color[0];
+                    for col in col_start..col_end {
+                        let source_col = ((col as f32 * inv_scale).floor() as usize)
+                            .min(layout.bitmap_width - 1);
+                        let offset = row_offset + source_col;
+                        if offset >= buffer.len() {
+                            continue;
+                        }
+                        let alpha = buffer[offset];
+                        if alpha == 0 {
+                            continue;
+                        }
                         blend_pixel(
                             pm,
-                            px,
+                            gx + col as i32,
                             py,
                             r,
                             g,
                             b,
-                            alpha as f32 / 255.0 * draw_color[3] as f32 / 255.0,
+                            alpha as f32 / 255.0 * draw_a,
                         );
                     }
                 }

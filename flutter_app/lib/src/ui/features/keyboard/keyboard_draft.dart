@@ -344,6 +344,10 @@ class KeyboardDraft {
     } else {
       layout[field] = value;
     }
+    // A height that follows the screen would hide the one that is set.
+    if (field == 'height' || field == 'verticalGap') {
+      layout['adaptiveHeight'] = false;
+    }
   });
 
   /// Changes the selected key.

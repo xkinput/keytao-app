@@ -778,7 +778,8 @@ void main() {
           .aspectRatio;
       expect(390 / cardAspect, closeTo(300, 0.5));
 
-      // Live preview in the editor adapts to the 844 phone (229 dp).
+      // The editor shows the height that is edited and saved, not the one the
+      // built-in keyboard takes from the screen.
       await press(tester, button('李氏三拼 3×5，详情与编辑'));
       final liveStage = byKey('keyboard-detail-live-preview');
       final liveAspect = tester
@@ -786,7 +787,7 @@ void main() {
             find.descendant(of: liveStage, matching: find.byType(AspectRatio)),
           )
           .aspectRatio;
-      expect(390 / liveAspect, closeTo(229, 0.5));
+      expect(390 / liveAspect, closeTo(300, 0.5));
       final lsspStageSize = tester.getSize(liveStage);
       await press(tester, button('返回'));
 
@@ -848,6 +849,63 @@ void main() {
       tester.getTopLeft(byKey('board-verticalGap')).dy,
       lessThan(tester.getTopLeft(byKey('board-horizontalGap')).dy),
     );
+    await _done(tester);
+  });
+
+  testWidgets('height and row gap show at one scale and are what is saved', (
+    tester,
+  ) async {
+    final c = await _open(
+      tester,
+      change: (layout) => layout
+        ..['adaptiveHeight'] = true
+        ..['rows'] = [
+          for (final keys in const ['qwer', 'asdf', 'zxcv', 'bnm'])
+            [
+              for (final key in keys.split('')) {'label': key, 'value': key},
+            ],
+        ],
+    );
+    await press(tester, find.text('整体布局').last);
+    final stage = byKey('keyboard-detail-live-preview');
+    final preview = find.descendant(
+      of: stage,
+      matching: find.byType(MobileKeyboardPreview),
+    );
+    AppSlider slider(String field) => tester.widget(byKey('board-$field'));
+    Future<Rect> drawn(String field, double value) async {
+      slider(field).onChanged!(value);
+      await tester.pumpAndSettle();
+      return tester.getRect(preview);
+    }
+
+    final room = tester.getRect(stage);
+    final low = await drawn('height', 160);
+    final high = await drawn('height', 420);
+    expect(high.width, closeTo(low.width, 0.1));
+    expect(high.height / low.height, closeTo(420 / 160, 0.01));
+    expect(high.bottom, closeTo(low.bottom, 0.1));
+    expect(tester.getRect(stage), room);
+
+    // Four rows of at least 36: that is where the gap ends.
+    await drawn('height', 200);
+    expect(slider('verticalGap').max, 14);
+    await drawn('height', 300);
+    expect(slider('verticalGap').max, 20);
+
+    double gap() =>
+        tester.getTopLeft(byKey('keyboard-preview-key-a')).dy -
+        tester.getBottomLeft(byKey('keyboard-preview-key-q')).dy;
+    await drawn('verticalGap', 4);
+    final small = gap();
+    await drawn('verticalGap', 16);
+    expect(gap() / small, closeTo(4, 0.1));
+
+    await _save(tester);
+    final saved = c.saved.single.$2;
+    expect(saved['height'], 300);
+    expect(saved['verticalGap'], 16);
+    expect(saved['adaptiveHeight'], isFalse);
     await _done(tester);
   });
 

@@ -478,6 +478,181 @@ if let shotsDir = ProcessInfo.processInfo.environment["KEYTAO_NATIVE_THEME_SHOTS
     print("Rendered all 13 themes to \(shotsDir)")
 }
 
+// Proof 6.3 (M6): ImeThemeManager detects same-mtime same-size atomic rename and in-place edit.
+do {
+    let tmpDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("keytao-native-theme-stamp-\(getpid())")
+    try? FileManager.default.removeItem(at: tmpDir)
+    try! FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let prevThemeEnv = ProcessInfo.processInfo.environment["KEYTAO_IME_THEME_PATH"]
+    let prevSchemeEnv = ProcessInfo.processInfo.environment["KEYTAO_IME_SYSTEM_COLOR_SCHEME"]
+    defer {
+        if let prevThemeEnv { setenv("KEYTAO_IME_THEME_PATH", prevThemeEnv, 1) } else { unsetenv("KEYTAO_IME_THEME_PATH") }
+        if let prevSchemeEnv { setenv("KEYTAO_IME_SYSTEM_COLOR_SCHEME", prevSchemeEnv, 1) } else { unsetenv("KEYTAO_IME_SYSTEM_COLOR_SCHEME") }
+    }
+
+    let themeFile = tmpDir.appendingPathComponent("theme.yaml")
+    let tmpFile = tmpDir.appendingPathComponent("theme.yaml.tmp")
+    let yaml1 = "version: 2\nui:\n  colorScheme: light\n  accentColor: '#1E6BFC'\n"
+    let yaml2 = "version: 2\nui:\n  colorScheme: light\n  accentColor: '#FF3B30'\n"
+    let yaml3 = "version: 2\nui:\n  colorScheme: light\n  accentColor: '#34C759'\n"
+    precondition(yaml1.utf8.count == yaml2.utf8.count && yaml2.utf8.count == yaml3.utf8.count)
+
+    try! yaml1.write(to: themeFile, atomically: false, encoding: .utf8)
+    var st1 = stat()
+    precondition(stat(themeFile.path, &st1) == 0)
+
+    setenv("KEYTAO_IME_THEME_PATH", themeFile.path, 1)
+    setenv("KEYTAO_IME_SYSTEM_COLOR_SCHEME", "light", 1)
+    let manager = ImeThemeManager()
+    let t1 = manager.theme()
+    if t1.ui.accentColor != ThemeColor(red: 0x1E, green: 0x6B, blue: 0xFC, alpha: 255) {
+        fputs("FAIL: Proof 6.3 precondition failed: \(String(describing: t1.ui.accentColor))\n", stderr)
+        failures += 1
+    }
+
+    // 1. Atomic replacement (new inode) with identical size and mtime.
+    try! yaml2.write(to: tmpFile, atomically: false, encoding: .utf8)
+    var times = [st1.st_atimespec, st1.st_mtimespec]
+    _ = tmpFile.path.withCString { p in utimensat(AT_FDCWD, p, &times, 0) }
+    _ = rename(tmpFile.path, themeFile.path)
+    let t2 = manager.theme()
+    if t2.ui.accentColor != ThemeColor(red: 0xFF, green: 0x3B, blue: 0x30, alpha: 255) {
+        fputs("FAIL: Proof 6.3 atomic same-mtime same-size replace missed: \(String(describing: t2.ui.accentColor))\n", stderr)
+        failures += 1
+    }
+
+    // 2. In-place overwrite (same inode) with identical size and mtime.
+    var st2 = stat()
+    precondition(stat(themeFile.path, &st2) == 0)
+    try! yaml3.write(to: themeFile, atomically: false, encoding: .utf8)
+    var times2 = [st2.st_atimespec, st2.st_mtimespec]
+    _ = themeFile.path.withCString { p in utimensat(AT_FDCWD, p, &times2, 0) }
+    let t3 = manager.theme()
+    if t3.ui.accentColor != ThemeColor(red: 0x34, green: 0xC7, blue: 0x59, alpha: 255) {
+        fputs("FAIL: Proof 6.3 in-place same-mtime same-size edit missed: \(String(describing: t3.ui.accentColor))\n", stderr)
+        failures += 1
+    }
+}
+
+// Visual identity, click-through transparency, delayed shrink, and soft-hide checks for CandidatePanel.
+do {
+    let theme = ImeTheme.defaultTheme(for: .light)
+    let anchor = NSRect(x: 240, y: 420, width: 2, height: 18)
+    let wideModel = KeyTaoPanelModel(
+        preedit: "zhongguo",
+        orientation: .horizontal,
+        candidates: [
+            KeyTaoPanelCandidate(index: 0, label: "1", text: "中国输入法性能测试", comment: "zhōng guó", selected: true),
+            KeyTaoPanelCandidate(index: 1, label: "2", text: "候选面板延迟缩窗", comment: "hòu xuǎn", selected: false),
+            KeyTaoPanelCandidate(index: 2, label: "3", text: "透明阴影点击穿透", comment: "tòu míng", selected: false),
+        ],
+        navigation: KeyTaoPanelNavigation(canGoPrevious: true, canGoNext: true)
+    )
+    let shortModel = KeyTaoPanelModel(
+        preedit: "a",
+        orientation: .horizontal,
+        candidates: [
+            KeyTaoPanelCandidate(index: 0, label: "1", text: "甲", comment: nil, selected: true),
+        ],
+        navigation: KeyTaoPanelNavigation(canGoPrevious: false, canGoNext: false)
+    )
+
+    let panel = CandidatePanel()
+    panel.update(model: wideModel, theme: theme, windowLevel: .popUpMenu, near: anchor)
+    let wideWidth = panel.frame.width
+
+    // Shrink to a short word: backing window must not shrink immediately.
+    panel.update(model: shortModel, theme: theme, windowLevel: .popUpMenu, near: anchor)
+    let keptWidth = panel.frame.width
+    if keptWidth < wideWidth {
+        fputs("FAIL: CandidatePanel shrank immediately (\(keptWidth) < \(wideWidth))\n", stderr)
+        failures += 1
+    }
+    let unshrunkFrame = panel.frame
+    let unshrunkRep = captureWindow(panel, scale: 1.0)
+
+    // Verify extra right-hand transparent margin is alpha == 0 and hitTest == nil (click-through).
+    let probeX = Int(keptWidth - 6)
+    let probeY = Int(panel.frame.height / 2)
+    if let bitmap = unshrunkRep.colorAt(x: probeX, y: probeY) {
+        if bitmap.alphaComponent > 0.01 {
+            fputs("FAIL: extra unshrunk margin is not transparent (alpha=\(bitmap.alphaComponent))\n", stderr)
+            failures += 1
+        }
+    }
+    if panel.contentView?.hitTest(NSPoint(x: keptWidth - 6, y: panel.frame.height / 2)) != nil {
+        fputs("FAIL: extra unshrunk margin intercepted hitTest instead of passing clicks through\n", stderr)
+        failures += 1
+    }
+
+    // Pump main run loop past the 450ms shrink pause -> window must shrink back to exact logical frame.
+    RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+    let shrunkFrame = panel.frame
+    let shrunkWidth = shrunkFrame.width
+    if shrunkWidth >= wideWidth {
+        fputs("FAIL: CandidatePanel did not shrink after idle pause (\(shrunkWidth) vs \(wideWidth))\n", stderr)
+        failures += 1
+    }
+    let shrunkRep = captureWindow(panel, scale: 1.0)
+
+    // Pixel-for-pixel check on the exact logical screen region (shadow + rounded corners + content).
+    let dxPx = Int((shrunkFrame.minX - unshrunkFrame.minX).rounded())
+    let dyTopPx = Int((unshrunkFrame.maxY - shrunkFrame.maxY).rounded())
+    let cmpW = shrunkRep.pixelsWide
+    let cmpH = shrunkRep.pixelsHigh
+    var diffPixels = 0
+    var maxChannelDiff: CGFloat = 0
+    for y in 0..<cmpH {
+        for x in 0..<cmpW {
+            let ux = x + dxPx
+            let uy = y + dyTopPx
+            guard ux >= 0, ux < unshrunkRep.pixelsWide, uy >= 0, uy < unshrunkRep.pixelsHigh else {
+                diffPixels += 1
+                continue
+            }
+            if let a = shrunkRep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+               let b = unshrunkRep.colorAt(x: ux, y: uy)?.usingColorSpace(.sRGB) {
+                let d = max(
+                    abs(a.redComponent - b.redComponent),
+                    abs(a.greenComponent - b.greenComponent),
+                    abs(a.blueComponent - b.blueComponent),
+                    abs(a.alphaComponent - b.alphaComponent)
+                )
+                if d > 0.01 {
+                    diffPixels += 1
+                    maxChannelDiff = max(maxChannelDiff, d)
+                }
+            }
+        }
+    }
+    if diffPixels > 0 {
+        fputs("FAIL: unshrunk CandidatePanel visual output differed by \(diffPixels) pixels (maxDiff=\(maxChannelDiff)) from shrunk panel\n", stderr)
+        failures += 1
+    }
+
+    // hideBetweenWords keeps window ordered-in briefly with alpha=0 and ignoresMouseEvents=true,
+    // restores immediately on next update, and closes completely after the pause.
+    panel.hideBetweenWords()
+    if panel.isShowingCandidates || !panel.ignoresMouseEvents || panel.alphaValue != 0 || !panel.isVisible {
+        fputs("FAIL: hideBetweenWords state mismatch\n", stderr)
+        failures += 1
+    }
+    panel.update(model: shortModel, theme: theme, windowLevel: .popUpMenu, near: anchor)
+    if !panel.isShowingCandidates || panel.ignoresMouseEvents || panel.alphaValue != 1 {
+        fputs("FAIL: CandidatePanel did not restore cleanly after hideBetweenWords\n", stderr)
+        failures += 1
+    }
+    panel.hideBetweenWords()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+    if panel.isVisible || panel.isShowingCandidates {
+        fputs("FAIL: CandidatePanel did not orderOut after hideBetweenWords pause\n", stderr)
+        failures += 1
+    }
+}
+
 if failures > 0 {
     fputs("NativeThemeTests FAILED with \(failures) failure(s)\n", stderr)
     exit(1)

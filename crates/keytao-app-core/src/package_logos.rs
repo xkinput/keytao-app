@@ -209,20 +209,26 @@ pub(crate) fn prune_package_logo_cache(core: &Core) {
     let Ok(_lease) = crate::package_fs::file_lease(&cache.join(".lease"), false) else {
         return;
     };
-    let Ok(digests) = live_logo_digests(core) else {
-        return;
-    };
     let Ok(entries) = fs::read_dir(&cache) else {
         return;
     };
+    let mut candidates = Vec::new();
     for entry in entries.flatten() {
         let Ok(digest) = entry.file_name().into_string() else {
             continue;
         };
-        let path = entry.path();
-        if digest.len() != 64
-            || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-            || digests.contains(&digest.to_ascii_lowercase())
+        if digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            candidates.push((digest, entry.path()));
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let Ok(digests) = live_logo_digests(core) else {
+        return;
+    };
+    for (digest, path) in candidates {
+        if digests.contains(&digest.to_ascii_lowercase())
             || !fs::symlink_metadata(&path)
                 .is_ok_and(|meta| meta.is_dir() && !crate::package_fs::is_link(&meta))
             || owned_logo_cache_entry(&path).is_none()
@@ -246,7 +252,7 @@ fn stored_package_logo(
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let path = store.checked_package_path(scheme_key)?;
-    let (stored, _) = PackageStore::file_inventory_at(&path, scheme_key, false)?;
+    let stored = PackageStore::read_stored_at(&path, scheme_key)?;
     render_inventory_logo(core, &path, &stored, &stored.meta.zip_sha256, scheme_key)
 }
 

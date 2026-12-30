@@ -55,16 +55,11 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
     private val edgeTouchSizePx = 18f * resources.displayMetrics.density
     private val dockThresholdPx = DOCK_THRESHOLD_DP * resources.displayMetrics.density
     private val touchSlopPx = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
-    internal val cloudBar = KeytaoCloudBar(context)
     internal val voiceBarView = KeytaoVoiceBarView(context)
     internal val floatingCodeView = KeytaoFloatingCodeView(context)
-    private val cloudBarHeight = (36f * resources.displayMetrics.density).roundToInt()
     private val aiLiveBarHeight = (40f * resources.displayMetrics.density).roundToInt()
-    private val cloudBarGap = (6f * resources.displayMetrics.density).roundToInt()
-    private val cloudBarSideMargin = (9f * resources.displayMetrics.density).roundToInt()
     private val floatingCodeHeight = (KeytaoFloatingCodeView.HEIGHT_DP * resources.displayMetrics.density).roundToInt()
-    private val cloudBandHeight = maxOf(cloudBarHeight + cloudBarGap * 2, aiLiveBarHeight) + floatingCodeHeight
-    private var cloudBounds: CloudBarBounds? = null
+    private val cloudBandHeight = aiLiveBarHeight + floatingCodeHeight
     internal var aiPanel: KeytaoAiPanel? = null
         private set
     private var aiBounds: CloudBarBounds? = null
@@ -165,15 +160,12 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
     val effectiveKeyboardTop: Int
         get() {
             val kbTop = getChildAt(0)?.top ?: return 0
-            var top = kbTop
-            if (aiPanel?.live == true) {
-                val liveTop = aiBounds?.top ?: (kbTop - aiLiveBarHeight).coerceAtLeast(0)
-                if (liveTop < top) top = liveTop
-            }
-            if (cloudBar.visibility == VISIBLE) {
-                cloudBounds?.let { if (it.top < top) top = it.top }
-            }
-            return top
+            return resolveEffectiveKeyboardTop(
+                keyboardTop = kbTop,
+                aiLivePanelVisible = aiPanel?.live == true,
+                aiLiveBarTop = aiBounds?.top,
+                aiLiveBarHeight = aiLiveBarHeight,
+            )
         }
     val hasLaidOutKeyboard: Boolean
         get() = getChildAt(0)?.let { it.width > 0 && it.height > 0 } == true
@@ -197,10 +189,8 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
                 (48f * resources.displayMetrics.density).roundToInt(),
             ),
         )
-        addView(cloudBar)
         addView(voiceBarView)
         addView(floatingCodeView)
-        cloudBar.onGeometryChanged = { requestLayout() }
         voiceBarView.onVisibilityChanged = { visible ->
             applyChildAccessibility(restoreKeyboardFocus = !visible)
         }
@@ -260,7 +250,6 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
 
     fun updateTheme(theme: KeytaoImeTheme) {
         sideSwitchView.updateTheme(theme)
-        cloudBar.updateTheme(theme)
         voiceBarView.updateTheme(theme)
         floatingCodeView.updateTheme(theme)
         aiPanel?.updateTheme(theme)
@@ -289,13 +278,6 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
 
     fun unionCloudTouchableRegion(outRegion: Region) {
         aiBounds?.let { outRegion.op(it.left, it.top, it.right, it.bottom, Region.Op.UNION) }
-        if (cloudBar.visibility != VISIBLE) return
-        val bounds = cloudBounds ?: return
-        val offsetY = cloudBar.translationY.roundToInt()
-        outRegion.op(
-            bounds.left, bounds.top + offsetY, bounds.right, bounds.bottom + offsetY,
-            Region.Op.UNION,
-        )
     }
 
     internal fun updateAiAccessibility() {
@@ -359,10 +341,6 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
         sideSwitchView.measure(
             MeasureSpec.makeMeasureSpec(sideSwitchView.layoutParams.width, MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(sideSwitchView.layoutParams.height, MeasureSpec.EXACTLY),
-        )
-        cloudBar.measure(
-            MeasureSpec.makeMeasureSpec((targetWidth - cloudBarSideMargin * 2).coerceAtLeast(0), MeasureSpec.EXACTLY),
-            MeasureSpec.makeMeasureSpec(cloudBarHeight, MeasureSpec.EXACTLY),
         )
         if (voiceBarView.visibility != GONE) {
             voiceBarView.measure(
@@ -451,11 +429,6 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
                 )
             }
         }
-        cloudBounds = cloudBarBounds(
-            cloudBar.visibility == VISIBLE, child.left, child.top, child.right,
-            cloudBarSideMargin, cloudBarGap, cloudBarHeight,
-        )
-        cloudBounds?.let { cloudBar.layout(it.left, it.top, it.right, it.bottom) }
         voiceBarView.setCompactMode(layoutState.mode != KeyboardLayoutMode.FULL)
         if (voiceBarView.visibility != GONE) {
             voiceBarView.layout(child.left, child.top, child.right, child.top + voiceBarView.measuredHeight)
@@ -465,11 +438,7 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
             CloudBarBounds(child.left, panelTop, child.right, panelTop + panel.measuredHeight)
                 .also { panel.layout(it.left, it.top, it.right, it.bottom) }
         }
-        val aiBarTop = when {
-            cloudBar.visibility == VISIBLE && cloudBounds != null -> cloudBounds!!.top
-            aiPanel?.live == true && aiBounds != null -> aiBounds!!.top
-            else -> null
-        }
+        val aiBarTop = if (aiPanel?.live == true && aiBounds != null) aiBounds!!.top else null
         val codeBounds = floatingCodeBounds(
             visible = floatingCodeView.visibility == VISIBLE,
             keyboardLeft = child.left,
@@ -498,10 +467,6 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
                 if (aiBounds?.let { event.x >= it.left && event.x < it.right && event.y >= it.top && event.y < it.bottom } == true) {
                     return false
                 }
-                if (cloudBar.visibility == VISIBLE &&
-                    event.x >= cloudBar.x && event.x < cloudBar.x + cloudBar.width &&
-                    event.y >= cloudBar.y && event.y < cloudBar.y + cloudBar.height
-                ) return false
                 if (voiceBarView.visibility == VISIBLE &&
                     voiceBarView.isInsideCloseCircle(event.x - voiceBarView.x, event.y - voiceBarView.y)
                 ) return false

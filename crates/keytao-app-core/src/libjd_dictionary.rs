@@ -239,7 +239,10 @@ pub(crate) fn convert(
         }
     };
 
-    let account_files_follow_control_root = core.env().platform == crate::Platform::Android;
+    let account_files_follow_control_root = matches!(
+        core.env().platform,
+        crate::Platform::Android | crate::Platform::Ios
+    );
     let dictionaries = collect_tables(
         &dictionary,
         &files,
@@ -1069,10 +1072,17 @@ mod tests {
     }
 
     #[test]
-    fn android_detached_runtime_user_dict_reads_control_root_without_healing_while_desktop_keeps_manual_edit() {
+    fn phone_detached_runtime_user_dict_reads_control_root_without_healing_while_desktop_keeps_manual_edit()
+     {
+        for phone in [Platform::Android, Platform::Ios] {
+            check_detached_runtime_user_dict(phone);
+        }
+    }
+
+    fn check_detached_runtime_user_dict(phone: Platform) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let android_core = core_for_platform(root, Platform::Android);
+        let phone_core = core_for_platform(root, phone);
         let bundled = root.join("bundled");
         fs::create_dir_all(&bundled).unwrap();
 
@@ -1089,7 +1099,7 @@ mod tests {
         .collect();
         let archive = packages::archive_from_files(&files).unwrap();
         packages::store_cloud_archive(
-            &android_core,
+            &phone_core,
             "keytao",
             Some("v1"),
             "official",
@@ -1137,7 +1147,8 @@ mod tests {
         // Android ime-jd convert (and a second refresh) must read control root, leave runtime untouched,
         // and never resurrect 已删词 or merge 手改词 into control root.
         for _ in 0..2 {
-            let converted = convert(&android_core, root, "keytao", Some("keytao"), |_, _| {}).unwrap();
+            let converted =
+                convert(&phone_core, root, "keytao", Some("keytao"), |_, _| {}).unwrap();
             let text = String::from_utf8(converted.text).unwrap();
             assert!(text.contains("弹窗新词\ttcxc\n"), "missing popup word:\n{text}");
             assert!(text.contains("保留词\tblc\n"), "missing kept word:\n{text}");

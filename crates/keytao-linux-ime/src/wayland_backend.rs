@@ -275,7 +275,7 @@ impl App {
 
     fn has_open_composition(&self) -> bool {
         let state = self.session.peek_state();
-        let theme = self.theme_resolver.current();
+        let theme = self.theme_resolver.current_for_key_path();
         panel_has_composition(&state, &theme.ui)
             || !state.preedit.is_empty()
             || !state.candidates.is_empty()
@@ -286,12 +286,12 @@ impl App {
             if self.panel_surface.is_none() {
                 self.create_panel_popup(qh);
             }
-            let theme = self.theme_resolver.current();
+            let theme = self.theme_resolver.current_for_key_path();
             self.redraw_panel_with_theme(&theme, qh);
         } else if had_bar {
             self.voice_buttons.clear();
             self.voice_pressed = None;
-            let theme = self.theme_resolver.current();
+            let theme = self.theme_resolver.current_for_key_path();
             self.redraw_panel_with_theme(&theme, qh);
         }
     }
@@ -321,7 +321,7 @@ impl App {
                     self.app.has_open_composition()
                 }
                 fn commit_composition_alone(&mut self, serial: u32) -> bool {
-                    let theme = self.app.theme_resolver.current();
+                    let theme = self.app.theme_resolver.current_for_key_path();
                     let sent = if let Some(committed) = self.app.session.commit_composition() {
                         self.app
                             .apply_state_to_input_method_with_serial(&committed, &theme, serial)
@@ -542,7 +542,7 @@ impl App {
     }
 
     fn redraw_panel(&mut self, qh: &QueueHandle<Self>) {
-        let theme = self.theme_resolver.current();
+        let theme = self.theme_resolver.current_for_key_path();
         self.redraw_panel_with_theme(&theme, qh);
     }
 
@@ -947,7 +947,7 @@ impl App {
             let theme = if let Some(theme) = theme {
                 theme
             } else {
-                resolved = self.theme_resolver.current();
+                resolved = self.theme_resolver.current_for_key_path();
                 &resolved
             };
             self.show_panel(
@@ -973,7 +973,7 @@ impl App {
             || self.panel_visible
             || pruned
         {
-            let theme = self.theme_resolver.current();
+            let theme = self.theme_resolver.current_for_key_path();
             self.show_panel(state, &theme, qh);
         }
     }
@@ -1109,7 +1109,7 @@ impl App {
             return;
         }
 
-        let theme = self.theme_resolver.current();
+        let theme = self.theme_resolver.current_for_key_path();
         self.deployment_text = self.deployment.key_pressed();
         if self.deployment_text.is_some() {
             self.show_panel(
@@ -1372,7 +1372,7 @@ impl App {
                         "shift release processed: ascii_mode={}",
                         result.state.ascii_mode
                     );
-                    let theme = self.theme_resolver.current();
+                    let theme = self.theme_resolver.current_for_key_path();
                     self.update_ascii_mode(result.state.is_english_mode(), &theme, qh);
                     self.apply_state_to_input_method(&result.state, &theme);
                     self.show_panel(result.state, &theme, qh);
@@ -1389,7 +1389,7 @@ impl App {
             }
             let tap_mods = ControlAltTap::xkb_modifiers(sym, self.mods, self.xkb_state.as_ref());
             if let Some(result) = self.control_alt_tap.release(sym, tap_mods, &self.session) {
-                let theme = self.theme_resolver.current();
+                let theme = self.theme_resolver.current_for_key_path();
                 self.update_ascii_mode(result.state.is_english_mode(), &theme, qh);
                 self.apply_state_to_input_method(&result.state, &theme);
                 self.show_panel(result.state, &theme, qh);
@@ -1399,7 +1399,7 @@ impl App {
                     .session
                     .process_key_result(sym, self.mods | RIME_RELEASE_MASK)
                 {
-                    let theme = self.theme_resolver.current();
+                    let theme = self.theme_resolver.current_for_key_path();
                     self.update_ascii_mode(result.state.is_english_mode(), &theme, qh);
                     self.apply_state_to_input_method(&result.state, &theme);
                     self.show_panel(result.state, &theme, qh);
@@ -1438,7 +1438,7 @@ impl App {
         }
         if self.prune_session_corrections() {
             let current = self.session.peek_state();
-            let theme = self.theme_resolver.current();
+            let theme = self.theme_resolver.current_for_key_path();
             self.show_panel(current, &theme, qh);
             return;
         }
@@ -1448,7 +1448,7 @@ impl App {
             PanelClick::NextPage => self.session.change_page(false),
         };
         let Some(state) = state else { return };
-        let theme = self.theme_resolver.current();
+        let theme = self.theme_resolver.current_for_key_path();
         self.update_ascii_mode(state.is_english_mode(), &theme, qh);
         self.apply_state_to_input_method(&state, &theme);
         self.show_panel(state, &theme, qh);
@@ -1664,7 +1664,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                             if strip_stale_corrections(&mut shown, &state.surrounding_text)
                                 || session_pruned
                             {
-                                let theme = state.theme_resolver.current();
+                                let theme = state.theme_resolver.current_for_key_path();
                                 state.show_panel(shown, &theme, qh);
                             }
                         }
@@ -1710,7 +1710,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                             })
                         {
                             let current = state.session.peek_state();
-                            let theme = state.theme_resolver.current();
+                            let theme = state.theme_resolver.current_for_key_path();
                             state.show_panel(current, &theme, qh);
                         }
                         tracing::debug!("IME deactivation deferred for debounce");
@@ -1734,7 +1734,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                     let mut current = state.session.state();
                     strip_stale_corrections(&mut current, &state.surrounding_text);
                     if !current.preedit.is_empty() || !current.candidates.is_empty() {
-                        let theme = state.theme_resolver.current();
+                        let theme = state.theme_resolver.current_for_key_path();
                         state.apply_state_to_input_method(&current, &theme);
                         state.show_panel(current, &theme, qh);
                     }
@@ -2246,7 +2246,7 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
                 .filter(|state| state.switch_hint.is_some())
                 .unwrap_or_else(ImeState::empty);
             state.switch_hint = None;
-            let theme = app.theme_resolver.current();
+            let theme = app.theme_resolver.current_for_key_path();
             app.show_panel(state, &theme, &qh);
         }
 
@@ -2282,7 +2282,7 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
         if (app.card_entrance.is_active() || app.is_prediction_loading())
             && app.panel_buffers.available_slot().is_some()
         {
-            let theme = app.theme_resolver.current();
+            let theme = app.theme_resolver.current_for_key_path();
             app.redraw_panel_with_theme(&theme, &qh);
         }
         app.maybe_claim_menu_voice_toggle(&qh);

@@ -304,15 +304,18 @@ class _CandidateIndicatorPainter extends CustomPainter {
 }
 
 class _SelectedKeyRingPainter extends CustomPainter {
-  const _SelectedKeyRingPainter({required this.color, required this.radius});
+  const _SelectedKeyRingPainter({
+    required this.color,
+    required this.radius,
+    this.offset = 2,
+    this.width = 2,
+  });
 
   final Color color;
-  final double radius;
+  final double radius, offset, width;
 
   @override
   void paint(Canvas canvas, Size size) {
-    const offset = 2.0;
-    const width = 2.0;
     final inflate = offset + width / 2;
     canvas.drawRRect(
       RRect.fromRectAndRadius(
@@ -328,7 +331,10 @@ class _SelectedKeyRingPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_SelectedKeyRingPainter oldDelegate) =>
-      color != oldDelegate.color || radius != oldDelegate.radius;
+      color != oldDelegate.color ||
+      radius != oldDelegate.radius ||
+      offset != oldDelegate.offset ||
+      width != oldDelegate.width;
 }
 
 class _KeySurfaceDecoration extends BoxDecoration {
@@ -623,6 +629,7 @@ class MobileKeyboardPreview extends StatelessWidget {
     this.spaceVoiceAvailable = false,
     this.selectedKey,
     this.selectedKeyColor,
+    this.keyOutline,
     this.onKeyTap,
     this.onLayerTap,
     this.onAddFirstEntry,
@@ -658,6 +665,9 @@ class MobileKeyboardPreview extends StatelessWidget {
   final bool spaceVoiceAvailable;
   final (int, int)? selectedKey;
   final Color? selectedKeyColor;
+
+  /// A line around every key, for the edges that a theme leaves out.
+  final Color? keyOutline;
   final void Function(int row, int col)? onKeyTap;
   final ValueChanged<String>? onLayerTap;
   final VoidCallback? onAddFirstEntry;
@@ -1296,10 +1306,21 @@ class MobileKeyboardPreview extends StatelessWidget {
           selectedKey!.$2 == layerCol;
       Widget buildChild(bool pressed, [_PressFrame? frame]) {
         final child = buildKey(pressed, frame);
-        if (!isSelected) return child;
-        final highlight = selectedKeyColor ?? const Color(0xFF0A84FF);
+        if (!isSelected && keyOutline == null) return child;
         final ringRadius =
             pressRadius > 0 ? pressRadius : _metric(baseKey, 'cornerRadius');
+        if (!isSelected) {
+          return CustomPaint(
+            foregroundPainter: _SelectedKeyRingPainter(
+              color: keyOutline!,
+              radius: ringRadius,
+              offset: -1,
+              width: 1,
+            ),
+            child: child,
+          );
+        }
+        final highlight = selectedKeyColor ?? const Color(0xFF0A84FF);
         return CustomPaint(
           foregroundPainter: _SelectedKeyRingPainter(
             color: highlight,
