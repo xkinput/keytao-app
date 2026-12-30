@@ -319,6 +319,8 @@ fn application_shortcuts_pass_through_com_before_context_or_engine_work() {
 #[test]
 fn combo_bindings_override_pass_through_but_system_shortcuts_stay_native() {
     std::thread::spawn(|| {
+        // The runner has a US layout, where right Alt counts as a normal Alt.
+        let _altgr_guard = crate::key_map::set_test_layout_has_altgr(Some(true));
         let keyboard = KeyboardStateGuard::save();
         let mut ime = ImeState::empty();
         ime.ascii_mode = true;

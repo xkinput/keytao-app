@@ -3324,7 +3324,7 @@ while True:
         let voice = DaemonVoice::with_resolvers(
             move || Some(helper_spec(&script)),
             || Some(PathBuf::from("/fake/model.gguf")),
-            || true,
+            || false,
         );
 
         let tick = match voice.on_voice_toggle(FIELD_A, true, true) {
