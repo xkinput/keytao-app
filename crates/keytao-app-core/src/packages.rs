@@ -745,6 +745,8 @@ fn strip_ephemeral_runtime_artifacts(dir: &Path, preserve_user_manifest: bool) {
     #[derive(serde::Deserialize)]
     struct RuntimeManifest {
         #[serde(default)]
+        package: String,
+        #[serde(default)]
         owned: BTreeMap<String, String>,
         #[serde(default)]
         generated: BTreeMap<String, String>,
@@ -759,8 +761,10 @@ fn strip_ephemeral_runtime_artifacts(dir: &Path, preserve_user_manifest: bool) {
         && let Ok(manifest) = serde_json::from_slice::<RuntimeManifest>(&bytes)
     {
         keep_manifest = preserve_user_manifest && !manifest.user_owned.is_empty();
+        let is_local_pkg = crate::scheme::is_local_scheme_key(&manifest.package);
         for (relative, expected) in manifest.owned.into_iter().chain(manifest.generated) {
             if manifest.user_owned.contains_key(&relative)
+                || (is_local_pkg && relative.to_ascii_lowercase().ends_with(".gram"))
                 || dir.join(&relative).starts_with(&sync_dir)
                 || Path::new(&relative)
                     .iter()
@@ -1310,31 +1314,42 @@ fn backup_repair_path(
     }
 }
 
-fn prune_stale_repair_stages(cache: &Path) {
+pub(crate) fn prune_stale_repair_stages(cache: &Path) {
     const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+    if !fs::symlink_metadata(cache)
+        .is_ok_and(|meta| meta.is_dir() && !crate::package_fs::is_link(&meta))
+    {
+        return;
+    }
     let Ok(entries) = fs::read_dir(cache) else {
         return;
     };
     for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with(".repair-")
-            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
-            || !entry
-                .metadata()
-                .and_then(|meta| meta.modified())
+        if !entry.file_name().to_string_lossy().starts_with(".repair-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if crate::package_fs::is_link(&meta)
+            || !meta.is_dir()
+            || !meta
+                .modified()
                 .ok()
                 .and_then(|modified| modified.elapsed().ok())
                 .is_some_and(|age| age > MAX_AGE)
         {
             continue;
         }
-        let path = entry.path();
         let lease_path = path.join("lease");
         let lease = match fs::symlink_metadata(&lease_path) {
-            Ok(meta) if meta.is_file() => match fs::File::options().write(true).open(lease_path) {
-                Ok(lease) if keytao_core::lock_file(&lease, false).is_ok() => Some(lease),
-                _ => continue,
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Ok(meta) if meta.is_file() && !crate::package_fs::is_link(&meta) => {
+                match fs::File::options().write(true).open(&lease_path) {
+                    Ok(lease) if keytao_core::lock_file(&lease, false).is_ok() => lease,
+                    _ => continue,
+                }
+            }
             _ => continue,
         };
         drop(lease);

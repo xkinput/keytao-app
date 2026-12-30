@@ -210,11 +210,11 @@ pub(crate) fn ensure_grammar_model_for_schemas(
                 .map_err(|error| error.to_string())?;
             let managed_patch = if supports_grammar {
                 choices.models.get(id).and_then(|model| {
-                    let language = if package_key.is_empty() {
-                        model.clone()
-                    } else {
-                        crate::grammar_models::managed_grammar_language(package_key, model)
-                    };
+                    let language = crate::grammar_models::deployed_grammar_language(
+                        package_key,
+                        model,
+                        imported_package,
+                    );
                     crate::grammar_models::managed_patch_for_schema(model, &language, choices.parameters_for(id, model), |class| {
                         crate::runtime_materialize::translator_namespaces(root, &schema, &custom, class)
                     })
@@ -235,9 +235,7 @@ pub(crate) fn ensure_grammar_model_for_schemas(
                 let shipped = native_language
                     .as_ref()
                     .is_some_and(|lang| defaults.get(source) == Some(lang));
-                let uses_sibling_link = native_language.as_ref()
-                    .is_some_and(|language| choices.models.values().any(|chosen| chosen == language));
-                managed_patch.as_deref().or((shipped || uses_sibling_link).then_some("{grammar/language: ''}"))
+                managed_patch.as_deref().or(shipped.then_some("{grammar/language: ''}"))
             } else if native_language.is_none() {
                 managed_patch.as_deref()
             } else {

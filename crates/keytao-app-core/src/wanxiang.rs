@@ -113,6 +113,8 @@ pub struct Status {
 pub struct GrammarStatus {
     pub available: bool,
     pub installed: bool,
+    #[serde(default)]
+    pub damaged: bool,
     pub version: String,
     pub size: u64,
     pub enabled_packages: Vec<String>,
@@ -347,9 +349,16 @@ pub(crate) fn shared_grammar_model_path(root: &Path) -> Option<PathBuf> {
     if crate::grammar_models::is_pending_delete(root, &path) {
         return None;
     }
-    fs::symlink_metadata(&path)
-        .is_ok_and(|meta| meta.is_file() && !crate::package_fs::is_link(&meta) && meta.len() > 0)
-        .then_some(path)
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || crate::package_fs::is_link(&meta) || meta.len() == 0 {
+        return None;
+    }
+    if let Ok(Some(manifest)) = read_shared_grammar_manifest(root)
+        && meta.len() != manifest.size
+    {
+        return None;
+    }
+    Some(path)
 }
 
 pub(crate) fn migrate_isolated_grammar(core: &Core, root: &Path) -> Result<(), String> {
@@ -420,6 +429,46 @@ pub(crate) fn legacy_grammar_needs_redeploy(core: &Core, root: &Path) -> Result<
     Ok(schema["grammar"]["language"].as_str() == Some(GRAMMAR_LANGUAGE))
 }
 
+pub(crate) const MODELS_LOCK_FILE: &str = ".keytao-models.lock";
+
+pub(crate) fn move_or_copy_into_store(
+    source: &Path,
+    destination: &Path,
+    allow_rename: bool,
+) -> Result<(), String> {
+    if destination.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    #[cfg(test)]
+    let allow_hardlink = !FORCE_NO_HARDLINK.load(Ordering::SeqCst);
+    #[cfg(not(test))]
+    let allow_hardlink = true;
+    if allow_hardlink {
+        match fs::hard_link(source, destination) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(_) => {}
+        }
+    }
+    if allow_rename {
+        let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+        let _models_lock = crate::package_fs::file_lease(&parent.join(MODELS_LOCK_FILE), true)
+            .map_err(|error| error.to_string())?;
+        if destination.exists() {
+            return Ok(());
+        }
+        match fs::rename(source, destination) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(_) => {}
+        }
+    }
+    link_or_copy_grammar(source, destination)
+}
+
 pub(crate) fn link_or_copy_grammar(source: &Path, destination: &Path) -> Result<(), String> {
     if destination.exists() {
         return Ok(());
@@ -439,6 +488,11 @@ pub(crate) fn link_or_copy_grammar(source: &Path, destination: &Path) -> Result<
         }
     }
     let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let _models_lock = crate::package_fs::file_lease(&parent.join(MODELS_LOCK_FILE), true)
+        .map_err(|error| error.to_string())?;
+    if destination.exists() {
+        return Ok(());
+    }
     let mut temp = tempfile::Builder::new()
         .prefix(".keytao-wanxiang-gram-")
         .tempfile_in(parent)
@@ -516,6 +570,16 @@ pub(crate) fn file_identity(path: &Path) -> Option<FileIdentity> {
     file_identity_with_links(path).map(|(id, _, _)| id)
 }
 
+pub(crate) fn file_stat_identity(path: &Path) -> Option<(FileIdentity, u64, (i64, u32))> {
+    let (id, _, size) = file_identity_with_links(path)?;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if crate::package_fs::is_link(&meta) || !meta.is_file() || meta.len() != size {
+        return None;
+    }
+    let mtime = metadata_mtime(&meta)?;
+    Some((id, size, mtime))
+}
+
 pub(crate) fn same_file_identity(a: &Path, b: &Path) -> bool {
     match (file_identity(a), file_identity(b)) {
         (Some(ia), Some(ib)) => ia == ib,
@@ -529,38 +593,45 @@ pub fn grammar_status_for(core: &Core, root: &Path) -> Result<GrammarStatus, Cor
             .map_err(|error| error.to_string())?
             .into_iter()
             .collect();
-        let file_size = |relative: &str| -> Result<u64, String> {
+        let file_size = |relative: &str| -> Result<Option<u64>, String> {
             let path = safe_target(root, relative)?;
             if crate::grammar_models::is_pending_delete(root, &path) {
-                return Ok(0);
+                return Ok(None);
             }
             match fs::symlink_metadata(&path) {
                 Ok(metadata) if metadata.is_file() && !crate::package_fs::is_link(&metadata) => {
-                    Ok(metadata.len())
+                    Ok(Some(metadata.len()))
                 }
                 Ok(_) => Err("万象语法模型路径不是文件".into()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(error) => Err(format!("读取万象语法模型失败：{error}")),
             }
         };
         crate::grammar_models::migrate_legacy_root_model(root, GRAMMAR_FILE, SHARED_GRAMMAR_MANIFEST);
-        let shared_size = file_size(SHARED_GRAMMAR_FILE)?;
-        let isolated_size = if shared_size == 0 && !RuntimeDirs::needs_migration(root) {
-            file_size(ISOLATED_GRAMMAR_FILE)?
+        let shared_present = file_size(SHARED_GRAMMAR_FILE)?;
+        let shared_size = shared_present.unwrap_or(0);
+        let isolated_size = if shared_present.is_none() && !RuntimeDirs::needs_migration(root) {
+            file_size(ISOLATED_GRAMMAR_FILE)?.unwrap_or(0)
         } else {
             0
         };
         let shared_model = read_shared_grammar_manifest(root)?;
         let wanxiang_model = stored_manifest(core, root)?.and_then(|manifest| manifest.grammar);
         let owner = shared_model.or(wanxiang_model);
-        let installed = match owner.as_ref() {
-            Some(model) if isolated_size > 0 && model.size == isolated_size => {
-                let iso_path = safe_target(root, ISOLATED_GRAMMAR_FILE)?;
-                model.matches_stat(&iso_path) || fingerprint(&iso_path)?.0 == model.sha256
+        let damaged = shared_present
+            .is_some_and(|len| owner.as_ref().is_some_and(|model| len != model.size));
+        let installed = if shared_present.is_some() {
+            shared_size > 0 && !damaged
+        } else {
+            match owner.as_ref() {
+                Some(model) if isolated_size > 0 && model.size == isolated_size => {
+                    let iso_path = safe_target(root, ISOLATED_GRAMMAR_FILE)?;
+                    model.matches_stat(&iso_path) || fingerprint(&iso_path)?.0 == model.sha256
+                }
+                _ => false,
             }
-            _ => shared_size > 0,
         };
-        let size = if shared_size > 0 {
+        let size = if installed && shared_size > 0 {
             shared_size
         } else if installed {
             isolated_size
@@ -573,6 +644,7 @@ pub fn grammar_status_for(core: &Core, root: &Path) -> Result<GrammarStatus, Cor
         Ok(GrammarStatus {
             available: grammar_supported(),
             installed,
+            damaged,
             version,
             size,
             enabled_packages,
@@ -1005,8 +1077,57 @@ fn reclaim_abandoned_work_locked(root: &Path) {
     }
 }
 
-/// Remove KeyTao-prefixed download/staging leftovers older than a day from
-/// `root`, `root/models`, and `root/cache` without following symlinks.
+fn try_existing_lease(path: &Path) -> Option<File> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if is_link(&meta) || !meta.is_file() {
+        return None;
+    }
+    let file = fs::File::options().read(true).write(true).open(path).ok()?;
+    keytao_core::lock_file(&file, false).ok()?;
+    Some(file)
+}
+
+fn prune_stale_prefixed_files(
+    dir: &Path,
+    prefix: &str,
+    now: std::time::SystemTime,
+    max_age: Duration,
+) {
+    if !fs::symlink_metadata(dir)
+        .is_ok_and(|meta| meta.is_dir() && !crate::package_fs::is_link(&meta))
+    {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(prefix) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if crate::package_fs::is_link(&meta) || !meta.is_file() {
+            continue;
+        }
+        let old_enough = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= max_age);
+        if old_enough {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Remove KeyTao-owned download/copy temp leftovers older than a day from the
+/// exact folders where KeyTao writes them, only when the corresponding lease
+/// file exists and can be locked non-blocking.
 pub(crate) fn prune_stale_download_leftovers(root: &Path) {
     prune_stale_download_leftovers_at(
         root,
@@ -1020,60 +1141,19 @@ pub(crate) fn prune_stale_download_leftovers_at(
     now: std::time::SystemTime,
     max_age: Duration,
 ) {
-    let dirs = [root.to_path_buf(), root.join("models"), root.join("cache")];
-    for dir in dirs {
-        if !fs::symlink_metadata(&dir)
-            .is_ok_and(|meta| meta.is_dir() && !crate::package_fs::is_link(&meta))
-        {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if crate::package_fs::is_link(&meta) {
-                continue;
-            }
-            let old_enough = meta
-                .modified()
-                .ok()
-                .and_then(|modified| now.duration_since(modified).ok())
-                .is_some_and(|age| age >= max_age);
-            if !old_enough {
-                continue;
-            }
-            let is_temp_file = meta.is_file()
-                && (name.starts_with(".keytao-wanxiang-grammar-")
-                    || name.starts_with(".keytao-wanxiang-gram-")
-                    || name.starts_with(".keytao-gram-")
-                    || name.starts_with(".keytao-download-"));
-            if is_temp_file {
-                let _ = fs::remove_file(&path);
-                continue;
-            }
-            if meta.is_dir() && name.starts_with(".repair-") {
-                let lease_path = path.join("lease");
-                let unlocked = match fs::symlink_metadata(&lease_path) {
-                    Ok(m) if m.is_file() && !crate::package_fs::is_link(&m) => {
-                        fs::File::options()
-                            .write(true)
-                            .open(&lease_path)
-                            .is_ok_and(|f| keytao_core::lock_file(&f, false).is_ok())
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => true,
-                    _ => false,
-                };
-                if unlocked {
-                    let _ = crate::package_fs::remove_dir_all(&path);
-                }
-            }
-        }
+    if !fs::symlink_metadata(root)
+        .is_ok_and(|meta| meta.is_dir() && !crate::package_fs::is_link(&meta))
+    {
+        return;
+    }
+    if let Ok(_operation) = OPERATION.try_lock()
+        && let Some(_lease) = try_existing_lease(&root.join(".keytao-wanxiang-stage.lock"))
+    {
+        prune_stale_prefixed_files(root, ".keytao-wanxiang-grammar-", now, max_age);
+    }
+    let models_dir = root.join("models");
+    if let Some(_lease) = try_existing_lease(&models_dir.join(MODELS_LOCK_FILE)) {
+        prune_stale_prefixed_files(&models_dir, ".keytao-wanxiang-gram-", now, max_age);
     }
 }
 

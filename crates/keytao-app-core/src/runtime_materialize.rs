@@ -1235,6 +1235,21 @@ fn prepare_runtime(
 
     let mut selected = selected_schemas(key, &sources, selection)?;
     let mut choices = choices_for(control_root, key, &selected)?;
+    for id in &selected {
+        if let Some(model) = choices.models.get(id)
+            && model != crate::grammar_models::IMPORTED_MODEL_OFF
+            && let Some(spec) = crate::grammar_models::find_spec(model)
+        {
+            let _ =
+                crate::grammar_models::ensure_model_in_store(control_root, spec, Some(&runtime));
+        }
+        if let Some(model) = choices.rerankers.get(id)
+            && let Some(spec) = crate::grammar_models::reranker_spec(model)
+        {
+            let _ =
+                crate::grammar_models::ensure_model_in_store(control_root, spec, Some(&runtime));
+        }
+    }
     choices.models.retain(|id, model| selected.contains(id)
         && (model == crate::grammar_models::IMPORTED_MODEL_OFF || crate::grammar_models::model_path(control_root, model).is_some()));
     choices.rerankers.retain(|id, model| selected.contains(id) && crate::grammar_models::reranker_spec(model).is_some());
@@ -1409,9 +1424,20 @@ fn prepare_runtime(
             choices.rerankers.retain(|_, model| model != id);
         }
     }
+    let hold_back_relative = crate::grammar_models::hold_back_relative_model_paths();
+    let is_local_pkg = crate::scheme::is_local_scheme_key(key);
     for model_id in choices.models.values().collect::<BTreeSet<_>>() {
-        if let Some(spec) = crate::grammar_models::find_spec(model_id) {
-            let _ = crate::grammar_models::ensure_model_in_store(control_root, spec, Some(&runtime));
+        if let Some(spec) = crate::grammar_models::find_spec(model_id)
+            && let Some(stored) =
+                crate::grammar_models::ensure_model_in_store(control_root, spec, Some(&runtime))
+            && hold_back_relative
+        {
+            let link_name = if is_local_pkg {
+                format!("{}.gram", crate::grammar_models::imported_override_language(spec.id))
+            } else {
+                spec.file_name.to_owned()
+            };
+            let _ = crate::wanxiang::link_or_copy_grammar(&stored, &runtime.join(link_name));
         }
     }
     regenerate_custom(
@@ -2169,6 +2195,35 @@ fn regenerate_custom(
         .prefix(".keytao-materialize-")
         .tempdir_in(runtime)?;
     let stage = staging.path();
+    // Strip any KeyTao-generated blocks or hint scripts that leaked into an
+    // earlier cloud archive so downloading and deploying it works cleanly.
+    let strip_keys: Vec<String> = owned
+        .keys()
+        .filter(|path| path.ends_with(".custom.yaml") || is_managed_lua_script(path))
+        .cloned()
+        .collect();
+    for path in strip_keys {
+        let bytes = owned[&path].read()?.into_owned();
+        if !managed_custom::is_generated(&path, &bytes) {
+            continue;
+        }
+        if is_managed_lua_script(&path) {
+            owned.remove(&path);
+            continue;
+        }
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            let stripped = if managed_custom::is_unedited_template_seed(text).unwrap_or(false) {
+                String::new()
+            } else {
+                managed_custom::strip(text).map_err(CoreError::Other)?
+            };
+            if stripped.trim().is_empty() {
+                owned.remove(&path);
+            } else {
+                owned.insert(path, RuntimeFile::Bytes(stripped.into_bytes()));
+            }
+        }
+    }
     for (path, source) in owned
         .iter()
         .filter(|(path, _)| is_stageable_config_yaml(path))
