@@ -17,8 +17,8 @@ class AiUnverifiedPaymentBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final flight = aiBillingFlightOf(controller);
-    return ListenableBuilder(
-      listenable: Listenable.merge([controller, flight]),
+    return SliceListenableBuilder(
+      listenable: Listenable.merge([controller.aiPageListenable, flight]),
       builder: (context, _) {
         if (!controller.hasUnverifiedStoreOrders) {
           return const SizedBox.shrink();
@@ -562,8 +562,8 @@ class _AiUsageSummaryState extends State<AiUsageSummary> {
   bool _expanded = false;
 
   @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: widget.controller,
+  Widget build(BuildContext context) => SliceListenableBuilder(
+    listenable: widget.controller.aiPageListenable,
     builder: (context, _) {
       final c = widget.controller;
       final palette = AppPalette.of(context);

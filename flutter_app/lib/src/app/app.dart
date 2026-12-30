@@ -42,7 +42,8 @@ class _KeyTaoAppState extends State<KeyTaoApp> {
   void initState() {
     super.initState();
     widget.controller.setOnboardingBlocking(_onboardingBlocking);
-    widget.controller.addListener(_onStartupChanged);
+    widget.controller.navigationListenable.addListener(_onStartupChanged);
+    widget.controller.themeSchemeListenable.addListener(_onStartupChanged);
     _lifecycle = AppLifecycleListener(
       onResume: widget.controller.onResume,
       onHide: widget.controller.onPause,
@@ -58,9 +59,15 @@ class _KeyTaoAppState extends State<KeyTaoApp> {
   void didUpdateWidget(covariant KeyTaoApp oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
-      oldWidget.controller.removeListener(_onStartupChanged);
+      oldWidget.controller.navigationListenable.removeListener(
+        _onStartupChanged,
+      );
+      oldWidget.controller.themeSchemeListenable.removeListener(
+        _onStartupChanged,
+      );
       oldWidget.controller.setOnboardingBlocking(false);
-      widget.controller.addListener(_onStartupChanged);
+      widget.controller.navigationListenable.addListener(_onStartupChanged);
+      widget.controller.themeSchemeListenable.addListener(_onStartupChanged);
     }
     widget.controller.setOnboardingBlocking(_onboardingBlocking);
   }
@@ -95,7 +102,8 @@ class _KeyTaoAppState extends State<KeyTaoApp> {
 
   @override
   void dispose() {
-    widget.controller.removeListener(_onStartupChanged);
+    widget.controller.navigationListenable.removeListener(_onStartupChanged);
+    widget.controller.themeSchemeListenable.removeListener(_onStartupChanged);
     widget.controller.setOnboardingBlocking(false);
     if (mayCloseCurrentWindow == _mayClose) mayCloseCurrentWindow = null;
     _lifecycle.dispose();
@@ -172,7 +180,7 @@ class _AppActionPresenterState extends State<_AppActionPresenter> {
   @override
   void initState() {
     super.initState();
-    widget.controller.addListener(_onChanged);
+    widget.controller.actionsListenable.addListener(_onChanged);
     _onChanged();
   }
 
@@ -180,15 +188,15 @@ class _AppActionPresenterState extends State<_AppActionPresenter> {
   void didUpdateWidget(covariant _AppActionPresenter oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
-      oldWidget.controller.removeListener(_onChanged);
-      widget.controller.addListener(_onChanged);
+      oldWidget.controller.actionsListenable.removeListener(_onChanged);
+      widget.controller.actionsListenable.addListener(_onChanged);
       _onChanged();
     }
   }
 
   @override
   void dispose() {
-    widget.controller.removeListener(_onChanged);
+    widget.controller.actionsListenable.removeListener(_onChanged);
     super.dispose();
   }
 
@@ -253,6 +261,7 @@ class _AppActionPresenterState extends State<_AppActionPresenter> {
         }
       }
     });
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   @override

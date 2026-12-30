@@ -133,7 +133,7 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
     _lastAccountId = widget.controller.accountUser?.id;
     _wasOnAiPage = widget.controller.activePage == AppPage.ai;
     _inputController.addListener(_onTextControllerChanged);
-    widget.controller.addListener(_onControllerChanged);
+    widget.controller.aiPageListenable.addListener(_onControllerChanged);
     _syncLaunchRequest();
   }
 
@@ -141,10 +141,12 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
   void didUpdateWidget(covariant AiWorkbenchCard oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
-      oldWidget.controller.removeListener(_onControllerChanged);
+      oldWidget.controller.aiPageListenable.removeListener(
+        _onControllerChanged,
+      );
       _lastAccountId = widget.controller.accountUser?.id;
       _wasOnAiPage = widget.controller.activePage == AppPage.ai;
-      widget.controller.addListener(_onControllerChanged);
+      widget.controller.aiPageListenable.addListener(_onControllerChanged);
     }
     _syncLaunchRequest();
   }
@@ -152,7 +154,7 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
   @override
   void dispose() {
     _inputController.removeListener(_onTextControllerChanged);
-    widget.controller.removeListener(_onControllerChanged);
+    widget.controller.aiPageListenable.removeListener(_onControllerChanged);
     _requestId++;
     _owedRun = null;
     _liveDebounce?.cancel();

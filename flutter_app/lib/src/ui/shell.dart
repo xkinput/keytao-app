@@ -61,7 +61,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     widget.controller.attachRouteConsumer();
     widget.controller.setWindowTitle();
-    widget.controller.addListener(_controllerChanged);
+    widget.controller.navigationListenable.addListener(_controllerChanged);
+    widget.controller.actionsListenable.addListener(_controllerChanged);
     _controllerChanged();
   }
 
@@ -75,10 +76,16 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.detachRouteConsumer();
-      oldWidget.controller.removeListener(_controllerChanged);
+      oldWidget.controller.navigationListenable.removeListener(
+        _controllerChanged,
+      );
+      oldWidget.controller.actionsListenable.removeListener(
+        _controllerChanged,
+      );
       widget.controller.attachRouteConsumer();
       widget.controller.setWindowTitle();
-      widget.controller.addListener(_controllerChanged);
+      widget.controller.navigationListenable.addListener(_controllerChanged);
+      widget.controller.actionsListenable.addListener(_controllerChanged);
       _controllerChanged();
     } else if (oldWidget.onboardingReady != widget.onboardingReady) {
       _controllerChanged();
@@ -92,7 +99,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     }
     WidgetsBinding.instance.removeObserver(this);
     widget.controller.detachRouteConsumer();
-    widget.controller.removeListener(_controllerChanged);
+    widget.controller.navigationListenable.removeListener(_controllerChanged);
+    widget.controller.actionsListenable.removeListener(_controllerChanged);
     for (final collapse in _collapse.values) {
       collapse.dispose();
     }
@@ -123,6 +131,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         _aiDialogScheduled = false;
         if (mounted) _controllerChanged();
       });
+      WidgetsBinding.instance.ensureVisualUpdate();
     }
     final loginRequest =
         _loginDialogScheduled ||
@@ -146,6 +155,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         _loginDialogScheduled = false;
         if (mounted) _controllerChanged();
       });
+      WidgetsBinding.instance.ensureVisualUpdate();
     }
     if (_aiDialogScheduled) return;
     if (c.isMobile &&
@@ -179,6 +189,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           c.dismissRecommendedKeyboard();
         }
       });
+      WidgetsBinding.instance.ensureVisualUpdate();
       return;
     }
     if (!widget.onboardingReady ||
@@ -248,6 +259,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       }
       if (mounted) _controllerChanged();
     });
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   void _schedulePendingRoute() {
@@ -264,6 +276,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(_drainPendingRoute());
     });
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   Future<void> _drainPendingRoute() async {
@@ -314,23 +327,26 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) => CoveredPage(
-    child: ListenableBuilder(listenable: widget.controller, builder: _build),
+    child: ListenableBuilder(
+      listenable: widget.controller.navigationListenable,
+      builder: _build,
+    ),
   );
 
   Widget _build(BuildContext context, Widget? _) {
     final c = widget.controller;
-    final pages = {
-      AppPage.input: InputPage(controller: c),
+    final builders = <AppPage, Widget Function()>{
+      AppPage.input: () => InputPage(controller: c),
       if (c.bridgeReady) ...{
-        AppPage.skin: SkinPage(controller: c),
-        AppPage.market: MarketPage(controller: c),
-        AppPage.library: LibraryPage(controller: c),
-        AppPage.ai: AiPage(controller: c),
-        AppPage.settings: InputSettingsPage(controller: c),
-        if (!c.isMobile) AppPage.about: AboutPage(controller: c),
+        AppPage.skin: () => SkinPage(controller: c),
+        AppPage.market: () => MarketPage(controller: c),
+        AppPage.library: () => LibraryPage(controller: c),
+        AppPage.ai: () => AiPage(controller: c),
+        AppPage.settings: () => InputSettingsPage(controller: c),
+        if (!c.isMobile) AppPage.about: () => AboutPage(controller: c),
       } else if (c.activePage != AppPage.input)
         // Its heading only, the frame tells what is wrong.
-        c.activePage: ShellPage(controller: c, page: c.activePage),
+        c.activePage: () => ShellPage(controller: c, page: c.activePage),
     };
     return ShellFrame(
       controller: c,
@@ -339,15 +355,13 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         activePage: c.activePage,
         animate: !AppMotion.reduced(context),
         touchOnly: c.isMobile,
+        collapse: _collapse,
         onSelect: (page) {
           if (page == c.activePage) return;
           FocusScope.of(context).unfocus();
           c.selectPage(page);
         },
-        children: {
-          for (final MapEntry(key: page, value: child) in pages.entries)
-            page: PageChrome(collapse: _collapse[page]!, child: child),
-        },
+        builders: builders,
       ),
     );
   }
@@ -358,15 +372,17 @@ class _PageDeck extends StatefulWidget {
     required this.activePage,
     required this.animate,
     required this.touchOnly,
+    required this.collapse,
     required this.onSelect,
-    required this.children,
+    required this.builders,
   });
 
   final AppPage activePage;
   final bool animate;
   final bool touchOnly;
+  final Map<AppPage, ValueNotifier<double>> collapse;
   final ValueChanged<AppPage> onSelect;
-  final Map<AppPage, Widget> children;
+  final Map<AppPage, Widget Function()> builders;
 
   @override
   State<_PageDeck> createState() => _PageDeckState();
@@ -383,22 +399,94 @@ class _PageDeckState extends State<_PageDeck>
         value: 1,
       )..addStatusListener((status) {
         if (status == AnimationStatus.completed && _outgoing != null) {
-          setState(() => _outgoing = null);
+          setState(() {
+            _outgoing = null;
+            _syncVisibility();
+          });
         }
       });
   AppPage? _outgoing;
   AppPage? _incoming;
   final _retainedConstraints = <AppPage, BoxConstraints>{};
+  final _mountedPages = <AppPage, Widget>{};
+  final _visibility = {
+    for (final page in AppPage.values) page: ValueNotifier<bool>(false),
+  };
   double _direction = 1;
   double _dragDistance = 0;
   _PageDragOwner? _dragOwner;
 
+  bool _warmUpScheduled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _ensureMounted(widget.activePage);
+    _syncVisibility();
+    _scheduleWarmUp();
+  }
+
+  /// Mounts remaining pages offstage one per frame after the first frame so
+  /// startup pays only for the active page while keeping hidden pages ready
+  /// for instant swipes and offstage layout retention.
+  void _scheduleWarmUp() {
+    if (_warmUpScheduled) return;
+    if (_mountedPages.length >= widget.builders.length) return;
+    _warmUpScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _warmUpScheduled = false;
+      if (!mounted) return;
+      for (final page in widget.builders.keys) {
+        if (!_mountedPages.containsKey(page)) {
+          setState(() {
+            _ensureMounted(page);
+            _syncVisibility();
+          });
+          _scheduleWarmUp();
+          return;
+        }
+      }
+    });
+  }
+
+  void _ensureMounted(AppPage? page) {
+    if (page == null) return;
+    final builder = widget.builders[page];
+    if (builder == null) return;
+    _mountedPages.putIfAbsent(page, builder);
+  }
+
+  bool _isVisible(AppPage page) {
+    final active = page == widget.activePage;
+    final entering =
+        _incoming ?? (_outgoing == null ? null : widget.activePage);
+    final leaving = _incoming == null ? _outgoing : widget.activePage;
+    return active || page == entering || page == leaving;
+  }
+
+  void _syncVisibility() {
+    for (final page in AppPage.values) {
+      final next = _isVisible(page);
+      final notifier = _visibility[page]!;
+      if (notifier.value != next) notifier.value = next;
+    }
+  }
+
   @override
   void didUpdateWidget(covariant _PageDeck oldWidget) {
     super.didUpdateWidget(oldWidget);
+    // Drop cached pages if the set of available pages changed (e.g. bridgeReady
+    // transitioned from false -> true, replacing placeholder ShellPage).
+    if (oldWidget.builders.length != widget.builders.length) {
+      _mountedPages.clear();
+    } else {
+      _mountedPages.removeWhere(
+        (page, _) => !widget.builders.containsKey(page),
+      );
+    }
     final switching = widget.activePage != oldWidget.activePage;
     final targetRemoved =
-        _incoming != null && !widget.children.containsKey(_incoming);
+        _incoming != null && !widget.builders.containsKey(_incoming);
     if (targetRemoved ||
         (!widget.animate && (switching || _outgoing != null))) {
       _dragOwner = null;
@@ -410,7 +498,7 @@ class _PageDeckState extends State<_PageDeck>
       _dragOwner = null;
       _incoming = null;
       _outgoing = oldWidget.activePage;
-      final pages = widget.children.keys.toList(growable: false);
+      final pages = widget.builders.keys.toList(growable: false);
       _direction =
           pages.indexOf(widget.activePage) > pages.indexOf(oldWidget.activePage)
           ? 1
@@ -422,11 +510,19 @@ class _PageDeckState extends State<_PageDeck>
         _slide.animateTo(1, curve: Curves.easeOutCubic);
       }
     }
+    _ensureMounted(widget.activePage);
+    _ensureMounted(_outgoing);
+    _ensureMounted(_incoming);
+    _syncVisibility();
+    _scheduleWarmUp();
   }
 
   @override
   void dispose() {
     _slide.dispose();
+    for (final notifier in _visibility.values) {
+      notifier.dispose();
+    }
     super.dispose();
   }
 
@@ -438,6 +534,7 @@ class _PageDeckState extends State<_PageDeck>
       setState(() {
         _outgoing = null;
         _incoming = null;
+        _syncVisibility();
       });
       _slide.value = 0;
     }
@@ -449,7 +546,7 @@ class _PageDeckState extends State<_PageDeck>
     if (width <= 0) return;
     _dragDistance += details.primaryDelta ?? 0;
     final direction = _dragDistance < 0 ? 1 : -1;
-    final pages = widget.children.keys.toList(growable: false);
+    final pages = widget.builders.keys.toList(growable: false);
     final adjacent = pages.indexOf(widget.activePage) + direction;
     final target =
         _dragDistance != 0 && adjacent >= 0 && adjacent < pages.length
@@ -459,6 +556,8 @@ class _PageDeckState extends State<_PageDeck>
       setState(() {
         _incoming = target;
         _direction = direction.toDouble();
+        _ensureMounted(target);
+        _syncVisibility();
       });
     }
     _slide.value = target == null
@@ -484,11 +583,19 @@ class _PageDeckState extends State<_PageDeck>
     _dragOwner = null;
     if (_incoming == null) return;
     if (!widget.animate || _slide.value == 0) {
-      setState(() => _incoming = null);
+      setState(() {
+        _incoming = null;
+        _syncVisibility();
+      });
       return;
     }
     _slide.animateBack(0, curve: Curves.easeOutCubic).then((_) {
-      if (mounted) setState(() => _incoming = null);
+      if (mounted) {
+        setState(() {
+          _incoming = null;
+          _syncVisibility();
+        });
+      }
     });
   }
 
@@ -502,48 +609,54 @@ class _PageDeckState extends State<_PageDeck>
     final offset = Offset(_direction, 0);
     return Positioned.fill(
       key: ValueKey(page),
-      child: Visibility(
-        visible: visible,
-        maintainState: true,
-        child: ConstraintsTransformBox(
-          constraintsTransform: (constraints) {
-            // Keep hidden pages from relaying out with every change in height.
-            final previous = _retainedConstraints[page];
-            if (visible || previous == null) {
-              return _retainedConstraints[page] = constraints;
-            }
-            if (previous.minWidth == constraints.minWidth &&
-                previous.maxWidth == constraints.maxWidth) {
-              return previous;
-            }
-            return _retainedConstraints[page] = previous.copyWith(
-              minWidth: constraints.minWidth,
-              maxWidth: constraints.maxWidth,
-            );
-          },
-          child: ExcludeSemantics(
-            excluding: !active,
-            child: ExcludeFocus(
-              excluding: !active,
-              child: IgnorePointer(
-                ignoring: !active,
-                child: TickerMode(
-                  enabled: visible,
-                  child: SlideTransition(
-                    key: ValueKey('page-slide-${page.id}'),
-                    position: moving
-                        ? Tween(
-                            begin: page == entering ? offset : Offset.zero,
-                            end: page == leaving ? -offset : Offset.zero,
-                          ).animate(_slide)
-                        : const AlwaysStoppedAnimation(Offset.zero),
-                    child: RepaintBoundary(
-                      // A page that is not shown stays as it is while the
-                      // keyboard moves.
-                      child: MediaQuery.removeViewInsets(
-                        context: context,
-                        removeBottom: !visible,
-                        child: child,
+      child: PageVisibilityScope(
+        visible: _visibility[page]!,
+        child: PageChrome(
+          collapse: widget.collapse[page]!,
+          child: Visibility(
+            visible: visible,
+            maintainState: true,
+            child: ConstraintsTransformBox(
+              constraintsTransform: (constraints) {
+                // Keep hidden pages from relaying out with every change in height.
+                final previous = _retainedConstraints[page];
+                if (visible || previous == null) {
+                  return _retainedConstraints[page] = constraints;
+                }
+                if (previous.minWidth == constraints.minWidth &&
+                    previous.maxWidth == constraints.maxWidth) {
+                  return previous;
+                }
+                return _retainedConstraints[page] = previous.copyWith(
+                  minWidth: constraints.minWidth,
+                  maxWidth: constraints.maxWidth,
+                );
+              },
+              child: ExcludeSemantics(
+                excluding: !active,
+                child: ExcludeFocus(
+                  excluding: !active,
+                  child: IgnorePointer(
+                    ignoring: !active,
+                    child: TickerMode(
+                      enabled: visible,
+                      child: SlideTransition(
+                        key: ValueKey('page-slide-${page.id}'),
+                        position: moving
+                            ? Tween(
+                                begin: page == entering ? offset : Offset.zero,
+                                end: page == leaving ? -offset : Offset.zero,
+                              ).animate(_slide)
+                            : const AlwaysStoppedAnimation(Offset.zero),
+                        child: RepaintBoundary(
+                          // A page that is not shown stays as it is while the
+                          // keyboard moves.
+                          child: MediaQuery.removeViewInsets(
+                            context: context,
+                            removeBottom: !visible,
+                            child: child,
+                          ),
+                        ),
                       ),
                     ),
                   ),
@@ -570,8 +683,8 @@ class _PageDeckState extends State<_PageDeck>
       child: ClipRect(
         child: Stack(
           children: [
-            for (final entry in widget.children.entries)
-              _page(entry.key, entry.value),
+            for (final page in widget.builders.keys)
+              if (_mountedPages[page] case final child?) _page(page, child),
           ],
         ),
       ),

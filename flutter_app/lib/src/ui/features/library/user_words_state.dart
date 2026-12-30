@@ -63,14 +63,14 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
     super.initState();
     _previousPageScheme = widget.controller.userWordsPageScheme;
     _accountId = widget.controller.accountUser?.id;
-    widget.controller.addListener(_controllerChanged);
+    widget.controller.libraryPageListenable.addListener(_controllerChanged);
     unawaited(_openScheme());
   }
 
   @override
   void dispose() {
     _disposed = true;
-    widget.controller.removeListener(_controllerChanged);
+    widget.controller.libraryPageListenable.removeListener(_controllerChanged);
     widget.controller.userWordsPageScheme = _previousPageScheme;
     unawaited(_flushPendingDeletes());
     _stockDebounce?.cancel();

@@ -76,7 +76,8 @@ class _MarketPageState extends State<MarketPage> {
   @override
   void initState() {
     super.initState();
-    widget.controller.addListener(_onControllerChanged);
+    widget.controller.actionsListenable.addListener(_onControllerChanged);
+    widget.controller.navigationListenable.addListener(_syncActivation);
   }
 
   @override
@@ -90,8 +91,14 @@ class _MarketPageState extends State<MarketPage> {
   void didUpdateWidget(MarketPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
-      oldWidget.controller.removeListener(_onControllerChanged);
-      widget.controller.addListener(_onControllerChanged);
+      oldWidget.controller.actionsListenable.removeListener(
+        _onControllerChanged,
+      );
+      oldWidget.controller.navigationListenable.removeListener(
+        _syncActivation,
+      );
+      widget.controller.actionsListenable.addListener(_onControllerChanged);
+      widget.controller.navigationListenable.addListener(_syncActivation);
       _state?.removeListener(_syncSearchText);
       _state = null;
       _wasActive = false;
@@ -101,7 +108,8 @@ class _MarketPageState extends State<MarketPage> {
 
   @override
   void dispose() {
-    widget.controller.removeListener(_onControllerChanged);
+    widget.controller.actionsListenable.removeListener(_onControllerChanged);
+    widget.controller.navigationListenable.removeListener(_syncActivation);
     _state?.removeListener(_syncSearchText);
     _search.dispose();
     super.dispose();
@@ -247,7 +255,15 @@ class _MarketPageState extends State<MarketPage> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => SliceListenableBuilder(
+    listenable: widget.controller.navigationListenable,
+    builder: (context, _) {
+      if (_state == null) _syncActivation();
+      return _buildBody(context);
+    },
+  );
+
+  Widget _buildBody(BuildContext context) {
     final touch = AppDensity.of(context).isTouch;
     final state = _state;
     final notices = PageNotices.any(widget.controller, quota: true, updates: true)
@@ -264,8 +280,8 @@ class _MarketPageState extends State<MarketPage> {
     }
     final windowWidth = MediaQuery.sizeOf(context).width;
 
-    return ListenableBuilder(
-      listenable: Listenable.merge([widget.controller, state]),
+    return SliceListenableBuilder(
+      listenable: Listenable.merge([widget.controller.marketPageListenable, state]),
       builder: (context, _) {
         final items = state.visibleItems;
         final kindLabel = marketKindLabel(state.kind);

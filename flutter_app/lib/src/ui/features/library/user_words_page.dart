@@ -32,6 +32,7 @@ Future<void> openUserWords(
     schemeKey: schemeKey ?? controller.activeSchemeKey,
     conflictsOnly: conflictsOnly,
   ),
+  listenable: const AlwaysStoppedAnimation(null),
 );
 
 class UserWordsPage extends StatefulWidget {
@@ -133,7 +134,7 @@ class _UserWordsPageState extends _UserWordsLogic {
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: widget.controller,
+    listenable: widget.controller.libraryPageListenable,
     builder: (context, _) {
       final view = _view();
       // Beside a list that keeps room for words, codes and marks.

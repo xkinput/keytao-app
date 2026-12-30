@@ -60,11 +60,17 @@ Future<bool> goToPage(AppController controller, AppPage page) =>
 
 /// Opens a page above the main ones: 日志, 全部开源许可 and on a phone 关于.
 /// [builder] returns a page with a back button.
+/// Pass [listenable] to restrict rebuilds of the sub-page to a narrow slice
+/// (or [const AlwaysStoppedAnimation(null)] when the sub-page manages its own
+/// listener). When null, falls back to [controller].
 Future<void> openSubPage(
   BuildContext context,
   AppController controller,
-  WidgetBuilder builder,
-) => Navigator.of(context).push(_SubPageRoute(controller, builder));
+  WidgetBuilder builder, {
+  Listenable? listenable,
+}) => Navigator.of(
+  context,
+).push(_SubPageRoute(controller, builder, listenable: listenable));
 
 /// Takes away what [openSubPage] opened, and nothing else: a dialog above
 /// stays. Pages with unsaved work ask first, from the top one down, and one
@@ -267,9 +273,10 @@ class _LeaveEntry extends PopEntry<Object?> implements ValueListenable<bool> {
 
 class _SubPageRoute extends PageRoute<void>
     with MaterialRouteTransitionMixin<void> {
-  _SubPageRoute(this.app, this.builder);
+  _SubPageRoute(this.app, this.builder, {this.listenable});
   final AppController app;
   final WidgetBuilder builder;
+  final Listenable? listenable;
 
   /// From the bottom to the top.
   static final open = <_SubPageRoute>[];
@@ -306,14 +313,18 @@ class _SubPageRoute extends PageRoute<void>
 
   @override
   Widget buildContent(BuildContext context) {
+    final target = listenable;
+    final body = target == null
+        ? ListenableBuilder(
+            listenable: app,
+            builder: (context, _) => builder(context),
+          )
+        : ListenableBuilder(
+            listenable: target,
+            builder: (context, _) => builder(context),
+          );
     final page = CoveredPage(
-      child: ListenableBuilder(
-        listenable: app,
-        builder: (context, _) => ShellFrame(
-          controller: app,
-          child: Builder(builder: builder),
-        ),
-      ),
+      child: ShellFrame(controller: app, child: body),
     );
     // The shortcuts of the main pages end at their route. The macOS menu bar
     // belongs to the App.
@@ -378,11 +389,15 @@ class ShellFrame extends StatelessWidget {
                                     (collapse == null ? 0 : _bar + _barGap),
                               ),
                             ),
-                            child: _StartupFailure(
-                              controller,
-                              hidden:
-                                  main &&
-                                  controller.activePage == AppPage.input,
+                            child: ListenableBuilder(
+                              listenable: controller.shellChromeListenable,
+                              builder: (context, child) => _StartupFailure(
+                                controller,
+                                hidden:
+                                    main &&
+                                    controller.activePage == AppPage.input,
+                                child: child!,
+                              ),
                               child: child,
                             ),
                           ),
@@ -526,7 +541,12 @@ class _SideNavigation extends StatelessWidget {
   final AppController controller;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: controller.shellChromeListenable,
+    builder: (context, _) => _build(context),
+  );
+
+  Widget _build(BuildContext context) {
     final palette = AppPalette.of(context);
     final wide = WidthClass.of(context) >= WidthClass.expanded;
     // Only the ground lies behind it: a plain translucent fill is enough.
@@ -934,7 +954,12 @@ class _NavigationItems extends StatelessWidget {
   };
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: controller.shellChromeListenable,
+    builder: (context, _) => _build(context),
+  );
+
+  Widget _build(BuildContext context) {
     final pages = controller.visiblePages;
     final active = pages.indexOf(controller.activePage);
     final bar = look == _NavigationLook.bar;

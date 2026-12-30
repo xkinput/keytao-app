@@ -30,7 +30,17 @@ class SchemeCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final view = this.view(context);
+    final initial = view(context);
+    if (initial.job != null) {
+      return ListenableBuilder(
+        listenable: controller.downloadProgressListenable,
+        builder: (context, _) => _buildCard(context, view(context)),
+      );
+    }
+    return _buildCard(context, initial);
+  }
+
+  Widget _buildCard(BuildContext context, SchemeView view) {
     final touch = AppDensity.of(context).isTouch;
     return SearchMark(
       targetId: 'scheme:${view.schemeKey}',

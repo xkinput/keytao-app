@@ -23,6 +23,7 @@ Future<void> openKeyboardLibrary(
   context,
   controller,
   (_) => KeyboardLibraryPage(controller: controller),
+  listenable: controller.skinPageListenable,
 );
 
 class KeyboardLibraryPage extends StatefulWidget {

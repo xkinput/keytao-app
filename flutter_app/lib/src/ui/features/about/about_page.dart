@@ -29,7 +29,12 @@ class AboutPage extends StatelessWidget {
   final VoidCallback? onBack;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => SliceListenableBuilder(
+    listenable: controller.aboutPageListenable,
+    builder: (context, _) => _build(context),
+  );
+
+  Widget _build(BuildContext context) {
     final columns = WidthClass.of(context) >= WidthClass.expanded;
     final uninstall = controller.info.platform == BridgePlatform.macOs;
     return ShellPage(

@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -24,6 +25,108 @@ class PageChrome extends InheritedNotifier<ValueNotifier<double>> {
 
   static ValueNotifier<double>? maybeOf(BuildContext context) =>
       context.getInheritedWidgetOfExactType<PageChrome>()?.notifier;
+}
+
+/// Provides whether the enclosing page is currently visible on screen.
+/// Pages inside a multi-page deck use this to defer controller-driven rebuilds
+/// while offscreen and flush once when becoming visible again.
+class PageVisibilityScope extends InheritedWidget {
+  const PageVisibilityScope({
+    super.key,
+    required this.visible,
+    required super.child,
+  });
+
+  final ValueListenable<bool> visible;
+
+  static ValueListenable<bool>? maybeOf(BuildContext context) =>
+      context.getInheritedWidgetOfExactType<PageVisibilityScope>()?.visible;
+
+  @override
+  bool updateShouldNotify(PageVisibilityScope oldWidget) =>
+      visible != oldWidget.visible;
+}
+
+/// Like [ListenableBuilder], but defers rebuilds while the enclosing
+/// [PageVisibilityScope] reports `false` and flushes once when visible again.
+class SliceListenableBuilder extends StatefulWidget {
+  const SliceListenableBuilder({
+    super.key,
+    required this.listenable,
+    required this.builder,
+    this.child,
+  });
+
+  final Listenable listenable;
+  final TransitionBuilder builder;
+  final Widget? child;
+
+  @override
+  State<SliceListenableBuilder> createState() => _SliceListenableBuilderState();
+}
+
+class _SliceListenableBuilderState extends State<SliceListenableBuilder> {
+  ValueListenable<bool>? _visibility;
+  bool _dirtyWhileHidden = false;
+
+  bool get _isVisible => _visibility?.value ?? true;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.listenable.addListener(_onSliceChanged);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final next = PageVisibilityScope.maybeOf(context);
+    if (!identical(_visibility, next)) {
+      _visibility?.removeListener(_onVisibilityChanged);
+      _visibility = next;
+      _visibility?.addListener(_onVisibilityChanged);
+      if (_isVisible && _dirtyWhileHidden) {
+        _dirtyWhileHidden = false;
+      }
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant SliceListenableBuilder oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.listenable, widget.listenable)) {
+      oldWidget.listenable.removeListener(_onSliceChanged);
+      widget.listenable.addListener(_onSliceChanged);
+    }
+  }
+
+  void _onSliceChanged() {
+    if (!mounted) return;
+    if (_isVisible) {
+      _dirtyWhileHidden = false;
+      setState(() {});
+    } else {
+      _dirtyWhileHidden = true;
+    }
+  }
+
+  void _onVisibilityChanged() {
+    if (!mounted) return;
+    if (_isVisible && _dirtyWhileHidden) {
+      _dirtyWhileHidden = false;
+      setState(() {});
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.listenable.removeListener(_onSliceChanged);
+    _visibility?.removeListener(_onVisibilityChanged);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context, widget.child);
 }
 
 /// A page: header, optional banner, optional pinned preview, content.
@@ -80,6 +183,28 @@ class _PageScaffoldState extends State<PageScaffold> {
   final _ownCollapse = ValueNotifier(0.0);
   final _sticky = GlobalKey();
   late ValueNotifier<double> _collapse;
+  (String, TextStyle, TextDirection, TextScaler)? _titleMeasureKey;
+  Size _titleSize = Size.zero;
+
+  Size _measureTitle(
+    String title,
+    TextStyle style,
+    TextDirection direction,
+    TextScaler scaler,
+  ) {
+    final key = (title, style, direction, scaler);
+    if (_titleMeasureKey == key) return _titleSize;
+    final painter = TextPainter(
+      text: TextSpan(text: title, style: style),
+      maxLines: 1,
+      textDirection: direction,
+      textScaler: scaler,
+    )..layout();
+    _titleSize = painter.size;
+    painter.dispose();
+    _titleMeasureKey = key;
+    return _titleSize;
+  }
 
   @override
   void didChangeDependencies() {
@@ -139,12 +264,12 @@ class _PageScaffoldState extends State<PageScaffold> {
               );
               final scaler = MediaQuery.textScalerOf(context);
               final titleStyle = phone ? AppType.pagePhone : AppType.page;
-              final titlePainter = TextPainter(
-                text: TextSpan(text: widget.title, style: titleStyle),
-                maxLines: 1,
-                textDirection: Directionality.of(context),
-                textScaler: scaler,
-              )..layout();
+              final titleSize = _measureTitle(
+                widget.title,
+                titleStyle,
+                Directionality.of(context),
+                scaler,
+              );
               final innerWidth = math.max(0.0, box.maxWidth - side * 2);
               final backWidth = widget.onBack == null ? 0.0 : 44.0 + AppSpace.s8;
               final actionsNeed = widget.actions.isEmpty
@@ -168,12 +293,12 @@ class _PageScaffoldState extends State<PageScaffold> {
               // without altering normal sizes.
               final wrapActions =
                   hasNonIconAction &&
-                  innerWidth - backWidth - titlePainter.width < actionsNeed;
+                  innerWidth - backWidth - titleSize.width < actionsNeed;
               final bar = squeezed
                   ? 0.0
                   : math.max(
                       phone ? 56.0 : 72.0,
-                      titlePainter.height + AppSpace.s12,
+                      titleSize.height + AppSpace.s12,
                     );
               // A pinned stage would leave a low window no room for the page.
               final pinned = widget.sticky != null && box.maxHeight >= 600;

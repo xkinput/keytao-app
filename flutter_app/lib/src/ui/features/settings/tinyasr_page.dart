@@ -66,7 +66,7 @@ class _TinyAsrPageState extends State<TinyAsrPage> {
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: widget.controller,
+    listenable: widget.controller.settingsPageListenable,
     builder: (context, _) {
       final c = widget.controller;
       final status = c.tinyAsr;

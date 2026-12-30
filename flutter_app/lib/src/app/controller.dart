@@ -44,6 +44,8 @@ import 'strings.dart';
 
 export '../billing/billing_service.dart' show BillingChannel;
 
+part 'controller_signals.dart';
+
 enum AiSubscriptionEntryReason {
   general,
   trialExhausted,
@@ -452,6 +454,33 @@ class AppController extends ChangeNotifier {
   });
   BridgeInfo _info;
   BridgeInfo get info => _info;
+  final _signals = _ControllerSignals();
+
+  Listenable _slice(_SliceNotifier notifier) {
+    _signals.ensureBaseline(this);
+    return notifier;
+  }
+
+  Listenable get navigationListenable => _slice(_signals.navigation);
+  Listenable get themeSchemeListenable => _slice(_signals.themeScheme);
+  Listenable get actionsListenable => _slice(_signals.actions);
+  Listenable get shellChromeListenable => _slice(_signals.shellChrome);
+  Listenable get noticesListenable => _slice(_signals.notices);
+  Listenable get downloadProgressListenable => _slice(_signals.downloadProgress);
+  Listenable get inputPageListenable => _slice(_signals.inputPage);
+  Listenable get skinPageListenable => _slice(_signals.skinPage);
+  Listenable get marketPageListenable => _slice(_signals.marketPage);
+  Listenable get libraryPageListenable => _slice(_signals.libraryPage);
+  Listenable get aiPageListenable => _slice(_signals.aiPage);
+  Listenable get settingsPageListenable => _slice(_signals.settingsPage);
+  Listenable get aboutPageListenable => _slice(_signals.aboutPage);
+
+  @override
+  void notifyListeners() {
+    if (_disposed) return;
+    _signals.dispatch(this);
+    super.notifyListeners();
+  }
   Future<BridgeInfo> Function()? _initializeBridge;
   bool get bridgeReady => _initializeBridge == null && startupError == null;
   final List<String> launchArgs;
@@ -10283,6 +10312,7 @@ class AppController extends ChangeNotifier {
   void dispose() {
     billingService.dispose();
     _disposed = true;
+    _signals.dispose();
     _cancelAiRefresh();
     _claimAiTrialCancel?.call();
     _reduceMotion.dispose();

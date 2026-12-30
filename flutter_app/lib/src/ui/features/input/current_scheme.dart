@@ -184,12 +184,15 @@ class CurrentSchemeCard extends StatelessWidget {
           ],
         ),
       if (c.isImportingLibjd)
-        AppProgress(
-          label: c.installProgress?.message ?? c.progress,
-          value: switch (c.installProgress) {
-            final progress? => progress.percent.clamp(0, 100) / 100,
-            null => c.installFraction?.clamp(0, 1).toDouble(),
-          },
+        ListenableBuilder(
+          listenable: c.downloadProgressListenable,
+          builder: (context, _) => AppProgress(
+            label: c.installProgress?.message ?? c.progress,
+            value: switch (c.installProgress) {
+              final progress? => progress.percent.clamp(0, 100) / 100,
+              null => c.installFraction?.clamp(0, 1).toDouble(),
+            },
+          ),
         ),
       if (failure != null)
         _Offer(

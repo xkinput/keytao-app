@@ -17,15 +17,19 @@ class InputSettingsPage extends StatelessWidget {
   final AppController controller;
 
   @override
-  Widget build(BuildContext context) => ShellPage(
-    controller: controller,
-    page: AppPage.settings,
-    form:
-        controller.isMobile || !(WidthClass.of(context) >= WidthClass.expanded),
-    children: [
-      controller.isMobile
-          ? PhoneSettings(controller: controller)
-          : DesktopSettings(controller: controller),
-    ],
+  Widget build(BuildContext context) => SliceListenableBuilder(
+    listenable: controller.settingsPageListenable,
+    builder: (context, _) => ShellPage(
+      controller: controller,
+      page: AppPage.settings,
+      form:
+          controller.isMobile ||
+          !(WidthClass.of(context) >= WidthClass.expanded),
+      children: [
+        controller.isMobile
+            ? PhoneSettings(controller: controller)
+            : DesktopSettings(controller: controller),
+      ],
+    ),
   );
 }
