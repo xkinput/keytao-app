@@ -257,33 +257,31 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
             guard panelRect.width > 0 else { return }
             let radius = min(panelCornerRadius, panelRect.height * 0.34, panelRect.width * 0.5)
 
-            // Soft edge on the left without blur layers or offscreen shadow passes.
-            let fadeWidth = edge + min(radius, 8)
-            let colors = [
-                softEdgeColor.withAlphaComponent(0).cgColor,
-                softEdgeColor.cgColor,
-            ] as CFArray
-            if let gradient = CGGradient(
-                colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                colors: colors,
-                locations: [0.0, 1.0]
-            ) {
-                context.saveGState()
-                context.clip(to: CGRect(x: 0, y: 0, width: fadeWidth, height: bounds.height))
-                context.drawLinearGradient(
-                    gradient,
-                    start: CGPoint(x: 0, y: 0),
-                    end: CGPoint(x: fadeWidth, y: 0),
-                    options: []
-                )
-                context.restoreGState()
-            }
-
             let panelPath = UIBezierPath(
                 roundedRect: panelRect,
                 byRoundingCorners: [.topLeft, .bottomLeft],
                 cornerRadii: CGSize(width: radius, height: radius)
             )
+            // Soft shadow following the rounded left corner (inset slightly at top/bottom so no square edge shows).
+            let shadowRect = CGRect(
+                x: panelRect.minX,
+                y: min(4, panelRect.height * 0.10),
+                width: panelRect.width,
+                height: max(1, panelRect.height - min(8, panelRect.height * 0.20))
+            )
+            let shadowRadius = min(radius, shadowRect.height * 0.45, shadowRect.width * 0.5)
+            let shadowPath = UIBezierPath(
+                roundedRect: shadowRect,
+                byRoundingCorners: [.topLeft, .bottomLeft],
+                cornerRadii: CGSize(width: shadowRadius, height: shadowRadius)
+            )
+            context.saveGState()
+            context.clip(to: bounds)
+            context.setShadow(offset: CGSize(width: -3.5, height: 0), blur: 6.5, color: softEdgeColor.cgColor)
+            areaFillColor.setFill()
+            shadowPath.fill()
+            context.restoreGState()
+
             areaFillColor.setFill()
             panelPath.fill()
         }
@@ -362,9 +360,9 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
         trailingFadeColor = effectiveAreaBase.uiColor
         panelCornerRadius = max(8, min(14, style.cornerRadius + 4))
         softEdgeColor = isDark
-            ? UIColor.black.withAlphaComponent(0.45)
-            : Self.mix(accentRgba, KeyTaoRgba(red: 28, green: 36, blue: 56, alpha: 255), amount: 0.55)
-                .uiColor.withAlphaComponent(0.24)
+            ? UIColor.black.withAlphaComponent(0.32)
+            : Self.mix(accentRgba, KeyTaoRgba(red: 51, green: 80, blue: 138, alpha: 255), amount: 0.55)
+                .uiColor.withAlphaComponent(0.11)
 
         handleControl.tintColor = accentRgba.uiColor
         handleControl.isDraggable = (layout.placement == .overlay || layout.placement == .freeRoom)
