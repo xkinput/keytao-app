@@ -30,12 +30,6 @@ use panel_background::{draw_rounded_rect, shadow_backdrop, Finish, PanelBackgrou
 #[derive(Default)]
 pub(crate) struct VoiceBarBackground(PanelBackground);
 
-impl VoiceBarBackground {
-    pub(crate) fn clear(&mut self) {
-        self.0.clear();
-    }
-}
-
 pub(crate) trait VoiceTextPainter {
     fn text_width(&self, text: &str, size: f32, weight: FontWeight) -> f32;
     fn text_bounds(&self, text: &str, size: f32, weight: FontWeight) -> (f32, f32, f32, f32);

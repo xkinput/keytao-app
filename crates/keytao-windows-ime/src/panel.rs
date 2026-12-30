@@ -13,10 +13,8 @@ use keytao_theme::{
 };
 use std::{
     borrow::Cow,
-    cell::{Cell, RefCell},
-    collections::{hash_map::DefaultHasher, HashMap},
-    fmt::{self, Debug, Write as _},
-    hash::{Hash, Hasher},
+    cell::RefCell,
+    collections::HashMap,
     io::Read,
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
@@ -813,134 +811,8 @@ fn load_default_faces(wanted_weight: u16) -> Vec<Arc<OutlineFont>> {
 
 type RasterizedGlyph = (Metrics, Arc<[u8]>);
 
-const MAX_MONO_GLYPHS: usize = 512;
-const MAX_COLOR_GLYPHS: usize = 128;
-const MAX_TEXT_WIDTH_ENTRIES: usize = 256;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct RenderStats {
-    pub(crate) full_repaints: u64,
-    pub(crate) incremental_repaints: u64,
-    pub(crate) painted_pixels: u64,
-}
-
-struct NativeFrameCache {
-    width: u32,
-    height: u32,
-    theme_key: u64,
-    background_rev: u64,
-    preedit_key: (Option<String>, Option<usize>),
-    nav_key: (bool, bool, Option<PanelClick>),
-    backdrop: Pixmap,
-    pixmap: Pixmap,
-    slots: Vec<(PanelRect, u64)>,
-}
-
-struct CompositeCache {
-    width: u32,
-    height: u32,
-    inset: u32,
-    shadow_key: Option<ShadowCacheKey>,
-    bgra: Vec<u8>,
-}
-
-fn debug_hash(value: &impl Debug) -> u64 {
-    struct HashWriter(DefaultHasher);
-    impl fmt::Write for HashWriter {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            self.0.write(s.as_bytes());
-            Ok(())
-        }
-    }
-    let mut w = HashWriter(DefaultHasher::new());
-    let _ = write!(&mut w, "{value:?}");
-    w.0.finish()
-}
-
-fn text_width_hash(text: &str, size_bits: u32, weight: u16) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
-    size_bits.hash(&mut hasher);
-    weight.hash(&mut hasher);
-    hasher.finish()
-}
-
-fn rect_to_pixel_bounds(rect: PanelRect, pad: f32, max_w: u32, max_h: u32) -> (u32, u32, u32, u32) {
-    let x0 = (rect.x - pad).floor().max(0.0) as u32;
-    let y0 = (rect.y - pad).floor().max(0.0) as u32;
-    let x1 = ((rect.x + rect.width + pad).ceil().max(0.0) as u32).min(max_w);
-    let y1 = ((rect.y + rect.height + pad).ceil().max(0.0) as u32).min(max_h);
-    (x0.min(max_w), y0.min(max_h), x1, y1)
-}
-
-fn rects_intersect(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> bool {
-    a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
-}
-
-fn copy_pixmap_region(dst: &mut Pixmap, src: &Pixmap, bounds: (u32, u32, u32, u32)) {
-    let (x0, y0, x1, y1) = bounds;
-    if x0 >= x1 || y0 >= y1 || dst.width() != src.width() || dst.height() != src.height() {
-        return;
-    }
-    let stride = dst.width() as usize * 4;
-    let row_start = x0 as usize * 4;
-    let row_len = (x1 - x0) as usize * 4;
-    let src_data = src.data();
-    let dst_data = dst.data_mut();
-    for y in y0 as usize..y1 as usize {
-        let off = y * stride + row_start;
-        dst_data[off..off + row_len].copy_from_slice(&src_data[off..off + row_len]);
-    }
-}
-
-fn composite_rgba_over_shadow_to_bgra(
-    dst_bgra: &mut [u8],
-    dst_w: u32,
-    shadow_rgba: Option<&[u8]>,
-    src_rgba: &[u8],
-    src_w: u32,
-    dst_ox: u32,
-    dst_oy: u32,
-    src_bounds: (u32, u32, u32, u32),
-) {
-    let (x0, y0, x1, y1) = src_bounds;
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    let src_stride = src_w as usize * 4;
-    let dst_stride = dst_w as usize * 4;
-    for y in y0..y1 {
-        let s_row = y as usize * src_stride;
-        let d_row = (dst_oy + y) as usize * dst_stride;
-        for x in x0..x1 {
-            let si = s_row + x as usize * 4;
-            let di = d_row + (dst_ox + x) as usize * 4;
-            let sr = src_rgba[si];
-            let sg = src_rgba[si + 1];
-            let sb = src_rgba[si + 2];
-            let sa = src_rgba[si + 3];
-            let (r, g, b, a) = match shadow_rgba {
-                Some(sh) if sh[di + 3] != 0 && sa != 255 => {
-                    let inv = 255u32 - sa as u32;
-                    let blend = |s: u8, d: u8| -> u8 {
-                        (s as u32 + ((d as u32 * inv + 127) / 255)).min(255) as u8
-                    };
-                    (
-                        blend(sr, sh[di]),
-                        blend(sg, sh[di + 1]),
-                        blend(sb, sh[di + 2]),
-                        blend(sa, sh[di + 3]),
-                    )
-                }
-                _ => (sr, sg, sb, sa),
-            };
-            dst_bgra[di] = b;
-            dst_bgra[di + 1] = g;
-            dst_bgra[di + 2] = r;
-            dst_bgra[di + 3] = a;
-        }
-    }
-}
+const MAX_MONO_GLYPHS: usize = 1024;
+const MAX_COLOR_GLYPHS: usize = 256;
 
 enum ColorEmojiBackend {
     Uninitialized,
@@ -981,16 +853,12 @@ pub struct PanelRenderer {
     fonts: Arc<FontSet>,
     background: RefCell<PanelBackground>,
     glyph_cache: RefCell<HashMap<(char, u32, u16), Option<RasterizedGlyph>>>,
-    text_width_cache: RefCell<HashMap<u64, (String, u32, u16, f32)>>,
     ink_metrics_cache: RefCell<HashMap<(u32, u16), keytao_theme::text_metrics::InkMetrics>>,
     color_glyph_cache: RefCell<HashMap<u32, HashMap<String, Option<ColorEmojiGlyph>>>>,
     color_emoji: RefCell<ColorEmojiBackend>,
     shadow_cache: RefCell<Option<(ShadowCacheKey, Pixmap, u32)>>,
     card_shadow_cache: RefCell<Option<(ShadowCacheKey, Pixmap, u32)>>,
-    native_frame_cache: RefCell<Option<NativeFrameCache>>,
-    composite_cache: RefCell<Option<CompositeCache>>,
     voice_background: RefCell<crate::voice_bar_paint::VoiceBarBackground>,
-    render_stats: Cell<RenderStats>,
 }
 
 pub struct RenderedPanel {
@@ -999,9 +867,6 @@ pub struct RenderedPanel {
     pub height: u32,
     pub shadow_inset: u32,
     pub native_x: i32,
-    /// When set, only `(x, y, width, height)` inside `pixels` changed relative
-    /// to the previous frame of the same `(width, height)`.
-    pub dirty_rect: Option<(u32, u32, u32, u32)>,
     pub hit_areas: PanelHitAreas,
     pub interactive_rects: Vec<(f32, f32, f32, f32)>,
     pub shows_card: bool,
@@ -1017,7 +882,6 @@ impl RenderedPanel {
             height: 0,
             shadow_inset: 0,
             native_x: 0,
-            dirty_rect: None,
             hit_areas: PanelHitAreas::default(),
             interactive_rects: Vec::new(),
             shows_card: false,
@@ -1033,55 +897,13 @@ impl PanelRenderer {
             fonts,
             background: RefCell::default(),
             glyph_cache: RefCell::new(HashMap::new()),
-            text_width_cache: RefCell::new(HashMap::new()),
             ink_metrics_cache: RefCell::new(HashMap::new()),
             color_glyph_cache: RefCell::new(HashMap::new()),
             color_emoji: RefCell::new(ColorEmojiBackend::Uninitialized),
             shadow_cache: RefCell::new(None),
             card_shadow_cache: RefCell::new(None),
-            native_frame_cache: RefCell::new(None),
-            composite_cache: RefCell::new(None),
             voice_background: RefCell::default(),
-            render_stats: Cell::new(RenderStats::default()),
         }
-    }
-
-    /// Release all heap-backed caches (glyph bitmaps, decoded background image,
-    /// shadow/frame pixmaps, and D2D/DWrite color-emoji factories) while keeping
-    /// the read-only mmap-backed `FontSet` intact for fast next-panel wakeup.
-    pub(crate) fn trim_idle_caches(&self) {
-        let mut glyphs = self.glyph_cache.borrow_mut();
-        glyphs.clear();
-        glyphs.shrink_to_fit();
-        drop(glyphs);
-
-        let mut widths = self.text_width_cache.borrow_mut();
-        widths.clear();
-        widths.shrink_to_fit();
-        drop(widths);
-
-        let mut color = self.color_glyph_cache.borrow_mut();
-        color.clear();
-        color.shrink_to_fit();
-        drop(color);
-
-        *self.color_emoji.borrow_mut() = ColorEmojiBackend::Uninitialized;
-        *self.shadow_cache.borrow_mut() = None;
-        *self.card_shadow_cache.borrow_mut() = None;
-        *self.native_frame_cache.borrow_mut() = None;
-        *self.composite_cache.borrow_mut() = None;
-        self.background.borrow_mut().clear();
-        self.voice_background.borrow_mut().clear();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn render_stats(&self) -> RenderStats {
-        self.render_stats.get()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn reset_render_stats(&self) {
-        self.render_stats.set(RenderStats::default());
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1280,7 +1102,7 @@ impl PanelRenderer {
         };
         let native_dims = native_rendered
             .as_ref()
-            .map(|(pm, _, _)| (pm.width() as f32, pm.height() as f32));
+            .map(|(pm, _)| (pm.width() as f32, pm.height() as f32));
 
         if native_dims.is_none() && card_dims.is_none() {
             return RenderedPanel::empty();
@@ -1323,7 +1145,7 @@ impl PanelRenderer {
         // pill, inter-box gap, shadow halo, and empty space let clicks pass through.
         let mut interactive_rects = Vec::new();
         let inset_f = shadow_inset as f32;
-        if let Some((ref _native_pm, ref native_hit, _)) = native_rendered {
+        if let Some((ref _native_pm, ref native_hit)) = native_rendered {
             let ox = inset_f + native_x as f32;
             let oy = inset_f + native_y as f32;
             for (candidate, &rect) in parts.native.iter().zip(native_hit.candidates.iter()) {
@@ -1368,79 +1190,9 @@ impl PanelRenderer {
             }
         }
 
-        // Fast incremental composite path for native-only panels when only a
-        // subset of interior candidate slots changed.
-        if card_rendered.is_none() {
-            if let Some((ref native_pm, _, Some(native_dirty))) = native_rendered {
-                let shadow_key = shadow.map(|s| {
-                    (
-                        native_pm.width(),
-                        native_pm.height(),
-                        theme.panel.corner_radius,
-                        scale,
-                        s,
-                    )
-                });
-                let mut comp = self.composite_cache.borrow_mut();
-                if let Some(cached) = comp.as_mut().filter(|c| {
-                    c.shadow_key == shadow_key
-                        && c.width == native_pm.width() + c.inset * 2
-                        && c.height == native_pm.height() + c.inset * 2
-                }) {
-                    let shadow_ref = self.shadow_cache.borrow();
-                    let shadow_data = shadow_key.and_then(|sk| {
-                        shadow_ref
-                            .as_ref()
-                            .filter(|(k, ..)| *k == sk)
-                            .map(|(_, pm, _)| pm.data())
-                    });
-                    if shadow_key.is_none() || shadow_data.is_some() {
-                        composite_rgba_over_shadow_to_bgra(
-                            &mut cached.bgra,
-                            cached.width,
-                            shadow_data,
-                            native_pm.data(),
-                            native_pm.width(),
-                            cached.inset,
-                            cached.inset,
-                            native_dirty,
-                        );
-                        let dirty_rect = Some((
-                            cached.inset + native_dirty.0,
-                            cached.inset + native_dirty.1,
-                            native_dirty.2 - native_dirty.0,
-                            native_dirty.3 - native_dirty.1,
-                        ));
-                        return RenderedPanel {
-                            pixels: cached.bgra.clone(),
-                            width: cached.width,
-                            height: cached.height,
-                            shadow_inset: cached.inset,
-                            native_x,
-                            dirty_rect,
-                            hit_areas,
-                            interactive_rects,
-                            shows_card: parts.shows_card,
-                            shows_native: parts.shows_native,
-                            loading_only: parts.loading_only,
-                        };
-                    }
-                }
-            }
-        }
-
-        let native_shadow_key = if card_rendered.is_none() {
-            native_rendered.as_ref().and_then(|(pm, _, _)| {
-                shadow.map(|s| (pm.width(), pm.height(), theme.panel.corner_radius, scale, s))
-            })
-        } else {
-            None
-        };
-        let is_native_only = card_rendered.is_none() && native_rendered.is_some();
-
         let Some((pm, actual_inset)) = self.compose_stack(
             placement,
-            native_rendered.map(|(pm, _, _)| (pm, theme.panel.corner_radius, native_x, native_y)),
+            native_rendered.map(|(pm, _)| (pm, theme.panel.corner_radius, native_x, native_y)),
             card_rendered.map(|(pm, layout)| (pm, layout.radius, card_x, card_y)),
             shadow,
             scale,
@@ -1453,17 +1205,6 @@ impl PanelRenderer {
         for px in out.chunks_exact_mut(4) {
             px.swap(0, 2); // R <-> B
         }
-        if is_native_only {
-            *self.composite_cache.borrow_mut() = Some(CompositeCache {
-                width,
-                height,
-                inset: actual_inset,
-                shadow_key: native_shadow_key,
-                bgra: out.clone(),
-            });
-        } else {
-            *self.composite_cache.borrow_mut() = None;
-        }
 
         RenderedPanel {
             pixels: out,
@@ -1471,7 +1212,6 @@ impl PanelRenderer {
             height,
             shadow_inset: actual_inset,
             native_x: if native_dims.is_some() { native_x } else { card_x },
-            dirty_rect: None,
             hit_areas,
             interactive_rects,
             shows_card: parts.shows_card,
@@ -1493,7 +1233,7 @@ impl PanelRenderer {
         preedit_caret: Option<usize>,
         hovered: Option<PanelClick>,
         pressed: Option<PanelClick>,
-    ) -> Option<(Pixmap, PanelHitAreas, Option<(u32, u32, u32, u32)>)> {
+    ) -> Option<(Pixmap, PanelHitAreas)> {
         let font_size = theme.font.size;
         let label_size = theme.font.label_size;
         let comment_size = theme.font.comment_size;
@@ -1728,154 +1468,6 @@ impl PanelRenderer {
             .max(content_width.max(header_width) + panel_pad_left + panel_pad_right);
         let height_f = (content_height + panel_pad_top + panel_pad_bottom).min(max_height);
 
-        let (target_w, target_h) =
-            clamp_pixmap_size(width_f, height_f, max_width, MAX_PIXMAP_HEIGHT as f32);
-        let y_candidates = if model.preedit.is_some() {
-            panel_pad_top + preedit_height
-        } else {
-            panel_pad_top
-        };
-        let header_right_x = panel_pad_left
-            + content_width
-                .max(header_width)
-                .max((theme.panel.min_width - panel_pad_left - panel_pad_right).max(0.0))
-                .min(inner_width);
-        let hit_areas = layout(&PanelGeometry {
-            vertical: model.orientation == PanelOrientation::Vertical,
-            pad_x: panel_pad_left,
-            top: y_candidates,
-            gap: panel_gap,
-            option_widths: &option_widths,
-            option_height,
-            option_heights: option_heights.as_deref(),
-            nav_button,
-            can_go_previous: model.navigation.can_go_previous,
-            can_go_next: model.navigation.can_go_next,
-            header_nav: nav_in_header
-                .then_some((header_right_x, panel_pad_top + header_row_height * 0.5)),
-        });
-
-        let theme_key = debug_hash(&(theme, scale.to_bits(), native_opacity.to_bits()));
-        let bg_rev = self
-            .background
-            .borrow_mut()
-            .image_revision(theme.panel.background_image.as_deref());
-        let nav_hover = match hovered {
-            Some(PanelClick::PreviousPage) | Some(PanelClick::NextPage) => hovered,
-            _ => None,
-        };
-        let nav_key = (
-            model.navigation.can_go_previous,
-            model.navigation.can_go_next,
-            nav_hover,
-        );
-        let preedit_key = (model.preedit.clone(), preedit_caret);
-        let slot_sigs: Vec<(PanelRect, u64)> = candidates
-            .iter()
-            .zip(hit_areas.candidates.iter())
-            .map(|(candidate, &rect)| {
-                let sig = debug_hash(&(
-                    candidate,
-                    hovered == Some(PanelClick::Candidate(candidate.index)),
-                    pressed == Some(PanelClick::Candidate(candidate.index)),
-                    align_stacked_row,
-                ));
-                (rect, sig)
-            })
-            .collect();
-
-        // Incremental candidate-only repaint: when dimensions, theme, preedit,
-        // navigation, and slot rects all match the cached frame and only a
-        // subset of non-overlapping candidate slots changed, restore just those
-        // slots from the clean backdrop and repaint only the changed candidates.
-        if native_opacity >= 0.999 && !theme.candidate.separator_visible {
-            let mut frame_slot = self.native_frame_cache.borrow_mut();
-            if let Some(cache) = frame_slot.as_mut().filter(|c| {
-                c.width == target_w
-                    && c.height == target_h
-                    && c.theme_key == theme_key
-                    && c.background_rev == bg_rev
-                    && c.preedit_key == preedit_key
-                    && c.nav_key == nav_key
-                    && c.slots.len() == slot_sigs.len()
-                    && c.slots
-                        .iter()
-                        .zip(slot_sigs.iter())
-                        .all(|((old_r, _), (new_r, _))| *old_r == *new_r)
-            }) {
-                let pad = if theme.candidate.border_width > 0.0 {
-                    (theme.candidate.border_width * 0.5).ceil() + 1.0
-                } else {
-                    (panel_gap * 0.5).floor().clamp(0.0, 1.0)
-                };
-                let changed_indices: Vec<usize> = cache
-                    .slots
-                    .iter()
-                    .zip(slot_sigs.iter())
-                    .enumerate()
-                    .filter_map(|(i, ((_, old_s), (_, new_s)))| (*old_s != *new_s).then_some(i))
-                    .collect();
-                let mut bounds_ok = !changed_indices.is_empty();
-                let slot_pixel_bounds: Vec<(u32, u32, u32, u32)> = slot_sigs
-                    .iter()
-                    .map(|(r, _)| rect_to_pixel_bounds(*r, pad, target_w, target_h))
-                    .collect();
-                if bounds_ok {
-                    for &ci in &changed_indices {
-                        let cb = slot_pixel_bounds[ci];
-                        if slot_pixel_bounds
-                            .iter()
-                            .enumerate()
-                            .any(|(j, &ob)| j != ci && !changed_indices.contains(&j) && rects_intersect(cb, ob))
-                        {
-                            bounds_ok = false;
-                            break;
-                        }
-                    }
-                }
-                if bounds_ok {
-                    let mut union: Option<(u32, u32, u32, u32)> = None;
-                    let mut painted_px = 0u64;
-                    for &ci in &changed_indices {
-                        let b = slot_pixel_bounds[ci];
-                        copy_pixmap_region(&mut cache.pixmap, &cache.backdrop, b);
-                        painted_px += (b.2 - b.0) as u64 * (b.3 - b.1) as u64;
-                        union = Some(match union {
-                            None => b,
-                            Some((ux0, uy0, ux1, uy1)) => {
-                                (ux0.min(b.0), uy0.min(b.1), ux1.max(b.2), uy1.max(b.3))
-                            }
-                        });
-                    }
-                    for &ci in &changed_indices {
-                        let rect = hit_areas.candidates[ci];
-                        if rect.width <= 0.0 {
-                            continue;
-                        }
-                        let candidate = &candidates[ci];
-                        self.draw_candidate_option(
-                            &mut cache.pixmap,
-                            candidate,
-                            rect,
-                            &measurements[ci],
-                            single_line_height,
-                            scale,
-                            theme,
-                            align_stacked_row,
-                            hovered == Some(PanelClick::Candidate(candidate.index)),
-                            pressed == Some(PanelClick::Candidate(candidate.index)),
-                        );
-                        cache.slots[ci].1 = slot_sigs[ci].1;
-                    }
-                    let mut stats = self.render_stats.get();
-                    stats.incremental_repaints += 1;
-                    stats.painted_pixels += painted_px;
-                    self.render_stats.set(stats);
-                    return Some((cache.pixmap.clone(), hit_areas, union));
-                }
-            }
-        }
-
         let mut pm = allocate_panel_pixmap(width_f, height_f, max_width, MAX_PIXMAP_HEIGHT as f32)?;
         pm.fill(Color::from_rgba8(0, 0, 0, 0));
         self.background.borrow_mut().draw(
@@ -1889,12 +1481,6 @@ impl PanelRenderer {
             theme.panel.material,
             Finish::panel(theme, scale),
         );
-        let backdrop_snapshot =
-            (native_opacity >= 0.999 && !theme.candidate.separator_visible).then(|| pm.clone());
-        let bg_rev_after = self
-            .background
-            .borrow_mut()
-            .image_revision(theme.panel.background_image.as_deref());
 
         let mut y = panel_pad_top;
         if let Some(preedit) = model.preedit.as_ref() {
@@ -1918,7 +1504,26 @@ impl PanelRenderer {
             );
             y += preedit_height;
         }
-        let _ = y;
+
+        let header_right_x = panel_pad_left
+            + content_width
+                .max(header_width)
+                .max((theme.panel.min_width - panel_pad_left - panel_pad_right).max(0.0))
+                .min(inner_width);
+        let hit_areas = layout(&PanelGeometry {
+            vertical: model.orientation == PanelOrientation::Vertical,
+            pad_x: panel_pad_left,
+            top: y,
+            gap: panel_gap,
+            option_widths: &option_widths,
+            option_height,
+            option_heights: option_heights.as_deref(),
+            nav_button,
+            can_go_previous: model.navigation.can_go_previous,
+            can_go_next: model.navigation.can_go_next,
+            header_nav: nav_in_header
+                .then_some((header_right_x, panel_pad_top + header_row_height * 0.5)),
+        });
         let last_visible = option_widths.iter().rposition(|width| *width > 0.0);
 
         let mut dimmed_layer = if native_opacity < 0.999 {
@@ -2015,26 +1620,7 @@ impl PanelRenderer {
                 );
             }
         }
-        let mut stats = self.render_stats.get();
-        stats.full_repaints += 1;
-        stats.painted_pixels += pm.width() as u64 * pm.height() as u64;
-        self.render_stats.set(stats);
-        if let Some(backdrop) = backdrop_snapshot {
-            *self.native_frame_cache.borrow_mut() = Some(NativeFrameCache {
-                width: pm.width(),
-                height: pm.height(),
-                theme_key,
-                background_rev: bg_rev_after,
-                preedit_key,
-                nav_key,
-                backdrop,
-                pixmap: pm.clone(),
-                slots: slot_sigs,
-            });
-        } else {
-            *self.native_frame_cache.borrow_mut() = None;
-        }
-        Some((pm, hit_areas, None))
+        Some((pm, hit_areas))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2813,7 +2399,6 @@ impl PanelRenderer {
             height,
             shadow_inset,
             native_x: 0,
-            dirty_rect: None,
             hit_areas: PanelHitAreas::default(),
             interactive_rects: Vec::new(),
             shows_card: false,
@@ -3254,30 +2839,9 @@ impl PanelRenderer {
     }
 
     fn text_width(&self, text: &str, size: f32, weight: FontWeight) -> f32 {
-        if text.is_empty() {
-            return 0.0;
-        }
-        let size_bits = size.to_bits();
-        let weight_u16 = css_weight(weight);
-        let hash = text_width_hash(text, size_bits, weight_u16);
-        if let Some((cached_text, cached_size, cached_weight, width)) =
-            self.text_width_cache.borrow().get(&hash)
-        {
-            if *cached_size == size_bits && *cached_weight == weight_u16 && cached_text == text {
-                return *width;
-            }
-        }
-        let width: f32 = text_clusters(text)
+        text_clusters(text)
             .map(|cluster| self.cluster_advance(&cluster, size, weight))
-            .sum();
-        if text.len() <= 128 {
-            let mut cache = self.text_width_cache.borrow_mut();
-            if cache.len() >= MAX_TEXT_WIDTH_ENTRIES {
-                cache.clear();
-            }
-            cache.insert(hash, (text.to_owned(), size_bits, weight_u16, width));
-        }
-        width
+            .sum()
     }
 
     fn cluster_advance(
@@ -5719,76 +5283,6 @@ mod tests {
                 }
             }
         }
-        clear_font_cache();
-    }
-
-    #[test]
-    fn incremental_candidate_highlight_matches_full_render_and_paints_only_changed_slots() {
-        let Some(fonts) = load_font(None, None, 0) else {
-            return;
-        };
-        let renderer = PanelRenderer::new(Arc::clone(&fonts));
-        let fresh_renderer = PanelRenderer::new(fonts);
-        let mut base_theme = ResolvedImeTheme::default();
-        base_theme.panel.shadow = true;
-
-        let mut state = ImeState::empty();
-        state.preedit = "ceshi".into();
-        state.cursor = 5;
-        state.candidates = ["测试", "性能", "面板", "候选", "输入", "窗口"]
-            .into_iter()
-            .map(|t| keytao_core::Candidate {
-                text: t.into(),
-                comment: Some("cs".into()),
-                ..Default::default()
-            })
-            .collect();
-
-        for orientation in [PanelOrientation::Horizontal, PanelOrientation::Vertical] {
-            let mut theme = base_theme.clone();
-            theme.panel.orientation = orientation;
-            theme.candidate.separator_visible = false;
-
-            renderer.reset_render_stats();
-            state.highlighted_candidate_index = 0;
-            let model0 = super::candidate_panel_model(&state, false, &theme);
-            let r0 = renderer.render(&model0, 1.5, theme.clone(), 1200.0, Some(5));
-            assert_eq!(renderer.render_stats().full_repaints, 1);
-            assert_eq!(renderer.render_stats().incremental_repaints, 0);
-            let full_px = r0.width as u64 * r0.height as u64;
-
-            renderer.reset_render_stats();
-            state.highlighted_candidate_index = 1;
-            let model1 = super::candidate_panel_model(&state, false, &theme);
-            let r1_inc = renderer.render(&model1, 1.5, theme.clone(), 1200.0, Some(5));
-            let stats = renderer.render_stats();
-            assert_eq!(stats.full_repaints, 0, "selection move should use incremental path");
-            assert_eq!(stats.incremental_repaints, 1);
-            assert!(
-                r1_inc.dirty_rect.is_some(),
-                "incremental selection move should report a tight dirty_rect"
-            );
-            assert!(
-                stats.painted_pixels < full_px,
-                "incremental painted {} px should be less than full {} px",
-                stats.painted_pixels,
-                full_px
-            );
-
-            let r1_fresh = fresh_renderer.render(&model1, 1.5, theme.clone(), 1200.0, Some(5));
-            assert_eq!((r1_inc.width, r1_inc.height), (r1_fresh.width, r1_fresh.height));
-            assert_eq!(
-                r1_inc.pixels, r1_fresh.pixels,
-                "incremental selection repaint must be bit-for-bit identical ({orientation:?})"
-            );
-        }
-
-        renderer.trim_idle_caches();
-        assert!(renderer.glyph_cache.borrow().is_empty());
-        assert!(renderer.text_width_cache.borrow().is_empty());
-        assert!(renderer.shadow_cache.borrow().is_none());
-        assert!(renderer.native_frame_cache.borrow().is_none());
-        assert!(renderer.composite_cache.borrow().is_none());
         clear_font_cache();
     }
 }
