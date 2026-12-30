@@ -1730,4 +1730,124 @@ mod tests {
         assert_eq!(select_best_face(&faces, 700, 5, FaceStyle::Normal), Some(3));
         assert_eq!(select_best_face(&faces, 900, 5, FaceStyle::Normal), Some(3));
     }
+
+    /// Failing proof for review finding #1 (Android):
+    /// 1) Fonts present in `/system/fonts` or `/product/fonts` that are not listed
+    ///    in `fonts.xml` / `fonts_customization.xml` (such as OEM / theme-store
+    ///    fonts or Android 16's `RobotoStatic-Regular.ttf`) are listed by the App's
+    ///    `fontdb` picker, yet `android::find_face_in_index` returns `None`.
+    /// 2) Even fonts explicitly listed in `fonts.xml` return `None` when their
+    ///    OpenType family name tokens do not appear verbatim in the filename stem
+    ///    (e.g. `MiSans.ttf` -> `MiSans VF`, `MTLmr3m.ttf` -> `MotoyaLMaru`,
+    ///    `SourceHanSerifCN-Regular.otf` -> `Source Han Serif SC`,
+    ///    `NotoSansCJK-Regular.ttc` -> `Noto Sans Mono CJK SC`,
+    ///    `FZLanTing.ttf` -> `方正兰亭黑`).
+    #[test]
+    fn android_lookup_matches_fontdb_for_unlisted_oem_fonts_and_mismatched_stems() {
+        let dir = unique_temp_dir("android-proof-gaps");
+        let sys_fonts = dir.join("system_fonts");
+        let prod_fonts = dir.join("product_fonts");
+        fs::create_dir_all(&sys_fonts).unwrap();
+        fs::create_dir_all(&prod_fonts).unwrap();
+
+        // Unlisted in fonts.xml (real Android 16 / OEM / product cases)
+        fs::write(
+            prod_fonts.join("OEMSansSC.ttf"),
+            build_minimal_ttf("OEM Sans SC", 400, false),
+        )
+        .unwrap();
+        fs::write(
+            sys_fonts.join("RobotoStatic-Regular.ttf"),
+            build_minimal_ttf("RobotoStatic", 400, false),
+        )
+        .unwrap();
+
+        // Listed in fonts.xml, but OpenType family name does not match filename stem heuristic
+        fs::write(
+            sys_fonts.join("MiSans.ttf"),
+            build_minimal_ttf("MiSans VF", 400, false),
+        )
+        .unwrap();
+        fs::write(
+            sys_fonts.join("MTLmr3m.ttf"),
+            build_minimal_ttf("MotoyaLMaru", 400, false),
+        )
+        .unwrap();
+        fs::write(
+            sys_fonts.join("SourceHanSerifCN-Regular.otf"),
+            build_minimal_ttf("Source Han Serif SC", 400, false),
+        )
+        .unwrap();
+        fs::write(
+            sys_fonts.join("NotoSansCJK-Regular.ttc"),
+            build_minimal_ttc(&[
+                ("Noto Sans CJK SC", 400, false),
+                ("Noto Sans Mono CJK SC", 400, false),
+            ]),
+        )
+        .unwrap();
+        fs::write(
+            prod_fonts.join("FZLanTing.ttf"),
+            build_minimal_ttf("方正兰亭黑", 400, false),
+        )
+        .unwrap();
+
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<familyset version="23">
+  <family name="mi-sans">
+    <font weight="400" style="normal">MiSans.ttf</font>
+  </family>
+  <family lang="ja">
+    <font weight="400" style="normal">MTLmr3m.ttf</font>
+  </family>
+  <family lang="zh-Hans">
+    <font weight="400" style="normal" index="0">NotoSansCJK-Regular.ttc</font>
+    <font weight="400" style="normal">SourceHanSerifCN-Regular.otf</font>
+  </family>
+  <family name="oem-sans">
+    <font weight="400" style="normal">FZLanTing.ttf</font>
+  </family>
+</familyset>"#;
+
+        let mut db = fontdb::Database::new();
+        db.load_fonts_dir(&sys_fonts);
+        db.load_fonts_dir(&prod_fonts);
+
+        let mut index = system_font_lookup::android::AndroidFontIndex::default();
+        system_font_lookup::android::parse_android_fonts_xml(
+            xml,
+            &[sys_fonts.as_path(), prod_fonts.as_path()],
+            &mut index,
+        );
+        let cache = Mutex::new(HashMap::new());
+
+        let cases = [
+            "OEM Sans SC",
+            "RobotoStatic",
+            "MiSans VF",
+            "MotoyaLMaru",
+            "Source Han Serif SC",
+            "Noto Sans Mono CJK SC",
+            "方正兰亭黑",
+        ];
+        let mut misses = Vec::new();
+        for family in cases {
+            let legacy_found = db.faces().any(|f| {
+                f.style == fontdb::Style::Normal && f.families.iter().any(|(n, _)| n == family)
+            });
+            assert!(legacy_found, "legacy fontdb scan must find {family:?}");
+            let actual = system_font_lookup::android::find_face_in_index(family, &index, &cache);
+            if actual.as_ref().map(|f| f.family.as_str()) != Some(family) {
+                misses.push((family, actual));
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            misses.is_empty(),
+            "Android XML lookup missed {}/{} families found by fontdb/picker: {:?}",
+            misses.len(),
+            cases.len(),
+            misses
+        );
+    }
 }
