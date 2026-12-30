@@ -160,6 +160,7 @@ class _SearchSurfaceState extends State<_SearchSurface> {
   final Map<int, GlobalKey> _rowKeys = {};
   late SearchCatalogData _data =
       widget.initialData ?? const SearchCatalogData();
+  List<SearchEntry>? _cachedIndex;
   int _selected = 0;
 
   @override
@@ -174,7 +175,10 @@ class _SearchSurfaceState extends State<_SearchSurface> {
   Future<void> _loadCatalog() async {
     final loaded = await loadSearchCatalogData(widget.controller);
     if (!mounted) return;
-    setState(() => _data = loaded);
+    setState(() {
+      _data = loaded;
+      _cachedIndex = null;
+    });
   }
 
   void _onQueryChanged() {
@@ -190,7 +194,10 @@ class _SearchSurfaceState extends State<_SearchSurface> {
   }
 
   List<({SearchGroup? group, List<SearchEntry> entries})> _sections() {
-    final all = buildSearchIndex(widget.controller, data: _data);
+    final all = _cachedIndex ??= buildSearchIndex(
+      widget.controller,
+      data: _data,
+    );
     return filterSearchEntries(
       all,
       _query.text,
@@ -276,47 +283,27 @@ class _SearchSurfaceState extends State<_SearchSurface> {
         );
       }
       var flatIndex = 0;
-      final children = <Widget>[];
+      final rows = <({SearchGroup? group, bool firstGroup, SearchEntry? entry, int flatIdx})>[];
       for (final (sectionIndex, section) in sections.indexed) {
         if (section.group case final group?) {
-          children.add(
-            Padding(
-              padding: EdgeInsets.fromLTRB(
-                AppSpace.s12,
-                sectionIndex == 0 ? AppSpace.s8 : AppSpace.s16,
-                AppSpace.s12,
-                AppSpace.s4,
-              ),
-              child: Text(
-                group.label,
-                style: AppType.label.copyWith(color: palette.muted),
-              ),
-            ),
-          );
+          rows.add((
+            group: group,
+            firstGroup: sectionIndex == 0,
+            entry: null,
+            flatIdx: -1,
+          ));
         }
         for (final entry in section.entries) {
-          final index = flatIndex++;
-          final key = _rowKeys[index] ??= GlobalKey();
-          final isSelected = !widget.phone && index == selected;
-          children.add(
-            _SearchRow(
-              key: key,
-              entry: entry,
-              query: query,
-              phone: widget.phone,
-              selected: isSelected,
-              onHover: widget.phone
-                  ? null
-                  : () {
-                      if (_selected != index) setState(() => _selected = index);
-                    },
-              onPress: () => Navigator.pop(context, entry),
-            ),
-          );
+          rows.add((
+            group: null,
+            firstGroup: false,
+            entry: entry,
+            flatIdx: flatIndex++,
+          ));
         }
       }
-      return ListView(
-        shrinkWrap: !widget.phone,
+      return ListView.builder(
+        shrinkWrap: !widget.phone && rows.length <= 14,
         padding: widget.phone
             ? const EdgeInsets.fromLTRB(
                 AppSpace.s4,
@@ -325,7 +312,40 @@ class _SearchSurfaceState extends State<_SearchSurface> {
                 AppSpace.s16,
               )
             : const EdgeInsets.all(AppSpace.s8),
-        children: children,
+        itemCount: rows.length,
+        itemBuilder: (context, idx) {
+          final item = rows[idx];
+          if (item.group case final group?) {
+            return Padding(
+              padding: EdgeInsets.fromLTRB(
+                AppSpace.s12,
+                item.firstGroup ? AppSpace.s8 : AppSpace.s16,
+                AppSpace.s12,
+                AppSpace.s4,
+              ),
+              child: Text(
+                group.label,
+                style: AppType.label.copyWith(color: palette.muted),
+              ),
+            );
+          }
+          final index = item.flatIdx;
+          final key = _rowKeys[index] ??= GlobalKey();
+          final isSelected = !widget.phone && index == selected;
+          return _SearchRow(
+            key: key,
+            entry: item.entry!,
+            query: query,
+            phone: widget.phone,
+            selected: isSelected,
+            onHover: widget.phone
+                ? null
+                : () {
+                    if (_selected != index) setState(() => _selected = index);
+                  },
+            onPress: () => Navigator.pop(context, item.entry!),
+          );
+        },
       );
     }
 

@@ -165,29 +165,42 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
           ],
         ),
       ],
-      children: [
-        ?notice,
-        if (_importing) const AppCard(children: [AppProgress(label: '正在导入')]),
-        _LibraryGrid(
-          children: [
-            if (keyboards.isEmpty)
-              for (var i = 0; i < 6; i++)
-                (width) => _KeyboardCard(
-                  key: ValueKey('keyboard-skeleton-$i'),
-                  width: width,
-                  picture: const _BlankPicture(),
-                  title: const Skeleton(lines: 2, label: '正在加载键盘方案…'),
-                ),
-            for (final keyboard in keyboards)
-              (width) => _card(
-                keyboard,
+      sliver: keyboards.length > 18
+          ? _LibrarySliverGrid(
+              count: keyboards.length,
+              itemBuilder: (context, index, width) => _card(
+                keyboards[index],
                 width: width,
                 theme: theme,
                 schemeName: schemeName,
                 free: free,
               ),
-          ],
-        ),
+            )
+          : null,
+      children: [
+        ?notice,
+        if (_importing) const AppCard(children: [AppProgress(label: '正在导入')]),
+        if (keyboards.length <= 18)
+          _LibraryGrid(
+            children: [
+              if (keyboards.isEmpty)
+                for (var i = 0; i < 6; i++)
+                  (width) => _KeyboardCard(
+                    key: ValueKey('keyboard-skeleton-$i'),
+                    width: width,
+                    picture: const _BlankPicture(),
+                    title: const Skeleton(lines: 2, label: '正在加载键盘方案…'),
+                  ),
+              for (final keyboard in keyboards)
+                (width) => _card(
+                  keyboard,
+                  width: width,
+                  theme: theme,
+                  schemeName: schemeName,
+                  free: free,
+                ),
+            ],
+          ),
       ],
     );
   }
@@ -337,6 +350,50 @@ class _LibraryGrid extends StatelessWidget {
           columns: columns,
           gap: gap,
           children: [for (final build in children) build(cellWidth)],
+        );
+      },
+    );
+  }
+}
+
+/// Lazy row-major sliver grid used when there are many custom keyboards (> 18).
+class _LibrarySliverGrid extends StatelessWidget {
+  const _LibrarySliverGrid({required this.count, required this.itemBuilder});
+  final int count;
+  final Widget Function(BuildContext context, int index, double width)
+  itemBuilder;
+
+  @override
+  Widget build(BuildContext context) {
+    final width = WidthClass.of(context);
+    final columns = switch (width) {
+      WidthClass.compact => 1,
+      WidthClass.medium => 2,
+      WidthClass.expanded || WidthClass.large => 3,
+    };
+    final gap = width == WidthClass.compact ? AppSpace.s12 : width.gutter;
+    final rowCount = (count + columns - 1) ~/ columns;
+    return SliverLayoutBuilder(
+      builder: (context, constraints) {
+        final cellWidth =
+            (constraints.crossAxisExtent - gap * (columns - 1)) / columns;
+        return SliverList.builder(
+          itemCount: rowCount,
+          itemBuilder: (context, row) {
+            final start = row * columns;
+            final end = math.min(start + columns, count);
+            return Padding(
+              padding: EdgeInsets.only(bottom: row == rowCount - 1 ? 0 : gap),
+              child: _RowGrid(
+                columns: columns,
+                gap: gap,
+                children: [
+                  for (var i = start; i < end; i++)
+                    itemBuilder(context, i, cellWidth),
+                ],
+              ),
+            );
+          },
         );
       },
     );

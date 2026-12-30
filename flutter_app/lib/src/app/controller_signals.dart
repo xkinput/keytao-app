@@ -295,6 +295,7 @@ class _ControllerSignals {
         c.accountUser,
         c.accountError,
         c.syncingDictionary,
+        c.pendingDictionarySync,
         c.androidSettings,
         c.busy,
         c.busyOutsideDeployment,

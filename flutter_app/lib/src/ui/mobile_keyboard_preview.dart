@@ -2739,7 +2739,7 @@ class MobileKeyboardPreview extends StatelessWidget {
         );
       }
 
-      Widget buildCellGrid({
+      Widget buildCellGridSliver({
         required List<({String text, int? row, int? col})> items,
         required int columns,
         required bool wideCells,
@@ -2753,86 +2753,72 @@ class MobileKeyboardPreview extends StatelessWidget {
         final cellFg = _color(characterStyle, 'foreground');
         final cellWeight = _weight(characterStyle['fontWeight']);
         final pressedBg = _color(characterStyle, 'pressedBackground');
-        final rowCount = (items.length / columns).ceil();
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            for (var r = 0; r < rowCount; r++)
-              SizedBox(
+        final style = textStyle(fontSize, cellFg, cellWeight);
+        final maxTextHeight = math.max(12.0, metrics.cellHeight - 4);
+        return SliverGrid(
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: columns,
+            mainAxisExtent: metrics.cellHeight,
+          ),
+          delegate: SliverChildBuilderDelegate(
+            (context, idx) {
+              final item = items[idx];
+              final isSelected =
+                  selectedKey != null &&
+                  item.row != null &&
+                  item.col != null &&
+                  selectedKey!.$1 == item.row &&
+                  selectedKey!.$2 == item.col;
+              Widget cell = Container(
+                key: ValueKey('$keyPrefix-$idx'),
+                width: cellWidth,
                 height: metrics.cellHeight,
-                child: Row(
-                  children: [
-                    for (var c = 0; c < columns; c++)
-                      () {
-                        final idx = r * columns + c;
-                        if (idx >= items.length) {
-                          return SizedBox(
-                            width: cellWidth,
-                            height: metrics.cellHeight,
-                          );
-                        }
-                        final item = items[idx];
-                        final isSelected =
-                            selectedKey != null &&
-                            item.row != null &&
-                            item.col != null &&
-                            selectedKey!.$1 == item.row &&
-                            selectedKey!.$2 == item.col;
-                        Widget cell = Container(
-                          key: ValueKey('$keyPrefix-$idx'),
-                          width: cellWidth,
-                          height: metrics.cellHeight,
-                          alignment: Alignment.center,
-                          padding: wideCells
-                              ? const EdgeInsets.symmetric(horizontal: 3)
-                              : EdgeInsets.zero,
-                          decoration: isSelected
-                              ? BoxDecoration(
-                                  color: pressedBg.withValues(alpha: 0.45),
-                                  borderRadius: BorderRadius.circular(8),
-                                )
-                              : null,
-                          child: ThemeInkText(
-                            item.text,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            maxHeight: math.max(12.0, metrics.cellHeight - 4),
-                            style: textStyle(fontSize, cellFg, cellWeight),
-                          ),
-                        );
-                        if (isSelected) {
-                          cell = CustomPaint(
-                            foregroundPainter: _SelectedKeyRingPainter(
-                              color:
-                                  selectedKeyColor ?? const Color(0xFF0A84FF),
-                              radius: 8,
-                            ),
-                            child: cell,
-                          );
-                        }
-                        cell = Semantics(
-                          button: true,
-                          label: item.text,
-                          child: cell,
-                        );
-                        if (onKeyTap != null &&
-                            item.row != null &&
-                            item.col != null) {
-                          return GestureDetector(
-                            key: ValueKey(
-                              'keyboard-editable-key-${item.row}-${item.col}',
-                            ),
-                            behavior: HitTestBehavior.opaque,
-                            onTap: () => onKeyTap!(item.row!, item.col!),
-                            child: cell,
-                          );
-                        }
-                        return cell;
-                      }(),
-                  ],
+                alignment: Alignment.center,
+                padding: wideCells
+                    ? const EdgeInsets.symmetric(horizontal: 3)
+                    : EdgeInsets.zero,
+                decoration: isSelected
+                    ? BoxDecoration(
+                        color: pressedBg.withValues(alpha: 0.45),
+                        borderRadius: BorderRadius.circular(8),
+                      )
+                    : null,
+                child: ThemeInkText(
+                  item.text,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  maxHeight: maxTextHeight,
+                  style: style,
                 ),
-              ),
-          ],
+              );
+              if (isSelected) {
+                cell = CustomPaint(
+                  foregroundPainter: _SelectedKeyRingPainter(
+                    color: selectedKeyColor ?? const Color(0xFF0A84FF),
+                    radius: 8,
+                  ),
+                  child: cell,
+                );
+              }
+              cell = Semantics(
+                button: true,
+                label: item.text,
+                child: cell,
+              );
+              if (onKeyTap != null && item.row != null && item.col != null) {
+                return GestureDetector(
+                  key: ValueKey(
+                    'keyboard-editable-key-${item.row}-${item.col}',
+                  ),
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => onKeyTap!(item.row!, item.col!),
+                  child: cell,
+                );
+              }
+              return cell;
+            },
+            childCount: items.length,
+          ),
         );
       }
 
@@ -2999,22 +2985,21 @@ class MobileKeyboardPreview extends StatelessWidget {
                 ],
               ),
             ),
-            // Body: optional recent section + tab grid
+            // Body: optional recent section + lazy tab grid
             Positioned(
               key: const ValueKey('mobile-tabbed-body'),
               left: metrics.outerInset,
               right: metrics.outerInset,
               top: metrics.bodyTop,
               height: metrics.bodyHeight,
-              child: SingleChildScrollView(
+              child: CustomScrollView(
                 key: ValueKey(('mobile-tabbed-scroll', layout?['id'], layerName)),
                 primary: false,
                 physics: const ClampingScrollPhysics(),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (cappedRecent.isNotEmpty) ...[
-                      Container(
+                slivers: [
+                  if (cappedRecent.isNotEmpty) ...[
+                    SliverToBoxAdapter(
+                      child: Container(
                         key: const ValueKey('mobile-tabbed-recent-label'),
                         height: 20,
                         alignment: Alignment.centerLeft,
@@ -3025,17 +3010,19 @@ class MobileKeyboardPreview extends StatelessWidget {
                           style: textStyle(12, mutedFg, FontWeight.w400),
                         ),
                       ),
-                      buildCellGrid(
-                        items: [
-                          for (final text in cappedRecent)
-                            (text: text, row: null, col: null),
-                        ],
-                        columns: recentCols,
-                        wideCells: false,
-                        isEmoji: page.isEmojiPage,
-                        keyPrefix: 'mobile-tabbed-recent',
-                      ),
-                      Container(
+                    ),
+                    buildCellGridSliver(
+                      items: [
+                        for (final text in cappedRecent)
+                          (text: text, row: null, col: null),
+                      ],
+                      columns: recentCols,
+                      wideCells: false,
+                      isEmoji: page.isEmojiPage,
+                      keyPrefix: 'mobile-tabbed-recent',
+                    ),
+                    SliverToBoxAdapter(
+                      child: Container(
                         key: const ValueKey('mobile-tabbed-recent-divider'),
                         height: 1,
                         margin: const EdgeInsets.symmetric(
@@ -3044,11 +3031,13 @@ class MobileKeyboardPreview extends StatelessWidget {
                         ),
                         color: separatorColor,
                       ),
-                    ],
-                    if (page.entries.isEmpty &&
-                        onKeyTap != null &&
-                        onAddFirstEntry != null)
-                      SizedBox(
+                    ),
+                  ],
+                  if (page.entries.isEmpty &&
+                      onKeyTap != null &&
+                      onAddFirstEntry != null)
+                    SliverToBoxAdapter(
+                      child: SizedBox(
                         height: math.max(metrics.cellHeight, metrics.bodyHeight),
                         child: Center(
                           child: Semantics(
@@ -3090,20 +3079,20 @@ class MobileKeyboardPreview extends StatelessWidget {
                             ),
                           ),
                         ),
-                      )
-                    else
-                      buildCellGrid(
-                        items: [
-                          for (final entry in page.entries)
-                            (text: entry.text, row: entry.row, col: entry.col),
-                        ],
-                        columns: metrics.columns,
-                        wideCells: page.wideCells,
-                        isEmoji: page.isEmojiPage,
-                        keyPrefix: 'mobile-tabbed-cell',
                       ),
-                  ],
-                ),
+                    )
+                  else
+                    buildCellGridSliver(
+                      items: [
+                        for (final entry in page.entries)
+                          (text: entry.text, row: entry.row, col: entry.col),
+                      ],
+                      columns: metrics.columns,
+                      wideCells: page.wideCells,
+                      isEmoji: page.isEmojiPage,
+                      keyPrefix: 'mobile-tabbed-cell',
+                    ),
+                ],
               ),
             ),
             // Footer: ABC · 123 · [表情 | 符号] · 空格 · ⌫ · ↵

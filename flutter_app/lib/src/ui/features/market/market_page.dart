@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:math' as math;
 
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -583,23 +585,18 @@ class _MarketPageState extends State<MarketPage> {
                   padding: EdgeInsets.only(
                     bottom: row == rowCount - 1 ? 0 : gap,
                   ),
-                  child: IntrinsicHeight(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      spacing: gap,
-                      children: [
-                        for (var col = 0; col < columns; col++)
-                          Expanded(
-                            child: _buildCell(
-                              state,
-                              items: items,
-                              index: start + col,
-                              totalCells: totalCells,
-                              cellWidth: cellWidth,
-                            ),
-                          ),
-                      ],
-                    ),
+                  child: _EqualMarketRow(
+                    gap: gap,
+                    children: [
+                      for (var col = 0; col < columns; col++)
+                        _buildCell(
+                          state,
+                          items: items,
+                          index: start + col,
+                          totalCells: totalCells,
+                          cellWidth: cellWidth,
+                        ),
+                    ],
                   ),
                 );
               },
@@ -707,4 +704,86 @@ class _MarketPageState extends State<MarketPage> {
     }
     return const SizedBox.shrink();
   }
+}
+
+/// Lays out equal-width cards in one row and stretches shorter cards to the
+/// tallest card without calling [IntrinsicHeight]'s extra dry intrinsic pass.
+class _EqualMarketRow extends MultiChildRenderObjectWidget {
+  const _EqualMarketRow({required this.gap, required super.children});
+  final double gap;
+
+  @override
+  _RenderEqualMarketRow createRenderObject(BuildContext context) =>
+      _RenderEqualMarketRow(gap);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderEqualMarketRow renderObject,
+  ) => renderObject.gap = gap;
+}
+
+class _EqualMarketRowParentData extends ContainerBoxParentData<RenderBox> {}
+
+class _RenderEqualMarketRow extends RenderBox
+    with
+        ContainerRenderObjectMixin<RenderBox, _EqualMarketRowParentData>,
+        RenderBoxContainerDefaultsMixin<RenderBox, _EqualMarketRowParentData> {
+  _RenderEqualMarketRow(this._gap);
+
+  double _gap;
+  set gap(double value) {
+    if (_gap == value) return;
+    _gap = value;
+    markNeedsLayout();
+  }
+
+  @override
+  void setupParentData(RenderBox child) {
+    if (child.parentData is! _EqualMarketRowParentData) {
+      child.parentData = _EqualMarketRowParentData();
+    }
+  }
+
+  @override
+  void performLayout() {
+    final children = getChildrenAsList();
+    if (children.isEmpty) {
+      size = constraints.constrain(Size.zero);
+      return;
+    }
+    final width = constraints.maxWidth;
+    final columns = children.length;
+    final cellWidth = math.max(0.0, (width - _gap * (columns - 1)) / columns);
+    var maxHeight = 0.0;
+    for (final child in children) {
+      child.layout(
+        BoxConstraints.tightFor(width: cellWidth),
+        parentUsesSize: true,
+      );
+      if (child.size.height > maxHeight) maxHeight = child.size.height;
+    }
+    for (var i = 0; i < columns; i++) {
+      final child = children[i];
+      if (child.size.height < maxHeight) {
+        child.layout(
+          BoxConstraints.tight(Size(cellWidth, maxHeight)),
+          parentUsesSize: true,
+        );
+      }
+      (child.parentData! as _EqualMarketRowParentData).offset = Offset(
+        i * (cellWidth + _gap),
+        0,
+      );
+    }
+    size = constraints.constrain(Size(width, maxHeight));
+  }
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) =>
+      defaultHitTestChildren(result, position: position);
+
+  @override
+  void paint(PaintingContext context, Offset offset) =>
+      defaultPaint(context, offset);
 }

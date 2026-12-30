@@ -74,7 +74,7 @@ class ThemePictures extends ChangeNotifier {
   Future<void> _load() async {
     _loading = true;
     // The caller is building.
-    await Future<void>.delayed(Duration.zero);
+    await Future<void>.microtask(() {});
     while (_queue.isNotEmpty) {
       final id = _queue.removeAt(0);
       _fresh.add(id);

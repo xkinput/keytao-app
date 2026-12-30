@@ -64,6 +64,15 @@ typedef _View = ({
 });
 
 class _UserWordsPageState extends _UserWordsLogic {
+  // Memoized filtered view so scrolling or unrelated state changes do not
+  // rescan 20,000+ rows on every build.
+  Object? _filterCacheKey;
+  List<UserWordComparisonDto> _cachedRows = const [];
+  bool _cachedTicks = false;
+  bool _cachedUniformHeight = false;
+  Object? _submissionCacheKey;
+  List<UserWordDto> _cachedSubmission = const [];
+
   _View _view() {
     final c = widget.controller;
     final keytao = c.isKeytaoScheme(_scheme);
@@ -74,47 +83,89 @@ class _UserWordsPageState extends _UserWordsLogic {
         _switching;
     final blocked = editingBlocked || _loading;
     final query = _search.text.toLowerCase();
-    final removed = {
-      for (final row in _entries)
-        if (row.entry.remove) wordKey(row.entry.word, row.entry.code),
-    };
-    final rows =
-        [
-          ..._entries,
-          for (final word in _stockWords)
-            if (!removed.contains(wordKey(word.word, word.code)))
-              UserWordComparisonDto(
-                entry: word,
-                status: 'stock',
-                words: const [],
-                codes: const [],
-              ),
-        ].where((row) {
-          final entry = row.entry;
-          // 撤销 stays in reach whatever is searched for.
-          return _isPendingDelete(row) ||
-              (!_conflictsOnly || hasConflict(row)) &&
-                  (query.isEmpty ||
-                      entry.word.toLowerCase().contains(query) ||
-                      entry.code.toLowerCase().contains(query));
-        }).toList();
-    final submission = (_selected.isEmpty ? rows : _entries)
-        .where(
-          (row) =>
-              !_isPendingDelete(row) &&
-              _canSubmit(row) &&
-              (_selected.isEmpty
-                  ? !hasConflict(row)
-                  : _selected.contains(
-                      wordKey(row.entry.word, row.entry.code),
-                    )),
-        )
-        .take(500)
-        .map((row) => row.entry)
-        .toList();
+    final filterKey = Object.hash(
+      _entries,
+      _entries.length,
+      _stockWords,
+      _stockWords.length,
+      query,
+      _conflictsOnly,
+      _pendingDelete,
+      keytao,
+      _submitted.length,
+      _pending.length,
+    );
+    if (_filterCacheKey != filterKey) {
+      _filterCacheKey = filterKey;
+      final removed = <WordKey>{};
+      for (final row in _entries) {
+        if (row.entry.remove) {
+          removed.add(wordKey(row.entry.word, row.entry.code));
+        }
+      }
+      final rows = <UserWordComparisonDto>[];
+      var ticks = false;
+      var uniform = true;
+      void consider(UserWordComparisonDto row) {
+        final entry = row.entry;
+        // 撤销 stays in reach whatever is searched for.
+        if (_isPendingDelete(row) ||
+            (!_conflictsOnly || hasConflict(row)) &&
+                (query.isEmpty ||
+                    entry.word.toLowerCase().contains(query) ||
+                    entry.code.toLowerCase().contains(query))) {
+          rows.add(row);
+          if (!ticks && _canSubmit(row)) ticks = true;
+          if (uniform && entry.word.length > 18) uniform = false;
+        }
+      }
+
+      for (final row in _entries) {
+        consider(row);
+      }
+      for (final word in _stockWords) {
+        if (!removed.contains(wordKey(word.word, word.code))) {
+          consider(
+            UserWordComparisonDto(
+              entry: word,
+              status: 'stock',
+              words: const [],
+              codes: const [],
+            ),
+          );
+        }
+      }
+      _cachedRows = rows;
+      _cachedTicks = ticks;
+      _cachedUniformHeight = uniform;
+    }
+    final rows = _cachedRows;
+    final submissionKey = Object.hash(
+      filterKey,
+      _selected.length,
+      _selected.isEmpty ? 0 : Object.hashAllUnordered(_selected),
+    );
+    if (_submissionCacheKey != submissionKey) {
+      _submissionCacheKey = submissionKey;
+      final source = _selected.isEmpty ? rows : _entries;
+      final submission = <UserWordDto>[];
+      for (final row in source) {
+        if (!_isPendingDelete(row) &&
+            _canSubmit(row) &&
+            (_selected.isEmpty
+                ? !hasConflict(row)
+                : _selected.contains(
+                    wordKey(row.entry.word, row.entry.code),
+                  ))) {
+          submission.add(row.entry);
+          if (submission.length >= 500) break;
+        }
+      }
+      _cachedSubmission = submission;
+    }
     return (
       rows: rows,
-      submission: submission,
+      submission: _cachedSubmission,
       editingBlocked: editingBlocked,
       // A deletion that waits for its undo counts as busy in the controller,
       // but switching schemes writes it first.
@@ -327,14 +378,69 @@ class _UserWordsPageState extends _UserWordsLogic {
     if (instead != null) {
       return SliverCard(sliver: SliverToBoxAdapter(child: instead));
     }
-    final ticks = rows.any(_canSubmit);
+    final ticks = _cachedTicks;
     return SliverLayoutBuilder(
       builder: (context, box) {
         // The text size counts: larger words need the room of the columns.
+        final scaler = MediaQuery.textScalerOf(context);
         final columns =
-            box.crossAxisExtent >=
-            MediaQuery.textScalerOf(context).scale(440).clamp(440, 640);
+            box.crossAxisExtent >= scaler.scale(440).clamp(440, 640);
         final head = columns ? 1 : 0;
+        Widget buildLine(int index) {
+          final row = rows[index];
+          return SliverCardLine(
+            key: ValueKey((
+              row.status == 'stock',
+              row.entry.id,
+              wordKey(row.entry.word, row.entry.code, row.entry.remove),
+            )),
+            first: !columns && index == 0,
+            last: index == rows.length - 1,
+            divider: true,
+            child: _row(row, view, columns, ticks),
+          );
+        }
+
+        // For large dictionaries (>= 100 rows), fixed/varied extent avoids
+        // O(N) widget materialization when jumping or scrolling deep into
+        // 20,000+ rows.
+        final density = AppDensity.of(context);
+        final baseRowHeight = columns ? density.row : density.rowTall;
+        final useExtentList = rows.length >= 100 && scaler.scale(1) <= 1.05;
+        if (useExtentList) {
+          final Widget rowsSliver = _cachedUniformHeight
+              ? SliverFixedExtentList.builder(
+                  itemExtent: baseRowHeight,
+                  itemCount: rows.length,
+                  itemBuilder: (context, index) => buildLine(index),
+                )
+              : SliverVariedExtentList.builder(
+                  itemCount: rows.length,
+                  itemExtentBuilder: (index, _) {
+                    final len = rows[index].entry.word.length;
+                    if (len <= 18) return baseRowHeight;
+                    final extraLines = ((len - 1) ~/ 18);
+                    return baseRowHeight + extraLines * 20.0;
+                  },
+                  itemBuilder: (context, index) => buildLine(index),
+                );
+          return SliverCard(
+            sliver: SliverMainAxisGroup(
+              slivers: [
+                if (columns)
+                  SliverToBoxAdapter(
+                    child: SliverCardLine(
+                      first: true,
+                      last: false,
+                      divider: false,
+                      child: UserWordsHead(ticks: ticks),
+                    ),
+                  ),
+                rowsSliver,
+              ],
+            ),
+          );
+        }
         return SliverCard(
           sliver: SliverList.builder(
             itemCount: rows.length + head,
