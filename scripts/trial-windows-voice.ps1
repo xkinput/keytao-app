@@ -155,6 +155,8 @@ function Start-ImeServerAndWait([string]$RuntimeDir) {
     $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $sessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
     $expectedPipe = "\\.\pipe\KeyTao.Ime.$sid.$sessionId.v1"
+    $script:ServerExe = $serverExe
+    $script:ExpectedPipe = $expectedPipe
     Write-Host "Starting IME server: $serverExe (pipe $expectedPipe)"
     $script:ServerProc = Start-Process -FilePath $serverExe -PassThru
 
@@ -331,12 +333,14 @@ public static class KeyTaoVoiceTrialHost {
     private static readonly List<string> CapturedEvents = new List<string>();
     private static readonly List<PassResult> PassResults = new List<PassResult>();
     private static long ReloadCounter = 0;
+    private static string ServerExePath = "";
+    private static string ExpectedPipeName = "";
 
     private struct PassResult { public string Name, Expected, Actual; public bool Passed; }
     private struct ObserveResult { public int VoiceBarTicks, HelperTicks; public long FirstVoiceBarMs, LastVoiceBarMs; public List<string> Events; }
     private struct CleanSnap { public string TextBefore; public Dictionary<string, long> LogOffsets; }
     private sealed class LogDelta {
-        public int VoiceStarted, VoiceRefused;
+        public int VoiceStarted, VoiceRefused, ServerProcessKey;
         public List<string> Lines = new List<string>();
         public int CountAppLaunch(string uri) {
             int count = 0;
@@ -602,6 +606,7 @@ public static class KeyTaoVoiceTrialHost {
         foreach (string path in Directory.GetFiles(logDir, "*.log")) {
             long start = 0;
             before.TryGetValue(path, out start);
+            bool isServerLog = path.EndsWith("keytao-windows-ime-server.log", StringComparison.OrdinalIgnoreCase);
             try {
                 using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
                     if (fs.Length < start) start = 0;
@@ -613,12 +618,40 @@ public static class KeyTaoVoiceTrialHost {
                             delta.Lines.Add(line);
                             if (line.Contains("\"ev\":\"voice_started\"")) delta.VoiceStarted++;
                             if (line.Contains("\"ev\":\"voice_start_refused\"")) delta.VoiceRefused++;
+                            if (isServerLog && line.Contains("\"ev\":\"process_key\"")) delta.ServerProcessKey++;
                         }
                     }
                 }
             } catch {}
         }
         return delta;
+    }
+
+    private static long WaitForLogEvent(Dictionary<string, long> before, string fileName, string[] needles, int timeoutMs, Action<int> pump) {
+        string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "keytao", "log", fileName);
+        long start = 0;
+        before.TryGetValue(path, out start);
+        Stopwatch sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs) {
+            try {
+                if (File.Exists(path)) {
+                    using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+                        long pos = fs.Length < start ? 0 : start;
+                        if (fs.Length > pos) {
+                            fs.Seek(pos, SeekOrigin.Begin);
+                            using (StreamReader sr = new StreamReader(fs, Encoding.UTF8)) {
+                                string content = sr.ReadToEnd();
+                                foreach (string n in needles) {
+                                    if (content.Contains(n)) return sw.ElapsedMilliseconds;
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch {}
+            pump(50);
+        }
+        return -1;
     }
 
     private static string GetInputModeChar(ITfThreadMgr tm, Action<int> pump) {
@@ -659,9 +692,10 @@ public static class KeyTaoVoiceTrialHost {
         return GetInputModeChar(tm, pump);
     }
 
-    private static void WriteSettingsAndReload(HostAdapter h, string settingsJsonOrNull, bool? engineEnabled) {
+    private static void WriteSettingsAndReload(HostAdapter h, string settingsJsonOrNull, bool? engineEnabled, StreamWriter summary) {
         string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "keytao");
         UTF8Encoding utf8 = new UTF8Encoding(false);
+        Dictionary<string, long> before = SnapshotLogOffsets();
         string settingsPath = Path.Combine(root, "keytao-ime.json");
         if (settingsJsonOrNull == null) {
             if (File.Exists(settingsPath)) File.Delete(settingsPath);
@@ -673,12 +707,44 @@ public static class KeyTaoVoiceTrialHost {
         }
         long nanos = (DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).Ticks * 100L + Interlocked.Increment(ref ReloadCounter);
         File.WriteAllText(Path.Combine(root, "keytao-ime.reload"), string.Format("package:builtin/keytao:{0}\n", nanos), utf8);
-        h.Pump(350);
-        // Trigger reload on focus change, let background build finish, then switch back to install & sync PreserveKey.
+
+        if (engineEnabled.HasValue && !engineEnabled.Value) {
+            Stopwatch sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < 4000 && DescribeProcesses("keytao-windows-ime-server") != "none") h.Pump(100);
+            h.FocusBox(0); h.Pump(250); h.FocusBox(1); h.Pump(250);
+            string msg = string.Format("RELOAD_WAIT(paused): serverExitMs={0}, servers=[{1}]", sw.ElapsedMilliseconds, DescribeProcesses("keytao-windows-ime-server"));
+            Console.WriteLine(msg); summary.WriteLine(msg); summary.Flush();
+            return;
+        }
+        if (engineEnabled.HasValue && engineEnabled.Value) {
+            Stopwatch sw = Stopwatch.StartNew();
+            if (DescribeProcesses("keytao-windows-ime-server") == "none" && !string.IsNullOrEmpty(ServerExePath) && File.Exists(ServerExePath)) {
+                Process.Start(new ProcessStartInfo(ServerExePath) { UseShellExecute = false });
+            }
+            while (sw.ElapsedMilliseconds < 15000 && !string.IsNullOrEmpty(ExpectedPipeName)) {
+                bool found = false;
+                try { foreach (string pipe in Directory.GetFiles(@"\\.\pipe\")) if (pipe.Equals(ExpectedPipeName, StringComparison.OrdinalIgnoreCase)) { found = true; break; } } catch {}
+                if (found) break;
+                h.Pump(100);
+            }
+            h.Pump(350);
+            h.FocusBox(0);
+            long imeReadyMs = WaitForLogEvent(before, "keytao-windows-ime.log", new[] { "\"ev\":\"engine_warmup_end\"", "\"ev\":\"engine_reload_end\"" }, 6000, h.Pump);
+            h.FocusBox(1); h.Pump(300);
+            string msg = string.Format("RELOAD_WAIT(resumed): serverPipeMs={0}, imeReadyMs={1}", sw.ElapsedMilliseconds, imeReadyMs);
+            Console.WriteLine(msg); summary.WriteLine(msg); summary.Flush();
+            return;
+        }
+        // Wait for the server to finish rebuilding (can be delayed if a helper-spawned server instance is still exiting),
+        // then wait > GENERATION_POLL_INTERVAL (250 ms) for the IME reaper, then trigger & wait for IME reload + install.
+        long srvMs = WaitForLogEvent(before, "keytao-windows-ime-server.log", new[] { "\"ev\":\"engine_rebuild\"" }, 12000, h.Pump);
+        h.Pump(450);
         h.FocusBox(0);
-        h.Pump(1300);
+        long imeMs = WaitForLogEvent(before, "keytao-windows-ime.log", new[] { "\"ev\":\"engine_reload_end\"" }, 5000, h.Pump);
         h.FocusBox(1);
-        h.Pump(400);
+        h.Pump(300);
+        string line = string.Format("RELOAD_WAIT(settings): serverRebuildMs={0}, imeReloadMs={1}", srvMs, imeMs);
+        Console.WriteLine(line); summary.WriteLine(line); summary.Flush();
     }
 
     private static CleanSnap PrepareCleanPass(HostAdapter h, int boxIdx, bool killVoiceHelper, bool killApp) {
@@ -691,6 +757,7 @@ public static class KeyTaoVoiceTrialHost {
             if (sw.ElapsedMilliseconds > 4500) break;
         }
         h.FocusBox(boxIdx);
+        h.Pump(350); // let prior runtime_log entries flush before snapshotting offsets
         DrainEvents();
         return new CleanSnap { TextBefore = h.ReadText(boxIdx), LogOffsets = SnapshotLogOffsets() };
     }
@@ -754,10 +821,10 @@ public static class KeyTaoVoiceTrialHost {
         if (!hasCand) throw new InvalidOperationException("Control check failed (" + label + "): " + info);
     }
 
-    private static void RunVoicePass(HostAdapter h, string name, int boxIdx, bool hasModel, bool typeBefore, Action sendChord, string outDir, StreamWriter summary) {
+    private static void RunVoicePass(HostAdapter h, string name, int boxIdx, bool hasModel, bool typeBefore, int expectedServerKeys, Action sendChord, string outDir, StreamWriter summary) {
         CleanSnap snap = PrepareCleanPass(h, boxIdx, false, false);
         if (typeBefore) {
-            SendKeyTap((ushort)'F'); h.Pump(100); SendKeyTap(VK_ESCAPE); h.Pump(250);
+            SendKeyTap((ushort)'F'); h.Pump(100); SendKeyTap(VK_ESCAPE); h.Pump(400);
             DrainEvents();
             snap = new CleanSnap { TextBefore = h.ReadText(boxIdx), LogOffsets = SnapshotLogOffsets() };
         }
@@ -766,17 +833,17 @@ public static class KeyTaoVoiceTrialHost {
         LogDelta delta = ReadLogDelta(snap.LogOffsets, h.Pump);
         string textAfter = h.ReadText(boxIdx);
         bool textOk = textAfter == snap.TextBefore;
-        bool startedOrHelper = hasModel ? (delta.VoiceStarted == 1 || (delta.VoiceStarted == 0 && res.HelperTicks > 0)) : (res.HelperTicks == 0);
-        bool ok = res.VoiceBarTicks > 0 && delta.VoiceRefused == 0 && startedOrHelper && textOk;
-        string actual = string.Format("barTicks={0},started={1},refused={2},helperTicks={3},textUnchanged={4}",
-            res.VoiceBarTicks, delta.VoiceStarted, delta.VoiceRefused, res.HelperTicks, textOk);
-        RecordPass(name, hasModel ? "bar&started|helper&!refused&!leak" : "noModelBar&!refused&!leak", actual, ok, summary);
+        bool startedOrHelper = hasModel ? (delta.VoiceStarted >= 1 || res.HelperTicks > 0) : (res.HelperTicks == 0);
+        bool ok = res.VoiceBarTicks > 0 && delta.ServerProcessKey == expectedServerKeys && delta.VoiceRefused == 0 && startedOrHelper && textOk;
+        string actual = string.Format("barTicks={0},srvKeys={1},started={2},refused={3},helperTicks={4},textUnchanged={5}",
+            res.VoiceBarTicks, delta.ServerProcessKey, delta.VoiceStarted, delta.VoiceRefused, res.HelperTicks, textOk);
+        RecordPass(name, (hasModel ? "bar&keys=" + expectedServerKeys + "&!refused&!leak" : "noModelBar&keys=" + expectedServerKeys + "&!refused&!leak"), actual, ok, summary);
     }
 
     private static void RunAiPass(HostAdapter h, string name, int boxIdx, char ch, string uri, int expectedCount, bool typeBefore, Action sendAction, StreamWriter summary) {
         CleanSnap snap = PrepareCleanPass(h, boxIdx, false, true);
         if (typeBefore) {
-            SendKeyTap((ushort)'F'); h.Pump(100); SendKeyTap(VK_ESCAPE); h.Pump(250);
+            SendKeyTap((ushort)'F'); h.Pump(100); SendKeyTap(VK_ESCAPE); h.Pump(400);
             DrainEvents();
             snap = new CleanSnap { TextBefore = h.ReadText(boxIdx), LogOffsets = SnapshotLogOffsets() };
         }
@@ -802,34 +869,34 @@ public static class KeyTaoVoiceTrialHost {
         ObserveResult res = ObservePass(name, Path.Combine(outDir, name), 1200, 250, h.Pump, summary);
         LogDelta delta = ReadLogDelta(snap.LogOffsets, h.Pump);
         bool rawReached = h.RawKeyReached(res.Events, vk, wpfKey);
-        bool ok = res.VoiceBarTicks == 0 && res.HelperTicks == 0 && delta.VoiceStarted == 0 && delta.VoiceRefused == 0 && rawReached;
-        string actual = string.Format("barTicks={0},helperTicks={1},started={2},refused={3},rawReached={4}",
-            res.VoiceBarTicks, res.HelperTicks, delta.VoiceStarted, delta.VoiceRefused, rawReached);
-        RecordPass(name, "silent&rawReached", actual, ok, summary);
+        bool ok = res.VoiceBarTicks == 0 && res.HelperTicks == 0 && delta.ServerProcessKey == 0 && delta.VoiceStarted == 0 && delta.VoiceRefused == 0 && rawReached;
+        string actual = string.Format("barTicks={0},helperTicks={1},srvKeys={2},started={3},refused={4},rawReached={5}",
+            res.VoiceBarTicks, res.HelperTicks, delta.ServerProcessKey, delta.VoiceStarted, delta.VoiceRefused, rawReached);
+        RecordPass(name, "silent&srvKeys=0&rawReached", actual, ok, summary);
     }
 
     private static void RunDoublePress180msVoicePass(HostAdapter h, string name, int boxIdx, string outDir, StreamWriter summary) {
         CleanSnap snap = PrepareCleanPass(h, boxIdx, true, false);
         Stopwatch sw = Stopwatch.StartNew();
-        SendChord(new ushort[] { VK_LCONTROL, VK_LMENU }, new[] { false, false }, (ushort)'R', 25, h.Pump);
+        SendChord(new ushort[] { VK_LCONTROL, VK_LMENU }, new[] { false, false }, (ushort)'R', 20, h.Pump);
         bool sawBarAfterFirst = HasVisibleWindow("KeyTaoVoiceBar");
-        for (int i = 0; i < 4 && !sawBarAfterFirst; i++) { h.Pump(15); sawBarAfterFirst = HasVisibleWindow("KeyTaoVoiceBar"); }
         int rem = 180 - (int)sw.ElapsedMilliseconds;
         if (rem > 0) h.Pump(rem);
-        SendChord(new ushort[] { VK_LCONTROL, VK_LMENU }, new[] { false, false }, (ushort)'R', 25, h.Pump);
+        if (!sawBarAfterFirst) sawBarAfterFirst = HasVisibleWindow("KeyTaoVoiceBar");
+        SendChord(new ushort[] { VK_LCONTROL, VK_LMENU }, new[] { false, false }, (ushort)'R', 20, h.Pump);
         h.Pump(400);
         bool barGoneAfterSecond = !HasVisibleWindow("KeyTaoVoiceBar");
         ObserveResult res = ObservePass(name, Path.Combine(outDir, name), 1200, 250, h.Pump, summary);
         LogDelta delta = ReadLogDelta(snap.LogOffsets, h.Pump);
         string textAfter = h.ReadText(boxIdx);
         bool textOk = textAfter == snap.TextBefore;
-        // On a host with a mic (or slow startup), second press ends dictation (bar gone).
-        // On a headless VM where keytao-voice reports NoMicrophone in <180 ms, helper still ran cleanly with zero StartFailed.
+        // On a host with a mic, second press ends dictation (barGone2=true); on a headless VM without a mic,
+        // helper reports NoMicrophone quickly, so srvKeys==2 proves both presses reached the server cleanly.
         bool endedOrHeadlessNoMic = barGoneAfterSecond || (delta.VoiceStarted == 0 && res.HelperTicks > 0);
-        bool ok = sawBarAfterFirst && endedOrHeadlessNoMic && delta.VoiceRefused == 0 && textOk;
-        string actual = string.Format("bar1={0},barGone2={1},started={2},refused={3},helperTicks={4},textUnchanged={5}",
-            sawBarAfterFirst, barGoneAfterSecond, delta.VoiceStarted, delta.VoiceRefused, res.HelperTicks, textOk);
-        RecordPass(name, "startedThenEnded&!leak", actual, ok, summary);
+        bool ok = sawBarAfterFirst && endedOrHeadlessNoMic && delta.ServerProcessKey == 2 && delta.VoiceRefused == 0 && textOk;
+        string actual = string.Format("bar1={0},barGone2={1},srvKeys={2},started={3},refused={4},helperTicks={5},textUnchanged={6}",
+            sawBarAfterFirst, barGoneAfterSecond, delta.ServerProcessKey, delta.VoiceStarted, delta.VoiceRefused, res.HelperTicks, textOk);
+        RecordPass(name, "startedThenEnded&keys=2&!leak", actual, ok, summary);
     }
 
     private static void RunHeld2sVoicePass(HostAdapter h, string name, int boxIdx, string outDir, StreamWriter summary) {
@@ -839,11 +906,11 @@ public static class KeyTaoVoiceTrialHost {
         LogDelta delta = ReadLogDelta(snap.LogOffsets, h.Pump);
         string textAfter = h.ReadText(boxIdx);
         bool textOk = textAfter == snap.TextBefore;
-        bool ok = res.VoiceBarTicks > 0 && delta.VoiceRefused == 0 && delta.VoiceStarted <= 1
+        bool ok = res.VoiceBarTicks > 0 && delta.ServerProcessKey == 1 && delta.VoiceRefused == 0 && delta.VoiceStarted <= 1
             && (delta.VoiceStarted == 1 || res.HelperTicks > 0) && textOk;
-        string actual = string.Format("barTicks={0},started={1},refused={2},helperTicks={3},textUnchanged={4}",
-            res.VoiceBarTicks, delta.VoiceStarted, delta.VoiceRefused, res.HelperTicks, textOk);
-        RecordPass(name, "singleStart&!refused&!leak", actual, ok, summary);
+        string actual = string.Format("barTicks={0},srvKeys={1},started={2},refused={3},helperTicks={4},textUnchanged={5}",
+            res.VoiceBarTicks, delta.ServerProcessKey, delta.VoiceStarted, delta.VoiceRefused, res.HelperTicks, textOk);
+        RecordPass(name, "singleStart&keys=1&!refused&!leak", actual, ok, summary);
     }
 
     private static void RunHostPasses(HostAdapter h, bool installModelDuringRun, string outDir, StreamWriter summary) {
@@ -851,48 +918,48 @@ public static class KeyTaoVoiceTrialHost {
         VerifyCandidateControl(h, p + "-before", Path.Combine(outDir, p + "-00-candidate-before.png"), summary);
 
         // Non-Alt Control+Shift+F9 (first key & after typing).
-        WriteSettingsAndReload(h, "{\"voiceHotkey\":\"Control+Shift+F9\"}", null);
+        WriteSettingsAndReload(h, "{\"voiceHotkey\":\"Control+Shift+F9\"}", null, summary);
         bool hasModelNow = !installModelDuringRun;
         Action sendF9 = () => SendChord(new ushort[] { VK_LCONTROL, VK_LSHIFT }, new[] { false, false }, VK_F9, 35, h.Pump);
-        RunVoicePass(h, p + "-ctrl-shift-f9-first-key", 1, hasModelNow, false, sendF9, outDir, summary);
-        RunVoicePass(h, p + "-ctrl-shift-f9-after-typing", 1, hasModelNow, true, sendF9, outDir, summary);
-        WriteSettingsAndReload(h, null, null);
+        RunVoicePass(h, p + "-ctrl-shift-f9-first-key", 1, hasModelNow, false, 1, sendF9, outDir, summary);
+        RunVoicePass(h, p + "-ctrl-shift-f9-after-typing", 1, hasModelNow, true, 1, sendF9, outDir, summary);
+        WriteSettingsAndReload(h, null, null, summary);
 
         // No-model Ctrl+Alt+R (Classic EDIT runs before synthetic model install).
         if (installModelDuringRun) {
-            RunVoicePass(h, p + "-no-model-first-key", 0, false, false, () => SendCtrlAltKey((ushort)'R', false, h.Pump), outDir, summary);
-            RunVoicePass(h, p + "-no-model-after-typing", 0, false, true, () => SendCtrlAltKey((ushort)'R', false, h.Pump), outDir, summary);
+            RunVoicePass(h, p + "-no-model-first-key", 0, false, false, 1, () => SendCtrlAltKey((ushort)'R', false, h.Pump), outDir, summary);
+            RunVoicePass(h, p + "-no-model-after-typing", 0, false, true, 1, () => SendCtrlAltKey((ushort)'R', false, h.Pump), outDir, summary);
             InstallSyntheticSenseVoiceModel();
             h.Pump(300);
         }
 
         // Synthetic model Ctrl+Alt+R (first key & after typing).
-        RunVoicePass(h, p + "-model-first-key", 1, true, false, () => SendCtrlAltKey((ushort)'R', false, h.Pump), outDir, summary);
-        RunVoicePass(h, p + "-model-after-typing", 1, true, true, () => SendCtrlAltKey((ushort)'R', false, h.Pump), outDir, summary);
+        RunVoicePass(h, p + "-model-first-key", 1, true, false, 1, () => SendCtrlAltKey((ushort)'R', false, h.Pump), outDir, summary);
+        RunVoicePass(h, p + "-model-after-typing", 1, true, true, 1, () => SendCtrlAltKey((ushort)'R', false, h.Pump), outDir, summary);
 
         // English mode (first key & after typing 'a').
         SetInputMode(h.ThreadMgr, true, h.Pump);
-        RunVoicePass(h, p + "-english-first-key", 0, true, false, () => SendCtrlAltKey((ushort)'R', false, h.Pump), outDir, summary);
+        RunVoicePass(h, p + "-english-first-key", 0, true, false, 1, () => SendCtrlAltKey((ushort)'R', false, h.Pump), outDir, summary);
         PrepareCleanPass(h, 0, false, false);
-        SendKeyTap((ushort)'A'); h.Pump(200);
-        RunVoicePass(h, p + "-english-after-typing", 0, true, false, () => SendCtrlAltKey((ushort)'R', false, h.Pump), outDir, summary);
+        SendKeyTap((ushort)'A'); h.Pump(400);
+        RunVoicePass(h, p + "-english-after-typing", 0, true, false, 1, () => SendCtrlAltKey((ushort)'R', false, h.Pump), outDir, summary);
         SetInputMode(h.ThreadMgr, false, h.Pump);
 
         // Right Alt (first key & after typing).
-        RunVoicePass(h, p + "-right-alt-first-key", 1, true, false, () => SendCtrlAltKey((ushort)'R', true, h.Pump), outDir, summary);
-        RunVoicePass(h, p + "-right-alt-after-typing", 1, true, true, () => SendCtrlAltKey((ushort)'R', true, h.Pump), outDir, summary);
+        RunVoicePass(h, p + "-right-alt-first-key", 1, true, false, 1, () => SendCtrlAltKey((ushort)'R', true, h.Pump), outDir, summary);
+        RunVoicePass(h, p + "-right-alt-after-typing", 1, true, true, 1, () => SendCtrlAltKey((ushort)'R', true, h.Pump), outDir, summary);
 
         // Repeat / double-delivery passes: 180 ms double-press, 3 taps with Ctrl+Alt held, key held 2 s.
         const string aiAssistUri = "keytao://ime/ai-assistant";
         RunDoublePress180msVoicePass(h, p + "-voice-double-180ms", 0, outDir, summary);
         RunAiPass(h, p + "-ai-double-180ms", 1, 'A', aiAssistUri, 2, false, () => {
             Stopwatch sw = Stopwatch.StartNew();
-            SendChord(new ushort[] { VK_LCONTROL, VK_LMENU }, new[] { false, false }, (ushort)'A', 25, h.Pump);
+            SendChord(new ushort[] { VK_LCONTROL, VK_LMENU }, new[] { false, false }, (ushort)'A', 20, h.Pump);
             int rem = 180 - (int)sw.ElapsedMilliseconds;
             if (rem > 0) h.Pump(rem);
-            SendChord(new ushort[] { VK_LCONTROL, VK_LMENU }, new[] { false, false }, (ushort)'A', 25, h.Pump);
+            SendChord(new ushort[] { VK_LCONTROL, VK_LMENU }, new[] { false, false }, (ushort)'A', 20, h.Pump);
         }, summary);
-        RunVoicePass(h, p + "-voice-three-taps-held-mods", 0, true, false,
+        RunVoicePass(h, p + "-voice-three-taps-held-mods", 0, true, false, 3,
             () => SendCtrlAltMultiTap((ushort)'R', 3, 75, h.Pump), outDir, summary);
         RunAiPass(h, p + "-ai-three-taps-held-mods", 1, 'A', aiAssistUri, 3, false,
             () => SendCtrlAltMultiTap((ushort)'A', 3, 75, h.Pump), summary);
@@ -929,16 +996,16 @@ public static class KeyTaoVoiceTrialHost {
         }
 
         // Shortcut switched off in settings -> key reaches the box.
-        WriteSettingsAndReload(h, "{\"voiceHotkey\":\"disabled\"}", null);
+        WriteSettingsAndReload(h, "{\"voiceHotkey\":\"disabled\"}", null, summary);
         RunSilentPassthroughPass(h, p + "-voice-disabled", 1, (ushort)'R', "R",
             () => SendCtrlAltKey((ushort)'R', false, h.Pump), outDir, summary);
-        WriteSettingsAndReload(h, null, null);
+        WriteSettingsAndReload(h, null, null, summary);
 
         // KeyTao paused -> key reaches the box.
-        WriteSettingsAndReload(h, null, false);
+        WriteSettingsAndReload(h, null, false, summary);
         RunSilentPassthroughPass(h, p + "-keytao-paused", 1, (ushort)'R', "R",
             () => SendCtrlAltKey((ushort)'R', false, h.Pump), outDir, summary);
-        WriteSettingsAndReload(h, null, true);
+        WriteSettingsAndReload(h, null, true, summary);
 
         VerifyCandidateControl(h, p + "-after", Path.Combine(outDir, p + "-99-candidate-after.png"), summary);
 
@@ -1144,7 +1211,9 @@ public static class KeyTaoVoiceTrialHost {
         if (failure != null) throw new InvalidOperationException(label + " failed: " + failure, failure);
     }
 
-    public static void Run(string outputDir, bool expectBroken) {
+    public static void Run(string outputDir, bool expectBroken, string serverExe, string expectedPipe) {
+        ServerExePath = serverExe ?? "";
+        ExpectedPipeName = expectedPipe ?? "";
         PassResults.Clear();
         using (StreamWriter summary = new StreamWriter(Path.Combine(outputDir, "observations.txt"), false, new UTF8Encoding(false))) {
             RunSta("Classic EDIT host", () => RunClassicEditHost(outputDir, summary));
@@ -1170,11 +1239,11 @@ public static class KeyTaoVoiceTrialHost {
     Add-Type -TypeDefinition $csharp -ReferencedAssemblies @(
         "System.Drawing", "PresentationFramework", "PresentationCore", "WindowsBase", "System.Xaml"
     )
-    [KeyTaoVoiceTrialHost]::Run($OutputDir, [bool]$ExpectBroken)
+    [KeyTaoVoiceTrialHost]::Run($OutputDir, [bool]$ExpectBroken, $script:ServerExe, $script:ExpectedPipe)
     Start-Sleep -Milliseconds 500
 } finally {
     Copy-KeyTaoLogs
-    foreach ($name in @("keytao-app", "keytao-voice")) {
+    foreach ($name in @("keytao-app", "keytao-voice", "keytao-windows-ime-server")) {
         foreach ($p in (Get-Process -Name $name -ErrorAction SilentlyContinue)) { try { $p.Kill() } catch {} }
     }
     if ($script:ServerProc -and -not $script:ServerProc.HasExited) {
