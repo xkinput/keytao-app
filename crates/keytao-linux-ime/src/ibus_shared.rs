@@ -27,6 +27,86 @@ use std::sync::{
 };
 use zbus::zvariant;
 
+/// Shared async synchronization for the per-backend [`MenuVoiceGate`] used by
+/// the IBus shim and GNOME IBus engine.
+#[derive(Default)]
+pub struct MenuVoiceSync {
+    gate: Mutex<crate::voice_wiring::MenuVoiceGate>,
+    notify: tokio::sync::Notify,
+}
+
+impl MenuVoiceSync {
+    fn gate(&self) -> std::sync::MutexGuard<'_, crate::voice_wiring::MenuVoiceGate> {
+        self.gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn on_focus_in(&self) {
+        if self.gate().on_focus_in(std::time::Instant::now()) {
+            self.notify.notify_one();
+        }
+    }
+
+    pub fn on_focus_out(&self) {
+        self.gate().on_focus_out();
+    }
+
+    pub fn notify_if_waiting(&self) {
+        if self.gate().has_waiting_click(std::time::Instant::now()) {
+            self.notify.notify_one();
+        }
+    }
+
+    pub fn decision(&self, policy_composing: bool) -> crate::voice_wiring::MenuClaimDecision {
+        self.gate()
+            .decision(std::time::Instant::now(), policy_composing)
+    }
+
+    pub fn finish_claim_attempt(&self) {
+        self.gate().finish_claim_attempt();
+    }
+
+    /// Watch this backend's `inotify` `AsyncFd` and invoke `step` whenever a
+    /// click may be waiting. `step` returns `ControlFlow::Break(())` to stop
+    /// (e.g. engine destroyed), or `Continue(Some(delay))` to sleep until focus
+    /// settles, or `Continue(None)` to sleep idle with zero timers.
+    pub async fn run_watcher<F, Fut>(&self, mut step: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = std::ops::ControlFlow<(), Option<std::time::Duration>>>,
+    {
+        let (mut watcher, initial_click) = crate::reload_bus::AsyncVoiceWatcher::new();
+        if initial_click {
+            self.gate().on_click_notified(std::time::Instant::now());
+        }
+        loop {
+            if self.gate().has_waiting_click(std::time::Instant::now()) {
+                match step().await {
+                    std::ops::ControlFlow::Break(()) => break,
+                    std::ops::ControlFlow::Continue(Some(delay)) => {
+                        tokio::select! {
+                            _ = tokio::time::sleep(delay) => {}
+                            _ = self.notify.notified() => {}
+                            _ = watcher.next_click() => {
+                                self.gate().on_click_notified(std::time::Instant::now());
+                            }
+                        }
+                        continue;
+                    }
+                    std::ops::ControlFlow::Continue(None) => {}
+                }
+            }
+            tokio::select! {
+                _ = self.notify.notified() => {}
+                _ = watcher.next_click() => {
+                    self.gate().on_click_notified(std::time::Instant::now());
+                }
+            }
+        }
+    }
+}
+
 /// Thread-safe snapshot of the active IBus cursor rectangle.
 #[derive(Default)]
 pub struct CursorLocation {
@@ -158,7 +238,6 @@ pub struct IbusDeploymentHint {
     publication: tokio::sync::Mutex<()>,
     reload_task: OnceLock<tokio::task::AbortHandle>,
     prediction_task: OnceLock<tokio::task::AbortHandle>,
-    voice_toggle_task: OnceLock<tokio::task::AbortHandle>,
 }
 
 #[derive(Clone)]
@@ -192,7 +271,6 @@ impl IbusDeploymentHint {
             publication: tokio::sync::Mutex::new(()),
             reload_task: OnceLock::new(),
             prediction_task: OnceLock::new(),
-            voice_toggle_task: OnceLock::new(),
         })
     }
 
@@ -232,27 +310,6 @@ impl IbusDeploymentHint {
                         break;
                     };
                     on_prediction(context).await;
-                }
-            })
-            .abort_handle()
-        });
-    }
-
-    pub fn watch_voice_toggle<F, R>(self: &Arc<Self>, mut on_voice_toggle: F)
-    where
-        F: FnMut(zbus::object_server::SignalContext<'static>) -> R + Send + 'static,
-        R: std::future::Future<Output = ()> + Send + 'static,
-    {
-        let mut voice_toggle = crate::reload_bus::subscribe_voice_toggle_async();
-        let this = Arc::downgrade(self);
-        self.voice_toggle_task.get_or_init(|| {
-            tokio::spawn(async move {
-                while voice_toggle.changed().await.is_ok() {
-                    let Some(context) = this.upgrade().and_then(|this| this.context.clone())
-                    else {
-                        break;
-                    };
-                    on_voice_toggle(context).await;
                 }
             })
             .abort_handle()
@@ -505,9 +562,6 @@ impl Drop for IbusDeploymentHint {
             task.abort();
         }
         if let Some(task) = self.prediction_task.get() {
-            task.abort();
-        }
-        if let Some(task) = self.voice_toggle_task.get() {
             task.abort();
         }
     }

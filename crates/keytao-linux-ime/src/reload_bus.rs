@@ -1,5 +1,6 @@
-//! Fan-out when the input engine reloads, changes enabled state, receives a
-//! cloud prediction, or receives a tray-menu voice toggle click.
+//! Fan-out when the input engine reloads, changes enabled state, or receives a
+//! cloud prediction, plus the single `inotify` + request-file channel for
+//! tray-menu voice toggle clicks across every backend and process.
 //!
 //! `ImeRuntimeSession` rebuilds its engine lazily, so a backend that is idle
 //! when the App finishes a deployment keeps showing whatever the old
@@ -7,19 +8,22 @@
 //! again and a candidate list from the previous build.  Every backend
 //! subscribes to this bus and tears that UI down as soon as a reload lands.
 //!
-//! Signals use `eventfd` (and `tokio::sync::watch` for async D-Bus backends)
-//! plus an `inotify` fd for cross-process KWin tray clicks so idle backends
+//! Reload/prediction signals use `eventfd` (and `tokio::sync::watch` for async
+//! D-Bus backends). Tray-menu voice clicks write only the atomic request file
+//! in `$XDG_RUNTIME_DIR/keytao-voice/request`, and every backend watches its
+//! own `inotify` descriptor (`AsyncFd` for async backends) so idle backends
 //! sleep at 0 % CPU without timers.
 
 use crate::voice_wiring::{
-    claim_voice_menu_request_in, ensure_private_voice_dir, monotonic_millis,
-    publish_voice_menu_request_in, VOICE_MENU_REQUEST_FILE, VOICE_MENU_REQUEST_TTL,
+    boottime_millis, claim_voice_menu_request_in, classify_poll_revents, ensure_private_voice_dir,
+    parse_inotify_voice_events, publish_voice_menu_request_in, InotifyVoiceEvents, PollFdStatus,
+    VOICE_MENU_REQUEST_FILE,
 };
 use std::{
-    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Mutex, MutexGuard, OnceLock,
     },
 };
@@ -29,16 +33,7 @@ static SUBSCRIBERS: Mutex<Vec<RawFd>> = Mutex::new(Vec::new());
 static ASYNC_SUBSCRIBERS: OnceLock<watch::Sender<()>> = OnceLock::new();
 static PREDICTION_SUBSCRIBERS: Mutex<Vec<RawFd>> = Mutex::new(Vec::new());
 static PREDICTION_ASYNC_SUBSCRIBERS: OnceLock<watch::Sender<()>> = OnceLock::new();
-static VOICE_TOGGLE_SUBSCRIBERS: Mutex<Vec<RawFd>> = Mutex::new(Vec::new());
-static VOICE_TOGGLE_ASYNC_SUBSCRIBERS: OnceLock<watch::Sender<()>> = OnceLock::new();
 static ENGINE_ENABLED: AtomicBool = AtomicBool::new(true);
-
-/// Non-zero when a tray click (in-process or cross-process via inotify) may be
-/// waiting to be claimed. Keeps idle focus transitions at zero syscalls.
-static VOICE_HINT_GEN: AtomicU64 = AtomicU64::new(0);
-static NEXT_VOICE_HINT_GEN: AtomicU64 = AtomicU64::new(1);
-/// In-process fallback when `XDG_RUNTIME_DIR` is unavailable or unwritable.
-static FALLBACK_VOICE_DEADLINE_MS: Mutex<Option<u64>> = Mutex::new(None);
 
 #[cfg(test)]
 static TEST_RUNTIME_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -53,10 +48,6 @@ pub(crate) struct TestVoiceMenuGuard {
 #[cfg(test)]
 impl Drop for TestVoiceMenuGuard {
     fn drop(&mut self) {
-        VOICE_HINT_GEN.store(0, Ordering::Release);
-        *FALLBACK_VOICE_DEADLINE_MS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         *TEST_RUNTIME_DIR
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -68,10 +59,6 @@ pub(crate) fn install_test_voice_menu_runtime_dir(dir: PathBuf) -> TestVoiceMenu
     let lock = TEST_VOICE_MENU_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    VOICE_HINT_GEN.store(0, Ordering::Release);
-    *FALLBACK_VOICE_DEADLINE_MS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     *TEST_RUNTIME_DIR
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dir);
@@ -111,12 +98,6 @@ pub fn subscribe_prediction_async() -> watch::Receiver<()> {
         .subscribe()
 }
 
-pub fn subscribe_voice_toggle_async() -> watch::Receiver<()> {
-    VOICE_TOGGLE_ASYNC_SUBSCRIBERS
-        .get_or_init(|| watch::channel(()).0)
-        .subscribe()
-}
-
 fn subscribers() -> MutexGuard<'static, Vec<RawFd>> {
     SUBSCRIBERS
         .lock()
@@ -129,21 +110,14 @@ fn prediction_subscribers() -> MutexGuard<'static, Vec<RawFd>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn voice_toggle_subscribers() -> MutexGuard<'static, Vec<RawFd>> {
-    VOICE_TOGGLE_SUBSCRIBERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 #[derive(Clone, Copy)]
 enum SignalKind {
     Reload,
     Prediction,
-    VoiceToggle,
 }
 
-/// A pollable handle that becomes readable once librime has been reloaded,
-/// a background cloud prediction arrives, or the tray voice entry is clicked.
+/// A pollable handle that becomes readable once librime has been reloaded or a
+/// background cloud prediction arrives.
 pub struct ReloadSignal {
     fd: OwnedFd,
     kind: SignalKind,
@@ -180,9 +154,6 @@ impl Drop for ReloadSignal {
             SignalKind::Prediction => {
                 prediction_subscribers().retain(|&registered| registered != fd);
             }
-            SignalKind::VoiceToggle => {
-                voice_toggle_subscribers().retain(|&registered| registered != fd);
-            }
         }
     }
 }
@@ -199,7 +170,6 @@ fn subscribe_to(kind: SignalKind) -> Option<ReloadSignal> {
     match kind {
         SignalKind::Reload => subscribers().push(fd),
         SignalKind::Prediction => prediction_subscribers().push(fd),
-        SignalKind::VoiceToggle => voice_toggle_subscribers().push(fd),
     }
     // SAFETY: `eventfd` just handed us an owned descriptor.
     Some(ReloadSignal {
@@ -217,11 +187,6 @@ pub fn subscribe() -> Option<ReloadSignal> {
 /// Register for async cloud prediction notifications.
 pub fn subscribe_prediction() -> Option<ReloadSignal> {
     subscribe_to(SignalKind::Prediction)
-}
-
-/// Register for tray-menu voice toggle notifications.
-pub fn subscribe_voice_toggle() -> Option<ReloadSignal> {
-    subscribe_to(SignalKind::VoiceToggle)
 }
 
 fn wake_fds(fds: &[RawFd]) {
@@ -259,88 +224,50 @@ pub fn notify_prediction() {
     wake_fds(&prediction_subscribers());
 }
 
-fn bump_voice_hint() {
-    let gen = NEXT_VOICE_HINT_GEN.fetch_add(1, Ordering::Relaxed).max(1);
-    VOICE_HINT_GEN.store(gen, Ordering::Release);
-}
-
-fn notify_voice_toggle() {
-    if let Some(sender) = VOICE_TOGGLE_ASYNC_SUBSCRIBERS.get() {
-        sender.send_replace(());
-    }
-    wake_fds(&voice_toggle_subscribers());
-}
-
-/// Record a tray-menu voice toggle request (valid for 3 s, claimable by
-/// exactly one backend across all threads and KWin's sibling process) and wake
-/// sleeping backends immediately.
+/// Publish a tray-menu voice toggle request file (`$XDG_RUNTIME_DIR/keytao-voice/request`).
+/// When the file cannot be written, logs one warning and does nothing else.
 pub fn request_voice_toggle() {
-    let now_ms = monotonic_millis();
-    let published_to_file = effective_runtime_dir().is_some_and(|dir| {
-        match publish_voice_menu_request_in(&dir, now_ms) {
-            Ok(_) => true,
-            Err(error) => {
-                tracing::warn!(%error, "voice menu request: failed to publish runtime token");
-                false
-            }
-        }
-    });
-    if !published_to_file {
-        let deadline = now_ms.saturating_add(VOICE_MENU_REQUEST_TTL.as_millis() as u64);
-        *FALLBACK_VOICE_DEADLINE_MS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(deadline);
-    }
-    bump_voice_hint();
-    notify_voice_toggle();
-}
-
-/// Note that an external process (the tray daemon) published a voice toggle
-/// request into `XDG_RUNTIME_DIR/keytao-voice`.
-pub fn note_cross_process_voice_toggle() {
-    bump_voice_hint();
-}
-
-/// Atomically claim a pending tray-menu voice toggle request if one is active
-/// and within its 3-second window. Returns `true` for at most one backend
-/// across all threads and processes.
-pub fn claim_voice_toggle_request() -> bool {
-    let seen = VOICE_HINT_GEN.load(Ordering::Acquire);
-    if seen == 0 {
-        return false;
-    }
-    let now_ms = monotonic_millis();
-    let claimed = if let Some(deadline) = FALLBACK_VOICE_DEADLINE_MS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
-    {
-        now_ms <= deadline
-    } else if let Some(dir) = effective_runtime_dir() {
-        claim_voice_menu_request_in(&dir, now_ms)
-    } else {
-        false
+    let Some(dir) = effective_runtime_dir() else {
+        tracing::warn!("voice menu request: XDG_RUNTIME_DIR is unavailable");
+        return;
     };
-    let _ = VOICE_HINT_GEN.compare_exchange(seen, 0, Ordering::AcqRel, Ordering::Acquire);
-    claimed
+    if let Err(error) = publish_voice_menu_request_in(&dir, boottime_millis()) {
+        tracing::warn!(%error, "voice menu request: failed to publish runtime token");
+    }
+}
+
+/// Atomically claim the pending tray-menu voice toggle request if one exists
+/// and its `CLOCK_BOOTTIME` click timestamp is valid. Returns `Some(clicked_at_ms)`
+/// for at most one backend across all threads and processes.
+pub fn claim_voice_toggle_request() -> Option<u64> {
+    let dir = effective_runtime_dir()?;
+    claim_voice_menu_request_in(&dir, boottime_millis())
 }
 
 /// Pollable `inotify` descriptor watching `XDG_RUNTIME_DIR/keytao-voice` for
-/// cross-process tray clicks (used by KWin's separate `WAYLAND_SOCKET` process).
-pub struct CrossProcessVoiceSignal {
+/// tray-menu voice clicks across every backend and process.
+pub struct VoiceSignal {
     fd: OwnedFd,
 }
 
-impl CrossProcessVoiceSignal {
-    pub fn as_raw_fd(&self) -> RawFd {
+impl AsRawFd for VoiceSignal {
+    fn as_raw_fd(&self) -> RawFd {
         self.fd.as_raw_fd()
     }
+}
 
-    /// Drain queued `inotify` events; returns `true` when at least one request
-    /// arrived since the last call.
-    pub fn take(&self) -> bool {
+impl AsFd for VoiceSignal {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
+impl VoiceSignal {
+    /// Drain queued `inotify` events: only `IN_MOVED_TO` counts as a click;
+    /// `IN_IGNORED` signals that the watched directory was removed.
+    pub fn take(&self) -> InotifyVoiceEvents {
         let mut buf = [0u8; 4096];
-        let mut saw_event = false;
+        let mut out = InotifyVoiceEvents::default();
         loop {
             let read = unsafe {
                 libc::read(
@@ -350,7 +277,9 @@ impl CrossProcessVoiceSignal {
                 )
             };
             if read > 0 {
-                saw_event = true;
+                let ev = parse_inotify_voice_events(&buf[..read as usize]);
+                out.clicked |= ev.clicked;
+                out.ignored |= ev.ignored;
                 continue;
             }
             if read < 0 {
@@ -361,19 +290,16 @@ impl CrossProcessVoiceSignal {
             }
             break;
         }
-        if saw_event {
-            note_cross_process_voice_toggle();
-        }
-        saw_event
+        out
     }
 }
 
-pub fn subscribe_voice_toggle_cross_process() -> Option<CrossProcessVoiceSignal> {
+fn subscribe_voice_signal() -> Option<(VoiceSignal, bool)> {
     let dir = effective_runtime_dir()?;
-    subscribe_voice_toggle_cross_process_in(&dir)
+    subscribe_voice_signal_in(&dir)
 }
 
-fn subscribe_voice_toggle_cross_process_in(base_dir: &Path) -> Option<CrossProcessVoiceSignal> {
+fn subscribe_voice_signal_in(base_dir: &Path) -> Option<(VoiceSignal, bool)> {
     use std::os::unix::ffi::OsStrExt;
 
     let watch_dir = match ensure_private_voice_dir(base_dir) {
@@ -393,9 +319,8 @@ fn subscribe_voice_toggle_cross_process_in(base_dir: &Path) -> Option<CrossProce
         return None;
     }
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    // Only watch IN_MOVED_TO: publish renames into `keytao-voice/request`,
-    // whereas claim renames out of the directory (IN_MOVED_FROM), avoiding
-    // spurious wakeups when a sibling claims the request.
+    // Watch IN_MOVED_TO only: publish renames into `keytao-voice/request`,
+    // whereas claim renames out (IN_MOVED_FROM), avoiding spurious wakeups.
     if unsafe { libc::inotify_add_watch(fd.as_raw_fd(), c_path.as_ptr(), libc::IN_MOVED_TO) } < 0 {
         tracing::warn!(
             "voice menu watch: inotify_add_watch failed: {}",
@@ -403,20 +328,141 @@ fn subscribe_voice_toggle_cross_process_in(base_dir: &Path) -> Option<CrossProce
         );
         return None;
     }
-    if watch_dir.join(VOICE_MENU_REQUEST_FILE).exists() {
-        note_cross_process_voice_toggle();
+    let existing = watch_dir.join(VOICE_MENU_REQUEST_FILE).exists();
+    Some((VoiceSignal { fd }, existing))
+}
+
+fn rearm_voice_signal_once(rearmed: &mut bool) -> Option<VoiceSignal> {
+    if std::mem::replace(rearmed, true) {
+        tracing::warn!("voice menu watch: inotify watch ignored again, disabling");
+        return None;
     }
-    Some(CrossProcessVoiceSignal { fd })
+    subscribe_voice_signal().map(|(sig, _)| sig)
+}
+
+/// Sync `poll()` watcher for tray-menu voice clicks (wlroots, KDE, X11).
+pub struct VoiceSignalWatcher {
+    signal: Option<VoiceSignal>,
+    rearmed: bool,
+}
+
+impl VoiceSignalWatcher {
+    /// Subscribe to voice clicks. Returns `(watcher, request_already_present)`.
+    pub fn new() -> (Self, bool) {
+        let (signal, existing) = subscribe_voice_signal()
+            .map_or((None, false), |(sig, existing)| (Some(sig), existing));
+        (Self { signal, rearmed: false }, existing)
+    }
+
+    pub fn fd(&self) -> Option<RawFd> {
+        self.signal.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    /// Handle `pollfd.revents`: read only when `POLLIN` is set; on
+    /// `POLLERR | POLLHUP | POLLNVAL` log once and drop the descriptor; on
+    /// `IN_IGNORED` drop and subscribe again once.
+    pub fn handle_revents(&mut self, revents: libc::c_short) -> bool {
+        match classify_poll_revents(revents) {
+            PollFdStatus::Idle => false,
+            PollFdStatus::Error => {
+                tracing::warn!(revents, "voice menu watch: descriptor error, disabling");
+                self.signal = None;
+                false
+            }
+            PollFdStatus::Readable => {
+                let Some(sig) = &self.signal else {
+                    return false;
+                };
+                let ev = sig.take();
+                if ev.ignored {
+                    self.signal = None;
+                    self.signal = rearm_voice_signal_once(&mut self.rearmed);
+                }
+                ev.clicked
+            }
+        }
+    }
+}
+
+/// Async `tokio::io::unix::AsyncFd` watcher for tray-menu voice clicks
+/// (IBus shim and GNOME IBus engine, including standalone `--ibus-engine`).
+pub struct AsyncVoiceWatcher {
+    fd: Option<tokio::io::unix::AsyncFd<VoiceSignal>>,
+    rearmed: bool,
+}
+
+impl AsyncVoiceWatcher {
+    fn wrap(sig: VoiceSignal) -> Option<tokio::io::unix::AsyncFd<VoiceSignal>> {
+        // SAFETY: `VoiceSignal` owns its `OwnedFd` exclusively and keeps it valid
+        // until the `AsyncFd<VoiceSignal>` itself is dropped.
+        unsafe {
+            tokio::io::unix::AsyncFd::register_with_interest(sig, tokio::io::Interest::READABLE)
+        }
+        .map_err(|error| tracing::warn!(%error, "voice menu watch: AsyncFd init failed"))
+        .ok()
+    }
+
+    pub fn new() -> (Self, bool) {
+        let (signal, existing) = subscribe_voice_signal()
+            .map_or((None, false), |(sig, existing)| (Some(sig), existing));
+        (
+            Self {
+                fd: signal.and_then(Self::wrap),
+                rearmed: false,
+            },
+            existing,
+        )
+    }
+
+    /// Wait for the next `IN_MOVED_TO` click event. If the descriptor is absent
+    /// or encounters an error, drops it and sleeps forever at 0 % CPU.
+    pub async fn next_click(&mut self) {
+        loop {
+            let Some(async_fd) = &self.fd else {
+                std::future::pending::<()>().await;
+                unreachable!();
+            };
+            let Ok(mut guard) = async_fd.readable().await else {
+                tracing::warn!("voice menu async watch: descriptor error, disabling");
+                self.fd = None;
+                continue;
+            };
+            let ready = guard.ready();
+            if ready.is_error() || ready.is_read_closed() {
+                tracing::warn!(?ready, "voice menu async watch: descriptor error, disabling");
+                drop(guard);
+                self.fd = None;
+                continue;
+            }
+            let ev = guard.get_inner().take();
+            guard.clear_ready();
+            drop(guard);
+            if ev.ignored {
+                self.fd = None;
+                self.fd = rearm_voice_signal_once(&mut self.rearmed).and_then(Self::wrap);
+            }
+            if ev.clicked {
+                return;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         claim_voice_toggle_request, install_test_voice_menu_runtime_dir, notify,
-        request_voice_toggle, subscribe, subscribe_async, subscribe_voice_toggle,
-        subscribe_voice_toggle_async, subscribe_voice_toggle_cross_process,
+        request_voice_toggle, subscribe, subscribe_async, AsyncVoiceWatcher, VoiceSignalWatcher,
     };
+    use crate::voice_wiring::{INOTIFY_IGNORED, INOTIFY_MOVED_TO, VOICE_MENU_REQUEST_DIR};
     use std::time::Duration;
+
+    #[test]
+    fn inotify_abi_constants_match_linux_libc() {
+        assert_eq!(std::mem::size_of::<libc::inotify_event>(), 16);
+        assert_eq!(INOTIFY_MOVED_TO, libc::IN_MOVED_TO);
+        assert_eq!(INOTIFY_IGNORED, libc::IN_IGNORED);
+    }
 
     #[tokio::test]
     async fn reload_wakes_polling_and_dbus_frontends() {
@@ -436,7 +482,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn voice_toggle_request_wakes_in_process_and_cross_process_and_claims_once() {
+    async fn single_inotify_channel_wakes_sync_and_async_backends_and_claims_once() {
         let dir = std::env::temp_dir().join(format!(
             "keytao-reload-bus-voice-test-{}",
             std::process::id()
@@ -445,29 +491,37 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let _guard = install_test_voice_menu_runtime_dir(dir.clone());
 
-        let polling = subscribe_voice_toggle().expect("voice eventfd");
-        let mut dbus = subscribe_voice_toggle_async();
-        let cross = subscribe_voice_toggle_cross_process().expect("voice inotify");
-        assert!(!polling.take());
-        assert!(!dbus.has_changed().unwrap());
-        assert!(!cross.take());
-        assert!(!claim_voice_toggle_request());
+        let (mut sync_watcher, existing_sync) = VoiceSignalWatcher::new();
+        let (mut async_watcher, existing_async) = AsyncVoiceWatcher::new();
+        assert!(!existing_sync);
+        assert!(!existing_async);
+        assert!(sync_watcher.fd().is_some());
+        assert!(claim_voice_toggle_request().is_none());
 
         request_voice_toggle();
-        assert!(polling.take());
-        assert!(!polling.take());
-        tokio::time::timeout(Duration::from_secs(1), dbus.changed())
+        assert!(sync_watcher.handle_revents(libc::POLLIN));
+        assert!(!sync_watcher.handle_revents(0));
+        tokio::time::timeout(Duration::from_secs(1), async_watcher.next_click())
             .await
-            .expect("voice toggle notification")
-            .expect("open voice toggle bus");
-        assert!(cross.take(), "cross-process inotify must wake on publish");
-        assert!(!cross.take());
+            .expect("async inotify watcher must wake on publish");
 
         // Exactly one backend claims the click.
-        assert!(claim_voice_toggle_request());
-        assert!(!claim_voice_toggle_request());
+        assert!(claim_voice_toggle_request().is_some());
+        assert!(claim_voice_toggle_request().is_none());
         // Claiming moves the file out (IN_MOVED_FROM), never re-waking IN_MOVED_TO.
-        assert!(!cross.take());
+        assert!(!sync_watcher.handle_revents(libc::POLLIN));
+
+        // S3: removing the watched dir sends IN_IGNORED -> re-arms once and receives next click.
+        std::fs::remove_dir(dir.join(VOICE_MENU_REQUEST_DIR)).unwrap();
+        assert!(!sync_watcher.handle_revents(libc::POLLIN));
+        assert!(sync_watcher.fd().is_some(), "watcher must re-arm once on IN_IGNORED");
+        request_voice_toggle();
+        assert!(sync_watcher.handle_revents(libc::POLLIN));
+        assert!(claim_voice_toggle_request().is_some());
+
+        // L6: POLLERR / POLLNVAL drops the descriptor cleanly.
+        assert!(!sync_watcher.handle_revents(libc::POLLERR));
+        assert!(sync_watcher.fd().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
