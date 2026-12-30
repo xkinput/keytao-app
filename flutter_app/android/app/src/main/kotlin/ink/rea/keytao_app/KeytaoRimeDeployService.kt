@@ -79,6 +79,7 @@ class KeytaoRimeDeployService : Service() {
             startBatch()
         } else {
             stopDeploymentForeground()
+            // Do not kill this process on exit: Process.killProcess races AMS service creation and caused hangs, and Android reclaims the stopped empty process first.
             stopSelfResult(lastStartId)
         }
     }
