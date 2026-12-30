@@ -1538,14 +1538,26 @@ async fn deploy_isolated_desktop_once(
             }
         }
     }
-    #[cfg(not(target_os = "windows"))]
-    if let Some(result) = try_fast_skip_all_targets(core, root, shared_dir, mode, &targets).await? {
+    let can_fast_skip_public = {
+        #[cfg(target_os = "windows")]
+        {
+            !mode.publishes_all()
+                || crate::windows_public_schemas::all_public_packages_up_to_date(root, &targets)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            true
+        }
+    };
+    if can_fast_skip_public
+        && let Some(result) = try_fast_skip_all_targets(core, root, shared_dir, mode, &targets).await?
+    {
         drop(plan_lock);
         return Ok(result);
     }
-    #[cfg(not(target_os = "windows"))]
-    if let Some(result) =
-        try_fast_deploy_user_words_only(core, root, shared_dir, mode, &targets).await?
+    if can_fast_skip_public
+        && let Some(result) =
+            try_fast_deploy_user_words_only(core, root, shared_dir, mode, &targets).await?
     {
         drop(staged_inputs);
         drop(plan_lock);
