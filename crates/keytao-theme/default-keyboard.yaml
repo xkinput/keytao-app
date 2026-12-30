@@ -173,7 +173,7 @@ symbolRows:
     ]
   - &symbolFooter [
       { label: "123", weight: 1.15, action: { type: "keyboardMode", value: "numbers" }, longPress: { type: "nextInputMethod" } },
-      { label: "ABC", weight: 1.15, action: { type: "keyboardMode", value: "letters" } },
+      { label: "键盘", weight: 1.15, action: { type: "keyboardMode", value: "letters" } },
       { label: "空格", weight: 4.6, action: { type: "space" } },
       { label: "⌫", weight: 1.15, action: { type: "backspace" } },
       { label: "↵", weight: 1.15, action: { type: "enter" }, alternates: [ { label: "↵", action: { type: "enter" } }, { label: "悬浮", action: { type: "floating" } } ] }
@@ -1267,7 +1267,7 @@ layers:
       ]
     - &emojiFooter [
         { label: "符号", weight: 1.15, action: { type: "keyboardMode", value: "symbols:last" } },
-        { label: "ABC", weight: 1.15, action: { type: "keyboardMode", value: "letters" } },
+        { label: "键盘", weight: 1.15, action: { type: "keyboardMode", value: "letters" } },
         { label: "空格", weight: 4.6, action: { type: "space" } },
         { label: "⌫", weight: 1.15, action: { type: "backspace" } },
         { label: "↵", weight: 1.15, action: { type: "enter" }, alternates: [ { label: "↵", action: { type: "enter" } }, { label: "悬浮", action: { type: "floating" } } ] }
@@ -3070,7 +3070,7 @@ layers:
       ]
     - *emojiFooter
   # repeatCommit is handled by both platform controllers and replays the last
-  # direct commit without inserting this key's label as literal text.
+  # commit (word, character or paste) without inserting this key's label as literal text.
   editor:
     # The arrow keys form a cross around 选择 in an even 5×5 grid.
     # The reference labels ☑ ✁ ❐ ▣ ⏍ ⎵ come from its bundled iconfont.ttf,

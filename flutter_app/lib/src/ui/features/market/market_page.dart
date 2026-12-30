@@ -278,6 +278,7 @@ class _MarketPageState extends State<MarketPage> {
         gap: AppSpace.s16,
         banner: notices,
         actions: _headerActions(touch: touch),
+        wrapActions: true,
       );
     }
     final windowWidth = MediaQuery.sizeOf(context).width;
@@ -403,6 +404,7 @@ class _MarketPageState extends State<MarketPage> {
                 ? state.refresh
                 : null,
             actions: _headerActions(touch: touch),
+            wrapActions: true,
             sliver: gridSliver,
             children: topChildren,
           ),

@@ -163,8 +163,6 @@ class _KeyboardsState extends State<_Keyboards> {
       for (final board in c.recommendedKeyboards) keyboardBaseId(board.id),
     };
     final boards = c.keyboards;
-    final active = boards.where((board) => board.current).firstOrNull;
-    final activeVariant = active == null ? null : activeVariantOf(active);
     final theme = keyboardPreviewTheme(context, c);
     final schemeName = keyboardSchemeName(c);
     return PageSection(
@@ -185,14 +183,14 @@ class _KeyboardsState extends State<_Keyboards> {
             enabled: false,
             child: AppCard(children: [Skeleton(label: '正在加载键盘方案…')]),
           )
-        else ...[
+        else
           _CardRow(
             key: const ValueKey('keyboard-profile-grid'),
             current: boards.indexWhere((board) => board.current),
             children: [
               for (final board in boards)
                 (width) {
-                  final shown = activeVariantOf(board);
+                  final shown = c.shownKeyboardVariant(board);
                   return _PictureCard(
                     key: ValueKey('keyboard-card-${board.id}'),
                     width: width,
@@ -204,7 +202,7 @@ class _KeyboardsState extends State<_Keyboards> {
                         ? null
                         : board.current
                         ? () {}
-                        : () => _apply(board),
+                        : () => _apply(board, variant: shown),
                     onEdit: free
                         ? () => openKeyboardEditor(
                             context,
@@ -212,6 +210,13 @@ class _KeyboardsState extends State<_Keyboards> {
                             id: shown?.id ?? board.id,
                           )
                         : null,
+                    variantPill: KeyboardVariantPill.forKeyboard(
+                      controller: c,
+                      keyboard: board,
+                      current: shown,
+                      enabled: free,
+                      onApply: (next) => _apply(board, variant: next),
+                    ),
                     picture: ExcludeSemantics(
                       child: Container(
                         decoration: BoxDecoration(
@@ -237,28 +242,6 @@ class _KeyboardsState extends State<_Keyboards> {
                 },
             ],
           ),
-          if (active != null && active.variants.isNotEmpty)
-            Align(
-              alignment: AlignmentDirectional.centerStart,
-              child: Segmented<String>(
-                key: ValueKey('keyboard-section-variants-${active.id}'),
-                label: '${active.name}变体',
-                full: WidthClass.of(context) == WidthClass.compact,
-                options: {
-                  for (final variant in active.variants)
-                    variant.id: variant.name,
-                },
-                value: activeVariant?.id,
-                onChanged: !free
-                    ? null
-                    : (nextId) {
-                        if (nextId == activeVariant?.id) return;
-                        final next = variantOf(active, nextId);
-                        if (next != null) _apply(active, variant: next);
-                      },
-              ),
-            ),
-        ],
       ],
     );
   }
@@ -359,12 +342,14 @@ class _PictureCard extends StatelessWidget {
     required this.onPress,
     required this.onEdit,
     required this.picture,
+    this.variantPill,
   });
   final double width;
   final String name;
   final bool recommended, current, busy;
   final VoidCallback? onPress, onEdit;
   final Widget picture;
+  final Widget? variantPill;
 
   static double _nameHeight(BuildContext context) {
     final density = AppDensity.of(context);
@@ -460,6 +445,16 @@ class _PictureCard extends StatelessWidget {
               bottom:
                   _nameHeight(context) + AppSpace.s8 + AppDecoration.borderWidth,
               child: IgnorePointer(child: _Mark(busy: busy)),
+            ),
+          if (variantPill case final pill?)
+            PositionedDirectional(
+              start: 0,
+              bottom: _nameHeight(context) + AppDecoration.borderWidth,
+              end: 36,
+              child: Align(
+                alignment: AlignmentDirectional.bottomStart,
+                child: pill,
+              ),
             ),
           Positioned(
             right: touch ? 1 : 5,

@@ -28,7 +28,7 @@ import 'market_share_support.dart'
     show classifyMarketError, decodePreviewTheme, marketCatalogRevision;
 
 /// Loading status of a single market item's rendered preview.
-enum MarketPreviewStatus { idle, loading, ready, broken, needsUpdate }
+enum MarketPreviewStatus { idle, loading, ready, broken, offline, needsUpdate }
 
 @immutable
 class MarketPreviewEntry {
@@ -44,6 +44,8 @@ class MarketPreviewEntry {
   const MarketPreviewEntry.loading()
     : this(status: MarketPreviewStatus.loading);
   const MarketPreviewEntry.broken() : this(status: MarketPreviewStatus.broken);
+  const MarketPreviewEntry.offline()
+    : this(status: MarketPreviewStatus.offline);
   const MarketPreviewEntry.needsUpdate()
     : this(status: MarketPreviewStatus.needsUpdate);
 
@@ -758,10 +760,11 @@ class MarketState extends ChangeNotifier {
     if (_brokenPreviews.contains(key)) {
       return _notifierFor(key, const MarketPreviewEntry.broken());
     }
-    final notifier = _notifierFor(key, const MarketPreviewEntry.idle());
-    if (!_offline) {
-      _enqueuePreview(item);
+    if (_offline) {
+      return _notifierFor(key, const MarketPreviewEntry.offline());
     }
+    final notifier = _notifierFor(key, const MarketPreviewEntry.idle());
+    _enqueuePreview(item);
     return notifier;
   }
 
@@ -886,7 +889,7 @@ class MarketState extends ChangeNotifier {
           failure.code == MarketErrorCodeDto.needsAppUpdate) {
         _setPreview(key, const MarketPreviewEntry.needsUpdate());
       } else if (_isOfflineError(failure)) {
-        _setPreview(key, const MarketPreviewEntry.idle());
+        _setPreview(key, const MarketPreviewEntry.offline());
       } else {
         _brokenPreviews.add(key);
         _setPreview(key, const MarketPreviewEntry.broken());

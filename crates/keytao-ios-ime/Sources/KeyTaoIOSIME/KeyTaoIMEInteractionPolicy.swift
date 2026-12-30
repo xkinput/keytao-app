@@ -172,6 +172,38 @@ func keyTaoToolbarActionOrder(_ configuredOrder: [String], available: [String], 
     }
 }
 
+let keyTaoClipboardPreviewMaxScalars = 120
+
+/// Builds a single-line bounded preview (up to `maxScalars` Unicode scalar values,
+/// collapsing runs of whitespace into single spaces, trimmed) without scanning past
+/// the cap on large clipboard entries.
+func keyTaoBuildClipboardPreview(
+    _ text: String,
+    maxScalars: Int = keyTaoClipboardPreviewMaxScalars
+) -> String {
+    guard !text.isEmpty, maxScalars > 0 else { return "" }
+    var out = ""
+    out.reserveCapacity(min(text.utf8.count, maxScalars * 3))
+    var count = 0
+    var pendingSpace = false
+    for scalar in text.unicodeScalars {
+        if scalar.properties.isWhitespace {
+            if count > 0 { pendingSpace = true }
+            continue
+        }
+        if pendingSpace {
+            if count >= maxScalars { break }
+            out.append(" ")
+            count += 1
+            pendingSpace = false
+        }
+        if count >= maxScalars { break }
+        out.unicodeScalars.append(scalar)
+        count += 1
+    }
+    return out
+}
+
 struct KeyTaoClipboardRecord: Codable, Equatable {
     let key: String
     var text: String? = nil
@@ -182,6 +214,49 @@ struct KeyTaoClipboardRecord: Codable, Equatable {
     var height: Int = 0
     var timestamp: TimeInterval
     var pinned: Bool = false
+    var preview: String = ""
+
+    enum CodingKeys: String, CodingKey {
+        case key, text, mime, name, size, width, height, timestamp, pinned
+    }
+
+    init(
+        key: String,
+        text: String? = nil,
+        mime: String? = nil,
+        name: String? = nil,
+        size: Int = 0,
+        width: Int = 0,
+        height: Int = 0,
+        timestamp: TimeInterval,
+        pinned: Bool = false,
+        preview: String? = nil
+    ) {
+        self.key = key
+        self.text = text
+        self.mime = mime
+        self.name = name
+        self.size = size
+        self.width = width
+        self.height = height
+        self.timestamp = timestamp
+        self.pinned = pinned
+        self.preview = preview ?? text.map { keyTaoBuildClipboardPreview($0) } ?? ""
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        key = try c.decode(String.self, forKey: .key)
+        text = try c.decodeIfPresent(String.self, forKey: .text)
+        mime = try c.decodeIfPresent(String.self, forKey: .mime)
+        name = try c.decodeIfPresent(String.self, forKey: .name)
+        size = try c.decodeIfPresent(Int.self, forKey: .size) ?? 0
+        width = try c.decodeIfPresent(Int.self, forKey: .width) ?? 0
+        height = try c.decodeIfPresent(Int.self, forKey: .height) ?? 0
+        timestamp = try c.decode(TimeInterval.self, forKey: .timestamp)
+        pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+        preview = text.map { keyTaoBuildClipboardPreview($0) } ?? ""
+    }
 }
 
 struct KeyTaoClipboardAccessPolicy {
@@ -198,7 +273,7 @@ struct KeyTaoClipboardAccessPolicy {
 struct KeyTaoClipboardHistory {
     static let maxTextBytes = 64 * 1024
     static let maxHistoryBytes = 1024 * 1024
-    private static let maxMediaCount = 8
+    static let maxMediaCount = 8
     private(set) var records: [KeyTaoClipboardRecord]
     private(set) var limit: Int
 
@@ -216,12 +291,43 @@ struct KeyTaoClipboardHistory {
         self.init(records: try Self.readRecords(contentsOf: file), limit: limit)
     }
 
+    struct LoadResult: Equatable {
+        let records: [KeyTaoClipboardRecord]
+        let recoveredFromBrokenFile: Bool
+    }
+
     static func readRecords(contentsOf file: URL) throws -> [KeyTaoClipboardRecord] {
         let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize
         guard let size, size <= Self.maxHistoryBytes else { return [] }
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
         return try decodeRecords(handle.read(upToCount: Self.maxHistoryBytes + 1) ?? Data())
+    }
+
+    /// Reads `history.json`, or if broken/corrupted moves it aside to
+    /// `history.json.broken` (keeping at most one backup copy) and starts fresh.
+    static func loadOrRecoverRecords(
+        contentsOf file: URL,
+        fileManager: FileManager = .default
+    ) -> LoadResult {
+        guard fileManager.fileExists(atPath: file.path) else {
+            return LoadResult(records: [], recoveredFromBrokenFile: false)
+        }
+        do {
+            return LoadResult(records: try readRecords(contentsOf: file), recoveredFromBrokenFile: false)
+        } catch {
+            let brokenURL = file.deletingLastPathComponent()
+                .appendingPathComponent(file.lastPathComponent + ".broken")
+            if fileManager.fileExists(atPath: brokenURL.path) {
+                try? fileManager.removeItem(at: brokenURL)
+            }
+            do {
+                try fileManager.moveItem(at: file, to: brokenURL)
+            } catch {
+                try? fileManager.removeItem(at: file)
+            }
+            return LoadResult(records: [], recoveredFromBrokenFile: true)
+        }
     }
 
     private static func decodeRecords(_ data: Data) throws -> [KeyTaoClipboardRecord] {
@@ -2112,6 +2218,18 @@ struct KeyTaoSwipeKey<Command> {
     var hint: String?
 }
 
+private func keyTaoSwipeHintIsSingleScalar(_ hint: String) -> Bool {
+    guard !hint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+    var count = 0
+    for scalar in hint.unicodeScalars {
+        if scalar.value != 0xFE0E && scalar.value != 0xFE0F {
+            count += 1
+            if count > 1 { return false }
+        }
+    }
+    return count == 1
+}
+
 /// Up: swipeUp → [en]asciiLongPress → longPress → 1-char hint → tap.
 /// Down: swipeDown → tap when flick keys are off → the same fallback as up.
 /// Left/right: their own command only; nil means the swipe does nothing.
@@ -2121,6 +2239,7 @@ func keyTaoSwipeCommand<Command>(
     english: Bool,
     flickKeysEnabled: Bool,
     tap: Command,
+    isBackspace: Bool = false,
     input: (String) -> Command
 ) -> Command? {
     switch direction {
@@ -2132,13 +2251,14 @@ func keyTaoSwipeCommand<Command>(
         return key.swipeRight
     case .up:
         if let command = key.swipeUp { return command }
+        if isBackspace { return tap }
     case .down:
         if let command = key.swipeDown { return command }
-        if !flickKeysEnabled { return tap }
+        if isBackspace || !flickKeysEnabled { return tap }
     }
     if english, let command = key.asciiLongPress { return command }
     if let command = key.longPress { return command }
-    if let hint = key.hint, hint.count == 1 { return input(hint) }
+    if !isBackspace, let hint = key.hint, keyTaoSwipeHintIsSingleScalar(hint) { return input(hint) }
     return tap
 }
 
@@ -2831,7 +2951,7 @@ public enum KeyTaoColorMath {
         minRatio: Double = 3.0
     ) -> KeyTaoRgba {
         let opaqueBg = background.withAlpha(255)
-        for candidate in candidates {
+        for candidate in candidates where candidate.alpha > 0 {
             let opaque = candidate.withAlpha(255)
             if contrastRatio(opaque, opaqueBg) >= minRatio {
                 return opaque
@@ -2951,6 +3071,219 @@ public enum KeyTaoPanelTypography {
     }
 }
 
+struct KeyTaoClipboardSuggestionItem: Equatable {
+    let id: String
+    let key: String
+    let text: String
+    let preview: String
+    let copiedAt: TimeInterval
+
+    init(key: String, text: String, copiedAt: TimeInterval, preview: String? = nil) {
+        self.key = key
+        self.text = text
+        self.preview = preview ?? keyTaoBuildClipboardPreview(text)
+        self.copiedAt = copiedAt
+        self.id = "\(KeyTaoClipboardSuggestionTracker.fingerprint(key))@\(Int((copiedAt * 1000).rounded()))"
+    }
+}
+
+struct KeyTaoClipboardChipSurface: Equatable {
+    let fill: KeyTaoRgba
+    let borderColor: KeyTaoRgba
+    let borderWidth: CGFloat
+    let cornerRadius: CGFloat
+    let foreground: KeyTaoRgba
+    let compositedFill: KeyTaoRgba
+}
+
+/// Resolves a guaranteed-visible surface for clipboard suggestion chips.
+/// When the theme's toolbar button surface is transparent, falls back to the
+/// theme's key surface (with its border), then space-key surface (`blank`),
+/// and finally a readable translucent scrim.
+func keyTaoResolveClipboardChipSurface(
+    toolbarButtonBg: KeyTaoRgba,
+    toolbarButtonBorder: KeyTaoRgba,
+    toolbarButtonBorderWidth: CGFloat,
+    toolbarPressedBg: KeyTaoRgba,
+    toolbarActiveBorder: KeyTaoRgba,
+    toolbarCornerRadius: CGFloat,
+    toolbarForeground: KeyTaoRgba,
+    toolbarSelectedForeground: KeyTaoRgba,
+    keyBg: KeyTaoRgba,
+    keyPressedBg: KeyTaoRgba,
+    keyBorder: KeyTaoRgba,
+    keyBorderWidth: CGFloat,
+    keyCornerRadius: CGFloat,
+    keyForeground: KeyTaoRgba,
+    spaceKeyBg: KeyTaoRgba,
+    spaceKeyPressedBg: KeyTaoRgba,
+    spaceKeyBorder: KeyTaoRgba,
+    spaceKeyBorderWidth: CGFloat,
+    barBackground: KeyTaoRgba,
+    pressed: Bool
+) -> KeyTaoClipboardChipSurface {
+    let idleBg: KeyTaoRgba
+    let activeBg: KeyTaoRgba
+    let border: KeyTaoRgba
+    let borderWidth: CGFloat
+    let cornerRadius: CGFloat
+    if toolbarButtonBg.alpha > 0 {
+        idleBg = toolbarButtonBg
+        activeBg = toolbarPressedBg.alpha > 0
+            ? KeyTaoColorMath.deepened(toolbarPressedBg, factor: 0.14)
+            : KeyTaoColorMath.deepened(toolbarButtonBg, factor: 0.14)
+        border = (pressed && toolbarActiveBorder.alpha > 0) ? toolbarActiveBorder : toolbarButtonBorder
+        borderWidth = toolbarButtonBorderWidth
+        cornerRadius = toolbarCornerRadius
+    } else if keyBg.alpha > 0 {
+        idleBg = keyBg
+        if keyPressedBg.alpha > 0 {
+            activeBg = KeyTaoColorMath.deepened(keyPressedBg, factor: 0.08)
+        } else if toolbarPressedBg.alpha > 0 {
+            activeBg = KeyTaoColorMath.deepened(toolbarPressedBg, factor: 0.14)
+        } else {
+            activeBg = KeyTaoColorMath.deepened(keyBg, factor: 0.12)
+        }
+        border = keyBorder
+        borderWidth = keyBorderWidth
+        cornerRadius = toolbarCornerRadius > 0 ? toolbarCornerRadius : keyCornerRadius
+    } else if spaceKeyBg.alpha > 0 {
+        idleBg = spaceKeyBg
+        if spaceKeyPressedBg.alpha > 0 {
+            activeBg = KeyTaoColorMath.deepened(spaceKeyPressedBg, factor: 0.08)
+        } else if toolbarPressedBg.alpha > 0 {
+            activeBg = KeyTaoColorMath.deepened(toolbarPressedBg, factor: 0.14)
+        } else {
+            activeBg = KeyTaoColorMath.deepened(spaceKeyBg, factor: 0.12)
+        }
+        border = spaceKeyBorder
+        borderWidth = spaceKeyBorderWidth
+        cornerRadius = toolbarCornerRadius > 0 ? toolbarCornerRadius : keyCornerRadius
+    } else {
+        idleBg = toolbarPressedBg.alpha > 0 ? toolbarPressedBg : toolbarForeground.withAlpha(28)
+        activeBg = KeyTaoColorMath.deepened(idleBg, factor: 0.14)
+        border = toolbarForeground.withAlpha(36)
+        borderWidth = 1
+        cornerRadius = toolbarCornerRadius > 0 ? toolbarCornerRadius : keyCornerRadius
+    }
+    let fill = pressed ? activeBg : idleBg
+    let composited = KeyTaoColorMath.compositeOver(fill, background: barBackground)
+    let fg = KeyTaoColorMath.readableForeground(
+        preferred: toolbarForeground,
+        over: composited,
+        fallbacks: [keyForeground, toolbarSelectedForeground],
+        minRatio: 4.5
+    )
+    return KeyTaoClipboardChipSurface(
+        fill: fill,
+        borderColor: border,
+        borderWidth: borderWidth,
+        cornerRadius: cornerRadius,
+        foreground: fg,
+        compositedFill: composited
+    )
+}
+
+func keyTaoClipRectToViewport(
+    _ rect: CGRect,
+    viewport: CGRect,
+    minVisible: CGFloat = 1
+) -> CGRect? {
+    let clipped = rect.intersection(viewport)
+    guard !clipped.isNull, clipped.width > minVisible, clipped.height > minVisible else {
+        return nil
+    }
+    return clipped
+}
+
+func keyTaoNextClipboardSuggestionScrollOffset(
+    current: CGFloat,
+    maxScroll: CGFloat,
+    viewportWidth: CGFloat,
+    minStep: CGFloat = 44,
+    forward: Bool
+) -> CGFloat {
+    guard maxScroll > 0 else { return 0 }
+    let step = max(minStep, viewportWidth - 24)
+    let delta = forward ? step : -step
+    return max(0, min(maxScroll, current + delta))
+}
+
+func keyTaoFormatClipboardRelativeTime(
+    timestamp: TimeInterval,
+    now: TimeInterval,
+    calendar: Calendar = .current
+) -> String {
+    guard timestamp > 0 else { return "" }
+    let diff = now - timestamp
+    guard diff >= -5 else { return "" }
+    if diff < 60 { return "刚刚" }
+    if diff < 3600 { return "\(Int(diff / 60)) 分钟前" }
+    let nowDate = Date(timeIntervalSince1970: now)
+    let tsDate = Date(timeIntervalSince1970: timestamp)
+    if calendar.isDate(tsDate, inSameDayAs: nowDate) {
+        return "\(max(1, Int(diff / 3600))) 小时前"
+    }
+    if let yesterday = calendar.date(byAdding: .day, value: -1, to: nowDate),
+       calendar.isDate(tsDate, inSameDayAs: yesterday) {
+        return "昨天"
+    }
+    let nowYear = calendar.component(.year, from: nowDate)
+    let tsComponents = calendar.dateComponents([.year, .month, .day], from: tsDate)
+    let month = tsComponents.month ?? 1
+    let day = tsComponents.day ?? 1
+    if tsComponents.year == nowYear {
+        return "\(month)月\(day)日"
+    }
+    return "\(tsComponents.year ?? nowYear)/\(month)/\(day)"
+}
+
+/// Ensures a tap on the clipboard suggestion strip never activates a chip that
+/// just slid under the finger due to expiry, live insertion, or removal.
+struct KeyTaoClipboardSuggestionTouchGuard: Equatable {
+    let shiftLockoutSec: TimeInterval
+    private(set) var pressedChipID: String?
+    private(set) var pressedChipMinX: CGFloat = 0
+    private(set) var lastShiftTime: TimeInterval = -1000
+
+    init(shiftLockoutSec: TimeInterval = 0.24) {
+        self.shiftLockoutSec = shiftLockoutSec
+    }
+
+    mutating func recordShift(now: TimeInterval) {
+        lastShiftTime = now
+        pressedChipID = nil
+    }
+
+    mutating func invalidatePress() {
+        pressedChipID = nil
+    }
+
+    /// Handles touch cancellation. Invalidates any active press and returns
+    /// `true` when a deferred expiry prune must execute immediately.
+    mutating func onTouchCancelled(prunePending: Bool) -> Bool {
+        invalidatePress()
+        return prunePending
+    }
+
+    mutating func beginPress(chipID: String, chipMinX: CGFloat, now: TimeInterval) -> Bool {
+        let elapsed = now - lastShiftTime
+        if elapsed >= 0 && elapsed < shiftLockoutSec {
+            pressedChipID = nil
+            return false
+        }
+        pressedChipID = chipID
+        pressedChipMinX = chipMinX
+        return true
+    }
+
+    mutating func canActivate(chipID: String, currentChipMinX: CGFloat, tolerance: CGFloat = 2) -> Bool {
+        let ok = pressedChipID == chipID && abs(currentChipMinX - pressedChipMinX) <= tolerance
+        pressedChipID = nil
+        return ok
+    }
+}
+
 /// Tracks clipboard suggestion observation and single-offer/dismissal state so
 /// iOS keyboard reloads never resurrect expired or dismissed paste prompts.
 struct KeyTaoClipboardSuggestionTracker: Equatable {
@@ -2962,6 +3295,7 @@ struct KeyTaoClipboardSuggestionTracker: Equatable {
     private(set) var observed: Stamp?
     private(set) var observedAt: TimeInterval = 0
     private(set) var offered: Stamp?
+    private(set) var consumedIDs: [String] = []
 
     static func fingerprint(_ text: String) -> String {
         var hash: UInt64 = 14695981039346656037
@@ -3005,6 +3339,49 @@ struct KeyTaoClipboardSuggestionTracker: Equatable {
         return (text, copiedAt)
     }
 
+    func eligibleOffers(
+        from records: [KeyTaoClipboardRecord],
+        now: TimeInterval,
+        timeoutSec: Int,
+        enabled: Bool,
+        maxCount: Int = 5
+    ) -> [KeyTaoClipboardSuggestionItem] {
+        guard enabled, maxCount > 0 else { return [] }
+        let window = TimeInterval(max(5, min(120, timeoutSec)))
+        let consumedSet = Set(consumedIDs)
+        let eligible = records.compactMap { record -> KeyTaoClipboardSuggestionItem? in
+            guard let text = record.text,
+                  !record.preview.isEmpty,
+                  record.timestamp > 0 else { return nil }
+            let elapsed = now - record.timestamp
+            guard elapsed >= 0, elapsed < window else { return nil }
+            let item = KeyTaoClipboardSuggestionItem(
+                key: record.key,
+                text: text,
+                copiedAt: record.timestamp,
+                preview: record.preview
+            )
+            guard !consumedSet.contains(item.id) else { return nil }
+            return item
+        }
+        return Array(eligible.sorted { $0.copiedAt > $1.copiedAt }.prefix(maxCount))
+    }
+
+    mutating func markConsumed(_ items: [KeyTaoClipboardSuggestionItem]) {
+        for item in items {
+            if !consumedIDs.contains(item.id) {
+                consumedIDs.append(item.id)
+            }
+        }
+        if consumedIDs.count > 64 {
+            consumedIDs.removeFirst(consumedIDs.count - 64)
+        }
+        if let observed,
+           items.contains(where: { Self.fingerprint($0.text) == observed.fingerprint }) {
+            offered = observed
+        }
+    }
+
     mutating func markDismissedCurrent() {
         if let observed {
             offered = observed
@@ -3028,6 +3405,9 @@ struct KeyTaoClipboardSuggestionTracker: Equatable {
                 fingerprint: fp
             )
         }
+        if let storedConsumed = defaults.stringArray(forKey: "clipboardSuggestionConsumedIDs") {
+            consumedIDs = Array(storedConsumed.suffix(64))
+        }
     }
 
     func save(to defaults: UserDefaults?) {
@@ -3041,6 +3421,302 @@ struct KeyTaoClipboardSuggestionTracker: Equatable {
             defaults.set(offered.changeCount, forKey: "clipboardSuggestionOfferedChangeCount")
             defaults.set(offered.fingerprint, forKey: "clipboardSuggestionOfferedFp")
         }
+        defaults.set(Array(consumedIDs.suffix(64)), forKey: "clipboardSuggestionConsumedIDs")
+    }
+}
+
+/// Gates pasteboard content reads behind `UIPasteboard.general.changeCount`
+/// (persisted in App Group `UserDefaults`) and tracks bounded deleted-content
+/// fingerprints so periodic polling, extension reloads, and controller
+/// recreations never re-read an unchanged pasteboard or resurrect deleted items.
+struct KeyTaoClipboardChangeMonitor: Equatable {
+    static let maxDeletedFingerprints = 64
+    private static let observedKey = "clipboardMonitorLastObservedChangeCount"
+    private static let suppressedKey = "clipboardMonitorSuppressedChangeCount"
+    private static let deletedKey = "clipboardMonitorDeletedFingerprints"
+
+    private(set) var lastObservedChangeCount: Int?
+    private(set) var suppressedChangeCount: Int?
+    private(set) var deletedFingerprints: [String] = []
+
+    static func textFingerprint(_ text: String) -> String {
+        "t:\(KeyTaoClipboardSuggestionTracker.fingerprint(text))"
+    }
+
+    static func mediaFingerprint(digest: String) -> String {
+        "m:\(digest)"
+    }
+
+    static func mediaDigest(fromKey key: String) -> String? {
+        guard key.hasPrefix("media:") else { return nil }
+        let rest = key.dropFirst("media:".count)
+        let digest = rest.prefix(while: { $0 != "." })
+        guard !digest.isEmpty else { return nil }
+        return String(digest)
+    }
+
+    func shouldPoll(
+        visible: Bool,
+        hasFullAccess: Bool,
+        configLoaded: Bool,
+        access: KeyTaoClipboardAccessPolicy
+    ) -> Bool {
+        visible && hasFullAccess && configLoaded && access.canRecord
+    }
+
+    mutating func beginReadIfChanged(
+        changeCount: Int,
+        visible: Bool,
+        hasFullAccess: Bool,
+        configLoaded: Bool,
+        access: KeyTaoClipboardAccessPolicy
+    ) -> Bool {
+        guard shouldPoll(
+            visible: visible,
+            hasFullAccess: hasFullAccess,
+            configLoaded: configLoaded,
+            access: access
+        ) else {
+            return false
+        }
+        if suppressedChangeCount == changeCount {
+            lastObservedChangeCount = changeCount
+            return false
+        }
+        if lastObservedChangeCount == changeCount {
+            return false
+        }
+        // A higher count is a new copy, also of text that was deleted before. The
+        // count starts again after a reboot, then the deleted marks still apply.
+        if let last = lastObservedChangeCount, changeCount > last {
+            deletedFingerprints.removeAll()
+        }
+        suppressedChangeCount = nil
+        lastObservedChangeCount = changeCount
+        return true
+    }
+
+    mutating func suppress(changeCount: Int) {
+        suppressedChangeCount = changeCount
+        lastObservedChangeCount = changeCount
+    }
+
+    mutating func markObserved(changeCount: Int) {
+        lastObservedChangeCount = changeCount
+    }
+
+    mutating func rewindIfMatching(changeCount: Int) {
+        if lastObservedChangeCount == changeCount && suppressedChangeCount != changeCount {
+            lastObservedChangeCount = nil
+        }
+    }
+
+    @discardableResult
+    mutating func markDeleted(fingerprint: String) -> Bool {
+        guard !fingerprint.isEmpty else { return false }
+        let existed = deletedFingerprints.contains(fingerprint)
+        deletedFingerprints.removeAll { $0 == fingerprint }
+        deletedFingerprints.append(fingerprint)
+        if deletedFingerprints.count > Self.maxDeletedFingerprints {
+            deletedFingerprints.removeFirst(deletedFingerprints.count - Self.maxDeletedFingerprints)
+        }
+        return !existed
+    }
+
+    @discardableResult
+    mutating func markDeleted(fingerprints: [String]) -> Bool {
+        var changed = false
+        for fp in fingerprints where markDeleted(fingerprint: fp) {
+            changed = true
+        }
+        return changed
+    }
+
+    func isDeleted(fingerprint: String) -> Bool {
+        deletedFingerprints.contains(fingerprint)
+    }
+
+    @discardableResult
+    mutating func clearDeletedFingerprints() -> Bool {
+        guard !deletedFingerprints.isEmpty else { return false }
+        deletedFingerprints.removeAll()
+        return true
+    }
+
+    mutating func load(from defaults: UserDefaults?) {
+        guard let defaults else { return }
+        if defaults.object(forKey: Self.observedKey) != nil {
+            lastObservedChangeCount = defaults.integer(forKey: Self.observedKey)
+        }
+        if defaults.object(forKey: Self.suppressedKey) != nil {
+            suppressedChangeCount = defaults.integer(forKey: Self.suppressedKey)
+        }
+        if let stored = defaults.stringArray(forKey: Self.deletedKey) {
+            deletedFingerprints = Array(stored.filter { !$0.isEmpty }.suffix(Self.maxDeletedFingerprints))
+        }
+    }
+
+    func save(to defaults: UserDefaults?) {
+        guard let defaults else { return }
+        if let lastObservedChangeCount {
+            defaults.set(lastObservedChangeCount, forKey: Self.observedKey)
+        } else {
+            defaults.removeObject(forKey: Self.observedKey)
+        }
+        if let suppressedChangeCount {
+            defaults.set(suppressedChangeCount, forKey: Self.suppressedKey)
+        } else {
+            defaults.removeObject(forKey: Self.suppressedKey)
+        }
+        defaults.set(Array(deletedFingerprints.suffix(Self.maxDeletedFingerprints)), forKey: Self.deletedKey)
+    }
+}
+
+enum KeyTaoPasteboardTextReadResult: Equatable {
+    case text(String)
+    case empty
+    case denied
+}
+
+struct KeyTaoPlannedPasteboardTexts: Equatable {
+    struct Entry: Equatable {
+        let index: Int
+        let text: String
+    }
+    let entries: [Entry]
+    let mediaItems: [KeyTaoClipboardPasteboardPlan.PlannedItem]
+    let denied: Bool
+}
+
+/// Reads planned text items in order, aborting immediately on the first paste
+/// denial so iOS never shows repeated paste prompts for remaining items.
+func keyTaoReadPlannedPasteboardItems(
+    plan: KeyTaoClipboardPasteboardPlan,
+    maxTextBytes: Int = KeyTaoClipboardHistory.maxTextBytes,
+    canContinue: () -> Bool = { true },
+    readText: (_ typeIdentifier: String, _ index: Int) -> KeyTaoPasteboardTextReadResult
+) -> KeyTaoPlannedPasteboardTexts? {
+    var entries: [KeyTaoPlannedPasteboardTexts.Entry] = []
+    var mediaItems: [KeyTaoClipboardPasteboardPlan.PlannedItem] = []
+    for planned in plan.items {
+        guard canContinue() else { return nil }
+        switch planned.kind {
+        case .text(let typeIdentifier):
+            switch readText(typeIdentifier, planned.index) {
+            case .text(let text):
+                if text.utf8.count <= maxTextBytes {
+                    entries.append(.init(index: planned.index, text: text))
+                }
+            case .empty:
+                break
+            case .denied:
+                return KeyTaoPlannedPasteboardTexts(entries: entries, mediaItems: [], denied: true)
+            }
+        case .media:
+            mediaItems.append(planned)
+        }
+    }
+    return KeyTaoPlannedPasteboardTexts(entries: entries, mediaItems: mediaItems, denied: false)
+}
+
+/// Plans per-item pasteboard extraction from UTI metadata alone (without loading
+/// any payload bytes) so multi-item copies can record all texts and pictures
+/// within limits while holding at most one picture in memory at a time.
+struct KeyTaoClipboardPasteboardPlan: Equatable {
+    enum ItemKind: Equatable {
+        case text(typeIdentifier: String)
+        case media(typeIdentifier: String, mime: String, fileExtension: String)
+    }
+
+    struct PlannedItem: Equatable {
+        let index: Int
+        let kind: ItemKind
+    }
+
+    let items: [PlannedItem]
+
+    static let maxItemsPerPaste = 50
+
+    /// Compressed image UTIs come before uncompressed TIFF/BMP so we stay well
+    /// inside the iOS keyboard extension's ~60 MB memory ceiling.
+    static let preferredImageTypes: [(uti: String, mime: String, ext: String)] = [
+        ("public.heic", "image/heic", "heic"),
+        ("public.jpeg", "image/jpeg", "jpg"),
+        ("public.png", "image/png", "png"),
+        ("org.webmproject.webp", "image/webp", "webp"),
+        ("com.compuserve.gif", "image/gif", "gif"),
+        ("public.tiff", "image/tiff", "tiff"),
+        ("com.microsoft.bmp", "image/bmp", "bmp"),
+    ]
+
+    static let preferredTextTypes: [String] = [
+        "public.utf8-plain-text",
+        "public.utf16-external-plain-text",
+        "public.utf16-plain-text",
+        "public.plain-text",
+        "public.text",
+    ]
+
+    static func build(
+        itemTypes: [[String]],
+        historyLimit: Int,
+        mediaLimit: Int = KeyTaoClipboardHistory.maxMediaCount,
+        fallbackMedia: ((String) -> (mime: String, ext: String)?)? = nil
+    ) -> KeyTaoClipboardPasteboardPlan {
+        let maxTotal = min(max(1, historyLimit), maxItemsPerPaste)
+        let maxMedia = max(0, min(mediaLimit, maxTotal))
+        var planned: [PlannedItem] = []
+        var mediaCount = 0
+
+        for (index, rawTypes) in itemTypes.prefix(maxTotal).enumerated() {
+            let typeSet = Set(rawTypes)
+            if let image = preferredImageTypes.first(where: { typeSet.contains($0.uti) }) {
+                if mediaCount < maxMedia {
+                    planned.append(PlannedItem(
+                        index: index,
+                        kind: .media(typeIdentifier: image.uti, mime: image.mime, fileExtension: image.ext)
+                    ))
+                    mediaCount += 1
+                }
+                continue
+            }
+            if let fallbackMedia,
+               let customImage = rawTypes.compactMap({ uti -> (String, String, String)? in
+                   guard let info = fallbackMedia(uti), info.mime.hasPrefix("image/") else { return nil }
+                   return (uti, info.mime, info.ext)
+               }).first {
+                if mediaCount < maxMedia {
+                    planned.append(PlannedItem(
+                        index: index,
+                        kind: .media(typeIdentifier: customImage.0, mime: customImage.1, fileExtension: customImage.2)
+                    ))
+                    mediaCount += 1
+                }
+                continue
+            }
+            if let textUTI = preferredTextTypes.first(where: { typeSet.contains($0) }) {
+                planned.append(PlannedItem(index: index, kind: .text(typeIdentifier: textUTI)))
+                continue
+            }
+            if let fallbackMedia,
+               let dataItem = rawTypes.compactMap({ uti -> (String, String, String)? in
+                   guard let info = fallbackMedia(uti) else { return nil }
+                   return (uti, info.mime, info.ext)
+               }).first {
+                if mediaCount < maxMedia {
+                    planned.append(PlannedItem(
+                        index: index,
+                        kind: .media(typeIdentifier: dataItem.0, mime: dataItem.1, fileExtension: dataItem.2)
+                    ))
+                    mediaCount += 1
+                }
+            }
+        }
+        return KeyTaoClipboardPasteboardPlan(items: planned)
+    }
+
+    static func itemTimestamp(baseTimestamp: TimeInterval, index: Int) -> TimeInterval {
+        baseTimestamp - Double(index) * 0.0001
     }
 }
 

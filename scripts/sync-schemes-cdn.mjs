@@ -126,6 +126,40 @@ export const RERANKER_PINS = {
   },
 }
 
+// Newest safetensors release of chinese-ime-lm that was looked at. `rerank-v2-safetensors` needs
+// `gelu_tanh` and `self_normalized` in the engine; without them the scores are silently wrong.
+export const RERANKER_REVIEWED_RELEASE = "rerank-v2-safetensors"
+
+/**
+ * Finds newer reranker files. They are only reported: released Apps accept just the pinned
+ * digests, and a new model can need a new engine.
+ */
+export async function findNewRerankers(fetchImpl, ghHeaders = {}) {
+  const found = []
+  const releases = await fetchJson(
+    fetchImpl,
+    "https://api.github.com/repos/metasequoiaime/chinese-ime-lm/releases?per_page=30",
+    ghHeaders
+  )
+  const newest = (Array.isArray(releases) ? releases : []).find(release =>
+    (release.assets || []).some(asset => String(asset.name).endsWith(".safetensors"))
+  )
+  if (newest && newest.tag_name !== RERANKER_REVIEWED_RELEASE) {
+    found.push(`chinese-ime-lm published ${newest.tag_name}`)
+  }
+  const files = await fetchJson(
+    fetchImpl,
+    "https://huggingface.co/api/models/msime/pinyin-ime-reranker-25M/tree/main"
+  )
+  const oid = (Array.isArray(files) ? files : []).find(
+    file => file.path === "sentence-model.safetensors"
+  )?.lfs?.oid
+  if (oid && oid !== RERANKER_PINS["metasequoia-25m"].expectedSha256) {
+    found.push(`msime/pinyin-ime-reranker-25M has a new model ${oid.slice(0, 12)}`)
+  }
+  return found
+}
+
 export function wanxiangAssetName(variant) {
   const pro = !["base", "pure", "lite"].includes(variant)
   return `rime-wanxiang-${variant}${pro ? "-fuzhu" : ""}.zip`
@@ -1312,6 +1346,16 @@ export async function syncSchemesCdn({
           nextManifest.models[id] = entry
           registerMirror(pin.downloadUrl, entry)
         })
+      }
+
+      try {
+        for (const message of await findNewRerankers(fetchImpl, ghHeaders)) {
+          logger.warn?.(
+            `[sync-schemes-cdn] ${message}; review the engine before changing RERANKER_PINS`
+          )
+        }
+      } catch {
+        // Discovery failure alone changes nothing.
       }
     }
 

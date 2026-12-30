@@ -9,6 +9,8 @@ import 'package:material_ui/material_ui.dart';
 import '../app/keyboard_variants.dart' show keyboardBaseId;
 import '../rust/api/types.dart';
 import 'app_icons.dart';
+import 'features/keyboard/key_commands.dart'
+    show isSingleAsciiLetter, resolveTapCommand, showsCustomFunctionKeyText;
 import 'features/skin/theme_background_preview.dart';
 import 'keyboard_texture.dart';
 import 'theme.dart';
@@ -1347,11 +1349,16 @@ class MobileKeyboardPreview extends StatelessWidget {
             path == 'mobile.keyboard.key.pressedBackground' ||
         pressedKey != null && (spec.value ?? spec.label) == pressedKey;
 
-    String labelOf(_PreviewKey spec) {
+    String labelOf(_PreviewKey spec, Map<String, dynamic>? resolvedTap) {
       final label = asciiMode && spec.asciiLabel != null
           ? spec.asciiLabel!
           : spec.label;
-      return shifted && RegExp(r'^[a-z]$').hasMatch(label)
+      final tapType = resolvedTap?['type'] as String?;
+      final tapValue =
+          (resolvedTap?['value'] as String?) ??
+          (asciiMode ? (spec.asciiValue ?? spec.value ?? spec.label) : (spec.value ?? spec.label));
+      final canCaseFold = tapType == null || tapType == 'input';
+      return shifted && canCaseFold && isSingleAsciiLetter(tapValue)
           ? label.toUpperCase()
           : label;
     }
@@ -1377,15 +1384,22 @@ class MobileKeyboardPreview extends StatelessWidget {
           : borderColor.a > 0
           ? 1.0
           : 0.0;
-      final bubbleAction = asciiMode
-          ? (spec.asciiAction ?? spec.action)
-          : spec.action;
-      final bubbleRawLabel = labelOf(spec);
-      final bubbleSignIcon = iconForKeySign(
+      final resolvedBubbleTap = resolveTapCommand(
         spec.raw,
-        bubbleRawLabel,
-        filled: spec.icon == 'filled' || (bubbleAction == 'shift' && shifted),
+        english: asciiMode,
+        layer: layerName,
       );
+      final bubbleAction = resolvedBubbleTap['type'] as String?;
+      final bubbleRawLabel = labelOf(spec, resolvedBubbleTap);
+      final bubbleSignIcon = spec.icon == 'label'
+          ? null
+          : iconForKeySign(
+              spec.raw,
+              bubbleRawLabel,
+              filled:
+                  spec.icon == 'filled' ||
+                  (bubbleAction == 'shift' && shifted),
+            );
       final bubbleFontSize = number(
         'fontSize',
         28 * _metric(style, 'fontScale'),
@@ -1469,6 +1483,31 @@ class MobileKeyboardPreview extends StatelessWidget {
       );
     }
 
+    bool isDefaultSpaceLabel(String label, double weight) {
+      final trimmed = label.trim();
+      if (trimmed.isEmpty ||
+          trimmed == '空格' ||
+          trimmed == 'スペース' ||
+          trimmed.toLowerCase() == 'space') {
+        return true;
+      }
+      return trimmed == '空白' && weight >= 1.5;
+    }
+
+    bool shouldUseShiftIcon(String? icon, String label) {
+      if (icon == 'label') return false;
+      if (icon == 'outline' || icon == 'filled') return true;
+      final cleaned = _stripVariationSelectors(label);
+      return cleaned.isEmpty || cleaned == '⇧' || cleaned == '⇪';
+    }
+
+    bool shouldUseBackspaceIcon(String? icon, String label) {
+      if (icon == 'label') return false;
+      if (icon == 'outline' || icon == 'filled') return true;
+      final cleaned = _stripVariationSelectors(label);
+      return cleaned.isEmpty || cleaned == '⌫';
+    }
+
     Widget key(
       _PreviewKey spec, {
       required double width,
@@ -1478,22 +1517,35 @@ class MobileKeyboardPreview extends StatelessWidget {
       int? layerCol,
     }) {
       final effectiveHeight = heightOverride ?? keyHeight;
-      final action = asciiMode
-          ? (spec.asciiAction ?? spec.action)
-          : spec.action;
-      final actionValue = asciiMode
-          ? (spec.asciiActionValue ?? spec.actionValue)
-          : spec.actionValue;
-      final shiftedLabel = labelOf(spec);
+      final resolvedCmd = spec.raw.isNotEmpty
+          ? resolveTapCommand(spec.raw, english: asciiMode, layer: layerName)
+          : null;
+      final action =
+          (resolvedCmd?['type'] as String?) ??
+          (asciiMode ? (spec.asciiAction ?? spec.action) : spec.action);
+      final actionValue =
+          (resolvedCmd?['value'] as String?) ??
+          (asciiMode
+              ? (spec.asciiActionValue ?? spec.actionValue)
+              : spec.actionValue);
+      final shiftedLabel = labelOf(spec, resolvedCmd);
       final activeMnemonic = showMnemonics ? spec.mnemonic : null;
       final groupName = activeMnemonic?.group ?? spec.group;
       final groupStyle = resolveGroup(groupName);
       final function =
           functionCommands.contains(action) ||
           (groupName == 'tone' && groupStyle == null);
+      final customFnText = showsCustomFunctionKeyText(
+        spec.icon,
+        action,
+        shiftedLabel,
+      );
       final label = switch (action) {
-        'space' when schemeName.isNotEmpty => schemeName,
-        'mode' => shiftedLabel,
+        'space'
+            when schemeName.isNotEmpty &&
+                isDefaultSpaceLabel(shiftedLabel, spec.weight) =>
+          schemeName,
+        'mode' => customFnText ? shiftedLabel : '',
         _ => shiftedLabel,
       };
       final pressed = isPressed(spec);
@@ -1504,32 +1556,43 @@ class MobileKeyboardPreview extends StatelessWidget {
           action == 'shift' &&
           (shifted || path == 'mobile.keyboard.keyStates.shiftOn.background');
       final filledIcon = spec.icon == 'filled' || shiftOn;
-      final signIcon = iconForKeySign(spec.raw, label, filled: filledIcon);
-      final icon = switch ((action, spec.icon)) {
-        ('enter', 'label') when signIcon == null => null,
-        ('enter', _)
-            when signIcon != null ||
+      final signIcon = spec.icon == 'label'
+          ? null
+          : iconForKeySign(spec.raw, label, filled: filledIcon);
+      final icon = switch (action) {
+        'enter' when customFnText => null,
+        'enter'
+            when label.isEmpty ||
+                signIcon != null ||
                 keyboard['enterIcon'] == true &&
                     const {'换行', 'Return'}.contains(label) =>
           signIcon ?? AppIcons.cornerDownLeft,
-        ('backspace', 'label') || ('shift', 'label') when signIcon == null =>
-          null,
-        ('backspace', 'filled') => AppIcons.backspaceFilled,
-        ('backspace', _) => AppIcons.backspace,
-        ('shift', _) =>
-          label == '⇪'
-              ? (filledIcon
-                    ? AppIcons.arrowBigUpLinesFilled
-                    : AppIcons.arrowBigUpLines)
-              : (filledIcon ? AppIcons.arrowBigUpFilled : AppIcons.arrowBigUp),
-        ('keyboardPicker', _) || ('nextInputMethod', _) when label.isEmpty =>
+        'backspace' =>
+          shouldUseBackspaceIcon(spec.icon, label)
+              ? (spec.icon == 'filled'
+                    ? AppIcons.backspaceFilled
+                    : AppIcons.backspace)
+              : null,
+        'shift' =>
+          shouldUseShiftIcon(spec.icon, label)
+              ? (label == '⇪'
+                    ? (filledIcon
+                          ? AppIcons.arrowBigUpLinesFilled
+                          : AppIcons.arrowBigUpLines)
+                    : (filledIcon
+                          ? AppIcons.arrowBigUpFilled
+                          : AppIcons.arrowBigUp))
+              : null,
+        'keyboardPicker' when !customFnText => AppIcons.world,
+        'nextInputMethod' when label.isEmpty && spec.icon != 'label' =>
           AppIcons.world,
-        ('dismissKeyboard', _) when label.isEmpty => AppIcons.chevronDown,
-        ('mode', _) when shiftedLabel.isEmpty => switch (actionValue) {
-          'chinese' => AppIcons.alphabetChinese,
-          'english' => AppIcons.alphabetLatin,
-          _ => asciiMode ? AppIcons.alphabetLatin : AppIcons.alphabetChinese,
-        },
+        'dismissKeyboard' when !customFnText => AppIcons.chevronDown,
+        'mode' when !customFnText =>
+          switch (actionValue) {
+            'chinese' => AppIcons.alphabetChinese,
+            'english' || 'ascii' => AppIcons.alphabetLatin,
+            _ => asciiMode ? AppIcons.alphabetLatin : AppIcons.alphabetChinese,
+          },
         _ => signIcon,
       };
       final keyId = asciiMode
@@ -2000,7 +2063,7 @@ class MobileKeyboardPreview extends StatelessWidget {
               if (action == 'space' &&
                   spaceVoiceAvailable &&
                   !showCandidates &&
-                  !spec.hasLongPressBinding &&
+                  !spec.hasLongPressBindingFor(asciiMode) &&
                   width >= 72)
                 Positioned.fill(
                   right: 8,
@@ -4058,7 +4121,8 @@ class _PreviewKey {
     this.asciiAction,
     this.asciiActionValue,
     this.icon,
-    this.hasLongPressBinding = false,
+    this.hasLongPressBindingZh = false,
+    this.hasLongPressBindingEn = false,
     this.raw = const {},
     this.weight = 1,
     this.gapLeft = 0,
@@ -4094,10 +4158,14 @@ class _PreviewKey {
       asciiActionValue:
           (key['asciiAction'] as Map<String, dynamic>?)?['value'] as String?,
       icon: key['icon'] as String?,
-      hasLongPressBinding:
+      hasLongPressBindingZh:
+          key['longPress'] != null ||
+          (key['hint'] as String?)?.trim().isNotEmpty == true ||
+          (key['alternates'] as List?)?.isNotEmpty == true,
+      hasLongPressBindingEn:
           key['longPress'] != null ||
           key['asciiLongPress'] != null ||
-          (key['hint'] as String?)?.isNotEmpty == true ||
+          (key['hint'] as String?)?.trim().isNotEmpty == true ||
           (key['alternates'] as List?)?.isNotEmpty == true ||
           (key['asciiAlternates'] as List?)?.isNotEmpty == true,
       raw: key,
@@ -4136,7 +4204,10 @@ class _PreviewKey {
   final String? asciiAction;
   final String? asciiActionValue;
   final String? icon;
-  final bool hasLongPressBinding;
+  final bool hasLongPressBindingZh;
+  final bool hasLongPressBindingEn;
+  bool hasLongPressBindingFor(bool english) =>
+      english ? hasLongPressBindingEn : hasLongPressBindingZh;
   final Map<String, dynamic> raw;
   final double weight;
   final double gapLeft;

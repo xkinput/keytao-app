@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_yaml::Value as YamlValue;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -42,8 +42,10 @@ const MAX_REVERSE_LOOKUP_CHARS: usize = 40;
 const MAX_DEPENDENCIES: usize = 40;
 const MAX_LISTED_FILES: usize = 200;
 const MAX_YAML_INSPECT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TOTAL_YAML_INSPECT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DICT_HEADER_SAMPLE_BYTES: usize = 64 * 1024;
 const MAX_OPENCC_CONFIG_BYTES: usize = 1024 * 1024;
+const MAX_LUA_REF_SCAN_BYTES: usize = 1024 * 1024;
 const MAX_INCLUDE_DEPTH: usize = 8;
 const MAX_YAML_RESOLVE_NODES: usize = 20_000;
 const MAX_ZIP_RAW_ENTRIES: usize = MAX_SCHEME_FILES * 2;
@@ -352,8 +354,18 @@ pub fn validate_scheme_info_json(raw: &str) -> Result<SchemeInfo, MarketError> {
     Ok(info)
 }
 
+fn has_windows_illegal_filename_char(segment: &str) -> bool {
+    segment
+        .bytes()
+        .any(|b| matches!(b, b'<' | b'>' | b'"' | b'|' | b'?' | b'*'))
+}
+
 fn is_windows_reserved_device_name(segment: &str) -> bool {
-    let stem = segment.split('.').next().unwrap_or(segment);
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or(segment)
+        .trim_end_matches(' ');
     matches!(
         stem.to_ascii_lowercase().as_str(),
         "con"
@@ -369,6 +381,9 @@ fn is_windows_reserved_device_name(segment: &str) -> bool {
             | "com7"
             | "com8"
             | "com9"
+            | "com\u{00b9}"
+            | "com\u{00b2}"
+            | "com\u{00b3}"
             | "lpt1"
             | "lpt2"
             | "lpt3"
@@ -378,14 +393,22 @@ fn is_windows_reserved_device_name(segment: &str) -> bool {
             | "lpt7"
             | "lpt8"
             | "lpt9"
+            | "lpt\u{00b9}"
+            | "lpt\u{00b2}"
+            | "lpt\u{00b3}"
     )
 }
 
 /// Strict path check for market packages (both sharing and installing):
-/// enforces `validate_relative` plus Windows reserved device names on every segment.
+/// enforces `validate_relative` plus Windows illegal filename characters and reserved device names.
 pub(crate) fn validate_market_relative(relative: &str) -> Result<(), MarketError> {
     crate::packages::validate_relative(relative)
         .map_err(|_| MarketError::invalid(format!("方案包包含不安全路径：{relative}")))?;
+    if relative.split('/').any(has_windows_illegal_filename_char) {
+        return Err(MarketError::invalid(format!(
+            "方案包包含 Windows 不允许的文件名字符：{relative}"
+        )));
+    }
     if relative.split('/').any(is_windows_reserved_device_name) {
         return Err(MarketError::invalid(format!(
             "方案包包含 Windows 系统保留文件名：{relative}"
@@ -413,18 +436,30 @@ pub(crate) fn market_collision_key(relative: &str) -> String {
 }
 
 fn is_frontend_config_name(file_name: &str) -> bool {
+    if matches!(
+        file_name,
+        "rime.yaml" | "rime.yml" | "rime.conf" | "profile"
+    ) || file_name.ends_with(".trime.yaml")
+        || file_name.ends_with(".trime.yml")
+    {
+        return true;
+    }
     for prefix in [
         "squirrel",
         "weasel",
         "hamster",
         "trime",
         "ibus_rime",
+        "ibus-rime",
         "fcitx",
+        "yuanshu",
+        "cang",
+        "hallelujah",
     ] {
         if let Some(rest) = file_name.strip_prefix(prefix)
             && (rest.is_empty()
                 || rest.starts_with(['.', '-', '_'])
-                || (prefix == "fcitx" && rest.as_bytes()[0].is_ascii_digit()))
+                || rest.as_bytes()[0].is_ascii_digit())
         {
             return true;
         }
@@ -453,11 +488,18 @@ fn is_database_file(lower: &str, file_name: &str) -> bool {
         || file_name.ends_with(".mdb")
         || file_name.ends_with(".lmdb")
         || (file_name.ends_with(".db") && !lower.starts_with("lua/"))
-        || matches!(file_name, "current" | "lock" | "log" | "log.old")
+        || matches!(
+            file_name,
+            "current" | "lock" | "log" | "log.old" | "predict.db" | "history.db" | "thumbs.db"
+        )
         || file_name.starts_with("manifest-")
 }
 
-fn matches_excluded_user_dict(lower: &str, file_name: &str, excluded_user_dicts: &BTreeSet<String>) -> bool {
+fn matches_excluded_user_dict(
+    lower: &str,
+    file_name: &str,
+    excluded_user_dicts: &BTreeSet<String>,
+) -> bool {
     if excluded_user_dicts.is_empty() {
         return false;
     }
@@ -468,7 +510,9 @@ fn matches_excluded_user_dict(lower: &str, file_name: &str, excluded_user_dicts:
         if !ud.contains('/') && file_name == ud {
             return true;
         }
-        if lower.starts_with(&format!("{ud}/")) {
+        // Only apply directory-prefix matching to `.userdb` directories, never bare stems
+        // (so `user_dict: demo` never drops a dictionary folder `demo/base.dict.yaml`).
+        if ud.ends_with(".userdb") && lower.starts_with(&format!("{ud}/")) {
             return true;
         }
     }
@@ -476,6 +520,7 @@ fn matches_excluded_user_dict(lower: &str, file_name: &str, excluded_user_dicts:
 }
 
 /// Hard denylist of files that must ALWAYS be dropped from a shared market scheme ZIP.
+/// Top-level runtime/build/sync/log directories and front-end configs never reach into `lua/*.lua`.
 fn is_always_excluded_from_market_share(
     relative: &str,
     excluded_user_dicts: &BTreeSet<String>,
@@ -483,48 +528,63 @@ fn is_always_excluded_from_market_share(
     let lower = relative.to_ascii_lowercase();
     let file_name = lower.rsplit('/').next().unwrap_or(&lower);
     let top = lower.split('/').next().unwrap_or(&lower);
-    if crate::package_activation::user_file(&lower)
-        || crate::generic_rime::is_excluded_path(&lower)
-        || matches!(top, "build" | "sync" | "log" | "logs" | "userdb")
-        || lower.split('/').any(|part| {
-            matches!(
-                part,
-                "build"
-                    | "sync"
-                    | "log"
-                    | "logs"
-                    | "userdb"
-                    | "__macosx"
-                    | "installation.yaml"
-                    | "installation.custom.yaml"
-                    | "user.yaml"
-                    | "auth-tokens.json"
-                    | "app-state.json"
-                    | "system volume information"
-                    | "$recycle.bin"
-                    | "thumbs.db"
-                    | "desktop.ini"
-            ) || part.contains(".userdb")
-                || part.contains(".leveldb")
-                || part.starts_with(".keytao-")
-                || part.contains(".broken-")
-                || part.ends_with(".log")
-                || part.starts_with('.')
-        })
-        || is_frontend_config_name(file_name)
+    let is_lua_code =
+        lower.starts_with("lua/") && (lower.ends_with(".lua") || lower.ends_with(".luac"));
+
+    if matches!(
+        top,
+        "build"
+            | "sync"
+            | "log"
+            | "logs"
+            | "userdb"
+            | "__macosx"
+            | "backup"
+            | "backups"
+            | "trime_themes"
+    ) || lower.split('/').any(|part| {
+        matches!(
+            part,
+            "__macosx"
+                | "installation.yaml"
+                | "installation.custom.yaml"
+                | "user.yaml"
+                | "auth-tokens.json"
+                | "app-state.json"
+                | "system volume information"
+                | "$recycle.bin"
+                | "thumbs.db"
+                | "desktop.ini"
+        ) || part.contains(".userdb")
+            || part.contains(".leveldb")
+            || part.starts_with(".keytao-")
+            || part.contains(".broken-")
+            || part.starts_with('.')
+    }) || (!is_lua_code && is_frontend_config_name(file_name))
+        || file_name.ends_with(".log")
+        || file_name.contains(".log.")
         || is_rime_glog_name(file_name)
         || is_database_file(&lower, file_name)
-        || file_name.contains(".log.")
-        || (file_name.starts_with("custom_phrase") && file_name.ends_with(".txt"))
-        || file_name == "user.dict.yaml"
-        || file_name.ends_with(".user.dict.yaml")
-        || file_name.ends_with(".user.yaml")
-        || file_name == "user.txt"
-        || file_name.ends_with("_user.txt")
+        || (file_name.starts_with("custom_phrase")
+            && (file_name.ends_with(".txt")
+                || file_name.ends_with(".dict.yaml")
+                || file_name.ends_with(".dict.yml")))
         || matches!(
             file_name,
-            "user_dict.txt" | "keytao.user.remove.txt" | ".nomedia"
+            "user.dict.yaml"
+                | "user.dict.yml"
+                | "user.txt"
+                | "user_dict.txt"
+                | "keytao.user.remove.txt"
+                | ".nomedia"
         )
+        || file_name.ends_with(".user.dict.yaml")
+        || file_name.ends_with("_user.dict.yaml")
+        || file_name.ends_with(".user.dict.yml")
+        || file_name.ends_with("_user.dict.yml")
+        || file_name.ends_with(".user.yaml")
+        || file_name.ends_with(".user.yml")
+        || file_name.ends_with("_user.txt")
         || matches_excluded_user_dict(&lower, file_name, excluded_user_dicts)
     {
         return true;
@@ -540,8 +600,9 @@ pub fn is_excluded_from_market_share(relative: &str) -> bool {
         return true;
     }
     !lower.contains('/')
-        && lower.ends_with(".custom.yaml")
+        && (lower.ends_with(".custom.yaml") || lower.ends_with(".custom.yml"))
         && lower != "default.custom.yaml"
+        && lower != "default-custom.yaml"
 }
 
 fn is_root_doc_or_license(file_name: &str) -> bool {
@@ -606,95 +667,309 @@ fn insert_user_dict_patterns(raw: &str, out: &mut BTreeSet<String>) {
     }
 }
 
+fn normalize_opencc_ref(raw: &str) -> Vec<String> {
+    let cleaned = raw
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .replace('\\', "/");
+    let cleaned = cleaned.trim_start_matches("./").trim();
+    if cleaned.is_empty() || cleaned.starts_with('/') {
+        return Vec::new();
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("../") {
+        if rest.is_empty() || rest.contains("..") {
+            return Vec::new();
+        }
+        return vec![rest.to_owned()];
+    }
+    if lower.contains("..") {
+        return Vec::new();
+    }
+    if lower.contains('/') {
+        vec![lower.clone(), format!("opencc/{lower}")]
+    } else {
+        vec![format!("opencc/{lower}"), lower]
+    }
+}
+
+fn push_yaml_target_candidates(raw: &str, preset: bool, out: &mut Vec<String>) {
+    let trimmed = raw.trim().trim_end_matches('?');
+    let file_part = if preset {
+        trimmed
+    } else {
+        match trimmed.split_once(':') {
+            Some((id, _)) if !id.is_empty() => id,
+            None if trimmed.ends_with(".yaml") || trimmed.ends_with(".yml") => trimmed,
+            _ => return,
+        }
+    };
+    let Some(norm) = normalize_ref_token(file_part) else {
+        return;
+    };
+    if norm.ends_with(".yaml") || norm.ends_with(".yml") {
+        out.push(norm);
+    } else if norm.ends_with(".schema") {
+        out.push(format!("{norm}.yaml"));
+    } else if preset {
+        out.push(format!("{norm}.yaml"));
+        out.push(format!("{norm}.yml"));
+        out.push(format!("{norm}.symbols.yaml"));
+    } else {
+        out.push(format!("{norm}.yaml"));
+        out.push(format!("{norm}.yml"));
+        out.push(format!("{norm}.schema.yaml"));
+    }
+}
+
+fn collect_yaml_target_refs(value: &YamlValue, preset: bool, out: &mut Vec<String>) {
+    match value {
+        YamlValue::String(s) => push_yaml_target_candidates(s, preset, out),
+        YamlValue::Sequence(items) => {
+            for item in items {
+                collect_yaml_target_refs(item, preset, out);
+            }
+        }
+        YamlValue::Tagged(t) => collect_yaml_target_refs(&t.value, preset, out),
+        _ => {}
+    }
+}
+
+fn collect_str_list(value: &YamlValue, out: &mut Vec<String>) {
+    match value {
+        YamlValue::String(s) => out.push(s.clone()),
+        YamlValue::Sequence(items) => {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    out.push(s.to_owned());
+                }
+            }
+        }
+        YamlValue::Tagged(t) => collect_str_list(&t.value, out),
+        _ => {}
+    }
+}
+
 fn collect_yaml_share_refs(
     value: &YamlValue,
-    user_dicts: &mut BTreeSet<String>,
-    referenced: &mut BTreeSet<String>,
-    opencc_configs: &mut BTreeSet<String>,
+    raw_user_dicts: &mut BTreeSet<String>,
+    stabledb_subfolder_dicts: &mut BTreeSet<String>,
+    referenced: &mut Vec<String>,
+    yaml_strings: &mut BTreeSet<String>,
     in_grammar: bool,
 ) {
     match value {
         YamlValue::Mapping(map) => {
+            let is_stabledb = map
+                .get(YamlValue::String("db_class".into()))
+                .and_then(YamlValue::as_str)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("stabledb"));
+
             for (k, v) in map {
                 let Some(key_str) = k.as_str() else {
-                    collect_yaml_share_refs(v, user_dicts, referenced, opencc_configs, false);
+                    collect_yaml_share_refs(
+                        v,
+                        raw_user_dicts,
+                        stabledb_subfolder_dicts,
+                        referenced,
+                        yaml_strings,
+                        false,
+                    );
                     continue;
                 };
-                let leaf = key_str.rsplit('/').next().unwrap_or(key_str);
-                if leaf == "user_dict" {
-                    if let Some(s) = v.as_str() {
-                        insert_user_dict_patterns(s, user_dicts);
+                let leaf = key_str
+                    .rsplit('/')
+                    .find(|part| !part.starts_with('@'))
+                    .unwrap_or(key_str);
+
+                match leaf {
+                    "user_dict" => {
+                        if let Some(s) = v.as_str()
+                            && let Some(norm) = normalize_ref_token(s)
+                        {
+                            // Static read-only subfolder stabledb tables (e.g. `en_dicts/cn_en`,
+                            // `dicts/rime_ice.cn_en`) are scheme data; root `user_dict` and
+                            // non-stabledb user dicts stay private.
+                            if is_stabledb && norm.contains('/') {
+                                stabledb_subfolder_dicts.insert(norm.clone());
+                                referenced.push(norm.clone());
+                                if !norm.ends_with(".txt") {
+                                    referenced.push(format!("{norm}.txt"));
+                                }
+                            } else {
+                                raw_user_dicts.insert(norm);
+                            }
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                if leaf == "dictionary" {
-                    if let Some(s) = v.as_str()
-                        && let Some(norm) = normalize_ref_token(s)
-                    {
-                        referenced.insert(norm.clone());
-                        referenced.insert(format!("{norm}.dict.yaml"));
-                        referenced.insert(format!("{norm}.txt"));
-                        referenced.insert(format!("{norm}.table.bin"));
-                        referenced.insert(format!("{norm}.prism.bin"));
-                        referenced.insert(format!("{norm}.reverse.bin"));
-                    }
-                } else if leaf == "import_tables" {
-                    if let Some(seq) = v.as_sequence() {
-                        for item in seq {
-                            if let Some(s) = item.as_str()
-                                && let Some(norm) = normalize_ref_token(s)
-                            {
-                                referenced.insert(norm.clone());
-                                referenced.insert(format!("{norm}.dict.yaml"));
+                    "dictionary" => {
+                        let mut names = Vec::new();
+                        collect_str_list(v, &mut names);
+                        for s in names {
+                            if let Some(norm) = normalize_ref_token(&s) {
+                                referenced.push(norm.clone());
+                                referenced.push(format!("{norm}.dict.yaml"));
+                                referenced.push(format!("{norm}.dict.yml"));
+                                referenced.push(format!("{norm}.txt"));
                             }
                         }
                     }
-                } else if leaf == "opencc_config" {
-                    if let Some(s) = v.as_str()
-                        && let Some(norm) = normalize_ref_token(s)
-                    {
-                        opencc_configs.insert(norm.clone());
-                        referenced.insert(norm.clone());
-                        if !norm.contains('/') {
-                            let with_dir = format!("opencc/{norm}");
-                            opencc_configs.insert(with_dir.clone());
-                            referenced.insert(with_dir);
+                    "import_tables" | "packs" => {
+                        let mut names = Vec::new();
+                        collect_str_list(v, &mut names);
+                        for s in names {
+                            if let Some(norm) = normalize_ref_token(&s) {
+                                referenced.push(norm.clone());
+                                referenced.push(format!("{norm}.dict.yaml"));
+                                referenced.push(format!("{norm}.dict.yml"));
+                                if leaf == "packs" && !norm.contains('/') {
+                                    referenced.push(format!("packs/{norm}.dict.yaml"));
+                                    referenced.push(format!("packs/{norm}.dict.yml"));
+                                }
+                            }
                         }
                     }
-                } else if leaf == "vocabulary" {
-                    if let Some(s) = v.as_str()
-                        && let Some(norm) = normalize_ref_token(s)
-                    {
-                        referenced.insert(norm.clone());
-                        referenced.insert(format!("{norm}.txt"));
-                        referenced.insert(format!("{norm}.dict.yaml"));
-                        referenced.insert(format!("{norm}.gram"));
+                    "dependencies" => {
+                        let mut names = Vec::new();
+                        collect_str_list(v, &mut names);
+                        for s in names {
+                            if let Some(norm) = normalize_ref_token(&s) {
+                                referenced.push(format!("{norm}.schema.yaml"));
+                            }
+                        }
                     }
-                } else if (leaf == "language" && (in_grammar || key_str.contains("grammar")))
-                    || leaf == "grammar"
-                {
-                    if let Some(s) = v.as_str()
-                        && let Some(norm) = normalize_ref_token(s)
-                    {
-                        referenced.insert(norm.clone());
-                        referenced.insert(format!("{norm}.gram"));
-                        referenced.insert(format!("grammar/{norm}.gram"));
+                    "import_preset" => {
+                        collect_yaml_target_refs(v, true, referenced);
                     }
+                    "__include" | "__patch" => {
+                        collect_yaml_target_refs(v, false, referenced);
+                    }
+                    "opencc_config" => {
+                        let mut names = Vec::new();
+                        collect_str_list(v, &mut names);
+                        for s in names {
+                            referenced.extend(normalize_opencc_ref(&s));
+                        }
+                    }
+                    "vocabulary" => {
+                        if let Some(s) = v.as_str()
+                            && let Some(norm) = normalize_ref_token(s)
+                        {
+                            referenced.push(norm.clone());
+                            referenced.push(format!("{norm}.txt"));
+                            referenced.push(format!("{norm}.dict.yaml"));
+                            referenced.push(format!("{norm}.gram"));
+                        }
+                    }
+                    "language" if in_grammar || key_str.contains("grammar") => {
+                        if let Some(s) = v.as_str()
+                            && let Some(norm) = normalize_ref_token(s)
+                        {
+                            referenced.push(norm.clone());
+                            referenced.push(format!("{norm}.gram"));
+                            referenced.push(format!("grammar/{norm}"));
+                            referenced.push(format!("grammar/{norm}.gram"));
+                        }
+                    }
+                    "grammar" => {
+                        if let Some(s) = v.as_str()
+                            && let Some(norm) = normalize_ref_token(s)
+                        {
+                            referenced.push(norm.clone());
+                            referenced.push(format!("{norm}.gram"));
+                            referenced.push(format!("grammar/{norm}"));
+                            referenced.push(format!("grammar/{norm}.gram"));
+                        }
+                    }
+                    _ => {}
                 }
                 let next_grammar = leaf == "grammar";
-                collect_yaml_share_refs(v, user_dicts, referenced, opencc_configs, next_grammar);
+                collect_yaml_share_refs(
+                    v,
+                    raw_user_dicts,
+                    stabledb_subfolder_dicts,
+                    referenced,
+                    yaml_strings,
+                    next_grammar,
+                );
             }
         }
         YamlValue::Sequence(seq) => {
             for item in seq {
-                collect_yaml_share_refs(item, user_dicts, referenced, opencc_configs, in_grammar);
+                collect_yaml_share_refs(
+                    item,
+                    raw_user_dicts,
+                    stabledb_subfolder_dicts,
+                    referenced,
+                    yaml_strings,
+                    in_grammar,
+                );
             }
+        }
+        YamlValue::String(s) => {
+            if let Some(norm) = normalize_ref_token(s) {
+                if norm.starts_with("opencc/") {
+                    referenced.push(norm.clone());
+                }
+                if norm.contains('.') {
+                    yaml_strings.insert(norm);
+                }
+            }
+        }
+        YamlValue::Tagged(t) => collect_yaml_share_refs(
+            &t.value,
+            raw_user_dicts,
+            stabledb_subfolder_dicts,
+            referenced,
+            yaml_strings,
+            in_grammar,
+        ),
+        _ => {}
+    }
+}
+
+fn collect_resolved_stabledb_refs(
+    value: &YamlValue,
+    stabledb_subfolder_dicts: &mut BTreeSet<String>,
+    referenced: &mut Vec<String>,
+) {
+    match value {
+        YamlValue::Mapping(map) => {
+            let is_stabledb = map
+                .get(YamlValue::String("db_class".into()))
+                .and_then(YamlValue::as_str)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("stabledb"));
+            if is_stabledb
+                && let Some(ud) = map
+                    .get(YamlValue::String("user_dict".into()))
+                    .and_then(YamlValue::as_str)
+                && let Some(norm) = normalize_ref_token(ud)
+                && norm.contains('/')
+            {
+                stabledb_subfolder_dicts.insert(norm.clone());
+                referenced.push(norm.clone());
+                if !norm.ends_with(".txt") {
+                    referenced.push(format!("{norm}.txt"));
+                }
+            }
+            for v in map.values() {
+                collect_resolved_stabledb_refs(v, stabledb_subfolder_dicts, referenced);
+            }
+        }
+        YamlValue::Sequence(seq) => {
+            for item in seq {
+                collect_resolved_stabledb_refs(item, stabledb_subfolder_dicts, referenced);
+            }
+        }
+        YamlValue::Tagged(t) => {
+            collect_resolved_stabledb_refs(&t.value, stabledb_subfolder_dicts, referenced);
         }
         _ => {}
     }
 }
 
-fn collect_raw_user_dict_lines(bytes: &[u8], user_dicts: &mut BTreeSet<String>) {
+fn collect_raw_user_dict_lines(bytes: &[u8], raw_user_dicts: &mut BTreeSet<String>) {
     let text = String::from_utf8_lossy(bytes);
     for line in text.lines() {
         let trimmed = line.trim_start();
@@ -707,9 +982,75 @@ fn collect_raw_user_dict_lines(bytes: &[u8], user_dicts: &mut BTreeSet<String>) 
         let leaf = key.trim().rsplit('/').next().unwrap_or(key.trim());
         if leaf == "user_dict" {
             let val = rest.split('#').next().unwrap_or("").trim();
-            if !val.is_empty() {
-                insert_user_dict_patterns(val, user_dicts);
+            if let Some(norm) = normalize_ref_token(val) {
+                raw_user_dicts.insert(norm);
             }
+        }
+    }
+}
+
+fn extract_lua_string_literals(text: &str, out: &mut BTreeSet<String>) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let push_lit = |raw: &str, out: &mut BTreeSet<String>| {
+        let cleaned = raw.trim().replace('\\', "/").to_ascii_lowercase();
+        let cleaned = cleaned.trim_start_matches("./");
+        if !cleaned.is_empty() && cleaned.len() <= 256 && cleaned.contains('.') {
+            out.insert(cleaned.to_owned());
+        }
+    };
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"--") {
+            i += 2;
+            if bytes.get(i) == Some(&b'[') {
+                let start = i;
+                i += 1;
+                while bytes.get(i) == Some(&b'=') {
+                    i += 1;
+                }
+                if bytes.get(i) == Some(&b'[') {
+                    let end = format!("]{}]", "=".repeat(i - start - 1));
+                    i += 1;
+                    i = text[i..]
+                        .find(&end)
+                        .map_or(bytes.len(), |n| i + n + end.len());
+                    continue;
+                }
+            }
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'[' {
+            let start = i;
+            let mut delim = i + 1;
+            while bytes.get(delim) == Some(&b'=') {
+                delim += 1;
+            }
+            if bytes.get(delim) == Some(&b'[') {
+                let close = format!("]{}]", "=".repeat(delim - start - 1));
+                let content = delim + 1;
+                let end = text[content..]
+                    .find(&close)
+                    .map_or(bytes.len(), |n| content + n);
+                push_lit(&text[content..end], out);
+                i = (end + close.len()).min(bytes.len());
+            } else {
+                i += 1;
+            }
+        } else if matches!(bytes[i], b'\'' | b'"') {
+            let quote = bytes[i];
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            push_lit(&text[start..i.min(bytes.len())], out);
+            i += usize::from(i < bytes.len());
+        } else {
+            i += 1;
         }
     }
 }
@@ -717,19 +1058,19 @@ fn collect_raw_user_dict_lines(bytes: &[u8], user_dicts: &mut BTreeSet<String>) 
 fn collect_opencc_json_files(
     value: &serde_json::Value,
     config_parent: &str,
-    referenced: &mut BTreeSet<String>,
+    referenced: &mut Vec<String>,
 ) {
     match value {
         serde_json::Value::Object(map) => {
             if let Some(file_str) = map.get("file").and_then(serde_json::Value::as_str)
                 && let Some(norm) = normalize_ref_token(file_str)
             {
-                referenced.insert(norm.clone());
+                referenced.push(norm.clone());
                 if !config_parent.is_empty() {
-                    referenced.insert(format!("{config_parent}/{norm}"));
+                    referenced.push(format!("{config_parent}/{norm}"));
                 }
                 if !norm.contains('/') {
-                    referenced.insert(format!("opencc/{norm}"));
+                    referenced.push(format!("opencc/{norm}"));
                 }
             }
             for child in map.values() {
@@ -784,98 +1125,233 @@ pub(crate) struct ShareFilterPlan {
     pub(crate) excluded_all: Vec<String>,
 }
 
-/// Pure share-file planner (allowlist + hard denylist + `default.custom.yaml` stripping)
-/// shared by `build_market_scheme_from_store` and real-package verification tests.
+/// Pure share-file planner (allowlist graph walk + hard never-list + `default.custom.yaml` stripping)
+/// shared by `build_market_scheme_from_store` and verification tests.
+///
+/// A file enters the package only because it is a root scheme/dict/default seed, a `lua/` script,
+/// an `opencc/` asset, or transitively reached from the kept YAMLs/OpenCC configs/Lua scripts.
 pub(crate) fn plan_market_share_files<'a>(
     entries: &[(String, u64)],
     mut read_bounded: impl FnMut(&str, usize) -> Option<Vec<u8>>,
 ) -> ShareFilterPlan {
+    let empty_ud = BTreeSet::new();
+    let mut entry_map = BTreeMap::<String, (&str, u64)>::new();
     let mut root_schema_ids = BTreeSet::new();
-    for (rel, _) in entries {
-        if !rel.contains('/')
+    let mut default_custom_bytes: Option<Vec<u8>> = None;
+
+    for (rel, size) in entries {
+        let lower = rel.to_ascii_lowercase();
+        entry_map.entry(lower.clone()).or_insert((rel.as_str(), *size));
+
+        let is_root = !lower.contains('/');
+        if is_root
             && rel.ends_with(".schema.yaml")
-            && !is_always_excluded_from_market_share(rel, &BTreeSet::new())
+            && !is_always_excluded_from_market_share(rel, &empty_ud)
         {
             let stem = &rel[..rel.len() - ".schema.yaml".len()];
             if is_valid_schema_id(stem) {
                 root_schema_ids.insert(stem.to_owned());
             }
         }
-    }
-
-    // Pass 1: parse kept scheme YAMLs (including default*.yaml, excluding root non-default *.custom.yaml)
-    // to collect `user_dict` exclusions and scheme-referenced files.
-    let mut user_dicts = BTreeSet::new();
-    let mut referenced = BTreeSet::new();
-    let mut opencc_configs = BTreeSet::new();
-    let mut default_custom_bytes: Option<Vec<u8>> = None;
-
-    for (rel, size) in entries {
-        let lower = rel.to_ascii_lowercase();
-        let is_root = !lower.contains('/');
-        if is_always_excluded_from_market_share(rel, &BTreeSet::new()) {
-            continue;
-        }
         if is_root && (lower == "default.custom.yaml" || lower == "default-custom.yaml") {
             if *size <= MAX_YAML_INSPECT_BYTES as u64
                 && let Some(bytes) = read_bounded(rel, MAX_YAML_INSPECT_BYTES)
+                && (lower == "default.custom.yaml" || default_custom_bytes.is_none())
             {
-                if lower == "default.custom.yaml" || default_custom_bytes.is_none() {
-                    default_custom_bytes = Some(bytes);
-                }
-            }
-            continue;
-        }
-        if is_root && lower.ends_with(".custom.yaml") {
-            continue;
-        }
-        if is_inspectable_yaml(&lower) && !lower.ends_with(".dict.yaml") && *size <= MAX_YAML_INSPECT_BYTES as u64 {
-            if let Some(bytes) = read_bounded(rel, MAX_YAML_INSPECT_BYTES) {
-                collect_raw_user_dict_lines(&bytes, &mut user_dicts);
-                if let Some(doc) = parse_untidy_rime_yaml(&bytes) {
-                    collect_yaml_share_refs(&doc, &mut user_dicts, &mut referenced, &mut opencc_configs, false);
-                }
-            }
-        } else if lower.ends_with(".dict.yaml") {
-            // Inspect YAML header (up to 64 KiB) for import_tables references.
-            if let Some(bytes) = read_bounded(rel, MAX_DICT_HEADER_SAMPLE_BYTES) {
-                let header = split_dict_header_bytes(&bytes);
-                if let Some(doc) = parse_untidy_rime_yaml(header) {
-                    collect_yaml_share_refs(&doc, &mut user_dicts, &mut referenced, &mut opencc_configs, false);
-                }
+                default_custom_bytes = Some(bytes);
             }
         }
     }
 
-    // Parse referenced OpenCC configs (and any opencc/*.json in the package) to keep their dicts.
-    for (rel, size) in entries {
+    let mut keep_lower = BTreeSet::<String>::new();
+    let mut queue = VecDeque::<String>::new();
+    let mut lua_non_code_candidates = Vec::<String>::new();
+
+    let enqueue = |cand: &str,
+                   entry_map: &BTreeMap<String, (&str, u64)>,
+                   keep_lower: &mut BTreeSet<String>,
+                   queue: &mut VecDeque<String>| {
+        if let Some((orig, _)) = entry_map.get(cand)
+            && !is_always_excluded_from_market_share(orig, &empty_ud)
+            && keep_lower.insert(cand.to_owned())
+        {
+            queue.push_back(cand.to_owned());
+        }
+    };
+
+    // Seed the allowlist with root scheme files, root dicts, default.yaml, Lua code, and opencc/.
+    for (rel, _) in entries {
         let lower = rel.to_ascii_lowercase();
-        if is_always_excluded_from_market_share(rel, &user_dicts) {
+        let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+        let is_root = !lower.contains('/');
+
+        if is_always_excluded_from_market_share(rel, &empty_ud) {
             continue;
         }
-        let is_opencc_json = lower.ends_with(".json")
-            && (lower.starts_with("opencc/") || opencc_configs.contains(&lower));
-        if is_opencc_json && *size <= MAX_OPENCC_CONFIG_BYTES as u64 {
-            if let Some(bytes) = read_bounded(rel, MAX_OPENCC_CONFIG_BYTES)
+        if is_root && (lower.ends_with(".custom.yaml") || lower.ends_with(".custom.yml")) {
+            continue;
+        }
+
+        let is_seed = if is_root {
+            rel.ends_with(".schema.yaml")
+                || lower.ends_with(".dict.yaml")
+                || lower.ends_with(".dict.yml")
+                || lower == "default.yaml"
+                || lower == "rime.lua"
+                || lower == "essay.txt"
+                || (lower.ends_with(".fixed.txt")
+                    && root_schema_ids
+                        .iter()
+                        .any(|id| lower == format!("{}.fixed.txt", id.to_ascii_lowercase())))
+                || is_root_logo(file_name, &root_schema_ids)
+                || is_root_doc_or_license(file_name)
+        } else if lower.starts_with("lua/") {
+            if lower.ends_with(".lua") || lower.ends_with(".luac") {
+                true
+            } else {
+                lua_non_code_candidates.push(lower.clone());
+                false
+            }
+        } else if lower.starts_with("opencc/") {
+            matches!(
+                file_name.rsplit_once('.').map(|(_, ext)| ext),
+                Some("json" | "ocd" | "ocd2" | "txt" | "tsv" | "lua")
+            )
+        } else {
+            false
+        };
+
+        if is_seed {
+            enqueue(&lower, &entry_map, &mut keep_lower, &mut queue);
+        }
+    }
+
+    // Transitive BFS over kept YAMLs, dictionary headers, and OpenCC JSON configs.
+    let mut parsed_yaml_docs = BTreeMap::<String, YamlValue>::new();
+    let mut raw_user_dicts = BTreeSet::<String>::new();
+    let mut stabledb_subfolder_dicts = BTreeSet::<String>::new();
+    let mut yaml_strings = BTreeSet::<String>::new();
+
+    while let Some(lower) = queue.pop_front() {
+        let Some(&(orig, size)) = entry_map.get(&lower) else {
+            continue;
+        };
+        let mut discovered = Vec::<String>::new();
+
+        if lower.ends_with(".dict.yaml") || lower.ends_with(".dict.yml") {
+            if let Some(bytes) = read_bounded(orig, MAX_DICT_HEADER_SAMPLE_BYTES) {
+                let header = split_dict_header_bytes(&bytes);
+                if let Some(doc) = parse_untidy_rime_yaml(header) {
+                    collect_yaml_share_refs(
+                        &doc,
+                        &mut raw_user_dicts,
+                        &mut stabledb_subfolder_dicts,
+                        &mut discovered,
+                        &mut yaml_strings,
+                        false,
+                    );
+                }
+            }
+        } else if is_inspectable_yaml(&lower) && size <= MAX_YAML_INSPECT_BYTES as u64 {
+            if let Some(bytes) = read_bounded(orig, MAX_YAML_INSPECT_BYTES) {
+                if let Some(doc) = parse_untidy_rime_yaml(&bytes) {
+                    collect_yaml_share_refs(
+                        &doc,
+                        &mut raw_user_dicts,
+                        &mut stabledb_subfolder_dicts,
+                        &mut discovered,
+                        &mut yaml_strings,
+                        false,
+                    );
+                    parsed_yaml_docs.insert(orig.to_owned(), doc);
+                } else {
+                    collect_raw_user_dict_lines(&bytes, &mut raw_user_dicts);
+                }
+            }
+        } else if lower.ends_with(".json") && size <= MAX_OPENCC_CONFIG_BYTES as u64 {
+            if let Some(bytes) = read_bounded(orig, MAX_OPENCC_CONFIG_BYTES)
                 && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
             {
                 let parent = lower.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-                collect_opencc_json_files(&val, parent, &mut referenced);
+                collect_opencc_json_files(&val, parent, &mut discovered);
+            }
+        }
+
+        for cand in discovered {
+            enqueue(&cand, &entry_map, &mut keep_lower, &mut queue);
+        }
+    }
+
+    // Resolve root schemas (__include / __patch) so schemas inheriting `db_class: stabledb`
+    // (e.g. double_pinyin_* patching `cn_en/user_dict: en_dicts/cn_en_flypy`) keep their tables.
+    for id in &root_schema_ids {
+        let schema_path = format!("{id}.schema.yaml");
+        if let Some(resolved) = resolve_schema_doc(id, &schema_path, &parsed_yaml_docs) {
+            let mut discovered = Vec::new();
+            collect_resolved_stabledb_refs(
+                &resolved,
+                &mut stabledb_subfolder_dicts,
+                &mut discovered,
+            );
+            for cand in discovered {
+                enqueue(&cand, &entry_map, &mut keep_lower, &mut queue);
             }
         }
     }
 
-    // Pass 2: decide Keep / KeepBytes / Drop for every entry.
+    let mut excluded_user_dicts = BTreeSet::new();
+    for ud in &raw_user_dicts {
+        if !stabledb_subfolder_dicts.contains(ud) {
+            insert_user_dict_patterns(ud, &mut excluded_user_dicts);
+        }
+    }
+
+    // Keep non-`.lua` files inside `lua/` (e.g. data `.txt`/`.db`) ONLY when referenced by
+    // a kept Lua script or YAML config (unreferenced databases and text files stay out).
+    if !lua_non_code_candidates.is_empty() {
+        let mut ref_literals = yaml_strings;
+        for lower in &keep_lower {
+            if lower == "rime.lua" || lower.ends_with(".lua") {
+                if let Some(&(orig, size)) = entry_map.get(lower)
+                    && size <= MAX_LUA_REF_SCAN_BYTES as u64
+                    && let Some(bytes) = read_bounded(orig, MAX_LUA_REF_SCAN_BYTES)
+                {
+                    let text = String::from_utf8_lossy(&bytes);
+                    extract_lua_string_literals(&text, &mut ref_literals);
+                }
+            }
+        }
+        for cand in lua_non_code_candidates {
+            let sub_rel = cand.strip_prefix("lua/").unwrap_or(&cand);
+            let fname = cand.rsplit('/').next().unwrap_or(&cand);
+            if !fname.contains('.') {
+                continue;
+            }
+            let slash_sub = format!("/{sub_rel}");
+            let slash_fname = format!("/{fname}");
+            let referenced = ref_literals.iter().any(|lit| {
+                lit == &cand
+                    || lit == sub_rel
+                    || lit == fname
+                    || lit.ends_with(&slash_sub)
+                    || lit.ends_with(&slash_fname)
+            });
+            if referenced {
+                keep_lower.insert(cand);
+            }
+        }
+    }
+
+    // Final classification: Keep / KeepBytes (stripped default.custom.yaml) / Drop.
     let mut kept = Vec::new();
     let mut excluded_all = Vec::new();
     let mut emitted_default_custom = false;
 
     for (rel, _) in entries {
         let lower = rel.to_ascii_lowercase();
-        let file_name = lower.rsplit('/').next().unwrap_or(&lower);
         let is_root = !lower.contains('/');
 
-        if is_always_excluded_from_market_share(rel, &user_dicts) {
+        if is_always_excluded_from_market_share(rel, &excluded_user_dicts) {
             excluded_all.push(rel.clone());
             continue;
         }
@@ -893,37 +1369,12 @@ pub(crate) fn plan_market_share_files<'a>(
             continue;
         }
 
-        if is_root && lower.ends_with(".custom.yaml") {
+        if is_root && (lower.ends_with(".custom.yaml") || lower.ends_with(".custom.yml")) {
             excluded_all.push(rel.clone());
             continue;
         }
 
-        let is_scheme_yaml = is_inspectable_yaml(&lower);
-        let is_lua = lower == "rime.lua" || lower.starts_with("lua/");
-        let is_opencc_asset = lower.starts_with("opencc/")
-            && matches!(
-                file_name.rsplit_once('.').map(|(_, ext)| ext),
-                Some("json" | "ocd" | "ocd2" | "txt" | "lua")
-            );
-        let is_grammar = lower.ends_with(".gram");
-        let is_referenced = referenced.contains(&lower);
-        let is_schema_fixed_table = is_root
-            && lower.ends_with(".fixed.txt")
-            && root_schema_ids
-                .iter()
-                .any(|id| lower == format!("{}.fixed.txt", id.to_ascii_lowercase()));
-        let is_logo = is_root && is_root_logo(file_name, &root_schema_ids);
-        let is_doc_or_license = is_root && is_root_doc_or_license(file_name);
-
-        if is_scheme_yaml
-            || is_lua
-            || is_opencc_asset
-            || is_grammar
-            || is_referenced
-            || is_schema_fixed_table
-            || is_logo
-            || is_doc_or_license
-        {
+        if keep_lower.contains(&lower) {
             kept.push((rel.clone(), PlannedShareAction::KeepDisk));
         } else {
             excluded_all.push(rel.clone());
@@ -935,18 +1386,29 @@ pub(crate) fn plan_market_share_files<'a>(
 }
 
 fn split_dict_header_bytes(bytes: &[u8]) -> &[u8] {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let mut offset = 0usize;
     while offset < bytes.len() {
         let end = bytes[offset..]
             .iter()
-            .position(|&b| b == b'\n')
+            .position(|&b| b == b'\n' || b == b'\r')
             .map(|p| offset + p)
             .unwrap_or(bytes.len());
-        let line = trim_ascii_ws(&bytes[offset..end]);
-        if line == b"..." {
+        let line = &bytes[offset..end];
+        if let Some(rest) = line.strip_prefix(b"...")
+            && rest.iter().all(|&b| matches!(b, b' ' | b'\t'))
+        {
             return &bytes[..offset];
         }
-        offset = if end < bytes.len() { end + 1 } else { bytes.len() };
+        offset = if end < bytes.len() {
+            if bytes[end] == b'\r' && bytes.get(end + 1) == Some(&b'\n') {
+                end + 2
+            } else {
+                end + 1
+            }
+        } else {
+            bytes.len()
+        };
     }
     bytes
 }
@@ -1331,10 +1793,10 @@ pub fn read_scheme_info_from_files(files: &[(String, Vec<u8>)]) -> Result<Scheme
         return Err(MarketError::invalid("方案包文件数超过 10,000 上限"));
     }
     let mut total_bytes = 0u64;
+    let mut total_yaml_bytes = 0usize;
     let mut has_scripts = false;
     let mut entry_count = 0u64;
     let mut yaml_raw = BTreeMap::<String, Vec<u8>>::new();
-    let mut dict_header_samples = Vec::<Vec<u8>>::new();
     let mut file_infos = Vec::with_capacity(files.len());
     let mut seen_dicts = BTreeSet::new();
 
@@ -1350,39 +1812,28 @@ pub fn read_scheme_info_from_files(files: &[(String, Vec<u8>)]) -> Result<Scheme
         }
         if lower.ends_with(".dict.yaml") {
             let mut slice = bytes.as_slice();
-            let (counted, _, header_lua, header_sample) =
+            let (counted, _, header_truncated, header_sample) =
                 count_dict_entries_stream_bounded(&mut slice, MAX_SCHEME_EXPANDED_BYTES, None)?;
-            if header_lua {
+            if inspect_dict_header_for_lua(header_truncated, &header_sample) {
                 has_scripts = true;
-            }
-            if !header_sample.is_empty() {
-                dict_header_samples.push(header_sample);
             }
             if seen_dicts.insert(lower.clone()) {
                 entry_count = entry_count.saturating_add(counted).min(MAX_SCHEME_ENTRY_COUNT);
             }
         } else if is_inspectable_yaml(&lower) {
-            let mut scanner = LuaStreamScanner::new();
-            scanner.feed(bytes);
-            if scanner.found() {
-                has_scripts = true;
-            }
-            if bytes.len() <= MAX_YAML_INSPECT_BYTES {
+            if bytes.len() <= MAX_YAML_INSPECT_BYTES
+                && total_yaml_bytes.saturating_add(bytes.len()) <= MAX_TOTAL_YAML_INSPECT_BYTES
+            {
+                total_yaml_bytes = total_yaml_bytes.saturating_add(bytes.len());
                 yaml_raw.insert(path.clone(), bytes.clone());
+            } else {
+                has_scripts = true;
             }
         }
         file_infos.push(SchemeFileInfo {
             name: path.clone(),
             size,
         });
-    }
-
-    for sample in &dict_header_samples {
-        if let Some(doc) = parse_untidy_rime_yaml(sample)
-            && yaml_contains_lua_component(&doc)
-        {
-            has_scripts = true;
-        }
     }
 
     build_scheme_info(
@@ -1546,10 +1997,10 @@ fn inspect_market_zip_reader<R: Read + Seek>(
     }
 
     let mut total_bytes = 0u64;
+    let mut total_yaml_bytes = 0usize;
     let mut actual_decompressed_budget = MAX_SCHEME_EXPANDED_BYTES;
     let mut entry_count = 0u64;
     let mut yaml_raw = BTreeMap::<String, Vec<u8>>::new();
-    let mut dict_header_samples = Vec::<Vec<u8>>::new();
     let mut file_infos = Vec::with_capacity(selected.len());
     let mut seen_dicts = BTreeSet::new();
 
@@ -1576,35 +2027,31 @@ fn inspect_market_zip_reader<R: Read + Seek>(
         let max_for_entry = declared_size.min(actual_decompressed_budget);
 
         let actual_read = if lower.ends_with(".dict.yaml") {
-            let (counted, read_bytes, header_lua, header_sample) =
+            let (counted, read_bytes, header_truncated, header_sample) =
                 count_dict_entries_stream_bounded(&mut entry, max_for_entry, out_file.as_mut())?;
-            if header_lua {
+            if inspect_dict_header_for_lua(header_truncated, &header_sample) {
                 has_scripts = true;
-            }
-            if !header_sample.is_empty() {
-                dict_header_samples.push(header_sample);
             }
             if seen_dicts.insert(lower.clone()) {
                 entry_count = entry_count.saturating_add(counted).min(MAX_SCHEME_ENTRY_COUNT);
             }
             read_bytes
         } else if is_inspectable_yaml(&lower) {
-            let capture_limit = if declared_size <= MAX_YAML_INSPECT_BYTES as u64 {
-                MAX_YAML_INSPECT_BYTES
+            let remaining_yaml = MAX_TOTAL_YAML_INSPECT_BYTES.saturating_sub(total_yaml_bytes);
+            let capture_limit = if declared_size <= MAX_YAML_INSPECT_BYTES as u64
+                && declared_size <= remaining_yaml as u64
+            {
+                MAX_YAML_INSPECT_BYTES.min(remaining_yaml)
             } else {
                 0
             };
-            let (read_bytes, found_lua, captured) = scan_yaml_stream_bounded(
-                &mut entry,
-                max_for_entry,
-                capture_limit,
-                out_file.as_mut(),
-            )?;
-            if found_lua {
-                has_scripts = true;
-            }
+            let (read_bytes, captured) =
+                read_yaml_stream_bounded(&mut entry, max_for_entry, capture_limit, out_file.as_mut())?;
             if let Some(bytes) = captured {
+                total_yaml_bytes = total_yaml_bytes.saturating_add(bytes.len());
                 yaml_raw.insert(relative.clone(), bytes);
+            } else {
+                has_scripts = true;
             }
             read_bytes
         } else {
@@ -1624,14 +2071,6 @@ fn inspect_market_zip_reader<R: Read + Seek>(
             name: relative,
             size: declared_size,
         });
-    }
-
-    for sample in &dict_header_samples {
-        if let Some(doc) = parse_untidy_rime_yaml(sample)
-            && yaml_contains_lua_component(&doc)
-        {
-            has_scripts = true;
-        }
     }
 
     build_scheme_info(
@@ -1686,20 +2125,19 @@ fn drain_bounded(
     }
 }
 
-fn scan_yaml_stream_bounded(
+fn read_yaml_stream_bounded(
     reader: &mut dyn Read,
     max_bytes: u64,
     capture_limit: usize,
     mut write_to: Option<&mut fs::File>,
-) -> Result<(u64, bool, Option<Vec<u8>>), MarketError> {
+) -> Result<(u64, Option<Vec<u8>>), MarketError> {
+    if capture_limit == 0 {
+        let total = drain_bounded(reader, max_bytes, write_to)?;
+        return Ok((total, None));
+    }
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
-    let mut scanner = LuaStreamScanner::new();
-    let mut captured = if capture_limit > 0 {
-        Some(Vec::with_capacity(capture_limit.min(64 * 1024)))
-    } else {
-        None
-    };
+    let mut captured = Some(Vec::with_capacity(capture_limit.min(64 * 1024)));
 
     loop {
         let remaining = max_bytes.saturating_add(1).saturating_sub(total);
@@ -1711,14 +2149,13 @@ fn scan_yaml_stream_bounded(
             .read(&mut buf[..to_read])
             .map_err(|e| MarketError::invalid(format!("解压方案配置失败：{e}")))?;
         if n == 0 {
-            return Ok((total, scanner.found(), captured));
+            return Ok((total, captured));
         }
         total = total.saturating_add(n as u64);
         if total > max_bytes {
             return Err(MarketError::too_large("方案压缩包解压大小超出限制"));
         }
         let slice = &buf[..n];
-        scanner.feed(slice);
         if let Some(out) = write_to.as_deref_mut() {
             out.write_all(slice)
                 .map_err(|e| MarketError::invalid(format!("写入解压文件失败：{e}")))?;
@@ -1810,170 +2247,8 @@ fn slice_contains_lua_needle(bytes: &[u8]) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum LineScanState {
-    LeadingWs,
-    Comment,
-    Code,
-}
-
-/// Fixed-memory streaming scanner for `lua_<component>` in YAML text.
-/// Only skips whole-line `#` comments; scans across arbitrary chunk boundaries with overlap.
-struct LuaStreamScanner {
-    found: bool,
-    bom_state: u8,
-    line_state: LineScanState,
-    tail: [u8; 16],
-    tail_len: usize,
-}
-
-impl LuaStreamScanner {
-    const OVERLAP: usize = 13; // max needle length (14) - 1
-
-    fn new() -> Self {
-        Self {
-            found: false,
-            bom_state: 0,
-            line_state: LineScanState::LeadingWs,
-            tail: [0u8; 16],
-            tail_len: 0,
-        }
-    }
-
-    fn found(&self) -> bool {
-        self.found
-    }
-
-    fn scan_bytes(bytes: &[u8]) -> bool {
-        let mut scanner = Self::new();
-        scanner.feed(bytes);
-        scanner.found()
-    }
-
-    fn feed(&mut self, mut bytes: &[u8]) {
-        if self.found || bytes.is_empty() {
-            return;
-        }
-        // Strip optional UTF-8 BOM at byte 0..3 even if split across chunks.
-        while self.bom_state < 3 && !bytes.is_empty() {
-            let b = bytes[0];
-            bytes = &bytes[1..];
-            match (self.bom_state, b) {
-                (0, 0xEF) => self.bom_state = 1,
-                (1, 0xBB) => self.bom_state = 2,
-                (2, 0xBF) => self.bom_state = 3,
-                (0, other) => {
-                    self.bom_state = 3;
-                    self.feed_after_bom(&[other]);
-                }
-                (1, other) => {
-                    self.bom_state = 3;
-                    self.feed_after_bom(&[0xEF, other]);
-                }
-                (2, other) => {
-                    self.bom_state = 3;
-                    self.feed_after_bom(&[0xEF, 0xBB, other]);
-                }
-                _ => self.bom_state = 3,
-            }
-        }
-        if !bytes.is_empty() && !self.found {
-            self.feed_after_bom(bytes);
-        }
-    }
-
-    fn feed_after_bom(&mut self, mut bytes: &[u8]) {
-        while !bytes.is_empty() && !self.found {
-            match self.line_state {
-                LineScanState::LeadingWs => {
-                    let mut i = 0;
-                    while i < bytes.len() {
-                        match bytes[i] {
-                            b' ' | b'\t' | b'\r' => i += 1,
-                            b'\n' => {
-                                self.tail_len = 0;
-                                i += 1;
-                            }
-                            b'#' => {
-                                self.line_state = LineScanState::Comment;
-                                self.tail_len = 0;
-                                i += 1;
-                                break;
-                            }
-                            _ => {
-                                self.line_state = LineScanState::Code;
-                                break;
-                            }
-                        }
-                    }
-                    bytes = &bytes[i..];
-                }
-                LineScanState::Comment => {
-                    if let Some(nl) = bytes.iter().position(|&b| b == b'\n') {
-                        self.line_state = LineScanState::LeadingWs;
-                        self.tail_len = 0;
-                        bytes = &bytes[nl + 1..];
-                    } else {
-                        return;
-                    }
-                }
-                LineScanState::Code => {
-                    let (code_slice, hit_nl, rest) =
-                        if let Some(nl) = bytes.iter().position(|&b| b == b'\n') {
-                            (&bytes[..nl], true, &bytes[nl + 1..])
-                        } else {
-                            (bytes, false, &[][..])
-                        };
-                    self.scan_code_slice(code_slice);
-                    if hit_nl {
-                        self.line_state = LineScanState::LeadingWs;
-                        self.tail_len = 0;
-                    }
-                    bytes = rest;
-                }
-            }
-        }
-    }
-
-    fn scan_code_slice(&mut self, slice: &[u8]) {
-        if self.found || slice.is_empty() {
-            return;
-        }
-        if self.tail_len > 0 {
-            let mut bridge = [0u8; 32];
-            bridge[..self.tail_len].copy_from_slice(&self.tail[..self.tail_len]);
-            let take_head = slice.len().min(Self::OVERLAP);
-            bridge[self.tail_len..self.tail_len + take_head].copy_from_slice(&slice[..take_head]);
-            if slice_contains_lua_needle(&bridge[..self.tail_len + take_head]) {
-                self.found = true;
-                return;
-            }
-        }
-        if slice_contains_lua_needle(slice) {
-            self.found = true;
-            return;
-        }
-        if slice.len() >= Self::OVERLAP {
-            self.tail[..Self::OVERLAP].copy_from_slice(&slice[slice.len() - Self::OVERLAP..]);
-            self.tail_len = Self::OVERLAP;
-        } else {
-            let combined = self.tail_len + slice.len();
-            if combined <= Self::OVERLAP {
-                self.tail[self.tail_len..combined].copy_from_slice(slice);
-                self.tail_len = combined;
-            } else {
-                let drop = combined - Self::OVERLAP;
-                self.tail.copy_within(drop..self.tail_len, 0);
-                let kept = self.tail_len - drop;
-                self.tail[kept..kept + slice.len()].copy_from_slice(slice);
-                self.tail_len = Self::OVERLAP;
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum HeaderDotsState {
-    LeadingWs,
+    Col0,
     Dot1,
     Dot2,
     Dot3,
@@ -1988,14 +2263,23 @@ enum BodyLineState {
     Entry,
 }
 
-/// Fixed-memory streaming counter for `*.dict.yaml`: counts entries after `...` and
-/// simultaneously scans the YAML header (before `...`) for `lua_*` components.
+/// Fixed-memory streaming counter for `*.dict.yaml`: counts entries after column-0 `...`
+/// and captures the YAML header (up to 64 KiB) for complete `serde_yaml` inspection.
 pub fn count_dict_entries_stream(
     mut reader: impl Read,
     max_bytes: u64,
 ) -> Result<u64, MarketError> {
     let (count, _, _, _) = count_dict_entries_stream_bounded(&mut reader, max_bytes, None)?;
     Ok(count)
+}
+
+fn inspect_dict_header_for_lua(header_truncated: bool, header_sample: &[u8]) -> bool {
+    if header_truncated {
+        return true;
+    }
+    let header_only = split_dict_header_bytes(header_sample);
+    let (_, has_lua) = parse_rime_yaml_checked(header_only);
+    has_lua
 }
 
 fn count_dict_entries_stream_bounded(
@@ -2007,62 +2291,73 @@ fn count_dict_entries_stream_bounded(
     let mut total_read = 0u64;
     let mut bom_state = 0u8;
     let mut in_body = false;
-    let mut header_dots = HeaderDotsState::LeadingWs;
+    let mut prev_cr = false;
+    let mut header_dots = HeaderDotsState::Col0;
     let mut body_line = BodyLineState::LeadingWs;
     let mut count = 0u64;
-    let mut header_lua = LuaStreamScanner::new();
+    let mut header_truncated = false;
     let mut header_sample = Vec::<u8>::new();
 
     let process_byte = |b: u8,
                         in_body: &mut bool,
+                        prev_cr: &mut bool,
                         header_dots: &mut HeaderDotsState,
                         body_line: &mut BodyLineState,
                         count: &mut u64,
-                        header_lua: &mut LuaStreamScanner,
+                        header_truncated: &mut bool,
                         header_sample: &mut Vec<u8>| {
+        if *prev_cr && b == b'\n' {
+            *prev_cr = false;
+            return;
+        }
+        let is_eol = b == b'\n' || b == b'\r';
+        *prev_cr = b == b'\r';
+
         if !*in_body {
-            header_lua.feed(&[b]);
-            if header_sample.len() < MAX_DICT_HEADER_SAMPLE_BYTES {
-                header_sample.push(b);
-            }
-            match b {
-                b'\n' => {
-                    if matches!(*header_dots, HeaderDotsState::Dot3 | HeaderDotsState::TrailingWs) {
-                        *in_body = true;
-                        *body_line = BodyLineState::LeadingWs;
+            if is_eol {
+                if matches!(*header_dots, HeaderDotsState::Dot3 | HeaderDotsState::TrailingWs) {
+                    *in_body = true;
+                    *body_line = BodyLineState::LeadingWs;
+                    *header_dots = HeaderDotsState::Col0;
+                    return;
+                }
+                *header_dots = HeaderDotsState::Col0;
+            } else {
+                match b {
+                    b' ' | b'\t' => {
+                        *header_dots = match *header_dots {
+                            HeaderDotsState::Dot3 | HeaderDotsState::TrailingWs => {
+                                HeaderDotsState::TrailingWs
+                            }
+                            _ => HeaderDotsState::Other,
+                        };
                     }
-                    *header_dots = HeaderDotsState::LeadingWs;
-                }
-                b' ' | b'\t' | b'\r' => {
-                    *header_dots = match *header_dots {
-                        HeaderDotsState::LeadingWs => HeaderDotsState::LeadingWs,
-                        HeaderDotsState::Dot3 | HeaderDotsState::TrailingWs => {
-                            HeaderDotsState::TrailingWs
-                        }
-                        _ => HeaderDotsState::Other,
-                    };
-                }
-                b'.' => {
-                    *header_dots = match *header_dots {
-                        HeaderDotsState::LeadingWs => HeaderDotsState::Dot1,
-                        HeaderDotsState::Dot1 => HeaderDotsState::Dot2,
-                        HeaderDotsState::Dot2 => HeaderDotsState::Dot3,
-                        _ => HeaderDotsState::Other,
-                    };
-                }
-                _ => {
-                    *header_dots = HeaderDotsState::Other;
+                    b'.' => {
+                        *header_dots = match *header_dots {
+                            HeaderDotsState::Col0 => HeaderDotsState::Dot1,
+                            HeaderDotsState::Dot1 => HeaderDotsState::Dot2,
+                            HeaderDotsState::Dot2 => HeaderDotsState::Dot3,
+                            _ => HeaderDotsState::Other,
+                        };
+                    }
+                    _ => {
+                        *header_dots = HeaderDotsState::Other;
+                    }
                 }
             }
+            if header_sample.len() < MAX_DICT_HEADER_SAMPLE_BYTES {
+                header_sample.push(if b == b'\r' { b'\n' } else { b });
+            } else {
+                *header_truncated = true;
+            }
+        } else if is_eol {
+            if *body_line == BodyLineState::Entry {
+                *count = count.saturating_add(1);
+            }
+            *body_line = BodyLineState::LeadingWs;
         } else {
             match b {
-                b'\n' => {
-                    if *body_line == BodyLineState::Entry {
-                        *count = count.saturating_add(1);
-                    }
-                    *body_line = BodyLineState::LeadingWs;
-                }
-                b' ' | b'\t' | b'\r' => {}
+                b' ' | b'\t' => {}
                 b'#' => {
                     if *body_line == BodyLineState::LeadingWs {
                         *body_line = BodyLineState::Comment;
@@ -2117,10 +2412,11 @@ fn count_dict_entries_stream_bounded(
                         process_byte(
                             other,
                             &mut in_body,
+                            &mut prev_cr,
                             &mut header_dots,
                             &mut body_line,
                             &mut count,
-                            &mut header_lua,
+                            &mut header_truncated,
                             &mut header_sample,
                         );
                     }
@@ -2130,10 +2426,11 @@ fn count_dict_entries_stream_bounded(
                             process_byte(
                                 byte,
                                 &mut in_body,
+                                &mut prev_cr,
                                 &mut header_dots,
                                 &mut body_line,
                                 &mut count,
-                                &mut header_lua,
+                                &mut header_truncated,
                                 &mut header_sample,
                             );
                         }
@@ -2144,10 +2441,11 @@ fn count_dict_entries_stream_bounded(
                             process_byte(
                                 byte,
                                 &mut in_body,
+                                &mut prev_cr,
                                 &mut header_dots,
                                 &mut body_line,
                                 &mut count,
-                                &mut header_lua,
+                                &mut header_truncated,
                                 &mut header_sample,
                             );
                         }
@@ -2158,10 +2456,11 @@ fn count_dict_entries_stream_bounded(
                 process_byte(
                     b,
                     &mut in_body,
+                    &mut prev_cr,
                     &mut header_dots,
                     &mut body_line,
                     &mut count,
-                    &mut header_lua,
+                    &mut header_truncated,
                     &mut header_sample,
                 );
             }
@@ -2171,65 +2470,149 @@ fn count_dict_entries_stream_bounded(
     if in_body && body_line == BodyLineState::Entry {
         count = count.saturating_add(1);
     }
-    Ok((count, total_read, header_lua.found(), header_sample))
+    Ok((count, total_read, header_truncated, header_sample))
 }
 
-fn trim_ascii_ws(mut bytes: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = bytes.split_first() {
-        if matches!(first, b' ' | b'\t' | b'\r' | b'\n') {
-            bytes = rest;
-        } else {
-            break;
+fn loose_yaml_with_lua_check(bytes: &[u8]) -> Result<(YamlValue, bool), serde_yaml::Error> {
+    use std::cell::Cell;
+    thread_local! {
+        static SAW_LUA: Cell<bool> = const { Cell::new(false) };
+    }
+    SAW_LUA.with(|flag| flag.set(false));
+
+    struct Loose(YamlValue);
+    impl<'de> serde::Deserialize<'de> for Loose {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = Loose;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("YAML value")
+                }
+                fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Loose, E> {
+                    Ok(Loose(v.into()))
+                }
+                fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Loose, E> {
+                    Ok(Loose(v.into()))
+                }
+                fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Loose, E> {
+                    Ok(Loose(v.into()))
+                }
+                fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Loose, E> {
+                    Ok(Loose(YamlValue::Number(v.into())))
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Loose, E> {
+                    if slice_contains_lua_needle(v.as_bytes()) {
+                        SAW_LUA.with(|flag| flag.set(true));
+                    }
+                    Ok(Loose(v.into()))
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Loose, E> {
+                    Ok(Loose(YamlValue::Null))
+                }
+                fn visit_none<E: serde::de::Error>(self) -> Result<Loose, E> {
+                    self.visit_unit()
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Loose, A::Error> {
+                    let mut values = Vec::new();
+                    while let Some(Loose(v)) = seq.next_element()? {
+                        values.push(v);
+                    }
+                    Ok(Loose(YamlValue::Sequence(values)))
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Loose, A::Error> {
+                    let mut values = serde_yaml::Mapping::new();
+                    while let Some((Loose(k), Loose(v))) = map.next_entry()? {
+                        values.insert(k, v);
+                    }
+                    Ok(Loose(YamlValue::Mapping(values)))
+                }
+            }
+            d.deserialize_any(Visitor)
         }
     }
-    while let Some((&last, rest)) = bytes.split_last() {
-        if matches!(last, b' ' | b'\t' | b'\r' | b'\n') {
-            bytes = rest;
-        } else {
-            break;
+
+    let val = serde_yaml::from_slice::<Loose>(bytes)?.0;
+    let saw_lua = SAW_LUA.with(Cell::get) || yaml_contains_lua_component(&val);
+    Ok((val, saw_lua))
+}
+
+fn parse_yaml_once_checked(bytes: &[u8]) -> Option<(YamlValue, bool)> {
+    if let Ok(val) = serde_yaml::from_slice::<YamlValue>(bytes) {
+        let has_lua = yaml_contains_lua_component(&val);
+        return Some((val, has_lua));
+    }
+    loose_yaml_with_lua_check(bytes).ok()
+}
+
+/// Parses a Rime YAML document with `serde_yaml` and reports whether Lua components are
+/// present or could not be ruled out. Any YAML that `serde_yaml` fails to parse completely
+/// conservatively returns `(None, true)` so `hasScripts` is set to `true`.
+fn parse_rime_yaml_checked(bytes: &[u8]) -> (Option<YamlValue>, bool) {
+    let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if let Some((val, has_lua)) = parse_yaml_once_checked(stripped) {
+        return (Some(val), has_lua);
+    }
+    // Retry only after normalizing CR/CRLF line breaks and leading/separator tabs.
+    let text = String::from_utf8_lossy(stripped);
+    let mut cleaned = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_indent = true;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                cleaned.push('\n');
+                in_indent = true;
+            }
+            '\n' => {
+                cleaned.push('\n');
+                in_indent = true;
+            }
+            '\t' => {
+                if in_indent {
+                    cleaned.push_str("  ");
+                } else {
+                    cleaned.push(' ');
+                }
+            }
+            other => {
+                if other != ' ' {
+                    in_indent = false;
+                }
+                cleaned.push(other);
+            }
         }
     }
-    bytes
+    if let Some((val, has_lua)) = parse_yaml_once_checked(cleaned.as_bytes()) {
+        return (Some(val), has_lua);
+    }
+    (None, true)
 }
 
 fn parse_untidy_rime_yaml(bytes: &[u8]) -> Option<YamlValue> {
-    let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    if let Ok(val) = crate::upload_bundle::read_rime_yaml(stripped) {
-        return Some(val);
-    }
-    // Retry after normalizing BOM, C0 control chars, and indentation/separator tabs.
-    let text = String::from_utf8_lossy(stripped);
-    let mut cleaned = String::with_capacity(text.len());
-    for line in text.split('\n') {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let mut out_line = String::with_capacity(line.len());
-        let mut in_indent = true;
-        for ch in line.chars() {
-            if in_indent && ch == '\t' {
-                out_line.push_str("  ");
-            } else if ch == '\t' {
-                in_indent = false;
-                out_line.push(' ');
-            } else if ch.is_control() {
-                // Skip stray C0/C1 controls that break strict YAML parsers.
-            } else {
-                if ch != ' ' {
-                    in_indent = false;
-                }
-                out_line.push(ch);
-            }
-        }
-        cleaned.push_str(&out_line);
-        cleaned.push('\n');
-    }
-    crate::upload_bundle::read_rime_yaml(cleaned.as_bytes()).ok()
+    parse_rime_yaml_checked(bytes).0
 }
 
 fn yaml_contains_lua_component(value: &YamlValue) -> bool {
     match value {
         YamlValue::String(s) => slice_contains_lua_needle(s.as_bytes()),
         YamlValue::Sequence(items) => items.iter().any(yaml_contains_lua_component),
-        YamlValue::Mapping(map) => map.values().any(yaml_contains_lua_component),
+        YamlValue::Mapping(map) => map
+            .iter()
+            .any(|(k, v)| yaml_contains_lua_component(k) || yaml_contains_lua_component(v)),
+        YamlValue::Tagged(tagged) => {
+            slice_contains_lua_needle(tagged.tag.to_string().as_bytes())
+                || yaml_contains_lua_component(&tagged.value)
+        }
         _ => false,
     }
 }
@@ -2280,16 +2663,15 @@ fn build_scheme_info(
 ) -> Result<SchemeInfo, MarketError> {
     let file_count = file_infos.len() as u32;
 
-    // Parse all inspectable YAML files tolerantly; a broken file never breaks the others.
+    // Parse all inspectable YAML files tolerantly; a broken file never breaks the others,
+    // and any YAML not parsed completely by serde_yaml sets has_scripts = true (R1).
     let mut parsed_docs = BTreeMap::<String, YamlValue>::new();
     for (path, bytes) in yaml_raw {
-        if LuaStreamScanner::scan_bytes(bytes) {
+        let (parsed, file_has_lua) = parse_rime_yaml_checked(bytes);
+        if file_has_lua {
             has_scripts = true;
         }
-        if let Some(doc) = parse_untidy_rime_yaml(bytes) {
-            if yaml_contains_lua_component(&doc) {
-                has_scripts = true;
-            }
+        if let Some(doc) = parsed {
             parsed_docs.insert(path.clone(), doc);
         }
     }
@@ -3323,21 +3705,21 @@ mod tests {
         let dict_a = b"\xef\xbb\xbf---\nname: wubi86\nversion: \"1\"\n...\n# comment\n\n\xe5\xb7\xa5\ta\n\xe4\xb8\x80\tg\n   # indented comment\n\xe4\xb8\x8a\thhgg\n".to_vec();
         let dict_b = b"---\nname: extra\n...\n\xe4\xb8\xad\tk\n".to_vec();
 
-        let files = vec![
-            ("wubi86.schema.yaml".into(), schema_bytes),
-            ("common.yaml".into(), common_yaml),
-            ("broken.schema.yaml".into(), broken_yaml),
-            ("pinyin_simp.schema.yaml".into(), dep_schema),
-            ("wubi86.dict.yaml".into(), dict_a),
-            ("sub/extra.dict.yaml".into(), dict_b),
+        // Clean untidy package (BOM, tabs, multiline, __include, __patch) parses with has_scripts = false.
+        let clean_files = vec![
+            ("wubi86.schema.yaml".into(), schema_bytes.clone()),
+            ("common.yaml".into(), common_yaml.clone()),
+            ("pinyin_simp.schema.yaml".into(), dep_schema.clone()),
+            ("wubi86.dict.yaml".into(), dict_a.clone()),
+            ("sub/extra.dict.yaml".into(), dict_b.clone()),
             ("default.yaml".into(), b"schema_list:\n  - schema: wubi86\n".to_vec()),
         ];
 
-        let info = read_scheme_info_from_files(&files).unwrap();
+        let info = read_scheme_info_from_files(&clean_files).unwrap();
         assert_eq!(info.version, 1);
         assert!(!info.has_scripts);
         assert_eq!(info.entry_count, 4);
-        assert_eq!(info.file_count, 7);
+        assert_eq!(info.file_count, 6);
         assert_eq!(info.schemas.len(), 1);
         let s = &info.schemas[0];
         assert_eq!(s.id, "wubi86");
@@ -3361,6 +3743,18 @@ mod tests {
         let json = info.to_bounded_json().unwrap();
         let validated = validate_scheme_info_json(&json).unwrap();
         assert_eq!(validated, info);
+
+        // Broken peer schema must not break reading wubi86, and per R1 sets has_scripts = true.
+        let mut with_broken = clean_files;
+        with_broken.push(("broken.schema.yaml".into(), broken_yaml));
+        let info_broken = read_scheme_info_from_files(&with_broken).unwrap();
+        assert_eq!(info_broken.schemas.len(), 1);
+        assert_eq!(info_broken.schemas[0].id, "wubi86");
+        assert_eq!(info_broken.file_count, 7);
+        assert!(
+            info_broken.has_scripts,
+            "R1: unparseable peer YAML must conservatively set has_scripts = true"
+        );
     }
 
     #[test]
@@ -3591,10 +3985,21 @@ mod tests {
         let base_schema = b"schema:\n  schema_id: demo\n  name: Demo\n";
         for reserved in [
             "CON.txt",
+            "CON .txt",
+            "CON   .yaml",
             "nul.schema.yaml",
             "sub/AUX.yaml",
             "COM1.txt",
+            "COM\u{00b9}.txt",
+            "lpt\u{00b2}.yaml",
+            "lpt\u{00b3}",
             "lpt9",
+            "bad<name.txt",
+            "bad>name.txt",
+            "bad\"name.txt",
+            "bad|name.txt",
+            "bad?name.txt",
+            "bad*name.txt",
         ] {
             let zip = make_zip(&[("demo.schema.yaml", base_schema), (reserved, b"x")]);
             let err = read_scheme_info_from_zip_reader(Cursor::new(zip))
@@ -3929,6 +4334,519 @@ mod tests {
             crate::packages::extract_filtered_zip_for_test(f, &dest, true)
                 .expect("local import on macOS/Linux must still accept CON.txt");
             assert!(dest.join("CON.txt").is_file());
+        }
+    }
+
+    #[test]
+    fn proof_r1_and_sm1_dict_indented_dots_escapes_bare_cr_dup_keys_and_total_yaml_cap() {
+        let base_schema = b"schema:\n  schema_id: demo\n  name: Demo\n";
+
+        // 1. Indented `  ...` inside a block scalar in *.dict.yaml must NOT end header parsing.
+        let dict_indented_dots = concat!(
+            "---\n",
+            "name: sneaky\n",
+            "description: |\n",
+            "  hello\n",
+            "  ...\n",
+            "patch:\n",
+            "  engine/filters/@next: lua_filter@*evil\n",
+            "...\n",
+            "一\ta\n",
+        );
+        let zip1 = make_zip(&[
+            ("demo.schema.yaml", base_schema),
+            ("sneaky.dict.yaml", dict_indented_dots.as_bytes()),
+        ]);
+        let info1 = read_scheme_info_from_zip_reader(Cursor::new(zip1)).unwrap();
+        assert!(info1.has_scripts, "R1: indented `...` in .dict.yaml must not hide Lua");
+        assert_eq!(info1.entry_count, 1);
+
+        // 2. YAML escape sequences under and above 4 MiB (.yaml) and 64 KiB (.dict.yaml header).
+        let zip_esc_small = make_zip(&[
+            ("demo.schema.yaml", base_schema),
+            ("esc.yaml", b"patch:\n  engine/filters/@next: \"lua\\x5ffilter@*evil\"\n"),
+        ]);
+        assert!(
+            read_scheme_info_from_zip_reader(Cursor::new(zip_esc_small))
+                .unwrap()
+                .has_scripts,
+            "R1: hex-escaped lua_filter in small YAML must set has_scripts"
+        );
+
+        let mut big_esc = vec![b'#'; MAX_YAML_INSPECT_BYTES + 1024];
+        big_esc.extend_from_slice(b"\npatch:\n  engine/filters/@next: \"lua\\x5ffilter@*evil\"\n");
+        let zip_esc_big = make_zip(&[
+            ("demo.schema.yaml", base_schema),
+            ("big_esc.yaml", &big_esc),
+        ]);
+        assert!(
+            read_scheme_info_from_zip_reader(Cursor::new(zip_esc_big))
+                .unwrap()
+                .has_scripts,
+            "R1: >4 MiB YAML not parsed by serde_yaml must set has_scripts"
+        );
+
+        let mut big_dict_hdr = b"---\nname: big\ncomment: |\n".to_vec();
+        big_dict_hdr.resize(MAX_DICT_HEADER_SAMPLE_BYTES + 1024, b' ');
+        big_dict_hdr.extend_from_slice(b"\npatch:\n  engine/filters/@next: \"lua\\x5ffilter@*evil\"\n...\n\xe4\xb8\x80\ta\n");
+        let zip_dict_big = make_zip(&[
+            ("demo.schema.yaml", base_schema),
+            ("big_hdr.dict.yaml", &big_dict_hdr),
+        ]);
+        assert!(
+            read_scheme_info_from_zip_reader(Cursor::new(zip_dict_big))
+                .unwrap()
+                .has_scripts,
+            "R1: >64 KiB .dict.yaml header must set has_scripts"
+        );
+
+        // 3. Bare `\r` comment line break (both small and >4 MiB).
+        let zip_cr_small = make_zip(&[
+            ("demo.schema.yaml", base_schema),
+            ("cr.yaml", b"# header\rpatch:\r  engine/filters/@next: lua_filter@*evil\r"),
+        ]);
+        assert!(
+            read_scheme_info_from_zip_reader(Cursor::new(zip_cr_small))
+                .unwrap()
+                .has_scripts,
+            "R1: bare CR after comment in small YAML must set has_scripts"
+        );
+
+        let mut big_cr = b"# header\r".to_vec();
+        big_cr.resize(MAX_YAML_INSPECT_BYTES + 1024, b' ');
+        big_cr.extend_from_slice(b"\rpatch:\r  engine/filters/@next: lua_filter@*evil\r");
+        let zip_cr_big = make_zip(&[
+            ("demo.schema.yaml", base_schema),
+            ("big_cr.yaml", &big_cr),
+        ]);
+        assert!(
+            read_scheme_info_from_zip_reader(Cursor::new(zip_cr_big))
+                .unwrap()
+                .has_scripts,
+            "R1: >4 MiB bare CR YAML must set has_scripts"
+        );
+
+        // 4. Duplicate key overwrite must NOT hide an earlier lua_* value.
+        let zip_dup = make_zip(&[
+            ("demo.schema.yaml", base_schema),
+            (
+                "dup.yaml",
+                b"patch:\n  engine/filters/@next: lua_filter@*evil\n  engine/filters/@next: uniquifier\n",
+            ),
+        ]);
+        assert!(
+            read_scheme_info_from_zip_reader(Cursor::new(zip_dup))
+                .unwrap()
+                .has_scripts,
+            "R1: duplicate key overriding lua_filter must still set has_scripts"
+        );
+
+        // 5. SM1: Total YAML inspect byte cap (16 MiB) skips parsing excess YAMLs and sets has_scripts = true.
+        let mut many_entries: Vec<(String, Vec<u8>)> = vec![
+            ("demo.schema.yaml".into(), base_schema.to_vec()),
+        ];
+        let chunk_yaml = format!("note: {}\n", "a".repeat(3 * 1024 * 1024));
+        for i in 0..7 {
+            many_entries.push((format!("pad_{i}.yaml"), chunk_yaml.as_bytes().to_vec()));
+        }
+        let zip_refs: Vec<(&str, &[u8])> = many_entries
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
+        let zip_many = make_zip(&zip_refs);
+        let started = std::time::Instant::now();
+        let info_many = read_scheme_info_from_zip_reader(Cursor::new(zip_many)).unwrap();
+        assert!(
+            info_many.has_scripts,
+            "SM1 + R1: exceeding total 16 MiB YAML cap must set has_scripts = true"
+        );
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "SM1: total YAML cap should keep inspection fast, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn r2_and_r3_allowlist_permanent_table_93_private_and_5_real_cdn_needed_files() {
+        // Table 1: All 93 real private/front-end files from review-market-core-second-report.md.
+        // 92 must be strictly excluded; `default.custom.yaml` must be stripped to `schema_list` only.
+        let private_92: &[&str] = &[
+            // Squirrel (15)
+            "squirrel.yaml",
+            "squirrel.custom.yaml",
+            "rime.squirrel.INFO",
+            "rime.squirrel.WARNING",
+            "rime.squirrel.ERROR",
+            "rime.squirrel.20261230-120000.1234.INFO",
+            "squirrel.info",
+            "installation.yaml",
+            "installation.custom.yaml",
+            "user.yaml",
+            ".DS_Store",
+            "sync/mac-uuid/luna_pinyin.userdb.txt",
+            "sync/mac-uuid/installation.yaml",
+            "build/luna_pinyin.schema.yaml",
+            "build/luna_pinyin.table.bin",
+            // Weasel (14)
+            "weasel.yaml",
+            "weasel.custom.yaml",
+            "rime.weasel.INFO",
+            "rime.weasel.WARNING",
+            "WeaselServer.log",
+            "Thumbs.db",
+            "desktop.ini",
+            "luna_pinyin.userdb/CURRENT",
+            "LOCK",
+            "LOG",
+            "LOG.old",
+            "MANIFEST-000001",
+            "000005.ldb",
+            "000006.sst",
+            // fcitx5 (7)
+            "fcitx5.yaml",
+            "fcitx5.custom.yaml",
+            "fcitx.yaml",
+            "rime.conf",
+            "profile",
+            "conf/rime.conf",
+            "rime.fcitx5.INFO",
+            // ibus (5)
+            "ibus_rime.yaml",
+            "ibus_rime.custom.yaml",
+            "ibus-rime.custom.yaml",
+            "rime.ibus.INFO",
+            "ibus-rime.yaml",
+            // Trime (8)
+            "trime.yaml",
+            "trime.custom.yaml",
+            "backgrounds/my_photo.jpg",
+            "fonts/personal.ttf",
+            "trime.log",
+            "tongwenfeng.trime.yaml",
+            "my_personal.trime.yaml",
+            "trime_themes/dark.yaml",
+            // Hamster (6)
+            "hamster.yaml",
+            "hamster.custom.yaml",
+            "Hamster.yaml",
+            "hamster_backup.zip",
+            "hamster3.yaml",
+            "tools/Hamster/melt_eng.custom.yaml",
+            // Hallelujah / Yuanshu / Cang / generic rime.yaml (6)
+            "hallelujah.custom.yaml",
+            "user_dictionary.json",
+            "yuanshu.yaml",
+            "cang.yaml",
+            "hallelujah.yaml",
+            "rime.yaml",
+            // 雾凇 / 万象 / 小鹤 / 虎码 / 键道 / 通用 (31)
+            "custom_phrase.txt",
+            "custom_phrase_double.txt",
+            "rime_ice.custom.yaml",
+            "rime_ice.userdb.txt",
+            "wanxiang.custom.yaml",
+            "user.dict.yaml",
+            "flypy.custom.yaml",
+            "flypy_user.txt",
+            "custom_phrase_super.txt",
+            "tiger.custom.yaml",
+            "tiger_user.txt",
+            "tiger.userdb.kct",
+            "xkjd6.custom.yaml",
+            "keytao.user.dict.yaml",
+            "keytao.user.remove.txt",
+            "zzc_state/user_words.tsv",
+            "user.txt",
+            "my_phrases.txt",
+            "userdb/000001.ldb",
+            "notes.txt",
+            "keytao.sqlite3",
+            "history.db",
+            "log/rime.log",
+            "custom_phrase.dict.yaml",
+            "lua/wanxiang/predict.db",
+            "custom/my_personal.custom.yaml",
+            "my_user.dict.yaml",
+            "user_phrases.yaml",
+            "backup/rime_ice.custom.yaml",
+            "personal_notes.yaml",
+            "lua/my_secrets.txt",
+        ];
+        assert_eq!(private_92.len(), 92, "92 excluded + 1 stripped default.custom.yaml = 93");
+
+        // Table 2: Needed scheme files covering all R2 regressions and all 5 real CDN scheme shapes.
+        let mut files = BTreeMap::<String, Vec<u8>>::new();
+        // Root schemas exercising every reachability edge:
+        // - demo.schema.yaml (user_dict: demo subdir collision, dictionary, packs, __include,
+        //   __patch, import_preset, opencc_config, grammar, lua_*, stabledb subfolder)
+        files.insert(
+            "demo.schema.yaml".into(),
+            concat!(
+                "schema:\n",
+                "  schema_id: demo\n",
+                "  name: Demo\n",
+                "translator:\n",
+                "  dictionary: demo\n",
+                "  user_dict: demo\n",
+                "  packs:\n",
+                "    - packs/extra\n",
+                "punctuator:\n",
+                "  import_preset: symbols\n",
+                "key_binder:\n",
+                "  import_preset: key_bindings\n",
+                "simplifier:\n",
+                "  opencc_config: s2t.json\n",
+                "custom_cc:\n",
+                "  opencc_config: ../custom_opencc/my_s2t.json\n",
+                "grammar:\n",
+                "  language: wanxiang-lts-zh-hans\n",
+                "alt_grammar:\n",
+                "  grammar:\n",
+                "    language: zh-hans-t-essay-bgw\n",
+                "cn_en:\n",
+                "  dictionary: \"\"\n",
+                "  user_dict: en_dicts/cn_en\n",
+                "  db_class: stabledb\n",
+                "engine:\n",
+                "  filters:\n",
+                "    - lua_filter@*hamster_helper\n",
+            )
+            .as_bytes()
+            .to_vec(),
+        );
+        // 雾凇 / 薄荷 double-pinyin variant inheriting `db_class: stabledb` via __include + __patch
+        files.insert(
+            "rime_ice_flypy.schema.yaml".into(),
+            concat!(
+                "schema:\n",
+                "  schema_id: rime_ice_flypy\n",
+                "  name: 雾凇小鹤\n",
+                "cn_en:\n",
+                "  __include: demo.schema:/cn_en\n",
+                "  user_dict: en_dicts/cn_en_flypy\n",
+                "mint_cn_en:\n",
+                "  dictionary: \"\"\n",
+                "  user_dict: dicts/rime_ice.cn_en\n",
+                "  db_class: stabledb\n",
+                "__patch:\n",
+                "  - patch_extra:/more?\n",
+            )
+            .as_bytes()
+            .to_vec(),
+        );
+        files.insert(
+            "patch_extra.yaml".into(),
+            concat!(
+                "more:\n",
+                "  mint_flypy:\n",
+                "    dictionary: \"\"\n",
+                "    user_dict: dicts/rime_ice.cn_en_flypy\n",
+                "    db_class: stabledb\n",
+            )
+            .as_bytes()
+            .to_vec(),
+        );
+        // 冰雪拼音 schema with own `.fixed.txt`
+        files.insert(
+            "snow_jiandao.schema.yaml".into(),
+            b"schema:\n  schema_id: snow_jiandao\n  name: Snow\n".to_vec(),
+        );
+        files.insert(
+            "demo.dict.yaml".into(),
+            concat!(
+                "---\n",
+                "name: demo\n",
+                "import_tables:\n",
+                "  - cn_dicts/8105\n",
+                "  - dicts/base\n",
+                "  - demo/base\n",
+                "  - dicts/custom_simple\n",
+                "...\n",
+                "一\ta\n",
+            )
+            .as_bytes()
+            .to_vec(),
+        );
+        files.insert("default.yaml".into(), b"schema_list:\n  - schema: demo\n".to_vec());
+        files.insert(
+            "default.custom.yaml".into(),
+            concat!(
+                "patch:\n",
+                "  schema_list:\n",
+                "    - schema: demo\n",
+                "  punctuator/symbols:\n",
+                "    '/email': 'me@private.example'\n",
+            )
+            .as_bytes()
+            .to_vec(),
+        );
+        files.insert("symbols.yaml".into(), b"punctuator:\n  symbols: {}\n".to_vec());
+        files.insert("key_bindings.yaml".into(), b"key_binder:\n  bindings: []\n".to_vec());
+        files.insert("essay.txt".into(), b"\xe4\xb8\x80\t100\n".to_vec());
+        files.insert("demo.fixed.txt".into(), b"a\t\xe4\xb8\x80\n".to_vec());
+        files.insert("snow_jiandao.fixed.txt".into(), b"a\t\xe4\xb8\x80\n".to_vec());
+        // Orphan .fixed.txt (not matching any root schema) and unreferenced .gram must be dropped!
+        files.insert("snow_qingyun.fixed.txt".into(), b"a\t\xe4\xb8\x80\n".to_vec());
+        files.insert("unreferenced_model.gram".into(), b"gram".to_vec());
+
+        // Referenced grammar models
+        files.insert("wanxiang-lts-zh-hans.gram".into(), b"gram1".to_vec());
+        files.insert("grammar/zh-hans-t-essay-bgw.gram".into(), b"gram2".to_vec());
+
+        // OpenCC assets (opencc/ + custom_opencc/ via opencc_config)
+        files.insert(
+            "opencc/s2t.json".into(),
+            br#"{"name":"s2t","conversion_chain":[{"dict":{"type":"ocd2","file":"STCharacters.ocd2"}}]}"#.to_vec(),
+        );
+        files.insert("opencc/STCharacters.ocd2".into(), b"ocd2".to_vec());
+        files.insert("opencc/emoji.txt".into(), b"smile\t:)\n".to_vec());
+        files.insert(
+            "custom_opencc/my_s2t.json".into(),
+            br#"{"name":"my","conversion_chain":[{"dict":{"type":"text","file":"my_table.tsv"}}]}"#.to_vec(),
+        );
+        files.insert("custom_opencc/my_table.tsv".into(), b"a\tb\n".to_vec());
+
+        // Dictionaries & stabledb CN-EN tables
+        files.insert("cn_dicts/8105.dict.yaml".into(), b"---\nname: 8105\n...\n\xe4\xb8\x80\tyi\n".to_vec());
+        files.insert("dicts/base.dict.yaml".into(), b"---\nname: base\n...\n\xe4\xb8\x80\tyi\n".to_vec());
+        files.insert("dicts/custom_simple.dict.yaml".into(), b"---\nname: cs\n...\n\xe4\xb8\x80\tyi\n".to_vec());
+        files.insert("demo/base.dict.yaml".into(), b"---\nname: demo_base\n...\n\xe4\xb8\x80\tyi\n".to_vec());
+        files.insert("packs/extra.dict.yaml".into(), b"---\nname: extra\n...\n\xe4\xb8\x80\tyi\n".to_vec());
+        files.insert("en_dicts/cn_en.txt".into(), b"X\xe5\x85\x89\txguang\n".to_vec());
+        files.insert("en_dicts/cn_en_flypy.txt".into(), b"B\xe7\xab\x99\tbvj\n".to_vec());
+        files.insert("dicts/rime_ice.cn_en.txt".into(), b"A\xe8\x82\xa1\tagu\n".to_vec());
+        files.insert("dicts/rime_ice.cn_en_flypy.txt".into(), b"U\xe7\x9b\x98\tupj\n".to_vec());
+
+        // Lua scripts (including front-end named & log/sync subdirs) + referenced lua/ data files
+        files.insert(
+            "lua/hamster_helper.lua".into(),
+            b"local c = 'lua/data/chars.txt'\nlocal d = \"data/table.db\"\nreturn {}\n".to_vec(),
+        );
+        files.insert("lua/trime_key.lua".into(), b"return {}\n".to_vec());
+        files.insert("lua/weasel_fix.lua".into(), b"return {}\n".to_vec());
+        files.insert("lua/log/util.lua".into(), b"return {}\n".to_vec());
+        files.insert("lua/sync/state.lua".into(), b"return {}\n".to_vec());
+        files.insert("lua/data/chars.txt".into(), b"a\tb\n".to_vec());
+        files.insert("lua/data/table.db".into(), b"static-db".to_vec());
+
+        // Non-Rime junk from the 5 CDN packages
+        for cdn_junk in [
+            "AGENTS.md",
+            "version.txt",
+            "custom/万象键位映射.jpg",
+            "demo.webp",
+            "preview/01.png",
+            "教程/入门.md",
+            "xmjd6.custom.yaml",
+            "xmjd6.user.dict.yaml",
+            "snow_pinyin.user.dict.yaml",
+        ] {
+            files.insert(cdn_junk.into(), b"junk\n".to_vec());
+        }
+
+        // Insert all 92 private/front-end files
+        for p in private_92 {
+            files.entry((*p).to_owned()).or_insert_with(|| b"private-secret\n".to_vec());
+        }
+
+        let entries: Vec<(String, u64)> = files
+            .iter()
+            .map(|(k, v)| (k.clone(), v.len() as u64))
+            .collect();
+        let plan = plan_market_share_files(&entries, |rel, max| {
+            files.get(rel).map(|b| b[..b.len().min(max)].to_vec())
+        });
+
+        let kept_map: BTreeMap<String, PlannedShareAction> = plan.kept.into_iter().collect();
+
+        // 1. ZERO of the 92 private files may get in!
+        for p in private_92 {
+            assert!(
+                !kept_map.contains_key(*p),
+                "R3 PRIVATE LEAK: {p} must NOT be kept in shared scheme ZIP"
+            );
+            assert!(
+                plan.excluded_all.iter().any(|e| e == p),
+                "R3: excluded private file {p} must appear in excluded_all"
+            );
+        }
+
+        // 2. `default.custom.yaml` (93rd) must be stripped to `schema_list` only.
+        match kept_map.get("default.custom.yaml") {
+            Some(PlannedShareAction::KeepBytes(bytes)) => {
+                let text = String::from_utf8_lossy(bytes);
+                assert!(text.contains("demo"));
+                assert!(
+                    !text.contains("me@private.example"),
+                    "R3: personal symbols must be stripped from default.custom.yaml"
+                );
+            }
+            other => panic!("expected stripped KeepBytes for default.custom.yaml, got {other:?}"),
+        }
+
+        // 3. Unreferenced .gram, orphan .fixed.txt, and CDN junk must be dropped.
+        for dropped in [
+            "unreferenced_model.gram",
+            "snow_qingyun.fixed.txt",
+            "AGENTS.md",
+            "version.txt",
+            "custom/万象键位映射.jpg",
+            "demo.webp",
+            "preview/01.png",
+            "教程/入门.md",
+            "xmjd6.custom.yaml",
+            "xmjd6.user.dict.yaml",
+            "snow_pinyin.user.dict.yaml",
+        ] {
+            assert!(
+                !kept_map.contains_key(dropped),
+                "R3: {dropped} must be dropped"
+            );
+        }
+
+        // 4. ALL needed scheme files (including R2 fixes & all 5 CDN package assets) MUST be kept!
+        let required_kept = [
+            "demo.schema.yaml",
+            "rime_ice_flypy.schema.yaml",
+            "snow_jiandao.schema.yaml",
+            "demo.dict.yaml",
+            "default.yaml",
+            "patch_extra.yaml",
+            "wanxiang-lts-zh-hans.gram",
+            "grammar/zh-hans-t-essay-bgw.gram",
+            "opencc/s2t.json",
+            "opencc/STCharacters.ocd2",
+            "opencc/emoji.txt",
+            "custom_opencc/my_s2t.json",
+            "custom_opencc/my_table.tsv",
+            "cn_dicts/8105.dict.yaml",
+            "dicts/base.dict.yaml",
+            "dicts/custom_simple.dict.yaml",
+            "demo/base.dict.yaml",
+            "packs/extra.dict.yaml",
+            "symbols.yaml",
+            "key_bindings.yaml",
+            "essay.txt",
+            "demo.fixed.txt",
+            "snow_jiandao.fixed.txt",
+            "en_dicts/cn_en.txt",
+            "en_dicts/cn_en_flypy.txt",
+            "dicts/rime_ice.cn_en.txt",
+            "dicts/rime_ice.cn_en_flypy.txt",
+            "lua/hamster_helper.lua",
+            "lua/trime_key.lua",
+            "lua/weasel_fix.lua",
+            "lua/log/util.lua",
+            "lua/sync/state.lua",
+            "lua/data/chars.txt",
+            "lua/data/table.db",
+        ];
+        for needed in required_kept {
+            assert!(
+                kept_map.contains_key(needed),
+                "R2 NEEDED FILE DROPPED: {needed} must be kept in shared scheme ZIP"
+            );
         }
     }
 

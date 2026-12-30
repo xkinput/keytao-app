@@ -100,6 +100,9 @@ Future<MarketItemDto> marketShareScheme({
   expectedSha256: expectedSha256,
 );
 
+Future<void> marketCancelSchemeShare() =>
+    RustLib.instance.api.crateApiMarketMarketCancelSchemeShare();
+
 Future<MarketSharePreviewDto> marketSharePreview({
   required MarketKindDto kind,
   required String localId,

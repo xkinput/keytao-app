@@ -1810,6 +1810,8 @@ class MarketShareCore extends SkinCore {
   final updateRequests = <UpdateRequest>[];
   final withdrawRequests = <String>[];
   final loadRequests = <String>[];
+  int cancelSchemeShareCalls = 0;
+  bool _schemeShareCancelled = false;
   bool rotateHashOnUpdate = false;
   int _hashSeq = 1;
   int mineCalls = 0;
@@ -2007,6 +2009,13 @@ class MarketShareCore extends SkinCore {
           args[#source] as String,
           args[#expectedSha256] as String,
         );
+      case #crateApiMarketMarketCancelSchemeShare:
+        cancelSchemeShareCalls++;
+        _schemeShareCancelled = true;
+        if (shareHold case final hold? when !hold.isCompleted) {
+          hold.complete();
+        }
+        return Future<void>.value();
       case #crateApiMarketMarketSharePreview:
         return _handleSharePreview(
           args[#kind] as MarketKindDto,
@@ -2205,6 +2214,7 @@ class MarketShareCore extends SkinCore {
     String source,
     String expectedSha256,
   ) async {
+    _schemeShareCancelled = false;
     shareRequests.add(
       ShareRequest(
         kind: MarketKindDto.scheme,
@@ -2216,6 +2226,12 @@ class MarketShareCore extends SkinCore {
       ),
     );
     if (shareHold case final hold?) await hold.future;
+    if (_schemeShareCancelled) {
+      throw const MarketErrorDto(
+        code: MarketErrorCodeDto.invalid,
+        message: '已停止分享',
+      );
+    }
     if (shareError case final error?) {
       if (error is MarketErrorDto &&
           error.code == MarketErrorCodeDto.unauthorized) {

@@ -1649,6 +1649,335 @@ do {
     expect(state.sync(currentRect: nil), .init(isHidden: true, dirtyRect: nil), "reset clears pending painted rect")
 }
 
+// iOS pasteboard changeCount monitor and multi-item planner.
+do {
+    var monitor = KeyTaoClipboardChangeMonitor()
+    let allowed = KeyTaoClipboardAccessPolicy(historyEnabled: true, hideSensitive: true, isSensitive: false)
+    let sensitiveBlocked = KeyTaoClipboardAccessPolicy(historyEnabled: true, hideSensitive: true, isSensitive: true)
+    let sensitiveAllowed = KeyTaoClipboardAccessPolicy(historyEnabled: true, hideSensitive: false, isSensitive: true)
+    let historyOff = KeyTaoClipboardAccessPolicy(historyEnabled: false, hideSensitive: true, isSensitive: false)
+
+    expect(monitor.shouldPoll(visible: true, hasFullAccess: true, configLoaded: true, access: allowed), true,
+           "polling runs when visible, full access, config loaded, and allowed")
+    expect(monitor.shouldPoll(visible: false, hasFullAccess: true, configLoaded: true, access: allowed), false,
+           "polling stops while keyboard is hidden")
+    expect(monitor.shouldPoll(visible: true, hasFullAccess: false, configLoaded: true, access: allowed), false,
+           "polling stops without Full Access")
+    expect(monitor.shouldPoll(visible: true, hasFullAccess: true, configLoaded: false, access: allowed), false,
+           "polling waits until config loads")
+    expect(monitor.shouldPoll(visible: true, hasFullAccess: true, configLoaded: true, access: historyOff), false,
+           "polling stops when clipboard history is off")
+    expect(monitor.shouldPoll(visible: true, hasFullAccess: true, configLoaded: true, access: sensitiveBlocked), false,
+           "polling stops in sensitive fields when hideSensitive is on")
+    expect(monitor.shouldPoll(visible: true, hasFullAccess: true, configLoaded: true, access: sensitiveAllowed), true,
+           "polling stays on in sensitive fields when hideSensitive is off")
+
+    expect(monitor.beginReadIfChanged(changeCount: 10, visible: true, hasFullAccess: true, configLoaded: true, access: allowed), true,
+           "first observed changeCount triggers a read")
+    expect(monitor.beginReadIfChanged(changeCount: 10, visible: true, hasFullAccess: true, configLoaded: true, access: allowed), false,
+           "unchanged changeCount never re-reads pasteboard content")
+    expect(monitor.beginReadIfChanged(changeCount: 11, visible: true, hasFullAccess: true, configLoaded: true, access: allowed), true,
+           "incremented changeCount triggers a read for the new copy")
+    expect(monitor.beginReadIfChanged(changeCount: 12, visible: true, hasFullAccess: true, configLoaded: true, access: sensitiveBlocked), false,
+           "sensitive field refuses to read or advance observed changeCount")
+    expect(monitor.lastObservedChangeCount, 11, "blocked read leaves lastObservedChangeCount intact")
+
+    monitor.suppress(changeCount: 12)
+    expect(monitor.beginReadIfChanged(changeCount: 12, visible: true, hasFullAccess: true, configLoaded: true, access: allowed), false,
+           "suppressed changeCount is not re-read after clear/delete/sensitive field")
+    expect(monitor.beginReadIfChanged(changeCount: 13, visible: true, hasFullAccess: true, configLoaded: true, access: allowed), true,
+           "new copy increments changeCount and clears suppression")
+
+    monitor.rewindIfMatching(changeCount: 13)
+    expect(monitor.beginReadIfChanged(changeCount: 13, visible: true, hasFullAccess: true, configLoaded: true, access: allowed), true,
+           "aborted read rewinds so next check can retry")
+
+    // Multi-item pasteboard plan: texts, compressed image preference, mixed order, limits.
+    let multiText = KeyTaoClipboardPasteboardPlan.build(
+        itemTypes: [
+            ["public.utf8-plain-text"],
+            ["public.utf8-plain-text", "public.rtf"],
+            ["public.plain-text"],
+        ],
+        historyLimit: 50
+    )
+    expect(multiText.items, [
+        .init(index: 0, kind: .text(typeIdentifier: "public.utf8-plain-text")),
+        .init(index: 1, kind: .text(typeIdentifier: "public.utf8-plain-text")),
+        .init(index: 2, kind: .text(typeIdentifier: "public.plain-text")),
+    ], "multi-text pasteboard plans every text entry in order")
+
+    let multiImages = KeyTaoClipboardPasteboardPlan.build(
+        itemTypes: [
+            ["public.tiff", "public.heic", "public.jpeg"],
+            ["public.tiff", "public.png"],
+            ["public.file-url"],
+            ["public.utf8-plain-text"],
+            ["public.jpeg"],
+        ],
+        historyLimit: 50
+    )
+    expect(multiImages.items, [
+        .init(index: 0, kind: .media(typeIdentifier: "public.heic", mime: "image/heic", fileExtension: "heic")),
+        .init(index: 1, kind: .media(typeIdentifier: "public.png", mime: "image/png", fileExtension: "png")),
+        .init(index: 3, kind: .text(typeIdentifier: "public.utf8-plain-text")),
+        .init(index: 4, kind: .media(typeIdentifier: "public.jpeg", mime: "image/jpeg", fileExtension: "jpg")),
+    ], "mixed pasteboard prefers compressed image UTIs, skips file URLs, and preserves order")
+
+    let cappedImages = KeyTaoClipboardPasteboardPlan.build(
+        itemTypes: Array(repeating: ["public.png"], count: 12),
+        historyLimit: 50,
+        mediaLimit: KeyTaoClipboardHistory.maxMediaCount
+    )
+    expect(cappedImages.items.count, KeyTaoClipboardHistory.maxMediaCount,
+           "multi-image pasteboard stops at the media limit without reading excess items")
+
+    // Verify itemTimestamp preserves exact multi-item order through KeyTaoClipboardHistory JSON round-trip.
+    var history = KeyTaoClipboardHistory(limit: 50)
+    let base: TimeInterval = 1_700_000_000
+    for (idx, text) in ["Alpha", "Beta", "Gamma"].enumerated() {
+        history.upsert(KeyTaoClipboardRecord(
+            key: text,
+            text: text,
+            timestamp: KeyTaoClipboardPasteboardPlan.itemTimestamp(baseTimestamp: base, index: idx)
+        ))
+    }
+    expect(history.records.map(\.key), ["Alpha", "Beta", "Gamma"],
+           "multi-item timestamps preserve pasteboard order inside KeyTaoClipboardHistory")
+    if let encoded = try? history.encoded(),
+       let decoded = try? KeyTaoClipboardHistory(data: encoded, limit: 50) {
+        expect(decoded.records.map(\.key), ["Alpha", "Beta", "Gamma"],
+               "KeyTaoClipboardHistory file format and multi-item order survive JSON round-trip")
+    } else {
+        failures.append("KeyTaoClipboardHistory failed JSON round-trip")
+    }
+
+    // Multi-copy suggestion bar offers, consumption, relative timestamps, and shift touch guard.
+    var tracker = KeyTaoClipboardSuggestionTracker()
+    let now: TimeInterval = 1_798_612_200 // 2026-12-30 14:30:00 +0800
+    let records = [
+        KeyTaoClipboardRecord(key: "old-pin", text: "old-pin", timestamp: now - 120, pinned: true),
+        KeyTaoClipboardRecord(key: "c1", text: "c1", timestamp: now - 25),
+        KeyTaoClipboardRecord(key: "c2", text: "c2", timestamp: now - 20),
+        KeyTaoClipboardRecord(key: "c3", text: "c3", timestamp: now - 15),
+        KeyTaoClipboardRecord(key: "c4", text: "c4", timestamp: now - 10),
+        KeyTaoClipboardRecord(key: "c5", text: "c5", timestamp: now - 5),
+        KeyTaoClipboardRecord(key: "c6", text: "c6", timestamp: now - 1),
+        KeyTaoClipboardRecord(key: "media:img", mime: "image/png", name: "a.png", size: 100, timestamp: now - 2),
+    ]
+    let offers = tracker.eligibleOffers(from: records, now: now, timeoutSec: 30, enabled: true)
+    expect(offers.map(\.key), ["c6", "c5", "c4", "c3", "c2"],
+           "bar offers up to 5 recent text copies newest-first and skips images on iOS")
+    tracker.markConsumed([offers[0]])
+    let afterTap = tracker.eligibleOffers(from: records, now: now, timeoutSec: 30, enabled: true)
+    expect(afterTap.map(\.key), ["c5", "c4", "c3", "c2", "c1"],
+           "consuming one chip removes only that chip and leaves the rest")
+    tracker.markConsumed(afterTap)
+    expect(tracker.eligibleOffers(from: records, now: now, timeoutSec: 30, enabled: true), [],
+           "dismissing consumes all offered chips")
+
+    var tzCal = Calendar(identifier: .gregorian)
+    tzCal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+    expect(keyTaoFormatClipboardRelativeTime(timestamp: 0, now: now, calendar: tzCal), "", "zero timestamp hides label")
+    expect(keyTaoFormatClipboardRelativeTime(timestamp: now - 15, now: now, calendar: tzCal), "刚刚", "under 1m shows 刚刚")
+    expect(keyTaoFormatClipboardRelativeTime(timestamp: now - 60, now: now, calendar: tzCal), "1 分钟前", "1m shows 1 分钟前")
+    expect(keyTaoFormatClipboardRelativeTime(timestamp: now - 150, now: now, calendar: tzCal), "2 分钟前", "2m shows 2 分钟前")
+    expect(keyTaoFormatClipboardRelativeTime(timestamp: now - 24 * 3600, now: now, calendar: tzCal), "昨天", "yesterday shows 昨天")
+
+    var guardState = KeyTaoClipboardSuggestionTouchGuard(shiftLockoutSec: 0.24)
+    expect(guardState.beginPress(chipID: "a", chipMinX: 100, now: 10.0), true, "stationary press begins")
+    expect(guardState.canActivate(chipID: "a", currentChipMinX: 100), true, "stationary tap activates")
+    expect(guardState.beginPress(chipID: "b", chipMinX: 120, now: 11.0), true, "press on chip b begins")
+    expect(guardState.canActivate(chipID: "b", currentChipMinX: 40), false, "shifted chip never activates")
+    guardState.recordShift(now: 12.0)
+    expect(guardState.beginPress(chipID: "c", chipMinX: 40, now: 12.1), false, "tap during shift lockout is blocked")
+    expect(guardState.beginPress(chipID: "c", chipMinX: 40, now: 12.3), true, "tap after shift lockout succeeds")
+
+    // M11: touch cancel invalidates press and signals pending expiry prune to run immediately.
+    expect(guardState.beginPress(chipID: "d", chipMinX: 40, now: 13.0), true, "press on chip d begins")
+    expect(guardState.onTouchCancelled(prunePending: true), true, "touch cancel flushes pending expiry prune")
+    expect(guardState.canActivate(chipID: "d", currentChipMinX: 40), false, "cancelled press cannot activate")
+    expect(guardState.onTouchCancelled(prunePending: false), false, "touch cancel without pending prune returns false")
+
+    // M1 & M8: KeyTaoClipboardChangeMonitor persists lastObservedChangeCount, suppressedChangeCount,
+    // and bounded deletedFingerprints across controller recreations via App Group UserDefaults.
+    let suiteName = "ink.rea.keytao.test.clipboard-monitor.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    var persisted = KeyTaoClipboardChangeMonitor()
+    expect(persisted.beginReadIfChanged(changeCount: 100, visible: true, hasFullAccess: true, configLoaded: true, access: allowed), true,
+           "initial changeCount 100 reads once")
+    persisted.markDeleted(fingerprint: KeyTaoClipboardChangeMonitor.textFingerprint("secret"))
+    persisted.markDeleted(fingerprint: KeyTaoClipboardChangeMonitor.mediaFingerprint(digest: "abc123"))
+    persisted.suppress(changeCount: 100)
+    persisted.save(to: defaults)
+
+    var recreated = KeyTaoClipboardChangeMonitor()
+    recreated.load(from: defaults)
+    expect(recreated.lastObservedChangeCount, 100, "recreated controller restores lastObservedChangeCount")
+    expect(recreated.beginReadIfChanged(changeCount: 100, visible: true, hasFullAccess: true, configLoaded: true, access: allowed), false,
+           "recreated controller never re-reads unchanged pasteboard (prevents repeated Allow Paste)")
+    expect(recreated.isDeleted(fingerprint: KeyTaoClipboardChangeMonitor.textFingerprint("secret")), true,
+           "deleted text fingerprint survives controller recreation")
+    expect(recreated.isDeleted(fingerprint: KeyTaoClipboardChangeMonitor.mediaFingerprint(digest: "abc123")), true,
+           "deleted media fingerprint survives controller recreation")
+    expect(KeyTaoClipboardChangeMonitor.mediaDigest(fromKey: "media:deadbeef.1111.png"), "deadbeef",
+           "mediaDigest extracts digest from media key")
+    // After a reboot the count starts again: the pasteboard still holds the deleted copy.
+    var rebooted = recreated
+    expect(rebooted.beginReadIfChanged(changeCount: 3, visible: true, hasFullAccess: true, configLoaded: true, access: allowed), true,
+           "a restarted change count is read")
+    expect(rebooted.isDeleted(fingerprint: KeyTaoClipboardChangeMonitor.textFingerprint("secret")), true,
+           "deleted text stays deleted after a reboot")
+    // Copying the deleted text again is a new copy and must be recorded.
+    var copiedAgain = recreated
+    expect(copiedAgain.beginReadIfChanged(changeCount: 101, visible: true, hasFullAccess: true, configLoaded: true, access: allowed), true,
+           "a new copy is read")
+    expect(copiedAgain.isDeleted(fingerprint: KeyTaoClipboardChangeMonitor.textFingerprint("secret")), false,
+           "a new copy of deleted text is recorded again")
+    // Bounded to 64 fingerprints.
+    for i in 0..<80 {
+        recreated.markDeleted(fingerprint: "fp-\(i)")
+    }
+    expect(recreated.deletedFingerprints.count, KeyTaoClipboardChangeMonitor.maxDeletedFingerprints,
+           "deleted fingerprints list stays bounded")
+    expect(recreated.isDeleted(fingerprint: "fp-0"), false, "oldest deleted fingerprint is evicted")
+    expect(recreated.isDeleted(fingerprint: "fp-79"), true, "newest deleted fingerprint is kept")
+    // Ends when clipboard changes to other content.
+    expect(recreated.clearDeletedFingerprints(), true, "clearing deleted marks returns true when non-empty")
+    expect(recreated.deletedFingerprints.isEmpty, true, "deleted marks clear on other clipboard content")
+
+    // M4: Bounded preview text (120 scalars, whitespace joined), built once on record/item creation.
+    expect(keyTaoBuildClipboardPreview("  hello \n\t  world  \r\n "), "hello world",
+           "preview joins whitespace runs and trims edges")
+    let huge = String(repeating: "a", count: 65_000)
+    let bounded = keyTaoBuildClipboardPreview(huge)
+    expect(bounded.unicodeScalars.count, 120, "preview bounds huge strings to 120 scalars")
+    let emojiRun = String(repeating: "😀", count: 150)
+    expect(keyTaoBuildClipboardPreview(emojiRun).unicodeScalars.count, 120, "preview counts emoji by Unicode scalar")
+    let rec = KeyTaoClipboardRecord(key: "k", text: "  行一\n\n行二\t" + String(repeating: "测", count: 300), timestamp: now)
+    expect(rec.preview.unicodeScalars.count, 120, "record precomputes 120-scalar preview")
+    expect(rec.preview.hasPrefix("行一 行二 测"), true, "record preview collapses newlines/tabs")
+    let offerItem = KeyTaoClipboardSuggestionItem(key: rec.key, text: rec.text!, copiedAt: rec.timestamp, preview: rec.preview)
+    expect(offerItem.preview, rec.preview, "suggestion item reuses bounded preview")
+
+    // M5: Visible chip surface across opaque toolbar, transparent toolbar + opaque key, and blank (space key) themes.
+    let clear = KeyTaoRgba(red: 0, green: 0, blue: 0, alpha: 0)
+    let white = KeyTaoRgba(red: 255, green: 255, blue: 255, alpha: 255)
+    let ink = KeyTaoRgba(red: 28, green: 28, blue: 26, alpha: 255)
+    let lightBar = KeyTaoRgba(red: 245, green: 245, blue: 242, alpha: 255)
+    let keyBorder = KeyTaoRgba(red: 0, green: 0, blue: 0, alpha: 24)
+    let spaceBg = KeyTaoRgba(red: 236, green: 235, blue: 230, alpha: 255)
+    let spaceBorder = KeyTaoRgba(red: 28, green: 28, blue: 26, alpha: 26)
+    let keySurface = keyTaoResolveClipboardChipSurface(
+        toolbarButtonBg: clear,
+        toolbarButtonBorder: clear,
+        toolbarButtonBorderWidth: 0,
+        toolbarPressedBg: KeyTaoRgba(red: 220, green: 220, blue: 220, alpha: 255),
+        toolbarActiveBorder: clear,
+        toolbarCornerRadius: 8,
+        toolbarForeground: ink,
+        toolbarSelectedForeground: ink,
+        keyBg: white,
+        keyPressedBg: KeyTaoRgba(red: 230, green: 230, blue: 230, alpha: 255),
+        keyBorder: keyBorder,
+        keyBorderWidth: 1,
+        keyCornerRadius: 6,
+        keyForeground: ink,
+        spaceKeyBg: spaceBg,
+        spaceKeyPressedBg: spaceBg,
+        spaceKeyBorder: spaceBorder,
+        spaceKeyBorderWidth: 1,
+        barBackground: lightBar,
+        pressed: false
+    )
+    expect(keySurface.fill, white, "transparent toolbar falls back to key background")
+    expect(keySurface.borderColor, keyBorder, "transparent toolbar falls back to key border")
+    let blankSurface = keyTaoResolveClipboardChipSurface(
+        toolbarButtonBg: clear,
+        toolbarButtonBorder: clear,
+        toolbarButtonBorderWidth: 0,
+        toolbarPressedBg: KeyTaoRgba(red: 224, green: 223, blue: 216, alpha: 255),
+        toolbarActiveBorder: clear,
+        toolbarCornerRadius: 16,
+        toolbarForeground: ink,
+        toolbarSelectedForeground: ink,
+        keyBg: clear,
+        keyPressedBg: KeyTaoRgba(red: 224, green: 223, blue: 216, alpha: 255),
+        keyBorder: clear,
+        keyBorderWidth: 0,
+        keyCornerRadius: 16,
+        keyForeground: ink,
+        spaceKeyBg: spaceBg,
+        spaceKeyPressedBg: KeyTaoRgba(red: 224, green: 223, blue: 216, alpha: 255),
+        spaceKeyBorder: spaceBorder,
+        spaceKeyBorderWidth: 1,
+        barBackground: lightBar,
+        pressed: false
+    )
+    expect(blankSurface.fill, spaceBg, "frameless blank theme falls back to space key background")
+    expect(blankSurface.borderColor, spaceBorder, "frameless blank theme uses space key border")
+    expect(blankSurface.fill.alpha > 0, true, "resolved chip surface is always visible")
+
+    // Transparent accent candidates (#00000000) must never turn into solid black on dark chips (e.g. gnome dark #5D5D5D).
+    let gnomeDarkKeyBg = KeyTaoRgba(red: 93, green: 93, blue: 93, alpha: 255)
+    let gnomeAccent = KeyTaoColorMath.readableAccent(
+        candidates: [KeyTaoRgba(red: 53, green: 132, blue: 228, alpha: 255), clear],
+        over: gnomeDarkKeyBg,
+        fallbackForeground: white,
+        minRatio: 3.0
+    )
+    expect(gnomeAccent, white, "readableAccent ignores transparent #00000000 candidates instead of returning black")
+
+    // M6 & M7: Viewport clipping for Liquid Glass & VoiceOver + accessibility scroll offset.
+    let viewport = CGRect(x: 10, y: 4, width: 280, height: 36)
+    expect(keyTaoClipRectToViewport(CGRect(x: 310, y: 4, width: 100, height: 36), viewport: viewport), nil,
+           "offscreen chip covering fixed buttons is omitted")
+    expect(keyTaoClipRectToViewport(CGRect(x: 240, y: 4, width: 100, height: 36), viewport: viewport),
+           CGRect(x: 240, y: 4, width: 50, height: 36),
+           "partially visible chip is clipped to viewport right edge")
+    expect(keyTaoNextClipboardSuggestionScrollOffset(current: 0, maxScroll: 400, viewportWidth: 280, forward: true), 256,
+           "VoiceOver scroll forward steps within bounds")
+    expect(keyTaoNextClipboardSuggestionScrollOffset(current: 256, maxScroll: 400, viewportWidth: 280, forward: true), 400,
+           "VoiceOver scroll forward clamps to maxScroll")
+    expect(keyTaoNextClipboardSuggestionScrollOffset(current: 400, maxScroll: 400, viewportWidth: 280, forward: false), 144,
+           "VoiceOver scroll backward steps back")
+
+    // M12: Broken history.json is moved aside to history.json.broken (one copy) and starts fresh.
+    let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("keytao-broken-history-\(UUID().uuidString)")
+    try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+    let historyURL = tempDir.appendingPathComponent("history.json")
+    let brokenURL = tempDir.appendingPathComponent("history.json.broken")
+    try? Data("{truncated".utf8).write(to: historyURL)
+    let firstRecovery = KeyTaoClipboardHistory.loadOrRecoverRecords(contentsOf: historyURL)
+    expect(firstRecovery.recoveredFromBrokenFile, true, "broken history.json reports recovery")
+    expect(firstRecovery.records.isEmpty, true, "broken history.json starts with empty records")
+    expect(FileManager.default.fileExists(atPath: historyURL.path), false, "broken history.json is moved away")
+    expect(try? String(contentsOf: brokenURL, encoding: .utf8), "{truncated", "broken file is preserved at history.json.broken")
+    // Second corruption overwrites history.json.broken so only one copy exists.
+    try? Data("not-json-2".utf8).write(to: historyURL)
+    let secondRecovery = KeyTaoClipboardHistory.loadOrRecoverRecords(contentsOf: historyURL)
+    expect(secondRecovery.recoveredFromBrokenFile, true, "second broken history.json recovers cleanly")
+    expect(try? String(contentsOf: brokenURL, encoding: .utf8), "not-json-2", "only one history.json.broken copy is kept")
+    let dirFiles = (try? FileManager.default.contentsOfDirectory(atPath: tempDir.path)) ?? []
+    expect(dirFiles.sorted(), ["history.json.broken"], "no duplicate .broken files accumulate")
+
+    // S8: On first paste denial, reading stops immediately without retrying remaining items.
+    let fiveTextPlan = KeyTaoClipboardPasteboardPlan.build(
+        itemTypes: Array(repeating: ["public.utf8-plain-text"], count: 5),
+        historyLimit: 50
+    )
+    var readCalls = 0
+    let deniedOutcome = keyTaoReadPlannedPasteboardItems(plan: fiveTextPlan) { _, _ in
+        readCalls += 1
+        return .denied
+    }
+    expect(deniedOutcome?.denied, true, "denial is surfaced to caller")
+    expect(readCalls, 1, "paste denial aborts immediately after 1 read instead of 2xN retries")
+}
+
 if failures.isEmpty {
     print("interaction policy tests passed (\(checks) checks)")
 } else {

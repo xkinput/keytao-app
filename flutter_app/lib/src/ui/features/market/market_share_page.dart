@@ -8,6 +8,8 @@ import '../../../rust/api/core.dart' as core;
 import '../../../rust/api/market.dart' as market;
 import '../../../rust/api/market.dart'
     show
+        MarketErrorCodeDto,
+        MarketErrorDto,
         MarketKindDto,
         MarketSchemeSharePreviewDto,
         MarketShareCandidateDto,
@@ -82,6 +84,10 @@ class _MarketSharePageState extends State<MarketSharePage> {
 
   bool _submitting = false;
   bool _submitted = false;
+  bool _cancelRequested = false;
+  bool _confirmingStop = false;
+  bool _openingAccountDialog = false;
+  bool _schemeUpdatedNotice = false;
   bool _limitReached = false;
   bool _authEnded = false;
   String? _bannerError;
@@ -139,13 +145,21 @@ class _MarketSharePageState extends State<MarketSharePage> {
         _bannerError = null;
       });
     }
-    if (!_locked) {
-      if (!identical(_controller.installedPackages, _lastInstalledPackages)) {
-        _lastInstalledPackages = _controller.installedPackages;
-        if (!_loadingOwn && !_submitting) {
+    if (!identical(_controller.installedPackages, _lastInstalledPackages)) {
+      _lastInstalledPackages = _controller.installedPackages;
+      if (!_submitting && !_submitted) {
+        if (_locked) {
+          if (_kind == MarketKindDto.scheme &&
+              _pickedId != null &&
+              !_loadingPreview) {
+            unawaited(_loadPreview(fillName: false, fillSource: false));
+          }
+        } else if (!_loadingOwn) {
           unawaited(_loadOwnItems());
         }
       }
+    }
+    if (!_locked) {
       final keyboards = _controller.keyboards
           .where((k) => !k.builtIn)
           .toList();
@@ -214,9 +228,16 @@ class _MarketSharePageState extends State<MarketSharePage> {
         fillName: initial || !_nameEditedByUser,
         fillSource: initial || !_sourceEditedByUser,
       );
-    } else if (_kind == MarketKindDto.scheme
-        ? (_schemePreview == null && !_loadingPreview)
-        : (_preview == null && !_loadingPreview)) {
+    } else if (_kind == MarketKindDto.scheme && !_loadingPreview) {
+      unawaited(
+        _loadPreview(
+          fillName: initial && _name.text.isEmpty,
+          fillSource: initial && _source.text.isEmpty,
+        ),
+      );
+    } else if (_kind != MarketKindDto.scheme &&
+        _preview == null &&
+        !_loadingPreview) {
       unawaited(
         _loadPreview(
           fillName: initial && _name.text.isEmpty,
@@ -264,6 +285,7 @@ class _MarketSharePageState extends State<MarketSharePage> {
       _previewError = null;
       _fieldError = null;
       _sourceError = null;
+      _schemeUpdatedNotice = false;
       if (fillName) {
         _name.text = first?.name ?? '';
         _nameEditedByUser = false;
@@ -285,9 +307,11 @@ class _MarketSharePageState extends State<MarketSharePage> {
     if (next == _kind || _submitting) return;
     setState(() {
       _kind = next;
+      _limitReached = false;
+      _bannerError = null;
       _fieldError = null;
       _sourceError = null;
-      if (!_limitReached) _bannerError = null;
+      _schemeUpdatedNotice = false;
     });
     _selectFirstForCurrentKind(fillName: true, fillSource: true);
   }
@@ -301,6 +325,7 @@ class _MarketSharePageState extends State<MarketSharePage> {
       _previewError = null;
       _fieldError = null;
       _sourceError = null;
+      _schemeUpdatedNotice = false;
       _name.text = name;
       _nameEditedByUser = false;
       if (_kind == MarketKindDto.scheme) {
@@ -314,10 +339,14 @@ class _MarketSharePageState extends State<MarketSharePage> {
   Future<void> _loadPreview({
     required bool fillName,
     bool fillSource = false,
+    bool keepUpdateNotice = false,
   }) async {
     final localId = _pickedId;
     if (localId == null) return;
     final requestId = ++_previewRequestId;
+    final previousSha = _kind == MarketKindDto.scheme
+        ? _schemePreview?.sha256
+        : null;
     setState(() {
       _loadingPreview = true;
       _previewError = null;
@@ -328,10 +357,14 @@ class _MarketSharePageState extends State<MarketSharePage> {
           schemeKey: localId,
         );
         if (!mounted || requestId != _previewRequestId) return;
+        final changed = previousSha != null && previousSha != preview.sha256;
         setState(() {
           _schemePreview = preview;
           _preview = null;
           _loadingPreview = false;
+          if (keepUpdateNotice || changed) {
+            _schemeUpdatedNotice = true;
+          }
           if (fillName &&
               !_nameEditedByUser &&
               preview.defaultName.isNotEmpty) {
@@ -400,6 +433,22 @@ class _MarketSharePageState extends State<MarketSharePage> {
     return true;
   }
 
+  void _openAccountDialogForShare() {
+    if (_openingAccountDialog) return;
+    _openingAccountDialog = true;
+    unawaited(
+      showAccountDialog(
+        context,
+        _controller,
+        onSignedIn: () {
+          if (mounted) unawaited(_submit());
+        },
+      ).whenComplete(() {
+        _openingAccountDialog = false;
+      }),
+    );
+  }
+
   void _handleShareTap() {
     if (_submitting || _submitted || _limitReached || _isTooLarge) return;
     if (!_validateFields()) return;
@@ -411,19 +460,44 @@ class _MarketSharePageState extends State<MarketSharePage> {
     }
 
     if (_controller.accountUser == null) {
-      unawaited(
-        showAccountDialog(
-          context,
-          _controller,
-          onSignedIn: () {
-            if (mounted) unawaited(_submit());
-          },
-        ),
-      );
+      _openAccountDialogForShare();
       return;
     }
     unawaited(_submit());
   }
+
+  Future<void> _confirmStopUpload() async {
+    if (!_submitting || _confirmingStop) return;
+    _confirmingStop = true;
+    try {
+      final stop = await confirm(
+        context,
+        title: '正在分享，确定要停止吗？',
+        cancel: '继续分享',
+        ok: '停止',
+        danger: true,
+      );
+      if (!stop || !mounted || !_submitting) return;
+      _cancelRequested = true;
+      try {
+        await market.marketCancelSchemeShare();
+      } catch (_) {}
+      if (!mounted) return;
+      setState(() => _submitting = false);
+      final navigator = Navigator.of(context);
+      if (navigator.canPop()) {
+        navigator.pop();
+      }
+    } finally {
+      _confirmingStop = false;
+    }
+  }
+
+  bool _isSchemePackageChangedError(Object failure) =>
+      _kind == MarketKindDto.scheme &&
+      failure is MarketErrorDto &&
+      failure.code == MarketErrorCodeDto.invalid &&
+      failure.message.contains('已更改');
 
   Future<void> _submit() async {
     if (_submitting || _submitted || _isTooLarge) return;
@@ -438,11 +512,13 @@ class _MarketSharePageState extends State<MarketSharePage> {
     final name = _name.text.trim();
     final desc = _description.text.trim();
     final source = _source.text.trim();
+    _cancelRequested = false;
     setState(() {
       _submitting = true;
       _bannerError = null;
       _fieldError = null;
       _sourceError = null;
+      _schemeUpdatedNotice = false;
       _authEnded = false;
     });
     try {
@@ -462,9 +538,9 @@ class _MarketSharePageState extends State<MarketSharePage> {
           description: desc,
         );
       }
-      if (!mounted) return;
       _submitted = true;
       notifyMarketCatalogChanged(_controller);
+      if (_cancelRequested || !mounted) return;
       final navigator = Navigator.of(context);
       showToast(context, '已分享');
       if (openMarketMineCount > 0 && navigator.canPop()) {
@@ -479,7 +555,24 @@ class _MarketSharePageState extends State<MarketSharePage> {
         unawaited(openMarketMine(context, _controller));
       }
     } catch (failure) {
-      if (!mounted) return;
+      if (_cancelRequested || !mounted) return;
+      if (_isSchemePackageChangedError(failure)) {
+        setState(() {
+          _submitting = false;
+          _bannerError = null;
+          _fieldError = null;
+          _sourceError = null;
+          _schemeUpdatedNotice = true;
+        });
+        unawaited(
+          _loadPreview(
+            fillName: false,
+            fillSource: false,
+            keepUpdateNotice: true,
+          ),
+        );
+        return;
+      }
       final classified = classifyMarketError(failure);
       if (classified.isUnauthorized) {
         await _controller.reloadAccountSession(checkSchemeProfile: false);
@@ -535,47 +628,54 @@ class _MarketSharePageState extends State<MarketSharePage> {
     final stages = isScheme ? null : _buildPreviewStages(context);
     final form = schemeEmpty ? null : _buildForm(context);
 
-    return PageScaffold(
-      key: const ValueKey('market-share-page'),
-      title: isScheme ? '分享方案' : '分享到在线市场',
-      form: isScheme,
-      onBack: () => Navigator.maybePop(context),
-      gap: AppSpace.s16,
-      children: [
-        if (isScheme) ...[
-          ?picker,
-          ?form,
-        ] else if (wide)
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            spacing: width.gutter,
-            children: [
-              Expanded(
-                flex: 7,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  spacing: AppSpace.s12,
-                  children: [?stages],
+    return PopScope(
+      // Themes and keyboards are one short request that cannot be stopped.
+      canPop: !_submitting || !isScheme,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) unawaited(_confirmStopUpload());
+      },
+      child: PageScaffold(
+        key: const ValueKey('market-share-page'),
+        title: isScheme ? '分享方案' : '分享到在线市场',
+        form: isScheme,
+        onBack: () => Navigator.maybePop(context),
+        gap: AppSpace.s16,
+        children: [
+          if (isScheme) ...[
+            ?picker,
+            ?form,
+          ] else if (wide)
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: width.gutter,
+              children: [
+                Expanded(
+                  flex: 7,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    spacing: AppSpace.s12,
+                    children: [?stages],
+                  ),
                 ),
-              ),
-              Expanded(
-                flex: 5,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  spacing: AppSpace.s16,
-                  children: [?picker, ?form],
+                Expanded(
+                  flex: 5,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    spacing: AppSpace.s16,
+                    children: [?picker, ?form],
+                  ),
                 ),
-              ),
-            ],
-          )
-        else ...[
-          ?picker,
-          ?stages,
-          ?form,
+              ],
+            )
+          else ...[
+            ?picker,
+            ?stages,
+            ?form,
+          ],
         ],
-      ],
+      ),
     );
   }
 
@@ -943,6 +1043,12 @@ class _MarketSharePageState extends State<MarketSharePage> {
             ],
           ),
         ),
+        if (_schemeUpdatedNotice)
+          Text(
+            '方案已更新，请再次确认',
+            key: const ValueKey('market-share-scheme-updated'),
+            style: AppType.caption.copyWith(color: palette.warningText),
+          ),
       ],
     );
   }
@@ -1063,15 +1169,7 @@ class _MarketSharePageState extends State<MarketSharePage> {
                   '登录',
                   key: const ValueKey('market-share-relogin'),
                   rank: ButtonRank.primary,
-                  onPress: _submitting
-                      ? null
-                      : () => showAccountDialog(
-                          context,
-                          _controller,
-                          onSignedIn: () {
-                            if (mounted) unawaited(_submit());
-                          },
-                        ),
+                  onPress: _submitting ? null : _openAccountDialogForShare,
                 ),
             ],
           ),

@@ -158,12 +158,19 @@ void main() {
     }
     // The switch exists only for a keyboard with mnemonics.
     expect(byKey('mobile-toggle-mnemonicHintsEnabled'), findsNothing);
-    await press(tester, byKey('keyboard-card-keytao.keytao26'));
-    expect(c.applied, ['keytao.keytao26']);
-    expect(find.text('已切换为 键道6'), findsOneWidget);
+    final keytaoCard = byKey('keyboard-card-keytao.keytao26');
+    await press(
+      tester,
+      find.descendant(of: keytaoCard, matching: find.text('键道6')).last,
+    );
+    expect(c.applied, ['keytao.keytao26#main']);
+    expect(find.text('已切换为 键道6 · 26 键'), findsOneWidget);
     expect(byKey('mobile-toggle-mnemonicHintsEnabled'), findsOneWidget);
     // The keyboard in use has nothing to switch.
-    await press(tester, byKey('keyboard-card-keytao.keytao26'));
+    await press(
+      tester,
+      find.descendant(of: keytaoCard, matching: find.text('键道6')).last,
+    );
     expect(c.applied, hasLength(1));
     await tester.pump(const Duration(seconds: 5));
   });

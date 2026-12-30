@@ -1325,11 +1325,18 @@ fn scan_directory_schemas(
         ));
     }
     files.retain(|name, _| {
-        is_custom_directory_entry(name)
-            || name.strip_suffix(".custom.yaml").is_none_or(|schema| {
-                !matches!(name.as_str(), "squirrel.custom.yaml" | "weasel.custom.yaml")
-                    && (from_git || (!name.contains('/') && schemas.iter().any(|id| id == schema)))
-            })
+        if is_custom_directory_entry(name) {
+            return true;
+        }
+        let lower = name.to_ascii_lowercase();
+        lower.strip_suffix(".custom.yaml").is_none_or(|schema| {
+            !matches!(
+                lower.as_str(),
+                "squirrel.custom.yaml" | "weasel.custom.yaml"
+            ) && (from_git
+                || (!lower.contains('/')
+                    && schemas.iter().any(|id| id.eq_ignore_ascii_case(schema))))
+        })
     });
     let defaults = ["default.yaml", "default-custom.yaml", "default.custom.yaml"]
         .into_iter()
@@ -1609,6 +1616,7 @@ fn write_single_imported_package(
     if package_bytes > DEFAULT_MAX_EXPANDED_BYTES {
         return Err(oversized_local_error("default.custom.yaml", package_bytes));
     }
+    files.retain(|name, _| !name.eq_ignore_ascii_case("default.custom.yaml"));
     files.insert("default.custom.yaml".into(), ImportFile::Bytes(config));
     let store = PackageStore::new(core);
     let existing_meta = scheme_key.and_then(|key| store.read_meta(key).ok().flatten());

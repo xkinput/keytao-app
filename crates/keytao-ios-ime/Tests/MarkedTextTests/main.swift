@@ -306,13 +306,16 @@ final class MarkedTextHarness {
     func currentDocumentIdentifier() -> UUID? { document }
     func closeAiPanel() {}
     func releaseMemoryIfNeeded() {}
-    func resetClipboardState() {}
+    var resetClipboardStateCount = 0
+    var refreshClipboardSuggestionBarCount = 0
+    func resetClipboardState() { resetClipboardStateCount += 1 }
     func reloadIfNeeded() {}
     func applyHostTraits() {}
     func updateThemeForCurrentAppearance() {}
     func showMessage(_ msg: String) { lastMessage = msg }
     func currentClipboardText() -> String? { clipboardText }
-    func refreshCurrentClipboardText() {}
+    func checkClipboardChangeCount(automatic: Bool = false) {}
+    func refreshClipboardSuggestionBar(now: TimeInterval = 0) { refreshClipboardSuggestionBarCount += 1 }
     func cancelBackspaceSelection() {
         if backspaceSelectionActive {
             backspaceSelectionActive = false
@@ -446,7 +449,7 @@ for model in hostModels {
     expect(scope, "real tap clears undo stack", topCommit.editUndoStack.isEmpty, true)
     expect(scope, "real tap clears redo stack", topCommit.editRedoStack.isEmpty, true)
     expect(scope, "real tap clears backspace restore stack", topCommit.backspaceRestoreStack.isEmpty, true)
-    expect(scope, "real tap clears lastCommittedText", topCommit.lastCommittedText, nil)
+    expect(scope, "real tap keeps the text to repeat", topCommit.lastCommittedText, "你好")
     expect(scope, "real tap resets double-space tracker", topCommit.doubleSpacePeriodTracker.resetCount > prevDoubleSpaceCount, true)
     expect(scope, "real tap clears cloud prediction context", topCommit.invalidateCloudCount > prevCloudCount, true)
     expect(scope, "real tap cancels open backspace selection", topCommit.backspaceSelectionActive, false)
@@ -561,7 +564,7 @@ do {
     // willChange without composition runs full same-field reset as at 01041ccf.
     idle.selectionWillChange(nil)
     expect("idle", "willChange without composition clears undo stack", idle.editUndoStack.isEmpty, true)
-    expect("idle", "willChange without composition clears lastCommittedText", idle.lastCommittedText, nil)
+    expect("idle", "willChange in the same field keeps the text to repeat", idle.lastCommittedText, "你好")
     expect("idle", "willChange without composition releases held chords", idle.keyboardView?.releaseChordTouchesCount, 1)
 }
 
@@ -614,6 +617,35 @@ do {
     expect("edit-composing", "cut while composing leaves host untouched", edit.textDocumentProxy.rendered, beforeRender)
 }
 
+// 重复上次上屏 repeats what was really committed last, whatever way it took.
+do {
+    let host = MarkedTextHarness(model: HostModel(name: "repeat-commit"))
+    host.key(committed: "你好", preedit: "")
+    host.handleEditAction("repeatCommit", value: nil)
+    host.endTurn()
+    expect("repeat-commit", "repeats a word of the scheme", host.textDocumentProxy.rendered, "你好你好|")
+
+    host.commitDirect("1")
+    host.type("w", candidate: "我")
+    _ = host.commitPendingComposition()
+    host.endTurn()
+    host.handleEditAction("repeatCommit", value: nil)
+    host.endTurn()
+    expect("repeat-commit", "a word replaces the character before it", host.textDocumentProxy.rendered, "你好你好1我我|")
+
+    _ = host.insertHostText("\n")
+    expect("repeat-commit", "a line break is not a commit to repeat", host.lastCommittedText, "我")
+    host.textDocumentProxy.moveCaret(to: 0)
+    host.deliverHostSelectionChange()
+    expect("repeat-commit", "a tap elsewhere keeps the text", host.lastCommittedText, "我")
+
+    host.resetInputContextCaches(resetNavigation: true)
+    expect("repeat-commit", "another field forgets it", host.lastCommittedText, nil)
+    host.hostTraits.isSensitive = true
+    host.key(committed: "密", preedit: "")
+    expect("repeat-commit", "a sensitive field remembers nothing", host.lastCommittedText, nil)
+}
+
 // Point 6 (Review Finding #6): backspaceGestureComposing ends cleanly on "end" and on host deletion.
 do {
     let bs = MarkedTextHarness(model: HostModel(name: "backspace-gesture"))
@@ -643,6 +675,19 @@ do {
     bs.handleBackspaceGesture("deleteSegment", count: 1)
     bs.handleBackspaceGesture("end", count: 1)
     expect("backspace-gesture", "hold-to-delete crossing into deleteSegment does not stall", bs.deleteSegmentCount, 1)
+
+    // M10: Cursor tap in the same document must not reset clipboard state (preserving in-flight
+    // multi-image capture and visible suggestion bar), while switching documents resets clipboard state.
+    let clipHost = MarkedTextHarness(model: HostModel(name: "clipboard-selection"))
+    clipHost.selectionWillChange(nil)
+    clipHost.selectionDidChange(nil)
+    expect("clipboard-selection", "same-document selectionWillChange preserves clipboard state", clipHost.resetClipboardStateCount, 0)
+    expect("clipboard-selection", "selectionDidChange refreshes clipboard suggestion bar", clipHost.refreshClipboardSuggestionBarCount, 1)
+    clipHost.textWillChange(nil)
+    expect("clipboard-selection", "same-document textWillChange preserves clipboard state", clipHost.resetClipboardStateCount, 0)
+    clipHost.document = UUID()
+    clipHost.selectionWillChange(nil)
+    expect("clipboard-selection", "document change resets clipboard state", clipHost.resetClipboardStateCount, 1)
 }
 
 let idleCloud = KeyTaoImeState.decode(json: #"{"prediction":true,"candidates":[{"text":"next"}]}"#)!
