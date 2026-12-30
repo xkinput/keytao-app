@@ -6,6 +6,7 @@ import '../../../app/builtin_schemes.dart';
 import '../../../app/controller.dart';
 import '../../../app/options.dart';
 import '../../../rust/api/core.dart' as core;
+import '../../../rust/api/market.dart' show MarketKindDto;
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../shell_frame.dart';
@@ -18,6 +19,7 @@ import '../keyboard/toolbar_editor.dart' show showMobileToolbarEditor;
 import '../library/dictionary_page.dart' show openDictionaryEditor;
 import '../library/learning_page.dart' show showLearningPage;
 import '../library/user_words_page.dart' show openUserWords;
+import '../market/market_share_page.dart' show openMarketShare;
 import '../settings/display_page.dart' show DisplayPage;
 import '../settings/phone_pages.dart' show GesturePage, InputPage, SystemPage;
 import '../settings/speech_model_widgets.dart' show tinyAsrEngineName;
@@ -192,7 +194,7 @@ List<SearchEntry> buildSearchIndex(
   const pageExtra = {
     AppPage.input: '方案 试打 词库 模型',
     AppPage.skin: '主题 键盘 候选框 声音',
-    AppPage.market: '市场 主题 键盘 分享 下载',
+    AppPage.market: '市场 主题 方案 键盘 分享 下载',
     AppPage.library: '自造词 词典 短语 同步',
     AppPage.ai: '云端 联想 纠错 润色 翻译',
     AppPage.settings: '快捷键 引擎 手势 剪贴板 语音',
@@ -248,6 +250,21 @@ List<SearchEntry> buildSearchIndex(
     );
   }
   if (c.bridgeReady) {
+    entries.add(
+      SearchEntry(
+        id: 'page:market-share-scheme',
+        group: SearchGroup.page,
+        icon: AppIcons.upload,
+        name: '分享方案',
+        path: '在线市场',
+        keywords: const ['分享方案', '在线市场', '方案 分享 上传 市场'],
+        open: (context, c) => goSubPage(
+          context,
+          c,
+          open: () => openMarketShare(context, c, kind: MarketKindDto.scheme),
+        ),
+      ),
+    );
     entries.add(
       SearchEntry(
         id: 'page:skin-keyboards',

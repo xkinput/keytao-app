@@ -147,6 +147,7 @@ class _MarketMinePageState extends State<MarketMinePage> {
 
   void _enqueuePreviews(List<MarketItemDto> items) {
     for (final item in items) {
+      if (item.kind == MarketKindDto.scheme) continue;
       final key = _previewKey(item);
       if (_loadedPreviews.containsKey(key) ||
           _loadingPreviews.contains(key) ||
@@ -440,29 +441,37 @@ class _MineCard extends StatelessWidget {
     final hidden = item.status == MarketItemStatusDto.hidden;
     final note = item.note;
 
-    final thumbChild = MarketLoadedThumb(
-      controller: controller,
-      kind: item.kind,
-      loaded: loaded,
-      loading: loadingPreview,
-    );
-    final thumbRatio = item.kind == MarketKindDto.theme
-        ? ThemeThumbnail.ratio
-        : KeyboardThumb.ratio;
-    final thumb = Container(
-      width: thumbWidth,
-      height: thumbWidth / thumbRatio,
-      decoration: AppDecoration(
-        color: palette.stageFill,
-        border: palette.line,
-        radius: AppRadius.sm,
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: item.kind == MarketKindDto.keyboard && loaded?.keyboardPreview != null
-          ? CustomPaint(painter: StageDots(palette.dots), child: thumbChild)
-          : thumbChild,
-    );
+    final isScheme = item.kind == MarketKindDto.scheme;
+    final Widget thumb;
+    if (isScheme) {
+      thumb = buildMarketSchemeTile(controller, item.name, size: 56);
+    } else {
+      final thumbChild = MarketLoadedThumb(
+        controller: controller,
+        kind: item.kind,
+        loaded: loaded,
+        loading: loadingPreview,
+      );
+      final thumbRatio = item.kind == MarketKindDto.theme
+          ? ThemeThumbnail.ratio
+          : KeyboardThumb.ratio;
+      thumb = Container(
+        width: thumbWidth,
+        height: thumbWidth / thumbRatio,
+        decoration: AppDecoration(
+          color: palette.stageFill,
+          border: palette.line,
+          radius: AppRadius.sm,
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: item.kind == MarketKindDto.keyboard &&
+                loaded?.keyboardPreview != null
+            ? CustomPaint(painter: StageDots(palette.dots), child: thumbChild)
+            : thumbChild,
+      );
+    }
 
+    final source = item.source?.trim() ?? '';
     final info = Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -489,9 +498,7 @@ class _MineCard extends StatelessWidget {
           TextSpan(
             style: AppType.caption.copyWith(color: palette.muted),
             children: [
-              TextSpan(
-                text: '${item.kind == MarketKindDto.theme ? '主题' : '键盘'} · ',
-              ),
+              TextSpan(text: '${marketKindLabel(item.kind)} · '),
               TextSpan(
                 text: formatMarketDate(item.publishedAt),
                 style: AppType.tabular,
@@ -503,6 +510,13 @@ class _MineCard extends StatelessWidget {
           Text(
             item.description,
             style: AppType.body.copyWith(color: palette.muted),
+          ),
+        if (isScheme && source.isNotEmpty)
+          Text(
+            '来源：$source',
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: AppType.caption.copyWith(color: palette.muted),
           ),
         if (hidden && note != null && note.isNotEmpty)
           Container(
@@ -541,7 +555,7 @@ class _MineCard extends StatelessWidget {
       alignment: WrapAlignment.end,
       children: [
         AppButton(
-          '改名称和介绍',
+          isScheme ? '修改信息' : '改名称和介绍',
           key: ValueKey('market-mine-edit-${item.id}'),
           icon: AppIcons.pencil,
           onPress: busy ? null : onEdit,
@@ -658,15 +672,20 @@ class _EditMineDialogState extends State<_EditMineDialog> {
   late final _description = TextEditingController(
     text: widget.item.description,
   );
+  late final _source = TextEditingController(text: widget.item.source ?? '');
   bool _saving = false;
   bool _authEnded = false;
   String? _fieldError;
+  String? _sourceError;
   String? _bannerError;
+
+  bool get _isScheme => widget.item.kind == MarketKindDto.scheme;
 
   @override
   void dispose() {
     _name.dispose();
     _description.dispose();
+    _source.dispose();
     super.dispose();
   }
 
@@ -674,17 +693,33 @@ class _EditMineDialogState extends State<_EditMineDialog> {
     if (_saving) return;
     final name = _name.text.trim();
     final desc = _description.text.trim();
+    final source = _source.text.trim();
     if (name.isEmpty || marketCharCount(name) > marketNameMaxChars) {
-      setState(() => _fieldError = '请填写 1 到 64 个字符的名称');
+      setState(() {
+        _fieldError = '请填写 1 到 64 个字符的名称';
+        _sourceError = null;
+      });
       return;
     }
     if (marketCharCount(desc) > marketDescriptionMaxChars) {
-      setState(() => _fieldError = '介绍不能超过 200 个字符');
+      setState(() {
+        _fieldError = '介绍不能超过 200 个字符';
+        _sourceError = null;
+      });
+      return;
+    }
+    if (_isScheme &&
+        (source.isEmpty || marketCharCount(source) > marketSourceMaxChars)) {
+      setState(() {
+        _fieldError = null;
+        _sourceError = '请填写 1 到 300 个字符的来源';
+      });
       return;
     }
     setState(() {
       _saving = true;
       _fieldError = null;
+      _sourceError = null;
       _bannerError = null;
       _authEnded = false;
     });
@@ -693,6 +728,7 @@ class _EditMineDialogState extends State<_EditMineDialog> {
         id: widget.item.id,
         name: name,
         description: desc,
+        source: _isScheme ? source : null,
       );
       if (!mounted) return;
       Navigator.pop(context, updated);
@@ -717,7 +753,7 @@ class _EditMineDialogState extends State<_EditMineDialog> {
 
   @override
   Widget build(BuildContext context) => DialogPane(
-    title: '改名称和介绍',
+    title: _isScheme ? '修改信息' : '改名称和介绍',
     actions: [
       AppButton(
         '取消',
@@ -782,6 +818,19 @@ class _EditMineDialogState extends State<_EditMineDialog> {
             if (_fieldError != null) setState(() => _fieldError = null);
           },
         ),
+        if (_isScheme)
+          MarketCountedField(
+            fieldKey: const ValueKey('market-edit-source'),
+            label: '来源',
+            maxChars: marketSourceMaxChars,
+            controller: _source,
+            placeholder: '原作者或项目网址',
+            enabled: !_saving,
+            error: _sourceError,
+            onChanged: (_) {
+              if (_sourceError != null) setState(() => _sourceError = null);
+            },
+          ),
       ],
     ),
   );
