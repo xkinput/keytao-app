@@ -36,7 +36,8 @@ fn listed_schema_preserves_unchanged_builds_and_rejects_stale_outputs() {
     let root = PathBuf::from(root);
     let shared = root.join("rime-data");
     fs::create_dir_all(&shared).unwrap();
-    let old = UNIX_EPOCH + Duration::from_secs(1_000_000);
+    // Mid-second avoids clock-jitter boundary flips in librime's `file_time_type -> to_time_t`.
+    let old = UNIX_EPOCH + Duration::from_secs(1_000_000) + Duration::from_millis(500);
     let write = |name: &str, bytes: &[u8]| {
         let path = root.join(name);
         fs::write(&path, bytes).unwrap();
@@ -60,6 +61,7 @@ fn listed_schema_preserves_unchanged_builds_and_rejects_stale_outputs() {
         format!(
             "{}\nmenu:\n  __include: common:/menu\npunctuator:\n  import_preset: symbols\n",
             include_str!("../tests/fixtures/skip_broken/good.schema.yaml")
+                .replace("\r\n", "\n")
                 .replace("speller:\n", "speller:\n  __patch: extra:/patch\n")
         )
         .as_bytes(),

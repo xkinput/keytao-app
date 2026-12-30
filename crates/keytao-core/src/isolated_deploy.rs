@@ -2795,6 +2795,11 @@ mod tests {
             b"old build"
         );
 
+        let reader = if cfg!(target_os = "windows") {
+            VersionedBuildReader::acquire(&broken).unwrap()
+        } else {
+            None
+        };
         deploy_packages_with(
             root,
             &bundled,
@@ -2820,6 +2825,8 @@ mod tests {
                 fs::read(broken.staging_dir.join("default.yaml")).unwrap(),
                 b"old build"
             );
+            drop(reader);
+            assert!(!broken.staging_dir.exists());
             return;
         }
         let previous = broken.staging_dir.with_file_name(PREVIOUS_BUILD);
