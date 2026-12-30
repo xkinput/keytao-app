@@ -889,6 +889,14 @@ impl DaemonVoice {
         (self.helper_resolver)().is_some()
     }
 
+    #[cfg(test)]
+    pub fn is_listening(&self) -> bool {
+        self.lock()
+            .dictation
+            .as_mut()
+            .is_some_and(|d| d.view().phase == Phase::Listening)
+    }
+
     /// True when the controller has never initialized `Dictation` (zero process,
     /// zero thread).
     #[cfg(test)]
