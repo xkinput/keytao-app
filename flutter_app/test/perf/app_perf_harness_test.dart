@@ -173,6 +173,7 @@ class _PerfCore extends MarketCore {
             keyboardHeightScale: 100,
             deleteSpeed: 'standard',
             englishMode: 'ascii',
+            embeddedComposition: false,
             backspaceGestureMode: 'immediate',
             keyboardHeightDp: 266,
             candidateBarHeightDp: 52,
@@ -227,21 +228,17 @@ class _PerfController extends MarketController {
 
   /// Simulates a download progress tick (same notification path as bridge event).
   void simulateDownloadProgressTick(int percent) {
-    installProgress = InstallProgressDto(
-      stage: 'downloading',
-      percent: percent,
-      message: '正在下载 $percent%',
+    receiveInstallProgressForTest(
+      InstallProgressDto(
+        stage: 'downloading',
+        percent: percent,
+        message: '正在下载 $percent%',
+      ),
     );
-    progress = installProgress!.message;
-    installFraction = percent / 100;
-    notifyListeners();
   }
 
-  /// Simulates a periodic status poll updating an unrelated status field.
-  void simulateStatusPoll({required bool checking}) {
-    checkingAppUpdate = checking;
-    notifyListeners();
-  }
+  /// Simulates a no-op live status poll returning identical values.
+  Future<void> simulateNoOpStatusPoll() => refreshLiveSchemaSwitchesForTest();
 
   /// Simulates a schema switch toggle update.
   void simulateSchemaSwitchToggle() {
@@ -376,6 +373,9 @@ void main() {
       }
 
       // 3. Download progress tick while viewing different main pages.
+      c.installingSchemeKey = 'keytao';
+      c.simulateDownloadProgressTick(1);
+      await _settle(tester, frames: 4);
       for (final page in [AppPage.input, AppPage.skin, AppPage.market, AppPage.settings]) {
         c.selectPage(page);
         await _settle(tester, frames: 6);
@@ -387,18 +387,19 @@ void main() {
         });
         results['$label:download_tick:${page.id}'] = counts;
       }
+      c.installingSchemeKey = null;
       c.installProgress = null;
       c.progress = '';
       c.installFraction = null;
 
-      // 4. Status poll tick while viewing each main page.
+      // 4. Status poll tick returning identical values while viewing each main page.
       for (final page in [AppPage.input, AppPage.skin, AppPage.market, AppPage.settings, AppPage.ai]) {
         c.selectPage(page);
         await _settle(tester, frames: 6);
         final counts = await _measure(() async {
-          c.simulateStatusPoll(checking: true);
+          await c.simulateNoOpStatusPoll();
           await tester.pump(const Duration(milliseconds: 16));
-          c.simulateStatusPoll(checking: false);
+          await c.simulateNoOpStatusPoll();
           await tester.pump(const Duration(milliseconds: 16));
         });
         results['$label:status_poll:${page.id}'] = counts;
@@ -486,13 +487,13 @@ void main() {
       Navigator.of(ctx).pop();
       await _settle(tester, frames: 4);
 
-      // 9. UserWordsPage with 2000 words: unrelated controller tick + search typing.
+      // 9. UserWordsPage with 2000 words: no-op live poll while open.
       unawaited(openUserWords(ctx, c, schemeKey: 'keytao'));
       await _settle(tester, frames: 8);
       results['$label:status_poll:user_words'] = await _measure(() async {
-        c.simulateStatusPoll(checking: true);
+        await c.simulateNoOpStatusPoll();
         await tester.pump(const Duration(milliseconds: 16));
-        c.simulateStatusPoll(checking: false);
+        await c.simulateNoOpStatusPoll();
         await tester.pump(const Duration(milliseconds: 16));
       });
       Navigator.of(ctx).pop();
