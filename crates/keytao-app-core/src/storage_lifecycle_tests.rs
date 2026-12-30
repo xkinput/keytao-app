@@ -123,7 +123,8 @@ fn install_wanxiang(core: &Core, root: &Path, version: &str, archive: &[u8]) {
 fn install_fake_model(root: &Path, bytes: &[u8]) -> GrammarModel {
     let gram = root.join("models/wanxiang-lts-zh-hans.gram");
     fs::create_dir_all(gram.parent().unwrap()).unwrap();
-    fs::write(&gram, bytes).unwrap();
+    let payload = grammar_models::valid_test_gram_bytes(bytes);
+    fs::write(&gram, &payload).unwrap();
     let (sha, size) = wanxiang::fingerprint(&gram).unwrap();
     let model = GrammarModel::from_file("2026.12".into(), size, sha, &gram);
     fs::write(
@@ -136,10 +137,7 @@ fn install_fake_model(root: &Path, bytes: &[u8]) -> GrammarModel {
 
 fn install_sparse_model(root: &Path, size: u64) -> GrammarModel {
     let gram = root.join("models/wanxiang-lts-zh-hans.gram");
-    fs::create_dir_all(gram.parent().unwrap()).unwrap();
-    let file = fs::File::create(&gram).unwrap();
-    file.set_len(size).unwrap();
-    drop(file);
+    grammar_models::write_valid_sparse_test_gram(&gram, size);
     let sha = "a".repeat(64);
     let model = GrammarModel::from_file("2026.12".into(), size, sha, &gram);
     fs::write(
@@ -370,7 +368,8 @@ async fn review_1c_reclaim_pending_uninstall_rescues_sole_model_copy() {
 
     // Simulate legacy install where runtime/wanxiang/ holds the sole copy and models/ is empty.
     let rt_gram = runtime.join("wanxiang-lts-zh-hans.gram");
-    fs::write(&rt_gram, b"FAKE-WANXIANG-GRAM-MODEL-PAYLOAD-1C").unwrap();
+    let gram_payload = grammar_models::valid_test_gram_bytes(b"FAKE-WANXIANG-GRAM-MODEL-PAYLOAD-1C");
+    fs::write(&rt_gram, &gram_payload).unwrap();
     let (sha, size) = wanxiang::fingerprint(&rt_gram).unwrap();
     let model = GrammarModel::from_file("2026.12".into(), size, sha, &rt_gram);
     fs::write(
@@ -389,7 +388,7 @@ async fn review_1c_reclaim_pending_uninstall_rescues_sole_model_copy() {
     );
     assert_eq!(
         fs::read(root.join("models/wanxiang-lts-zh-hans.gram")).unwrap(),
-        b"FAKE-WANXIANG-GRAM-MODEL-PAYLOAD-1C"
+        gram_payload
     );
     assert_eq!(measure_tree(&root).gram_paths, 1);
 }
@@ -1232,7 +1231,7 @@ fn install_fake_catalog_model(root: &Path, model_id: &str, bytes: &[u8]) -> Gram
     let spec = grammar_models::find_spec(model_id).unwrap();
     let gram = root.join("models").join(spec.file_name);
     fs::create_dir_all(gram.parent().unwrap()).unwrap();
-    fs::write(&gram, bytes).unwrap();
+    fs::write(&gram, grammar_models::valid_test_gram_bytes(bytes)).unwrap();
     let (sha, size) = wanxiang::fingerprint(&gram).unwrap();
     let model = GrammarModel::from_file("2026.12".into(), size, sha, &gram);
     fs::write(root.join(spec.manifest_file), serde_json::to_vec(&model).unwrap()).unwrap();
@@ -1440,11 +1439,11 @@ async fn damaged_gram_is_reported_deletable_and_install_never_stamps_uncompared_
     assert!(item.damaged, "truncated .gram must report damaged");
     assert!(grammar_models::model_path(&root, WANXIANG_HANS_ID).is_none());
 
-    // (b) Corrupt in-place with SAME length and a distinct mtime: manage_model(..., true)
-    // must reject it and must NOT stamp the corrupted file's mtime onto the manifest.
-    let corrupted = b"CORRUPTED-GRAM-FILE-DIFFERENT-SHA256!";
-    assert_eq!(corrupted.len(), original.len());
-    fs::write(&stored, corrupted).unwrap();
+    // (b) Replace in-place with SAME length intact .gram (different SHA-256 and mtime):
+    // treated as user's own file — manage_model(..., true) must refuse and must NOT stamp mtime.
+    let corrupted = grammar_models::valid_test_gram_bytes(b"CORRUPTED-GRAM-FILE-DIFFERENT-SHA256!");
+    assert_eq!(corrupted.len() as u64, orig_manifest.size);
+    fs::write(&stored, &corrupted).unwrap();
     let bumped = SystemTime::now() + Duration::from_secs(120);
     fs::File::options()
         .write(true)
@@ -1572,10 +1571,11 @@ async fn uninstall_backup_never_strips_local_or_shared_model_by_content_hash() {
     // (b) Shared scheme backup: separate-inode same-content file stays; private alias and same-inode link are stripped.
     let shared_backup = root.join("migrations/uninstalled/xmjd/origin");
     fs::create_dir_all(&shared_backup).unwrap();
+    let stored_bytes = fs::read(&stored).unwrap();
     let own_copy = shared_backup.join("wanxiang-lts-zh-hans.gram");
-    fs::write(&own_copy, model_bytes).unwrap();
+    fs::write(&own_copy, &stored_bytes).unwrap();
     let private_alias = shared_backup.join(".keytao-shared-wanxiang-lts-zh-hans.gram");
-    fs::write(&private_alias, model_bytes).unwrap();
+    fs::write(&private_alias, &stored_bytes).unwrap();
     let oct_bytes = b"OCTAGRAM-HARDLINK-BACKUP";
     install_fake_catalog_model(&root, OCTAGRAM_HANS_ID, oct_bytes);
     let hardlinked = shared_backup.join("zh-hans-t-essay-bgw.gram");
@@ -2137,8 +2137,7 @@ async fn measure_first_deploy_after_alpha4_upgrade() {
         let rt_gram = root.join("runtime/xmjd/wanxiang-lts-zh-hans.gram");
         if no_hl {
             // Legacy alpha.4 no-hardlink layout: separate sparse file + legacy manifest without mtime.
-            let f = fs::File::create(&rt_gram).unwrap();
-            f.set_len(MODEL_SIZE).unwrap();
+            grammar_models::write_valid_sparse_test_gram(&rt_gram, MODEL_SIZE);
             let (sha, size) = wanxiang::fingerprint(&stored).unwrap();
             let legacy_manifest = serde_json::json!({
                 "version": "2026.12",

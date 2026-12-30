@@ -3692,7 +3692,11 @@ mod tests {
         // Model stored under models/ must not be auto-linked unless explicitly enabled for the package.
         let shared_gram = root.join("models").join("wanxiang-lts-zh-hans.gram");
         fs::create_dir_all(shared_gram.parent().unwrap()).unwrap();
-        fs::write(&shared_gram, b"wanxiang-gram-fixture").unwrap();
+        fs::write(
+            &shared_gram,
+            crate::grammar_models::valid_test_gram_bytes(b"wanxiang-gram-fixture"),
+        )
+        .unwrap();
 
         let mut sources = fixture(root, "rime_ice");
         sources.insert(
@@ -3752,7 +3756,13 @@ mod tests {
         sources.insert(format!("{key}.custom.yaml"), b"patch:\n  grammar/language: shipped-model\n".to_vec());
         sources.insert("shipped-model.gram".into(), b"shipped".to_vec());
         let model = crate::grammar_models::OCTAGRAM_HANS_ID;
-        put(root, &format!("models/{model}.gram"), "shared fixture");
+        let model_path = root.join(format!("models/{model}.gram"));
+        fs::create_dir_all(model_path.parent().unwrap()).unwrap();
+        fs::write(
+            &model_path,
+            crate::grammar_models::valid_test_gram_bytes(b"shared fixture"),
+        )
+        .unwrap();
         let runtime = RuntimeDirs::isolated_user_data_dir(root, key).unwrap();
         let apply = |selected, expected| {
             update_package_grammar_model(root, key, selected).unwrap();
@@ -3793,7 +3803,11 @@ mod tests {
         let bundled = root.join("rime-data");
         let shared_gram = root.join("models").join("wanxiang-lts-zh-hans.gram");
         fs::create_dir_all(shared_gram.parent().unwrap()).unwrap();
-        fs::write(&shared_gram, b"shared-wanxiang-gram").unwrap();
+        fs::write(
+            &shared_gram,
+            crate::grammar_models::valid_test_gram_bytes(b"shared-wanxiang-gram"),
+        )
+        .unwrap();
 
         let mut sources = fixture(root, "local-demo");
         sources.insert(

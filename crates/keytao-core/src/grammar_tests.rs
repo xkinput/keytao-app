@@ -1071,7 +1071,10 @@ fn real_librime_octagram_loads_relative_models_across_depths_unicode_fallback_an
         fs::create_dir_all(root.join("models")).unwrap();
         fs::create_dir_all(&runtime_dir).unwrap();
         // Boost "甲丙" (score 10.0) over equal-frequency "甲乙" so we prove the real .gram was mmap'd and queried.
-        let gram_bytes = build_minimal_gram_db("甲丙", 100_000);
+        let mut gram_bytes = build_minimal_gram_db("甲丙", 100_000);
+        if case == "trailing_bytes" {
+            gram_bytes.extend_from_slice(b"EXTRA-TRAILING-BYTES");
+        }
         if case != "baseline_no_gram" {
             fs::write(root.join("models/tiny-demo.gram"), &gram_bytes).unwrap();
         }
@@ -1293,6 +1296,7 @@ translator:\n  dictionary: demo\n  enable_user_dict: false\n",
     for (case, expected) in [
         ("baseline_no_gram", "甲乙"),
         ("depth2", "甲丙"),
+        ("trailing_bytes", "甲丙"),
         ("builtin", "甲丙"),
         ("unicode", "甲丙"),
         ("staged", "甲丙"),

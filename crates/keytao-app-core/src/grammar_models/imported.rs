@@ -162,7 +162,7 @@ mod tests {
         fs::create_dir_all(root.join("models")).unwrap();
         fs::write(
             root.join(store_relative_path(&format!("{grammar}.gram"))),
-            b"global",
+            valid_test_gram_bytes(b"global"),
         )
         .unwrap();
         // With relative models/ paths, an unrelated user file named `.keytao-shared-*.gram`
@@ -219,7 +219,7 @@ mod tests {
         );
         // A missing native model must stay missing even if another schema chooses that download.
         let shared = root.join(store_relative_path(&missing_file));
-        fs::write(&shared, b"download").unwrap();
+        fs::write(&shared, valid_test_gram_bytes(b"download")).unwrap();
         let legacy_link = runtime.join(&missing_file);
         fs::hard_link(&shared, &legacy_link).unwrap();
         set_schema_model(&host.core, &key, "demo_alt", Some(OCTAGRAM_HANT_ID), &host)

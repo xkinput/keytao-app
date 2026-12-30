@@ -349,16 +349,7 @@ pub(crate) fn shared_grammar_model_path(root: &Path) -> Option<PathBuf> {
     if crate::grammar_models::is_pending_delete(root, &path) {
         return None;
     }
-    let meta = fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() || crate::package_fs::is_link(&meta) || meta.len() == 0 {
-        return None;
-    }
-    if let Ok(Some(manifest)) = read_shared_grammar_manifest(root)
-        && meta.len() != manifest.size
-    {
-        return None;
-    }
-    Some(path)
+    crate::grammar_models::is_model_file_intact(&path).then_some(path)
 }
 
 pub(crate) fn migrate_isolated_grammar(core: &Core, root: &Path) -> Result<(), String> {
@@ -608,6 +599,7 @@ pub fn grammar_status_for(core: &Core, root: &Path) -> Result<GrammarStatus, Cor
             }
         };
         crate::grammar_models::migrate_legacy_root_model(root, GRAMMAR_FILE, SHARED_GRAMMAR_MANIFEST);
+        let shared_path = safe_target(root, SHARED_GRAMMAR_FILE)?;
         let shared_present = file_size(SHARED_GRAMMAR_FILE)?;
         let shared_size = shared_present.unwrap_or(0);
         let isolated_size = if shared_present.is_none() && !RuntimeDirs::needs_migration(root) {
@@ -617,19 +609,32 @@ pub fn grammar_status_for(core: &Core, root: &Path) -> Result<GrammarStatus, Cor
         };
         let shared_model = read_shared_grammar_manifest(root)?;
         let wanxiang_model = stored_manifest(core, root)?.and_then(|manifest| manifest.grammar);
-        let owner = shared_model.or(wanxiang_model);
-        let damaged = shared_present
-            .is_some_and(|len| owner.as_ref().is_some_and(|model| len != model.size));
-        let installed = if shared_present.is_some() {
-            shared_size > 0 && !damaged
+        let (installed, damaged, version) = if shared_present.is_some() {
+            let intact = crate::grammar_models::is_model_file_intact(&shared_path);
+            let ver = if intact {
+                shared_model
+                    .filter(|model| model.size == shared_size)
+                    .map_or_else(String::new, |model| model.version)
+            } else {
+                String::new()
+            };
+            (intact, !intact, ver)
         } else {
-            match owner.as_ref() {
+            let owner = shared_model.or(wanxiang_model);
+            let installed = match owner.as_ref() {
                 Some(model) if isolated_size > 0 && model.size == isolated_size => {
                     let iso_path = safe_target(root, ISOLATED_GRAMMAR_FILE)?;
-                    model.matches_stat(&iso_path) || fingerprint(&iso_path)?.0 == model.sha256
+                    crate::grammar_models::is_model_file_intact(&iso_path)
+                        && (model.matches_stat(&iso_path)
+                            || fingerprint(&iso_path)?.0 == model.sha256)
                 }
                 _ => false,
-            }
+            };
+            let ver = owner
+                .filter(|_| installed)
+                .map_or_else(String::new, |model| model.version);
+            // Old wanxiang addon manifests never mark a file damaged.
+            (installed, false, ver)
         };
         let size = if installed && shared_size > 0 {
             shared_size
@@ -638,9 +643,6 @@ pub fn grammar_status_for(core: &Core, root: &Path) -> Result<GrammarStatus, Cor
         } else {
             GRAMMAR_SIZE
         };
-        let version = owner
-            .filter(|_| installed)
-            .map_or_else(String::new, |model| model.version);
         Ok(GrammarStatus {
             available: grammar_supported(),
             installed,

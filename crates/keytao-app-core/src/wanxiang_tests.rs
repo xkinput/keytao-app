@@ -84,7 +84,11 @@ fn extraction_retains_adapted_defaults_only_in_package_sources() {
 
 fn grammar_fixture(receipt: &InstallReceipt) -> (PathBuf, RemotePackage) {
     let path = receipt.work.join("fixture.gram");
-    fs::write(&path, b"tiny fake grammar fixture").unwrap();
+    fs::write(
+        &path,
+        crate::grammar_models::valid_test_gram_bytes(b"tiny fake grammar fixture"),
+    )
+    .unwrap();
     let package = RemotePackage {
         version: "LTS@fixture".into(),
         source: "fixture".into(),
@@ -859,7 +863,17 @@ async fn downloading_shared_grammar_does_not_enable_installed_wanxiang() {
     .unwrap();
     let shared = root.path.join(SHARED_GRAMMAR_FILE);
     fs::create_dir_all(shared.parent().unwrap()).unwrap();
-    fs::write(&shared, b"downloaded model").unwrap();
+    fs::write(
+        &shared,
+        crate::grammar_models::valid_test_gram_bytes(b"downloaded model"),
+    )
+    .unwrap();
+    let (sha, size) = fingerprint(&shared).unwrap();
+    write_shared_grammar_manifest(
+        &root.path,
+        Some(&GrammarModel::from_file("local".into(), size, sha, &shared)),
+    )
+    .unwrap();
     let deploys = host.deploys.load(Ordering::SeqCst);
     let status = manage_grammar(&host.core, true, &host).await.unwrap();
     assert!(status.installed);
@@ -869,7 +883,7 @@ async fn downloading_shared_grammar_does_not_enable_installed_wanxiang() {
     let octagram = crate::grammar_models::OCTAGRAM_HANS_ID;
     fs::write(
         root.path.join(format!("models/{octagram}.gram")),
-        b"second model",
+        crate::grammar_models::valid_test_gram_bytes(b"second model"),
     )
     .unwrap();
     for selected in [Some(GRAMMAR_LANGUAGE), Some(octagram), None] {
@@ -1010,7 +1024,7 @@ async fn stored_wanxiang_updates_and_rolls_back_grammar_without_copying_the_mode
     receipt.finish().unwrap();
     assert_eq!(
         fs::read(&model_path).unwrap(),
-        b"tiny fake grammar fixture"
+        crate::grammar_models::valid_test_gram_bytes(b"tiny fake grammar fixture")
     );
     assert!(!store.join("files").join(GRAMMAR_FILE).exists());
     let schema = fs::read_to_string(store.join("files/wanxiang.schema.yaml")).unwrap();
@@ -1025,7 +1039,7 @@ async fn stored_wanxiang_updates_and_rolls_back_grammar_without_copying_the_mode
     }
     assert_eq!(
         fs::read(&model_path).unwrap(),
-        b"tiny fake grammar fixture"
+        crate::grammar_models::valid_test_gram_bytes(b"tiny fake grammar fixture")
     );
     assert_eq!(
         fs::read(store.join("package.json")).unwrap(),
@@ -1050,7 +1064,10 @@ async fn stored_wanxiang_updates_and_rolls_back_grammar_without_copying_the_mode
     );
     let migrated = root.path.join(SHARED_GRAMMAR_FILE);
     assert!(!model_path.exists());
-    assert_eq!(fs::read(&migrated).unwrap(), b"tiny fake grammar fixture");
+    assert_eq!(
+        fs::read(&migrated).unwrap(),
+        crate::grammar_models::valid_test_gram_bytes(b"tiny fake grammar fixture")
+    );
     fs::hard_link(&migrated, &model_path).unwrap();
     migrate_isolated_grammar(&host.core, &root.path).unwrap();
     assert!(!model_path.exists());
@@ -1067,7 +1084,10 @@ async fn stored_wanxiang_updates_and_rolls_back_grammar_without_copying_the_mode
         .await
         .unwrap();
     assert!(!store.exists());
-    assert_eq!(fs::read(&migrated).unwrap(), b"tiny fake grammar fixture");
+    assert_eq!(
+        fs::read(&migrated).unwrap(),
+        crate::grammar_models::valid_test_gram_bytes(b"tiny fake grammar fixture")
+    );
     assert!(root.path.join("main.schema.yaml").exists());
     assert!(root.path.join("main.dict.yaml").exists());
     assert_eq!(
@@ -1258,7 +1278,11 @@ async fn standalone_grammar_model_and_per_package_toggle_work_without_wanxiang_i
     // Simulate a legacy root Wanxiang grammar model without Wanxiang Pinyin installed;
     // reading status migrates it out of the Rime root into models/ automatically.
     let legacy_model = root.path.join(GRAMMAR_FILE);
-    fs::write(&legacy_model, b"standalone-wanxiang-gram").unwrap();
+    fs::write(
+        &legacy_model,
+        crate::grammar_models::valid_test_gram_bytes(b"standalone-wanxiang-gram"),
+    )
+    .unwrap();
     let (sha256, size) = fingerprint(&legacy_model).unwrap();
     write_shared_grammar_manifest(
         &root.path,
