@@ -110,27 +110,39 @@ class _DesktopSettingsState extends State<DesktopSettings> {
     });
   }
 
-  Future<String?> _recordShortcut(Future<String?> Function() openDialog) async {
+  Future<String?> _recordShortcut(
+    Future<String?> Function() openDialog, {
+    String? currentValue,
+    bool probesOnSave = false,
+  }) async {
     _recording = true;
     _probeGeneration++;
+    String? recorded;
     try {
-      return await openDialog();
+      recorded = await openDialog();
+      return recorded;
     } finally {
       _recording = false;
-      if (mounted) {
+      final willSave =
+          probesOnSave && recorded != null && recorded != currentValue;
+      if (mounted && !willSave) {
         unawaited(_probeWindowsShortcuts(force: true));
       }
     }
   }
 
   Future<void> _saveAiShortcut(String action, String next) async {
-    await controller.saveDesktopAiShortcut(action, next);
-    await _probeWindowsShortcuts(force: true);
+    final saved = await controller.saveDesktopAiShortcut(action, next);
+    if (!saved && mounted) {
+      await _probeWindowsShortcuts(force: true);
+    }
   }
 
   Future<void> _saveVoiceHotkey(String next) async {
-    await controller.saveDesktopVoiceHotkey(next);
-    await _probeWindowsShortcuts(force: true);
+    final saved = await controller.saveDesktopVoiceHotkey(next);
+    if (!saved && mounted) {
+      await _probeWindowsShortcuts(force: true);
+    }
   }
 
   @override
@@ -287,6 +299,8 @@ class _DesktopSettingsState extends State<DesktopSettings> {
                   isMacOs: isMacOs,
                   takenKeys: _conflictsFor(label),
                 ),
+                currentValue: current,
+                probesOnSave: true,
               ),
             ),
         ],
@@ -356,6 +370,8 @@ class _DesktopSettingsState extends State<DesktopSettings> {
                     isMacOs: isMacOs,
                     takenKeys: _conflictsFor(AppStrings.voiceInput),
                   ),
+                  currentValue: current,
+                  probesOnSave: true,
                 ),
               ),
               SettingTile(

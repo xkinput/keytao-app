@@ -1,8 +1,5 @@
 import 'package:flutter/services.dart';
 
-/// Win32 `ERROR_HOTKEY_ALREADY_REGISTERED` (1409).
-const int win32ErrorHotkeyAlreadyRegistered = 1409;
-
 /// Win32 `RegisterHotKey` modifier flags (`winuser.h`).
 const int winModAlt = 0x0001;
 const int winModControl = 0x0002;
@@ -12,11 +9,6 @@ const int winModWin = 0x0008;
 typedef WindowsHotkeySpec = ({int modifiers, int vk});
 
 const _windowChannel = MethodChannel('ink.rea.keytao/window');
-
-/// True only when Win32 `RegisterHotKey` failed with error 1409
-/// (`ERROR_HOTKEY_ALREADY_REGISTERED`).
-bool isHotkeyTakenWin32Error(int errorCode) =>
-    errorCode == win32ErrorHotkeyAlreadyRegistered;
 
 /// Parse a desktop shortcut string (e.g. `Control+Alt+r`, `Control+Shift+F9`,
 /// or bare `F8`) into Win32 `RegisterHotKey` `(modifiers, vk)`. Returns `null`

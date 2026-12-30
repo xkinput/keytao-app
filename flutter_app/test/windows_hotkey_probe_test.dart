@@ -93,13 +93,6 @@ void main() {
     expect(parseWindowsHotkey('F25'), isNull);
   });
 
-  test('recognizes only Win32 error 1409 as hotkey taken by another program', () {
-    expect(isHotkeyTakenWin32Error(1409), isTrue);
-    expect(isHotkeyTakenWin32Error(0), isFalse);
-    expect(isHotkeyTakenWin32Error(5), isFalse);
-    expect(isHotkeyTakenWin32Error(87), isFalse);
-  });
-
   testWidgets('Windows settings probe AI and voice shortcuts on open and after change', (
     tester,
   ) async {
@@ -197,6 +190,20 @@ void main() {
       probed,
       containsAll(['F8', 'Control+Alt+t', 'Control+Alt+p', 'Control+Alt+r']),
       reason: 'must re-probe once recorder dialog closes',
+    );
+    expect(probed.length, 4, reason: 'closing recorder must probe each shortcut once');
+
+    // Saving a new shortcut from the recorder probes once with the saved value
+    // (no duplicate back-to-back probe from _recordShortcut finally + _saveVoiceHotkey).
+    probed.clear();
+    await tester.tap(find.byKey(const ValueKey('voice-hotkey-record-button')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('禁用'));
+    await tester.pumpAndSettle();
+    expect(
+      probed,
+      ['F8', 'Control+Alt+t', 'Control+Alt+p', 'disabled'],
+      reason: 'saving from recorder must run a single probe pass with the saved value',
     );
   });
 
