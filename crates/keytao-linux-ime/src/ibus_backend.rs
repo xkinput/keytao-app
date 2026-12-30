@@ -47,23 +47,6 @@ struct FocusedContext {
 
 // ── InputContext D-Bus object ─────────────────────────────────────────────────
 
-#[derive(Default)]
-struct IbusUiState {
-    preedit: Option<(String, usize, bool)>,
-    lookup_visible: bool,
-    kimpanel_lookup_visible: bool,
-    last_kimpanel_spot: Option<(i32, i32)>,
-}
-
-impl IbusUiState {
-    fn clear(&mut self) {
-        self.preedit = None;
-        self.lookup_visible = false;
-        self.kimpanel_lookup_visible = false;
-        self.last_kimpanel_spot = None;
-    }
-}
-
 struct InputContext {
     id: u64,
     path: OwnedObjectPath,
@@ -81,7 +64,6 @@ struct InputContext {
     theme_resolver: Arc<ThemeResolver>,
     content_type: ContentTypeState,
     surrounding_text: IbusSurroundingText,
-    ui_state: Mutex<IbusUiState>,
     voice_task: Mutex<voice_wiring::VoiceTickerSlot<tokio::task::AbortHandle>>,
     /// Signal context for the paths the caller does not give one, such as the
     /// `ContentType` property setter.
@@ -365,10 +347,6 @@ impl InputContext {
     }
 
     async fn clear_ui(&self, ctxt: &SignalContext<'_>, is_active: bool) {
-        self.ui_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
         let _ = Self::hide_preedit_text(ctxt).await;
         let _ = Self::hide_lookup_table(ctxt).await;
         if is_active {
@@ -411,10 +389,6 @@ impl InputContext {
             let _ = Self::hide_preedit_text(ctxt).await;
             let _ = Self::hide_lookup_table(ctxt).await;
         }
-        self.ui_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
         if was_active {
             self.deployment.reset().await;
             self.hide_shared_ui().await;
@@ -510,10 +484,6 @@ impl InputContext {
                 tracing::debug!("IBus CommitText: {} chars", text.chars().count());
                 tracing::trace!("IBus CommitText: {text:?}");
                 clear_preedit(ctxt, kimpanel_ctxt).await;
-                self.ui_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .preedit = None;
                 if ime_state.delete_before > 0 {
                     if !allow_inline_replacement {
                         tracing::debug!(
@@ -555,81 +525,27 @@ impl InputContext {
         let (preedit, cursor) =
             client_preedit(&ime_state, &theme.ui, self.deployment.has_overlay());
         if preedit.is_empty() {
-            let had_preedit = self
-                .ui_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .preedit
-                .take()
-                .is_some();
-            if had_preedit {
-                let _ = Self::hide_preedit_text(ctxt).await;
-            }
+            let _ = Self::hide_preedit_text(ctxt).await;
         } else {
-            let next_preedit = (preedit.to_owned(), cursor, hide_candidate_panel);
-            let preedit_changed = {
-                let mut ui = self
-                    .ui_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if ui.preedit.as_ref() == Some(&next_preedit) {
-                    false
-                } else {
-                    ui.preedit = Some(next_preedit);
-                    true
-                }
-            };
-            if preedit_changed {
-                clear_preedit(ctxt, None).await;
+            clear_preedit(ctxt, None).await;
 
-                let _ = Self::update_preedit_text(
-                    ctxt,
-                    ibus_preedit_text_variant(preedit, hide_candidate_panel, &self.theme_resolver),
-                    cursor as u32,
-                    true,
-                )
-                .await;
-            }
+            let _ = Self::update_preedit_text(
+                ctxt,
+                ibus_preedit_text_variant(preedit, hide_candidate_panel, &self.theme_resolver),
+                cursor as u32,
+                true,
+            )
+            .await;
         }
 
         if ime_state.candidates.is_empty() || hide_candidate_panel {
-            let (was_lookup, was_kimpanel) = {
-                let mut ui = self
-                    .ui_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let prev = (ui.lookup_visible, ui.kimpanel_lookup_visible);
-                ui.lookup_visible = false;
-                ui.kimpanel_lookup_visible = false;
-                ui.last_kimpanel_spot = None;
-                prev
-            };
-            if was_lookup {
-                let _ = Self::hide_lookup_table(ctxt).await;
-            }
-            if was_kimpanel {
-                if let Some(kctxt) = kimpanel_ctxt {
-                    let _ = Kimpanel::show_lookup_table(kctxt, false).await;
-                }
+            let _ = Self::hide_lookup_table(ctxt).await;
+            if let Some(kctxt) = kimpanel_ctxt {
+                let _ = Kimpanel::show_lookup_table(kctxt, false).await;
             }
         } else {
             let model = state_to_panel_model(&ime_state, &self.theme_resolver);
             let _ = Self::update_lookup_table(ctxt, ibus_lookup_table_value(&model), true).await;
-            let (need_show_kimpanel, need_spot) = {
-                let mut ui = self
-                    .ui_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                ui.lookup_visible = true;
-                let spot = self.cursor.kimpanel_spot();
-                let show = !ui.kimpanel_lookup_visible;
-                let spot_changed = ui.last_kimpanel_spot != Some(spot);
-                if kimpanel_ctxt.is_some() {
-                    ui.kimpanel_lookup_visible = true;
-                    ui.last_kimpanel_spot = Some(spot);
-                }
-                (show, spot_changed.then_some(spot))
-            };
             if let Some(kctxt) = kimpanel_ctxt {
                 let labels: Vec<String> = model
                     .candidates
@@ -653,12 +569,9 @@ impl InputContext {
                     model.navigation.can_go_next,
                 )
                 .await;
-                if need_show_kimpanel {
-                    let _ = Kimpanel::show_lookup_table(kctxt, true).await;
-                }
-                if let Some((spot_x, spot_y)) = need_spot {
-                    let _ = Kimpanel::update_spot_location(kctxt, spot_x, spot_y).await;
-                }
+                let _ = Kimpanel::show_lookup_table(kctxt, true).await;
+                let (spot_x, spot_y) = self.cursor.kimpanel_spot();
+                let _ = Kimpanel::update_spot_location(kctxt, spot_x, spot_y).await;
             }
         }
 
@@ -1176,7 +1089,6 @@ impl IBusBus {
             theme_resolver: self.theme_resolver.clone(),
             content_type: ContentTypeState::new(),
             surrounding_text: IbusSurroundingText::default(),
-            ui_state: Mutex::new(IbusUiState::default()),
             voice_task: Mutex::new(voice_wiring::VoiceTickerSlot::default()),
             signal_ctxt,
         };
@@ -2405,7 +2317,6 @@ mod tests {
             )),
             content_type: ContentTypeState::new(),
             surrounding_text: IbusSurroundingText::default(),
-            ui_state: Mutex::new(IbusUiState::default()),
             voice_task: Mutex::new(voice_wiring::VoiceTickerSlot::default()),
             signal_ctxt: Some(signal_ctxt.clone()),
         };
@@ -2578,7 +2489,6 @@ mod tests {
             )),
             content_type: ContentTypeState::new(),
             surrounding_text: IbusSurroundingText::default(),
-            ui_state: Mutex::new(IbusUiState::default()),
             voice_task: Mutex::new(voice_wiring::VoiceTickerSlot::default()),
             signal_ctxt: Some(signal_ctxt.clone()),
         };
