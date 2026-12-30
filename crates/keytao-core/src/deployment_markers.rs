@@ -17,6 +17,26 @@ fn retryable_windows_build_artifact_error(error: &std::io::Error) -> bool {
             || matches!(error.raw_os_error(), Some(5 | 32 | 33 | 1224)))
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) fn retry_windows_build_io<T>(
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut retries = 0;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error)
+                if retryable_windows_build_artifact_error(&error)
+                    && retries < WINDOWS_BUILD_ARTIFACT_REMOVE_RETRIES =>
+            {
+                retries += 1;
+                std::thread::sleep(WINDOWS_BUILD_ARTIFACT_REMOVE_RETRY_DELAY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub(crate) fn remove_rime_build_artifact(path: &Path) -> Result<bool, String> {
     let mut retries = 0;
     loop {

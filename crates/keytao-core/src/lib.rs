@@ -17,7 +17,7 @@ pub(crate) mod build_cache;
     target_os = "android",
     target_os = "ios"
 ))]
-pub use build_cache::sync_written_files;
+pub use build_cache::{fullsync_barrier, sync_dir, sync_dirs, sync_open_file};
 mod build_prune;
 pub use build_prune::{is_rime_compiled_output, prune_rime_build_artifacts};
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]

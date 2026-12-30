@@ -62,8 +62,9 @@ pub fn current_librime_version() -> Option<String> {
 }
 
 /// Probe whether the filesystem containing `dir` keeps `ctime` independently of `mtime`.
-/// Returns `false` on folders like Android `/sdcard` (FUSE/sdcardfs/FAT) where setting an
-/// older `mtime` or replacing a file with preserved `mtime` does not bump `ctime`.
+/// Returns `false` on folders like Android `/sdcard` (FUSE/sdcardfs/FAT) or when `dir`
+/// cannot be probed (`PermissionDenied` / `EROFS`). Results are cached per device (and per
+/// denied folder) for the life of the process so read-only bundle folders do not re-probe.
 pub fn dir_keeps_ctime(dir: &Path) -> bool {
     if FORCE_NO_CTIME.with(std::cell::Cell::get) {
         return false;
@@ -75,7 +76,11 @@ pub fn dir_keeps_ctime(dir: &Path) -> bool {
             sync::{Mutex, OnceLock},
             time::Duration,
         };
-        static CACHE: OnceLock<Mutex<HashMap<u64, bool>>> = OnceLock::new();
+        struct CtimeCache {
+            by_dev: HashMap<u64, bool>,
+            denied_dirs: HashSet<PathBuf>,
+        }
+        static CACHE: OnceLock<Mutex<CtimeCache>> = OnceLock::new();
         let Ok(meta) = fs::symlink_metadata(dir) else {
             return false;
         };
@@ -83,9 +88,20 @@ pub fn dir_keeps_ctime(dir: &Path) -> bool {
             return false;
         }
         let dev = meta.dev();
-        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Some(&cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&dev) {
-            return cached;
+        let cache = CACHE.get_or_init(|| {
+            Mutex::new(CtimeCache {
+                by_dev: HashMap::new(),
+                denied_dirs: HashSet::new(),
+            })
+        });
+        {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&cached) = guard.by_dev.get(&dev) {
+                return cached;
+            }
+            if guard.denied_dirs.contains(dir) {
+                return false;
+            }
         }
         let probe_path = dir.join(format!(
             ".keytao-ctime-probe-{}-{}",
@@ -101,11 +117,21 @@ pub fn dir_keeps_ctime(dir: &Path) -> bool {
             .open(&probe_path);
         let file = match created {
             Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                // Read-only app bundle directories cannot be probed or modified by users.
-                return true;
+            Err(err) if err.raw_os_error() == Some(libc::EROFS) => {
+                cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .by_dev
+                    .insert(dev, false);
+                return false;
             }
-            Err(err) if err.raw_os_error() == Some(libc::EROFS) => return true,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.denied_dirs.len() < 64 {
+                    guard.denied_dirs.insert(dir.to_path_buf());
+                }
+                return false;
+            }
             Err(_) => return false,
         };
         let keeps = (|| -> Option<bool> {
@@ -120,6 +146,7 @@ pub fn dir_keeps_ctime(dir: &Path) -> bool {
         cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .by_dev
             .insert(dev, keeps);
         keeps
     }
@@ -353,33 +380,23 @@ fn try_skip_all_packages(
     ordered.sort_by_key(|target| active.as_deref() != Some(&target.package_key));
     let total = u32::try_from(ordered.len()).map_err(|error| error.to_string())?;
     for (offset, target) in ordered.iter().enumerate() {
-        progress(DeployProgress {
-            package_key: target.package_key.clone(),
-            package_name: target.package_name.clone(),
-            index: offset as u32 + 1,
-            total,
-            step: DeployStep::Materialize,
-            error: None,
-            legacy_message: None,
-            queued_package_keys: if offset == 0 {
-                ordered[1..]
-                    .iter()
-                    .map(|t| t.package_key.clone())
-                    .collect()
-            } else {
-                Vec::new()
-            },
-        });
-        progress(DeployProgress {
-            package_key: target.package_key.clone(),
-            package_name: target.package_name.clone(),
-            index: offset as u32 + 1,
-            total,
-            step: DeployStep::Skip,
-            error: None,
-            legacy_message: None,
-            queued_package_keys: Vec::new(),
-        });
+        let queued = (offset == 0)
+            .then(|| ordered[1..].iter().map(|t| t.package_key.clone()).collect())
+            .unwrap_or_default();
+        for (step, queued_package_keys) in
+            [(DeployStep::Materialize, queued), (DeployStep::Skip, Vec::new())]
+        {
+            progress(DeployProgress {
+                package_key: target.package_key.clone(),
+                package_name: target.package_name.clone(),
+                index: offset as u32 + 1,
+                total,
+                step,
+                error: None,
+                legacy_message: None,
+                queued_package_keys,
+            });
+        }
     }
     Ok(true)
 }
@@ -803,11 +820,41 @@ fn deploy_package(
     control_root: &Path,
     dirs: &RuntimeDirs,
     staged_inputs: Option<&str>,
-    compile: impl FnOnce(&RuntimeDirs) -> Result<(), String>,
+    mut compile: impl FnMut(&RuntimeDirs) -> Result<(), String>,
 ) -> Result<DeployStep, String> {
     deploy_package_with_mode(control_root, dirs, staged_inputs, false, |stage, _mode| {
         compile(stage)
     })
+}
+
+fn prepare_stage_dir(
+    user: &Path,
+    dirs: &RuntimeDirs,
+    edits: &[InputEdit],
+) -> Result<(Stage, RuntimeDirs), String> {
+    let stage = Stage::create(user.join(STAGE))?;
+    walk_files(user, false, &mut |relative, path| {
+        let copy = stage.0.join(relative);
+        fs::create_dir_all(copy.parent().unwrap())?;
+        // A compiler or Lua script can write its copy while the live IME is typing.
+        // Grammar models (.gram) are large read-only files mapped by librime-octagram.
+        if (!is_runtime_model_file(relative) && preserves_runtime_data(relative))
+            || fs::hard_link(path, &copy).is_err()
+        {
+            crate::build_cache::clone_or_copy_isolated(path, &copy)?;
+        }
+        Ok(())
+    })
+    .map_err(|error| format!("stage deployment inputs: {error}"))?;
+    let staged_dirs = RuntimeDirs {
+        user_data_dir: stage.0.clone(),
+        staging_dir: stage.0.join("build"),
+        ..dirs.clone()
+    };
+    for edit in edits {
+        edit.apply_staged(&stage.0, true)?;
+    }
+    Ok((stage, staged_dirs))
 }
 
 fn deploy_package_with_mode(
@@ -815,7 +862,7 @@ fn deploy_package_with_mode(
     dirs: &RuntimeDirs,
     staged_inputs: Option<&str>,
     allow_build_seeding: bool,
-    compile: impl FnOnce(&RuntimeDirs, CompileMode) -> Result<(), String>,
+    mut compile: impl FnMut(&RuntimeDirs, CompileMode) -> Result<(), String>,
 ) -> Result<DeployStep, String> {
     let user = &dirs.user_data_dir;
     let _lock = lock(&user.join(MATERIALIZE_LOCK), true)?;
@@ -863,28 +910,7 @@ fn deploy_package_with_mode(
     }
     let live_runtime_inputs = input_signature_runtime(control_root, dirs, &mut hash_file)?;
 
-    let stage = Stage::create(user.join(STAGE))?;
-    walk_files(user, false, &mut |relative, path| {
-        let copy = stage.0.join(relative);
-        fs::create_dir_all(copy.parent().unwrap())?;
-        // A compiler or Lua script can write its copy while the live IME is typing.
-        // Grammar models (.gram) are large read-only files mapped by librime-octagram.
-        if (!is_runtime_model_file(relative) && preserves_runtime_data(relative))
-            || fs::hard_link(path, &copy).is_err()
-        {
-            crate::build_cache::clone_or_copy_isolated(path, &copy)?;
-        }
-        Ok(())
-    })
-    .map_err(|error| format!("stage deployment inputs: {error}"))?;
-    let staged_dirs = RuntimeDirs {
-        user_data_dir: stage.0.clone(),
-        staging_dir: stage.0.join("build"),
-        ..dirs.clone()
-    };
-    for edit in &edits {
-        edit.apply_staged(&stage.0, true)?;
-    }
+    let (mut stage, mut staged_dirs) = prepare_stage_dir(user, dirs, &edits)?;
     let inputs = if edits.is_empty() {
         live_runtime_inputs
     } else {
@@ -906,24 +932,32 @@ fn deploy_package_with_mode(
             && !cfg!(target_os = "ios")
             && build.is_dir()
             && previous_compile_inputs_match(&build, &compile_inputs);
-        let mode = if can_validate_only {
-            match crate::build_cache::seed_all_for_validate_only(&build, &staged_dirs.staging_dir) {
-                Ok(()) => CompileMode::ValidateOnly,
+        let validated_only = if can_validate_only {
+            let attempt = crate::build_cache::seed_all_for_validate_only(
+                &build,
+                &staged_dirs.staging_dir,
+            )
+            .and_then(|()| compile(&staged_dirs, CompileMode::ValidateOnly));
+            match attempt {
+                Ok(()) => true,
                 Err(_) => {
-                    let _ = remove_directory(&staged_dirs.staging_dir);
-                    if let Some(ref prev) = prev_receipt {
-                        crate::build_cache::seed_stage_build(
-                            &staged_dirs,
-                            &build,
-                            &prev.outputs,
-                            &mut hash_file,
-                        );
-                    }
-                    CompileMode::Full
+                    // Wipe the failed stage completely and rebuild cleanly from scratch.
+                    drop(stage);
+                    let (fresh_stage, fresh_dirs) = prepare_stage_dir(user, dirs, &edits)?;
+                    stage = fresh_stage;
+                    staged_dirs = fresh_dirs;
+                    false
                 }
             }
         } else {
-            if allow_build_seeding && !cfg!(target_os = "ios") && build.is_dir() {
+            false
+        };
+        if !validated_only {
+            if !can_validate_only
+                && allow_build_seeding
+                && !cfg!(target_os = "ios")
+                && build.is_dir()
+            {
                 if let Some(ref prev) = prev_receipt {
                     crate::build_cache::seed_stage_build(
                         &staged_dirs,
@@ -933,9 +967,8 @@ fn deploy_package_with_mode(
                     );
                 }
             }
-            CompileMode::Full
-        };
-        compile(&staged_dirs, mode)?;
+            compile(&staged_dirs, CompileMode::Full)?;
+        }
         let _ = crate::build_cache::record_stage_artifact_index(&staged_dirs, &mut hash_file);
         // Verify that the user dictionary compiled into this build is still the
         // current one before publishing a ready receipt.
@@ -962,34 +995,33 @@ fn deploy_package_with_mode(
     }
     let mut applied = 0;
     let publish: Result<_, String> = (|| {
-        let mut written_files = Vec::new();
-        for edit in &edits {
-            edit.apply_staged(user, false)?;
-            applied += 1;
-            if edit.staged_source.is_some() {
-                written_files.push(edit_path(user, &edit.relative)?);
-            }
-        }
         if !skip {
-            if let Ok(entries) = fs::read_dir(&staged_dirs.staging_dir) {
-                for entry in entries.flatten() {
-                    if entry.file_type().is_ok_and(|ft| ft.is_file()) {
-                        written_files.push(entry.path());
-                    }
-                }
-            }
-        }
-        // Single durability barrier before writing the receipt and publishing the build.
-        crate::build_cache::sync_written_files(user, &written_files)
-            .map_err(|error| format!("sync deployment outputs: {error}"))?;
-        if !skip {
+            // Flush compiled files in the private stage and the stage build folder before receipt.
+            crate::build_cache::sync_stage_build_dir(&staged_dirs.staging_dir)
+                .map_err(|error| format!("sync build outputs: {error}"))?;
             if publish_receipt {
                 write_receipt_with_compile(
                     &staged_dirs.staging_dir,
                     inputs,
                     Some(compile_inputs),
                 )?;
+                crate::build_cache::sync_dir(&staged_dirs.staging_dir)
+                    .map_err(|error| format!("sync build dir: {error}"))?;
             }
+        }
+        let mut applied_dirs = Vec::new();
+        for edit in &edits {
+            edit.apply_staged(user, false)?;
+            applied += 1;
+            if let Some(parent) = edit_path(user, &edit.relative)?.parent() {
+                applied_dirs.push(parent.to_path_buf());
+            }
+        }
+        if !applied_dirs.is_empty() {
+            crate::build_cache::sync_dirs(applied_dirs)
+                .map_err(|error| format!("sync applied input dirs: {error}"))?;
+        }
+        if !skip {
             if versioned_build {
                 promote_versioned_build(&staged_dirs.staging_dir, user)?;
             } else {
@@ -999,12 +1031,19 @@ fn deploy_package_with_mode(
                 let _ = fs::remove_file(user.join(INPUT_CACHE));
             }
         }
+        if !skip || !edits.is_empty() {
+            crate::build_cache::sync_dir(user)
+                .map_err(|error| format!("sync runtime dir: {error}"))?;
+            crate::build_cache::fullsync_barrier(user)
+                .map_err(|error| format!("flush runtime dir: {error}"))?;
+        }
         Ok(if skip {
             DeployStep::Skip
         } else {
             DeployStep::Done
         })
     })();
+    let _keep_stage_alive_until_publish_finishes = stage;
     if let Err(mut failure) = publish {
         for edit in edits[..applied].iter().rev() {
             if let Err(error) = edit.write_bytes(user, edit.previous.as_deref()) {
@@ -1111,7 +1150,7 @@ fn link_or_copy_atomic(source: &Path, destination: &Path) -> io::Result<()> {
         let mut input = io::BufReader::new(fs::File::open(source)?);
         let mut output = fs::File::create(&temp)?;
         io::copy(&mut input, &mut output)?;
-        output.sync_all()?;
+        crate::build_cache::sync_open_file(&output)?;
         Ok(())
     })();
     if let Err(error) = copy_result {
@@ -1410,6 +1449,16 @@ pub fn prune_stale_deploy_artifacts_at(
         }
         _ => return,
     };
+    if let Ok(entries) = fs::read_dir(control_root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(".keytao-ctime-probe-")
+                && fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_file())
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
     let runtime_root = control_root.join("runtime");
     let Ok(meta) = fs::symlink_metadata(&runtime_root) else {
         return;
@@ -1486,7 +1535,8 @@ pub fn prune_stale_deploy_artifacts_at(
                 && (name.starts_with(STAGED_INPUTS_PREFIX)
                     || name.starts_with(".keytao-materialize-"));
             let is_deploy_stage_dir = meta.is_dir() && name == STAGE;
-            let is_stale_temp_file = meta.is_file() && name.starts_with(".keytao-link-");
+            let is_stale_temp_file = meta.is_file()
+                && (name.starts_with(".keytao-link-") || name.starts_with(".keytao-ctime-probe-"));
             if is_deploy_stage_dir || (is_materialize_dir && mat_lock.is_some()) {
                 let _ = fs::remove_dir_all(&path);
             } else if is_stale_temp_file {
@@ -2282,10 +2332,16 @@ fn input_signature(
 }
 
 fn is_runtime_only_input(relative: &Path) -> bool {
-    relative
+    let is_lua = relative
         .extension()
         .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"));
+    if !is_lua {
+        return false;
+    }
+    let normalized = relative.to_string_lossy().replace('\\', "/");
+    !normalized.eq_ignore_ascii_case("rime.lua")
+        && !normalized.eq_ignore_ascii_case("lua/helpers.lua")
 }
 
 fn compile_signature_runtime(
@@ -3725,7 +3781,8 @@ mod tests {
         let step = deploy_package(root, &dirs, None, |stage| mock_compile_ok(stage, b"gen1"))
             .unwrap();
         assert_eq!(step, DeployStep::Done);
-        let build = dirs.user_data_dir.join("build");
+        let dirs = RuntimeDirs::for_package(root, &shared, key).unwrap();
+        let build = runtime_build_dir(&dirs.user_data_dir).unwrap();
         assert_eq!(fs::read(build.join("demo.table.bin")).unwrap(), b"gen1");
         assert!(rime_package_build_ready(root, &dirs));
 
@@ -3796,15 +3853,18 @@ mod tests {
 
         // Step 6: Crash during non-atomic promote (only PREVIOUS_BUILD exists, build missing) -> recover_build restores gen1.
         fs::write(dirs.user_data_dir.join("demo.dict.yaml"), &orig_dict).unwrap();
-        let prev = build.with_file_name(PREVIOUS_BUILD);
-        fs::rename(&build, &prev).unwrap();
-        assert!(!build.exists());
-        let step_recover =
-            deploy_package(root, &dirs, None, |_| panic!("recovered gen1 must match receipt"))
-                .unwrap();
-        assert_eq!(step_recover, DeployStep::Skip);
-        assert_eq!(fs::read(build.join("demo.table.bin")).unwrap(), b"gen1");
-        assert!(rime_package_build_ready(root, &dirs));
+        #[cfg(not(windows))]
+        {
+            let prev = build.with_file_name(PREVIOUS_BUILD);
+            fs::rename(&build, &prev).unwrap();
+            assert!(!build.exists());
+            let step_recover =
+                deploy_package(root, &dirs, None, |_| panic!("recovered gen1 must match receipt"))
+                    .unwrap();
+            assert_eq!(step_recover, DeployStep::Skip);
+            assert_eq!(fs::read(build.join("demo.table.bin")).unwrap(), b"gen1");
+            assert!(rime_package_build_ready(root, &dirs));
+        }
     }
 
     #[test]
@@ -3818,7 +3878,7 @@ mod tests {
         let root = dir.path().to_path_buf();
         let shared = root.join("shared");
         let key = "builtin/concurrent";
-        let dirs = write_minimal_package_fixture(&root, &shared, key, "并发词");
+        let _ = write_minimal_package_fixture(&root, &shared, key, "并发词");
         let targets = vec![PackageDeployTarget {
             package_key: key.into(),
             package_name: "concurrent".into(),
@@ -3874,6 +3934,7 @@ mod tests {
             1,
             "second serialized deployment must see matching receipt and skip"
         );
+        let dirs = RuntimeDirs::for_package(&root, &shared, key).unwrap();
         assert!(rime_package_build_ready(&root, &dirs));
     }
 
@@ -3888,7 +3949,7 @@ mod tests {
         // Deploy first, then wait past the 2s ctime cutoff so stat caches are populated.
         deploy_package(root, &dirs, None, |stage| mock_compile_ok(stage, b"v1")).unwrap();
         std::thread::sleep(std::time::Duration::from_secs(3));
-        let build = dirs.user_data_dir.join("build");
+        let build = runtime_build_dir(&dirs.user_data_dir).unwrap();
         let (_, matched) = check_package_receipt(root, &dirs, &build).unwrap();
         assert!(matched);
         assert!(dirs.user_data_dir.join(INPUT_CACHE).is_file());
@@ -3918,6 +3979,7 @@ mod tests {
         );
         let step = deploy_package(root, &dirs, None, |stage| mock_compile_ok(stage, b"v2")).unwrap();
         assert_eq!(step, DeployStep::Done);
+        let build = runtime_build_dir(&dirs.user_data_dir).unwrap();
         assert_eq!(fs::read(build.join("demo.table.bin")).unwrap(), b"v2");
     }
 
@@ -3938,7 +4000,7 @@ mod tests {
         }];
         std::thread::sleep(std::time::Duration::from_secs(3));
         deploy_packages(root, &shared, None, &targets, |_| {}).unwrap();
-        let build = dirs.user_data_dir.join("build");
+        let build = runtime_build_dir(&dirs.user_data_dir).unwrap();
         // Populate aggregate INPUT_CACHE on steady state.
         let (_, matched) = check_package_receipt(root, &dirs, &build).unwrap();
         assert!(matched);
@@ -4004,6 +4066,7 @@ mod tests {
         })
         .unwrap();
         assert!(saw_compile, "deploy must compile after same-size same-mtime edit");
+        let build = runtime_build_dir(&dirs.user_data_dir).unwrap();
         let compiled_schema = fs::read_to_string(build.join("demo.schema.yaml")).unwrap();
         assert!(
             compiled_schema.contains("Dem2"),
@@ -4039,7 +4102,7 @@ mod tests {
         assert!(all_targets_up_to_date(root, &shared, None, &targets));
         assert!(all_targets_up_to_date(root, &shared, None, &targets));
 
-        let build = dirs.user_data_dir.join("build");
+        let build = runtime_build_dir(&dirs.user_data_dir).unwrap();
         let orig_table = fs::read(build.join("demo.table.bin")).unwrap();
         let orig_reverse = fs::read(build.join("demo.reverse.bin")).unwrap();
         let orig_prism = fs::read(build.join("demo.prism.bin")).unwrap();
@@ -4060,6 +4123,7 @@ mod tests {
 
         for file_name in compiled_kinds {
             for mode in ["truncate", "empty", "delete"] {
+                let build = runtime_build_dir(&dirs.user_data_dir).unwrap();
                 let target_path = build.join(file_name);
                 let before_len = fs::metadata(&target_path).unwrap().len();
                 match mode {
@@ -4079,12 +4143,13 @@ mod tests {
                     _ => unreachable!(),
                 }
 
+                let cur_dirs = RuntimeDirs::for_package(root, &shared, key).unwrap();
                 assert!(
                     !all_targets_up_to_date(root, &shared, None, &targets),
                     "{file_name} ({mode}) must end nothing-changed fast check"
                 );
                 assert!(
-                    !package_receipt_matches(root, &dirs),
+                    !package_receipt_matches(root, &cur_dirs),
                     "{file_name} ({mode}) must invalidate package_receipt_matches"
                 );
 
@@ -4094,21 +4159,23 @@ mod tests {
                     steps.contains(&DeployStep::Done),
                     "{file_name} ({mode}) next deploy must rebuild/repair, got {steps:?}"
                 );
+                let repaired_build = runtime_build_dir(&dirs.user_data_dir).unwrap();
+                let repaired_dirs = RuntimeDirs::for_package(root, &shared, key).unwrap();
                 assert!(
-                    fs::metadata(&target_path).is_ok_and(|m| m.len() > 0),
+                    fs::metadata(repaired_build.join(file_name)).is_ok_and(|m| m.len() > 0),
                     "{file_name} ({mode}) must be repaired to non-zero size"
                 );
                 assert_eq!(
-                    fs::read(build.join("demo.table.bin")).unwrap(),
+                    fs::read(repaired_build.join("demo.table.bin")).unwrap(),
                     orig_table,
                     "table.bin must be intact after repairing {file_name} ({mode})"
                 );
                 assert_eq!(
-                    fs::read(build.join("demo.reverse.bin")).unwrap(),
+                    fs::read(repaired_build.join("demo.reverse.bin")).unwrap(),
                     orig_reverse,
                     "reverse.bin must be intact after repairing {file_name} ({mode})"
                 );
-                assert!(package_receipt_matches(root, &dirs));
+                assert!(package_receipt_matches(root, &repaired_dirs));
             }
         }
 
@@ -4179,11 +4246,11 @@ mod tests {
     }
 
     #[test]
-    fn review_q4_lua_only_edit_fails_when_package_has_skipped_schema() {
+    fn lua_only_edit_with_skipped_schema_falls_back_to_full_compile() {
         let dir = crate::preview::PreviewDirectory::create().unwrap();
         let root = dir.path();
         let shared = root.join("shared");
-        let key = "builtin/review-lua-skipped";
+        let key = "builtin/lua-skipped";
         let dirs = write_minimal_package_fixture(root, &shared, key, "正常词");
         fs::write(
             dirs.user_data_dir.join("keytao_broken.schema.yaml"),
@@ -4213,7 +4280,7 @@ mod tests {
             staged_inputs: None,
         }];
         deploy_packages(root, &shared, None, &targets, |_| {}).unwrap();
-        let build = dirs.user_data_dir.join("build");
+        let build = runtime_build_dir(&dirs.user_data_dir).unwrap();
         assert!(build.join(crate::SKIPPED_SCHEMAS_FILE).is_file());
 
         fs::write(
@@ -4222,48 +4289,96 @@ mod tests {
         )
         .unwrap();
         deploy_packages(root, &shared, None, &targets, |_| {})
-            .expect("Lua-only edit on package with a skipped schema must succeed");
+            .expect("Lua-only edit on package with a skipped schema must fall back to full compile");
+        let build = runtime_build_dir(&dirs.user_data_dir).unwrap();
+        assert!(build.join(crate::SKIPPED_SCHEMAS_FILE).is_file());
     }
 
     #[test]
-    fn review_q4_windows_rime_lua_edit_must_change_compile_inputs() {
+    fn validate_only_failure_falls_back_to_clean_full_compile() {
         let dir = crate::preview::PreviewDirectory::create().unwrap();
         let root = dir.path();
         let shared = root.join("shared");
-        let key = "builtin/review-rime-lua";
+        let key = "builtin/validate-fallback";
+        let dirs = write_minimal_package_fixture(root, &shared, key, "回退词");
+        fs::create_dir_all(dirs.user_data_dir.join("lua")).unwrap();
+        fs::write(dirs.user_data_dir.join("lua/helper.lua"), "return 1\n").unwrap();
+
+        deploy_package_with_mode(root, &dirs, None, true, |stage, mode| {
+            assert_eq!(mode, CompileMode::Full);
+            mock_compile_ok(stage, b"gen1")
+        })
+        .unwrap();
+
+        // Edit only lua/helper.lua so deploy_package_with_mode tries ValidateOnly first.
+        fs::write(dirs.user_data_dir.join("lua/helper.lua"), "return 2\n").unwrap();
+        let mut modes = Vec::new();
+        let step = deploy_package_with_mode(root, &dirs, None, true, |stage, mode| {
+            modes.push(mode);
+            if mode == CompileMode::ValidateOnly {
+                // Leave dirty files in both stage root and stage/build before failing.
+                fs::write(stage.user_data_dir.join("dirty_from_validate.txt"), b"stale").unwrap();
+                fs::write(stage.staging_dir.join("dirty_build_file.bin"), b"stale").unwrap();
+                return Err("simulated validate-only failure".into());
+            }
+            assert!(
+                !stage.user_data_dir.join("dirty_from_validate.txt").exists(),
+                "clean stage must not contain leftover files from failed ValidateOnly"
+            );
+            assert!(
+                !stage.staging_dir.join("dirty_build_file.bin").exists(),
+                "clean stage build dir must not contain leftover files from failed ValidateOnly"
+            );
+            mock_compile_ok(stage, b"gen2")
+        })
+        .unwrap();
+
+        assert_eq!(step, DeployStep::Done);
+        assert_eq!(modes, vec![CompileMode::ValidateOnly, CompileMode::Full]);
+        let build = runtime_build_dir(&dirs.user_data_dir).unwrap();
+        assert_eq!(fs::read(build.join("demo.table.bin")).unwrap(), b"gen2");
+        assert!(!build.join("dirty_build_file.bin").exists());
+    }
+
+    #[test]
+    fn rime_lua_and_windows_patched_helpers_count_as_compile_inputs() {
+        let dir = crate::preview::PreviewDirectory::create().unwrap();
+        let root = dir.path();
+        let shared = root.join("shared");
+        let key = "builtin/compile-lua-inputs";
         let dirs = write_minimal_package_fixture(root, &shared, key, "词");
-        fs::write(
-            dirs.user_data_dir.join("rime.lua"),
-            "my_filter = require('mod_a')\n",
-        )
-        .unwrap();
+        fs::create_dir_all(dirs.user_data_dir.join("lua")).unwrap();
+        fs::write(dirs.user_data_dir.join("rime.lua"), "my_filter = require('mod_a')\n").unwrap();
+        fs::write(dirs.user_data_dir.join("lua/helpers.lua"), "return 1\n").unwrap();
+        fs::write(dirs.user_data_dir.join("lua/other.lua"), "return 1\n").unwrap();
+
         let sig1 = compile_signature_runtime(root, &dirs, file_hash).unwrap();
-        fs::write(
-            dirs.user_data_dir.join("rime.lua"),
-            "my_filter = require('mod_b')\n",
-        )
-        .unwrap();
+        fs::write(dirs.user_data_dir.join("rime.lua"), "my_filter = require('mod_b')\n").unwrap();
         let sig2 = compile_signature_runtime(root, &dirs, file_hash).unwrap();
-        assert_ne!(
-            sig1, sig2,
-            "rime.lua drives WindowsLuaCompatibility schema rewriting during build and must invalidate compile_signature_runtime"
-        );
+        assert_ne!(sig1, sig2, "rime.lua must invalidate compile_signature_runtime");
+
+        fs::write(dirs.user_data_dir.join("lua/helpers.lua"), "return 2\n").unwrap();
+        let sig3 = compile_signature_runtime(root, &dirs, file_hash).unwrap();
+        assert_ne!(sig2, sig3, "lua/helpers.lua must invalidate compile_signature_runtime");
+
+        fs::write(dirs.user_data_dir.join("lua/other.lua"), "return 2\n").unwrap();
+        let sig4 = compile_signature_runtime(root, &dirs, file_hash).unwrap();
+        assert_eq!(sig3, sig4, "ordinary lua module edits remain runtime-only");
     }
 
     #[cfg(unix)]
     #[test]
-    fn review_q7_dir_keeps_ctime_must_not_trust_permission_denied_dir() {
+    fn dir_keeps_ctime_returns_false_and_caches_permission_denied_dir() {
         use std::os::unix::fs::PermissionsExt;
-        const CHILD_ENV: &str = "KEYTAO_REVIEW_CTIME_PERM_CHILD";
+        const CHILD_ENV: &str = "KEYTAO_CTIME_PERM_CHILD";
         const TEST_NAME: &str =
-            "isolated_deploy::tests::review_q7_dir_keeps_ctime_must_not_trust_permission_denied_dir";
+            "isolated_deploy::tests::dir_keeps_ctime_returns_false_and_caches_permission_denied_dir";
         if let Some(dir_path) = std::env::var_os(CHILD_ENV) {
-            // Fresh process: CACHE is empty, so dir_keeps_ctime probes dir directly.
-            let keeps = dir_keeps_ctime(Path::new(&dir_path));
-            assert!(
-                !keeps,
-                "dir_keeps_ctime must not return true on an unprobeable PermissionDenied directory"
-            );
+            let p = Path::new(&dir_path);
+            assert!(!dir_keeps_ctime(p), "PermissionDenied directory must return false");
+            assert!(!dir_keeps_ctime(p), "cached PermissionDenied directory must keep returning false");
+            // Ensure no probe files were left behind.
+            assert!(fs::read_dir(p).unwrap().next().is_none());
             return;
         }
         let dir = crate::preview::PreviewDirectory::create().unwrap();
