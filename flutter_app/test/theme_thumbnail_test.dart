@@ -96,7 +96,7 @@ void main() {
         final thumb = find.byType(ThemeThumbnail);
         final rect = tester.getRect(thumb);
         expect(rect.width, closeTo(180, 0.5));
-        expect(rect.height, closeTo(200, 0.5));
+        expect(rect.height, closeTo(148, 0.5));
 
         final panels = tester
             .widgetList<CandidatePanelPreview>(
@@ -141,7 +141,7 @@ void main() {
     },
   );
 
-  testWidgets('both halves have equal height and chosen candidate is second', (
+  testWidgets('the candidates sit close above the keyboard, the second one is chosen', (
     tester,
   ) async {
     final core = SkinCore();
@@ -178,7 +178,8 @@ void main() {
         matching: find.byKey(const ValueKey('theme-thumb-lower-light')),
       ),
     );
-    expect(upper.height, closeTo(lower.height, 0.5));
+    expect(upper.height, closeTo(48, 0.5));
+    expect(lower.height, closeTo(100, 0.5));
     expect(upper.top, closeTo(thumbRect.top, 0.5));
     expect(lower.bottom, closeTo(thumbRect.bottom, 0.5));
     expect(upper.bottom, closeTo(lower.top, 0.5));
@@ -320,8 +321,8 @@ void main() {
     expect(flex.direction, Axis.vertical);
 
     final panelRect = tester.getRect(find.byType(CandidatePanelPreview).first);
-    expect(panelRect.top, greaterThanOrEqualTo(upper.top + 8.5));
-    expect(panelRect.bottom, lessThanOrEqualTo(upper.bottom - 8.5));
+    expect(panelRect.top, greaterThanOrEqualTo(upper.top + 5.5));
+    expect(panelRect.bottom, lessThanOrEqualTo(upper.bottom - 5.5));
     expect(panelRect.left, greaterThanOrEqualTo(upper.left + 11.5));
     expect(panelRect.right, lessThanOrEqualTo(upper.right - 11.5));
   });
@@ -349,7 +350,7 @@ void main() {
       );
       final beforeSize = tester.getSize(find.byType(ThemeThumbnail));
       expect(beforeSize.width, closeTo(180, 0.5));
-      expect(beforeSize.height, closeTo(200, 0.5));
+      expect(beforeSize.height, closeTo(148, 0.5));
       expect(
         find.byKey(const ValueKey('theme-thumb-candidate-summary')),
         findsNWidgets(2),

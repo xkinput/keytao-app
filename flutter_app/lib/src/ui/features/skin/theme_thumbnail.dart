@@ -96,9 +96,8 @@ class ThemePictures extends ChangeNotifier {
   }
 }
 
-/// A picture of a theme (360 : 400): candidate window in the upper half and
-/// 26-key phone keyboard in the lower half, split diagonally into day (left)
-/// and night (right).
+/// A picture of a theme: the candidate window above the 26-key phone keyboard,
+/// split diagonally into day (left) and night (right).
 class ThemeThumbnail extends StatelessWidget {
   const ThemeThumbnail({
     super.key,
@@ -124,7 +123,8 @@ class ThemeThumbnail extends StatelessWidget {
   final ThemePreviewColorsDto? lightColors;
   final ThemePreviewColorsDto? darkColors;
 
-  static const ratio = 360 / 400;
+  static const _width = 360, _candidates = 96, _keyboard = 200;
+  static const ratio = _width / (_candidates + _keyboard);
 
   static const defaultLightColors = ThemePreviewColorsDto(
     background: '#FFFFFF',
@@ -346,6 +346,7 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Expanded(
+          flex: ThemeThumbnail._candidates,
           child: KeyedSubtree(
             key: ValueKey('theme-thumb-upper-$sideKey'),
             child: _candidateHalf(
@@ -358,6 +359,7 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
           ),
         ),
         Expanded(
+          flex: ThemeThumbnail._keyboard,
           child: KeyedSubtree(
             key: ValueKey('theme-thumb-lower-$sideKey'),
             child: _keyboardHalf(
@@ -384,6 +386,7 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
       dark ? Brightness.dark : Brightness.light,
       glass: false,
     );
+    final vertical = (look?['panel'] as Map?)?['orientation'] == 'vertical';
     return ClipRect(
       child: Stack(
         fit: StackFit.expand,
@@ -391,7 +394,7 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
           ColoredBox(color: palette.stageFill),
           CustomPaint(painter: StageDots(palette.dots)),
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
             child: Center(
               child: FittedBox(
                 fit: BoxFit.scaleDown,
@@ -407,7 +410,8 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
                         fontCatalog: fontCatalog,
                         showPreedit: false,
                         showNavigation: false,
-                        candidateCount: 3,
+                        // A column of three would be too small to read.
+                        candidateCount: vertical ? 2 : 3,
                         selectedIndex: 1,
                         candidates: _previewCandidates,
                       ),
