@@ -607,3 +607,6 @@ mod install_tests;
 
 #[cfg(test)]
 mod package_files_tests;
+
+#[cfg(test)]
+mod storage_lifecycle_tests;
