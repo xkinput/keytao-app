@@ -103,29 +103,6 @@ mod runtime {
         }
     }
 
-    fn open_executable_dir_watch(executable: &std::path::Path) -> Option<std::os::fd::OwnedFd> {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        use std::os::unix::ffi::OsStrExt;
-
-        let parent = executable.parent()?;
-        let c_path = std::ffi::CString::new(parent.as_os_str().as_bytes()).ok()?;
-        let raw = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
-        if raw < 0 {
-            return None;
-        }
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        let mask = libc::IN_CLOSE_WRITE
-            | libc::IN_MOVED_TO
-            | libc::IN_CREATE
-            | libc::IN_ATTRIB
-            | libc::IN_DELETE_SELF
-            | libc::IN_MOVE_SELF;
-        if unsafe { libc::inotify_add_watch(fd.as_raw_fd(), c_path.as_ptr(), mask) } < 0 {
-            return None;
-        }
-        Some(fd)
-    }
-
     pub fn start(kwin_socket: bool) {
         let executable = match std::fs::read_link("/proc/self/exe") {
             Ok(path) => executable_path(&path).0,
@@ -144,55 +121,30 @@ mod runtime {
         let args: Vec<OsString> = std::env::args_os().collect();
         if let Err(error) = std::thread::Builder::new()
             .name("hot-update".into())
-            .spawn(move || {
-                use std::os::fd::AsRawFd;
-                let mut watch = open_executable_dir_watch(&executable);
-                let mut buf = [0u8; 4096];
-                loop {
-                    if let Some(fd) = watch.as_ref() {
-                        let read = unsafe {
-                            libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
-                        };
-                        if read <= 0 {
-                            let err = std::io::Error::last_os_error();
-                            if read < 0 && err.kind() == std::io::ErrorKind::Interrupted {
-                                continue;
-                            }
-                            watch = None;
-                            std::thread::sleep(Duration::from_secs(30));
-                        }
-                    } else {
-                        std::thread::sleep(Duration::from_secs(30));
-                    }
-                    // If the binary changed while composing, retry until idle before
-                    // returning to the blocking inotify read.
-                    while restart_if_idle(&executable, started, &args, kwin_socket) {
-                        std::thread::sleep(Duration::from_secs(2));
-                    }
-                }
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(30));
+                restart_if_idle(&executable, started, &args, kwin_socket);
             })
         {
             tracing::warn!("cannot start executable update guard: {error}");
         }
     }
 
-    /// Returns `true` if the binary has been replaced on disk and restart was
-    /// deferred only because a session is currently active/composing.
     fn restart_if_idle(
         executable: &PathBuf,
         started: BinarySnapshot,
         args: &[OsString],
         kwin_socket: bool,
-    ) -> bool {
+    ) {
         let Ok(metadata) = std::fs::metadata(executable) else {
-            return false;
+            return;
         };
         let deleted = std::fs::read_link("/proc/self/exe")
             .map(|path| executable_path(&path).1)
             .unwrap_or(false);
         let current = snapshot(metadata);
         if !deleted && !binary_changed(started, current) {
-            return false;
+            return;
         }
 
         // Probe outside the event gate so a failed replacement cannot block typing.
@@ -206,23 +158,23 @@ mod runtime {
                     "updated input method probe failed ({}); keeping current process",
                     output.status
                 );
-                return false;
+                return;
             }
             Err(error) => {
                 tracing::warn!(
                     "cannot execute updated input method; keeping current process: {error}"
                 );
-                return false;
+                return;
             }
         }
         if std::fs::metadata(executable).map(snapshot).ok() != Some(current) {
-            return true;
+            return;
         }
 
         // Exclude new events until exec, including async commit publication.
         let mut state = state().lock().unwrap();
         if state.active != 0 {
-            return true;
+            return;
         }
         state.sessions.retain(|session| session.strong_count() != 0);
         if state
@@ -238,7 +190,7 @@ mod runtime {
                 !state.preedit.is_empty() || !state.candidates.is_empty()
             })
         {
-            return true;
+            return;
         }
 
         tracing::info!("executable replaced; restarting {}", executable.display());
@@ -253,7 +205,6 @@ mod runtime {
         }
         let error = command.args(args.iter().skip(1)).exec();
         tracing::warn!("cannot exec updated input method; keeping current process: {error}");
-        false
     }
 
     #[cfg(test)]
