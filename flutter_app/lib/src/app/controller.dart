@@ -1012,6 +1012,7 @@ class AppController extends ChangeNotifier {
     String key, {
     required bool activateOnConfirm,
     bool convert = false,
+    bool userChoseScheme = false,
   }) async {
     final schemas = await packageSchemas(key);
     if (schemas.length <= 2) return false;
@@ -1021,7 +1022,13 @@ class AppController extends ChangeNotifier {
             (schemas.where((s) => s.selected).firstOrNull ??
                     schemas.firstOrNull)
                 ?.id;
-        if (id != null) await _convertSchemePackage(key, schemaId: id);
+        if (id != null) {
+          await _convertSchemePackage(
+            key,
+            schemaId: id,
+            userChoseScheme: userChoseScheme,
+          );
+        }
         return true;
       }
       final ids = [
@@ -2916,7 +2923,7 @@ class AppController extends ChangeNotifier {
           ok = true;
         }
         if (ok && !_disposed) {
-          ok = await switchPackage(key);
+          ok = await switchPackage(key, userChoseScheme: true);
           if (!ok) {
             setupInstallError =
                 packageError ?? error ?? AppStrings.deployFailed;
@@ -2928,7 +2935,7 @@ class AppController extends ChangeNotifier {
         if (!ok) {
           setupInstallError = wanxiangError ?? error ?? AppStrings.installFailed;
         } else if (!_disposed) {
-          ok = await switchPackage(key);
+          ok = await switchPackage(key, userChoseScheme: true);
           if (!ok) {
             setupInstallError =
                 packageError ?? error ?? AppStrings.deployFailed;
@@ -2942,7 +2949,7 @@ class AppController extends ChangeNotifier {
           setupInstallError =
               rimeAddons[key]?.error ?? error ?? AppStrings.installFailed;
         } else if (!_disposed) {
-          ok = await switchPackage(key);
+          ok = await switchPackage(key, userChoseScheme: true);
           if (!ok) {
             setupInstallError =
                 packageError ?? error ?? AppStrings.deployFailed;
@@ -2952,8 +2959,8 @@ class AppController extends ChangeNotifier {
         final alreadyDownloaded =
             installedPackageFor(key)?.hasPackageZip == true;
         ok = alreadyDownloaded
-            ? await switchPackage(key)
-            : await downloadSchemePackage(key);
+            ? await switchPackage(key, userChoseScheme: true)
+            : await downloadSchemePackage(key, userChoseScheme: true);
         if (!ok) {
           setupInstallError =
               packageError ??
@@ -4982,7 +4989,10 @@ class AppController extends ChangeNotifier {
     return downloadSchemePackage(key);
   }
 
-  Future<bool> downloadSchemePackage(String key) {
+  Future<bool> downloadSchemePackage(
+    String key, {
+    bool userChoseScheme = false,
+  }) {
     return run(() async {
       installingSchemeKey = key;
       packageError = null;
@@ -4997,9 +5007,10 @@ class AppController extends ChangeNotifier {
             key,
             activateOnConfirm: true,
             convert: true,
+            userChoseScheme: userChoseScheme,
           );
           if (!defer) {
-            await _convertSchemePackage(key);
+            await _convertSchemePackage(key, userChoseScheme: userChoseScheme);
           } else {
             await _readLocal();
           }
@@ -5007,8 +5018,11 @@ class AppController extends ChangeNotifier {
           final defer = await _deferDeployForSchemaSelection(
             key,
             activateOnConfirm: true,
+            userChoseScheme: userChoseScheme,
           );
-          if (!defer) await _switchSchemePackage(key);
+          if (!defer) {
+            await _switchSchemePackage(key, userChoseScheme: userChoseScheme);
+          }
           await _readInstalledPackages();
           if (defer) await _readLocal();
         }
@@ -5332,7 +5346,12 @@ class AppController extends ChangeNotifier {
     if (package?.active == true && package!.inUse) return false;
     if (addonStatus?.installed != true && package?.hasPackageZip != true) {
       if (package == null || isLocalScheme(key)) return false;
-      if (!await downloadSchemePackage(key)) return false;
+      if (!await downloadSchemePackage(
+        key,
+        userChoseScheme: key != previousKey,
+      )) {
+        return false;
+      }
       package = installedPackageFor(key);
       if (package?.hasPackageZip != true) return false;
       if (package!.inUse || hasPendingSchemaSelectionPrompt) return true;
@@ -5366,7 +5385,7 @@ class AppController extends ChangeNotifier {
       );
       await _readInstalledPackages();
       if (activate) {
-        await _switchSchemePackage(key);
+        await _switchSchemePackage(key, userChoseScheme: true);
       } else if (shouldDeploy) {
         await _readLocal();
         if (local?.installed != true) {

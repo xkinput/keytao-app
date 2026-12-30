@@ -65,9 +65,10 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
   /// The keyboard (or keyboard#variant) to load, also after a failure.
   late String _id = () {
     if (widget.initialKeyboardId case final initial?) return initial;
+    final boards = controller.displayedKeyboards;
     final board =
-        controller.keyboards.where((k) => k.current).firstOrNull ??
-        controller.keyboards.firstOrNull;
+        boards.where((k) => k.current).firstOrNull ??
+        boards.firstOrNull;
     if (board == null) return 'keytao.qwerty26';
     return activeVariantOf(board)?.id ?? board.id;
   }();
@@ -99,7 +100,7 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
   String? get _variantId => keyboardVariantId(_id);
 
   KeyboardSummaryDto? get _summary =>
-      controller.keyboards.where((k) => k.id == _baseId).firstOrNull;
+      controller.displayedKeyboards.where((k) => k.id == _baseId).firstOrNull;
 
   List<KeyboardVariantSummaryDto> get _variants =>
       _summary?.variants ?? const [];

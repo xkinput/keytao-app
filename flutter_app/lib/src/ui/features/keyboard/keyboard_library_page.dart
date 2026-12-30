@@ -119,7 +119,7 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
     final fallbackProblem = controller.activeKeyboardFallbackProblem;
     final iosAccessHint =
         controller.iosKeyboardCannotReadSharedData &&
-        controller.keyboards.any((k) => k.current && !k.builtIn);
+        controller.keyboards.any((k) => k.current && k.id != 'keytao.qwerty26');
     final reapplyTarget = fallbackProblem?.requestedId == null
         ? null
         : fallbackProblem!.requestedVariant?.isNotEmpty == true

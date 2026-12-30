@@ -174,7 +174,7 @@ class _KeyboardsState extends State<_Keyboards> {
     final fallbackProblem = c.activeKeyboardFallbackProblem;
     final iosAccessHint =
         c.iosKeyboardCannotReadSharedData &&
-        c.keyboards.any((k) => k.current && !k.builtIn);
+        c.keyboards.any((k) => k.current && k.id != 'keytao.qwerty26');
     final theme = keyboardPreviewTheme(context, c);
     final schemeName = keyboardSchemeName(c);
     final reapplyTarget = fallbackProblem?.requestedId == null

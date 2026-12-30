@@ -67,9 +67,10 @@ class SkinKeyboard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = values.controller;
+    final boards = c.displayedKeyboards;
     final keyboard =
-        c.keyboards.where((keyboard) => keyboard.current).firstOrNull ??
-        c.keyboards.firstOrNull;
+        boards.where((keyboard) => keyboard.current).firstOrNull ??
+        boards.firstOrNull;
     final activeVariant = keyboard == null ? null : activeVariantOf(keyboard);
     return CandidatePanelPreview(
       userRoot: c.info.userRoot,
