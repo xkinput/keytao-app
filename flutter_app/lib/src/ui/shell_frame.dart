@@ -362,7 +362,7 @@ class ShellFrame extends StatelessWidget {
     final compact = WidthClass.of(context) == WidthClass.compact;
     final media = MediaQuery.of(context);
     final safe = media.viewPadding.bottom;
-    final main = this.collapse != null || collapseMap != null;
+    final main = collapse != null || collapseMap != null;
     final showBottom = compact && main;
     final reveal = SearchReveal.of(controller);
     if (main) reveal.attachRootContext(context);

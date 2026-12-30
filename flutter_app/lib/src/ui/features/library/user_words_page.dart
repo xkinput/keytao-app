@@ -923,9 +923,9 @@ class _SliverPrefixSumExtentList extends SliverMultiBoxAdaptorWidget {
   _RenderSliverPrefixSumExtentList createRenderObject(BuildContext context) {
     final element = context as SliverMultiBoxAdaptorElement;
     return _RenderSliverPrefixSumExtentList(
-      childManager: element,
-      extents: extents,
-      prefixSums: prefixSums,
+      element,
+      extents,
+      prefixSums,
     );
   }
 
@@ -941,12 +941,11 @@ class _SliverPrefixSumExtentList extends SliverMultiBoxAdaptorWidget {
 }
 
 class _RenderSliverPrefixSumExtentList extends RenderSliverFixedExtentBoxAdaptor {
-  _RenderSliverPrefixSumExtentList({
-    required super.childManager,
-    required Float64List extents,
-    required Float64List prefixSums,
-  }) : _extents = extents,
-       _prefixSums = prefixSums;
+  _RenderSliverPrefixSumExtentList(
+    RenderSliverBoxChildManager childManager,
+    this._extents,
+    this._prefixSums,
+  ) : super(childManager: childManager);
 
   Float64List _extents;
   set extents(Float64List value) {
