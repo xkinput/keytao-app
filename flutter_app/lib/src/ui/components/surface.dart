@@ -790,6 +790,7 @@ class IconTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     final tiny = size <= 30;
+    final large = size >= 52;
     return ExcludeSemantics(
       child: Container(
         width: size,
@@ -799,16 +800,23 @@ class IconTile extends StatelessWidget {
           color: palette.tinted ? palette.tint : null,
           gradient: palette.tinted ? null : palette.softFill,
           highlight: palette.highlight,
-          radius: tiny ? AppRadius.sm : AppRadius.md,
+          radius: tiny
+              ? AppRadius.sm
+              : large
+              ? AppRadius.lg
+              : AppRadius.md,
         ),
         child: icon == null
             ? Text(
                 label!,
                 maxLines: 1,
                 textScaler: size < 40 ? TextScaler.noScaling : null,
-                style: (tiny ? AppType.label : AppType.strong).copyWith(
-                  color: palette.onAccentSoft,
-                ),
+                style: (tiny
+                        ? AppType.label
+                        : large
+                        ? AppType.title
+                        : AppType.strong)
+                    .copyWith(color: palette.onAccentSoft),
               )
             : Icon(
                 icon,
