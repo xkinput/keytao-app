@@ -670,8 +670,18 @@ unsafe fn candidate_word_menu(hwnd: HWND, point: LPARAM) -> Result<()> {
     let Some(state) = target.state.upgrade() else {
         return Ok(());
     };
-    let Some((session, word)) = state.try_borrow().ok().and_then(|s| {
+    let Some((session, word, is_habit_suggestion)) = state.try_borrow().ok().and_then(|s| {
         let model = &s.candidate_win.as_ref()?.cached_panel.as_ref()?.model;
+        let is_habit_suggestion = s.ime_state.as_ref().is_some_and(|ime| {
+            ime.prediction
+                && matches!(
+                    ime.prediction_source,
+                    Some(
+                        keytao_core::PredictionSource::Habit
+                            | keytao_core::PredictionSource::Mixed
+                    )
+                )
+        });
         Some((
             s.session()?,
             model
@@ -680,10 +690,39 @@ unsafe fn candidate_word_menu(hwnd: HWND, point: LPARAM) -> Result<()> {
                 .find(|item| item.index == index)?
                 .text
                 .clone(),
+            is_habit_suggestion,
         ))
     }) else {
         return Ok(());
     };
+    if is_habit_suggestion {
+        session.mark_prediction_in_use();
+        let mut position = POINT {
+            x: x.into(),
+            y: y.into(),
+        };
+        ClientToScreen(hwnd, &mut position).ok()?;
+        let menu = CreatePopupMenu()?;
+        let items = AppendMenuW(menu, MF_STRING, 1, w!("忘记"));
+        let selected = if items.is_ok() {
+            TrackPopupMenuEx(
+                menu,
+                (TPM_NONOTIFY | TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
+                position.x,
+                position.y,
+                hwnd,
+                None,
+            )
+            .0
+        } else {
+            0
+        };
+        let _ = DestroyMenu(menu);
+        if selected == 1 {
+            crate::key_event_sink::handle_forget_habit_click(&state, &word);
+        }
+        return items;
+    }
     let Some(mut request) = session
         .candidate_word_action(index)
         .filter(|action| action.word.as_deref() == Some(word.as_str()))
@@ -1756,6 +1795,7 @@ impl CandidateWindow {
                 pressed,
                 prefer_above,
                 anchor_top,
+                ai_focus.habit_only,
             )),
             position: (0, 0),
             scale: scale.to_bits(),

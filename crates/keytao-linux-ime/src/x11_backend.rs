@@ -700,6 +700,10 @@ impl KeyTaoHandler {
             &crate::surrounding::SurroundingText::default(),
         );
         let state = &sanitized;
+        if state.preedit.is_empty() && state.candidates.is_empty() && !state.prediction_loading {
+            self.hide_panel();
+            return;
+        }
         self.word_menu = None;
         self.pointer.clear();
         self.panel_words = state
@@ -1365,6 +1369,10 @@ impl KeyTaoHandler {
     }
 
     fn end_voice_for_destroyed_window(&mut self, window: u32) {
+        let owner_destroyed = self
+            .panel_owner
+            .as_ref()
+            .is_some_and(|o| o.client_win == window || o.focus_win == window);
         if self
             .focused_ic
             .as_ref()
@@ -1372,6 +1380,10 @@ impl KeyTaoHandler {
         {
             self.focused_ic = None;
             self.menu_voice_gate.on_focus_out();
+        }
+        if owner_destroyed {
+            self.panel_owner = None;
+            self.hide_panel();
         }
         let conn = Arc::clone(&self.conn);
         let ended = end_voice_for_destroyed_window_core(
@@ -1707,6 +1719,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         user_ic.user_data.control_alt_tap.clear();
         user_ic.user_data.swallowed_ai_keys.clear();
         user_ic.user_data.session.clear_inline_corrections();
+        user_ic.user_data.session.sync_input_habits();
         crate::engine::sync_voice_available(
             &user_ic.user_data.session,
             voice::global().is_available(),

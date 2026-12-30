@@ -25,6 +25,19 @@ impl ImeRuntimeSession {
         })
     }
 
+    /// An answer the host keeps: it decides from the last one whether a chord is
+    /// ours, so every answer has to carry the active shortcuts.
+    pub(super) fn with_engine_state(
+        &self,
+        action: impl FnOnce(&dyn ImeBackend) -> ImeState,
+    ) -> Option<ImeState> {
+        self.with_engine_access(false, false, |engine, _, mode, _, _| {
+            let mut state = action(engine);
+            self.apply_mode_to_state(mode, &mut state);
+            state
+        })
+    }
+
     /// Same as [`ImeRuntimeSession::with_engine`], but the action also sees the
     /// input context policy, so that policy checks and the librime call they
     /// guard cannot be split by another thread.

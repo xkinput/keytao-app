@@ -20,6 +20,13 @@ const CARD_STACK_GAP: f32 = 4.0;
 const CARD_ENTRANCE_DURATION_SECS: f32 = 0.18;
 const CARD_ENTRANCE_SLIDE_PX: f32 = 12.0;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CardIcon {
+    #[default]
+    Sparkle,
+    History,
+}
+
 #[derive(Clone, Debug)]
 pub struct PanelParts {
     pub native: Vec<CandidateOptionModel>,
@@ -28,15 +35,20 @@ pub struct PanelParts {
     pub shows_card: bool,
     pub loading_only: bool,
     pub native_opacity: f32,
+    pub card_icon: CardIcon,
+    pub soft_first_option: bool,
+    pub compact_unlabeled_card: bool,
 }
 
-/// `focus` carries prediction, cloud_start, cloud_focused, loading. Labels and selection are already final.
+/// `focus` carries prediction, cloud_start, cloud_focused, loading, habit_only.
+/// Labels and selection are already final.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AiFocus {
     pub prediction: bool,
     pub cloud_start: Option<usize>,
     pub cloud_focused: bool,
     pub loading: bool,
+    pub habit_only: bool,
 }
 
 pub fn split_panel(model: &CandidatePanelModel, focus: AiFocus) -> PanelParts {
@@ -80,20 +92,31 @@ pub fn split_panel(model: &CandidatePanelModel, focus: AiFocus) -> PanelParts {
     }
 
     let card_start = start.unwrap_or(0);
-    let focused = focus.prediction || focus.cloud_focused;
+    let is_habit_card = focus.prediction && focus.habit_only && !loading_only;
+    let unfocused_habit = is_habit_card && !focus.cloud_focused;
+    let focused = if is_habit_card {
+        focus.cloud_focused
+    } else {
+        focus.prediction || focus.cloud_focused
+    };
     for candidate in &mut card {
-        let number = if focused {
-            candidate.index.saturating_sub(card_start)
+        if unfocused_habit {
+            candidate.label.clear();
+            candidate.selected = false;
         } else {
-            candidate.index
+            let number = if focused {
+                candidate.index.saturating_sub(card_start)
+            } else {
+                candidate.index
+            }
+            .saturating_add(1);
+            candidate.label = if (1..=9).contains(&number) {
+                number.to_string()
+            } else {
+                String::new()
+            };
+            candidate.selected = focused && candidate.selected;
         }
-        .saturating_add(1);
-        candidate.label = if (1..=9).contains(&number) {
-            number.to_string()
-        } else {
-            String::new()
-        };
-        candidate.selected = focused && candidate.selected;
     }
 
     PanelParts {
@@ -103,7 +126,32 @@ pub fn split_panel(model: &CandidatePanelModel, focus: AiFocus) -> PanelParts {
         shows_card,
         loading_only,
         native_opacity,
+        card_icon: if is_habit_card {
+            CardIcon::History
+        } else {
+            CardIcon::Sparkle
+        },
+        soft_first_option: unfocused_habit && shows_card,
+        compact_unlabeled_card: unfocused_habit,
     }
+}
+
+/// Soft accent-tinted background and readable foreground for the first
+/// suggestion of an unfocused habit card (before pressing ↓).
+pub fn habit_first_option_colors(theme: &ResolvedImeTheme) -> (RgbaColor, RgbaColor) {
+    let effective_bg = crate::voice_bar::effective_background(theme);
+    let accent = crate::voice_bar::panel_accent_color(theme);
+    let is_dark = crate::mobile_theme::relative_luminance(effective_bg) < 0.35;
+    let tint_alpha: u8 = if is_dark { 62 } else { 42 };
+    let soft_bg = RgbaColor {
+        red: accent.red,
+        green: accent.green,
+        blue: accent.blue,
+        alpha: tint_alpha,
+    };
+    let rendered_bg = crate::mix_color(effective_bg, soft_bg, f32::from(tint_alpha) / 255.0);
+    let text = crate::voice_bar::readable_ink(accent, rendered_bg);
+    (soft_bg, text)
 }
 
 fn sanitize_scale(scale: f32) -> f32 {
@@ -1021,6 +1069,7 @@ mod tests {
                 cloud_start: Some(4),
                 cloud_focused: false,
                 loading: false,
+                habit_only: false,
             },
         );
         assert!(unfocused.shows_native);
@@ -1045,6 +1094,7 @@ mod tests {
                 cloud_start: Some(4),
                 cloud_focused: true,
                 loading: false,
+                habit_only: false,
             },
         );
         assert!(focused.shows_native);
@@ -1067,6 +1117,7 @@ mod tests {
                 cloud_start: Some(4),
                 cloud_focused: false,
                 loading: true,
+                habit_only: false,
             },
         );
         assert!(results_with_loading.shows_card);
@@ -1081,6 +1132,7 @@ mod tests {
                 cloud_start: None,
                 cloud_focused: false,
                 loading: true,
+                habit_only: false,
             },
         );
         assert!(composing_loading.shows_native);
@@ -1104,6 +1156,7 @@ mod tests {
                 cloud_start: None,
                 cloud_focused: false,
                 loading: true,
+                habit_only: false,
             },
         );
         assert!(!loading_alone.shows_native);
@@ -1120,6 +1173,7 @@ mod tests {
                 cloud_start: Some(2),
                 cloud_focused: false,
                 loading: false,
+                habit_only: false,
             },
         );
         assert!(!pred.shows_native);
@@ -1141,6 +1195,7 @@ mod tests {
                 cloud_start: Some(0),
                 cloud_focused: false,
                 loading: false,
+                habit_only: false,
             },
         );
         assert!(split_preedit.shows_native);
@@ -1156,6 +1211,7 @@ mod tests {
                 cloud_start: Some(8),
                 cloud_focused: false,
                 loading: false,
+                habit_only: false,
             },
         );
         assert_eq!(
@@ -1173,6 +1229,7 @@ mod tests {
                 cloud_start: Some(8),
                 cloud_focused: true,
                 loading: false,
+                habit_only: false,
             },
         );
         assert_eq!(
@@ -1190,6 +1247,7 @@ mod tests {
                 cloud_start: Some(10),
                 cloud_focused: false,
                 loading: false,
+                habit_only: false,
             },
         );
         assert_eq!(ten_native.native[8].label, "9");
@@ -1545,5 +1603,95 @@ mod tests {
         assert_approx(muted_span_opacity(0.62), 0.8556);
         assert_approx(muted_span_opacity(0.55), 0.7975);
         assert_approx(muted_span_opacity(0.48), 0.7296);
+    }
+
+    #[test]
+    fn split_panel_habit_card_unfocused_and_focused_rules() {
+        let model = sample_panel(None, 3, Some(0));
+
+        // Unfocused habit list: History icon, no labels, no selection, soft first option, compact.
+        let unfocused = split_panel(
+            &model,
+            AiFocus {
+                prediction: true,
+                cloud_start: None,
+                cloud_focused: false,
+                loading: false,
+                habit_only: true,
+            },
+        );
+        assert!(!unfocused.shows_native);
+        assert!(unfocused.shows_card);
+        assert_eq!(unfocused.card_icon, CardIcon::History);
+        assert!(unfocused.soft_first_option);
+        assert!(unfocused.compact_unlabeled_card);
+        assert!(unfocused.card.iter().all(|c| c.label.is_empty()));
+        assert!(unfocused.card.iter().all(|c| !c.selected));
+
+        // Focused habit list (after ↓): History icon, numbers 1..3, selection active like AI list.
+        let focused_model = sample_panel(None, 3, Some(1));
+        let focused = split_panel(
+            &focused_model,
+            AiFocus {
+                prediction: true,
+                cloud_start: None,
+                cloud_focused: true,
+                loading: false,
+                habit_only: true,
+            },
+        );
+        assert!(!focused.shows_native);
+        assert!(focused.shows_card);
+        assert_eq!(focused.card_icon, CardIcon::History);
+        assert!(!focused.soft_first_option);
+        assert!(!focused.compact_unlabeled_card);
+        assert_eq!(
+            focused
+                .card
+                .iter()
+                .map(|c| c.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["1", "2", "3"]
+        );
+        assert_eq!(
+            focused.card.iter().map(|c| c.selected).collect::<Vec<_>>(),
+            vec![false, true, false]
+        );
+
+        // AI / Mixed list stays Sparkle and focused as before.
+        let ai_list = split_panel(
+            &focused_model,
+            AiFocus {
+                prediction: true,
+                cloud_start: None,
+                cloud_focused: true,
+                loading: false,
+                habit_only: false,
+            },
+        );
+        assert_eq!(ai_list.card_icon, CardIcon::Sparkle);
+        assert!(!ai_list.soft_first_option);
+        assert!(!ai_list.compact_unlabeled_card);
+        assert!(ai_list.card[1].selected);
+    }
+
+    #[test]
+    fn habit_first_option_colors_are_readable_in_light_and_dark_themes() {
+        for scheme in [
+            crate::EffectiveColorScheme::Light,
+            crate::EffectiveColorScheme::Dark,
+        ] {
+            let theme = crate::resolve_theme_from_paths_with_system_scheme(None, None, scheme);
+            let (soft_bg, text) = habit_first_option_colors(&theme);
+            assert!(soft_bg.alpha > 0 && soft_bg.alpha < 128);
+            let effective_bg = crate::voice_bar::effective_background(&theme);
+            let rendered_bg =
+                crate::mix_color(effective_bg, soft_bg, f32::from(soft_bg.alpha) / 255.0);
+            let ratio = crate::contrast_ratio(rendered_bg, text);
+            assert!(
+                ratio >= 4.5,
+                "expected >= 4.5 contrast in {scheme:?}, got {ratio:.2}"
+            );
+        }
     }
 }

@@ -1070,13 +1070,20 @@ pub fn state_to_panel_model(
     theme_resolver: &ThemeResolver,
 ) -> CandidatePanelModel {
     let theme = theme_resolver.current_for_key_path();
-    theme.candidate_panel_model(
+    let mut model = theme.candidate_panel_model(
         state_to_desktop_panel_input(state),
         &UiCapabilities {
             supports_vertical: true,
             ..UiCapabilities::system_lookup_table()
         },
-    )
+    );
+    if state.is_unfocused_habit_prediction() {
+        for candidate in &mut model.candidates {
+            candidate.label.clear();
+            candidate.selected = false;
+        }
+    }
+    model
 }
 
 /// Build an IBusLookupTable: `("IBusLookupTable", a{sv}, u, u, b, b, i, av, av)`.
@@ -1102,18 +1109,19 @@ pub fn ibus_lookup_table_value(model: &CandidatePanelModel) -> zvariant::Value<'
     }
 
     let page_size = model.candidates.len().clamp(1, 16) as u32;
-    let cursor_pos = model
+    let selected_pos = model
         .candidates
         .iter()
-        .position(|candidate| candidate.selected)
-        .unwrap_or(0) as u32;
+        .position(|candidate| candidate.selected);
+    let cursor_pos = selected_pos.unwrap_or(0) as u32;
+    let cursor_visible = selected_pos.is_some();
 
     let table = StructureBuilder::new()
         .add_field("IBusLookupTable".to_owned())
         .append_field(Value::Dict(empty_dict))
         .add_field(page_size)
         .add_field(cursor_pos)
-        .add_field(true) // cursor_visible
+        .add_field(cursor_visible)
         .add_field(false) // round
         .add_field(match model.orientation {
             PanelOrientation::Horizontal => 0i32,
@@ -1373,6 +1381,46 @@ mod tests {
         let sug_model = state_to_panel_model(&suggestion, &ThemeResolver::new(None, None));
         assert_eq!(super::candidate_display_text(&sug_model.candidates[0]), "真不错 Tab");
         assert_eq!(super::candidate_display_text(&sug_model.candidates[1]), "挺好的");
+
+        // Unfocused habit list on GNOME plain IBus: Tab hint on first item, no numbers or selection.
+        let mut unfocused_habit = ImeState::empty();
+        unfocused_habit.prediction = true;
+        unfocused_habit.prediction_source = Some(keytao_core::PredictionSource::Habit);
+        unfocused_habit.cloud_focused = false;
+        unfocused_habit.candidates = vec![
+            Candidate {
+                text: "下午".into(),
+                ..Candidate::default()
+            },
+            Candidate {
+                text: "开会".into(),
+                ..Candidate::default()
+            },
+        ];
+        let unfocused_model =
+            state_to_panel_model(&unfocused_habit, &ThemeResolver::new(None, None));
+        assert_eq!(
+            super::candidate_display_text(&unfocused_model.candidates[0]),
+            "下午 Tab"
+        );
+        assert!(unfocused_model.candidates.iter().all(|c| c.label.is_empty()));
+        assert!(unfocused_model.candidates.iter().all(|c| !c.selected));
+        assert_eq!(
+            ibus_lookup_table_value(&unfocused_model)
+                .value_signature()
+                .as_str(),
+            "(sa{sv}uubbiavav)"
+        );
+
+        // Focused habit list (after ↓) restores numbers and selection.
+        let mut focused_habit = unfocused_habit.clone();
+        focused_habit.cloud_focused = true;
+        focused_habit.highlighted_candidate_index = 1;
+        focused_habit.select_keys = Some("12".into());
+        let focused_model = state_to_panel_model(&focused_habit, &ThemeResolver::new(None, None));
+        assert!(!focused_model.candidates[0].label.is_empty());
+        assert!(!focused_model.candidates[0].selected);
+        assert!(focused_model.candidates[1].selected);
 
         let mut composing = composing_state();
         composing.cloud_start = Some(composing.candidates.len());
