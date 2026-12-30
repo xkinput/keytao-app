@@ -157,9 +157,10 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private var clipboardHistory = KeyTaoClipboardHistory()
     private var clipboardHistoryLoaded = false
     private var clipboardHistoryNeedsSave = false
-    private var clipboardSuppression: (text: String, changeCount: Int)?
     private var clipboardMedia: [ClipboardMedia] = []
     private var clipboardChangeMonitor = KeyTaoClipboardChangeMonitor()
+    private var clipboardChangeMonitorLoaded = false
+    private var activeMediaCaptureChangeCount: Int?
     private var clipboardPollTimer: Timer?
     private let clipboardMediaQueue = DispatchQueue(label: "ink.rea.keytao.clipboard-media", qos: .userInitiated)
     private var clipboardSuggestionTracker = KeyTaoClipboardSuggestionTracker()
@@ -542,6 +543,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         guard engine.releaseIdleSession() else { return }
         autoreleasepool {
             clipboardMediaLifetime.cancel()
+            rewindActiveMediaCaptureIfNeeded()
             clipboardMediaCapturePending = false
             let completions = clipboardMediaCompletions
             clipboardMediaCompletions.removeAll()
@@ -603,7 +605,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         let documentChanged = currentDocumentIdentifier() != inputDocumentIdentifier
-        resetInputContextCaches(resetNavigation: documentChanged, preserveComposition: !documentChanged)
+        resetInputContextCaches(
+            resetNavigation: documentChanged,
+            preserveComposition: !documentChanged,
+            preserveClipboard: !documentChanged
+        )
     }
 
     public override func selectionWillChange(_ textInput: UITextInput?) {
@@ -612,7 +618,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         let documentChanged = currentDocumentIdentifier() != inputDocumentIdentifier
-        resetInputContextCaches(resetNavigation: documentChanged, preserveComposition: !documentChanged)
+        resetInputContextCaches(
+            resetNavigation: documentChanged,
+            preserveComposition: !documentChanged,
+            preserveClipboard: !documentChanged
+        )
     }
 
     public override func selectionDidChange(_ textInput: UITextInput?) {
@@ -624,6 +634,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
         applyHostTraits()
         checkClipboardChangeCount(automatic: true)
+        refreshClipboardSuggestionBar()
     }
 
     private func currentDocumentIdentifier() -> UUID? {
@@ -640,7 +651,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     /// When `preserveComposition` is true on the same document with an open code,
     /// only caret-bound caches are cleared; the open code, candidates, queued
     /// keystrokes and held chords stay intact.
-    private func resetInputContextCaches(resetNavigation: Bool = false, preserveComposition: Bool = false) {
+    private func resetInputContextCaches(
+        resetNavigation: Bool = false,
+        preserveComposition: Bool = false,
+        preserveClipboard: Bool = false
+    ) {
         let keepComposition = preserveComposition && !resetNavigation && currentState.hasComposition
         resettingInputContext = true
         closeAiPanel()
@@ -665,7 +680,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         // Runtime initialization may finish after a field change or dismissal.
         queuedCommands.removeAll()
         backspaceGestureComposing = false
-        resetClipboardState()
+        if !preserveClipboard {
+            resetClipboardState()
+        }
         clearHostMarkedText()
         if resetNavigation {
             keyboardView?.resetNavigation(forcedLayer: KeyTaoHostTraits(proxy: textDocumentProxy).forcedLayer)
@@ -1151,6 +1168,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             clipboardMediaCompletions.append(completion)
             return
         }
+        loadClipboardChangeMonitorIfNeeded()
         let changeCount = UIPasteboard.general.changeCount
         guard clipboardChangeMonitor.beginReadIfChanged(
             changeCount: changeCount,
@@ -1162,21 +1180,29 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             completion(clipboardEntries())
             return
         }
+        saveClipboardChangeMonitor()
         capturePasteboardItems(expectedChangeCount: changeCount, automatic: false, completion: completion)
     }
 
     func keyboardView(_ view: KeyTaoIOSKeyboardView, deleteClipboardEntry key: String, media: Bool) {
         guard clipboardAccessPolicy.canShowHistory else { return }
+        loadClipboardChangeMonitorIfNeeded()
         clipboardHistory.remove(key)
         reconcileClipboardMedia()
         persistClipboardHistory()
+        if media {
+            if let digest = KeyTaoClipboardChangeMonitor.mediaDigest(fromKey: key) {
+                clipboardChangeMonitor.markDeleted(fingerprint: KeyTaoClipboardChangeMonitor.mediaFingerprint(digest: digest))
+            }
+        } else {
+            clipboardChangeMonitor.markDeleted(fingerprint: KeyTaoClipboardChangeMonitor.textFingerprint(key))
+        }
         if hasFullAccess {
             let changeCount = UIPasteboard.general.changeCount
             clipboardChangeMonitor.suppress(changeCount: changeCount)
-            if !media {
-                clipboardSuppression = (text: key, changeCount: changeCount)
-            }
         }
+        saveClipboardChangeMonitor()
+        refreshClipboardSuggestionBar()
     }
 
     func keyboardView(_ view: KeyTaoIOSKeyboardView, toggleClipboardPin key: String) {
@@ -1188,14 +1214,27 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     func keyboardViewClearClipboardHistory(_ view: KeyTaoIOSKeyboardView) {
         guard clipboardAccessPolicy.canShowHistory else { return }
+        loadClipboardChangeMonitorIfNeeded()
         let changeCount = hasFullAccess ? UIPasteboard.general.changeCount : nil
+        let clearedFingerprints: [String] = clipboardHistory.records.compactMap { record in
+            guard !record.pinned else { return nil }
+            if let text = record.text {
+                return KeyTaoClipboardChangeMonitor.textFingerprint(text)
+            }
+            if let digest = KeyTaoClipboardChangeMonitor.mediaDigest(fromKey: record.key) {
+                return KeyTaoClipboardChangeMonitor.mediaFingerprint(digest: digest)
+            }
+            return nil
+        }
         resetClipboardState()
         clipboardHistory.clearUnpinned()
         reconcileClipboardMedia()
         persistClipboardHistory()
+        clipboardChangeMonitor.markDeleted(fingerprints: clearedFingerprints)
         if let changeCount {
             clipboardChangeMonitor.suppress(changeCount: changeCount)
         }
+        saveClipboardChangeMonitor()
     }
 
     func keyboardView(_ view: KeyTaoIOSKeyboardView, commitClipboardMedia key: String) {
@@ -1220,7 +1259,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                       let data, data.count <= Self.clipboardMediaMaxBytes else { return }
                 UIPasteboard.general.setData(data, forPasteboardType: item.pasteboardType)
                 let changeCount = UIPasteboard.general.changeCount
+                self.loadClipboardChangeMonitorIfNeeded()
                 self.clipboardChangeMonitor.suppress(changeCount: changeCount)
+                self.saveClipboardChangeMonitor()
                 self.showMessage("已复制到剪贴板，请在输入框长按粘贴")
             }
         }
@@ -2449,21 +2490,29 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
     }
 
-    private func readPasteboardText(pasteboard: UIPasteboard, typeIdentifier: String, index: Int) -> String? {
+    private func readPasteboardText(
+        pasteboard: UIPasteboard,
+        typeIdentifier: String,
+        index: Int
+    ) -> KeyTaoPasteboardTextReadResult {
         autoreleasepool {
             let itemSet = IndexSet(integer: index)
-            if let value = pasteboard.values(forPasteboardType: typeIdentifier, inItemSet: itemSet)?.first {
-                if let text = value as? String { return text.takeIfNotEmpty }
-                if let data = value as? Data,
-                   let text = decodePasteboardTextData(data, typeIdentifier: typeIdentifier) {
-                    return text.takeIfNotEmpty
-                }
+            // Single pasteboard read API per item: nil means paste was denied or unavailable,
+            // so never fall back to a second API call that would trigger another paste prompt.
+            guard let values = pasteboard.values(forPasteboardType: typeIdentifier, inItemSet: itemSet) else {
+                return .denied
             }
-            if let data = pasteboard.data(forPasteboardType: typeIdentifier, inItemSet: itemSet)?.first,
+            guard let value = values.first else {
+                return .empty
+            }
+            if let text = value as? String {
+                return text.takeIfNotEmpty.map(KeyTaoPasteboardTextReadResult.text) ?? .empty
+            }
+            if let data = value as? Data,
                let text = decodePasteboardTextData(data, typeIdentifier: typeIdentifier) {
-                return text.takeIfNotEmpty
+                return text.takeIfNotEmpty.map(KeyTaoPasteboardTextReadResult.text) ?? .empty
             }
-            return nil
+            return .empty
         }
     }
 
@@ -2518,7 +2567,13 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         return clipboardHistory.records.compactMap { record in
             guard clipboardConfig.clipboardHistoryEnabled || record.pinned else { return nil }
             if let text = record.text {
-                return ClipboardEntry(key: record.key, text: text, pinned: record.pinned, timestamp: record.timestamp)
+                return ClipboardEntry(
+                    key: record.key,
+                    text: text,
+                    pinned: record.pinned,
+                    timestamp: record.timestamp,
+                    preview: record.preview
+                )
             }
             guard let index = clipboardMedia.firstIndex(where: { "media:\($0.id)" == record.key }) else { return nil }
             if clipboardMedia[index].thumb == nil {
@@ -2568,44 +2623,40 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             persistClipboardHistory()
         }
         guard !clipboardHistoryLoaded, let file = clipboardHistoryFile else { return }
-        guard FileManager.default.fileExists(atPath: file.path) else {
-            clipboardHistoryLoaded = true
-            return
+        let loaded = KeyTaoClipboardHistory.loadOrRecoverRecords(contentsOf: file)
+        if loaded.recoveredFromBrokenFile {
+            keyTaoKeyboardLog.error("Clipboard history file was broken; moved aside to history.json.broken and started fresh")
         }
-        do {
-            let saved = try KeyTaoClipboardHistory.readRecords(contentsOf: file)
-            var loadedMediaIDs = Set<String>()
-            let records = saved.filter { record in
-                if record.text != nil { return true }
-                guard record.key.hasPrefix("media:"), let mime = record.mime else { return false }
-                let id = String(record.key.dropFirst("media:".count))
-                if loadedMediaIDs.contains(id) { return true }
-                let url = file.deletingLastPathComponent().appendingPathComponent(id)
-                let components = id.split(separator: ".")
-                let digest = components.first.map(String.init) ?? ""
-                guard id == url.lastPathComponent,
-                      digest.count == 64, digest.allSatisfy(\.isHexDigit),
-                      components.count == 3, UUID(uuidString: String(components[1])) != nil,
-                      let type = UTType(filenameExtension: url.pathExtension) ?? UTType(mimeType: mime),
-                      let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-                      let size = attributes[.size] as? NSNumber,
-                      size.intValue > 0, size.intValue <= Self.clipboardMediaMaxBytes else { return false }
-                clipboardMedia.append(ClipboardMedia(
-                    id: id, file: url, pasteboardType: type.identifier, mime: mime,
-                    name: record.name ?? "剪贴板文件", size: size.intValue,
-                    width: record.width, height: record.height, timestamp: record.timestamp, thumb: nil
-                ))
-                loadedMediaIDs.insert(id)
-                return true
-            }
-            clipboardHistory = KeyTaoClipboardHistory(records: clipboardHistory.records + records, limit: clipboardHistory.limit)
-            reconcileClipboardMedia()
-            clipboardHistoryLoaded = true
-            if clipboardHistory.records != saved {
-                persistClipboardHistory()
-            }
-        } catch {
-            keyTaoKeyboardLog.error("Clipboard history could not be loaded")
+        let saved = loaded.records
+        var loadedMediaIDs = Set<String>()
+        let records = saved.filter { record in
+            if record.text != nil { return true }
+            guard record.key.hasPrefix("media:"), let mime = record.mime else { return false }
+            let id = String(record.key.dropFirst("media:".count))
+            if loadedMediaIDs.contains(id) { return true }
+            let url = file.deletingLastPathComponent().appendingPathComponent(id)
+            let components = id.split(separator: ".")
+            let digest = components.first.map(String.init) ?? ""
+            guard id == url.lastPathComponent,
+                  digest.count == 64, digest.allSatisfy(\.isHexDigit),
+                  components.count == 3, UUID(uuidString: String(components[1])) != nil,
+                  let type = UTType(filenameExtension: url.pathExtension) ?? UTType(mimeType: mime),
+                  let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let size = attributes[.size] as? NSNumber,
+                  size.intValue > 0, size.intValue <= Self.clipboardMediaMaxBytes else { return false }
+            clipboardMedia.append(ClipboardMedia(
+                id: id, file: url, pasteboardType: type.identifier, mime: mime,
+                name: record.name ?? "剪贴板文件", size: size.intValue,
+                width: record.width, height: record.height, timestamp: record.timestamp, thumb: nil
+            ))
+            loadedMediaIDs.insert(id)
+            return true
+        }
+        clipboardHistory = KeyTaoClipboardHistory(records: clipboardHistory.records + records, limit: clipboardHistory.limit)
+        reconcileClipboardMedia()
+        clipboardHistoryLoaded = true
+        if loaded.recoveredFromBrokenFile || clipboardHistoryNeedsSave || clipboardHistory.records != saved {
+            persistClipboardHistory()
         }
     }
 
@@ -2631,8 +2682,27 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
     }
 
+    private func loadClipboardChangeMonitorIfNeeded() {
+        guard !clipboardChangeMonitorLoaded else { return }
+        clipboardChangeMonitorLoaded = true
+        clipboardChangeMonitor.load(from: KeyTaoIOSAppGroup.resolve()?.defaults)
+    }
+
+    private func saveClipboardChangeMonitor() {
+        clipboardChangeMonitor.save(to: KeyTaoIOSAppGroup.resolve()?.defaults)
+    }
+
+    private func rewindActiveMediaCaptureIfNeeded() {
+        guard let pendingChangeCount = activeMediaCaptureChangeCount else { return }
+        activeMediaCaptureChangeCount = nil
+        loadClipboardChangeMonitorIfNeeded()
+        clipboardChangeMonitor.rewindIfMatching(changeCount: pendingChangeCount)
+        saveClipboardChangeMonitor()
+    }
+
     private func resetClipboardState() {
         clipboardMediaLifetime.cancel()
+        rewindActiveMediaCaptureIfNeeded()
         clipboardMediaCapturePending = false
         let completions = clipboardMediaCompletions
         clipboardMediaCompletions.removeAll()
@@ -2657,6 +2727,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private func checkClipboardChangeCount(automatic: Bool = false) {
         keyboardView?.update(clipboardFullAccess: hasFullAccess)
         loadClipboardHistoryIfNeeded()
+        loadClipboardChangeMonitorIfNeeded()
         guard clipboardAccessPolicy.canShowHistory else {
             keyboardView?.clearClipboardSuggestion(consume: false)
             return
@@ -2678,6 +2749,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         ) else {
             return
         }
+        saveClipboardChangeMonitor()
         capturePasteboardItems(expectedChangeCount: changeCount, automatic: automatic, completion: nil)
     }
 
@@ -2725,27 +2797,34 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             fallbackMedia: fallbackClipboardMediaInfo(for:)
         )
 
-        var textEntries: [(index: Int, text: String)] = []
-        var mediaEntries: [KeyTaoClipboardPasteboardPlan.PlannedItem] = []
-
-        for planned in plan.items {
-            guard generation == lifetime.currentGeneration(),
-                  clipboardCaptureAllowed,
-                  pasteboard.changeCount == expectedChangeCount else {
-                clipboardChangeMonitor.rewindIfMatching(changeCount: expectedChangeCount)
-                completion?(clipboardEntries())
-                return
+        guard let readOutcome = keyTaoReadPlannedPasteboardItems(
+            plan: plan,
+            maxTextBytes: KeyTaoClipboardHistory.maxTextBytes,
+            canContinue: { [weak self] in
+                guard let self else { return false }
+                return generation == lifetime.currentGeneration() &&
+                    self.clipboardCaptureAllowed &&
+                    pasteboard.changeCount == expectedChangeCount
+            },
+            readText: { typeIdentifier, index in
+                self.readPasteboardText(pasteboard: pasteboard, typeIdentifier: typeIdentifier, index: index)
             }
-            switch planned.kind {
-            case .text(let typeIdentifier):
-                if let text = readPasteboardText(pasteboard: pasteboard, typeIdentifier: typeIdentifier, index: planned.index),
-                   text.utf8.count <= KeyTaoClipboardHistory.maxTextBytes {
-                    textEntries.append((planned.index, text))
-                }
-            case .media:
-                mediaEntries.append(planned)
-            }
+        ) else {
+            clipboardChangeMonitor.rewindIfMatching(changeCount: expectedChangeCount)
+            saveClipboardChangeMonitor()
+            completion?(clipboardEntries())
+            return
         }
+
+        if readOutcome.denied {
+            // User denied paste or pasteboard refused access: keep lastObservedChangeCount
+            // persisted so we never re-prompt for this unchanged pasteboard.
+            completion?(clipboardEntries())
+            return
+        }
+
+        var textEntries: [(index: Int, text: String)] = readOutcome.entries.map { ($0.index, $0.text) }
+        let mediaEntries = readOutcome.mediaItems
 
         if plan.items.isEmpty, !pasteboard.hasImages, pasteboard.hasStrings {
             let strings = autoreleasepool { pasteboard.strings ?? [] }
@@ -2753,6 +2832,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                   clipboardCaptureAllowed,
                   pasteboard.changeCount == expectedChangeCount else {
                 clipboardChangeMonitor.rewindIfMatching(changeCount: expectedChangeCount)
+                saveClipboardChangeMonitor()
                 completion?(clipboardEntries())
                 return
             }
@@ -2767,16 +2847,19 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         let defaults = KeyTaoIOSAppGroup.resolve()?.defaults
         if !textEntries.isEmpty {
             loadClipboardSuggestionTrackerIfNeeded()
-            let primaryText = textEntries[0].text
-            if let clipboardSuppression,
-               clipboardSuppression.changeCount == expectedChangeCount,
-               textEntries.count == 1,
-               clipboardSuppression.text == primaryText {
-                textEntries.removeAll()
-            } else {
-                self.clipboardSuppression = nil
+            let hasOtherText = textEntries.contains { entry in
+                !clipboardChangeMonitor.isDeleted(fingerprint: KeyTaoClipboardChangeMonitor.textFingerprint(entry.text))
+            }
+            if hasOtherText {
+                if clipboardChangeMonitor.clearDeletedFingerprints() {
+                    saveClipboardChangeMonitor()
+                }
+            }
+            textEntries.removeAll { entry in
+                clipboardChangeMonitor.isDeleted(fingerprint: KeyTaoClipboardChangeMonitor.textFingerprint(entry.text))
             }
             if !textEntries.isEmpty {
+                let primaryText = textEntries[0].text
                 let suggestionEnabled = clipboardAccessPolicy.canSuggest(enabled: clipboardConfig.clipboardSuggestionEnabled)
                 let observedAt = clipboardSuggestionTracker.observe(
                     text: primaryText,
@@ -2811,6 +2894,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
 
+        activeMediaCaptureChangeCount = expectedChangeCount
         clipboardMediaCapturePending = true
         if let completion {
             clipboardMediaCompletions.append(completion)
@@ -2832,7 +2916,12 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         generation: Int
     ) {
         let lifetime = clipboardMediaLifetime
-        func finishMediaBatch() {
+        func finishMediaBatch(completed: Bool) {
+            if completed {
+                activeMediaCaptureChangeCount = nil
+            } else {
+                rewindActiveMediaCaptureIfNeeded()
+            }
             clipboardMediaCapturePending = false
             let completions = clipboardMediaCompletions
             clipboardMediaCompletions.removeAll()
@@ -2844,11 +2933,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
 
         guard generation == lifetime.currentGeneration(), clipboardCaptureAllowed else {
-            finishMediaBatch()
+            finishMediaBatch(completed: false)
             return
         }
         guard let nextItem = remaining.first else {
-            finishMediaBatch()
+            finishMediaBatch(completed: true)
             return
         }
         let rest = remaining.dropFirst()
@@ -2862,8 +2951,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         guard UIPasteboard.general.changeCount == expectedChangeCount else {
-            clipboardChangeMonitor.rewindIfMatching(changeCount: expectedChangeCount)
-            finishMediaBatch()
+            finishMediaBatch(completed: false)
             return
         }
 
@@ -2890,6 +2978,20 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 generation: generation
             )
             return
+        }
+
+        let mediaFingerprint = KeyTaoClipboardChangeMonitor.mediaFingerprint(digest: loaded.digest)
+        if clipboardChangeMonitor.isDeleted(fingerprint: mediaFingerprint) {
+            capturePlannedMediaSequentially(
+                remaining: rest,
+                expectedChangeCount: expectedChangeCount,
+                baseTimestamp: baseTimestamp,
+                generation: generation
+            )
+            return
+        }
+        if clipboardChangeMonitor.clearDeletedFingerprints() {
+            saveClipboardChangeMonitor()
         }
 
         if let existing = clipboardMedia.first(where: { $0.id.hasPrefix(loaded.digest + ".") }) {
@@ -3630,7 +3732,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         if traits.isSensitive && !previouslySensitive {
             if clipboardConfig.clipboardHideSensitive {
                 if hasFullAccess {
+                    loadClipboardChangeMonitorIfNeeded()
                     clipboardChangeMonitor.suppress(changeCount: UIPasteboard.general.changeCount)
+                    saveClipboardChangeMonitor()
                 }
                 resetClipboardState()
             }
