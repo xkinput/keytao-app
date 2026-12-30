@@ -479,11 +479,9 @@ class _MarketSharePageState extends State<MarketSharePage> {
       );
       if (!stop || !mounted || !_submitting) return;
       _cancelRequested = true;
-      if (_kind == MarketKindDto.scheme) {
-        try {
-          await market.marketCancelSchemeShare();
-        } catch (_) {}
-      }
+      try {
+        await market.marketCancelSchemeShare();
+      } catch (_) {}
       if (!mounted) return;
       setState(() => _submitting = false);
       final navigator = Navigator.of(context);
@@ -540,10 +538,9 @@ class _MarketSharePageState extends State<MarketSharePage> {
           description: desc,
         );
       }
-      if (_cancelRequested) return;
       _submitted = true;
       notifyMarketCatalogChanged(_controller);
-      if (!mounted) return;
+      if (_cancelRequested || !mounted) return;
       final navigator = Navigator.of(context);
       showToast(context, '已分享');
       if (openMarketMineCount > 0 && navigator.canPop()) {
@@ -632,11 +629,10 @@ class _MarketSharePageState extends State<MarketSharePage> {
     final form = schemeEmpty ? null : _buildForm(context);
 
     return PopScope(
-      canPop: !_submitting,
+      // Themes and keyboards are one short request that cannot be stopped.
+      canPop: !_submitting || !isScheme,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && _submitting) {
-          unawaited(_confirmStopUpload());
-        }
+        if (!didPop) unawaited(_confirmStopUpload());
       },
       child: PageScaffold(
         key: const ValueKey('market-share-page'),
