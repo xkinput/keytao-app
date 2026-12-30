@@ -48,19 +48,23 @@ class KeytaoAndroidImeConfigTest {
     fun `English uses standard letter rows with ASCII punctuation and preserves scheme rows`() {
         val bundled = JSONObject(java.io.File("src/main/res/raw/keytao_android_ime.json").readText())
         val scheme = JSONObject("""{"rows":[[{"label":"zh","value":"t"}]],"numberRow":"embedded"}""")
-        for (withAsciiRows in listOf(false, true)) {
-            if (withAsciiRows) scheme.put("asciiRows", bundled.getJSONArray("rows"))
-            val config = KeytaoAndroidImeConfig.parseSources(scheme, null, bundled)
-            val english = config.rowsForLayer("letters", english = true).flatten()
-            assertEquals(
-                "qwertyuiopasdfghjklzxcvbnm",
-                english.filter { it.value.matches(Regex("[a-z]")) }.joinToString("") { it.value },
-            )
-            assertEquals(listOf(",", "."), english.mapNotNull { it.asciiValue }.filter { it in listOf(",", ".") })
-            assertTrue(english.any { it.action.type == KeyCommandTypes.MODE })
-            assertEquals("zh", config.rowsForLayer("letters").single().single().label)
-            assertEquals(config.numberRows, config.rowsForLayer("numbers", english = true))
-        }
+        // A resolved layout without asciiRows keeps its own rows instead of pulling layers from the bundle.
+        val withoutAscii = KeytaoAndroidImeConfig.parseSources(scheme, null, bundled)
+        assertEquals("t", withoutAscii.rowsForLayer("letters", english = true).single().single().value)
+        assertEquals("zh", withoutAscii.rowsForLayer("letters").single().single().label)
+
+        // When the resolved layout provides asciiRows (as core always emits), English uses it directly.
+        scheme.put("asciiRows", bundled.getJSONArray("rows"))
+        val config = KeytaoAndroidImeConfig.parseSources(scheme, null, bundled)
+        val english = config.rowsForLayer("letters", english = true).flatten()
+        assertEquals(
+            "qwertyuiopasdfghjklzxcvbnm",
+            english.filter { it.value.matches(Regex("[a-z]")) }.joinToString("") { it.value },
+        )
+        assertEquals(listOf(",", "."), english.mapNotNull { it.asciiValue }.filter { it in listOf(",", ".") })
+        assertTrue(english.any { it.action.type == KeyCommandTypes.MODE })
+        assertEquals("zh", config.rowsForLayer("letters").single().single().label)
+        assertEquals(config.numberRows, config.rowsForLayer("numbers", english = true))
     }
 
     @Test
@@ -450,17 +454,28 @@ class KeytaoAndroidImeConfigTest {
             }
             """.trimIndent()
         )
-        val config = KeytaoAndroidImeConfig.parseSources(
-            userKeyboard = JSONObject("""{ "height": 270 }"""),
+        // Without a resolved keyboard, runtime settings still inherit rows from the bundle.
+        val runtimeOnly = KeytaoAndroidImeConfig.parseSources(
+            userKeyboard = null,
             userJson = """{ "keyPreviewEnabled": false }""",
             defaultRoot = bundled,
         )
+        assertEquals("bundled-letter", runtimeOnly.rows.single().single().label)
+        assertEquals("bundled-number", runtimeOnly.numberRows.single().single().label)
+        assertEquals("bundled-symbol", runtimeOnly.symbolRows.single().single().label)
+        assertEquals(false, runtimeOnly.keyPreviewEnabled)
 
-        assertEquals("bundled-letter", config.rows.single().single().label)
-        assertEquals("bundled-number", config.numberRows.single().single().label)
-        assertEquals("bundled-symbol", config.symbolRows.single().single().label)
-        assertEquals(270, config.keyboardHeightDp)
-        assertEquals(false, config.keyPreviewEnabled)
+        // With a resolved keyboard, no layer is ever pulled from the bundle.
+        val resolved = KeytaoAndroidImeConfig.parseSources(
+            userKeyboard = JSONObject("""{ "height": 270, "rows": [[{ "label": "own", "value": "x" }]] }"""),
+            userJson = """{ "keyPreviewEnabled": false }""",
+            defaultRoot = bundled,
+        )
+        assertEquals("own", resolved.rows.single().single().label)
+        assertTrue(resolved.numberRows.isEmpty())
+        assertTrue(resolved.symbolRows.isEmpty())
+        assertEquals(270, resolved.keyboardHeightDp)
+        assertEquals(false, resolved.keyPreviewEnabled)
     }
 
     @Test

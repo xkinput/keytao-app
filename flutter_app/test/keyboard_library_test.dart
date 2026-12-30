@@ -596,4 +596,120 @@ void main() {
     expect(byKey('mobile-keyboard-library'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  test(
+    'recommendation sheet never opens for own keyboards or non-user deployments',
+    () async {
+      final api = _RecommendationCore()..local = deployedLocal;
+      api.library.add(
+        KeyboardCalls.summary(
+          api.library.first,
+          id: 'my.custom_board',
+          name: '自用键盘',
+          builtIn: false,
+          current: true,
+        ),
+      );
+      for (var i = 0; i < api.library.length - 1; i++) {
+        api.library[i] = KeyboardCalls.summary(
+          api.library[i],
+          current: false,
+        );
+      }
+      RustLib.initMock(api: api);
+      final c = AppController(
+        info: const BridgeInfo(
+          platform: BridgePlatform.ios,
+          appVersion: 'test',
+          userRoot: '/tmp/keytao-test',
+        ),
+      );
+      addTearDown(() async {
+        c.dispose();
+        await api.events.close();
+        RustLib.dispose();
+      });
+      c.keyboards = api.library;
+      c.currentSchemaId = 'rime_ice';
+      expect(await c.selectSchema('keydo'), isTrue);
+      expect(
+        c.pendingRecommendedKeyboards,
+        isEmpty,
+        reason: 'own keyboard in use must never trigger recommendation sheet',
+      );
+
+      // Even on a built-in keyboard, re-selecting the same scheme (no scheme change) must not prompt.
+      api.library.removeLast();
+      api.library[0] = KeyboardCalls.summary(api.library[0], current: true);
+      c.keyboards = api.library;
+      c.currentSchemaId = 'keydo';
+      expect(await c.selectSchema('keydo'), isTrue);
+      expect(
+        c.pendingRecommendedKeyboards,
+        isEmpty,
+        reason: 'non-change redeploy must not open recommendation sheet',
+      );
+
+      // Direct user choice of another scheme on a built-in keyboard DOES prompt.
+      c.currentSchemaId = 'rime_ice';
+      expect(await c.selectSchema('keydo'), isTrue);
+      expect(c.pendingRecommendedKeyboards.map((k) => k.id), ['keytao.keydo30']);
+    },
+  );
+
+  testWidgets(
+    'default fallback shows one short warning line and a reapply button',
+    (tester) async {
+      final c = KeyboardController();
+      c.activeKeyboardStatus = const ActiveKeyboardStatusDto(
+        id: 'keytao.qwerty26',
+        name: '标准 26 键',
+        problem: KeyboardProblemDto(
+          code: 'default_fallback',
+          message: '当前键盘文件无法读取，已暂时使用默认键盘',
+          requestedId: 'my.broken',
+          canReapply: true,
+          fellBackToDefault: true,
+        ),
+      );
+      await openSections(tester, c, _phone);
+      expect(byKey('keyboard-fallback-notice'), findsOneWidget);
+      expect(find.text('当前键盘文件无法读取，已暂时使用默认键盘'), findsOneWidget);
+      await press(tester, byKey('keyboard-fallback-reapply'));
+      expect(c.applied, ['my.broken']);
+    },
+  );
+
+  testWidgets(
+    'iOS without full access does not claim own keyboard is in use and shows hint',
+    (tester) async {
+      final c = KeyboardController(BridgePlatform.ios);
+      c.iosKeyboardEnabled = true;
+      c.iosKeyboardFullAccess = false;
+      c.keyboards = [
+        KeyboardCalls.summary(
+          c.keyboards.first,
+          id: 'keytao.qwerty26',
+          name: '标准 26 键',
+          builtIn: true,
+          current: false,
+        ),
+        KeyboardCalls.summary(
+          c.keyboards.first,
+          id: 'my.ios_own',
+          name: '我的 iOS 键盘',
+          builtIn: false,
+          current: true,
+        ),
+      ];
+      expect(c.iosKeyboardCannotReadSharedData, isTrue);
+      expect(
+        c.displayedKeyboards.where((k) => k.current).map((k) => k.id).toList(),
+        ['keytao.qwerty26'],
+      );
+      await openSections(tester, c, _phone);
+      expect(byKey('ios-keyboard-access-notice'), findsOneWidget);
+      expect(find.text('开启「允许完全访问」后，键盘才能使用自定义键盘与主题'), findsOneWidget);
+    },
+  );
 }
