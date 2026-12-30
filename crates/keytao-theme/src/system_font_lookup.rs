@@ -1,12 +1,11 @@
 //! Per-platform targeted system font lookup without enumerating all system fonts.
 //!
-//! Each platform queries only the requested family name(s):
+//! Each platform uses its safest, fastest lookup strategy:
 //! - macOS / iOS: CoreText descriptor matching (`kCTFontFamilyNameAttribute`)
-//! - Windows: DirectWrite system font collection (`FindFamilyName`)
-//! - Linux: runtime-loaded `libfontconfig.so.1` (`FcFontList`), falling back to
-//!   an atomically persisted scan cache if fontconfig is absent
-//! - Android: `/system/etc/font_fallback.xml` and `/system/etc/fonts.xml`
-//!   candidate filtering + bounded header-only reads of matching files
+//! - Windows: DirectWrite system font collection (`FindFamilyName`) + `WIN32_FAMILY_NAME`
+//!   fallback via `IDWriteFontSet`
+//! - Linux & Android: atomically persisted header-only `cached_scan` validated by
+//!   directory stamps and OS/build fingerprint (non-blocking on Android keyboard UI thread)
 
 use super::ResolvedFontFace;
 
@@ -44,8 +43,27 @@ pub(super) fn always_installed_family(choice: &str) -> Option<&'static str> {
         .find(|family| family.eq_ignore_ascii_case(choice))
 }
 
+/// Per-resolution lookup state so Windows `checkForUpdates` runs at most once
+/// per theme resolution and only after a miss.
+pub(super) struct LookupSession {
+    #[cfg(target_os = "windows")]
+    windows_refresh_budget: bool,
+}
+
+impl LookupSession {
+    pub(super) fn new() -> Self {
+        Self {
+            #[cfg(target_os = "windows")]
+            windows_refresh_budget: true,
+        }
+    }
+}
+
 /// Look up a single system font family using the platform's targeted query.
-pub(super) fn find_system_face(choice: &str) -> Option<ResolvedFontFace> {
+pub(super) fn find_system_face(
+    choice: &str,
+    session: &mut LookupSession,
+) -> Option<ResolvedFontFace> {
     if let Some(canonical) = always_installed_family(choice) {
         return Some(ResolvedFontFace {
             family: canonical.to_owned(),
@@ -53,12 +71,15 @@ pub(super) fn find_system_face(choice: &str) -> Option<ResolvedFontFace> {
             index: 0,
         });
     }
-    find_system_face_uncached(choice)
+    find_system_face_uncached(choice, session)
 }
 
 /// Bypass the `always_installed_family` shortcut (used by tests that compare
 /// the OS query directly against a full `fontdb` scan).
-pub(super) fn find_system_face_uncached(choice: &str) -> Option<ResolvedFontFace> {
+pub(super) fn find_system_face_uncached(
+    choice: &str,
+    _session: &mut LookupSession,
+) -> Option<ResolvedFontFace> {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         return apple::find_family(choice).map(|family| ResolvedFontFace {
@@ -69,15 +90,17 @@ pub(super) fn find_system_face_uncached(choice: &str) -> Option<ResolvedFontFace
     }
     #[cfg(target_os = "windows")]
     {
-        return windows_dwrite::find_family(choice).map(|family| ResolvedFontFace {
-            family,
-            file: None,
-            index: 0,
-        });
+        return windows_dwrite::find_family(choice, &mut _session.windows_refresh_budget).map(
+            |family| ResolvedFontFace {
+                family,
+                file: None,
+                index: 0,
+            },
+        );
     }
     #[cfg(target_os = "linux")]
     {
-        return linux::find_family(choice).map(|family| ResolvedFontFace {
+        return cached_scan::find_linux_family(choice).map(|family| ResolvedFontFace {
             family,
             file: None,
             index: 0,
@@ -85,7 +108,7 @@ pub(super) fn find_system_face_uncached(choice: &str) -> Option<ResolvedFontFace
     }
     #[cfg(target_os = "android")]
     {
-        return android::find_face(choice);
+        return cached_scan::find_android_face(choice);
     }
     #[cfg(not(any(
         target_os = "macos",
@@ -222,6 +245,45 @@ pub(super) fn select_best_face(
     matching.retain(|&i| candidates[i].weight == matching_weight);
 
     matching.into_iter().next()
+}
+
+/// Pure `fontdb` family-acceptance check on raw OpenType `name` table bytes.
+///
+/// DirectWrite's `TYPOGRAPHIC_FAMILY_NAME` strips trailing weight/width words
+/// (e.g. `Medium`, `Condensed`) from `name` ID 1 even when `name` ID 16 is
+/// absent. `fontdb` uses `name` ID 16 if present and falls back to `name` ID 1
+/// only when ID 16 is absent. Inspecting the face's `name` table ensures a
+/// `WIN32_FAMILY_NAME` fallback match is accepted if and only if `fontdb`
+/// accepted it before.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn win32_name_table_accepts_family(name_table: &[u8], choice: &str) -> Option<String> {
+    let families = super::metadata::parse_name_table_families(name_table).ok()?;
+    families
+        .into_iter()
+        .filter(|name| name.eq_ignore_ascii_case(choice))
+        .min()
+}
+
+/// Select the best face from a Windows candidate list, preferring real
+/// (non-simulated) faces and applying CSS Fonts Level 3 matching.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn select_win32_fallback_face<T>(
+    candidates: &[(T, FaceDescriptor, bool)],
+    wanted_weight: u16,
+) -> Option<&T> {
+    let has_real = candidates.iter().any(|(_, _, is_real)| *is_real);
+    let filtered_indices: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, _, is_real))| !has_real || *is_real)
+        .map(|(i, _)| i)
+        .collect();
+    let descs: Vec<FaceDescriptor> = filtered_indices
+        .iter()
+        .map(|&i| candidates[i].1)
+        .collect();
+    let best_pos = select_best_face(&descs, wanted_weight, 5, FaceStyle::Normal)?;
+    Some(&candidates[filtered_indices[best_pos]].0)
 }
 
 // ── macOS & iOS (CoreText) ────────────────────────────────────────────────────
@@ -465,46 +527,85 @@ mod apple {
 
 #[cfg(target_os = "windows")]
 pub(super) mod windows_dwrite {
-    use super::{select_best_face, FaceDescriptor, FaceStyle};
-    use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
+    use super::{
+        super::metadata, select_best_face, select_win32_fallback_face,
+        win32_name_table_accepts_family, FaceDescriptor, FaceStyle,
+    };
+    use std::{
+        ffi::OsString,
+        os::windows::ffi::OsStringExt,
+        path::PathBuf,
+        sync::OnceLock,
+    };
     use windows::{
         core::{Interface, PCWSTR},
         Win32::{
             Foundation::BOOL,
             Graphics::DirectWrite::{
-                DWriteCreateFactory, IDWriteFactory, IDWriteFactory6, IDWriteFont,
-                IDWriteFontCollection, IDWriteFontFamily, IDWriteLocalFontFileLoader,
-                DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC,
-                DWRITE_FONT_SIMULATIONS_NONE, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_OBLIQUE,
+                DWriteCreateFactory, IDWriteFactory, IDWriteFactory3, IDWriteFactory6,
+                IDWriteFont, IDWriteFontCollection, IDWriteFontFace, IDWriteFontFace3,
+                IDWriteFontFamily, IDWriteLocalFontFileLoader, DWRITE_FACTORY_TYPE_SHARED,
+                DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC, DWRITE_FONT_PROPERTY,
+                DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME, DWRITE_FONT_SIMULATIONS_NONE,
+                DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_OBLIQUE, DWRITE_LOCALITY_LOCAL,
             },
         },
     };
 
-    fn system_collections() -> Vec<IDWriteFontCollection> {
-        let Ok(factory) =
-            (unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) })
-        else {
-            return Vec::new();
-        };
-        let mut cols = Vec::with_capacity(2);
+    const OPENTYPE_NAME_TAG: u32 = u32::from_le_bytes(*b"name");
+
+    /// Process-lifetime DirectWrite shared factory. Lazily initialized on first
+    /// font lookup (never inside `DllMain`).
+    struct SharedFactory {
+        factory: IDWriteFactory,
+        factory3: Option<IDWriteFactory3>,
+        factory6: Option<IDWriteFactory6>,
+    }
+
+    // SAFETY: `DWRITE_FACTORY_TYPE_SHARED` returns a free-threaded DirectWrite
+    // factory safe to call concurrently across threads for the process lifetime.
+    unsafe impl Send for SharedFactory {}
+    unsafe impl Sync for SharedFactory {}
+
+    fn shared_factory() -> Option<&'static SharedFactory> {
+        static FACTORY: OnceLock<Option<SharedFactory>> = OnceLock::new();
+        FACTORY
+            .get_or_init(|| {
+                let factory = unsafe {
+                    DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)
+                }
+                .ok()?;
+                let factory3 = factory.cast::<IDWriteFactory3>().ok();
+                let factory6 = factory.cast::<IDWriteFactory6>().ok();
+                Some(SharedFactory {
+                    factory,
+                    factory3,
+                    factory6,
+                })
+            })
+            .as_ref()
+    }
+
+    fn typographic_collection(sf: &SharedFactory) -> Option<IDWriteFontCollection> {
         // Typographic family model matches OpenType name ID 16 -> ID 1 (same as `fontdb`).
-        if let Ok(factory6) = factory.cast::<IDWriteFactory6>() {
+        if let Some(factory6) = &sf.factory6 {
             if let Ok(col2) = unsafe {
                 factory6.GetSystemFontCollection(false, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC)
             } {
                 if let Ok(col) = col2.cast::<IDWriteFontCollection>() {
-                    cols.push(col);
+                    return Some(col);
                 }
             }
         }
-        // Fallback / WWS collection (also supports Windows < 10 1809 and refreshes cache).
+        // Fallback for Windows versions older than 10 1809 without `IDWriteFactory6`.
         let mut wws: Option<IDWriteFontCollection> = None;
-        if unsafe { factory.GetSystemFontCollection(&mut wws, true) }.is_ok() {
-            if let Some(col) = wws {
-                cols.push(col);
-            }
-        }
-        cols
+        unsafe { sf.factory.GetSystemFontCollection(&mut wws, false) }.ok()?;
+        wws
+    }
+
+    fn refresh_system_fonts(sf: &SharedFactory) {
+        let mut refreshed: Option<IDWriteFontCollection> = None;
+        let _ = unsafe { sf.factory.GetSystemFontCollection(&mut refreshed, true) };
     }
 
     fn find_family_in_collection(
@@ -546,23 +647,142 @@ pub(super) mod windows_dwrite {
         best
     }
 
-    pub(super) fn find_family(choice: &str) -> Option<String> {
-        if choice.is_empty() || choice.bytes().any(|b| b == 0) {
+    struct FontTableGuard<'a> {
+        face: &'a IDWriteFontFace,
+        context: *mut std::ffi::c_void,
+    }
+
+    impl Drop for FontTableGuard<'_> {
+        fn drop(&mut self) {
+            unsafe { self.face.ReleaseFontTable(self.context) };
+        }
+    }
+
+    fn read_name_table_and_match(face: &IDWriteFontFace, choice: &str) -> Option<String> {
+        let mut data_ptr = std::ptr::null_mut();
+        let mut data_size = 0u32;
+        let mut table_context = std::ptr::null_mut();
+        let mut exists = BOOL(0);
+        unsafe {
+            face.TryGetFontTable(
+                OPENTYPE_NAME_TAG,
+                &mut data_ptr,
+                &mut data_size,
+                &mut table_context,
+                &mut exists,
+            )
+            .ok()?;
+        }
+        if !exists.as_bool() {
             return None;
         }
-        let wide: Vec<u16> = choice.encode_utf16().chain(std::iter::once(0)).collect();
-        for collection in system_collections() {
-            if let Some(family) = find_family_in_collection(&collection, &wide) {
+        let _guard = FontTableGuard {
+            face,
+            context: table_context,
+        };
+        if data_ptr.is_null() || data_size == 0 || data_size > metadata::MAX_NAME_TABLE_BYTES {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(data_ptr.cast::<u8>(), data_size as usize) };
+        win32_name_table_accepts_family(bytes, choice)
+    }
+
+    /// Second look when the typographic collection misses: query `IDWriteFontSet`
+    /// on `DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME` and accept only faces whose
+    /// OpenType `name` table matches `choice` under `fontdb`'s rule (accepts fonts
+    /// without `name` ID 16 like `"Franklin Gothic Medium"`, rejects WWS-only names
+    /// when `name` ID 16 defines a different typographic family).
+    fn find_win32_matching_faces(
+        sf: &SharedFactory,
+        choice: &str,
+        wide_name: &[u16],
+    ) -> Vec<(IDWriteFontFace3, FaceDescriptor, bool, String)> {
+        let Some(factory3) = &sf.factory3 else {
+            return Vec::new();
+        };
+        let Ok(font_set) = (unsafe { factory3.GetSystemFontSet() }) else {
+            return Vec::new();
+        };
+        let prop = DWRITE_FONT_PROPERTY {
+            propertyId: DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME,
+            propertyValue: PCWSTR(wide_name.as_ptr()),
+            localeName: PCWSTR::null(),
+        };
+        let Ok(matching) = (unsafe { font_set.GetMatchingFonts2(&[prop]) }) else {
+            return Vec::new();
+        };
+        let count = unsafe { matching.GetFontCount() };
+        let mut results = Vec::new();
+        for idx in 0..count {
+            let Ok(face_ref) = (unsafe { matching.GetFontFaceReference(idx) }) else {
+                continue;
+            };
+            if unsafe { face_ref.GetLocality() } != DWRITE_LOCALITY_LOCAL {
+                continue;
+            }
+            let Ok(face3) = (unsafe { face_ref.CreateFontFace() }) else {
+                continue;
+            };
+            let Ok(base_face) = face3.cast::<IDWriteFontFace>() else {
+                continue;
+            };
+            let Some(canonical) = read_name_table_and_match(&base_face, choice) else {
+                continue;
+            };
+            let style = match unsafe { face3.GetStyle() } {
+                s if s == DWRITE_FONT_STYLE_ITALIC => FaceStyle::Italic,
+                s if s == DWRITE_FONT_STYLE_OBLIQUE => FaceStyle::Oblique,
+                _ => FaceStyle::Normal,
+            };
+            let stretch = (unsafe { face3.GetStretch() }.0 as u16).clamp(1, 9);
+            let weight = unsafe { face3.GetWeight() }.0 as u16;
+            let is_real = unsafe { base_face.GetSimulations() } == DWRITE_FONT_SIMULATIONS_NONE;
+            results.push((
+                face3,
+                FaceDescriptor {
+                    stretch,
+                    style,
+                    weight,
+                },
+                is_real,
+                canonical,
+            ));
+        }
+        results
+    }
+
+    fn find_family_once(sf: &SharedFactory, choice: &str, wide: &[u16]) -> Option<String> {
+        if let Some(collection) = typographic_collection(sf) {
+            if let Some(family) = find_family_in_collection(&collection, wide) {
                 if let Some(name) = matching_canonical_name(&family, choice) {
                     return Some(name);
                 }
             }
         }
+        find_win32_matching_faces(sf, choice, wide)
+            .into_iter()
+            .map(|(_, _, _, canonical)| canonical)
+            .min()
+    }
+
+    pub(super) fn find_family(choice: &str, allow_refresh: &mut bool) -> Option<String> {
+        if choice.is_empty() || choice.bytes().any(|b| b == 0) {
+            return None;
+        }
+        let sf = shared_factory()?;
+        let wide: Vec<u16> = choice.encode_utf16().chain(std::iter::once(0)).collect();
+        if let Some(found) = find_family_once(sf, choice, &wide) {
+            return Some(found);
+        }
+        if *allow_refresh {
+            *allow_refresh = false;
+            refresh_system_fonts(sf);
+            return find_family_once(sf, choice, &wide);
+        }
         None
     }
 
-    fn font_file_and_index(font: &IDWriteFont) -> Option<(PathBuf, u32)> {
-        let face = unsafe { font.CreateFontFace().ok()? };
+    fn font_file_and_index_from_face(face: &IDWriteFontFace) -> Option<(PathBuf, u32)> {
         let index = unsafe { face.GetIndex() };
         let mut num_files = 0u32;
         unsafe { face.GetFiles(&mut num_files, None).ok()? };
@@ -595,300 +815,834 @@ pub(super) mod windows_dwrite {
         Some((path, index))
     }
 
+    fn find_font_file_once(
+        sf: &SharedFactory,
+        family_name: &str,
+        wide: &[u16],
+        wanted_weight: u16,
+    ) -> Option<(PathBuf, u32)> {
+        if let Some(collection) = typographic_collection(sf) {
+            if let Some(family) = find_family_in_collection(&collection, wide) {
+                let count = unsafe { family.GetFontCount() };
+                if count > 0 {
+                    let mut real_fonts: Vec<(IDWriteFont, FaceDescriptor)> = Vec::new();
+                    let mut all_fonts: Vec<(IDWriteFont, FaceDescriptor)> = Vec::new();
+                    for i in 0..count {
+                        let Ok(font) = (unsafe { family.GetFont(i) }) else {
+                            continue;
+                        };
+                        let style = match unsafe { font.GetStyle() } {
+                            s if s == DWRITE_FONT_STYLE_ITALIC => FaceStyle::Italic,
+                            s if s == DWRITE_FONT_STYLE_OBLIQUE => FaceStyle::Oblique,
+                            _ => FaceStyle::Normal,
+                        };
+                        let stretch = (unsafe { font.GetStretch() }.0 as u16).clamp(1, 9);
+                        let weight = unsafe { font.GetWeight() }.0 as u16;
+                        let desc = FaceDescriptor {
+                            stretch,
+                            style,
+                            weight,
+                        };
+                        let is_real =
+                            unsafe { font.GetSimulations() } == DWRITE_FONT_SIMULATIONS_NONE;
+                        if is_real {
+                            real_fonts.push((font.clone(), desc));
+                        }
+                        all_fonts.push((font, desc));
+                    }
+                    let pool = if real_fonts.is_empty() {
+                        &all_fonts
+                    } else {
+                        &real_fonts
+                    };
+                    let descs: Vec<FaceDescriptor> = pool.iter().map(|(_, d)| *d).collect();
+                    if let Some(best_idx) =
+                        select_best_face(&descs, wanted_weight, 5, FaceStyle::Normal)
+                    {
+                        if let Ok(face) = unsafe { pool[best_idx].0.CreateFontFace() } {
+                            if let Some(found) = font_file_and_index_from_face(&face) {
+                                return Some(found);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let win32_matches: Vec<(IDWriteFontFace3, FaceDescriptor, bool)> =
+            find_win32_matching_faces(sf, family_name, wide)
+                .into_iter()
+                .map(|(face, desc, is_real, _)| (face, desc, is_real))
+                .collect();
+        let best_face3 = select_win32_fallback_face(&win32_matches, wanted_weight)?;
+        let base_face: IDWriteFontFace = best_face3.cast().ok()?;
+        font_file_and_index_from_face(&base_face)
+    }
+
     /// Resolve a system font family and CSS weight (100..=900) to its local
     /// font file path and TTC face index via DirectWrite without scanning disk.
     pub(crate) fn find_font_file(family_name: &str, wanted_weight: u16) -> Option<(PathBuf, u32)> {
         if family_name.is_empty() || family_name.bytes().any(|b| b == 0) {
             return None;
         }
+        let sf = shared_factory()?;
         let wide: Vec<u16> = family_name
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        for collection in system_collections() {
-            let Some(family) = find_family_in_collection(&collection, &wide) else {
-                continue;
-            };
-            let count = unsafe { family.GetFontCount() };
-            if count == 0 {
-                continue;
+        if let Some(found) = find_font_file_once(sf, family_name, &wide, wanted_weight) {
+            return Some(found);
+        }
+        refresh_system_fonts(sf);
+        find_font_file_once(sf, family_name, &wide, wanted_weight)
+    }
+}
+
+// ── Atomic Disk-Cached Header-Only Scan (Linux & Android) ────────────────────
+
+#[cfg_attr(
+    any(target_os = "macos", target_os = "ios", target_os = "windows"),
+    allow(dead_code)
+)]
+pub(crate) mod cached_scan {
+    use super::super::metadata;
+    use super::ResolvedFontFace;
+    use serde::{Deserialize, Serialize};
+    use std::{
+        collections::HashSet,
+        fs,
+        io::Read,
+        path::{Path, PathBuf},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex, OnceLock,
+        },
+        time::UNIX_EPOCH,
+    };
+
+    const CACHE_MAGIC: &str = "keytao-system-fonts";
+    const CACHE_VERSION: u32 = 2;
+    const MAX_CACHE_FILE_BYTES: u64 = 8 * 1024 * 1024;
+    const MAX_SCAN_DEPTH: usize = 6;
+    #[cfg(any(target_os = "linux", test))]
+    const MAX_CONFIG_INCLUDE_DEPTH: usize = 16;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub(crate) struct DirStamp {
+        pub path: String,
+        pub mtime_nanos: u128,
+        pub len: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub(crate) struct CachedFaceRecord {
+        pub family: String,
+        pub file: String,
+        pub index: u32,
+        pub weight: u16,
+        pub normal_style: bool,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub(crate) struct FontCacheFile {
+        magic: String,
+        version: u32,
+        platform: String,
+        fingerprint: String,
+        stamps: Vec<DirStamp>,
+        pub(crate) faces: Vec<CachedFaceRecord>,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct CacheRuntimeConfig {
+        cache_path: Option<PathBuf>,
+        fingerprint: Option<String>,
+        non_blocking: bool,
+    }
+
+    fn runtime_config() -> &'static Mutex<CacheRuntimeConfig> {
+        static CONFIG: OnceLock<Mutex<CacheRuntimeConfig>> = OnceLock::new();
+        CONFIG.get_or_init(|| Mutex::new(CacheRuntimeConfig::default()))
+    }
+
+    fn mem_cache() -> &'static Mutex<Option<(Option<PathBuf>, Arc<FontCacheFile>)>> {
+        static MEM: OnceLock<Mutex<Option<(Option<PathBuf>, Arc<FontCacheFile>)>>> =
+            OnceLock::new();
+        MEM.get_or_init(|| Mutex::new(None))
+    }
+
+    fn warm_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    static NEEDS_WARM: AtomicBool = AtomicBool::new(false);
+
+    /// Configure the system font cache path, OS/build fingerprint override, and
+    /// whether cache misses must return immediately without scanning on the
+    /// caller's thread (used by the Android keyboard UI thread).
+    pub(crate) fn configure_cache(
+        cache_path: PathBuf,
+        fingerprint: Option<String>,
+        non_blocking: bool,
+    ) {
+        let fingerprint = fingerprint
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let mut cfg = runtime_config()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let path_changed = cfg.cache_path.as_ref() != Some(&cache_path);
+        let fp_changed = fingerprint.is_some() && cfg.fingerprint != fingerprint;
+        cfg.cache_path = Some(cache_path);
+        if fingerprint.is_some() {
+            cfg.fingerprint = fingerprint;
+        }
+        cfg.non_blocking = non_blocking;
+        drop(cfg);
+        if path_changed || fp_changed {
+            if let Ok(mut guard) = mem_cache().lock() {
+                *guard = None;
             }
-            let mut real_fonts: Vec<(IDWriteFont, FaceDescriptor)> = Vec::new();
-            let mut all_fonts: Vec<(IDWriteFont, FaceDescriptor)> = Vec::new();
-            for i in 0..count {
-                let Ok(font) = (unsafe { family.GetFont(i) }) else {
-                    continue;
-                };
-                let style = match unsafe { font.GetStyle() } {
-                    s if s == DWRITE_FONT_STYLE_ITALIC => FaceStyle::Italic,
-                    s if s == DWRITE_FONT_STYLE_OBLIQUE => FaceStyle::Oblique,
-                    _ => FaceStyle::Normal,
-                };
-                let stretch = (unsafe { font.GetStretch() }.0 as u16).clamp(1, 9);
-                let weight = unsafe { font.GetWeight() }.0 as u16;
-                let desc = FaceDescriptor {
-                    stretch,
-                    style,
-                    weight,
-                };
-                let is_real = unsafe { font.GetSimulations() } == DWRITE_FONT_SIMULATIONS_NONE;
-                if is_real {
-                    real_fonts.push((font.clone(), desc));
+        }
+    }
+
+    pub(crate) fn needs_warm() -> bool {
+        NEEDS_WARM.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn take_needs_warm() -> bool {
+        NEEDS_WARM.swap(false, Ordering::AcqRel)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_mem_cache_for_tests() {
+        if let Ok(mut guard) = mem_cache().lock() {
+            *guard = None;
+        }
+    }
+
+    fn current_platform_tag() -> String {
+        format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    pub(crate) fn default_cache_path() -> Option<PathBuf> {
+        if let Ok(cfg) = runtime_config().lock() {
+            if let Some(path) = cfg.cache_path.clone() {
+                return Some(path);
+            }
+        }
+        dirs::cache_dir().map(|dir| dir.join("keytao").join("system-fonts-v2.json"))
+    }
+
+    #[cfg(target_os = "android")]
+    fn android_system_property_fingerprint() -> Option<String> {
+        extern "C" {
+            fn __system_property_get(
+                name: *const libc::c_char,
+                value: *mut libc::c_char,
+            ) -> libc::c_int;
+        }
+        let mut buf = [0u8; 256];
+        let len = unsafe {
+            __system_property_get(
+                b"ro.build.fingerprint\0".as_ptr().cast(),
+                buf.as_mut_ptr().cast(),
+            )
+        };
+        if len > 0 {
+            let bytes = &buf[..(len as usize).min(buf.len())];
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
                 }
-                all_fonts.push((font, desc));
-            }
-            let pool = if real_fonts.is_empty() {
-                &all_fonts
-            } else {
-                &real_fonts
-            };
-            let descs: Vec<FaceDescriptor> = pool.iter().map(|(_, d)| *d).collect();
-            let Some(best_idx) = select_best_face(&descs, wanted_weight, 5, FaceStyle::Normal)
-            else {
-                continue;
-            };
-            if let Some(found) = font_file_and_index(&pool[best_idx].0) {
-                return Some(found);
             }
         }
         None
     }
-}
 
-// ── Linux (runtime dlopen libfontconfig.so.1 + cached scan fallback) ──────────
-
-#[cfg(target_os = "linux")]
-mod linux {
-    use super::cached_scan;
-    use std::{
-        ffi::{c_char, c_int, c_void, CStr, CString},
-        path::PathBuf,
-        ptr,
-        sync::{Mutex, OnceLock},
-    };
-
-    const FC_RESULT_MATCH: c_int = 0;
-
-    #[repr(C)]
-    struct FcFontSet {
-        nfont: c_int,
-        sfont: c_int,
-        fonts: *mut *mut c_void,
-    }
-
-    struct FontconfigApi {
-        _handle: *mut c_void,
-        fc_init: unsafe extern "C" fn() -> c_int,
-        fc_config_upto_date: unsafe extern "C" fn(*mut c_void) -> c_int,
-        fc_init_reinitialize: unsafe extern "C" fn() -> c_int,
-        fc_pattern_create: unsafe extern "C" fn() -> *mut c_void,
-        fc_pattern_destroy: unsafe extern "C" fn(*mut c_void),
-        fc_pattern_add_string: unsafe extern "C" fn(*mut c_void, *const c_char, *const u8) -> c_int,
-        fc_pattern_get_string:
-            unsafe extern "C" fn(*const c_void, *const c_char, c_int, *mut *mut u8) -> c_int,
-        fc_object_set_create: unsafe extern "C" fn() -> *mut c_void,
-        fc_object_set_add: unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int,
-        fc_object_set_destroy: unsafe extern "C" fn(*mut c_void),
-        fc_font_list: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut FcFontSet,
-        fc_font_set_destroy: unsafe extern "C" fn(*mut FcFontSet),
-    }
-
-    // SAFETY: `FontconfigApi` stores function pointers loaded from a process-lifetime
-    // `dlopen` handle, and all fontconfig calls are serialized through `FC_LOCK`.
-    unsafe impl Send for FontconfigApi {}
-    unsafe impl Sync for FontconfigApi {}
-
-    unsafe fn load_sym<T>(handle: *mut c_void, name: &[u8]) -> Option<T> {
-        let ptr = libc::dlsym(handle, name.as_ptr().cast());
-        if ptr.is_null() {
-            return None;
-        }
-        Some(std::mem::transmute_copy(&ptr))
-    }
-
-    fn fontconfig_api() -> Option<&'static FontconfigApi> {
-        static API: OnceLock<Option<FontconfigApi>> = OnceLock::new();
-        API.get_or_init(|| unsafe {
-            let handle = libc::dlopen(
-                b"libfontconfig.so.1\0".as_ptr().cast(),
-                libc::RTLD_LAZY | libc::RTLD_LOCAL,
-            );
-            if handle.is_null() {
-                return None;
+    pub(crate) fn default_fingerprint() -> String {
+        if let Ok(cfg) = runtime_config().lock() {
+            if let Some(fp) = cfg.fingerprint.clone() {
+                return fp;
             }
-            let api = FontconfigApi {
-                _handle: handle,
-                fc_init: load_sym(handle, b"FcInit\0")?,
-                fc_config_upto_date: load_sym(handle, b"FcConfigUptoDate\0")?,
-                fc_init_reinitialize: load_sym(handle, b"FcInitReinitialize\0")?,
-                fc_pattern_create: load_sym(handle, b"FcPatternCreate\0")?,
-                fc_pattern_destroy: load_sym(handle, b"FcPatternDestroy\0")?,
-                fc_pattern_add_string: load_sym(handle, b"FcPatternAddString\0")?,
-                fc_pattern_get_string: load_sym(handle, b"FcPatternGetString\0")?,
-                fc_object_set_create: load_sym(handle, b"FcObjectSetCreate\0")?,
-                fc_object_set_add: load_sym(handle, b"FcObjectSetAdd\0")?,
-                fc_object_set_destroy: load_sym(handle, b"FcObjectSetDestroy\0")?,
-                fc_font_list: load_sym(handle, b"FcFontList\0")?,
-                fc_font_set_destroy: load_sym(handle, b"FcFontSetDestroy\0")?,
+        }
+        #[cfg(target_os = "android")]
+        if let Some(fp) = android_system_property_fingerprint() {
+            return fp;
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(content) = fs::read_to_string("/etc/os-release") {
+            if let Some(line) = content.lines().find(|l| l.starts_with("PRETTY_NAME=")) {
+                return line.to_owned();
+            }
+        }
+        current_platform_tag()
+    }
+
+    /// Standard Android system font folders (superset of what the App picker scans).
+    #[cfg(target_os = "android")]
+    pub(crate) fn android_font_dirs() -> Vec<PathBuf> {
+        vec![
+            PathBuf::from("/system/fonts"),
+            PathBuf::from("/product/fonts"),
+            PathBuf::from("/system_ext/fonts"),
+        ]
+    }
+
+    fn is_font_extension(path: &Path) -> bool {
+        matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("ttf" | "ttc" | "otf" | "otc" | "TTF" | "TTC" | "OTF" | "OTC")
+        )
+    }
+
+    fn collect_dir_stamps_recursive(
+        dir: &Path,
+        depth: usize,
+        seen_dirs: &mut HashSet<PathBuf>,
+        out: &mut Vec<DirStamp>,
+    ) {
+        if depth > MAX_SCAN_DEPTH {
+            return;
+        }
+        let Ok(meta) = fs::metadata(dir) else {
+            return;
+        };
+        if !meta.is_dir() {
+            return;
+        }
+        let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if !seen_dirs.insert(canonical) {
+            return;
+        }
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        out.push(DirStamp {
+            path: dir.to_string_lossy().into_owned(),
+            mtime_nanos,
+            len: meta.len(),
+        });
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut subdirs = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
             };
-            if (api.fc_init)() == 0 {
-                libc::dlclose(handle);
-                return None;
+            if ft.is_dir() {
+                subdirs.push(entry.path());
+            } else if ft.is_symlink() {
+                let p = entry.path();
+                if fs::metadata(&p).is_ok_and(|m| m.is_dir()) {
+                    subdirs.push(p);
+                }
             }
-            Some(api)
-        })
-        .as_ref()
+        }
+        subdirs.sort();
+        for sub in subdirs {
+            collect_dir_stamps_recursive(&sub, depth + 1, seen_dirs, out);
+        }
     }
 
-    fn fallback_font_dirs() -> Vec<PathBuf> {
-        let mut dirs = vec![
-            PathBuf::from("/usr/share/fonts"),
-            PathBuf::from("/usr/local/share/fonts"),
-        ];
-        if let Some(home) = std::env::var_os("HOME") {
-            let home = PathBuf::from(home);
-            dirs.push(home.join(".fonts"));
-            dirs.push(home.join(".local/share/fonts"));
+    pub(crate) fn collect_dir_stamps(dirs: &[PathBuf]) -> Vec<DirStamp> {
+        let mut stamps = Vec::new();
+        let mut seen_dirs = HashSet::new();
+        for dir in dirs {
+            collect_dir_stamps_recursive(dir, 0, &mut seen_dirs, &mut stamps);
         }
-        dirs
+        stamps.sort_by(|a, b| a.path.cmp(&b.path));
+        stamps.dedup_by(|a, b| a.path == b.path);
+        stamps
     }
 
-    pub(super) fn find_family(choice: &str) -> Option<String> {
-        if choice.is_empty() || choice.bytes().any(|b| b == 0) {
-            return None;
+    fn scan_dir_recursive(
+        dir: &Path,
+        depth: usize,
+        seen_dirs: &mut HashSet<PathBuf>,
+        seen_files: &mut HashSet<PathBuf>,
+        symlink_queue: &mut Vec<PathBuf>,
+        out: &mut Vec<CachedFaceRecord>,
+    ) {
+        if depth > MAX_SCAN_DEPTH {
+            return;
         }
-        let Some(api) = fontconfig_api() else {
-            let dirs = fallback_font_dirs();
-            let cache_path = cached_scan::default_cache_path();
-            return cached_scan::find_family_in_dirs(choice, &dirs, cache_path.as_deref());
+        let Ok(meta) = fs::metadata(dir) else {
+            return;
         };
-        let Ok(c_choice) = CString::new(choice) else {
-            return None;
+        if !meta.is_dir() {
+            return;
+        }
+        let canonical_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if !seen_dirs.insert(canonical_dir) {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
         };
-        static FC_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = FC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe {
-            if (api.fc_config_upto_date)(ptr::null_mut()) == 0 {
-                let _ = (api.fc_init_reinitialize)();
-            }
-            let pat = (api.fc_pattern_create)();
-            if pat.is_null() {
-                return None;
-            }
-            let family_key = b"family\0".as_ptr().cast::<c_char>();
-            (api.fc_pattern_add_string)(pat, family_key, c_choice.as_ptr().cast());
-            let os = (api.fc_object_set_create)();
-            if os.is_null() {
-                (api.fc_pattern_destroy)(pat);
-                return None;
-            }
-            (api.fc_object_set_add)(os, family_key);
-            let fs = (api.fc_font_list)(ptr::null_mut(), pat, os);
-            let mut best: Option<String> = None;
-            if !fs.is_null() {
-                let n = (*fs).nfont.max(0) as usize;
-                for i in 0..n {
-                    let font_pat = *(*fs).fonts.add(i);
-                    if font_pat.is_null() {
-                        continue;
-                    }
-                    let mut idx = 0;
-                    loop {
-                        let mut val: *mut u8 = ptr::null_mut();
-                        if (api.fc_pattern_get_string)(font_pat, family_key, idx, &mut val)
-                            != FC_RESULT_MATCH
-                            || val.is_null()
-                        {
-                            break;
-                        }
-                        if let Ok(name) = CStr::from_ptr(val.cast()).to_str() {
-                            if name.eq_ignore_ascii_case(choice)
-                                && best.as_deref().is_none_or(|cur| name < cur)
-                            {
-                                best = Some(name.to_owned());
-                            }
-                        }
-                        idx += 1;
+        let mut paths: Vec<(PathBuf, fs::FileType)> = entries
+            .flatten()
+            .filter_map(|e| e.file_type().ok().map(|ft| (e.path(), ft)))
+            .collect();
+        paths.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut subdirs = Vec::new();
+        for (path, ft) in paths {
+            if ft.is_dir() {
+                subdirs.push(path);
+            } else if ft.is_file() {
+                if !is_font_extension(&path) {
+                    continue;
+                }
+                let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if seen_files.insert(canonical) {
+                    scan_font_file(&path, out);
+                }
+            } else if ft.is_symlink() {
+                if let Ok(target_meta) = fs::metadata(&path) {
+                    if target_meta.is_dir() {
+                        subdirs.push(path);
+                    } else if target_meta.is_file() && is_font_extension(&path) {
+                        symlink_queue.push(path);
                     }
                 }
-                (api.fc_font_set_destroy)(fs);
             }
-            (api.fc_object_set_destroy)(os);
-            (api.fc_pattern_destroy)(pat);
-            best
+        }
+        for sub in subdirs {
+            scan_dir_recursive(&sub, depth + 1, seen_dirs, seen_files, symlink_queue, out);
         }
     }
-}
 
-// ── Android (/system/etc/font_fallback.xml & /system/etc/fonts.xml) ───────────
+    fn scan_font_file(path: &Path, out: &mut Vec<CachedFaceRecord>) {
+        let Ok(parsed) = metadata::parse_system_font_metadata_from_file(path) else {
+            return;
+        };
+        let file = path.to_string_lossy().into_owned();
+        for face in parsed.faces {
+            for family in &face.names.families {
+                out.push(CachedFaceRecord {
+                    family: family.clone(),
+                    file: file.clone(),
+                    index: face.index,
+                    weight: face.weight,
+                    normal_style: face.normal_style,
+                });
+            }
+        }
+    }
 
-#[cfg(any(target_os = "android", test))]
-pub(super) mod android {
-    use super::{super::metadata, ResolvedFontFace};
-    use std::{
-        collections::{HashMap, HashSet},
-        path::{Path, PathBuf},
-        sync::Mutex,
-    };
+    fn scan_dirs_to_faces(dirs: &[PathBuf]) -> Vec<CachedFaceRecord> {
+        let mut faces = Vec::new();
+        let mut seen_dirs = HashSet::new();
+        let mut seen_files = HashSet::new();
+        let mut symlink_queue = Vec::new();
+        for dir in dirs {
+            scan_dir_recursive(
+                dir,
+                0,
+                &mut seen_dirs,
+                &mut seen_files,
+                &mut symlink_queue,
+                &mut faces,
+            );
+        }
+        // Scan symlinked font files only if their canonical target was not already
+        // scanned as a regular file (matches `fontdb` on `DroidSans.ttf -> Roboto-Regular.ttf`
+        // while still picking up OEM symlinks into external partitions).
+        symlink_queue.sort();
+        for path in symlink_queue {
+            let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen_files.insert(canonical) {
+                scan_font_file(&path, &mut faces);
+            }
+        }
+        faces
+    }
+
+    fn is_owned_by_current_user(_meta: &fs::Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            extern "C" {
+                fn geteuid() -> u32;
+            }
+            return _meta.uid() == unsafe { geteuid() };
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+
+    fn read_valid_cache(
+        path: &Path,
+        expected_fingerprint: &str,
+        expected_stamps: &[DirStamp],
+    ) -> Option<FontCacheFile> {
+        let link_meta = fs::symlink_metadata(path).ok()?;
+        if !link_meta.is_file() || link_meta.len() == 0 || link_meta.len() > MAX_CACHE_FILE_BYTES {
+            return None;
+        }
+        if !is_owned_by_current_user(&link_meta) {
+            return None;
+        }
+        let file = fs::File::open(path).ok()?;
+        let handle_meta = file.metadata().ok()?;
+        if !handle_meta.is_file()
+            || handle_meta.len() == 0
+            || handle_meta.len() > MAX_CACHE_FILE_BYTES
+            || !is_owned_by_current_user(&handle_meta)
+        {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(handle_meta.len() as usize);
+        file.take(MAX_CACHE_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > MAX_CACHE_FILE_BYTES {
+            return None;
+        }
+        let cached: FontCacheFile = serde_json::from_slice(&bytes).ok()?;
+        if cached.magic != CACHE_MAGIC
+            || cached.version != CACHE_VERSION
+            || cached.platform != current_platform_tag()
+            || cached.fingerprint != expected_fingerprint
+            || cached.stamps != expected_stamps
+        {
+            return None;
+        }
+        Some(cached)
+    }
+
+    fn load_valid_cache(
+        cache_path: Option<&Path>,
+        fingerprint: &str,
+        stamps: &[DirStamp],
+    ) -> Option<Arc<FontCacheFile>> {
+        let platform = current_platform_tag();
+        if let Some(path) = cache_path {
+            if let Ok(guard) = mem_cache().lock() {
+                if let Some((cached_path, cached)) = guard.as_ref() {
+                    if cached_path.as_deref() == Some(path)
+                        && cached.magic == CACHE_MAGIC
+                        && cached.version == CACHE_VERSION
+                        && cached.platform == platform
+                        && cached.fingerprint == fingerprint
+                        && cached.stamps == stamps
+                    {
+                        return Some(Arc::clone(cached));
+                    }
+                }
+            }
+            if let Some(cached) = read_valid_cache(path, fingerprint, stamps) {
+                let arc = Arc::new(cached);
+                if let Ok(mut guard) = mem_cache().lock() {
+                    *guard = Some((Some(path.to_path_buf()), Arc::clone(&arc)));
+                }
+                return Some(arc);
+            }
+        }
+        None
+    }
+
+    fn build_and_store_cache(
+        dirs: &[PathBuf],
+        cache_path: Option<&Path>,
+        fingerprint: &str,
+        stamps: Vec<DirStamp>,
+    ) -> Arc<FontCacheFile> {
+        let faces = scan_dirs_to_faces(dirs);
+        let record = FontCacheFile {
+            magic: CACHE_MAGIC.to_owned(),
+            version: CACHE_VERSION,
+            platform: current_platform_tag(),
+            fingerprint: fingerprint.to_owned(),
+            stamps,
+            faces,
+        };
+        if let Some(path) = cache_path {
+            if let Ok(bytes) = serde_json::to_vec(&record) {
+                let _ = crate::write_file_atomic(path, &bytes);
+            }
+        }
+        let arc = Arc::new(record);
+        if let Some(path) = cache_path {
+            if let Ok(mut guard) = mem_cache().lock() {
+                *guard = Some((Some(path.to_path_buf()), Arc::clone(&arc)));
+            }
+        }
+        arc
+    }
+
+    pub(crate) fn select_cached_face(
+        faces: &[CachedFaceRecord],
+        choice: &str,
+        include_file: bool,
+    ) -> Option<ResolvedFontFace> {
+        let canonical = faces
+            .iter()
+            .map(|f| f.family.as_str())
+            .filter(|name| name.eq_ignore_ascii_case(choice))
+            .min()?
+            .to_owned();
+        if !include_file {
+            return Some(ResolvedFontFace {
+                family: canonical,
+                file: None,
+                index: 0,
+            });
+        }
+        let best = faces
+            .iter()
+            .filter(|f| f.normal_style && f.family == canonical)
+            .min_by_key(|f| f.weight.abs_diff(400));
+        let (file, index) = match best {
+            Some(face) => (Some(face.file.clone()), face.index),
+            None => (None, 0),
+        };
+        Some(ResolvedFontFace {
+            family: canonical,
+            file,
+            index,
+        })
+    }
+
+    /// Look up `choice` in `dirs` using the optional on-disk cache validated by
+    /// `stamps` + `fingerprint`. Returns `(face, cache_missed_nonblocking)`.
+    pub(crate) fn find_face_in_dirs_with_policy(
+        choice: &str,
+        dirs: &[PathBuf],
+        cache_path: Option<&Path>,
+        fingerprint: &str,
+        include_file: bool,
+        non_blocking: bool,
+    ) -> (Option<ResolvedFontFace>, bool) {
+        if choice.is_empty() || choice.bytes().any(|b| b == 0) {
+            return (None, false);
+        }
+        let stamps = collect_dir_stamps(dirs);
+        if let Some(cached) = load_valid_cache(cache_path, fingerprint, &stamps) {
+            return (select_cached_face(&cached.faces, choice, include_file), false);
+        }
+        if non_blocking {
+            return (None, true);
+        }
+        let built = build_and_store_cache(dirs, cache_path, fingerprint, stamps);
+        (select_cached_face(&built.faces, choice, include_file), false)
+    }
+
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    pub(crate) fn find_family_in_dirs(
+        choice: &str,
+        dirs: &[PathBuf],
+        cache_path: Option<&Path>,
+    ) -> Option<String> {
+        let fingerprint = default_fingerprint();
+        find_face_in_dirs_with_policy(choice, dirs, cache_path, &fingerprint, false, false)
+            .0
+            .map(|face| face.family)
+    }
+
+    /// Scan `dirs` and write the cache atomically if missing or stale.
+    /// Returns `true` if the cache was rebuilt, `false` if it was already valid.
+    pub(crate) fn warm_cache_in_dirs(
+        dirs: &[PathBuf],
+        cache_path: Option<&Path>,
+        fingerprint: &str,
+    ) -> bool {
+        let _guard = warm_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let stamps = collect_dir_stamps(dirs);
+        if load_valid_cache(cache_path, fingerprint, &stamps).is_some() {
+            NEEDS_WARM.store(false, Ordering::Release);
+            return false;
+        }
+        let _ = build_and_store_cache(dirs, cache_path, fingerprint, stamps);
+        NEEDS_WARM.store(false, Ordering::Release);
+        true
+    }
+
     #[cfg(target_os = "android")]
-    use std::{fs, sync::OnceLock};
-
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub(crate) struct AndroidFontEntry {
-        pub xml_family: Option<String>,
-        pub lang: Option<String>,
-        pub weight: u16,
-        pub normal_style: bool,
-        pub index: u32,
-        pub path: PathBuf,
-        pub stem_norm: String,
+    pub(crate) fn find_android_face(choice: &str) -> Option<ResolvedFontFace> {
+        let (cache_path, non_blocking) = {
+            let cfg = runtime_config()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (
+                cfg.cache_path.clone().or_else(|| {
+                    dirs::cache_dir().map(|dir| dir.join("keytao").join("system-fonts-v2.json"))
+                }),
+                cfg.non_blocking,
+            )
+        };
+        let dirs = android_font_dirs();
+        let fingerprint = default_fingerprint();
+        let (face, missed) = find_face_in_dirs_with_policy(
+            choice,
+            &dirs,
+            cache_path.as_deref(),
+            &fingerprint,
+            true,
+            non_blocking,
+        );
+        if missed {
+            NEEDS_WARM.store(true, Ordering::Release);
+        }
+        face
     }
 
-    #[derive(Clone, Debug, Default)]
-    pub(crate) struct AndroidFontIndex {
-        pub entries: Vec<AndroidFontEntry>,
-        pub aliases: HashMap<String, String>,
+    pub(crate) fn warm_platform_cache() -> bool {
+        #[cfg(target_os = "android")]
+        {
+            let dirs = android_font_dirs();
+            let cache_path = default_cache_path();
+            let fingerprint = default_fingerprint();
+            return warm_cache_in_dirs(&dirs, cache_path.as_deref(), &fingerprint);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let dirs = linux_font_dirs();
+            let cache_path = default_cache_path();
+            let fingerprint = default_fingerprint();
+            return warm_cache_in_dirs(&dirs, cache_path.as_deref(), &fingerprint);
+        }
+        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+        {
+            false
+        }
     }
 
-    #[derive(Clone, Debug)]
-    pub(crate) struct CachedAndroidFace {
-        families: Vec<String>,
-        weight: u16,
-        normal_style: bool,
-        index: u32,
+    // ── Linux `fonts.conf` folder discovery (matching `fontdb` rules) ────────
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) struct FontconfigEnv {
+        pub home: Option<PathBuf>,
+        pub fontconfig_file: Option<PathBuf>,
+        pub fontconfig_path: Option<PathBuf>,
+        pub xdg_config_home: Option<PathBuf>,
+        pub xdg_data_home: Option<PathBuf>,
+        pub etc_fonts_dir: PathBuf,
     }
 
-    fn normalize_alnum(text: &str) -> String {
-        text.chars()
-            .filter(char::is_ascii_alphanumeric)
-            .map(|c| c.to_ascii_lowercase())
-            .collect()
-    }
-
-    fn ascii_tokens(text: &str) -> Vec<String> {
-        let mut tokens = Vec::new();
-        let mut cur = String::new();
-        for ch in text.chars() {
-            if ch.is_ascii_alphanumeric() {
-                cur.push(ch.to_ascii_lowercase());
-            } else if !cur.is_empty() {
-                tokens.push(std::mem::take(&mut cur));
+    #[cfg(any(target_os = "linux", test))]
+    impl FontconfigEnv {
+        pub(crate) fn from_process() -> Self {
+            let non_empty = |key: &str| {
+                std::env::var_os(key)
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            };
+            Self {
+                home: non_empty("HOME"),
+                fontconfig_file: non_empty("FONTCONFIG_FILE"),
+                fontconfig_path: non_empty("FONTCONFIG_PATH"),
+                xdg_config_home: non_empty("XDG_CONFIG_HOME"),
+                xdg_data_home: non_empty("XDG_DATA_HOME"),
+                etc_fonts_dir: PathBuf::from("/etc/fonts"),
             }
         }
-        if !cur.is_empty() {
-            tokens.push(cur);
+
+        fn expand_tilde(&self, raw: &str) -> PathBuf {
+            let path = Path::new(raw);
+            if let Ok(stripped) = path.strip_prefix("~") {
+                if let Some(home) = &self.home {
+                    return home.join(stripped);
+                }
+            }
+            path.to_path_buf()
         }
-        tokens
+
+        fn resolve_dir(&self, raw: &str, prefix: &str, config_file: &Path) -> PathBuf {
+            let expanded = self.expand_tilde(raw);
+            if expanded.is_absolute() {
+                return expanded;
+            }
+            match prefix {
+                "xdg" => {
+                    let base = self
+                        .xdg_data_home
+                        .as_deref()
+                        .and_then(|p| p.to_str())
+                        .map(|s| self.expand_tilde(s))
+                        .filter(|p| p.is_absolute())
+                        .unwrap_or_else(|| self.expand_tilde("~/.local/share"));
+                    base.join(expanded)
+                }
+                "relative" => config_file
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(expanded),
+                _ => Path::new(".").join(expanded),
+            }
+        }
+
+        fn resolve_include(&self, raw: &str, prefix: &str, config_file: &Path) -> PathBuf {
+            let expanded = self.expand_tilde(raw);
+            if expanded.is_absolute() {
+                return expanded;
+            }
+            match prefix {
+                "xdg" => {
+                    let base = self
+                        .xdg_config_home
+                        .as_deref()
+                        .and_then(|p| p.to_str())
+                        .map(|s| self.expand_tilde(s))
+                        .filter(|p| p.is_absolute())
+                        .unwrap_or_else(|| self.expand_tilde("~/.config"));
+                    base.join(expanded)
+                }
+                "relative" => config_file
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(expanded),
+                "cwd" => Path::new(".").join(expanded),
+                _ => {
+                    let base = self
+                        .fontconfig_path
+                        .as_deref()
+                        .unwrap_or(self.etc_fonts_dir.as_path());
+                    base.join(expanded)
+                }
+            }
+        }
     }
 
-    fn parse_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
-        let bytes = tag.as_bytes();
+    #[cfg(any(target_os = "linux", test))]
+    fn strip_xml_comments(xml: &str) -> String {
+        let mut out = String::with_capacity(xml.len());
+        let mut rest = xml;
+        while let Some(start) = rest.find("<!--") {
+            out.push_str(&rest[..start]);
+            match rest[start + 4..].find("-->") {
+                Some(end) => rest = &rest[start + 4 + end + 3..],
+                None => return out,
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn parse_xml_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
+        let bytes = attrs.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
             while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
-            let key_start = i;
+            let start = i;
             while i < bytes.len()
                 && !bytes[i].is_ascii_whitespace()
                 && bytes[i] != b'='
@@ -897,7 +1651,7 @@ pub(super) mod android {
             {
                 i += 1;
             }
-            let key = &tag[key_start..i];
+            let name = &attrs[start..i];
             while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
@@ -907,7 +1661,7 @@ pub(super) mod android {
                 }
                 continue;
             }
-            i += 1; // skip '='
+            i += 1;
             while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
@@ -923,42 +1677,40 @@ pub(super) mod android {
             while i < bytes.len() && bytes[i] != quote {
                 i += 1;
             }
-            let val = &tag[val_start..i];
+            let val = &attrs[val_start..i];
             if i < bytes.len() {
                 i += 1;
             }
-            if key == name {
+            if name == key {
                 return Some(val);
             }
         }
         None
     }
 
-    fn strip_xml_comments(xml: &str) -> String {
-        let mut out = String::with_capacity(xml.len());
-        let mut rest = xml;
-        while let Some(start) = rest.find("<!--") {
-            out.push_str(&rest[..start]);
-            match rest[start + 4..].find("-->") {
-                Some(end) => rest = &rest[start + 4 + end + 3..],
-                None => return out,
-            }
+    #[cfg(any(target_os = "linux", test))]
+    fn merge_fontconfig_file(
+        config_path: &Path,
+        env: &FontconfigEnv,
+        depth: usize,
+        visited: &mut HashSet<PathBuf>,
+        dirs: &mut Vec<PathBuf>,
+    ) -> bool {
+        if depth > MAX_CONFIG_INCLUDE_DEPTH {
+            return false;
         }
-        out.push_str(rest);
-        out
-    }
-
-    pub(crate) fn parse_android_fonts_xml(
-        xml: &str,
-        font_dirs: &[&Path],
-        out: &mut AndroidFontIndex,
-    ) {
-        let clean = strip_xml_comments(xml);
+        let Ok(canonical) = fs::canonicalize(config_path) else {
+            return false;
+        };
+        if !visited.insert(canonical) {
+            return true;
+        }
+        let Ok(xml) = fs::read_to_string(config_path) else {
+            return false;
+        };
+        let clean = strip_xml_comments(&xml);
         let bytes = clean.as_bytes();
         let mut pos = 0usize;
-        let mut cur_family: Option<String> = None;
-        let mut cur_lang: Option<String> = None;
-
         while pos < bytes.len() {
             let Some(lt_rel) = clean[pos..].find('<') else {
                 break;
@@ -971,462 +1723,184 @@ pub(super) mod android {
             let raw_tag = clean[lt + 1..gt].trim();
             pos = gt + 1;
 
-            if raw_tag.is_empty() || raw_tag.starts_with('?') || raw_tag.starts_with('!') {
+            if raw_tag.is_empty()
+                || raw_tag.starts_with('?')
+                || raw_tag.starts_with('!')
+                || raw_tag.starts_with('/')
+            {
                 continue;
             }
-            if let Some(closing) = raw_tag.strip_prefix('/') {
-                let name = closing.trim();
-                if name == "family" {
-                    cur_family = None;
-                    cur_lang = None;
-                }
-                continue;
-            }
-
             let self_closing = raw_tag.ends_with('/');
-            let tag_body = raw_tag.strip_suffix('/').unwrap_or(raw_tag).trim();
-            let tag_name = tag_body
+            let body = raw_tag.strip_suffix('/').unwrap_or(raw_tag).trim();
+            let tag_name = body
                 .split(|c: char| c.is_ascii_whitespace())
                 .next()
                 .unwrap_or("");
-            let attrs = tag_body[tag_name.len()..].trim();
-
+            let attrs = body[tag_name.len()..].trim();
             match tag_name {
-                "family" => {
+                "reset-dirs" => {
+                    dirs.clear();
                     if !self_closing {
-                        cur_family = parse_attr(attrs, "name").map(str::to_owned);
-                        cur_lang = parse_attr(attrs, "lang").map(str::to_owned);
+                        if let Some(close) = clean[pos..].find("</reset-dirs>") {
+                            pos += close + "</reset-dirs>".len();
+                        }
                     }
                 }
-                "alias" => {
-                    if let (Some(name), Some(to)) =
-                        (parse_attr(attrs, "name"), parse_attr(attrs, "to"))
-                    {
-                        out.aliases
-                            .insert(normalize_alnum(name), normalize_alnum(to));
+                "dir" if !self_closing => {
+                    let Some(close) = clean[pos..].find("</dir>") else {
+                        continue;
+                    };
+                    let raw_text = clean[pos..pos + close].trim();
+                    pos += close + "</dir>".len();
+                    if !raw_text.is_empty() {
+                        let prefix = parse_xml_attr(attrs, "prefix").unwrap_or("default");
+                        dirs.push(env.resolve_dir(raw_text, prefix, config_path));
                     }
                 }
-                "font" if !self_closing => {
-                    let Some(close_rel) = clean[pos..].find("</font>") else {
+                "include" if !self_closing => {
+                    let Some(close) = clean[pos..].find("</include>") else {
                         continue;
                     };
-                    let inner = clean[pos..pos + close_rel].trim();
-                    pos += close_rel + "</font>".len();
-                    // Android 10+ may nest <axis .../> inside <font>; filename is the leading text.
-                    let filename = inner.split('<').next().unwrap_or("").trim();
-                    if filename.is_empty() {
-                        continue;
+                    let raw_text = clean[pos..pos + close].trim();
+                    pos += close + "</include>".len();
+                    if !raw_text.is_empty() {
+                        let prefix = parse_xml_attr(attrs, "prefix").unwrap_or("default");
+                        let inc_path = env.resolve_include(raw_text, prefix, config_path);
+                        include_fontconfig_path(&inc_path, env, depth + 1, visited, dirs);
                     }
-                    let weight = parse_attr(attrs, "weight")
-                        .and_then(|v| v.parse::<u16>().ok())
-                        .unwrap_or(400);
-                    let normal_style =
-                        parse_attr(attrs, "style").is_none_or(|v| v.eq_ignore_ascii_case("normal"));
-                    let index = parse_attr(attrs, "index")
-                        .and_then(|v| v.parse::<u32>().ok())
-                        .unwrap_or(0);
-                    let resolved_path = font_dirs
-                        .iter()
-                        .map(|dir| dir.join(filename))
-                        .find(|p| p.is_file())
-                        .or_else(|| font_dirs.first().map(|dir| dir.join(filename)));
-                    let Some(path) = resolved_path else {
-                        continue;
-                    };
-                    let stem = Path::new(filename)
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(filename);
-                    out.entries.push(AndroidFontEntry {
-                        xml_family: cur_family.clone(),
-                        lang: cur_lang.clone(),
-                        weight,
-                        normal_style,
-                        index,
-                        path,
-                        stem_norm: normalize_alnum(stem),
-                    });
                 }
                 _ => {}
             }
         }
+        true
     }
 
-    fn strip_style_suffix(stem_norm: &str) -> &str {
-        for suffix in [
-            "regular", "medium", "semibold", "bold", "light", "thin", "black", "italic", "oblique",
-            "static", "vf", "variable",
-        ] {
-            if let Some(stripped) = stem_norm.strip_suffix(suffix) {
-                if !stripped.is_empty() {
-                    return stripped;
-                }
-            }
-        }
-        stem_norm
-    }
-
-    fn is_region_suffix(token: &str) -> bool {
-        matches!(
-            token,
-            "sc" | "tc" | "jp" | "kr" | "hk" | "cn" | "gb" | "hans" | "hant"
-        )
-    }
-
-    fn entry_matches_choice(
-        entry: &AndroidFontEntry,
-        choice: &str,
-        choice_norm: &str,
-        core_tokens: &[String],
-        has_non_ascii: bool,
-        aliases: &HashMap<String, String>,
-    ) -> bool {
-        if let Some(xml_fam) = entry.xml_family.as_deref() {
-            let fam_norm = normalize_alnum(xml_fam);
-            if fam_norm == choice_norm {
-                return true;
-            }
-            if let Some(target) = aliases.get(choice_norm) {
-                if fam_norm == *target {
-                    return true;
-                }
-            }
-        }
-        if has_non_ascii {
-            let cjk_lang = entry.lang.as_deref().is_some_and(|lang| {
-                let l = lang.to_ascii_lowercase();
-                l.contains("zh") || l.contains("hans") || l.contains("hant")
-            });
-            let cjk_stem = entry.stem_norm.contains("cjk")
-                || entry.stem_norm.contains("hans")
-                || entry.stem_norm.contains("fallback")
-                || entry.stem_norm.contains("harmony")
-                || entry.stem_norm.contains("misans")
-                || entry.stem_norm.contains("song")
-                || entry.stem_norm.contains("kai")
-                || entry.stem_norm.contains("hei");
-            return cjk_lang || cjk_stem;
-        }
-        if !core_tokens.is_empty() {
-            let all_core = core_tokens
-                .iter()
-                .all(|tok| entry.stem_norm.contains(tok.as_str()));
-            if all_core {
-                // Avoid matching e.g. `NotoSansArabic` for `Noto Sans SC`: when `choice`
-                // includes a CJK region suffix (`sc`, `tc`, ...), require the stem to
-                // mention either that suffix, `cjk`, `hans`, `hant`, or `fallback`.
-                let has_cjk_region = ascii_tokens(choice).iter().any(|t| is_region_suffix(t));
-                if !has_cjk_region
-                    || entry.stem_norm.contains("cjk")
-                    || entry.stem_norm.contains("hans")
-                    || entry.stem_norm.contains("hant")
-                    || entry.stem_norm.contains("fallback")
-                    || ascii_tokens(choice)
-                        .iter()
-                        .filter(|t| is_region_suffix(t))
-                        .any(|t| {
-                            entry.stem_norm.ends_with(t.as_str())
-                                || entry.stem_norm.contains(t.as_str())
-                        })
-                {
-                    return true;
-                }
-            }
-        }
-        let stem_base = strip_style_suffix(&entry.stem_norm);
-        !stem_base.is_empty() && stem_base == choice_norm
-    }
-
-    pub(crate) fn find_face_in_index(
-        choice: &str,
-        index: &AndroidFontIndex,
-        face_cache: &Mutex<HashMap<PathBuf, Vec<CachedAndroidFace>>>,
-    ) -> Option<ResolvedFontFace> {
-        let choice_norm = normalize_alnum(choice);
-        let has_non_ascii = !choice.is_ascii();
-        let all_tokens = ascii_tokens(choice);
-        let core_tokens: Vec<String> = all_tokens
-            .iter()
-            .filter(|t| !is_region_suffix(t))
-            .cloned()
-            .collect();
-
-        let mut candidate_paths: Vec<PathBuf> = Vec::new();
-        let mut seen = HashSet::new();
-        for entry in &index.entries {
-            if entry_matches_choice(
-                entry,
-                choice,
-                &choice_norm,
-                &core_tokens,
-                has_non_ascii,
-                &index.aliases,
-            ) && seen.insert(entry.path.clone())
-            {
-                candidate_paths.push(entry.path.clone());
-            }
-        }
-
-        let mut best: Option<(u16, String, PathBuf, u32)> = None;
-        for path in candidate_paths {
-            let faces = {
-                let cached = face_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&path)
-                    .cloned();
-                match cached {
-                    Some(faces) => faces,
-                    None => {
-                        let parsed = metadata::parse_system_font_metadata_from_file(&path)
-                            .map(|file| {
-                                file.faces
-                                    .into_iter()
-                                    .map(|face| CachedAndroidFace {
-                                        families: face.names.families.clone(),
-                                        weight: face.weight,
-                                        normal_style: face.normal_style,
-                                        index: face.index,
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default();
-                        face_cache
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(path.clone(), parsed.clone());
-                        parsed
-                    }
-                }
+    #[cfg(any(target_os = "linux", test))]
+    fn include_fontconfig_path(
+        include_path: &Path,
+        env: &FontconfigEnv,
+        depth: usize,
+        visited: &mut HashSet<PathBuf>,
+        dirs: &mut Vec<PathBuf>,
+    ) {
+        let Ok(meta) = fs::metadata(include_path) else {
+            return;
+        };
+        if meta.is_file() {
+            let _ = merge_fontconfig_file(include_path, env, depth, visited, dirs);
+        } else if meta.is_dir() {
+            let Ok(read_dir) = fs::read_dir(include_path) else {
+                return;
             };
-            for face in &faces {
-                if !face.normal_style {
-                    continue;
-                }
-                let Some(canonical) = face
-                    .families
-                    .iter()
-                    .filter(|name| name.eq_ignore_ascii_case(choice))
-                    .min()
-                else {
-                    continue;
-                };
-                let dist = face.weight.abs_diff(400);
-                let better = best.as_ref().is_none_or(|(best_dist, best_fam, _, _)| {
-                    (dist, canonical.as_str()) < (*best_dist, best_fam.as_str())
-                });
-                if better {
-                    best = Some((dist, canonical.clone(), path.clone(), face.index));
-                }
+            let mut configs: Vec<PathBuf> = read_dir
+                .flatten()
+                .filter_map(|entry| {
+                    let ft = entry.file_type().ok()?;
+                    if !(ft.is_file() || ft.is_symlink()) {
+                        return None;
+                    }
+                    let name = entry.file_name();
+                    let name_str = name.to_str()?;
+                    if name_str.starts_with(|c: char| c.is_ascii_digit())
+                        && name_str.ends_with(".conf")
+                    {
+                        Some(entry.path())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            configs.sort();
+            for cfg in configs {
+                let _ = merge_fontconfig_file(&cfg, env, depth, visited, dirs);
+            }
+        }
+    }
+
+    /// Resolve Linux system font directories using the same `fonts.conf` rules
+    /// as `fontdb`, always ensuring `~/.local/share/fonts` and `~/.fonts` are
+    /// included when `FONTCONFIG_FILE` is not explicitly overridden.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn linux_font_dirs_with_env(env: &FontconfigEnv) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        let mut visited = HashSet::new();
+
+        if let Some(cfg_file) = &env.fontconfig_file {
+            let _ = merge_fontconfig_file(cfg_file, env, 0, &mut visited, &mut dirs);
+        } else {
+            let xdg_config_home = env
+                .xdg_config_home
+                .clone()
+                .or_else(|| env.home.as_ref().map(|h| h.join(".config")));
+            let read_global = match xdg_config_home {
+                Some(ref base) => !merge_fontconfig_file(
+                    &base.join("fontconfig/fonts.conf"),
+                    env,
+                    0,
+                    &mut visited,
+                    &mut dirs,
+                ),
+                None => true,
+            };
+            if read_global {
+                let _ = merge_fontconfig_file(
+                    &env.etc_fonts_dir.join("local.conf"),
+                    env,
+                    0,
+                    &mut visited,
+                    &mut dirs,
+                );
+            }
+            let _ = merge_fontconfig_file(
+                &env.etc_fonts_dir.join("fonts.conf"),
+                env,
+                0,
+                &mut visited,
+                &mut dirs,
+            );
+
+            if dirs.is_empty() {
+                dirs.push(PathBuf::from("/usr/share/fonts"));
+                dirs.push(PathBuf::from("/usr/local/share/fonts"));
+            }
+            if let Some(xdg_data) = env.xdg_data_home.as_deref() {
+                dirs.push(xdg_data.join("fonts"));
+            }
+            if let Some(home) = env.home.as_deref() {
+                dirs.push(home.join(".local/share/fonts"));
+                dirs.push(home.join(".fonts"));
             }
         }
 
-        best.map(|(_, family, path, index)| ResolvedFontFace {
-            family,
-            file: Some(path.to_string_lossy().into_owned()),
-            index,
-        })
-    }
-
-    #[cfg(target_os = "android")]
-    pub(super) fn find_face(choice: &str) -> Option<ResolvedFontFace> {
-        static INDEX: OnceLock<AndroidFontIndex> = OnceLock::new();
-        static FACE_CACHE: OnceLock<Mutex<HashMap<PathBuf, Vec<CachedAndroidFace>>>> =
-            OnceLock::new();
-        let index = INDEX.get_or_init(|| {
-            let mut out = AndroidFontIndex::default();
-            let system_dirs = [Path::new("/system/fonts"), Path::new("/product/fonts")];
-            let product_dirs = [Path::new("/product/fonts"), Path::new("/system/fonts")];
-            for (xml_path, dirs) in [
-                ("/system/etc/font_fallback.xml", &system_dirs[..]),
-                ("/system/etc/fonts.xml", &system_dirs[..]),
-                ("/product/etc/fonts_customization.xml", &product_dirs[..]),
-            ] {
-                if let Ok(xml) = fs::read_to_string(xml_path) {
-                    parse_android_fonts_xml(&xml, dirs, &mut out);
-                }
+        let mut deduped = Vec::with_capacity(dirs.len());
+        let mut seen = HashSet::new();
+        for dir in dirs {
+            if seen.insert(dir.clone()) {
+                deduped.push(dir);
             }
-            out
-        });
-        let cache = FACE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        find_face_in_index(choice, index, cache)
-    }
-}
-
-// ── Atomic Disk-Cached Scan Fallback (when no OS query API is available) ──────
-
-#[cfg(any(
-    target_os = "linux",
-    not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "windows",
-        target_os = "android"
-    )),
-    test
-))]
-pub(super) mod cached_scan {
-    use super::super::metadata;
-    use serde::{Deserialize, Serialize};
-    use std::{
-        collections::BTreeSet,
-        fs,
-        path::{Path, PathBuf},
-        sync::{Mutex, OnceLock},
-        time::UNIX_EPOCH,
-    };
-
-    const CACHE_VERSION: u32 = 1;
-
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    struct DirStamp {
-        path: String,
-        mtime_nanos: u128,
-        len: u64,
-    }
-
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    struct FontCacheFile {
-        version: u32,
-        os_version: String,
-        stamps: Vec<DirStamp>,
-        families: Vec<String>,
+        }
+        deduped
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn default_cache_path() -> Option<PathBuf> {
-        dirs::cache_dir().map(|dir| dir.join("keytao").join("system-fonts-v1.json"))
+    pub(crate) fn linux_font_dirs() -> Vec<PathBuf> {
+        linux_font_dirs_with_env(&FontconfigEnv::from_process())
     }
 
-    fn os_version_tag() -> String {
-        #[cfg(target_os = "linux")]
-        if let Ok(content) = fs::read_to_string("/etc/os-release") {
-            if let Some(line) = content.lines().find(|l| l.starts_with("PRETTY_NAME=")) {
-                return line.to_owned();
-            }
-        }
-        format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
-    }
-
-    fn collect_dir_stamps(dirs: &[PathBuf]) -> Vec<DirStamp> {
-        let mut stamps = Vec::new();
-        for dir in dirs {
-            let Ok(meta) = fs::metadata(dir) else {
-                continue;
-            };
-            if !meta.is_dir() {
-                continue;
-            }
-            let mtime_nanos = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            stamps.push(DirStamp {
-                path: dir.to_string_lossy().into_owned(),
-                mtime_nanos,
-                len: meta.len(),
-            });
-        }
-        stamps.sort_by(|a, b| a.path.cmp(&b.path));
-        stamps
-    }
-
-    fn scan_dir_recursive(dir: &Path, out: &mut BTreeSet<String>, depth: usize) {
-        if depth > 6 {
-            return;
-        }
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(meta) = fs::metadata(&path) else {
-                continue;
-            };
-            if meta.is_dir() {
-                scan_dir_recursive(&path, out, depth + 1);
-            } else if meta.is_file() {
-                if let Ok(parsed) = metadata::parse_system_font_metadata_from_file(&path) {
-                    for face in parsed.faces {
-                        for name in &face.names.families {
-                            out.insert(name.clone());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    pub(crate) fn load_or_scan_families(
-        dirs: &[PathBuf],
-        cache_path: Option<&Path>,
-    ) -> Vec<String> {
-        let os_version = os_version_tag();
-        let stamps = collect_dir_stamps(dirs);
-
-        static MEM: OnceLock<Mutex<Option<FontCacheFile>>> = OnceLock::new();
-        let mem = MEM.get_or_init(|| Mutex::new(None));
-        if cache_path.is_none() {
-            // Uncached test/fallback calls bypass the shared slot if custom paths are passed.
-        } else if let Ok(guard) = mem.lock() {
-            if let Some(cached) = guard.as_ref() {
-                if cached.version == CACHE_VERSION
-                    && cached.os_version == os_version
-                    && cached.stamps == stamps
-                {
-                    return cached.families.clone();
-                }
-            }
-        }
-
-        if let Some(path) = cache_path {
-            if let Ok(bytes) = fs::read(path) {
-                if let Ok(cached) = serde_json::from_slice::<FontCacheFile>(&bytes) {
-                    if cached.version == CACHE_VERSION
-                        && cached.os_version == os_version
-                        && cached.stamps == stamps
-                    {
-                        if let Ok(mut guard) = mem.lock() {
-                            *guard = Some(cached.clone());
-                        }
-                        return cached.families;
-                    }
-                }
-            }
-        }
-
-        let mut families_set = BTreeSet::new();
-        for dir in dirs {
-            scan_dir_recursive(dir, &mut families_set, 0);
-        }
-        let families: Vec<String> = families_set.into_iter().collect();
-        let record = FontCacheFile {
-            version: CACHE_VERSION,
-            os_version,
-            stamps,
-            families: families.clone(),
-        };
-        if let Some(path) = cache_path {
-            if let Ok(bytes) = serde_json::to_vec(&record) {
-                let _ = crate::write_file_atomic(path, &bytes);
-            }
-            if let Ok(mut guard) = mem.lock() {
-                *guard = Some(record);
-            }
-        }
-        families
-    }
-
-    pub(crate) fn find_family_in_dirs(
-        choice: &str,
-        dirs: &[PathBuf],
-        cache_path: Option<&Path>,
-    ) -> Option<String> {
-        let families = load_or_scan_families(dirs, cache_path);
-        families
-            .into_iter()
-            .find(|family| family.eq_ignore_ascii_case(choice))
+    #[cfg(target_os = "linux")]
+    pub(crate) fn find_linux_family(choice: &str) -> Option<String> {
+        let dirs = linux_font_dirs();
+        let cache_path = default_cache_path();
+        let fingerprint = default_fingerprint();
+        find_face_in_dirs_with_policy(
+            choice,
+            &dirs,
+            cache_path.as_deref(),
+            &fingerprint,
+            false,
+            false,
+        )
+        .0
+        .map(|face| face.family)
     }
 }

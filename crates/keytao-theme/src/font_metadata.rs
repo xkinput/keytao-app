@@ -627,6 +627,14 @@ impl NameRecord<'_> {
     }
 }
 
+/// Parse raw OpenType `name` table bytes and return `fontdb`-compatible family
+/// names (name ID 16 `TYPOGRAPHIC_FAMILY` when present, otherwise name ID 1
+/// `FAMILY`). Used by Windows DirectWrite fallback to match `fontdb` parity.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn parse_name_table_families(data: &[u8]) -> Result<Vec<String>, FontMetadataError> {
+    parse_name_table(data).map(|table| table.families)
+}
+
 fn parse_name_table(data: &[u8]) -> Result<ParsedNameTable, FontMetadataError> {
     if data.len() < 6 {
         return Err(FontMetadataError::Corrupt);
