@@ -3939,4 +3939,348 @@ mod tests {
             "non-KeyTao package must not be invalidated by keytao.user.dict.yaml edits"
         );
     }
+
+    fn write_minimal_package_fixture(root: &Path, shared: &Path, key: &str, word: &str) -> RuntimeDirs {
+        fs::create_dir_all(shared).unwrap();
+        let rt = RuntimeDirs::isolated_user_data_dir(root, key).unwrap();
+        fs::create_dir_all(&rt).unwrap();
+        fs::write(
+            rt.join("default.yaml"),
+            "config_version: '1'\nschema_list: [{schema: demo}]\n",
+        )
+        .unwrap();
+        fs::write(
+            rt.join("default.custom.yaml"),
+            "patch:\n  schema_list:\n    - schema: demo\n",
+        )
+        .unwrap();
+        fs::write(
+            rt.join("demo.schema.yaml"),
+            "schema: {schema_id: demo, name: Demo, version: '1'}\nengine:\n  processors: [speller, selector, express_editor]\n  segmentors: [abc_segmentor, fallback_segmentor]\n  translators: [table_translator]\n  filters: [uniquifier]\nspeller: {alphabet: abcdefghijklmnopqrstuvwxyz}\ntranslator: {dictionary: demo, enable_user_dict: false}\n",
+        )
+        .unwrap();
+        fs::write(
+            rt.join("demo.dict.yaml"),
+            format!(
+                "---\nname: demo\nversion: '1'\nsort: by_weight\nuse_preset_vocabulary: false\n...\n{word}\tcs\t100\n"
+            ),
+        )
+        .unwrap();
+        RuntimeDirs::for_package(root, shared, key).unwrap()
+    }
+
+    fn mock_compile_ok(stage: &RuntimeDirs, marker: &[u8]) -> Result<(), String> {
+        fs::create_dir_all(&stage.staging_dir).map_err(|e| e.to_string())?;
+        fs::write(
+            stage.staging_dir.join("default.yaml"),
+            b"schema_list:\n  - schema: demo\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            stage.staging_dir.join("demo.schema.yaml"),
+            b"schema:\n  schema_id: demo\n  name: Demo\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(stage.staging_dir.join("demo.prism.bin"), marker).map_err(|e| e.to_string())?;
+        fs::write(stage.staging_dir.join("demo.table.bin"), marker).map_err(|e| e.to_string())?;
+        crate::complete_resolved_deployment(&stage.user_data_dir, stage.package_shared(), || Ok(()))
+    }
+
+    #[test]
+    fn crash_at_every_step_preserves_usable_previous_generation() {
+        let dir = crate::preview::PreviewDirectory::create().unwrap();
+        let root = dir.path();
+        let shared = root.join("shared");
+        let key = "builtin/crash-safe";
+        let dirs = write_minimal_package_fixture(root, &shared, key, "旧词");
+
+        // Publish generation 1 cleanly.
+        let step = deploy_package(root, &dirs, None, |stage| mock_compile_ok(stage, b"gen1"))
+            .unwrap();
+        assert_eq!(step, DeployStep::Done);
+        let build = dirs.user_data_dir.join("build");
+        assert_eq!(fs::read(build.join("demo.table.bin")).unwrap(), b"gen1");
+        assert!(rime_package_build_ready(root, &dirs));
+
+        // Step 1: Crash / error during Materialize.
+        let target_err = vec![PackageDeployTarget {
+            package_key: key.into(),
+            package_name: "crash-safe".into(),
+            materialize_error: Some("simulated materialize crash".into()),
+            staged_inputs: None,
+        }];
+        assert!(deploy_packages_with(root, &shared, None, &target_err, |_| {}, |_, _| Ok(())).is_err());
+        assert_eq!(fs::read(build.join("demo.table.bin")).unwrap(), b"gen1");
+        assert!(rime_package_build_ready(root, &dirs));
+
+        // Step 2: Crash leaving corrupt/truncated staged inputs manifest.
+        let bad_stage = dirs.user_data_dir.join(format!("{STAGED_INPUTS_PREFIX}corrupt1"));
+        fs::create_dir_all(&bad_stage).unwrap();
+        fs::write(bad_stage.join(STAGED_INPUTS_MANIFEST), b"{half-written").unwrap();
+        assert!(
+            deploy_package(root, &dirs, Some(&format!("{STAGED_INPUTS_PREFIX}corrupt1")), |stage| {
+                mock_compile_ok(stage, b"gen2")
+            })
+            .is_err()
+        );
+        let _ = fs::remove_dir_all(&bad_stage);
+        assert_eq!(fs::read(build.join("demo.table.bin")).unwrap(), b"gen1");
+        assert!(rime_package_build_ready(root, &dirs));
+
+        // Step 3: Crash mid-Compile leaving partial build files in stage.
+        let orig_dict = fs::read(dirs.user_data_dir.join("demo.dict.yaml")).unwrap();
+        fs::write(
+            dirs.user_data_dir.join("demo.dict.yaml"),
+            "---\nname: demo\nversion: '1'\nsort: by_weight\nuse_preset_vocabulary: false\n...\n新词\tcs\t100\n",
+        )
+        .unwrap();
+        assert!(
+            deploy_package(root, &dirs, None, |stage| {
+                fs::create_dir_all(&stage.staging_dir).unwrap();
+                fs::write(stage.staging_dir.join(crate::DEPLOYING_FILE), b"in-progress").unwrap();
+                fs::write(stage.staging_dir.join("demo.table.bin"), b"half-written-table").unwrap();
+                Err("simulated compile crash".into())
+            })
+            .is_err()
+        );
+        assert!(!dirs.user_data_dir.join(STAGE).exists());
+        assert_eq!(fs::read(build.join("demo.table.bin")).unwrap(), b"gen1");
+
+        // Step 4: Crash during Validate (after compile outputs were written).
+        assert!(
+            deploy_package(root, &dirs, None, |stage| {
+                mock_compile_ok(stage, b"gen2-unvalidated")?;
+                Err("simulated validation crash".into())
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(build.join("demo.table.bin")).unwrap(), b"gen1");
+
+        // Step 5: Crash before receipt/outputs complete (missing default.yaml -> write_receipt fails).
+        assert!(
+            deploy_package(root, &dirs, None, |stage| {
+                fs::create_dir_all(&stage.staging_dir).unwrap();
+                fs::write(stage.staging_dir.join(SCHEMA_RECEIPT), b"{}").unwrap();
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(build.join("demo.table.bin")).unwrap(), b"gen1");
+
+        // Step 6: Crash during non-atomic promote (only PREVIOUS_BUILD exists, build missing) -> recover_build restores gen1.
+        fs::write(dirs.user_data_dir.join("demo.dict.yaml"), &orig_dict).unwrap();
+        let prev = build.with_file_name(PREVIOUS_BUILD);
+        fs::rename(&build, &prev).unwrap();
+        assert!(!build.exists());
+        let step_recover =
+            deploy_package(root, &dirs, None, |_| panic!("recovered gen1 must match receipt"))
+                .unwrap();
+        assert_eq!(step_recover, DeployStep::Skip);
+        assert_eq!(fs::read(build.join("demo.table.bin")).unwrap(), b"gen1");
+        assert!(rime_package_build_ready(root, &dirs));
+    }
+
+    #[test]
+    fn two_concurrent_deployments_serialize_without_corrupting_build() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let dir = crate::preview::PreviewDirectory::create().unwrap();
+        let root = dir.path().to_path_buf();
+        let shared = root.join("shared");
+        let key = "builtin/concurrent";
+        let dirs = write_minimal_package_fixture(&root, &shared, key, "并发词");
+        let targets = vec![PackageDeployTarget {
+            package_key: key.into(),
+            package_name: "concurrent".into(),
+            materialize_error: None,
+            staged_inputs: None,
+        }];
+
+        let active_compiles = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let total_compiles = Arc::new(AtomicUsize::new(0));
+
+        let run_one = |tag: &'static [u8]| {
+            let root = root.clone();
+            let shared = shared.clone();
+            let targets = targets.clone();
+            let active = active_compiles.clone();
+            let max_c = max_concurrent.clone();
+            let total = total_compiles.clone();
+            std::thread::spawn(move || {
+                let _lock = deploy_lock(&root, true).unwrap();
+                deploy_packages_with(
+                    &root,
+                    &shared,
+                    None,
+                    &targets,
+                    |_| {},
+                    |stage, steps| {
+                        let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_c.fetch_max(cur, Ordering::SeqCst);
+                        total.fetch_add(1, Ordering::SeqCst);
+                        steps(DeployStep::Compile);
+                        std::thread::sleep(std::time::Duration::from_millis(80));
+                        let res = mock_compile_ok(stage, tag);
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        res
+                    },
+                )
+            })
+        };
+
+        let t1 = run_one(b"thread1");
+        let t2 = run_one(b"thread2");
+        t1.join().unwrap().unwrap();
+        t2.join().unwrap().unwrap();
+
+        assert_eq!(
+            max_concurrent.load(Ordering::SeqCst),
+            1,
+            "two deployments must never compile concurrently on the same root"
+        );
+        assert_eq!(
+            total_compiles.load(Ordering::SeqCst),
+            1,
+            "second serialized deployment must see matching receipt and skip"
+        );
+        assert!(rime_package_build_ready(&root, &dirs));
+    }
+
+    #[test]
+    fn backward_clock_invalidates_stat_caches_and_never_falsely_skips() {
+        let dir = crate::preview::PreviewDirectory::create().unwrap();
+        let root = dir.path();
+        let shared = root.join("shared");
+        let key = "builtin/clock-back";
+        let dirs = write_minimal_package_fixture(root, &shared, key, "时钟一");
+
+        // Deploy first, then wait past the 2s ctime cutoff so stat caches are populated.
+        deploy_package(root, &dirs, None, |stage| mock_compile_ok(stage, b"v1")).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let build = dirs.user_data_dir.join("build");
+        let (_, matched) = check_package_receipt(root, &dirs, &build).unwrap();
+        assert!(matched);
+        assert!(dirs.user_data_dir.join(INPUT_CACHE).is_file());
+
+        // Simulate system clock running backwards by 1 hour: recorded_at is now in the future!
+        let cache_path = dirs.user_data_dir.join(INPUT_CACHE);
+        let mut cache: InputCache =
+            serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        cache.recorded_at += 3600;
+        fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+
+        // Mutate input AND set mtime into the future (simulating file written before clock jumped back).
+        let dict_path = dirs.user_data_dir.join("demo.dict.yaml");
+        fs::write(
+            &dict_path,
+            "---\nname: demo\nversion: '1'\nsort: by_weight\nuse_preset_vocabulary: false\n...\n时钟二\tcs\t100\n",
+        )
+        .unwrap();
+        let future = SystemTime::now() + std::time::Duration::from_secs(600);
+        let f = fs::File::options().write(true).open(&dict_path).unwrap();
+        f.set_modified(future).unwrap();
+
+        let (_, matched_after) = check_package_receipt(root, &dirs, &build).unwrap();
+        assert!(
+            !matched_after,
+            "backward clock + modified file must NEVER falsely skip"
+        );
+        let step = deploy_package(root, &dirs, None, |stage| mock_compile_ok(stage, b"v2")).unwrap();
+        assert_eq!(step, DeployStep::Done);
+        assert_eq!(fs::read(build.join("demo.table.bin")).unwrap(), b"v2");
+    }
+
+    #[test]
+    fn same_size_and_mtime_different_content_never_falsely_skips_or_reuses_stale_build() {
+        let dir = crate::preview::PreviewDirectory::create().unwrap();
+        let root = dir.path();
+        let shared = root.join("shared");
+        let key = "builtin/same-size-time";
+        let dirs = write_minimal_package_fixture(root, &shared, key, "甲乙");
+
+        // Run a real librime deploy so SCHEMA_RECEIPT, ARTIFACT_INDEX, INPUT_CACHE, and INPUT_FILES_CACHE are populated.
+        let targets = vec![PackageDeployTarget {
+            package_key: key.into(),
+            package_name: "same-size-time".into(),
+            materialize_error: None,
+            staged_inputs: None,
+        }];
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        deploy_packages(root, &shared, None, &targets, |_| {}).unwrap();
+        let build = dirs.user_data_dir.join("build");
+        // Populate aggregate INPUT_CACHE on steady state.
+        let (_, matched) = check_package_receipt(root, &dirs, &build).unwrap();
+        assert!(matched);
+
+        // Overwrite BOTH demo.dict.yaml and demo.schema.yaml with DIFFERENT content of the EXACT SAME BYTE LENGTH
+        // and immediately restore their exact previous mtime!
+        let dict_path = dirs.user_data_dir.join("demo.dict.yaml");
+        let old_dict_bytes = fs::read(&dict_path).unwrap();
+        let old_dict_mtime = fs::metadata(&dict_path).unwrap().modified().unwrap();
+        let new_dict_str = String::from_utf8(old_dict_bytes.clone())
+            .unwrap()
+            .replace("甲乙", "丙丁");
+        assert_eq!(new_dict_str.len(), old_dict_bytes.len());
+        fs::write(&dict_path, new_dict_str.as_bytes()).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&dict_path)
+            .unwrap()
+            .set_modified(old_dict_mtime)
+            .unwrap();
+
+        let schema_path = dirs.user_data_dir.join("demo.schema.yaml");
+        let old_schema_bytes = fs::read(&schema_path).unwrap();
+        let old_schema_mtime = fs::metadata(&schema_path).unwrap().modified().unwrap();
+        let new_schema_str = String::from_utf8(old_schema_bytes.clone())
+            .unwrap()
+            .replace("name: Demo", "name: Dem2");
+        assert_eq!(new_schema_str.len(), old_schema_bytes.len());
+        fs::write(&schema_path, new_schema_str.as_bytes()).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&schema_path)
+            .unwrap()
+            .set_modified(old_schema_mtime)
+            .unwrap();
+
+        // 1. Receipt check MUST detect the change despite identical size and mtime.
+        let (_, matched_after) = check_package_receipt(root, &dirs, &build).unwrap();
+        assert!(
+            !matched_after,
+            "same-size same-mtime edit must NEVER falsely skip"
+        );
+
+        // 2. Schema config seeding SHA-256 check MUST reject seeding the stale compiled schema.
+        let prev_schema_receipt = crate::schema_inputs::read_receipt_from_build(&build);
+        assert!(
+            !crate::schema_inputs::schema_config_matches_receipt(
+                &dirs.user_data_dir,
+                &build,
+                "demo",
+                dirs.package_shared(),
+                &prev_schema_receipt,
+            ),
+            "same-size same-mtime schema edit must NOT reuse stale compiled schema.yaml"
+        );
+
+        // 3. Re-deploying MUST recompile and publish the updated schema name & dict word!
+        let mut saw_compile = false;
+        deploy_packages(root, &shared, None, &targets, |p| {
+            if p.step == DeployStep::Compile {
+                saw_compile = true;
+            }
+        })
+        .unwrap();
+        assert!(saw_compile, "deploy must compile after same-size same-mtime edit");
+        let compiled_schema = fs::read_to_string(build.join("demo.schema.yaml")).unwrap();
+        assert!(
+            compiled_schema.contains("Dem2"),
+            "compiled schema must contain updated name Dem2, got:\n{compiled_schema}"
+        );
+    }
 }
