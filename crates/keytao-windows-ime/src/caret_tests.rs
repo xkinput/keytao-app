@@ -606,7 +606,6 @@ fn returning_to_the_same_context_after_focus_reset_does_not_revive_old_ui() {
         show_mode_hint: false,
         embedded: false,
         reposition_only: false,
-        doc_edited: false,
         preedit_changed: false,
         key_started: None,
     };

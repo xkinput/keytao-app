@@ -82,7 +82,6 @@ pub const SURFACE_WIDTH_STEP_LOGICAL: f32 = 256.0;
 pub const SURFACE_MIN_WIDTH_LOGICAL: f32 = 768.0;
 pub const SURFACE_HEIGHT_STEP_LOGICAL: f32 = 64.0;
 pub const SURFACE_MIN_HEIGHT_LOGICAL: f32 = 192.0;
-pub const LAYOUT_SETTLE_MAX_MS: u64 = 20;
 pub const COMPOSING_LOADING_HOLD_MS: u64 = 150;
 
 fn round_up_step(value: u32, step: u32) -> u32 {
@@ -312,6 +311,14 @@ pub fn offset_interactive_rects(rects: &mut [(f32, f32, f32, f32)], ox: f32, oy:
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisibleWindowAbove {
+    None,
+    Window(usize),
+    /// Walk reached its window-count cap without confirming the top of Z-order.
+    LimitReached,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TopmostDecision {
     pub call_set_window_pos: bool,
     pub show_window: bool,
@@ -321,38 +328,68 @@ pub struct TopmostDecision {
 /// Decide whether `SetWindowPos(HWND_TOPMOST)` is needed right now.
 ///
 /// Only re-asserts topmost when the window was not yet visible, its owner
-/// changed, `WS_EX_TOPMOST` was stripped, or a new visible window appeared above
-/// our recorded higher-band ceiling (e.g. an Electron/CEF topmost popover).
+/// changed, `WS_EX_TOPMOST` was stripped, a new visible window appeared above
+/// our recorded higher-band ceiling (e.g. an Electron/CEF topmost popover), or
+/// the Z-order walk hit its scan limit without reaching the top.
 pub fn decide_raise_topmost(
     was_visible: bool,
     owner_changed: bool,
     has_topmost_style: bool,
-    first_visible_above: Option<usize>,
+    first_visible_above: VisibleWindowAbove,
     recorded_ceiling: Option<usize>,
 ) -> TopmostDecision {
+    let observed = match first_visible_above {
+        VisibleWindowAbove::Window(above) => Some(above),
+        VisibleWindowAbove::None | VisibleWindowAbove::LimitReached => None,
+    };
     if !was_visible || owner_changed || !has_topmost_style {
         return TopmostDecision {
             call_set_window_pos: true,
             show_window: !was_visible,
-            next_ceiling: first_visible_above,
+            next_ceiling: observed,
         };
     }
     match first_visible_above {
-        None => TopmostDecision {
+        VisibleWindowAbove::None => TopmostDecision {
             call_set_window_pos: false,
             show_window: false,
             next_ceiling: None,
         },
-        Some(above) if Some(above) == recorded_ceiling => TopmostDecision {
+        VisibleWindowAbove::Window(above) if Some(above) == recorded_ceiling => TopmostDecision {
             call_set_window_pos: false,
             show_window: false,
             next_ceiling: recorded_ceiling,
         },
-        Some(above) => TopmostDecision {
+        VisibleWindowAbove::Window(above) => TopmostDecision {
             call_set_window_pos: true,
             show_window: false,
             next_ceiling: Some(above),
         },
+        VisibleWindowAbove::LimitReached => TopmostDecision {
+            call_set_window_pos: true,
+            show_window: false,
+            next_ceiling: None,
+        },
+    }
+}
+
+/// Compute the `(left, top, right, bottom)` dirty rectangle covering both the
+/// previously blitted content box (cleared to transparent) and the new box.
+pub fn dirty_rect_for_blit(
+    prev: Option<(u32, u32, u32, u32)>,
+    next: (u32, u32, u32, u32),
+) -> (u32, u32, u32, u32) {
+    let (nx, ny, nw, nh) = next;
+    let nr = nx.saturating_add(nw);
+    let nb = ny.saturating_add(nh);
+    match prev {
+        Some((ox, oy, ow, oh)) if ow > 0 && oh > 0 => (
+            ox.min(nx),
+            oy.min(ny),
+            ox.saturating_add(ow).max(nr),
+            oy.saturating_add(oh).max(nb),
+        ),
+        _ => (nx, ny, nr, nb),
     }
 }
 
@@ -389,53 +426,47 @@ impl ComposingLoadingGate {
     }
 }
 
-/// Whether a non-UILess candidate-panel update after a document edit should
-/// briefly wait (up to `LAYOUT_SETTLE_MAX_MS`) for `OnLayoutChange` instead of
-/// uploading immediately at a stale or fallback caret and redrawing 16 ms later.
-#[allow(clippy::too_many_arguments)]
-pub fn should_defer_for_layout(
-    is_uiless: bool,
-    reposition_only: bool,
-    has_visible_panel: bool,
-    show_mode_hint: bool,
-    has_deployment_hint: bool,
-    doc_edited: bool,
-    has_live_probe: bool,
-    embedded_stale_probe: bool,
-    elapsed_ms: u64,
-) -> bool {
-    !is_uiless
-        && !reposition_only
-        && has_visible_panel
-        && !show_mode_hint
-        && !has_deployment_hint
-        && doc_edited
-        && (!has_live_probe || embedded_stale_probe)
-        && elapsed_ms < LAYOUT_SETTLE_MAX_MS
-}
-
 /// When the panel is already visible on screen and `resolve_caret` only found a
-/// rough viewport/window corner fallback, keep the last shown caret on the same
-/// monitor instead of jumping to a corner while waiting for a real caret probe.
+/// real viewport/window corner fallback (never a clipped caret), keep the last
+/// shown caret only if the owner window is the same and the held position still
+/// lies inside the current viewport or client area.
 pub fn prefer_last_shown_over_corner_fallback(
     panel_visible: bool,
     resolved_is_corner_fallback: bool,
-    has_same_monitor_last_shown: bool,
+    shown_owner: usize,
+    current_owner: usize,
+    shown_pos: ScreenPoint,
+    current_area: Option<ScreenRect>,
 ) -> bool {
-    panel_visible && resolved_is_corner_fallback && has_same_monitor_last_shown
+    if !panel_visible
+        || !resolved_is_corner_fallback
+        || shown_owner == 0
+        || shown_owner != current_owner
+    {
+        return false;
+    }
+    let Some(area) = current_area else {
+        return false;
+    };
+    shown_pos.x >= area.left
+        && shown_pos.x <= area.right
+        && shown_pos.y >= area.top
+        && shown_pos.y <= area.bottom
 }
 
-/// Skip rewriting an active TSF composition via `SetText` when the composition
-/// identity, preedit text, cursor, and display attribute are unchanged (e.g.
-/// paging, candidate navigation, and AI composing polls).
+/// Skip rewriting an active TSF composition via `SetText` only when the
+/// composition identity, preedit text, cursor, display attribute, and live host
+/// caret position all still match what we wrote.
 pub fn should_skip_preedit_rewrite(
     last_written: Option<(usize, &str, usize, Option<u32>)>,
     composition_id: usize,
     preedit: &str,
     cursor: usize,
     display_attribute_atom: Option<u32>,
+    host_caret_matches: bool,
 ) -> bool {
-    last_written == Some((composition_id, preedit, cursor, display_attribute_atom))
+    host_caret_matches
+        && last_written == Some((composition_id, preedit, cursor, display_attribute_atom))
 }
 
 /// True when `(x, y)` falls inside one of the visible panel/card boxes.
@@ -1172,27 +1203,49 @@ mod tests {
     #[test]
     fn topmost_decision_avoids_per_key_setwindowpos_while_preserving_topmost_recovery() {
         // Hidden -> must show and raise.
-        let d = decide_raise_topmost(false, false, true, None, None);
+        let d = decide_raise_topmost(false, false, true, VisibleWindowAbove::None, None);
         assert!(d.call_set_window_pos && d.show_window);
 
         // Visible and at absolute top -> skip SetWindowPos.
-        let d = decide_raise_topmost(true, false, true, None, None);
+        let d = decide_raise_topmost(true, false, true, VisibleWindowAbove::None, None);
         assert!(!d.call_set_window_pos && !d.show_window);
 
         // Visible under an unpassable higher Z-band ceiling -> skip SetWindowPos.
-        let d = decide_raise_topmost(true, false, true, Some(0x9000), Some(0x9000));
+        let d = decide_raise_topmost(
+            true,
+            false,
+            true,
+            VisibleWindowAbove::Window(0x9000),
+            Some(0x9000),
+        );
         assert!(!d.call_set_window_pos && !d.show_window);
 
         // A new topmost popover (e.g. Electron/CEF) appeared above us -> raise!
-        let d = decide_raise_topmost(true, false, true, Some(0xCAFE), Some(0x9000));
+        let d = decide_raise_topmost(
+            true,
+            false,
+            true,
+            VisibleWindowAbove::Window(0xCAFE),
+            Some(0x9000),
+        );
+        assert!(d.call_set_window_pos && !d.show_window);
+
+        // Z-order walk hit its 128-window limit -> raise instead of skipping.
+        let d = decide_raise_topmost(
+            true,
+            false,
+            true,
+            VisibleWindowAbove::LimitReached,
+            Some(0x9000),
+        );
         assert!(d.call_set_window_pos && !d.show_window);
 
         // Host stripped WS_EX_TOPMOST -> raise!
-        let d = decide_raise_topmost(true, false, false, None, None);
+        let d = decide_raise_topmost(true, false, false, VisibleWindowAbove::None, None);
         assert!(d.call_set_window_pos && !d.show_window);
 
         // Owner changed -> raise!
-        let d = decide_raise_topmost(true, true, true, None, None);
+        let d = decide_raise_topmost(true, true, true, VisibleWindowAbove::None, None);
         assert!(d.call_set_window_pos && !d.show_window);
     }
 
@@ -1229,551 +1282,108 @@ mod tests {
     }
 
     #[test]
-    fn layout_settle_defer_and_preedit_skip_rules() {
-        // After a document edit with TF_E_NOLAYOUT (no live probe), defer within 20ms.
-        assert!(should_defer_for_layout(
-            false, false, true, false, false, true, false, false, 0
+    fn corner_fallback_preedit_skip_and_dirty_rect_rules() {
+        let viewport = ScreenRect {
+            left: 100,
+            top: 200,
+            right: 900,
+            bottom: 700,
+        };
+        let inside = ScreenPoint { x: 320, y: 420 };
+        let outside = ScreenPoint { x: 950, y: 420 };
+
+        // Hold last shown caret only on real corner fallback + same non-null owner + inside area.
+        assert!(prefer_last_shown_over_corner_fallback(
+            true,
+            true,
+            0x100,
+            0x100,
+            inside,
+            Some(viewport),
         ));
-        assert!(should_defer_for_layout(
-            false, false, true, false, false, true, false, false, 19
+        // Clipped caret (not a corner fallback) uses the new answer.
+        assert!(!prefer_last_shown_over_corner_fallback(
+            true,
+            false,
+            0x100,
+            0x100,
+            inside,
+            Some(viewport),
         ));
-        // Once the 20ms upper limit is reached, flush immediately so typing never feels late.
-        assert!(!should_defer_for_layout(
-            false, false, true, false, false, true, false, false, 20
+        // Different or unknown owner window uses the new answer.
+        assert!(!prefer_last_shown_over_corner_fallback(
+            true,
+            true,
+            0x100,
+            0x200,
+            inside,
+            Some(viewport),
         ));
-        // Never defer UILess, hides, mode hints, or non-edited docs.
-        assert!(!should_defer_for_layout(
-            true, false, true, false, false, true, false, false, 0
+        assert!(!prefer_last_shown_over_corner_fallback(
+            true,
+            true,
+            0,
+            0,
+            inside,
+            Some(viewport),
         ));
-        assert!(!should_defer_for_layout(
-            false, false, false, false, false, true, false, false, 0
+        // Held position outside current viewport/client area (or missing area) uses the new answer.
+        assert!(!prefer_last_shown_over_corner_fallback(
+            true,
+            true,
+            0x100,
+            0x100,
+            outside,
+            Some(viewport),
         ));
-        assert!(!should_defer_for_layout(
-            false, false, true, true, false, true, false, false, 0
+        assert!(!prefer_last_shown_over_corner_fallback(
+            true,
+            true,
+            0x100,
+            0x100,
+            inside,
+            None,
         ));
-        assert!(!should_defer_for_layout(
-            false, false, true, false, false, false, false, false, 0
+        assert!(!prefer_last_shown_over_corner_fallback(
+            false,
+            true,
+            0x100,
+            0x100,
+            inside,
+            Some(viewport),
         ));
-        // Preedit rewrite skipped on paging / AI poll when text+cursor+attr unchanged.
+
+        // Preedit rewrite skipped only when text+cursor+attr AND live host caret still match.
         assert!(should_skip_preedit_rewrite(
             Some((1, "nihao", 5, Some(7))),
             1,
             "nihao",
             5,
-            Some(7)
+            Some(7),
+            true,
+        ));
+        assert!(!should_skip_preedit_rewrite(
+            Some((1, "nihao", 5, Some(7))),
+            1,
+            "nihao",
+            5,
+            Some(7),
+            false,
         ));
         assert!(!should_skip_preedit_rewrite(
             Some((1, "nihao", 5, Some(7))),
             1,
             "nihaom",
             6,
-            Some(7)
+            Some(7),
+            true,
         ));
-    }
 
-    // ── Step 1 recording-window trace tests (before vs after) ─────────────────
-
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    struct RecordedUpload {
-        win_x: i32,
-        win_y: i32,
-        surf_w: u32,
-        surf_h: u32,
-        content_ox: u32,
-        content_oy: u32,
-        content_w: u32,
-        content_h: u32,
-        passed_pos: bool,
-        passed_size: bool,
-    }
-
-    #[derive(Default, Debug)]
-    struct RecordingWindow {
-        visible: bool,
-        surface: Option<SurfaceState>,
-        topmost_ceiling: Option<usize>,
-        uploads: Vec<RecordedUpload>,
-        moves: usize,
-        resizes: usize,
-        shows: usize,
-        hides: usize,
-        set_window_pos_calls: usize,
-        surface_allocs: usize,
-        surface_frees: usize,
-        hide_then_show_within_step: usize,
-        step_hid: bool,
-    }
-
-    impl RecordingWindow {
-        fn begin_step(&mut self) {
-            self.step_hid = false;
-        }
-
-        fn upload_legacy(
-            &mut self,
-            pos: ScreenPoint,
-            w: u32,
-            h: u32,
-            always_raise: bool,
-        ) {
-            let prev = self.surface;
-            let resized = prev.is_none_or(|p| p.width != w || p.height != h);
-            let moved = prev.is_none_or(|p| p.position != pos);
-            if resized {
-                self.surface_allocs += 1;
-                if prev.is_some() {
-                    self.resizes += 1;
-                }
-            }
-            if moved && prev.is_some() {
-                self.moves += 1;
-            }
-            self.uploads.push(RecordedUpload {
-                win_x: pos.x,
-                win_y: pos.y,
-                surf_w: w,
-                surf_h: h,
-                content_ox: 0,
-                content_oy: 0,
-                content_w: w,
-                content_h: h,
-                passed_pos: true,
-                passed_size: true,
-            });
-            self.surface = Some(SurfaceState {
-                position: pos,
-                width: w,
-                height: h,
-                placed_above: false,
-            });
-            let was_visible = self.visible;
-            if always_raise || !was_visible {
-                self.set_window_pos_calls += 1;
-            }
-            if !was_visible {
-                if self.step_hid {
-                    self.hide_then_show_within_step += 1;
-                }
-                self.shows += 1;
-                self.visible = true;
-            }
-        }
-
-        fn upload_repaired(
-            &mut self,
-            work: ScreenRect,
-            placed: PopupPlacement,
-            content_w: u32,
-            content_h: u32,
-            scale: f32,
-            first_visible_above: Option<usize>,
-        ) {
-            let prev = self.visible.then_some(self.surface).flatten();
-            let frame = plan_surface_frame(
-                prev,
-                work,
-                placed.position,
-                content_w,
-                content_h,
-                scale,
-                placed.placed_above,
-                true,
-            );
-            let need_alloc = self.surface.is_none_or(|s| {
-                s.width != frame.surface_width || s.height != frame.surface_height
-            });
-            if need_alloc {
-                self.surface_allocs += 1;
-            }
-            if prev.is_some() && frame.resized {
-                self.resizes += 1;
-            }
-            if prev.is_some() && frame.moved {
-                self.moves += 1;
-            }
-            let passed_pos = prev.is_none() || frame.moved;
-            let passed_size = prev.is_none() || frame.resized;
-            self.uploads.push(RecordedUpload {
-                win_x: frame.window_pos.x,
-                win_y: frame.window_pos.y,
-                surf_w: frame.surface_width,
-                surf_h: frame.surface_height,
-                content_ox: frame.content_offset.0,
-                content_oy: frame.content_offset.1,
-                content_w,
-                content_h,
-                passed_pos,
-                passed_size,
-            });
-            self.surface = Some(frame.state());
-            let was_visible = self.visible;
-            let decision = decide_raise_topmost(
-                was_visible,
-                false,
-                true,
-                first_visible_above,
-                self.topmost_ceiling,
-            );
-            if decision.call_set_window_pos {
-                self.set_window_pos_calls += 1;
-                // After raising, unobstructed windows sit at top (None).
-                self.topmost_ceiling = None;
-            } else {
-                self.topmost_ceiling = decision.next_ceiling;
-            }
-            if !was_visible {
-                if self.step_hid {
-                    self.hide_then_show_within_step += 1;
-                }
-                self.shows += 1;
-                self.visible = true;
-            }
-        }
-
-        fn hide(&mut self, free_surface: bool) {
-            if self.visible {
-                self.visible = false;
-                self.hides += 1;
-                self.step_hid = true;
-            }
-            if free_surface && self.surface.is_some() {
-                self.surface = None;
-                self.surface_frees += 1;
-            }
-            self.topmost_ceiling = None;
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    struct TraceKey {
-        label: &'static str,
-        preedit: &'static str,
-        content_w: u32,
-        content_h: u32,
-        committed: bool,
-        has_content: bool,
-        new_caret_x: i32,
-        caret_top: i32,
-        caret_y: i32,
-        prefer_above: bool,
-        ai_loading_only: bool,
-        ai_card: bool,
-        async_layout: bool,
-        dt_ms: u64,
-    }
-
-    struct TraceSummary {
-        uploads: usize,
-        moves: usize,
-        resizes: usize,
-        shows: usize,
-        hides: usize,
-        topmost_calls: usize,
-        surface_allocs: usize,
-        surface_frees: usize,
-        hide_then_show: usize,
-        max_uploads_per_key: usize,
-    }
-
-    fn run_trace(keys: &[TraceKey], repaired: bool, embedded: bool) -> TraceSummary {
-        let w = work();
-        let mut win = RecordingWindow::default();
-        let mut loading_gate = ComposingLoadingGate::default();
-        let mut last_caret: Option<(i32, i32, i32)> = None;
-        let mut last_shown_caret: Option<(i32, i32, i32)> = None;
-        let mut last_written_preedit: Option<(&str, usize)> = None;
-        let mut now_ms = 0u64;
-        let mut max_uploads_per_key = 0usize;
-
-        for k in keys {
-            now_ms += k.dt_ms;
-            win.begin_step();
-            let uploads_before = win.uploads.len();
-
-            if !k.has_content {
-                win.hide(repaired);
-                last_caret = None;
-                last_shown_caret = None;
-                last_written_preedit = None;
-                loading_gate.reset();
-                continue;
-            }
-
-            let shows_native = !k.preedit.is_empty();
-            let preedit_changed = last_written_preedit != Some((k.preedit, k.preedit.len()));
-            let doc_edited = if !embedded {
-                k.committed
-            } else if repaired {
-                k.committed
-                    || !should_skip_preedit_rewrite(
-                        last_written_preedit.map(|(p, c)| (1, p, c, Some(1))),
-                        1,
-                        k.preedit,
-                        k.preedit.len(),
-                        Some(1),
-                    )
-            } else {
-                // Legacy always called SetText on every key/paging/poll.
-                true
-            };
-            if embedded && doc_edited {
-                last_written_preedit = Some((k.preedit, k.preedit.len()));
-            }
-            if preedit_changed || k.committed {
-                loading_gate.reset();
-            }
-
-            let effective_loading_only = if repaired {
-                loading_gate.resolve(shows_native, k.ai_loading_only, k.ai_card, now_ms)
-            } else {
-                k.ai_loading_only
-            };
-            let (content_w, content_h) = if k.ai_loading_only && !effective_loading_only && shows_native {
-                // Loading pill suppressed during active typing: native bar height stays stable.
-                (k.content_w, k.content_h.saturating_sub(40).max(108))
-            } else {
-                (k.content_w, k.content_h)
-            };
-
-            if k.committed {
-                last_caret = None;
-            }
-
-            let probe_available_sync = !(k.async_layout && doc_edited);
-
-            if !repaired {
-                // Legacy: immediate upload at stale cache (or viewport corner after commit!),
-                // then 16ms later OnLayoutChange/caret-retry uploads a SECOND time at new caret.
-                let first_caret = if probe_available_sync {
-                    (k.new_caret_x, k.caret_top, k.caret_y)
-                } else if let Some(cached) = last_caret {
-                    cached
-                } else {
-                    // Commit cleared last_caret -> fell back to viewport corner!
-                    (108, 308, 308)
-                };
-                let first_pos = popup_position(
-                    w,
-                    first_caret.0,
-                    first_caret.1,
-                    first_caret.2,
-                    content_w,
-                    content_h,
-                    4,
-                    24,
-                    0,
-                    k.prefer_above,
-                );
-                win.upload_legacy(first_pos, content_w, content_h, true);
-                last_shown_caret = Some(first_caret);
-                if probe_available_sync {
-                    last_caret = Some(first_caret);
-                }
-
-                // 16ms later: OnLayoutChange fires if document was edited.
-                if doc_edited {
-                    let final_caret = (k.new_caret_x, k.caret_top, k.caret_y);
-                    last_caret = Some(final_caret);
-                    if last_shown_caret != Some(final_caret) {
-                        let final_pos = popup_position(
-                            w,
-                            final_caret.0,
-                            final_caret.1,
-                            final_caret.2,
-                            content_w,
-                            content_h,
-                            4,
-                            24,
-                            0,
-                            k.prefer_above,
-                        );
-                        win.upload_legacy(final_pos, content_w, content_h, true);
-                        last_shown_caret = Some(final_caret);
-                    }
-                }
-            } else {
-                // Repaired: if doc_edited and probe is not ready yet, defer up to 20ms;
-                // OnLayoutChange arrives at +4ms with the real caret and uploads ONCE.
-                let deferred = should_defer_for_layout(
-                    false,
-                    false,
-                    true,
-                    false,
-                    false,
-                    doc_edited,
-                    probe_available_sync,
-                    false,
-                    0,
-                );
-                let final_caret = if deferred || probe_available_sync {
-                    // Either sync probe succeeded or OnLayoutChange delivered fresh Probe within 20ms.
-                    (k.new_caret_x, k.caret_top, k.caret_y)
-                } else if let Some(shown) = last_shown_caret {
-                    shown
-                } else {
-                    (k.new_caret_x, k.caret_top, k.caret_y)
-                };
-                last_caret = Some(final_caret);
-                last_shown_caret = Some(final_caret);
-                let placed = popup_placement(
-                    w,
-                    final_caret.0,
-                    final_caret.1,
-                    final_caret.2,
-                    content_w,
-                    content_h,
-                    4,
-                    24,
-                    0,
-                    k.prefer_above,
-                );
-                win.upload_repaired(w, placed, content_w, content_h, 1.0, None);
-            }
-
-            let step_uploads = win.uploads.len() - uploads_before;
-            max_uploads_per_key = max_uploads_per_key.max(step_uploads);
-            let _ = k.label;
-        }
-
-        TraceSummary {
-            uploads: win.uploads.len(),
-            moves: win.moves,
-            resizes: win.resizes,
-            shows: win.shows,
-            hides: win.hides,
-            topmost_calls: win.set_window_pos_calls,
-            surface_allocs: win.surface_allocs,
-            surface_frees: win.surface_frees,
-            hide_then_show: win.hide_then_show_within_step,
-            max_uploads_per_key,
-        }
-    }
-
-    #[test]
-    fn recording_window_trace_proves_step1_scenarios_before_and_after() {
-        let k = |label, preedit, cw, ch, committed, has_content, x, top, y, above, load, card, async_l, dt| TraceKey {
-            label,
-            preedit,
-            content_w: cw,
-            content_h: ch,
-            committed,
-            has_content,
-            new_caret_x: x,
-            caret_top: top,
-            caret_y: y,
-            prefer_above: above,
-            ai_loading_only: load,
-            ai_card: card,
-            async_layout: async_l,
-            dt_ms: dt,
-        };
-
-        let typing_6 = vec![
-            k("k1", "n", 310, 108, false, true, 300, 280, 300, false, false, false, true, 80),
-            k("k2", "ni", 390, 108, false, true, 312, 280, 300, false, false, false, true, 80),
-            k("k3", "nih", 470, 108, false, true, 324, 280, 300, false, false, false, true, 80),
-            k("k4", "niha", 440, 108, false, true, 336, 280, 300, false, false, false, true, 80),
-            k("k5", "nihao", 520, 108, false, true, 348, 280, 300, false, false, false, true, 80),
-            k("k6", "nihaom", 590, 108, false, true, 360, 280, 300, false, false, false, true, 80),
-        ];
-        let commit_next = vec![
-            k("k4", "niha", 460, 108, false, true, 336, 280, 300, false, false, false, true, 80),
-            k("dingzi", "m", 320, 108, true, true, 380, 280, 300, false, false, false, true, 80),
-        ];
-        let punctuation = vec![
-            k("k2", "ni", 390, 108, false, true, 312, 280, 300, false, false, false, true, 80),
-            k("punct", "", 0, 0, true, false, 340, 280, 300, false, false, false, true, 80),
-        ];
-        let backspace = vec![
-            k("k1", "n", 310, 108, false, true, 300, 280, 300, false, false, false, true, 80),
-            k("k2", "ni", 390, 108, false, true, 312, 280, 300, false, false, false, true, 80),
-            k("k3", "nih", 470, 108, false, true, 324, 280, 300, false, false, false, true, 80),
-            k("bs1", "ni", 390, 108, false, true, 312, 280, 300, false, false, false, true, 80),
-            k("bs2", "n", 310, 108, false, true, 300, 280, 300, false, false, false, true, 80),
-            k("bs3", "", 0, 0, false, false, 288, 280, 300, false, false, false, true, 80),
-        ];
-        let paging = vec![
-            k("k4", "niha", 460, 108, false, true, 336, 280, 300, false, false, false, true, 80),
-            k("pg2", "niha", 510, 108, false, true, 336, 280, 300, false, false, false, true, 80),
-            k("pg3", "niha", 380, 108, false, true, 336, 280, 300, false, false, false, true, 80),
-        ];
-        let with_ai_below = vec![
-            k("k2", "ni", 390, 108, false, true, 312, 280, 300, false, false, false, true, 80),
-            k("k2_load_fast", "ni", 390, 148, false, true, 312, 280, 300, false, true, false, true, 50),
-            k("k3", "nih", 470, 108, false, true, 324, 280, 300, false, false, false, true, 60),
-            k("k3_load_pause", "nih", 470, 148, false, true, 324, 280, 300, false, true, false, true, 200),
-            k("k3_card", "nih", 540, 160, false, true, 324, 280, 300, false, false, true, true, 120),
-        ];
-        let with_ai_above = vec![
-            k("k2", "ni", 390, 108, false, true, 312, 980, 1000, false, false, false, true, 80),
-            k("k2_card", "ni", 540, 160, false, true, 312, 980, 1000, false, false, true, true, 200),
-            k("k3", "nih", 470, 108, false, true, 324, 980, 1000, false, false, false, true, 80),
-            k("corr", "", 340, 104, false, true, 324, 980, 1000, true, false, true, false, 200),
-        ];
-
-        for (name, seq) in [
-            ("typing_1_to_6_embedded", &typing_6),
-            ("commit_next_key_dingzi", &commit_next),
-            ("punctuation_commit", &punctuation),
-            ("backspace_to_empty", &backspace),
-            ("paging", &paging),
-            ("with_ai_below", &with_ai_below),
-            ("with_ai_above", &with_ai_above),
-        ] {
-            let before = run_trace(seq, false, true);
-            let after = run_trace(seq, true, true);
-            println!(
-                "TRACE {name}: BEFORE(uploads={} max/key={} moves={} resizes={} shows={} hides={} topmost={} allocs={}) -> AFTER(uploads={} max/key={} moves={} resizes={} shows={} hides={} topmost={} allocs={} frees={})",
-                before.uploads,
-                before.max_uploads_per_key,
-                before.moves,
-                before.resizes,
-                before.shows,
-                before.hides,
-                before.topmost_calls,
-                before.surface_allocs,
-                after.uploads,
-                after.max_uploads_per_key,
-                after.moves,
-                after.resizes,
-                after.shows,
-                after.hides,
-                after.topmost_calls,
-                after.surface_allocs,
-                after.surface_frees,
-            );
-
-            assert!(
-                after.max_uploads_per_key <= 1,
-                "{name}: expected <= 1 upload per key, got {}",
-                after.max_uploads_per_key
-            );
-            assert_eq!(after.resizes, 0, "{name}: expected 0 resizes while visible");
-            assert_eq!(after.hide_then_show, 0, "{name}: no hide->show within key");
-            assert_eq!(
-                after.topmost_calls, after.shows,
-                "{name}: SetWindowPos only when showing"
-            );
-            assert_eq!(
-                after.surface_frees, after.hides,
-                "{name}: surface freed on every hide"
-            );
-        }
-
-        // Verify legacy had the exact faults we diagnosed:
-        let old_typing = run_trace(&typing_6, false, true);
-        assert_eq!(old_typing.uploads, 12); // 2 uploads per key!
-        assert_eq!(old_typing.resizes, 5); // resized on every key after key 1!
-        assert_eq!(old_typing.topmost_calls, 12); // SetWindowPos twice per key!
-
-        let old_dingzi = run_trace(&commit_next, false, true);
-        assert_eq!(old_dingzi.uploads, 4); // jumped to corner then back!
-        assert_eq!(old_dingzi.max_uploads_per_key, 2);
-
-        let old_above = run_trace(&with_ai_above, false, true);
-        assert!(old_above.moves >= 4 && old_above.resizes >= 3);
-        let new_above = run_trace(&with_ai_above, true, true);
-        assert_eq!(new_above.moves, 0);
-        assert_eq!(new_above.resizes, 0);
+        // Dirty rect covers both cleared old content and newly blitted content.
+        assert_eq!(dirty_rect_for_blit(None, (12, 24, 300, 100)), (12, 24, 312, 124));
+        assert_eq!(
+            dirty_rect_for_blit(Some((12, 24, 300, 100)), (24, 16, 400, 108)),
+            (12, 16, 424, 124)
+        );
     }
 }
