@@ -43,8 +43,8 @@ memmap2 = "0.9"
 # IBus D-Bus protocol for Chromium/CEF apps (e.g. WeChatAppEx)
 zbus = { version = "4", features = ["tokio"] }
 
-# System tray icon for the daemon
-ksni = "0.2"
+# System tray icon for the daemon (zbus/tokio, event-driven without 50 ms polling)
+ksni = { version = "0.3.9", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
 freetype-rs = { version = "0.38", features = ["bundled"] }
