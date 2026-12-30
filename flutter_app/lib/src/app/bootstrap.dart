@@ -114,6 +114,7 @@ Future<BridgeConfig> bridgeConfig(
       cacheDir: paths['cacheDir'] as String,
       resourceDir: paths['dataDir'] as String,
       userRootOverride: paths['keytaoRoot'] as String,
+      inputHabitsDirOverride: paths['inputHabitsDir'] as String?,
       appVersion: appVersion,
       platform: platform,
     );

@@ -1517,6 +1517,23 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeSetInpu
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeSyncInputHabits(
+    _env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+) {
+    android_jni_guard("nativeSyncInputHabits", (), || {
+        let runtime = ANDROID_IME_RUNTIME
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(runtime) = runtime {
+            runtime.sync_input_habits();
+        }
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeMarkPredictionInUse(
     _env: JNIEnv<'_>,
     _receiver: JObject<'_>,

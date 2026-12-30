@@ -283,6 +283,28 @@ void main() {
       expect(ios.cacheDir, '/ios/cache');
       expect(ios.userRootOverride, '/ios/group/keytao');
       expect(iosCalls, ['getPaths']);
+
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('keytao/android'),
+        (call) async {
+          androidCalls.add(call.method);
+          return switch (call.method) {
+            'paths' => {
+              'dataDir': '/android/data',
+              'cacheDir': '/android/cache',
+              'keytaoRoot': '/sdcard/keytao',
+              'inputHabitsDir': '/android/no_backup',
+            },
+            _ => throw StateError('Unexpected Android method: ${call.method}'),
+          };
+        },
+      );
+      final android = await bridgeConfig(BridgePlatform.android);
+      expect(android.dataDir, '/android/data');
+      expect(android.cacheDir, '/android/cache');
+      expect(android.userRootOverride, '/sdcard/keytao');
+      expect(android.inputHabitsDirOverride, '/android/no_backup');
+      expect(androidCalls, ['paths']);
     },
   );
 

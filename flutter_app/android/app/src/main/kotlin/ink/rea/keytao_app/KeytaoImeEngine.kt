@@ -124,6 +124,7 @@ class KeytaoImeEngine(context: Context) {
         if (warmupComplete) return
         userDir ?: return
         KeytaoNativeBridge.configureLibjd(appContext.dataDir.absolutePath)
+        KeytaoNativeBridge.setInputHabitsDir(appContext.noBackupFilesDir.absolutePath)
         val started = System.nanoTime()
         val bundledDataOk = runCatching { ensureBundledSharedData(appContext) }.isSuccess
         warmupComplete = bundledDataOk
@@ -282,6 +283,26 @@ class KeytaoImeEngine(context: Context) {
     @Synchronized
     fun discardPredictionAfterDelete() {
         if (nativeReady && session != 0L) KeytaoNativeBridge.nativeDiscardPredictionAfterDelete(session)
+    }
+
+    fun syncInputHabits() {
+        if (!nativeReady) return
+        KeytaoNativeBridge.syncInputHabits()
+    }
+
+    @Synchronized
+    fun markPredictionInUse() {
+        if (nativeReady && session != 0L) KeytaoNativeBridge.markPredictionInUse(session)
+    }
+
+    @Synchronized
+    fun forgetHabitSuggestion(text: String): KeytaoImeState? {
+        if (!nativeReady || session == 0L || text.isEmpty()) return null
+        val state = KeytaoNativeBridge.forgetHabitSuggestion(session, text)
+            ?.let { stableSchemaState(it) }
+            ?: return null
+        lastState = state.withoutTransientCommit()
+        return state
     }
 
     @Synchronized
@@ -640,6 +661,7 @@ class KeytaoImeEngine(context: Context) {
                 session = 0L
             }
             val requestedSignature = reloadStampSignature()
+            KeytaoNativeBridge.setInputHabitsDir(appContext.noBackupFilesDir.absolutePath)
             val initialized = if (reinitialize) {
                 KeytaoNativeBridge.reinitialize(root.absolutePath)
             } else {

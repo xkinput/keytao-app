@@ -425,6 +425,11 @@ object KeytaoNativeBridge {
         runCatching { nativeSetInputHabitsDir(dir) }
     }
 
+    fun syncInputHabits() {
+        if (!loaded) return
+        runCatching { nativeSyncInputHabits() }
+    }
+
     fun markPredictionInUse(session: Long) {
         if (!loaded || session == 0L) return
         runCatching { nativeMarkPredictionInUse(session) }
@@ -581,6 +586,8 @@ object KeytaoNativeBridge {
     external fun nativeDiscardPredictionAfterDelete(session: Long)
 
     external fun nativeSetInputHabitsDir(dir: String?)
+
+    external fun nativeSyncInputHabits()
 
     external fun nativeMarkPredictionInUse(session: Long)
 
