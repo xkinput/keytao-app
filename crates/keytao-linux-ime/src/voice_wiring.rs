@@ -6,12 +6,164 @@
 //! shipped backend wiring is tested directly on macOS and Linux with fake voice
 //! controllers and fake commit sinks (amendment rule 11).
 
-use std::time::{Duration, Instant};
+use std::{
+    fs,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
 
 use crate::{
     ai_key_tracker::{LinuxPhysicalKey, SwallowedAiKeys},
     voice::{DaemonVoice, FieldId, ToggleOutcome, VoiceBarFrame, VoiceCommitAction, VoiceTick},
 };
+
+/// How long a tray-menu voice click waits for a field to have or regain focus
+/// before ending silently.
+pub const VOICE_MENU_REQUEST_TTL: Duration = Duration::from_secs(3);
+
+/// Subdirectory under `XDG_RUNTIME_DIR` holding the single-claim voice-menu
+/// request token shared between the tray daemon and KWin's virtual-keyboard
+/// process.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const VOICE_MENU_REQUEST_DIR: &str = "keytao-voice";
+
+/// File atomically renamed into `VOICE_MENU_REQUEST_DIR` on tray click and
+/// atomically renamed out by the single backend that claims it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const VOICE_MENU_REQUEST_FILE: &str = "request";
+
+static VOICE_REQUEST_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic millisecond clock shared across processes on the same host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn monotonic_millis() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+        (ts.tv_sec as u64)
+            .saturating_mul(1_000)
+            .saturating_add((ts.tv_nsec as u64) / 1_000_000)
+    } else {
+        0
+    }
+}
+
+/// Ensure `<base_dir>/keytao-voice` is a real `0700` directory owned by the
+/// current user (never following a symlink).
+pub fn ensure_private_voice_dir(base_dir: &Path) -> io::Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    let dir = base_dir.join(VOICE_MENU_REQUEST_DIR);
+    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    let meta = fs::symlink_metadata(&dir)?;
+    if !meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "voice request path is not a real directory",
+        ));
+    }
+    let uid = unsafe { libc::geteuid() };
+    if meta.uid() != uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "voice request directory is not owned by the current user",
+        ));
+    }
+    if meta.mode() & 0o777 != 0o700 {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
+}
+
+/// Publish a tray-menu voice toggle request valid for [`VOICE_MENU_REQUEST_TTL`].
+///
+/// The temporary file is created in `base_dir` with mode `0600` (`O_NOFOLLOW`)
+/// and atomically renamed INTO `<base_dir>/keytao-voice/request` so an
+/// `IN_MOVED_TO` inotify watch on `keytao-voice` wakes exactly once.
+pub fn publish_voice_menu_request_in(base_dir: &Path, now_ms: u64) -> io::Result<u64> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = ensure_private_voice_dir(base_dir)?;
+    let deadline_ms = now_ms.saturating_add(VOICE_MENU_REQUEST_TTL.as_millis() as u64);
+    let seq = VOICE_REQUEST_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = base_dir.join(format!(
+        ".keytao-voice-req.{}.{seq}.tmp",
+        std::process::id()
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp_path)?;
+    if let Err(err) = writeln!(file, "{deadline_ms}") {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(file);
+    let target = dir.join(VOICE_MENU_REQUEST_FILE);
+    if let Err(err) = fs::rename(&tmp_path, &target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(deadline_ms)
+}
+
+/// Atomically claim the pending voice-menu request in `base_dir` if one exists
+/// and has not expired at `now_ms`.
+///
+/// Renaming the request file OUT of `keytao-voice/` guarantees at most one
+/// backend across all threads and processes claims a click, while emitting
+/// `IN_MOVED_FROM` rather than `IN_MOVED_TO` so sibling watchers stay asleep.
+pub fn claim_voice_menu_request_in(base_dir: &Path, now_ms: u64) -> bool {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let dir = base_dir.join(VOICE_MENU_REQUEST_DIR);
+    let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
+        return false;
+    };
+    let uid = unsafe { libc::geteuid() };
+    if !dir_meta.file_type().is_dir() || dir_meta.uid() != uid {
+        return false;
+    }
+
+    let req_path = dir.join(VOICE_MENU_REQUEST_FILE);
+    let seq = VOICE_REQUEST_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let claim_path = base_dir.join(format!(
+        ".keytao-voice-claim.{}.{seq}",
+        std::process::id()
+    ));
+    if fs::rename(&req_path, &claim_path).is_err() {
+        return false;
+    }
+
+    let deadline_ms = (|| -> Option<u64> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&claim_path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.file_type().is_file() || meta.uid() != uid {
+            return None;
+        }
+        let mut content = String::new();
+        file.take(64).read_to_string(&mut content).ok()?;
+        content.trim().parse::<u64>().ok()
+    })();
+    let _ = fs::remove_file(&claim_path);
+    deadline_ms.is_some_and(|deadline| now_ms <= deadline)
+}
 
 /// Existing wlroots deactivate debounce window (180 ms).
 pub const WLROOTS_DEACTIVATE_DEBOUNCE: Duration = Duration::from_millis(180);
@@ -474,9 +626,9 @@ impl WlrootsVoiceState {
         }
     }
 
-    pub fn handle_toggle<H: WlrootsVoiceHost>(
+    fn handle_toggle_inner<H: WlrootsVoiceHost>(
         &mut self,
-        physical_key: LinuxPhysicalKey,
+        physical_key: Option<LinuxPhysicalKey>,
         commit_open_composition: bool,
         voice: &dyn VoiceController,
         host: &mut H,
@@ -488,8 +640,10 @@ impl WlrootsVoiceState {
         );
         match outcome {
             ToggleOutcome::Handled(tick) => {
-                // Finding 9: record swallowed key ONLY when voice took the press.
-                host.record_swallowed(physical_key);
+                // Finding 9: record swallowed key ONLY when voice took a physical press.
+                if let Some(key) = physical_key {
+                    host.record_swallowed(key);
+                }
                 if commit_open_composition && self.can_commit(host.has_input_method()) {
                     let _ = host.commit_toggle_composition(self.serial);
                 }
@@ -498,6 +652,27 @@ impl WlrootsVoiceState {
             }
             ToggleOutcome::HelperMissing | ToggleOutcome::Ignored => false,
         }
+    }
+
+    pub fn handle_toggle<H: WlrootsVoiceHost>(
+        &mut self,
+        physical_key: LinuxPhysicalKey,
+        commit_open_composition: bool,
+        voice: &dyn VoiceController,
+        host: &mut H,
+    ) -> bool {
+        self.handle_toggle_inner(Some(physical_key), commit_open_composition, voice, host)
+    }
+
+    /// Trigger voice toggle from the tray menu (no physical key to swallow).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn handle_menu_toggle<H: WlrootsVoiceHost>(
+        &mut self,
+        commit_open_composition: bool,
+        voice: &dyn VoiceController,
+        host: &mut H,
+    ) -> bool {
+        self.handle_toggle_inner(None, commit_open_composition, voice, host)
     }
 }
 
@@ -629,9 +804,9 @@ impl KdeVoiceState {
         }
     }
 
-    pub fn handle_toggle<H: KdeVoiceHost>(
+    fn handle_toggle_inner<H: KdeVoiceHost>(
         &mut self,
-        physical_key: LinuxPhysicalKey,
+        physical_key: Option<LinuxPhysicalKey>,
         commit_open_composition: bool,
         voice: &dyn VoiceController,
         host: &mut H,
@@ -642,7 +817,9 @@ impl KdeVoiceState {
             host.engine_enabled(),
         ) {
             ToggleOutcome::Handled(tick) => {
-                host.record_swallowed(physical_key);
+                if let Some(key) = physical_key {
+                    host.record_swallowed(key);
+                }
                 if commit_open_composition {
                     host.commit_toggle_composition();
                 }
@@ -651,6 +828,27 @@ impl KdeVoiceState {
             }
             ToggleOutcome::HelperMissing | ToggleOutcome::Ignored => false,
         }
+    }
+
+    pub fn handle_toggle<H: KdeVoiceHost>(
+        &mut self,
+        physical_key: LinuxPhysicalKey,
+        commit_open_composition: bool,
+        voice: &dyn VoiceController,
+        host: &mut H,
+    ) -> bool {
+        self.handle_toggle_inner(Some(physical_key), commit_open_composition, voice, host)
+    }
+
+    /// Trigger voice toggle from the tray menu (no physical key to swallow).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn handle_menu_toggle<H: KdeVoiceHost>(
+        &mut self,
+        commit_open_composition: bool,
+        voice: &dyn VoiceController,
+        host: &mut H,
+    ) -> bool {
+        self.handle_toggle_inner(None, commit_open_composition, voice, host)
     }
 }
 
@@ -884,9 +1082,21 @@ impl X11VoiceState {
         engine_enabled: bool,
         voice: &dyn VoiceController,
     ) -> Option<VoiceTick> {
+        let tick = self.handle_menu_toggle(field, engine_enabled, voice)?;
+        swallowed_ai_keys.record_swallowed(physical_key);
+        Some(tick)
+    }
+
+    /// Trigger voice toggle from the tray menu (no physical key to swallow).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn handle_menu_toggle(
+        &mut self,
+        field: FieldId,
+        engine_enabled: bool,
+        voice: &dyn VoiceController,
+    ) -> Option<VoiceTick> {
         match voice.on_voice_toggle(field, true, engine_enabled) {
             ToggleOutcome::Handled(tick) => {
-                swallowed_ai_keys.record_swallowed(physical_key);
                 self.owner_field = Some(field);
                 Some(tick)
             }
@@ -1069,11 +1279,27 @@ pub fn handle_ibus_voice_toggle(
     engine_enabled: bool,
     voice: &dyn VoiceController,
 ) -> Option<VoiceTick> {
+    let tick = handle_ibus_voice_toggle_without_key(
+        field,
+        policy_composing,
+        engine_enabled,
+        voice,
+    )?;
+    swallowed_ai_keys.record_swallowed(physical_key);
+    Some(tick)
+}
+
+/// Toggle voice for IBus shim / GNOME IBus from the tray menu (no physical key
+/// to swallow).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn handle_ibus_voice_toggle_without_key(
+    field: FieldId,
+    policy_composing: bool,
+    engine_enabled: bool,
+    voice: &dyn VoiceController,
+) -> Option<VoiceTick> {
     match voice.on_voice_toggle(field, policy_composing, engine_enabled) {
-        ToggleOutcome::Handled(tick) => {
-            swallowed_ai_keys.record_swallowed(physical_key);
-            Some(tick)
-        }
+        ToggleOutcome::Handled(tick) => Some(tick),
         ToggleOutcome::HelperMissing | ToggleOutcome::Ignored => None,
     }
 }
@@ -1269,6 +1495,7 @@ mod tests {
         composition_open: bool,
         commits: Vec<(String, u32)>,
         bar_syncs: Vec<(bool, bool)>,
+        swallowed: Vec<LinuxPhysicalKey>,
     }
 
     impl Default for FakeWlrootsHost {
@@ -1280,6 +1507,7 @@ mod tests {
                 composition_open: false,
                 commits: Vec::new(),
                 bar_syncs: Vec::new(),
+                swallowed: Vec::new(),
             }
         }
     }
@@ -1314,7 +1542,9 @@ mod tests {
         fn sync_voice_bar(&mut self, has_bar: bool, had_bar: bool) {
             self.bar_syncs.push((has_bar, had_bar));
         }
-        fn record_swallowed(&mut self, _key: LinuxPhysicalKey) {}
+        fn record_swallowed(&mut self, key: LinuxPhysicalKey) {
+            self.swallowed.push(key);
+        }
     }
 
     #[test]
@@ -1579,6 +1809,7 @@ mod tests {
         kimpanel_only: bool,
         commits: Vec<String>,
         aux_history: Vec<Option<String>>,
+        swallowed: Vec<LinuxPhysicalKey>,
     }
 
     impl Default for FakeKdeHost {
@@ -1592,6 +1823,7 @@ mod tests {
                 kimpanel_only: false,
                 commits: Vec::new(),
                 aux_history: Vec::new(),
+                swallowed: Vec::new(),
             }
         }
     }
@@ -1631,7 +1863,9 @@ mod tests {
             self.aux_history.push(text);
         }
         fn sync_voice_bar(&mut self, _: bool, _: bool) {}
-        fn record_swallowed(&mut self, _key: LinuxPhysicalKey) {}
+        fn record_swallowed(&mut self, key: LinuxPhysicalKey) {
+            self.swallowed.push(key);
+        }
     }
 
     #[test]
@@ -2109,5 +2343,163 @@ mod tests {
         assert_eq!(slot.take(), Some("T3"));
         assert!(!slot.is_current(t3));
         assert!(slot.needs_spawn(3, |_| false));
+    }
+
+    #[test]
+    fn menu_toggle_never_swallows_keys_commits_open_composition_and_honors_gates() {
+        let voice = FakeVoice::available();
+
+        // 1) wlroots menu toggle: commits open composition and records NO swallowed key.
+        let mut wl = WlrootsVoiceState::new();
+        let mut wl_host = FakeWlrootsHost {
+            composition_open: true,
+            ..FakeWlrootsHost::default()
+        };
+        let t0 = Instant::now();
+        wl.on_activate();
+        wl.on_done(t0, &voice);
+        let serial = wl.serial;
+        voice.set_toggle(ToggleOutcome::Handled(VoiceTick {
+            dictation: 1,
+            bar: Some(sample_listening_frame()),
+            auxiliary_text: None,
+            commit: None,
+            next_poll: Some(Duration::from_millis(80)),
+        }));
+        assert!(wl.handle_menu_toggle(true, &voice, &mut wl_host));
+        assert!(
+            wl_host.swallowed.is_empty(),
+            "menu click has no physical key and must not swallow any key"
+        );
+        assert_eq!(wl_host.commits, vec![("TOGGLE_COMP".into(), serial)]);
+        assert!(wl.voice_bar.is_some());
+
+        // Password field rejects menu toggle without committing composition.
+        wl_host.commits.clear();
+        wl_host.policy_composing = false;
+        wl_host.composition_open = true;
+        assert!(!wl.handle_menu_toggle(true, &voice, &mut wl_host));
+        assert!(wl_host.commits.is_empty());
+        assert!(wl_host.swallowed.is_empty());
+
+        // 2) KDE menu toggle: commits open composition and records NO swallowed key.
+        let mut kde = KdeVoiceState::new();
+        let mut kde_host = FakeKdeHost {
+            composition_open: true,
+            ..FakeKdeHost::default()
+        };
+        voice.set_toggle(ToggleOutcome::Handled(VoiceTick {
+            dictation: 2,
+            bar: Some(sample_listening_frame()),
+            auxiliary_text: None,
+            commit: None,
+            next_poll: Some(Duration::from_millis(80)),
+        }));
+        assert!(kde.handle_menu_toggle(true, &voice, &mut kde_host));
+        assert!(kde_host.swallowed.is_empty());
+        assert_eq!(kde_host.commits, vec!["TOGGLE_COMP"]);
+
+        // Disabled engine ignores KDE menu toggle without committing.
+        kde_host.commits.clear();
+        kde_host.engine_enabled = false;
+        kde_host.composition_open = true;
+        assert!(!kde.handle_menu_toggle(true, &voice, &mut kde_host));
+        assert!(kde_host.commits.is_empty());
+
+        // 3) X11 menu toggle sets owner only when handled and never touches SwallowedAiKeys.
+        let mut x11 = X11VoiceState::default();
+        let x11_field = FieldId::X11 {
+            client_win: 10,
+            focus_win: 11,
+            im_id: 1,
+            ic_id: 1,
+            seq: 1,
+        };
+        assert!(x11.handle_menu_toggle(x11_field, false, &voice).is_none());
+        assert_eq!(x11.owner_field, None);
+        voice.set_toggle(ToggleOutcome::Handled(VoiceTick {
+            dictation: 3,
+            bar: Some(sample_listening_frame()),
+            auxiliary_text: None,
+            commit: None,
+            next_poll: Some(Duration::from_millis(80)),
+        }));
+        assert!(x11.handle_menu_toggle(x11_field, true, &voice).is_some());
+        assert_eq!(x11.owner_field, Some(x11_field));
+
+        // 4) IBus / GNOME menu toggle honors password & disabled gates without swallowing any key.
+        let ibus_field = FieldId::IbusContext(7);
+        assert!(handle_ibus_voice_toggle_without_key(ibus_field, false, true, &voice).is_none());
+        assert!(handle_ibus_voice_toggle_without_key(ibus_field, true, false, &voice).is_none());
+        voice.set_toggle(ToggleOutcome::Handled(VoiceTick::idle()));
+        assert!(handle_ibus_voice_toggle_without_key(ibus_field, true, true, &voice).is_some());
+
+        // Missing helper returns None across all menu toggles.
+        let unavailable = FakeVoice::default();
+        assert!(handle_ibus_voice_toggle_without_key(ibus_field, true, true, &unavailable).is_none());
+        assert!(x11.handle_menu_toggle(x11_field, true, &unavailable).is_none());
+    }
+
+    #[test]
+    fn voice_menu_request_file_is_single_claim_expires_after_three_seconds_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "keytao-voice-menu-req-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Publish at t = 10_000 -> deadline = 13_000, dir is 0700.
+        let deadline = publish_voice_menu_request_in(&base, 10_000).unwrap();
+        assert_eq!(deadline, 13_000);
+        let dir_meta = fs::symlink_metadata(base.join(VOICE_MENU_REQUEST_DIR)).unwrap();
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+
+        // Exactly one claimant succeeds even at the exact 3-second boundary.
+        assert!(claim_voice_menu_request_in(&base, 13_000));
+        assert!(
+            !claim_voice_menu_request_in(&base, 13_000),
+            "a second backend must never claim the same request"
+        );
+
+        // Past 3 seconds (13_001) expires silently and removes the request file.
+        publish_voice_menu_request_in(&base, 10_000).unwrap();
+        assert!(!claim_voice_menu_request_in(&base, 13_001));
+        assert!(!base
+            .join(VOICE_MENU_REQUEST_DIR)
+            .join(VOICE_MENU_REQUEST_FILE)
+            .exists());
+
+        // Concurrent claimants: across 8 threads, exactly 1 wins.
+        publish_voice_menu_request_in(&base, 20_000).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let b = Arc::clone(&barrier);
+            let dir = base.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                claim_voice_menu_request_in(&dir, 20_500)
+            }));
+        }
+        let winners = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|&won| won)
+            .count();
+        assert_eq!(winners, 1, "exactly one backend may claim a menu click");
+
+        // Symlink in place of keytao-voice directory is rejected.
+        let sym_base = base.join("sym-test");
+        let outside = base.join("outside");
+        fs::create_dir_all(&sym_base).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, sym_base.join(VOICE_MENU_REQUEST_DIR)).unwrap();
+        assert!(publish_voice_menu_request_in(&sym_base, 30_000).is_err());
+        assert!(!claim_voice_menu_request_in(&sym_base, 30_000));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

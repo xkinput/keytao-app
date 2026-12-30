@@ -41,6 +41,7 @@ type ActiveContext = Arc<tokio::sync::Mutex<Option<FocusedContext>>>;
 
 struct FocusedContext {
     id: u64,
+    path: OwnedObjectPath,
     deployment: Weak<ibus_shared::IbusDeploymentHint>,
 }
 
@@ -48,6 +49,7 @@ struct FocusedContext {
 
 struct InputContext {
     id: u64,
+    path: OwnedObjectPath,
     active: ActiveContext,
     closed: bool,
     session: ImeSession,
@@ -275,6 +277,48 @@ impl InputContext {
         }
     }
 
+    async fn maybe_claim_menu_voice_toggle(&self, ctxt: &SignalContext<'_>) -> bool {
+        if self.closed || !self.is_active_now().await {
+            return false;
+        }
+        if !crate::reload_bus::claim_voice_toggle_request() {
+            return false;
+        }
+        self.trigger_menu_voice_toggle(ctxt).await;
+        true
+    }
+
+    async fn trigger_menu_voice_toggle(&self, ctxt: &SignalContext<'_>) {
+        crate::engine::sync_voice_available(&self.session, voice::global().is_available());
+        let is_active = self.is_active_now().await;
+        let Some(tick) = voice_wiring::handle_ibus_voice_toggle_without_key(
+            self.field_id(),
+            self.session.input_policy().composing,
+            crate::reload_bus::engine_enabled(),
+            voice::global(),
+        ) else {
+            return;
+        };
+        if let Some(text) = self
+            .session
+            .commit_composition()
+            .as_ref()
+            .and_then(|s| s.committed.as_deref())
+            .filter(|t| !t.is_empty())
+        {
+            let kimpanel_ctxt = self.kimpanel_ctxt.as_ref().filter(|_| is_active);
+            clear_preedit(ctxt, kimpanel_ctxt).await;
+            let _ = Self::commit_text(ctxt, ibus_text_variant(text)).await;
+            self.surrounding_text.apply_commit("", text);
+            let _ = Self::require_surrounding_text(ctxt).await;
+        }
+        self.clear_ui(ctxt, is_active).await;
+        let dictation = tick.dictation;
+        if let Some(delay) = self.apply_voice_tick(tick, ctxt, None).await {
+            self.ensure_voice_ticker(dictation, delay);
+        }
+    }
+
     fn is_active(&self, active: &Option<FocusedContext>) -> bool {
         active.as_ref().is_some_and(|context| context.id == self.id)
     }
@@ -289,6 +333,7 @@ impl InputContext {
             let prev = active.take();
             *active = Some(FocusedContext {
                 id: self.id,
+                path: self.path.clone(),
                 deployment: Arc::downgrade(&self.deployment),
             });
             prev
@@ -596,6 +641,7 @@ impl InputContext {
         self.deployment.reset().await;
         let _ = Self::require_surrounding_text(&ctxt).await;
         self.publish_current_mode().await;
+        let _ = self.maybe_claim_menu_voice_toggle(&ctxt).await;
     }
 
     async fn focus_out(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
@@ -1037,6 +1083,7 @@ impl IBusBus {
         );
         let ctx = InputContext {
             id: n,
+            path: path.clone(),
             active: self.active.clone(),
             closed: false,
             session,
@@ -1308,6 +1355,7 @@ pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
         }
     };
     let contexts = ContextOwners::default();
+    let active = ActiveContext::default();
     let changes = match context_owner_changes(&conn).await {
         Ok(changes) => changes,
         Err(e) => {
@@ -1325,7 +1373,7 @@ pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
                 engine,
                 ctx_counter,
                 contexts: contexts.clone(),
-                active: ActiveContext::default(),
+                active: active.clone(),
                 kimpanel_ctxt: kimpanel_ctxt.clone(),
                 x11_panel_tx: tx,
                 x11_panel_available,
@@ -1378,6 +1426,9 @@ pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
         () = watch_context_owners(changes, &server, &contexts) => {
             tracing::warn!("IBus D-Bus owner watch closed");
         }
+        () = watch_voice_toggle_requests(&server, &active) => {
+            tracing::warn!("IBus voice toggle watch closed");
+        }
         () = async {
             let mut messages = zbus::MessageStream::from(&conn);
             while let Some(message) = messages.next().await {
@@ -1388,6 +1439,24 @@ pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
             }
             tracing::warn!("IBus D-Bus connection closed");
         } => {}
+    }
+}
+
+async fn watch_voice_toggle_requests(server: &ObjectServer, active: &ActiveContext) {
+    let mut voice_toggle = crate::reload_bus::subscribe_voice_toggle_async();
+    while voice_toggle.changed().await.is_ok() {
+        let path = active.lock().await.as_ref().map(|ctx| ctx.path.clone());
+        let Some(path) = path else {
+            continue;
+        };
+        let Ok(iface) = server.interface::<_, InputContext>(&path).await else {
+            continue;
+        };
+        let guard = iface.get().await;
+        let Some(ctxt) = guard.signal_ctxt.clone() else {
+            continue;
+        };
+        let _ = guard.maybe_claim_menu_voice_toggle(&ctxt).await;
     }
 }
 
@@ -2238,6 +2307,7 @@ mod tests {
         );
         let ctx = InputContext {
             id: 999,
+            path: OwnedObjectPath::try_from(path).unwrap(),
             active: ActiveContext::default(),
             closed: false,
             session,
@@ -2408,6 +2478,7 @@ mod tests {
         );
         let ctx = InputContext {
             id: 998,
+            path: OwnedObjectPath::try_from(path).unwrap(),
             active: ActiveContext::default(),
             closed: false,
             session,

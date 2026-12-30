@@ -152,6 +152,7 @@ struct IcData {
 
 /// The input context whose candidates or voice bar are shown, so a click or
 /// timer outside an XIM callback can still reach its session and client.
+#[derive(Clone)]
 struct PanelOwner {
     seq: u64,
     session: ImeSession,
@@ -264,6 +265,7 @@ struct KeyTaoHandler {
     voice_win: Option<Window>,
     voice_gc: Option<Gcontext>,
     voice_visible: bool,
+    focused_ic: Option<PanelOwner>,
     voice_owner: Option<PanelOwner>,
     voice_buttons: Vec<(PanelRect, keytao_theme::voice_bar::VoiceBarButtonAction)>,
     voice_pressed: Option<keytao_theme::voice_bar::VoiceBarButtonAction>,
@@ -410,6 +412,7 @@ impl KeyTaoHandler {
             voice_win: None,
             voice_gc: None,
             voice_visible: false,
+            focused_ic: None,
             voice_owner: None,
             voice_buttons: Vec::new(),
             voice_pressed: None,
@@ -1285,7 +1288,63 @@ impl KeyTaoHandler {
         }
     }
 
+    fn owner_for_ic(user_ic: &UserInputContext<IcData>) -> PanelOwner {
+        PanelOwner {
+            seq: user_ic.user_data.seq,
+            session: user_ic.user_data.session.clone(),
+            client_win: user_ic.ic.client_win(),
+            focus_win: ic_focus_win(&user_ic.ic),
+            input_method_id: user_ic.ic.input_method_id(),
+            input_context_id: user_ic.ic.input_context_id(),
+        }
+    }
+
+    fn maybe_claim_menu_voice_toggle(&mut self, server: &mut MyServer) -> bool {
+        let Some(owner) = self.focused_ic.clone().or_else(|| self.voice_owner.clone()) else {
+            return false;
+        };
+        if !reload_bus::claim_voice_toggle_request() {
+            return false;
+        }
+        self.handle_menu_voice_toggle(server, owner);
+        true
+    }
+
+    fn handle_menu_voice_toggle(&mut self, server: &mut MyServer, owner: PanelOwner) {
+        crate::engine::sync_voice_available(&owner.session, voice::global().is_available());
+        let field = owner.field_id();
+        let Some(tick) =
+            self.voice
+                .handle_menu_toggle(field, reload_bus::engine_enabled(), voice::global())
+        else {
+            return;
+        };
+        let ic = owner.input_context();
+        if let Some(comp_text) = owner
+            .session
+            .commit_composition()
+            .as_ref()
+            .and_then(|s| s.committed.as_deref())
+            .filter(|t| !t.is_empty())
+        {
+            let _ = server.commit(&ic, comp_text);
+        }
+        self.hide_panel();
+        let client_win = owner.client_win;
+        let focus_win = owner.focus_win;
+        self.voice_owner = Some(owner);
+        self.watch_voice_windows(client_win, focus_win);
+        self.apply_voice_tick(server, tick);
+    }
+
     fn end_voice_for_destroyed_window(&mut self, window: u32) {
+        if self
+            .focused_ic
+            .as_ref()
+            .is_some_and(|o| o.client_win == window || o.focus_win == window)
+        {
+            self.focused_ic = None;
+        }
         let conn = Arc::clone(&self.conn);
         let ended = end_voice_for_destroyed_window_core(
             &mut self.voice,
@@ -1537,6 +1596,9 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
             self.panel_owner = None;
             self.clicked_state = None;
         }
+        if self.focused_ic.as_ref().is_some_and(|o| o.is(&user_ic.ic)) {
+            self.focused_ic = None;
+        }
         self.end_voice_for_ic(&user_ic.ic, user_ic.user_data.seq);
         self.hide_panel();
         Ok(())
@@ -1555,6 +1617,9 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         self.deployment_input_state = None;
         user_ic.user_data.session.clear_composition();
         user_ic.user_data.last_state = None;
+        if self.focused_ic.as_ref().is_some_and(|o| o.is(&user_ic.ic)) {
+            self.focused_ic = None;
+        }
         self.end_voice_for_ic(&user_ic.ic, user_ic.user_data.seq);
         self.hide_panel();
         Ok(String::new())
@@ -1585,6 +1650,10 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
                 self.reposition_voice_bar();
             }
             X11SetIcValuesAction::None => {}
+        }
+        if self.focused_ic.as_ref().is_some_and(|o| o.is(&user_ic.ic)) {
+            self.focused_ic = Some(Self::owner_for_ic(user_ic));
+            self.last_anchor = self.anchor_point(user_ic);
         }
         if user_ic.user_data.state_epoch != self.reload_epoch {
             // A reload replaced the dictionaries this state came from; moving
@@ -1621,6 +1690,8 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         self.deployment_text = None;
         self.deployment_input_state = None;
         self.panel_owner = None;
+        self.last_anchor = self.anchor_point(user_ic);
+        self.focused_ic = Some(Self::owner_for_ic(user_ic));
         if self.voice.on_focus_in(ic_field_id(user_ic), voice::global()) {
             self.hide_voice_bar();
             self.clear_voice_owner();
@@ -1645,6 +1716,9 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         // "discard" half of the shared focus-loss contract.
         user_ic.user_data.session.clear_composition();
         user_ic.user_data.last_state = None;
+        if self.focused_ic.as_ref().is_some_and(|o| o.is(&user_ic.ic)) {
+            self.focused_ic = None;
+        }
         self.end_voice_for_ic(&user_ic.ic, user_ic.user_data.seq);
         self.hide_panel();
         Ok(())
@@ -1656,6 +1730,10 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         user_ic: &mut UserInputContext<IcData>,
         xev: &x11rb::protocol::xproto::KeyPressEvent,
     ) -> Result<bool, ServerError> {
+        if self.focused_ic.as_ref().is_some_and(|o| o.is(&user_ic.ic)) {
+            self.focused_ic = Some(Self::owner_for_ic(user_ic));
+            self.last_anchor = self.anchor_point(user_ic);
+        }
         if user_ic.user_data.state_epoch != self.reload_epoch {
             user_ic.user_data.state_epoch = self.reload_epoch;
             user_ic.user_data.last_state = None;
@@ -1804,6 +1882,13 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         };
 
         self.last_anchor = self.anchor_point(user_ic);
+        if self
+            .focused_ic
+            .as_ref()
+            .is_none_or(|o| !o.is(&user_ic.ic) || o.focus_win != ic_focus_win(&user_ic.ic))
+        {
+            self.focused_ic = Some(Self::owner_for_ic(user_ic));
+        }
         self.deployment_text = self.deployment.key_pressed();
         if self.deployment_text.is_some() {
             self.deployment_input_state = user_ic.user_data.last_state.clone();
@@ -2016,6 +2101,7 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
 
     let reload_signal = reload_bus::subscribe();
     let prediction_signal = reload_bus::subscribe_prediction();
+    let voice_signal = reload_bus::subscribe_voice_toggle();
 
     tracing::info!("X11 XIM server running as @server=keytao");
     tracing::info!("Set XMODIFIERS=@im=keytao in your session to use this IME");
@@ -2083,6 +2169,7 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
         handler.refresh_deployment_hint();
         handler.expire_mode_hint();
         handler.tick_prediction_animation();
+        handler.maybe_claim_menu_voice_toggle(&mut server);
         handler.tick_voice(&mut server);
         if let Err(e) = conn.flush() {
             tracing::warn!("X11 flush error: {e}");
@@ -2101,6 +2188,13 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
             });
         }
         if let Some(signal) = &prediction_signal {
+            pfds.push(libc::pollfd {
+                fd: signal.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        if let Some(signal) = &voice_signal {
             pfds.push(libc::pollfd {
                 fd: signal.as_raw_fd(),
                 events: libc::POLLIN,
@@ -2127,6 +2221,9 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
             if signal.take() {
                 handler.handle_prediction();
             }
+        }
+        if let Some(signal) = &voice_signal {
+            let _ = signal.take();
         }
     }
 }

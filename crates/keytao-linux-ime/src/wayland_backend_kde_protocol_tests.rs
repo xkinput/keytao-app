@@ -768,3 +768,165 @@ fn activate_syncs_voice_gate_and_missing_helper_matches_main_with_open_compositi
     assert!(!compositor.app.session.voice_available());
     assert!(compositor.app.session.state().voice_shortcut.is_none());
 }
+
+#[test]
+fn kde_tray_menu_click_starts_commits_composition_waits_for_refocus_and_honors_password_fields() {
+    crate::reload_bus::set_engine_enabled(true);
+    let dir = smoke_fixture::scratch_dir("kde-voice-menu");
+    let runtime_dir = dir.join("runtime");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let _rt_guard = crate::reload_bus::install_test_voice_menu_runtime_dir(runtime_dir.clone());
+
+    // Fake helper that stays listening on START (1) and delivers DONE (0x14) only on FINISH (3).
+    let helper_script = dir.join("finish-helper.py");
+    std::fs::write(
+        &helper_script,
+        r#"import json, struct, sys
+def send(kind, message):
+    out = json.dumps(message, ensure_ascii=False).encode()
+    sys.stdout.buffer.write(struct.pack('<BI', kind, len(out)) + out)
+    sys.stdout.buffer.flush()
+while True:
+    header = sys.stdin.buffer.read(5)
+    if len(header) < 5:
+        break
+    kind, size = struct.unpack('<BI', header)
+    payload = sys.stdin.buffer.read(size)
+    if kind == 1:
+        send(0x11, {'id': json.loads(payload)['id']})
+    elif kind == 3:
+        send(0x14, {'id': json.loads(payload)['id'], 'text': '语音菜单文本'})
+"#,
+    )
+    .unwrap();
+    let helper = keytao_voice::HelperSpec {
+        program: std::path::PathBuf::from("/usr/bin/env"),
+        args: vec![
+            "python3".into(),
+            "-u".into(),
+            helper_script.display().to_string(),
+        ],
+        mic: true,
+    };
+    let _voice_guard = crate::voice::install_test_global_voice(
+        Some(helper),
+        Some(std::path::PathBuf::from("/fake/model.gguf")),
+    );
+
+    let cross = crate::reload_bus::subscribe_voice_toggle_cross_process().expect("voice inotify");
+    let mut compositor = Compositor::new();
+    let context_id = 0xff00_0010;
+    compositor.activate(context_id);
+    compositor.install_keymap();
+    compositor
+        .app
+        .session
+        .select_schema(smoke_fixture::SCHEMA_ID)
+        .unwrap();
+    compositor.app.session.set_ascii_mode(false);
+    compositor.requests();
+
+    // 1) Open composition, then click tray voice menu while context stays active.
+    {
+        let qh = compositor.queue.handle();
+        compositor
+            .app
+            .handle_key_event(30, wl_keyboard::KeyState::Pressed, &qh);
+    }
+    assert!(!compositor.app.session.peek_state().preedit.is_empty());
+    compositor.requests();
+
+    crate::reload_bus::request_voice_toggle();
+    assert!(cross.take(), "KWin process must wake via inotify on tray click");
+    {
+        let qh = compositor.queue.handle();
+        assert!(compositor.app.maybe_claim_menu_voice_toggle(&qh));
+        // Second claim sees nothing left.
+        assert!(!compositor.app.maybe_claim_menu_voice_toggle(&qh));
+    }
+    let field_active = compositor.app.field_id();
+    assert!(crate::voice::global().is_active_for(field_active));
+    assert!(
+        compositor.app.session.peek_state().preedit.is_empty(),
+        "open composition must be committed first on menu click"
+    );
+    let reqs = compositor.requests();
+    assert!(
+        reqs.iter().any(|&(id, op)| id == context_id && op == 1),
+        "expected commit_string (opcode 1) for open composition: {reqs:?}"
+    );
+    // Menu click must not mark any physical key as swallowed.
+    assert!(!compositor
+        .app
+        .swallowed_ai_keys
+        .take_release(crate::ai_actions::LinuxPhysicalKey::new(19, b'r' as u32), None));
+
+    // Clicking the menu again while active ends dictation normally and commits recognized text.
+    crate::reload_bus::request_voice_toggle();
+    assert!(cross.take());
+    {
+        let qh = compositor.queue.handle();
+        assert!(compositor.app.maybe_claim_menu_voice_toggle(&qh));
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut saw_voice_commit = false;
+    while std::time::Instant::now() < deadline {
+        {
+            let qh = compositor.queue.handle();
+            compositor.app.tick_voice(&qh);
+        }
+        let reqs = compositor.requests();
+        if reqs.iter().any(|&(id, op)| id == context_id && op == 1) {
+            saw_voice_commit = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_voice_commit, "second tray click must finish dictation and commit text");
+
+    // 2) Tray menu took focus (Deactivate) -> click waits until Activate returns.
+    compositor.event(compositor.input_method.id().protocol_id(), 1, &[context_id]);
+    compositor.dispatch();
+    assert!(!compositor.app.active);
+
+    crate::reload_bus::request_voice_toggle();
+    assert!(cross.take());
+    {
+        let qh = compositor.queue.handle();
+        assert!(
+            !compositor.app.maybe_claim_menu_voice_toggle(&qh),
+            "inactive KWin backend must not claim the request before refocus"
+        );
+    }
+
+    // Focus returns to a normal field -> claims the pending request and starts dictation.
+    let context_id_2 = 0xff00_0011;
+    compositor.activate(context_id_2);
+    {
+        let qh = compositor.queue.handle();
+        assert!(compositor.app.maybe_claim_menu_voice_toggle(&qh));
+    }
+    assert!(crate::voice::global().is_active_for(compositor.app.field_id()));
+
+    // 3) Deactivate, click tray, refocus into a PASSWORD field -> consumes request without starting.
+    compositor.event(compositor.input_method.id().protocol_id(), 1, &[context_id_2]);
+    compositor.dispatch();
+    crate::reload_bus::request_voice_toggle();
+    assert!(cross.take());
+    let context_id_3 = 0xff00_0012;
+    compositor.event(compositor.input_method.id().protocol_id(), 0, &[context_id_3]);
+    // ContentType(hint=0, purpose=8 [password]) on the new context (opcode 2) in the same batch.
+    compositor.event(context_id_3, 2, &[0, 8]);
+    compositor.dispatch();
+    assert!(!compositor.app.session.input_policy().composing);
+    {
+        let qh = compositor.queue.handle();
+        assert!(compositor.app.maybe_claim_menu_voice_toggle(&qh));
+    }
+    assert!(
+        !crate::voice::global().is_active_for(compositor.app.field_id()),
+        "password field must consume the click without starting dictation"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

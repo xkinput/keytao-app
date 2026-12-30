@@ -371,6 +371,87 @@ impl App {
         self.apply_voice_tick(tick, qh);
     }
 
+    fn maybe_claim_menu_voice_toggle(&mut self, qh: &QueueHandle<Self>) -> bool {
+        if !self.voice.can_commit(self.input_method.is_some()) {
+            return false;
+        }
+        if !reload_bus::claim_voice_toggle_request() {
+            return false;
+        }
+        self.handle_menu_voice_toggle(qh);
+        true
+    }
+
+    fn handle_menu_voice_toggle(&mut self, qh: &QueueHandle<Self>) {
+        crate::engine::sync_voice_available(&self.session, voice::global().is_available());
+        let has_open_comp = self.has_open_composition();
+        let theme = self.theme_resolver.current();
+        let mut voice_state = std::mem::take(&mut self.voice);
+        let mut bar_sync = None;
+        {
+            struct MenuToggleHost<'a> {
+                app: &'a mut App,
+                theme: &'a ResolvedImeTheme,
+                bar_sync: &'a mut Option<(bool, bool)>,
+            }
+            impl WlrootsVoiceHost for MenuToggleHost<'_> {
+                fn has_input_method(&self) -> bool {
+                    self.app.input_method.is_some()
+                }
+                fn policy_composing(&self) -> bool {
+                    self.app.session.input_policy().composing
+                }
+                fn engine_enabled(&self) -> bool {
+                    reload_bus::engine_enabled()
+                }
+                fn has_open_composition(&self) -> bool {
+                    self.app.has_open_composition()
+                }
+                fn commit_composition_alone(&mut self, serial: u32) -> bool {
+                    let sent = if let Some(committed) = self.app.session.commit_composition() {
+                        self.app.apply_state_to_input_method_with_serial(
+                            &committed,
+                            self.theme,
+                            serial,
+                        )
+                    } else {
+                        false
+                    };
+                    self.app.ime_state = None;
+                    sent
+                }
+                fn commit_toggle_composition(&mut self, serial: u32) -> bool {
+                    self.commit_composition_alone(serial)
+                }
+                fn commit_voice_text(&mut self, text: &str, serial: u32) -> bool {
+                    let Some(im) = &self.app.input_method else {
+                        return false;
+                    };
+                    im.commit_string(text.to_owned());
+                    im.commit(serial);
+                    self.app.surrounding_text.apply_commit("", text);
+                    true
+                }
+                fn sync_voice_bar(&mut self, has_bar: bool, had_bar: bool) {
+                    *self.bar_sync = Some((has_bar, had_bar));
+                }
+                fn record_swallowed(&mut self, _key: crate::ai_actions::LinuxPhysicalKey) {}
+            }
+            let mut host = MenuToggleHost {
+                app: self,
+                theme: &theme,
+                bar_sync: &mut bar_sync,
+            };
+            let _ = voice_state.handle_menu_toggle(has_open_comp, voice::global(), &mut host);
+        }
+        self.voice = voice_state;
+        if let Some((has_bar, had_bar)) = bar_sync {
+            self.sync_voice_bar_ui(has_bar, had_bar, qh);
+        } else if self.panel_visible && self.ime_state.is_none() && self.voice.voice_bar.is_none() {
+            self.redraw_panel(qh);
+        }
+    }
+
     fn setup_ime(&mut self, qh: &QueueHandle<Self>) {
         let (Some(manager), Some(seat)) = (&self.ime_manager, &self.seat) else {
             return;
@@ -2181,6 +2262,7 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
 
     let reload_signal = reload_bus::subscribe();
     let prediction_signal = reload_bus::subscribe_prediction();
+    let voice_signal = reload_bus::subscribe_voice_toggle();
 
     tracing::info!("Wayland IME running (popup-surface positioning)");
     let mut activity = Some(crate::hot_update::activity());
@@ -2236,6 +2318,7 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
             let theme = app.theme_resolver.current();
             app.redraw_panel_with_theme(&theme, &qh);
         }
+        app.maybe_claim_menu_voice_toggle(&qh);
         app.tick_voice(&qh);
 
         let write_blocked = match queue.flush() {
@@ -2270,6 +2353,13 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
                 revents: 0,
             });
         }
+        if let Some(signal) = &voice_signal {
+            pfds.push(libc::pollfd {
+                fd: signal.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         let ready =
             unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if ready < 0 {
@@ -2289,6 +2379,11 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
             if signal.take() {
                 activity.get_or_insert_with(crate::hot_update::activity);
                 app.handle_prediction(&qh);
+            }
+        }
+        if let Some(signal) = &voice_signal {
+            if signal.take() {
+                activity.get_or_insert_with(crate::hot_update::activity);
             }
         }
         if pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
