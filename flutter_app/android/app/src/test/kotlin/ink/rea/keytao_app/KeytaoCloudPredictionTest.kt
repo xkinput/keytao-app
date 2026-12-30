@@ -52,6 +52,41 @@ class KeytaoCloudPredictionTest {
         assertTrue(state.cloudCandidates.isEmpty())
     }
 
+    private fun composingAiState(
+        code: String,
+        aiTexts: List<String>,
+        nativeCount: Int = 2,
+        cloudFocused: Boolean = false,
+        highlighted: Int = 0,
+        loading: Boolean = false,
+    ): KeytaoImeState {
+        val native = List(nativeCount) { KeytaoCandidate(it, "候$it") }
+        val ai = aiTexts.mapIndexed { idx, text -> KeytaoCandidate(nativeCount + idx, text) }
+        val all = native + ai
+        return KeytaoImeState(
+            preedit = code,
+            candidates = all,
+            highlightedCandidateIndex = highlighted,
+            pageSize = nativeCount.coerceAtLeast(1),
+            cloudStart = if (ai.isNotEmpty()) nativeCount else null,
+            cloudFocused = cloudFocused,
+            predictionLoading = loading,
+        )
+    }
+
+    private fun postCommitAiState(aiTexts: List<String>): KeytaoImeState {
+        val ai = aiTexts.mapIndexed { idx, text -> KeytaoCandidate(idx, text) }
+        return KeytaoImeState(
+            preedit = "",
+            candidates = ai,
+            highlightedCandidateIndex = 0,
+            pageSize = ai.size.coerceAtLeast(1),
+            prediction = true,
+            cloudStart = null,
+            cloudFocused = false,
+        )
+    }
+
     @Test
     fun reportedHeightAndInsetsStayIdenticalAcrossNoAiTypingAiAndPostCommitAi() {
         val hostWidth = 1080
@@ -74,11 +109,9 @@ class KeytaoCloudPredictionTest {
         // AI while typing (lives inside candidate row, does not move keyboardTop)
         val model = AiCandidateRowModel()
         model.onKey(nowMs = 100L, nextCode = "sj", hasComposition = true)
-        model.onSuggestionsArrived(
+        model.syncFromEngineState(
             nowMs = 600L,
-            forCode = "sj",
-            nextSuggestions = listOf(KeytaoCandidate(5, "时间还没定")),
-            postCommit = false,
+            state = composingAiState("sj", listOf("时间还没定"), nativeCount = 5),
             rowWidth = 900f,
             candidatesContentWidth = 1200f,
         )
@@ -96,11 +129,9 @@ class KeytaoCloudPredictionTest {
 
         // AI after commit (replaces toolbar inside same candidate row)
         model.onCompositionEnded()
-        model.onSuggestionsArrived(
+        model.syncFromEngineState(
             nowMs = 1000L,
-            forCode = "",
-            nextSuggestions = listOf(KeytaoCandidate(0, "到了告诉你")),
-            postCommit = true,
+            state = postCommitAiState(listOf("到了告诉你")),
             rowWidth = 1080f,
             candidatesContentWidth = 0f,
         )
@@ -131,11 +162,9 @@ class KeytaoCloudPredictionTest {
     fun freeRoomVsFiftyPercentOverlayRules() {
         val model = AiCandidateRowModel()
         model.onKey(nowMs = 0L, nextCode = "sjdm", hasComposition = true)
-        model.onSuggestionsArrived(
+        model.syncFromEngineState(
             nowMs = 500L,
-            forCode = "sjdm",
-            nextSuggestions = listOf(KeytaoCandidate(2, "三点到站"), KeytaoCandidate(3, "三点左右")),
-            postCommit = false,
+            state = composingAiState("sjdm", listOf("三点到站", "三点左右"), nativeCount = 2),
             rowWidth = 400f,
             candidatesContentWidth = 160f,
         )
@@ -158,6 +187,8 @@ class KeytaoCloudPredictionTest {
         assertFalse(model.toggleHandle(400f, 160f))
 
         // Exactly 30% free (120 / 400) is NOT "more than 30%" -> 50% overlay with shadow and trailing space.
+        assertFalse(AiCandidateRowModel.hasFreeRoom(400f, 280f))
+        assertTrue(AiCandidateRowModel.hasFreeRoom(400f, 279f))
         val tightGeo = model.computeGeometry(
             viewportLeft = 10f,
             viewportRight = 410f,
@@ -178,11 +209,9 @@ class KeytaoCloudPredictionTest {
     fun shrinkOnCandidateScrollAndStayShrunkUntilCompositionEnds() {
         val model = AiCandidateRowModel()
         model.onKey(nowMs = 0L, nextCode = "s", hasComposition = true)
-        model.onSuggestionsArrived(
+        model.syncFromEngineState(
             nowMs = 400L,
-            forCode = "s",
-            nextSuggestions = listOf(KeytaoCandidate(4, "时间还没定")),
-            postCommit = false,
+            state = composingAiState("s", listOf("时间还没定"), nativeCount = 4),
             rowWidth = 400f,
             candidatesContentWidth = 500f,
         )
@@ -200,11 +229,9 @@ class KeytaoCloudPredictionTest {
         model.onKey(nowMs = 500L, nextCode = "sj", hasComposition = true)
         assertTrue(model.suggestions.isEmpty())
         assertTrue(model.userShrunk)
-        model.onSuggestionsArrived(
+        model.syncFromEngineState(
             nowMs = 900L,
-            forCode = "sj",
-            nextSuggestions = listOf(KeytaoCandidate(4, "时间来得及")),
-            postCommit = false,
+            state = composingAiState("sj", listOf("时间来得及"), nativeCount = 4),
             rowWidth = 400f,
             candidatesContentWidth = 500f,
         )
@@ -220,11 +247,9 @@ class KeytaoCloudPredictionTest {
         model.onCompositionEnded()
         assertFalse(model.userShrunk)
         model.onKey(nowMs = 1100L, nextCode = "w", hasComposition = true)
-        model.onSuggestionsArrived(
+        model.syncFromEngineState(
             nowMs = 1500L,
-            forCode = "w",
-            nextSuggestions = listOf(KeytaoCandidate(4, "我们")),
-            postCommit = false,
+            state = composingAiState("w", listOf("我们"), nativeCount = 4),
             rowWidth = 400f,
             candidatesContentWidth = 500f,
         )
@@ -235,11 +260,9 @@ class KeytaoCloudPredictionTest {
     fun pullHandleTracksFingerAndSnapsByPositionOrFlickVelocity() {
         val model = AiCandidateRowModel()
         model.onKey(nowMs = 0L, nextCode = "sj", hasComposition = true)
-        model.onSuggestionsArrived(
+        model.syncFromEngineState(
             nowMs = 500L,
-            forCode = "sj",
-            nextSuggestions = listOf(KeytaoCandidate(4, "时间还没定")),
-            postCommit = false,
+            state = composingAiState("sj", listOf("时间还没定"), nativeCount = 4),
             rowWidth = 400f,
             candidatesContentWidth = 600f,
         )
@@ -269,37 +292,18 @@ class KeytaoCloudPredictionTest {
     }
 
     @Test
-    fun tapWithin300msGraceWindowGoesToUnderlyingCandidateAndStaleArrivalsAreRejected() {
+    fun tapWithin300msGraceWindowGoesToUnderlyingCandidateOrGapAndPointerFreezesUpdates() {
         val model = AiCandidateRowModel()
         model.onKey(nowMs = 1000L, nextCode = "sj", hasComposition = true)
 
-        // Arrival for older code "s" is ignored.
-        model.onSuggestionsArrived(
-            nowMs = 1400L,
-            forCode = "s",
-            nextSuggestions = listOf(KeytaoCandidate(4, "旧建议")),
-            postCommit = false,
-            delayMs = 200L,
+        val aiState = composingAiState("sj", listOf("时间还没定"), nativeCount = 4)
+        val ai = aiState.cloudCandidates.first()
+        model.syncFromEngineState(
+            nowMs = 1250L,
+            state = aiState,
             rowWidth = 400f,
             candidatesContentWidth = 600f,
         )
-        assertTrue(model.suggestions.isEmpty())
-
-        // Arrival before delay elapsed is held until tick().
-        val ai = KeytaoCandidate(4, "时间还没定")
-        model.onSuggestionsArrived(
-            nowMs = 1100L,
-            forCode = "sj",
-            nextSuggestions = listOf(ai),
-            postCommit = false,
-            delayMs = 250L,
-            rowWidth = 400f,
-            candidatesContentWidth = 600f,
-        )
-        assertTrue(model.suggestions.isEmpty())
-        assertFalse(model.tick(nowMs = 1200L, rowWidth = 400f, candidatesContentWidth = 600f))
-        assertTrue(model.suggestions.isEmpty())
-        assertTrue(model.tick(nowMs = 1250L, rowWidth = 400f, candidatesContentWidth = 600f))
         assertEquals(listOf(ai), model.suggestions)
         assertEquals(1250L, model.overlayAppearedAtMs)
 
@@ -309,6 +313,15 @@ class KeytaoCloudPredictionTest {
             AiTapResult.CommitCandidate(3),
             model.resolveTap(nowMs = 1400L, x = 280f, geometry = geo, underlyingCandidateIndexAtX = 3, aiChipAtX = ai),
         )
+        // Tap on a 6dp gap between native candidates (underlyingCandidateIndexAtX == null) within 300ms -> NEVER commits AI!
+        assertEquals(
+            AiTouchOwner.CANDIDATES,
+            model.touchOwnerAt(x = 280f, geometry = geo, nowMs = 1400L, underlyingCandidateIndexAtX = null),
+        )
+        assertEquals(
+            AiTapResult.None,
+            model.resolveTap(nowMs = 1400L, x = 280f, geometry = geo, underlyingCandidateIndexAtX = null, aiChipAtX = ai),
+        )
         // Tap at x=280 at 1550ms (300ms elapsed) -> commits AI suggestion!
         assertEquals(
             AiTapResult.CommitAi(ai),
@@ -316,12 +329,11 @@ class KeytaoCloudPredictionTest {
         )
         // Touch active freezes suggestions under the finger until touch ends.
         model.beginAiTouch()
-        val newerAi = KeytaoCandidate(4, "时间改到下午")
-        model.onSuggestionsArrived(
+        val newerState = composingAiState("sj", listOf("时间改到下午"), nativeCount = 4)
+        val newerAi = newerState.cloudCandidates.first()
+        model.syncFromEngineState(
             nowMs = 1600L,
-            forCode = "sj",
-            nextSuggestions = listOf(newerAi),
-            postCommit = false,
+            state = newerState,
             rowWidth = 400f,
             candidatesContentWidth = 600f,
         )
@@ -343,11 +355,9 @@ class KeytaoCloudPredictionTest {
         assertFalse(model.shouldPulseSparkle(model.resolveMode(400f, 600f)))
 
         // Once user shrunk an active overlay, the button is already there and may pulse while loading.
-        model.onSuggestionsArrived(
+        model.syncFromEngineState(
             nowMs = 300L,
-            forCode = "sj",
-            nextSuggestions = listOf(KeytaoCandidate(4, "时间")),
-            postCommit = false,
+            state = composingAiState("sj", listOf("时间"), nativeCount = 4),
             rowWidth = 400f,
             candidatesContentWidth = 600f,
         )
@@ -357,6 +367,72 @@ class KeytaoCloudPredictionTest {
         val shrunkLoadingMode = model.resolveMode(400f, 600f)
         assertEquals(AiRowMode.OVERLAY_SHRUNK, shrunkLoadingMode)
         assertTrue(model.shouldPulseSparkle(shrunkLoadingMode))
+    }
+
+    @Test
+    fun normalStartOrderAndPasswordSwitchKeepSingleAvailabilitySourceAccurate() {
+        // 1. onCreateInputView -> onStartInput -> onStartInputView (editorUpdatePending=true, inputAvailable=false)
+        var input = AiRowAvailabilityInput(
+            inputViewShown = true,
+            editorUpdatePending = true,
+            inputAvailable = false,
+            hasInputConnection = true,
+            privacyAllowsAi = true,
+        )
+        assertFalse("AI must be off while editor update is pending", canShowAiSuggestions(input))
+        val model = AiCandidateRowModel()
+        model.setAiAllowed(canShowAiSuggestions(input))
+        assertFalse(model.aiAllowed)
+
+        // 2. Later ready message arrives (editorUpdatePending=false, inputAvailable=true)
+        input = input.copy(editorUpdatePending = false, inputAvailable = true)
+        assertTrue("AI must turn on once ready", canShowAiSuggestions(input))
+        model.setAiAllowed(canShowAiSuggestions(input))
+
+        // 3. Prediction arrives -> row shows it
+        val predState = composingAiState("sj", listOf("时间还没定"), nativeCount = 5)
+        model.syncFromEngineState(1000L, predState, rowWidth = 400f, candidatesContentWidth = 600f)
+        assertTrue(model.hasVisibleSuggestions)
+        assertEquals(AiRowMode.OVERLAY_EXPANDED, model.resolveMode(400f, 600f))
+
+        // 4. Direct switch into password field (no onStartInputView) -> hides immediately
+        input = input.copy(privacyAllowsAi = false)
+        assertFalse(canShowAiSuggestions(input))
+        model.setAiAllowed(canShowAiSuggestions(input))
+        assertFalse(model.hasVisibleSuggestions)
+
+        // 5. Direct switch back to normal field -> ready -> prediction arrives -> shows again
+        input = input.copy(privacyAllowsAi = true)
+        assertTrue(canShowAiSuggestions(input))
+        model.setAiAllowed(canShowAiSuggestions(input))
+        model.syncFromEngineState(2000L, predState, rowWidth = 400f, candidatesContentWidth = 600f)
+        assertTrue(model.hasVisibleSuggestions)
+
+        // 6. Word card, search, voice bar, AI panel, direct input editor all count as "no"
+        assertFalse(canShowAiSuggestions(input.copy(wordCardOpen = true)))
+        assertFalse(canShowAiSuggestions(input.copy(searchActive = true)))
+        assertFalse(canShowAiSuggestions(input.copy(voiceBarOpen = true)))
+        assertFalse(canShowAiSuggestions(input.copy(aiPanelOpen = true)))
+        assertFalse(canShowAiSuggestions(input.copy(directInputEditor = true)))
+
+        // 7. Service & view wiring contract: every readiness/state push queries canUseCloudBar()
+        val serviceSource = java.io.File("src/main/kotlin/ink/rea/keytao_app/KeytaoInputMethodService.kt").readText()
+        val viewSource = java.io.File("src/main/kotlin/ink/rea/keytao_app/KeytaoKeyboardView.kt").readText()
+        assertTrue(
+            "applyReadiness must re-sync cloud suggestions allowed",
+            serviceSource.substringAfter("private fun applyReadiness(").substringBefore("private fun hardwareKeyboardActive(")
+                .contains("canUseCloudBar()"),
+        )
+        assertTrue(
+            "applyAvailability must re-sync cloud suggestions allowed",
+            serviceSource.substringAfter("private fun applyAvailability(").substringBefore("private fun showDeploymentHint(")
+                .contains("canUseCloudBar()"),
+        )
+        assertTrue(
+            "KeytaoKeyboardView.updateState must query listener?.isCloudSuggestionsAllowed()",
+            viewSource.substringAfter("fun updateState(fullState: KeytaoImeState)").substringBefore("private fun syncAiModelForCurrentLayout(")
+                .contains("isCloudSuggestionsAllowed()"),
+        )
     }
 
     @Test
@@ -433,7 +509,7 @@ class KeytaoCloudPredictionTest {
 
             repeat(30) { step ->
                 nowMs += rng.nextLong(20L, 450L)
-                when (rng.nextInt(8)) {
+                when (rng.nextInt(7)) {
                     0 -> { // Keystroke
                         code = if (composing && code.length < 6) code + ('a' + rng.nextInt(26)) else ('a' + rng.nextInt(26)).toString()
                         composing = true
@@ -443,37 +519,25 @@ class KeytaoCloudPredictionTest {
                         model.onKey(nowMs, nextCode = code, hasComposition = true)
                         assertTrue("walk=$walk step=$step key must clear suggestions", model.suggestions.isEmpty())
                     }
-                    1 -> { // Suggestions arrive (sometimes stale, sometimes fresh)
-                        val stale = composing && rng.nextBoolean()
-                        val targetCode = if (stale) "${code}_old" else code
+                    1 -> { // Suggestions arrive via syncFromEngineState
                         val post = !composing
-                        val arriving = List(rng.nextInt(1, 4)) { idx ->
-                            KeytaoCandidate(index = 10 + idx, text = "词_${targetCode}_$idx")
+                        val arrivingTexts = List(rng.nextInt(1, 4)) { idx -> "词_${code}_$idx" }
+                        if (!model.pointerActive) {
+                            expectedCodeForSuggestions = code
                         }
-                        if (!stale && !model.pointerActive && (post || nowMs - model.lastKeyTimeMs >= 100L)) {
-                            expectedCodeForSuggestions = targetCode
+                        val nextState = if (post) {
+                            postCommitAiState(arrivingTexts)
+                        } else {
+                            composingAiState(code, arrivingTexts, nativeCount = candidateWidths.size.coerceAtLeast(1))
                         }
-                        val before = model.suggestions
-                        model.onSuggestionsArrived(
+                        model.syncFromEngineState(
                             nowMs = nowMs,
-                            forCode = targetCode,
-                            nextSuggestions = arriving,
-                            postCommit = post,
-                            delayMs = if (post) 0L else 100L,
+                            state = nextState,
                             rowWidth = rowWidth,
                             candidatesContentWidth = contentWidth(),
                         )
-                        if (stale) {
-                            assertEquals("walk=$walk step=$step stale arrival mutated suggestions", before, model.suggestions)
-                        }
                     }
-                    2 -> { // Tick delay timer
-                        val promoted = model.tick(nowMs, rowWidth = rowWidth, candidatesContentWidth = contentWidth())
-                        if (promoted && composing) {
-                            expectedCodeForSuggestions = code
-                        }
-                    }
-                    3 -> { // Scroll candidates
+                    2 -> { // Scroll candidates
                         if (composing && candidateWidths.isNotEmpty()) {
                             val cw = contentWidth()
                             model.onCandidateScrollStarted(rowWidth, cw)
@@ -482,7 +546,7 @@ class KeytaoCloudPredictionTest {
                             candidateScrollX = (rng.nextFloat() * maxScroll).coerceIn(0f, maxScroll)
                         }
                     }
-                    4 -> { // Pull handle and release
+                    3 -> { // Pull handle and release
                         val cw = contentWidth()
                         if (model.beginHandleDrag(rowWidth - 20f, rowWidth, rowWidth, cw, handleW)) {
                             model.updateHandleDrag(rowWidth * rng.nextFloat(), rowWidth, rowWidth, handleW)
@@ -490,7 +554,7 @@ class KeytaoCloudPredictionTest {
                             model.finishHandleDrag(vel, 420f, rowWidth, handleW)
                         }
                     }
-                    5 -> { // Tap at random X and verify tap matches what was visible under finger
+                    4 -> { // Tap at random X and verify tap matches what was visible under finger
                         val cw = contentWidth()
                         val geo = model.computeGeometry(0f, rowWidth, cw, handleW, closeW, 4f)
                         val tapX = rng.nextFloat() * rowWidth
@@ -507,7 +571,7 @@ class KeytaoCloudPredictionTest {
                                 )
                             }
                             is AiTapResult.CommitAi -> {
-                                assertFalse(model.isTapProtectedByGraceWindow(nowMs, geo.mode) && underIdx != null)
+                                assertFalse(model.isTapProtectedByGraceWindow(nowMs, geo.mode))
                                 assertEquals(aiChip, tap.candidate)
                             }
                             AiTapResult.ToggleHandle -> {
@@ -521,7 +585,7 @@ class KeytaoCloudPredictionTest {
                             AiTapResult.None -> Unit
                         }
                     }
-                    6 -> { // Commit / end composition
+                    5 -> { // Commit / end composition
                         composing = false
                         code = ""
                         candidateWidths = emptyList()
@@ -529,7 +593,7 @@ class KeytaoCloudPredictionTest {
                         expectedCodeForSuggestions = ""
                         model.onCompositionEnded()
                     }
-                    7 -> { // Touch freeze test
+                    6 -> { // Touch freeze test
                         if (model.pointerActive) {
                             model.endAiTouch(nowMs, rowWidth = rowWidth, candidatesContentWidth = contentWidth())
                             if (composing && model.suggestions.isNotEmpty()) {
@@ -596,6 +660,15 @@ class KeytaoCloudPredictionTest {
             assertEquals("${s.name} overlay must be opaque", 255, colors.overlayBackground.alpha)
             assertEquals("${s.name} chip bg must be opaque", 255, colors.chipBackground.alpha)
             assertEquals("${s.name} selected chip bg must be opaque", 255, colors.selectedChipBackground.alpha)
+            assertEquals("${s.name} first chip bg must be opaque", 255, colors.firstChipBackground.alpha)
+            assertTrue(
+                "${s.name} passive first AI chip must use light accent, not strong selected fill",
+                colors.firstChipBackground != colors.selectedChipBackground,
+            )
+            assertTrue(
+                "${s.name} first chip contrast must be >= 4.5",
+                KeytaoColorMath.contrastRatio(colors.firstChipForeground, colors.firstChipBackground) >= 4.5,
+            )
             assertTrue(
                 "${s.name} selected chip contrast must be >= 4.5",
                 KeytaoColorMath.contrastRatio(colors.selectedChipForeground, colors.selectedChipBackground) >= 4.5,

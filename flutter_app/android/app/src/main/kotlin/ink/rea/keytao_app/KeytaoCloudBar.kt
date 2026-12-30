@@ -159,22 +159,53 @@ internal sealed class AiTapResult {
 }
 
 internal data class AiRowGeometry(
-    val mode: AiRowMode,
-    val areaLeft: Float,
-    val areaRight: Float,
-    val handleLeft: Float,
-    val handleRight: Float,
-    val chipsLeft: Float,
-    val chipsRight: Float,
-    val closeLeft: Float,
-    val closeRight: Float,
-    val extraCandidateTrailingSpace: Float,
-    val showShadow: Boolean,
-    val opaqueBackdrop: Boolean,
+    var mode: AiRowMode,
+    var areaLeft: Float,
+    var areaRight: Float,
+    var handleLeft: Float,
+    var handleRight: Float,
+    var chipsLeft: Float,
+    var chipsRight: Float,
+    var closeLeft: Float,
+    var closeRight: Float,
+    var extraCandidateTrailingSpace: Float,
+    var showShadow: Boolean,
+    var opaqueBackdrop: Boolean,
 ) {
     val width: Float get() = (areaRight - areaLeft).coerceAtLeast(0f)
     val visible: Boolean get() = mode != AiRowMode.HIDDEN && width > 0f
 }
+
+internal data class AiRowAvailabilityInput(
+    val serviceDestroyed: Boolean = false,
+    val inputViewShown: Boolean,
+    val editorUpdatePending: Boolean,
+    val inputAvailable: Boolean,
+    val hasInputConnection: Boolean,
+    val privacyAllowsAi: Boolean,
+    val directInputEditor: Boolean = false,
+    val searchActive: Boolean = false,
+    val aiPanelOpen: Boolean = false,
+    val wordCardOpen: Boolean = false,
+    val voiceBarOpen: Boolean = false,
+)
+
+/**
+ * Single source of truth for whether the AI suggestion row may be shown right now,
+ * evaluated from the current field, runtime readiness, and open panels.
+ */
+internal fun canShowAiSuggestions(input: AiRowAvailabilityInput): Boolean =
+    !input.serviceDestroyed &&
+        input.inputViewShown &&
+        !input.editorUpdatePending &&
+        input.inputAvailable &&
+        input.hasInputConnection &&
+        input.privacyAllowsAi &&
+        !input.directInputEditor &&
+        !input.searchActive &&
+        !input.aiPanelOpen &&
+        !input.wordCardOpen &&
+        !input.voiceBarOpen
 
 internal data class AiRowColors(
     val overlayBackground: KeytaoRgba,
@@ -184,6 +215,9 @@ internal data class AiRowColors(
     val selectedChipBackground: KeytaoRgba,
     val selectedChipForeground: KeytaoRgba,
     val selectedChipBorder: KeytaoRgba?,
+    val firstChipBackground: KeytaoRgba,
+    val firstChipForeground: KeytaoRgba,
+    val firstChipBorder: KeytaoRgba,
     val chipBackground: KeytaoRgba,
     val chipForeground: KeytaoRgba,
     val chipBorder: KeytaoRgba?,
@@ -286,6 +320,22 @@ internal fun resolveAiRowColors(
     )
     val chipBorder = candidateBorder?.takeIf { it.alpha >= 16 }
         ?: toolbarButtonBorder?.takeIf { it.alpha >= 16 }
+    // Passive first AI entry gets a light accent tint + thin accent border (matching iPhone),
+    // reserving the strong solid fill exclusively for the entry that Space/Enter will commit.
+    val firstBg = KeytaoColorMath.compositeOver(
+        accent.copy(alpha = if (isDark) 44 else 26),
+        chipBg,
+    )
+    val firstFg = KeytaoColorMath.readableForeground(
+        preferred = candidateForeground,
+        over = firstBg,
+        fallbacks = listOf(chipFg, keyForeground),
+        minRatio = 4.5,
+    )
+    val firstBorder = KeytaoColorMath.compositeOver(
+        accent.copy(alpha = if (isDark) 170 else 150),
+        overlayBg,
+    )
     val shadowStart = if (isDark) KeytaoRgba(0, 0, 0, 110) else KeytaoRgba(51, 80, 138, 64)
 
     return AiRowColors(
@@ -296,6 +346,9 @@ internal fun resolveAiRowColors(
         selectedChipBackground = selectedBg,
         selectedChipForeground = selectedFg,
         selectedChipBorder = selectedBorder,
+        firstChipBackground = firstBg,
+        firstChipForeground = firstFg,
+        firstChipBorder = firstBorder,
         chipBackground = chipBg,
         chipForeground = chipFg,
         chipBorder = chipBorder,
@@ -360,8 +413,8 @@ internal class AiCandidateRowModel {
 
     private var dragGrabOffsetPx: Float = 0f
     private var pendingUpdate: BufferedSuggestions? = null
-    private var delayedUpdate: BufferedSuggestions? = null
     private var wasOverlayExpanded: Boolean = false
+    private var needsOverlayGraceMeasurement: Boolean = false
 
     val hasVisibleSuggestions: Boolean
         get() = aiAllowed && suggestions.isNotEmpty()
@@ -388,7 +441,6 @@ internal class AiCandidateRowModel {
     fun onKey(nowMs: Long, nextCode: String = currentCode, hasComposition: Boolean = true) {
         lastKeyTimeMs = nowMs
         currentCode = nextCode
-        delayedUpdate = null
         pendingUpdate = null
         if (!hasComposition) {
             compositionActive = false
@@ -403,91 +455,14 @@ internal class AiCandidateRowModel {
         compositionActive = false
         currentCode = ""
         userShrunk = false
-        delayedUpdate = null
         pendingUpdate = null
         clearVisible()
     }
 
     fun onDismissPostCommit() {
         if (!isPostCommit) return
-        delayedUpdate = null
         pendingUpdate = null
         clearVisible()
-    }
-
-    fun onSuggestionsArrived(
-        nowMs: Long,
-        forCode: String,
-        nextSuggestions: List<KeytaoCandidate>,
-        postCommit: Boolean,
-        highlightedIndex: Int? = null,
-        delayMs: Long = 0L,
-        rowWidth: Float = 0f,
-        candidatesContentWidth: Float = 0f,
-    ) {
-        if (!aiAllowed) {
-            clearVisible()
-            return
-        }
-        if (!postCommit && forCode != currentCode) {
-            return
-        }
-        if (nextSuggestions.isEmpty()) {
-            delayedUpdate = null
-            if (pointerActive) {
-                pendingUpdate = BufferedSuggestions(forCode, emptyList(), postCommit, null, 0L, nowMs)
-            } else {
-                clearVisible()
-            }
-            return
-        }
-        if (!postCommit && delayMs > 0L && nowMs - lastKeyTimeMs < delayMs) {
-            delayedUpdate = BufferedSuggestions(forCode, nextSuggestions, false, highlightedIndex, delayMs, nowMs)
-            return
-        }
-        delayedUpdate = null
-        if (pointerActive) {
-            pendingUpdate = BufferedSuggestions(forCode, nextSuggestions, postCommit, highlightedIndex, 0L, nowMs)
-            return
-        }
-        applySuggestions(
-            nowMs = nowMs,
-            nextSuggestions = nextSuggestions,
-            postCommit = postCommit,
-            nextHighlighted = highlightedIndex,
-            rowWidth = rowWidth,
-            candidatesContentWidth = candidatesContentWidth,
-        )
-    }
-
-    /** Promotes any delay-gated suggestions once the typing pause delay has elapsed. */
-    fun tick(nowMs: Long, rowWidth: Float = 0f, candidatesContentWidth: Float = 0f): Boolean {
-        val queued = delayedUpdate ?: return false
-        if (!aiAllowed) {
-            delayedUpdate = null
-            return false
-        }
-        if (!queued.isPostCommit && queued.forCode != currentCode) {
-            delayedUpdate = null
-            return false
-        }
-        if (!queued.isPostCommit && nowMs - lastKeyTimeMs < queued.delayMs) {
-            return false
-        }
-        delayedUpdate = null
-        if (pointerActive) {
-            pendingUpdate = queued.copy(delayMs = 0L)
-            return false
-        }
-        applySuggestions(
-            nowMs = nowMs,
-            nextSuggestions = queued.suggestions,
-            postCommit = queued.isPostCommit,
-            nextHighlighted = queued.highlightedIndex,
-            rowWidth = rowWidth,
-            candidatesContentWidth = candidatesContentWidth,
-        )
-        return true
     }
 
     /**
@@ -520,7 +495,6 @@ internal class AiCandidateRowModel {
             if (codeChanged) {
                 currentCode = nextCode
                 lastKeyTimeMs = nowMs
-                delayedUpdate = null
                 if (nextCloud.isEmpty()) {
                     pendingUpdate = null
                     clearVisible()
@@ -534,7 +508,6 @@ internal class AiCandidateRowModel {
             return
         }
         if (nextCloud.isEmpty()) {
-            delayedUpdate = null
             if (pointerActive) {
                 pendingUpdate = BufferedSuggestions(currentCode, emptyList(), false, null, 0L, nowMs)
             } else {
@@ -556,6 +529,23 @@ internal class AiCandidateRowModel {
         )
     }
 
+    /**
+     * Re-evaluates the 300 ms overlay grace window once real row/candidate widths are
+     * measured (for states pushed before the view completed its first layout pass).
+     */
+    fun onLayoutMeasured(nowMs: Long, rowWidth: Float, candidatesContentWidth: Float) {
+        if (!needsOverlayGraceMeasurement || rowWidth <= 0f || isPostCommit || suggestions.isEmpty()) return
+        needsOverlayGraceMeasurement = false
+        val hasFree = hasFreeRoom(rowWidth, candidatesContentWidth)
+        val nowOverlayExpanded = !hasFree && !userShrunk && !draggingHandle
+        if (nowOverlayExpanded && !wasOverlayExpanded) {
+            overlayAppearedAtMs = nowMs
+        } else if (!nowOverlayExpanded) {
+            overlayAppearedAtMs = null
+        }
+        wasOverlayExpanded = nowOverlayExpanded
+    }
+
     private fun applySuggestions(
         nowMs: Long,
         nextSuggestions: List<KeytaoCandidate>,
@@ -575,8 +565,15 @@ internal class AiCandidateRowModel {
         if (postCommit) {
             wasOverlayExpanded = false
             overlayAppearedAtMs = null
+            needsOverlayGraceMeasurement = false
+        } else if (rowWidth <= 0f) {
+            // Defer free-room vs overlay grace decision until the real row width is measured.
+            wasOverlayExpanded = false
+            overlayAppearedAtMs = null
+            needsOverlayGraceMeasurement = true
         } else {
-            val hasFreeRoom = rowWidth > 0f && hasFreeRoom(rowWidth, candidatesContentWidth)
+            needsOverlayGraceMeasurement = false
+            val hasFreeRoom = hasFreeRoom(rowWidth, candidatesContentWidth)
             val nowOverlayExpanded = !hasFreeRoom && !userShrunk && !draggingHandle
             if (nowOverlayExpanded && (!wasOverlayExpanded || becameVisible)) {
                 overlayAppearedAtMs = nowMs
@@ -594,6 +591,7 @@ internal class AiCandidateRowModel {
         aiScrollX = 0f
         overlayAppearedAtMs = null
         wasOverlayExpanded = false
+        needsOverlayGraceMeasurement = false
         draggingHandle = false
     }
 
@@ -716,7 +714,8 @@ internal class AiCandidateRowModel {
         return if (userShrunk) AiRowMode.OVERLAY_SHRUNK else AiRowMode.OVERLAY_EXPANDED
     }
 
-    fun computeGeometry(
+    fun computeGeometryInto(
+        out: AiRowGeometry,
         viewportLeft: Float,
         viewportRight: Float,
         candidatesContentWidth: Float,
@@ -727,63 +726,56 @@ internal class AiCandidateRowModel {
     ): AiRowGeometry {
         val rowWidth = (viewportRight - viewportLeft).coerceAtLeast(0f)
         val mode = resolveMode(rowWidth, candidatesContentWidth)
+        out.mode = mode
         if (mode == AiRowMode.HIDDEN) {
-            return AiRowGeometry(
-                mode = AiRowMode.HIDDEN,
-                areaLeft = viewportRight,
-                areaRight = viewportRight,
-                handleLeft = viewportRight,
-                handleRight = viewportRight,
-                chipsLeft = viewportRight,
-                chipsRight = viewportRight,
-                closeLeft = viewportRight,
-                closeRight = viewportRight,
-                extraCandidateTrailingSpace = 0f,
-                showShadow = false,
-                opaqueBackdrop = false,
-            )
+            out.areaLeft = viewportRight
+            out.areaRight = viewportRight
+            out.handleLeft = viewportRight
+            out.handleRight = viewportRight
+            out.chipsLeft = viewportRight
+            out.chipsRight = viewportRight
+            out.closeLeft = viewportRight
+            out.closeRight = viewportRight
+            out.extraCandidateTrailingSpace = 0f
+            out.showShadow = false
+            out.opaqueBackdrop = false
+            return out
         }
         val safeHandleW = minHandleWidth(rowWidth, handleWidthPx)
-        return when (mode) {
+        when (mode) {
             AiRowMode.POST_COMMIT -> {
                 val safeCloseW = closeWidthPx.coerceAtMost(rowWidth * 0.35f)
                 val handleLeft = viewportLeft
                 val handleRight = (handleLeft + safeHandleW).coerceAtMost(viewportRight - safeCloseW)
                 val closeRight = viewportRight
                 val closeLeft = (closeRight - safeCloseW).coerceAtLeast(handleRight)
-                AiRowGeometry(
-                    mode = AiRowMode.POST_COMMIT,
-                    areaLeft = viewportLeft,
-                    areaRight = viewportRight,
-                    handleLeft = handleLeft,
-                    handleRight = handleRight,
-                    chipsLeft = handleRight,
-                    chipsRight = closeLeft,
-                    closeLeft = closeLeft,
-                    closeRight = closeRight,
-                    extraCandidateTrailingSpace = 0f,
-                    showShadow = false,
-                    opaqueBackdrop = false,
-                )
+                out.areaLeft = viewportLeft
+                out.areaRight = viewportRight
+                out.handleLeft = handleLeft
+                out.handleRight = handleRight
+                out.chipsLeft = handleRight
+                out.chipsRight = closeLeft
+                out.closeLeft = closeLeft
+                out.closeRight = closeRight
+                out.extraCandidateTrailingSpace = 0f
+                out.showShadow = false
+                out.opaqueBackdrop = false
             }
             AiRowMode.FREE_ROOM -> {
                 val areaLeft = (viewportLeft + candidatesContentWidth + freeGapPx).coerceAtMost(viewportRight)
                 val areaRight = viewportRight
                 val handleRight = (areaLeft + safeHandleW).coerceAtMost(areaRight)
-                AiRowGeometry(
-                    mode = AiRowMode.FREE_ROOM,
-                    areaLeft = areaLeft,
-                    areaRight = areaRight,
-                    handleLeft = areaLeft,
-                    handleRight = handleRight,
-                    chipsLeft = handleRight,
-                    chipsRight = areaRight,
-                    closeLeft = areaRight,
-                    closeRight = areaRight,
-                    extraCandidateTrailingSpace = 0f,
-                    showShadow = false,
-                    opaqueBackdrop = false,
-                )
+                out.areaLeft = areaLeft
+                out.areaRight = areaRight
+                out.handleLeft = areaLeft
+                out.handleRight = handleRight
+                out.chipsLeft = handleRight
+                out.chipsRight = areaRight
+                out.closeLeft = areaRight
+                out.closeRight = areaRight
+                out.extraCandidateTrailingSpace = 0f
+                out.showShadow = false
+                out.opaqueBackdrop = false
             }
             AiRowMode.OVERLAY_EXPANDED, AiRowMode.OVERLAY_SHRUNK, AiRowMode.OVERLAY_DRAGGING -> {
                 val targetW = when (mode) {
@@ -797,24 +789,41 @@ internal class AiCandidateRowModel {
                 val areaRight = viewportRight
                 val handleRight = (areaLeft + safeHandleW).coerceAtMost(areaRight)
                 val showChips = mode != AiRowMode.OVERLAY_SHRUNK || displayedW > safeHandleW + 1f
-                AiRowGeometry(
-                    mode = mode,
-                    areaLeft = areaLeft,
-                    areaRight = areaRight,
-                    handleLeft = areaLeft,
-                    handleRight = handleRight,
-                    chipsLeft = if (showChips) handleRight else areaRight,
-                    chipsRight = areaRight,
-                    closeLeft = areaRight,
-                    closeRight = areaRight,
-                    extraCandidateTrailingSpace = displayedW,
-                    showShadow = true,
-                    opaqueBackdrop = true,
-                )
+                out.areaLeft = areaLeft
+                out.areaRight = areaRight
+                out.handleLeft = areaLeft
+                out.handleRight = handleRight
+                out.chipsLeft = if (showChips) handleRight else areaRight
+                out.chipsRight = areaRight
+                out.closeLeft = areaRight
+                out.closeRight = areaRight
+                out.extraCandidateTrailingSpace = displayedW
+                out.showShadow = true
+                out.opaqueBackdrop = true
             }
-            AiRowMode.HIDDEN -> error("unreachable")
+            AiRowMode.HIDDEN -> Unit
         }
+        return out
     }
+
+    fun computeGeometry(
+        viewportLeft: Float,
+        viewportRight: Float,
+        candidatesContentWidth: Float,
+        handleWidthPx: Float,
+        closeWidthPx: Float,
+        freeGapPx: Float,
+        animatedOverlayWidthPx: Float? = null,
+    ): AiRowGeometry = computeGeometryInto(
+        out = AiRowGeometry(AiRowMode.HIDDEN, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, false, false),
+        viewportLeft = viewportLeft,
+        viewportRight = viewportRight,
+        candidatesContentWidth = candidatesContentWidth,
+        handleWidthPx = handleWidthPx,
+        closeWidthPx = closeWidthPx,
+        freeGapPx = freeGapPx,
+        animatedOverlayWidthPx = animatedOverlayWidthPx,
+    )
 
     fun targetOverlayWidth(rowWidth: Float, handleWidthPx: Float): Float {
         val minW = minHandleWidth(rowWidth, handleWidthPx)
@@ -849,8 +858,7 @@ internal class AiCandidateRowModel {
             }
             AiRowMode.OVERLAY_EXPANDED, AiRowMode.OVERLAY_SHRUNK, AiRowMode.OVERLAY_DRAGGING -> {
                 if (isTapProtectedByGraceWindow(nowMs, geometry.mode) &&
-                    x >= geometry.areaLeft &&
-                    underlyingCandidateIndexAtX != null
+                    x >= geometry.areaLeft
                 ) {
                     return AiTouchOwner.CANDIDATES
                 }
@@ -888,10 +896,9 @@ internal class AiCandidateRowModel {
             }
             AiRowMode.OVERLAY_EXPANDED, AiRowMode.OVERLAY_SHRUNK, AiRowMode.OVERLAY_DRAGGING -> {
                 if (isTapProtectedByGraceWindow(nowMs, geometry.mode) &&
-                    x >= geometry.areaLeft &&
-                    underlyingCandidateIndexAtX != null
+                    x >= geometry.areaLeft
                 ) {
-                    return AiTapResult.CommitCandidate(underlyingCandidateIndexAtX)
+                    return underlyingCandidateIndexAtX?.let { AiTapResult.CommitCandidate(it) } ?: AiTapResult.None
                 }
                 when {
                     x < geometry.areaLeft -> underlyingCandidateIndexAtX?.let { AiTapResult.CommitCandidate(it) } ?: AiTapResult.None
@@ -923,7 +930,7 @@ internal class AiCandidateRowModel {
         fun hasFreeRoom(rowWidth: Float, candidatesContentWidth: Float): Boolean {
             if (rowWidth <= 0f) return false
             val free = rowWidth - candidatesContentWidth.coerceAtLeast(0f)
-            return free > rowWidth * FREE_ROOM_RATIO
+            return free.toDouble() * 10.0 > rowWidth.toDouble() * 3.0
         }
 
         fun minHandleWidth(rowWidth: Float, handleWidthPx: Float): Float =
