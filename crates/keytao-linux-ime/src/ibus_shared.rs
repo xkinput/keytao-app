@@ -27,8 +27,7 @@ use std::sync::{
 };
 use zbus::zvariant;
 
-/// Shared async synchronization for the per-backend [`MenuVoiceGate`] used by
-/// the IBus shim and GNOME IBus engine.
+/// Shared async `MenuVoiceGate` + inotify watcher for IBus shim and GNOME engine.
 #[derive(Default)]
 pub struct MenuVoiceSync {
     gate: Mutex<crate::voice_wiring::MenuVoiceGate>,
@@ -37,9 +36,7 @@ pub struct MenuVoiceSync {
 
 impl MenuVoiceSync {
     fn gate(&self) -> std::sync::MutexGuard<'_, crate::voice_wiring::MenuVoiceGate> {
-        self.gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn on_focus_in(&self) {
@@ -58,19 +55,18 @@ impl MenuVoiceSync {
         }
     }
 
-    pub fn decision(&self, policy_composing: bool) -> crate::voice_wiring::MenuClaimDecision {
-        self.gate()
-            .decision(std::time::Instant::now(), policy_composing)
+    pub fn try_claim(&self, ready: bool) -> (Option<u64>, Option<std::time::Duration>) {
+        match self.gate().decision(std::time::Instant::now(), ready) {
+            crate::voice_wiring::MenuClaimDecision::ClaimNow => {
+                let clicked = crate::reload_bus::claim_voice_toggle_request();
+                self.gate().finish_claim_attempt();
+                (clicked, None)
+            }
+            crate::voice_wiring::MenuClaimDecision::Wait(delay) => (None, Some(delay)),
+            crate::voice_wiring::MenuClaimDecision::Idle => (None, None),
+        }
     }
 
-    pub fn finish_claim_attempt(&self) {
-        self.gate().finish_claim_attempt();
-    }
-
-    /// Watch this backend's `inotify` `AsyncFd` and invoke `step` whenever a
-    /// click may be waiting. `step` returns `ControlFlow::Break(())` to stop
-    /// (e.g. engine destroyed), or `Continue(Some(delay))` to sleep until focus
-    /// settles, or `Continue(None)` to sleep idle with zero timers.
     pub async fn run_watcher<F, Fut>(&self, mut step: F)
     where
         F: FnMut() -> Fut,
@@ -81,27 +77,18 @@ impl MenuVoiceSync {
             self.gate().on_click_notified(std::time::Instant::now());
         }
         loop {
-            if self.gate().has_waiting_click(std::time::Instant::now()) {
+            let sleep_delay = if self.gate().has_waiting_click(std::time::Instant::now()) {
                 match step().await {
                     std::ops::ControlFlow::Break(()) => break,
-                    std::ops::ControlFlow::Continue(Some(delay)) => {
-                        tokio::select! {
-                            _ = tokio::time::sleep(delay) => {}
-                            _ = self.notify.notified() => {}
-                            _ = watcher.next_click() => {
-                                self.gate().on_click_notified(std::time::Instant::now());
-                            }
-                        }
-                        continue;
-                    }
-                    std::ops::ControlFlow::Continue(None) => {}
+                    std::ops::ControlFlow::Continue(delay) => delay,
                 }
-            }
+            } else {
+                None
+            };
             tokio::select! {
+                _ = async { tokio::time::sleep(sleep_delay.unwrap()).await }, if sleep_delay.is_some() => {}
                 _ = self.notify.notified() => {}
-                _ = watcher.next_click() => {
-                    self.gate().on_click_notified(std::time::Instant::now());
-                }
+                _ = watcher.next_click() => self.gate().on_click_notified(std::time::Instant::now()),
             }
         }
     }

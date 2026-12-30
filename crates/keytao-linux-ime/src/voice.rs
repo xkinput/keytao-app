@@ -517,6 +517,14 @@ struct PendingText {
     attempts: u32,
 }
 
+/// Why a field ended. Only `FocusOut` remembers the cancel time for the 5 s
+/// post-cancel menu guard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldEnd {
+    FocusOut,
+    Other,
+}
+
 /// Window after a focus-out cancels a running dictation during which a tray
 /// menu click ends silently instead of starting a new dictation (L1).
 const VOICE_MENU_POST_CANCEL_SUPPRESS_MS: u64 = 5_000;
@@ -1065,31 +1073,13 @@ impl DaemonVoice {
         outcome
     }
 
-    /// Handle a tray-menu voice toggle trigger for `field`, carrying the
-    /// `CLOCK_BOOTTIME` click timestamp from the request file.
+    /// Handle a tray-menu voice toggle trigger carrying the `CLOCK_BOOTTIME` click timestamp.
     pub fn on_menu_voice_toggle(
         &self,
         field: FieldId,
         policy_composing: bool,
         engine_enabled: bool,
         clicked_at_ms: u64,
-    ) -> ToggleOutcome {
-        self.on_menu_voice_toggle_at(
-            field,
-            policy_composing,
-            engine_enabled,
-            clicked_at_ms,
-            Instant::now(),
-        )
-    }
-
-    pub fn on_menu_voice_toggle_at(
-        &self,
-        field: FieldId,
-        policy_composing: bool,
-        engine_enabled: bool,
-        clicked_at_ms: u64,
-        now: Instant,
     ) -> ToggleOutcome {
         if !policy_composing || !engine_enabled {
             return ToggleOutcome::Ignored;
@@ -1105,7 +1095,7 @@ impl DaemonVoice {
                 return ToggleOutcome::Ignored;
             }
         }
-        self.on_voice_toggle_at(field, policy_composing, engine_enabled, now)
+        self.on_voice_toggle_at(field, policy_composing, engine_enabled, Instant::now())
     }
 
     /// Focus moved into `field`. Cancels any dictation owned by another field.
@@ -1129,28 +1119,19 @@ impl DaemonVoice {
     /// backend for focus_out, unset_focus, deactivate, destroy, disable, reset,
     /// sensitive content type, or client disconnect. Cancels immediately and
     /// drops any pending text for `field`.
-    pub fn end_field(&self, field: FieldId) -> bool {
-        self.end_field_inner(field, false, None)
+    pub fn end_field(&self, field: FieldId, reason: FieldEnd) -> bool {
+        let now_ms = (reason == FieldEnd::FocusOut)
+            .then(crate::voice_wiring::boottime_millis)
+            .flatten();
+        self.end_field_at(field, reason, now_ms)
     }
 
-    /// Focus-out variant of [`Self::end_field`]: remembers the `CLOCK_BOOTTIME`
-    /// timestamp when a running dictation (not an error message) was cancelled
-    /// so a tray-menu click less than 5 s later ends silently instead of
-    /// restarting dictation.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn end_field_on_focus_out(&self, field: FieldId) -> bool {
-        self.end_field_on_focus_out_at(field, crate::voice_wiring::boottime_millis())
-    }
-
-    pub fn end_field_on_focus_out_at(&self, field: FieldId, now_ms: Option<u64>) -> bool {
-        self.end_field_inner(field, true, now_ms)
-    }
-
-    fn end_field_inner(&self, field: FieldId, focus_out: bool, now_ms: Option<u64>) -> bool {
+    fn end_field_at(&self, field: FieldId, reason: FieldEnd, now_ms: Option<u64>) -> bool {
         let (cancelled, sync_monitor) = {
             let mut inner = self.lock();
             if inner.owner == Some(field) {
-                let was_running = focus_out && Self::is_running_dictation(&mut inner);
+                let was_running =
+                    reason == FieldEnd::FocusOut && Self::is_running_dictation(&mut inner);
                 Self::cancel_locked(&mut inner, true);
                 if was_running {
                     inner.last_focus_out_cancel_ms = now_ms;
@@ -2094,7 +2075,7 @@ def send_frame(kind, obj):
         // Sensitive field cancels.
         voice.on_voice_toggle(FIELD_A, true, true);
         wait_tick(&voice, FIELD_A, false, |t| t.bar.is_some());
-        assert!(voice.end_field(FIELD_A));
+        assert!(voice.end_field(FIELD_A, FieldEnd::Other));
         assert_eq!(voice.tick(FIELD_A, false), VoiceTick::idle());
 
         // Daemon disabled cancels.
@@ -3081,7 +3062,7 @@ while True:
             t_sv_missing.auxiliary_text.as_deref(),
             Some("🎤 还没有 SenseVoice 模型")
         );
-        voice.end_field(FIELD_A);
+        voice.end_field(FIELD_A, FieldEnd::Other);
 
         // Missing TinyASR -> names TinyASR in both bar and GNOME auxiliary text.
         *selected.lock().unwrap() = (Some(SelectedVoiceEngine::TinyAsr), None);
@@ -3101,7 +3082,7 @@ while True:
             t_ta_missing.auxiliary_text.as_deref(),
             Some("🎤 还没有 TinyASR 模型")
         );
-        voice.end_field(FIELD_A);
+        voice.end_field(FIELD_A, FieldEnd::Other);
 
         let sv_path = dir.join("sensevoice-small/sv1/sensevoice-small-q8.gguf");
         let ta_v1 = dir.join("tinyasr/1111111111111111/tinyasr.json");
@@ -3141,7 +3122,7 @@ while True:
                 .as_ref()
                 .is_some_and(|b| b.phase == VoiceBarPhase::Listening)
         });
-        voice.end_field(FIELD_A);
+        voice.end_field(FIELD_A, FieldEnd::Other);
 
         // Dictation 3: TinyASR languages changed (v2) without restarting DaemonVoice.
         *selected.lock().unwrap() = (Some(SelectedVoiceEngine::TinyAsr), Some(ta_v2.clone()));
@@ -3154,7 +3135,7 @@ while True:
                 .as_ref()
                 .is_some_and(|b| b.phase == VoiceBarPhase::Listening)
         });
-        voice.end_field(FIELD_A);
+        voice.end_field(FIELD_A, FieldEnd::Other);
 
         voice.shutdown();
 
@@ -3214,7 +3195,7 @@ while True:
 
         // 1) Focus-out cancels running dictation -> menu click < 5 s later starts nothing.
         start_running(&voice);
-        assert!(voice.end_field_on_focus_out_at(FIELD_A, Some(10_000)));
+        assert!(voice.end_field_at(FIELD_A, FieldEnd::FocusOut, Some(10_000)));
         assert!(matches!(
             voice.on_menu_voice_toggle(FIELD_A, true, true, 14_999),
             ToggleOutcome::Ignored
@@ -3227,45 +3208,45 @@ while True:
             ToggleOutcome::Handled(_)
         ));
         assert!(voice.is_active_for(FIELD_A));
-        voice.end_field(FIELD_A);
+        voice.end_field(FIELD_A, FieldEnd::Other);
 
         // 2) Key press between focus-out and menu click clears memory -> click starts.
         start_running(&voice);
-        assert!(voice.end_field_on_focus_out_at(FIELD_A, Some(20_000)));
+        assert!(voice.end_field_at(FIELD_A, FieldEnd::FocusOut, Some(20_000)));
         let _ = voice.on_key_press(FIELD_A, b'a' as u32, 0, false, false);
         assert!(matches!(
             voice.on_menu_voice_toggle(FIELD_A, true, true, 21_000),
             ToggleOutcome::Handled(_)
         ));
-        voice.end_field(FIELD_A);
+        voice.end_field(FIELD_A, FieldEnd::Other);
 
         // 3) Keyboard shortcut is NOT affected by focus-out memory, and clears it.
         start_running(&voice);
-        assert!(voice.end_field_on_focus_out_at(FIELD_A, Some(30_000)));
+        assert!(voice.end_field_at(FIELD_A, FieldEnd::FocusOut, Some(30_000)));
         assert!(matches!(
             voice.on_voice_toggle(FIELD_A, true, true),
             ToggleOutcome::Handled(_)
         ));
         assert!(voice.is_active_for(FIELD_A));
-        voice.end_field(FIELD_A);
+        voice.end_field(FIELD_A, FieldEnd::Other);
 
         // 4) Menu click >= 5 s after focus-out starts normally.
         start_running(&voice);
-        assert!(voice.end_field_on_focus_out_at(FIELD_A, Some(40_000)));
+        assert!(voice.end_field_at(FIELD_A, FieldEnd::FocusOut, Some(40_000)));
         assert!(matches!(
             voice.on_menu_voice_toggle(FIELD_A, true, true, 45_000),
             ToggleOutcome::Handled(_)
         ));
-        voice.end_field(FIELD_A);
+        voice.end_field(FIELD_A, FieldEnd::Other);
 
         // 5) Non-focus-out end_field (reset/destroy/disable/password) does NOT suppress.
         start_running(&voice);
-        assert!(voice.end_field(FIELD_A));
+        assert!(voice.end_field(FIELD_A, FieldEnd::Other));
         assert!(matches!(
             voice.on_menu_voice_toggle(FIELD_A, true, true, 50_100),
             ToggleOutcome::Handled(_)
         ));
-        voice.end_field(FIELD_A);
+        voice.end_field(FIELD_A, FieldEnd::Other);
 
         // 6) Focus-out while showing an error message (NoModel) does NOT suppress.
         *model_slot.lock().unwrap() = None;
@@ -3277,17 +3258,17 @@ while True:
             err_tick.bar.as_ref().map(|b| b.phase),
             Some(VoiceBarPhase::NoModel)
         );
-        assert!(voice.end_field_on_focus_out_at(FIELD_A, Some(60_000)));
+        assert!(voice.end_field_at(FIELD_A, FieldEnd::FocusOut, Some(60_000)));
         *model_slot.lock().unwrap() = Some(PathBuf::from("/fake/model.gguf"));
         assert!(matches!(
             voice.on_menu_voice_toggle(FIELD_A, true, true, 61_000),
             ToggleOutcome::Handled(_)
         ));
-        voice.end_field(FIELD_A);
+        voice.end_field(FIELD_A, FieldEnd::Other);
 
         // 7) Failed clock on focus-out does not suppress.
         start_running(&voice);
-        assert!(voice.end_field_on_focus_out_at(FIELD_A, None));
+        assert!(voice.end_field_at(FIELD_A, FieldEnd::FocusOut, None));
         assert!(matches!(
             voice.on_menu_voice_toggle(FIELD_A, true, true, 70_000),
             ToggleOutcome::Handled(_)

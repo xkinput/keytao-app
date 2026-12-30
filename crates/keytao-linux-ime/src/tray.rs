@@ -3,7 +3,7 @@ use crate::ai_actions::{
 };
 use keytao_core::ai_shortcuts::AiShortcutAction;
 use ksni::{MenuItem, Tray};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 pub struct KeytaoTray {
@@ -13,34 +13,21 @@ pub struct KeytaoTray {
 }
 
 impl KeytaoTray {
-    fn load() -> Self {
-        Self::load_from(keytao_core::default_user_data_dir())
-    }
-
     fn load_from(user_data_dir: Option<PathBuf>) -> Self {
-        let (menu_labels, voice_label) =
-            Self::read_labels_from(user_data_dir.as_deref(), crate::voice::global().is_available());
-        Self {
+        let mut tray = Self {
             user_data_dir,
-            menu_labels,
-            voice_label,
-        }
-    }
-
-    fn read_labels_from(root: Option<&Path>, voice_available: bool) -> ([String; 3], Option<String>) {
-        (
-            read_active_ai_menu_labels(root),
-            read_active_voice_menu_label(root, voice_available),
-        )
+            menu_labels: Default::default(),
+            voice_label: None,
+        };
+        tray.reload_shortcuts();
+        tray
     }
 
     fn reload_shortcuts(&mut self) {
-        let (menu_labels, voice_label) = Self::read_labels_from(
-            self.user_data_dir.as_deref(),
-            crate::voice::global().is_available(),
-        );
-        self.menu_labels = menu_labels;
-        self.voice_label = voice_label;
+        let root = self.user_data_dir.as_deref();
+        self.menu_labels = read_active_ai_menu_labels(root);
+        self.voice_label =
+            read_active_voice_menu_label(root, crate::voice::global().is_available());
     }
 }
 
@@ -106,7 +93,9 @@ impl Tray for KeytaoTray {
 
 pub fn spawn_tray() {
     std::thread::spawn(|| {
-        let service = ksni::TrayService::new(KeytaoTray::load());
+        let service = ksni::TrayService::new(KeytaoTray::load_from(
+            keytao_core::default_user_data_dir(),
+        ));
         let handle = service.handle();
         service.spawn();
         let Some(reload) = crate::reload_bus::subscribe() else {

@@ -120,17 +120,9 @@ impl InputContext {
     }
 
     /// Single "this field has ended" entry point for IBus shim contexts.
-    async fn end_voice_field(&self) {
-        self.end_voice_field_inner(false).await;
-    }
-
-    async fn end_voice_field_inner(&self, focus_out: bool) {
+    async fn end_voice_field(&self, reason: voice::FieldEnd) {
         let field = self.field_id();
-        let ended = if focus_out {
-            voice::global().end_field_on_focus_out(field)
-        } else {
-            voice::global().end_field(field)
-        };
+        let ended = voice::global().end_field(field, reason);
         let stopped = self.stop_voice_task();
         if ended || stopped {
             self.hide_voice_ui().await;
@@ -174,7 +166,7 @@ impl InputContext {
         match step {
             IbusCommitStep::None => {}
             IbusCommitStep::CancelSensitive => {
-                self.end_voice_field().await;
+                self.end_voice_field(voice::FieldEnd::Other).await;
                 return None;
             }
             IbusCommitStep::CancelDisabled => {
@@ -261,7 +253,7 @@ impl InputContext {
                     if !crate::reload_bus::engine_enabled() {
                         voice::global().on_daemon_disabled();
                     } else {
-                        voice::global().end_field(guard.field_id());
+                        voice::global().end_field(guard.field_id(), voice::FieldEnd::Other);
                     }
                     guard.finish_voice_task(token);
                     guard.hide_voice_ui().await;
@@ -286,25 +278,32 @@ impl InputContext {
         }
     }
 
-    async fn trigger_menu_voice_toggle(&self, ctxt: &SignalContext<'_>, clicked_at_ms: u64) {
-        crate::engine::sync_voice_available(&self.session, voice::global().is_available());
-        let is_active = self.is_active_now().await;
-        let Some(tick) = voice_wiring::handle_ibus_voice_toggle_without_key(
+    async fn toggle_voice(
+        &self,
+        ctxt: &SignalContext<'_>,
+        is_active: bool,
+        trigger: voice_wiring::VoiceTrigger,
+        committed: Option<&str>,
+    ) -> bool {
+        let is_menu = matches!(trigger, voice_wiring::VoiceTrigger::Menu { .. });
+        if is_menu {
+            crate::engine::sync_voice_available(&self.session, voice::global().is_available());
+        }
+        let Some(tick) = voice_wiring::handle_ibus_voice_toggle(
             self.field_id(),
-            clicked_at_ms,
+            trigger,
+            Some(&self.swallowed_ai_keys),
             self.session.input_policy().composing,
             crate::reload_bus::engine_enabled(),
             voice::global(),
         ) else {
-            return;
+            return false;
         };
-        if let Some(text) = self
-            .session
-            .commit_composition()
-            .as_ref()
-            .and_then(|s| s.committed.as_deref())
-            .filter(|t| !t.is_empty())
-        {
+        let menu_comp = is_menu.then(|| self.session.commit_composition()).flatten();
+        let text = committed
+            .or_else(|| menu_comp.as_ref().and_then(|s| s.committed.as_deref()))
+            .filter(|t| !t.is_empty());
+        if let Some(text) = text {
             let kimpanel_ctxt = self.kimpanel_ctxt.as_ref().filter(|_| is_active);
             clear_preedit(ctxt, kimpanel_ctxt).await;
             let _ = Self::commit_text(ctxt, ibus_text_variant(text)).await;
@@ -316,6 +315,7 @@ impl InputContext {
         if let Some(delay) = self.apply_voice_tick(tick, ctxt, None).await {
             self.ensure_voice_ticker(dictation, delay);
         }
+        true
     }
 
     fn is_active(&self, active: &Option<FocusedContext>) -> bool {
@@ -368,8 +368,13 @@ impl InputContext {
         }
     }
 
-    async fn reset_ui(&self, ctxt: Option<&SignalContext<'_>>, deactivate: bool, focus_out: bool) {
-        self.end_voice_field_inner(focus_out).await;
+    async fn reset_ui(
+        &self,
+        ctxt: Option<&SignalContext<'_>>,
+        deactivate: bool,
+        reason: voice::FieldEnd,
+    ) {
+        self.end_voice_field(reason).await;
         let was_active = {
             let mut active = self.active.lock().await;
             let is_active = self.is_active(&active);
@@ -438,7 +443,7 @@ impl InputContext {
         }
         if change.turned_sensitive {
             tracing::debug!("IBus InputContext: sensitive content type, passing keys through");
-            self.reset_ui(self.signal_ctxt.as_ref(), false, false).await;
+            self.reset_ui(self.signal_ctxt.as_ref(), false, voice::FieldEnd::Other).await;
         } else if change.policy.composing {
             self.menu_voice.notify_if_waiting();
         }
@@ -653,7 +658,7 @@ impl InputContext {
         let _activity = crate::hot_update::activity();
         tracing::debug!("IBus InputContext: FocusOut");
         self.session.clear_composition();
-        self.reset_ui(Some(&ctxt), true, true).await;
+        self.reset_ui(Some(&ctxt), true, voice::FieldEnd::FocusOut).await;
         runtime_log::drain_key_stats();
     }
 
@@ -667,7 +672,7 @@ impl InputContext {
         let _activity = crate::hot_update::activity();
         tracing::debug!("IBus InputContext: Reset");
         self.session.clear_composition();
-        self.reset_ui(Some(&ctxt), false, false).await;
+        self.reset_ui(Some(&ctxt), false, voice::FieldEnd::Other).await;
     }
 
     async fn set_cursor_location(&self, x: i32, y: i32, _w: i32, h: i32) {
@@ -742,7 +747,7 @@ impl InputContext {
         let _activity = crate::hot_update::activity();
         tracing::debug!("IBus InputContext: Disable");
         self.session.clear_composition();
-        self.reset_ui(Some(&ctxt), true, false).await;
+        self.reset_ui(Some(&ctxt), true, voice::FieldEnd::Other).await;
         runtime_log::drain_key_stats();
     }
 
@@ -860,33 +865,15 @@ impl InputContext {
                 state: ime_state,
                 physical_key,
             } => {
-                // Commit open composition before toggling voice; only swallow
-                // the key and apply voice tick when voice actually accepts it.
-                if let Some(tick) = voice_wiring::handle_ibus_voice_toggle(
-                    self.field_id(),
-                    physical_key,
-                    &self.swallowed_ai_keys,
-                    self.session.input_policy().composing,
-                    crate::reload_bus::engine_enabled(),
-                    voice::global(),
-                ) {
-                    if let Some(text) = ime_state
-                        .committed
-                        .as_deref()
-                        .filter(|t| !t.is_empty())
-                    {
-                        let kimpanel_ctxt = self.kimpanel_ctxt.as_ref().filter(|_| is_active);
-                        clear_preedit(&ctxt, kimpanel_ctxt).await;
-                        let _ = Self::commit_text(&ctxt, ibus_text_variant(text)).await;
-                        self.surrounding_text.apply_commit("", text);
-                        let _ = Self::require_surrounding_text(&ctxt).await;
-                    }
-                    self.clear_ui(&ctxt, is_active).await;
-                    let dictation = tick.dictation;
-                    if let Some(delay) = self.apply_voice_tick(tick, &ctxt, None).await {
-                        self.ensure_voice_ticker(dictation, delay);
-                    }
-                } else {
+                if !self
+                    .toggle_voice(
+                        &ctxt,
+                        is_active,
+                        voice_wiring::VoiceTrigger::Key(physical_key),
+                        ime_state.committed.as_deref(),
+                    )
+                    .await
+                {
                     return crate::hot_update::KeyReply::new(false, activity);
                 }
             }
@@ -1000,7 +987,7 @@ async fn remove_input_context(server: &ObjectServer, path: &ObjectPath<'_>) -> z
         input.closed = true;
         runtime_log::drain_key_stats();
         input.session.clear_composition();
-        input.reset_ui(None, true, false).await;
+        input.reset_ui(None, true, voice::FieldEnd::Other).await;
     }
     input?;
     service?;
@@ -1432,9 +1419,21 @@ pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
         () = watch_context_owners(changes, &server, &contexts) => {
             tracing::warn!("IBus D-Bus owner watch closed");
         }
-        () = watch_voice_toggle_requests(&server, &active, &menu_voice) => {
-            tracing::warn!("IBus voice toggle watch closed");
-        }
+        () = menu_voice.run_watcher(|| async {
+            let Some(path) = active.lock().await.as_ref().map(|c| c.path.clone()) else {
+                return std::ops::ControlFlow::Continue(None);
+            };
+            let Ok(iface) = server.interface::<_, InputContext>(&path).await else {
+                return std::ops::ControlFlow::Continue(None);
+            };
+            let guard = iface.get().await;
+            let ready = !guard.closed && guard.is_active_now().await && guard.session.input_policy().composing;
+            let (clicked, wait) = menu_voice.try_claim(ready);
+            if let (Some(clicked_at_ms), Some(ctxt)) = (clicked, guard.signal_ctxt.clone()) {
+                guard.toggle_voice(&ctxt, true, voice_wiring::VoiceTrigger::Menu { clicked_at_ms }, None).await;
+            }
+            std::ops::ControlFlow::Continue(wait)
+        }) => tracing::warn!("IBus voice toggle watch closed"),
         () = async {
             let mut messages = zbus::MessageStream::from(&conn);
             while let Some(message) = messages.next().await {
@@ -1446,42 +1445,6 @@ pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
             tracing::warn!("IBus D-Bus connection closed");
         } => {}
     }
-}
-
-async fn watch_voice_toggle_requests(
-    server: &ObjectServer,
-    active: &ActiveContext,
-    menu_voice: &ibus_shared::MenuVoiceSync,
-) {
-    menu_voice
-        .run_watcher(|| async {
-            let Some(path) = active.lock().await.as_ref().map(|ctx| ctx.path.clone()) else {
-                return std::ops::ControlFlow::Continue(None);
-            };
-            let Ok(iface) = server.interface::<_, InputContext>(&path).await else {
-                return std::ops::ControlFlow::Continue(None);
-            };
-            let guard = iface.get().await;
-            let ready = !guard.closed
-                && guard.is_active_now().await
-                && guard.session.input_policy().composing;
-            let wait = match menu_voice.decision(ready) {
-                voice_wiring::MenuClaimDecision::ClaimNow => {
-                    let clicked = crate::reload_bus::claim_voice_toggle_request();
-                    menu_voice.finish_claim_attempt();
-                    if let Some(clicked_at_ms) = clicked {
-                        if let Some(ctxt) = guard.signal_ctxt.clone() {
-                            guard.trigger_menu_voice_toggle(&ctxt, clicked_at_ms).await;
-                        }
-                    }
-                    None
-                }
-                voice_wiring::MenuClaimDecision::Wait(delay) => Some(delay),
-                voice_wiring::MenuClaimDecision::Idle => None,
-            };
-            std::ops::ControlFlow::Continue(wait)
-        })
-        .await;
 }
 
 async fn context_owner_changes(

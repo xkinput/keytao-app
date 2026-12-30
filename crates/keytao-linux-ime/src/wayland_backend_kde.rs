@@ -268,16 +268,8 @@ impl App {
 
     /// Single "this field has ended" entry point for KDE Wayland (called by
     /// `Activate`, `Deactivate`, `Reset`, and sensitive `ContentType`).
-    fn end_voice_field(&mut self) -> bool {
-        self.end_voice_field_inner(false)
-    }
-
-    fn end_voice_field_inner(&mut self, focus_out: bool) -> bool {
-        let ended = if focus_out {
-            self.voice.end_field_on_focus_out(voice::global())
-        } else {
-            self.voice.end_field(voice::global())
-        };
+    fn end_voice_field(&mut self, reason: voice::FieldEnd) -> bool {
+        let ended = self.voice.end_field(voice::global(), reason);
         self.voice_buttons.clear();
         self.voice_pressed = None;
         self.sync_kimpanel_voice_aux(None);
@@ -422,26 +414,20 @@ impl App {
         self.apply_voice_tick(tick, qh);
     }
 
-    fn maybe_claim_menu_voice_toggle(&mut self, qh: &QueueHandle<Self>) -> bool {
-        self.maybe_claim_menu_voice_toggle_at(qh, Instant::now())
-    }
-
-    fn maybe_claim_menu_voice_toggle_at(&mut self, qh: &QueueHandle<Self>, now: Instant) -> bool {
+    fn maybe_claim_menu_voice_toggle(&mut self, qh: &QueueHandle<Self>, now: Instant) -> bool {
         let ready =
             self.active && self.context.is_some() && self.session.input_policy().composing;
-        if self.menu_voice_gate.decision(now, ready) != voice_wiring::MenuClaimDecision::ClaimNow {
-            return false;
-        }
-        let clicked_at_ms = reload_bus::claim_voice_toggle_request();
-        self.menu_voice_gate.finish_claim_attempt();
-        let Some(clicked_at_ms) = clicked_at_ms else {
+        let Some(clicked_at_ms) =
+            self.menu_voice_gate
+                .try_claim(now, ready, reload_bus::claim_voice_toggle_request)
+        else {
             return false;
         };
         crate::engine::sync_voice_available(&self.session, voice::global().is_available());
         let has_open_comp = self.has_open_composition();
         self.with_voice_host(qh, |voice_state, host| {
-            let _ = voice_state.handle_menu_toggle(
-                clicked_at_ms,
+            let _ = voice_state.handle_toggle(
+                voice_wiring::VoiceTrigger::Menu { clicked_at_ms },
                 has_open_comp,
                 voice::global(),
                 host,
@@ -451,8 +437,8 @@ impl App {
     }
 
     /// Stop using the context as soon as KWin deactivates or replaces it.
-    fn reset_context_state(&mut self, focus_out: bool) {
-        let _ = self.end_voice_field_inner(focus_out);
+    fn reset_context_state(&mut self, reason: voice::FieldEnd) {
+        let _ = self.end_voice_field(reason);
         self.menu_voice_gate.on_focus_out();
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
@@ -623,7 +609,7 @@ impl App {
             self.swallowed_ai_keys.clear();
             self.deployment.reset();
             self.deployment_text = None;
-            if self.end_voice_field() {
+            if self.end_voice_field(voice::FieldEnd::Other) {
                 self.hide_panel_popup();
             }
             if let Some(kimpanel) = &self.kimpanel {
@@ -1327,7 +1313,7 @@ impl App {
                     bar_sync: &mut bar_sync,
                 };
                 voice_state.handle_toggle(
-                    physical_key,
+                    voice_wiring::VoiceTrigger::Key(physical_key),
                     has_toggle_comp,
                     voice::global(),
                     &mut host,
@@ -1545,8 +1531,12 @@ impl Dispatch<ZwpInputMethodV1, ()> for App {
         match event {
             zwp_input_method_v1::Event::Activate { id } => {
                 tracing::info!("KDE input-method-v1 context activated!");
-                let was_active = state.active;
-                state.reset_context_state(was_active);
+                let reason = if state.active {
+                    voice::FieldEnd::FocusOut
+                } else {
+                    voice::FieldEnd::Other
+                };
+                state.reset_context_state(reason);
                 // Every activation starts from the protocol defaults: hint
                 // none, purpose normal.
                 state
@@ -1574,7 +1564,7 @@ impl Dispatch<ZwpInputMethodV1, ()> for App {
                 // Do not debounce protocol cleanup: queued keys, reloads and
                 // repeat timers must never send requests through these proxies.
                 if state.context.as_ref().is_some_and(|live| *live == context) {
-                    state.reset_context_state(true);
+                    state.reset_context_state(voice::FieldEnd::FocusOut);
                     runtime_log::drain_key_stats();
                 } else {
                     tracing::debug!("KDE: deactivate for an already replaced context");
@@ -1630,7 +1620,7 @@ impl Dispatch<ZwpInputMethodContextV1, ()> for App {
             zwp_input_method_context_v1::Event::Reset => {
                 // Finding 5: KDE Reset ends the current field and must cancel
                 // any active dictation immediately.
-                let _ = state.end_voice_field();
+                let _ = state.end_voice_field(voice::FieldEnd::Other);
                 state.deployment.reset();
                 state.deployment_text = None;
                 state.surrounding_text.invalidate();
@@ -2097,7 +2087,7 @@ fn run_event_loop(
         queue
             .dispatch_pending(app)
             .map_err(|e| format!("KDE Wayland dispatch: {e}"))?;
-        app.maybe_claim_menu_voice_toggle(&qh);
+        app.maybe_claim_menu_voice_toggle(&qh, Instant::now());
         app.refresh_deployment_hint(None, &qh);
         if take_expired_deadline(&mut app.mode_hint_until) {
             let mut state = app.ime_state.take()
@@ -2173,15 +2163,7 @@ fn run_event_loop(
                 revents: 0,
             });
         }
-        let voice_pfd_idx = voice_watcher.fd().map(|fd| {
-            let idx = pfds.len();
-            pfds.push(libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            });
-            idx
-        });
+        let voice_pfd_idx = voice_watcher.push_pollfd(&mut pfds);
         let ready =
             unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if ready < 0 {
