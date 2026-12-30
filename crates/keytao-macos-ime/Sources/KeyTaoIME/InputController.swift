@@ -32,6 +32,14 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
     private static var schemaChangeTracker = KeyTaoSchemaChangeTracker()
 
     private var session: UnsafeMutableRawPointer?
+    // Retain sessions for the 4 most recently deactivated controllers so quick
+    // document switches stay instant even when no spare session is ready, while
+    // evicting older controllers keeps long-running memory bounded to O(1).
+    private static let maxRetainedInactiveSessions = 4
+    private struct WeakController {
+        weak var controller: KeyTaoInputController?
+    }
+    private static var inactiveSessionControllers: [WeakController] = []
     // Process-wide floating panels: IMKit retains controllers for every client
     // document over hours, so per-controller NSPanels multiply CoreAnimation
     // backing stores and AppKit view trees linearly with open windows/tabs.
@@ -192,6 +200,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         if let session {
             KeyTaoRuntime.shared.releaseSession(session)
         }
+        Self.inactiveSessionControllers.removeAll { $0.controller == nil }
     }
 
     // MARK: IMKStateSetting
@@ -215,6 +224,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         Self.focusedController = self
         activeClient = client
         isActive = true
+        removeFromInactiveSessionPool()
         VoiceDictationCoordinator.shared.notifyFocusOrClientChanged(
             controller: self,
             client: client,
@@ -272,13 +282,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         keytao_clear_prediction_context()
         hideCandidates()
         hideModeIndicator()
-        // Release the inactive librime/Lua session so long-lived IMKit
-        // controllers do not accumulate tens of MB of small heap blocks; the
-        // core runtime keeps a single fresh spare ready for the next focus.
-        if let released = session {
-            session = nil
-            KeyTaoRuntime.shared.releaseSession(released)
-        }
+        retainInactiveSessionOrEvictOldest()
         cachedInputMenu = nil
         lastModifierFlags = []
         modifierTap.clear()
@@ -1526,6 +1530,28 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         return session
     }
 
+    private func removeFromInactiveSessionPool() {
+        Self.inactiveSessionControllers.removeAll { $0.controller == nil || $0.controller === self }
+    }
+
+    private func releaseOwnedSession() {
+        removeFromInactiveSessionPool()
+        if let released = session {
+            session = nil
+            KeyTaoRuntime.shared.releaseSession(released)
+        }
+    }
+
+    private func retainInactiveSessionOrEvictOldest() {
+        Self.inactiveSessionControllers.removeAll { $0.controller == nil || $0.controller === self }
+        guard session != nil else { return }
+        Self.inactiveSessionControllers.append(WeakController(controller: self))
+        while Self.inactiveSessionControllers.count > Self.maxRetainedInactiveSessions {
+            let oldest = Self.inactiveSessionControllers.removeFirst().controller
+            oldest?.releaseOwnedSession()
+        }
+    }
+
     private func runtimeDidReload() {
         ImeThemeManager.shared.invalidateCache()
         updateCachedInputMenuTitles()
@@ -1538,10 +1564,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
             hasComposition = false
             hideCandidates()
             hideModeIndicator()
-            if let released = session {
-                session = nil
-                KeyTaoRuntime.shared.releaseSession(released)
-            }
+            releaseOwnedSession()
             return
         }
 
