@@ -655,6 +655,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             selectionModeActive = false
             navigationResetOnShow = false
         }
+        if (lastReadiness == Readiness.PERMISSION_MISSING || lastReadiness == Readiness.STORAGE_NOT_READY) {
+            KeytaoAndroidPaths.retryResolution()
+        }
         val theme = resolvePresentationTheme()
         keyboardView?.updateTheme(theme)
         applyNavigationBarAppearance(theme)
@@ -1178,6 +1181,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (wasStripOnly != candidateStripOnly) {
             migrateOpenCompositionPresentation(defaultPreeditPresentation())
         }
+        if (lastReadiness == Readiness.PERMISSION_MISSING || lastReadiness == Readiness.STORAGE_NOT_READY) {
+            KeytaoAndroidPaths.retryResolution()
+        }
         val theme = resolvePresentationTheme()
         keyboardView?.updateTheme(theme)
         applyNavigationBarAppearance(theme)
@@ -1194,6 +1200,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private fun loadPresentationConfig(): KeytaoAndroidImeConfig {
         markPresentationLoad()
         val rootAvailable = KeytaoAndroidPaths.userRootOrNull(this) != null
+        if (!rootAvailable) presentationLoadedWithoutRoot = true
         val config = KeytaoAndroidImeConfig.load(this)
         clipboardConfigLoaded = rootAvailable
         return config
@@ -1201,6 +1208,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     private fun resolvePresentationTheme(): KeytaoImeTheme {
         markPresentationLoad()
+        if (KeytaoAndroidPaths.userRootOrNull(this) == null) presentationLoadedWithoutRoot = true
         return KeytaoThemeResolver.resolve(this)
     }
 
@@ -4087,7 +4095,12 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     private fun shouldRetryReadiness(): Boolean = when (lastReadiness) {
-        Readiness.STORAGE_NOT_READY, Readiness.NOT_DEPLOYED, Readiness.DEPLOYING, Readiness.NATIVE_UNAVAILABLE -> true
+        Readiness.STORAGE_NOT_READY,
+        Readiness.PERMISSION_MISSING,
+        Readiness.NOT_DEPLOYED,
+        Readiness.DEPLOYING,
+        Readiness.NATIVE_UNAVAILABLE,
+        -> true
         else -> false
     }
 
