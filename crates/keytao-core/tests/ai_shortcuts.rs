@@ -1358,3 +1358,60 @@ fn voice_availability_gate_and_conflict_support_checks() {
     runtime.shutdown().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Windows decides from the last answer whether a chord belongs to the input
+/// method. An answer without the shortcuts kills Ctrl+Alt+R/A/T/P until the next
+/// ordinary key, which is what every focus change did.
+#[test]
+fn every_state_answer_carries_the_shortcuts() {
+    let _guard = lock_rime();
+    let dir = smoke_fixture::scratch_dir("shortcuts-in-every-answer");
+    write_fixture_dir(&dir);
+    let runtime = ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned())
+        .with_ime_host()
+        .with_ai_shortcut_platform(AiShortcutPlatform::Windows);
+    runtime.init().unwrap();
+    let session = runtime.create_session().unwrap();
+    session.set_voice_available(true);
+
+    let expected = session.state();
+    assert!(expected.voice_shortcut.is_some());
+    assert_eq!(expected.ai_bindings.len(), 3);
+    let check = |label: &str, state: Option<keytao_core::ImeState>| {
+        let state = state.unwrap_or_else(|| panic!("{label}: no answer"));
+        assert_eq!(state.voice_shortcut, expected.voice_shortcut, "{label}");
+        assert_eq!(state.ai_shortcuts, expected.ai_shortcuts, "{label}");
+        assert_eq!(state.ai_bindings, expected.ai_bindings, "{label}");
+        assert_eq!(state.schema_shortcuts, expected.schema_shortcuts, "{label}");
+    };
+
+    check("focus change", session.set_context_ascii_mode(None));
+    check(
+        "host asks for ASCII",
+        session.set_context_ascii_mode(Some(true)),
+    );
+    check("focus back", session.set_context_ascii_mode(None));
+    check(
+        "input policy",
+        session.set_input_policy(InputContextPolicy::default()),
+    );
+    check("reset", session.reset());
+    check("English", session.set_ascii_mode(true));
+    check("Chinese", session.set_ascii_mode(false));
+    for key in "fj".bytes() {
+        session.process_key_result(u32::from(key), 0).unwrap();
+    }
+    check("highlight", session.highlight_candidate_on_page(1));
+    check(
+        "delete",
+        session
+            .delete_candidate_on_page_result(1)
+            .map(|(state, _)| state),
+    );
+    check("page", session.change_page(false));
+    check("clear", session.clear_composition());
+
+    drop(session);
+    runtime.shutdown().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
