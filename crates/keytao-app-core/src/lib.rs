@@ -180,6 +180,59 @@ impl Core {
         runtime: AppRuntime,
         download_cancel: tokio::sync::watch::Sender<u64>,
     ) -> Result<Arc<Core>, CoreError> {
+        let (core, state_file_existed) =
+            Self::new_base(env, sink, runtime, download_cancel)?;
+        if matches!(core.env.platform, Platform::Windows | Platform::Linux) && state_file_existed {
+            let mut state = core.lock_state();
+            if !state.onboarding_completed && !state.onboarding_started {
+                let mut next = state.clone();
+                next.onboarding_completed = true;
+                next.onboarding_initialized = true;
+                if let Err(error) = next.save(&core.env.data_dir) {
+                    tracing::warn!(%error, "Failed to persist existing-user desktop onboarding state");
+                }
+                *state = next;
+            }
+        }
+        if let Err(error) = AppOperation::run("package_store_migrate", || {
+            package_store::PackageStore::new(&core).migrate()
+        }) {
+            tracing::warn!(%error, "Package store migration will retry at next startup");
+        }
+        if let Err(error) = AppOperation::run("snow_package_migrate", || {
+            addon_store::migrate_snow_package(&core)
+        }) {
+            tracing::warn!(%error, "Snow package migration will retry at next startup");
+        }
+        update::prune_app_update_cache(&core);
+        download::prune_stale_download_scratch(&core);
+        if core.env.platform != Platform::Ios {
+            speech_models::prune_stale_files(&core, None);
+        }
+        packages::package_logos::prune_package_logo_cache(&core);
+        Ok(core)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    pub(crate) fn new_for_migration(
+        env: AppEnv,
+        sink: Arc<dyn EventSink>,
+    ) -> Result<Arc<Core>, CoreError> {
+        let (core, _) = Self::new_base(
+            env,
+            sink,
+            AppRuntime::Flutter,
+            tokio::sync::watch::channel(0).0,
+        )?;
+        Ok(core)
+    }
+
+    fn new_base(
+        env: AppEnv,
+        sink: Arc<dyn EventSink>,
+        runtime: AppRuntime,
+        download_cancel: tokio::sync::watch::Sender<u64>,
+    ) -> Result<(Arc<Core>, bool), CoreError> {
         let loaded = AppOperation::run("app_state_load", || {
             AppState::load_if_present(&env.data_dir)
         });
@@ -234,35 +287,7 @@ impl Core {
         *core.lock_state() = AppOperation::run("app_state_reload", || {
             AppState::load(&core.env.data_dir)
         })?;
-        if matches!(core.env.platform, Platform::Windows | Platform::Linux) && state_file_existed {
-            let mut state = core.lock_state();
-            if !state.onboarding_completed && !state.onboarding_started {
-                let mut next = state.clone();
-                next.onboarding_completed = true;
-                next.onboarding_initialized = true;
-                if let Err(error) = next.save(&core.env.data_dir) {
-                    tracing::warn!(%error, "Failed to persist existing-user desktop onboarding state");
-                }
-                *state = next;
-            }
-        }
-        if let Err(error) = AppOperation::run("package_store_migrate", || {
-            package_store::PackageStore::new(&core).migrate()
-        }) {
-            tracing::warn!(%error, "Package store migration will retry at next startup");
-        }
-        if let Err(error) = AppOperation::run("snow_package_migrate", || {
-            addon_store::migrate_snow_package(&core)
-        }) {
-            tracing::warn!(%error, "Snow package migration will retry at next startup");
-        }
-        update::prune_app_update_cache(&core);
-        download::prune_stale_download_scratch(&core);
-        if core.env.platform != Platform::Ios {
-            speech_models::prune_stale_files(&core, None);
-        }
-        packages::package_logos::prune_package_logo_cache(&core);
-        Ok(core)
+        Ok((core, state_file_existed))
     }
 
     pub fn env(&self) -> &AppEnv {

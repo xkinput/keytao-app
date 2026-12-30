@@ -258,3 +258,23 @@ tasks.matching {
 }.configureEach {
     dependsOn("stageKeytaoSpeechLibs")
 }
+
+// Flutter adds its assets after the merge of the Android assets.
+tasks.matching { it.name.startsWith("copyFlutterAssets") }.configureEach {
+    val pruneScript = repoRoot.resolve("scripts/prune-unused-flutter-fonts.py")
+    val python = if (System.getProperty("os.name").startsWith("Windows")) "python" else "python3"
+    doLast {
+        for (dir in outputs.files.files) {
+            val flutterAssets = File(dir, "flutter_assets")
+            if (flutterAssets.isDirectory) {
+                val proc = ProcessBuilder(python, pruneScript.absolutePath, "--keep-regular", flutterAssets.absolutePath)
+                    .redirectErrorStream(true)
+                    .start()
+                val output = proc.inputStream.bufferedReader().readText()
+                if (proc.waitFor() != 0) {
+                    throw GradleException("prune-unused-flutter-fonts.py failed: $output")
+                }
+            }
+        }
+    }
+}

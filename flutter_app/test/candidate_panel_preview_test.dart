@@ -263,8 +263,8 @@ void main() {
       final root = Directory.systemTemp.createTempSync('keytao-mode-backdrop-');
       addTearDown(() => root.deleteSync(recursive: true));
       Directory('${root.path}/theme-backgrounds').createSync();
-      File('../crates/keytao-theme/backgrounds/ridge-day.png')
-          .copySync('${root.path}/theme-backgrounds/ridge-day.png');
+      File('../crates/keytao-theme/backgrounds/ridge-day.jpg')
+          .copySync('${root.path}/theme-backgrounds/ridge-day.jpg');
       final theme = controller.resolveCandidatePanelPreview(
         colorScheme: UiColorSchemeDto.light,
         accentColor: '#3B73D9',

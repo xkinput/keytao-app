@@ -361,10 +361,15 @@ final class PanelBackdrop {
                 cachedImage = nil
                 return nil
             }
-            let url = ImeThemeManager.shared.backgroundsDirectory.appendingPathComponent("\(id).png")
+            let backgrounds = ImeThemeManager.shared.backgroundsDirectory
+            let candidates = [
+                backgrounds.appendingPathComponent("\(id).jpg"),
+                backgrounds.appendingPathComponent("\(id).png"),
+            ]
             var st = stat()
-            guard lstat(url.path, &st) == 0,
-                  (st.st_mode & S_IFMT) == S_IFREG else {
+            guard let url = candidates.first(where: {
+                lstat($0.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
+            }) else {
                 stamp = nil
                 cachedImage = nil
                 return nil
@@ -382,7 +387,8 @@ final class PanelBackdrop {
             cachedImage = nil
             guard currentStamp.size > 0, currentStamp.size <= 16 * 1024 * 1024,
                   let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-                  CGImageSourceGetType(source) as String? == "public.png",
+                  let imageType = CGImageSourceGetType(source) as String?,
+                  (imageType == "public.png" || imageType == "public.jpeg"),
                   let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
                   let width = props[kCGImagePropertyPixelWidth] as? Int,
                   let height = props[kCGImagePropertyPixelHeight] as? Int,

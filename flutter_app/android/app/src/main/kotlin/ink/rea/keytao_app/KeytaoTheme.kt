@@ -59,13 +59,17 @@ internal object KeyboardBackgroundImage {
         "(?:ridge|sky|leaves)-(?:day|night)(?:-panel)?|ink-mist|tidal-blue|dune-light|custom-[0-9a-f]{64}"
     )
 
-    fun file(root: File?, id: String?): File? =
-        if (root != null && id != null && validId.matches(id)) File(root, "theme-backgrounds/$id.png") else null
+    fun file(root: File?, id: String?): File? {
+        if (root == null || id == null || !validId.matches(id)) return null
+        val jpg = File(root, "theme-backgrounds/$id.jpg")
+        return if (jpg.isFile) jpg else File(root, "theme-backgrounds/$id.png")
+    }
 
     fun decode(file: File): Bitmap? {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.path, options)
-        if (options.outMimeType != "image/png" || options.outWidth <= 0 || options.outHeight <= 0) return null
+        if ((options.outMimeType != "image/png" && options.outMimeType != "image/jpeg") ||
+            options.outWidth <= 0 || options.outHeight <= 0) return null
         val longest = max(options.outWidth, options.outHeight)
         options.inSampleSize = 1
         while (longest / options.inSampleSize > 1600) options.inSampleSize *= 2

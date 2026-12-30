@@ -113,7 +113,7 @@ pub fn migrate_default_if_needed(root: &Path, bundled: &Path) -> Result<bool, Co
     let data_dir = dirs::data_local_dir()
         .ok_or_else(|| CoreError::Other("Cannot determine app data directory".into()))?
         .join("ink.rea.keytao-app");
-    let core = Core::new(
+    let core = Core::new_for_migration(
         crate::AppEnv {
             cache_dir: data_dir.join("cache"),
             data_dir,
