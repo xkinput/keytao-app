@@ -93,44 +93,11 @@ pub fn prune_rime_build_artifacts(
                     .map(str::to_owned)
             })
             .collect::<Option<_>>()?;
-        if !fs::symlink_metadata(&dirs.staging_dir).ok()?.is_dir() {
-            return None;
-        }
-        let present_ids: BTreeSet<String> = fs::read_dir(&dirs.staging_dir)
-            .ok()?
-            .filter_map(|entry| {
-                let entry = entry.ok()?;
-                let kind = entry.file_type().ok()?;
-                (kind.is_file())
-                    .then(|| entry.file_name().to_str().and_then(output_id).map(str::to_owned))
-                    .flatten()
-            })
-            .collect();
-        if present_ids.is_empty() {
-            return Some(Vec::new());
-        }
-        // Fast path: scan schemas without Lua tokenization first. Since Lua scanning can
-        // only add to `keep` (or bail out keeping everything), if every output ID on disk
-        // is already reachable from the schema graph, nothing can be pruned.
-        if let Some(fast_outputs) =
-            reachable_rime_build_outputs_with_lua(user_dir, shared_dir, &schemas, false, true, false)
-        {
-            let fast_keep: BTreeSet<String> = fast_outputs
-                .iter()
-                .filter_map(|name| output_id(name).map(str::to_owned))
-                .collect();
-            if present_ids.is_subset(&fast_keep) {
-                return Some(Vec::new());
-            }
-        }
         let outputs = reachable_rime_build_outputs(user_dir, shared_dir, &schemas, false, true)?;
         let mut keep: BTreeSet<String> = outputs
             .iter()
             .filter_map(|name| output_id(name).map(str::to_owned))
             .collect();
-        if present_ids.is_subset(&keep) {
-            return Some(Vec::new());
-        }
         // A dictionary ID also protects a compiled schema with that ID.
         let mut checked: BTreeSet<_> = schemas.into_iter().collect();
         loop {
@@ -156,6 +123,9 @@ pub fn prune_rime_build_artifacts(
                     .filter_map(|name| output_id(name).map(str::to_owned)),
             );
             checked.extend(kept_schemas);
+        }
+        if !fs::symlink_metadata(&dirs.staging_dir).ok()?.is_dir() {
+            return None;
         }
         fs::read_dir(&dirs.staging_dir)
             .ok()?
@@ -193,24 +163,6 @@ pub(crate) fn reachable_rime_build_outputs(
     schemas: &[String],
     require_current_inputs: bool,
     resolve_references: bool,
-) -> Option<BTreeSet<String>> {
-    reachable_rime_build_outputs_with_lua(
-        user_dir,
-        shared_dir,
-        schemas,
-        require_current_inputs,
-        resolve_references,
-        resolve_references,
-    )
-}
-
-fn reachable_rime_build_outputs_with_lua(
-    user_dir: &Path,
-    shared_dir: Option<&Path>,
-    schemas: &[String],
-    require_current_inputs: bool,
-    resolve_references: bool,
-    scan_lua: bool,
 ) -> Option<BTreeSet<String>> {
     let dirs = RuntimeDirs::resolve(user_dir, shared_dir.unwrap_or(user_dir)).ok()?;
     let fingerprints = require_current_inputs
@@ -250,7 +202,7 @@ fn reachable_rime_build_outputs_with_lua(
             }
         }
     }
-    if scan_lua {
+    if graph.strict {
         graph.lua_sources()?;
     }
     Some(graph.outputs)

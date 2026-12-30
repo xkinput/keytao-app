@@ -346,64 +346,6 @@ pub(crate) fn verify_android_deployment(root: &std::path::Path) -> Result<(), Co
     crate::upload_bundle::verify_deploy_artifacts(root, Some(&dirs.shared_data_dir), &schemas)
 }
 
-fn render_package_schema_logos(user_dir: &std::path::Path, shared: &std::path::Path, key: &str) {
-    let mut search_dirs = Vec::new();
-    if let Some(dirs) = RuntimeDirs::for_package(user_dir, shared, key) {
-        for dir in [dirs.staging_dir, dirs.user_data_dir, dirs.shared_data_dir] {
-            if dir.is_dir() && !search_dirs.contains(&dir) {
-                search_dirs.push(dir);
-            }
-        }
-    }
-    if search_dirs.is_empty() {
-        render_user_schema_logos(user_dir);
-        return;
-    }
-    let has_any_icon = search_dirs.iter().any(|dir| {
-        std::fs::read_dir(dir).ok().is_some_and(|entries| {
-            entries.filter_map(Result::ok).any(|entry| {
-                entry
-                    .path()
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "svg" | "ico"))
-            })
-        })
-    });
-    if !has_any_icon {
-        return;
-    }
-    let mut seen = std::collections::BTreeSet::new();
-    for dir in &search_dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.filter_map(Result::ok) {
-            let path = entry.path();
-            let Some(id) = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_suffix(".schema.yaml"))
-            else {
-                continue;
-            };
-            if !seen.insert(id.to_owned()) {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let (name, _) = active_schema_header_fields(&text);
-            let source = keytao_schema_logo::SchemaLogoSource {
-                schema_id: id.to_owned(),
-                schema_name: name.unwrap_or_default(),
-                search_dirs: search_dirs.clone(),
-            };
-            keytao_schema_logo::render_single_schema_logo(user_dir, &source, 192);
-        }
-    }
-}
-
 pub fn render_user_schema_logos(user_dir: &std::path::Path) {
     let mut package_dirs: Vec<Vec<PathBuf>> = Vec::new();
     // Prioritize the active package so shared schema IDs resolve from the active package first.
@@ -907,7 +849,7 @@ async fn switch_prepared_package_inner(
         key,
         schema_id,
     )?;
-    render_package_schema_logos(root, shared, key);
+    render_user_schema_logos(root);
     #[cfg(target_os = "windows")]
     if let Some(result) = public
         && let Err(error) = result
@@ -932,10 +874,12 @@ async fn finish_isolated_target(
         IsolatedDeploy::All if RuntimeDirs::active_package_key(root).is_none() => {
             switch_prepared_package(core, root, shared, data_root, first, None).await?;
             persist_result(core, root, true).map_err(|error| error.to_string())?;
+            render_user_schema_logos(root);
         }
         IsolatedDeploy::Refresh(key) if RuntimeDirs::active_package_key(root).is_none() => {
             switch_prepared_package(core, root, shared, data_root, key, None).await?;
             persist_result(core, root, true).map_err(|error| error.to_string())?;
+            render_user_schema_logos(root);
         }
         IsolatedDeploy::Switch { key, schema_id } => {
             switch_prepared_package(core, root, shared, data_root, key, schema_id).await?
@@ -1371,33 +1315,23 @@ async fn try_fast_skip_all_targets(
     ordered.sort_by_key(|target| active.as_deref() != Some(&target.package_key));
     let total = u32::try_from(ordered.len()).map_err(|error| error.to_string())?;
     for (offset, target) in ordered.iter().enumerate() {
-        core.emit(CoreEvent::DeployProgress(DeployProgress {
-            package_key: target.package_key.clone(),
-            package_name: target.package_name.clone(),
-            index: offset as u32 + 1,
-            total,
-            step: DeployStep::Materialize,
-            error: None,
-            legacy_message: None,
-            queued_package_keys: if offset == 0 {
-                ordered[1..]
-                    .iter()
-                    .map(|t| t.package_key.clone())
-                    .collect()
-            } else {
-                Vec::new()
-            },
-        }));
-        core.emit(CoreEvent::DeployProgress(DeployProgress {
-            package_key: target.package_key.clone(),
-            package_name: target.package_name.clone(),
-            index: offset as u32 + 1,
-            total,
-            step: DeployStep::Skip,
-            error: None,
-            legacy_message: None,
-            queued_package_keys: Vec::new(),
-        }));
+        let queued = (offset == 0)
+            .then(|| ordered[1..].iter().map(|t| t.package_key.clone()).collect())
+            .unwrap_or_default();
+        for (step, queued_package_keys) in
+            [(DeployStep::Materialize, queued), (DeployStep::Skip, Vec::new())]
+        {
+            core.emit(CoreEvent::DeployProgress(DeployProgress {
+                package_key: target.package_key.clone(),
+                package_name: target.package_name.clone(),
+                index: offset as u32 + 1,
+                total,
+                step,
+                error: None,
+                legacy_message: None,
+                queued_package_keys,
+            }));
+        }
     }
     let publish_deploy = mode.publishes_all() && active.is_some();
     if publish_deploy {
@@ -3070,12 +3004,10 @@ mod tests {
     }
 
     #[test]
-    fn review_q3_q8_switch_to_no_icon_package_must_not_keep_stale_logo() {
+    fn switch_to_no_icon_package_removes_stale_schema_logo() {
         use std::fs;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
-        let shared = temp.path().join("shared");
-        fs::create_dir_all(&shared).unwrap();
 
         let pkg_a_rt = root.join("runtime/local-a");
         let pkg_a_files = root.join("scheme-packages/local/local-a/files");
@@ -3093,12 +3025,22 @@ mod tests {
         fs::write(pkg_b_rt.join("shared_id.schema.yaml"), schema).unwrap();
         fs::write(pkg_b_files.join("shared_id.schema.yaml"), schema).unwrap();
 
-        render_package_schema_logos(&root, &shared, "local-a");
+        let set_active = |key: &str| {
+            fs::write(
+                root.join(RuntimeDirs::MIGRATION_MARKER),
+                format!(r#"{{"version":1,"runtime_package":"{key}"}}"#),
+            )
+            .unwrap();
+        };
+
+        set_active("local-a");
+        render_user_schema_logos(&root);
         let logo_png = root.join(".keytao-logo/shared_id.png");
         assert!(logo_png.is_file(), "package A must render shared_id.png");
 
         // Switch to package B which shares schema_id `shared_id` but ships NO icon.
-        render_package_schema_logos(&root, &shared, "local-b");
+        set_active("local-b");
+        render_user_schema_logos(&root);
         assert!(
             !logo_png.exists(),
             "switching to a package without an icon for shared_id must not leave package A's stale logo"
