@@ -812,7 +812,7 @@ pub(crate) fn host_executable_basename() -> Option<&'static str> {
     HOST_EXECUTABLE_BASENAME.get().and_then(Option::as_deref)
 }
 
-fn current_process_allows_voice() -> bool {
+pub(crate) fn current_process_allows_voice() -> bool {
     static ALLOWED: OnceLock<bool> = OnceLock::new();
     *ALLOWED.get_or_init(|| match crate::pipe_security::current_identity() {
         Ok(identity) => crate::voice_state::voice_allowed_for_process_identity(
@@ -821,6 +821,38 @@ fn current_process_allows_voice() -> bool {
         ),
         Err(_) => crate::voice_state::voice_allowed_for_process_identity(None, None),
     })
+}
+
+pub(crate) fn voice_helper_beside_runtime_exists() -> bool {
+    const VOICE_HELPER_EXE: &str = "keytao-voice.exe";
+    let is_regular = |path: std::path::PathBuf| {
+        std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+    };
+    for dir in crate::globals::dll_related_dirs() {
+        if is_regular(dir.join(VOICE_HELPER_EXE)) {
+            return true;
+        }
+        if let Some(parent) = dir.parent() {
+            if is_regular(parent.join("current").join(VOICE_HELPER_EXE))
+                || is_regular(parent.join("arm64x").join(VOICE_HELPER_EXE))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn voice_client_refusal_reason(st: &TsfState) -> &'static str {
+    if !current_process_allows_voice() {
+        "appcontainer"
+    } else if !voice_helper_beside_runtime_exists() {
+        "helper_missing"
+    } else if st.voice.is_unsupported() || st.runtime.as_ref().is_some_and(|r| !r.supports_voice()) {
+        "unsupported"
+    } else {
+        "unsupported"
+    }
 }
 
 pub(crate) fn diagnostics_enabled() -> bool {
@@ -1746,10 +1778,20 @@ fn apply_external_conversion_mode(shared_state: &SharedState, ascii_mode: bool) 
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FreshBlockStatus {
+    Allowed,
+    Password,
+    BlockedField,
+}
+
 /// Freshly inspect compartments, input scope, and native Edit/RichEdit
 /// password state for voice shortcut / pre-write checks (Amendment 1 rule 4).
 /// Never relies on a cached `ContextProbe::Clear`.
-pub(crate) fn input_is_blocked_fresh(shared_state: &SharedState, context: &ITfContext) -> bool {
+pub(crate) fn inspect_voice_fresh_block(
+    shared_state: &SharedState,
+    context: &ITfContext,
+) -> FreshBlockStatus {
     let same_context = input_context_matches(shared_state, Some(context));
     let (thread_mgr, client_id, keyboard_open, previous) = {
         let st = shared_state.borrow();
@@ -1760,16 +1802,26 @@ pub(crate) fn input_is_blocked_fresh(shared_state: &SharedState, context: &ITfCo
             same_context.then_some(st.input_context),
         )
     };
-    if !keyboard_open || !crate::input_context::keyboard_is_open(thread_mgr.as_ref()) {
-        return true;
-    }
     let focus_hwnd = unsafe { GetFocus() };
     if crate::input_context::is_native_password_window(focus_hwnd) {
-        return true;
+        return FreshBlockStatus::Password;
+    }
+    if !keyboard_open || !crate::input_context::keyboard_is_open(thread_mgr.as_ref()) {
+        return FreshBlockStatus::BlockedField;
     }
     let (inspected, _) = inspect_context(thread_mgr.as_ref(), Some(context), client_id);
     let merged = merge_probe_failed_state(previous, inspected);
-    merged.is_sensitive()
+    if merged.password == ContextProbe::Restricted {
+        return FreshBlockStatus::Password;
+    }
+    if merged.is_sensitive() {
+        return FreshBlockStatus::BlockedField;
+    }
+    FreshBlockStatus::Allowed
+}
+
+pub(crate) fn input_is_blocked_fresh(shared_state: &SharedState, context: &ITfContext) -> bool {
+    inspect_voice_fresh_block(shared_state, context) != FreshBlockStatus::Allowed
 }
 
 /// True when neither the context nor the system state allows composing.

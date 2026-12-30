@@ -467,9 +467,10 @@ func testSessionPolicy() {
         now: 2.30, isActive: true, currentClient: nil, currentHostPID: 100, isSecureInput: false
     ) == .cancel)
 
-    // Composition hides bar; starting hides bar; finished text uses two-step pure actions (Rule 1 & 2).
+    // Composition hides bar; starting shows loader bar; finished text uses two-step pure actions (Rule 1 & 2).
     check(!VoiceSessionPolicy.shouldShowBar(phase: .hidden, hasComposition: false))
-    check(!VoiceSessionPolicy.shouldShowBar(phase: .starting, hasComposition: false))
+    check(VoiceSessionPolicy.shouldShowBar(phase: .starting, hasComposition: false))
+    check(!VoiceSessionPolicy.shouldShowBar(phase: .starting, hasComposition: true))
     check(!VoiceSessionPolicy.shouldShowBar(phase: .listening, hasComposition: true))
     check(VoiceSessionPolicy.shouldShowBar(phase: .listening, hasComposition: false))
 
@@ -573,9 +574,15 @@ func testLayoutPlacementAndRendering() {
         VoiceBarLayoutEngine.measureSingleLineText(text, font: .systemFont(ofSize: size))
     }
 
-    // Hidden and starting both return nil (no bar).
+    // Hidden returns nil; starting renders loader icon with no text.
     check(VoiceBarLayoutEngine.layout(theme: light, phase: .hidden, text: "", measureText: measure) == nil)
-    check(VoiceBarLayoutEngine.layout(theme: light, phase: .starting, text: "", measureText: measure) == nil)
+    if let startingLayout = VoiceBarLayoutEngine.layout(theme: light, phase: .starting, text: "ignored", measureText: measure) {
+        check(startingLayout.icon == .loader)
+        check(startingLayout.text == nil)
+        check(!startingLayout.showsLevelBars)
+    } else {
+        fail("starting phase must render loader bar")
+    }
     check(VoiceBarErrorSpec.forPhase(.starting) == nil)
 
     // Corner radius clamped at half barHeight (19).
@@ -631,7 +638,7 @@ func testLayoutPlacementAndRendering() {
     // Real VoiceBarPanel offscreen render returns nil for hidden/starting and succeeds at 2x for all visible states.
     _ = NSApplication.shared
     let panel = VoiceBarPanel()
-    check(panel.renderSnapshotImage(view: VoiceView(epoch: 0, dictation: 1, phase: .starting, text: "", level: 0), theme: light) == nil)
+    check(panel.renderSnapshotImage(view: VoiceView(epoch: 0, dictation: 1, phase: .starting, text: "", level: 0), theme: light) != nil)
     let states: [VoiceView] = [
         VoiceView(epoch: 1, dictation: 1, phase: .listening, text: "", level: 0.5),
         VoiceView(epoch: 2, dictation: 1, phase: .listening, text: "我这边大概七点", level: 0.7),
@@ -1867,16 +1874,17 @@ func testCoordinatorIntegration() {
     let panelsBeforeSV = createdPanels.count
     check(coordinator.handleKeyDown(makeVoiceShortcutKey(), controller: controller, client: client1))
     _ = coordinator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R))
-    // In `.starting`: recording, observers, session stay; NO bar yet!
+    // In `.starting`: recording, observers, session stay; loader bar is shown immediately!
     check(coordinator.isRecordingAudio && sysEvents.isObserving && coordinator.isHandlingSession,
           "SenseVoice starting phase must keep recording, observers, and session active")
-    check(createdPanels.count == panelsBeforeSV, "SenseVoice starting phase must NOT show a bar before ready")
+    check(createdPanels.count == panelsBeforeSV + 1 && createdPanels.last?.isVisible == true,
+          "SenseVoice starting phase must show loader bar immediately")
     // Poll ticks during starting must NOT tear down recording/session.
     now = 1420.1
     coordinator.pollTick()
     check(coordinator.isRecordingAudio && sysEvents.isObserving && coordinator.isHandlingSession)
-    check(createdPanels.count == panelsBeforeSV)
-    // Helper sends ready -> bar shows!
+    check(createdPanels.count == panelsBeforeSV + 1 && createdPanels.last?.isVisible == true)
+    // Helper sends ready -> bar updates in place to listening!
     senseFFI.emitReady()
     senseFFI.emitUpdate("本地识别中")
     now = 1420.2

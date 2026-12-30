@@ -46,6 +46,38 @@ bool FlutterWindow::OnCreate() {
           PostMessage(window, WM_CLOSE, 0, 0);
           return;
         }
+        if (call.method_name() == "probeHotkeyTaken") {
+          const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+          if (!args) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          const auto mod_it = args->find(flutter::EncodableValue("modifiers"));
+          const auto vk_it = args->find(flutter::EncodableValue("vk"));
+          if (mod_it == args->end() || vk_it == args->end()) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          const int64_t modifiers = mod_it->second.LongValue();
+          const int64_t vk = vk_it->second.LongValue();
+          if (modifiers <= 0 || vk <= 0) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          constexpr int kProbeHotkeyId = 0x5B4B;
+          SetLastError(0);
+          if (RegisterHotKey(nullptr, kProbeHotkeyId,
+                             static_cast<UINT>(modifiers),
+                             static_cast<UINT>(vk))) {
+            UnregisterHotKey(nullptr, kProbeHotkeyId);
+            result->Success(flutter::EncodableValue(false));
+          } else {
+            const DWORD err = GetLastError();
+            result->Success(flutter::EncodableValue(
+                err == ERROR_HOTKEY_ALREADY_REGISTERED));
+          }
+          return;
+        }
         const auto* title = std::get_if<std::string>(call.arguments());
         if (call.method_name() != "setTitle" || !title) {
           result->NotImplemented();

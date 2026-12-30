@@ -431,17 +431,28 @@ fn open_composition_uses_two_separate_steps_and_fresh_10s_write_refusal_window()
 }
 
 #[test]
-fn old_server_unsupported_disables_voice_silently_without_bar_or_error() {
+fn old_server_unsupported_disables_voice_and_shows_start_failed_bar_for_four_seconds() {
     let mut ctrl = VoiceController::default();
     let t0 = Instant::now();
+    let field = FieldSnapshot::same(1);
     let _ = ctrl.on_toggle(1, false, t0);
-    let actions = ctrl.on_rpc_result(1, VoiceRpcResult::Unsupported, FieldSnapshot::same(1), false, t0);
+    let actions = ctrl.on_rpc_result(1, VoiceRpcResult::Unsupported, field, false, t0);
     assert!(actions.contains(&VoiceClientAction::CloseIdle));
     assert!(actions.contains(&VoiceClientAction::DisableVoiceForSession));
-    assert!(!ctrl.wants_poll_timer());
     assert!(ctrl.is_unsupported());
-    assert!(ctrl.visible_view(false).is_none());
+    let bar = ctrl
+        .visible_view(false)
+        .expect("unsupported refusal must show start-failed bar");
+    assert_eq!(bar.phase, VoicePhase::Failed);
+    assert_eq!(bar.text, "语音输入没有启动");
     assert!(ctrl.on_toggle(1, false, t0).is_empty());
+    // Auto-hides after 4 s without polling server.
+    let mid = ctrl.on_poll_tick(field, false, t0 + Duration::from_secs(2));
+    assert!(mid.is_empty());
+    let end = ctrl.on_poll_tick(field, false, t0 + Duration::from_secs(4));
+    assert!(end.contains(&VoiceClientAction::CloseIdle));
+    assert!(!ctrl.wants_poll_timer());
+    assert!(ctrl.visible_view(false).is_none());
 }
 
 #[test]
@@ -583,8 +594,8 @@ fn failed_voice_toggle_ends_start_immediately_without_poll_loop_and_keeps_waitin
         "must not queue a poll loop while initial VoiceToggle has not answered"
     );
 
-    // 2. First failed VoiceToggle ends the start at once: awaiting_start false,
-    // no poll loop, CloseIdle emitted.
+    // 2. First failed VoiceToggle ends the start at once, shows "语音输入没有启动"
+    // for 4 s without polling the server, and emits CloseIdle.
     let fail_actions = ctrl.on_rpc_result(
         1,
         VoiceRpcResult::TransientError,
@@ -596,12 +607,21 @@ fn failed_voice_toggle_ends_start_immediately_without_poll_loop_and_keeps_waitin
         !ctrl.should_swallow_esc(false, t0 + Duration::from_millis(100)),
         "first failed VoiceToggle must immediately stop swallowing Esc"
     );
-    assert!(
-        !ctrl.wants_poll_timer(),
-        "first failed VoiceToggle must not keep a poll loop running"
-    );
     assert!(!ctrl.is_active());
+    assert!(ctrl.is_showing_error());
+    assert_eq!(
+        ctrl.visible_view(false).map(|v| v.text.as_str()),
+        Some("语音输入没有启动")
+    );
+    assert!(
+        ctrl.on_poll_tick(field, false, t0 + Duration::from_secs(1))
+            .is_empty(),
+        "local error countdown must not send server RPC polls"
+    );
     assert!(fail_actions.contains(&VoiceClientAction::CloseIdle));
+    let expired = ctrl.on_poll_tick(field, false, t0 + Duration::from_millis(4_200));
+    assert!(expired.contains(&VoiceClientAction::CloseIdle));
+    assert!(!ctrl.wants_poll_timer());
 
     // 3. When a finished text is already waiting, a failed subsequent VoiceToggle
     // ends the new start immediately while keeping the waiting text intact!
@@ -755,6 +775,13 @@ fn is_dictating_covers_starting_listening_converting_but_not_errors_or_pending_t
         assert!(timeout.contains(&VoiceClientAction::CloseIdle));
         assert!(!err_ctrl.is_active());
         assert!(!err_ctrl.is_dictating());
+        assert!(err_ctrl.is_showing_error());
+        assert_eq!(
+            err_ctrl.visible_view(false).map(|v| v.text.as_str()),
+            Some("语音输入没有启动")
+        );
+        let expired = err_ctrl.on_poll_tick(field, false, t0 + Duration::from_secs(6));
+        assert!(expired.contains(&VoiceClientAction::CloseIdle));
         assert!(!err_ctrl.is_showing_error());
         assert!(err_ctrl.visible_view(false).is_none());
     }
@@ -879,4 +906,94 @@ fn pending_voice_menu_start_requires_two_equal_ticks_and_drops_on_other_context_
     let mut expired = PendingVoiceMenuStart::new(ctx_a, Some(10), t0);
     assert_eq!(expired.poll(Some(10), Some(ctx_a), t0 + Duration::from_millis(475)), VoiceMenuStartTick::Wait);
     assert_eq!(expired.poll(Some(10), Some(ctx_a), t0 + VOICE_MENU_START_TIMEOUT), VoiceMenuStartTick::Drop);
+}
+
+#[test]
+fn starting_bar_is_visible_immediately_on_toggle_and_non_shortcut_keys_behave_as_listening() {
+    let mut ctrl = VoiceController::default();
+    let t0 = Instant::now();
+
+    let actions = ctrl.on_toggle(1, false, t0);
+    assert_eq!(actions, vec![VoiceClientAction::SendToggle]);
+
+    // Visible at once with loader icon (Converting) and no sentence.
+    let shown = ctrl
+        .visible_view(false)
+        .expect("starting bar must be visible immediately on toggle");
+    assert_eq!(shown.phase, VoicePhase::Converting);
+    assert!(shown.text.is_empty());
+
+    // While starting: not an error bar (typing keys do not dismiss it), Esc cancels,
+    // and open composition temporarily hides the bar while dictation stays active.
+    assert!(!ctrl.is_showing_error());
+    assert!(ctrl.is_dictating());
+    assert!(ctrl.should_swallow_esc(false, t0));
+    assert!(ctrl.visible_view(true).is_none());
+}
+
+#[test]
+fn start_timeout_and_unsupported_show_start_failed_bar_for_four_seconds_while_password_stays_silent() {
+    let t0 = Instant::now();
+    let field = FieldSnapshot::same(1);
+
+    // 1. Password field stays completely silent.
+    let mut pw = VoiceController::default();
+    assert!(pw.on_toggle(1, true, t0).is_empty());
+    assert!(pw.visible_view(false).is_none());
+    assert!(!pw.is_showing_error());
+
+    // 2. Request failed / timed out on initial VoiceToggle shows "语音输入没有启动" for 4 s.
+    let mut ctrl = VoiceController::default();
+    let _ = ctrl.on_toggle(1, false, t0);
+    let actions = ctrl.on_rpc_result(
+        1,
+        VoiceRpcResult::TransientError,
+        field,
+        false,
+        t0 + Duration::from_millis(200),
+    );
+    assert!(actions.contains(&VoiceClientAction::CloseIdle));
+    assert!(ctrl.is_showing_error());
+    assert!(!ctrl.is_dictating());
+    assert!(!ctrl.should_swallow_esc(false, t0 + Duration::from_millis(200)));
+    let bar = ctrl
+        .visible_view(false)
+        .expect("start timeout must show error bar");
+    assert_eq!(bar.phase, VoicePhase::Failed);
+    assert_eq!(bar.text, "语音输入没有启动");
+
+    // Local error keeps poll timer alive for the 4 s timeout without sending RPC polls.
+    assert!(ctrl.wants_poll_timer());
+    let mid_tick = ctrl.on_poll_tick(field, false, t0 + Duration::from_secs(2));
+    assert!(
+        !mid_tick
+            .iter()
+            .any(|a| matches!(a, VoiceClientAction::SendPoll { .. })),
+        "local error bar must not poll server"
+    );
+    assert!(ctrl.visible_view(false).is_some());
+
+    // After 4 s, bar hides and stops polling.
+    let end_tick = ctrl.on_poll_tick(field, false, t0 + Duration::from_millis(4_300));
+    assert!(end_tick.contains(&VoiceClientAction::CloseIdle));
+    assert!(ctrl.visible_view(false).is_none());
+    assert!(!ctrl.wants_poll_timer());
+
+    // 3. Unsupported shows "语音输入没有启动" for 4 s while disabling voice for the session.
+    let mut unsup = VoiceController::default();
+    let _ = unsup.on_toggle(1, false, t0);
+    let u_actions = unsup.on_rpc_result(
+        1,
+        VoiceRpcResult::Unsupported,
+        field,
+        false,
+        t0 + Duration::from_millis(50),
+    );
+    assert!(u_actions.contains(&VoiceClientAction::DisableVoiceForSession));
+    assert!(unsup.is_unsupported());
+    let u_bar = unsup
+        .visible_view(false)
+        .expect("unsupported refusal must show error bar");
+    assert_eq!(u_bar.phase, VoicePhase::Failed);
+    assert_eq!(u_bar.text, "语音输入没有启动");
 }

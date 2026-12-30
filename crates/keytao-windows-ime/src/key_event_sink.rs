@@ -4706,6 +4706,14 @@ pub(crate) fn flush_deferred_keys(state: &SharedState) {
             }
             let voice_toggle = result.state.voice_toggle;
             let voice_supported = state.borrow().supports_voice();
+            if !voice_supported && voice_toggle && !key.is_repeat {
+                if crate::state::inspect_voice_fresh_block(state, &context)
+                    != crate::state::FreshBlockStatus::Password
+                {
+                    let reason = crate::state::voice_client_refusal_reason(&state.borrow());
+                    crate::voice_win::refuse_voice_start(state, &context, reason);
+                }
+            }
             if voice_supported
                 && (voice_toggle
                     || (result.accepted
@@ -5424,6 +5432,14 @@ impl KeyEventSink_Impl {
                 && key_policy::is_configured_voice_shortcut(keysym, key.mods, &result.state));
         if voice_hit {
             if !state.borrow().supports_voice() {
+                if !is_repeat
+                    && voice_toggle
+                    && crate::state::inspect_voice_fresh_block(&state, &context)
+                        != crate::state::FreshBlockStatus::Password
+                {
+                    let reason = crate::state::voice_client_refusal_reason(&state.borrow());
+                    crate::voice_win::refuse_voice_start(&state, &context, reason);
+                }
                 return Ok(false);
             }
             let gen = state.borrow().input_generation;

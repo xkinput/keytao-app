@@ -66,8 +66,8 @@ use crate::{
     input_context::{context_block_reason, is_native_password_window},
     panel::{load_font_with_weight, PanelRenderer},
     state::{
-        current_theme, fallback_focus_window, input_is_blocked_fresh, same_com_object,
-        with_detached_windows, CaretPosition, SharedState, TsfState, WeakState,
+        current_theme, fallback_focus_window, inspect_voice_fresh_block, same_com_object,
+        with_detached_windows, CaretPosition, FreshBlockStatus, SharedState, TsfState, WeakState,
     },
     voice_runtime::{
         on_edit_session_guard_exit_with, sync_voice_window_from_message_with,
@@ -77,6 +77,7 @@ use crate::{
         is_taskbar_window_class, voice_menu_click_action, voice_menu_had_voice_at_open, FieldMatch,
         FieldSnapshot, PendingVoiceMenuStart, VoiceClientAction, VoiceMenuClickAction,
         VoiceMenuStartTick, VoiceRpcResult, VOICE_ANIM_INTERVAL_MS, VOICE_POLL_INTERVAL_MS,
+        VOICE_START_FAILED_TEXT,
     },
 };
 
@@ -91,14 +92,15 @@ fn voice_class_name_wide() -> Vec<u16> {
     VOICE_CLASS_NAME.encode_utf16().collect()
 }
 
-fn map_bar_phase(phase: VoicePhase) -> VoiceBarPhase {
-    match phase {
+fn map_bar_phase(view: &VoiceView) -> VoiceBarPhase {
+    match view.phase {
         VoicePhase::Hidden => VoiceBarPhase::Hidden,
         VoicePhase::Listening => VoiceBarPhase::Listening,
         VoicePhase::Converting => VoiceBarPhase::Converting,
         VoicePhase::NoPermission => VoiceBarPhase::NoPermission,
         VoicePhase::NoMicrophone => VoiceBarPhase::NoMicrophone,
         VoicePhase::NoModel => VoiceBarPhase::NoModel,
+        VoicePhase::Failed if view.text == VOICE_START_FAILED_TEXT => VoiceBarPhase::StartFailed,
         VoicePhase::Failed => VoiceBarPhase::Failed,
     }
 }
@@ -649,7 +651,7 @@ impl VoiceWindow {
             renderer.render_voice_bar(
                 &theme,
                 scale,
-                map_bar_phase(view.phase),
+                map_bar_phase(&view),
                 &view.text,
                 draw_level,
                 anim_elapsed,
@@ -1106,9 +1108,15 @@ fn execute_actions(shared_state: &SharedState, actions: Vec<VoiceClientAction>, 
                         worker.send_toggle();
                     }
                 } else {
+                    keytao_core::rt_log!(
+                        keytao_core::runtime_log::Level::Info,
+                        "voice",
+                        "voice_start_refused",
+                        reason = "unsupported"
+                    );
                     let old_context = {
                         let mut st = shared_state.borrow_mut();
-                        let _ = st.voice.on_cancel();
+                        st.voice.on_start_refused(Instant::now());
                         st.voice_hwnd = None;
                         st.voice_context.take()
                     };
@@ -1172,9 +1180,34 @@ fn execute_actions(shared_state: &SharedState, actions: Vec<VoiceClientAction>, 
     clear_voice_binding_if_inactive(shared_state);
 }
 
+pub(crate) fn refuse_voice_start(
+    shared_state: &SharedState,
+    context: &ITfContext,
+    reason: &'static str,
+) {
+    keytao_core::rt_log!(
+        keytao_core::runtime_log::Level::Info,
+        "voice",
+        "voice_start_refused",
+        reason = reason
+    );
+    crate::key_event_sink::probe_caret_for_voice(shared_state, context);
+    {
+        let mut st = shared_state.borrow_mut();
+        st.voice.on_start_refused(Instant::now());
+        st.voice_win.mark_dirty();
+    }
+    sync_voice_window(shared_state);
+}
+
 pub(crate) fn toggle_voice(shared_state: &SharedState, context: &ITfContext) {
-    if input_is_blocked_fresh(shared_state, context) {
-        return;
+    match inspect_voice_fresh_block(shared_state, context) {
+        FreshBlockStatus::Password => return,
+        FreshBlockStatus::BlockedField => {
+            refuse_voice_start(shared_state, context, "blocked_field");
+            return;
+        }
+        FreshBlockStatus::Allowed => {}
     }
     let hwnd = current_focus_hwnd();
     let (actions, need_caret_probe, old_context) = {
@@ -1506,12 +1539,37 @@ fn drain_worker_results(shared_state: &SharedState, sync_now: bool) {
     };
     for (connection_id, result) in items {
         let field = capture_field_snapshot(shared_state);
-        let actions = {
+        let (actions, refusal_reason, start_latency) = {
             let mut st = shared_state.borrow_mut();
+            let was_awaiting_start = st.voice.is_awaiting_start();
+            let refusal_reason = match &result {
+                VoiceRpcResult::Unsupported => Some("unsupported"),
+                VoiceRpcResult::TransientError if was_awaiting_start => Some("request_timeout"),
+                _ => None,
+            };
             let composing = has_open_composition(&st);
-            st.voice
-                .on_rpc_result(connection_id, result, field, composing, Instant::now())
+            let actions = st
+                .voice
+                .on_rpc_result(connection_id, result, field, composing, Instant::now());
+            let start_latency = st.voice.take_start_latency();
+            (actions, refusal_reason, start_latency)
         };
+        if let Some(reason) = refusal_reason {
+            keytao_core::rt_log!(
+                keytao_core::runtime_log::Level::Info,
+                "voice",
+                "voice_start_refused",
+                reason = reason
+            );
+        }
+        if let Some(dur) = start_latency {
+            keytao_core::rt_log!(
+                keytao_core::runtime_log::Level::Info,
+                "voice",
+                "voice_started",
+                dur_ms = dur.as_secs_f64() * 1000.0
+            );
+        }
         execute_actions(shared_state, actions, sync_now);
     }
 }

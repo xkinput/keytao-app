@@ -89,6 +89,7 @@ class SettingTile extends StatelessWidget {
     super.key,
     required String this.label,
     this.description,
+    this.descriptionTone,
     this.icon,
     this.leading,
     this.value,
@@ -107,6 +108,7 @@ class SettingTile extends StatelessWidget {
     super.key,
     required String this.label,
     this.description,
+    this.descriptionTone,
     this.icon,
     this.leading,
     this.value,
@@ -126,6 +128,7 @@ class SettingTile extends StatelessWidget {
     super.key,
     this.label,
     this.description,
+    this.descriptionTone,
     this.enabled = true,
     required Widget this.below,
   }) : icon = null,
@@ -141,6 +144,7 @@ class SettingTile extends StatelessWidget {
 
   final String? label;
   final String? description;
+  final Tone? descriptionTone;
   final IconData? icon;
   final Widget? leading;
   final String? value;
@@ -248,7 +252,15 @@ class SettingTile extends StatelessWidget {
         if (description case final text?)
           Text(
             text,
-            style: AppType.caption.copyWith(color: palette.mutedControl),
+            style: AppType.caption.copyWith(
+              color: switch (descriptionTone) {
+                Tone.warning => palette.warningText,
+                Tone.error => palette.error,
+                Tone.success => palette.success,
+                Tone.accent => palette.accentText,
+                Tone.neutral || null => palette.mutedControl,
+              },
+            ),
           ),
       ],
     );

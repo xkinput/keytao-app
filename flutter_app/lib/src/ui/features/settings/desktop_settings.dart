@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
@@ -12,10 +14,109 @@ import 'key_recorder.dart';
 import 'speech_model_widgets.dart';
 import 'switch_keys.dart';
 import 'tinyasr_page.dart';
+import 'windows_hotkey_probe.dart';
 
-class DesktopSettings extends StatelessWidget {
-  const DesktopSettings({super.key, required this.controller});
+const String windowsHotkeyTakenNote = '被其他程序占用';
+
+class DesktopSettings extends StatefulWidget {
+  const DesktopSettings({
+    super.key,
+    required this.controller,
+    this.probeWindowsHotkey = probeWindowsHotkeyTaken,
+  });
   final AppController controller;
+  final Future<bool> Function(String spec) probeWindowsHotkey;
+
+  @override
+  State<DesktopSettings> createState() => _DesktopSettingsState();
+}
+
+class _DesktopSettingsState extends State<DesktopSettings> {
+  AppController get controller => widget.controller;
+
+  final Map<String, bool> _takenHotkeys = {};
+  Map<String, String> _lastProbedSpecs = const {};
+  int _probeGeneration = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    controller.addListener(_onControllerChanged);
+    unawaited(_probeWindowsShortcuts(force: true));
+  }
+
+  @override
+  void didUpdateWidget(covariant DesktopSettings oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onControllerChanged);
+      widget.controller.addListener(_onControllerChanged);
+      unawaited(_probeWindowsShortcuts(force: true));
+    } else if (oldWidget.probeWindowsHotkey != widget.probeWindowsHotkey) {
+      unawaited(_probeWindowsShortcuts(force: true));
+    }
+  }
+
+  @override
+  void dispose() {
+    controller.removeListener(_onControllerChanged);
+    super.dispose();
+  }
+
+  void _onControllerChanged() {
+    unawaited(_probeWindowsShortcuts(force: false));
+  }
+
+  Map<String, String> _currentWindowsShortcuts() {
+    final c = controller;
+    return {
+      'assistant': c.desktopAiAssistantHotkey,
+      'live_translate': c.desktopAiLiveTranslateHotkey,
+      'live_polish': c.desktopAiLivePolishHotkey,
+      if (c.supportsDesktopVoice) 'voice': c.desktopVoiceHotkey,
+    };
+  }
+
+  Future<void> _probeWindowsShortcuts({required bool force}) async {
+    if (!controller.isWindows) {
+      if (_takenHotkeys.isNotEmpty) {
+        setState(() {
+          _takenHotkeys.clear();
+          _lastProbedSpecs = const {};
+        });
+      }
+      return;
+    }
+    final current = _currentWindowsShortcuts();
+    if (!force &&
+        current.length == _lastProbedSpecs.length &&
+        current.entries.every((e) => _lastProbedSpecs[e.key] == e.value)) {
+      return;
+    }
+    _lastProbedSpecs = current;
+    final gen = ++_probeGeneration;
+    final next = <String, bool>{};
+    for (final entry in current.entries) {
+      next[entry.key] = await widget.probeWindowsHotkey(entry.value);
+      if (!mounted || gen != _probeGeneration) return;
+    }
+    if (!mounted || gen != _probeGeneration) return;
+    setState(() {
+      _takenHotkeys
+        ..clear()
+        ..addAll(next);
+    });
+  }
+
+  Future<void> _saveAiShortcut(String action, String next) async {
+    await controller.saveDesktopAiShortcut(action, next);
+    await _probeWindowsShortcuts(force: true);
+  }
+
+  Future<void> _saveVoiceHotkey(String next) async {
+    await controller.saveDesktopVoiceHotkey(next);
+    await _probeWindowsShortcuts(force: true);
+  }
 
   @override
   Widget build(BuildContext context) => _groups([
@@ -144,6 +245,9 @@ class DesktopSettings extends StatelessWidget {
             _KeyRow(
               label: label,
               byScheme: null,
+              warningNote: (_takenHotkeys[action] ?? false)
+                  ? windowsHotkeyTakenNote
+                  : null,
               value: value,
               presets: aiShortcutPresets(
                 action,
@@ -153,7 +257,7 @@ class DesktopSettings extends StatelessWidget {
               nameOf: (key) => aiShortcutLabel(key, isMacOs: isMacOs),
               recordKey: recordKey,
               onChanged: editable
-                  ? (next) => c.saveDesktopAiShortcut(action, next)
+                  ? (next) => _saveAiShortcut(action, next)
                   : null,
               onRecord: (current) => showAiShortcutDialog(
                 context,
@@ -214,11 +318,14 @@ class DesktopSettings extends StatelessWidget {
               _KeyRow(
                 label: AppStrings.voiceHotkey,
                 byScheme: null,
+                warningNote: (_takenHotkeys['voice'] ?? false)
+                    ? windowsHotkeyTakenNote
+                    : null,
                 value: c.desktopVoiceHotkey,
                 presets: voiceHotkeyPresets(isMacOs: isMacOs),
                 nameOf: (key) => aiShortcutLabel(key, isMacOs: isMacOs),
                 recordKey: const ValueKey('voice-hotkey-record-button'),
-                onChanged: editable ? c.saveDesktopVoiceHotkey : null,
+                onChanged: editable ? _saveVoiceHotkey : null,
                 onRecord: (current) => showAiShortcutDialog(
                   context,
                   title: '录制${AppStrings.voiceHotkey}',
@@ -446,6 +553,7 @@ class _KeyRow extends StatelessWidget {
   const _KeyRow({
     required this.label,
     required this.byScheme,
+    this.warningNote,
     required this.value,
     required this.presets,
     required this.nameOf,
@@ -455,6 +563,7 @@ class _KeyRow extends StatelessWidget {
   });
   final String label;
   final String? byScheme;
+  final String? warningNote;
   final String value;
   final Map<String, String> presets;
   final String Function(String key) nameOf;
@@ -469,9 +578,11 @@ class _KeyRow extends StatelessWidget {
       if (key != null && key != value) save?.call(key);
     }
 
+    final note = warningNote ?? (byScheme == null ? null : '方案默认：$byScheme');
     return SettingTile(
       label: label,
-      description: byScheme == null ? null : '方案默认：$byScheme',
+      description: note,
+      descriptionTone: warningNote == null ? null : Tone.warning,
       enabled: save != null,
       control: Row(
         mainAxisSize: MainAxisSize.min,

@@ -229,8 +229,8 @@ impl VoiceTick {
 pub const fn phase_to_bar_phase(phase: Phase) -> VoiceBarPhase {
     match phase {
         Phase::Hidden => VoiceBarPhase::Hidden,
+        Phase::Starting | Phase::Converting => VoiceBarPhase::Converting,
         Phase::Listening => VoiceBarPhase::Listening,
-        Phase::Converting => VoiceBarPhase::Converting,
         Phase::NoPermission => VoiceBarPhase::NoPermission,
         Phase::NoMicrophone => VoiceBarPhase::NoMicrophone,
         Phase::NoModel => VoiceBarPhase::NoModel,
@@ -265,6 +265,7 @@ pub fn auxiliary_text_for_bar_phase(phase: VoiceBarPhase, text: &str) -> Option<
         }
         VoiceBarPhase::NoMicrophone => Some("🎤 没有找到麦克风".to_owned()),
         VoiceBarPhase::Failed => Some("🎤 没有识别成功".to_owned()),
+        VoiceBarPhase::StartFailed => Some("🎤 语音输入没有启动".to_owned()),
     }
 }
 
@@ -970,7 +971,7 @@ impl DaemonVoice {
                     .map_or(Phase::Hidden, |d| d.view().phase);
                 if keysym == XK_ESCAPE
                     && (mods & ESC_FORBIDDEN_MODS == 0)
-                    && matches!(phase, Phase::Listening | Phase::Converting)
+                    && matches!(phase, Phase::Starting | Phase::Listening | Phase::Converting)
                 {
                     if let Some(d) = inner.dictation.as_mut() {
                         d.cancel();

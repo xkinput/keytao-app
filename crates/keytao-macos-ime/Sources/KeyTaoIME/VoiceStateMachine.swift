@@ -773,10 +773,9 @@ struct VoiceSessionPolicy {
     }
 
     /// Returns whether the floating bar should be visible right now.
-    /// Hidden while idle, while starting (before helper `ready`), and whenever a
-    /// composition or marked text is open.
+    /// Hidden while idle and whenever a composition or marked text is open.
     static func shouldShowBar(phase: VoicePhase, hasComposition: Bool) -> Bool {
-        phase != .hidden && phase != .starting && !hasComposition
+        phase != .hidden && !hasComposition
     }
 
     /// Evaluates current focus/client/security state against the owning session (Rules 3 & 4).
