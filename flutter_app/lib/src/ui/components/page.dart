@@ -190,23 +190,6 @@ class _PageScaffoldState extends State<PageScaffold> {
   final _sticky = GlobalKey();
   late ValueNotifier<double> _collapse;
 
-  Size _measureTitle(
-    String title,
-    TextStyle style,
-    TextDirection direction,
-    TextScaler scaler,
-  ) {
-    final painter = TextPainter(
-      text: TextSpan(text: title, style: style),
-      maxLines: 1,
-      textDirection: direction,
-      textScaler: scaler,
-    )..layout();
-    final size = painter.size;
-    painter.dispose();
-    return size;
-  }
-
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
@@ -263,14 +246,7 @@ class _PageScaffoldState extends State<PageScaffold> {
                 width.margin,
                 (box.maxWidth - AppWidth.page) / 2,
               );
-              final titleSize = widget.wrapActions
-                  ? _measureTitle(
-                      widget.title,
-                      phone ? AppType.pagePhone : AppType.page,
-                      Directionality.of(context),
-                      MediaQuery.textScalerOf(context),
-                    )
-                  : null;
+              final titleSize = widget.wrapActions ? _titleSize(phone) : null;
               final wrapActions =
                   titleSize != null &&
                   box.maxWidth - side * 2 - titleSize.width <
@@ -351,6 +327,21 @@ class _PageScaffoldState extends State<PageScaffold> {
       ),
     ),
     );
+  }
+
+  Size _titleSize(bool phone) {
+    final painter = TextPainter(
+      text: TextSpan(
+        text: widget.title,
+        style: phone ? AppType.pagePhone : AppType.page,
+      ),
+      maxLines: 1,
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+    )..layout();
+    final size = painter.size;
+    painter.dispose();
+    return size;
   }
 
   List<Widget> _slivers({
