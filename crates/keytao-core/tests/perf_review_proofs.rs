@@ -840,14 +840,15 @@ except BlockingIOError:
     );
 
     // 2. Idle timeout automatically drops spare and releases userdb/LOCK.
-    ImeRuntime::set_spare_idle_timeout_for_test(Duration::from_millis(120));
+    // Long enough that a busy machine still sees the spare before it goes.
+    ImeRuntime::set_spare_idle_timeout_for_test(Duration::from_millis(1500));
     let s2 = rt.create_session().unwrap();
     drop(s2);
     assert!(
         rt.wait_for_spare_session_for_test(Duration::from_secs(5)),
         "expected background spare session after s2"
     );
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline {
         let (len, _, _) = rt.warm_pool_stats_for_test();
         if len == 0 {

@@ -41,6 +41,8 @@ pub(crate) fn preview_deployed_candidates(
             runtime.user_data_dir.join(WANXIANG_GRAMMAR_FILE),
         ];
         watched.extend(SENTENCE_MODEL_FILES.map(|name| runtime.user_data_dir.join(name)));
+        watched.push(user_dir.join("models").join("sentence-model.safetensors"));
+        watched.push(user_dir.join("models").join("sentence-model-25m.safetensors"));
         for model in deployed_grammar_model_files(&runtime.user_data_dir) {
             if !watched.contains(&model) {
                 watched.push(model);

@@ -12,7 +12,8 @@ pub(crate) const SCRIPT_PATH: &str = "lua/keytao_grammar_hint.lua";
 const MAX_INCLUDE_DEPTH: usize = 4;
 
 fn valid_language(language: &str) -> bool {
-    crate::packages::validate_relative(language).is_ok()
+    keytao_core::managed_models_relative_target(language).is_some()
+        || crate::packages::validate_relative(language).is_ok()
 }
 
 fn read_yaml(path: &Path) -> Result<Option<Value>, String> {
@@ -176,10 +177,12 @@ pub(crate) fn shipped_grammar_languages(
 
 pub(crate) fn ensure_grammar_model_for_schemas(
     root: &Path,
+    package_key: &str,
     schemas: &BTreeSet<String>,
     addon_defaults: Option<&BTreeMap<String, String>>,
     imported_package: bool,
     choices: &crate::runtime_materialize::ModelChoices,
+    held_back_models: &BTreeMap<String, String>,
 ) -> Result<bool, String> {
     let supports_grammar = !cfg!(target_os = "ios") || crate::wanxiang::grammar_supported();
     let mut changed = false;
@@ -208,8 +211,19 @@ pub(crate) fn ensure_grammar_model_for_schemas(
                 .map_err(|error| error.to_string())?;
             let managed_patch = if supports_grammar {
                 choices.models.get(id).and_then(|model| {
-                    let language = imported_package.then(|| crate::grammar_models::imported_override_language(model));
-                    crate::grammar_models::managed_patch_for_schema(model, language.as_deref().unwrap_or(model), choices.parameters_for(id, model), |class| {
+                    let language = if let Some(bare_file) = held_back_models.get(model) {
+                        bare_file
+                            .strip_suffix(".gram")
+                            .unwrap_or(model)
+                            .to_owned()
+                    } else {
+                        crate::grammar_models::deployed_grammar_language(
+                            package_key,
+                            model,
+                            imported_package,
+                        )
+                    };
+                    crate::grammar_models::managed_patch_for_schema(model, &language, choices.parameters_for(id, model), |class| {
                         crate::runtime_materialize::translator_namespaces(root, &schema, &custom, class)
                     })
                 })
@@ -229,9 +243,7 @@ pub(crate) fn ensure_grammar_model_for_schemas(
                 let shipped = native_language
                     .as_ref()
                     .is_some_and(|lang| defaults.get(source) == Some(lang));
-                let uses_sibling_link = native_language.as_ref()
-                    .is_some_and(|language| choices.models.values().any(|chosen| chosen == language));
-                managed_patch.as_deref().or((shipped || uses_sibling_link).then_some("{grammar/language: ''}"))
+                managed_patch.as_deref().or(shipped.then_some("{grammar/language: ''}"))
             } else if native_language.is_none() {
                 managed_patch.as_deref()
             } else {
@@ -350,6 +362,7 @@ mod tests {
         assert!(
             ensure_grammar_model_for_schemas(
                 dir.path(),
+                "lssp",
                 &schemas,
                 Some(&defaults),
                 false,
@@ -357,12 +370,13 @@ mod tests {
                     models: BTreeMap::from([(id.to_owned(), crate::grammar_models::WANXIANG_HANS_ID.to_owned())]),
                     ..Default::default()
                 },
+                &BTreeMap::new(),
             )
             .unwrap()
         );
         assert!(ensure_for_schemas(dir.path(), &schemas).unwrap());
         let custom = fs::read_to_string(dir.path().join(format!("{id}.custom.yaml"))).unwrap();
-        assert!(custom.contains("grammar/language: wanxiang-lts-zh-hans"));
+        assert!(custom.contains("grammar/language: ../../models/wanxiang-lts-zh-hans"));
         assert!(custom.contains("engine/filters/@before 0: lua_filter@*keytao_grammar_hint"));
         assert_eq!(fs::read_to_string(path).unwrap(), schema);
     }

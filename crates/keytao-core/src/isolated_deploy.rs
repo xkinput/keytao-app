@@ -85,11 +85,18 @@ pub const LUA_RUNTIME_STATE: &[&str] = &[
     "white_replace/whitkey_pinned.txt",
 ];
 
-fn is_grammar_model_file(relative: &Path) -> bool {
+fn is_runtime_model_file(relative: &Path) -> bool {
     relative
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".gram"))
+        .is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with(".gram")
+                || matches!(
+                    name,
+                    crate::MANAGED_SENTENCE_MODEL_FILE | crate::MANAGED_SENTENCE_25M_MODEL_FILE
+                )
+        })
 }
 
 /// User-writable runtime inputs that package materialization should preserve.
@@ -599,7 +606,7 @@ fn deploy_package(
         fs::create_dir_all(copy.parent().unwrap())?;
         // A compiler or Lua script can write its copy while the live IME is typing.
         // Grammar models (.gram) are large read-only files mapped by librime-octagram.
-        if (!is_grammar_model_file(relative) && preserves_runtime_data(relative))
+        if (!is_runtime_model_file(relative) && preserves_runtime_data(relative))
             || fs::hard_link(path, &copy).is_err()
         {
             fs::copy(path, copy)?;
@@ -728,7 +735,7 @@ impl InputEdit {
         let path = edit_path(root, &self.relative)?;
         let result = if let Some(source) = &self.staged_source {
             if compiling
-                && !is_grammar_model_file(&self.relative)
+                && !is_runtime_model_file(&self.relative)
                 && preserves_runtime_data(&self.relative)
             {
                 fs::create_dir_all(path.parent().unwrap())
@@ -778,8 +785,22 @@ fn link_or_copy_atomic(source: &Path, destination: &Path) -> io::Result<()> {
         }
         return Ok(());
     }
-    let bytes = fs::read(source)?;
-    crate::write_file_atomic(destination, &bytes)
+    let copy_result = (|| -> io::Result<()> {
+        let mut input = io::BufReader::new(fs::File::open(source)?);
+        let mut output = fs::File::create(&temp)?;
+        io::copy(&mut input, &mut output)?;
+        output.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = copy_result {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&temp, destination) {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn optional_file_sha256(path: &Path) -> Result<Option<String>, String> {
@@ -1027,6 +1048,127 @@ fn prune_versioned_builds(user: &Path) {
             let build = entry.path();
             if generated_build_name(&build) {
                 let _ = remove_retired_build(user, &build);
+            }
+        }
+    }
+}
+
+/// Prune stale KeyTao-owned staging dirs and temp files older than a day under `runtime/`,
+/// plus retired versioned builds, while respecting deploy and materialize locks.
+pub fn prune_stale_deploy_artifacts(control_root: &Path) {
+    prune_stale_deploy_artifacts_at(
+        control_root,
+        std::time::SystemTime::now(),
+        std::time::Duration::from_secs(24 * 60 * 60),
+    );
+}
+
+pub fn prune_stale_deploy_artifacts_at(
+    control_root: &Path,
+    now: std::time::SystemTime,
+    max_age: std::time::Duration,
+) {
+    let Ok(meta) = fs::symlink_metadata(control_root) else {
+        return;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return;
+    }
+    let deploy_lock_path = control_root.join(DEPLOY_LOCK);
+    let _deploy_lock = match fs::symlink_metadata(&deploy_lock_path) {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() => {
+            match fs::File::options()
+                .read(true)
+                .write(true)
+                .open(&deploy_lock_path)
+            {
+                Ok(file) if crate::lock_file(&file, false).is_ok() => file,
+                _ => return,
+            }
+        }
+        _ => return,
+    };
+    let runtime_root = control_root.join("runtime");
+    let Ok(meta) = fs::symlink_metadata(&runtime_root) else {
+        return;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return;
+    }
+    let mut dirs = Vec::new();
+    if let Ok(entries) = fs::read_dir(&runtime_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+            if entry.file_name() == "builtin" {
+                if let Ok(sub) = fs::read_dir(&path) {
+                    for sub_entry in sub.flatten() {
+                        let sub_path = sub_entry.path();
+                        if fs::symlink_metadata(&sub_path)
+                            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+                        {
+                            dirs.push(sub_path);
+                        }
+                    }
+                }
+            } else {
+                dirs.push(path);
+            }
+        }
+    }
+    for dir in dirs {
+        let mat_lock_path = dir.join(MATERIALIZE_LOCK);
+        let mat_lock = match fs::symlink_metadata(&mat_lock_path) {
+            Ok(m) if m.is_file() && !m.file_type().is_symlink() => {
+                match fs::File::options()
+                    .read(true)
+                    .write(true)
+                    .open(&mat_lock_path)
+                {
+                    Ok(file) if crate::lock_file(&file, false).is_ok() => Some(file),
+                    _ => continue,
+                }
+            }
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => continue,
+        };
+        prune_versioned_builds(&dir);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let old_enough = meta
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= max_age);
+            if !old_enough {
+                continue;
+            }
+            let is_materialize_dir = meta.is_dir()
+                && (name.starts_with(STAGED_INPUTS_PREFIX)
+                    || name.starts_with(".keytao-materialize-"));
+            let is_deploy_stage_dir = meta.is_dir() && name == STAGE;
+            let is_stale_temp_file = meta.is_file() && name.starts_with(".keytao-link-");
+            if is_deploy_stage_dir || (is_materialize_dir && mat_lock.is_some()) {
+                let _ = fs::remove_dir_all(&path);
+            } else if is_stale_temp_file {
+                let _ = fs::remove_file(&path);
             }
         }
     }
@@ -2034,6 +2176,9 @@ fn walk_files(
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if excluded_input(&name, shared, root == directory) {
+                continue;
+            }
+            if !shared && is_runtime_model_file(relative) {
                 continue;
             }
             let kind = entry.file_type()?;

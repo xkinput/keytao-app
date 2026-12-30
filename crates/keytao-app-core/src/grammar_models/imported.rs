@@ -162,26 +162,22 @@ mod tests {
         fs::create_dir_all(root.join("models")).unwrap();
         fs::write(
             root.join(store_relative_path(&format!("{grammar}.gram"))),
-            b"global",
+            valid_test_gram_bytes(b"global"),
         )
         .unwrap();
+        // With relative models/ paths, an unrelated user file named `.keytao-shared-*.gram`
+        // in runtime/ is never touched or collided with.
         let alias = runtime.join(format!("{}.gram", imported_override_language(grammar)));
         fs::write(&alias, b"personal").unwrap();
-        assert!(
-            set_schema_model(&host.core, &key, "demo_alt", Some(grammar), &host)
-                .await
-                .is_err()
-        );
-        assert_eq!(fs::read(&alias).unwrap(), b"personal");
-        fs::remove_file(&alias).unwrap();
         set_schema_model(&host.core, &key, "demo_alt", Some(grammar), &host)
             .await
             .unwrap();
         assert_eq!(
             compiled("demo_alt"),
-            Some(imported_override_language(grammar))
+            Some(managed_grammar_language(&key, grammar))
         );
-        assert_eq!(fs::read(&alias).unwrap(), b"global");
+        assert_eq!(fs::read(&alias).unwrap(), b"personal");
+        fs::remove_file(&alias).unwrap();
         let restored = set_schema_model(
             &host.core,
             &key,
@@ -212,7 +208,7 @@ mod tests {
         assert!(!status.schema_models[&key].contains_key("demo_patch"));
         assert_eq!(
             compiled("demo_alt"),
-            Some(imported_override_language(grammar))
+            Some(managed_grammar_language(&key, grammar))
         );
         assert_eq!(compiled("demo").as_deref(), Some(grammar));
         assert!(
@@ -223,22 +219,17 @@ mod tests {
         );
         // A missing native model must stay missing even if another schema chooses that download.
         let shared = root.join(store_relative_path(&missing_file));
-        fs::write(&shared, b"download").unwrap();
+        fs::write(&shared, valid_test_gram_bytes(b"download")).unwrap();
         let legacy_link = runtime.join(&missing_file);
         fs::hard_link(&shared, &legacy_link).unwrap();
         set_schema_model(&host.core, &key, "demo_alt", Some(OCTAGRAM_HANT_ID), &host)
             .await
             .unwrap();
         assert_eq!(compiled("demo_missing").as_deref(), Some(OCTAGRAM_HANT_ID));
-        let active = imported_override_language(OCTAGRAM_HANT_ID);
-        assert_eq!(compiled("demo_alt").as_deref(), Some(active.as_str()));
-        assert_eq!(
-            fs::read(runtime.join(format!("{active}.gram"))).unwrap(),
-            b"download"
-        );
-        assert!(!legacy_link.exists());
-        assert!(!alias.exists());
-        // Simulate an already-deployed release with per-schema choices but public model links.
+        let expected_hant = managed_grammar_language(&key, OCTAGRAM_HANT_ID);
+        assert_eq!(compiled("demo_alt").as_deref(), Some(expected_hant.as_str()));
+        assert!(!runtime.join(format!("{}.gram", imported_override_language(OCTAGRAM_HANT_ID))).exists());
+        // Simulate an already-deployed release with per-schema choices and a legacy link in runtime/.
         let settings_path = root.join(keytao_core::RuntimeDirs::SETTINGS_FILE);
         let mut settings: serde_json::Value =
             serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
@@ -247,7 +238,8 @@ mod tests {
             .unwrap()
             .remove("private_imported_model_links");
         fs::write(settings_path, serde_json::to_vec(&settings).unwrap()).unwrap();
-        fs::rename(runtime.join(format!("{active}.gram")), &legacy_link).unwrap();
+        let legacy_alias = runtime.join(format!("{}.gram", imported_override_language(OCTAGRAM_HANT_ID)));
+        fs::hard_link(&shared, &legacy_alias).unwrap();
         let count = || host.deploys.load(std::sync::atomic::Ordering::SeqCst);
         let before = count();
         let updated = refresh_schema_model_status(&host.core, root, &host)
@@ -259,8 +251,7 @@ mod tests {
             updated.migration_errors
         );
         assert_eq!(count(), before + 1);
-        assert!(!legacy_link.exists());
-        assert!(runtime.join(format!("{active}.gram")).is_file());
+        assert!(!legacy_alias.exists());
         refresh_schema_model_status(&host.core, root, &host)
             .await
             .unwrap();
@@ -274,7 +265,6 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(!runtime.join(format!("{active}.gram")).exists());
-        assert!(!legacy_link.exists());
+        assert!(!legacy_alias.exists());
     }
 }
