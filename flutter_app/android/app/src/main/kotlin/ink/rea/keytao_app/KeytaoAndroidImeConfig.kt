@@ -526,9 +526,9 @@ data class KeytaoAndroidImeConfig(
             }
             userKeyboard?.optJSONObject("problem")?.let { problem ->
                 KeytaoRuntimeLog.event("warn", "keyboard_fallback") {
-                    put("id", userKeyboard.optString("id"))
-                    put("code", problem.optString("code"))
-                    put("reason", problem.optString("message"))
+                    put("id", optJsonString(userKeyboard, "id").orEmpty())
+                    put("code", optJsonString(problem, "code").orEmpty())
+                    put("reason", optJsonString(problem, "message").orEmpty())
                 }
             }
             val parsed = parseSources(userKeyboard, userJson, defaultRoot) { layer ->
