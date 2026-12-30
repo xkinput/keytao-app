@@ -1869,40 +1869,85 @@ impl ResolvedImeTheme {
     fn sanitized(self) -> Self {
         self.sanitized_in(None)
     }
+}
 
+/// Single source of truth for PC numeric field clamp bounds shared by
+/// `ResolvedImeTheme::sanitized_in` and `source::sanitize_pc_number`.
+pub(crate) const PC_NUMBER_BOUNDS: &[(&str, f32, f32)] = &[
+    ("font.size", MIN_CANDIDATE_FONT_SIZE, MAX_CANDIDATE_FONT_SIZE),
+    ("font.labelSize", 9.0, 28.0),
+    ("font.commentSize", 9.0, 28.0),
+    ("font.preeditSize", 9.0, 28.0),
+    ("panel.borderWidth", 0.0, 4.0),
+    ("panel.cornerRadius", 0.0, 28.0),
+    ("panel.paddingX", 0.0, 32.0),
+    ("panel.paddingY", 0.0, 28.0),
+    ("panel.paddingTop", 0.0, 28.0),
+    ("panel.paddingRight", 0.0, 32.0),
+    ("panel.paddingBottom", 0.0, 28.0),
+    ("panel.paddingLeft", 0.0, 32.0),
+    ("panel.gap", 0.0, 24.0),
+    ("panel.preeditGap", 0.0, 48.0),
+    ("panel.preeditPaddingX", 0.0, 28.0),
+    ("panel.preeditMinHeight", 0.0, 48.0),
+    ("panel.minWidth", 0.0, 480.0),
+    ("panel.maxWidth", 160.0, 2400.0),
+    ("panel.maxHeight", 80.0, 1600.0),
+    ("panel.screenMargin", 0.0, 40.0),
+    ("candidate.borderWidth", 0.0, 3.0),
+    ("candidate.cornerRadius", 0.0, 24.0),
+    ("candidate.paddingX", 0.0, 28.0),
+    ("candidate.paddingY", 0.0, 24.0),
+    ("candidate.inlineGap", 0.0, 18.0),
+    ("candidate.minHeight", 20.0, 72.0),
+    ("candidate.maxWidth", 72.0, 640.0),
+    ("navigation.buttonSize", 18.0, 56.0),
+    ("navigation.cornerRadius", 0.0, 20.0),
+    ("modeHint.borderWidth", 0.0, 4.0),
+    ("modeHint.fontSize", 10.0, 42.0),
+    ("modeHint.width", 28.0, 180.0),
+    ("modeHint.height", 22.0, 140.0),
+    ("modeHint.cornerRadius", 0.0, 32.0),
+    ("modeHint.duration", 0.15, 4.0),
+];
+
+pub(crate) fn pc_number_bounds(path: &str) -> Option<(f32, f32)> {
+    PC_NUMBER_BOUNDS
+        .iter()
+        .find_map(|&(key, min, max)| (key == path).then_some((min, max)))
+}
+
+fn clamp_pc(value: f32, path: &str) -> f32 {
+    let (min, max) = pc_number_bounds(path).expect("known pc numeric field");
+    clamp(value, min, max)
+}
+
+impl ResolvedImeTheme {
     fn sanitized_in(mut self, user_fonts_dir: Option<&Path>) -> Self {
         self.version = THEME_SCHEMA_VERSION;
-        self.font.size = clamp(
-            self.font.size,
-            MIN_CANDIDATE_FONT_SIZE,
-            MAX_CANDIDATE_FONT_SIZE,
-        );
-        self.font.label_size = clamp(self.font.label_size, 9.0, 28.0);
-        self.font.comment_size = clamp(self.font.comment_size, 9.0, 28.0);
-        self.font.preedit_size = clamp(self.font.preedit_size, 9.0, 28.0);
-        self.panel.border_width = clamp(self.panel.border_width, 0.0, 4.0);
-        self.panel.corner_radius = clamp(self.panel.corner_radius, 0.0, 28.0);
-        self.panel.padding_x = clamp(self.panel.padding_x, 0.0, 32.0);
-        self.panel.padding_y = clamp(self.panel.padding_y, 0.0, 28.0);
-        self.panel.padding_top = clamp(
+        self.font.size = clamp_pc(self.font.size, "font.size");
+        self.font.label_size = clamp_pc(self.font.label_size, "font.labelSize");
+        self.font.comment_size = clamp_pc(self.font.comment_size, "font.commentSize");
+        self.font.preedit_size = clamp_pc(self.font.preedit_size, "font.preeditSize");
+        self.panel.border_width = clamp_pc(self.panel.border_width, "panel.borderWidth");
+        self.panel.corner_radius = clamp_pc(self.panel.corner_radius, "panel.cornerRadius");
+        self.panel.padding_x = clamp_pc(self.panel.padding_x, "panel.paddingX");
+        self.panel.padding_y = clamp_pc(self.panel.padding_y, "panel.paddingY");
+        self.panel.padding_top = clamp_pc(
             self.panel.padding_overrides[0].unwrap_or(self.panel.padding_y),
-            0.0,
-            28.0,
+            "panel.paddingTop",
         );
-        self.panel.padding_right = clamp(
+        self.panel.padding_right = clamp_pc(
             self.panel.padding_overrides[1].unwrap_or(self.panel.padding_x),
-            0.0,
-            32.0,
+            "panel.paddingRight",
         );
-        self.panel.padding_bottom = clamp(
+        self.panel.padding_bottom = clamp_pc(
             self.panel.padding_overrides[2].unwrap_or(self.panel.padding_y),
-            0.0,
-            28.0,
+            "panel.paddingBottom",
         );
-        self.panel.padding_left = clamp(
+        self.panel.padding_left = clamp_pc(
             self.panel.padding_overrides[3].unwrap_or(self.panel.padding_x),
-            0.0,
-            32.0,
+            "panel.paddingLeft",
         );
         for (stops, angle) in [
             (
@@ -1926,30 +1971,40 @@ impl ResolvedImeTheme {
             layer.offset_y = clamp(layer.offset_y, 0.0, MAX_SHADOW_OFFSET);
             layer.blur_radius = clamp(layer.blur_radius, 0.0, MAX_SHADOW_BLUR);
         }
-        self.panel.gap = clamp(self.panel.gap, 0.0, 24.0);
-        self.panel.preedit_gap = clamp(self.panel.preedit_gap, 0.0, 48.0);
+        self.panel.gap = clamp_pc(self.panel.gap, "panel.gap");
+        self.panel.preedit_gap = clamp_pc(self.panel.preedit_gap, "panel.preeditGap");
         let panel = &mut self.panel;
-        panel.preedit_padding_x = panel.preedit_padding_x.map(|value| clamp(value, 0.0, 28.0));
-        panel.preedit_min_height = panel.preedit_min_height.map(|value| clamp(value, 0.0, 48.0));
-        self.panel.min_width = clamp(self.panel.min_width, 0.0, 480.0);
-        self.panel.max_width = clamp(self.panel.max_width, 160.0, 2400.0);
-        self.panel.max_height = clamp(self.panel.max_height, 80.0, 1600.0);
-        self.panel.screen_margin = clamp(self.panel.screen_margin, 0.0, 40.0);
-        self.candidate.border_width = clamp(self.candidate.border_width, 0.0, 3.0);
-        self.candidate.corner_radius = clamp(self.candidate.corner_radius, 0.0, 24.0);
-        self.candidate.padding_x = clamp(self.candidate.padding_x, 0.0, 28.0);
-        self.candidate.padding_y = clamp(self.candidate.padding_y, 0.0, 24.0);
-        self.candidate.inline_gap = clamp(self.candidate.inline_gap, 0.0, 18.0);
-        self.candidate.min_height = clamp(self.candidate.min_height, 20.0, 72.0);
-        self.candidate.max_width = clamp(self.candidate.max_width, 72.0, 640.0);
-        self.navigation.button_size = clamp(self.navigation.button_size, 18.0, 56.0);
-        self.navigation.corner_radius = clamp(self.navigation.corner_radius, 0.0, 20.0);
-        self.mode_hint.border_width = clamp(self.mode_hint.border_width, 0.0, 4.0);
-        self.mode_hint.font_size = clamp(self.mode_hint.font_size, 10.0, 42.0);
-        self.mode_hint.width = clamp(self.mode_hint.width, 28.0, 180.0);
-        self.mode_hint.height = clamp(self.mode_hint.height, 22.0, 140.0);
-        self.mode_hint.corner_radius = clamp(self.mode_hint.corner_radius, 0.0, 32.0);
-        self.mode_hint.duration = clamp(self.mode_hint.duration, 0.15, 4.0);
+        panel.preedit_padding_x = panel
+            .preedit_padding_x
+            .map(|value| clamp_pc(value, "panel.preeditPaddingX"));
+        panel.preedit_min_height = panel
+            .preedit_min_height
+            .map(|value| clamp_pc(value, "panel.preeditMinHeight"));
+        self.panel.min_width = clamp_pc(self.panel.min_width, "panel.minWidth");
+        self.panel.max_width = clamp_pc(self.panel.max_width, "panel.maxWidth");
+        self.panel.max_height = clamp_pc(self.panel.max_height, "panel.maxHeight");
+        self.panel.screen_margin = clamp_pc(self.panel.screen_margin, "panel.screenMargin");
+        self.candidate.border_width =
+            clamp_pc(self.candidate.border_width, "candidate.borderWidth");
+        self.candidate.corner_radius =
+            clamp_pc(self.candidate.corner_radius, "candidate.cornerRadius");
+        self.candidate.padding_x = clamp_pc(self.candidate.padding_x, "candidate.paddingX");
+        self.candidate.padding_y = clamp_pc(self.candidate.padding_y, "candidate.paddingY");
+        self.candidate.inline_gap = clamp_pc(self.candidate.inline_gap, "candidate.inlineGap");
+        self.candidate.min_height = clamp_pc(self.candidate.min_height, "candidate.minHeight");
+        self.candidate.max_width = clamp_pc(self.candidate.max_width, "candidate.maxWidth");
+        self.navigation.button_size =
+            clamp_pc(self.navigation.button_size, "navigation.buttonSize");
+        self.navigation.corner_radius =
+            clamp_pc(self.navigation.corner_radius, "navigation.cornerRadius");
+        self.mode_hint.border_width =
+            clamp_pc(self.mode_hint.border_width, "modeHint.borderWidth");
+        self.mode_hint.font_size = clamp_pc(self.mode_hint.font_size, "modeHint.fontSize");
+        self.mode_hint.width = clamp_pc(self.mode_hint.width, "modeHint.width");
+        self.mode_hint.height = clamp_pc(self.mode_hint.height, "modeHint.height");
+        self.mode_hint.corner_radius =
+            clamp_pc(self.mode_hint.corner_radius, "modeHint.cornerRadius");
+        self.mode_hint.duration = clamp_pc(self.mode_hint.duration, "modeHint.duration");
         self.font.resolve_family_in(user_fonts_dir);
         self
     }

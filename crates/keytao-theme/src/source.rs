@@ -564,42 +564,15 @@ fn validate_leaf(
 }
 
 fn sanitize_pc_number(path: &str, number: f64) -> Option<f64> {
+    if !number.is_finite() {
+        return None;
+    }
     let (_, field) = path.split_once('.')?;
     // An angle without its stops does not survive the resolver.
     if field.ends_with("Angle") {
         return crate::mobile_theme::sanitize_mobile_number(field, number);
     }
-    let (min, max) = match path {
-        "font.size" => (MIN_CANDIDATE_FONT_SIZE, MAX_CANDIDATE_FONT_SIZE),
-        "font.labelSize" | "font.commentSize" | "font.preeditSize" => (9.0, 28.0),
-        "panel.borderWidth" | "modeHint.borderWidth" => (0.0, 4.0),
-        "panel.cornerRadius"
-        | "panel.paddingY"
-        | "panel.paddingTop"
-        | "panel.paddingBottom"
-        | "panel.preeditPaddingX"
-        | "candidate.paddingX" => (0.0, 28.0),
-        "panel.paddingX" | "panel.paddingRight" | "panel.paddingLeft" | "modeHint.cornerRadius" => {
-            (0.0, 32.0)
-        }
-        "panel.gap" | "candidate.cornerRadius" | "candidate.paddingY" => (0.0, 24.0),
-        "panel.preeditGap" | "panel.preeditMinHeight" => (0.0, 48.0),
-        "panel.minWidth" => (0.0, 480.0),
-        "panel.maxWidth" => (160.0, 2400.0),
-        "panel.maxHeight" => (80.0, 1600.0),
-        "panel.screenMargin" => (0.0, 40.0),
-        "candidate.borderWidth" => (0.0, 3.0),
-        "candidate.inlineGap" => (0.0, 18.0),
-        "candidate.minHeight" => (20.0, 72.0),
-        "candidate.maxWidth" => (72.0, 640.0),
-        "navigation.buttonSize" => (18.0, 56.0),
-        "navigation.cornerRadius" => (0.0, 20.0),
-        "modeHint.fontSize" => (10.0, 42.0),
-        "modeHint.width" => (28.0, 180.0),
-        "modeHint.height" => (22.0, 140.0),
-        "modeHint.duration" => (0.15, 4.0),
-        _ => return None,
-    };
+    let (min, max) = crate::pc_number_bounds(path)?;
     let clamped = crate::clamp(
         number.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32,
         min,
@@ -1516,49 +1489,64 @@ mod tests {
 
     #[test]
     fn fast_sanitize_pc_number_matches_full_resolver_for_all_fields() {
-        let fields = [
-            "font.size",
-            "font.labelSize",
-            "font.commentSize",
-            "font.preeditSize",
-            "panel.borderWidth",
-            "panel.cornerRadius",
-            "panel.paddingX",
-            "panel.paddingY",
-            "panel.paddingTop",
-            "panel.paddingRight",
-            "panel.paddingBottom",
-            "panel.paddingLeft",
-            "panel.gap",
-            "panel.preeditGap",
-            "panel.preeditPaddingX",
-            "panel.preeditMinHeight",
-            "panel.minWidth",
-            "panel.maxWidth",
-            "panel.maxHeight",
-            "panel.screenMargin",
-            "candidate.borderWidth",
-            "candidate.cornerRadius",
-            "candidate.paddingX",
-            "candidate.paddingY",
-            "candidate.inlineGap",
-            "candidate.minHeight",
-            "candidate.maxWidth",
-            "navigation.buttonSize",
-            "navigation.cornerRadius",
-            "modeHint.borderWidth",
-            "modeHint.fontSize",
-            "modeHint.width",
-            "modeHint.height",
-            "modeHint.cornerRadius",
-            "modeHint.duration",
-        ];
-        for path in fields {
+        fn collect_numeric_paths(val: &Value, prefix: &str, out: &mut Vec<String>) {
+            match val {
+                Value::Object(map) => {
+                    for (key, child) in map {
+                        let path = if prefix.is_empty() {
+                            key.clone()
+                        } else {
+                            format!("{prefix}.{key}")
+                        };
+                        collect_numeric_paths(child, &path, out);
+                    }
+                }
+                Value::Number(_) => out.push(prefix.to_owned()),
+                _ => {}
+            }
+        }
+
+        let schema = build_source_schema(true);
+        let mut fields = Vec::new();
+        collect_numeric_paths(&schema["pc"], "", &mut fields);
+        fields.sort();
+        assert!(
+            fields.len() >= crate::PC_NUMBER_BOUNDS.len(),
+            "schema pc numeric fields must cover all PC_NUMBER_BOUNDS entries"
+        );
+
+        for path in &fields {
             let (section, field) = path.split_once('.').unwrap();
-            for value in [-100.0_f64, 0.0, 0.1, 12.5, 17.0, 50.0, 5000.0] {
+            let (min, max) = if field.ends_with("Angle") {
+                (0.0_f32, 360.0_f32)
+            } else {
+                crate::pc_number_bounds(path)
+                    .unwrap_or_else(|| panic!("missing pc_number_bounds entry for {path}"))
+            };
+            let probes = [
+                f64::from(min) - 1.0,
+                f64::from(min),
+                f64::from(min + (max - min) * 0.5),
+                f64::from(max),
+                f64::from(max) + 1.0,
+            ];
+            for value in probes {
                 let clamped_input = value.clamp(-f64::from(f32::MAX), f64::from(f32::MAX));
+                let section_obj = if field == "backgroundGradientAngle" {
+                    json!({
+                        "backgroundGradient": ["#112233", "#445566"],
+                        field: clamped_input
+                    })
+                } else if field == "selectedBackgroundGradientAngle" {
+                    json!({
+                        "selectedBackgroundGradient": ["#112233", "#445566"],
+                        field: clamped_input
+                    })
+                } else {
+                    json!({ field: clamped_input })
+                };
                 let partial: PartialTheme =
-                    serde_json::from_value(json!({section: {field: clamped_input}})).unwrap();
+                    serde_json::from_value(json!({ section: section_obj })).unwrap();
                 let mut theme = ResolvedImeTheme::schema_base(UiTheme::default());
                 theme.apply(partial);
                 let expected = resolved_to_flat(&theme.sanitized())
@@ -1567,6 +1555,36 @@ mod tests {
                     .and_then(Value::as_f64);
                 let actual = sanitize_pc_number(path, value);
                 assert_eq!(actual, expected, "mismatch for {path} at {value}");
+
+                let mut report = ImportReport::default();
+                let via_leaf = validate_leaf(
+                    &json!(value),
+                    &json!(0),
+                    &format!("pc.{path}"),
+                    &mut report,
+                )
+                .and_then(|v| v.as_f64());
+                assert_eq!(via_leaf, expected, "validate_leaf mismatch for {path} at {value}");
+            }
+
+            // Non-finite floats must be rejected by both `sanitize_pc_number` and `validate_leaf`.
+            for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert_eq!(
+                    sanitize_pc_number(path, non_finite),
+                    None,
+                    "sanitize_pc_number must reject {non_finite:?} for {path}"
+                );
+                let mut report = ImportReport::default();
+                let via_leaf = validate_leaf(
+                    &json!(non_finite),
+                    &json!(0),
+                    &format!("pc.{path}"),
+                    &mut report,
+                );
+                assert_eq!(
+                    via_leaf, None,
+                    "validate_leaf must reject {non_finite:?} for {path}"
+                );
             }
         }
     }
