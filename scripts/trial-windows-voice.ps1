@@ -1175,6 +1175,42 @@ public static class KeyTaoVoiceTrialHost {
         RecordPass(name, "recovered<=2000ms&bar&logModel&!refused&!leak", actual, ok, summary);
     }
 
+    // Focus arrives while a deployment runs next to a usable engine; the first
+    // key comes after the deployment has ended, without any other key or focus
+    // change in between.
+    private static void RunAfterDeploymentPass(HostAdapter h, string name, int boxIdx, string outDir, StreamWriter summary) {
+        CloseOpenBars(h.Pump);
+        WaitForDeployPublicIdle(h.Pump, 10000);
+        h.FocusBox(boxIdx == 0 ? 1 : 0);
+        h.Pump(300);
+        string runtime = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "keytao", "runtime");
+        long nanos = (DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).Ticks * 100L;
+        string token = string.Format("{0}/{1}\n", nanos, Process.GetCurrentProcess().Id);
+        List<string> marks = new List<string>();
+        foreach (string deployed in Directory.GetFiles(runtime, ".keytao-deployed", SearchOption.AllDirectories)) {
+            string mark = Path.Combine(Path.GetDirectoryName(deployed), ".keytao-deploying");
+            File.WriteAllText(mark, token, new UTF8Encoding(false));
+            marks.Add(mark);
+        }
+        CleanSnap snap;
+        try {
+            snap = PrepareCleanPass(h, boxIdx, false);
+            h.Pump(500);
+        } finally {
+            foreach (string mark in marks) File.Delete(mark);
+        }
+        h.Pump(1000);
+        SendCtrlAltKey((ushort)'R', false, h.Pump);
+        ObserveResult res = ObservePass(name, Path.Combine(outDir, name), 2000, 250, h.Pump, summary);
+        LogDelta delta = ReadLogDelta(snap.LogOffsets, h.Pump);
+        bool textOk = h.ReadText(boxIdx) == snap.TextBefore;
+        bool ok = marks.Count > 0 && res.VoiceBarTicks > 0 && delta.ServerProcessKey == 1 && delta.VoiceRefused == 0 && textOk;
+        string actual = string.Format("marks={0},barTicks={1},srvKeys={2},refused={3},textUnchanged={4}",
+            marks.Count, res.VoiceBarTicks, delta.ServerProcessKey, delta.VoiceRefused, textOk);
+        RecordPass(name, "marks&bar&keys=1&!refused&!leak", actual, ok, summary);
+        CloseOpenBars(h.Pump);
+    }
+
     private static void RunHostPasses(HostAdapter h, bool installModelDuringRun, string outDir, StreamWriter summary) {
         string p = h.Prefix;
         VerifyCandidateControl(h, p + "-before", Path.Combine(outDir, p + "-00-candidate-before.png"), summary);
@@ -1244,6 +1280,9 @@ public static class KeyTaoVoiceTrialHost {
             RunAiPass(h, p + "-ai-" + tc.Item1 + "-after-typing", box, tc.Item1, tc.Item2, 1, true, false,
                 () => SendCtrlAltKey((ushort)tc.Item1, false, h.Pump), summary);
         }
+
+        // Deployment running when the field got the focus, finished before the first key.
+        RunAfterDeploymentPass(h, p + "-after-deployment", 1, outDir, summary);
 
         // Server killed while field keeps focus, started again: 1st press may be lost, 2nd within 2 s works.
         RunServerRestartPass(h, p + "-server-restart", 0, outDir, summary);
