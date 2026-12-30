@@ -209,10 +209,11 @@ jobs:
         shell: pwsh
         env:
           KEYTAO_PANEL_SHOTS: ${{ runner.temp }}\panel-windows
+          KEYTAO_HABIT_PANEL_SHOTS: ${{ runner.temp }}\panel-windows
         run: |
           . ./vendor/librime/windows-x64/env.ps1
           New-Item -ItemType Directory -Force -Path $env:KEYTAO_PANEL_SHOTS | Out-Null
-          cargo test --locked -p keytao-windows-ime --lib panel::tests::panel_pictures -- --exact --nocapture
+          cargo test --locked -p keytao-windows-ime --lib panel_pictures -- --nocapture
       - name: Upload Windows panel pictures
         if: ${{ github.event_name == 'workflow_dispatch' && (!inputs.flicker_trace || inputs.panel_pictures) }}
         uses: actions/upload-artifact@v7

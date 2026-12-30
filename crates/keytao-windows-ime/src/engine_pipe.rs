@@ -446,6 +446,39 @@ impl ImeEngineBackend for PipeEngine {
         );
     }
 
+    fn mark_prediction_in_use(&self) {
+        let _ = self.request_with(
+            Request::MarkPredictionInUse,
+            |inner, deadline| self.reconnect(inner, deadline),
+            |inner, request, deadline| {
+                let conn = inner.connection.as_mut()?;
+                if conn.protocol < KEY_LEFT_TO_APPLICATION_PROTOCOL {
+                    return Some(Ok(Response::Ok));
+                }
+                Some(conn.request(request, deadline))
+            },
+        );
+    }
+
+    fn forget_habit_suggestion(&self, text: &str) -> Option<ImeState> {
+        self.request_with(
+            Request::ForgetHabitSuggestion {
+                text: text.to_owned(),
+            },
+            |inner, deadline| self.reconnect(inner, deadline),
+            |inner, request, deadline| {
+                let conn = inner.connection.as_mut()?;
+                if conn.protocol < KEY_LEFT_TO_APPLICATION_PROTOCOL {
+                    return Some(Ok(Response::State(None)));
+                }
+                Some(conn.request(request, deadline))
+            },
+        )?
+        .into_state()
+        .ok()
+        .flatten()
+    }
+
     fn state(&self) -> ImeState {
         self.request(Request::GetState)
             .and_then(|response| response.into_state().ok().flatten())

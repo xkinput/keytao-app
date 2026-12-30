@@ -290,6 +290,14 @@ void keytao_clear_prediction_context(void);
 void keytao_session_discard_prediction_after_delete(void *session);
 
 /**
+ * Record that a key press was left to the application rather than consumed by
+ * the IME (discards held-back habit pair on Backspace/Delete, breaks chain on
+ * Enter/Space/navigation, and clears any unfocused prediction overlay without
+ * disk I/O).
+ */
+void keytao_session_key_left_to_application(void *session, uint32_t keyval, uint32_t modifiers);
+
+/**
  * Tell the prediction overlay that the user is actively interacting with the
  * current list (e.g., touched on iOS), preventing an in-flight AI reply from
  * swapping or reordering the visible items.
@@ -391,6 +399,12 @@ uint32_t keytao_text_to_keysym(const char *text);
  * Whether a keysym is `Return` or keypad `Return`.
  */
 bool keytao_key_policy_is_enter(uint32_t keyval);
+
+/**
+ * Whether an unfocused desktop habit-only prediction list owns this key event
+ * (only plain Tab, Down, and Esc with CapsLock ignored).
+ */
+bool keytao_key_policy_unfocused_habit_owns_key(void *session, uint32_t keyval, uint32_t modifiers);
 
 /**
  * Whether a key must be handed straight to the application instead of librime.
