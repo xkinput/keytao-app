@@ -545,13 +545,19 @@ class CandidatePanelPreview extends StatelessWidget {
     final panel = theme['panel'] as Map<String, dynamic>;
     final background = _color(panel, 'background');
     final gradient = themePreviewGradient(panel);
+    final effectiveCacheWidth =
+        backgroundCacheWidth ??
+        themeBackgroundCacheWidth(
+          maxPanelWidth ?? MediaQuery.sizeOf(context).width.clamp(0.0, 640.0),
+          MediaQuery.devicePixelRatioOf(context),
+        );
     final image = themePreviewPanelBackdrop(
       userRoot,
       panel['backgroundImage'],
       background,
       panel['material'],
       gradient: gradient,
-      cacheWidth: backgroundCacheWidth,
+      cacheWidth: effectiveCacheWidth,
     );
     final option = theme['candidate'] as Map<String, dynamic>;
     final selectedGradient = themePreviewGradient(option, 'selectedBackground');

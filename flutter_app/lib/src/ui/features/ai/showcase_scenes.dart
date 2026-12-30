@@ -107,6 +107,7 @@ class ShowcaseThemeTokens {
     Map<String, dynamic>? theme, {
     required AppPalette palette,
     required String? userRoot,
+    double devicePixelRatio = 1.0,
   }) {
     final panel = _map(theme?['panel']);
     final cand = _map(theme?['candidate']);
@@ -155,11 +156,16 @@ class ShowcaseThemeTokens {
             ),
           ];
 
+    final showcaseCacheWidth = themeBackgroundCacheWidth(
+      360.0,
+      devicePixelRatio,
+    );
     final panelBackdrop = themePreviewPanelBackdrop(
       userRoot,
       panel?['backgroundImage'],
       panelBg,
       panel?['material'],
+      cacheWidth: showcaseCacheWidth,
     );
 
     final candFg = _rgba(cand?['foreground']) ?? palette.ink;
@@ -193,6 +199,7 @@ class ShowcaseThemeTokens {
       userRoot,
       keyboard?['backgroundImage'],
       sheetBg,
+      cacheWidth: showcaseCacheWidth,
     );
     final sheetFg = _rgba(baseKey?['foreground']) ?? palette.ink;
     final toolFg = _rgba(toolbar?['foreground']) ?? sheetFg;

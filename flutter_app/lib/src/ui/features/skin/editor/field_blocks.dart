@@ -176,26 +176,41 @@ class _ImageBlockState extends State<ImageBlock> {
         onPress: on ? _import : null,
       ),
       child: LayoutBuilder(
-        builder: (context, box) => Wrap(
-          spacing: AppSpace.s8,
-          runSpacing: AppSpace.s8,
-          children: [
-            for (final MapEntry(key: id, value: name) in pictures.entries)
-              SizedBox(
-                width: ((box.maxWidth - (columns - 1) * AppSpace.s8) / columns)
-                    .floorToDouble(),
-                child: _Picture(
-                  name: name,
-                  image: themeBackgroundImage(
-                    draft.controller.info.userRoot,
-                    id,
+        builder: (context, box) {
+          final tileWidth =
+              ((box.maxWidth - (columns - 1) * AppSpace.s8) / columns)
+                  .floorToDouble();
+          final cacheWidth = themeBackgroundCacheWidth(
+            tileWidth,
+            MediaQuery.devicePixelRatioOf(context),
+          );
+          return Wrap(
+            spacing: AppSpace.s8,
+            runSpacing: AppSpace.s8,
+            children: [
+              for (final MapEntry(key: id, value: name) in pictures.entries)
+                SizedBox(
+                  width: tileWidth,
+                  child: _Picture(
+                    name: name,
+                    image: switch (themeBackgroundImage(
+                      draft.controller.info.userRoot,
+                      id,
+                    )) {
+                      final file? => ResizeImage.resizeIfNeeded(
+                        cacheWidth,
+                        null,
+                        file,
+                      ),
+                      null => null,
+                    },
+                    chosen: id == chosen,
+                    onPress: on ? () => draft.set({path: id}) : null,
                   ),
-                  chosen: id == chosen,
-                  onPress: on ? () => draft.set({path: id}) : null,
                 ),
-              ),
-          ],
-        ),
+            ],
+          );
+        },
       ),
     );
   }

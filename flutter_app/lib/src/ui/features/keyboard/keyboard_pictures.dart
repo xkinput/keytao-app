@@ -9,6 +9,7 @@ import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../mobile_keyboard_preview.dart';
 import '../skin/candidate_panel_preview.dart';
+import '../skin/theme_background_preview.dart' show themeBackgroundCacheWidth;
 
 /// The saved input theme for pictures of a keyboard. [dark] picks a side of
 /// it, otherwise the setting decides.
@@ -184,29 +185,25 @@ class KeyboardThumb extends StatelessWidget {
     final layoutJson = shown?.previewLayoutJson ?? keyboard.previewLayoutJson;
     final mnemonics = showsMnemonics(keyboard, variant: shown);
     final dots = AppPalette.of(context).dots;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
     return ExcludeSemantics(
-      child: CachedPreviewPicture(
-        cacheKey: (
-          'keyboard-thumb',
-          theme,
-          schemeName,
-          layoutJson,
-          mnemonics,
-          controller.previewSpaceVoiceAvailable,
-          controller.info.userRoot,
-          dots,
-        ),
-        builder: (_) => CustomPaint(
-          painter: StageDots(dots),
-          child: FittedBox(
-            child: KeyboardPicture(
-              controller: controller,
-              theme: theme,
-              schemeName: schemeName,
-              layoutJson: layoutJson,
-              mnemonics: mnemonics,
-              radius: 24,
-              backgroundCacheWidth: PreviewRasterCache.enabled ? 640 : null,
+      child: RepaintBoundary(
+        child: LayoutBuilder(
+          builder: (context, box) => CustomPaint(
+            painter: StageDots(dots),
+            child: FittedBox(
+              child: KeyboardPicture(
+                controller: controller,
+                theme: theme,
+                schemeName: schemeName,
+                layoutJson: layoutJson,
+                mnemonics: mnemonics,
+                radius: 24,
+                backgroundCacheWidth: themeBackgroundCacheWidth(
+                  box.maxWidth,
+                  dpr,
+                ),
+              ),
             ),
           ),
         ),

@@ -3240,7 +3240,12 @@ class MobileKeyboardPreview extends StatelessWidget {
       userRoot,
       keyboard['backgroundImage'],
       background,
-      cacheWidth: backgroundCacheWidth,
+      cacheWidth:
+          backgroundCacheWidth ??
+          themeBackgroundCacheWidth(
+            width,
+            MediaQuery.devicePixelRatioOf(context),
+          ),
     );
     final gradient = image == null && candidateField != 'expandedBackground'
         ? themePreviewGradient(keyboard)

@@ -11,7 +11,6 @@ export 'logo.dart' show AppLogo;
 export 'masonry.dart' show Masonry;
 export 'overlays.dart' hide MenuTrigger, ToastHost;
 export 'page.dart';
-export 'preview_raster_cache.dart';
 export 'preview_stage.dart' hide StickySlot;
 export 'settings_list.dart';
 export 'status.dart' hide LoadingPulse;

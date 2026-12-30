@@ -22,6 +22,20 @@ const _retiredThemeBackgrounds = {'ink-mist', 'tidal-blue', 'dune-light'};
 
 final _customBackgroundId = RegExp(r'^custom-[a-f0-9]{64}$');
 
+/// Rounds a target physical pixel width up to a small set of steps so
+/// background images decode near the size at which they are shown without
+/// keeping many copies in the image cache.
+int? themeBackgroundCacheWidth(double logicalWidth, double devicePixelRatio) {
+  if (!logicalWidth.isFinite || logicalWidth <= 0) return null;
+  final physical = (logicalWidth * devicePixelRatio).ceil();
+  if (physical <= 0) return null;
+  const steps = <int>[320, 480, 640, 960, 1280, 1920];
+  for (final step in steps) {
+    if (physical <= step) return step;
+  }
+  return null;
+}
+
 FileImage? themeBackgroundImage(String? root, Object? id) {
   if (root == null ||
       root.isEmpty ||
@@ -45,9 +59,7 @@ Widget? themePreviewImage(
 }) {
   final file = themeBackgroundImage(root, id);
   if (file == null) return null;
-  final ImageProvider image = cacheWidth == null
-      ? file
-      : ResizeImage(file, width: cacheWidth);
+  final ImageProvider image = ResizeImage.resizeIfNeeded(cacheWidth, null, file);
   Widget fallback() => ColoredBox(color: background);
   return Image(
     image: image,
