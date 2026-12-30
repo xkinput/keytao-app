@@ -10416,8 +10416,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   BridgeConfig dco_decode_bridge_config(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 6)
-      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
+    if (arr.length != 7)
+      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
     return BridgeConfig(
       dataDir: dco_decode_String(arr[0]),
       cacheDir: dco_decode_String(arr[1]),
@@ -10425,6 +10425,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       appVersion: dco_decode_String(arr[3]),
       platform: dco_decode_bridge_platform(arr[4]),
       userRootOverride: dco_decode_opt_String(arr[5]),
+      inputHabitsDirOverride: dco_decode_opt_String(arr[6]),
     );
   }
 
@@ -13181,6 +13182,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_appVersion = sse_decode_String(deserializer);
     var var_platform = sse_decode_bridge_platform(deserializer);
     var var_userRootOverride = sse_decode_opt_String(deserializer);
+    var var_inputHabitsDirOverride = sse_decode_opt_String(deserializer);
     return BridgeConfig(
       dataDir: var_dataDir,
       cacheDir: var_cacheDir,
@@ -13188,6 +13190,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       appVersion: var_appVersion,
       platform: var_platform,
       userRootOverride: var_userRootOverride,
+      inputHabitsDirOverride: var_inputHabitsDirOverride,
     );
   }
 
@@ -16619,6 +16622,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_String(self.appVersion, serializer);
     sse_encode_bridge_platform(self.platform, serializer);
     sse_encode_opt_String(self.userRootOverride, serializer);
+    sse_encode_opt_String(self.inputHabitsDirOverride, serializer);
   }
 
   @protected

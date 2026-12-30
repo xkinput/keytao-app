@@ -254,6 +254,19 @@ char *keytao_ai_transform_json(const char *request_json);
 void keytao_string_free(char *ptr);
 
 /**
+ * Override the folder storing `.keytao-input-habits` (Small 6).
+ * Pass null or an empty string to revert to `user_dir` from `keytao_init()`.
+ * May be called before or after `keytao_init()`.
+ */
+void keytao_set_input_habits_dir(const char *dir);
+
+/**
+ * Compare the in-memory input-habits store with the file on disk (called off
+ * the key path when an input field gets focus or the keyboard is shown).
+ */
+void keytao_sync_input_habits(void);
+
+/**
  * Clear prediction history and invalidate any visible or pending predictions.
  */
 void keytao_clear_prediction_context(void);

@@ -141,9 +141,6 @@ impl HttpPredictionProvider {
         {
             Ok(response) => {
                 let status = response.status();
-                if status == StatusCode::BAD_REQUEST && sent_habits {
-                    self.habits_unsupported.store(true, Ordering::Release);
-                }
                 let timings =
                     ["auth", "model", "total"].map(|name| server_timing(response.headers(), name));
                 let items = if status == StatusCode::OK {
@@ -191,6 +188,12 @@ impl HttpPredictionProvider {
                         Err(_) => Vec::new(),
                     }
                 } else {
+                    if status == StatusCode::BAD_REQUEST && sent_habits {
+                        let body = response.bytes().await.unwrap_or_default();
+                        if response_body_mentions_habits(&body[..body.len().min(4096)]) {
+                            self.habits_unsupported.store(true, Ordering::Release);
+                        }
+                    }
                     Vec::new()
                 };
                 (Some(status.as_u16()), timings, items)
@@ -212,6 +215,24 @@ impl HttpPredictionProvider {
         );
         items
     }
+}
+
+fn response_body_mentions_habits(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    let needle = "habits";
+    let mut i = 0usize;
+    while let Some(pos) = text[i..].find(needle) {
+        let start = i + pos;
+        let end = start + needle.len();
+        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        i = start + 1;
+    }
+    false
 }
 
 fn extract_known_items(items: Vec<ResponseItem>) -> Vec<PredictionItem> {

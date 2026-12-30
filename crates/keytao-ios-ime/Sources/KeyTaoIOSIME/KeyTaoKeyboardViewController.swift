@@ -4311,6 +4311,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     fileprivate func voiceInsertText(_ text: String) {
+        invalidateCloudPredictionContext()
         withHostTextMutation {
             textDocumentProxy.insertText(text)
         }

@@ -644,3 +644,40 @@ fn habits_sent_only_when_non_empty_and_400_disables_habits_for_process_life() {
     assert_eq!(body, json!({"context": "明天"}));
     assert!(body.get("habits").is_none());
 }
+
+#[test]
+fn review_fault_http_400_unrelated_reason_permanently_disables_habits() {
+    let (_state, listener, provider) = fixture();
+    write_token(&provider, Some("test-token"), 1);
+
+    let with_habits = PredictionRequest {
+        context: "明天".into(),
+        composing: None,
+        habits: vec!["下午".into()],
+    };
+
+    // Unrelated HTTP 400 (body does NOT mention `habits`).
+    let server = respond(
+        &listener,
+        "400 Bad Request",
+        r#"{"error":"invalid context"}"#,
+    );
+    assert!(provider.predict(&with_habits).unwrap().is_empty());
+    let (_, body) = server.join().unwrap();
+    assert_eq!(body.get("habits"), Some(&json!(["下午"])));
+
+    // Subsequent request MUST still send `habits`.
+    let server = respond(
+        &listener,
+        "200 OK",
+        r#"{"items":[{"text":"下午三点","kind":"phrase"}]}"#,
+    );
+    let items = provider.predict(&with_habits).unwrap();
+    assert_eq!(items.len(), 1);
+    let (_, body) = server.join().unwrap();
+    assert_eq!(
+        body.get("habits"),
+        Some(&json!(["下午"])),
+        "an unrelated HTTP 400 permanently turned off habits for the entire process life!"
+    );
+}

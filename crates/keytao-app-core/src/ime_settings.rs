@@ -95,21 +95,28 @@ pub fn set_input_habits_settings(
     let root = host.user_root()?;
     let _ = crate::packages::safe_path(&root, SETTINGS_FILE)?;
     let updated = InputHabitsSettings::write_enabled(&root, settings.enabled)?;
+    #[cfg(target_os = "windows")]
+    host.publish_english_settings(
+        keytao_core::english_mode::read_english_mode(&root)
+            == keytao_core::english_mode::EnglishMode::Schema,
+    )?;
     host.write_reload_stamp(&root)?;
     Ok(updated)
 }
 
 pub fn get_input_habits_count(host: impl ImeHost) -> Result<u64, String> {
-    let root = host.user_root()?;
+    let habits_dir = host.input_habits_dir()?;
     Ok(keytao_core::input_habits::HabitStore::count_on_disk(
-        &root,
+        &habits_dir,
         keytao_core::input_habits::unix_now_secs(),
     ) as u64)
 }
 
 pub fn clear_input_habits(host: impl ImeHost) -> Result<(), String> {
     let root = host.user_root()?;
-    keytao_core::input_habits::HabitStore::clear_on_disk(&root)?;
+    let habits_dir = host.input_habits_dir()?;
+    keytao_core::input_habits::HabitStore::clear_on_disk(&habits_dir)?;
+    keytao_core::notify_input_habits_cleared(&habits_dir);
     host.write_reload_stamp(&root)?;
     Ok(())
 }
@@ -4603,6 +4610,61 @@ mod tests {
         clear_input_habits(host.clone()).unwrap();
         assert_eq!(get_input_habits_count(host.clone()).unwrap(), 0);
         assert_eq!(host.stamps.load(Ordering::SeqCst), 2);
+
+        // Small 6: Custom `input_habits_dir` overrides storage folder independently of `user_root`.
+        #[derive(Clone)]
+        struct SeparateHabitsHost {
+            root: PathBuf,
+            habits_dir: PathBuf,
+        }
+        impl ImeHost for SeparateHabitsHost {
+            fn user_root(&self) -> Result<PathBuf, String> {
+                Ok(self.root.clone())
+            }
+            fn input_habits_dir(&self) -> Result<PathBuf, String> {
+                Ok(self.habits_dir.clone())
+            }
+            fn write_reload_stamp(&self, _: &Path) -> Result<Option<PathBuf>, String> {
+                Ok(None)
+            }
+            #[cfg(target_os = "windows")]
+            fn publish_english_settings(&self, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+            #[cfg(target_os = "windows")]
+            fn publish_schema_switches(&self) -> Result<(), String> {
+                Ok(())
+            }
+            #[cfg(target_os = "android")]
+            fn deploy_ime_data(&self) -> Result<serde_json::Value, String> {
+                unreachable!()
+            }
+            #[cfg(target_os = "linux")]
+            fn managed_helper(&self) -> &crate::ime_status::linux::ManagedImeHelper {
+                unreachable!()
+            }
+            #[cfg(target_os = "linux")]
+            fn suspend_for_deploy(&self, _: String, _: String) -> keytao_core::ImeRuntime {
+                unreachable!()
+            }
+            #[cfg(target_os = "linux")]
+            fn resume_after_deploy(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let custom_dir = dir.path().join("no-backup-dir");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let separate = SeparateHabitsHost {
+            root: dir.path().to_path_buf(),
+            habits_dir: custom_dir.clone(),
+        };
+        let mut custom_store = keytao_core::input_habits::HabitStore::new();
+        custom_store.learn_pair(None, "自定义", "目录", now);
+        custom_store.flush_to_disk(&custom_dir, now);
+        assert_eq!(get_input_habits_count(separate.clone()).unwrap(), 1);
+        assert_eq!(get_input_habits_count(host.clone()).unwrap(), 0);
+        clear_input_habits(separate.clone()).unwrap();
+        assert_eq!(get_input_habits_count(separate).unwrap(), 0);
     }
 
     #[tokio::test]

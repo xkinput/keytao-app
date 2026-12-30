@@ -2085,6 +2085,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     override fun onEmojiSearchResult(emoji: String) {
         if (emojiSearchQuery == null || emoji.isBlank()) return
+        invalidatePredictionBeforeHostEdit()
         if (hostInputGate.commitSearchResult(currentInputConnection, emoji)) {
             rememberCommittedText(emoji)
             lastCommittedText = emoji.takeIf { privacyMode.allowsTextRecall }
@@ -5184,6 +5185,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         invalidatePredictionBeforeHostEdit()
         inputCounts.record("commit_direct")
         commitCompositionBeforeDirectInput()
+        engine.invalidatePredictionContext()
         backspaceRestoreStack.clear()
         restoreAllOnNextDirectionalRestore = false
         editorConnection.beginBatchEdit()
@@ -5223,6 +5225,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         }
         val connection = hostInputGate.hostConnection(editorConnection ?: currentInputConnection) ?: return
         commitCompositionBeforeDirectInput()
+        engine.invalidatePredictionContext()
         backspaceRestoreStack.clear()
         restoreAllOnNextDirectionalRestore = false
         connection.beginBatchEdit()

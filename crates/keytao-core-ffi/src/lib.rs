@@ -33,6 +33,8 @@ struct Global {
     dirs: Option<InitDirs>,
     runtime: Option<ImeRuntime>,
     focused: Option<ImeRuntimeSession>,
+    /// Optional frontend-supplied folder for `.keytao-input-habits` (Small 6).
+    input_habits_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -53,6 +55,7 @@ static GLOBAL: Mutex<Global> = Mutex::new(Global {
     dirs: None,
     runtime: None,
     focused: None,
+    input_habits_dir: None,
 });
 
 type StateCallback = (extern "C" fn(*mut c_void), usize);
@@ -762,7 +765,11 @@ pub extern "C" fn keytao_init(user_dir: *const c_char, shared_dir: *const c_char
         let mut epoch = write_ignore_poison(&SESSION_EPOCH);
         // A package switch during startup has to remain pending.
         let signal_at_start = ReloadSignal::new(&dirs.user);
-        let runtime = ImeRuntime::with_dirs(user, shared).with_ime_host();
+        let habits_dir = lock_ignore_poison(&GLOBAL).input_habits_dir.clone();
+        let mut runtime = ImeRuntime::with_dirs(user, shared).with_ime_host();
+        if let Some(habits_dir) = habits_dir {
+            runtime = runtime.with_habits_dir(habits_dir);
+        }
         #[cfg(target_os = "macos")]
         if let Some(provider) = keytao_app_core::prediction::HttpPredictionProvider::for_macos() {
             runtime.set_prediction_provider(Some(Arc::new(provider)));
@@ -1211,6 +1218,44 @@ pub unsafe extern "C" fn keytao_ai_transform_json(request_json: *const c_char) -
 #[no_mangle]
 pub unsafe extern "C" fn keytao_string_free(ptr: *mut c_char) {
     unsafe { keytao_free_string(ptr) };
+}
+
+/// Override the folder storing `.keytao-input-habits` (Small 6).
+/// Pass null or an empty string to revert to `user_dir` from `keytao_init()`.
+/// May be called before or after `keytao_init()`.
+#[no_mangle]
+pub extern "C" fn keytao_set_input_habits_dir(dir: *const c_char) {
+    guard("keytao_set_input_habits_dir", (), || {
+        let parsed = if dir.is_null() {
+            None
+        } else {
+            let Ok(text) = c_string_arg(dir, "dir") else {
+                return;
+            };
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+        };
+        let runtime = {
+            let mut g = lock_ignore_poison(&GLOBAL);
+            g.input_habits_dir = parsed.clone();
+            g.runtime.clone()
+        };
+        if let Some(runtime) = runtime {
+            runtime.set_habits_dir(parsed);
+        }
+    });
+}
+
+/// Compare the in-memory input-habits store with the file on disk (called off
+/// the key path when an input field gets focus or the keyboard is shown).
+#[no_mangle]
+pub extern "C" fn keytao_sync_input_habits() {
+    guard("keytao_sync_input_habits", (), || {
+        let runtime = lock_ignore_poison(&GLOBAL).runtime.clone();
+        if let Some(runtime) = runtime {
+            runtime.sync_input_habits();
+        }
+    });
 }
 
 /// Clear prediction history and invalidate any visible or pending predictions.
@@ -3986,6 +4031,25 @@ light:
 
         keytao_destroy_session(session);
         runtime.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffi_set_input_habits_dir_and_sync_work_before_and_after_init() {
+        let dir = smoke_fixture::scratch_dir("ffi-habits-dir");
+        let custom = dir.join("no-backup");
+        std::fs::create_dir_all(&custom).unwrap();
+        let custom_c = CString::new(custom.to_string_lossy().as_ref()).unwrap();
+
+        keytao_set_input_habits_dir(custom_c.as_ptr());
+        assert_eq!(
+            lock_ignore_poison(&GLOBAL).input_habits_dir.as_deref(),
+            Some(custom.as_path())
+        );
+        keytao_sync_input_habits();
+        keytao_set_input_habits_dir(std::ptr::null());
+        assert!(lock_ignore_poison(&GLOBAL).input_habits_dir.is_none());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

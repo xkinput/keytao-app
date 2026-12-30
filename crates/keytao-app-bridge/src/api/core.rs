@@ -3631,6 +3631,7 @@ mod tests {
                 BridgePlatform::Linux
             },
             user_root_override: Some(root.to_string_lossy().into_owned()),
+            input_habits_dir_override: None,
         }
     }
 

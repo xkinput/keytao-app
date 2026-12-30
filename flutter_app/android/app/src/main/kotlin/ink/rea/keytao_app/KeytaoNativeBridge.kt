@@ -420,6 +420,11 @@ object KeytaoNativeBridge {
         }.getOrElse { QuickAddWordResult(ok = false, error = "解析加词结果失败") }
     }
 
+    fun setInputHabitsDir(dir: String?) {
+        if (!loaded) return
+        runCatching { nativeSetInputHabitsDir(dir) }
+    }
+
     fun markPredictionInUse(session: Long) {
         if (!loaded || session == 0L) return
         runCatching { nativeMarkPredictionInUse(session) }
@@ -526,6 +531,8 @@ object KeytaoNativeBridge {
     external fun nativeTriggerArmedPrediction(session: Long): Boolean
 
     external fun nativeInvalidatePredictionContext(session: Long)
+
+    external fun nativeSetInputHabitsDir(dir: String?)
 
     external fun nativeMarkPredictionInUse(session: Long)
 

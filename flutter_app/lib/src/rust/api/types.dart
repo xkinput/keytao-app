@@ -346,6 +346,10 @@ class BridgeConfig {
   /// An absolute path. When set, all bridge hosts use this root exclusively.
   final String? userRootOverride;
 
+  /// Optional absolute folder for `.keytao-input-habits` (Small 6, e.g.
+  /// Android `noBackupFilesDir`). Defaults to the user root when omitted.
+  final String? inputHabitsDirOverride;
+
   const BridgeConfig({
     required this.dataDir,
     required this.cacheDir,
@@ -353,6 +357,7 @@ class BridgeConfig {
     required this.appVersion,
     required this.platform,
     this.userRootOverride,
+    this.inputHabitsDirOverride,
   });
 
   @override
@@ -362,7 +367,8 @@ class BridgeConfig {
       resourceDir.hashCode ^
       appVersion.hashCode ^
       platform.hashCode ^
-      userRootOverride.hashCode;
+      userRootOverride.hashCode ^
+      inputHabitsDirOverride.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -374,7 +380,8 @@ class BridgeConfig {
           resourceDir == other.resourceDir &&
           appVersion == other.appVersion &&
           platform == other.platform &&
-          userRootOverride == other.userRootOverride;
+          userRootOverride == other.userRootOverride &&
+          inputHabitsDirOverride == other.inputHabitsDirOverride;
 }
 
 /// Exactly one payload is present for progress/status events; action/ready have none.

@@ -10358,6 +10358,7 @@ impl SseDecode for crate::api::types::BridgeConfig {
         let mut var_appVersion = <String>::sse_decode(deserializer);
         let mut var_platform = <crate::api::types::BridgePlatform>::sse_decode(deserializer);
         let mut var_userRootOverride = <Option<String>>::sse_decode(deserializer);
+        let mut var_inputHabitsDirOverride = <Option<String>>::sse_decode(deserializer);
         return crate::api::types::BridgeConfig {
             data_dir: var_dataDir,
             cache_dir: var_cacheDir,
@@ -10365,6 +10366,7 @@ impl SseDecode for crate::api::types::BridgeConfig {
             app_version: var_appVersion,
             platform: var_platform,
             user_root_override: var_userRootOverride,
+            input_habits_dir_override: var_inputHabitsDirOverride,
         };
     }
 }
@@ -14296,6 +14298,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::BridgeConfig {
             self.app_version.into_into_dart().into_dart(),
             self.platform.into_into_dart().into_dart(),
             self.user_root_override.into_into_dart().into_dart(),
+            self.input_habits_dir_override.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -17055,6 +17058,7 @@ impl SseEncode for crate::api::types::BridgeConfig {
         <String>::sse_encode(self.app_version, serializer);
         <crate::api::types::BridgePlatform>::sse_encode(self.platform, serializer);
         <Option<String>>::sse_encode(self.user_root_override, serializer);
+        <Option<String>>::sse_encode(self.input_habits_dir_override, serializer);
     }
 }
 

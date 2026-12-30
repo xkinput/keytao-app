@@ -483,8 +483,18 @@ fn android_switch_options_parser_is_all_or_nothing_and_bounded() {
 }
 
 #[cfg(target_os = "android")]
+static ANDROID_HABITS_DIR: LazyLock<Mutex<Option<PathBuf>>> = LazyLock::new(|| Mutex::new(None));
+
+#[cfg(target_os = "android")]
 fn android_new_runtime(user_dir: &Path, shared_dir: &str) -> keytao_core::ImeRuntime {
-    let runtime = keytao_core::ImeRuntime::with_dirs(user_dir, shared_dir);
+    let mut runtime = keytao_core::ImeRuntime::with_dirs(user_dir, shared_dir);
+    if let Some(habits_dir) = ANDROID_HABITS_DIR
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    {
+        runtime = runtime.with_habits_dir(habits_dir);
+    }
     // The app and deployment service load the same library as the :ime host.
     let command = std::fs::read("/proc/self/cmdline").unwrap_or_default();
     let name = command.split(|byte| *byte == 0).next().unwrap_or_default();
@@ -1462,6 +1472,28 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeInvalid
     android_jni_guard("nativeInvalidatePredictionContext", (), || {
         if let Some(session) = android_session(session) {
             session.invalidate_prediction_context();
+        }
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeSetInputHabitsDir(
+    mut env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    dir: JString<'_>,
+) {
+    android_jni_guard("nativeSetInputHabitsDir", (), || {
+        let parsed = optional_jni_path(&mut env, dir).filter(|path| path.is_absolute());
+        *ANDROID_HABITS_DIR
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = parsed.clone();
+        let runtime = ANDROID_IME_RUNTIME
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(runtime) = runtime {
+            runtime.set_habits_dir(parsed);
         }
     })
 }
