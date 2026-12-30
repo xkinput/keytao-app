@@ -280,6 +280,11 @@ class KeytaoImeEngine(context: Context) {
     }
 
     @Synchronized
+    fun discardPredictionAfterDelete() {
+        if (nativeReady && session != 0L) KeytaoNativeBridge.nativeDiscardPredictionAfterDelete(session)
+    }
+
+    @Synchronized
     fun drainPendingState(expectedSession: Long): KeytaoImeState? {
         if (closed || session != expectedSession) return null
         val state = KeytaoNativeBridge.drainPendingState(session)

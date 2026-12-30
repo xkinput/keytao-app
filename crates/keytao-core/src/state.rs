@@ -2,6 +2,30 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU8, Ordering};
 
+/// Which source produced the current prediction list (`habit`, `ai`, or `mixed`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PredictionSource {
+    Habit,
+    Ai,
+    Mixed,
+}
+
+fn deserialize_prediction_source<'de, D>(
+    deserializer: D,
+) -> Result<Option<PredictionSource>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value.as_ref().and_then(serde_json::Value::as_str) {
+        Some("habit") => Some(PredictionSource::Habit),
+        Some("ai") => Some(PredictionSource::Ai),
+        Some("mixed") => Some(PredictionSource::Mixed),
+        _ => None,
+    })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ImeState {
     pub preedit: String,
@@ -23,6 +47,14 @@ pub struct ImeState {
     pub candidates: Vec<Candidate>,
     #[serde(default)]
     pub prediction: bool,
+    /// Which source produced the current prediction list (`habit`, `ai`, or
+    /// `mixed`); absent when there is no prediction list.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_prediction_source"
+    )]
+    pub prediction_source: Option<PredictionSource>,
     /// True while a cloud prediction request is actively in flight for the
     /// current state so frontends can display a non-blocking loading indicator.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -883,6 +915,14 @@ impl ImeState {
         self.schema_id == switcher_model::SCHEMA_ID
     }
 
+    /// True when a habit-only prediction list is shown passively on desktop
+    /// (before the user enters it with Down).
+    pub fn is_unfocused_habit_prediction(&self) -> bool {
+        self.prediction
+            && self.prediction_source == Some(PredictionSource::Habit)
+            && !self.cloud_focused
+    }
+
     pub fn empty() -> Self {
         Self {
             preedit: String::new(),
@@ -892,6 +932,7 @@ impl ImeState {
             sel_end: 0,
             candidates: vec![],
             prediction: false,
+            prediction_source: None,
             prediction_loading: false,
             cloud_start: None,
             cloud_focused: false,

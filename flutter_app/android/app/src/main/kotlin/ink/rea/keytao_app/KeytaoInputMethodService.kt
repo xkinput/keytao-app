@@ -2203,6 +2203,15 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         keyboardView?.updateState(currentState)
     }
 
+    private fun discardPredictionAfterHostDelete() {
+        if (editorUpdatePending || composing || currentState.hasComposition) return
+        engine.discardPredictionAfterDelete()
+        if (currentState.prediction) {
+            currentState = engine.state()
+            keyboardView?.updateState(currentState)
+        }
+    }
+
     private fun invalidatePredictionBeforeHostEdit() {
         if (editorUpdatePending || composing || currentState.hasComposition) return
         engine.invalidatePredictionContext()
@@ -2315,6 +2324,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     override fun onEmojiSearchResult(emoji: String) {
         if (emojiSearchQuery == null || emoji.isBlank()) return
+        invalidatePredictionBeforeHostEdit()
         if (hostInputGate.commitSearchResult(currentInputConnection, emoji)) {
             rememberCommit(emoji)
         }
@@ -2935,7 +2945,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             return
         }
         if (outstandingHostBackspaces > 0) {
-            invalidatePredictionBeforeHostEdit()
+            discardPredictionAfterHostDelete()
             discardPendingHostBackspace()
             sendTrackedHostBackspace()
             return
@@ -2943,7 +2953,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (resolveBackspaceDecision() == BackspaceDecision.DELETE_BEFORE_CURSOR &&
             deleteTrailingBracketTokenWithHost()
         ) {
-            invalidatePredictionBeforeHostEdit()
+            discardPredictionAfterHostDelete()
             return
         }
         deleteOneBeforeCursorForRestore()
@@ -3080,6 +3090,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             return
         }
         val connection = hostInputGate.hostConnection(currentInputConnection) ?: return
+        prepareHostDelete()
         backspaceRestoreStack.clear()
         backspaceGestureRestoreStart = 0
         if (session.selectionApplied) {
@@ -3130,7 +3141,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     private fun deleteBeforeCursorForRestore(count: Int): Boolean {
-        prepareHostEdit()
+        prepareHostDelete()
         val connection = hostInputGate.hostConnection(currentInputConnection) ?: return false
         // This helper is also the fallback after Rime declines Backspace. The
         // engine result has already been flushed, so only the host policy applies.
@@ -3159,7 +3170,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     private fun deleteAllBeforeCursorForRestore() {
-        prepareHostEdit()
+        prepareHostDelete()
         val connection = hostInputGate.hostConnection(currentInputConnection) ?: return
         if (resolveBackspaceDecision(hasComposition = false) == BackspaceDecision.SEND_DEL_KEY) {
             sendBackspaceKeyEvents(1)
@@ -3853,7 +3864,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     private fun performUndoRedo(redo: Boolean) {
-        prepareHostEdit()
+        if (redo) prepareHostEdit() else prepareHostDelete()
         if (applyLocalEditUndoRedo(redo)) {
             selectionModeActive = false
             return
@@ -3965,6 +3976,11 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (hostInputGate.hostConnection(currentInputConnection) == null) return
         val performed = hostInputGate.performContextMenuAction(currentInputConnection, action)
         if (!performed) fallback()
+    }
+
+    private fun prepareHostDelete() {
+        discardPendingHostBackspace()
+        discardPredictionAfterHostDelete()
     }
 
     private fun prepareHostEdit() {
@@ -5475,6 +5491,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         invalidatePredictionBeforeHostEdit()
         inputCounts.record("commit_direct")
         commitCompositionBeforeDirectInput()
+        engine.invalidatePredictionContext()
         backspaceRestoreStack.clear()
         restoreAllOnNextDirectionalRestore = false
         editorConnection.beginBatchEdit()
@@ -5522,6 +5539,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         }
         val connection = hostInputGate.hostConnection(editorConnection ?: currentInputConnection) ?: return
         commitCompositionBeforeDirectInput()
+        engine.invalidatePredictionContext()
         backspaceRestoreStack.clear()
         restoreAllOnNextDirectionalRestore = false
         connection.beginBatchEdit()

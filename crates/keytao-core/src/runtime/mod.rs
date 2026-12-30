@@ -85,6 +85,8 @@ struct PredictionCommits {
     bytes: usize,
     raw: Vec<std::ops::Range<usize>>,
     edited_at: Option<usize>,
+    deleted: bool,
+    break_habit_chain: bool,
     space: bool,
     had_space_press: bool,
     had_tab_press: bool,
@@ -163,24 +165,30 @@ impl PredictionCommits {
         self.bytes += state.committed.as_ref().map_or(0, String::len);
     }
 
-    fn record(self, context: &mut prediction::Context, text: &str) -> bool {
+    fn record_segments(&self, text: &str) -> Vec<(usize, usize)> {
         let mut start = self.edited_at.unwrap_or(0);
-        let mut recorded = false;
-        for raw in self.raw {
+        let mut segments = Vec::new();
+        for raw in &self.raw {
             if raw.end <= start {
                 continue;
             }
             if start < raw.start {
-                context.record(&text[start..raw.start]);
-                recorded = true;
+                segments.push((start, raw.start));
             }
             start = raw.end;
         }
         if start < text.len() {
-            context.record(&text[start..]);
-            recorded = true;
+            segments.push((start, text.len()));
         }
-        recorded
+        segments
+    }
+
+    fn record(&self, context: &mut prediction::Context, text: &str) -> bool {
+        let segments = self.record_segments(text);
+        for &(start, end) in &segments {
+            context.record(&text[start..end]);
+        }
+        !segments.is_empty()
     }
 }
 
@@ -267,6 +275,19 @@ pub(crate) struct RimeDataDirs {
     target_os = "android",
     target_os = "ios"
 ))]
+/// Notify any live in-process runtimes/sessions using `habits_dir` that habits
+/// were cleared on disk so held-back pairs and overlays are immediately dropped.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "android",
+    target_os = "ios"
+))]
+pub fn notify_input_habits_cleared(habits_dir: &Path) {
+    PROCESS_RIME.notify_input_habits_cleared(habits_dir);
+}
+
 pub fn reinitialize(user_data_dir: String, shared_data_dir: String) -> Result<(), String> {
     let _build = PROCESS_RIME
         .build
@@ -365,15 +386,38 @@ impl ImeRuntime {
     }
 
     fn with_optional_dirs(user_data_dir: Option<PathBuf>, shared_data_dir: Option<String>) -> Self {
+        let habits_root = user_data_dir.clone().or_else(default_user_data_dir);
+        let habits_enabled = habits_root
+            .as_deref()
+            .is_none_or(|root| input_habits::InputHabitsSettings::read(root).enabled);
         Self(Arc::new(ImeRuntimeState {
             user_data_dir,
             shared_data_dir,
             ime_host: false,
             ai_shortcut_platform: ai_shortcuts::AiShortcutPlatform::current(),
-            prediction: Arc::new(prediction::PredictionRuntime::default()),
+            prediction: Arc::new(prediction::PredictionRuntime::for_root(
+                habits_root,
+                habits_enabled,
+            )),
             #[cfg(windows)]
             libjd_server: false,
         }))
+    }
+
+    pub fn with_habits_dir(self, dir: impl Into<PathBuf>) -> Self {
+        self.set_habits_dir(Some(dir.into()));
+        self
+    }
+
+    /// Override the folder storing `.keytao-input-habits` (Small 6). Passing
+    /// `None` reverts to the runtime's user data directory.
+    pub fn set_habits_dir(&self, dir: Option<PathBuf>) {
+        let resolved = dir
+            .or_else(|| self.0.user_data_dir.clone())
+            .or_else(default_user_data_dir);
+        if let Some(root) = resolved {
+            self.0.prediction.set_habits_root(root);
+        }
     }
 
     pub fn set_prediction_provider(&self, provider: Option<Arc<dyn PredictionProvider>>) {
@@ -381,22 +425,105 @@ impl ImeRuntime {
         self.clear_prediction_context();
     }
 
-    pub fn clear_prediction_context(&self) {
+    pub fn input_habits_count(&self) -> usize {
+        self.0.prediction.habits_pair_count()
+    }
+
+    /// Compare the in-memory habit store with the file on disk (off the key path).
+    pub fn sync_input_habits(&self) {
+        if self.0.prediction.sync_habits_now() {
+            self.discard_all_sessions_after_clear();
+        }
+    }
+
+    /// Forget every learned pair — both stored and held-back across all live
+    /// sessions and on disk (M4).
+    pub fn clear_input_habits(&self) -> Result<(), String> {
         self.0.prediction.cancel_all();
+        let callbacks = self.discard_all_sessions_after_clear();
+        self.0.prediction.clear_habits()?;
+        for callback in callbacks {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback()));
+        }
+        Ok(())
+    }
+
+    fn discard_all_sessions_after_clear(&self) -> Vec<Arc<dyn Fn() + Send + Sync>> {
+        let target_root = self.0.prediction.habits_root();
         let mut callbacks = Vec::new();
         for session in lock_ignore_poison(&PROCESS_RIME.sessions).iter() {
-            if session.prediction.as_ptr() == Arc::as_ptr(&self.0.prediction) {
+            let same_runtime = session.prediction.as_ptr() == Arc::as_ptr(&self.0.prediction);
+            let same_root = target_root.is_some()
+                && session
+                    .prediction
+                    .upgrade()
+                    .and_then(|p| p.habits_root())
+                    == target_root;
+            if same_runtime || same_root {
                 if let Some(pending) = session.pending.upgrade() {
                     let mut pending = lock_ignore_poison(&pending);
-                    let had_loading = pending.prediction.loading.is_some();
+                    let had_ui =
+                        pending.prediction.loading.is_some() || pending.prediction.overlay.is_some();
+                    pending.prediction.habit_chain.discard_and_break();
                     pending.prediction.clear();
-                    if had_loading {
+                    if had_ui {
                         if let Some(callback) = pending.state_callback.clone() {
                             callbacks.push(callback);
                         }
                     }
                 }
             }
+        }
+        callbacks
+    }
+
+    pub fn flush_input_habits(&self) {
+        for session in lock_ignore_poison(&PROCESS_RIME.sessions).iter() {
+            if session.prediction.as_ptr() == Arc::as_ptr(&self.0.prediction) {
+                if let Some(pending) = session.pending.upgrade() {
+                    let finalized = lock_ignore_poison(&pending)
+                        .prediction
+                        .habit_chain
+                        .take_pending();
+                    if let Some(pair) = finalized {
+                        self.0.prediction.learn_pending_habit(pair);
+                    }
+                }
+            }
+        }
+        self.0.prediction.flush_habits_now();
+    }
+
+    pub fn clear_prediction_context(&self) {
+        // R2: Zero disk I/O here (also called from key-press paths on macOS/iOS).
+        // Finalized pairs flush asynchronously on the background worker.
+        self.0.prediction.cancel_all();
+        let mut callbacks = Vec::new();
+        let mut finalized_pairs = Vec::new();
+        for session in lock_ignore_poison(&PROCESS_RIME.sessions).iter() {
+            if session.prediction.as_ptr() == Arc::as_ptr(&self.0.prediction) {
+                if let Some(pending) = session.pending.upgrade() {
+                    let mut pending = lock_ignore_poison(&pending);
+                    let had_ui =
+                        pending.prediction.loading.is_some() || pending.prediction.overlay.is_some();
+                    if let Some(pair) = pending.prediction.habit_chain.finalize_and_break() {
+                        finalized_pairs.push(pair);
+                    }
+                    pending.prediction.clear();
+                    if had_ui {
+                        if let Some(callback) = pending.state_callback.clone() {
+                            callbacks.push(callback);
+                        }
+                    }
+                }
+            }
+        }
+        let had_pairs = !finalized_pairs.is_empty();
+        for pair in finalized_pairs {
+            self.0.prediction.learn_pending_habit(pair);
+        }
+        if had_pairs {
+            self.0.prediction.schedule_habit_flush(true);
         }
         for callback in callbacks {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback()));
@@ -961,6 +1088,7 @@ impl ImeRuntime {
                             &mut inner,
                             &dirs.user,
                             &session.pending,
+                            &session.prediction,
                         )?;
                         drop(rime);
                         changed.push(session.clone());
@@ -1126,7 +1254,7 @@ impl ImeRuntime {
                 None
             };
             let mut english_mode = english_mode::EnglishModeController::default();
-            let mut cached_prediction_settings = None;
+            let mut cached_settings = None;
             let engine = if has_backend {
                 let schema_root = PROCESS_RIME.schema_root(&dirs.user);
                 let request = if self.0.ime_host && !libjd {
@@ -1170,7 +1298,8 @@ impl ImeRuntime {
                     config_stamp,
                     engine.as_ref(),
                 );
-                cached_prediction_settings = Some(config.prediction_settings.clone());
+                cached_settings =
+                    Some((config.prediction_settings.clone(), config.habits_settings.clone()));
                 if self.0.ime_host {
                     engine.apply_reset_switch_request(&schema_root)?;
                 }
@@ -1239,8 +1368,12 @@ impl ImeRuntime {
                 last_input_state: None,
             }));
             let mut pending = PendingRuntimeInput::default();
-            pending.prediction.settings =
-                cached_prediction_settings.unwrap_or_else(|| PredictionSettings::read(&dirs.user));
+            let (settings, habits_settings) = cached_settings.unwrap_or_else(|| {
+                (PredictionSettings::read(&dirs.user), InputHabitsSettings::read(&dirs.user))
+            });
+            pending.prediction.settings = settings;
+            pending.prediction.habits_settings = habits_settings;
+            self.0.prediction.set_habits_root(dirs.user.clone());
             let session = ImeRuntimeSession {
                 dirs,
                 inner,

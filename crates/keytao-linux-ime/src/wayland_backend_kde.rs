@@ -357,7 +357,8 @@ impl App {
                     let Some(ctx) = &self.app.context else {
                         return false;
                     };
-                    // Never log recognized voice text.
+                    // Never log recognized voice text; break habit chain on voice commit.
+                    self.app.session.invalidate_prediction_context();
                     ctx.commit_string(self.app.serial, text.to_owned());
                     self.app.surrounding_text.apply_commit("", text);
                     true
@@ -1288,6 +1289,7 @@ impl App {
                         let Some(ctx) = &self.app.context else {
                             return false;
                         };
+                        self.app.session.invalidate_prediction_context();
                         ctx.commit_string(self.app.serial, text.to_owned());
                         self.app.surrounding_text.apply_commit("", text);
                         true

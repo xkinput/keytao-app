@@ -1373,6 +1373,14 @@ final class KeyTaoIOSEngine {
         return stable
     }
 
+    /// Record that the user deleted or undid what was just written in the host
+    /// editor (R5): discards any held-back habit pair and clears prediction
+    /// context without touching disk.
+    func discardPredictionAfterDelete() {
+        guard let session else { return }
+        keytao_session_discard_prediction_after_delete(session)
+    }
+
     /// Maps a single character to an X11 keysym through the common layer; 0
     /// means "do not hand this to Rime, commit it as-is".
     static func keysym(for text: String) -> UInt32? {

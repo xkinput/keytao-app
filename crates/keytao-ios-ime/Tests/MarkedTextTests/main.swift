@@ -372,6 +372,7 @@ final class MarkedTextHarness {
     var replayingPendingHostAction = false
     var hostTextMutationDepth = 0
     var invalidateCloudCount = 0
+    var discardPredictionAfterDeleteCount = 0
     var cancelBackspaceSelectionCount = 0
     var deleteSegmentCount = 0
     var lastMessage: String?
@@ -388,6 +389,10 @@ final class MarkedTextHarness {
         editRedoStack.removeAll()
     }
     func invalidateCloudPredictionContext() { invalidateCloudCount += 1 }
+    func discardPredictionAfterHostDelete() {
+        guard !resettingInputContext, !currentState.hasComposition else { return }
+        discardPredictionAfterDeleteCount += 1
+    }
     func invalidatePredictionBeforeHostEdit() {
         guard !resettingInputContext, !currentState.hasComposition else { return }
         invalidateCloudPredictionContext()
@@ -882,6 +887,7 @@ do {
     bs.handleBackspaceGesture("deleteSegment", count: 1)
     bs.handleBackspaceGesture("end", count: 1)
     expect("backspace-gesture", "hold-to-delete crossing into deleteSegment does not stall", bs.deleteSegmentCount, 1)
+    expect("backspace-gesture", "host Backspace discards held-back habit pair instead of finalizing it", bs.discardPredictionAfterDeleteCount >= 4 && bs.invalidateCloudCount == 0, true)
 
     // M10: Cursor tap in the same document must not reset clipboard state (preserving in-flight
     // multi-image capture and visible suggestion bar), while switching documents resets clipboard state.

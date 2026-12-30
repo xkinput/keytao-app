@@ -1333,6 +1333,8 @@ fn prepare_runtime(
             || relative == crate::remove_filter::SCRIPT_PATH
             || relative == crate::grammar_hint::SCRIPT_PATH;
         if relative == keytao_core::english_mode::SETTINGS_FILE
+            || relative == keytao_core::input_habits::HABITS_FILE
+            || relative == keytao_core::input_habits::HABITS_LOCK_FILE
             || (tracked.is_none() && !user_path(relative) && !seeds_file)
         {
             return Ok(());

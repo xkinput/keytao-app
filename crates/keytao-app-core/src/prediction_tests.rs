@@ -30,6 +30,7 @@ fn request(context: &str) -> PredictionRequest {
     PredictionRequest {
         context: context.into(),
         composing: None,
+        habits: Vec::new(),
     }
 }
 
@@ -401,6 +402,7 @@ fn bounds_composing_body_and_skips_invalid_requests() {
             preedit: Some(" 我今天去吃反 ".into()),
             selected_prefix: Some(" 我今天 ".into()),
         }),
+        habits: Vec::new(),
     };
     let server = respond(&listener, "200 OK", r#"{"items":[]}"#);
     provider.predict(&request).unwrap();
@@ -586,4 +588,126 @@ fn record_metrics_posts_count_only_payload_without_any_word_text() {
             "aiCorrectionAcceptedCount": 1,
         })
     );
+}
+
+#[test]
+fn habits_sent_only_when_non_empty_and_400_disables_habits_for_process_life() {
+    let (_state, listener, provider) = fixture();
+    write_token(&provider, Some("test-token"), 1);
+
+    // 1. Empty habits -> field omitted from JSON body.
+    let server = respond(&listener, "200 OK", r#"{"items":[]}"#);
+    provider.predict(&request("明天")).unwrap();
+    let (_, body) = server.join().unwrap();
+    assert_eq!(body, json!({"context": "明天"}));
+    assert!(body.get("habits").is_none());
+
+    // 2. Non-empty habits -> capped at 5 and sent as "habits".
+    let server = respond(&listener, "200 OK", r#"{"items":[{"text":"下午三点","kind":"phrase"}]}"#);
+    let with_habits = PredictionRequest {
+        context: "明天".into(),
+        composing: None,
+        habits: vec![
+            "下午".into(),
+            "开会".into(),
+            "见".into(),
+            "吃饭".into(),
+            "一起".into(),
+            "第六个被截断".into(),
+        ],
+    };
+    let items = provider.predict(&with_habits).unwrap();
+    assert_eq!(items.len(), 1);
+    let (_, body) = server.join().unwrap();
+    assert_eq!(
+        body,
+        json!({
+            "context": "明天",
+            "habits": ["下午", "开会", "见", "吃饭", "一起"],
+        })
+    );
+
+    // 3. Server rejects unknown field with 400 -> never retries that request,
+    //    and leaves "habits" out for all subsequent requests.
+    let server = respond(&listener, "400 Bad Request", r#"{"error":"unknown field habits"}"#);
+    assert!(provider.predict(&with_habits).unwrap().is_empty());
+    let (_, body) = server.join().unwrap();
+    assert!(body.get("habits").is_some());
+    assert_no_request(&listener); // Never retried!
+
+    // 4. Subsequent request omits "habits" even though PredictionRequest carries them.
+    let server = respond(&listener, "200 OK", r#"{"items":[{"text":"早上好","kind":"phrase"}]}"#);
+    let items = provider.predict(&with_habits).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].text, "早上好");
+    let (_, body) = server.join().unwrap();
+    assert_eq!(body, json!({"context": "明天"}));
+    assert!(body.get("habits").is_none());
+}
+
+#[test]
+fn review_fault_http_400_unrelated_reason_permanently_disables_habits() {
+    let (_state, listener, provider) = fixture();
+    write_token(&provider, Some("test-token"), 1);
+
+    let with_habits = PredictionRequest {
+        context: "明天".into(),
+        composing: None,
+        habits: vec!["下午".into()],
+    };
+
+    // Unrelated HTTP 400 (body does NOT mention `habits`).
+    let server = respond(
+        &listener,
+        "400 Bad Request",
+        r#"{"error":"invalid context"}"#,
+    );
+    assert!(provider.predict(&with_habits).unwrap().is_empty());
+    let (_, body) = server.join().unwrap();
+    assert_eq!(body.get("habits"), Some(&json!(["下午"])));
+
+    // Subsequent request MUST still send `habits`.
+    let server = respond(
+        &listener,
+        "200 OK",
+        r#"{"items":[{"text":"下午三点","kind":"phrase"}]}"#,
+    );
+    let items = provider.predict(&with_habits).unwrap();
+    assert_eq!(items.len(), 1);
+    let (_, body) = server.join().unwrap();
+    assert_eq!(
+        body.get("habits"),
+        Some(&json!(["下午"])),
+        "an unrelated HTTP 400 permanently turned off habits for the entire process life!"
+    );
+}
+
+#[test]
+fn small_7_http_400_body_read_is_bounded_to_4_kib() {
+    let (_state, listener, provider) = fixture();
+    write_token(&provider, Some("test-token"), 1);
+
+    let with_habits = PredictionRequest {
+        context: "明天".into(),
+        composing: None,
+        habits: vec!["下午".into()],
+    };
+
+    // Place "habits" past the 4 KiB read bound: must NOT disable habits.
+    let mut padded = "x".repeat(5_000);
+    padded.push_str(" habits");
+    let padded: &'static str = Box::leak(padded.into_boxed_str());
+    let server = respond(&listener, "400 Bad Request", padded);
+    assert!(provider.predict(&with_habits).unwrap().is_empty());
+    let _ = server.join().unwrap();
+
+    // Next request must STILL include `habits` because reading stopped at 4 KiB.
+    let server = respond(
+        &listener,
+        "200 OK",
+        r#"{"items":[{"text":"下午三点","kind":"phrase"}]}"#,
+    );
+    assert_eq!(provider.predict(&with_habits).unwrap().len(), 1);
+    let (_, body) = server.join().unwrap();
+    assert_eq!(body.get("habits"), Some(&json!(["下午"])));
 }

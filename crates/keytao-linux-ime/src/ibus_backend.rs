@@ -192,7 +192,8 @@ impl InputContext {
                 self.clear_ui(ctxt, is_active).await;
             }
             IbusCommitStep::WriteText { id, text } => {
-                // Never log recognized voice text.
+                // Never log recognized voice text; break habit chain on voice commit.
+                self.session.invalidate_prediction_context();
                 let ok = Self::commit_text(ctxt, ibus_text_variant(&text))
                     .await
                     .is_ok();

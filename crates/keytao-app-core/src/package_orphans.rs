@@ -370,6 +370,8 @@ fn collect(
                     | ".keytao-package-deploy.lock"
                     | keytao_core::english_mode::SETTINGS_FILE
                     | keytao_core::english_mode::SETTINGS_LOCK_FILE
+                    | keytao_core::input_habits::HABITS_FILE
+                    | keytao_core::input_habits::HABITS_LOCK_FILE
                     | "theme.yaml"
                     | "themes"
                     | "keyboard.yaml"

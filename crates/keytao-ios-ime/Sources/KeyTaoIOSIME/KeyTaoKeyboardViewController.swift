@@ -1776,7 +1776,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         backspaceGestureComposing = false
-        invalidatePredictionBeforeHostEdit()
+        discardPredictionAfterHostDelete()
         _ = deleteOneBeforeCursorForRestore()
     }
 
@@ -1827,16 +1827,16 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         case "begin":
             break
         case "delete":
-            invalidatePredictionBeforeHostEdit()
+            discardPredictionAfterHostDelete()
             _ = deleteOneBeforeCursorForRestore()
         case "deleteSegment":
-            invalidatePredictionBeforeHostEdit()
+            discardPredictionAfterHostDelete()
             deleteTrailingSegmentBeforeCursorForRestore()
         case "restore":
             invalidatePredictionBeforeHostEdit()
             _ = restoreOneBackspaceText()
         case "deleteAll":
-            invalidatePredictionBeforeHostEdit()
+            discardPredictionAfterHostDelete()
             deleteAllBeforeCursorForRestore()
             backspaceGestureRestoreStart = 0
         case "restoreAll":
@@ -1933,6 +1933,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private func commitBackspaceSelection() {
         guard let session = backspaceSelectionSession else { return }
         backspaceSelectionSession = nil
+        discardPredictionAfterHostDelete()
         let generation = inputContextGeneration
         let documentIdentifier = currentDocumentIdentifier()
         guard let documentIdentifier, session.documentIdentifier == documentIdentifier else {
@@ -2610,6 +2611,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func forwardDelete() {
         clearCompositionBeforeEdit()
+        discardPredictionAfterHostDelete()
         if let selected = textDocumentProxy.selectedText, !selected.isEmpty {
             withHostTextMutation {
                 textDocumentProxy.deleteBackward()
@@ -2632,6 +2634,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func performUndo() {
         clearCompositionBeforeEdit()
+        discardPredictionAfterHostDelete()
         guard !hostTraits.isSensitive else { return }
         if let entry = editUndoStack.popLast() {
             var applied = false
@@ -3752,6 +3755,15 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 currentState.cloudStart = nil
             }
             currentState.predictionLoading = false
+            updateKeyboardState()
+        }
+    }
+
+    private func discardPredictionAfterHostDelete() {
+        guard !resettingInputContext, !currentState.hasComposition else { return }
+        engine.discardPredictionAfterDelete()
+        if currentState.prediction, engine.nativeReady {
+            currentState = engine.state().withoutTransientCommit()
             updateKeyboardState()
         }
     }
@@ -5008,6 +5020,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     fileprivate func voiceInsertText(_ text: String) {
+        invalidateCloudPredictionContext()
         keyboardView?.clearClipboardSuggestion(consume: true)
         withHostTextMutation {
             textDocumentProxy.insertText(text)
