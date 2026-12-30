@@ -1,11 +1,24 @@
 //! Mobile keyboard profile library operations backed by `keytao-theme::keyboard_store`.
 
 use crate::ime_host::ImeHost;
-use keytao_theme::keyboard_store::{
-    self, KeyboardDocument, KeyboardExport, KeyboardImportPreview, KeyboardImportResult,
-    KeyboardSummary, KeyboardVariantEditResult,
+use keytao_theme::{
+    keyboard_store::{
+        self, KeyboardDocument, KeyboardExport, KeyboardImportPreview, KeyboardImportResult,
+        KeyboardSummary, KeyboardVariantEditResult,
+    },
+    KeyboardProblem,
 };
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveKeyboardStatus {
+    pub id: String,
+    pub variant: Option<String>,
+    pub name: String,
+    pub problem: Option<KeyboardProblem>,
+}
 
 pub(crate) fn keyboard_path(host: &impl ImeHost) -> Result<PathBuf, String> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -51,7 +64,22 @@ fn height_of(layout_json: &str) -> Option<f64> {
 }
 
 pub fn get_keyboard_library(host: impl ImeHost) -> Result<Vec<KeyboardSummary>, String> {
-    keyboard_store::list_keyboards(&keyboard_path(&host)?)
+    let path = keyboard_path(&host)?;
+    if let Ok(true) = keyboard_store::repair_and_complete_keyboards(&path) {
+        let _ = notify_mobile(&host, &path);
+    }
+    keyboard_store::list_keyboards(&path)
+}
+
+pub fn get_active_keyboard_status(host: impl ImeHost) -> Result<ActiveKeyboardStatus, String> {
+    let path = keyboard_path(&host)?;
+    let resolved = keyboard_store::resolve_active_keyboard(&path);
+    Ok(ActiveKeyboardStatus {
+        id: resolved.id,
+        variant: resolved.variant,
+        name: resolved.name,
+        problem: resolved.problem,
+    })
 }
 
 pub fn apply_keyboard(host: impl ImeHost, id: &str) -> Result<KeyboardSummary, String> {

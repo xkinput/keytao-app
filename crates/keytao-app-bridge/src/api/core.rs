@@ -2211,6 +2211,12 @@ pub fn get_keyboard_library() -> Result<Vec<KeyboardSummaryDto>, String> {
     )?)
 }
 
+pub fn get_active_keyboard_status() -> Result<ActiveKeyboardStatusDto, String> {
+    runtime::dto(
+        keytao_app_core::keyboard_library::get_active_keyboard_status(theme_library_host()?)?,
+    )
+}
+
 pub fn apply_keyboard(id: String) -> Result<KeyboardSummaryDto, String> {
     runtime::dto(keytao_app_core::keyboard_library::apply_keyboard(
         theme_library_host()?,

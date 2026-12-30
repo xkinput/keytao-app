@@ -122,7 +122,13 @@ fn notify_mobile(host: &impl ImeHost, path: &Path) -> Result<(), String> {
 }
 
 pub fn get_theme_library(host: impl ImeHost) -> Result<Vec<ThemeSummary>, String> {
-    theme_store::list_themes(&theme_path(&host)?)
+    let path = theme_path(&host)?;
+    if (path.is_file() || theme_store::has_adjustments_file(&path))
+        && let Ok(true) = theme_store::refresh_current_theme(&path)
+    {
+        let _ = notify_mobile(&host, &path);
+    }
+    theme_store::list_themes(&path)
 }
 
 pub fn get_theme_editor(host: impl ImeHost) -> Result<String, String> {

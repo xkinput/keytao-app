@@ -304,10 +304,15 @@ enum KeyTaoIOSBundledData {
         return object.value(forKey: "identifier") as? String == keyboardIdentifier
       }
     }
+    let group = KeyTaoIOSAppGroup.resolve()
     let fullAccess: Any = enabled
-      ? (KeyTaoIOSAppGroup.resolve()?.defaults?.bool(forKey: "keyboardFullAccess") == true) as Any
+      ? (group?.defaults?.bool(forKey: "keyboardFullAccess") == true) as Any
       : NSNull()
-    return ["enabled": enabled, "fullAccess": fullAccess]
+    return [
+      "enabled": enabled,
+      "fullAccess": fullAccess,
+      "appGroupAvailable": group != nil,
+    ]
   }
 
   private func previewKeySound(_ arguments: Any?, result: @escaping FlutterResult) {

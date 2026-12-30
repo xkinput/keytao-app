@@ -582,14 +582,25 @@ object KeytaoThemeResolver {
         val fontsDirSig = directoryMtimeSignature(fontsDir)
         val scheme = systemColorScheme(context)
         val signature = themeCacheSignature(userTheme, fontsDirSig, reloadStamp, scheme)
-        return cache.getOrLoad(signature) {
-            KeytaoImeTheme.fromJson(
-                KeytaoNativeBridge.resolveThemeJson(null, userTheme?.absolutePath, scheme),
+        cache.getIfMatching(signature)?.let { return it }
+        val resolvedJson = KeytaoNativeBridge.resolveThemeJson(null, userTheme?.absolutePath, scheme)
+        if (resolvedJson == null && (userTheme?.isFile == true || userTheme == null)) {
+            cache.lastValue()?.let { return it }
+            return KeytaoImeTheme.fromJson(
+                null,
                 context,
                 fontsDirSignature = fontsDirSig,
                 reloadStamp = reloadStamp,
             )
         }
+        val theme = KeytaoImeTheme.fromJson(
+            resolvedJson,
+            context,
+            fontsDirSignature = fontsDirSig,
+            reloadStamp = reloadStamp,
+        )
+        cache.put(signature, theme)
+        return theme
     }
 
     @Synchronized
@@ -640,6 +651,18 @@ internal class KeytaoThemeCache<T : Any> {
 
     @Synchronized
     fun isStale(signature: String): Boolean = cachedValue == null || signature != cachedSignature
+
+    @Synchronized
+    fun getIfMatching(signature: String): T? = cachedValue?.takeIf { signature == cachedSignature }
+
+    @Synchronized
+    fun lastValue(): T? = cachedValue
+
+    @Synchronized
+    fun put(signature: String, value: T) {
+        cachedSignature = signature
+        cachedValue = value
+    }
 
     @Synchronized
     fun getOrLoad(signature: String, load: () -> T): T {

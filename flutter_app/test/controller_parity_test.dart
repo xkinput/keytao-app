@@ -519,6 +519,13 @@ class FakeCore implements RustLibApi {
       const [];
 
   @override
+  Future<ActiveKeyboardStatusDto> crateApiCoreGetActiveKeyboardStatus() async =>
+      const ActiveKeyboardStatusDto(
+        id: 'keytao.qwerty26',
+        name: '标准 26 键',
+      );
+
+  @override
   Future<KeyboardSummaryDto?> crateApiCoreGetRecommendedKeyboardForSchema({
     required String schemaId,
   }) async => null;
