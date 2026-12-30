@@ -2,17 +2,22 @@ use crate::{
     api::{core::theme_library_host, types::KeyboardImportPreviewDto},
     runtime,
 };
-use keytao_app_core::market::{
-    self, InstalledMarketItem, MarketAuthor, MarketError, MarketErrorCode, MarketInstallResult,
-    MarketItem, MarketItemStats, MarketItemStatus, MarketKind, MarketListPage, MarketLoadedItem,
-    MarketLoadedKeyboard, MarketLoadedTheme, MarketMark, MarketMineResult, MarketReportReason,
-    MarketSharePreview, MarketSort,
+use keytao_app_core::{
+    market::{
+        self, InstalledMarketItem, MarketAuthor, MarketError, MarketErrorCode, MarketInstallResult,
+        MarketItem, MarketItemStats, MarketItemStatus, MarketKind, MarketListPage,
+        MarketLoadedItem, MarketLoadedKeyboard, MarketLoadedScheme, MarketLoadedTheme, MarketMark,
+        MarketMineResult, MarketReportReason, MarketSchemeSharePreview, MarketShareCandidate,
+        MarketSharePreview, MarketSort,
+    },
+    scheme_info::{MarketSchemeSummary, SchemeFileInfo, SchemeInfo, SchemeSchemaInfo},
 };
 use std::{collections::HashMap, fmt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarketKindDto {
     Theme,
+    Scheme,
     Keyboard,
 }
 
@@ -76,6 +81,65 @@ pub struct MarketAuthorDto {
     pub name: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarketSchemeSummaryDto {
+    pub version: Option<String>,
+    pub author: Option<String>,
+    pub schema_count: u32,
+    pub entry_count: u64,
+    pub has_scripts: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarketSchemeSchemaInfoDto {
+    pub id: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub authors: Vec<String>,
+    pub description: Option<String>,
+    pub switches: Vec<Vec<String>>,
+    pub page_size: Option<u32>,
+    pub reverse_lookup: Vec<String>,
+    pub dependencies: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarketSchemeFileInfoDto {
+    pub name: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarketSchemeInfoDto {
+    pub version: u32,
+    pub schemas: Vec<MarketSchemeSchemaInfoDto>,
+    pub entry_count: u64,
+    pub has_scripts: bool,
+    pub files: Vec<MarketSchemeFileInfoDto>,
+    pub file_count: u32,
+    pub total_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarketShareCandidateDto {
+    pub scheme_key: String,
+    pub display_name: String,
+    pub version: Option<String>,
+    pub package_source: String,
+    pub default_source: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarketSchemeSharePreviewDto {
+    pub scheme_key: String,
+    pub default_name: String,
+    pub default_source: Option<String>,
+    pub info: MarketSchemeInfoDto,
+    pub archive_bytes: u64,
+    pub max_archive_bytes: u64,
+    pub sha256: String,
+}
+
 #[flutter_rust_bridge::frb]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarketItemDto {
@@ -94,6 +158,9 @@ pub struct MarketItemDto {
     pub like_count: u32,
     pub status: Option<MarketItemStatusDto>,
     pub note: Option<String>,
+    pub file_url: Option<String>,
+    pub source: Option<String>,
+    pub scheme: Option<MarketSchemeSummaryDto>,
 }
 
 #[flutter_rust_bridge::frb]
@@ -132,6 +199,7 @@ pub struct MarketLoadedItemDto {
     pub light_preview_json: Option<String>,
     pub dark_preview_json: Option<String>,
     pub keyboard_preview: Option<KeyboardImportPreviewDto>,
+    pub scheme_info: Option<MarketSchemeInfoDto>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,6 +209,7 @@ pub struct MarketSharePreviewDto {
     pub default_name: String,
     pub removed_own_pictures: bool,
     pub content_bytes: u64,
+    pub max_bytes: u64,
     pub light_preview_json: Option<String>,
     pub dark_preview_json: Option<String>,
     pub keyboard_preview: Option<KeyboardImportPreviewDto>,
@@ -176,6 +245,7 @@ impl From<MarketKindDto> for MarketKind {
     fn from(value: MarketKindDto) -> Self {
         match value {
             MarketKindDto::Theme => Self::Theme,
+            MarketKindDto::Scheme => Self::Scheme,
             MarketKindDto::Keyboard => Self::Keyboard,
         }
     }
@@ -185,6 +255,7 @@ impl From<MarketKind> for MarketKindDto {
     fn from(value: MarketKind) -> Self {
         match value {
             MarketKind::Theme => Self::Theme,
+            MarketKind::Scheme => Self::Scheme,
             MarketKind::Keyboard => Self::Keyboard,
         }
     }
@@ -288,6 +359,95 @@ impl From<MarketAuthorDto> for MarketAuthor {
     }
 }
 
+impl From<MarketSchemeSummary> for MarketSchemeSummaryDto {
+    fn from(value: MarketSchemeSummary) -> Self {
+        Self {
+            version: value.version,
+            author: value.author,
+            schema_count: value.schema_count,
+            entry_count: value.entry_count,
+            has_scripts: value.has_scripts,
+        }
+    }
+}
+
+impl From<MarketSchemeSummaryDto> for MarketSchemeSummary {
+    fn from(value: MarketSchemeSummaryDto) -> Self {
+        Self {
+            version: value.version,
+            author: value.author,
+            schema_count: value.schema_count,
+            entry_count: value.entry_count,
+            has_scripts: value.has_scripts,
+        }
+    }
+}
+
+impl From<SchemeSchemaInfo> for MarketSchemeSchemaInfoDto {
+    fn from(value: SchemeSchemaInfo) -> Self {
+        Self {
+            id: value.id,
+            name: value.name,
+            version: value.version,
+            authors: value.authors,
+            description: value.description,
+            switches: value.switches,
+            page_size: value.page_size,
+            reverse_lookup: value.reverse_lookup,
+            dependencies: value.dependencies,
+        }
+    }
+}
+
+impl From<SchemeFileInfo> for MarketSchemeFileInfoDto {
+    fn from(value: SchemeFileInfo) -> Self {
+        Self {
+            name: value.name,
+            size: value.size,
+        }
+    }
+}
+
+impl From<SchemeInfo> for MarketSchemeInfoDto {
+    fn from(value: SchemeInfo) -> Self {
+        Self {
+            version: value.version,
+            schemas: value.schemas.into_iter().map(Into::into).collect(),
+            entry_count: value.entry_count,
+            has_scripts: value.has_scripts,
+            files: value.files.into_iter().map(Into::into).collect(),
+            file_count: value.file_count,
+            total_bytes: value.total_bytes,
+        }
+    }
+}
+
+impl From<MarketShareCandidate> for MarketShareCandidateDto {
+    fn from(value: MarketShareCandidate) -> Self {
+        Self {
+            scheme_key: value.scheme_key,
+            display_name: value.display_name,
+            version: value.version,
+            package_source: value.package_source,
+            default_source: value.default_source,
+        }
+    }
+}
+
+impl From<MarketSchemeSharePreview> for MarketSchemeSharePreviewDto {
+    fn from(value: MarketSchemeSharePreview) -> Self {
+        Self {
+            scheme_key: value.scheme_key,
+            default_name: value.default_name,
+            default_source: value.default_source,
+            info: value.info.into(),
+            archive_bytes: value.archive_bytes,
+            max_archive_bytes: value.max_archive_bytes,
+            sha256: value.sha256,
+        }
+    }
+}
+
 impl From<MarketItem> for MarketItemDto {
     fn from(value: MarketItem) -> Self {
         Self {
@@ -304,6 +464,9 @@ impl From<MarketItem> for MarketItemDto {
             like_count: value.like_count,
             status: value.status.map(Into::into),
             note: value.note,
+            file_url: value.file_url,
+            source: value.source,
+            scheme: value.scheme.map(Into::into),
         }
     }
 }
@@ -324,6 +487,9 @@ impl From<MarketItemDto> for MarketItem {
             like_count: value.like_count,
             status: value.status.map(Into::into),
             note: value.note,
+            file_url: value.file_url,
+            source: value.source,
+            scheme: value.scheme.map(Into::into),
         }
     }
 }
@@ -404,6 +570,20 @@ fn loaded_item_to_dto(item: MarketLoadedItem) -> Result<MarketLoadedItemDto, Mar
             light_preview_json: Some(light_preview_json),
             dark_preview_json: Some(dark_preview_json),
             keyboard_preview: None,
+            scheme_info: None,
+        }),
+        MarketLoadedItem::Scheme(MarketLoadedScheme {
+            info,
+            content_hash,
+            from_cache,
+        }) => Ok(MarketLoadedItemDto {
+            kind: MarketKindDto::Scheme,
+            content_hash,
+            from_cache,
+            light_preview_json: None,
+            dark_preview_json: None,
+            keyboard_preview: None,
+            scheme_info: Some(info.into()),
         }),
         MarketLoadedItem::Keyboard(MarketLoadedKeyboard {
             preview,
@@ -416,6 +596,7 @@ fn loaded_item_to_dto(item: MarketLoadedItem) -> Result<MarketLoadedItemDto, Mar
             light_preview_json: None,
             dark_preview_json: None,
             keyboard_preview: Some(runtime::dto(preview).map_err(runtime_err)?),
+            scheme_info: None,
         }),
     }
 }
@@ -429,6 +610,7 @@ fn share_preview_to_dto(
         default_name: preview.default_name,
         removed_own_pictures: preview.removed_own_pictures,
         content_bytes: preview.content_bytes,
+        max_bytes: preview.max_bytes,
         light_preview_json: preview.light_preview_json,
         dark_preview_json: preview.dark_preview_json,
         keyboard_preview: preview
@@ -517,12 +699,19 @@ pub async fn market_update(
     id: String,
     name: Option<String>,
     description: Option<String>,
+    source: Option<String>,
 ) -> Result<MarketItemDto, MarketErrorDto> {
     let core = runtime::state().map_err(runtime_err)?.core.clone();
-    market::update(&core, &id, name.as_deref(), description.as_deref())
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
+    market::update(
+        &core,
+        &id,
+        name.as_deref(),
+        description.as_deref(),
+        source.as_deref(),
+    )
+    .await
+    .map(Into::into)
+    .map_err(Into::into)
 }
 
 pub async fn market_withdraw(id: String) -> Result<(), MarketErrorDto> {
@@ -537,6 +726,55 @@ pub async fn market_load(item: MarketItemDto) -> Result<MarketLoadedItemDto, Mar
         .await
         .map_err(MarketErrorDto::from)?;
     loaded_item_to_dto(loaded)
+}
+
+pub async fn market_scheme_info(
+    item: MarketItemDto,
+) -> Result<MarketSchemeInfoDto, MarketErrorDto> {
+    let core = runtime::state().map_err(runtime_err)?.core.clone();
+    market::load_scheme_info(&core, &item.into())
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub fn market_share_scheme_candidates() -> Result<Vec<MarketShareCandidateDto>, MarketErrorDto> {
+    let core = runtime::state().map_err(runtime_err)?.core.clone();
+    market::share_scheme_candidates(&core)
+        .map(|items| items.into_iter().map(Into::into).collect())
+        .map_err(Into::into)
+}
+
+pub async fn market_share_scheme_preview(
+    scheme_key: String,
+) -> Result<MarketSchemeSharePreviewDto, MarketErrorDto> {
+    let core = runtime::state().map_err(runtime_err)?.core.clone();
+    tokio::task::spawn_blocking(move || market::share_scheme_preview(&core, &scheme_key))
+        .await
+        .map_err(|e| runtime_err(format!("生成方案预览失败：{e}")))?
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn market_share_scheme(
+    scheme_key: String,
+    name: String,
+    description: String,
+    source: String,
+    expected_sha256: String,
+) -> Result<MarketItemDto, MarketErrorDto> {
+    let core = runtime::state().map_err(runtime_err)?.core.clone();
+    market::share_scheme(
+        &core,
+        &scheme_key,
+        &name,
+        &description,
+        &source,
+        &expected_sha256,
+    )
+    .await
+    .map(Into::into)
+    .map_err(Into::into)
 }
 
 pub fn market_share_preview(
@@ -620,10 +858,29 @@ mod tests {
             like_count: 418,
             status: Some(MarketItemStatus::Hidden),
             note: Some("审核隐藏".into()),
+            file_url: Some("https://dl.keytao.rea.ink/market/themes/mk-42.json".into()),
+            source: Some("https://github.com/org/repo".into()),
+            scheme: Some(MarketSchemeSummary {
+                version: Some("3.2".into()),
+                author: Some("林间松".into()),
+                schema_count: 2,
+                entry_count: 124_000,
+                has_scripts: true,
+            }),
         };
         let dto: MarketItemDto = item.clone().into();
         let back: MarketItem = dto.into();
         assert_eq!(back, item);
+
+        for (core_kind, dto_kind) in [
+            (MarketKind::Theme, MarketKindDto::Theme),
+            (MarketKind::Scheme, MarketKindDto::Scheme),
+            (MarketKind::Keyboard, MarketKindDto::Keyboard),
+        ] {
+            let converted: MarketKindDto = core_kind.into();
+            assert_eq!(converted, dto_kind);
+            assert_eq!(MarketKind::from(converted), core_kind);
+        }
 
         for (core_sort, dto_sort) in [
             (MarketSort::Downloads, MarketSortDto::Downloads),
