@@ -1090,25 +1090,30 @@ class _MarketSharePageState extends State<MarketSharePage> {
 
   Widget? _buildUploadProgress(BuildContext context) {
     if (!_submitting || _kind != MarketKindDto.scheme) return null;
-    final transfer = _controller.cloudTransferProgress;
-    final matching =
-        transfer != null &&
-        transfer.direction == 'upload' &&
-        transfer.schemeKey == _pickedId;
-    final total = matching
-        ? transfer.totalBytes
-        : _schemePreview?.archiveBytes ?? BigInt.zero;
-    final sent = matching ? transfer.bytesTransferred : BigInt.zero;
-    final fraction = matching && total > BigInt.zero
-        ? (sent.toDouble() / total.toDouble()).clamp(0.0, 1.0)
-        : null;
-    final label = fraction == null
-        ? '正在上传…'
-        : '正在上传（${formatMarketBytes(sent)} / ${formatMarketBytes(total)}）';
-    return AppProgress(
-      key: const ValueKey('market-share-upload-progress'),
-      label: label,
-      value: fraction,
+    return ListenableBuilder(
+      listenable: _controller.progressListenable,
+      builder: (context, _) {
+        final transfer = _controller.cloudTransferProgress;
+        final matching =
+            transfer != null &&
+            transfer.direction == 'upload' &&
+            transfer.schemeKey == _pickedId;
+        final total = matching
+            ? transfer.totalBytes
+            : _schemePreview?.archiveBytes ?? BigInt.zero;
+        final sent = matching ? transfer.bytesTransferred : BigInt.zero;
+        final fraction = matching && total > BigInt.zero
+            ? (sent.toDouble() / total.toDouble()).clamp(0.0, 1.0)
+            : null;
+        final label = fraction == null
+            ? '正在上传…'
+            : '正在上传（${formatMarketBytes(sent)} / ${formatMarketBytes(total)}）';
+        return AppProgress(
+          key: const ValueKey('market-share-upload-progress'),
+          label: label,
+          value: fraction,
+        );
+      },
     );
   }
 

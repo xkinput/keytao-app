@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
@@ -42,6 +43,7 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
   int _axGeneration = 0;
   Timer? _axRestartCheck;
   Timer? _axTimeout;
+  ValueListenable<bool>? _pageSettled;
   bool _workbenchHasOutput = false;
   int? _knownAccountId;
   AiEntitlementState? _knownEntitlement;
@@ -68,7 +70,8 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
   bool get _isMacOs => widget.controller.info.platform == BridgePlatform.macOs;
 
   bool _isVisiblePage() =>
-      widget.controller.activePage == AppPage.ai ||
+      (widget.controller.activePage == AppPage.ai &&
+          (_pageSettled?.value ?? true)) ||
       context.findAncestorWidgetOfExactType<AppShell>() == null;
 
   void _syncVisibilityAndCheck() {
@@ -91,11 +94,18 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
     _syncKnownEntitlement();
     WidgetsBinding.instance.addObserver(this);
     widget.controller.addListener(_syncVisibilityAndCheck);
+    widget.controller.activePageChanges.addListener(_syncVisibilityAndCheck);
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final settled = PageVisibilityScope.settledOf(context);
+    if (!identical(settled, _pageSettled)) {
+      _pageSettled?.removeListener(_syncVisibilityAndCheck);
+      _pageSettled = settled;
+      _pageSettled?.addListener(_syncVisibilityAndCheck);
+    }
     _syncVisibilityAndCheck();
   }
 
@@ -104,7 +114,11 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.removeListener(_syncVisibilityAndCheck);
+      oldWidget.controller.activePageChanges.removeListener(
+        _syncVisibilityAndCheck,
+      );
       widget.controller.addListener(_syncVisibilityAndCheck);
+      widget.controller.activePageChanges.addListener(_syncVisibilityAndCheck);
     }
     _syncKnownEntitlement();
     if (oldWidget.controller.info.platform != widget.controller.info.platform &&
@@ -118,7 +132,9 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _pageSettled?.removeListener(_syncVisibilityAndCheck);
     widget.controller.removeListener(_syncVisibilityAndCheck);
+    widget.controller.activePageChanges.removeListener(_syncVisibilityAndCheck);
     WidgetsBinding.instance.removeObserver(this);
     _axGeneration++;
     _axRestartCheck?.cancel();
@@ -291,7 +307,7 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
   }
 
   @override
-  Widget build(BuildContext context) => ListenableBuilder(
+  Widget build(BuildContext context) => VisibleListenableBuilder(
     listenable: widget.controller,
     builder: (context, _) => _buildPage(context),
   );

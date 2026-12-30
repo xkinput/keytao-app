@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:material_ui/material_ui.dart';
 
 import '../app_icons.dart';
@@ -6,9 +7,51 @@ import '../theme/palette.dart';
 import '../theme/tokens.dart';
 import 'controls.dart';
 import 'fields.dart' show paintBar;
+import 'page.dart' show PageVisibilityScope;
 import 'surface.dart';
 
 enum Tone { neutral, accent, success, warning, error }
+
+mixin _PageSettledLoopMixin<T extends StatefulWidget> on State<T> {
+  ValueListenable<bool>? _settled;
+  bool _reducedMotion = false;
+
+  AnimationController get loopController;
+  bool get loopReverse => false;
+
+  bool get _shouldAnimate => !_reducedMotion && (_settled?.value ?? true);
+
+  void _syncLoop() {
+    if (_shouldAnimate) {
+      if (!loopController.isAnimating) {
+        loopController.repeat(reverse: loopReverse);
+      }
+    } else if (_reducedMotion) {
+      loopController.value = 0;
+    } else if (loopController.isAnimating) {
+      loopController.stop(canceled: false);
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _reducedMotion = AppMotion.reduced(context);
+    final settled = PageVisibilityScope.settledOf(context);
+    if (!identical(settled, _settled)) {
+      _settled?.removeListener(_syncLoop);
+      _settled = settled;
+      _settled?.addListener(_syncLoop);
+    }
+    _syncLoop();
+  }
+
+  @override
+  void dispose() {
+    _settled?.removeListener(_syncLoop);
+    super.dispose();
+  }
+}
 
 /// Repeats while it is on screen. Under reduced motion it stays at the start.
 class _Loop extends StatefulWidget {
@@ -20,21 +63,15 @@ class _Loop extends StatefulWidget {
   State<_Loop> createState() => _LoopState();
 }
 
-class _LoopState extends State<_Loop> with SingleTickerProviderStateMixin {
+class _LoopState extends State<_Loop>
+    with SingleTickerProviderStateMixin, _PageSettledLoopMixin<_Loop> {
   late final _controller = AnimationController(
     vsync: this,
     duration: widget.period,
   );
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (AppMotion.reduced(context)) {
-      _controller.value = 0;
-    } else if (!_controller.isAnimating) {
-      _controller.repeat();
-    }
-  }
+  AnimationController get loopController => _controller;
 
   @override
   void dispose() {
@@ -59,21 +96,15 @@ class Spinner extends StatefulWidget {
   State<Spinner> createState() => _SpinnerState();
 }
 
-class _SpinnerState extends State<Spinner> with SingleTickerProviderStateMixin {
+class _SpinnerState extends State<Spinner>
+    with SingleTickerProviderStateMixin, _PageSettledLoopMixin<Spinner> {
   late final _controller = AnimationController(
     vsync: this,
     duration: const Duration(seconds: 1),
   );
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (AppMotion.reduced(context)) {
-      _controller.value = 0;
-    } else if (!_controller.isAnimating) {
-      _controller.repeat();
-    }
-  }
+  AnimationController get loopController => _controller;
 
   @override
   void dispose() {
@@ -100,7 +131,7 @@ class LoadingPulse extends StatefulWidget {
 }
 
 class _LoadingPulseState extends State<LoadingPulse>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, _PageSettledLoopMixin<LoadingPulse> {
   late final _controller = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 800),
@@ -110,14 +141,10 @@ class _LoadingPulseState extends State<LoadingPulse>
   );
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (AppMotion.reduced(context)) {
-      _controller.value = 0;
-    } else if (!_controller.isAnimating) {
-      _controller.repeat(reverse: true);
-    }
-  }
+  AnimationController get loopController => _controller;
+
+  @override
+  bool get loopReverse => true;
 
   @override
   void dispose() {

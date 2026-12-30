@@ -30,7 +30,23 @@ class SchemeCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final view = this.view(context);
+    final initial = view(context);
+    final tracksProgress =
+        initial.job != null ||
+        initial.actions.any((a) => a.busy) ||
+        controller.installingSchemeKey == initial.schemeKey ||
+        controller.deployingSchemeKey == initial.schemeKey ||
+        controller.hasPackageDeployProgress;
+    if (tracksProgress) {
+      return VisibleListenableBuilder(
+        listenable: controller.progressListenable,
+        builder: (context, _) => _buildCard(context, view(context)),
+      );
+    }
+    return _buildCard(context, initial);
+  }
+
+  Widget _buildCard(BuildContext context, SchemeView view) {
     final touch = AppDensity.of(context).isTouch;
     return SearchMark(
       targetId: 'scheme:${view.schemeKey}',
@@ -858,7 +874,10 @@ class _PackageMenuState extends State<_PackageMenu> {
       builder: (sheet) {
         _sheetRoute = ModalRoute.of(sheet);
         return ListenableBuilder(
-          listenable: widget.controller,
+          listenable: Listenable.merge([
+            widget.controller,
+            widget.controller.progressListenable,
+          ]),
           builder: (sheetContext, _) {
             if (!mounted) {
               _closeSheet();

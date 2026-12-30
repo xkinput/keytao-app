@@ -211,7 +211,7 @@ class _RecommendedSchemesDialogState extends State<_RecommendedSchemesDialog> {
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: _c,
+    listenable: Listenable.merge([_c, _c.progressListenable]),
     builder: (context, _) {
       final keyboard = _keyboard;
       final variant = keyboard.variants.isEmpty

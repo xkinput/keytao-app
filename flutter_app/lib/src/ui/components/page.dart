@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -26,6 +27,116 @@ class PageChrome extends InheritedNotifier<ValueNotifier<double>> {
       context.getInheritedWidgetOfExactType<PageChrome>()?.notifier;
 }
 
+/// Provides whether the enclosing page is currently visible on screen.
+/// Pages inside a multi-page deck use this to defer controller-driven rebuilds
+/// while offscreen and flush once when becoming visible again.
+class PageVisibilityScope extends InheritedWidget {
+  const PageVisibilityScope({
+    super.key,
+    required this.visible,
+    this.settled,
+    required super.child,
+  });
+
+  final ValueListenable<bool> visible;
+
+  /// True once this page is active and no page-slide transition is in flight.
+  final ValueListenable<bool>? settled;
+
+  static ValueListenable<bool>? maybeOf(BuildContext context) =>
+      context.getInheritedWidgetOfExactType<PageVisibilityScope>()?.visible;
+
+  static ValueListenable<bool>? settledOf(BuildContext context) =>
+      context.getInheritedWidgetOfExactType<PageVisibilityScope>()?.settled;
+
+  @override
+  bool updateShouldNotify(PageVisibilityScope oldWidget) =>
+      visible != oldWidget.visible || settled != oldWidget.settled;
+}
+
+/// Like [ListenableBuilder], but defers rebuilds while the enclosing
+/// [PageVisibilityScope] reports `false` and flushes once when visible again.
+class VisibleListenableBuilder extends StatefulWidget {
+  const VisibleListenableBuilder({
+    super.key,
+    required this.listenable,
+    required this.builder,
+    this.child,
+  });
+
+  final Listenable listenable;
+  final TransitionBuilder builder;
+  final Widget? child;
+
+  @override
+  State<VisibleListenableBuilder> createState() =>
+      _VisibleListenableBuilderState();
+}
+
+class _VisibleListenableBuilderState extends State<VisibleListenableBuilder> {
+  ValueListenable<bool>? _visibility;
+  bool _dirtyWhileHidden = false;
+
+  bool get _isVisible => _visibility?.value ?? true;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.listenable.addListener(_onChanged);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final next = PageVisibilityScope.maybeOf(context);
+    if (!identical(_visibility, next)) {
+      _visibility?.removeListener(_onVisibilityChanged);
+      _visibility = next;
+      _visibility?.addListener(_onVisibilityChanged);
+      if (_isVisible && _dirtyWhileHidden) {
+        _dirtyWhileHidden = false;
+      }
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant VisibleListenableBuilder oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.listenable, widget.listenable)) {
+      oldWidget.listenable.removeListener(_onChanged);
+      widget.listenable.addListener(_onChanged);
+    }
+  }
+
+  void _onChanged() {
+    if (!mounted) return;
+    if (_isVisible) {
+      _dirtyWhileHidden = false;
+      setState(() {});
+    } else {
+      _dirtyWhileHidden = true;
+    }
+  }
+
+  void _onVisibilityChanged() {
+    if (!mounted) return;
+    if (_isVisible && _dirtyWhileHidden) {
+      _dirtyWhileHidden = false;
+      setState(() {});
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.listenable.removeListener(_onChanged);
+    _visibility?.removeListener(_onVisibilityChanged);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context, widget.child);
+}
+
 /// A page: header, optional banner, optional pinned preview, content.
 ///
 /// The header is transparent until content lies below it, then glass. Content
@@ -44,6 +155,7 @@ class PageScaffold extends StatefulWidget {
     this.gap = AppSpace.s32,
     this.children = const [],
     this.sliver,
+    this.cacheExtent,
     this.onRefresh,
   });
 
@@ -72,6 +184,9 @@ class PageScaffold extends StatefulWidget {
 
   /// A long list that is built while it scrolls, below [children].
   final Widget? sliver;
+
+  /// Optional scroll cache extent override for high-count virtualized lists.
+  final double? cacheExtent;
 
   /// Pull-to-refresh callback for touch pages.
   final Future<void> Function()? onRefresh;
@@ -165,6 +280,15 @@ class _PageScaffoldState extends State<PageScaffold> {
                       note.depth == 0 &&
                       _sync(note.metrics, note.scrollDelta ?? 0),
                   child: CustomScrollView(
+                    key: widget.key is PageStorageKey
+                        ? PageStorageKey<Object>((
+                            'page-scroll',
+                            (widget.key! as PageStorageKey).value,
+                          ))
+                        : null,
+                    scrollCacheExtent: widget.cacheExtent == null
+                        ? null
+                        : ScrollCacheExtent.pixels(widget.cacheExtent!),
                     physics: widget.onRefresh == null
                         ? null
                         : const AlwaysScrollableScrollPhysics(),

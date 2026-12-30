@@ -143,7 +143,7 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
   }
 
   @override
-  Widget build(BuildContext context) => ListenableBuilder(
+  Widget build(BuildContext context) => VisibleListenableBuilder(
     listenable: c,
     builder: (context, _) {
       final hero =

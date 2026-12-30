@@ -14,6 +14,8 @@ import '../../theme/palette.dart';
 import '../keyboard/keyboard_pictures.dart' show keyboardSchemeName;
 import 'candidate_panel_preview.dart';
 import 'system_font_picker.dart';
+import 'theme_background_preview.dart'
+    show themeBackgroundCacheHeight, themeBackgroundCacheWidth;
 
 typedef ThemeLooks = ({Map<String, dynamic> light, Map<String, dynamic> dark});
 
@@ -25,6 +27,10 @@ class ThemePictures extends ChangeNotifier {
   static ThemePictures of(AppController controller) =>
       _all[controller] ??= ThemePictures._(controller);
 
+  static ThemePictures? maybeOf(AppController controller) => _all[controller];
+
+  static const _maxLooks = 16;
+
   final AppController _controller;
   final _looks = <String, ThemeLooks>{};
   final _notifiers = <String, ValueNotifier<ThemeLooks?>>{};
@@ -32,18 +38,45 @@ class ThemePictures extends ChangeNotifier {
   final _queue = <String>[];
   bool _loading = false;
 
+  int get cachedLookCount => _looks.length;
+
+  /// Releases resolved theme previews that no mounted thumbnail is currently
+  /// listening to, keeping active thumbnails intact.
+  void evictUnused() {
+    _queue.removeWhere((id) {
+      final notifier = _notifiers[id];
+      return notifier == null || !notifier.hasListeners;
+    });
+    final stale = <String>[
+      for (final id in {..._looks.keys, ..._notifiers.keys})
+        if (_notifiers[id]?.hasListeners != true) id,
+    ];
+    for (final id in stale) {
+      _looks.remove(id);
+      _fresh.remove(id);
+      _notifiers.remove(id)?.dispose();
+    }
+  }
+
+  ThemeLooks? _touchLook(String id) {
+    final existing = _looks.remove(id);
+    if (existing != null) _looks[id] = existing;
+    return existing;
+  }
+
   /// Asks for a theme that is not loaded, or may have changed.
   ThemeLooks? show(String id) {
     _request(id);
-    return _looks[id];
+    return _touchLook(id);
   }
 
   /// Listens only to updates of [id] so loading one theme does not rebuild
   /// every other card on the page.
   ValueListenable<ThemeLooks?> watch(String id) {
+    final existing = _touchLook(id);
     final notifier = _notifiers.putIfAbsent(
       id,
-      () => ValueNotifier<ThemeLooks?>(_looks[id]),
+      () => ValueNotifier<ThemeLooks?>(existing),
     );
     _request(id);
     return notifier;
@@ -74,7 +107,7 @@ class ThemePictures extends ChangeNotifier {
   Future<void> _load() async {
     _loading = true;
     // The caller is building.
-    await Future<void>.delayed(Duration.zero);
+    await Future<void>.microtask(() {});
     while (_queue.isNotEmpty) {
       final id = _queue.removeAt(0);
       _fresh.add(id);
@@ -84,9 +117,22 @@ class ThemePictures extends ChangeNotifier {
         Map<String, dynamic> look(bool dark) =>
             _controller.resolveThemeEditorPreview(source: source, dark: dark);
         final resolved = (light: look(false), dark: look(true));
+        _looks.remove(id);
         _looks[id] = resolved;
+        while (_looks.length > _maxLooks) {
+          String? victim;
+          for (final candidate in _looks.keys) {
+            if (_notifiers[candidate]?.hasListeners != true) {
+              victim = candidate;
+              break;
+            }
+          }
+          if (victim == null) break;
+          _looks.remove(victim);
+          _fresh.remove(victim);
+          _notifiers.remove(victim)?.dispose();
+        }
         _notifiers[id]?.value = resolved;
-        notifyListeners();
       } catch (failure) {
         // The card keeps the colours of the summary.
         debugPrint('Theme picture $id failed: ${errorText(failure)}');
@@ -268,9 +314,11 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
   SystemFontCatalog? _cachedFontCatalog;
   String? _cachedUserRoot;
   String? _cachedSchemeName;
+  int? _cachedBackgroundWidth;
+  int? _cachedBackgroundHeight;
   Widget? _cachedContent;
 
-  Widget _content() {
+  Widget _content(int? backgroundCacheWidth, int? backgroundCacheHeight) {
     final looks = widget.looks;
     final fontCatalog = SystemFontCatalog.forController(widget.controller);
     final userRoot = widget.controller.info.userRoot;
@@ -281,7 +329,9 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
         _cachedDark == widget.darkColors &&
         identical(_cachedFontCatalog, fontCatalog) &&
         _cachedUserRoot == userRoot &&
-        _cachedSchemeName == schemeName) {
+        _cachedSchemeName == schemeName &&
+        _cachedBackgroundWidth == backgroundCacheWidth &&
+        _cachedBackgroundHeight == backgroundCacheHeight) {
       return _cachedContent!;
     }
     _cachedLooks = looks;
@@ -290,6 +340,8 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
     _cachedFontCatalog = fontCatalog;
     _cachedUserRoot = userRoot;
     _cachedSchemeName = schemeName;
+    _cachedBackgroundWidth = backgroundCacheWidth;
+    _cachedBackgroundHeight = backgroundCacheHeight;
     return _cachedContent = ExcludeSemantics(
       child: IgnorePointer(
         child: Stack(
@@ -302,6 +354,8 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
               fontCatalog: fontCatalog,
               userRoot: userRoot,
               schemeName: schemeName,
+              backgroundCacheWidth: backgroundCacheWidth,
+              backgroundCacheHeight: backgroundCacheHeight,
             ),
             ClipPath(
               key: const ValueKey('theme-thumb-night-clip'),
@@ -313,6 +367,8 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
                 fontCatalog: fontCatalog,
                 userRoot: userRoot,
                 schemeName: schemeName,
+                backgroundCacheWidth: backgroundCacheWidth,
+                backgroundCacheHeight: backgroundCacheHeight,
               ),
             ),
             const CustomPaint(
@@ -326,12 +382,25 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
   }
 
   @override
-  Widget build(BuildContext context) => RepaintBoundary(
-    child: AspectRatio(
+  Widget build(BuildContext context) {
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    return AspectRatio(
       aspectRatio: ThemeThumbnail.ratio,
-      child: _content(),
-    ),
-  );
+      child: RepaintBoundary(
+        child: LayoutBuilder(
+          builder: (context, box) {
+            final logicalHeight = box.maxHeight.isFinite
+                ? box.maxHeight
+                : box.maxWidth / ThemeThumbnail.ratio;
+            return _content(
+              themeBackgroundCacheWidth(box.maxWidth, dpr),
+              themeBackgroundCacheHeight(logicalHeight, dpr),
+            );
+          },
+        ),
+      ),
+    );
+  }
 
   Widget _side(
     Map<String, dynamic>? look,
@@ -340,6 +409,8 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
     required SystemFontCatalog fontCatalog,
     required String userRoot,
     required String schemeName,
+    required int? backgroundCacheWidth,
+    required int? backgroundCacheHeight,
   }) {
     final sideKey = dark ? 'dark' : 'light';
     return Column(
@@ -355,6 +426,8 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
               dark: dark,
               fontCatalog: fontCatalog,
               userRoot: userRoot,
+              backgroundCacheWidth: backgroundCacheWidth,
+              backgroundCacheHeight: backgroundCacheHeight,
             ),
           ),
         ),
@@ -368,6 +441,8 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
               fontCatalog: fontCatalog,
               userRoot: userRoot,
               schemeName: schemeName,
+              backgroundCacheWidth: backgroundCacheWidth,
+              backgroundCacheHeight: backgroundCacheHeight,
             ),
           ),
         ),
@@ -381,6 +456,8 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
     required bool dark,
     required SystemFontCatalog fontCatalog,
     required String userRoot,
+    required int? backgroundCacheWidth,
+    required int? backgroundCacheHeight,
   }) {
     final palette = AppPalette.resolve(
       dark ? Brightness.dark : Brightness.light,
@@ -414,6 +491,9 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
                         candidateCount: vertical ? 2 : 3,
                         selectedIndex: 1,
                         candidates: _previewCandidates,
+                        backgroundCacheWidth: backgroundCacheWidth,
+                        backgroundCacheHeight: backgroundCacheHeight,
+                        repaintBoundary: false,
                       ),
               ),
             ),
@@ -429,6 +509,8 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
     required SystemFontCatalog fontCatalog,
     required String userRoot,
     required String schemeName,
+    required int? backgroundCacheWidth,
+    required int? backgroundCacheHeight,
   }) {
     if (look == null) {
       return CustomPaint(
@@ -448,6 +530,8 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
             userRoot: userRoot,
             schemeName: schemeName,
             fontCatalog: fontCatalog,
+            backgroundCacheWidth: backgroundCacheWidth,
+            backgroundCacheHeight: backgroundCacheHeight,
           ),
         ),
       ),
@@ -461,12 +545,16 @@ class _FontLoadedKeyboard extends StatelessWidget {
     required this.userRoot,
     required this.schemeName,
     required this.fontCatalog,
+    required this.backgroundCacheWidth,
+    required this.backgroundCacheHeight,
   });
 
   final Map<String, dynamic> theme;
   final String userRoot;
   final String schemeName;
   final SystemFontCatalog fontCatalog;
+  final int? backgroundCacheWidth;
+  final int? backgroundCacheHeight;
 
   Widget _keyboard(String? family) => MobileKeyboardPreview(
     theme: theme,
@@ -477,6 +565,9 @@ class _FontLoadedKeyboard extends StatelessWidget {
     showToolbar: false,
     fullHeight: true,
     fontFamily: family,
+    backgroundCacheWidth: backgroundCacheWidth,
+    backgroundCacheHeight: backgroundCacheHeight,
+    staticPaint: true,
   );
 
   @override

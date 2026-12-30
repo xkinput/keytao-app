@@ -398,17 +398,28 @@ class _DesktopSettingsState extends State<DesktopSettings> {
                   value: tinyAsrSummary.value,
                   onPress: editable ? () => openTinyAsrPage(context, c) : null,
                 ),
-              SpeechModelRow(
-                model: model,
-                busy: c.speechModelBusy || c.isDownloadingTinyAsr,
-                onDownload: () => _askAndDownloadSpeechModel(
-                  context,
-                  model,
-                  selectWhenDone: !isMacOs && !c.isTinyAsrReady,
-                ),
-                onCancel: c.cancelSpeechModelDownload,
-                onUpdate: () => c.downloadSpeechModel(),
-                onDelete: c.deleteSpeechModel,
+              VisibleListenableBuilder(
+                listenable: c.progressListenable,
+                builder: (context, _) {
+                  final liveModel = speechModelViewFromStatus(
+                    isDownloading: c.isDownloadingSpeechModel,
+                    doneBytes: c.speechModelDoneBytes,
+                    totalBytes: c.speechModelTotalBytes,
+                    dto: c.speechModel,
+                  );
+                  return SpeechModelRow(
+                    model: liveModel,
+                    busy: c.speechModelBusy || c.isDownloadingTinyAsr,
+                    onDownload: () => _askAndDownloadSpeechModel(
+                      context,
+                      liveModel,
+                      selectWhenDone: !isMacOs && !c.isTinyAsrReady,
+                    ),
+                    onCancel: c.cancelSpeechModelDownload,
+                    onUpdate: () => c.downloadSpeechModel(),
+                    onDelete: c.deleteSpeechModel,
+                  );
+                },
               ),
               TinyAsrModelRow(
                 key: const ValueKey('tinyasr-model-row'),

@@ -176,26 +176,35 @@ class _ImageBlockState extends State<ImageBlock> {
         onPress: on ? _import : null,
       ),
       child: LayoutBuilder(
-        builder: (context, box) => Wrap(
-          spacing: AppSpace.s8,
-          runSpacing: AppSpace.s8,
-          children: [
-            for (final MapEntry(key: id, value: name) in pictures.entries)
-              SizedBox(
-                width: ((box.maxWidth - (columns - 1) * AppSpace.s8) / columns)
-                    .floorToDouble(),
-                child: _Picture(
-                  name: name,
-                  image: themeBackgroundImage(
-                    draft.controller.info.userRoot,
-                    id,
+        builder: (context, box) {
+          final tileWidth =
+              ((box.maxWidth - (columns - 1) * AppSpace.s8) / columns)
+                  .floorToDouble();
+          final dpr = MediaQuery.devicePixelRatioOf(context);
+          final cacheWidth = themeBackgroundCacheWidth(tileWidth, dpr);
+          final cacheHeight = themeBackgroundCacheHeight(48.0, dpr);
+          return Wrap(
+            spacing: AppSpace.s8,
+            runSpacing: AppSpace.s8,
+            children: [
+              for (final MapEntry(key: id, value: name) in pictures.entries)
+                SizedBox(
+                  width: tileWidth,
+                  child: _Picture(
+                    name: name,
+                    image: themeBackgroundImage(
+                      draft.controller.info.userRoot,
+                      id,
+                    ),
+                    cacheWidth: cacheWidth,
+                    cacheHeight: cacheHeight,
+                    chosen: id == chosen,
+                    onPress: on ? () => draft.set({path: id}) : null,
                   ),
-                  chosen: id == chosen,
-                  onPress: on ? () => draft.set({path: id}) : null,
                 ),
-              ),
-          ],
-        ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -205,11 +214,15 @@ class _Picture extends StatelessWidget {
   const _Picture({
     required this.name,
     required this.image,
+    required this.cacheWidth,
+    required this.cacheHeight,
     required this.chosen,
     required this.onPress,
   });
   final String name;
   final ImageProvider? image;
+  final int? cacheWidth;
+  final int? cacheHeight;
   final bool chosen;
   final VoidCallback? onPress;
 
@@ -262,7 +275,11 @@ class _Picture extends StatelessWidget {
                   ),
                   final image => Image(
                     // A tile does not need the whole picture in memory.
-                    image: ResizeImage(image, width: 320),
+                    image: themeBackgroundPreviewProvider(
+                      image,
+                      cacheWidth: cacheWidth,
+                      cacheHeight: cacheHeight,
+                    ),
                     fit: BoxFit.cover,
                     excludeFromSemantics: true,
                     errorBuilder: (_, _, _) => const SizedBox.shrink(),

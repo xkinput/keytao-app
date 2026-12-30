@@ -55,6 +55,11 @@ class UserWordRow extends StatelessWidget {
     required this.badges,
     required this.onEdit,
     required this.action,
+    this.wordTextStyle,
+    this.codeTextStyle,
+    this.codeWidth,
+    this.palette,
+    this.density,
   });
   final UserWordDto entry;
 
@@ -70,32 +75,44 @@ class UserWordRow extends StatelessWidget {
   final List<StatusBadge> badges;
   final VoidCallback? onEdit;
   final Widget action;
+  final TextStyle? wordTextStyle;
+  final TextStyle? codeTextStyle;
+  final double? codeWidth;
+  final AppPalette? palette;
+  final AppDensity? density;
 
   @override
   Widget build(BuildContext context) {
-    final palette = AppPalette.of(context);
-    final word = Wrap(
-      spacing: AppSpace.s8,
-      runSpacing: AppSpace.s2,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      children: [
-        Text(
-          entry.word,
-          style: AppDensity.of(context).labelStyle
-              .copyWith(fontWeight: FontWeight.w600),
-        ),
-        ...badges,
-      ],
+    final palette = this.palette ?? AppPalette.of(context);
+    final density = this.density ?? AppDensity.of(context);
+    final rowHeight = columns ? density.row : density.rowTall;
+    final startInset = ticks
+        ? AppSpace.s4 + density.control + AppSpace.s4
+        : AppSpace.s16;
+    final actionWidth = density.isTouch ? 72.0 : 56.0;
+    final wordText = Text(
+      entry.word,
+      style:
+          wordTextStyle ??
+          density.labelStyle.copyWith(fontWeight: FontWeight.w600),
     );
+    final word = badges.isEmpty
+        ? wordText
+        : Wrap(
+            spacing: AppSpace.s8,
+            runSpacing: AppSpace.s2,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [wordText, ...badges],
+          );
     final code = Text(
       entry.code,
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
-      style: codeStyle(context).copyWith(color: palette.muted),
+      style: codeTextStyle ?? codeStyle(context).copyWith(color: palette.muted),
     );
     final line = Padding(
       padding: EdgeInsets.fromLTRB(
-        selected == null ? _start(context, ticks) : AppSpace.s4,
+        selected == null ? startInset : AppSpace.s4,
         AppSpace.s4,
         AppSpace.s12,
         AppSpace.s4,
@@ -105,7 +122,7 @@ class UserWordRow extends StatelessWidget {
               spacing: AppSpace.s16,
               children: [
                 Expanded(child: word),
-                SizedBox(width: _codeWidth(context), child: code),
+                SizedBox(width: codeWidth ?? _codeWidth(context), child: code),
               ],
             )
           : Column(
@@ -114,13 +131,15 @@ class UserWordRow extends StatelessWidget {
               children: [word, code],
             ),
     );
-    final name = [
-      entry.word,
-      entry.code,
-      for (final badge in badges) badge.label,
-    ].join('，');
+    final name = badges.isEmpty
+        ? '${entry.word}，${entry.code}'
+        : [
+            entry.word,
+            entry.code,
+            for (final badge in badges) badge.label,
+          ].join('，');
     return ConstrainedBox(
-      constraints: BoxConstraints(minHeight: _height(context, columns)),
+      constraints: BoxConstraints(minHeight: rowHeight),
       child: Stack(
         alignment: AlignmentDirectional.centerStart,
         children: [
@@ -161,12 +180,12 @@ class UserWordRow extends StatelessWidget {
               ),
               Container(
                 constraints: BoxConstraints(
-                  minWidth: columns ? _actionWidth(context) : 0,
+                  minWidth: columns ? actionWidth : 0,
                 ),
                 margin: const EdgeInsets.only(right: AppSpace.s4),
                 alignment: AlignmentDirectional.centerEnd,
                 // As high as the line, not as the list.
-                height: _height(context, columns),
+                height: rowHeight,
                 child: action,
               ),
             ],
