@@ -65,6 +65,7 @@ grid-dots
 grip-horizontal
 grip-vertical
 hand-finger
+heart
 heart-filled
 history
 info-circle

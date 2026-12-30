@@ -70,6 +70,7 @@ abstract final class AppIcons {
   static const gripHorizontal = IconData(0xec00, fontFamily: _family);
   static const gripVertical = IconData(0xec01, fontFamily: _family);
   static const handFinger = IconData(0xee94, fontFamily: _family);
+  static const heart = IconData(0xeabe, fontFamily: _family);
   static const heartFilled = IconData(0xf67c, fontFamily: _family);
   static const infoCircle = IconData(0xeac5, fontFamily: _family);
   static const keyboard = IconData(0xebd6, fontFamily: _family);
