@@ -54,10 +54,6 @@ final class PanelBackdrop {
         finish.isHidden = !flat || gradient == nil && highlight == nil
     }
 
-    static func clearImageCache() {
-        cache.clear()
-    }
-
     func refreshBackgroundImageIfNeeded(_ id: String?) -> Bool {
         guard let id else { return false }
         let latest = Self.cache.image(for: id)
@@ -347,13 +343,6 @@ final class PanelBackdrop {
         private var stamp: FileStamp?
         private var nextCheck: TimeInterval = 0
         private var cachedImage: CGImage?
-
-        func clear() {
-            cachedID = nil
-            stamp = nil
-            nextCheck = 0
-            cachedImage = nil
-        }
 
         func image(for id: String?) -> CGImage? {
             guard let id else {

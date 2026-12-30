@@ -840,19 +840,9 @@ final class ThemeInkTextView: NSView {
     // Bounded main-thread cache for shaped single-line CTLine objects (labels,
     // recurring candidates, comments). Prevents repeated CoreText shaping per key.
     private static var plainLineCache: [PlainLineCacheKey: PlainLineEntry] = [:]
-    private static let maxPlainLineCacheEntries = 256
+    private static let maxPlainLineCacheEntries = 512
     static var plainLineCacheHits: Int = 0
     static var plainLineCacheMisses: Int = 0
-
-    static func clearPlainLineCache() {
-        if Thread.isMainThread {
-            plainLineCache.removeAll(keepingCapacity: false)
-        } else {
-            DispatchQueue.main.async {
-                plainLineCache.removeAll(keepingCapacity: false)
-            }
-        }
-    }
     private var isPlainText: Bool = true
 
     private static func colorKey(_ color: NSColor) -> UInt32? {

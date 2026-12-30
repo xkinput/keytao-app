@@ -147,10 +147,6 @@ final class KeyTaoRuntime {
             self?.queue.async {
                 keytao_release_spare_session()
             }
-            DispatchQueue.main.async {
-                ThemeInkTextView.clearPlainLineCache()
-                PanelBackdrop.clearImageCache()
-            }
         }
 
         queue.async {

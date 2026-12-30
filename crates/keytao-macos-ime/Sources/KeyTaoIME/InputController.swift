@@ -1528,8 +1528,6 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
 
     private func runtimeDidReload() {
         ImeThemeManager.shared.invalidateCache()
-        ThemeInkTextView.clearPlainLineCache()
-        PanelBackdrop.clearImageCache()
         updateCachedInputMenuTitles()
         clearPendingSyntheticKeys()
         pendingCorrectionToken &+= 1

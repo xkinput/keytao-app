@@ -733,14 +733,6 @@ do {
         view.attributedText.string == "甲",
         "ThemeInkTextView.attributedText must match text on plainLineCache hit (got \(view.attributedText.string))"
     )
-    let missesBeforeClear = ThemeInkTextView.plainLineCacheMisses
-    ThemeInkTextView.clearPlainLineCache()
-    view.setPlainText("乙", font: font, color: color)
-    view.setPlainText("甲", font: font, color: color)
-    expect(
-        ThemeInkTextView.plainLineCacheMisses >= missesBeforeClear + 2,
-        "ThemeInkTextView.clearPlainLineCache must evict cached CTLine entries"
-    )
 }
 
 // Proof 6.1 (M5): ThemeFontInkMetrics fastFontCache must not return stale metrics on NSFont address reuse.
