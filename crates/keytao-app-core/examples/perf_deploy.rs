@@ -191,6 +191,28 @@ impl ImeHost for BenchHost {
     fn write_reload_stamp(&self, root: &Path) -> Result<Option<PathBuf>, String> {
         keytao_core::ReloadStamp::write(root).map(Some)
     }
+    #[cfg(target_os = "windows")]
+    fn publish_english_settings(&self, _enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    fn publish_schema_switches(&self) -> Result<(), String> {
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    fn managed_helper(&self) -> &keytao_app_core::ime_status::linux::ManagedImeHelper {
+        static HELPER: std::sync::OnceLock<keytao_app_core::ime_status::linux::ManagedImeHelper> =
+            std::sync::OnceLock::new();
+        HELPER.get_or_init(Default::default)
+    }
+    #[cfg(target_os = "linux")]
+    fn suspend_for_deploy(&self, _user: String, _shared: String) -> ImeRuntime {
+        ImeRuntime::new()
+    }
+    #[cfg(target_os = "linux")]
+    fn resume_after_deploy(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 impl SchemeHost for BenchHost {
@@ -198,9 +220,20 @@ impl SchemeHost for BenchHost {
         Ok(self.root.clone())
     }
     async fn deploy(&self) -> Result<(), String> {
-        deploy::deploy_isolated_in_process(&self.core, &self.root, self.shared.clone())
-            .await
-            .map(|_| ())
+        #[cfg(not(target_os = "windows"))]
+        {
+            deploy::deploy_isolated_in_process(&self.core, &self.root, self.shared.clone())
+                .await
+                .map(|_| ())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let actions = keytao_app_core::app_actions::AppActions::default();
+            deploy::rime_deploy_default(&self.core, self.clone(), &actions)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
     }
     async fn deploy_package(&self, key: &str) -> Result<(), String> {
         deploy::deploy_package(&self.core, &self.root, key).await
@@ -210,6 +243,22 @@ impl SchemeHost for BenchHost {
     }
     fn write_reload_stamp(&self, root: &Path) -> Result<Option<PathBuf>, String> {
         keytao_core::ReloadStamp::write(root).map(Some)
+    }
+    #[cfg(target_os = "windows")]
+    fn publish_english_addon(&self) -> Result<(), String> {
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    fn remove_public_schema(&self, _id: &str, _files: &[PathBuf]) -> Result<(), String> {
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    fn publish_english_settings(&self, _enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    fn publish_wanxiang_sources(&self, _files: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+        Ok(())
     }
 }
 

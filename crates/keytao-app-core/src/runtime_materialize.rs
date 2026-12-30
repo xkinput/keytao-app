@@ -3620,7 +3620,7 @@ mod tests {
                 utf8(&md5.stdout)?.trim().to_owned()
             };
             #[cfg(not(target_os = "macos"))]
-            let digest = stat_cache.sha256_of(path)?;
+            let digest = sha256_reader(fs::File::open(path)?)?;
             digests.insert(relative.into(), digest);
             Ok(())
         })
