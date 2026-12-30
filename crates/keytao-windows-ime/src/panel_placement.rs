@@ -393,6 +393,32 @@ pub fn dirty_rect_for_blit(
     }
 }
 
+/// Run a layered-window upload, falling back immediately to a full upload
+/// (`use_dirty = false`) when a dirty-rect upload fails. If that full retry
+/// succeeds, `force_full_upload` is latched for this window so later frames go
+/// straight to full uploads without destroying the popup on every key.
+pub fn run_layered_upload<E, F>(
+    force_full_upload: &mut bool,
+    can_use_dirty: bool,
+    mut try_upload: F,
+) -> Result<(), E>
+where
+    F: FnMut(bool) -> Result<(), E>,
+{
+    let use_dirty = !*force_full_upload && can_use_dirty;
+    match try_upload(use_dirty) {
+        Ok(()) => Ok(()),
+        Err(_) if use_dirty => {
+            let full = try_upload(false);
+            if full.is_ok() {
+                *force_full_upload = true;
+            }
+            full
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Holds back a transient composing-only AI loading pill briefly after key
 /// presses so rapid typing never makes the native bar jump up and down per key,
 /// while post-commit loading and real AI results appear immediately.
@@ -1385,5 +1411,62 @@ mod tests {
             dirty_rect_for_blit(Some((12, 24, 300, 100)), (24, 16, 400, 108)),
             (12, 16, 424, 124)
         );
+    }
+
+    #[test]
+    fn dirty_upload_failure_retries_full_and_latches_for_the_window() {
+        let mut force_full = false;
+        let mut calls = Vec::new();
+        // Normal dirty upload succeeds once and leaves dirty uploads enabled.
+        assert!(run_layered_upload(&mut force_full, true, |use_dirty| {
+            calls.push(use_dirty);
+            Ok::<(), &'static str>(())
+        })
+        .is_ok());
+        assert_eq!(calls, [true]);
+        assert!(!force_full);
+
+        // When dirty fails, retry immediately with full upload and latch force_full.
+        calls.clear();
+        assert!(run_layered_upload(&mut force_full, true, |use_dirty| {
+            calls.push(use_dirty);
+            if use_dirty {
+                Err("dirty unsupported")
+            } else {
+                Ok(())
+            }
+        })
+        .is_ok());
+        assert_eq!(calls, [true, false]);
+        assert!(force_full);
+
+        // Subsequent frames on the same window skip dirty upload directly.
+        calls.clear();
+        assert!(run_layered_upload(&mut force_full, true, |use_dirty| {
+            calls.push(use_dirty);
+            Ok::<(), &'static str>(())
+        })
+        .is_ok());
+        assert_eq!(calls, [false]);
+
+        // When both dirty and full fail, return the error without latching.
+        let mut failed_full = false;
+        calls.clear();
+        assert!(run_layered_upload(&mut failed_full, true, |use_dirty| {
+            calls.push(use_dirty);
+            Err::<(), &'static str>("surface lost")
+        })
+        .is_err());
+        assert_eq!(calls, [true, false]);
+        assert!(!failed_full);
+
+        // When dirty was not allowed, a failing full upload does not retry twice.
+        calls.clear();
+        assert!(run_layered_upload(&mut failed_full, false, |use_dirty| {
+            calls.push(use_dirty);
+            Err::<(), &'static str>("surface lost")
+        })
+        .is_err());
+        assert_eq!(calls, [false]);
     }
 }

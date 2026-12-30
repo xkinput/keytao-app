@@ -74,11 +74,11 @@ use crate::{
     globals::DLL_INSTANCE,
     guard,
     key_event_sink::{handle_panel_click, PanelClick},
-    panel::{ai_focus_from_state, candidate_panel_model, PanelRenderer},
+    panel::{ai_focus_from_state, candidate_panel_model, PanelRenderer, RenderedPanel},
     panel_placement::{
         can_skip_panel_upload as placement_can_skip_upload, decide_raise_topmost,
         dirty_rect_for_blit, offset_hit_areas, offset_interactive_rects, plan_surface_frame,
-        point_in_boxes, popup_placement, should_animate_loading_sparkle,
+        point_in_boxes, popup_placement, run_layered_upload, should_animate_loading_sparkle,
         should_start_card_entrance_for_parts, ComposingLoadingGate, PanelUploadSignature,
         PopupPlacement, ScreenPoint, ScreenRect, SurfaceFrame, SurfaceState, UploadGeometry,
         VisibleWindowAbove,
@@ -883,6 +883,7 @@ pub struct CandidateWindow {
     cached_panel: Option<CachedPanel>,
     surface: Option<LayeredSurface>,
     surface_state: Option<SurfaceState>,
+    force_full_upload: bool,
     topmost_ceiling: Option<usize>,
     loading_gate: ComposingLoadingGate,
     loading_epoch: Instant,
@@ -912,6 +913,7 @@ impl CandidateWindow {
             cached_panel: None,
             surface: None,
             surface_state: None,
+            force_full_upload: false,
             topmost_ceiling: None,
             loading_gate: ComposingLoadingGate::default(),
             loading_epoch: Instant::now(),
@@ -954,6 +956,7 @@ impl CandidateWindow {
             self.cached_panel = None;
             self.surface = None;
             self.surface_state = None;
+            self.force_full_upload = false;
             self.topmost_ceiling = None;
         }
     }
@@ -1434,19 +1437,25 @@ impl CandidateWindow {
         }
         let scale = self.cached_panel.as_ref().map_or(1.0, |c| c.scale);
         let entrance = self.current_card_entrance(scale);
-        let (frame, rendered) = {
+        let (frame, placed_pos, mut rendered) = {
             let (Some(cached), Some(renderer), Some(target)) =
                 (&self.cached_panel, &self.renderer, click_target(self.hwnd))
             else {
                 self.stop_card_entrance();
                 return;
             };
+            let frame = SurfaceFrame {
+                moved: false,
+                resized: false,
+                ..cached.frame
+            };
+            let placed_pos = ScreenPoint {
+                x: frame.window_pos.x + frame.content_offset.0 as i32,
+                y: frame.window_pos.y + frame.content_offset.1 as i32,
+            };
             (
-                SurfaceFrame {
-                    moved: false,
-                    resized: false,
-                    ..cached.frame
-                },
+                frame,
+                placed_pos,
                 renderer.render_with_pointer_and_motion(
                     &cached.model,
                     cached.scale,
@@ -1462,8 +1471,13 @@ impl CandidateWindow {
                 ),
             )
         };
-        unsafe {
-            self.upload_pixels(&rendered.pixels, rendered.width, rendered.height, frame);
+        if self
+            .upload_or_recover_cached(&mut rendered, frame, placed_pos, false)
+            .is_none()
+        {
+            self.stop_card_entrance();
+            self.last_upload = None;
+            return;
         }
         if entrance.is_some() {
             self.last_upload = None;
@@ -1547,23 +1561,11 @@ impl CandidateWindow {
             placed.placed_above,
             !self.click_through,
         );
-        if !unsafe { self.upload_pixels(&rendered.pixels, w, h, frame) } {
+        let Some(active_frame) =
+            self.upload_or_recover_cached(&mut rendered, frame, placed.position, true)
+        else {
             return false;
-        }
-        offset_hit_areas(
-            &mut rendered.hit_areas,
-            frame.content_offset.0 as f32,
-            frame.content_offset.1 as f32,
-        );
-        offset_interactive_rects(
-            &mut rendered.interactive_rects,
-            frame.content_offset.0 as f32,
-            frame.content_offset.1 as f32,
-        );
-        if let Some(target) = click_target(self.hwnd) {
-            *target.hit_areas.borrow_mut() = rendered.hit_areas;
-            *target.interactive_rects.borrow_mut() = rendered.interactive_rects;
-        }
+        };
         self.last_upload = None;
         self.last_upload_geometry = UploadGeometry {
             width: w,
@@ -1574,7 +1576,7 @@ impl CandidateWindow {
         self.last_had_card = rendered.shows_card;
         self.showing_loading_pill = rendered.loading_only;
         if let Some(cached) = self.cached_panel.as_mut() {
-            cached.frame = frame;
+            cached.frame = active_frame;
             cached.ai_focus = raw_focus;
             cached.suppressed_loading = false;
         }
@@ -1867,6 +1869,7 @@ impl CandidateWindow {
             if !self.ensure_window(owner_hwnd, state)
                 || !unsafe { self.upload_pixels(&rendered.pixels, w, h, retry_frame) }
             {
+                self.hide();
                 return false;
             }
             active_frame = retry_frame;
@@ -1992,18 +1995,24 @@ impl CandidateWindow {
         }
         let scale = self.cached_panel.as_ref().map_or(1.0, |c| c.scale);
         let card_entrance = self.current_card_entrance(scale);
-        let (frame, rendered) = {
+        let (frame, placed_pos, mut rendered) = {
             let (Some(cached), Some(renderer), Some(target)) =
                 (&self.cached_panel, &self.renderer, click_target(self.hwnd))
             else {
                 return;
             };
+            let frame = SurfaceFrame {
+                moved: false,
+                resized: false,
+                ..cached.frame
+            };
+            let placed_pos = ScreenPoint {
+                x: frame.window_pos.x + frame.content_offset.0 as i32,
+                y: frame.window_pos.y + frame.content_offset.1 as i32,
+            };
             (
-                SurfaceFrame {
-                    moved: false,
-                    resized: false,
-                    ..cached.frame
-                },
+                frame,
+                placed_pos,
                 renderer.render_with_pointer_and_motion(
                     &cached.model,
                     cached.scale,
@@ -2019,9 +2028,7 @@ impl CandidateWindow {
                 ),
             )
         };
-        unsafe {
-            self.upload_pixels(&rendered.pixels, rendered.width, rendered.height, frame);
-        }
+        let _ = self.upload_or_recover_cached(&mut rendered, frame, placed_pos, false);
         self.last_upload = None;
     }
 
@@ -2091,7 +2098,7 @@ impl CandidateWindow {
             self.surface_state = None;
             self.topmost_ceiling = None;
         }
-        let was_visible = self.visible;
+        let mut was_visible = self.visible;
         let frame = plan_surface_frame(
             was_visible.then_some(self.surface_state).flatten(),
             to_screen_rect(work),
@@ -2108,7 +2115,27 @@ impl CandidateWindow {
 
         unsafe {
             if !self.upload_pixels(&rendered.pixels, w, h, frame) {
-                return;
+                self.reset_for_display_change();
+                was_visible = false;
+                let retry_frame = plan_surface_frame(
+                    None,
+                    to_screen_rect(work),
+                    ScreenPoint {
+                        x: position.x,
+                        y: position.y,
+                    },
+                    w,
+                    h,
+                    scale,
+                    false,
+                    false,
+                );
+                if !self.ensure_window(owner_hwnd, state)
+                    || !self.upload_pixels(&rendered.pixels, w, h, retry_frame)
+                {
+                    self.hide();
+                    return;
+                }
             }
             let owner_changed = std::mem::take(&mut self.owner_changed_for_show);
             self.ensure_topmost(was_visible, owner_changed);
@@ -2123,11 +2150,105 @@ impl CandidateWindow {
         }
     }
 
+    fn upload_or_recover_cached(
+        &mut self,
+        rendered: &mut RenderedPanel,
+        frame: SurfaceFrame,
+        placed_pos: ScreenPoint,
+        update_hit_areas_on_direct: bool,
+    ) -> Option<SurfaceFrame> {
+        let (w, h) = (rendered.width, rendered.height);
+        let (active_frame, update_hit_areas) =
+            if unsafe { self.upload_pixels(&rendered.pixels, w, h, frame) } {
+                (frame, update_hit_areas_on_direct)
+            } else {
+                let state = click_target(self.hwnd).map(|target| target.state.clone())?;
+                let hovered = click_target(self.hwnd).and_then(|target| target.hovered.get());
+                let pressed = click_target(self.hwnd).and_then(|target| target.pressed.get());
+                let owner_hwnd = self.owner_hwnd;
+                let saved_cached = self.cached_panel.take()?;
+                let saved_had_card = self.last_had_card;
+                let saved_loading_pill = self.showing_loading_pill;
+                let saved_loading_gate = self.loading_gate;
+                let saved_entrance = self.card_entrance_started;
+
+                self.reset_for_display_change();
+                let retry_frame = plan_surface_frame(
+                    None,
+                    saved_cached.work,
+                    placed_pos,
+                    w,
+                    h,
+                    saved_cached.scale,
+                    frame.placed_above,
+                    !self.click_through,
+                );
+                if !self.ensure_window(owner_hwnd, &state)
+                    || !unsafe { self.upload_pixels(&rendered.pixels, w, h, retry_frame) }
+                {
+                    self.hide();
+                    return None;
+                }
+                if let Some(target) = click_target(self.hwnd) {
+                    target.hovered.set(hovered);
+                    target.pressed.set(pressed);
+                }
+                self.last_upload = None;
+                self.last_had_card = saved_had_card;
+                self.showing_loading_pill = saved_loading_pill;
+                self.loading_gate = saved_loading_gate;
+                self.card_entrance_started = saved_entrance;
+                if self.card_entrance_started.is_some() {
+                    unsafe {
+                        let _ = SetTimer(
+                            self.hwnd,
+                            CARD_ENTRANCE_TIMER_ID,
+                            CARD_ENTRANCE_TICK_MS,
+                            None,
+                        );
+                    }
+                }
+                let mut restored = saved_cached;
+                restored.frame = retry_frame;
+                self.cached_panel = Some(restored);
+                let owner_changed = std::mem::take(&mut self.owner_changed_for_show);
+                unsafe {
+                    self.ensure_topmost(false, owner_changed);
+                }
+                if !self.has_live_window() {
+                    self.hide();
+                    return None;
+                }
+                self.visible = true;
+                self.notify_ime_event(EVENT_OBJECT_IME_SHOW);
+                (retry_frame, true)
+            };
+        if update_hit_areas {
+            offset_hit_areas(
+                &mut rendered.hit_areas,
+                active_frame.content_offset.0 as f32,
+                active_frame.content_offset.1 as f32,
+            );
+            offset_interactive_rects(
+                &mut rendered.interactive_rects,
+                active_frame.content_offset.0 as f32,
+                active_frame.content_offset.1 as f32,
+            );
+            if let Some(target) = click_target(self.hwnd) {
+                *target.hit_areas.borrow_mut() = std::mem::take(&mut rendered.hit_areas);
+                *target.interactive_rects.borrow_mut() =
+                    std::mem::take(&mut rendered.interactive_rects);
+            }
+        }
+        Some(active_frame)
+    }
+
     /// Upload BGRA pixel buffer via UpdateLayeredWindowIndirect (per-pixel alpha).
     ///
     /// The layered HWND keeps one size while visible, so DWM can keep its
     /// redirection surface. When the surface size and window origin are unchanged,
-    /// `prcDirty` restricts the copy to the union of old and new content bounds.
+    /// `prcDirty` restricts the copy to the union of old and new content bounds,
+    /// falling back immediately to a full upload (`prcDirty = NULL`) if rejected.
     unsafe fn upload_pixels(
         &mut self,
         pixels: &[u8],
@@ -2177,25 +2298,28 @@ impl CandidateWindow {
             cx: frame.surface_width as i32,
             cy: frame.surface_height as i32,
         };
-        let use_dirty = !needs_surface && self.surface_state.is_some() && !frame.moved;
-        let info = UPDATELAYEREDWINDOWINFO {
-            cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
-            hdcDst: screen_dc,
-            pptDst: &pt_dst,
-            // Windows reports success without a size but keeps the old picture.
-            psize: &sz,
-            hdcSrc: surface.mem_dc,
-            pptSrc: &pt_src,
-            crKey: COLORREF(0),
-            pblend: &blend,
-            dwFlags: ULW_ALPHA,
-            prcDirty: if use_dirty {
-                &dirty_rect
-            } else {
-                std::ptr::null()
-            },
-        };
-        let upload_result = UpdateLayeredWindowIndirect(self.hwnd, &info).ok();
+        let can_use_dirty = !needs_surface && self.surface_state.is_some() && !frame.moved;
+        let upload_result =
+            run_layered_upload(&mut self.force_full_upload, can_use_dirty, |use_dirty| {
+                let info = UPDATELAYEREDWINDOWINFO {
+                    cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                    hdcDst: screen_dc,
+                    pptDst: &pt_dst,
+                    // Windows reports success without a size but keeps the old picture.
+                    psize: &sz,
+                    hdcSrc: surface.mem_dc,
+                    pptSrc: &pt_src,
+                    crKey: COLORREF(0),
+                    pblend: &blend,
+                    dwFlags: ULW_ALPHA,
+                    prcDirty: if use_dirty {
+                        &dirty_rect
+                    } else {
+                        std::ptr::null()
+                    },
+                };
+                UpdateLayeredWindowIndirect(self.hwnd, &info).ok()
+            });
         if let Err(error) = &upload_result {
             keytao_core::rt_log!(
                 Level::Info,
