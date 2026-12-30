@@ -1658,6 +1658,56 @@ void main() {
     expect(backgroundFor('球'), equals(funcBg));
   });
 
+  testWidgets('no key of a built-in keyboard lies on another one', (tester) async {
+    final look = jsonDecode(
+      File('../crates/keytao-theme/tests/fixtures/default-ios-light.json').readAsStringSync(),
+    ) as Map<String, dynamic>;
+    final layouts = {
+      for (final line in File(
+        '../crates/keytao-theme/tests/fixtures/keyboard-layouts-golden.txt',
+      ).readAsLinesSync())
+        if (line.split('\t') case [final name, final json] when name.endsWith(' preview'))
+          name: jsonDecode(json) as Map<String, dynamic>,
+    };
+    final placed = <String>[];
+    for (final MapEntry(key: name, value: layout) in layouts.entries) {
+      await tester.pumpWidget(
+        KeyTaoTheme(
+          platform: BridgePlatform.android,
+          home: FScaffold(
+            childPad: false,
+            child: SizedBox(
+              width: 390,
+              child: MobileKeyboardPreview(
+                key: ValueKey(name),
+                theme: look,
+                schemeName: '',
+                layoutOverride: layout,
+                asciiMode: false,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      // Keyboards with tall keys place every key by itself in one stack.
+      final surfaces = find.byWidgetPredicate(
+        (w) => w is Stack && w.children.length > 11 && w.children.every((c) => c is Positioned),
+      ).evaluate();
+      if (surfaces.isEmpty) continue;
+      placed.add(name);
+      final keys = <Rect>[];
+      surfaces.single.visitChildren((child) => keys.add(tester.getRect(find.byWidget((child.widget as Positioned).child))));
+      for (final (index, a) in keys.indexed) {
+        for (final b in keys.skip(index + 1)) {
+          final both = a.intersect(b);
+          expect(both.width > 0.5 && both.height > 0.5, isFalse, reason: '$name: $a and $b');
+        }
+      }
+    }
+    expect(placed, containsAll(['keytao.pinyin9 preview', 'keytao.japanese#main preview']));
+  });
+
   testWidgets('mobile keyboard preview paints tone group as function key unless user defines keyGroups.tone', (tester) async {
     for (final fixture in [
       '../crates/keytao-theme/tests/fixtures/default-ios-light.json',

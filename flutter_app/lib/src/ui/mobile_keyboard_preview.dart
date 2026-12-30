@@ -2198,7 +2198,9 @@ class MobileKeyboardPreview extends StatelessWidget {
         );
       }
       final positioned = <Widget>[], raised = <Widget>[];
-      var activeSpans = <({double weight, int remaining})>[];
+      // As on the phones: a tall key at the start of its row holds its place at
+      // the start of the rows below, one at the end holds it at the end.
+      var activeSpans = <({double weight, int remaining, bool trailing})>[];
       for (var rowIndex = 0; rowIndex < rows.length; rowIndex++) {
         final row = rows[rowIndex];
         final layerRow = rowIndex >= rowOffset ? rowIndex - rowOffset : null;
@@ -2211,13 +2213,24 @@ class MobileKeyboardPreview extends StatelessWidget {
             (maximumRowWidth - gapWidth) / math.max(1, totalWeight);
         var x = outerInset;
         for (final span in activeSpans) {
-          x += unitWidth * span.weight + horizontalGap;
+          if (!span.trailing) x += unitWidth * span.weight + horizontalGap;
         }
         final top = rowStart + rowIndex * (keyHeight + verticalGap);
-        final nextSpans = <({double weight, int remaining})>[
+        final nextSpans = <({double weight, int remaining, bool trailing})>[
           for (final s in activeSpans)
-            if (s.remaining > 1) (weight: s.weight, remaining: s.remaining - 1),
+            if (s.remaining > 1)
+              (
+                weight: s.weight,
+                remaining: s.remaining - 1,
+                trailing: s.trailing,
+              ),
         ];
+        final leading = row.takeWhile((k) => k.rowSpan > 1).length;
+        final trailing =
+            row.length -
+            row.skip(leading).toList().reversed
+                .takeWhile((k) => k.rowSpan > 1)
+                .length;
         for (final (colIndex, spec) in row.indexed) {
           final w = unitWidth * spec.weight;
           final placeW = unitWidth * spec.spanWeight;
@@ -2241,8 +2254,12 @@ class MobileKeyboardPreview extends StatelessWidget {
               ),
             ),
           );
-          if (spanRows > 1) {
-            nextSpans.add((weight: spec.spanWeight, remaining: spanRows - 1));
+          if (spanRows > 1 && (colIndex < leading || colIndex >= trailing)) {
+            nextSpans.add((
+              weight: spec.spanWeight,
+              remaining: spanRows - 1,
+              trailing: colIndex >= trailing,
+            ));
           }
           x += placeW + horizontalGap;
         }
