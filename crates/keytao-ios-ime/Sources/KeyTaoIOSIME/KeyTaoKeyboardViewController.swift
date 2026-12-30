@@ -614,7 +614,6 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             } else if keyboardView?.isClipboardPanelOpen != true {
                 for index in clipboardMedia.indices { clipboardMedia[index].thumb = nil }
             }
-            baseKeyboardConfig?.releaseDecodedLazyLayers()
             engine.releaseCaches()
             currentThemeCacheKey = nil
             presentationNeedsReapply = !keyboardVisible

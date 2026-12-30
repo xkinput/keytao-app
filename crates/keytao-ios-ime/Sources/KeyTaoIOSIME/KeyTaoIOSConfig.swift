@@ -948,24 +948,31 @@ final class KeyTaoLazyLayerStorage: Equatable {
         if lhs === rhs { return true }
         lhs.lock.lock()
         let lNumRaw = lhs.rawNumberRows
+        let lNumDecEmpty = lhs.decodedNumberRows?.isEmpty == true
         let lSymRaw = lhs.rawSymbolRows
+        let lSymDecEmpty = lhs.decodedSymbolRows?.isEmpty == true
         let lCustRaw = lhs.rawCustomLayers
         let lCustDecKeys = lhs.decodedCustomLayers.keys
         lhs.lock.unlock()
         rhs.lock.lock()
         let rNumRaw = rhs.rawNumberRows
+        let rNumDecEmpty = rhs.decodedNumberRows?.isEmpty == true
         let rSymRaw = rhs.rawSymbolRows
+        let rSymDecEmpty = rhs.decodedSymbolRows?.isEmpty == true
         let rCustRaw = rhs.rawCustomLayers
         let rCustDecKeys = rhs.decodedCustomLayers.keys
         rhs.lock.unlock()
 
         // Fast O(1) raw equality check when neither side was mutated away from raw slices.
         // Only short-circuit on equality; differing formatting still falls back to semantic comparison.
-        if lNumRaw != nil && rNumRaw != nil && lSymRaw != nil && rSymRaw != nil
-            && !lCustRaw.isEmpty && !rCustRaw.isEmpty
+        let numSame = (lNumRaw != nil && lNumRaw == rNumRaw)
+            || (lNumRaw == nil && rNumRaw == nil && lNumDecEmpty && rNumDecEmpty)
+        let symSame = (lSymRaw != nil && lSymRaw == rSymRaw)
+            || (lSymRaw == nil && rSymRaw == nil && lSymDecEmpty && rSymDecEmpty)
+        if numSame && symSame
             && lCustDecKeys.allSatisfy({ lCustRaw[$0] != nil })
             && rCustDecKeys.allSatisfy({ rCustRaw[$0] != nil })
-            && lNumRaw == rNumRaw && lSymRaw == rSymRaw && lCustRaw == rCustRaw {
+            && lCustRaw == rCustRaw {
             return true
         }
         return lhs.getNumberRows() == rhs.getNumberRows()

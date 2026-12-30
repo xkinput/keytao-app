@@ -1,6 +1,12 @@
 import CoreText
 import UIKit
 
+private final class WeakDisplayLinkProxy: NSObject {
+    private let handler: (CADisplayLink) -> Void
+    init(_ handler: @escaping (CADisplayLink) -> Void) { self.handler = handler }
+    @objc func tick(_ link: CADisplayLink) { handler(link) }
+}
+
 protocol KeyTaoIOSKeyboardViewDelegate: AnyObject {
     func keyboardViewWillEnterDirectInputPage(_ view: KeyTaoIOSKeyboardView) -> Bool
     func keyboardViewWillBeginChord(_ view: KeyTaoIOSKeyboardView) -> Bool
@@ -1046,6 +1052,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         let schemaName: String
         let message: String?
         let backspacePreviewText: String?
+        let backspacePreviewPendingSelection: Bool
         let candidateMenuActions: [String]
         let candidateMenuLabel: String?
         let clipboardSuggestionIDs: [String]
@@ -1173,6 +1180,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             schemaName: state.schemaName,
             message: candidateBarMessage,
             backspacePreviewText: backspacePreviewText,
+            backspacePreviewPendingSelection: backspacePreviewPendingSelection,
             candidateMenuActions: candidateMenu?.actions ?? [],
             candidateMenuLabel: candidateMenu?.label,
             clipboardSuggestionIDs: visibleClipboardSuggestions.map(\.id),
@@ -1210,7 +1218,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         guard aiPanelLoading != loading else { return }
         aiPanelLoading = loading
         syncAiSparkleAnimation()
-        setNeedsDisplay(CGRect(x: 0, y: 0, width: bounds.width, height: config.candidateBarHeightDp))
+        setNeedsDisplay(candidateBarDrawingBounds)
     }
 
     private func cloudCandidate(from item: KeyTaoCandidateAiItem) -> KeyTaoCandidate {
@@ -1700,6 +1708,10 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     deinit {
+        verticalScrollDisplayLink?.invalidate()
+        keyPressDisplayLink?.invalidate()
+        motionDisplayLink?.invalidate()
+        aiSparkleDisplayLink?.invalidate()
         if observesPressFxMemoryWarnings {
             NotificationCenter.default.removeObserver(self)
         }
@@ -1715,7 +1727,9 @@ final class KeyTaoIOSKeyboardView: UIView {
             || previousTraitCollection.userInterfaceStyle != traitCollection.userInterfaceStyle {
             clearSurfaceAndGlyphCaches()
             KeyTaoIOSTextMetrics.clearCaches()
-            setNeedsDisplay()
+            inlineCandidateMetricsCache = InlineCandidateMetricsCache()
+            browseTabWidthCacheKey = ""
+            invalidateLayoutAndDisplay()
         }
     }
 
@@ -3278,7 +3292,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         if shouldAnimate {
             if aiSparkleDisplayLink == nil {
                 aiSparkleStartTime = CACurrentMediaTime()
-                let link = CADisplayLink(target: self, selector: #selector(tickAiSparkleAnimation))
+                let link = CADisplayLink(target: WeakDisplayLinkProxy { [weak self] l in guard let self else { l.invalidate(); return }; self.tickAiSparkleAnimation() }, selector: #selector(WeakDisplayLinkProxy.tick(_:)))
                 link.preferredFramesPerSecond = 30
                 link.add(to: .main, forMode: .common)
                 aiSparkleDisplayLink = link
@@ -13114,7 +13128,7 @@ final class KeyTaoIOSKeyboardView: UIView {
     private func startMotionDisplayLink() {
         guard window != nil, !UIAccessibility.isReduceMotionEnabled else { return }
         guard motionDisplayLink == nil else { return }
-        let link = CADisplayLink(target: self, selector: #selector(stepMotionAnimations(_:)))
+        let link = CADisplayLink(target: WeakDisplayLinkProxy { [weak self] l in guard let self else { l.invalidate(); return }; self.stepMotionAnimations(l) }, selector: #selector(WeakDisplayLinkProxy.tick(_:)))
         link.add(to: .main, forMode: .common)
         motionDisplayLink = link
     }
@@ -13449,7 +13463,7 @@ final class KeyTaoIOSKeyboardView: UIView {
     private func ensureVerticalScrollDisplayLink() {
         guard verticalScrollDisplayLink == nil else { return }
         verticalScrollLastTimestamp = 0
-        let displayLink = CADisplayLink(target: self, selector: #selector(stepVerticalScroll(_:)))
+        let displayLink = CADisplayLink(target: WeakDisplayLinkProxy { [weak self] l in guard let self else { l.invalidate(); return }; self.stepVerticalScroll(l) }, selector: #selector(WeakDisplayLinkProxy.tick(_:)))
         displayLink.add(to: .main, forMode: .common)
         verticalScrollDisplayLink = displayLink
     }
@@ -14134,7 +14148,7 @@ final class KeyTaoIOSKeyboardView: UIView {
     private func startPressFxDisplayLink() {
         guard keyPressDisplayLink == nil else { return }
         keyPressLastTimestamp = 0
-        let displayLink = CADisplayLink(target: self, selector: #selector(stepKeyPressAnimations(_:)))
+        let displayLink = CADisplayLink(target: WeakDisplayLinkProxy { [weak self] l in guard let self else { l.invalidate(); return }; self.stepKeyPressAnimations(l) }, selector: #selector(WeakDisplayLinkProxy.tick(_:)))
         displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
         displayLink.add(to: .main, forMode: .common)
         keyPressDisplayLink = displayLink
@@ -14278,7 +14292,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         )
         if keyPressDisplayLink == nil {
             keyPressLastTimestamp = 0
-            let displayLink = CADisplayLink(target: self, selector: #selector(stepKeyPressAnimations(_:)))
+            let displayLink = CADisplayLink(target: WeakDisplayLinkProxy { [weak self] l in guard let self else { l.invalidate(); return }; self.stepKeyPressAnimations(l) }, selector: #selector(WeakDisplayLinkProxy.tick(_:)))
             #if canImport(UIKit)
             if hasPressFx {
                 displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)

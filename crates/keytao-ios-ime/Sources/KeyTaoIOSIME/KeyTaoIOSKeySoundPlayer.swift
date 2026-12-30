@@ -179,8 +179,7 @@ final class KeyTaoIOSKeySoundPlayer {
                 rawSlots.append((slot, nil))
             }
         }
-        let fm = FileManager.default
-        var resolved: [KeyTaoKeySoundSlot: (URL, Int, Date)] = [:]
+        var resolved: [KeyTaoKeySoundSlot: URL] = [:]
         var sigParts: [String] = [soundsDir.path]
         for (slot, name) in rawSlots {
             guard let name else {
@@ -188,16 +187,16 @@ final class KeyTaoIOSKeySoundPlayer {
                 continue
             }
             let url = soundsDir.appendingPathComponent(name)
-            guard let attrs = try? fm.attributesOfItem(atPath: url.path),
-                  let size = (attrs[.size] as? NSNumber)?.intValue,
-                  size >= 12,
-                  size <= Self.maxAudioFileBytes else {
+            var st = stat()
+            guard stat(url.path, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFREG,
+                  st.st_size >= 12,
+                  st.st_size <= Self.maxAudioFileBytes else {
                 sigParts.append("\(slot.rawValue)=")
                 continue
             }
-            let mtime = (attrs[.modificationDate] as? Date) ?? Date(timeIntervalSince1970: 0)
-            resolved[slot] = (url, size, mtime)
-            sigParts.append("\(slot.rawValue)=\(name):\(size):\(Int(mtime.timeIntervalSince1970))")
+            resolved[slot] = url
+            sigParts.append("\(slot.rawValue)=\(name):\(st.st_ino):\(st.st_size):\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec):\(st.st_ctimespec.tv_sec).\(st.st_ctimespec.tv_nsec)")
         }
 
         guard !resolved.isEmpty else {
@@ -253,13 +252,13 @@ final class KeyTaoIOSKeySoundPlayer {
             var cachedByPath: [String: AVAudioPCMBuffer] = [:]
             var commonFormat: AVAudioFormat?
 
-            for (slot, entry) in capturedResolved {
-                let path = entry.0.path
+            for (slot, url) in capturedResolved {
+                let path = url.path
                 if let existing = cachedByPath[path] {
                     decoded[slot] = existing
                     continue
                 }
-                guard let buffer = Self.decodeBoundedBuffer(url: entry.0, targetFormat: commonFormat) else {
+                guard let buffer = Self.decodeBoundedBuffer(url: url, targetFormat: commonFormat) else {
                     continue
                 }
                 if commonFormat == nil {
@@ -270,13 +269,19 @@ final class KeyTaoIOSKeySoundPlayer {
             }
 
             guard !decoded.isEmpty, let format = commonFormat else {
+                self.lock.lock()
                 self.metaLock.lock()
-                if self.activeSignature == signature {
+                let stillSame = (self.activeSignature == signature)
+                if stillSame {
                     self.activeSignature = nil
                     self.configuredSlots.removeAll()
                     self.isLoading = false
                 }
                 self.metaLock.unlock()
+                if stillSame {
+                    self.releaseLocked()
+                }
+                self.lock.unlock()
                 return
             }
 
@@ -404,7 +409,11 @@ final class KeyTaoIOSKeySoundPlayer {
             guard let self else { return }
             self.lock.lock()
             defer { self.lock.unlock() }
-            guard self.loadedSignature == sig,
+            self.metaLock.lock()
+            let stillActive = (self.activeSignature == sig)
+            self.metaLock.unlock()
+            guard stillActive,
+                  self.loadedSignature == sig,
                   let engine = self.engine,
                   !self.players.isEmpty,
                   let buffer = self.buffers[slot] ?? self.buffers[.standard] else {
