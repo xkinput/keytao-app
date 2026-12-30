@@ -2297,6 +2297,111 @@ pub extern "C" fn keytao_session_set_ascii_mode_json(
     })
 }
 
+/// Add a user word directly from the mobile IME word card without launching the containing app.
+///
+/// Writes to the user dictionary under `.keytao-user-words.lock` using streaming O(1) memory,
+/// and invalidates the isolated deployment receipt when a new word is added so the containing
+/// app deploys it automatically on next launch.
+///
+/// Returns a newly allocated JSON string (`{ok, word, code, alreadyExists, message, needsDeploy}`
+/// or `{ok: false, error}`). Free with `keytao_free_string()`.
+#[no_mangle]
+pub extern "C" fn keytao_quick_add_user_word_json(
+    user_dir: *const c_char,
+    package_key: *const c_char,
+    schema_id: *const c_char,
+    word: *const c_char,
+    code: *const c_char,
+) -> *mut c_char {
+    guard("keytao_quick_add_user_word_json", std::ptr::null_mut(), || {
+        fn decode_required(
+            ptr: *const c_char,
+            missing: &str,
+            invalid_utf8: &str,
+            max_len: usize,
+            too_long: &str,
+        ) -> Result<String, String> {
+            if ptr.is_null() {
+                return Err(missing.into());
+            }
+            let cstr = unsafe { CStr::from_ptr(ptr) };
+            let bytes = cstr.to_bytes();
+            if bytes.len() > max_len {
+                return Err(too_long.into());
+            }
+            std::str::from_utf8(bytes)
+                .map(str::to_owned)
+                .map_err(|_| invalid_utf8.into())
+        }
+
+        fn decode_optional(
+            ptr: *const c_char,
+            invalid_utf8: &str,
+            max_len: usize,
+            too_long: &str,
+        ) -> Result<Option<String>, String> {
+            if ptr.is_null() {
+                return Ok(None);
+            }
+            let cstr = unsafe { CStr::from_ptr(ptr) };
+            let bytes = cstr.to_bytes();
+            if bytes.len() > max_len {
+                return Err(too_long.into());
+            }
+            let text = std::str::from_utf8(bytes).map_err(|_| invalid_utf8.to_string())?;
+            let trimmed = text.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+        }
+
+        let payload = (|| -> Result<serde_json::Value, String> {
+            let dir = decode_required(
+                user_dir,
+                "缺少输入法数据目录",
+                "输入法数据目录编码无效",
+                keytao_core::user_words::QUICK_ADD_MAX_PATH_BYTES,
+                "输入法数据目录路径过长",
+            )?;
+            if dir.trim().is_empty() {
+                return Err("缺少输入法数据目录".into());
+            }
+            let pkg = decode_optional(package_key, "方案包标识编码无效", 256, "方案包标识过长")?;
+            let schema = decode_optional(schema_id, "方案标识编码无效", 256, "方案标识过长")?;
+            let word_text = decode_required(
+                word,
+                "Word must be nonempty and contain no tabs or newlines",
+                "词条编码无效",
+                keytao_core::user_words::QUICK_ADD_MAX_WORD_BYTES,
+                "词条过长",
+            )?;
+            let code_text = decode_required(
+                code,
+                "Code must be nonempty and contain no whitespace",
+                "编码字符无效",
+                keytao_core::user_words::QUICK_ADD_MAX_CODE_BYTES,
+                "编码过长",
+            )?;
+            let result = keytao_core::user_words::quick_add_ime_user_word(
+                Path::new(dir.trim()),
+                pkg.as_deref(),
+                schema.as_deref(),
+                &word_text,
+                &code_text,
+            )?;
+            Ok(serde_json::json!({
+                "ok": true,
+                "word": result.word,
+                "code": result.code,
+                "alreadyExists": result.already_exists,
+                "message": result.message,
+                "needsDeploy": result.needs_deploy,
+            }))
+        })()
+        .unwrap_or_else(|error| serde_json::json!({ "ok": false, "error": error }));
+
+        to_cstring(&payload.to_string())
+    })
+}
+
 /// Free a UTF-8 string returned by keytao-core-ffi.
 ///
 /// # Safety
@@ -3815,5 +3920,169 @@ light:
         assert!(read_json(&user_root).is_none());
 
         let _ = std::fs::remove_dir_all(&container);
+    }
+
+    #[test]
+    fn quick_add_user_word_ffi_handles_null_utf8_length_lock_and_receipt() {
+        let decode = |ptr: *mut c_char| -> serde_json::Value {
+            assert!(!ptr.is_null());
+            let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            unsafe { keytao_free_string(ptr) };
+            serde_json::from_str(&s).unwrap()
+        };
+        let dir = smoke_fixture::scratch_dir("ffi-quick-add");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_c = CString::new(dir.to_string_lossy().as_ref()).unwrap();
+        let pkg_c = CString::new("keytao").unwrap();
+        let schema_c = CString::new("keytao").unwrap();
+        let word_c = CString::new("高铁站").unwrap();
+        let code_c = CString::new("gtz").unwrap();
+
+        // 1. Null pointers rejected cleanly without crashing.
+        for (u, w, c) in [
+            (std::ptr::null(), word_c.as_ptr(), code_c.as_ptr()),
+            (dir_c.as_ptr(), std::ptr::null(), code_c.as_ptr()),
+            (dir_c.as_ptr(), word_c.as_ptr(), std::ptr::null()),
+        ] {
+            let res = decode(keytao_quick_add_user_word_json(u, pkg_c.as_ptr(), schema_c.as_ptr(), w, c));
+            assert_eq!(res["ok"], false, "null input must fail: {res}");
+            assert!(res["error"].as_str().is_some_and(|s| !s.is_empty()));
+        }
+
+        // 2. Non-UTF-8 bytes rejected cleanly.
+        let bad_utf8: [u8; 3] = [0xff, 0xfe, 0x00];
+        let bad_ptr = bad_utf8.as_ptr().cast::<c_char>();
+        let bad_word = decode(keytao_quick_add_user_word_json(
+            dir_c.as_ptr(),
+            pkg_c.as_ptr(),
+            schema_c.as_ptr(),
+            bad_ptr,
+            code_c.as_ptr(),
+        ));
+        assert_eq!(bad_word["ok"], false);
+        let bad_code = decode(keytao_quick_add_user_word_json(
+            dir_c.as_ptr(),
+            pkg_c.as_ptr(),
+            schema_c.as_ptr(),
+            word_c.as_ptr(),
+            bad_ptr,
+        ));
+        assert_eq!(bad_code["ok"], false);
+
+        // 3. Too long inputs rejected cleanly.
+        let long_word = CString::new("字".repeat(120)).unwrap(); // 360 UTF-8 bytes > 256
+        let long_word_res = decode(keytao_quick_add_user_word_json(
+            dir_c.as_ptr(),
+            pkg_c.as_ptr(),
+            schema_c.as_ptr(),
+            long_word.as_ptr(),
+            code_c.as_ptr(),
+        ));
+        assert_eq!(long_word_res["ok"], false);
+        let long_code = CString::new("a".repeat(200)).unwrap(); // 200 > 128
+        let long_code_res = decode(keytao_quick_add_user_word_json(
+            dir_c.as_ptr(),
+            pkg_c.as_ptr(),
+            schema_c.as_ptr(),
+            word_c.as_ptr(),
+            long_code.as_ptr(),
+        ));
+        assert_eq!(long_code_res["ok"], false);
+
+        // 4. Invalid whitespace code rejected with Android's exact rule.
+        let space_code = CString::new("gt z").unwrap();
+        let space_res = decode(keytao_quick_add_user_word_json(
+            dir_c.as_ptr(),
+            pkg_c.as_ptr(),
+            schema_c.as_ptr(),
+            word_c.as_ptr(),
+            space_code.as_ptr(),
+        ));
+        assert_eq!(space_res["ok"], false);
+
+        // 5. Locked file returns busy message without modifying dictionary.
+        let lock_file_path = dir.join(keytao_core::user_words::USER_WORDS_LOCK_FILE);
+        let held_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_file_path)
+            .unwrap();
+        keytao_core::lock_file(&held_lock, true).unwrap();
+        let locked_res = decode(keytao_quick_add_user_word_json(
+            dir_c.as_ptr(),
+            pkg_c.as_ptr(),
+            schema_c.as_ptr(),
+            word_c.as_ptr(),
+            code_c.as_ptr(),
+        ));
+        assert_eq!(locked_res["ok"], false);
+        assert_eq!(
+            locked_res["error"],
+            keytao_core::user_words::USER_WORDS_LOCK_BUSY_MESSAGE
+        );
+        assert!(!dir.join(keytao_core::user_words::USER_DICTIONARY).exists());
+        drop(held_lock);
+
+        // 6. Happy path writes dictionary, invalidates package receipt (keeping .keytao-deployed),
+        //    and detects duplicate on second call.
+        let runtime = dir.join("runtime/builtin/keytao");
+        let build = runtime.join("build");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(
+            dir.join(keytao_core::RuntimeDirs::MIGRATION_MARKER),
+            "{\"version\":1,\"runtime_package\":\"builtin/keytao\"}",
+        )
+        .unwrap();
+        std::fs::write(
+            build.join(".keytao-deployed"),
+            "{\"fingerprint\":\"keytao-core/0.1.0;bundled/\",\"schemas\":[\"keytao\"]}",
+        )
+        .unwrap();
+        std::fs::write(build.join("default.yaml"), "schema_list:\n  - schema: keytao\n").unwrap();
+        std::fs::write(build.join("keytao.schema.yaml"), "schema:\n  schema_id: keytao\n").unwrap();
+        std::fs::write(build.join(".keytao-desktop-inputs.json"), "{}").unwrap();
+        std::fs::write(runtime.join(".keytao-package-input-cache.json"), "{}").unwrap();
+
+        let added = decode(keytao_quick_add_user_word_json(
+            dir_c.as_ptr(),
+            pkg_c.as_ptr(),
+            schema_c.as_ptr(),
+            word_c.as_ptr(),
+            code_c.as_ptr(),
+        ));
+        assert_eq!(added["ok"], true, "expected add to succeed: {added}");
+        assert_eq!(added["alreadyExists"], false);
+        assert_eq!(added["needsDeploy"], true);
+        assert_eq!(added["word"], "高铁站");
+        assert_eq!(added["code"], "gtz");
+        let dict_content = std::fs::read_to_string(dir.join("keytao.user.dict.yaml")).unwrap();
+        assert!(dict_content.contains("高铁站\tgtz\n"));
+        assert!(build.join(".keytao-deployed").is_file(), "committed build marker must stay intact");
+        assert!(!build.join(".keytao-desktop-inputs.json").exists(), "receipt must be invalidated for auto-deploy");
+        assert!(!runtime.join(".keytao-package-input-cache.json").exists(), "input cache must be cleared");
+        assert!(
+            keytao_core::isolated_ime_schema_state(&dir, &dir)
+                .is_some_and(|s| s.deployed),
+            "IME keeps using committed build until app deploys"
+        );
+        assert!(
+            !keytao_core::schema_install_state(&dir).deployed,
+            "App sees deployed=false so _deployChangedScheme auto-deploys on next open"
+        );
+
+        let dup = decode(keytao_quick_add_user_word_json(
+            dir_c.as_ptr(),
+            pkg_c.as_ptr(),
+            schema_c.as_ptr(),
+            word_c.as_ptr(),
+            code_c.as_ptr(),
+        ));
+        assert_eq!(dup["ok"], true);
+        assert_eq!(dup["alreadyExists"], true);
+        assert_eq!(dup["needsDeploy"], false);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

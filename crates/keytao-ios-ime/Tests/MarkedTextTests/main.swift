@@ -155,6 +155,7 @@ func keytao_log_keystroke(_ ms: Double) {}
 struct HistogramStub { mutating func record(_ ms: Double) {} }
 final class KeyboardViewStub {
     var isEmojiSearching = false
+    var isPastingClipboardSuggestion = false
     var releaseChordTouchesCount = 0
     var resetNavigationCount = 0
     var lastBackspacePreview = ""
@@ -165,6 +166,7 @@ final class KeyboardViewStub {
     func updateInputModeSwitchKey(visible: Bool) {}
     func showSwitchHint(_ message: String) {}
     func showBackspaceDeletionPreview(_ text: String) { lastBackspacePreview = text }
+    func clearClipboardSuggestion(consume: Bool = true) {}
     func releaseChordTouches() { releaseChordTouchesCount += 1 }
     func resetNavigation(forcedLayer: String?) { resetNavigationCount += 1 }
     func didCommitDirectInput() {}
@@ -264,6 +266,17 @@ final class MarkedTextHarness {
     var currentState = KeyTaoImeState.empty
     var keyboardView: KeyboardViewStub? = KeyboardViewStub()
     var aiPanel: AiPanelStub? = AiPanelStub()
+    var wordCardModel = KeyTaoWordCardModel()
+    func closeWordCard(clearComposition: Bool = true) {
+        _ = clearComposition
+        wordCardModel.close()
+    }
+    func appendWordCardText(_ text: String) {
+        wordCardModel.insertText(text)
+    }
+    func backspaceWordCard() {
+        _ = wordCardModel.backspace()
+    }
     var voiceManager: VoiceManagerStub? = VoiceManagerStub()
     var voiceProxyAdapter = 0
     var hostTraits = KeyTaoHostTraits()
@@ -313,6 +326,7 @@ final class MarkedTextHarness {
     func applyHostTraits() {}
     func updateThemeForCurrentAppearance() {}
     func showMessage(_ msg: String) { lastMessage = msg }
+    func showNotice(_ msg: String, duration: TimeInterval = 2.5) { lastMessage = msg }
     func currentClipboardText() -> String? { clipboardText }
     func checkClipboardChangeCount(automatic: Bool = false) {}
     func refreshClipboardSuggestionBar(now: TimeInterval = 0) { refreshClipboardSuggestionBarCount += 1 }

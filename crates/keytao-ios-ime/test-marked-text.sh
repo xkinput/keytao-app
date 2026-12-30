@@ -66,6 +66,7 @@ $SWIFTC \
     -o "$BUILD_DIR/marked-text-tests" \
     "$BUILD_DIR/KeyTaoIOSState.swift" \
     "$BUILD_DIR/HostText.swift" \
+    "$IOS_IME_DIR/Sources/KeyTaoIOSIME/KeyTaoWordCardModel.swift" \
     "$IOS_IME_DIR/Sources/KeyTaoIOSIME/KeyTaoIMEInteractionPolicy.swift" \
     "$IOS_IME_DIR/Tests/MarkedTextTests/main.swift"
 
