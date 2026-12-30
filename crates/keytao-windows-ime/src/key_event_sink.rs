@@ -3024,7 +3024,15 @@ pub(crate) fn flush_pending_window_update(shared_state: &SharedState) {
         update.embedded,
     );
     if let Some(started) = update.key_started.take() {
-        runtime_log::record_keystroke(started.elapsed().as_secs_f64() * 1000.0);
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        runtime_log::record_keystroke(elapsed_ms);
+        keytao_core::rt_log!(
+            Level::Verbose,
+            "ui",
+            "key_to_panel",
+            dur_ms = elapsed_ms,
+            candidates = update.ime_state.candidates.len(),
+        );
     }
     if !updated {
         if !window_update_is_current(shared_state, &update, generation) {

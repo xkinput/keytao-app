@@ -84,6 +84,9 @@ pub(crate) struct ClientSession<E> {
     pub(crate) integrity_level: Option<u32>,
     pub(crate) voice_allowed: bool,
     pub(crate) engine: Option<E>,
+    pub(crate) hibernated: bool,
+    pub(crate) saved_policy: Option<InputContextPolicy>,
+    pub(crate) saved_context_ascii_mode: Option<Option<bool>>,
     pub(crate) generation: Option<u64>,
     pub(crate) initial_generation: Option<u64>,
 }
@@ -96,6 +99,9 @@ impl<E> Default for ClientSession<E> {
             integrity_level: None,
             voice_allowed: false,
             engine: None,
+            hibernated: false,
+            saved_policy: None,
+            saved_context_ascii_mode: None,
             generation: None,
             initial_generation: None,
         }
@@ -119,9 +125,39 @@ impl<E> ClientSession<E> {
                 helper_exists,
             ),
             engine: None,
+            hibernated: false,
+            saved_policy: None,
+            saved_context_ascii_mode: None,
             generation: None,
             initial_generation: None,
         }
+    }
+
+    pub(crate) fn has_live_engine(&self) -> bool {
+        self.engine.is_some()
+    }
+
+    /// Release the per-client Rime/Lua session when the connection has been idle
+    /// with no open composition, candidates, predictions, or hints. The session
+    /// transparently wakes on the next request with its saved policy/ASCII state.
+    pub(crate) fn hibernate_if_idle(&mut self) -> bool
+    where
+        E: ServerSessionEngine,
+    {
+        let Some(engine) = self.engine.as_ref() else {
+            return false;
+        };
+        let state = engine.state();
+        if !state.preedit.is_empty()
+            || !state.candidates.is_empty()
+            || state.prediction_loading
+            || state.switch_hint.is_some()
+        {
+            return false;
+        }
+        self.engine = None;
+        self.hibernated = true;
+        true
     }
 
     pub(crate) fn refresh_voice_allowed(&mut self, voice: &VoiceManager)
@@ -200,6 +236,9 @@ pub(crate) fn dispatch_request<E: ServerSessionEngine>(
         Request::CreateSession => match create_engine() {
             Ok((engine, generation, schema_id)) => {
                 session.engine = Some(engine);
+                session.hibernated = false;
+                session.saved_policy = None;
+                session.saved_context_ascii_mode = None;
                 session.refresh_voice_allowed(voice);
                 session.generation = Some(generation);
                 session.initial_generation = Some(generation);
@@ -230,12 +269,46 @@ pub(crate) fn dispatch_request<E: ServerSessionEngine>(
             if matches!(request, Request::GetState) {
                 session.refresh_voice_allowed(voice);
             }
-            let Some(runtime) = lock_for_key(runtime) else {
-                return Response::Err(EngineError::Busy);
+            let runtime_guard = {
+                let Some(guard) = lock_for_key(runtime) else {
+                    return Response::Err(EngineError::Busy);
+                };
+                if let Some(error) = guard.key_error(session.generation) {
+                    return Response::Err(error);
+                }
+                if session.engine.is_none() && session.hibernated {
+                    // Release runtime lock before creating a fresh session so
+                    // create_engine() can acquire it without deadlocking.
+                    drop(guard);
+                    match create_engine() {
+                        Ok((engine, generation, _)) => {
+                            if Some(generation) != session.generation {
+                                return Response::Err(EngineError::NotReady);
+                            }
+                            engine.set_voice_available(session.voice_allowed);
+                            if let Some(policy) = session.saved_policy {
+                                let _ = engine.set_input_policy(policy);
+                            }
+                            if let Some(enabled) = session.saved_context_ascii_mode {
+                                let _ = engine.set_context_ascii_mode(enabled);
+                            }
+                            session.engine = Some(engine);
+                            session.hibernated = false;
+                        }
+                        Err(error) => return Response::Err(error),
+                    }
+                    let Some(guard) = lock_for_key(runtime) else {
+                        return Response::Err(EngineError::Busy);
+                    };
+                    if let Some(error) = guard.key_error(session.generation) {
+                        return Response::Err(error);
+                    }
+                    guard
+                } else {
+                    guard
+                }
             };
-            if let Some(error) = runtime.key_error(session.generation) {
-                return Response::Err(error);
-            }
+            let _runtime = runtime_guard;
             let Some(engine) = &session.engine else {
                 return Response::Err(EngineError::NotReady);
             };
@@ -252,13 +325,19 @@ pub(crate) fn dispatch_request<E: ServerSessionEngine>(
                     Response::CandidateWordAction(engine.candidate_word_action(*index))
                 }
                 Request::SetInputPolicy { policy } => {
+                    session.saved_policy = Some(*policy);
                     Response::State(engine.set_input_policy(*policy))
                 }
                 Request::SetContextAsciiMode { enabled } => {
+                    session.saved_context_ascii_mode = Some(*enabled);
                     Response::State(engine.set_context_ascii_mode(*enabled))
                 }
                 Request::SetEnglishMode { enabled } => {
-                    Response::English(engine.set_english_mode(*enabled))
+                    let result = engine.set_english_mode(*enabled);
+                    if result.is_ok() {
+                        session.saved_context_ascii_mode = None;
+                    }
+                    Response::English(result)
                 }
                 Request::KeyLeftToApplication { keysym, mask } => {
                     engine.key_left_to_application(*keysym, *mask);
@@ -783,5 +862,201 @@ mod tests {
         assert_eq!(disallowed_open_r.state.preedit, baseline_open_r.state.preedit);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_session_hibernates_and_wakes_with_policy_and_generation_checks() {
+        use std::sync::atomic::AtomicBool;
+
+        struct StubEngine {
+            composing: bool,
+            voice_available: AtomicBool,
+            policy: Mutex<Option<InputContextPolicy>>,
+            context_ascii: Mutex<Option<Option<bool>>>,
+        }
+
+        impl StubEngine {
+            fn new(composing: bool) -> Self {
+                Self {
+                    composing,
+                    voice_available: AtomicBool::new(false),
+                    policy: Mutex::new(None),
+                    context_ascii: Mutex::new(None),
+                }
+            }
+        }
+
+        impl ServerSessionEngine for StubEngine {
+            fn set_voice_available(&self, available: bool) {
+                self.voice_available.store(available, Ordering::SeqCst);
+            }
+            fn process_keys(&self, _keys: &[(u32, u32)]) -> Option<KeyProcessResult> {
+                None
+            }
+            fn process_enter(&self) -> Option<KeyProcessResult> {
+                None
+            }
+            fn select_candidate_on_page(&self, _index: usize) -> Option<ImeState> {
+                None
+            }
+            fn change_page(&self, _backward: bool) -> Option<ImeState> {
+                None
+            }
+            fn reset(&self) -> Option<ImeState> {
+                Some(self.state())
+            }
+            fn state(&self) -> ImeState {
+                let mut state = ImeState::empty();
+                if self.composing {
+                    state.preedit = "abc".into();
+                }
+                state.ascii_mode = self.context_ascii.lock().flatten().unwrap_or(false);
+                state
+            }
+            fn candidate_word_action(
+                &self,
+                _index: usize,
+            ) -> Option<keytao_core::lua_action::LuaActionRequest> {
+                None
+            }
+            fn set_input_policy(&self, policy: InputContextPolicy) -> Option<ImeState> {
+                *self.policy.lock() = Some(policy);
+                Some(self.state())
+            }
+            fn set_context_ascii_mode(&self, enabled: Option<bool>) -> Option<ImeState> {
+                *self.context_ascii.lock() = Some(enabled);
+                Some(self.state())
+            }
+            fn set_english_mode(&self, _enabled: bool) -> Result<ImeState, String> {
+                *self.context_ascii.lock() = None;
+                Ok(self.state())
+            }
+            fn key_left_to_application(&self, _keysym: u32, _mask: u32) {}
+            fn mark_prediction_in_use(&self) {}
+            fn forget_habit_suggestion(&self, _text: &str) -> Option<ImeState> {
+                Some(self.state())
+            }
+        }
+
+        let helper_dir = std::env::temp_dir().join(format!(
+            "keytao-win-server-hibernate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&helper_dir).unwrap();
+        let helper_path = helper_dir.join(crate::voice::VOICE_HELPER_EXE);
+        std::fs::write(&helper_path, b"stub").unwrap();
+        let voice = VoiceManager::with_config(
+            Some(keytao_voice::HelperSpec {
+                program: helper_path,
+                args: vec![],
+                mic: true,
+            }),
+            crate::voice::SILENT_CLIENT_TIMEOUT,
+            Arc::new(|| None),
+        );
+        let runtime = Mutex::new(Runtime {
+            engine: Some(Arc::new(StubEngine::new(false))),
+            generation: 5,
+            ready: true,
+            deploying: false,
+            refreshing: false,
+        });
+
+        // 1. Mid-composition session refuses hibernation so user input is never lost.
+        let mut busy = ClientSession {
+            id: 1,
+            voice_allowed: true,
+            engine: Some(StubEngine::new(true)),
+            generation: Some(5),
+            ..ClientSession::default()
+        };
+        assert!(!busy.hibernate_if_idle());
+        assert!(busy.has_live_engine());
+        assert!(!busy.hibernated);
+
+        // 2. Idle session hibernates, drops engine, and transparently wakes preserving
+        // voice_allowed, saved_policy, and saved_context_ascii_mode.
+        let mut idle = ClientSession::new(
+            2,
+            Some(false),
+            Some(crate::voice::SECURITY_MANDATORY_MEDIUM_RID),
+            voice.helper_exists(),
+        );
+        let wake_count = AtomicUsize::new(0);
+        let create = || {
+            wake_count.fetch_add(1, Ordering::SeqCst);
+            Ok((StubEngine::new(false), 5, "keytao".into()))
+        };
+        assert!(matches!(
+            dispatch_request(&Request::CreateSession, &mut idle, &runtime, &voice, create),
+            Response::Handle { .. }
+        ));
+        let policy = InputContextPolicy {
+            composing: false,
+            learning: false,
+            allow_explicit_word_actions: false,
+        };
+        assert!(matches!(
+            dispatch_request(
+                &Request::SetInputPolicy { policy },
+                &mut idle,
+                &runtime,
+                &voice,
+                || unreachable!()
+            ),
+            Response::State(Some(_))
+        ));
+        assert!(matches!(
+            dispatch_request(
+                &Request::SetContextAsciiMode {
+                    enabled: Some(true)
+                },
+                &mut idle,
+                &runtime,
+                &voice,
+                || unreachable!()
+            ),
+            Response::State(Some(_))
+        ));
+
+        assert!(idle.hibernate_if_idle());
+        assert!(!idle.has_live_engine());
+        assert!(idle.hibernated);
+
+        let Response::State(Some(state)) = dispatch_request(
+            &Request::Reset,
+            &mut idle,
+            &runtime,
+            &voice,
+            create,
+        ) else {
+            panic!("expected wake response");
+        };
+        assert_eq!(wake_count.load(Ordering::SeqCst), 2);
+        assert!(idle.has_live_engine());
+        assert!(!idle.hibernated);
+        assert!(state.ascii_mode, "saved context ascii mode must be restored on wake");
+        let woke = idle.engine.as_ref().unwrap();
+        assert!(woke.voice_available.load(Ordering::SeqCst));
+        assert_eq!(*woke.policy.lock(), Some(policy));
+        assert_eq!(*woke.context_ascii.lock(), Some(Some(true)));
+
+        // 3. Stale generation does NOT wake a hibernated session.
+        assert!(idle.hibernate_if_idle());
+        runtime.lock().generation = 6;
+        let stale = dispatch_request(
+            &Request::GetState,
+            &mut idle,
+            &runtime,
+            &voice,
+            || panic!("stale generation must not wake hibernated session"),
+        );
+        assert!(matches!(stale, Response::Err(EngineError::NotReady)));
+        assert!(!idle.has_live_engine());
+        let _ = std::fs::remove_dir_all(&helper_dir);
     }
 }

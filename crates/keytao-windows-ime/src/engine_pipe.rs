@@ -864,6 +864,7 @@ fn start_reaper(shared: std::sync::Weak<Shared>) -> Result<Sender<ReaperMessage>
     let (sender, receiver) = mpsc::channel();
     std::thread::Builder::new()
         .name("keytao-pipe-io-reaper".into())
+        .stack_size(128 * 1024)
         .spawn(move || reap_pending(receiver, shared))
         .map_err(|error| format!("start pipe I/O reaper: {error}"))?;
     Ok(sender)

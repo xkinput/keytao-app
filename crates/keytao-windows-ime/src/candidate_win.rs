@@ -96,6 +96,8 @@ const LAYOUT_REPOSITION_TIMER_ID: usize = 3;
 const CARD_ENTRANCE_TIMER_ID: usize = 7;
 const CHORD_REPEAT_TIMER_ID: usize = 9;
 const PROBE_RETRY_TIMER_ID: usize = 10;
+const IDLE_TRIM_TIMER_ID: usize = 11;
+const IDLE_TRIM_DELAY_MS: u32 = 5_000;
 const CARD_ENTRANCE_TICK_MS: u32 = 16;
 const PENDING_IME_UI_MESSAGE: u32 = WM_APP + 0x4B;
 const CLEAR_HOST_BACKDROP_MESSAGE: u32 = WM_APP + 0x4C;
@@ -658,6 +660,20 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             }
             return LRESULT(0);
         }
+        WM_TIMER if wparam.0 == IDLE_TRIM_TIMER_ID => {
+            let _ = KillTimer(hwnd, IDLE_TRIM_TIMER_ID);
+            if let Some(state) = click_target(hwnd).and_then(|t| t.state.upgrade()) {
+                let _ = crate::state::with_detached_windows(
+                    &state,
+                    false,
+                    |candidate_win, mode_hint_win| {
+                        candidate_win.trim_idle_caches();
+                        mode_hint_win.trim_idle_caches();
+                    },
+                );
+            }
+            return LRESULT(0);
+        }
         // Let clicks pass through transparent areas (gap, shadow halo, card header,
         // loading-only pill, and empty space beside the narrower box) while keeping
         // clickable candidate options and page buttons responsive.
@@ -740,6 +756,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             let _ = KillTimer(hwnd, VOICE_MENU_START_TIMER_ID);
             let _ = KillTimer(hwnd, CHORD_REPEAT_TIMER_ID);
             let _ = KillTimer(hwnd, PROBE_RETRY_TIMER_ID);
+            let _ = KillTimer(hwnd, IDLE_TRIM_TIMER_ID);
             let raw = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             if raw != 0 {
                 let target = Box::from_raw(raw as *mut ClickTarget);
@@ -935,6 +952,7 @@ impl LayeredSurface {
         content_h: u32,
         ox: u32,
         oy: u32,
+        partial_dirty: Option<(u32, u32, u32, u32)>,
     ) -> Option<RECT> {
         let row_bytes = (content_w as usize).checked_mul(4)?;
         let needed_src = row_bytes.checked_mul(content_h as usize)?;
@@ -944,11 +962,37 @@ impl LayeredSurface {
         {
             return None;
         }
+        let dst_stride = (self.width as usize) * 4;
+        if let Some((dx, dy, dw, dh)) = partial_dirty.filter(|&(dx, dy, dw, dh)| {
+            self.last_content == Some((ox, oy, content_w, content_h))
+                && dw > 0
+                && dh > 0
+                && dx.saturating_add(dw) <= content_w
+                && dy.saturating_add(dh) <= content_h
+        }) {
+            let copy_bytes = (dw as usize) * 4;
+            let src_x_bytes = (dx as usize) * 4;
+            let dst_x_bytes = (ox as usize + dx as usize) * 4;
+            for row in 0..dh as usize {
+                let src = pixels
+                    .as_ptr()
+                    .add((dy as usize + row) * row_bytes + src_x_bytes);
+                let dst = self
+                    .bits
+                    .add((oy as usize + dy as usize + row) * dst_stride + dst_x_bytes);
+                std::ptr::copy_nonoverlapping(src, dst, copy_bytes);
+            }
+            return Some(RECT {
+                left: (ox + dx) as i32,
+                top: (oy + dy) as i32,
+                right: (ox + dx + dw) as i32,
+                bottom: (oy + dy + dh) as i32,
+            });
+        }
         let dirty = dirty_rect_for_blit(self.last_content, (ox, oy, content_w, content_h));
         if ox == 0 && oy == 0 && content_w == self.width && content_h == self.height {
             std::ptr::copy_nonoverlapping(pixels.as_ptr(), self.bits, needed_src);
         } else {
-            let dst_stride = (self.width as usize) * 4;
             // Clear only the previous content box to transparent BGRA (0,0,0,0)
             // so old frames leave no ghost pixels and transparent margins stay untouched.
             if let Some((old_x, old_y, old_w, old_h)) = self.last_content {
@@ -1391,6 +1435,20 @@ impl CandidateWindow {
 
     pub(crate) fn drop_renderer(&mut self) {
         self.renderer = None;
+    }
+
+    /// Release idle renderer pixmaps, glyph caches, D2D/DWrite color emoji
+    /// factories, and shell input-pane COM proxies after the window stays hidden.
+    pub(crate) fn trim_idle_caches(&mut self) {
+        if self.visible {
+            return;
+        }
+        if let Some(renderer) = &self.renderer {
+            renderer.trim_idle_caches();
+        }
+        self.input_pane = None;
+        self.input_pane_rect = None;
+        self.input_pane_queried_at = None;
     }
 
     unsafe fn create_window(owner_hwnd: HWND, click_through: bool) -> Result<HWND> {
@@ -1852,19 +1910,34 @@ impl CandidateWindow {
             return false;
         }
         let (theme, theme_signature) = current_theme();
+        let theme_ms = started
+            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
         let was_visibly_shown =
             self.is_visible() && unsafe { IsWindowVisible(self.hwnd) }.as_bool();
         let prev_had_card = was_visibly_shown && self.last_had_card;
         let prev_loading_gate = was_visibly_shown.then_some(self.loading_gate);
-        if !self.ensure_window(owner_hwnd, state)
-            || !self.ensure_renderer_with_weight(
-                theme.font.effective_family.as_deref(),
-                theme.font.effective_file.as_deref(),
-                theme.font.effective_index,
-                theme.font.weight,
-            )
-        {
+        let win_t0 = started.map(|_| Instant::now());
+        if !self.ensure_window(owner_hwnd, state) {
             return false;
+        }
+        let window_ms = win_t0
+            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        let rend_t0 = started.map(|_| Instant::now());
+        if !self.ensure_renderer_with_weight(
+            theme.font.effective_family.as_deref(),
+            theme.font.effective_file.as_deref(),
+            theme.font.effective_index,
+            theme.font.weight,
+        ) {
+            return false;
+        }
+        let renderer_ms = rend_t0
+            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        unsafe {
+            let _ = KillTimer(self.hwnd, IDLE_TRIM_TIMER_ID);
         }
         let scale = dpi_scale(
             self.owner_hwnd,
@@ -2037,6 +2110,7 @@ impl CandidateWindow {
         let Some(renderer) = &self.renderer else {
             return false;
         };
+        let render_t0 = started.map(|_| Instant::now());
         let mut rendered = renderer.render_with_pointer_and_motion(
             &model,
             scale,
@@ -2050,6 +2124,9 @@ impl CandidateWindow {
             card_entrance,
             animations_enabled,
         );
+        let render_ms = render_t0
+            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
         let (w, h) = (rendered.width, rendered.height);
         if w == 0 || h == 0 {
             self.stop_card_entrance();
@@ -2099,7 +2176,8 @@ impl CandidateWindow {
         }
 
         let mut active_frame = frame;
-        if !unsafe { self.upload_pixels(&rendered.pixels, w, h, frame) } {
+        let upload_t0 = started.map(|_| Instant::now());
+        if !unsafe { self.upload_pixels(&rendered.pixels, w, h, frame, rendered.dirty_rect) } {
             // Self-heal if DWM invalidated the layered popup surface after a
             // display switch or monitor disconnect.
             self.reset_for_display_change();
@@ -2114,13 +2192,16 @@ impl CandidateWindow {
                 !self.click_through,
             );
             if !self.ensure_window(owner_hwnd, state)
-                || !unsafe { self.upload_pixels(&rendered.pixels, w, h, retry_frame) }
+                || !unsafe { self.upload_pixels(&rendered.pixels, w, h, retry_frame, None) }
             {
                 self.hide();
                 return false;
             }
             active_frame = retry_frame;
         }
+        let upload_ms = upload_t0
+            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
         offset_hit_areas(
             &mut rendered.hit_areas,
             active_frame.content_offset.0 as f32,
@@ -2180,6 +2261,11 @@ impl CandidateWindow {
                     "ui",
                     "candidate_show",
                     dur_ms = started.elapsed().as_secs_f64() * 1000.0,
+                    theme_ms = theme_ms,
+                    window_ms = window_ms,
+                    renderer_ms = renderer_ms,
+                    render_ms = render_ms,
+                    upload_ms = upload_ms,
                     candidates = ime_state.candidates.len(),
                     preedit_len = ime_state.preedit.chars().count(),
                 );
@@ -2233,6 +2319,19 @@ impl CandidateWindow {
                     );
                 }
             }
+            if self.click_through {
+                // Transient mode-hint popups are rare; release their renderer
+                // immediately so hidden hosts never hold a second cache set.
+                self.renderer = None;
+                self.input_pane = None;
+            } else if self.renderer.is_some() {
+                unsafe {
+                    let _ = SetTimer(self.hwnd, IDLE_TRIM_TIMER_ID, IDLE_TRIM_DELAY_MS, None);
+                }
+            }
+        } else if self.click_through {
+            self.renderer = None;
+            self.input_pane = None;
         }
     }
 
@@ -2361,7 +2460,7 @@ impl CandidateWindow {
         );
 
         unsafe {
-            if !self.upload_pixels(&rendered.pixels, w, h, frame) {
+            if !self.upload_pixels(&rendered.pixels, w, h, frame, None) {
                 self.reset_for_display_change();
                 was_visible = false;
                 let retry_frame = plan_surface_frame(
@@ -2378,7 +2477,7 @@ impl CandidateWindow {
                     false,
                 );
                 if !self.ensure_window(owner_hwnd, state)
-                    || !self.upload_pixels(&rendered.pixels, w, h, retry_frame)
+                    || !self.upload_pixels(&rendered.pixels, w, h, retry_frame, None)
                 {
                     self.hide();
                     return;
@@ -2406,7 +2505,7 @@ impl CandidateWindow {
     ) -> Option<SurfaceFrame> {
         let (w, h) = (rendered.width, rendered.height);
         let (active_frame, update_hit_areas) =
-            if unsafe { self.upload_pixels(&rendered.pixels, w, h, frame) } {
+            if unsafe { self.upload_pixels(&rendered.pixels, w, h, frame, rendered.dirty_rect) } {
                 (frame, update_hit_areas_on_direct)
             } else {
                 let state = click_target(self.hwnd).map(|target| target.state.clone())?;
@@ -2431,7 +2530,7 @@ impl CandidateWindow {
                     !self.click_through,
                 );
                 if !self.ensure_window(owner_hwnd, &state)
-                    || !unsafe { self.upload_pixels(&rendered.pixels, w, h, retry_frame) }
+                    || !unsafe { self.upload_pixels(&rendered.pixels, w, h, retry_frame, None) }
                 {
                     self.hide();
                     return None;
@@ -2502,6 +2601,7 @@ impl CandidateWindow {
         content_w: u32,
         content_h: u32,
         frame: SurfaceFrame,
+        partial_dirty: Option<(u32, u32, u32, u32)>,
     ) -> bool {
         if !self.has_live_window() {
             return false;
@@ -2519,12 +2619,18 @@ impl CandidateWindow {
             return false;
         };
 
+        let effective_partial = if needs_surface || self.surface_state.is_none() {
+            None
+        } else {
+            partial_dirty
+        };
         let Some(dirty_rect) = surface.blit_at(
             pixels,
             content_w,
             content_h,
             frame.content_offset.0,
             frame.content_offset.1,
+            effective_partial,
         ) else {
             ReleaseDC(HWND(std::ptr::null_mut()), screen_dc);
             return false;

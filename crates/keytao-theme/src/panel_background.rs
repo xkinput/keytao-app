@@ -15,6 +15,7 @@ pub(super) struct PanelBackground {
     stamp: Option<(PathBuf, u64, SystemTime)>,
     checked: Option<Instant>,
     image: Option<Pixmap>,
+    revision: u64,
 }
 
 /// What a surface has beyond its solid color. Without stops the color stays.
@@ -96,6 +97,19 @@ pub(super) fn mode_hint_material(theme: &ResolvedImeTheme) -> PanelMaterial {
 }
 
 impl PanelBackground {
+    #[allow(dead_code)]
+    pub(super) fn clear(&mut self) {
+        let next_rev = self.revision.wrapping_add(1);
+        *self = Self::default();
+        self.revision = next_rev;
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn image_revision(&mut self, id: Option<&str>) -> u64 {
+        let _ = self.image(id, keytao_theme::default_user_theme_path);
+        self.revision
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
         &mut self,
@@ -160,6 +174,7 @@ impl PanelBackground {
                     .and_then(|(path, len, _)| load_background_image(path, *len));
                 self.stamp = found;
                 self.id = id.to_owned();
+                self.revision = self.revision.wrapping_add(1);
             }
             self.checked = Some(Instant::now());
         }
