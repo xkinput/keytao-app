@@ -127,7 +127,7 @@ pub fn add_keyboard_variant(
     let path = keyboard_path(&host)?;
     let result =
         keyboard_store::add_keyboard_variant(&path, source_id, name, main_variant_name, apply)?;
-    if result.summary.current {
+    if result.compiled_changed {
         notify_mobile(&host, &path)?;
     }
     Ok(result)
@@ -140,7 +140,7 @@ pub fn rename_keyboard_variant(
 ) -> Result<KeyboardVariantEditResult, String> {
     let path = keyboard_path(&host)?;
     let result = keyboard_store::rename_keyboard_variant(&path, id, new_name)?;
-    if result.summary.current {
+    if result.compiled_changed {
         notify_mobile(&host, &path)?;
     }
     Ok(result)
@@ -152,6 +152,8 @@ pub fn delete_keyboard_variant(
 ) -> Result<KeyboardVariantEditResult, String> {
     let path = keyboard_path(&host)?;
     let result = keyboard_store::delete_keyboard_variant(&path, id)?;
-    notify_mobile(&host, &path)?;
+    if result.compiled_changed {
+        notify_mobile(&host, &path)?;
+    }
     Ok(result)
 }
