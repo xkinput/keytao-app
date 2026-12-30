@@ -359,11 +359,21 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         let modifiers = rimeModifiers(from: event.modifierFlags)
         if modifiers & rimeModifierSuper != 0 {
             // Command chords are reserved by the window system; librime never
-            // binds them on macOS. Clear prediction context so Cmd+A/V/X/Z/Enter
-            // cannot leave stale history or late ghost suggestions behind.
+            // binds them on macOS. Discard any held-back habit pair on
+            // Cmd+Backspace / Cmd+ForwardDelete / Cmd+Z (Small 4 / R5), and
+            // clear prediction context on all other Command chords.
             if hasMarkedText && !hasComposition { commitComposition(sender) }
             if !hasComposition {
-                keytao_clear_prediction_context()
+                let isDeleteOrUndo = event.keyCode == kVK_Delete
+                    || event.keyCode == kVK_ForwardDelete
+                    || ((event.keyCode == kVK_ANSI_Z
+                        || event.charactersIgnoringModifiers?.lowercased() == "z")
+                        && modifiers & rimeModifierShift == 0)
+                if isDeleteOrUndo, let session = self.session {
+                    keytao_session_discard_prediction_after_delete(session)
+                } else {
+                    keytao_clear_prediction_context()
+                }
                 if normalCandidateModel?.isPrediction == true {
                     normalCandidateModel = nil
                     hideCandidates()

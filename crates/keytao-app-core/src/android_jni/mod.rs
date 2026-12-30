@@ -1478,6 +1478,20 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeInvalid
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeDiscardPredictionAfterDelete(
+    _env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    session: jlong,
+) {
+    android_jni_guard("nativeDiscardPredictionAfterDelete", (), || {
+        if let Some(session) = android_session(session) {
+            session.discard_prediction_after_delete();
+        }
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeSetInputHabitsDir(
     mut env: JNIEnv<'_>,
     _receiver: JObject<'_>,

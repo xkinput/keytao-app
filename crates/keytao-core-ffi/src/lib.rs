@@ -1269,6 +1269,19 @@ pub extern "C" fn keytao_clear_prediction_context() {
     });
 }
 
+/// Record that the user deleted or undid what was just written in the host
+/// editor (e.g. iPhone Backspace without composition, macOS Cmd+Backspace or
+/// Cmd+Z). Discards any held-back habit pair and clears prediction context
+/// without touching disk.
+#[no_mangle]
+pub extern "C" fn keytao_session_discard_prediction_after_delete(session: *mut c_void) {
+    guard("keytao_session_discard_prediction_after_delete", (), || {
+        if let Some(handle) = session_handle(session) {
+            handle.session.discard_prediction_after_delete();
+        }
+    });
+}
+
 /// Tell the prediction overlay that the user is actively interacting with the
 /// current list (e.g., touched on iOS), preventing an in-flight AI reply from
 /// swapping or reordering the visible items.
@@ -4028,6 +4041,58 @@ light:
         let forgot: serde_json::Value = serde_json::from_str(&forgot_raw).unwrap();
         assert_eq!(forgot["prediction"], false);
         assert!(forgot.get("prediction_source").is_none());
+
+        keytao_destroy_session(session);
+        runtime.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffi_discard_prediction_after_delete_discards_typo_without_disk_io() {
+        const CHILD: &str = "KEYTAO_TEST_FFI_HABITS_DELETE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::ffi_discard_prediction_after_delete_discards_typo_without_disk_io",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = smoke_fixture::scratch_dir("ffi-habits-delete");
+        smoke_fixture::write(&dir).unwrap();
+        let runtime =
+            ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned()).with_ime_host();
+        runtime.init().unwrap();
+        let session_obj = runtime.create_session().unwrap();
+        session_obj.set_instant_habits(true);
+        let session = Box::into_raw(Box::new(SessionHandle::new(
+            session_obj,
+            *read_ignore_poison(&SESSION_EPOCH),
+        )))
+        .cast::<c_void>();
+
+        let commit = |index: u32| {
+            for ch in smoke_fixture::CODE.chars() {
+                let p = keytao_session_process_key_json(session, ch as u32, 0);
+                assert!(!p.is_null());
+                unsafe { keytao_free_string(p) };
+            }
+            let p = keytao_session_select_candidate_json(session, index);
+            assert!(!p.is_null());
+            unsafe { keytao_free_string(p) };
+        };
+
+        // Commit 甲 then typo 乙, then discard via R5 C FFI.
+        commit(0);
+        commit(1);
+        keytao_session_discard_prediction_after_delete(std::ptr::null_mut());
+        keytao_session_discard_prediction_after_delete(session);
+        runtime.flush_input_habits();
+        assert_eq!(runtime.input_habits_count(), 0);
 
         keytao_destroy_session(session);
         runtime.shutdown().unwrap();

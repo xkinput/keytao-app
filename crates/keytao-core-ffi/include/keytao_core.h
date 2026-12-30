@@ -272,6 +272,14 @@ void keytao_sync_input_habits(void);
 void keytao_clear_prediction_context(void);
 
 /**
+ * Record that the user deleted or undid what was just written in the host
+ * editor (e.g. iPhone Backspace without composition, macOS Cmd+Backspace or
+ * Cmd+Z). Discards any held-back habit pair and clears prediction context
+ * without touching disk.
+ */
+void keytao_session_discard_prediction_after_delete(void *session);
+
+/**
  * Tell the prediction overlay that the user is actively interacting with the
  * current list (e.g., touched on iOS), preventing an in-flight AI reply from
  * swapping or reordering the visible items.

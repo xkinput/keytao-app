@@ -189,8 +189,18 @@ impl HttpPredictionProvider {
                     }
                 } else {
                     if status == StatusCode::BAD_REQUEST && sent_habits {
-                        let body = response.bytes().await.unwrap_or_default();
-                        if response_body_mentions_habits(&body[..body.len().min(4096)]) {
+                        let mut response = response;
+                        let mut body = Vec::new();
+                        while body.len() < 4096 {
+                            match response.chunk().await {
+                                Ok(Some(chunk)) => {
+                                    let take = chunk.len().min(4096 - body.len());
+                                    body.extend_from_slice(&chunk[..take]);
+                                }
+                                _ => break,
+                            }
+                        }
+                        if response_body_mentions_habits(&body) {
                             self.habits_unsupported.store(true, Ordering::Release);
                         }
                     }

@@ -437,6 +437,11 @@ object KeytaoNativeBridge {
         )
     }
 
+    fun discardPredictionAfterDelete(session: Long) {
+        if (!loaded || session == 0L) return
+        runCatching { nativeDiscardPredictionAfterDelete(session) }
+    }
+
     fun setAsciiMode(session: Long, enabled: Boolean): KeytaoImeState? {
         if (!loaded || session == 0L) return null
         return KeytaoImeState.fromJson(
@@ -531,6 +536,8 @@ object KeytaoNativeBridge {
     external fun nativeTriggerArmedPrediction(session: Long): Boolean
 
     external fun nativeInvalidatePredictionContext(session: Long)
+
+    external fun nativeDiscardPredictionAfterDelete(session: Long)
 
     external fun nativeSetInputHabitsDir(dir: String?)
 
