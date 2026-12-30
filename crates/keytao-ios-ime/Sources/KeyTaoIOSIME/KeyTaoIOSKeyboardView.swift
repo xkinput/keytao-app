@@ -763,8 +763,32 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
     }
 
+    private struct InlineCandidateMetricsKey: Equatable {
+        let candidateSignature: String
+        let preedit: String
+        let fontFamily: String?
+        let fontFile: String?
+        let fontIndex: Int?
+        let fontWeight: KeyTaoThemeFontWeight
+        let candidateFontScale: CGFloat
+        let candidateBarHeightDp: CGFloat
+        let styleFontScale: CGFloat
+        let labelFontSize: CGFloat?
+        let commentFontSize: CGFloat
+        let labelSuffix: String?
+        let desktopLabelSuffix: String
+        let showComment: Bool
+        let commentPosition: String
+        let paddingX: CGFloat
+        let inlineGap: CGFloat
+        let panelGap: CGFloat
+        let inlineHeight: CGFloat
+        let barItemHeight: CGFloat
+        let twoLinePreeditFontSize: CGFloat
+    }
+
     private struct InlineCandidateMetricsCache {
-        var signature: String = ""
+        var key: InlineCandidateMetricsKey?
         var items: [CandidateDrawItem] = []
         var widths: [CGFloat] = []
         var naturalWidth: CGFloat = 0
@@ -1061,6 +1085,7 @@ final class KeyTaoIOSKeyboardView: UIView {
     var lastInlineCandidateFrameForTesting: CGRect? { inlineCandidateRects.last?.drawingRect }
     var candidateContentWidthForTesting: CGFloat { candidateContentWidth }
     var candidateViewportWidthForTesting: CGFloat { candidateViewportWidth }
+    var inlineCandidateLabelsForTesting: [String] { inlineCandidateMetricsCache.items.map(\.label) }
 
     func scrollInlineCandidatesForTesting(to offset: CGFloat) {
         let collapsed = aiRowModel.onCandidateScrollStarted()
@@ -1438,6 +1463,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         cachedEmojiSearchIndex = nil
         cachedSymbolSearchIndex = nil
         browseTabWidthCacheKey = ""
+        inlineCandidateMetricsCache = InlineCandidateMetricsCache()
         customKeySoundPlayer.update(userRoot: themeRoot, config: config, fullAccess: hapticsAvailable)
         scheduleClipboardSuggestionExpiry()
         if !config.hapticsEnabled {
@@ -1482,6 +1508,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         refreshBackgroundImage()
         expandedCandidateItemsCacheSignature = ""
         expandedCandidateItemsCache = []
+        inlineCandidateMetricsCache = InlineCandidateMetricsCache()
         invalidateLayoutAndDisplay()
     }
 
@@ -9977,8 +10004,31 @@ final class KeyTaoIOSKeyboardView: UIView {
     private func cachedInlineCandidateMetrics(twoLine: KeyTaoCandidateBarTwoLineLayout?) -> InlineCandidateMetricsCache {
         let preedit = displayedBarPreedit
         let style = theme.mobile.candidateBar
-        let sig = "\(candidateSignature(state))|\(preedit)|\(theme.font.effectiveFamily ?? "")|\(theme.font.effectiveFile ?? "")|\(theme.font.weight.rawValue)|\(config.candidateFontScale)|\(config.candidateBarHeightDp)|\(style.fontScale)|\(style.labelFontSize ?? 0)|\(style.commentFontSize ?? 0)|\(panelGap)|\(twoLine?.preeditFontSize ?? 0)"
-        if inlineCandidateMetricsCache.signature == sig {
+        let commentFontSize = style.commentFontSize.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 0
+        let key = InlineCandidateMetricsKey(
+            candidateSignature: candidateSignature(state),
+            preedit: preedit,
+            fontFamily: theme.font.effectiveFamily,
+            fontFile: theme.font.effectiveFile,
+            fontIndex: theme.font.effectiveIndex,
+            fontWeight: theme.font.weight,
+            candidateFontScale: config.candidateFontScale,
+            candidateBarHeightDp: config.candidateBarHeightDp,
+            styleFontScale: style.fontScale,
+            labelFontSize: style.labelFontSize,
+            commentFontSize: commentFontSize,
+            labelSuffix: style.labelSuffix,
+            desktopLabelSuffix: theme.candidate.labelSuffix,
+            showComment: style.showComment,
+            commentPosition: style.commentPosition,
+            paddingX: style.paddingX,
+            inlineGap: style.inlineGap,
+            panelGap: panelGap,
+            inlineHeight: inlineCandidateHeight(stacked: false),
+            barItemHeight: candidateBarItemMetrics().itemHeight,
+            twoLinePreeditFontSize: twoLine?.preeditFontSize ?? 0
+        )
+        if inlineCandidateMetricsCache.key == key {
             return inlineCandidateMetricsCache
         }
         candidateMeasureCountForTesting += 1
@@ -9995,7 +10045,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             preeditWidth = 0
         }
         let cache = InlineCandidateMetricsCache(
-            signature: sig,
+            key: key,
             items: items,
             widths: widths,
             naturalWidth: naturalWidth,
