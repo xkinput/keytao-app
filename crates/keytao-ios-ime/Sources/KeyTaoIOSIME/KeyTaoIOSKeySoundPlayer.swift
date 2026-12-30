@@ -175,58 +175,69 @@ final class KeyTaoIOSKeySoundPlayer {
         }
 
         releaseLocked()
+        loadedSignature = signature
+        systemSlots = nextSystemSlots
 
-        let session = AVAudioSession.sharedInstance()
-        do {
-            try session.setCategory(.ambient, options: [.mixWithOthers])
-        } catch {
-            return
-        }
-
-        var decoded: [KeyTaoKeySoundSlot: AVAudioPCMBuffer] = [:]
-        var cachedByPath: [String: AVAudioPCMBuffer] = [:]
-        var commonFormat: AVAudioFormat?
-
-        for (slot, entry) in resolved {
-            let path = entry.0.path
-            if let existing = cachedByPath[path] {
-                decoded[slot] = existing
-                continue
+        let capturedResolved = resolved
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            let session = AVAudioSession.sharedInstance()
+            do {
+                try session.setCategory(.ambient, options: [.mixWithOthers])
+            } catch {
+                return
             }
-            guard let buffer = Self.decodeBoundedBuffer(url: entry.0, targetFormat: commonFormat) else {
-                continue
+
+            var decoded: [KeyTaoKeySoundSlot: AVAudioPCMBuffer] = [:]
+            var cachedByPath: [String: AVAudioPCMBuffer] = [:]
+            var commonFormat: AVAudioFormat?
+
+            for (slot, entry) in capturedResolved {
+                let path = entry.0.path
+                if let existing = cachedByPath[path] {
+                    decoded[slot] = existing
+                    continue
+                }
+                guard let buffer = Self.decodeBoundedBuffer(url: entry.0, targetFormat: commonFormat) else {
+                    continue
+                }
+                if commonFormat == nil {
+                    commonFormat = buffer.format
+                }
+                cachedByPath[path] = buffer
+                decoded[slot] = buffer
             }
-            if commonFormat == nil {
-                commonFormat = buffer.format
+
+            guard !decoded.isEmpty, let format = commonFormat else {
+                return
             }
-            cachedByPath[path] = buffer
-            decoded[slot] = buffer
-        }
 
-        guard !decoded.isEmpty, let format = commonFormat else {
-            return
-        }
+            let newEngine = AVAudioEngine()
+            var newPlayers: [AVAudioPlayerNode] = []
+            for _ in 0..<Self.voicePoolSize {
+                let node = AVAudioPlayerNode()
+                newEngine.attach(node)
+                newEngine.connect(node, to: newEngine.mainMixerNode, format: format)
+                newPlayers.append(node)
+            }
+            newEngine.prepare()
 
-        let newEngine = AVAudioEngine()
-        var newPlayers: [AVAudioPlayerNode] = []
-        for _ in 0..<Self.voicePoolSize {
-            let node = AVAudioPlayerNode()
-            newEngine.attach(node)
-            newEngine.connect(node, to: newEngine.mainMixerNode, format: format)
-            newPlayers.append(node)
-        }
-        newEngine.prepare()
-
-        self.engine = newEngine
-        self.players = newPlayers
-        self.buffers = decoded
-        self.systemSlots = nextSystemSlots
-        self.loadedSignature = signature
-        self.nextVoiceIndex = 0
-        self.needsEngineRestart = false
-        installObserversLocked(for: newEngine)
-        if keyboardVisible {
-            scheduleWarmUpAsync()
+            self.lock.lock()
+            guard self.loadedSignature == signature else {
+                self.lock.unlock()
+                return
+            }
+            self.engine = newEngine
+            self.players = newPlayers
+            self.buffers = decoded
+            self.nextVoiceIndex = 0
+            self.needsEngineRestart = false
+            self.installObserversLocked(for: newEngine)
+            let shouldWarm = self.keyboardVisible
+            self.lock.unlock()
+            if shouldWarm {
+                self.scheduleWarmUpAsync()
+            }
         }
         #endif
     }

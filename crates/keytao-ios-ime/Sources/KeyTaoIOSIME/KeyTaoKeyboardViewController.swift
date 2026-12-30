@@ -123,8 +123,31 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private var keyboardCloudInset: NSLayoutConstraint?
     private var predictionAccess = false
     private var wordCardModel = KeyTaoWordCardModel()
-    private let wordCardView = KeyTaoIOSWordCardView()
+    private var wordCardViewStorage: KeyTaoIOSWordCardView?
     private var wordCardHeightConstraint: NSLayoutConstraint?
+
+    private func ensureWordCardView() -> KeyTaoIOSWordCardView {
+        if let existing = wordCardViewStorage { return existing }
+        let card = KeyTaoIOSWordCardView()
+        card.translatesAutoresizingMaskIntoConstraints = false
+        card.onSelectField = { [weak self] field in self?.selectWordCardField(field) }
+        card.onPaste = { [weak self] in self?.pasteIntoWordCard() }
+        card.onSubmit = { [weak self] in self?.submitWordCardFromButton() }
+        card.onClose = { [weak self] in self?.closeWordCard() }
+        if let container = keyboardContainer {
+            container.addSubview(card)
+            let height = card.heightAnchor.constraint(equalToConstant: 0)
+            self.wordCardHeightConstraint = height
+            NSLayoutConstraint.activate([
+                card.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                card.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                card.topAnchor.constraint(equalTo: container.topAnchor),
+                height,
+            ])
+        }
+        wordCardViewStorage = card
+        return card
+    }
     private var wordCardPackageKey: String?
     private var wordCardSubmitting = false
     private var wordCardSubmitGeneration: UInt64 = 0
@@ -139,7 +162,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         alternativeMode: .oneHanded,
         side: .right
     )
-    private var currentTheme: KeyTaoImeTheme = .fallback
+    private var _currentTheme: KeyTaoImeTheme?
+    private var currentTheme: KeyTaoImeTheme {
+        get { _currentTheme ?? .fallback }
+        set { _currentTheme = newValue }
+    }
     private var aiPanel: KeyTaoIOSAiPanel?
     private var departingAiPanel: KeyTaoIOSAiPanel?
     private var aiPanelAnchorInContainer: CGPoint?
@@ -182,13 +209,25 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         let text: String
     }
     private var editUndoStack: [EditUndoEntry] = [] {
-        didSet { keyboardView?.setNeedsDisplay() }
+        didSet {
+            if oldValue.isEmpty != editUndoStack.isEmpty {
+                keyboardView?.invalidateEditAvailabilityIfNeeded()
+            }
+        }
     }
     private var editRedoStack: [EditUndoEntry] = [] {
-        didSet { keyboardView?.setNeedsDisplay() }
+        didSet {
+            if oldValue.isEmpty != editRedoStack.isEmpty {
+                keyboardView?.invalidateEditAvailabilityIfNeeded()
+            }
+        }
     }
     private var backspaceRestoreStack: [String] = [] {
-        didSet { keyboardView?.setNeedsDisplay() }
+        didSet {
+            if oldValue.isEmpty != backspaceRestoreStack.isEmpty {
+                keyboardView?.invalidateEditAvailabilityIfNeeded()
+            }
+        }
     }
     private var backspaceGestureRestoreStart = 0
     private var backspaceGestureComposing = false
@@ -342,8 +381,6 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         self.view.addSubview(sideButton)
         self.view.addSubview(switchButton)
         container.addSubview(view)
-        wordCardView.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(wordCardView)
         view.attachFeedbackOverlay(to: container)
         container.hitTestOverride = { [weak view, weak container] point in
             guard let view, let container else { return nil }
@@ -351,23 +388,13 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return view.openAlternatePanelContains(local) ? view : nil
         }
         let keyboardCloudInset = view.topAnchor.constraint(equalTo: container.topAnchor)
-        let wordCardHeight = wordCardView.heightAnchor.constraint(equalToConstant: 0)
         self.keyboardCloudInset = keyboardCloudInset
-        self.wordCardHeightConstraint = wordCardHeight
         NSLayoutConstraint.activate([
             view.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             view.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             keyboardCloudInset,
             view.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            wordCardView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            wordCardView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            wordCardView.topAnchor.constraint(equalTo: container.topAnchor),
-            wordCardHeight,
         ])
-        wordCardView.onSelectField = { [weak self] field in self?.selectWordCardField(field) }
-        wordCardView.onPaste = { [weak self] in self?.pasteIntoWordCard() }
-        wordCardView.onSubmit = { [weak self] in self?.submitWordCardFromButton() }
-        wordCardView.onClose = { [weak self] in self?.closeWordCard() }
         view.onSelectCloudCandidate = { [weak self] candidate in self?.selectCloudCandidate(candidate) }
         view.onDismissCloudPrediction = { [weak self] in self?.dismissCloudPrediction() }
         currentTheme = theme
@@ -419,7 +446,14 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         keyboardView?.update(hapticsAvailable: hasFullAccess)
         keyboardView?.updateInputModeSwitchKey(visible: needsInputModeSwitchKey)
         let config = engine.loadConfig()
-        applyKeyboardPresentation(config: config)
+        let isLandscape = currentInterfaceIsLandscape()
+        if config != baseKeyboardConfig
+            || lastPresentationLandscape != isLandscape
+            || lastPresentationWideTablet != isWideTabletKeyboard {
+            applyKeyboardPresentation(config: config)
+        } else {
+            syncClipboardPolling()
+        }
         keyboardView?.warmUpKeySoundPlayer()
         updateThemeForCurrentAppearance(systemColorScheme: systemColorScheme)
         applyHostTraits()
@@ -439,6 +473,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         super.viewWillDisappear(animated)
         performVoiceLeave(event: .viewWillDisappear, flushLog: false)
         keyboardVisible = false
+        engineControlWatcher?.cancel()
+        engineControlWatcher = nil
         voiceDidAppear = false
         keyboardView?.setVoiceAnimationVisible(false)
         stopVoicePolling()
@@ -461,6 +497,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         // Equivalent of macOS deactivateServer / Android onFinishInput: the
         // input context is over, so nothing may survive into the next one.
         resetInputContextCaches(resetNavigation: true)
+        keyboardView?.releaseTransientCachesOnDisappear()
         keyboardView?.releaseKeywordCaches()
     }
 
@@ -476,8 +513,13 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             }
         }
         syncClipboardPolling()
-        checkClipboardChangeCount(automatic: true)
-        refreshClipboardSuggestionBar()
+        // Defer pasteboard inspection past the opening frame so a newly copied image or
+        // large history file never blocks first paint on the main thread.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.keyboardVisible else { return }
+            self.checkClipboardChangeCount(automatic: true)
+            self.refreshClipboardSuggestionBar()
+        }
         activateVoiceOnDidAppear()
         KeyTaoLog.event("lifecycle", "view_did_appear", duration: (KeyTaoLog.now() - started) * 1000)
     }
@@ -539,12 +581,20 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         autoreleasepool {
             resetClipboardState()
             for index in clipboardMedia.indices { clipboardMedia[index].thumb = nil }
+            baseKeyboardConfig?.releaseDecodedLazyLayers()
             engine.releaseCaches()
             currentThemeCacheKey = nil
-            keyboardView?.releaseCaches()
+            KeyTaoIOSTextMetrics.clearCaches()
+            if !wordCardModel.isOpen, let card = wordCardViewStorage {
+                card.removeFromSuperview()
+                wordCardHeightConstraint = nil
+                wordCardViewStorage = nil
+            }
+            keyboardView?.releaseCaches(redraw: keyboardVisible)
         }
         memoryReclamation.memoryWarningPending = true
         releaseMemoryIfNeeded()
+        malloc_zone_pressure_relief(nil, 0)
     }
 
     private func releaseMemoryIfNeeded() {
@@ -563,9 +613,10 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             let completions = clipboardMediaCompletions
             clipboardMediaCompletions.removeAll()
             for index in clipboardMedia.indices { clipboardMedia[index].thumb = nil }
-            keyboardView?.releaseCaches()
+            keyboardView?.releaseCaches(redraw: false)
             completions.forEach { $0([]) }
             currentThemeCacheKey = nil
+            KeyTaoIOSTextMetrics.clearCaches()
         }
         inputAvailable = false
         runtimeReleased = true
@@ -1098,7 +1149,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     var wordCardWordForTesting: String { wordCardModel.word }
     var wordCardCodeForTesting: String { wordCardModel.code }
     var wordCardActiveFieldForTesting: KeyTaoWordCardField { wordCardModel.activeField }
-    var wordCardUpdateCountForTesting: Int { wordCardView.updateCountForTesting }
+    var wordCardUpdateCountForTesting: Int { wordCardViewStorage?.updateCountForTesting ?? 0 }
 
     func selectWordCardFieldForTesting(_ field: KeyTaoWordCardField) {
         selectWordCardField(field)
@@ -3007,7 +3058,6 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func checkClipboardChangeCount(automatic: Bool = false) {
         keyboardView?.update(clipboardFullAccess: hasFullAccess)
-        loadClipboardHistoryIfNeeded()
         loadClipboardChangeMonitorIfNeeded()
         guard clipboardAccessPolicy.canShowHistory else {
             keyboardView?.clearClipboardSuggestion(consume: false)
@@ -3030,6 +3080,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         ) else {
             return
         }
+        loadClipboardHistoryIfNeeded()
         saveClipboardChangeMonitor()
         capturePasteboardItems(expectedChangeCount: changeCount, automatic: automatic, completion: nil)
     }
@@ -3038,6 +3089,21 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         guard keyboardVisible, clipboardCaptureAllowed else {
             keyboardView?.clearClipboardSuggestion(consume: false)
             return
+        }
+        if !clipboardHistoryLoaded {
+            // Skip reading history.json on cold open when the file has not been modified within
+            // the suggestion timeout window (no item inside can be an unexpired suggestion).
+            guard let file = clipboardHistoryFile,
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
+                  let mtime = attrs[.modificationDate] as? Date else {
+                keyboardView?.clearClipboardSuggestion(consume: false)
+                return
+            }
+            let window = TimeInterval(max(5, min(120, clipboardConfig.clipboardSuggestionTimeoutSec))) + 5
+            if now - mtime.timeIntervalSince1970 > window {
+                keyboardView?.clearClipboardSuggestion(consume: false)
+                return
+            }
         }
         loadClipboardHistoryIfNeeded()
         loadClipboardSuggestionTrackerIfNeeded()
@@ -3773,16 +3839,21 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         guard let keyboardView, let keyboardCloudInset else { return }
         let wordCardVisible = wordCardModel.isOpen
         let wordCardHeight = wordCardModel.cardHeight
-        wordCardView.isHidden = !wordCardVisible
-        wordCardView.isUserInteractionEnabled = wordCardVisible
-        wordCardHeightConstraint?.constant = wordCardHeight
         if wordCardVisible {
-            wordCardView.update(
+            let card = ensureWordCardView()
+            card.isHidden = false
+            card.isUserInteractionEnabled = true
+            wordCardHeightConstraint?.constant = wordCardHeight
+            card.update(
                 model: wordCardModel,
                 theme: currentTheme,
                 fontScale: keyboardView.currentConfig().candidateFontScale,
                 traitCollection: traitCollection
             )
+        } else if let card = wordCardViewStorage {
+            card.isHidden = true
+            card.isUserInteractionEnabled = false
+            wordCardHeightConstraint?.constant = 0
         }
         let canShowCloud = isCloudPredictionAllowedNow() && !keyboardView.hasVisibleClipboardSuggestions
         let candidates = canShowCloud ? currentState.cloudCandidates : []
@@ -4882,10 +4953,16 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         CATransaction.commit()
     }
 
+    /// Test-only hook for Mac Catalyst harnesses whose screen is landscape.
+    var forcePortraitForTesting = false
+
     /// Keyboard extensions have no scene of their own, and on iPad the host
     /// window can be a narrow column while the device is landscape, so the
     /// keyboard's own bounds and size classes decide the layout.
     private func currentInterfaceIsLandscape() -> Bool {
+        if forcePortraitForTesting {
+            return false
+        }
         // The keyboard view is always wider than tall, so only the screen tells orientation.
         let bounds = view.window?.windowScene?.screen.bounds ?? UIScreen.main.bounds
         if bounds.width > 0, bounds.height > 0 {
