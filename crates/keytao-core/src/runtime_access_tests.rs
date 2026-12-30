@@ -587,9 +587,19 @@ fn composing_prediction_publishes_while_engine_is_held_and_checks_live_state() {
     session
         .with_engine(|_| {
             current.send(cloud()).unwrap();
-            arrivals
-                .recv_timeout(Duration::from_secs(1))
-                .expect("composing reply must publish while the foreground holds the engine");
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while lock_ignore_poison(&session.pending)
+                .prediction
+                .composing
+                .is_none()
+            {
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .expect("composing reply must publish while the foreground holds the engine");
+                arrivals
+                    .recv_timeout(remaining)
+                    .expect("composing reply must publish while the foreground holds the engine");
+            }
         })
         .unwrap();
     assert_eq!(

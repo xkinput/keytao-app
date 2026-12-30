@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
-    io::{ErrorKind, Read, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write},
     path::Path,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -36,6 +36,10 @@ const CLEAR_LOCK_POLL: Duration = Duration::from_millis(10);
 const COMPACT_MIN_OPS: usize = 512;
 const FORMAT_MAJOR_VERSION: u32 = 1;
 const CLOCK_SKEW_GRACE_SECS: u64 = 3_600;
+const MIN_VALID_UNIX_SECS: u64 = 1_577_836_800; // 2020-01-01T00:00:00Z
+const MAX_READ_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_LINE_BYTES: usize = 4 * 1024;
+const READ_BUF_BYTES: usize = 16 * 1024;
 
 #[cfg(target_os = "ios")]
 pub const DEFAULT_MAX_PAIRS: usize = 4_000;
@@ -189,6 +193,7 @@ fn is_digit_separator(ch: char) -> bool {
         || matches!(
             ch,
             '-' | '－' | '–' | '—' | '_' | '.' | '/' | ',' | '，' | '·' | '・'
+                | '(' | ')' | '（' | '）'
         )
 }
 
@@ -252,11 +257,9 @@ fn is_valid_domain_host(host: &str) -> bool {
     if host.is_empty() || host.starts_with('.') || host.ends_with('.') || !host.contains('.') {
         return false;
     }
-    let mut labels = host.split('.');
     let mut count = 0usize;
-    let mut has_alpha_prefix = false;
     let mut last_label = "";
-    for label in &mut labels {
+    for label in host.split('.') {
         if label.is_empty()
             || label.starts_with('-')
             || label.ends_with('-')
@@ -264,15 +267,10 @@ fn is_valid_domain_host(host: &str) -> bool {
         {
             return false;
         }
-        if count > 0 {
-            if last_label.bytes().any(|b| b.is_ascii_alphabetic()) {
-                has_alpha_prefix = true;
-            }
-        }
         last_label = label;
         count += 1;
     }
-    count >= 2 && has_alpha_prefix && is_valid_tld(last_label)
+    count >= 2 && is_valid_tld(last_label)
 }
 
 fn looks_like_email(text: &str) -> bool {
@@ -528,24 +526,56 @@ impl HabitChain {
         if text.is_empty() {
             return (None, false);
         }
-        // Pure punctuation / whitespace (comma, period, 、, etc.): not learned,
-        // confirms previous pair, breaks chain.
-        if is_pure_punctuation_or_space(text) {
+        if is_pure_punctuation_or_space(text)
+            || text.chars().any(is_invisible_or_control)
+            || is_sensitive_token(text)
+            || has_four_digits_over_parts(&[&self.recent_text, text])
+        {
             return (self.finalize_and_break(), false);
         }
-        // Control chars / newlines break the chain and confirm any prior pair.
-        if text.chars().any(is_invisible_or_control) {
-            return (self.finalize_and_break(), false);
-        }
-        // Sensitive tokens or 4+ digits formed across the join with recent commits:
-        // never store, never retain in chain, confirm any prior valid pair and break.
-        if is_sensitive_token(text) || has_four_digits_over_parts(&[&self.recent_text, text]) {
-            return (self.finalize_and_break(), false);
-        }
-
         let finalized = self.pending_learn.take();
-        let ends_break = ends_with_chain_break(text);
+        let suggestable = self.push_commit(text, now_secs);
+        (finalized, suggestable)
+    }
 
+    /// Handle an accepted inline correction that replaced the tail of the
+    /// previous commit: drop the typo's held-back pair and replace `last_commit`
+    /// with the corrected text.
+    pub fn on_inline_correction(
+        &mut self,
+        delete_chars: usize,
+        commit_text: &str,
+        now_secs: u64,
+    ) -> bool {
+        self.pending_learn = None;
+        let keep = self.recent_text.chars().count().saturating_sub(delete_chars);
+        if let Some((idx, _)) = self.recent_text.char_indices().nth(keep) {
+            self.recent_text.truncate(idx);
+        } else if keep == 0 {
+            self.recent_text.clear();
+        }
+        if let Some(last) = &self.last_commit {
+            if delete_chars >= last.chars().count() {
+                self.last_commit = self.prev_commit.take();
+            } else {
+                let remain = last.chars().count() - delete_chars;
+                self.last_commit = Some(last.chars().take(remain).collect());
+            }
+        }
+        if commit_text.is_empty()
+            || is_pure_punctuation_or_space(commit_text)
+            || commit_text.chars().any(is_invisible_or_control)
+            || is_sensitive_token(commit_text)
+            || has_four_digits_over_parts(&[&self.recent_text, commit_text])
+        {
+            self.discard_and_break();
+            return false;
+        }
+        self.push_commit(commit_text, now_secs)
+    }
+
+    fn push_commit(&mut self, text: &str, now_secs: u64) -> bool {
+        let ends_break = ends_with_chain_break(text);
         if is_valid_value(text) {
             if let Some(prev1) = self.last_commit.clone() {
                 if is_valid_key(&prev1) && !has_four_digits_over_parts(&[&prev1, text]) {
@@ -563,83 +593,15 @@ impl HabitChain {
                 }
             }
         }
-
         if ends_break {
-            // Confirm this pair immediately if the commit ended a sentence?
-            // Wait: if user typed A then "好的。" and immediately deletes "好的。",
-            // keeping it in pending_learn would let delete cancel it; breaking the
-            // chain prevents suggesting after "。" or pairing the next sentence.
             self.prev_commit = None;
             self.last_commit = None;
             self.recent_text.clear();
-            return (finalized, false);
+            return false;
         }
-
         self.prev_commit = self.last_commit.take();
         self.last_commit = Some(text.to_owned());
         self.append_recent_text(text);
-        (finalized, true)
-    }
-
-    /// Handle an accepted inline correction that replaced the tail of the
-    /// previous commit: drop the typo's held-back pair and replace `last_commit`
-    /// with the corrected text.
-    pub fn on_inline_correction(&mut self, delete_chars: usize, commit_text: &str, now_secs: u64) -> bool {
-        // Discard any unconfirmed pair involving the typo.
-        self.pending_learn = None;
-        // Trim `delete_chars` from recent_text.
-        let keep = self.recent_text.chars().count().saturating_sub(delete_chars);
-        if let Some((idx, _)) = self.recent_text.char_indices().nth(keep) {
-            self.recent_text.truncate(idx);
-        } else if keep == 0 {
-            self.recent_text.clear();
-        }
-        // Reset last_commit if the deletion reached into or past it.
-        if let Some(last) = &self.last_commit {
-            if delete_chars >= last.chars().count() {
-                self.last_commit = self.prev_commit.take();
-            } else {
-                let remain = last.chars().count() - delete_chars;
-                let prefix: String = last.chars().take(remain).collect();
-                self.last_commit = Some(prefix);
-            }
-        }
-        if commit_text.is_empty()
-            || is_pure_punctuation_or_space(commit_text)
-            || commit_text.chars().any(is_invisible_or_control)
-            || is_sensitive_token(commit_text)
-            || has_four_digits_over_parts(&[&self.recent_text, commit_text])
-        {
-            self.discard_and_break();
-            return false;
-        }
-        let ends_break = ends_with_chain_break(commit_text);
-        if is_valid_value(commit_text) {
-            if let Some(prev1) = self.last_commit.clone() {
-                if is_valid_key(&prev1) && !has_four_digits_over_parts(&[&prev1, commit_text]) {
-                    let prev2 = self.prev_commit.clone().filter(|p2| {
-                        is_valid_bigram(p2, &prev1)
-                            && !has_four_digits_over_parts(&[p2, &prev1, commit_text])
-                    });
-                    self.pending_learn = Some(PendingHabitLearn {
-                        prev2,
-                        prev1,
-                        next: commit_text.to_owned(),
-                        learned_at: now_secs,
-                        clear_seq: 0,
-                    });
-                }
-            }
-        }
-        if ends_break {
-            self.prev_commit = None;
-            self.last_commit = None;
-            self.recent_text.clear();
-            return false;
-        }
-        self.prev_commit = self.last_commit.take();
-        self.last_commit = Some(commit_text.to_owned());
-        self.append_recent_text(commit_text);
         true
     }
 
@@ -857,27 +819,27 @@ impl HabitStore {
     }
 
     /// Inspect disk and parse any changed file **outside** the in-memory mutex.
-    /// Non-blocking on lock; never follows symlinks.
+    /// Non-blocking on lock; only reads owned regular files (at most last 4 MB).
     pub(crate) fn read_disk_sync(root: &Path, cursor: SyncCursor, now_secs: u64) -> DiskSync {
         let path = root.join(HABITS_FILE);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_symlink() => return DiskSync::NoChange,
-            Ok(meta) if meta.is_file() => {}
-            _ => {
+        match check_path_before_open(&path, false) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {
                 return if cursor.file_seen {
                     DiskSync::DeletedExternally
                 } else {
                     DiskSync::NoChange
                 };
             }
+            Err(_) => return DiskSync::NoChange,
         }
         let Ok(lock) = open_lock_file(root) else {
             // Read-only root: still allow initial read once if file exists.
             if !cursor.loaded {
-                if let Ok(bytes) = read_regular_nofollow(&path) {
+                if let Ok(file) = open_regular_read_nofollow(&path) {
                     let mut parsed = HabitStore::with_limit(cursor.max_pairs);
                     parsed.file_seen = true;
-                    parsed.load_bytes(&bytes, now_secs);
+                    parsed.load_from_file(file, now_secs);
                     return DiskSync::Reload {
                         parsed: Box::new(parsed),
                     };
@@ -897,7 +859,7 @@ impl HabitStore {
     pub(crate) fn apply_disk_sync(
         &mut self,
         sync: DiskSync,
-        now_secs: u64,
+        _now_secs: u64,
     ) -> (Option<Box<HabitStore>>, bool) {
         match sync {
             DiskSync::NoChange => {
@@ -918,32 +880,11 @@ impl HabitStore {
                 let old = std::mem::replace(self, *parsed);
                 (Some(Box::new(old)), true)
             }
-            DiskSync::Reload { mut parsed } => {
-                parsed.scoring = self.scoring;
-                parsed.loaded = true;
-                let pending = std::mem::take(&mut self.pending_ops);
-                let had_full_rewrite = self.needs_full_rewrite;
-                if had_full_rewrite && !parsed.read_only_disk {
-                    let snapshot = self.snapshot_ops();
-                    for op in snapshot {
-                        parsed.apply_op(&op, false, now_secs);
-                    }
-                    parsed.needs_full_rewrite = true;
-                } else {
-                    for op in pending {
-                        parsed.apply_op(&op, !parsed.read_only_disk, now_secs);
-                    }
-                }
-                if parsed.total_pairs > parsed.max_pairs {
-                    parsed.evict_to_limit();
-                }
-                let old = std::mem::replace(self, *parsed);
-                (Some(Box::new(old)), false)
-            }
+            DiskSync::Reload { parsed } => self.merge_reloaded(parsed),
             DiskSync::Append { ops, new_offset } => {
                 self.file_seen = true;
                 for op in ops {
-                    self.apply_op(&op, false, now_secs);
+                    self.apply_op(&op, false);
                     self.journal_ops += 1;
                 }
                 self.read_offset = new_offset;
@@ -954,6 +895,27 @@ impl HabitStore {
                 (None, false)
             }
         }
+    }
+
+    fn merge_reloaded(&mut self, mut parsed: Box<HabitStore>) -> (Option<Box<HabitStore>>, bool) {
+        if self.needs_full_rewrite && !parsed.read_only_disk {
+            // R6: In-memory state is authoritative; adopt only disk cursor.
+            self.clear_epoch = parsed.clear_epoch;
+            self.rewrite_seq = parsed.rewrite_seq;
+            self.read_offset = parsed.read_offset;
+            self.file_seen = parsed.file_seen;
+            self.loaded = true;
+            return (Some(parsed), false);
+        }
+        parsed.scoring = self.scoring;
+        parsed.loaded = true;
+        for op in std::mem::take(&mut self.pending_ops) {
+            parsed.apply_op(&op, !parsed.read_only_disk);
+        }
+        if parsed.total_pairs > parsed.max_pairs {
+            parsed.evict_to_limit();
+        }
+        (Some(Box::new(std::mem::replace(self, *parsed))), false)
     }
 
     fn snapshot_ops(&self) -> Vec<JournalOp> {
@@ -1012,7 +974,7 @@ impl HabitStore {
             return FlushOutcome::ReadOnly;
         }
         let path = root.join(HABITS_FILE);
-        if is_symlink_path(&path) {
+        if check_path_before_open(&path, true).is_err() {
             return FlushOutcome::Retry(batch.ops, batch.needs_full_rewrite);
         }
         let Ok(lock) = open_lock_file(root) else {
@@ -1032,7 +994,7 @@ impl HabitStore {
                 return FlushOutcome::DeletedExternally;
             }
             DiskSync::Reload { ref parsed } if parsed.read_only_disk => {
-                // Newer major version on disk: read as far as possible, never overwrite!
+                // Newer or unreadable header on disk: never overwrite!
                 let DiskSync::Reload { parsed } = sync else {
                     unreachable!()
                 };
@@ -1060,15 +1022,38 @@ impl HabitStore {
             DiskSync::Cleared { .. } | DiskSync::DeletedExternally => unreachable!(),
         };
 
-        if batch.should_compact || batch.needs_full_rewrite {
-            // Build compacted snapshot from disk + batch ops (preserving `max_pairs`).
+        if batch.needs_full_rewrite {
+            // R6: State in memory (`batch.ops`) is authoritative; add only peer
+            // lines appended after our cursor so forgotten entries stay gone
+            // and no counts are ever doubled.
+            let mut merged = HabitStore::with_limit(batch.cursor.max_pairs);
+            for op in &batch.ops {
+                merged.apply_op(op, false);
+            }
+            if let DiskSync::Append { ops: peer_ops, .. } = sync {
+                for op in &peer_ops {
+                    merged.apply_op(op, false);
+                }
+            }
+            merged.clear_epoch = epoch;
+            merged.rewrite_seq = rewrite;
+            if merged.write_compacted_under_lock(&path, now_secs).is_err() {
+                return FlushOutcome::Retry(batch.ops, true);
+            }
+            return FlushOutcome::Reloaded {
+                parsed: Box::new(merged),
+            };
+        }
+
+        if batch.should_compact {
+            // Incremental compaction: disk state + uncommitted delta ops.
             let mut merged = match sync {
                 DiskSync::Reload { parsed } => *parsed,
                 _ => {
                     let mut store = HabitStore::with_limit(batch.cursor.max_pairs);
-                    if let Ok(bytes) = read_regular_nofollow(&path) {
+                    if let Ok(file) = open_regular_read_nofollow(&path) {
                         store.file_seen = true;
-                        store.load_bytes(&bytes, now_secs);
+                        store.load_from_file(file, now_secs);
                     }
                     store
                 }
@@ -1079,12 +1064,12 @@ impl HabitStore {
                 };
             }
             for op in &batch.ops {
-                merged.apply_op(op, false, now_secs);
+                merged.apply_op(op, false);
             }
             merged.clear_epoch = merged.clear_epoch.max(epoch);
             merged.rewrite_seq = merged.rewrite_seq.max(rewrite);
             if merged.write_compacted_under_lock(&path, now_secs).is_err() {
-                return FlushOutcome::Retry(batch.ops, batch.needs_full_rewrite);
+                return FlushOutcome::Retry(batch.ops, false);
             }
             return FlushOutcome::Reloaded {
                 parsed: Box::new(merged),
@@ -1094,12 +1079,12 @@ impl HabitStore {
         // Append-only fast path.
         if let Some(parent) = path.parent() {
             if fs::create_dir_all(parent).is_err() {
-                return FlushOutcome::Retry(batch.ops, batch.needs_full_rewrite);
+                return FlushOutcome::Retry(batch.ops, false);
             }
         }
         let (needs_header, needs_leading_newline) = match inspect_append_boundary(&path) {
             Ok(flags) => flags,
-            Err(_) => return FlushOutcome::Retry(batch.ops, batch.needs_full_rewrite),
+            Err(_) => return FlushOutcome::Retry(batch.ops, false),
         };
         let mut buf = Vec::with_capacity(batch.ops.len() * 48 + 32);
         if needs_header {
@@ -1111,10 +1096,10 @@ impl HabitStore {
             write_journal_op(&mut buf, op);
         }
         let Ok(mut file) = open_owner_only_append(&path) else {
-            return FlushOutcome::Retry(batch.ops, batch.needs_full_rewrite);
+            return FlushOutcome::Retry(batch.ops, false);
         };
         let Ok(new_len) = append_or_truncate(&mut file, &buf) else {
-            return FlushOutcome::Retry(batch.ops, batch.needs_full_rewrite);
+            return FlushOutcome::Retry(batch.ops, false);
         };
         let appended_ops = batch.ops.len();
         match sync {
@@ -1122,7 +1107,7 @@ impl HabitStore {
                 // Own entries MUST survive peer compaction: replay `batch.ops`
                 // onto the parsed peer snapshot outside the mutex!
                 for op in &batch.ops {
-                    parsed.apply_op(op, false, now_secs);
+                    parsed.apply_op(op, false);
                 }
                 if parsed.total_pairs > parsed.max_pairs {
                     parsed.evict_to_limit();
@@ -1197,35 +1182,14 @@ impl HabitStore {
             FlushOutcome::Cleared { parsed } => {
                 self.apply_disk_sync(DiskSync::Cleared { parsed }, now_secs)
             }
-            FlushOutcome::Reloaded { mut parsed } => {
-                parsed.scoring = self.scoring;
-                parsed.loaded = true;
-                // Replay any new ops learned while the flush was in flight.
-                let inflight_pending = std::mem::take(&mut self.pending_ops);
-                let inflight_full = std::mem::take(&mut self.needs_full_rewrite);
-                if inflight_full && !parsed.read_only_disk {
-                    for op in self.snapshot_ops() {
-                        parsed.apply_op(&op, false, now_secs);
-                    }
-                    parsed.needs_full_rewrite = true;
-                } else {
-                    for op in inflight_pending {
-                        parsed.apply_op(&op, !parsed.read_only_disk, now_secs);
-                    }
-                }
-                if parsed.total_pairs > parsed.max_pairs {
-                    parsed.evict_to_limit();
-                }
-                let old = std::mem::replace(self, *parsed);
-                (Some(Box::new(old)), false)
-            }
+            FlushOutcome::Reloaded { parsed } => self.merge_reloaded(parsed),
             FlushOutcome::AppliedFast {
                 peer_ops,
                 new_cursor,
                 appended_ops,
             } => {
                 for op in peer_ops {
-                    self.apply_op(&op, false, now_secs);
+                    self.apply_op(&op, false);
                     self.journal_ops += 1;
                 }
                 if self.total_pairs > self.max_pairs {
@@ -1262,10 +1226,12 @@ impl HabitStore {
                 return false;
             }
         }
-        self.insert_unigram(prev1, next, 1, now_secs, true);
+        // R8: Never write timestamps from an unsynced clock (before 2020).
+        let record = now_secs >= MIN_VALID_UNIX_SECS;
+        self.insert_unigram(prev1, next, 1, now_secs, record);
         if let Some(a1) = prev2 {
             if is_valid_bigram(a1, prev1) {
-                self.insert_bigram(a1, prev1, next, 1, now_secs, true);
+                self.insert_bigram(a1, prev1, next, 1, now_secs, record);
             }
         }
         if self.total_pairs > self.max_pairs {
@@ -1508,26 +1474,20 @@ impl HabitStore {
         self.needs_full_rewrite = false;
     }
 
-    /// Prune expired (> 180 days) entries, clamp future-jumped timestamps, and
-    /// enforce `max_pairs`.
+    /// Prune expired (> 180 days) entries and enforce `max_pairs`.
+    /// Never deletes entries because of a clock that ran backwards (R8).
     pub fn prune(&mut self, now_secs: u64) -> usize {
         let before = self.total_pairs;
-        let mut to_remove = Vec::new();
-        let mut clamped_ids = Vec::new();
-        for (idx, slot) in self.entries.iter_mut().enumerate() {
-            let Some(entry) = slot.as_mut() else {
-                continue;
-            };
-            if is_expired(entry.last_used, now_secs) {
-                to_remove.push(idx as u32);
-            } else if entry.last_used > now_secs.saturating_add(CLOCK_SKEW_GRACE_SECS) {
-                entry.last_used = now_secs;
-                clamped_ids.push(idx as u32);
-            }
-        }
-        for id in clamped_ids {
-            self.heap_update(id);
-        }
+        let to_remove: Vec<u32> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| {
+                slot.as_ref()
+                    .filter(|e| is_expired(e.last_used, now_secs))
+                    .map(|_| idx as u32)
+            })
+            .collect();
         for id in to_remove {
             let heap_idx = self.entries[id as usize].as_ref().unwrap().heap_idx as usize;
             self.heap_remove_at(heap_idx);
@@ -1537,6 +1497,22 @@ impl HabitStore {
             self.evict_to_limit();
         }
         before.saturating_sub(self.total_pairs)
+    }
+
+    /// Shrink internal containers so resident heap stays bound to `max_pairs` (R9).
+    fn shrink_containers(&mut self) {
+        while matches!(self.entries.last(), Some(None)) {
+            let tail = (self.entries.len() - 1) as u32;
+            self.entries.pop();
+            if let Some(pos) = self.free_slots.iter().position(|&id| id == tail) {
+                self.free_slots.swap_remove(pos);
+            }
+        }
+        self.entries.shrink_to_fit();
+        self.free_slots.shrink_to_fit();
+        self.heap.shrink_to_fit();
+        self.unigrams.shrink_to_fit();
+        self.bigrams.shrink_to_fit();
     }
 
     /// Approximate heap bytes owned by the store (including hashbrown bucket
@@ -1592,20 +1568,8 @@ impl HabitStore {
 
     /// Initial load from disk (call off the key path, once per runtime).
     pub fn load_from_disk(&mut self, root: &Path, now_secs: u64) {
-        self.loaded = true;
-        let path = root.join(HABITS_FILE);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {}
-            _ => return,
-        }
-        let lock_file = open_lock_file(root).ok();
-        let _locked = lock_file
-            .as_ref()
-            .is_some_and(|file| crate::lock_file(file, false).is_ok());
-        if let Ok(bytes) = read_regular_nofollow(&path) {
-            self.file_seen = true;
-            self.load_bytes(&bytes, now_secs);
-        }
+        self.loaded = false;
+        self.sync_from_disk(root, now_secs);
     }
 
     /// Check disk for external clear, compaction, or peer appends. Non-blocking:
@@ -1615,56 +1579,34 @@ impl HabitStore {
         let _ = self.apply_disk_sync(sync, now_secs);
     }
 
-    /// Flush buffered journal ops to disk (appending or compacting). Non-blocking
-    /// on the file lock; if the root is read-only or locked, keeps working in memory.
+    /// Flush buffered journal ops to disk via the same path used by the
+    /// background worker. Non-blocking on the file lock.
     pub fn flush_to_disk(&mut self, root: &Path, now_secs: u64) {
-        if self.read_only_disk {
-            return;
-        }
-        let path = root.join(HABITS_FILE);
-        if is_symlink_path(&path) {
-            return;
-        }
-        let Ok(lock) = open_lock_file(root) else {
-            return;
-        };
-        if crate::lock_file(&lock, false).is_err() {
-            return;
-        }
-        let sync = inspect_disk_under_lock(root, self.cursor(), now_secs);
-        let _ = self.apply_disk_sync(sync, now_secs);
-        if self.read_only_disk || (self.pending_ops.is_empty() && !self.needs_full_rewrite) {
-            return;
-        }
-        let should_compact = self.needs_full_rewrite
-            || (self.journal_ops >= COMPACT_MIN_OPS
-                && self.journal_ops >= self.total_pairs.max(1));
-        if should_compact {
-            let _ = self.write_compacted_under_lock(&path, now_secs);
-        } else if self.append_pending_under_lock(&path).is_err() {
-            // Keep memory bounded even when disk is unwritable.
-            if self.pending_ops.len() >= self.max_pairs {
-                self.pending_ops.clear();
-                self.pending_ops.shrink_to_fit();
-                self.needs_full_rewrite = true;
-            }
+        if let Some(batch) = self.take_flush_batch() {
+            let outcome = Self::execute_flush_batch(root, batch, now_secs);
+            let _ = self.apply_flush_outcome(outcome, now_secs);
+        } else {
+            self.sync_from_disk(root, now_secs);
         }
     }
 
     /// Clear all habits on disk (used by the App or an explicit clear call).
     /// Bumps the clear epoch so running IME processes notice on their next
-    /// focus/sync and never write pre-clear entries back. Never follows symlinks.
+    /// focus/sync and never write pre-clear entries back. Replaces the file
+    /// even when its header is newer or unreadable (Small 3), while refusing
+    /// non-regular / symlink / other-owner paths.
     pub fn clear_on_disk(root: &Path) -> Result<(), String> {
         fs::create_dir_all(root).map_err(|e| format!("clear input habits: {e}"))?;
         let path = root.join(HABITS_FILE);
-        reject_if_symlink(&path).map_err(|e| format!("clear input habits: {e}"))?;
+        check_path_before_open(&path, true).map_err(|e| format!("clear input habits: {e}"))?;
         let lock = open_lock_file(root).map_err(|e| format!("clear input habits: {e}"))?;
         acquire_lock_with_timeout(&lock, CLEAR_LOCK_TIMEOUT)
             .map_err(|e| format!("clear input habits: {e}"))?;
-        reject_if_symlink(&path).map_err(|e| format!("clear input habits: {e}"))?;
-        let current_epoch = read_regular_nofollow(&path)
+        check_path_before_open(&path, true).map_err(|e| format!("clear input habits: {e}"))?;
+        let current_epoch = open_regular_read_nofollow(&path)
             .ok()
-            .and_then(|bytes| parse_header_line(&bytes).map(|h| h.clear_epoch))
+            .and_then(|mut file| inspect_header(&mut file).ok())
+            .and_then(|(hdr, _)| hdr.clear_epoch())
             .unwrap_or(0);
         let next_epoch = current_epoch.saturating_add(1).max(unix_now_millis());
         let content = format!("H\t{next_epoch}\t0\tv{FORMAT_MAJOR_VERSION}\n");
@@ -1674,167 +1616,128 @@ impl HabitStore {
     }
 
     /// Read the number of live (non-expired) learned pairs from disk.
-    /// Never follows symlinks.
+    /// Non-blocking on FIFOs; reads at most the last 4 MB of an owned regular file.
     pub fn count_on_disk(root: &Path, now_secs: u64) -> usize {
         let path = root.join(HABITS_FILE);
-        let Ok(bytes) = read_regular_nofollow(&path) else {
+        let Ok(file) = open_regular_read_nofollow(&path) else {
             return 0;
         };
         let mut store = Self::new();
-        store.load_bytes(&bytes, now_secs);
+        store.load_from_file(file, now_secs);
         store.pair_count()
     }
 
     // ── Internal helpers ──────────────────────────────────────────────────────
 
-    fn load_bytes(&mut self, bytes: &[u8], now_secs: u64) {
+    /// Stream at most the last 4 MB of `file` line by line (R9), preserving
+    /// header inspection from byte 0 (R7) and evicting incrementally so heap
+    /// stays bound to `max_pairs`.
+    fn load_from_file(&mut self, mut file: File, now_secs: u64) {
         self.clear_in_memory();
         self.read_only_disk = false;
-        if let Some(header) = parse_header_line(bytes) {
-            self.clear_epoch = header.clear_epoch;
-            self.rewrite_seq = header.rewrite_seq;
-            if header.major_version > FORMAT_MAJOR_VERSION {
-                self.read_only_disk = true;
-            }
-        } else {
-            self.clear_epoch = 0;
-            self.rewrite_seq = 0;
-        }
+        self.clear_epoch = 0;
+        self.rewrite_seq = 0;
         self.journal_ops = 0;
-        self.apply_journal_bytes(bytes, now_secs);
+        let file_len = file.metadata().map_or(0, |m| m.len());
+        let (header, header_end) = match inspect_header(&mut file) {
+            Ok(v) => v,
+            Err(_) => {
+                self.read_offset = file_len;
+                self.loaded = true;
+                return;
+            }
+        };
+        match header {
+            HeaderCheck::Empty => {
+                self.read_offset = file_len;
+                self.loaded = true;
+                return;
+            }
+            HeaderCheck::Writable(hdr) => {
+                self.clear_epoch = hdr.clear_epoch;
+                self.rewrite_seq = hdr.rewrite_seq;
+            }
+            HeaderCheck::ReadOnly(opt_hdr) => {
+                self.read_only_disk = true;
+                if let Some(hdr) = opt_hdr {
+                    self.clear_epoch = hdr.clear_epoch;
+                    self.rewrite_seq = hdr.rewrite_seq;
+                }
+            }
+        }
+
+        let tail_start = file_len.saturating_sub(MAX_READ_TAIL_BYTES).max(header_end);
+        let seek_pos = if tail_start > header_end {
+            tail_start
+        } else {
+            header_end
+        };
+        if file.seek(SeekFrom::Start(seek_pos)).is_err() {
+            self.read_offset = file_len;
+            self.loaded = true;
+            return;
+        }
+        let mut reader = BufReader::with_capacity(READ_BUF_BYTES, file);
+        let mut buf = Vec::with_capacity(256);
+        if tail_start > header_end {
+            // Landed mid-line inside the 4 MB tail: discard the partial line.
+            if !matches!(
+                read_bounded_line(&mut reader, &mut buf),
+                Ok(LineRead::Complete | LineRead::TooLong)
+            ) {
+                self.read_offset = file_len;
+                self.loaded = true;
+                return;
+            }
+        }
+
+        let evict_threshold = self.max_pairs.saturating_add(256);
+        for_each_complete_line(&mut reader, &mut buf, |line| {
+            match parse_journal_line(line, now_secs) {
+                Some(LineEvent::Header(hdr)) => {
+                    if hdr.major_version > FORMAT_MAJOR_VERSION {
+                        self.read_only_disk = true;
+                    }
+                    if hdr.clear_epoch > self.clear_epoch {
+                        self.clear_in_memory();
+                        self.clear_epoch = hdr.clear_epoch;
+                        self.rewrite_seq = hdr.rewrite_seq;
+                    }
+                }
+                Some(LineEvent::Op(op)) => {
+                    self.apply_borrowed_op(op);
+                    self.journal_ops += 1;
+                    if self.total_pairs > evict_threshold {
+                        self.evict_to_limit();
+                    }
+                }
+                None => {}
+            }
+        });
         self.prune(now_secs);
-        self.read_offset = bytes.len() as u64;
+        self.shrink_containers();
+        self.read_offset = file_len;
         self.loaded = true;
     }
 
-    fn apply_journal_bytes(&mut self, bytes: &[u8], now_secs: u64) {
-        // Ignore an incomplete trailing line without '\n' (torn write on crash).
-        let complete = match bytes.iter().rposition(|&b| b == b'\n') {
-            Some(pos) => &bytes[..=pos],
-            None => return,
-        };
-        for raw_line in complete.split(|&b| b == b'\n') {
-            if raw_line.is_empty() {
-                continue;
+    fn apply_borrowed_op(&mut self, op: BorrowedOp<'_>) {
+        match op {
+            BorrowedOp::AddU(a, b, d, ts) => self.insert_unigram(a, b, d, ts, false),
+            BorrowedOp::AddB(a1, a2, b, d, ts) => self.insert_bigram(a1, a2, b, d, ts, false),
+            BorrowedOp::ForgetU(a, b) => {
+                self.remove_unigram_entry(a, b, false);
             }
-            let Ok(line) = std::str::from_utf8(raw_line) else {
-                continue;
-            };
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            if line.is_empty() {
-                continue;
-            }
-            let mut parts = line.split('\t');
-            let Some(tag) = parts.next() else {
-                continue;
-            };
-            match tag {
-                "H" => {
-                    if let Some(header) = parse_header_str(line) {
-                        if header.major_version > FORMAT_MAJOR_VERSION {
-                            self.read_only_disk = true;
-                        }
-                        if header.clear_epoch > self.clear_epoch {
-                            self.clear_in_memory();
-                            self.clear_epoch = header.clear_epoch;
-                            self.rewrite_seq = header.rewrite_seq;
-                        }
-                    }
+            BorrowedOp::ForgetB(a1, a2, b) => {
+                let mut buf = [0u8; BIGRAM_STACK_BUF];
+                if let Some(key) = encode_bigram(a1, a2, &mut buf) {
+                    self.remove_bigram_entry(key, a1, a2, b, false);
                 }
-                "U" => {
-                    if let (Some(a), Some(b), Some(delta), Some(ts)) =
-                        (parts.next(), parts.next(), parts.next(), parts.next())
-                    {
-                        // Unknown trailing columns are ignored (M9).
-                        if let (Ok(delta), Ok(raw_ts)) = (delta.parse::<u32>(), ts.parse::<u64>()) {
-                            let ts = clamp_future_ts(raw_ts, now_secs);
-                            if delta > 0
-                                && is_valid_key(a)
-                                && is_valid_value(b)
-                                && !has_four_digits_over_parts(&[a, b])
-                                && !is_expired(ts, now_secs)
-                            {
-                                self.insert_unigram(a, b, delta, ts, false);
-                                self.journal_ops += 1;
-                            }
-                        }
-                    }
-                }
-                "B" => {
-                    if let (Some(a1), Some(a2), Some(b), Some(delta), Some(ts)) = (
-                        parts.next(),
-                        parts.next(),
-                        parts.next(),
-                        parts.next(),
-                        parts.next(),
-                    ) {
-                        // Unknown trailing columns are ignored (M9).
-                        if let (Ok(delta), Ok(raw_ts)) = (delta.parse::<u32>(), ts.parse::<u64>()) {
-                            let ts = clamp_future_ts(raw_ts, now_secs);
-                            if delta > 0
-                                && is_valid_bigram(a1, a2)
-                                && is_valid_value(b)
-                                && !has_four_digits_over_parts(&[a1, a2, b])
-                                && !is_expired(ts, now_secs)
-                            {
-                                self.insert_bigram(a1, a2, b, delta, ts, false);
-                                self.journal_ops += 1;
-                            }
-                        }
-                    }
-                }
-                "FU" => {
-                    if let (Some(a), Some(b)) = (parts.next(), parts.next()) {
-                        self.remove_unigram_entry(a, b, false);
-                        self.journal_ops += 1;
-                    }
-                }
-                "FB" => {
-                    if let (Some(a1), Some(a2), Some(b)) = (parts.next(), parts.next(), parts.next())
-                    {
-                        let mut buf = [0u8; BIGRAM_STACK_BUF];
-                        if let Some(key) = encode_bigram(a1, a2, &mut buf) {
-                            self.remove_bigram_entry(key, a1, a2, b, false);
-                            self.journal_ops += 1;
-                        }
-                    }
-                }
-                _ => {}
             }
         }
-    }
-
-    fn append_pending_under_lock(&mut self, path: &Path) -> std::io::Result<()> {
-        reject_if_symlink(path)?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let (needs_header, needs_leading_newline) = inspect_append_boundary(path)?;
-        let mut buf = Vec::with_capacity(self.pending_ops.len() * 48 + 32);
-        if needs_header {
-            let _ = writeln!(
-                buf,
-                "H\t{}\t{}\tv{FORMAT_MAJOR_VERSION}",
-                self.clear_epoch, self.rewrite_seq
-            );
-        } else if needs_leading_newline {
-            buf.push(b'\n');
-        }
-        for op in &self.pending_ops {
-            write_journal_op(&mut buf, op);
-        }
-
-        let mut file = open_owner_only_append(path)?;
-        let new_len = append_or_truncate(&mut file, &buf)?;
-        self.read_offset = new_len;
-        self.journal_ops += self.pending_ops.len();
-        self.pending_ops.clear();
-        self.file_seen = true;
-        Ok(())
     }
 
     fn write_compacted_under_lock(&mut self, path: &Path, now_secs: u64) -> std::io::Result<()> {
-        reject_if_symlink(path)?;
+        check_path_before_open(path, true)?;
         self.prune(now_secs);
         let next_rewrite = self.rewrite_seq.wrapping_add(1);
         let mut buf = Vec::with_capacity(self.total_pairs * 40 + 32);
@@ -1845,6 +1748,10 @@ impl HabitStore {
         );
         for slot in &self.entries {
             let Some(entry) = slot else { continue };
+            // R8: Never write timestamps from an unsynced clock (before 2020).
+            if entry.last_used < MIN_VALID_UNIX_SECS {
+                continue;
+            }
             if entry.is_bigram {
                 if let Some((a1, a2)) = entry.key.split_once(BIGRAM_SEP) {
                     let _ = writeln!(
@@ -1871,27 +1778,21 @@ impl HabitStore {
         Ok(())
     }
 
-    fn apply_op(&mut self, op: &JournalOp, record_pending: bool, now_secs: u64) {
+    fn apply_op(&mut self, op: &JournalOp, record_pending: bool) {
         match op {
             JournalOp::AddUnigram {
                 a,
                 b,
                 delta,
                 last_used,
-            } => {
-                let ts = clamp_future_ts(*last_used, now_secs);
-                self.insert_unigram(a, b, *delta, ts, record_pending);
-            }
+            } => self.insert_unigram(a, b, *delta, *last_used, record_pending),
             JournalOp::AddBigram {
                 a1,
                 a2,
                 b,
                 delta,
                 last_used,
-            } => {
-                let ts = clamp_future_ts(*last_used, now_secs);
-                self.insert_bigram(a1, a2, b, *delta, ts, record_pending);
-            }
+            } => self.insert_bigram(a1, a2, b, *delta, *last_used, record_pending),
             JournalOp::ForgetUnigram { a, b } => {
                 self.remove_unigram_entry(a, b, record_pending);
             }
@@ -2025,8 +1926,17 @@ impl HabitStore {
         self.total_pairs = self.total_pairs.saturating_sub(1);
     }
 
-    fn insert_unigram(&mut self, a: &str, b: &str, delta: u32, last_used: u64, record: bool) {
-        let existing_id = self.unigrams.get(a).and_then(|list| {
+    fn upsert_entry(
+        &mut self,
+        is_bigram: bool,
+        key_ref: &str,
+        make_key: impl FnOnce() -> Arc<str>,
+        b: &str,
+        delta: u32,
+        last_used: u64,
+    ) {
+        let map = if is_bigram { &self.bigrams } else { &self.unigrams };
+        let existing_id = map.get(key_ref).and_then(|list| {
             list.iter()
                 .copied()
                 .find(|&id| self.entries[id as usize].as_ref().is_some_and(|e| e.text.as_ref() == b))
@@ -2034,36 +1944,40 @@ impl HabitStore {
         if let Some(id) = existing_id {
             let entry = self.entries[id as usize].as_mut().unwrap();
             entry.count = entry.count.saturating_add(delta);
-            if entry.last_used > last_used.saturating_add(CLOCK_SKEW_GRACE_SECS) {
-                entry.last_used = last_used;
-            } else {
-                entry.last_used = entry.last_used.max(last_used);
+            if last_used >= MIN_VALID_UNIX_SECS {
+                if entry.last_used > last_used.saturating_add(CLOCK_SKEW_GRACE_SECS) {
+                    entry.last_used = last_used;
+                } else {
+                    entry.last_used = entry.last_used.max(last_used);
+                }
             }
             self.heap_update(id);
-        } else {
-            let key: Arc<str> = if let Some((k, _)) = self.unigrams.get_key_value(a) {
-                Arc::clone(k)
-            } else {
-                Arc::from(a)
-            };
-            let id = self.alloc_entry(PairEntry {
-                is_bigram: false,
-                key: Arc::clone(&key),
-                text: Arc::from(b),
-                count: delta,
-                last_used,
-                heap_idx: 0,
-            });
-            self.heap_push(id);
-            if let Some(list) = self.unigrams.get_mut(a) {
-                list.push(id);
-            } else {
-                let mut list = Vec::with_capacity(1);
-                list.push(id);
-                self.unigrams.insert(key, list);
-            }
-            self.total_pairs += 1;
+            return;
         }
+        let key = map
+            .get_key_value(key_ref)
+            .map(|(k, _)| Arc::clone(k))
+            .unwrap_or_else(make_key);
+        let id = self.alloc_entry(PairEntry {
+            is_bigram,
+            key: Arc::clone(&key),
+            text: Arc::from(b),
+            count: delta,
+            last_used,
+            heap_idx: 0,
+        });
+        self.heap_push(id);
+        let map = if is_bigram { &mut self.bigrams } else { &mut self.unigrams };
+        if let Some(list) = map.get_mut(key_ref) {
+            list.push(id);
+        } else {
+            map.insert(key, vec![id]);
+        }
+        self.total_pairs += 1;
+    }
+
+    fn insert_unigram(&mut self, a: &str, b: &str, delta: u32, last_used: u64, record: bool) {
+        self.upsert_entry(false, a, || Arc::from(a), b, delta, last_used);
         if record {
             self.push_pending_op(JournalOp::AddUnigram {
                 a: a.into(),
@@ -2087,44 +2001,7 @@ impl HabitStore {
         let Some(key_ref) = encode_bigram(a1, a2, &mut buf) else {
             return;
         };
-        let existing_id = self.bigrams.get(key_ref).and_then(|list| {
-            list.iter()
-                .copied()
-                .find(|&id| self.entries[id as usize].as_ref().is_some_and(|e| e.text.as_ref() == b))
-        });
-        if let Some(id) = existing_id {
-            let entry = self.entries[id as usize].as_mut().unwrap();
-            entry.count = entry.count.saturating_add(delta);
-            if entry.last_used > last_used.saturating_add(CLOCK_SKEW_GRACE_SECS) {
-                entry.last_used = last_used;
-            } else {
-                entry.last_used = entry.last_used.max(last_used);
-            }
-            self.heap_update(id);
-        } else {
-            let key: Arc<str> = if let Some((k, _)) = self.bigrams.get_key_value(key_ref) {
-                Arc::clone(k)
-            } else {
-                encode_bigram_owned(a1, a2)
-            };
-            let id = self.alloc_entry(PairEntry {
-                is_bigram: true,
-                key: Arc::clone(&key),
-                text: Arc::from(b),
-                count: delta,
-                last_used,
-                heap_idx: 0,
-            });
-            self.heap_push(id);
-            if let Some(list) = self.bigrams.get_mut(key_ref) {
-                list.push(id);
-            } else {
-                let mut list = Vec::with_capacity(1);
-                list.push(id);
-                self.bigrams.insert(key, list);
-            }
-            self.total_pairs += 1;
-        }
+        self.upsert_entry(true, key_ref, || encode_bigram_owned(a1, a2), b, delta, last_used);
         if record {
             self.push_pending_op(JournalOp::AddBigram {
                 a1: a1.into(),
@@ -2136,18 +2013,25 @@ impl HabitStore {
         }
     }
 
-    fn remove_unigram_entry(&mut self, a: &str, b: &str, record: bool) -> bool {
-        let found = self.unigrams.get(a).and_then(|list| {
+    fn remove_entry(&mut self, is_bigram: bool, key: &str, b: &str) -> bool {
+        let map = if is_bigram { &self.bigrams } else { &self.unigrams };
+        let Some(id) = map.get(key).and_then(|list| {
             list.iter()
                 .copied()
                 .find(|&id| self.entries[id as usize].as_ref().is_some_and(|e| e.text.as_ref() == b))
-        });
-        let Some(id) = found else {
+        }) else {
             return false;
         };
         let heap_idx = self.entries[id as usize].as_ref().unwrap().heap_idx as usize;
         self.heap_remove_at(heap_idx);
         self.detach_entry(id);
+        true
+    }
+
+    fn remove_unigram_entry(&mut self, a: &str, b: &str, record: bool) -> bool {
+        if !self.remove_entry(false, a, b) {
+            return false;
+        }
         if record {
             self.push_pending_op(JournalOp::ForgetUnigram {
                 a: a.into(),
@@ -2165,17 +2049,9 @@ impl HabitStore {
         b: &str,
         record: bool,
     ) -> bool {
-        let found = self.bigrams.get(key).and_then(|list| {
-            list.iter()
-                .copied()
-                .find(|&id| self.entries[id as usize].as_ref().is_some_and(|e| e.text.as_ref() == b))
-        });
-        let Some(id) = found else {
+        if !self.remove_entry(true, key, b) {
             return false;
-        };
-        let heap_idx = self.entries[id as usize].as_ref().unwrap().heap_idx as usize;
-        self.heap_remove_at(heap_idx);
-        self.detach_entry(id);
+        }
         if record {
             self.push_pending_op(JournalOp::ForgetBigram {
                 a1: a1.into(),
@@ -2212,22 +2088,10 @@ impl HabitStore {
                 continue;
             }
             let byte_idx = char_starts[len];
-            // M14: Never split in the middle of an ASCII alphanumeric word
-            // (e.g. "cargo" must not match suffix "go").
-            if byte_idx > 0
-                && hist[byte_idx..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphanumeric())
-                && hist[..byte_idx]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_ascii_alphanumeric())
-            {
+            if splits_ascii_word(hist, byte_idx) {
                 continue;
             }
-            let suffix = &hist[byte_idx..];
-            if let Some(ids) = self.unigrams.get(suffix) {
+            if let Some(ids) = self.unigrams.get(&hist[byte_idx..]) {
                 if !ids.is_empty() {
                     return Some((len, ids.as_slice()));
                 }
@@ -2245,20 +2109,7 @@ impl HabitStore {
         let mut keys = Vec::new();
         let mut seen = HashSet::new();
         for (len_minus_1, (idx, _)) in hist.char_indices().rev().take(MAX_KEY_CHARS).enumerate() {
-            let len = len_minus_1 + 1;
-            if len < min_suffix_chars {
-                continue;
-            }
-            if idx > 0
-                && hist[idx..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphanumeric())
-                && hist[..idx]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_ascii_alphanumeric())
-            {
+            if len_minus_1 + 1 < min_suffix_chars || splits_ascii_word(hist, idx) {
                 continue;
             }
             let suffix = &hist[idx..];
@@ -2310,203 +2161,275 @@ impl HabitStore {
     }
 }
 
-fn clamp_future_ts(ts: u64, now_secs: u64) -> u64 {
-    if ts > now_secs.saturating_add(CLOCK_SKEW_GRACE_SECS) {
-        now_secs
-    } else {
-        ts
-    }
+fn splits_ascii_word(hist: &str, byte_idx: usize) -> bool {
+    byte_idx > 0
+        && hist[byte_idx..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && hist[..byte_idx]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
 }
 
 fn is_expired(last_used: u64, now_secs: u64) -> bool {
-    if last_used > now_secs.saturating_add(CLOCK_SKEW_GRACE_SECS) {
-        last_used - now_secs > RETENTION_SECS
-    } else {
-        now_secs.saturating_sub(last_used) > RETENTION_SECS
+    now_secs >= MIN_VALID_UNIX_SECS
+        && last_used >= MIN_VALID_UNIX_SECS
+        && now_secs.saturating_sub(last_used) > RETENTION_SECS
+}
+
+enum BorrowedOp<'a> {
+    AddU(&'a str, &'a str, u32, u64),
+    AddB(&'a str, &'a str, &'a str, u32, u64),
+    ForgetU(&'a str, &'a str),
+    ForgetB(&'a str, &'a str, &'a str),
+}
+
+impl BorrowedOp<'_> {
+    fn into_owned(self) -> JournalOp {
+        match self {
+            Self::AddU(a, b, delta, last_used) => JournalOp::AddUnigram { a: a.into(), b: b.into(), delta, last_used },
+            Self::AddB(a1, a2, b, delta, last_used) => JournalOp::AddBigram { a1: a1.into(), a2: a2.into(), b: b.into(), delta, last_used },
+            Self::ForgetU(a, b) => JournalOp::ForgetUnigram { a: a.into(), b: b.into() },
+            Self::ForgetB(a1, a2, b) => JournalOp::ForgetBigram { a1: a1.into(), a2: a2.into(), b: b.into() },
+        }
     }
 }
 
-fn parse_journal_ops_slice(bytes: &[u8], now_secs: u64) -> Vec<JournalOp> {
-    let complete = match bytes.iter().rposition(|&b| b == b'\n') {
-        Some(pos) => &bytes[..=pos],
-        None => return Vec::new(),
-    };
-    let mut ops = Vec::new();
-    for raw_line in complete.split(|&b| b == b'\n') {
-        if raw_line.is_empty() {
-            continue;
+enum LineRead {
+    Complete,
+    TooLong,
+    Truncated,
+    Eof,
+}
+
+/// Read one `\n`-terminated line into `buf` (stripping trailing `\n`/`\r`),
+/// never growing `buf` past `MAX_LINE_BYTES`.
+fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> std::io::Result<LineRead> {
+    buf.clear();
+    let mut read_any = false;
+    let mut overflow = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(if !read_any {
+                LineRead::Eof
+            } else if overflow {
+                LineRead::TooLong
+            } else {
+                LineRead::Truncated
+            });
         }
-        let Ok(line) = std::str::from_utf8(raw_line) else {
-            continue;
-        };
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if line.is_empty() {
-            continue;
+        read_any = true;
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            if !overflow && buf.len() + nl <= MAX_LINE_BYTES {
+                buf.extend_from_slice(&available[..nl]);
+            } else {
+                overflow = true;
+            }
+            reader.consume(nl + 1);
+            if overflow {
+                buf.clear();
+                return Ok(LineRead::TooLong);
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(LineRead::Complete);
         }
-        let mut parts = line.split('\t');
-        let Some(tag) = parts.next() else {
-            continue;
-        };
-        match tag {
-            "U" => {
-                if let (Some(a), Some(b), Some(delta), Some(ts)) =
-                    (parts.next(), parts.next(), parts.next(), parts.next())
-                {
-                    if let (Ok(delta), Ok(raw_ts)) = (delta.parse::<u32>(), ts.parse::<u64>()) {
-                        let ts = clamp_future_ts(raw_ts, now_secs);
-                        if delta > 0
-                            && is_valid_key(a)
-                            && is_valid_value(b)
-                            && !has_four_digits_over_parts(&[a, b])
-                            && !is_expired(ts, now_secs)
-                        {
-                            ops.push(JournalOp::AddUnigram {
-                                a: a.into(),
-                                b: b.into(),
-                                delta,
-                                last_used: ts,
-                            });
-                        }
-                    }
+        let len = available.len();
+        if !overflow && buf.len() + len <= MAX_LINE_BYTES {
+            buf.extend_from_slice(available);
+        } else {
+            overflow = true;
+            buf.clear();
+        }
+        reader.consume(len);
+    }
+}
+
+fn for_each_complete_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    mut f: impl FnMut(&str),
+) {
+    loop {
+        match read_bounded_line(reader, buf) {
+            Ok(LineRead::Complete) => {
+                if let Ok(line) = std::str::from_utf8(buf) {
+                    f(line);
                 }
             }
-            "B" => {
-                if let (Some(a1), Some(a2), Some(b), Some(delta), Some(ts)) = (
-                    parts.next(),
-                    parts.next(),
-                    parts.next(),
-                    parts.next(),
-                    parts.next(),
-                ) {
-                    if let (Ok(delta), Ok(raw_ts)) = (delta.parse::<u32>(), ts.parse::<u64>()) {
-                        let ts = clamp_future_ts(raw_ts, now_secs);
-                        if delta > 0
-                            && is_valid_bigram(a1, a2)
-                            && is_valid_value(b)
-                            && !has_four_digits_over_parts(&[a1, a2, b])
-                            && !is_expired(ts, now_secs)
-                        {
-                            ops.push(JournalOp::AddBigram {
-                                a1: a1.into(),
-                                a2: a2.into(),
-                                b: b.into(),
-                                delta,
-                                last_used: ts,
-                            });
-                        }
-                    }
-                }
-            }
-            "FU" => {
-                if let (Some(a), Some(b)) = (parts.next(), parts.next()) {
-                    ops.push(JournalOp::ForgetUnigram {
-                        a: a.into(),
-                        b: b.into(),
-                    });
-                }
-            }
-            "FB" => {
-                if let (Some(a1), Some(a2), Some(b)) = (parts.next(), parts.next(), parts.next()) {
-                    ops.push(JournalOp::ForgetBigram {
-                        a1: a1.into(),
-                        a2: a2.into(),
-                        b: b.into(),
-                    });
-                }
-            }
-            _ => {}
+            Ok(LineRead::TooLong) => continue,
+            Ok(LineRead::Truncated | LineRead::Eof) | Err(_) => break,
         }
     }
-    ops
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeaderCheck {
+    Empty,
+    Writable(ParsedHeader),
+    ReadOnly(Option<ParsedHeader>),
+}
+
+impl HeaderCheck {
+    fn clear_epoch(self) -> Option<u64> {
+        match self {
+            HeaderCheck::Writable(h) | HeaderCheck::ReadOnly(Some(h)) => Some(h.clear_epoch),
+            HeaderCheck::Empty | HeaderCheck::ReadOnly(None) => None,
+        }
+    }
+}
+
+fn inspect_header(file: &mut File) -> std::io::Result<(HeaderCheck, u64)> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut reader = BufReader::with_capacity(MAX_LINE_BYTES.min(4096), file);
+    let mut buf = Vec::with_capacity(128);
+    let status = read_bounded_line(&mut reader, &mut buf)?;
+    let pos = reader.stream_position().unwrap_or(0);
+    let check = match status {
+        LineRead::Eof => HeaderCheck::Empty,
+        LineRead::TooLong | LineRead::Truncated => HeaderCheck::ReadOnly(None),
+        LineRead::Complete => match std::str::from_utf8(&buf).ok().and_then(parse_header_str) {
+            Some(hdr) if hdr.major_version <= FORMAT_MAJOR_VERSION => HeaderCheck::Writable(hdr),
+            Some(hdr) => HeaderCheck::ReadOnly(Some(hdr)),
+            None => HeaderCheck::ReadOnly(None),
+        },
+    };
+    Ok((check, pos))
+}
+
+enum LineEvent<'a> {
+    Header(ParsedHeader),
+    Op(BorrowedOp<'a>),
+}
+
+fn parse_journal_line(line: &str, now_secs: u64) -> Option<LineEvent<'_>> {
+    let mut parts = line.split('\t');
+    match parts.next()? {
+        "H" => parse_header_str(line).map(LineEvent::Header),
+        "U" => {
+            let (a, b, d, ts) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+            let (delta, ts) = (d.parse::<u32>().ok()?, ts.parse::<u64>().ok()?);
+            (delta > 0
+                && is_valid_key(a)
+                && is_valid_value(b)
+                && !has_four_digits_over_parts(&[a, b])
+                && !is_expired(ts, now_secs))
+            .then_some(LineEvent::Op(BorrowedOp::AddU(a, b, delta, ts)))
+        }
+        "B" => {
+            let (a1, a2, b, d, ts) = (
+                parts.next()?,
+                parts.next()?,
+                parts.next()?,
+                parts.next()?,
+                parts.next()?,
+            );
+            let (delta, ts) = (d.parse::<u32>().ok()?, ts.parse::<u64>().ok()?);
+            (delta > 0
+                && is_valid_bigram(a1, a2)
+                && is_valid_value(b)
+                && !has_four_digits_over_parts(&[a1, a2, b])
+                && !is_expired(ts, now_secs))
+            .then_some(LineEvent::Op(BorrowedOp::AddB(a1, a2, b, delta, ts)))
+        }
+        "FU" => Some(LineEvent::Op(BorrowedOp::ForgetU(
+            parts.next()?,
+            parts.next()?,
+        ))),
+        "FB" => Some(LineEvent::Op(BorrowedOp::ForgetB(
+            parts.next()?,
+            parts.next()?,
+            parts.next()?,
+        ))),
+        _ => None,
+    }
 }
 
 fn inspect_disk_under_lock(root: &Path, cursor: SyncCursor, now_secs: u64) -> DiskSync {
     let path = root.join(HABITS_FILE);
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_symlink() => return DiskSync::NoChange,
-        Ok(meta) if meta.is_file() => meta,
-        _ => {
+    match check_path_before_open(&path, false) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {
             return if cursor.file_seen {
                 DiskSync::DeletedExternally
             } else {
                 DiskSync::NoChange
             };
         }
-    };
-    let file_len = meta.len();
+        Err(_) => return DiskSync::NoChange,
+    }
     let Ok(mut file) = open_regular_read_nofollow(&path) else {
         return DiskSync::NoChange;
     };
-    let mut head_buf = [0u8; 128];
-    let head_n = file.read(&mut head_buf).unwrap_or(0);
-    let header = parse_header_line(&head_buf[..head_n]).unwrap_or(ParsedHeader {
-        clear_epoch: 0,
-        rewrite_seq: 0,
-        major_version: FORMAT_MAJOR_VERSION,
-    });
+    let file_len = file.metadata().map_or(0, |m| m.len());
+    let Ok((header_check, _)) = inspect_header(&mut file) else {
+        return DiskSync::NoChange;
+    };
 
-    if !cursor.loaded {
-        return match read_regular_nofollow(&path) {
-            Ok(bytes) => {
-                let mut parsed = HabitStore::with_limit(cursor.max_pairs);
-                parsed.file_seen = true;
-                parsed.load_bytes(&bytes, now_secs);
-                DiskSync::Reload {
-                    parsed: Box::new(parsed),
-                }
-            }
-            Err(_) => DiskSync::NoChange,
-        };
-    }
-
-    if header.clear_epoch > cursor.clear_epoch {
+    let parse_store = |file: File| -> Box<HabitStore> {
         let mut parsed = HabitStore::with_limit(cursor.max_pairs);
         parsed.file_seen = true;
-        if let Ok(bytes) = read_regular_nofollow(&path) {
-            parsed.load_bytes(&bytes, now_secs);
-        } else {
-            parsed.clear_epoch = header.clear_epoch;
-            parsed.rewrite_seq = header.rewrite_seq;
-            parsed.read_offset = file_len;
-            parsed.loaded = true;
-        }
-        return DiskSync::Cleared {
-            parsed: Box::new(parsed),
-        };
+        parsed.load_from_file(file, now_secs);
+        Box::new(parsed)
+    };
+
+    if !cursor.loaded {
+        return DiskSync::Reload { parsed: parse_store(file) };
     }
 
-    if header.clear_epoch == cursor.clear_epoch
-        && (header.rewrite_seq != cursor.rewrite_seq
-            || file_len < cursor.read_offset
-            || (header.major_version > FORMAT_MAJOR_VERSION && !cursor.read_only_disk))
-    {
-        return match read_regular_nofollow(&path) {
-            Ok(bytes) => {
-                let mut parsed = HabitStore::with_limit(cursor.max_pairs);
-                parsed.file_seen = true;
-                parsed.load_bytes(&bytes, now_secs);
-                DiskSync::Reload {
-                    parsed: Box::new(parsed),
-                }
+    match header_check {
+        HeaderCheck::Empty => {
+            if file_len < cursor.read_offset {
+                DiskSync::Reload { parsed: parse_store(file) }
+            } else {
+                DiskSync::NoChange
             }
-            Err(_) => DiskSync::NoChange,
-        };
-    }
-
-    if file_len > cursor.read_offset {
-        if file.seek(SeekFrom::Start(cursor.read_offset)).is_ok() {
-            let mut tail = Vec::with_capacity((file_len - cursor.read_offset) as usize);
-            if file.read_to_end(&mut tail).is_ok() {
-                let ops = parse_journal_ops_slice(&tail, now_secs);
-                return DiskSync::Append {
+        }
+        HeaderCheck::ReadOnly(opt_hdr) => {
+            if opt_hdr.is_some_and(|h| h.clear_epoch > cursor.clear_epoch) {
+                DiskSync::Cleared { parsed: parse_store(file) }
+            } else if !cursor.read_only_disk
+                || opt_hdr.is_some_and(|h| h.rewrite_seq != cursor.rewrite_seq)
+                || file_len != cursor.read_offset
+            {
+                DiskSync::Reload { parsed: parse_store(file) }
+            } else {
+                DiskSync::NoChange
+            }
+        }
+        HeaderCheck::Writable(header) => {
+            if header.clear_epoch > cursor.clear_epoch {
+                DiskSync::Cleared { parsed: parse_store(file) }
+            } else if cursor.read_only_disk
+                || header.rewrite_seq != cursor.rewrite_seq
+                || file_len < cursor.read_offset
+                || file_len.saturating_sub(cursor.read_offset) > MAX_READ_TAIL_BYTES
+            {
+                DiskSync::Reload { parsed: parse_store(file) }
+            } else if file_len > cursor.read_offset
+                && file.seek(SeekFrom::Start(cursor.read_offset)).is_ok()
+            {
+                let mut reader = BufReader::with_capacity(READ_BUF_BYTES, file);
+                let mut buf = Vec::with_capacity(256);
+                let mut ops = Vec::new();
+                for_each_complete_line(&mut reader, &mut buf, |line| {
+                    if let Some(LineEvent::Op(op)) = parse_journal_line(line, now_secs) {
+                        ops.push(op.into_owned());
+                    }
+                });
+                DiskSync::Append {
                     ops,
                     new_offset: file_len,
-                };
+                }
+            } else {
+                DiskSync::NoChange
             }
         }
     }
-
-    DiskSync::NoChange
 }
 
 fn compute_score(
@@ -2528,15 +2451,11 @@ fn compute_score(
 }
 
 fn parse_major_version(token: &str) -> Option<u32> {
-    let stripped = token
-        .strip_prefix('v')
-        .or_else(|| token.strip_prefix('V'))
-        .unwrap_or(token);
-    let major = stripped.split('.').next()?;
-    if major.is_empty() || !major.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    major.parse::<u32>().ok()
+    let stripped = token.strip_prefix(['v', 'V']).unwrap_or(token);
+    let digits = stripped.bytes().take_while(u8::is_ascii_digit).count();
+    (digits > 0)
+        .then(|| stripped[..digits].parse::<u32>().ok())
+        .flatten()
 }
 
 fn parse_header_str(line: &str) -> Option<ParsedHeader> {
@@ -2546,22 +2465,16 @@ fn parse_header_str(line: &str) -> Option<ParsedHeader> {
     }
     let clear_epoch = parts.next()?.parse::<u64>().ok()?;
     let rewrite_seq = parts.next()?.parse::<u64>().ok()?;
-    let major_version = parts
-        .next()
-        .and_then(parse_major_version)
-        .unwrap_or(FORMAT_MAJOR_VERSION);
+    let major_version = match parts.next() {
+        None | Some("") => FORMAT_MAJOR_VERSION,
+        Some(token) => parse_major_version(token)?,
+    };
     // Any additional trailing columns are ignored (M9).
     Some(ParsedHeader {
         clear_epoch,
         rewrite_seq,
         major_version,
     })
-}
-
-fn parse_header_line(bytes: &[u8]) -> Option<ParsedHeader> {
-    let end = bytes.iter().position(|&b| b == b'\n')?;
-    let line = std::str::from_utf8(&bytes[..end]).ok()?.trim_end_matches('\r');
-    parse_header_str(line)
 }
 
 fn write_journal_op(buf: &mut Vec<u8>, op: &JournalOp) {
@@ -2571,7 +2484,7 @@ fn write_journal_op(buf: &mut Vec<u8>, op: &JournalOp) {
             b,
             delta,
             last_used,
-        } => {
+        } if *last_used >= MIN_VALID_UNIX_SECS => {
             let _ = writeln!(buf, "U\t{a}\t{b}\t{delta}\t{last_used}");
         }
         JournalOp::AddBigram {
@@ -2580,7 +2493,7 @@ fn write_journal_op(buf: &mut Vec<u8>, op: &JournalOp) {
             b,
             delta,
             last_used,
-        } => {
+        } if *last_used >= MIN_VALID_UNIX_SECS => {
             let _ = writeln!(buf, "B\t{a1}\t{a2}\t{b}\t{delta}\t{last_used}");
         }
         JournalOp::ForgetUnigram { a, b } => {
@@ -2589,57 +2502,89 @@ fn write_journal_op(buf: &mut Vec<u8>, op: &JournalOp) {
         JournalOp::ForgetBigram { a1, a2, b } => {
             let _ = writeln!(buf, "FB\t{a1}\t{a2}\t{b}");
         }
+        _ => {}
     }
 }
 
-fn is_symlink_path(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+/// Reject symlinks, non-regular files (FIFOs, dirs, devices), and files owned
+/// by another UID before calling `open()` (R9).
+fn check_path_before_open(path: &Path, allow_missing: bool) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "habits path is not a regular file",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.uid() != unsafe { libc::geteuid() } {
+                    return Err(std::io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "habits path is owned by another user",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Err(err) if allow_missing && err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
-fn reject_if_symlink(path: &Path) -> std::io::Result<()> {
-    if is_symlink_path(path) {
-        return Err(std::io::Error::new(
-            ErrorKind::InvalidInput,
-            "refusing to follow symlink",
-        ));
-    }
-    Ok(())
-}
-
-fn open_regular_read_nofollow(path: &Path) -> std::io::Result<File> {
-    reject_if_symlink(path)?;
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = opts.open(path)?;
-    if !file.metadata()?.is_file() {
+/// Verify on the opened fd that it is a regular file owned by the current user,
+/// and optionally not hardlinked (`nlink == 1`, Small 2).
+fn validate_owned_regular_file(file: &File, reject_hardlinks: bool) -> std::io::Result<fs::Metadata> {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(std::io::Error::new(
             ErrorKind::InvalidInput,
             "habits path is not a regular file",
         ));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "habits file is owned by another user",
+            ));
+        }
+        if reject_hardlinks && meta.nlink() > 1 {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "refusing to write hardlinked habits file",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = reject_hardlinks;
+    Ok(meta)
+}
+
+fn open_regular_read_nofollow(path: &Path) -> std::io::Result<File> {
+    check_path_before_open(path, false)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    validate_owned_regular_file(&file, false)?;
     Ok(file)
 }
 
-fn read_regular_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
-    let mut file = open_regular_read_nofollow(path)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
 fn inspect_append_boundary(path: &Path) -> std::io::Result<(bool, bool)> {
-    reject_if_symlink(path)?;
     let mut needs_header = true;
     let mut needs_leading_newline = false;
     match open_regular_read_nofollow(path) {
         Ok(mut existing) => {
-            let meta = existing.metadata()?;
-            if meta.len() > 0 {
+            if existing.metadata()?.len() > 0 {
                 needs_header = false;
                 if existing.seek(SeekFrom::End(-1)).is_ok() {
                     let mut last = [0u8; 1];
@@ -2674,23 +2619,22 @@ fn append_or_truncate(file: &mut File, buf: &[u8]) -> std::io::Result<u64> {
     })
 }
 
-fn open_lock_file(root: &Path) -> std::io::Result<File> {
-    let lock_path = root.join(HABITS_LOCK_FILE);
-    reject_if_symlink(&lock_path)?;
+fn open_owner_only(path: &Path, append: bool) -> std::io::Result<File> {
+    check_path_before_open(path, true)?;
     let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true).truncate(false);
+    if append {
+        opts.write(true).create(true).append(true);
+    } else {
+        opts.read(true).write(true).create(true).truncate(false);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = opts.open(&lock_path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(
-            ErrorKind::InvalidInput,
-            "habits lock path is not a regular file",
-        ));
-    }
+    let file = opts.open(path)?;
+    validate_owned_regular_file(&file, true)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2699,34 +2643,18 @@ fn open_lock_file(root: &Path) -> std::io::Result<File> {
     Ok(file)
 }
 
+fn open_lock_file(root: &Path) -> std::io::Result<File> {
+    open_owner_only(&root.join(HABITS_LOCK_FILE), false)
+}
+
 fn open_owner_only_append(path: &Path) -> std::io::Result<File> {
-    reject_if_symlink(path)?;
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = opts.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(
-            ErrorKind::InvalidInput,
-            "habits path is not a regular file",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-    }
-    Ok(file)
+    open_owner_only(path, true)
 }
 
 fn write_owner_only_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    reject_if_symlink(path)?;
+    check_path_before_open(path, true)?;
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path
@@ -2743,7 +2671,8 @@ fn write_owner_only_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let outcome = opts
         .open(&tmp)
@@ -2757,7 +2686,7 @@ fn write_owner_only_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
             file.sync_all()
         })
         .and_then(|()| {
-            reject_if_symlink(path)?;
+            check_path_before_open(path, true)?;
             fs::rename(&tmp, path)
         });
     if outcome.is_err() {
@@ -3281,5 +3210,65 @@ mod tests {
                 "reload swap under lock took {swap_us:.2} us, must be < 100 us (0.1 ms)"
             );
         }
+    }
+
+    #[test]
+    fn fault2_09_needs_full_rewrite_doubles_counts_and_resurrects_forgotten() {
+        let dir = ScratchDir::new("rewrite-double-resurrect");
+        let t = 1_700_000_000u64;
+        let mut store = HabitStore::with_limit(25);
+        store.load_from_disk(dir.path(), t);
+
+        // 1. Learn "明天 -> 错词" (count 5) and "明天 -> 保留词" (count 5), flush via worker path.
+        for k in 0..5u64 {
+            store.learn_pair(None, "明天", "错词", t + k);
+            store.learn_pair(None, "明天", "保留词", t + k);
+        }
+        let batch = store.take_flush_batch().unwrap();
+        let outcome = HabitStore::execute_flush_batch(dir.path(), batch, t + 5);
+        store.apply_flush_outcome(outcome, t + 5);
+
+        // 2. Peer process appends one new pair after our cursor.
+        let mut peer = HabitStore::with_limit(25);
+        peer.load_from_disk(dir.path(), t + 6);
+        peer.learn_pair(None, "同行", "新词", t + 6);
+        peer.flush_to_disk(dir.path(), t + 6);
+
+        // 3. Accumulate >= max_pairs unflushed ops, arming `needs_full_rewrite = true`.
+        for i in 0..27u64 {
+            store.learn_pair(None, &format!("新词{i}"), &format!("后{i}"), t + 10 + i);
+        }
+        assert!(store.needs_full_rewrite);
+
+        // User forgets "明天 -> 错词" while `needs_full_rewrite` is active.
+        assert!(store.forget_suggestion(&ctx(None, "明天", "明天"), "错词", t + 40));
+
+        // 4. Detached worker flushes the `needs_full_rewrite` batch.
+        let batch = store.take_flush_batch().expect("needs_full_rewrite batch");
+        assert!(batch.needs_full_rewrite);
+        let outcome = HabitStore::execute_flush_batch(dir.path(), batch, t + 41);
+        store.apply_flush_outcome(outcome, t + 41);
+
+        let disk_text = fs::read_to_string(dir.path().join(HABITS_FILE)).unwrap();
+        let resurrected_in_mem = store
+            .suggest(&ctx(None, "明天", "明天"), t + 42)
+            .iter()
+            .any(|s| s == "错词");
+        let resurrected_on_disk = disk_text.contains("\t明天\t错词\t");
+        let kept_count: Option<u32> = disk_text.lines().find_map(|line| {
+            let parts: Vec<&str> = line.split('\t').collect();
+            (parts.len() >= 5 && parts[0] == "U" && parts[1] == "明天" && parts[2] == "保留词")
+                .then(|| parts[3].parse::<u32>().ok())
+                .flatten()
+        });
+        assert!(
+            !resurrected_in_mem && !resurrected_on_disk && kept_count == Some(5),
+            "needs_full_rewrite corrupted state: resurrected_in_mem={resurrected_in_mem}, resurrected_on_disk={resurrected_on_disk}, kept_count={kept_count:?}"
+        );
+        // Peer append after our cursor MUST survive the full rewrite.
+        assert!(
+            disk_text.contains("\t同行\t新词\t"),
+            "peer append after cursor was lost during needs_full_rewrite"
+        );
     }
 }
