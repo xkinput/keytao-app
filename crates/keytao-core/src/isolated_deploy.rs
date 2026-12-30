@@ -4177,4 +4177,110 @@ mod tests {
         drop(session);
         let _ = runtime.shutdown();
     }
+
+    #[test]
+    fn review_q4_lua_only_edit_fails_when_package_has_skipped_schema() {
+        let dir = crate::preview::PreviewDirectory::create().unwrap();
+        let root = dir.path();
+        let shared = root.join("shared");
+        let key = "builtin/review-lua-skipped";
+        let dirs = write_minimal_package_fixture(root, &shared, key, "正常词");
+        fs::write(
+            dirs.user_data_dir.join("keytao_broken.schema.yaml"),
+            include_bytes!("../tests/fixtures/skip_broken/broken.schema.yaml"),
+        )
+        .unwrap();
+        fs::write(
+            dirs.user_data_dir.join("symbols.yaml"),
+            include_bytes!("../tests/fixtures/skip_broken/symbols.yaml"),
+        )
+        .unwrap();
+        fs::write(
+            dirs.user_data_dir.join("default.custom.yaml"),
+            "patch:\n  schema_list:\n    - schema: demo\n    - schema: keytao_broken\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dirs.user_data_dir.join("lua")).unwrap();
+        fs::write(
+            dirs.user_data_dir.join("lua/helper.lua"),
+            "local M = {}\nreturn M\n",
+        )
+        .unwrap();
+        let targets = vec![PackageDeployTarget {
+            package_key: key.into(),
+            package_name: "lua-skipped".into(),
+            materialize_error: None,
+            staged_inputs: None,
+        }];
+        deploy_packages(root, &shared, None, &targets, |_| {}).unwrap();
+        let build = dirs.user_data_dir.join("build");
+        assert!(build.join(crate::SKIPPED_SCHEMAS_FILE).is_file());
+
+        fs::write(
+            dirs.user_data_dir.join("lua/helper.lua"),
+            "local M = {}\n-- edited\nreturn M\n",
+        )
+        .unwrap();
+        deploy_packages(root, &shared, None, &targets, |_| {})
+            .expect("Lua-only edit on package with a skipped schema must succeed");
+    }
+
+    #[test]
+    fn review_q4_windows_rime_lua_edit_must_change_compile_inputs() {
+        let dir = crate::preview::PreviewDirectory::create().unwrap();
+        let root = dir.path();
+        let shared = root.join("shared");
+        let key = "builtin/review-rime-lua";
+        let dirs = write_minimal_package_fixture(root, &shared, key, "词");
+        fs::write(
+            dirs.user_data_dir.join("rime.lua"),
+            "my_filter = require('mod_a')\n",
+        )
+        .unwrap();
+        let sig1 = compile_signature_runtime(root, &dirs, file_hash).unwrap();
+        fs::write(
+            dirs.user_data_dir.join("rime.lua"),
+            "my_filter = require('mod_b')\n",
+        )
+        .unwrap();
+        let sig2 = compile_signature_runtime(root, &dirs, file_hash).unwrap();
+        assert_ne!(
+            sig1, sig2,
+            "rime.lua drives WindowsLuaCompatibility schema rewriting during build and must invalidate compile_signature_runtime"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_q7_dir_keeps_ctime_must_not_trust_permission_denied_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD_ENV: &str = "KEYTAO_REVIEW_CTIME_PERM_CHILD";
+        const TEST_NAME: &str =
+            "isolated_deploy::tests::review_q7_dir_keeps_ctime_must_not_trust_permission_denied_dir";
+        if let Some(dir_path) = std::env::var_os(CHILD_ENV) {
+            // Fresh process: CACHE is empty, so dir_keeps_ctime probes dir directly.
+            let keeps = dir_keeps_ctime(Path::new(&dir_path));
+            assert!(
+                !keeps,
+                "dir_keeps_ctime must not return true on an unprobeable PermissionDenied directory"
+            );
+            return;
+        }
+        let dir = crate::preview::PreviewDirectory::create().unwrap();
+        let ro = dir.path().join("no_write_perm");
+        fs::create_dir_all(&ro).unwrap();
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, &ro)
+            .output()
+            .unwrap();
+        let _ = fs::set_permissions(&ro, fs::Permissions::from_mode(0o755));
+        assert!(
+            output.status.success(),
+            "child failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

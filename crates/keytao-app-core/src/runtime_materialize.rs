@@ -5343,4 +5343,90 @@ speller:
             }
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_q2_materialize_fast_check_must_not_ignore_added_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("control");
+        let bundled = dir.path().join("bundled");
+        let key = "builtin/keytao";
+        fs::create_dir_all(root.join("models")).unwrap();
+        fs::create_dir_all(root.join("rime-data")).unwrap();
+        fs::create_dir_all(&bundled).unwrap();
+        fs::write(
+            bundled.join("default.yaml"),
+            "config_version: '1'\nschema_list: [{schema: demo}]\n",
+        )
+        .unwrap();
+        let mut sources = Files::new();
+        sources.insert(
+            "demo.schema.yaml".into(),
+            b"schema: {schema_id: demo, name: Demo}\n".to_vec(),
+        );
+        sources.insert(
+            "default.yaml".into(),
+            b"config_version: '1'\nschema_list: [{schema: demo}]\n".to_vec(),
+        );
+
+        let mut stat_cache = MaterializeStatCache::new();
+        prepare_runtime_with_cache(
+            &root,
+            &bundled,
+            key,
+            runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            false,
+            "4.0.0",
+            &mut stat_cache,
+        )
+        .unwrap();
+        let runtime = RuntimeDirs::isolated_user_data_dir(&root, key).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        let before = compute_materialize_fast_digest(
+            &root,
+            &bundled,
+            &runtime,
+            key,
+            &runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            "4.0.0",
+        )
+        .expect("baseline fast digest must be cacheable");
+
+        // Add a symlink pointing to an external custom patch inside runtime/<key>/ and models/.
+        let external = dir.path().join("external.custom.yaml");
+        fs::write(&external, "patch:\n  menu/page_size: 9\n").unwrap();
+        symlink(&external, runtime.join("demo.custom.yaml")).unwrap();
+
+        let after = compute_materialize_fast_digest(
+            &root,
+            &bundled,
+            &runtime,
+            key,
+            &runtime_files(sources),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            "4.0.0",
+        );
+        assert_ne!(
+            after,
+            Some(before),
+            "adding a symlink in runtime/<key>/ must invalidate MaterializeFastCache instead of reporting nothing changed"
+        );
+    }
 }

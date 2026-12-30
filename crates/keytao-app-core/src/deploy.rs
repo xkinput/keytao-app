@@ -3068,6 +3068,42 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn review_q3_q8_switch_to_no_icon_package_must_not_keep_stale_logo() {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let shared = temp.path().join("shared");
+        fs::create_dir_all(&shared).unwrap();
+
+        let pkg_a_rt = root.join("runtime/local-a");
+        let pkg_a_files = root.join("scheme-packages/local/local-a/files");
+        let pkg_b_rt = root.join("runtime/local-b");
+        let pkg_b_files = root.join("scheme-packages/local/local-b/files");
+        for d in [&pkg_a_rt, &pkg_a_files, &pkg_b_rt, &pkg_b_files] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let schema = "schema:\n  schema_id: shared_id\n  name: Shared\n";
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="red"/></svg>"#;
+        fs::write(pkg_a_rt.join("shared_id.schema.yaml"), schema).unwrap();
+        fs::write(pkg_a_files.join("shared_id.schema.yaml"), schema).unwrap();
+        fs::write(pkg_a_files.join("shared_id.svg"), svg).unwrap();
+
+        fs::write(pkg_b_rt.join("shared_id.schema.yaml"), schema).unwrap();
+        fs::write(pkg_b_files.join("shared_id.schema.yaml"), schema).unwrap();
+
+        render_package_schema_logos(&root, &shared, "local-a");
+        let logo_png = root.join(".keytao-logo/shared_id.png");
+        assert!(logo_png.is_file(), "package A must render shared_id.png");
+
+        // Switch to package B which shares schema_id `shared_id` but ships NO icon.
+        render_package_schema_logos(&root, &shared, "local-b");
+        assert!(
+            !logo_png.exists(),
+            "switching to a package without an icon for shared_id must not leave package A's stale logo"
+        );
+    }
 }
 
 #[cfg(target_os = "ios")]

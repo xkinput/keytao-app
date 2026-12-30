@@ -4163,4 +4163,124 @@ mod tests {
         t2.join().unwrap().unwrap();
         assert_eq!(worker_runs.load(Ordering::SeqCst), 1);
     }
+
+    #[test]
+    fn review_q2_q6_public_fast_check_must_detect_package_json_selection_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("public");
+        let cache = root.join(".package-cache/keytao");
+        let pkg_parent = dir.path().join("pkg");
+        let pkg_dir = pkg_parent.join("files");
+        let shared = dir.path().join("shared");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(pkg_dir.join("a.schema.yaml"), b"schema: {schema_id: a}\n").unwrap();
+        std::fs::write(pkg_dir.join("b.schema.yaml"), b"schema: {schema_id: b}\n").unwrap();
+        std::fs::write(shared.join("default.yaml"), b"config_version: '1'\n").unwrap();
+        let write_pkg_json = |selected: &[&str]| {
+            std::fs::write(
+                pkg_parent.join("package.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "key": "keytao", "origin": null, "installed_at": 0, "files": [],
+                    "selected_schemas": selected, "scheme_key": "keytao", "version": "v1",
+                    "installed_at_unix": 0, "source": "official", "manifest": {}, "zip_sha256": "0".repeat(64)
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        write_pkg_json(&["a"]);
+
+        let mut files = BTreeMap::new();
+        files.insert(PathBuf::from("a.schema.yaml"), b"schema: {schema_id: a}\n".to_vec());
+        files.insert(
+            PathBuf::from(keytao_core::RuntimeDirs::PUBLIC_PACKAGE_FILE),
+            b"keytao".to_vec(),
+        );
+        files.insert(public_staging_dir().join("a.schema.yaml"), b"compiled-a".to_vec());
+        files.insert(
+            public_staging_dir().join("keytao-librime-version.txt"),
+            b"1.19.0".to_vec(),
+        );
+        store_snapshot(&cache, &files, false).unwrap();
+        store_snapshot(&root, &files, false).unwrap();
+
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        write_public_source_stats(&cache, &pkg_dir, None, &shared, "1.19.0", "4.0.0");
+        assert!(public_cache_up_to_date_fast(
+            &root, &cache, &pkg_dir, None, &shared, "1.19.0", "4.0.0", "keytao", true,
+        ));
+
+        // Change selected_schemas in package.json (which public_activation_files reads!).
+        write_pkg_json(&["b"]);
+        assert!(
+            !public_cache_up_to_date_fast(
+                &root, &cache, &pkg_dir, None, &shared, "1.19.0", "4.0.0", "keytao", true,
+            ),
+            "changing selected_schemas in package.json must invalidate .public-source-stats.json"
+        );
+    }
+
+    #[test]
+    fn review_q6_public_source_stats_toctou_must_not_poison_cache_on_concurrent_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("public");
+        let cache = root.join(".package-cache/keytao");
+        let pkg_dir = dir.path().join("pkg/files");
+        let shared = dir.path().join("shared");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(pkg_dir.join("keytao.schema.yaml"), b"schema: {schema_id: keytao, name: V1}\n")
+            .unwrap();
+        std::fs::write(shared.join("default.yaml"), b"config_version: '1'\n").unwrap();
+
+        // Worker starts and compiles V1 into `cache` and `root`.
+        let mut v1_files = BTreeMap::new();
+        v1_files.insert(
+            PathBuf::from("keytao.schema.yaml"),
+            b"schema: {schema_id: keytao, name: V1}\n".to_vec(),
+        );
+        v1_files.insert(
+            PathBuf::from(keytao_core::RuntimeDirs::PUBLIC_PACKAGE_FILE),
+            b"keytao".to_vec(),
+        );
+        v1_files.insert(
+            public_staging_dir().join("keytao.schema.yaml"),
+            b"compiled-V1".to_vec(),
+        );
+        v1_files.insert(
+            public_staging_dir().join("keytao-librime-version.txt"),
+            b"1.19.0".to_vec(),
+        );
+        store_snapshot(&cache, &v1_files, false).unwrap();
+        store_snapshot(&root, &v1_files, false).unwrap();
+
+        // While worker was compiling V1 (~4-8s), package sources on disk changed to V2
+        // more than 2 seconds before compile finished.
+        std::fs::write(
+            pkg_dir.join("keytao.schema.yaml"),
+            b"schema: {schema_id: keytao, name: V2}\n",
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        // Mirrors deploy_isolated_public_package lines 805-814: write_public_source_stats
+        // runs AFTER compile using live post-compile directory stats!
+        write_public_source_stats(&cache, &pkg_dir, None, &shared, "1.19.0", "4.0.0");
+
+        // The snapshot on disk still holds V1, NOT V2!
+        let snapshot = read_snapshot(&cache).unwrap();
+        assert_eq!(
+            snapshot.get(&PathBuf::from("keytao.schema.yaml")).unwrap(),
+            b"schema: {schema_id: keytao, name: V1}\n"
+        );
+        // Yet a joined caller checking public_cache_up_to_date_fast now sees V2's stats matched
+        // against the stale V1 generation!
+        assert!(
+            !public_cache_up_to_date_fast(
+                &root, &cache, &pkg_dir, None, &shared, "1.19.0", "4.0.0", "keytao", true,
+            ),
+            "post-compile write_public_source_stats must not pair V2 source stats with a V1 build generation"
+        );
+    }
 }
