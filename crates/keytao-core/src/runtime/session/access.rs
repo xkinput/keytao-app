@@ -458,13 +458,14 @@ impl ImeRuntimeSession {
     }
 
     fn refresh_if_needed(&self, inner: &mut ImeRuntimeSessionInner) -> Result<(), String> {
-        Self::rebuild_engine(inner, &self.dirs.user, &self.pending)
+        Self::rebuild_engine(inner, &self.dirs.user, &self.pending, &self.prediction)
     }
 
     pub(crate) fn rebuild_engine(
         inner: &mut ImeRuntimeSessionInner,
         root: &Path,
         pending: &Mutex<PendingRuntimeInput>,
+        prediction: &crate::prediction::PredictionRuntime,
     ) -> Result<(), String> {
         let current = PROCESS_RIME.generation.load(Ordering::SeqCst);
         if inner.generation == current && inner.engine.is_some() {
@@ -489,6 +490,7 @@ impl ImeRuntimeSession {
                 ai_shortcuts::read_ai_shortcuts_for_platform(root, inner.ai_shortcut_platform);
             let settings = PredictionSettings::read(root);
             let habits_settings = InputHabitsSettings::read(root);
+            prediction.set_habits_enabled(habits_settings.enabled);
             {
                 let mut pending = lock_ignore_poison(pending);
                 if pending.prediction.settings != settings

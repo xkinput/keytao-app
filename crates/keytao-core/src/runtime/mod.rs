@@ -387,12 +387,18 @@ impl ImeRuntime {
 
     fn with_optional_dirs(user_data_dir: Option<PathBuf>, shared_data_dir: Option<String>) -> Self {
         let habits_root = user_data_dir.clone().or_else(default_user_data_dir);
+        let habits_enabled = habits_root
+            .as_deref()
+            .is_none_or(|root| input_habits::InputHabitsSettings::read(root).enabled);
         Self(Arc::new(ImeRuntimeState {
             user_data_dir,
             shared_data_dir,
             ime_host: false,
             ai_shortcut_platform: ai_shortcuts::AiShortcutPlatform::current(),
-            prediction: Arc::new(prediction::PredictionRuntime::for_root(habits_root)),
+            prediction: Arc::new(prediction::PredictionRuntime::for_root(
+                habits_root,
+                habits_enabled,
+            )),
             #[cfg(windows)]
             libjd_server: false,
         }))
@@ -489,10 +495,9 @@ impl ImeRuntime {
     }
 
     pub fn clear_prediction_context(&self) {
+        // R2: Zero disk I/O here (also called from key-press paths on macOS/iOS).
+        // Finalized pairs flush asynchronously on the background worker.
         self.0.prediction.cancel_all();
-        // M3/M4: Compare store with file when focus/keyboard context resets;
-        // if cleared externally, discard held-back pairs rather than finalizing them.
-        let externally_cleared = self.0.prediction.sync_habits_now();
         let mut callbacks = Vec::new();
         let mut finalized_pairs = Vec::new();
         for session in lock_ignore_poison(&PROCESS_RIME.sessions).iter() {
@@ -501,9 +506,7 @@ impl ImeRuntime {
                     let mut pending = lock_ignore_poison(&pending);
                     let had_ui =
                         pending.prediction.loading.is_some() || pending.prediction.overlay.is_some();
-                    if externally_cleared {
-                        pending.prediction.habit_chain.discard_and_break();
-                    } else if let Some(pair) = pending.prediction.habit_chain.finalize_and_break() {
+                    if let Some(pair) = pending.prediction.habit_chain.finalize_and_break() {
                         finalized_pairs.push(pair);
                     }
                     pending.prediction.clear();
@@ -1081,6 +1084,7 @@ impl ImeRuntime {
                             &mut inner,
                             &dirs.user,
                             &session.pending,
+                            &session.prediction,
                         )?;
                         drop(rime);
                         changed.push(session.clone());

@@ -328,12 +328,17 @@ impl ImeRuntimeSession {
         }
 
         if is_release_only && !navigated_native_candidates && state.committed.is_none() {
-            // M1: Keep frontend state and core overlay strictly identical across
-            // key releases, including when a 400ms timer or AI reply landed
-            // concurrently while Rime processed the release.
+            // M1 & Small 1: Keep frontend state and core overlay strictly
+            // identical across key releases while preserving any mode toggle
+            // (e.g. solo-Shift) that Rime applied on the release.
             if state.preedit.is_empty() && state.candidates.is_empty() {
-                if let Some(overlay) = &context.overlay {
+                if let Some(overlay) = context.overlay.as_mut() {
+                    overlay.ascii_mode = state.ascii_mode;
+                    overlay.schema_id = state.schema_id.clone();
+                    overlay.schema_name = state.schema_name.clone();
+                    let switch_hint = state.switch_hint.take();
                     *state = overlay.clone();
+                    state.switch_hint = switch_hint;
                 }
             } else if !state.prediction {
                 context.overlay = None;
@@ -862,17 +867,21 @@ impl ImeRuntimeSession {
             return None;
         };
 
-        // M1: A key release never changes the list, and the returned state
-        // always matches the visible overlay kept inside core.
+        // M1 & Small 1: Key releases never dismiss an active overlay. Consume
+        // focused arrow releases; let other releases (solo-Shift, chord
+        // releases) fall through to Rime while keeping the overlay intact.
         if mask & RIME_RELEASE_MASK != 0 {
             let is_arrow_release = (rime_modifier_mask(mask) & !RIME_RELEASE_MASK) == 0
                 && matches!(key, XK_UP | XK_LEFT | XK_DOWN | XK_RIGHT)
                 && state.cloud_focused;
             context.overlay = Some(state.clone());
-            return Some(KeyProcessResult {
-                state,
-                accepted: is_arrow_release,
-            });
+            if is_arrow_release {
+                return Some(KeyProcessResult {
+                    state,
+                    accepted: true,
+                });
+            }
+            return None;
         }
 
         if cfg!(target_os = "android")
@@ -1094,20 +1103,24 @@ impl ImeRuntimeSession {
         true
     }
 
+    /// Record that the user deleted or undid what was just written in the host
+    /// editor (e.g. Android/iOS Backspace with no open composition, macOS
+    /// Cmd+Backspace or Cmd+Z). Discards any held-back habit pair instead of
+    /// learning it, clears the prediction context, and performs zero disk I/O.
+    pub fn discard_prediction_after_delete(&self) {
+        let mut pending = lock_ignore_poison(&self.pending);
+        self.prediction.cancel_queued(&self.pending);
+        pending.prediction.habit_chain.discard_and_break();
+        pending.prediction.clear();
+    }
+
     pub fn invalidate_prediction_context(&self) {
-        // M3/M4: Compare store with file off the key path before finalizing any
-        // held-back pair so an external clear discards pre-clear pairs instead
-        // of writing them back.
-        let externally_cleared = self.prediction.sync_habits_now();
+        // R2: Zero disk I/O on the key path; finalized pairs are written on
+        // the background worker (which observes any external clear first).
         let finalized = {
             let mut pending = lock_ignore_poison(&self.pending);
             self.prediction.cancel_queued(&self.pending);
-            let pair = if externally_cleared {
-                pending.prediction.habit_chain.discard_and_break();
-                None
-            } else {
-                pending.prediction.habit_chain.finalize_and_break()
-            };
+            let pair = pending.prediction.habit_chain.finalize_and_break();
             pending.prediction.clear();
             pair
         };
@@ -1133,10 +1146,7 @@ impl ImeRuntimeSession {
         if Self::is_prediction_delete_key(keysym)
             && mask & (RIME_MOD_CONTROL | RIME_MOD_ALT | RIME_MOD_SUPER | RIME_MOD_HYPER | RIME_MOD_META) == 0
         {
-            let mut pending = lock_ignore_poison(&self.pending);
-            self.prediction.cancel_queued(&self.pending);
-            pending.prediction.habit_chain.discard_and_break();
-            pending.prediction.clear();
+            self.discard_prediction_after_delete();
             return;
         }
         if key_policy::clears_prediction_context_on_application_key(keysym, mask) {

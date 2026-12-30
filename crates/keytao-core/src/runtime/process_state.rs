@@ -125,6 +125,9 @@ impl ProcessRimeState {
         for session in lock_ignore_poison(&self.sessions).iter() {
             if session.dirs.user == root {
                 let prediction = session.prediction.upgrade();
+                if let Some(prediction) = &prediction {
+                    prediction.set_habits_enabled(habits_settings.enabled);
+                }
                 let externally_cleared = prediction
                     .as_ref()
                     .is_some_and(|prediction| prediction.sync_habits_now());
@@ -240,7 +243,12 @@ impl ProcessRimeState {
             if !inner.ime_host || inner.user_data_dir != root {
                 continue;
             }
-            ImeRuntimeSession::rebuild_engine(&mut inner, root, &session.pending)?;
+            ImeRuntimeSession::rebuild_engine(
+                &mut inner,
+                root,
+                &session.pending,
+                &session.prediction,
+            )?;
             let ImeRuntimeSessionInner {
                 engine,
                 applied_input_version,

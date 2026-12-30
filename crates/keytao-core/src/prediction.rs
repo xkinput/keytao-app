@@ -266,7 +266,7 @@ mod runtime {
         panic::{catch_unwind, AssertUnwindSafe},
         path::{Path, PathBuf},
         sync::{
-            atomic::{AtomicU64, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
             Arc, Condvar, Mutex, PoisonError, Weak,
         },
         thread,
@@ -662,8 +662,9 @@ mod runtime {
     }
 
     impl PredictionRuntime {
-        pub(crate) fn for_root(root: Option<PathBuf>) -> Self {
+        pub(crate) fn for_root(root: Option<PathBuf>, habits_enabled: bool) -> Self {
             let runtime = Self::default();
+            runtime.worker.habits_enabled.store(habits_enabled, Ordering::Release);
             if let Some(root) = root {
                 runtime.set_habits_root(root);
             }
@@ -671,20 +672,43 @@ mod runtime {
         }
 
         pub(crate) fn set_habits_root(&self, root: PathBuf) {
+            let enabled = self.worker.habits_enabled.load(Ordering::Acquire);
             let changed = {
                 let mut input = lock_ignore_poison(&self.worker.input);
                 if input.root.as_ref() == Some(&root) {
                     return;
                 }
                 input.root = Some(root);
-                input.needs_load = true;
-                Self::ensure_worker_started(&self.worker, &mut input);
+                if enabled {
+                    input.needs_load = true;
+                    Self::ensure_worker_started(&self.worker, &mut input);
+                } else {
+                    input.needs_load = false;
+                }
                 true
             };
             if changed {
                 let old = lock_ignore_poison(&self.worker.habits).reset_for_new_root();
                 drop(old);
-                self.worker.ready.notify_one();
+                if enabled {
+                    self.worker.ready.notify_one();
+                }
+            }
+        }
+
+        pub(crate) fn set_habits_enabled(&self, enabled: bool) {
+            let prev = self.worker.habits_enabled.swap(enabled, Ordering::AcqRel);
+            if enabled && !prev {
+                let loaded = lock_ignore_poison(&self.worker.habits).is_loaded();
+                if !loaded {
+                    let mut input = lock_ignore_poison(&self.worker.input);
+                    if input.root.is_some() && !input.shutdown {
+                        input.needs_load = true;
+                        if Self::ensure_worker_started(&self.worker, &mut input) {
+                            self.worker.ready.notify_one();
+                        }
+                    }
+                }
             }
         }
 
@@ -819,8 +843,12 @@ mod runtime {
 
         /// Synchronously compare the in-memory store with the file on disk
         /// (called off the key path on field focus / keyboard show).
+        /// Skips disk I/O completely when `inputHabits.enabled` is false (R2).
         /// Returns `true` if an external clear or file deletion was observed.
         pub(crate) fn sync_habits_now(&self) -> bool {
+            if !self.worker.habits_enabled.load(Ordering::Acquire) {
+                return false;
+            }
             self.worker.sync_habits_from_disk()
         }
 
@@ -863,7 +891,6 @@ mod runtime {
             if input.shutdown || !Self::ensure_worker_started(&self.worker, &mut input) {
                 return;
             }
-            input.needs_sync = input.root.is_some();
             input.habit_job = Some(HabitJob {
                 pending: Arc::downgrade(pending),
                 generation: context.generation,
@@ -1077,6 +1104,7 @@ mod runtime {
         habits: Mutex<HabitStore>,
         habits_io: Mutex<()>,
         clear_seq: AtomicU64,
+        habits_enabled: AtomicBool,
     }
 
     impl Default for Worker {
@@ -1087,6 +1115,7 @@ mod runtime {
                 habits: Mutex::default(),
                 habits_io: Mutex::new(()),
                 clear_seq: AtomicU64::new(1),
+                habits_enabled: AtomicBool::new(true),
             }
         }
     }
@@ -1201,6 +1230,9 @@ mod runtime {
         }
 
         fn sync_habits_from_disk(&self) -> bool {
+            if !self.habits_enabled.load(Ordering::Acquire) {
+                return false;
+            }
             let Some(root) = lock_ignore_poison(&self.input).root.clone() else {
                 return false;
             };
@@ -1218,6 +1250,11 @@ mod runtime {
         }
 
         fn flush_habits_blocking(&self) {
+            if !self.habits_enabled.load(Ordering::Acquire)
+                && !lock_ignore_poison(&self.habits).has_pending_writes()
+            {
+                return;
+            }
             let Some(root) = lock_ignore_poison(&self.input).root.clone() else {
                 return;
             };
