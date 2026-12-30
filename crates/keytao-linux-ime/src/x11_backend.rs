@@ -13,7 +13,8 @@ use x11rb::{
     protocol::{
         xproto::{
             AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _,
-            CreateWindowAux, EventMask, Gcontext, ImageFormat, PropMode, Window, WindowClass,
+            CreateWindowAux, EventMask, Gcontext, ImageFormat, PropMode, StackMode, Window,
+            WindowClass,
         },
         Event,
     },
@@ -597,10 +598,56 @@ impl KeyTaoHandler {
             margin,
             PANEL_CARET_GAP,
         );
+
+        // The finished picture becomes the window background before the window
+        // changes its size, so the server never shows old pixels at the new size.
+        // A fresh pixmap per picture: drawing into a bound background is undefined.
+        let Ok(pixmap) = self.conn.generate_id() else {
+            return;
+        };
+        if self
+            .conn
+            .create_pixmap(self.panel_depth, pixmap, self.panel_win, w as u16, h as u16)
+            .is_err()
+        {
+            return;
+        }
+        let uploaded = self.conn.put_image(
+            ImageFormat::Z_PIXMAP,
+            pixmap,
+            self.gc,
+            w as u16,
+            h as u16,
+            0,
+            0,
+            0,
+            self.panel_depth,
+            pixels,
+        );
+        if let Err(error) = uploaded {
+            tracing::warn!("X11 candidate panel upload failed: {error}");
+            self.conn.free_pixmap(pixmap).ok();
+            return;
+        }
+        self.conn
+            .change_window_attributes(
+                self.panel_win,
+                &ChangeWindowAttributesAux::new().background_pixmap(pixmap),
+            )
+            .ok();
+        // The window keeps the picture alive.
+        self.conn.free_pixmap(pixmap).ok();
+        // Raised every time: the panel window is older than most application windows
+        // and no window manager looks after an override-redirect window.
         self.conn
             .configure_window(
                 self.panel_win,
-                &ConfigureWindowAux::new().x(x).y(y).width(w).height(h),
+                &ConfigureWindowAux::new()
+                    .x(x)
+                    .y(y)
+                    .width(w)
+                    .height(h)
+                    .stack_mode(StackMode::ABOVE),
             )
             .ok();
         apply_x11_panel_shape(
@@ -615,22 +662,11 @@ impl KeyTaoHandler {
         if !self.panel_visible {
             self.conn.map_window(self.panel_win).ok();
             self.panel_visible = true;
+        } else {
+            self.conn
+                .clear_area(false, self.panel_win, 0, 0, w as u16, h as u16)
+                .ok();
         }
-
-        self.conn
-            .put_image(
-                ImageFormat::Z_PIXMAP,
-                self.panel_win,
-                self.gc,
-                w as u16,
-                h as u16,
-                0,
-                0,
-                0,
-                self.panel_depth,
-                pixels,
-            )
-            .ok();
         self.conn.flush().ok();
     }
 
@@ -1152,7 +1188,8 @@ impl KeyTaoHandler {
                     .x(x)
                     .y(y)
                     .width(rendered.width)
-                    .height(rendered.height),
+                    .height(rendered.height)
+                    .stack_mode(StackMode::ABOVE),
             )
             .ok();
         apply_x11_voice_shape(
