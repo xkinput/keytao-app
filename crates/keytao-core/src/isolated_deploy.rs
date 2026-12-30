@@ -1158,7 +1158,8 @@ fn check_package_receipt(
     let cache_path = dirs.user_data_dir.join(INPUT_CACHE);
     let existing_cache = read_regular_bytes(&cache_path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<InputCache>(&bytes).ok());
+        .and_then(|bytes| serde_json::from_slice::<InputCache>(&bytes).ok())
+        .filter(|cache| cache.version == INPUT_CACHE_VERSION);
     let cutoff = input_stat_cutoff().ok();
     let walked = walk_input_stats(control_root, dirs, cutoff);
 
@@ -1234,7 +1235,8 @@ fn check_package_receipt_with(
     let cutoff = input_stat_cutoff().ok();
     let existing_cache = read_regular_bytes(&cache_path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<InputCache>(&bytes).ok());
+        .and_then(|bytes| serde_json::from_slice::<InputCache>(&bytes).ok())
+        .filter(|cache| cache.version == INPUT_CACHE_VERSION);
     if let (Some(stats), Some(cache)) = (stats.as_ref(), existing_cache.as_ref()) {
         if cache.stats == *stats && receipt_matches_with_cache(build, &cache.inputs, Some(cache), cutoff) {
             return Ok((cache.inputs, true));
@@ -1484,7 +1486,8 @@ fn compute_signature_from_walked(
                 next_files.insert(key, cached.clone());
                 cached.sha256
             } else if let Some(&already) = path_hashes.get(&entry.path) {
-                if entry.cacheable {
+                if entry.cacheable && input_stat(&entry.path).is_ok_and(|after| after == entry.stat)
+                {
                     next_files.insert(
                         key,
                         CachedFile {
@@ -2646,5 +2649,24 @@ mod tests {
         let c = input_check_counters();
         assert_eq!(c.dict_files_hashed, 0, "unchanged dict must not be hashed on replace: {c:?}");
         assert_eq!(c.files_hashed, 1, "only replaced file should be hashed: {c:?}");
+
+        // Restore and re-warm.
+        fs::write(&extra_path, extra_orig).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        assert!(package_receipt_matches(root, &dirs));
+
+        // 6. Mismatched InputCache version must not hit fast path.
+        let cache_path = dirs.user_data_dir.join(INPUT_CACHE);
+        let mut cache: serde_json::Value =
+            serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        cache["version"] = serde_json::json!(INPUT_CACHE_VERSION + 1);
+        fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+        reset_input_check_counters();
+        assert!(package_receipt_matches(root, &dirs));
+        let c = input_check_counters();
+        assert_eq!(
+            c.full_checks, 1,
+            "mismatched InputCache version must bypass fast path: {c:?}"
+        );
     }
 }

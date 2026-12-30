@@ -446,50 +446,21 @@ pub fn render_user_schema_logos(user_dir: &std::path::Path) {
     );
 }
 
-fn fast_schema_header_fields(text: &str) -> (Option<String>, Option<String>, Option<String>) {
-    let mut in_schema = false;
-    let mut schema_indent = 0usize;
-    let mut id = None;
-    let mut name = None;
-    let mut icon = None;
-    for raw_line in text.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let indent = raw_line.len() - raw_line.trim_start_matches([' ', '\t']).len();
-        if !in_schema {
-            if indent == 0 && trimmed.starts_with("schema:") {
-                in_schema = true;
-                schema_indent = indent;
-            }
-            continue;
-        }
-        if indent <= schema_indent {
-            break;
-        }
-        let Some((k, v)) = trimmed.split_once(':') else {
-            continue;
-        };
-        let key = k.trim();
-        let val = v
-            .split(" #")
-            .next()
-            .unwrap_or(v)
-            .trim()
-            .trim_matches(|c| c == '"' || c == '\'')
-            .trim();
-        if val.is_empty() {
-            continue;
-        }
-        match key {
-            "schema_id" => id = Some(val.to_owned()),
-            "name" => name = Some(val.to_owned()),
-            "icon" => icon = Some(val.to_owned()),
-            _ => {}
-        }
-    }
-    (id, name, icon)
+fn active_schema_header_fields(text: &str) -> (Option<String>, Option<String>) {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(text) else {
+        return (None, None);
+    };
+    let schema = yaml.get("schema");
+    let name = schema
+        .and_then(|s| s.get("name"))
+        .and_then(serde_yaml::Value::as_str)
+        .map(str::to_owned);
+    let icon = schema
+        .and_then(|s| s.get("icon"))
+        .and_then(serde_yaml::Value::as_str)
+        .map(str::to_owned);
+    (name, icon)
 }
 
 fn active_schema_search_dirs(user_dir: &Path) -> Vec<PathBuf> {
@@ -516,7 +487,7 @@ pub fn active_schema_logo_path(user_dir: &std::path::Path) -> Option<std::path::
     for dir in &search_dirs {
         let candidate = dir.join(&schema_file);
         if let Ok(text) = std::fs::read_to_string(&candidate) {
-            let (_id, name, icon) = fast_schema_header_fields(&text);
+            let (name, icon) = active_schema_header_fields(&text);
             if let Some(name) = name {
                 schema_name = name;
             }
@@ -524,8 +495,6 @@ pub fn active_schema_logo_path(user_dir: &std::path::Path) -> Option<std::path::
             break;
         }
     }
-    let output_dir = user_dir.join(".keytao-logo");
-    let existing_png = output_dir.join(format!("{schema_id}.png"));
     let candidates = keytao_schema_logo::schema_logo_candidates(
         &schema_id,
         &schema_name,
@@ -536,7 +505,7 @@ pub fn active_schema_logo_path(user_dir: &std::path::Path) -> Option<std::path::
             .iter()
             .any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.is_file()))
     });
-    if !has_source_logo && !existing_png.is_file() {
+    if !has_source_logo {
         return None;
     }
     let source = keytao_schema_logo::SchemaLogoSource {
@@ -544,7 +513,7 @@ pub fn active_schema_logo_path(user_dir: &std::path::Path) -> Option<std::path::
         schema_name,
         search_dirs,
     };
-    keytao_schema_logo::render_schema_logos_from_sources(user_dir, &[source], 192);
+    keytao_schema_logo::render_single_schema_logo(user_dir, &source, 192);
     let output = user_dir.canonicalize().ok()?.join(".keytao-logo");
     let path = output.join(format!("{schema_id}.png")).canonicalize().ok()?;
     (path.starts_with(&output) && path.is_file()).then_some(path)

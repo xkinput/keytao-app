@@ -355,8 +355,12 @@ pub fn package_schemas(core: &Core, key: &str) -> Result<Vec<PackageSchema>, Cor
     })
 }
 
+const WORD_SUPPORT_CACHE_VERSION: u32 = 1;
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct PackageWordSupport {
+    #[serde(default)]
+    version: u32,
     manifest: InputStat,
     sources: Vec<(PathBuf, Option<InputStat>)>,
     supported: bool,
@@ -364,11 +368,19 @@ pub(crate) struct PackageWordSupport {
 
 impl PackageWordSupport {
     fn matches(&self, path: &Path) -> bool {
-        stable_input_stat(path).is_ok_and(|stat| stat == self.manifest)
+        self.version == WORD_SUPPORT_CACHE_VERSION
+            && stable_input_stat(path).is_ok_and(|stat| stat == self.manifest)
             && self.sources.iter().all(|(path, stat)| {
                 stat.as_ref()
                     .is_some_and(|stat| stable_input_stat(path).is_ok_and(|current| current == *stat))
             })
+    }
+}
+
+fn canonical_word_support_key(key: &str) -> &str {
+    match key {
+        "keytao-dz" | "keytao-bj" | "keytao-yjl" => "keytao",
+        _ => key,
     }
 }
 
@@ -379,16 +391,43 @@ fn word_support_cache_path(core: &Core, key: &str) -> PathBuf {
         .join(format!("{key}.json"))
 }
 
+fn read_regular_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(std::io::Error::other(format!(
+            "not a regular file: {}",
+            path.display()
+        )));
+    }
+    fs::read(path)
+}
+
+pub(crate) fn remove_word_support_cache(core: &Core, key: &str) {
+    let canonical = canonical_word_support_key(key);
+    {
+        let mut cache = core
+            .package_word_support
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        cache.remove(key);
+        cache.remove(canonical);
+    }
+    let dir = core.env().cache_dir.join("word-support");
+    if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+        return;
+    }
+    for name in [key, canonical] {
+        let path = word_support_cache_path(core, name);
+        let _ = fs::remove_file(&path);
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static WORD_SUPPORT_DICT_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) fn supports_user_words(core: &Core, key: &str) -> Result<bool, CoreError> {
-    let key = match key {
-        "keytao-dz" | "keytao-bj" | "keytao-yjl" => "keytao",
-        _ => key,
-    };
+    let key = canonical_word_support_key(key);
     let store = PackageStore::new(core);
     let guard = core
         .pending_package
@@ -415,9 +454,15 @@ pub(crate) fn supports_user_words(core: &Core, key: &str) -> Result<bool, CoreEr
 
     // Check persisted on-disk cache before touching package inventory or dictionaries.
     let disk_cache_path = word_support_cache_path(core, key);
-    if let Some(ref manifest_stat) = manifest
-        && let Ok(bytes) = fs::read(&disk_cache_path)
+    let cache_dir_is_symlink = disk_cache_path
+        .parent()
+        .and_then(|parent| fs::symlink_metadata(parent).ok())
+        .is_some_and(|meta| meta.file_type().is_symlink());
+    if !cache_dir_is_symlink
+        && let Some(ref manifest_stat) = manifest
+        && let Ok(bytes) = read_regular_bytes(&disk_cache_path)
         && let Ok(cached) = serde_json::from_slice::<PackageWordSupport>(&bytes)
+        && cached.version == WORD_SUPPORT_CACHE_VERSION
         && cached.manifest == *manifest_stat
         && cached.matches(&metadata)
     {
@@ -494,16 +539,25 @@ pub(crate) fn supports_user_words(core: &Core, key: &str) -> Result<bool, CoreEr
     }
     if let Some(manifest) = manifest {
         let cached = PackageWordSupport {
+            version: WORD_SUPPORT_CACHE_VERSION,
             manifest,
             sources,
             supported,
         };
         if cached.matches(&metadata) {
-            if let Ok(bytes) = serde_json::to_vec(&cached) {
+            if !cache_dir_is_symlink
+                && let Ok(bytes) = serde_json::to_vec(&cached)
+            {
                 if let Some(parent) = disk_cache_path.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
-                let _ = crate::scheme_files::write_file_atomic(&disk_cache_path, &bytes);
+                let parent_ok = disk_cache_path
+                    .parent()
+                    .and_then(|parent| fs::symlink_metadata(parent).ok())
+                    .is_some_and(|meta| meta.is_dir());
+                if parent_ok {
+                    let _ = crate::scheme_files::write_file_atomic(&disk_cache_path, &bytes);
+                }
             }
             cache.insert(key.to_owned(), cached);
         }
@@ -718,6 +772,29 @@ mod tests {
         assert!(supports_user_words(&core2, "xmjd").unwrap());
         assert_eq!(WORD_SUPPORT_DICT_OPENS.with(|c| c.get()), 0);
 
+        // Mismatched cache version must bypass cache and reopen dict.
+        let mut parsed: serde_json::Value =
+            serde_json::from_slice(&fs::read(&cache_file).unwrap()).unwrap();
+        parsed["version"] = serde_json::json!(WORD_SUPPORT_CACHE_VERSION + 1);
+        fs::write(&cache_file, serde_json::to_vec(&parsed).unwrap()).unwrap();
+        let core3 = make_core();
+        WORD_SUPPORT_DICT_OPENS.with(|c| c.set(0));
+        assert!(supports_user_words(&core3, "xmjd").unwrap());
+        assert_eq!(WORD_SUPPORT_DICT_OPENS.with(|c| c.get()), 1);
+
+        // Symlinked cache file must not be followed.
+        #[cfg(unix)]
+        {
+            let target = root.join("symlink-target.json");
+            fs::copy(&cache_file, &target).unwrap();
+            fs::remove_file(&cache_file).unwrap();
+            std::os::unix::fs::symlink(&target, &cache_file).unwrap();
+            let core4 = make_core();
+            WORD_SUPPORT_DICT_OPENS.with(|c| c.set(0));
+            assert!(supports_user_words(&core4, "xmjd").unwrap());
+            assert_eq!(WORD_SUPPORT_DICT_OPENS.with(|c| c.get()), 1);
+        }
+
         // Mutating the dictionary updates ctime/mtime -> invalidates cache and detects tampering!
         let dict_path = PackageStore::new(&core2)
             .package_path("xmjd")
@@ -726,6 +803,7 @@ mod tests {
         let last = tampered.len() - 2;
         tampered[last] = b'z';
         fs::write(&dict_path, tampered).unwrap();
+        WORD_SUPPORT_DICT_OPENS.with(|c| c.set(0));
         assert!(supports_user_words(&core2, "xmjd").is_err());
         assert_eq!(WORD_SUPPORT_DICT_OPENS.with(|c| c.get()), 1);
     }

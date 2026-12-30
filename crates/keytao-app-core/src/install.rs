@@ -149,6 +149,7 @@ pub async fn install_live_scheme(
             root,
             None,
         )?;
+        crate::component_versions::invalidate_external_version_cache();
         emit_progress(core, "done", 100, "安装完成！".into());
         Ok(InstallResult {
             merged_schemas: Vec::new(),

@@ -61,8 +61,24 @@ pub fn render_schema_logos_from_sources(
     size_px: u32,
 ) {
     if let Err(error) =
-        render_schema_logos_sources_inner(output_root, sources, size_px, Limits::default())
+        render_schema_logos_sources_inner(output_root, sources, size_px, Limits::default(), true)
     {
+        eprintln!("Schema logo rendering failed: {error}");
+    }
+}
+
+pub fn render_single_schema_logo(
+    output_root: &Path,
+    source: &SchemaLogoSource,
+    size_px: u32,
+) {
+    if let Err(error) = render_schema_logos_sources_inner(
+        output_root,
+        std::slice::from_ref(source),
+        size_px,
+        Limits::default(),
+        false,
+    ) {
         eprintln!("Schema logo rendering failed: {error}");
     }
 }
@@ -118,7 +134,11 @@ pub fn schema_logo_candidates(
 fn schema_icon_in_dirs(search_dirs: &[PathBuf], schema_id: &str) -> Option<String> {
     search_dirs.iter().find_map(|dir| {
         let candidate = read_candidate(dir, &format!("{schema_id}.schema.yaml"))?;
-        let schema: serde_yaml::Value = serde_yaml::from_slice(&candidate.bytes).ok()?;
+        let bytes = candidate
+            .bytes
+            .strip_prefix(&[0xef, 0xbb, 0xbf])
+            .unwrap_or(&candidate.bytes);
+        let schema: serde_yaml::Value = serde_yaml::from_slice(bytes).ok()?;
         schema["schema"]["icon"].as_str().map(str::to_owned)
     })
 }
@@ -138,7 +158,7 @@ fn render_schema_logos_inner(
             search_dirs: vec![user_dir.join("build"), user_dir.to_path_buf()],
         })
         .collect();
-    render_schema_logos_sources_inner(user_dir, &sources, size_px, limits)
+    render_schema_logos_sources_inner(user_dir, &sources, size_px, limits, true)
 }
 
 fn render_schema_logos_sources_inner(
@@ -146,6 +166,7 @@ fn render_schema_logos_sources_inner(
     sources: &[SchemaLogoSource],
     size_px: u32,
     limits: Limits,
+    prune_others: bool,
 ) -> io::Result<()> {
     let started = Instant::now();
     let root = output_root.canonicalize()?;
@@ -181,27 +202,29 @@ fn render_schema_logos_sources_inner(
         Err(error) if error.kind() == io::ErrorKind::NotFound => HashSet::new(),
         Err(error) => return Err(error),
     };
-    for entry in fs::read_dir(&output)? {
-        if started.elapsed() >= limits.total {
-            return Ok(());
-        }
-        let entry = entry?;
-        if entry
-            .path()
-            .extension()
-            .is_some_and(|extension| extension == "png")
-        {
-            let retained = entry
+    if prune_others {
+        for entry in fs::read_dir(&output)? {
+            if started.elapsed() >= limits.total {
+                return Ok(());
+            }
+            let entry = entry?;
+            if entry
                 .path()
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .is_some_and(|id| sources.iter().any(|source| source.schema_id == id));
-            if !retained {
-                if let Err(error) = fs::remove_file(entry.path()) {
-                    eprintln!(
-                        "Could not remove old schema logo {:?}: {error}",
-                        entry.path()
-                    );
+                .extension()
+                .is_some_and(|extension| extension == "png")
+            {
+                let retained = entry
+                    .path()
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|id| sources.iter().any(|source| source.schema_id == id));
+                if !retained {
+                    if let Err(error) = fs::remove_file(entry.path()) {
+                        eprintln!(
+                            "Could not remove old schema logo {:?}: {error}",
+                            entry.path()
+                        );
+                    }
                 }
             }
         }
@@ -213,7 +236,9 @@ fn render_schema_logos_sources_inner(
             continue;
         }
         if started.elapsed() >= limits.total {
-            let _ = fs::remove_file(output.join(format!("{schema_id}.png")));
+            if prune_others {
+                let _ = fs::remove_file(output.join(format!("{schema_id}.png")));
+            }
             continue;
         }
         match render_schema_logo_inner(
@@ -239,8 +264,10 @@ fn render_schema_logos_sources_inner(
                 }
             }
             None => {
-                for extension in ["png", "source"] {
-                    let _ = fs::remove_file(output.join(format!("{schema_id}.{extension}")));
+                if prune_others {
+                    for extension in ["png", "source"] {
+                        let _ = fs::remove_file(output.join(format!("{schema_id}.{extension}")));
+                    }
                 }
             }
         }

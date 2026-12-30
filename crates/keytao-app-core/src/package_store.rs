@@ -779,6 +779,8 @@ impl<'a> PackageStore<'a> {
             return Err(error);
         }
         // The removal is committed. Drop and the startup sweep retry private staging cleanup.
+        crate::package_schemas::remove_word_support_cache(self.core, key);
+        crate::component_versions::invalidate_external_version_cache();
         if let Err(error) = delete(&tombstone.0)
             .and_then(|()| sync_directory(tombstone.0.parent().unwrap()))
         {
