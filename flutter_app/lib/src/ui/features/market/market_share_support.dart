@@ -3,14 +3,18 @@ import 'dart:convert';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../app/builtin_schemes.dart' show isBundledSchemePackage;
 import '../../../app/controller.dart';
-import '../../../app/keyboard_variants.dart' show activeVariantOf;
+import '../../../app/keyboard_variants.dart'
+    show activeVariantOf, resolveRecommendedKeyboards;
+import '../../../app/options.dart' show recommendedSchemes;
 import '../../../rust/api/market.dart';
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../components/status.dart' show LoadingPulse;
 import '../../schema_logo.dart' show SchemaLogo;
+import '../input/scheme_card.dart' show SchemeLogoTile;
 import '../keyboard/keyboard_pictures.dart';
 import '../skin/candidate_panel_preview.dart';
 import '../skin/skin_previews.dart' show previewSchemeName;
@@ -19,6 +23,239 @@ import '../skin/theme_thumbnail.dart' show ThemeThumbnail;
 
 const marketNameMaxChars = 64;
 const marketDescriptionMaxChars = 200;
+const marketSourceMaxChars = 300;
+const marketSchemeCopyrightDetail = '方案版权归原作者所有，如有侵权请举报。';
+const marketSchemeCopyrightShare = '方案版权归原作者所有，请确认你有权分享。';
+
+String marketKindLabel(MarketKindDto kind) => switch (kind) {
+  MarketKindDto.theme => '主题',
+  MarketKindDto.scheme => '方案',
+  MarketKindDto.keyboard => '键盘',
+};
+
+/// Formats byte sizes for market packages and limits (e.g. `3.2 MB`, `30 MB`,
+/// `64 KB`). When [limit] is given and [bytes] exceeds it, never rounds down
+/// to look equal to [limit].
+String formatMarketBytes(BigInt bytes, {BigInt? limit}) {
+  if (bytes <= BigInt.zero) return '0 B';
+  final kbDiv = BigInt.from(1024);
+  final mbDiv = BigInt.from(1024 * 1024);
+  final overLimit = limit != null && bytes > limit;
+
+  if (bytes < kbDiv) return '$bytes B';
+  if (bytes < mbDiv) {
+    if (bytes % kbDiv == BigInt.zero) {
+      return '${bytes ~/ kbDiv} KB';
+    }
+    var kb = bytes.toDouble() / 1024;
+    if (overLimit && limit < mbDiv) {
+      final limitKb = limit.toDouble() / 1024;
+      final rounded = double.parse(kb.toStringAsFixed(1));
+      if (rounded <= limitKb) {
+        kb = (kb * 10).ceil() / 10;
+      }
+    }
+    final text = kb.toStringAsFixed(1);
+    return text.endsWith('.0')
+        ? '${text.substring(0, text.length - 2)} KB'
+        : '$text KB';
+  }
+  if (bytes % mbDiv == BigInt.zero) {
+    return '${bytes ~/ mbDiv} MB';
+  }
+  var mb = bytes.toDouble() / (1024 * 1024);
+  if (overLimit && limit >= mbDiv) {
+    final limitMb = limit.toDouble() / (1024 * 1024);
+    final rounded = double.parse(mb.toStringAsFixed(1));
+    if (rounded <= limitMb) {
+      mb = (mb * 10).ceil() / 10;
+    }
+  }
+  final text = mb.toStringAsFixed(1);
+  return text.endsWith('.0')
+      ? '${text.substring(0, text.length - 2)} MB'
+      : '$text MB';
+}
+
+/// Formats a scheme version with a single leading `v`, or null when empty.
+String? formatSchemeVersion(String? raw) {
+  final trimmed = raw?.trim() ?? '';
+  if (trimmed.isEmpty) return null;
+  if (trimmed.startsWith('v') || trimmed.startsWith('V')) {
+    final rest = trimmed.substring(1).trim();
+    return rest.isEmpty ? null : 'v$rest';
+  }
+  return 'v$trimmed';
+}
+
+/// Formats a scheme entry count for card tags (e.g. `12.4 万词`, `5,400 词`).
+String formatSchemeEntryTag(BigInt entryCount) {
+  final n = entryCount.toInt();
+  if (n <= 0) return '';
+  return n >= 10000
+      ? '${formatMarketCount(n)}词'
+      : '${formatMarketCount(n)} 词';
+}
+
+/// Formats the one-line summary in 「将要上传」 (e.g. `3 个方案，12.4 万词条`).
+String formatSchemeUploadSummary(MarketSchemeInfoDto info) {
+  final parts = <String>[
+    if (info.schemas.isNotEmpty) '${info.schemas.length} 个方案',
+    if (info.entryCount > BigInt.zero)
+      info.entryCount >= BigInt.from(10000)
+          ? '${formatMarketCount(info.entryCount.toInt())}词条'
+          : '${formatMarketCount(info.entryCount.toInt())} 词条',
+    if (info.hasScripts) '含 Lua 脚本',
+  ];
+  return parts.join('，');
+}
+
+/// Human-readable source label for shareable scheme candidates.
+String schemeSourceKindLabel(String packageSource) => switch (packageSource) {
+  'local' => '本地导入',
+  'git' => 'Git 仓库',
+  'cloud' => '账号方案',
+  _ => '本地方案',
+};
+
+/// Only `http://` and `https://` sources are rendered as clickable links.
+bool isMarketHttpUrl(String raw) {
+  final trimmed = raw.trim();
+  if (!trimmed.startsWith('https://') && !trimmed.startsWith('http://')) {
+    return false;
+  }
+  final uri = Uri.tryParse(trimmed);
+  return uri != null &&
+      (uri.scheme == 'http' || uri.scheme == 'https') &&
+      uri.host.isNotEmpty;
+}
+
+/// Matches core's `is_shareable_scheme_package`: user-brought Rime packages
+/// (local, Git, or own cloud), excluding built-in, bundled, catalogue, and
+/// market-downloaded packages.
+bool isShareableSchemePackage(
+  AppController controller,
+  String key,
+  InstalledPackageDto? package,
+) {
+  if (package == null || !package.hasPackageZip) return false;
+  if (!controller.isLocalScheme(key) ||
+      isBundledSchemePackage(key) ||
+      recommendedSchemes.containsKey(key)) {
+    return false;
+  }
+  if (package.engine.toLowerCase() != 'rime') return false;
+  return switch (package.source) {
+    'local' || 'git' || 'cloud' => true,
+    _ => false,
+  };
+}
+
+/// Resolves recommended keyboard names for a scheme strictly via the App's own
+/// keyboard-to-schema rule (`resolveRecommendedKeyboards`), never from server.
+List<String> resolveRecommendedKeyboardNames(
+  List<KeyboardSummaryDto> keyboards,
+  List<MarketSchemeSchemaInfoDto> schemas,
+) {
+  final names = <String>[];
+  final seen = <String>{};
+  for (final schema in schemas) {
+    for (final kb in resolveRecommendedKeyboards(keyboards, schema.id)) {
+      if (seen.add(kb.name)) {
+        names.add(kb.name);
+      }
+    }
+  }
+  return names;
+}
+
+/// Builds the text-mark logo tile for a market scheme using [SchemeLogoTile]
+/// without loading any pictures from disk or network.
+Widget buildMarketSchemeTile(
+  AppController controller,
+  String name, {
+  double size = 40,
+}) {
+  final trimmed = name.trim();
+  return SchemeLogoTile(
+    controller: controller,
+    schemeKey: '',
+    name: trimmed.isEmpty ? '方' : trimmed,
+    size: size,
+  );
+}
+
+/// Opens the file list dialog for a scheme's [MarketSchemeInfoDto].
+Future<void> showMarketSchemeFilesDialog(
+  BuildContext context,
+  MarketSchemeInfoDto info,
+) => showAppDialog<void>(
+  context,
+  builder: (dialogContext) {
+    final palette = AppPalette.of(dialogContext);
+    final files = info.files;
+    final hasMoreOmitted = info.fileCount > files.length;
+    return DialogPane(
+      title: '文件（${info.fileCount} 个）',
+      actions: [
+        AppButton('关闭', onPress: () => Navigator.pop(dialogContext)),
+      ],
+      child: files.isEmpty
+          ? Text(
+              '没有可显示的文件',
+              style: AppType.body.copyWith(color: palette.muted),
+            )
+          : Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: AppSpace.s8,
+              children: [
+                if (hasMoreOmitted)
+                  Text(
+                    '仅显示体积最大的 ${files.length} 个文件，共 ${info.fileCount} 个',
+                    style: AppType.caption.copyWith(color: palette.muted),
+                  ),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 360),
+                  child: ListView.separated(
+                    shrinkWrap: true,
+                    itemCount: files.length,
+                    separatorBuilder: (_, _) =>
+                        Container(height: 1, color: palette.line),
+                    itemBuilder: (_, index) {
+                      final file = files[index];
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(
+                          vertical: AppSpace.s8,
+                        ),
+                        child: Row(
+                          spacing: AppSpace.s12,
+                          children: [
+                            Expanded(
+                              child: Text(
+                                file.name,
+                                style: AppType.body.copyWith(
+                                  color: palette.ink,
+                                ),
+                              ),
+                            ),
+                            Text(
+                              formatMarketBytes(file.size),
+                              style: AppType.caption
+                                  .merge(AppType.tabular)
+                                  .copyWith(color: palette.muted),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+    );
+  },
+);
 
 /// Counts characters the same way as the Rust core and market server
 /// (Unicode scalar values / code points).
@@ -145,7 +382,7 @@ MarketUiError classifyMarketError(Object failure) {
       case MarketErrorCodeDto.textRejected:
         return MarketUiError(
           code: failure.code,
-          message: _safeUserMessage(raw, '名称或介绍包含不允许的内容，请修改后重试'),
+          message: _safeUserMessage(raw, '填写的文本包含不允许的内容，请修改后重试'),
           atField: true,
         );
       case MarketErrorCodeDto.limitReached:

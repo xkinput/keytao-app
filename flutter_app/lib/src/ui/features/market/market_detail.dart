@@ -10,6 +10,7 @@ import '../../components/components.dart';
 import '../../mobile_keyboard_preview.dart';
 import '../../shell_frame.dart' show openSubPage;
 import '../account/login.dart' show showAccountDialog;
+import '../input/schema_selection.dart' show showPackageSchemaSelection;
 import '../keyboard/keyboard_pictures.dart';
 import '../skin/candidate_panel_preview.dart';
 import '../skin/theme_thumbnail.dart' show ThemeThumbnail;
@@ -17,15 +18,17 @@ import 'market_card.dart';
 import 'market_share_support.dart';
 import 'market_state.dart';
 
-/// Opens item detail as a sub-page on narrow windows (< 600 px) and as a
-/// large dialog on tablets and desktops, matching the prototype.
+/// Opens item detail as a sub-page for schemes (and on narrow windows < 600 px)
+/// and as a large dialog for themes/keyboards on tablets and desktops, matching
+/// the approved mockups.
 Future<void> openMarketDetail(
   BuildContext context,
   AppController controller,
   MarketItemDto item, {
   bool? initialDark,
 }) {
-  if (WidthClass.of(context) == WidthClass.compact) {
+  if (item.kind == MarketKindDto.scheme ||
+      WidthClass.of(context) == WidthClass.compact) {
     return openSubPage(
       context,
       controller,
@@ -162,7 +165,7 @@ Future<void> _blockAuthor(
   final ok = await confirm(
     context,
     title: '屏蔽作者「${item.author.name}」？',
-    text: '屏蔽后将不再显示该作者发布的主题与键盘。',
+    text: '屏蔽后将不再显示该作者发布的内容。',
     ok: '屏蔽',
     danger: true,
   );
@@ -233,41 +236,81 @@ class _MarketDetailPageState extends State<MarketDetailPage> {
   @override
   void initState() {
     super.initState();
+    widget.controller.addListener(_onControllerChanged);
     _state.requestDetailPreview(widget.item);
   }
 
   @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: Listenable.merge([widget.controller, _state]),
-    builder: (context, _) => PageScaffold(
-      key: ValueKey('market-detail-page-${widget.item.id}'),
-      title: widget.item.name,
-      onBack: () => Navigator.maybePop(context),
-      gap: AppSpace.s16,
-      actions: [
-        AppMenuButton(
-          label: '更多操作',
-          groups: _detailMenuGroups(
-            context,
-            widget.controller,
-            _state,
-            widget.item,
-            onBlocked: () => Navigator.maybePop(context),
+  void dispose() {
+    widget.controller.removeListener(_onControllerChanged);
+    super.dispose();
+  }
+
+  void _onControllerChanged() {
+    if (!mounted ||
+        ModalRoute.isCurrentOf(context) != true ||
+        !widget.controller.hasPendingSchemaSelectionPrompt) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || ModalRoute.isCurrentOf(context) != true) return;
+      final prompt = widget.controller.takePendingSchemaSelectionPrompt();
+      if (prompt == null) return;
+      unawaited(
+        showPackageSchemaSelection(
+          context,
+          widget.controller,
+          prompt.packageKey,
+          activateOnConfirm: prompt.activateOnConfirm,
+          convert: prompt.convert,
+        ),
+      );
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isScheme = widget.item.kind == MarketKindDto.scheme;
+    return ListenableBuilder(
+      listenable: Listenable.merge([widget.controller, _state]),
+      builder: (context, _) => PageScaffold(
+        key: ValueKey('market-detail-page-${widget.item.id}'),
+        title: widget.item.name,
+        form: isScheme,
+        onBack: () => Navigator.maybePop(context),
+        gap: AppSpace.s16,
+        actions: [
+          AppMenuButton(
+            label: '更多操作',
+            groups: _detailMenuGroups(
+              context,
+              widget.controller,
+              _state,
+              widget.item,
+              onBlocked: () => Navigator.maybePop(context),
+            ),
           ),
-        ),
-      ],
-      children: [
-        _MarketDetailContent(
-          controller: widget.controller,
-          state: _state,
-          item: widget.item,
-          inDialog: false,
-          initialDark: widget.initialDark,
-          onBlocked: () => Navigator.maybePop(context),
-        ),
-      ],
-    ),
-  );
+        ],
+        children: [
+          if (isScheme)
+            _MarketSchemeDetailContent(
+              controller: widget.controller,
+              state: _state,
+              item: widget.item,
+            )
+          else
+            _MarketDetailContent(
+              controller: widget.controller,
+              state: _state,
+              item: widget.item,
+              inDialog: false,
+              initialDark: widget.initialDark,
+              onBlocked: () => Navigator.maybePop(context),
+            ),
+        ],
+      ),
+    );
+  }
 }
 
 /// Dialog presentation of an item detail on tablets and desktops.
@@ -330,6 +373,598 @@ class _MarketDetailDialogState extends State<_MarketDetailDialog> {
       ),
     ),
   );
+}
+
+class _MarketSchemeDetailContent extends StatefulWidget {
+  const _MarketSchemeDetailContent({
+    required this.controller,
+    required this.state,
+    required this.item,
+  });
+
+  final AppController controller;
+  final MarketState state;
+  final MarketItemDto item;
+
+  @override
+  State<_MarketSchemeDetailContent> createState() =>
+      _MarketSchemeDetailContentState();
+}
+
+class _MarketSchemeDetailContentState
+    extends State<_MarketSchemeDetailContent> {
+  late ValueListenable<MarketPreviewEntry> _preview;
+
+  @override
+  void initState() {
+    super.initState();
+    _preview = widget.state.watchPreview(widget.item);
+  }
+
+  @override
+  void didUpdateWidget(_MarketSchemeDetailContent oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.item.id != widget.item.id ||
+        oldWidget.item.contentHash != widget.item.contentHash ||
+        oldWidget.state != widget.state) {
+      oldWidget.state.releasePreview(oldWidget.item);
+      _preview = widget.state.watchPreview(widget.item);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.state.releasePreview(widget.item);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final item = widget.item;
+    final date = formatMarketDate(item.publishedAt);
+    final source = item.source?.trim() ?? '';
+    final activationError = widget.state.schemeActivationError(item);
+    final downloadLabel = item.contentBytes > BigInt.zero
+        ? '下载 ${formatMarketBytes(item.contentBytes)}'
+        : '下载';
+
+    Widget actionControls({required bool fullWidth}) {
+      final canLike = widget.state.canLike(item);
+      final mainBtn = MarketItemAction(
+        item: item,
+        state: widget.state,
+        inDetail: true,
+        block: fullWidth,
+        downloadLabel: downloadLabel,
+        onDownload: () =>
+            unawaited(downloadMarketItem(context, widget.state, item)),
+        onUse: () => unawaited(useMarketItem(context, widget.state, item)),
+      );
+      if (!canLike) return mainBtn;
+      if (fullWidth) {
+        return LayoutBuilder(
+          builder: (context, box) {
+            final density = AppDensity.of(context);
+            final scaler = MediaQuery.textScalerOf(context);
+            final stackLike =
+                (box.maxWidth - density.control - AppSpace.s8) <
+                scaler.scale(72) + 32;
+            if (stackLike) {
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                spacing: AppSpace.s8,
+                children: [
+                  mainBtn,
+                  MarketLikeButton(
+                    item: item,
+                    state: widget.state,
+                    inDetail: true,
+                    block: true,
+                    onPress: () => unawaited(
+                      toggleMarketLike(
+                        context,
+                        widget.controller,
+                        widget.state,
+                        item,
+                      ),
+                    ),
+                  ),
+                ],
+              );
+            }
+            return Row(
+              spacing: AppSpace.s8,
+              children: [
+                Expanded(child: mainBtn),
+                MarketLikeButton(
+                  item: item,
+                  state: widget.state,
+                  inDetail: true,
+                  onPress: () => unawaited(
+                    toggleMarketLike(
+                      context,
+                      widget.controller,
+                      widget.state,
+                      item,
+                    ),
+                  ),
+                ),
+              ],
+            );
+          },
+        );
+      }
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        spacing: AppSpace.s8,
+        children: [
+          mainBtn,
+          MarketLikeButton(
+            item: item,
+            state: widget.state,
+            inDetail: true,
+            onPress: () => unawaited(
+              toggleMarketLike(context, widget.controller, widget.state, item),
+            ),
+          ),
+        ],
+      );
+    }
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: AppSpace.s16,
+      children: [
+        AppCard(
+          children: [
+            LayoutBuilder(
+              builder: (context, box) {
+                final scaler = MediaQuery.textScalerOf(context);
+                final inlineButton =
+                    WidthClass.of(context) != WidthClass.compact &&
+                    box.maxWidth >= scaler.scale(340) + 120;
+                final leadInfo = Row(
+                  spacing: AppSpace.s12,
+                  children: [
+                    buildMarketSchemeTile(
+                      widget.controller,
+                      item.name,
+                      size: 56,
+                    ),
+                    Expanded(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        spacing: AppSpace.s2,
+                        children: [
+                          Text(
+                            item.name,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: AppType.title.copyWith(color: palette.ink),
+                          ),
+                          Text(
+                            '${item.author.name} · $date',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: AppType.caption
+                                .merge(AppType.tabular)
+                                .copyWith(color: palette.muted),
+                          ),
+                          if (widget.state.statsSupported)
+                            Padding(
+                              padding: const EdgeInsets.only(top: AppSpace.s2),
+                              child: Wrap(
+                                spacing: AppSpace.s12,
+                                runSpacing: AppSpace.s4,
+                                children: [
+                                  MarketStatCount(
+                                    key: ValueKey(
+                                      'market-detail-downloads-${item.id}',
+                                    ),
+                                    icon: AppIcons.download,
+                                    count: widget.state.downloadCountOf(item),
+                                  ),
+                                  MarketStatCount(
+                                    key: ValueKey(
+                                      'market-detail-likes-${item.id}',
+                                    ),
+                                    icon: AppIcons.heart,
+                                    count: widget.state.likeCountOf(item),
+                                  ),
+                                ],
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
+                );
+                if (inlineButton) {
+                  return Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    spacing: AppSpace.s12,
+                    children: [
+                      Expanded(child: leadInfo),
+                      actionControls(fullWidth: false),
+                    ],
+                  );
+                }
+                return Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  spacing: AppSpace.s12,
+                  children: [leadInfo, actionControls(fullWidth: true)],
+                );
+              },
+            ),
+          ],
+        ),
+        if (activationError case final err?)
+          NoticeBanner(tone: Tone.error, title: err),
+        if (item.description.isNotEmpty || source.isNotEmpty)
+          Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: AppSpace.s4,
+            children: [
+              if (item.description.isNotEmpty)
+                Text(
+                  item.description,
+                  style: AppType.body.copyWith(color: palette.ink),
+                ),
+              if (source.isNotEmpty) _buildSourceLine(context, source),
+            ],
+          ),
+        Semantics(
+          header: true,
+          child: Text(
+            '方案信息',
+            style: AppType.strong.copyWith(color: palette.muted),
+          ),
+        ),
+        ValueListenableBuilder<MarketPreviewEntry>(
+          valueListenable: _preview,
+          builder: (context, entry, _) => _buildInfoBox(context, entry),
+        ),
+        Text(
+          marketSchemeCopyrightDetail,
+          key: const ValueKey('market-scheme-detail-copyright'),
+          style: AppType.caption.copyWith(color: palette.muted),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSourceLine(BuildContext context, String source) {
+    final palette = AppPalette.of(context);
+    final isLink = isMarketHttpUrl(source);
+    if (!isLink) {
+      return Text(
+        '来源：$source',
+        key: const ValueKey('market-scheme-detail-source'),
+        style: AppType.caption.copyWith(color: palette.muted),
+      );
+    }
+    return Wrap(
+      key: const ValueKey('market-scheme-detail-source'),
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        Text('来源：', style: AppType.caption.copyWith(color: palette.muted)),
+        Semantics(
+          link: true,
+          label: '打开来源 $source',
+          child: Pressable(
+            key: const ValueKey('market-scheme-detail-source-link'),
+            label: '打开来源 $source',
+            radius: AppRadius.xs,
+            bounce: false,
+            onPress: () => unawaited(widget.controller.open(source)),
+            builder: (context, state) => Text(
+              source,
+              style: AppType.caption.copyWith(
+                color: palette.accentText,
+                decoration: state == PressState.hovered
+                    ? TextDecoration.underline
+                    : TextDecoration.none,
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildInfoBox(BuildContext context, MarketPreviewEntry entry) {
+    if (entry.status == MarketPreviewStatus.needsUpdate) {
+      return const NoticeBanner(
+        tone: Tone.warning,
+        title: '需要更新 App 后才能查看此方案的详细信息',
+      );
+    }
+    if (entry.status == MarketPreviewStatus.idle ||
+        entry.status == MarketPreviewStatus.loading) {
+      return const AppCard(
+        children: [Skeleton(lines: 5, label: '正在加载方案信息…')],
+      );
+    }
+    final info = entry.schemeInfo;
+    if (entry.status == MarketPreviewStatus.broken || info == null) {
+      return NoticeBanner(
+        tone: Tone.error,
+        title: '方案信息加载失败，请重试',
+        actions: [
+          AppButton(
+            '重试',
+            icon: AppIcons.refresh,
+            onPress: () => widget.state.retryPreview(widget.item),
+          ),
+        ],
+      );
+    }
+
+    final palette = AppPalette.of(context);
+    final authors = <String>[];
+    final seenAuthors = <String>{};
+    String? version;
+    final switches = <String>[];
+    final seenSwitches = <String>{};
+    final reverseLookup = <String>[];
+    final seenReverse = <String>{};
+    int? pageSize;
+
+    for (final schema in info.schemas) {
+      for (final author in schema.authors) {
+        final trimmed = author.trim();
+        if (trimmed.isNotEmpty && seenAuthors.add(trimmed)) {
+          authors.add(trimmed);
+        }
+      }
+      version ??= formatSchemeVersion(schema.version);
+      for (final sw in schema.switches) {
+        final label = sw.map((e) => e.trim()).where((e) => e.isNotEmpty).join(' / ');
+        if (label.isNotEmpty && seenSwitches.add(label)) {
+          switches.add(label);
+        }
+      }
+      for (final rev in schema.reverseLookup) {
+        final trimmed = rev.trim();
+        if (trimmed.isNotEmpty && seenReverse.add(trimmed)) {
+          reverseLookup.add(trimmed);
+        }
+      }
+      if (pageSize == null && schema.pageSize != null && schema.pageSize! > 0) {
+        pageSize = schema.pageSize;
+      }
+    }
+    if (authors.isEmpty) {
+      final fallbackAuthor = widget.item.scheme?.author?.trim() ?? '';
+      if (fallbackAuthor.isNotEmpty) authors.add(fallbackAuthor);
+    }
+    version ??= formatSchemeVersion(widget.item.scheme?.version);
+
+    final recommendedKeyboards = resolveRecommendedKeyboardNames(
+      widget.controller.keyboards,
+      info.schemas,
+    );
+    final hasScripts = info.hasScripts || widget.item.scheme?.hasScripts == true;
+    final fileSizeBytes = info.totalBytes > BigInt.zero
+        ? info.totalBytes
+        : widget.item.contentBytes;
+
+    final rows = <Widget>[
+      if (authors.isNotEmpty)
+        _SchemeInfoRow(
+          label: '作者',
+          child: Text(
+            authors.join('\n'),
+            style: AppType.body.copyWith(color: palette.ink),
+          ),
+        ),
+      if (version != null)
+        _SchemeInfoRow(
+          label: '版本',
+          child: Text(
+            version,
+            style: AppType.body
+                .merge(AppType.tabular)
+                .copyWith(color: palette.ink),
+          ),
+        ),
+      if (info.schemas.isNotEmpty)
+        _SchemeInfoRow(
+          label: '包含方案',
+          child: Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final s in info.schemas)
+                MarketSchemeChip(s.name.trim().isNotEmpty ? s.name : s.id),
+            ],
+          ),
+        ),
+      if (switches.isNotEmpty)
+        _SchemeInfoRow(
+          label: '开关',
+          child: Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [for (final sw in switches) MarketSchemeChip(sw)],
+          ),
+        ),
+      if (info.entryCount > BigInt.zero)
+        _SchemeInfoRow(
+          label: '词条',
+          child: Text(
+            formatMarketCount(info.entryCount.toInt()),
+            style: AppType.body
+                .merge(AppType.tabular)
+                .copyWith(color: palette.ink),
+          ),
+        ),
+      if (reverseLookup.isNotEmpty)
+        _SchemeInfoRow(
+          label: '反查',
+          child: Text(
+            reverseLookup.join('、'),
+            style: AppType.body.copyWith(color: palette.ink),
+          ),
+        ),
+      if (pageSize != null)
+        _SchemeInfoRow(
+          label: '每页候选',
+          child: Text(
+            '$pageSize 个',
+            style: AppType.body
+                .merge(AppType.tabular)
+                .copyWith(color: palette.ink),
+          ),
+        ),
+      if (recommendedKeyboards.isNotEmpty)
+        _SchemeInfoRow(
+          key: const ValueKey('market-scheme-detail-recommended-keyboards'),
+          label: '推荐键盘',
+          child: Text(
+            recommendedKeyboards.join('、'),
+            style: AppType.body.copyWith(color: palette.ink),
+          ),
+        ),
+      if (hasScripts)
+        _SchemeInfoRow(
+          key: const ValueKey('market-scheme-detail-scripts'),
+          label: '脚本',
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            spacing: AppSpace.s4,
+            children: [
+              Icon(AppIcons.code, size: 15, color: palette.warningText),
+              Flexible(
+                child: Text(
+                  '含 Lua 脚本',
+                  style: AppType.body.copyWith(color: palette.warningText),
+                ),
+              ),
+            ],
+          ),
+        ),
+      if (info.fileCount > 0)
+        _SchemeInfoRow(
+          key: const ValueKey('market-scheme-detail-files'),
+          label: '文件',
+          onPress: () => unawaited(showMarketSchemeFilesDialog(context, info)),
+          child: Row(
+            spacing: AppSpace.s8,
+            children: [
+              Expanded(
+                child: Text(
+                  '${info.fileCount} 个，${formatMarketBytes(fileSizeBytes)}',
+                  style: AppType.body
+                      .merge(AppType.tabular)
+                      .copyWith(color: palette.ink),
+                ),
+              ),
+              Icon(
+                AppIcons.chevronRight,
+                size: AppIconSize.small,
+                color: palette.mutedControl,
+              ),
+            ],
+          ),
+        ),
+    ];
+
+    if (rows.isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    return Container(
+      key: const ValueKey('market-scheme-info-box'),
+      padding: const EdgeInsets.symmetric(horizontal: AppSpace.s16),
+      decoration: AppDecoration(
+        color: palette.surfaceFill,
+        border: palette.line,
+        highlight: palette.highlight,
+        radius: AppRadius.lg,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (var i = 0; i < rows.length; i++) ...[
+            if (i > 0) Container(height: 1, color: palette.line),
+            rows[i],
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _SchemeInfoRow extends StatelessWidget {
+  const _SchemeInfoRow({
+    super.key,
+    required this.label,
+    required this.child,
+    this.onPress,
+  });
+
+  final String label;
+  final Widget child;
+  final VoidCallback? onPress;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final scaler = MediaQuery.textScalerOf(context);
+    final row = LayoutBuilder(
+      builder: (context, box) {
+        final labelWidth = scaler.scale(64);
+        final stacked = box.maxWidth < labelWidth + scaler.scale(110);
+        if (stacked) {
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: AppSpace.s12),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: AppSpace.s4,
+              children: [
+                Text(label, style: AppType.caption.copyWith(color: palette.muted)),
+                child,
+              ],
+            ),
+          );
+        }
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: AppSpace.s12),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: AppSpace.s12,
+            children: [
+              SizedBox(
+                width: labelWidth,
+                child: Text(
+                  label,
+                  style: AppType.body.copyWith(color: palette.muted),
+                ),
+              ),
+              Expanded(child: child),
+            ],
+          ),
+        );
+      },
+    );
+    if (onPress == null) return row;
+    return Pressable(
+      label: label,
+      radius: AppRadius.sm,
+      bounce: false,
+      onPress: onPress,
+      builder: (_, _) => row,
+    );
+  }
 }
 
 class _MarketDetailContent extends StatefulWidget {
