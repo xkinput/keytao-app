@@ -13,7 +13,8 @@ use x11rb::{
     protocol::{
         xproto::{
             AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _,
-            CreateWindowAux, EventMask, Gcontext, ImageFormat, PropMode, Window, WindowClass,
+            CreateWindowAux, EventMask, Gcontext, ImageFormat, PropMode, StackMode, Window,
+            WindowClass,
         },
         Event,
     },
@@ -636,10 +637,17 @@ impl KeyTaoHandler {
             .ok();
         // The window keeps the picture alive.
         self.conn.free_pixmap(pixmap).ok();
+        // Raised every time: the panel window is older than most application windows
+        // and no window manager looks after an override-redirect window.
         self.conn
             .configure_window(
                 self.panel_win,
-                &ConfigureWindowAux::new().x(x).y(y).width(w).height(h),
+                &ConfigureWindowAux::new()
+                    .x(x)
+                    .y(y)
+                    .width(w)
+                    .height(h)
+                    .stack_mode(StackMode::ABOVE),
             )
             .ok();
         apply_x11_panel_shape(
@@ -1180,7 +1188,8 @@ impl KeyTaoHandler {
                     .x(x)
                     .y(y)
                     .width(rendered.width)
-                    .height(rendered.height),
+                    .height(rendered.height)
+                    .stack_mode(StackMode::ABOVE),
             )
             .ok();
         apply_x11_voice_shape(

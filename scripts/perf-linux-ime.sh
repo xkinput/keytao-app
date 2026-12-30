@@ -85,7 +85,8 @@ static Window find_panel(Display *dpy, Window self_win) {
     return found;
 }
 
-/* Hash of what the panel shows right now; 0 when it is missing or a single flat colour. */
+/* Hash of what the panel shows right now; 0 when it is missing, a single flat colour,
+ * or covered by the client window, which was mapped later than the panel was created. */
 static unsigned long panel_picture(Display *dpy, Window self_win) {
     Window panel = find_panel(dpy, self_win);
     XWindowAttributes attr;
@@ -279,7 +280,7 @@ int main(int argc, char **argv) {
     pump_events(dpy, 100);
     unsigned long typed = panel_picture(dpy, win);
     if (!shown || !moved || !typed || shown == typed) {
-        fprintf(stderr, "Panel is empty or keeps its old picture\n");
+        fprintf(stderr, "Panel is empty, covered or keeps its old picture\n");
         return 6;
     }
     if (shown == moved) fprintf(stderr, "note: Down did not change the picture\n");
