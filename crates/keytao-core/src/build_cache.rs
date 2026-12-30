@@ -1,12 +1,6 @@
-//! Safe incremental build seeding, librime binary header checks, and durability flushing
-//! for isolated Rime package deployments.
-//!
-//! Safety invariants:
-//! - Seeded files in `stage/build/` are always CoW-cloned or copied (never hardlinked) so
-//!   librime in-place writes cannot corrupt the live build.
-//! - Seeding `.schema.yaml` requires an exact SHA-256 match against `.keytao-schema-inputs.json`.
-//! - Seeding `.table.bin` / `.reverse.bin` requires an exact source-closure SHA-256 match,
-//!   valid librime header/format version, and matching non-zero recorded output size.
+//! Safe incremental build seeding, librime binary header checks, and durability flushing.
+//! Seeded files are always CoW-cloned or copied (never hardlinked) so librime in-place writes
+//! cannot corrupt the live build.
 
 use crate::RuntimeDirs;
 use serde::{Deserialize, Serialize};
@@ -30,15 +24,11 @@ pub(crate) fn reset_sync_barrier_counters() {
 }
 
 pub(crate) fn sync_barrier_counters() -> (u64, u64) {
-    (
-        SYNC_BARRIER_NS.load(Ordering::Relaxed),
-        SYNC_BARRIER_FILES.load(Ordering::Relaxed),
-    )
+    (SYNC_BARRIER_NS.load(Ordering::Relaxed), SYNC_BARRIER_FILES.load(Ordering::Relaxed))
 }
 
 fn record_sync(started: Instant, files: u64) {
-    let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    SYNC_BARRIER_NS.fetch_add(elapsed_ns, Ordering::Relaxed);
+    SYNC_BARRIER_NS.fetch_add(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
     if files > 0 {
         SYNC_BARRIER_FILES.fetch_add(files, Ordering::Relaxed);
     }
@@ -57,17 +47,22 @@ fn fsync_fd(fd: libc::c_int) -> io::Result<()> {
     }
 }
 
-/// Flush an already-open file handle without reopening it:
-/// plain `libc::fsync` on macOS/iOS, `fsync` on Linux/Android, `FlushFileBuffers` on Windows.
-pub fn sync_open_file(file: &fs::File) -> io::Result<()> {
-    let started = Instant::now();
+fn fsync_handle(file: &fs::File) -> io::Result<()> {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    let res = {
+    {
         use std::os::fd::AsRawFd;
         fsync_fd(file.as_raw_fd())
-    };
+    }
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    let res = file.sync_all();
+    {
+        file.sync_all()
+    }
+}
+
+/// Flush a still-open handle (`libc::fsync` on macOS/iOS, `fsync` on Linux/Android, `FlushFileBuffers` on Windows).
+pub fn sync_open_file(file: &fs::File) -> io::Result<()> {
+    let started = Instant::now();
+    let res = fsync_handle(file);
     record_sync(started, 1);
     res
 }
@@ -82,29 +77,20 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(not(target_os = "windows"))]
     {
         let started = Instant::now();
-        let file = fs::File::open(dir)?;
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        let res = {
-            use std::os::fd::AsRawFd;
-            fsync_fd(file.as_raw_fd())
-        };
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-        let res = file.sync_all();
+        let res = fs::File::open(dir).and_then(|f| fsync_handle(&f));
         record_sync(started, 0);
         res
     }
 }
 
-/// Flush each unique directory in `dirs` once.
 pub fn sync_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> io::Result<()> {
-    let unique: BTreeSet<PathBuf> = dirs.into_iter().collect();
-    for dir in unique {
+    for dir in dirs.into_iter().collect::<BTreeSet<_>>() {
         sync_dir(&dir)?;
     }
     Ok(())
 }
 
-/// Final drive-cache flush barrier (`F_FULLFSYNC` on macOS/iOS; no-op elsewhere).
+/// Single drive-cache barrier at the end (`F_FULLFSYNC` on macOS/iOS; no-op elsewhere).
 pub fn fullsync_barrier(dir: &Path) -> io::Result<()> {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
@@ -132,8 +118,7 @@ pub fn fullsync_barrier(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// Flush all compiled files written by librime inside the private `stage/build` directory,
-/// then flush `build_dir` itself (before writing the receipt).
+/// Flush compiled librime files in the private stage build folder, then flush the folder.
 pub(crate) fn sync_stage_build_dir(build_dir: &Path) -> io::Result<()> {
     for entry in fs::read_dir(build_dir)? {
         let entry = entry?;
@@ -151,10 +136,7 @@ pub(crate) fn sync_stage_build_dir(build_dir: &Path) -> io::Result<()> {
             res?;
         }
         #[cfg(not(target_os = "windows"))]
-        {
-            let file = fs::File::open(&path)?;
-            sync_open_file(&file)?;
-        }
+        sync_open_file(&fs::File::open(&path)?)?;
     }
     sync_dir(build_dir)
 }
@@ -162,49 +144,14 @@ pub(crate) fn sync_stage_build_dir(build_dir: &Path) -> io::Result<()> {
 pub(crate) const ARTIFACT_INDEX_FILE: &str = ".keytao-artifact-index.json";
 const ARTIFACT_INDEX_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RimeBinaryKind {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RimeBinaryKind {
     Table,
     Reverse,
     Prism,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RimeBinaryHeader {
-    pub(crate) kind: RimeBinaryKind,
-    pub(crate) format_version: String,
-}
-
-pub(crate) fn read_rime_binary_header(path: &Path) -> Option<RimeBinaryHeader> {
-    let mut file = fs::File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() < 48 {
-        return None;
-    }
-    let mut buf = [0u8; 48];
-    file.read_exact(&mut buf).ok()?;
-    let (kind, prefix) = if buf.starts_with(b"Rime::Table/") {
-        (RimeBinaryKind::Table, b"Rime::Table/".as_slice())
-    } else if buf.starts_with(b"Rime::Reverse/") {
-        (RimeBinaryKind::Reverse, b"Rime::Reverse/".as_slice())
-    } else if buf.starts_with(b"Rime::Prism/") {
-        (RimeBinaryKind::Prism, b"Rime::Prism/".as_slice())
-    } else {
-        return None;
-    };
-    let ver_slice = &buf[prefix.len()..32];
-    let end = ver_slice.iter().position(|&b| b == 0)?;
-    let format_version = (end > 0)
-        .then(|| std::str::from_utf8(&ver_slice[..end]).ok())
-        .flatten()?
-        .to_owned();
-    format_version
-        .bytes()
-        .all(|b| b.is_ascii_digit() || b == b'.')
-        .then_some(RimeBinaryHeader { kind, format_version })
-}
-
-pub(crate) fn binary_header_compatible(header: &RimeBinaryHeader, librime_version: &str) -> bool {
+fn binary_header_matches(path: &Path, kind: RimeBinaryKind, librime_version: &str) -> bool {
     let mut parts = librime_version.split('.');
     let (Some(major), Some(minor)) = (
         parts.next().and_then(|s| s.parse::<u32>().ok()),
@@ -212,20 +159,26 @@ pub(crate) fn binary_header_compatible(header: &RimeBinaryHeader, librime_versio
     ) else {
         return false;
     };
-    match header.kind {
-        RimeBinaryKind::Table => header.format_version == "4.0",
-        RimeBinaryKind::Reverse => header.format_version == "3.1",
-        RimeBinaryKind::Prism => {
-            let expected = if (major, minor) >= (1, 18) {
-                "5.0"
-            } else if (major, minor) >= (1, 16) {
-                "4.0"
-            } else {
-                "3.0"
-            };
-            header.format_version == expected
-        }
+    let Ok(mut file) = fs::File::open(path) else { return false };
+    let Ok(meta) = file.metadata() else { return false };
+    let mut buf = [0u8; 48];
+    if !meta.is_file() || meta.len() < 48 || file.read_exact(&mut buf).is_err() {
+        return false;
     }
+    let (prefix, expected): (&[u8], &str) = match kind {
+        RimeBinaryKind::Table => (b"Rime::Table/", "4.0"),
+        RimeBinaryKind::Reverse => (b"Rime::Reverse/", "3.1"),
+        RimeBinaryKind::Prism => (
+            b"Rime::Prism/",
+            if (major, minor) >= (1, 18) { "5.0" } else if (major, minor) >= (1, 16) { "4.0" } else { "3.0" },
+        ),
+    };
+    if !buf.starts_with(prefix) {
+        return false;
+    }
+    let ver = &buf[prefix.len()..32];
+    let Some(end) = ver.iter().position(|&b| b == 0) else { return false };
+    std::str::from_utf8(&ver[..end]).ok() == Some(expected)
 }
 
 #[derive(Default, Clone, Deserialize, Serialize)]
@@ -239,7 +192,7 @@ pub(crate) struct ArtifactIndex {
 }
 
 impl ArtifactIndex {
-    pub(crate) fn load(build_dir: &Path) -> Option<Self> {
+    fn load(build_dir: &Path) -> Option<Self> {
         let path = build_dir.join(ARTIFACT_INDEX_FILE);
         if !fs::symlink_metadata(&path).ok()?.is_file() {
             return None;
@@ -248,15 +201,14 @@ impl ArtifactIndex {
         (index.version == ARTIFACT_INDEX_VERSION).then_some(index)
     }
 
-    pub(crate) fn save(&self, build_dir: &Path) -> Result<(), String> {
+    fn save(&self, build_dir: &Path) -> Result<(), String> {
         let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
         crate::write_file_atomic(&build_dir.join(ARTIFACT_INDEX_FILE), &bytes)
             .map_err(|e| format!("write artifact index: {e}"))
     }
 }
 
-/// CoW-clone (`fclonefileat` / `FICLONE`) or copy `src` to `dst` (never hardlinking),
-/// preserving `mtime` so untouched artifacts stay distinguishable.
+/// CoW-clone (`fclonefileat` / `FICLONE`) or copy `src` to `dst` (never hardlinking), preserving `mtime`.
 pub(crate) fn clone_or_copy_isolated(src: &Path, dst: &Path) -> io::Result<(u64, Option<SystemTime>)> {
     let src_meta = fs::symlink_metadata(src)?;
     if !src_meta.is_file() {
@@ -271,16 +223,12 @@ pub(crate) fn clone_or_copy_isolated(src: &Path, dst: &Path) -> io::Result<(u64,
     #[cfg(target_os = "macos")]
     {
         use std::{ffi::CString, os::{fd::AsRawFd, unix::ffi::OsStrExt}};
-        const CLONE_NOOWNERCOPY: u32 = 0x0002;
         if let (Ok(input), Ok(dir), Some(fname)) = (
             fs::File::open(src),
             fs::File::open(dst.parent().unwrap()),
             dst.file_name().and_then(|n| CString::new(n.as_bytes()).ok()),
         ) {
-            if unsafe {
-                libc::fclonefileat(input.as_raw_fd(), dir.as_raw_fd(), fname.as_ptr(), CLONE_NOOWNERCOPY)
-            } == 0
-            {
+            if unsafe { libc::fclonefileat(input.as_raw_fd(), dir.as_raw_fd(), fname.as_ptr(), 0x0002) } == 0 {
                 cloned = true;
             }
         }
@@ -288,9 +236,8 @@ pub(crate) fn clone_or_copy_isolated(src: &Path, dst: &Path) -> io::Result<(u64,
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
-        const FICLONE: libc::c_ulong = 0x4004_9409;
         if let (Ok(input), Ok(output)) = (fs::File::open(src), fs::File::create(dst)) {
-            if unsafe { libc::ioctl(output.as_raw_fd(), FICLONE as _, input.as_raw_fd()) } == 0 {
+            if unsafe { libc::ioctl(output.as_raw_fd(), 0x4004_9409 as _, input.as_raw_fd()) } == 0 {
                 cloned = true;
             } else {
                 drop(output);
@@ -327,17 +274,17 @@ fn read_dict_header_yaml(path: &Path) -> Option<Value> {
 }
 
 fn resolve_data_file(user_dir: &Path, shared_dir: &Path, relative: &str) -> Option<PathBuf> {
-    let rel_path = Path::new(relative);
-    if relative.is_empty() || !rel_path.components().all(|c| matches!(c, Component::Normal(_))) {
+    let rel = Path::new(relative);
+    if relative.is_empty() || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
         return None;
     }
     [user_dir, shared_dir]
         .into_iter()
-        .map(|root| root.join(rel_path))
+        .map(|root| root.join(rel))
         .find(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
 }
 
-pub(crate) fn dict_source_closure(user_dir: &Path, shared_dir: &Path, dict_id: &str) -> Option<Vec<PathBuf>> {
+fn dict_source_closure(user_dir: &Path, shared_dir: &Path, dict_id: &str) -> Option<Vec<PathBuf>> {
     if !crate::valid_rime_build_id(dict_id) {
         return None;
     }
@@ -348,8 +295,8 @@ pub(crate) fn dict_source_closure(user_dir: &Path, shared_dir: &Path, dict_id: &
     let mut files = vec![primary_path];
     let mut stack = Vec::new();
     let push_imports = |val: &Value, stack: &mut Vec<String>| -> Option<()> {
-        if let Some(imports) = val.as_mapping()?.get(Value::String("import_tables".into())).and_then(Value::as_sequence) {
-            for item in imports.iter().rev() {
+        if let Some(seq) = val.as_mapping()?.get(Value::String("import_tables".into())).and_then(Value::as_sequence) {
+            for item in seq.iter().rev() {
                 let table = item.as_str()?;
                 if !table.is_empty() {
                     stack.push(table.to_owned());
@@ -368,18 +315,16 @@ pub(crate) fn dict_source_closure(user_dir: &Path, shared_dir: &Path, dict_id: &
         files.push(path);
         push_imports(&header, &mut stack)?;
     }
-    let use_preset = primary_map
-        .get(Value::String("use_preset_vocabulary".into()))
-        .is_some_and(|v| match v {
-            Value::Bool(b) => *b,
-            Value::String(s) => s.eq_ignore_ascii_case("true"),
-            _ => false,
-        });
-    let vocab = primary_map
+    let use_preset = primary_map.get(Value::String("use_preset_vocabulary".into())).is_some_and(|v| match v {
+        Value::Bool(b) => *b,
+        Value::String(s) => s.eq_ignore_ascii_case("true"),
+        _ => false,
+    });
+    let vocab_file = primary_map
         .get(Value::String("vocabulary".into()))
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    let vocab_file = vocab.map(|v| if v.ends_with(".txt") { v.to_owned() } else { format!("{v}.txt") })
+        .filter(|s| !s.is_empty())
+        .map(|v| if v.ends_with(".txt") { v.to_owned() } else { format!("{v}.txt") })
         .or_else(|| use_preset.then(|| "essay.txt".to_owned()));
     if let Some(fname) = vocab_file {
         if let Some(path) = resolve_data_file(user_dir, shared_dir, &fname) {
@@ -389,7 +334,7 @@ pub(crate) fn dict_source_closure(user_dir: &Path, shared_dir: &Path, dict_id: &
     Some(files)
 }
 
-pub(crate) fn compute_dict_closure_sha256(
+fn compute_dict_closure_sha256(
     librime_version: &str,
     dict_id: &str,
     files: &[PathBuf],
@@ -411,7 +356,7 @@ pub(crate) fn compute_dict_closure_sha256(
     Some(hash.finalize().into())
 }
 
-pub(crate) fn compute_default_config_sha256(
+fn compute_default_config_sha256(
     user_dir: &Path,
     shared_dir: &Path,
     librime_version: &str,
@@ -439,29 +384,20 @@ fn collect_staged_schemas_and_dicts(
     fn scan_dicts(value: &Value, dicts: &mut BTreeSet<String>) {
         match value {
             Value::Mapping(map) => {
-                if let Some(d) = map
-                    .get(Value::String("dictionary".into()))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty() && crate::valid_rime_build_id(s))
-                {
+                if let Some(d) = map.get(Value::String("dictionary".into())).and_then(Value::as_str).filter(|s| !s.is_empty() && crate::valid_rime_build_id(s)) {
                     dicts.insert(d.to_owned());
                 }
                 if let Some(packs) = map.get(Value::String("packs".into())).and_then(Value::as_sequence) {
-                    for s in packs.iter().filter_map(Value::as_str).filter(|s| crate::valid_rime_build_id(s)) {
-                        dicts.insert(s.to_owned());
-                    }
+                    dicts.extend(packs.iter().filter_map(Value::as_str).filter(|s| crate::valid_rime_build_id(s)).map(str::to_owned));
                 }
-                for v in map.values() {
-                    scan_dicts(v, dicts);
-                }
+                map.values().for_each(|v| scan_dicts(v, dicts));
             }
             Value::Sequence(items) => items.iter().for_each(|i| scan_dicts(i, dicts)),
             _ => {}
         }
     }
 
-    let (mut schemas, mut visited, mut dicts, mut primary_dict) =
-        (Vec::new(), BTreeSet::new(), BTreeSet::new(), BTreeMap::new());
+    let (mut schemas, mut visited, mut dicts, mut primary_dict) = (Vec::new(), BTreeSet::new(), BTreeSet::new(), BTreeMap::new());
     let mut pending = VecDeque::from(crate::rime::parse_schema_list_from_dir(user_dir));
     while let Some(id) = pending.pop_front() {
         if !crate::valid_rime_build_id(&id) || !visited.insert(id.clone()) {
@@ -469,14 +405,14 @@ fn collect_staged_schemas_and_dicts(
         }
         schemas.push(id.clone());
         for fname in [format!("{id}.schema.yaml"), format!("{id}.custom.yaml")] {
-            let Some(path) = resolve_data_file(user_dir, shared_dir, &fname) else { continue };
-            let Ok(yaml) = fs::read(&path).ok().and_then(|b| serde_yaml::from_slice::<Value>(&b).ok()).ok_or(()) else {
+            let Some(yaml) = resolve_data_file(user_dir, shared_dir, &fname)
+                .and_then(|p| fs::read(p).ok())
+                .and_then(|b| serde_yaml::from_slice::<Value>(&b).ok())
+            else {
                 continue;
             };
             if fname.ends_with(".schema.yaml") {
-                if let Some(d) = yaml.get("translator").and_then(|t| t.get("dictionary")).and_then(Value::as_str)
-                    .filter(|s| !s.is_empty() && crate::valid_rime_build_id(s))
-                {
+                if let Some(d) = yaml.get("translator").and_then(|t| t.get("dictionary")).and_then(Value::as_str).filter(|s| !s.is_empty() && crate::valid_rime_build_id(s)) {
                     primary_dict.insert(id.clone(), d.to_owned());
                 }
                 if let Some(deps) = yaml.get("schema").and_then(|s| s.get("dependencies")).and_then(Value::as_sequence) {
@@ -505,10 +441,6 @@ pub(crate) fn seed_stage_build(
             len > 0 && fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == len)
         })
     };
-    let header_ok = |path: &Path, kind| {
-        read_rime_binary_header(path).is_some_and(|h| h.kind == kind && binary_header_compatible(&h, &librime_version))
-    };
-
     let (user_dir, shared_dir) = (&staged_dirs.user_data_dir, &staged_dirs.shared_data_dir);
     let (schemas, mut dict_ids, schema_primary_dict) = collect_staged_schemas_and_dicts(user_dir, shared_dir);
     dict_ids.extend(prev_index.dicts.keys().cloned());
@@ -523,27 +455,23 @@ pub(crate) fn seed_stage_build(
         let table = format!("{dict_id}.table.bin");
         let prev_table = previous_build.join(&table);
         if intact(&table, &prev_table)
-            && header_ok(&prev_table, RimeBinaryKind::Table)
+            && binary_header_matches(&prev_table, RimeBinaryKind::Table, &librime_version)
             && clone_or_copy_isolated(&prev_table, &staged_dirs.staging_dir.join(&table)).is_ok()
         {
             matched_dicts.insert(dict_id.clone());
             let rev = format!("{dict_id}.reverse.bin");
             let prev_rev = previous_build.join(&rev);
-            if intact(&rev, &prev_rev) && header_ok(&prev_rev, RimeBinaryKind::Reverse) {
+            if intact(&rev, &prev_rev) && binary_header_matches(&prev_rev, RimeBinaryKind::Reverse, &librime_version) {
                 let _ = clone_or_copy_isolated(&prev_rev, &staged_dirs.staging_dir.join(&rev));
             }
         }
     }
 
     if let Some(expected_default) = prev_index.default_config_sha256 {
-        if compute_default_config_sha256(user_dir, shared_dir, &librime_version, hash_file)
-            == Some(expected_default)
+        if compute_default_config_sha256(user_dir, shared_dir, &librime_version, hash_file) == Some(expected_default)
             && intact("default.yaml", &previous_build.join("default.yaml"))
         {
-            let _ = clone_or_copy_isolated(
-                &previous_build.join("default.yaml"),
-                &staged_dirs.staging_dir.join("default.yaml"),
-            );
+            let _ = clone_or_copy_isolated(&previous_build.join("default.yaml"), &staged_dirs.staging_dir.join("default.yaml"));
         }
     }
 
@@ -555,22 +483,18 @@ pub(crate) fn seed_stage_build(
         let schema = format!("{id}.schema.yaml");
         let prev_schema = previous_build.join(&schema);
         if !intact(&schema, &prev_schema)
-            || !crate::schema_inputs::schema_config_matches_receipt(
-                user_dir, previous_build, id, staged_dirs.package_shared(), &prev_schema_receipt,
-            )
+            || !crate::schema_inputs::schema_config_matches_receipt(user_dir, previous_build, id, staged_dirs.package_shared(), &prev_schema_receipt)
             || clone_or_copy_isolated(&prev_schema, &staged_dirs.staging_dir.join(&schema)).is_err()
         {
             continue;
         }
         let primary_dict = schema_primary_dict.get(id);
         if primary_dict.is_none_or(|d| matched_dicts.contains(d)) {
-            for prism_id in std::iter::once(id.as_str())
-                .chain(primary_dict.map(String::as_str).filter(|d| *d != id.as_str()))
-            {
+            for prism_id in std::iter::once(id.as_str()).chain(primary_dict.map(String::as_str).filter(|d| *d != id.as_str())) {
                 let prism = format!("{prism_id}.prism.bin");
                 let prev_prism = previous_build.join(&prism);
                 let dst = staged_dirs.staging_dir.join(&prism);
-                if !dst.exists() && intact(&prism, &prev_prism) && header_ok(&prev_prism, RimeBinaryKind::Prism) {
+                if !dst.exists() && intact(&prism, &prev_prism) && binary_header_matches(&prev_prism, RimeBinaryKind::Prism, &librime_version) {
                     let _ = clone_or_copy_isolated(&prev_prism, &dst);
                 }
             }
@@ -578,19 +502,15 @@ pub(crate) fn seed_stage_build(
     }
 }
 
-/// Seed compiled outputs from `previous_build` into `stage_build` for the validate-only fast path.
 pub(crate) fn seed_all_for_validate_only(previous_build: &Path, stage_build: &Path) -> Result<(), String> {
     fs::create_dir_all(stage_build).map_err(|e| format!("create stage build: {e}"))?;
     for entry in fs::read_dir(previous_build).map_err(|e| format!("read previous build: {e}"))? {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
-        let Some(name_str) = name.to_str().filter(|n| !n.starts_with('.')) else {
-            continue;
-        };
+        let Some(name_str) = name.to_str().filter(|n| !n.starts_with('.')) else { continue };
         let src = entry.path();
         if fs::symlink_metadata(&src).map_err(|e| e.to_string())?.is_file() {
-            clone_or_copy_isolated(&src, &stage_build.join(name_str))
-                .map_err(|e| format!("seed {name_str}: {e}"))?;
+            clone_or_copy_isolated(&src, &stage_build.join(name_str)).map_err(|e| format!("seed {name_str}: {e}"))?;
         }
     }
     Ok(())
@@ -606,34 +526,20 @@ pub(crate) fn record_stage_artifact_index(
     if let Ok(entries) = fs::read_dir(&staged_dirs.staging_dir) {
         for entry in entries.flatten() {
             let fname = entry.file_name();
-            let Some(dict_id) = fname
-                .to_str()
-                .and_then(|n| n.strip_suffix(".table.bin"))
-                .filter(|id| crate::valid_rime_build_id(id))
-            else {
+            let Some(dict_id) = fname.to_str().and_then(|n| n.strip_suffix(".table.bin")).filter(|id| crate::valid_rime_build_id(id)) else {
                 continue;
             };
-            if read_rime_binary_header(&entry.path()).is_some_and(|h| {
-                h.kind == RimeBinaryKind::Table && binary_header_compatible(&h, &librime_version)
-            }) {
+            if binary_header_matches(&entry.path(), RimeBinaryKind::Table, &librime_version) {
                 if let Some(closure) = dict_source_closure(user_dir, shared_dir, dict_id) {
-                    if let Some(sha) =
-                        compute_dict_closure_sha256(&librime_version, dict_id, &closure, hash_file)
-                    {
+                    if let Some(sha) = compute_dict_closure_sha256(&librime_version, dict_id, &closure, hash_file) {
                         dicts.insert(dict_id.to_owned(), sha);
                     }
                 }
             }
         }
     }
-    let default_config_sha256 =
-        compute_default_config_sha256(user_dir, shared_dir, &librime_version, hash_file);
-    let index = ArtifactIndex {
-        version: ARTIFACT_INDEX_VERSION,
-        librime_version,
-        default_config_sha256,
-        dicts,
-    };
+    let default_config_sha256 = compute_default_config_sha256(user_dir, shared_dir, &librime_version, hash_file);
+    let index = ArtifactIndex { version: ARTIFACT_INDEX_VERSION, librime_version, default_config_sha256, dicts };
     let _ = index.save(&staged_dirs.staging_dir);
     Some(index)
 }

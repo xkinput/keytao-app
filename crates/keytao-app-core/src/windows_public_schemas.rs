@@ -350,22 +350,19 @@ fn collect_cacheable_dir_stats(
     ) -> Option<()> {
         for entry in std::fs::read_dir(dir).ok()? {
             let entry = entry.ok()?;
-            let kind = entry.file_type().ok()?;
-            let path = entry.path();
+            let (kind, path) = (entry.file_type().ok()?, entry.path());
             if kind.is_dir() {
-                visit(base, &path, cutoff, out)?;
-            } else if kind.is_file() {
-                let (stat, cacheable) =
-                    keytao_core::isolated_deploy::input_stat_for_cache(&path, Some(cutoff)).ok()?;
-                if !cacheable {
+                if crate::package_fs::is_link(&std::fs::symlink_metadata(&path).ok()?) {
                     return None;
                 }
-                let rel = path
-                    .strip_prefix(base)
-                    .ok()?
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                out.insert(rel, stat);
+                visit(base, &path, cutoff, out)?;
+            } else if kind.is_file() {
+                let (stat, true) =
+                    keytao_core::isolated_deploy::input_stat_for_cache(&path, Some(cutoff)).ok()?
+                else {
+                    return None;
+                };
+                out.insert(path.strip_prefix(base).ok()?.to_string_lossy().replace('\\', "/"), stat);
             } else {
                 return None;
             }
@@ -381,11 +378,10 @@ fn collect_cacheable_dir_stats(
 
 #[cfg(any(target_os = "windows", test))]
 fn hash_optional_package_json(hash: &mut Sha256, dir: &Path, cutoff: i64) -> Option<()> {
-    let Some(parent) = dir.parent() else {
+    let Some(meta_path) = dir.parent().map(|p| p.join("package.json")) else {
         hash.update([0]);
         return Some(());
     };
-    let meta_path = parent.join("package.json");
     match std::fs::symlink_metadata(&meta_path) {
         Ok(meta) if meta.is_file() => {
             let (stat, true) =
@@ -409,20 +405,16 @@ fn compute_public_source_stats_digest(
     english_dir: Option<&Path>,
     shared_dir: &Path,
 ) -> Option<[u8; 32]> {
+    let ctime_ok = |d: &Path| d.as_os_str().is_empty() || !d.is_dir() || keytao_core::isolated_deploy::dir_keeps_ctime(d);
     if !keytao_core::isolated_deploy::dir_keeps_ctime(package_dir)
-        || (english_dir.is_some_and(|dir| dir.is_dir() && !keytao_core::isolated_deploy::dir_keeps_ctime(dir)))
-        || (!shared_dir.as_os_str().is_empty()
-            && shared_dir.is_dir()
-            && !keytao_core::isolated_deploy::dir_keeps_ctime(shared_dir))
+        || !english_dir.is_none_or(ctime_ok)
+        || !ctime_ok(shared_dir)
     {
         return None;
     }
     let cutoff = keytao_core::isolated_deploy::input_stat_cutoff_secs()?;
     let pkg = collect_cacheable_dir_stats(package_dir, cutoff)?;
-    let eng = match english_dir {
-        Some(dir) => Some(collect_cacheable_dir_stats(dir, cutoff)?),
-        None => None,
-    };
+    let eng = english_dir.map(|d| collect_cacheable_dir_stats(d, cutoff)).transpose()?;
     let shared = collect_cacheable_dir_stats(shared_dir, cutoff)?;
     let mut hash = Sha256::new();
     hash.update(b"keytao-windows-public-source-stats/v2\0");
@@ -430,11 +422,7 @@ fn compute_public_source_stats_digest(
     hash_optional_package_json(&mut hash, package_dir, cutoff)?;
     hash.update([0]);
     hash.update(serde_json::to_vec(&eng).ok()?);
-    if let Some(dir) = english_dir {
-        hash_optional_package_json(&mut hash, dir, cutoff)?;
-    } else {
-        hash.update([0]);
-    }
+    if let Some(dir) = english_dir { hash_optional_package_json(&mut hash, dir, cutoff)?; } else { hash.update([0]); }
     hash.update([0]);
     hash.update(serde_json::to_vec(&shared).ok()?);
     Some(hash.finalize().into())
@@ -443,106 +431,52 @@ fn compute_public_source_stats_digest(
 #[cfg(any(target_os = "windows", test))]
 #[allow(clippy::too_many_arguments)]
 fn public_cache_up_to_date_fast(
-    root: &Path,
-    cache: &Path,
-    package_dir: &Path,
-    english_dir: Option<&Path>,
-    shared_dir: &Path,
-    librime_version: &str,
-    app_version: &str,
-    key: &str,
-    require_activated: bool,
+    root: &Path, cache: &Path, package_dir: &Path, english_dir: Option<&Path>, shared_dir: &Path,
+    librime_version: &str, app_version: &str, key: &str, require_activated: bool,
 ) -> bool {
-    let Some(now) = current_unix_secs() else {
+    let (Some(now), Ok(bytes)) = (current_unix_secs(), std::fs::read(cache.join(PUBLIC_SOURCE_STATS_FILE))) else {
         return false;
     };
-    let Ok(bytes) = std::fs::read(cache.join(PUBLIC_SOURCE_STATS_FILE)) else {
-        return false;
-    };
-    let Ok(recorded) = serde_json::from_slice::<PublicSourceStats>(&bytes) else {
-        return false;
-    };
+    let Ok(recorded) = serde_json::from_slice::<PublicSourceStats>(&bytes) else { return false };
     if recorded.version != PUBLIC_SOURCE_STATS_VERSION
         || recorded.recorded_at <= 0
         || now < recorded.recorded_at
         || recorded.librime_version != librime_version.trim()
         || recorded.app_version != app_version
         || recorded.shared_path != shared_dir.to_string_lossy()
+        || compute_public_source_stats_digest(package_dir, english_dir, shared_dir) != Some(recorded.stats_digest)
     {
         return false;
     }
-    let Some(current_digest) =
-        compute_public_source_stats_digest(package_dir, english_dir, shared_dir)
-    else {
-        return false;
-    };
-    if current_digest != recorded.stats_digest {
-        return false;
-    }
-    let Ok(Some(cache_gen)) = read_generation_pointer(cache, "current.txt") else {
-        return false;
-    };
+    let Ok(Some(cache_gen)) = read_generation_pointer(cache, "current.txt") else { return false };
     if cache_gen != recorded.generation
         || !compiled_generation(cache, &cache_gen).unwrap_or(false)
         || collect_public_build_outputs(cache, &cache_gen).as_ref() != Some(&recorded.build_outputs)
     {
         return false;
     }
-    if require_activated {
-        let Ok(Some(active_gen)) = read_generation_pointer(root, "current.txt") else {
-            return false;
-        };
-        if active_gen != cache_gen
-            || !has_compiled_package_at(root, key).unwrap_or(false)
-            || collect_public_build_outputs(root, &active_gen).as_ref()
-                != Some(&recorded.build_outputs)
-        {
-            return false;
-        }
-    }
-    true
+    !require_activated
+        || (read_generation_pointer(root, "current.txt").ok().flatten().as_deref() == Some(cache_gen.as_str())
+            && has_compiled_package_at(root, key).unwrap_or(false)
+            && collect_public_build_outputs(root, &cache_gen).as_ref() == Some(&recorded.build_outputs))
 }
 
 #[cfg(any(target_os = "windows", test))]
 #[allow(clippy::too_many_arguments)]
 fn write_public_source_stats(
-    cache: &Path,
-    package_dir: &Path,
-    english_dir: Option<&Path>,
-    shared_dir: &Path,
-    librime_version: &str,
-    app_version: &str,
-    expected_digest: Option<[u8; 32]>,
+    cache: &Path, package_dir: &Path, english_dir: Option<&Path>, shared_dir: &Path,
+    librime_version: &str, app_version: &str, expected_digest: Option<[u8; 32]>,
 ) {
-    let Some(expected) = expected_digest else {
-        return;
-    };
-    let Some(recorded_at) = current_unix_secs() else {
-        return;
-    };
-    let Some(stats_digest) =
-        compute_public_source_stats_digest(package_dir, english_dir, shared_dir)
-    else {
-        return;
-    };
-    if stats_digest != expected {
-        return;
-    }
-    let Ok(Some(generation)) = read_generation_pointer(cache, "current.txt") else {
-        return;
-    };
-    let Some(build_outputs) = collect_public_build_outputs(cache, &generation) else {
-        return;
-    };
+    let (Some(expected), Some(recorded_at)) = (expected_digest, current_unix_secs()) else { return };
+    let Some(stats_digest) = compute_public_source_stats_digest(package_dir, english_dir, shared_dir)
+        .filter(|d| *d == expected)
+    else { return };
+    let Ok(Some(generation)) = read_generation_pointer(cache, "current.txt") else { return };
+    let Some(build_outputs) = collect_public_build_outputs(cache, &generation) else { return };
     let data = PublicSourceStats {
-        version: PUBLIC_SOURCE_STATS_VERSION,
-        recorded_at,
-        librime_version: librime_version.trim().to_owned(),
-        app_version: app_version.to_owned(),
-        shared_path: shared_dir.to_string_lossy().into_owned(),
-        stats_digest,
-        generation,
-        build_outputs,
+        version: PUBLIC_SOURCE_STATS_VERSION, recorded_at,
+        librime_version: librime_version.trim().to_owned(), app_version: app_version.to_owned(),
+        shared_path: shared_dir.to_string_lossy().into_owned(), stats_digest, generation, build_outputs,
     };
     if let Ok(bytes) = serde_json::to_vec(&data) {
         let _ = crate::scheme_files::write_file_atomic(&cache.join(PUBLIC_SOURCE_STATS_FILE), &bytes);
@@ -551,8 +485,7 @@ fn write_public_source_stats(
 
 #[cfg(any(target_os = "windows", test))]
 fn public_deploy_lock_path(root: &Path, key: &str) -> PathBuf {
-    let digest = format!("{:x}", Sha256::digest(key));
-    root.join(format!(".public-deploy-{digest}.lock"))
+    root.join(format!(".public-deploy-{:x}.lock", Sha256::digest(key)))
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -560,12 +493,7 @@ fn open_lock_file(path: &Path) -> Result<std::fs::File, String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
+    std::fs::File::options().read(true).write(true).create(true).truncate(false).open(path)
         .map_err(|e| format!("open public deploy lock {}: {e}", path.display()))
 }
 
@@ -577,9 +505,7 @@ fn wait_for_lock(file: &std::fs::File, timeout: std::time::Duration) -> std::io:
             Ok(()) => return Ok(true),
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    return Ok(false);
-                }
+                if remaining.is_zero() { return Ok(false); }
                 std::thread::sleep(remaining.min(std::time::Duration::from_millis(50)));
             }
             Err(err) => return Err(err),
@@ -590,29 +516,19 @@ fn wait_for_lock(file: &std::fs::File, timeout: std::time::Duration) -> std::io:
 #[cfg(target_os = "windows")]
 fn acquire_public_worker_lock(root: &Path, key: &str) -> Result<std::fs::File, String> {
     let file = open_lock_file(&public_deploy_lock_path(root, key))?;
-    if !wait_for_lock(&file, std::time::Duration::from_secs(600))
+    wait_for_lock(&file, std::time::Duration::from_secs(600))
         .map_err(|e| format!("acquire public deploy worker lock: {e}"))?
-    {
-        return Err("timed out acquiring public deploy worker lock".into());
-    }
-    Ok(file)
+        .then_some(file)
+        .ok_or_else(|| "timed out acquiring public deploy worker lock".into())
 }
 
 #[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SingleflightOutcome {
-    Completed,
-    TimedOut,
-}
+enum SingleflightOutcome { Completed, TimedOut }
 
-/// Cross-process single-flight coordinator for public schema deployment using one lock file
-/// and a bounded wait. A caller that joined a running worker re-checks with its own selection
-/// and starts its own run if the finished result does not fit.
 #[cfg(any(target_os = "windows", test))]
 fn singleflight_public_deploy(
-    root: &Path,
-    key: &str,
-    wait_limit: std::time::Duration,
+    root: &Path, key: &str, wait_limit: std::time::Duration,
     mut is_up_to_date: impl FnMut() -> bool,
     mut try_activate_cached: impl FnMut() -> Result<bool, String>,
     mut run_worker: impl FnMut(&Path) -> Result<(), String>,
@@ -622,24 +538,19 @@ fn singleflight_public_deploy(
     }
     let lock_path = public_deploy_lock_path(root, key);
     let deadline = std::time::Instant::now() + wait_limit;
-
     for attempt in 0..3 {
         let file = open_lock_file(&lock_path)?;
         match keytao_core::lock_file(&file, false) {
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if !wait_for_lock(&file, remaining)
-                    .map_err(|e| format!("join running public deployment: {e}"))?
-                {
+                if !wait_for_lock(&file, remaining).map_err(|e| format!("join running public deployment: {e}"))? {
                     return Ok(SingleflightOutcome::TimedOut);
                 }
                 drop(file);
                 if is_up_to_date() || (try_activate_cached()? && is_up_to_date()) {
                     return Ok(SingleflightOutcome::Completed);
                 }
-                if attempt == 2 {
-                    break;
-                }
+                if attempt == 2 { break; }
             }
             Ok(()) => {
                 drop(file);
@@ -649,43 +560,23 @@ fn singleflight_public_deploy(
             Err(err) => return Err(format!("probe public deploy lock: {err}")),
         }
     }
-
     Err("public schema deployment did not produce a ready build".into())
 }
 
 #[cfg(target_os = "windows")]
 pub(crate) fn is_isolated_public_package_up_to_date(key: &str, require_activated: bool) -> bool {
-    let Ok(root) = public_root() else {
-        return false;
-    };
-    let Some(control_root) = keytao_core::default_user_data_dir() else {
-        return false;
-    };
+    let (Ok(root), Some(control_root), Some(version)) = (
+        public_root(), keytao_core::default_user_data_dir(), keytao_core::librime_runtime_version(),
+    ) else { return false };
     let shared_str = keytao_core::default_shared_data_dir();
     let shared = Path::new(&shared_str);
-    let Some(version) = keytao_core::librime_runtime_version() else {
-        return false;
-    };
-    let Some(dirs) = keytao_core::RuntimeDirs::for_package(&control_root, shared, key) else {
-        return false;
-    };
+    let Some(dirs) = keytao_core::RuntimeDirs::for_package(&control_root, shared, key) else { return false };
     let english_dir = (key != EASY_EN_ADDON_ID)
-        .then(|| {
-            keytao_core::RuntimeDirs::for_package(&control_root, shared, EASY_EN_ADDON_ID)
-                .map(|e| e.shared_data_dir)
-        })
+        .then(|| keytao_core::RuntimeDirs::for_package(&control_root, shared, EASY_EN_ADDON_ID).map(|e| e.shared_data_dir))
         .flatten();
-    let cache = isolated_public_cache(&root, key);
     public_cache_up_to_date_fast(
-        &root,
-        &cache,
-        &dirs.shared_data_dir,
-        english_dir.as_deref(),
-        shared,
-        &version,
-        env!("CARGO_PKG_VERSION"),
-        key,
-        require_activated,
+        &root, &isolated_public_cache(&root, key), &dirs.shared_data_dir, english_dir.as_deref(),
+        shared, &version, env!("CARGO_PKG_VERSION"), key, require_activated,
     )
 }
 

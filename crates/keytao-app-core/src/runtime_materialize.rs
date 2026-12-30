@@ -523,135 +523,84 @@ struct MaterializeFastCache {
 
 #[allow(clippy::too_many_arguments)]
 fn compute_materialize_fast_digest(
-    control_root: &Path,
-    bundled: &Path,
-    runtime: &Path,
-    key: &str,
-    sources: &RuntimeFiles,
-    selection: Option<&[String]>,
-    source_generation: Option<&str>,
-    overlay: Option<&RuntimeFiles>,
-    windows_lua: bool,
-    account_files_follow_control_root: bool,
-    app_version: &str,
+    control_root: &Path, bundled: &Path, runtime: &Path, key: &str, sources: &RuntimeFiles,
+    selection: Option<&[String]>, source_generation: Option<&str>, overlay: Option<&RuntimeFiles>,
+    windows_lua: bool, account_files_follow_control_root: bool, app_version: &str,
 ) -> Option<[u8; 32]> {
-    if !dir_keeps_ctime(runtime) || !dir_keeps_ctime(control_root) {
-        return None;
-    }
     let bundled_present = !bundled.as_os_str().is_empty() && bundled.is_dir();
-    if bundled_present && !dir_keeps_ctime(bundled) {
-        return None;
-    }
     let models_dir = control_root.join("models");
     let models_present = models_dir.is_dir();
-    if models_present && !dir_keeps_ctime(&models_dir) {
+    if !dir_keeps_ctime(runtime) || !dir_keeps_ctime(control_root)
+        || (bundled_present && !dir_keeps_ctime(bundled))
+        || (models_present && !dir_keeps_ctime(&models_dir))
+    {
         return None;
     }
     let cutoff = input_stat_cutoff_secs()?;
     if runtime.join(PENDING).try_exists().ok() != Some(false)
-        || runtime
-            .join(crate::dictionary_editor::DIRECTORY)
-            .try_exists()
-            .ok()
-            != Some(false)
+        || runtime.join(crate::dictionary_editor::DIRECTORY).try_exists().ok() != Some(false)
     {
         return None;
     }
-    let (manifest_stat, true) = input_stat_for_cache(&runtime.join(MANIFEST), Some(cutoff)).ok()?
-    else {
-        return None;
-    };
-    if manifest_stat.length() == 0 {
-        return None;
-    }
+    let (manifest_stat, true) = input_stat_for_cache(&runtime.join(MANIFEST), Some(cutoff)).ok()? else { return None };
+    if manifest_stat.length() == 0 { return None; }
 
     let mut hash = Sha256::new();
-    hash.update(b"keytao-materialize-fast/v4\0");
-    hash.update(key.as_bytes());
-    hash.update([0]);
-    hash.update(app_version.as_bytes());
-    hash.update([0]);
-    hash.update(env!("CARGO_PKG_VERSION").as_bytes());
-    hash.update([0]);
-    hash.update(current_librime_version().unwrap_or_default().as_bytes());
-    hash.update([0]);
-    hash.update(keytao_core::engine_choice::read(control_root, Some(key)).as_str().as_bytes());
+    for s in [
+        "keytao-materialize-fast/v4", key, app_version, env!("CARGO_PKG_VERSION"),
+        &current_librime_version().unwrap_or_default(),
+        keytao_core::engine_choice::read(control_root, Some(key)).as_str(),
+    ] {
+        hash.update(s.as_bytes());
+        hash.update([0]);
+    }
     hash.update([
-        0,
         u8::from(keytao_core::engine_choice::is_enabled(control_root)),
-        u8::from(windows_lua),
-        u8::from(account_files_follow_control_root),
+        u8::from(windows_lua), u8::from(account_files_follow_control_root),
         u8::from(crate::grammar_models::hold_back_relative_model_paths()),
     ]);
     hash.update(serde_json::to_vec(&selection).ok()?);
     hash.update(serde_json::to_vec(&source_generation).ok()?);
-
     for (tag, files) in [(1u8, Some(sources)), (2u8, overlay)] {
         if let Some(files) = files {
             hash.update([tag]);
             for (rel, rf) in files {
-                let sha = rf.sha256().ok()?;
                 hash.update(rel.as_bytes());
                 hash.update([0]);
-                hash.update(sha.as_bytes());
+                hash.update(rf.sha256().ok()?.as_bytes());
                 hash.update([0]);
             }
         }
     }
-
-    for rel in [
-        RuntimeDirs::SETTINGS_FILE,
-        keytao_core::english_mode::SETTINGS_FILE,
-        "rime-data/.bundled-version",
-    ] {
+    for rel in [RuntimeDirs::SETTINGS_FILE, keytao_core::english_mode::SETTINGS_FILE, "rime-data/.bundled-version"] {
         hash.update(rel.as_bytes());
         match read_optional(&control_root.join(rel)) {
-            Ok(Some(bytes)) => {
-                hash.update([1]);
-                hash.update((bytes.len() as u64).to_le_bytes());
-                hash.update(&bytes);
-            }
+            Ok(Some(bytes)) => { hash.update([1]); hash.update((bytes.len() as u64).to_le_bytes()); hash.update(&bytes); }
             Ok(None) => hash.update([0]),
             Err(_) => return None,
         }
     }
-
     let mut model_stats = if models_present {
         collect_plain_dir_stats(&models_dir, cutoff, |_| false, |_| false)?
-    } else {
-        BTreeMap::new()
-    };
+    } else { BTreeMap::new() };
     if let Ok(entries) = fs::read_dir(control_root) {
         for entry in entries.flatten() {
             let name = entry.file_name();
-            if name
-                .to_str()
-                .is_some_and(|n| n.to_ascii_lowercase().ends_with(".gram"))
-            {
-                if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
-                    return None;
-                }
-                let (stat, true) = input_stat_for_cache(&entry.path(), Some(cutoff)).ok()? else {
-                    return None;
-                };
-                if stat.length() == 0 {
-                    return None;
-                }
+            if name.to_str().is_some_and(|n| n.to_ascii_lowercase().ends_with(".gram")) {
+                if !entry.file_type().is_ok_and(|ft| ft.is_file()) { return None; }
+                let (stat, true) = input_stat_for_cache(&entry.path(), Some(cutoff)).ok()? else { return None };
+                if stat.length() == 0 { return None; }
                 model_stats.insert(format!("../{}", name.to_string_lossy()), stat);
             }
         }
     }
     hash.update([3]);
     hash.update(serde_json::to_vec(&model_stats).ok()?);
-
     let bundled_stats = if bundled_present {
         collect_plain_dir_stats(bundled, cutoff, private_path, |_| false)?
-    } else {
-        BTreeMap::new()
-    };
+    } else { BTreeMap::new() };
     hash.update([4]);
     hash.update(serde_json::to_vec(&bundled_stats).ok()?);
-
     let runtime_stats = collect_plain_dir_stats(runtime, cutoff, private_path, |rel| {
         rel == keytao_core::english_mode::SETTINGS_FILE
             || rel == keytao_core::input_habits::HABITS_FILE
@@ -661,26 +610,18 @@ fn compute_materialize_fast_digest(
     hash.update([5]);
     hash.update(serde_json::to_vec(&runtime_stats).ok()?);
     hash.update(serde_json::to_vec(&manifest_stat).ok()?);
-
-    for rel in [
-        crate::account::USER_DICTIONARY,
-        crate::account::USER_WORD_REMOVALS,
-    ] {
+    for rel in [crate::account::USER_DICTIONARY, crate::account::USER_WORD_REMOVALS] {
         let p = control_root.join(rel);
         hash.update(rel.as_bytes());
         match fs::symlink_metadata(&p) {
             Ok(_) => match input_stat_for_cache(&p, Some(cutoff)) {
-                Ok((stat, true)) => {
-                    hash.update([1]);
-                    hash.update(serde_json::to_vec(&stat).ok()?);
-                }
+                Ok((stat, true)) => { hash.update([1]); hash.update(serde_json::to_vec(&stat).ok()?); }
                 _ => return None,
             },
             Err(e) if e.kind() == ErrorKind::NotFound => hash.update([0]),
             Err(_) => return None,
         }
     }
-
     Some(hash.finalize().into())
 }
 
@@ -1684,37 +1625,6 @@ pub(crate) fn commit_converted_source<'a>(
         fs::remove_file(pending)?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn prepare_runtime(
-    control_root: &Path,
-    bundled: &Path,
-    key: &str,
-    sources: RuntimeFiles,
-    selection: Option<&[String]>,
-    source_generation: Option<String>,
-    overlay: Option<&RuntimeFiles>,
-    stage: bool,
-    windows_lua: bool,
-    account_files_follow_control_root: bool,
-) -> Result<Option<tempfile::TempDir>, CoreError> {
-    let mut stat_cache = MaterializeStatCache::new();
-    prepare_runtime_with_cache(
-        control_root,
-        bundled,
-        key,
-        sources,
-        selection,
-        source_generation,
-        overlay,
-        stage,
-        windows_lua,
-        account_files_follow_control_root,
-        "test",
-        &mut stat_cache,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3271,6 +3181,20 @@ mod smoke_fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_runtime(
+        control_root: &Path, bundled: &Path, key: &str, sources: RuntimeFiles,
+        selection: Option<&[String]>, source_generation: Option<String>,
+        overlay: Option<&RuntimeFiles>, stage: bool, windows_lua: bool,
+        account_files_follow_control_root: bool,
+    ) -> Result<Option<tempfile::TempDir>, CoreError> {
+        let mut stat_cache = MaterializeStatCache::new();
+        prepare_runtime_with_cache(
+            control_root, bundled, key, sources, selection, source_generation, overlay,
+            stage, windows_lua, account_files_follow_control_root, "test", &mut stat_cache,
+        )
+    }
 
     pub(crate) fn materialize(
         control_root: &Path,

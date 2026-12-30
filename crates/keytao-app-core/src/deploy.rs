@@ -1300,52 +1300,30 @@ async fn try_fast_skip_all_targets(
     mode: IsolatedDeploy<'_>,
     targets: &[PackageDeployTarget],
 ) -> Result<Option<DeployResult>, DeployAttemptFailure> {
-    if cfg!(target_os = "ios")
-        || targets
-            .iter()
-            .any(|t| t.materialize_error.is_some() || t.staged_inputs.is_some())
-    {
-        return Ok(None);
-    }
-    if !keytao_core::isolated_deploy::all_targets_up_to_date(root, shared, None, targets) {
+    if !keytao_core::isolated_deploy::try_skip_all_targets(
+        root,
+        shared,
+        None,
+        targets,
+        &mut |progress| core.emit(CoreEvent::DeployProgress(progress)),
+    )? {
         return Ok(None);
     }
     let active = RuntimeDirs::active_package_key(root);
-    let mut ordered: Vec<_> = targets.iter().collect();
-    ordered.sort_by_key(|target| active.as_deref() != Some(&target.package_key));
-    let total = u32::try_from(ordered.len()).map_err(|error| error.to_string())?;
-    for (offset, target) in ordered.iter().enumerate() {
-        let queued = (offset == 0)
-            .then(|| ordered[1..].iter().map(|t| t.package_key.clone()).collect())
-            .unwrap_or_default();
-        for (step, queued_package_keys) in
-            [(DeployStep::Materialize, queued), (DeployStep::Skip, Vec::new())]
-        {
-            core.emit(CoreEvent::DeployProgress(DeployProgress {
-                package_key: target.package_key.clone(),
-                package_name: target.package_name.clone(),
-                index: offset as u32 + 1,
-                total,
-                step,
-                error: None,
-                legacy_message: None,
-                queued_package_keys,
-            }));
-        }
-    }
-    let publish_deploy = mode.publishes_all() && active.is_some();
-    if publish_deploy {
+    if mode.publishes_all() && active.is_some() {
         persist_result(core, root, true)
             .map_err(|error| DeployAttemptFailure::from(error.to_string()))?;
     }
-    for target in &ordered {
+    for target in targets {
         crate::grammar_models::cleanup_legacy_runtime_models_after_deploy(
             core,
             root,
             &target.package_key,
         );
     }
-    let first = ordered[0].package_key.clone();
+    let first = active
+        .filter(|a| targets.iter().any(|t| &t.package_key == a))
+        .unwrap_or_else(|| targets[0].package_key.clone());
     finish_isolated_target(core, root, shared, mode, &first)
         .await
         .map_err(|error| DeployAttemptFailure {

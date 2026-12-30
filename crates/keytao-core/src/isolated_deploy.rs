@@ -289,22 +289,31 @@ pub fn deploy_packages(
     })
 }
 
-/// Fast read-only check (under the package deploy lock) whether every target in `targets`
-/// has no staged edits/errors and already matches its committed build receipt.
-/// Callers can use this to avoid spawning a deployment child process when nothing changed.
 pub fn all_targets_up_to_date(
     control_root: &Path,
     shared: &Path,
     package_data_root: Option<&Path>,
     targets: &[PackageDeployTarget],
 ) -> bool {
-    if targets.is_empty() || cfg!(target_os = "ios") {
-        return false;
-    }
     let Ok(_deploy) = deploy_lock(control_root, false) else {
         return false;
     };
     targets_all_ready_locked(control_root, shared, package_data_root, targets)
+}
+
+/// Check (non-blocking deploy lock) if all targets are up to date; if so, emit the
+/// expected `Materialize` + `Skip` progress events in active-first order and return `Ok(true)`.
+pub fn try_skip_all_targets(
+    control_root: &Path,
+    shared: &Path,
+    package_data_root: Option<&Path>,
+    targets: &[PackageDeployTarget],
+    progress: &mut impl FnMut(DeployProgress),
+) -> Result<bool, String> {
+    let Ok(_deploy) = deploy_lock(control_root, false) else {
+        return Ok(false);
+    };
+    try_skip_all_packages(control_root, shared, package_data_root, targets, progress)
 }
 
 fn targets_all_ready_locked(
@@ -399,26 +408,6 @@ fn try_skip_all_packages(
         }
     }
     Ok(true)
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn deploy_packages_with(
-    control_root: &Path,
-    shared: &Path,
-    package_data_root: Option<&Path>,
-    targets: &[PackageDeployTarget],
-    progress: impl FnMut(DeployProgress),
-    mut compile: impl FnMut(&RuntimeDirs, &mut dyn FnMut(DeployStep)) -> Result<(), String>,
-) -> Result<(), String> {
-    deploy_packages_with_mode(
-        control_root,
-        shared,
-        package_data_root,
-        targets,
-        progress,
-        false,
-        |dirs, _mode, steps| compile(dirs, steps),
-    )
 }
 
 fn deploy_packages_with_mode(
@@ -813,18 +802,6 @@ fn switch_package(
         crate::library_usage::activated(control_root, key, &id, !libjd_ready);
     }
     Ok(())
-}
-
-#[cfg(test)]
-fn deploy_package(
-    control_root: &Path,
-    dirs: &RuntimeDirs,
-    staged_inputs: Option<&str>,
-    mut compile: impl FnMut(&RuntimeDirs) -> Result<(), String>,
-) -> Result<DeployStep, String> {
-    deploy_package_with_mode(control_root, dirs, staged_inputs, false, |stage, _mode| {
-        compile(stage)
-    })
 }
 
 fn prepare_stage_dir(
@@ -1858,40 +1835,42 @@ fn persist_deploy_input_cache(
     }
 }
 
+fn read_valid_input_files_cache(user_data_dir: &Path) -> Option<InputFilesCache> {
+    let bytes = read_regular_bytes(&user_data_dir.join(INPUT_FILES_CACHE)).ok()?;
+    let cache: InputFilesCache = serde_json::from_slice(&bytes).ok()?;
+    (cache.version == INPUT_CACHE_VERSION && cache_clock_valid(cache.recorded_at)).then_some(cache)
+}
+
 fn load_cached_file_hashes(
     control_root: &Path,
     dirs: &RuntimeDirs,
 ) -> HashMap<PathBuf, (InputStat, [u8; 32])> {
-    let mut map = HashMap::new();
-    let Ok(bytes) = read_regular_bytes(&dirs.user_data_dir.join(INPUT_FILES_CACHE)) else {
-        return map;
+    let Some(cache) = read_valid_input_files_cache(&dirs.user_data_dir) else {
+        return HashMap::new();
     };
-    let Ok(cache) = serde_json::from_slice::<InputFilesCache>(&bytes) else {
-        return map;
-    };
-    if cache.version != INPUT_CACHE_VERSION || !cache_clock_valid(cache.recorded_at) {
-        return map;
-    }
-    for (key, entry) in cache.files {
-        let path = if let Some(rel) = key.strip_prefix("user/") {
-            if rel == crate::user_words::USER_DICTIONARY
-                && !dirs.user_data_dir.join(rel).is_file()
-                && control_root.join(rel).is_file()
-            {
-                control_root.join(rel)
+    cache
+        .files
+        .into_iter()
+        .filter_map(|(key, entry)| {
+            let path = if let Some(rel) = key.strip_prefix("user/") {
+                if rel == crate::user_words::USER_DICTIONARY
+                    && !dirs.user_data_dir.join(rel).is_file()
+                    && control_root.join(rel).is_file()
+                {
+                    control_root.join(rel)
+                } else {
+                    dirs.user_data_dir.join(rel)
+                }
+            } else if let Some(rel) = key.strip_prefix("shared/") {
+                dirs.shared_data_dir.join(rel)
+            } else if let Some(rel) = key.strip_prefix("prebuilt/") {
+                dirs.prebuilt_data_dir.join(rel)
             } else {
-                dirs.user_data_dir.join(rel)
-            }
-        } else if let Some(rel) = key.strip_prefix("shared/") {
-            dirs.shared_data_dir.join(rel)
-        } else if let Some(rel) = key.strip_prefix("prebuilt/") {
-            dirs.prebuilt_data_dir.join(rel)
-        } else {
-            continue;
-        };
-        map.insert(path, (entry.stat, entry.sha256));
-    }
-    map
+                return None;
+            };
+            Some((path, (entry.stat, entry.sha256)))
+        })
+        .collect()
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -2242,11 +2221,6 @@ fn previous_compile_inputs_match(build: &Path, compile_inputs: &[u8; 32]) -> boo
     })() == Some(true)
 }
 
-#[cfg(test)]
-fn write_receipt(build: &Path, inputs: [u8; 32]) -> Result<(), String> {
-    write_receipt_with_compile(build, inputs, None)
-}
-
 fn write_receipt_with_compile(
     build: &Path,
     inputs: [u8; 32],
@@ -2504,32 +2478,23 @@ pub fn input_stat_for_cache(path: &Path, cutoff: Option<i64>) -> io::Result<(Inp
     Ok((stat, cacheable))
 }
 
-/// Load clock-valid per-file stat+sha256 entries previously persisted by `isolated_deploy`
-/// for files inside `user_data_dir`, returning `(absolute_path -> (InputStat, hex_sha256))`.
 pub fn load_cached_user_file_hex_hashes(user_data_dir: &Path) -> BTreeMap<String, (InputStat, String)> {
-    let mut out = BTreeMap::new();
-    let Ok(bytes) = read_regular_bytes(&user_data_dir.join(INPUT_FILES_CACHE)) else {
-        return out;
+    let Some(cache) = read_valid_input_files_cache(user_data_dir) else {
+        return BTreeMap::new();
     };
-    let Ok(cache) = serde_json::from_slice::<InputFilesCache>(&bytes) else {
-        return out;
-    };
-    if cache.version != INPUT_CACHE_VERSION || !cache_clock_valid(cache.recorded_at) {
-        return out;
-    }
-    for (key, entry) in cache.files {
-        let Some(rel) = key.strip_prefix("user/") else {
-            continue;
-        };
-        let path = user_data_dir.join(rel);
-        let mut hex = String::with_capacity(64);
-        for b in entry.sha256 {
-            use std::fmt::Write as _;
-            let _ = write!(&mut hex, "{b:02x}");
-        }
-        out.insert(path.to_string_lossy().into_owned(), (entry.stat, hex));
-    }
-    out
+    cache
+        .files
+        .into_iter()
+        .filter_map(|(key, entry)| {
+            let rel = key.strip_prefix("user/")?;
+            let mut hex = String::with_capacity(64);
+            for b in entry.sha256 {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            Some((user_data_dir.join(rel).to_string_lossy().into_owned(), (entry.stat, hex)))
+        })
+        .collect()
 }
 
 #[doc(hidden)]
@@ -2771,6 +2736,25 @@ fn walk_files(
 #[cfg(all(test, not(target_os = "ios")))]
 mod tests {
     use super::*;
+
+    fn deploy_packages_with(
+        control_root: &Path, shared: &Path, package_data_root: Option<&Path>,
+        targets: &[PackageDeployTarget], progress: impl FnMut(DeployProgress),
+        mut compile: impl FnMut(&RuntimeDirs, &mut dyn FnMut(DeployStep)) -> Result<(), String>,
+    ) -> Result<(), String> {
+        deploy_packages_with_mode(control_root, shared, package_data_root, targets, progress, false, |d, _, s| compile(d, s))
+    }
+
+    fn deploy_package(
+        control_root: &Path, dirs: &RuntimeDirs, staged_inputs: Option<&str>,
+        mut compile: impl FnMut(&RuntimeDirs) -> Result<(), String>,
+    ) -> Result<DeployStep, String> {
+        deploy_package_with_mode(control_root, dirs, staged_inputs, false, |stage, _| compile(stage))
+    }
+
+    fn write_receipt(build: &Path, inputs: [u8; 32]) -> Result<(), String> {
+        write_receipt_with_compile(build, inputs, None)
+    }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     #[test]
