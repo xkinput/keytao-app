@@ -1094,9 +1094,8 @@ fn wait_stage_lease(root: &Path) -> io::Result<File> {
 }
 
 pub(crate) fn reclaim_abandoned_work(root: &Path) {
-    let Ok(_operation) = OPERATION.try_lock() else {
-        return;
-    };
+    // Not OPERATION: it would refuse an installation that starts at this moment.
+    // A running one holds the stage lease of this root, a new one waits for it.
     let Ok(_lease) = stage_lease(root) else {
         return;
     };
@@ -1245,8 +1244,7 @@ pub(crate) fn prune_stale_download_leftovers_at(
     {
         return;
     }
-    // Not OPERATION: an installation that starts at this moment would be refused
-    // instead of waiting. The stage lease and the age protect a running download.
+    // Only the stage lease, as in `reclaim_abandoned_work`.
     if let Some(_lease) = try_existing_lease(&root.join(".keytao-wanxiang-stage.lock")) {
         prune_stale_prefixed_files(root, ".keytao-wanxiang-grammar-", now, max_age);
     }
