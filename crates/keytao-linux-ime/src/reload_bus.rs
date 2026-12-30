@@ -15,9 +15,9 @@
 //! sleep at 0 % CPU without timers.
 
 use crate::voice_wiring::{
-    boottime_millis, claim_voice_menu_request_in, classify_poll_revents, ensure_private_voice_dir,
+    boottime_millis, claim_voice_menu_request_in, classify_poll_revents,
     parse_inotify_voice_events, publish_voice_menu_request_in, InotifyVoiceEvents, PollFdStatus,
-    VOICE_MENU_REQUEST_FILE,
+    VOICE_MENU_REQUEST_DIR, VOICE_MENU_REQUEST_FILE,
 };
 use std::{
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
@@ -302,13 +302,11 @@ fn subscribe_voice_signal() -> Option<(VoiceSignal, bool)> {
 fn subscribe_voice_signal_in(base_dir: &Path) -> Option<(VoiceSignal, bool)> {
     use std::os::unix::ffi::OsStrExt;
 
-    let watch_dir = match ensure_private_voice_dir(base_dir) {
-        Ok(dir) => dir,
-        Err(error) => {
-            tracing::warn!(%error, "voice menu watch: cannot prepare private runtime dir");
-            return None;
-        }
-    };
+    let watch_dir = base_dir.join(VOICE_MENU_REQUEST_DIR);
+    if let Err(error) = std::fs::create_dir_all(&watch_dir) {
+        tracing::warn!(%error, "voice menu watch: cannot create runtime dir");
+        return None;
+    }
     let c_path = std::ffi::CString::new(watch_dir.as_os_str().as_bytes()).ok()?;
     let raw = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
     if raw < 0 {
