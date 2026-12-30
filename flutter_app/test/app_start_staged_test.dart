@@ -6,7 +6,6 @@ import 'package:keytao/src/app/app.dart';
 import 'package:keytao/src/app/bootstrap.dart' show deleteLegacyStartupSnapshot;
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/platform/android_host.dart';
-import 'package:keytao/src/rust/api/core.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:material_ui/material_ui.dart';
