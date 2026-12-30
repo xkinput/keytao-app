@@ -3623,7 +3623,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 fontScale: keyboardView.currentConfig().candidateFontScale
             )
         }
-        let canShowCloud = isCloudPredictionAllowedNow() && keyboardView?.hasVisibleClipboardSuggestions != true
+        let canShowCloud = isCloudPredictionAllowedNow() && !keyboardView.hasVisibleClipboardSuggestions
         let candidates = canShowCloud ? currentState.cloudCandidates : []
         let postCommit = canShowCloud && currentState.prediction && !candidates.isEmpty
         let loading = canShowCloud && currentState.predictionLoading

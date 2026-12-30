@@ -778,7 +778,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         let labelSuffix: String?
         let desktopLabelSuffix: String
         let showComment: Bool
-        let commentPosition: String
+        let commentPosition: String?
         let paddingX: CGFloat
         let inlineGap: CGFloat
         let panelGap: CGFloat
@@ -2163,7 +2163,7 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func dismissCloudRowForClipboardSuggestions() {
         guard !visibleClipboardSuggestions.isEmpty else { return }
-        let hadAi = aiRowModel.mode != .hidden || !aiRowModel.visibleSuggestions.isEmpty
+        let hadAi = aiRowModel.mode != .none || !aiRowModel.visibleSuggestions.isEmpty
         guard hadAi else { return }
         let nowMs = Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
         aiRowModel.syncEngineState(
