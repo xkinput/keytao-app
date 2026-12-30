@@ -830,7 +830,10 @@ data class KeytaoAndroidImeConfig(
             if (runtimeRoot == null) return config
             val haptics = runtimeRoot.optJSONObject("haptics")
             val floating = runtimeRoot.optJSONObject("floating")
-            val keyboardHeight = runtimeRoot.optInt("keyboardHeightDp", config.keyboardHeightDp).coerceIn(160, 420)
+            // Older versions stored the standard height with every other setting: it is no wish of the user.
+            val storedHeight = runtimeRoot.optInt("keyboardHeightDp", defaultKeyAreaHeightDp).coerceIn(160, 420)
+            val keyboardHeight =
+                if (storedHeight == defaultKeyAreaHeightDp) config.keyboardHeightDp else storedHeight
             return config.copy(
                 hapticsEnabled = when {
                     haptics?.has("enabled") == true -> haptics.optBoolean("enabled", config.hapticsEnabled)
@@ -901,8 +904,7 @@ data class KeytaoAndroidImeConfig(
                     config.toolbarSymbolPinnedCount
                 },
                 keyboardHeightDp = keyboardHeight,
-                hasCustomKeyboardHeight = keyboardHeight != config.keyboardHeightDp &&
-                    keyboardHeight != defaultKeyAreaHeightDp,
+                hasCustomKeyboardHeight = keyboardHeight != config.keyboardHeightDp,
                 candidateBarHeightDp = if (runtimeRoot.has("candidateBarHeightDp")) {
                     runtimeRoot.optInt("candidateBarHeightDp", config.candidateBarHeightDp).coerceIn(36, 96)
                 } else {

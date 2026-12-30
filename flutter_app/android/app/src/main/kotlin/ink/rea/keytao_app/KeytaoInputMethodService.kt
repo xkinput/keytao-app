@@ -2386,8 +2386,11 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     private fun settingPatch(key: String, value: String): Any? = when (key) {
-        "keyboardHeightDp", "candidateBarHeightDp", "haptics.intensity", "keySoundVolume" ->
-            value.toFloatOrNull()?.roundToInt()
+        // The standard height means "not set" in this file, so the slider stores its neighbour.
+        "keyboardHeightDp" -> value.toFloatOrNull()?.roundToInt()?.let {
+            if (it == KeytaoAndroidImeConfig.defaultKeyAreaHeightDp) it + 1 else it
+        }
+        "candidateBarHeightDp", "haptics.intensity", "keySoundVolume" -> value.toFloatOrNull()?.roundToInt()
         "candidateFontScale" -> value.toFloatOrNull()
         "keyHintVisible", "mnemonicHintsEnabled", "numberRowEnabled", "haptics.enabled", "keySoundEnabled", "keyPreviewEnabled" ->
             value.toBooleanStrictOrNull()

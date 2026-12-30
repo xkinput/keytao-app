@@ -475,6 +475,54 @@ fn normalize_mobile_ime_backspace_gesture_mode(value: Option<&str>) -> String {
     }
 }
 
+/// The height set on the phone keyboard itself, which wins over the one in keyboard.yaml.
+///
+/// Older versions stored 238, the standard height, along with every other setting, so 238 says
+/// nothing; the keyboards store 239 for it.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn stored_keyboard_height(config: &serde_json::Map<String, serde_json::Value>) -> Option<u64> {
+    config
+        .get("keyboardHeightDp")
+        .and_then(|value| value.as_u64())
+        .filter(|height| *height != 238)
+}
+
+/// Stores a size only where it differs from the keyboard's own, so that later edits of the
+/// keyboard still show.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn store_size(
+    config: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    value: u64,
+    of_keyboard: f32,
+) {
+    if value == of_keyboard.round() as u64 {
+        config.remove(key);
+    } else {
+        config.insert(key.into(), value.into());
+    }
+}
+
+/// Forgets the height set on the phone keyboard, or only [height] if one is given.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub(crate) fn forget_stored_keyboard_height(
+    path: &Path,
+    height: Option<f64>,
+) -> Result<(), String> {
+    let mut config = read_json_object(path);
+    let stored = config
+        .get("keyboardHeightDp")
+        .and_then(|value| value.as_f64());
+    if stored.is_none() || height.is_some_and(|height| stored != Some(height.round())) {
+        return Ok(());
+    }
+    config.remove("keyboardHeightDp");
+    let content = serde_json::to_string_pretty(&serde_json::Value::Object(config))
+        .map_err(|e| format!("序列化移动端输入法配置失败: {e}"))?;
+    write_file_atomic(path, format!("{content}\n").as_bytes())
+        .map_err(|e| format!("写入移动端输入法配置失败 {}: {e}", path.display()))
+}
+
 #[cfg(any(target_os = "android", target_os = "ios"))]
 fn normalize_mobile_ime_keyboard_height_scale(value: Option<u64>) -> u8 {
     match value {
@@ -558,9 +606,7 @@ fn android_ime_haptics_settings_from_config(
     let keyboard = resolved
         .or_else(|_| keytao_theme::resolve_keyboard_from_paths(None, None))
         .unwrap_or_default();
-    let keyboard_height_dp = config
-        .get("keyboardHeightDp")
-        .and_then(|value| value.as_u64())
+    let keyboard_height_dp = stored_keyboard_height(&config)
         .unwrap_or(keyboard.height.round() as u64)
         .clamp(160, 420) as u16;
     let candidate_bar_height_dp = config
@@ -820,13 +866,23 @@ pub async fn set_android_ime_input_settings(
                     &backspace_gesture_mode,
                 ))),
             );
-            config.insert(
-                "keyboardHeightDp".into(),
-                serde_json::Value::from(keyboard_height_dp.clamp(160, 420)),
+            let keyboard_path = root.join("keyboard.yaml");
+            let keyboard = keytao_theme::resolve_keyboard_from_paths(
+                None,
+                keyboard_path.is_file().then_some(keyboard_path.as_path()),
+            )
+            .unwrap_or_default();
+            store_size(
+                &mut config,
+                "keyboardHeightDp",
+                keyboard_height_dp.clamp(160, 420).into(),
+                keyboard.height,
             );
-            config.insert(
-                "candidateBarHeightDp".into(),
-                serde_json::Value::from(candidate_bar_height_dp.clamp(36, 96)),
+            store_size(
+                &mut config,
+                "candidateBarHeightDp",
+                candidate_bar_height_dp.clamp(36, 96).into(),
+                keyboard.candidate_bar_height,
             );
             config.insert(
                 "swipeThresholdDp".into(),
@@ -3668,6 +3724,33 @@ mod tests {
         .unwrap();
         let settings = ime_ui_settings_from_paths(path.clone(), None, String::new()).unwrap();
         assert_eq!(settings.accent_color_override.as_deref(), Some("#D87A32"));
+    }
+
+    #[test]
+    fn a_phone_setting_never_freezes_the_height_of_the_keyboard() {
+        let mut config = serde_json::Map::new();
+        config.insert("keyboardHeightDp".into(), 238.into());
+        assert_eq!(stored_keyboard_height(&config), None);
+        // Saved unchanged, the size of the keyboard is not stored; a set one is.
+        store_size(&mut config, "keyboardHeightDp", 300, 300.0);
+        assert!(!config.contains_key("keyboardHeightDp"));
+        store_size(&mut config, "keyboardHeightDp", 260, 300.0);
+        assert_eq!(stored_keyboard_height(&config), Some(260));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("android_ime.json");
+        let write = |height: u64| {
+            std::fs::write(&path, format!(r#"{{"keyboardHeightDp":{height},"x":1}}"#)).unwrap()
+        };
+        write(260);
+        forget_stored_keyboard_height(&path, Some(300.0)).unwrap();
+        assert_eq!(stored_keyboard_height(&read_json_object(&path)), Some(260));
+        forget_stored_keyboard_height(&path, None).unwrap();
+        let left = read_json_object(&path);
+        assert!(!left.contains_key("keyboardHeightDp") && left["x"] == 1);
+        write(300);
+        forget_stored_keyboard_height(&path, Some(300.0)).unwrap();
+        assert_eq!(stored_keyboard_height(&read_json_object(&path)), None);
     }
 
     #[test]

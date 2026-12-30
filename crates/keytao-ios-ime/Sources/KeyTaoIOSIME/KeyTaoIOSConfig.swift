@@ -1215,11 +1215,10 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         if let toolbarPinnedCount = runtime.toolbarPinnedCount {
             next.toolbarPinnedCount = Self.clampInt(toolbarPinnedCount, min: 1, max: 12)
         }
-        if let keyboardHeightDp = runtime.keyboardHeightDp {
+        // Older versions stored the standard height with every other setting: it is no wish of the user.
+        if let keyboardHeightDp = runtime.keyboardHeightDp, keyboardHeightDp != Self.fallback.keyboardHeightDp {
             next.keyboardHeightDp = Self.clamp(keyboardHeightDp, min: 160, max: 420)
-            // Older settings saved the stock height even when the user never adjusted it.
             next.hasCustomKeyboardHeight = next.keyboardHeightDp != config.keyboardHeightDp
-                && next.keyboardHeightDp != Self.fallback.keyboardHeightDp
         }
         if let candidateBarHeightDp = runtime.candidateBarHeightDp {
             next.candidateBarHeightDp = Self.clamp(candidateBarHeightDp, min: 36, max: 96)

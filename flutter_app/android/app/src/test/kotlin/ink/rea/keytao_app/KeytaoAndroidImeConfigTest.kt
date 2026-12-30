@@ -35,6 +35,18 @@ class KeytaoAndroidImeConfigTest {
     }
 
     @Test
+    fun `an own keyboard keeps its height next to the stored standard one`() {
+        val own = JSONObject("""{"id":"my.layout","height":320}""")
+        val defaults = JSONObject(java.io.File("src/main/res/raw/keytao_android_ime.json").readText())
+        val stale = KeytaoAndroidImeConfig.parseSources(own, """{"keyboardHeightDp":238}""", defaults)
+        assertEquals(320, stale.keyboardHeightDp)
+        assertFalse(stale.hasCustomKeyboardHeight)
+        val slider = KeytaoAndroidImeConfig.parseSources(own, """{"keyboardHeightDp":239}""", defaults)
+        assertEquals(239, slider.keyboardHeightDp)
+        assertTrue(slider.hasCustomKeyboardHeight)
+    }
+
+    @Test
     fun `hidden number rows apply in both languages while embedded layouts allow an English number row`() {
         val hidden = KeytaoAndroidImeConfig.parse("""{"numberRow":"hidden","numberRowEnabled":true}""")
         assertFalse(hidden.supportsNumberRow(false))

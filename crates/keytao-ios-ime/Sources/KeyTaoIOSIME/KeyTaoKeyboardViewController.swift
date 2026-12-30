@@ -1353,7 +1353,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func settingPatch(key: String, value: String) -> Any? {
         switch key {
-        case "keyboardHeightDp", "candidateBarHeightDp", "haptics.intensity", "keySoundVolume":
+        case "keyboardHeightDp":
+            // The standard height means "not set" in this file, so the slider stores its neighbour.
+            return Double(value).map { Int($0.rounded()) }
+                .map { $0 == Int(KeyTaoIOSImeConfig.fallback.keyboardHeightDp) ? $0 + 1 : $0 }
+        case "candidateBarHeightDp", "haptics.intensity", "keySoundVolume":
             return Double(value).map { Int($0.rounded()) }
         case "candidateFontScale":
             return Double(value)
