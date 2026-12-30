@@ -293,26 +293,29 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
     ];
   }
 
-  Widget _download() {
-    final job = downloadJob(_c.installProgress?.percent ?? 0);
-    return AppCard(
-      children: [
-        Row(
-          spacing: AppSpace.s12,
-          children: [
-            Expanded(
-              child: AppProgress(label: job.label, value: job.value),
-            ),
-            AppButton(
-              AppStrings.cancel,
-              icon: AppIcons.x,
-              onPress: _c.cancelDownload,
-            ),
-          ],
-        ),
-      ],
-    );
-  }
+  Widget _download() => VisibleListenableBuilder(
+    listenable: _c.progressListenable,
+    builder: (context, _) {
+      final job = downloadJob(_c.installProgress?.percent ?? 0);
+      return AppCard(
+        children: [
+          Row(
+            spacing: AppSpace.s12,
+            children: [
+              Expanded(
+                child: AppProgress(label: job.label, value: job.value),
+              ),
+              AppButton(
+                AppStrings.cancel,
+                icon: AppIcons.x,
+                onPress: _c.cancelDownload,
+              ),
+            ],
+          ),
+        ],
+      );
+    },
+  );
 
   Widget _skeleton(BuildContext context, bool touch) => touch
       ? const AppCard(children: [Skeleton(lines: 6)])

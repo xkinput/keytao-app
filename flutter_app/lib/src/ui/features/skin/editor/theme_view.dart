@@ -1,5 +1,3 @@
-import 'dart:convert';
-
 typedef Json = Map<String, dynamic>;
 
 /// Reads `a.b.c`. Null when a part is missing.
@@ -94,7 +92,15 @@ void _remove(Json layer, List<String> names) {
   layer.remove(names.first);
 }
 
-Json copyJson(Json value) => jsonDecode(jsonEncode(value)) as Json;
+Object? _cloneValue(Object? value) => switch (value) {
+  final Map map => <String, dynamic>{
+    for (final entry in map.entries) '${entry.key}': _cloneValue(entry.value),
+  },
+  final List list => <dynamic>[for (final item in list) _cloneValue(item)],
+  _ => value,
+};
+
+Json copyJson(Json value) => _cloneValue(value)! as Json;
 
 /// A theme source in one appearance, with the values that its fields show.
 class ThemeView {
@@ -102,7 +108,20 @@ class ThemeView {
     this.source,
     this.target,
     Json Function({required Json source, required bool dark}) resolve,
-  ) : look = resolve(source: source, dark: target == 'dark') {
+  ) : _resolve = resolve,
+      look = resolve(source: source, dark: target == 'dark');
+
+  final Json source;
+
+  /// `light` or `dark`.
+  final String target;
+  final Json Function({required Json source, required bool dark}) _resolve;
+
+  /// The resolved theme for the previews.
+  final Json look;
+  late final Json _plain = _computePlain();
+
+  Json _computePlain() {
     // The look scales every size with the font and mixes the opacity into the
     // colours. The fields edit the values before that.
     final plain = copyJson(source);
@@ -116,17 +135,8 @@ class ThemeView {
         if (section is Map && section.remove(name) != null) changed = true;
       }
     }
-    _plain = changed ? resolve(source: plain, dark: target == 'dark') : look;
+    return changed ? _resolve(source: plain, dark: target == 'dark') : look;
   }
-
-  final Json source;
-
-  /// `light` or `dark`.
-  final String target;
-
-  /// The resolved theme for the previews.
-  final Json look;
-  late final Json _plain;
 
   /// What the theme says itself, without its defaults.
   Object? own(String path) =>

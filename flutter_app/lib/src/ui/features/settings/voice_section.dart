@@ -418,22 +418,32 @@ class VoiceSection extends StatelessWidget {
               SettingGroup(
                 children: [
                   if (showSenseVoiceRow)
-                    SpeechModelRow(
-                      model: model,
-                      busy: c.speechModelBusy || isDownloadingTinyAsr,
-                      onDownload: senseVoiceSupported
-                          ? () => _askAndDownload(
-                              context,
-                              model,
-                              selectWhenDone:
-                                  !tinyAsrReady && (isIos || !hasSystemEngine),
-                            )
-                          : null,
-                      onCancel: c.cancelSpeechModelDownload,
-                      onUpdate: senseVoiceSupported
-                          ? () => c.downloadSpeechModel()
-                          : null,
-                      onDelete: c.deleteSpeechModel,
+                    VisibleListenableBuilder(
+                      listenable: c.progressListenable,
+                      builder: (context, _) {
+                        final liveModel = _modelView(
+                          status,
+                          senseVoiceSupported: senseVoiceSupported,
+                        );
+                        return SpeechModelRow(
+                          model: liveModel,
+                          busy: c.speechModelBusy || isDownloadingTinyAsr,
+                          onDownload: senseVoiceSupported
+                              ? () => _askAndDownload(
+                                  context,
+                                  liveModel,
+                                  selectWhenDone:
+                                      !tinyAsrReady &&
+                                      (isIos || !hasSystemEngine),
+                                )
+                              : null,
+                          onCancel: c.cancelSpeechModelDownload,
+                          onUpdate: senseVoiceSupported
+                              ? () => c.downloadSpeechModel()
+                              : null,
+                          onDelete: c.deleteSpeechModel,
+                        );
+                      },
                     ),
                   if (showTinyAsrRow)
                     TinyAsrModelRow(

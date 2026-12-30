@@ -4121,12 +4121,21 @@ fn strip_legacy_backspace_long_press_in_json(doc: &mut Value) {
     }
 }
 
+fn sizes(layout: &MobileLayout) -> [f32; 5] {
+    [
+        layout.height,
+        layout.vertical_gap,
+        layout.max_key_height,
+        layout.bottom_inset,
+        layout.candidate_bar_height,
+    ]
+}
+
 fn layout_to_source_value(
     layout: &MobileLayout,
     variant_name: Option<&str>,
     variants: Option<&Value>,
     existing_source: Option<&Value>,
-    preserve_explicit_adaptive_height: bool,
 ) -> Result<Value, String> {
     let default_layout = resolve_mobile_layout_from_yaml_with_built_in("", false);
     let can_inherit_defaults = !layout.number_rows.is_empty()
@@ -4154,13 +4163,10 @@ fn layout_to_source_value(
         Value::Bool(can_inherit_defaults),
     );
 
-    if preserve_explicit_adaptive_height {
-        if layout.adaptive_height {
-            object.insert("adaptiveHeight".into(), Value::Bool(true));
-        } else if existing_source.and_then(|s| s.get("adaptiveHeight")) == Some(&Value::Bool(false))
-        {
-            object.insert("adaptiveHeight".into(), Value::Bool(false));
-        }
+    if layout.adaptive_height {
+        object.insert("adaptiveHeight".into(), Value::Bool(true));
+    } else if existing_source.and_then(|s| s.get("adaptiveHeight")) == Some(&Value::Bool(false)) {
+        object.insert("adaptiveHeight".into(), Value::Bool(false));
     }
 
     object.insert("numberRow".into(), ser(&layout.number_row)?);
@@ -4465,7 +4471,6 @@ fn diff_variant_against_main(
     variant_id: &str,
     variant_name: &str,
     existing_variant: Option<&Map<String, Value>>,
-    preserve_explicit_adaptive_height: bool,
 ) -> Result<Value, String> {
     fn ser(v: &impl Serialize) -> Result<Value, String> {
         serde_json::to_value(v).map_err(|e| format!("序列化键盘配置失败: {e}"))
@@ -4475,20 +4480,11 @@ fn diff_variant_against_main(
     variant.insert("id".into(), Value::String(variant_id.to_string()));
     variant.insert("name".into(), Value::String(variant_name.to_string()));
 
-    if preserve_explicit_adaptive_height {
-        if edited_layout.adaptive_height != main_layout.adaptive_height {
-            variant.insert(
-                "adaptiveHeight".into(),
-                Value::Bool(edited_layout.adaptive_height),
-            );
-        } else if existing_variant.and_then(|v| v.get("adaptiveHeight"))
-            == Some(&Value::Bool(edited_layout.adaptive_height))
-        {
-            variant.insert(
-                "adaptiveHeight".into(),
-                Value::Bool(edited_layout.adaptive_height),
-            );
-        }
+    let adaptive_height = Value::Bool(edited_layout.adaptive_height);
+    if edited_layout.adaptive_height != main_layout.adaptive_height
+        || existing_variant.and_then(|v| v.get("adaptiveHeight")) == Some(&adaptive_height)
+    {
+        variant.insert("adaptiveHeight".into(), adaptive_height);
     }
 
     if edited_layout.recommended_schemas != main_layout.recommended_schemas {
@@ -4780,11 +4776,8 @@ pub fn save_keyboard_document(
     }
     layout.id = final_id.clone();
     layout.built_in = false;
-    if forked {
-        layout.adaptive_height = false;
-    }
     layout.key_rules = Some(crate::mobile_layout::KEY_RULES_VERSION.into());
-    let layout = crate::mobile_layout::sanitize_fields(layout);
+    let mut layout = crate::mobile_layout::sanitize_fields(layout);
 
     let resolved_target_variant: Option<String> = if let Some(src) = source {
         if src.has_variants() {
@@ -4808,6 +4801,13 @@ pub fn save_keyboard_document(
         None
     };
 
+    // The height follows the screen until the user sets a size.
+    if let Some(src) = source {
+        layout.adaptive_height &= src
+            .resolve_layout_for_variant(resolved_target_variant.as_deref())
+            .is_ok_and(|before| sizes(&before) == sizes(&layout));
+    }
+
     let source_value = match (source, resolved_target_variant.as_deref()) {
         // Saving a non-main variant: keep main keyboard and other variants intact,
         // storing only differences to main inside the edited variant.
@@ -4829,6 +4829,10 @@ pub fn save_keyboard_document(
                     "keyRules".into(),
                     Value::String(crate::mobile_layout::KEY_RULES_VERSION.into()),
                 );
+                if src.built_in {
+                    // Built-in keyboards follow the screen without saying so.
+                    obj.insert("adaptiveHeight".into(), Value::Bool(true));
+                }
                 let meta = obj
                     .entry("meta")
                     .or_insert_with(|| Value::Object(Map::new()));
@@ -4879,7 +4883,6 @@ pub fn save_keyboard_document(
                 target_var_id,
                 &target_variant.name,
                 existing_variant.as_ref(),
-                !forked,
             )?;
 
             let variants_arr = doc
@@ -4924,7 +4927,6 @@ pub fn save_keyboard_document(
                 main_variant_name,
                 rebased_variants.as_ref(),
                 existing_src,
-                !forked,
             )?
         }
         // Saving a keyboard without variants (existing, forked, or brand new).
@@ -4937,7 +4939,7 @@ pub fn save_keyboard_document(
             } else {
                 None
             };
-            layout_to_source_value(&layout, None, None, existing_src_val.as_ref(), !forked)?
+            layout_to_source_value(&layout, None, None, existing_src_val.as_ref())?
         }
     };
     drop(layout);
@@ -7771,6 +7773,58 @@ rows:
     }
 
     #[test]
+    fn own_copy_follows_the_screen_until_a_size_is_edited() {
+        let (dir, path) = temp_keyboard_path("adaptive-copy");
+        let open = |id: &str| -> Value {
+            serde_json::from_str(&get_keyboard_document(&path, id).unwrap().layout_json).unwrap()
+        };
+        let save = |id: &str, layout: &Value| {
+            save_keyboard_document(&path, id, &layout.to_string(), true)
+                .unwrap()
+                .id
+        };
+        for (built_in, other) in [
+            ("keytao.lssp_3x5", Some("4x4")),
+            ("keytao.keytao26#semicolon", Some("main")),
+            ("keytao.qwerty26", None),
+        ] {
+            let mut layout = open(built_in);
+            layout["rows"][0][0]["label"] = "x".into();
+            let copy = save(built_in, &layout);
+            let edited = match built_in.split_once('#') {
+                Some((_, variant)) => format!("{copy}#{variant}"),
+                None => copy.clone(),
+            };
+            for id in [Some(edited.clone()), other.map(|v| format!("{copy}#{v}"))]
+                .iter()
+                .flatten()
+            {
+                assert_eq!(open(id)["adaptiveHeight"], Value::Bool(true), "{id}");
+            }
+
+            let mut layout = open(&edited);
+            assert_eq!(layout["rows"][0][0]["label"], "x");
+            layout["height"] = 250.into();
+            save(&edited, &layout);
+            let layout = open(&edited);
+            assert_eq!(layout["adaptiveHeight"], Value::Bool(false), "{edited}");
+            save(&edited, &layout);
+            assert_eq!(
+                open(&edited)["adaptiveHeight"],
+                Value::Bool(false),
+                "{edited}"
+            );
+        }
+        for field in ["height", "verticalGap", "candidateBarHeight"] {
+            let mut layout = open("keytao.qwerty26");
+            layout[field] = (layout[field].as_f64().unwrap() + 2.0).into();
+            let copy = save("keytao.qwerty26", &layout);
+            assert_eq!(open(&copy)["adaptiveHeight"], Value::Bool(false), "{field}");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn save_main_copies_removed_group_and_layer_to_variants_and_preserves_fields() {
         let (dir, path) = temp_keyboard_path("rebase-and-preserve");
         let kb_yaml = r##"
@@ -7829,7 +7883,8 @@ variants:
 
         // 2. Save #main: change height/numberRow (wanted to reach #alt), remove used_g/unused_g/used_l/unused_l.
         //    used_l (and transitively used_g referenced inside used_l) must be copied into #alt;
-        //    unused_g and unused_l must NOT be copied; unknown fields & adaptiveHeight survive.
+        //    unused_g and unused_l must NOT be copied; unknown fields survive. The edited
+        //    height counts, so the automatic one ends.
         let main_doc = get_keyboard_document(&path, "my.preserve#main").unwrap();
         let mut main_val: Value = serde_json::from_str(&main_doc.layout_json).unwrap();
         main_val["height"] = serde_json::json!(280.0);
@@ -7843,7 +7898,7 @@ variants:
         let after_main: Value =
             serde_yaml::from_str(&fs::read_to_string(&kb_file).unwrap()).unwrap();
         assert_eq!(after_main["customTopField"], serde_json::json!(42));
-        assert_eq!(after_main["adaptiveHeight"], serde_json::json!(true));
+        assert_eq!(after_main["adaptiveHeight"], Value::Null);
         assert_eq!(after_main["meta"]["customMetaField"], serde_json::json!("hello"));
         assert_eq!(after_main["meta"]["description"], serde_json::json!("updated desc"));
         assert_eq!(
@@ -7859,7 +7914,7 @@ variants:
         .unwrap();
         assert_eq!(reloaded_alt["height"], serde_json::json!(280.0));
         assert_eq!(reloaded_alt["numberRow"], serde_json::json!("hidden"));
-        assert_eq!(reloaded_alt["adaptiveHeight"], serde_json::json!(true));
+        assert_eq!(reloaded_alt["adaptiveHeight"], serde_json::json!(false));
         assert!(
             reloaded_alt["keyGroups"].get("used_g").is_some(),
             "used_g must be copied into #alt when removed from #main"

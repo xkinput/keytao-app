@@ -138,11 +138,16 @@ class SetupStepBody extends StatelessWidget {
                   child: NoticeBanner(tone: Tone.error, title: error!),
                 ),
             if (c.checkingStorage || installing)
-              AppProgress(
-                label: c.checkingStorage
-                    ? AppStrings.checkingPermission
-                    : c.setupInstallProgressLabel,
-                value: c.checkingStorage ? null : c.setupInstallProgressValue,
+              ListenableBuilder(
+                listenable: c.progressListenable,
+                builder: (context, _) => AppProgress(
+                  label: c.checkingStorage
+                      ? AppStrings.checkingPermission
+                      : c.setupInstallProgressLabel,
+                  value: c.checkingStorage
+                      ? null
+                      : c.setupInstallProgressValue,
+                ),
               )
             else if (setupError != null && setupError.isNotEmpty)
               SelectionArea(

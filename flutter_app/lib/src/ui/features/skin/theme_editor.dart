@@ -12,4 +12,5 @@ Future<void> showThemeEditorDialog(
   context,
   controller,
   (_) => ThemeEditorPage(controller: controller),
+  listenable: const AlwaysStoppedAnimation(null),
 );

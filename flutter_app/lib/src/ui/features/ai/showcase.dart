@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
@@ -34,9 +35,11 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
     duration: _fillDuration,
   );
   final _stageKey = GlobalKey();
+  final _playingNotifier = ValueNotifier<bool>(false);
 
   Timer? _stepTimer;
   ScrollPosition? _scrollPosition;
+  ValueListenable<bool>? _pageSettled;
   bool _visibilityScheduled = false;
 
   int _featureIndex = 0;
@@ -51,6 +54,8 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
   bool _onScreen = false;
 
   bool _initialized = false;
+
+  bool get _isPageSettled => _pageSettled?.value ?? true;
 
   List<ShowcaseFeatureSpec> get _features => showcaseFeaturesFor(
     widget.controller.info.platform,
@@ -73,6 +78,7 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
       _tickersEnabled &&
       _routeCurrent &&
       _appActive &&
+      _isPageSettled &&
       _onScreen;
 
   /// Exposed for white-box verification of timer/ticker shutdown in tests.
@@ -97,11 +103,17 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
     final tickers = TickerMode.valuesOf(context).enabled;
     final routeCurrent = ModalRoute.isCurrentOf(context) ?? true;
     final position = Scrollable.maybeOf(context)?.position;
+    final settled = PageVisibilityScope.settledOf(context);
 
     if (position != _scrollPosition) {
       _scrollPosition?.removeListener(_checkVisibility);
       _scrollPosition = position;
       _scrollPosition?.addListener(_checkVisibility);
+    }
+    if (!identical(settled, _pageSettled)) {
+      _pageSettled?.removeListener(_onPageSettledChanged);
+      _pageSettled = settled;
+      _pageSettled?.addListener(_onPageSettledChanged);
     }
 
     final reducedChanged = reduced != _reducedMotion;
@@ -117,6 +129,15 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
     }
 
     _syncPlayback();
+    if (_isPageSettled) _scheduleVisibilityCheck();
+  }
+
+  void _onPageSettledChanged() {
+    if (!mounted) return;
+    if (!_isPageSettled) {
+      _syncPlayback();
+      return;
+    }
     _scheduleVisibilityCheck();
   }
 
@@ -143,6 +164,8 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
   @override
   void dispose() {
     _stopPlayback();
+    _playingNotifier.dispose();
+    _pageSettled?.removeListener(_onPageSettledChanged);
     _scrollPosition?.removeListener(_checkVisibility);
     WidgetsBinding.instance.removeObserver(this);
     _fillAnim.dispose();
@@ -150,20 +173,19 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
   }
 
   void _scheduleVisibilityCheck() {
-    if (_visibilityScheduled) return;
+    if (!_isPageSettled || _visibilityScheduled) return;
     _visibilityScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _visibilityScheduled = false;
-      if (mounted) _checkVisibility();
+      if (mounted && _isPageSettled) _checkVisibility();
     });
   }
 
   void _checkVisibility() {
+    if (!_isPageSettled) return;
     final visible = _computeOnScreen();
-    if (visible == _onScreen) return;
     _onScreen = visible;
     _syncPlayback();
-    if (mounted) setState(() {});
   }
 
   bool _computeOnScreen() {
@@ -204,7 +226,11 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
   }
 
   void _syncPlayback({bool restart = false}) {
-    if (!_canPlay) {
+    final play = _canPlay;
+    if (_playingNotifier.value != play) {
+      _playingNotifier.value = play;
+    }
+    if (!play) {
       _stopPlayback();
       _fillAnim.value = 1;
       return;
@@ -269,7 +295,7 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
     // Re-check visibility if window dimensions changed.
     MediaQuery.sizeOf(context);
     _scheduleVisibilityCheck();
-    return ListenableBuilder(
+    return VisibleListenableBuilder(
       listenable: widget.controller,
       builder: (context, _) => _buildSection(context),
     );
@@ -281,7 +307,6 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
     final feature = features[featureIndex];
     final step = _stepIndex.clamp(0, feature.stepLabels.length - 1);
     final isMobile = widget.controller.isMobile;
-    final playing = _canPlay;
 
     return PageSection(
       key: const ValueKey('ai-feature-showcase'),
@@ -306,15 +331,17 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
                   feature: feature,
                   step: step,
                   isMobile: isMobile,
-                  playing: playing,
                 ),
-                _StepFlowBar(
-                  features: features,
-                  activeFeatureIndex: featureIndex,
-                  activeStep: step,
-                  playing: playing,
-                  fillAnimation: _fillAnim,
-                  onSelectStep: _selectStep,
+                ValueListenableBuilder<bool>(
+                  valueListenable: _playingNotifier,
+                  builder: (context, playing, _) => _StepFlowBar(
+                    features: features,
+                    activeFeatureIndex: featureIndex,
+                    activeStep: step,
+                    playing: playing,
+                    fillAnimation: _fillAnim,
+                    onSelectStep: _selectStep,
+                  ),
                 ),
                 _DescriptionStack(
                   features: features,
@@ -334,7 +361,6 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
     required ShowcaseFeatureSpec feature,
     required int step,
     required bool isMobile,
-    required bool playing,
   }) {
     final loading = widget.controller.startupStatus != null;
     final palette = AppPalette.of(context);
@@ -345,14 +371,18 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
       rawTheme,
       palette: palette,
       userRoot: widget.controller.info.userRoot,
+      devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
     );
 
     final controls = [
-      AppIconButton(
-        playing ? AppIcons.playerStop : AppIcons.playerPlay,
-        key: const ValueKey('ai-demo-play-toggle'),
-        label: playing ? '暂停演示' : '播放下一步',
-        onPress: _togglePlay,
+      ValueListenableBuilder<bool>(
+        valueListenable: _playingNotifier,
+        builder: (context, playing, _) => AppIconButton(
+          playing ? AppIcons.playerStop : AppIcons.playerPlay,
+          key: const ValueKey('ai-demo-play-toggle'),
+          label: playing ? '暂停演示' : '播放下一步',
+          onPress: _togglePlay,
+        ),
       ),
     ];
 
@@ -362,12 +392,15 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
             container: true,
             label: feature.stepAnnouncement(step),
             child: ExcludeSemantics(
-              child: ShowcaseDemoScene(
-                controller: widget.controller,
-                spec: feature,
-                step: step,
-                tokens: tokens,
-                animate: playing,
+              child: ValueListenableBuilder<bool>(
+                valueListenable: _playingNotifier,
+                builder: (context, playing, _) => ShowcaseDemoScene(
+                  controller: widget.controller,
+                  spec: feature,
+                  step: step,
+                  tokens: tokens,
+                  animate: playing,
+                ),
               ),
             ),
           );

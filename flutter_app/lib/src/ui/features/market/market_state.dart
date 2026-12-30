@@ -67,6 +67,7 @@ class MarketState extends ChangeNotifier {
     _cachedActiveThemeId = controller.activeThemeId;
     _lastAccountId = controller.accountUser?.id;
     controller.addListener(_onControllerChanged);
+    controller.progressListenable.addListener(_onProgressChanged);
     _catalogRevision = marketCatalogRevision(controller);
     _catalogRevision.addListener(_onCatalogChanged);
   }
@@ -77,6 +78,9 @@ class MarketState extends ChangeNotifier {
   static MarketState of(AppController controller) =>
       _all[controller] ??= MarketState._(controller);
 
+  /// Returns the [MarketState] for [controller] only if it was already created.
+  static MarketState? maybeOf(AppController controller) => _all[controller];
+
   static const maxThemeFormatVersion = 3;
   static const maxSchemeFormatVersion = 1;
   static const maxKeyboardFormatVersion = 2;
@@ -86,7 +90,7 @@ class MarketState extends ChangeNotifier {
   /// Maximum number of resolved theme/keyboard/scheme previews kept in memory at
   /// once. Scrolling through 200 items evicts the least-recently-used entries
   /// beyond this bound while the Rust disk cache avoids redundant fetches.
-  static const maxCachedPreviews = 40;
+  static const maxCachedPreviews = 24;
 
   static bool needsAppUpdate(MarketItemDto item) => switch (item.kind) {
     MarketKindDto.theme => item.formatVersion > maxThemeFormatVersion,
@@ -333,6 +337,33 @@ class MarketState extends ChangeNotifier {
     }
   }
 
+  void _onProgressChanged() {
+    if (_disposed) return;
+    var dirty = false;
+    final transfer = controller.cloudTransferProgress;
+    if (transfer != null &&
+        transfer.direction == 'download' &&
+        _downloads.containsKey(transfer.schemeKey)) {
+      final fraction = transfer.totalBytes > BigInt.zero
+          ? (transfer.bytesTransferred.toDouble() /
+                    transfer.totalBytes.toDouble())
+                .clamp(0.0, 1.0)
+          : null;
+      if (_downloads[transfer.schemeKey] != fraction) {
+        _downloads[transfer.schemeKey] = fraction;
+        dirty = true;
+      }
+    }
+    if (!dirty &&
+        _installed.values.any((e) => e.kind == MarketKindDto.scheme) &&
+        (controller.hasPackageDeployProgress ||
+            controller.isDeploying ||
+            controller.isImportingLibjd)) {
+      dirty = true;
+    }
+    if (dirty) _notify();
+  }
+
   void _onControllerChanged() {
     if (_disposed) return;
     var dirty = false;
@@ -408,6 +439,7 @@ class MarketState extends ChangeNotifier {
     _disposed = true;
     _searchTimer?.cancel();
     controller.removeListener(_onControllerChanged);
+    controller.progressListenable.removeListener(_onProgressChanged);
     _catalogRevision.removeListener(_onCatalogChanged);
     for (final notifier in _previewNotifiers.values) {
       notifier.dispose();
@@ -976,6 +1008,20 @@ class MarketState extends ChangeNotifier {
     if (notifier != null) {
       notifier.value = entry;
     }
+  }
+
+  /// Drops cached preview payloads that have no mounted watchers, keeping list
+  /// items, search state, and active cards intact.
+  void evictUnusedPreviews() {
+    final stale = <String>[
+      for (final key in _previewCache.keys)
+        if (!_hasWatchers(key) && !_inFlightPreviews.contains(key)) key,
+    ];
+    for (final key in stale) {
+      _previewCache.remove(key);
+      _previewNotifiers.remove(key)?.dispose();
+    }
+    _previewQueue.removeWhere((item) => !_hasWatchers(previewKeyOf(item)));
   }
 
   // ---------- Download, Use, Report, Block ----------

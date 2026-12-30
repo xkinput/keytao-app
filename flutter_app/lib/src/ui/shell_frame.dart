@@ -60,11 +60,17 @@ Future<bool> goToPage(AppController controller, AppPage page) =>
 
 /// Opens a page above the main ones: 日志, 全部开源许可 and on a phone 关于.
 /// [builder] returns a page with a back button.
+/// Pass [listenable] to restrict rebuilds of the sub-page to a narrow slice
+/// (or [const AlwaysStoppedAnimation(null)] when the sub-page manages its own
+/// listener). When null, falls back to [controller].
 Future<void> openSubPage(
   BuildContext context,
   AppController controller,
-  WidgetBuilder builder,
-) => Navigator.of(context).push(_SubPageRoute(controller, builder));
+  WidgetBuilder builder, {
+  Listenable? listenable,
+}) => Navigator.of(
+  context,
+).push(_SubPageRoute(controller, builder, listenable: listenable));
 
 /// Takes away what [openSubPage] opened, and nothing else: a dialog above
 /// stays. Pages with unsaved work ask first, from the top one down, and one
@@ -267,9 +273,10 @@ class _LeaveEntry extends PopEntry<Object?> implements ValueListenable<bool> {
 
 class _SubPageRoute extends PageRoute<void>
     with MaterialRouteTransitionMixin<void> {
-  _SubPageRoute(this.app, this.builder);
+  _SubPageRoute(this.app, this.builder, {this.listenable});
   final AppController app;
   final WidgetBuilder builder;
+  final Listenable? listenable;
 
   /// From the bottom to the top.
   static final open = <_SubPageRoute>[];
@@ -306,14 +313,18 @@ class _SubPageRoute extends PageRoute<void>
 
   @override
   Widget buildContent(BuildContext context) {
+    final target = listenable;
+    final body = target == null
+        ? ListenableBuilder(
+            listenable: app,
+            builder: (context, _) => builder(context),
+          )
+        : ListenableBuilder(
+            listenable: target,
+            builder: (context, _) => builder(context),
+          );
     final page = CoveredPage(
-      child: ListenableBuilder(
-        listenable: app,
-        builder: (context, _) => ShellFrame(
-          controller: app,
-          child: Builder(builder: builder),
-        ),
-      ),
+      child: ShellFrame(controller: app, child: body),
     );
     // The shortcuts of the main pages end at their route. The macOS menu bar
     // belongs to the App.
@@ -330,6 +341,7 @@ class ShellFrame extends StatelessWidget {
     super.key,
     required this.controller,
     this.collapse,
+    this.collapseMap,
     required this.child,
   });
   final AppController controller;
@@ -337,6 +349,10 @@ class ShellFrame extends StatelessWidget {
   /// Moves the bottom bar away while a phone page scrolls down. Null above
   /// the main pages: a phone shows no bar there.
   final ValueNotifier<double>? collapse;
+
+  /// Per-page collapse map for main pages so switching pages does not rebuild
+  /// the whole [ShellFrame].
+  final Map<AppPage, ValueNotifier<double>>? collapseMap;
   final Widget child;
 
   static const _bar = 64.0, _barGap = AppSpace.s12;
@@ -346,8 +362,8 @@ class ShellFrame extends StatelessWidget {
     final compact = WidthClass.of(context) == WidthClass.compact;
     final media = MediaQuery.of(context);
     final safe = media.viewPadding.bottom;
-    final main = this.collapse != null;
-    final collapse = compact ? this.collapse : null;
+    final main = collapse != null || collapseMap != null;
+    final showBottom = compact && main;
     final reveal = SearchReveal.of(controller);
     if (main) reveal.attachRootContext(context);
     return SearchHost(
@@ -375,19 +391,24 @@ class ShellFrame extends StatelessWidget {
                                 left: compact ? null : 0,
                                 bottom:
                                     safe +
-                                    (collapse == null ? 0 : _bar + _barGap),
+                                    (!showBottom ? 0 : _bar + _barGap),
                               ),
                             ),
-                            child: _StartupFailure(
-                              controller,
-                              hidden:
-                                  main &&
-                                  controller.activePage == AppPage.input,
+                            child: _StartupFailureHost(
+                              controller: controller,
+                              main: main,
                               child: child,
                             ),
                           ),
-                          if (collapse != null && media.viewInsets.bottom == 0)
-                            _bottom(collapse, safe),
+                          if (showBottom && media.viewInsets.bottom == 0)
+                            if (collapseMap case final map?)
+                              ValueListenableBuilder<AppPage>(
+                                valueListenable: controller.activePageChanges,
+                                builder: (context, page, _) =>
+                                    _bottom(map[page]!, safe),
+                              )
+                            else
+                              _bottom(collapse!, safe),
                         ],
                       ),
                     ),
@@ -455,6 +476,70 @@ class ShellFrame extends StatelessWidget {
         ),
       ),
     ),
+  );
+}
+
+class _StartupFailureHost extends StatefulWidget {
+  const _StartupFailureHost({
+    required this.controller,
+    required this.main,
+    required this.child,
+  });
+
+  final AppController controller;
+  final bool main;
+  final Widget child;
+
+  @override
+  State<_StartupFailureHost> createState() => _StartupFailureHostState();
+}
+
+class _StartupFailureHostState extends State<_StartupFailureHost> {
+  String? _shownError;
+
+  String? _computeError() =>
+      widget.main && widget.controller.activePage == AppPage.input
+      ? null
+      : widget.controller.startupError;
+
+  @override
+  void initState() {
+    super.initState();
+    _shownError = _computeError();
+    widget.controller.addListener(_sync);
+    widget.controller.activePageChanges.addListener(_sync);
+  }
+
+  @override
+  void didUpdateWidget(covariant _StartupFailureHost oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_sync);
+      oldWidget.controller.activePageChanges.removeListener(_sync);
+      widget.controller.addListener(_sync);
+      widget.controller.activePageChanges.addListener(_sync);
+    }
+    _shownError = _computeError();
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_sync);
+    widget.controller.activePageChanges.removeListener(_sync);
+    super.dispose();
+  }
+
+  void _sync() {
+    final next = _computeError();
+    if (next == _shownError || !mounted) return;
+    setState(() => _shownError = next);
+  }
+
+  @override
+  Widget build(BuildContext context) => _StartupFailure(
+    widget.controller,
+    hidden: widget.main && widget.controller.activePage == AppPage.input,
+    child: widget.child,
   );
 }
 
@@ -526,7 +611,12 @@ class _SideNavigation extends StatelessWidget {
   final AppController controller;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: controller,
+    builder: (context, _) => _build(context),
+  );
+
+  Widget _build(BuildContext context) {
     final palette = AppPalette.of(context);
     final wide = WidthClass.of(context) >= WidthClass.expanded;
     // Only the ground lies behind it: a plain translucent fill is enough.
@@ -934,7 +1024,12 @@ class _NavigationItems extends StatelessWidget {
   };
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: Listenable.merge([controller, controller.activePageChanges]),
+    builder: (context, _) => _build(context),
+  );
+
+  Widget _build(BuildContext context) {
     final pages = controller.visiblePages;
     final active = pages.indexOf(controller.activePage);
     final bar = look == _NavigationLook.bar;
