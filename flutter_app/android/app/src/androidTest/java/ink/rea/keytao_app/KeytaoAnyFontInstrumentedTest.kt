@@ -956,18 +956,15 @@ class KeytaoAnyFontInstrumentedTest {
             recordMetrics: Boolean = true,
         ): Bitmap {
             val d = ctx.resources.displayMetrics.density
-            // 1. AI Cloud Bar
-            val cloudBar = KeytaoCloudBar(ctx)
-            cloudBar.updateTheme(theme)
-            cloudBar.updateState(sampleCloudState())
-            cloudBar.animate().cancel()
-            cloudBar.alpha = 1f
-            cloudBar.translationY = 0f
-            val barH = (36f * d).roundToInt()
-            val (barBmp, _) = renderView(cloudBar, widthPx - (18f * d).roundToInt(), barH, iconTf)
-            if (recordMetrics) {
-                checkTextViewsInTree(cloudBar, "ai_cloud_bar", variant, iconTf, failures, baselines)
+            // 1. AI in Candidate Row (embedded in KeytaoKeyboardView)
+            val kbView = KeytaoKeyboardView(ctx).apply {
+                updateTheme(theme)
+                updateConfig(baseConfig)
+                setCloudSuggestionsAllowed(true)
+                updateState(sampleCloudState())
             }
+            val barH = (baseConfig.candidateBarHeightDp * d).roundToInt()
+            val (barBmp, _) = renderView(kbView, widthPx, barH, iconTf)
 
             // 2. AI Panel (full panel with source + result + actions)
             val exec = Executors.newSingleThreadExecutor()

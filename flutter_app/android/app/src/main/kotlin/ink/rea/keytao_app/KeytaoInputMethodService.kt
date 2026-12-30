@@ -386,22 +386,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             override fun onCancelRequested() = onUserInteraction()
             override fun onStopRequested() = onVoiceInputStopRequested()
         }
-        view.onCloudStateChanged = { state ->
-            host.cloudBar.updateState(
-                if (inputViewShown && !editorUpdatePending && privacyMode.allowsAi &&
-                    emojiSearchQuery == null && host.aiPanel == null
-                ) {
-                    state
-                } else KeytaoImeState.empty(),
-            )
-            syncFloatingCodeView()
-        }
-        host.cloudBar.onCandidate = { candidate ->
-            if (canUseCloudBar() && candidate in engine.state().cloudCandidates) {
-                onCandidate(candidate.index, global = false)
-            }
-        }
-        host.cloudBar.onDismiss = { dismissPostCommitPrediction() }
         engine.onSchemaLogoChanged = {
             mainHandler.post { keyboardView?.updateSchemaLogo(engine.schemaLogo) }
         }
@@ -417,6 +401,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         val theme = resolvePresentationTheme()
         view.updateTheme(theme)
         applyNavigationBarAppearance(theme)
+        view.setCloudSuggestionsAllowed(canUseCloudBar())
         view.updateState(currentState)
         view.updateSelectionMode(selectionModeActive)
         view.updateEmojiHistoryLearningAllowed(privacyMode.allowsLearning)
@@ -665,6 +650,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (resetNavigationForShow) offerCurrentClipboardSuggestionOnShow()
         keyboardView?.updateInputMethodSwitching(canOfferNextInputMethod())
         applyAvailability()
+        keyboardView?.setCloudSuggestionsAllowed(canUseCloudBar())
         keyboardView?.updateState(currentState)
         syncFloatingCodeView()
         refreshVoiceRecognitionAvailability()
@@ -687,7 +673,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         discardPendingHostBackspace(resetOutstanding = true)
         keptFloatingRestart = false
         inputViewShown = false
-        keyboardHost?.cloudBar?.updateState(KeytaoImeState.empty())
+        keyboardView?.setCloudSuggestionsAllowed(false)
         keyboardHost?.floatingCodeView?.updateCode("", null)
         if (!configurationChanging) dropFloatingCompositionIfOpen()
         applySearchLifecycleAction(
@@ -1745,7 +1731,10 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             return
         }
         if (!released && deferDeploymentKey { onChordKey(text, released) }) return
-        if (!released) discardPendingHostBackspace()
+        if (!released) {
+            discardPendingHostBackspace()
+            keyboardView?.notifyTypingKeyPressed()
+        }
         preeditPresentation = defaultPreeditPresentation()
         val modifiers = if (released) AndroidKeyMapper.RIME_RELEASE_MASK else 0
         val result = engine.processKey(text.single().code, modifiers)
@@ -1760,11 +1749,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         host.aiPanel?.cancel()
         keyboardView?.setAiPanelWorking(false)
         host.showAiPanel(null, animate = animated)
-        host.cloudBar.updateState(
-            if (inputViewShown && !editorUpdatePending && privacyMode.allowsAi && emojiSearchQuery == null) {
-                currentState
-            } else KeytaoImeState.empty(),
-        )
+        keyboardView?.setCloudSuggestionsAllowed(canUseCloudBar())
         syncFloatingCodeView()
     }
 
@@ -1828,7 +1813,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             keyboardView?.setAiPanelWorking(loading)
         })
         panel.updateTheme(resolvePresentationTheme())
-        host.cloudBar.updateState(KeytaoImeState.empty())
+        keyboardView?.setCloudSuggestionsAllowed(false)
         host.showAiPanel(panel, anchorInKeyboard = anchor, animate = true)
         syncFloatingCodeView()
         panel.open()
@@ -1856,6 +1841,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         }
         if (softTypingKey) {
             preeditPresentation = defaultPreeditPresentation()
+            keyboardView?.notifyTypingKeyPressed()
         }
         if (canUseCloudBar()) {
             val acceptsCorrection = when (command.type) {
@@ -1947,6 +1933,16 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         )
     }
 
+    override fun onCloudCandidate(candidate: KeytaoCandidate) {
+        if (canUseCloudBar() && candidate in engine.state().cloudCandidates) {
+            onCandidate(candidate.index, global = false)
+        }
+    }
+
+    override fun onDismissCloudPrediction() {
+        dismissPostCommitPrediction()
+    }
+
     private fun canUseCloudBar(): Boolean =
         inputViewShown && !editorUpdatePending && inputAvailable &&
             currentInputConnection != null && privacyMode.allowsAi &&
@@ -2012,6 +2008,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             }
         }
         keyboardView?.updateUnifiedSearch(emojiSearchQuery, searchLanguageSession.searchEnglishMode)
+        keyboardView?.setCloudSuggestionsAllowed(canUseCloudBar())
         keyboardView?.updateState(currentState)
         syncFloatingCodeView()
         refreshVoiceInput()

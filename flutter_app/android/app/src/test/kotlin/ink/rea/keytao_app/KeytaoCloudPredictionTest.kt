@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.random.Random
 
 class KeytaoCloudPredictionTest {
     @Test
@@ -52,11 +53,562 @@ class KeytaoCloudPredictionTest {
     }
 
     @Test
-    fun cloudTouchableBoundsFollowKeyboardWithoutMovingItsTop() {
-        assertNull(cloudBarBounds(false, 0, 48, 360, 9, 6, 36))
-        assertEquals(CloudBarBounds(9, 6, 351, 42), cloudBarBounds(true, 0, 48, 360, 9, 6, 36))
-        assertEquals(CloudBarBounds(89, 18, 343, 54), cloudBarBounds(true, 80, 60, 352, 9, 6, 36))
-        assertEquals(CloudBarBounds(39, 158, 281, 194), cloudBarBounds(true, 30, 200, 290, 9, 6, 36))
+    fun reportedHeightAndInsetsStayIdenticalAcrossNoAiTypingAiAndPostCommitAi() {
+        val hostWidth = 1080
+        val hostHeight = 2400
+        val keyboardTop = 1620
+        val aiLiveBarHeight = 120
+
+        // No AI
+        val topNoAi = resolveEffectiveKeyboardTop(keyboardTop, aiLivePanelVisible = false, aiLiveBarTop = null, aiLiveBarHeight = aiLiveBarHeight)
+        val insetsNoAi = resolveImeWindowInsets(
+            mode = KeyboardLayoutMode.FULL,
+            hostWidth = hostWidth,
+            hostHeight = hostHeight,
+            hasLaidOutKeyboard = true,
+            keyboardTop = topNoAi,
+            hostWindowY = 0,
+            decorHeight = hostHeight,
+        )
+
+        // AI while typing (lives inside candidate row, does not move keyboardTop)
+        val model = AiCandidateRowModel()
+        model.onKey(nowMs = 100L, nextCode = "sj", hasComposition = true)
+        model.onSuggestionsArrived(
+            nowMs = 600L,
+            forCode = "sj",
+            nextSuggestions = listOf(KeytaoCandidate(5, "时间还没定")),
+            postCommit = false,
+            rowWidth = 900f,
+            candidatesContentWidth = 1200f,
+        )
+        assertEquals(AiRowMode.OVERLAY_EXPANDED, model.resolveMode(900f, 1200f))
+        val topTypingAi = resolveEffectiveKeyboardTop(keyboardTop, aiLivePanelVisible = false, aiLiveBarTop = null, aiLiveBarHeight = aiLiveBarHeight)
+        val insetsTypingAi = resolveImeWindowInsets(
+            mode = KeyboardLayoutMode.FULL,
+            hostWidth = hostWidth,
+            hostHeight = hostHeight,
+            hasLaidOutKeyboard = true,
+            keyboardTop = topTypingAi,
+            hostWindowY = 0,
+            decorHeight = hostHeight,
+        )
+
+        // AI after commit (replaces toolbar inside same candidate row)
+        model.onCompositionEnded()
+        model.onSuggestionsArrived(
+            nowMs = 1000L,
+            forCode = "",
+            nextSuggestions = listOf(KeytaoCandidate(0, "到了告诉你")),
+            postCommit = true,
+            rowWidth = 1080f,
+            candidatesContentWidth = 0f,
+        )
+        assertEquals(AiRowMode.POST_COMMIT, model.resolveMode(1080f, 0f))
+        val topPostCommitAi = resolveEffectiveKeyboardTop(keyboardTop, aiLivePanelVisible = false, aiLiveBarTop = null, aiLiveBarHeight = aiLiveBarHeight)
+        val insetsPostCommitAi = resolveImeWindowInsets(
+            mode = KeyboardLayoutMode.FULL,
+            hostWidth = hostWidth,
+            hostHeight = hostHeight,
+            hasLaidOutKeyboard = true,
+            keyboardTop = topPostCommitAi,
+            hostWindowY = 0,
+            decorHeight = hostHeight,
+        )
+
+        assertEquals(keyboardTop, topNoAi)
+        assertEquals(topNoAi, topTypingAi)
+        assertEquals(topNoAi, topPostCommitAi)
+        assertEquals(insetsNoAi, insetsTypingAi)
+        assertEquals(insetsNoAi, insetsPostCommitAi)
+
+        // Separate live polish/translate panel still lifts effective top as before.
+        val topLivePanel = resolveEffectiveKeyboardTop(keyboardTop, aiLivePanelVisible = true, aiLiveBarTop = keyboardTop - aiLiveBarHeight, aiLiveBarHeight = aiLiveBarHeight)
+        assertEquals(keyboardTop - aiLiveBarHeight, topLivePanel)
+    }
+
+    @Test
+    fun freeRoomVsFiftyPercentOverlayRules() {
+        val model = AiCandidateRowModel()
+        model.onKey(nowMs = 0L, nextCode = "sjdm", hasComposition = true)
+        model.onSuggestionsArrived(
+            nowMs = 500L,
+            forCode = "sjdm",
+            nextSuggestions = listOf(KeytaoCandidate(2, "三点到站"), KeytaoCandidate(3, "三点左右")),
+            postCommit = false,
+            rowWidth = 400f,
+            candidatesContentWidth = 160f,
+        )
+        // Free room = 240 / 400 = 60% (> 30%) -> takes free room only, no shadow, no candidate covered.
+        val freeGeo = model.computeGeometry(
+            viewportLeft = 10f,
+            viewportRight = 410f,
+            candidatesContentWidth = 160f,
+            handleWidthPx = 40f,
+            closeWidthPx = 40f,
+            freeGapPx = 4f,
+        )
+        assertEquals(AiRowMode.FREE_ROOM, freeGeo.mode)
+        assertFalse(freeGeo.showShadow)
+        assertFalse(freeGeo.opaqueBackdrop)
+        assertEquals(174f, freeGeo.areaLeft, 0.01f)
+        assertEquals(410f, freeGeo.areaRight, 0.01f)
+        assertEquals(0f, freeGeo.extraCandidateTrailingSpace, 0.01f)
+        // Tapping handle in free room does not shrink it.
+        assertFalse(model.toggleHandle(400f, 160f))
+
+        // Exactly 30% free (120 / 400) is NOT "more than 30%" -> 50% overlay with shadow and trailing space.
+        val tightGeo = model.computeGeometry(
+            viewportLeft = 10f,
+            viewportRight = 410f,
+            candidatesContentWidth = 280f,
+            handleWidthPx = 40f,
+            closeWidthPx = 40f,
+            freeGapPx = 4f,
+        )
+        assertEquals(AiRowMode.OVERLAY_EXPANDED, tightGeo.mode)
+        assertTrue(tightGeo.showShadow)
+        assertTrue(tightGeo.opaqueBackdrop)
+        assertEquals(200f, tightGeo.width, 0.01f)
+        assertEquals(210f, tightGeo.areaLeft, 0.01f)
+        assertEquals(200f, tightGeo.extraCandidateTrailingSpace, 0.01f)
+    }
+
+    @Test
+    fun shrinkOnCandidateScrollAndStayShrunkUntilCompositionEnds() {
+        val model = AiCandidateRowModel()
+        model.onKey(nowMs = 0L, nextCode = "s", hasComposition = true)
+        model.onSuggestionsArrived(
+            nowMs = 400L,
+            forCode = "s",
+            nextSuggestions = listOf(KeytaoCandidate(4, "时间还没定")),
+            postCommit = false,
+            rowWidth = 400f,
+            candidatesContentWidth = 500f,
+        )
+        assertEquals(AiRowMode.OVERLAY_EXPANDED, model.resolveMode(400f, 500f))
+
+        // Candidate scroll shrinks at once to >= 40dp handle.
+        assertTrue(model.onCandidateScrollStarted(400f, 500f))
+        assertTrue(model.userShrunk)
+        val shrunkGeo = model.computeGeometry(0f, 400f, 500f, handleWidthPx = 44f, closeWidthPx = 44f, freeGapPx = 4f)
+        assertEquals(AiRowMode.OVERLAY_SHRUNK, shrunkGeo.mode)
+        assertEquals(44f, shrunkGeo.width, 0.01f)
+        assertEquals(44f, shrunkGeo.extraCandidateTrailingSpace, 0.01f)
+
+        // Next key in same composition: hides stale suggestions, then new arrival stays shrunk!
+        model.onKey(nowMs = 500L, nextCode = "sj", hasComposition = true)
+        assertTrue(model.suggestions.isEmpty())
+        assertTrue(model.userShrunk)
+        model.onSuggestionsArrived(
+            nowMs = 900L,
+            forCode = "sj",
+            nextSuggestions = listOf(KeytaoCandidate(4, "时间来得及")),
+            postCommit = false,
+            rowWidth = 400f,
+            candidatesContentWidth = 500f,
+        )
+        assertEquals(AiRowMode.OVERLAY_SHRUNK, model.resolveMode(400f, 500f))
+
+        // Tap handle opens it, tap again shrinks it.
+        assertTrue(model.toggleHandle(400f, 500f))
+        assertEquals(AiRowMode.OVERLAY_EXPANDED, model.resolveMode(400f, 500f))
+        assertTrue(model.toggleHandle(400f, 500f))
+        assertEquals(AiRowMode.OVERLAY_SHRUNK, model.resolveMode(400f, 500f))
+
+        // Ending composition resets shrunk state for the next composition.
+        model.onCompositionEnded()
+        assertFalse(model.userShrunk)
+        model.onKey(nowMs = 1100L, nextCode = "w", hasComposition = true)
+        model.onSuggestionsArrived(
+            nowMs = 1500L,
+            forCode = "w",
+            nextSuggestions = listOf(KeytaoCandidate(4, "我们")),
+            postCommit = false,
+            rowWidth = 400f,
+            candidatesContentWidth = 500f,
+        )
+        assertEquals(AiRowMode.OVERLAY_EXPANDED, model.resolveMode(400f, 500f))
+    }
+
+    @Test
+    fun pullHandleTracksFingerAndSnapsByPositionOrFlickVelocity() {
+        val model = AiCandidateRowModel()
+        model.onKey(nowMs = 0L, nextCode = "sj", hasComposition = true)
+        model.onSuggestionsArrived(
+            nowMs = 500L,
+            forCode = "sj",
+            nextSuggestions = listOf(KeytaoCandidate(4, "时间还没定")),
+            postCommit = false,
+            rowWidth = 400f,
+            candidatesContentWidth = 600f,
+        )
+        model.onCandidateScrollStarted(400f, 600f)
+        assertEquals(AiRowMode.OVERLAY_SHRUNK, model.resolveMode(400f, 600f))
+
+        // Pull from right edge (handle width = 40, expanded = 200, midpoint = 120)
+        assertTrue(model.beginHandleDrag(fingerX = 380f, viewportRight = 400f, rowWidth = 400f, candidatesContentWidth = 600f, handleWidth = 40f))
+        assertEquals(AiRowMode.OVERLAY_DRAGGING, model.resolveMode(400f, 600f))
+        val pulledPastHalf = model.updateHandleDrag(fingerX = 250f, viewportRight = 400f, rowWidth = 400f, handleWidth = 40f)
+        assertEquals(170f, pulledPastHalf, 0.01f)
+        // Slow release past midpoint -> snaps open.
+        assertTrue(model.finishHandleDrag(velocityXPxPerSec = 0f, flickThresholdPxPerSec = 420f, rowWidth = 400f, handleWidth = 40f))
+        assertEquals(AiRowMode.OVERLAY_EXPANDED, model.resolveMode(400f, 600f))
+
+        // Pull open handle only slightly right, but fast right flick -> snaps closed!
+        assertTrue(model.beginHandleDrag(fingerX = 220f, viewportRight = 400f, rowWidth = 400f, candidatesContentWidth = 600f, handleWidth = 40f))
+        model.updateHandleDrag(fingerX = 240f, viewportRight = 400f, rowWidth = 400f, handleWidth = 40f)
+        assertFalse(model.finishHandleDrag(velocityXPxPerSec = 600f, flickThresholdPxPerSec = 420f, rowWidth = 400f, handleWidth = 40f))
+        assertEquals(AiRowMode.OVERLAY_SHRUNK, model.resolveMode(400f, 600f))
+
+        // Pull closed handle slightly left, fast left flick -> snaps open!
+        assertTrue(model.beginHandleDrag(fingerX = 380f, viewportRight = 400f, rowWidth = 400f, candidatesContentWidth = 600f, handleWidth = 40f))
+        model.updateHandleDrag(fingerX = 365f, viewportRight = 400f, rowWidth = 400f, handleWidth = 40f)
+        assertTrue(model.finishHandleDrag(velocityXPxPerSec = -600f, flickThresholdPxPerSec = 420f, rowWidth = 400f, handleWidth = 40f))
+        assertEquals(AiRowMode.OVERLAY_EXPANDED, model.resolveMode(400f, 600f))
+    }
+
+    @Test
+    fun tapWithin300msGraceWindowGoesToUnderlyingCandidateAndStaleArrivalsAreRejected() {
+        val model = AiCandidateRowModel()
+        model.onKey(nowMs = 1000L, nextCode = "sj", hasComposition = true)
+
+        // Arrival for older code "s" is ignored.
+        model.onSuggestionsArrived(
+            nowMs = 1400L,
+            forCode = "s",
+            nextSuggestions = listOf(KeytaoCandidate(4, "旧建议")),
+            postCommit = false,
+            delayMs = 200L,
+            rowWidth = 400f,
+            candidatesContentWidth = 600f,
+        )
+        assertTrue(model.suggestions.isEmpty())
+
+        // Arrival before delay elapsed is held until tick().
+        val ai = KeytaoCandidate(4, "时间还没定")
+        model.onSuggestionsArrived(
+            nowMs = 1100L,
+            forCode = "sj",
+            nextSuggestions = listOf(ai),
+            postCommit = false,
+            delayMs = 250L,
+            rowWidth = 400f,
+            candidatesContentWidth = 600f,
+        )
+        assertTrue(model.suggestions.isEmpty())
+        assertFalse(model.tick(nowMs = 1200L, rowWidth = 400f, candidatesContentWidth = 600f))
+        assertTrue(model.suggestions.isEmpty())
+        assertTrue(model.tick(nowMs = 1250L, rowWidth = 400f, candidatesContentWidth = 600f))
+        assertEquals(listOf(ai), model.suggestions)
+        assertEquals(1250L, model.overlayAppearedAtMs)
+
+        val geo = model.computeGeometry(0f, 400f, 600f, 40f, 40f, 4f)
+        // Tap at x=280 inside overlay at 1400ms (150ms < 300ms) -> goes to underlying candidate #3!
+        assertEquals(
+            AiTapResult.CommitCandidate(3),
+            model.resolveTap(nowMs = 1400L, x = 280f, geometry = geo, underlyingCandidateIndexAtX = 3, aiChipAtX = ai),
+        )
+        // Tap at x=280 at 1550ms (300ms elapsed) -> commits AI suggestion!
+        assertEquals(
+            AiTapResult.CommitAi(ai),
+            model.resolveTap(nowMs = 1550L, x = 280f, geometry = geo, underlyingCandidateIndexAtX = 3, aiChipAtX = ai),
+        )
+        // Touch active freezes suggestions under the finger until touch ends.
+        model.beginAiTouch()
+        val newerAi = KeytaoCandidate(4, "时间改到下午")
+        model.onSuggestionsArrived(
+            nowMs = 1600L,
+            forCode = "sj",
+            nextSuggestions = listOf(newerAi),
+            postCommit = false,
+            rowWidth = 400f,
+            candidatesContentWidth = 600f,
+        )
+        assertEquals(listOf(ai), model.suggestions)
+        model.endAiTouch(nowMs = 1700L, rowWidth = 400f, candidatesContentWidth = 600f)
+        assertEquals(listOf(newerAi), model.suggestions)
+
+        // Pressing a key hides suggestions at once.
+        model.onKey(nowMs = 1800L, nextCode = "sjd", hasComposition = true)
+        assertTrue(model.suggestions.isEmpty())
+    }
+
+    @Test
+    fun waitingShowsNothingUnlessButtonAlreadyPresent() {
+        val model = AiCandidateRowModel()
+        model.onKey(nowMs = 0L, nextCode = "sj", hasComposition = true)
+        model.setLoading(true)
+        assertEquals(AiRowMode.HIDDEN, model.resolveMode(400f, 600f))
+        assertFalse(model.shouldPulseSparkle(model.resolveMode(400f, 600f)))
+
+        // Once user shrunk an active overlay, the button is already there and may pulse while loading.
+        model.onSuggestionsArrived(
+            nowMs = 300L,
+            forCode = "sj",
+            nextSuggestions = listOf(KeytaoCandidate(4, "时间")),
+            postCommit = false,
+            rowWidth = 400f,
+            candidatesContentWidth = 600f,
+        )
+        model.onCandidateScrollStarted(400f, 600f)
+        model.onKey(nowMs = 400L, nextCode = "sjd", hasComposition = true)
+        model.setLoading(true)
+        val shrunkLoadingMode = model.resolveMode(400f, 600f)
+        assertEquals(AiRowMode.OVERLAY_SHRUNK, shrunkLoadingMode)
+        assertTrue(model.shouldPulseSparkle(shrunkLoadingMode))
+    }
+
+    @Test
+    fun seededRandomWalkChecksInvariantsAcross250Walks() {
+        val rng = Random(20261230L)
+        val keyboardTop = 1600
+        val rowWidths = floatArrayOf(260f, 320f, 360f, 411f)
+
+        repeat(250) { walk ->
+            val model = AiCandidateRowModel()
+            val rowWidth = rowWidths[walk % rowWidths.size]
+            val handleW = 40f
+            val closeW = 40f
+            var nowMs = 1000L
+            var code = ""
+            var composing = false
+            var candidateWidths = emptyList<Float>()
+            var candidateScrollX = 0f
+            var expectedCodeForSuggestions = ""
+
+            fun contentWidth(): Float = candidateWidths.sum() + (candidateWidths.size - 1).coerceAtLeast(0) * 6f
+
+            fun candidateRects(scrollX: Float): List<Pair<Int, Pair<Float, Float>>> {
+                var x = -scrollX
+                return candidateWidths.mapIndexed { idx, w ->
+                    val pair = idx to (x to (x + w))
+                    x += w + 6f
+                    pair
+                }
+            }
+
+            fun checkInvariants(step: Int) {
+                val cw = contentWidth()
+                val geo = model.computeGeometry(0f, rowWidth, cw, handleW, closeW, 4f)
+
+                // 1. Height / insets never change.
+                val effTop = resolveEffectiveKeyboardTop(keyboardTop, aiLivePanelVisible = false, aiLiveBarTop = null, aiLiveBarHeight = 120)
+                assertEquals("walk=$walk step=$step height changed", keyboardTop, effTop)
+
+                // 2. Nothing stale is visible: if composing and suggestions visible, they match current code.
+                if (composing && !model.isPostCommit && model.suggestions.isNotEmpty()) {
+                    assertEquals("walk=$walk step=$step stale suggestion visible", code, expectedCodeForSuggestions)
+                }
+
+                // 3. No candidate unreachable: when scrolled to max scroll, every candidate can be placed fully inside [0, areaLeft].
+                if (composing && candidateWidths.isNotEmpty()) {
+                    val totalContent = cw + geo.extraCandidateTrailingSpace
+                    val maxScroll = (totalContent - rowWidth).coerceAtLeast(0f)
+                    val visibleLimit = if (geo.mode == AiRowMode.OVERLAY_EXPANDED || geo.mode == AiRowMode.OVERLAY_SHRUNK || geo.mode == AiRowMode.OVERLAY_DRAGGING) {
+                        geo.areaLeft
+                    } else if (geo.mode == AiRowMode.FREE_ROOM) {
+                        geo.areaLeft
+                    } else {
+                        rowWidth
+                    }
+                    // Last candidate end position at maxScroll must be <= visibleLimit + 0.5f
+                    val lastCandidateEndAtMax = cw - maxScroll
+                    assertTrue(
+                        "walk=$walk step=$step last candidate unreachable: end=$lastCandidateEndAtMax > limit=$visibleLimit (mode=${geo.mode}, cw=$cw, row=$rowWidth, extra=${geo.extraCandidateTrailingSpace})",
+                        lastCandidateEndAtMax <= visibleLimit + 0.5f,
+                    )
+                    // First candidate start at scroll 0 is 0.
+                    assertTrue("walk=$walk step=$step first candidate clipped", 0f <= visibleLimit)
+                }
+
+                // 4. Free room mode covers zero pixels of any candidate.
+                if (geo.mode == AiRowMode.FREE_ROOM && candidateWidths.isNotEmpty()) {
+                    assertTrue(
+                        "walk=$walk step=$step free-room overlapped candidate: areaLeft=${geo.areaLeft} < cw=$cw",
+                        geo.areaLeft >= cw,
+                    )
+                }
+            }
+
+            repeat(30) { step ->
+                nowMs += rng.nextLong(20L, 450L)
+                when (rng.nextInt(8)) {
+                    0 -> { // Keystroke
+                        code = if (composing && code.length < 6) code + ('a' + rng.nextInt(26)) else ('a' + rng.nextInt(26)).toString()
+                        composing = true
+                        val count = rng.nextInt(1, 9)
+                        candidateWidths = List(count) { rng.nextFloat() * 60f + 42f }
+                        candidateScrollX = 0f
+                        model.onKey(nowMs, nextCode = code, hasComposition = true)
+                        assertTrue("walk=$walk step=$step key must clear suggestions", model.suggestions.isEmpty())
+                    }
+                    1 -> { // Suggestions arrive (sometimes stale, sometimes fresh)
+                        val stale = composing && rng.nextBoolean()
+                        val targetCode = if (stale) "${code}_old" else code
+                        val post = !composing
+                        val arriving = List(rng.nextInt(1, 4)) { idx ->
+                            KeytaoCandidate(index = 10 + idx, text = "词_${targetCode}_$idx")
+                        }
+                        if (!stale && !model.pointerActive && (post || nowMs - model.lastKeyTimeMs >= 100L)) {
+                            expectedCodeForSuggestions = targetCode
+                        }
+                        val before = model.suggestions
+                        model.onSuggestionsArrived(
+                            nowMs = nowMs,
+                            forCode = targetCode,
+                            nextSuggestions = arriving,
+                            postCommit = post,
+                            delayMs = if (post) 0L else 100L,
+                            rowWidth = rowWidth,
+                            candidatesContentWidth = contentWidth(),
+                        )
+                        if (stale) {
+                            assertEquals("walk=$walk step=$step stale arrival mutated suggestions", before, model.suggestions)
+                        }
+                    }
+                    2 -> { // Tick delay timer
+                        val promoted = model.tick(nowMs, rowWidth = rowWidth, candidatesContentWidth = contentWidth())
+                        if (promoted && composing) {
+                            expectedCodeForSuggestions = code
+                        }
+                    }
+                    3 -> { // Scroll candidates
+                        if (composing && candidateWidths.isNotEmpty()) {
+                            val cw = contentWidth()
+                            model.onCandidateScrollStarted(rowWidth, cw)
+                            val geo = model.computeGeometry(0f, rowWidth, cw, handleW, closeW, 4f)
+                            val maxScroll = (cw + geo.extraCandidateTrailingSpace - rowWidth).coerceAtLeast(0f)
+                            candidateScrollX = (rng.nextFloat() * maxScroll).coerceIn(0f, maxScroll)
+                        }
+                    }
+                    4 -> { // Pull handle and release
+                        val cw = contentWidth()
+                        if (model.beginHandleDrag(rowWidth - 20f, rowWidth, rowWidth, cw, handleW)) {
+                            model.updateHandleDrag(rowWidth * rng.nextFloat(), rowWidth, rowWidth, handleW)
+                            val vel = (rng.nextFloat() - 0.5f) * 1200f
+                            model.finishHandleDrag(vel, 420f, rowWidth, handleW)
+                        }
+                    }
+                    5 -> { // Tap at random X and verify tap matches what was visible under finger
+                        val cw = contentWidth()
+                        val geo = model.computeGeometry(0f, rowWidth, cw, handleW, closeW, 4f)
+                        val tapX = rng.nextFloat() * rowWidth
+                        val underIdx = if (composing) {
+                            candidateRects(candidateScrollX).firstOrNull { (_, r) -> tapX >= r.first && tapX < r.second }?.first
+                        } else null
+                        val aiChip = if (tapX >= geo.chipsLeft && tapX < geo.chipsRight) model.suggestions.firstOrNull() else null
+                        val tap = model.resolveTap(nowMs, tapX, geo, underIdx, aiChip)
+                        when (tap) {
+                            is AiTapResult.CommitCandidate -> {
+                                assertEquals(underIdx, tap.candidateIndex)
+                                assertTrue(
+                                    tapX < geo.areaLeft || model.isTapProtectedByGraceWindow(nowMs, geo.mode),
+                                )
+                            }
+                            is AiTapResult.CommitAi -> {
+                                assertFalse(model.isTapProtectedByGraceWindow(nowMs, geo.mode) && underIdx != null)
+                                assertEquals(aiChip, tap.candidate)
+                            }
+                            AiTapResult.ToggleHandle -> {
+                                assertTrue(tapX >= geo.handleLeft && tapX < geo.handleRight)
+                                model.toggleHandle(rowWidth, cw)
+                            }
+                            AiTapResult.DismissPostCommit -> {
+                                assertEquals(AiRowMode.POST_COMMIT, geo.mode)
+                                model.onDismissPostCommit()
+                            }
+                            AiTapResult.None -> Unit
+                        }
+                    }
+                    6 -> { // Commit / end composition
+                        composing = false
+                        code = ""
+                        candidateWidths = emptyList()
+                        candidateScrollX = 0f
+                        expectedCodeForSuggestions = ""
+                        model.onCompositionEnded()
+                    }
+                    7 -> { // Touch freeze test
+                        if (model.pointerActive) {
+                            model.endAiTouch(nowMs, rowWidth = rowWidth, candidatesContentWidth = contentWidth())
+                            if (composing && model.suggestions.isNotEmpty()) {
+                                expectedCodeForSuggestions = code
+                            }
+                        } else {
+                            model.beginAiTouch()
+                        }
+                    }
+                }
+                checkInvariants(step)
+            }
+        }
+    }
+
+    @Test
+    fun aiRowColorsAreOpaqueAndReadableAcrossLightDarkAndImageThemes() {
+        data class Sample(
+            val name: String,
+            val isDark: Boolean,
+            val panelBg: KeytaoRgba,
+            val barBg: KeytaoRgba?,
+            val candBg: KeytaoRgba,
+            val candFg: KeytaoRgba,
+            val selBg: KeytaoRgba,
+            val selFg: KeytaoRgba,
+            val keyBg: KeytaoRgba,
+            val keyFg: KeytaoRgba,
+            val accent: KeytaoRgba,
+        )
+
+        val samples = listOf(
+            Sample("blank-light", false, KeytaoRgba(0xF5, 0xF5, 0xF2), KeytaoRgba(0, 0, 0, 0), KeytaoRgba(0, 0, 0, 0), KeytaoRgba(0x1C, 0x1C, 0x1A), KeytaoRgba(0x3F, 0x6F, 0xD8), KeytaoRgba(0xFF, 0xFF, 0xFF), KeytaoRgba(0xFF, 0xFF, 0xFF), KeytaoRgba(0x1C, 0x1C, 0x1A), KeytaoRgba(0x3F, 0x6F, 0xD8)),
+            Sample("blank-dark", true, KeytaoRgba(0x11, 0x11, 0x10), KeytaoRgba(0, 0, 0, 0), KeytaoRgba(0, 0, 0, 0), KeytaoRgba(0xF1, 0xF0, 0xEC), KeytaoRgba(0x4F, 0x7F, 0xE8), KeytaoRgba(0xFF, 0xFF, 0xFF), KeytaoRgba(0x28, 0x28, 0x26), KeytaoRgba(0xF1, 0xF0, 0xEC), KeytaoRgba(0x6E, 0xA8, 0xFF)),
+            Sample("ridge-light", false, KeytaoRgba(0xEF, 0xE9, 0xDB), KeytaoRgba(0, 0, 0, 0), KeytaoRgba(0, 0, 0, 0), KeytaoRgba(0x2C, 0x26, 0x20), KeytaoRgba(0xA9, 0x2C, 0x1D), KeytaoRgba(0xFB, 0xF4, 0xE6), KeytaoRgba(0xFB, 0xF7, 0xEC, 0xCC), KeytaoRgba(0x2C, 0x26, 0x20), KeytaoRgba(0xA9, 0x2C, 0x1D)),
+            Sample("ridge-dark", true, KeytaoRgba(0x12, 0x1A, 0x30), KeytaoRgba(0, 0, 0, 0), KeytaoRgba(0, 0, 0, 0), KeytaoRgba(0xEB, 0xDD, 0xBB), KeytaoRgba(0xC8, 0x9B, 0x3C), KeytaoRgba(0x12, 0x1A, 0x30), KeytaoRgba(0x1D, 0x28, 0x45, 0xC8), KeytaoRgba(0xEB, 0xDD, 0xBB), KeytaoRgba(0xE4, 0xC2, 0x7A)),
+            Sample("sky-light", false, KeytaoRgba(0xBF, 0xE0, 0xFA), KeytaoRgba(0, 0, 0, 0), KeytaoRgba(0, 0, 0, 0), KeytaoRgba(0x12, 0x33, 0x5F), KeytaoRgba(0x1E, 0x6B, 0xFC), KeytaoRgba(0xFF, 0xFF, 0xFF), KeytaoRgba(0xFF, 0xFF, 0xFF, 0xCC), KeytaoRgba(0x12, 0x33, 0x5F), KeytaoRgba(0x1E, 0x6B, 0xFC)),
+            Sample("sky-dark", true, KeytaoRgba(0x1E, 0x1A, 0x4A), KeytaoRgba(0x0D, 0x0B, 0x24, 0x70), KeytaoRgba(0, 0, 0, 0), KeytaoRgba(0xED, 0xE8, 0xFF), KeytaoRgba(0x6D, 0x5B, 0xE6), KeytaoRgba(0xFF, 0xFF, 0xFF), KeytaoRgba(0x2D, 0x28, 0x63, 0xB8), KeytaoRgba(0xED, 0xE8, 0xFF), KeytaoRgba(0x9C, 0x8A, 0xFF)),
+        )
+        for (s in samples) {
+            val colors = resolveAiRowColors(
+                isDark = s.isDark,
+                panelBackground = s.panelBg,
+                candidateBarBackground = s.barBg,
+                toolbarBackground = null,
+                candidateBackground = s.candBg,
+                candidateForeground = s.candFg,
+                candidateBorder = null,
+                candidateSelectedBackground = s.selBg,
+                candidateSelectedForeground = s.selFg,
+                candidateSelectedBorder = null,
+                keyBackground = s.keyBg,
+                keyForeground = s.keyFg,
+                accentColor = s.accent,
+                selectedLabelColor = s.accent,
+                toolbarForeground = null,
+                toolbarSelectedBackground = null,
+                toolbarSelectedForeground = null,
+                toolbarActiveBackground = null,
+                toolbarActiveBorder = null,
+                toolbarButtonBackground = null,
+                toolbarButtonBorder = null,
+            )
+            assertEquals("${s.name} overlay must be opaque", 255, colors.overlayBackground.alpha)
+            assertEquals("${s.name} chip bg must be opaque", 255, colors.chipBackground.alpha)
+            assertEquals("${s.name} selected chip bg must be opaque", 255, colors.selectedChipBackground.alpha)
+            assertTrue(
+                "${s.name} selected chip contrast must be >= 4.5",
+                KeytaoColorMath.contrastRatio(colors.selectedChipForeground, colors.selectedChipBackground) >= 4.5,
+            )
+            assertTrue(
+                "${s.name} chip contrast must be >= 4.5",
+                KeytaoColorMath.contrastRatio(colors.chipForeground, colors.chipBackground) >= 4.5,
+            )
+            assertTrue(
+                "${s.name} accent contrast must be >= 3.0",
+                KeytaoColorMath.contrastRatio(colors.accent, colors.overlayBackground) >= 3.0,
+            )
+        }
     }
 
     @Test

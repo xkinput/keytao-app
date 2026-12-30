@@ -18,6 +18,7 @@ import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Region
@@ -75,6 +76,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         fun allowsChordInput(): Boolean
         fun onChordKey(text: String, released: Boolean)
         fun onCandidate(index: Int, global: Boolean)
+        fun onCloudCandidate(candidate: KeytaoCandidate) {}
+        fun onDismissCloudPrediction() {}
         fun onCandidateIsUserPhrase(index: Int): Boolean
         fun candidateWordTarget(index: Int): CandidateWordTarget?
         fun onCandidateWordAction(index: Int, target: CandidateWordTarget, action: String)
@@ -323,6 +326,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         CANDIDATES,
         BACKSPACE_HINT,
         CLIPBOARD_SUGGESTION,
+        POST_COMMIT_AI,
         TOOLBAR,
     }
     private enum class VerticalScrollSurface { EXPANDED_PANEL, SYMBOL_KEYBOARD }
@@ -1084,12 +1088,57 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         invalidate()
     }
 
-    var onCloudStateChanged: ((KeytaoImeState) -> Unit)? = null
+    internal val aiRowModel = AiCandidateRowModel()
+    private data class AiChipRect(
+        val candidate: KeytaoCandidate,
+        val position: Int,
+        val rect: RectF,
+        val drawingRect: RectF,
+        val selected: Boolean,
+    )
+    private var aiGeometry: AiRowGeometry = aiRowModel.computeGeometry(0f, 0f, 0f, 0f, 0f, 0f)
+    private var aiChipRects: List<AiChipRect> = emptyList()
+    private var aiContentWidth = 0f
+    private var aiBaseCandidateContentWidth = 0f
+    private var aiAnimatedWidthPx: Float? = null
+    private var aiWidthAnimator: ValueAnimator? = null
+    private var aiTouchOwner: AiTouchOwner = AiTouchOwner.NONE
+    private var aiDownX = 0f
+    private var aiDownY = 0f
+    private var aiDownScrollX = 0f
+    private var aiDragging = false
+    private var pressedAiChip: AiChipRect? = null
+    private var pressedAiHandle = false
+    private var pressedAiClose = false
+    private var aiLastMoveX = 0f
+    private var aiLastMoveTimeMs = 0L
+    private var aiVelocityXPxPerSec = 0f
+    private var cachedAiColors: AiRowColors? = null
+    private var cachedAiColorsTheme: KeytaoImeTheme? = null
     private var predictionLoadingActive = false
     private var aiPanelWorkingActive = false
-    private val aiWorkingActive: Boolean get() = predictionLoadingActive || aiPanelWorkingActive
+    private val aiWorkingActive: Boolean
+        get() = aiPanelWorkingActive || (predictionLoadingActive && aiRowModel.shouldPulseSparkle(aiGeometry.mode))
     private var aiSparkleAnimator: ValueAnimator? = null
     private var aiSparklePhase = 0f
+
+    internal fun setCloudSuggestionsAllowed(allowed: Boolean) {
+        aiRowModel.setAiAllowed(allowed)
+        syncAiSparkleAnimator()
+        rebuildInteractiveRects()
+        invalidate()
+    }
+
+    internal fun notifyTypingKeyPressed() {
+        val hadVisible = aiRowModel.hasVisibleSuggestions || aiGeometry.visible
+        aiRowModel.onKey(SystemClock.uptimeMillis(), hasComposition = state.hasComposition)
+        if (hadVisible) {
+            aiWidthAnimator?.cancel()
+            aiAnimatedWidthPx = null
+            rebuildInteractiveRects()
+            invalidate()
+        }
+    }
 
     internal fun setAiPanelWorking(working: Boolean) {
         if (aiPanelWorkingActive == working) return
@@ -1148,8 +1197,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     fun updateState(fullState: KeytaoImeState) {
-        updatePredictionLoading(fullState.predictionLoading)
-        onCloudStateChanged?.invoke(fullState)
         val next = if (fullState.prediction || fullState.cloudStart != null) {
             fullState.copy(
                 candidates = fullState.nativeCandidates,
@@ -1184,6 +1231,15 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             resetExpandedCandidateScroll()
         }
         state = next
+        val prevAiMode = aiGeometry.mode
+        val prevAiWidth = aiGeometry.width
+        aiRowModel.syncFromEngineState(
+            nowMs = SystemClock.uptimeMillis(),
+            state = fullState,
+            rowWidth = candidateViewport.width(),
+            candidatesContentWidth = aiBaseCandidateContentWidth,
+        )
+        updatePredictionLoading(fullState.predictionLoading)
         updateLanguageLayout(wasEnglish)
         interactiveRectsDirty = true
         ViewCompat.setStateDescription(this, rimeProgress ?: visibleDeploymentHint)
@@ -1195,6 +1251,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             recentClipboardSuggestion = null
         }
         rebuildInteractiveRects()
+        if (prevAiMode != aiGeometry.mode &&
+            (aiGeometry.mode == AiRowMode.OVERLAY_EXPANDED || aiGeometry.mode == AiRowMode.OVERLAY_SHRUNK) &&
+            (prevAiMode == AiRowMode.OVERLAY_EXPANDED || prevAiMode == AiRowMode.OVERLAY_SHRUNK)
+        ) {
+            animateAiOverlayWidth(prevAiWidth, aiGeometry.width)
+        }
+        syncAiSparkleAnimator()
         if (wasExpanded != candidatePanelExpanded) {
             startContentTransition()
             KeytaoRuntimeLog.event("ui", "panel_close", KeytaoRuntimeLog.elapsedMs(started))
@@ -1798,6 +1861,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         toolbarRects = emptyList()
         candidateExpandRect = null
         candidateViewport.setEmpty()
+        aiChipRects = emptyList()
+        aiContentWidth = 0f
+        aiBaseCandidateContentWidth = 0f
+        aiGeometry = aiRowModel.computeGeometry(0f, 0f, 0f, 0f, 0f, 0f)
         visibleCandidateGlobalIndexes = emptySet()
         toolbarLogoSize = 0f
         backspacePreviewRect = null
@@ -1851,9 +1918,23 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             CandidateBarContent.CANDIDATES -> {
                 val layout = CandidateStripLayout(width.toFloat(), leftPadding, dp(48f), state.candidatePanel.navigation)
                 fun slot(left: Float) = RectF(left, 0f, left + layout.buttonWidth, barHeight)
-                candidateExpandRect = slot(layout.expandLeft)
-                candidateViewport.set(layout.viewportLeft, 0f, layout.viewportRight, barHeight)
-                candidateRects = inlineCandidateLayout(barHeight, layout.trailingSpace(gap))
+                candidateExpandRect = slot(layout.expandLeft).takeIf { state.candidatePanel.candidates.isNotEmpty() }
+                val viewportRight = if (candidateExpandRect != null) layout.viewportRight else (width - leftPadding).coerceAtLeast(layout.viewportLeft)
+                candidateViewport.set(layout.viewportLeft, 0f, viewportRight, barHeight)
+                val baseTrailing = layout.trailingSpace(gap)
+                val baseContentWidth = measureInlineCandidatesWidth(baseTrailing)
+                aiBaseCandidateContentWidth = baseContentWidth
+                aiGeometry = aiRowModel.computeGeometry(
+                    viewportLeft = candidateViewport.left,
+                    viewportRight = candidateViewport.right,
+                    candidatesContentWidth = baseContentWidth,
+                    handleWidthPx = dp(AiCandidateRowModel.MIN_HANDLE_WIDTH_DP),
+                    closeWidthPx = dp(40f),
+                    freeGapPx = dp(4f),
+                    animatedOverlayWidthPx = aiAnimatedWidthPx,
+                )
+                candidateRects = inlineCandidateLayout(barHeight, baseTrailing + aiGeometry.extraCandidateTrailingSpace)
+                aiChipRects = buildAiChipRects(barHeight, aiGeometry)
                 fun pageButton(left: Float, previous: Boolean): ToolbarRect {
                     val slot = slot(left)
                     val hitRect = RectF(slot)
@@ -1868,8 +1949,21 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 }
                 toolbarRects = listOfNotNull(
                     layout.previousLeft?.let { pageButton(it, previous = true) },
-                    layout.nextLeft(candidateContentWidth, candidateScrollX)?.let { pageButton(it, previous = false) },
+                    layout.nextLeft(baseContentWidth, candidateScrollX)?.let { pageButton(it, previous = false) },
                 )
+            }
+            CandidateBarContent.POST_COMMIT_AI -> {
+                resetCandidateScroll()
+                val sideInset = leftPadding * 0.5f
+                aiGeometry = aiRowModel.computeGeometry(
+                    viewportLeft = sideInset,
+                    viewportRight = (width - sideInset).coerceAtLeast(sideInset),
+                    candidatesContentWidth = 0f,
+                    handleWidthPx = dp(AiCandidateRowModel.MIN_HANDLE_WIDTH_DP),
+                    closeWidthPx = dp(40f),
+                    freeGapPx = 0f,
+                )
+                aiChipRects = buildAiChipRects(barHeight, aiGeometry)
             }
             CandidateBarContent.BACKSPACE_HINT -> {
                 resetCandidateScroll()
@@ -1919,9 +2013,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             message != null -> CandidateBarContent.STATUS_MESSAGE
             functionPanelActive -> CandidateBarContent.FUNCTION_PANEL
             !state.isPackageSwitcher && usesFullHeightSymbolKeyboard() -> CandidateBarContent.FULL_HEIGHT_SYMBOL_KEYBOARD
-            panelModel.candidates.isNotEmpty() -> CandidateBarContent.CANDIDATES
+            panelModel.candidates.isNotEmpty() || aiRowModel.isTypingVisible() -> CandidateBarContent.CANDIDATES
             !backspacePreviewText.isNullOrEmpty() -> CandidateBarContent.BACKSPACE_HINT
             recentClipboardSuggestion != null -> CandidateBarContent.CLIPBOARD_SUGGESTION
+            aiRowModel.isPostCommitVisible() -> CandidateBarContent.POST_COMMIT_AI
             else -> CandidateBarContent.TOOLBAR
         }
     }
@@ -2096,6 +2191,15 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         )
     }
 
+    private fun measureInlineCandidatesWidth(trailingSpace: Float): Float {
+        val gap = dp(panelGapDp)
+        val items = inlineCandidateItems()
+        if (items.isEmpty()) return trailingSpace
+        val stacked = items.any { belowComment(it) != null }
+        val itemWidths = items.map { candidateWidth(it, stacked) }
+        return itemWidths.sum() + gap * (itemWidths.size - 1).coerceAtLeast(0) + trailingSpace
+    }
+
     private fun inlineCandidateLayout(barHeight: Float, trailingSpace: Float): List<CandidateRect> {
         val gap = dp(panelGapDp)
         candidateViewportWidth = candidateViewport.width()
@@ -2198,6 +2302,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             append(keyRects.size).append('|')
             append(stackOffsets).append('|')
             append(candidateRects.size).append('|')
+            append(aiGeometry.mode).append('|')
+            append(aiGeometry.width.roundToInt()).append('|')
+            append(aiChipRects.size).append('|')
             append(expandedCandidateRects.size).append('|')
             append(clipboardDeleteRects.size).append('|')
             append(toolbarRects.size).append('|')
@@ -2330,6 +2437,70 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     candidate.rect,
                 ) { activateInlineCandidate(candidate) }
             )
+        }
+        if (aiGeometry.visible) {
+            val barHeight = dp(config.candidateBarHeightDp)
+            val handleRect = RectF(aiGeometry.handleLeft, 0f, aiGeometry.handleRight, barHeight)
+            val handleLabel = when (aiGeometry.mode) {
+                AiRowMode.OVERLAY_EXPANDED, AiRowMode.OVERLAY_DRAGGING -> "AI 联想，已展开"
+                AiRowMode.OVERLAY_SHRUNK -> "AI 联想，已收起"
+                else -> "AI 联想"
+            }
+            val handleHint = when (aiGeometry.mode) {
+                AiRowMode.OVERLAY_EXPANDED, AiRowMode.OVERLAY_DRAGGING -> "收起"
+                AiRowMode.OVERLAY_SHRUNK -> "展开"
+                else -> null
+            }
+            if (handleRect.width() > 0f) {
+                targets.add(
+                    AccessibilityTarget(
+                        accessibilityAiHandleNodeId,
+                        handleLabel,
+                        handleRect,
+                        hint = handleHint,
+                    ) {
+                        val prevW = aiGeometry.width
+                        if (aiRowModel.toggleHandle(candidateViewport.width(), aiBaseCandidateContentWidth)) {
+                            val nextW = aiRowModel.targetOverlayWidth(
+                                candidateViewport.width(),
+                                dp(AiCandidateRowModel.MIN_HANDLE_WIDTH_DP),
+                            )
+                            animateAiOverlayWidth(prevW, nextW)
+                        }
+                    }
+                )
+            }
+            aiChipRects.forEachIndexed { index, chip ->
+                targets.add(
+                    AccessibilityTarget(
+                        accessibilityAiChipNodeBase + index,
+                        chip.candidate.text,
+                        chip.rect,
+                        selected = chip.selected,
+                    ) {
+                        performConfiguredSelectionFeedback()
+                        listener?.onCloudCandidate(chip.candidate)
+                    }
+                )
+            }
+            if (aiGeometry.mode == AiRowMode.POST_COMMIT) {
+                val closeRect = RectF(aiGeometry.closeLeft, 0f, aiGeometry.closeRight, barHeight)
+                if (closeRect.width() > 0f) {
+                    targets.add(
+                        AccessibilityTarget(
+                            accessibilityAiCloseNodeId,
+                            "关闭 AI 联想",
+                            closeRect,
+                        ) {
+                            performConfiguredSelectionFeedback(playSound = false)
+                            aiRowModel.onDismissPostCommit()
+                            listener?.onDismissCloudPrediction()
+                            rebuildInteractiveRects()
+                            invalidate()
+                        }
+                    )
+                }
+            }
         }
         clipboardDeleteRects.forEachIndexed { index, delete ->
             targets.add(
@@ -2483,6 +2654,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 }
                 val offset = (candidateScrollX + distance).coerceIn(0f, maxCandidateScroll())
                 if (offset != candidateScrollX) {
+                    aiRowModel.onCandidateScrollStarted(candidateViewport.width(), aiBaseCandidateContentWidth)
+                    aiAnimatedWidthPx = null
                     candidateScrollX = offset
                     rebuildInteractiveRects()
                     invalidate()
@@ -2596,6 +2769,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         removeCallbacks(hideStatusMessage)
         clearRecentClipboardSuggestion()
         scrollIndicatorFadeAnimator?.cancel()
+        aiWidthAnimator?.cancel()
+        aiWidthAnimator = null
+        aiAnimatedWidthPx = null
         aiSparkleAnimator?.cancel()
         aiSparkleAnimator = null
         predictionLoadingActive = false
@@ -2770,10 +2946,55 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     }
                 }
 
+                val barContent = candidateBarContent()
+                if (isInCandidateBar(event.y) && barContent == CandidateBarContent.POST_COMMIT_AI && aiGeometry.visible) {
+                    val nowMs = SystemClock.uptimeMillis()
+                    val owner = aiRowModel.touchOwnerAt(event.x, aiGeometry, nowMs, null)
+                    aiTouchOwner = owner
+                    aiDownX = event.x
+                    aiDownY = event.y
+                    aiDownScrollX = aiRowModel.aiScrollX
+                    aiDragging = false
+                    aiLastMoveX = event.x
+                    aiLastMoveTimeMs = nowMs
+                    aiVelocityXPxPerSec = 0f
+                    pressedAiClose = owner == AiTouchOwner.POST_COMMIT_CLOSE
+                    pressedAiHandle = false
+                    pressedAiChip = if (owner == AiTouchOwner.AI_CHIPS) findAiChip(event.x, event.y) else null
+                    aiRowModel.beginAiTouch()
+                    panelGesturePointerId = pointerId
+                    invalidate()
+                    return true
+                }
                 val hasRimeCandidates = state.candidatePanel.candidates.isNotEmpty()
-                val hasCandidates = hasRimeCandidates && emojiSearchQuery == null
-                candidateExpandPressed = !functionPanelActive && hasCandidates && isInCandidateBar(event.y) &&
+                val hasCandidates = (hasRimeCandidates || aiRowModel.isTypingVisible()) && emojiSearchQuery == null
+                candidateExpandPressed = !functionPanelActive && hasRimeCandidates && isInCandidateBar(event.y) &&
                     candidateExpandRect?.contains(event.x, event.y) == true
+                if (!functionPanelActive && !candidateExpandPressed && isInCandidateBar(event.y) &&
+                    barContent == CandidateBarContent.CANDIDATES && aiGeometry.visible &&
+                    candidateViewport.contains(event.x, event.y)
+                ) {
+                    val nowMs = SystemClock.uptimeMillis()
+                    val underCandidate = findCandidate(event.x, event.y)
+                    val owner = aiRowModel.touchOwnerAt(event.x, aiGeometry, nowMs, underCandidate?.pageIndex)
+                    if (owner == AiTouchOwner.AI_HANDLE || owner == AiTouchOwner.AI_CHIPS) {
+                        aiTouchOwner = owner
+                        aiDownX = event.x
+                        aiDownY = event.y
+                        aiDownScrollX = aiRowModel.aiScrollX
+                        aiDragging = false
+                        aiLastMoveX = event.x
+                        aiLastMoveTimeMs = nowMs
+                        aiVelocityXPxPerSec = 0f
+                        pressedAiHandle = owner == AiTouchOwner.AI_HANDLE
+                        pressedAiClose = false
+                        pressedAiChip = if (owner == AiTouchOwner.AI_CHIPS) findAiChip(event.x, event.y) else null
+                        aiRowModel.beginAiTouch()
+                        panelGesturePointerId = pointerId
+                        invalidate()
+                        return true
+                    }
+                }
                 val toolbar = if (isInCandidateBar(event.y) && emojiSearchQuery == null) {
                     findToolbar(event.x, event.y)
                 } else {
@@ -2991,6 +3212,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 stopLongPressAndRepeat()
                 clearActiveKeyTouches()
                 resetCandidateTouch()
+                resetAiTouch(cancelled = true)
                 candidateMenu = null
                 candidateMenuActionRects = emptyList()
                 rebuildInteractiveRects()
@@ -3146,6 +3368,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 drawClipboardSuggestionBar(canvas, barHeight, leftPadding)
                 return
             }
+            CandidateBarContent.POST_COMMIT_AI -> {
+                drawAiRow(canvas, barHeight)
+                return
+            }
             CandidateBarContent.TOOLBAR -> {
                 drawToolbar(canvas, barHeight, leftPadding)
                 return
@@ -3162,16 +3388,15 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
         val items = inlineCandidateItems()
         val stacked = items.any { belowComment(it) != null }
-        val aiBadgeReserve = if (aiWorkingActive) dp(28f) else 0f
         canvas.save()
         canvas.clipRect(
             candidateViewport.left,
             candidateViewport.top,
-            (candidateViewport.right - aiBadgeReserve).coerceAtLeast(candidateViewport.left),
+            candidateViewport.right,
             candidateViewport.bottom,
         )
         val separator = theme.candidateSeparatorColor
-        val visibleRight = (candidateViewport.right - aiBadgeReserve).coerceAtLeast(candidateViewport.left)
+        val visibleRight = candidateViewport.right
         var plainEnd = Float.NaN
         for (item in items) {
             val layout = candidateRects.firstOrNull { it.pageIndex == item.index } ?: continue
@@ -3192,11 +3417,327 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             drawCandidateOption(canvas, item, rect, pressed, stacked)
         }
         canvas.restore()
-        if (aiWorkingActive) {
-            val badgeSize = dp(18f).coerceAtMost(barHeight - dp(10f))
-            val cx = (candidateViewport.right - dp(14f)).coerceAtLeast(candidateViewport.left + badgeSize * 0.5f)
-            drawAiSparkle(canvas, cx, centerY, badgeSize, aiSparkleAccentColor(), aiSparklePhase)
+        if (aiGeometry.visible) {
+            canvas.save()
+            canvas.clipRect(
+                candidateViewport.left,
+                candidateViewport.top,
+                candidateViewport.right,
+                candidateViewport.bottom,
+            )
+            drawAiRow(canvas, barHeight)
+            canvas.restore()
         }
+    }
+
+    private fun aiRowColors(): AiRowColors {
+        val current = theme
+        if (cachedAiColorsTheme === current && cachedAiColors != null) {
+            return cachedAiColors!!
+        }
+        fun optColor(json: JSONObject, key: String): KeytaoRgba? =
+            json.optJSONObject(key)?.let { obj ->
+                runCatching {
+                    KeytaoRgba(obj.getInt("red"), obj.getInt("green"), obj.getInt("blue"), obj.optInt("alpha", 255))
+                }.getOrNull()
+            }
+        val resolved = resolveAiRowColors(
+            isDark = current.isDark,
+            panelBackground = current.panelBackground.toRgba(),
+            candidateBarBackground = optColor(current.candidateBar, "background"),
+            toolbarBackground = optColor(current.toolbar, "background"),
+            candidateBackground = current.candidateBackground.toRgba(),
+            candidateForeground = current.candidateForeground.toRgba(),
+            candidateBorder = current.candidateBorderColor.toRgba(),
+            candidateSelectedBackground = current.candidateSelectedBackground.toRgba(),
+            candidateSelectedForeground = current.candidateSelectedForeground.toRgba(),
+            candidateSelectedBorder = current.candidateSelectedBorderColor.toRgba(),
+            keyBackground = current.keyBackground.toRgba(),
+            keyForeground = current.keyForeground.toRgba(),
+            accentColor = current.accentColor.toRgba(),
+            selectedLabelColor = current.selectedLabelColor.toRgba(),
+            toolbarForeground = optColor(current.toolbar, "foreground"),
+            toolbarSelectedBackground = optColor(current.toolbar, "selectedBackground"),
+            toolbarSelectedForeground = optColor(current.toolbar, "selectedForeground"),
+            toolbarActiveBackground = optColor(current.toolbar, "activeBackground"),
+            toolbarActiveBorder = optColor(current.toolbar, "activeBorderColor"),
+            toolbarButtonBackground = optColor(current.toolbar, "buttonBackground"),
+            toolbarButtonBorder = optColor(current.toolbar, "buttonBorderColor"),
+        )
+        cachedAiColorsTheme = current
+        cachedAiColors = resolved
+        return resolved
+    }
+
+    private fun aiChipHeight(barHeight: Float): Float {
+        val inset = barVerticalInset(barHeight)
+        return (barHeight - 2f * inset).coerceAtLeast(dp(24f)).coerceAtMost(barHeight - dp(4f))
+    }
+
+    private fun maxAiScroll(): Float {
+        val viewportW = (aiGeometry.chipsRight - aiGeometry.chipsLeft).coerceAtLeast(0f)
+        return max(0f, aiContentWidth - viewportW)
+    }
+
+    private fun buildAiChipRects(barHeight: Float, geometry: AiRowGeometry): List<AiChipRect> {
+        val suggestions = aiRowModel.suggestions
+        if (!geometry.visible || suggestions.isEmpty() || geometry.chipsRight <= geometry.chipsLeft + dp(2f)) {
+            aiContentWidth = 0f
+            return emptyList()
+        }
+        val chipH = aiChipHeight(barHeight)
+        val chipTop = (barHeight - chipH) * 0.5f
+        val chipPadX = dp(9f)
+        val chipGap = dp(6f)
+        val trailingPad = dp(8f)
+        val desiredSp = 20f * 0.86f * theme.candidateFontScale
+        val desiredPx = sp(desiredSp)
+        textPaint.typeface = theme.typeface
+        val fitted = KeytaoInkText.fitInBox(textPaint, desiredPx, chipH, maxFillRatio = 0.84f)
+        textPaint.textSize = fitted.textSizePx
+
+        val widths = suggestions.map { candidate ->
+            val label = if (candidate.replace != null) "${candidate.replace} ${candidate.text}" else candidate.text
+            (kotlin.math.ceil(textPaint.measureText(label)) + chipPadX * 2f).coerceAtLeast(dp(34f))
+        }
+        aiContentWidth = widths.sum() + chipGap * (widths.size - 1).coerceAtLeast(0) + trailingPad
+        val viewportW = (geometry.chipsRight - geometry.chipsLeft).coerceAtLeast(0f)
+        aiRowModel.aiScrollX = aiRowModel.aiScrollX.coerceIn(0f, max(0f, aiContentWidth - viewportW))
+
+        val selectedIdx = aiRowModel.highlightedIndex
+        var x = geometry.chipsLeft - aiRowModel.aiScrollX
+        return suggestions.mapIndexedNotNull { position, candidate ->
+            val w = widths[position]
+            val drawingRect = RectF(x, chipTop, x + w, chipTop + chipH)
+            x = drawingRect.right + chipGap
+            val hitRect = RectF(
+                max(drawingRect.left, geometry.chipsLeft),
+                drawingRect.top,
+                min(drawingRect.right, geometry.chipsRight),
+                drawingRect.bottom,
+            )
+            if (hitRect.right <= hitRect.left) return@mapIndexedNotNull null
+            val selected = candidate.index == selectedIdx || (selectedIdx == null && position == 0)
+            AiChipRect(
+                candidate = candidate,
+                position = position,
+                rect = hitRect,
+                drawingRect = drawingRect,
+                selected = selected,
+            )
+        }
+    }
+
+    private fun findAiChip(x: Float, y: Float): AiChipRect? =
+        aiChipRects.firstOrNull { it.rect.contains(x, y) }
+
+    private fun drawAiRow(canvas: Canvas, barHeight: Float) {
+        val geometry = aiGeometry
+        if (!geometry.visible) return
+        val colors = aiRowColors()
+        val centerY = barHeight * 0.5f
+
+        if (geometry.showShadow) {
+            val shadowW = dp(14f)
+            val shadowLeft = geometry.areaLeft - shadowW
+            paint.style = Paint.Style.FILL
+            paint.shader = LinearGradient(
+                shadowLeft,
+                0f,
+                geometry.areaLeft,
+                0f,
+                Color.TRANSPARENT,
+                colors.shadowStart.toArgb(),
+                Shader.TileMode.CLAMP,
+            )
+            canvas.drawRect(shadowLeft, 0f, geometry.areaLeft, barHeight, paint)
+            paint.shader = null
+        }
+
+        if (geometry.opaqueBackdrop) {
+            val topInset = if (candidateExpandRect != null) dp(2f) else 0f
+            val leftR = dp(10f).coerceAtMost((barHeight - topInset * 2f) * 0.45f)
+            val rightR = if (candidateExpandRect != null) dp(8f).coerceAtMost(leftR) else 0f
+            val radii = floatArrayOf(leftR, leftR, rightR, rightR, rightR, rightR, leftR, leftR)
+            val path = Path().apply {
+                addRoundRect(
+                    RectF(geometry.areaLeft, topInset, geometry.areaRight, barHeight - topInset),
+                    radii,
+                    Path.Direction.CW,
+                )
+            }
+            paint.style = Paint.Style.FILL
+            paint.color = colors.overlayBackground.toArgb()
+            canvas.drawPath(path, paint)
+        }
+
+        // Sparkle handle (✦)
+        if (geometry.handleRight > geometry.handleLeft) {
+            val handleRect = RectF(geometry.handleLeft, 0f, geometry.handleRight, barHeight)
+            if (pressedAiHandle) {
+                paint.style = Paint.Style.FILL
+                paint.color = Color.argb(26, colors.accent.red, colors.accent.green, colors.accent.blue)
+                val pill = RectF(handleRect).apply { inset(dp(4f), barVerticalInset(barHeight)) }
+                canvas.drawRoundRect(pill, dp(8f), dp(8f), paint)
+            }
+            val badgeSize = dp(18f).coerceAtMost(barHeight - dp(10f))
+            val phase = if (aiRowModel.shouldPulseSparkle(geometry.mode)) aiSparklePhase else null
+            drawAiSparkle(canvas, handleRect.centerX(), centerY, badgeSize, colors.accent.toArgb(), phase)
+        }
+
+        // Suggestion chips
+        if (geometry.chipsRight > geometry.chipsLeft + dp(2f) && aiChipRects.isNotEmpty()) {
+            val chipH = aiChipHeight(barHeight)
+            val chipPadX = dp(9f)
+            val chipRadius = clampedCornerRadius(dp(theme.candidateCornerRadiusDp.coerceIn(6f, 12f)), chipH * 2f, chipH)
+            val desiredPx = sp(20f * 0.86f * theme.candidateFontScale)
+            textPaint.typeface = theme.typeface
+            val fitted = KeytaoInkText.fitInBox(textPaint, desiredPx, chipH, maxFillRatio = 0.84f)
+            textPaint.textSize = fitted.textSizePx
+            textPaint.textAlign = Paint.Align.LEFT
+
+            val needsRightFade = (geometry.mode == AiRowMode.OVERLAY_EXPANDED ||
+                geometry.mode == AiRowMode.OVERLAY_DRAGGING ||
+                geometry.mode == AiRowMode.POST_COMMIT) &&
+                maxAiScroll() > 1f &&
+                aiRowModel.aiScrollX < maxAiScroll() - 1f
+            val layerSave = if (needsRightFade) {
+                canvas.saveLayer(geometry.chipsLeft, 0f, geometry.chipsRight, barHeight, null)
+            } else {
+                canvas.save()
+            }
+            canvas.clipRect(geometry.chipsLeft, 0f, geometry.chipsRight, barHeight)
+            for (chip in aiChipRects) {
+                val pressed = pressedAiChip?.candidate == chip.candidate && !aiDragging
+                val selected = chip.selected || pressed
+                val bg = if (selected) colors.selectedChipBackground else colors.chipBackground
+                val fg = if (selected) colors.selectedChipForeground else colors.chipForeground
+                val border = if (selected) colors.selectedChipBorder else colors.chipBorder
+
+                paint.style = Paint.Style.FILL
+                paint.color = bg.toArgb()
+                canvas.drawRoundRect(chip.drawingRect, chipRadius, chipRadius, paint)
+                if (border != null && border.alpha >= 16) {
+                    val strokeW = max(1f, dp(if (selected) theme.candidateSelectedBorderWidthDp else theme.candidateBorderWidthDp))
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = strokeW
+                    paint.color = border.toArgb()
+                    val insetRect = RectF(chip.drawingRect).apply { inset(strokeW * 0.5f, strokeW * 0.5f) }
+                    canvas.drawRoundRect(insetRect, chipRadius, chipRadius, paint)
+                }
+
+                val baselineY = chip.drawingRect.centerY() + fitted.baselineOffsetPx
+                var textX = chip.drawingRect.left + chipPadX
+                val wrong = chip.candidate.replace
+                if (wrong != null) {
+                    textPaint.color = Color.argb(150, fg.red, fg.green, fg.blue)
+                    textPaint.isStrikeThruText = true
+                    canvas.drawText(wrong, textX, baselineY, textPaint)
+                    textPaint.isStrikeThruText = false
+                    textX += textPaint.measureText("$wrong ")
+                }
+                textPaint.color = fg.toArgb()
+                canvas.drawText(chip.candidate.text, textX, baselineY, textPaint)
+            }
+
+            // Soft alpha mask at the right edge so chips fade cleanly over any background (solid, gradient, or image).
+            if (needsRightFade) {
+                val fadeW = min(dp(18f), (geometry.chipsRight - geometry.chipsLeft) * 0.25f)
+                val fadeLeft = geometry.chipsRight - fadeW
+                paint.style = Paint.Style.FILL
+                paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
+                paint.shader = LinearGradient(
+                    fadeLeft,
+                    0f,
+                    geometry.chipsRight,
+                    0f,
+                    Color.TRANSPARENT,
+                    Color.BLACK,
+                    Shader.TileMode.CLAMP,
+                )
+                canvas.drawRect(fadeLeft, 0f, geometry.chipsRight, barHeight, paint)
+                paint.shader = null
+                paint.xfermode = null
+            }
+            canvas.restoreToCount(layerSave)
+        }
+
+        // Post-commit close button (×)
+        if (geometry.mode == AiRowMode.POST_COMMIT && geometry.closeRight > geometry.closeLeft) {
+            val closeRect = RectF(geometry.closeLeft, 0f, geometry.closeRight, barHeight)
+            if (pressedAiClose) {
+                val pill = RectF(closeRect).apply { inset(dp(4f), barVerticalInset(barHeight)) }
+                drawToolbarSurface(canvas, pill, pressed = true)
+            }
+            val iconSize = minOf(dp(18f), closeRect.width() * 0.55f, barControlHeight(barHeight) * 0.65f)
+            drawIcon(
+                canvas = canvas,
+                glyph = KeytaoTablerIcons.X,
+                x = closeRect.centerX(),
+                y = centerY,
+                size = iconSize,
+                color = colors.closeForeground.toArgb(),
+                fallback = KeytaoTablerIcons.FALLBACK_X,
+            )
+        }
+    }
+
+    private fun animateAiOverlayWidth(fromWidth: Float, toWidth: Float) {
+        aiWidthAnimator?.cancel()
+        aiWidthAnimator = null
+        val animEnabled = if (Build.VERSION.SDK_INT >= 26) {
+            ValueAnimator.areAnimatorsEnabled()
+        } else {
+            android.provider.Settings.Global.getFloat(
+                context.contentResolver,
+                android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f,
+            ) != 0f
+        }
+        if (!animEnabled || abs(toWidth - fromWidth) < 1f) {
+            aiAnimatedWidthPx = null
+            rebuildInteractiveRects()
+            invalidate()
+            return
+        }
+        aiAnimatedWidthPx = fromWidth
+        aiWidthAnimator = ValueAnimator.ofFloat(fromWidth, toWidth).apply {
+            duration = AiCandidateRowModel.ANIMATION_DURATION_MS
+            interpolator = android.view.animation.DecelerateInterpolator()
+            addUpdateListener { anim ->
+                aiAnimatedWidthPx = anim.animatedValue as Float
+                rebuildInteractiveRects()
+                postInvalidateOnAnimation()
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (aiWidthAnimator === animation) {
+                        aiWidthAnimator = null
+                        aiAnimatedWidthPx = null
+                        rebuildInteractiveRects()
+                        invalidate()
+                    }
+                }
+            })
+            start()
+        }
+    }
+
+    private fun resetAiTouch(cancelled: Boolean) {
+        if (aiTouchOwner == AiTouchOwner.NONE && !aiRowModel.pointerActive) return
+        aiTouchOwner = AiTouchOwner.NONE
+        aiDragging = false
+        pressedAiChip = null
+        pressedAiHandle = false
+        pressedAiClose = false
+        if (cancelled) {
+            aiRowModel.cancelHandleDrag()
+        }
+        aiRowModel.endAiTouch(
+            nowMs = SystemClock.uptimeMillis(),
+            rowWidth = candidateViewport.width(),
+            candidatesContentWidth = aiBaseCandidateContentWidth,
+        )
     }
 
     private fun drawCandidateMenu(
@@ -9815,6 +10356,67 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     invalidate()
                 }
             }
+            aiTouchOwner != AiTouchOwner.NONE -> {
+                val nowMs = SystemClock.uptimeMillis()
+                when (aiTouchOwner) {
+                    AiTouchOwner.POST_COMMIT_CLOSE -> {
+                        pressedAiClose = isInCandidateBar(y) && x in aiGeometry.closeLeft..aiGeometry.closeRight
+                        invalidate()
+                    }
+                    AiTouchOwner.AI_HANDLE -> {
+                        val dt = (nowMs - aiLastMoveTimeMs).coerceAtLeast(1L)
+                        val instantVel = (x - aiLastMoveX) * 1000f / dt
+                        aiVelocityXPxPerSec = aiVelocityXPxPerSec * 0.4f + instantVel * 0.6f
+                        aiLastMoveX = x
+                        aiLastMoveTimeMs = nowMs
+                        val handleW = dp(AiCandidateRowModel.MIN_HANDLE_WIDTH_DP)
+                        if (!aiDragging && abs(x - aiDownX) > touchSlop) {
+                            if (aiRowModel.beginHandleDrag(
+                                    fingerX = x,
+                                    viewportRight = candidateViewport.right,
+                                    rowWidth = candidateViewport.width(),
+                                    candidatesContentWidth = aiBaseCandidateContentWidth,
+                                    handleWidth = handleW,
+                                )
+                            ) {
+                                aiWidthAnimator?.cancel()
+                                aiAnimatedWidthPx = null
+                                aiDragging = true
+                                pressedAiHandle = false
+                            }
+                        }
+                        if (aiDragging) {
+                            aiRowModel.updateHandleDrag(
+                                fingerX = x,
+                                viewportRight = candidateViewport.right,
+                                rowWidth = candidateViewport.width(),
+                                handleWidth = handleW,
+                            )
+                            rebuildInteractiveRects()
+                            invalidate()
+                        } else {
+                            pressedAiHandle = isInCandidateBar(y) && x in aiGeometry.handleLeft..aiGeometry.handleRight
+                            invalidate()
+                        }
+                    }
+                    AiTouchOwner.AI_CHIPS -> {
+                        val deltaX = x - aiDownX
+                        if (!aiDragging && abs(deltaX) > touchSlop) {
+                            aiDragging = true
+                            pressedAiChip = null
+                        }
+                        if (aiDragging) {
+                            aiRowModel.aiScrollX = (aiDownScrollX - deltaX).coerceIn(0f, maxAiScroll())
+                            rebuildInteractiveRects()
+                            invalidate()
+                        } else if (pressedAiChip != null && findAiChip(x, y)?.candidate != pressedAiChip?.candidate) {
+                            pressedAiChip = null
+                            invalidate()
+                        }
+                    }
+                    else -> Unit
+                }
+            }
             candidateTouchActive -> {
                 val deltaX = x - candidateDownX
                 val deltaY = y - candidateDownY
@@ -9823,6 +10425,14 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     candidateDragging = true
                     longPressHandler.removeCallbacks(candidateLongPressRunnable)
                     pressedInlineCandidate = null
+                    val prevW = aiGeometry.width
+                    if (aiRowModel.onCandidateScrollStarted(candidateViewport.width(), aiBaseCandidateContentWidth)) {
+                        val targetW = aiRowModel.targetOverlayWidth(
+                            candidateViewport.width(),
+                            dp(AiCandidateRowModel.MIN_HANDLE_WIDTH_DP),
+                        )
+                        animateAiOverlayWidth(prevW, targetW)
+                    }
                 }
                 if (candidateDragging) {
                     val requested = candidateDownScrollX - deltaX
@@ -10004,6 +10614,85 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 activateExpandedCandidate(candidate)
             }
             expandedDragging = false
+            return true
+        }
+        if (aiTouchOwner != AiTouchOwner.NONE) {
+            val owner = aiTouchOwner
+            val wasDragging = aiDragging
+            val vel = aiVelocityXPxPerSec
+            val nowMs = SystemClock.uptimeMillis()
+            val handleW = dp(AiCandidateRowModel.MIN_HANDLE_WIDTH_DP)
+            val tappedChip = if (
+                owner == AiTouchOwner.AI_CHIPS &&
+                !wasDragging &&
+                abs(x - aiDownX) <= touchSlop &&
+                abs(y - aiDownY) <= touchSlop
+            ) {
+                findAiChip(x, y)
+            } else {
+                null
+            }
+            val hitClose = owner == AiTouchOwner.POST_COMMIT_CLOSE &&
+                isInCandidateBar(y) && x in aiGeometry.closeLeft..aiGeometry.closeRight
+            val hitHandle = owner == AiTouchOwner.AI_HANDLE &&
+                !wasDragging && isInCandidateBar(y) && x in aiGeometry.handleLeft..aiGeometry.handleRight
+            val fromW = if (wasDragging) aiRowModel.dragWidthPx else aiGeometry.width
+
+            aiTouchOwner = AiTouchOwner.NONE
+            aiDragging = false
+            pressedAiChip = null
+            pressedAiHandle = false
+            pressedAiClose = false
+
+            when (owner) {
+                AiTouchOwner.POST_COMMIT_CLOSE -> {
+                    aiRowModel.endAiTouch(nowMs, candidateViewport.width(), aiBaseCandidateContentWidth)
+                    if (hitClose) {
+                        performConfiguredSelectionFeedback(playSound = false)
+                        aiRowModel.onDismissPostCommit()
+                        listener?.onDismissCloudPrediction()
+                    }
+                    rebuildInteractiveRects()
+                    invalidate()
+                }
+                AiTouchOwner.AI_HANDLE -> {
+                    if (wasDragging) {
+                        aiRowModel.finishHandleDrag(
+                            velocityXPxPerSec = vel,
+                            flickThresholdPxPerSec = dp(AiCandidateRowModel.FLICK_VELOCITY_DP_PER_SEC),
+                            rowWidth = candidateViewport.width(),
+                            handleWidth = handleW,
+                        )
+                        aiRowModel.endAiTouch(nowMs, candidateViewport.width(), aiBaseCandidateContentWidth)
+                        val toW = aiRowModel.targetOverlayWidth(candidateViewport.width(), handleW)
+                        animateAiOverlayWidth(fromW, toW)
+                    } else {
+                        aiRowModel.endAiTouch(nowMs, candidateViewport.width(), aiBaseCandidateContentWidth)
+                        if (hitHandle && aiRowModel.toggleHandle(candidateViewport.width(), aiBaseCandidateContentWidth)) {
+                            performConfiguredSelectionFeedback(playSound = false)
+                            val toW = aiRowModel.targetOverlayWidth(candidateViewport.width(), handleW)
+                            animateAiOverlayWidth(fromW, toW)
+                        } else {
+                            rebuildInteractiveRects()
+                            invalidate()
+                        }
+                    }
+                }
+                AiTouchOwner.AI_CHIPS -> {
+                    aiRowModel.endAiTouch(nowMs, candidateViewport.width(), aiBaseCandidateContentWidth)
+                    if (tappedChip != null) {
+                        performConfiguredSelectionFeedback()
+                        listener?.onCloudCandidate(tappedChip.candidate)
+                    }
+                    rebuildInteractiveRects()
+                    invalidate()
+                }
+                else -> {
+                    aiRowModel.endAiTouch(nowMs, candidateViewport.width(), aiBaseCandidateContentWidth)
+                    rebuildInteractiveRects()
+                    invalidate()
+                }
+            }
             return true
         }
         if (candidateTouchActive) {
@@ -11331,7 +12020,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         private const val accessibilitySearchClearNodeId = 7
         private const val accessibilitySearchLangNodeId = 8
         private const val accessibilityCandidateMenuBase = 10
+        private const val accessibilityAiHandleNodeId = 900
+        private const val accessibilityAiCloseNodeId = 901
         private const val accessibilityToolbarNodeBase = 1_000
+        private const val accessibilityAiChipNodeBase = 1_500
         private const val accessibilityCandidateNodeBase = 2_000
         private const val accessibilityExpandedNodeBase = 3_000
         private const val accessibilityClipboardDeleteNodeBase = 4_000
