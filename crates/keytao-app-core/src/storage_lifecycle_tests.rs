@@ -7,7 +7,7 @@
 
 use crate::{
     Core,
-    grammar_models::{self, WANXIANG_HANS_ID},
+    grammar_models::{self, OCTAGRAM_HANS_ID, WANXIANG_HANS_ID},
     libjd,
     package_migration,
     package_orphans,
@@ -18,7 +18,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::Ordering,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -973,7 +973,8 @@ fn libjd_prune_legacy_engine_versions_keeps_dictionaries_and_links() {
 }
 
 /// Step 6 unit test: download & deploy leftovers older than 1 day with KeyTao's own prefix
-/// are pruned; fresh (<1 day) leftovers and user files are preserved.
+/// in their own folder are pruned ONLY when the corresponding lease file exists and can be
+/// locked; fresh (<1 day) leftovers, no-lease leftovers, and user files stay untouched.
 #[test]
 fn stale_leftovers_older_than_one_day_are_pruned_and_fresh_or_user_files_stay() {
     let temp = tempfile::tempdir().unwrap();
@@ -1011,6 +1012,20 @@ fn stale_leftovers_older_than_one_day_are_pruned_and_fresh_or_user_files_stay() 
     set_mtime(&old_rt_tmp, old_time);
     set_mtime(&fresh_rt_tmp, fresh_time);
     set_mtime(&user_rt, old_time);
+
+    // Without lease files, even old KeyTao-prefixed files are kept.
+    wanxiang::prune_stale_download_leftovers_at(&root, now, Duration::from_secs(24 * 60 * 60));
+    keytao_core::isolated_deploy::prune_stale_deploy_artifacts_at(
+        &root,
+        now,
+        Duration::from_secs(24 * 60 * 60),
+    );
+    assert!(old_dl.is_file(), "no models lease file: must keep");
+    assert!(old_rt_tmp.is_file(), "no deploy lease file: must keep");
+
+    // Once KeyTao's own lease files exist and are unlocked, stale leftovers are pruned.
+    fs::write(root.join("models").join(wanxiang::MODELS_LOCK_FILE), b"").unwrap();
+    fs::write(root.join(".keytao-package-deploy.lock"), b"").unwrap();
 
     wanxiang::prune_stale_download_leftovers_at(&root, now, Duration::from_secs(24 * 60 * 60));
     keytao_core::isolated_deploy::prune_stale_deploy_artifacts_at(
@@ -1180,4 +1195,987 @@ async fn measure_startup_refresh_timing_373mb() {
     println!("new refresh_schema_model_status:          {refresh_ms:.2} ms");
     println!("new total start_app + refresh:            {:.2} ms", start_ms + status_ms);
     let _ = UNIX_EPOCH;
+}
+
+fn fake_two_schema_archive(pkg: &str, s1: &str, s2: &str) -> Vec<u8> {
+    let f1 = format!("{s1}.schema.yaml");
+    let f2 = format!("{s2}.schema.yaml");
+    let fd = format!("{s1}.dict.yaml");
+    make_zip(&[
+        (
+            f1.as_str(),
+            format!(
+                "schema:\n  schema_id: {s1}\n  name: {pkg} 主方案\nengine:\n  translators:\n    - table_translator\ntranslator:\n  dictionary: {s1}\n"
+            )
+            .into_bytes(),
+        ),
+        (
+            f2.as_str(),
+            format!(
+                "schema:\n  schema_id: {s2}\n  name: {pkg} 副方案\nengine:\n  translators:\n    - table_translator\ntranslator:\n  dictionary: {s1}\n"
+            )
+            .into_bytes(),
+        ),
+        (
+            fd.as_str(),
+            format!("---\nname: {s1}\nversion: \"1\"\nsort: by_weight\n...\n测\tc\t10\n")
+                .into_bytes(),
+        ),
+        (
+            "default.yaml",
+            format!("schema_list:\n  - schema: {s1}\n  - schema: {s2}\n").into_bytes(),
+        ),
+    ])
+}
+
+fn install_fake_catalog_model(root: &Path, model_id: &str, bytes: &[u8]) -> GrammarModel {
+    let spec = grammar_models::find_spec(model_id).unwrap();
+    let gram = root.join("models").join(spec.file_name);
+    fs::create_dir_all(gram.parent().unwrap()).unwrap();
+    fs::write(&gram, bytes).unwrap();
+    let (sha, size) = wanxiang::fingerprint(&gram).unwrap();
+    let model = GrammarModel::from_file("2026.12".into(), size, sha, &gram);
+    fs::write(root.join(spec.manifest_file), serde_json::to_vec(&model).unwrap()).unwrap();
+    model
+}
+
+/// Repair #4: `prepare_runtime` calls `ensure_model_in_store` for every chosen model
+/// across every package and catalog model BEFORE filtering `choices.models`, and on
+/// no-hardlink filesystems renames the sole runtime copy into `models/` in place
+/// (zero extra disk space, same inode).
+#[tokio::test]
+async fn prepare_runtime_rescues_sole_runtime_model_before_filter_for_every_package_and_model() {
+    let _serial = wanxiang::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for no_hl in [false, true] {
+        wanxiang::FORCE_NO_HARDLINK.store(no_hl, Ordering::SeqCst);
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("user");
+        fs::create_dir_all(&root).unwrap();
+        let host = AddonHost::new(&root);
+        host.write_bundled_keytao();
+        package_migration::start_app(&host.core, &root).unwrap();
+
+        // Case A: non-wanxiang package (`xmjd`) with `wanxiang-lts-zh-hans`.
+        packages::store_cloud_archive(
+            &host.core,
+            "xmjd",
+            Some("v1"),
+            "official",
+            None,
+            &fake_two_schema_archive("xmjd", "xmjd", "xmjd_2"),
+            &root,
+        )
+        .unwrap();
+        host.deploy_package("xmjd").await.unwrap();
+        install_fake_model(&root, b"SOLE-LEGACY-RUNTIME-MODEL-BYTES-XMJD");
+        grammar_models::set_schema_model(&host.core, "xmjd", "xmjd", Some(WANXIANG_HANS_ID), &host)
+            .await
+            .unwrap();
+
+        let stored = root.join("models/wanxiang-lts-zh-hans.gram");
+        let rt_gram = root.join("runtime/xmjd/wanxiang-lts-zh-hans.gram");
+        fs::rename(&stored, &rt_gram).unwrap();
+        let before_id = wanxiang::file_identity(&rt_gram).unwrap();
+        assert!(!stored.exists() && rt_gram.is_file());
+
+        host.deploy_package("xmjd").await.unwrap();
+
+        assert!(stored.is_file(), "sole runtime model must be rescued into models/ (no_hl={no_hl})");
+        assert_eq!(
+            wanxiang::file_identity(&stored),
+            Some(before_id),
+            "rescue must preserve inode via hard link or rename (zero 2x space spike, no_hl={no_hl})"
+        );
+        assert_eq!(
+            compiled_grammar_language(&root, "xmjd", "xmjd").as_deref(),
+            Some("../../models/wanxiang-lts-zh-hans"),
+            "redeploy must preserve grammar/language (no_hl={no_hl})"
+        );
+        assert!(!rt_gram.exists());
+
+        // Case B: builtin/keytao with another catalog model (`zh-hans-t-essay-bgw`).
+        host.deploy_package("builtin/keytao").await.unwrap();
+        install_fake_catalog_model(&root, OCTAGRAM_HANS_ID, b"SOLE-OCTAGRAM-HANS-BYTES");
+        grammar_models::set_schema_model(
+            &host.core,
+            "builtin/keytao",
+            "keytao",
+            Some(OCTAGRAM_HANS_ID),
+            &host,
+        )
+        .await
+        .unwrap();
+        let oct_stored = root.join("models/zh-hans-t-essay-bgw.gram");
+        let oct_rt = root.join("runtime/builtin/keytao/zh-hans-t-essay-bgw.gram");
+        fs::rename(&oct_stored, &oct_rt).unwrap();
+        let oct_before_id = wanxiang::file_identity(&oct_rt).unwrap();
+
+        host.deploy_package("builtin/keytao").await.unwrap();
+
+        assert!(oct_stored.is_file());
+        assert_eq!(wanxiang::file_identity(&oct_stored), Some(oct_before_id));
+        assert_eq!(
+            compiled_grammar_language(&root, "builtin/keytao", "keytao").as_deref(),
+            Some("../../../models/zh-hans-t-essay-bgw")
+        );
+        assert!(!oct_rt.exists());
+        wanxiang::FORCE_NO_HARDLINK.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Repair #5: Removing obsolete `uses_sibling_link` preserves a user's own
+/// `grammar/language` in `*.custom.yaml` when a sibling enables a managed model.
+#[tokio::test]
+async fn enabling_managed_model_on_sibling_preserves_user_custom_grammar_language() {
+    let _serial = wanxiang::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("user");
+    fs::create_dir_all(&root).unwrap();
+    let host = AddonHost::new(&root);
+    host.write_bundled_keytao();
+    package_migration::start_app(&host.core, &root).unwrap();
+
+    packages::store_cloud_archive(
+        &host.core,
+        "xmjd",
+        Some("v1"),
+        "official",
+        None,
+        &fake_two_schema_archive("xmjd", "xmjd", "xmjd_2"),
+        &root,
+    )
+    .unwrap();
+    host.deploy_package("xmjd").await.unwrap();
+    install_fake_model(&root, b"KEYTAO-OFFICIAL-CATALOG-MODEL");
+
+    let rt = root.join("runtime/xmjd");
+    fs::write(rt.join("wanxiang-lts-zh-hans.gram"), b"MY-PERSONAL-CUSTOM-GRAM").unwrap();
+    fs::write(
+        rt.join("xmjd.custom.yaml"),
+        "patch:\n  grammar/language: wanxiang-lts-zh-hans\n",
+    )
+    .unwrap();
+    host.deploy_package("xmjd").await.unwrap();
+    assert_eq!(
+        compiled_grammar_language(&root, "xmjd", "xmjd").as_deref(),
+        Some("wanxiang-lts-zh-hans")
+    );
+
+    grammar_models::set_schema_model(&host.core, "xmjd", "xmjd_2", Some(WANXIANG_HANS_ID), &host)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        compiled_grammar_language(&root, "xmjd", "xmjd_2").as_deref(),
+        Some("../../models/wanxiang-lts-zh-hans")
+    );
+    assert_eq!(
+        compiled_grammar_language(&root, "xmjd", "xmjd").as_deref(),
+        Some("wanxiang-lts-zh-hans"),
+        "user's own grammar/language in xmjd.custom.yaml must never be overwritten"
+    );
+}
+
+/// Repair #1 + Small Point #3: Pending deletes require full `(path, volume, index, size, mtime)`
+/// match inside `models/`, drop mismatched entries while keeping the file, and remove a damaged list.
+#[tokio::test]
+async fn pending_delete_preserves_in_place_overwritten_model_and_cleans_damaged_list() {
+    let _serial = wanxiang::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("user");
+    fs::create_dir_all(&root).unwrap();
+    let host = AddonHost::new(&root);
+    host.write_bundled_keytao();
+    package_migration::start_app(&host.core, &root).unwrap();
+
+    install_fake_model(&root, b"OLD-DELETED-MODEL-V1");
+    let stored = root.join("models/wanxiang-lts-zh-hans.gram");
+    let pending_file = root.join("models/.keytao-pending-deletes.json");
+
+    {
+        let _in_use = ModelInUseGuard::enter();
+        grammar_models::manage_model(&host.core, WANXIANG_HANS_ID, false, &host)
+            .await
+            .unwrap();
+    }
+    assert!(pending_file.is_file());
+
+    // Overwrite in place (same inode, new size/mtime): must NOT be deleted and entry must drop.
+    let new_bytes = b"BRAND-NEW-RESTORED-USER-MODEL-CONTENT-DIFFERENT-SIZE-AND-HASH";
+    fs::write(&stored, new_bytes).unwrap();
+    package_migration::start_app(&host.core, &root).unwrap();
+
+    assert!(stored.is_file() && fs::read(&stored).unwrap() == new_bytes);
+    assert!(!pending_file.exists(), "non-matching pending-delete entry must be dropped");
+
+    // Small point 3: a damaged pending-deletes list is removed on start_app without harming files.
+    fs::write(&pending_file, b"{corrupt json").unwrap();
+    package_migration::start_app(&host.core, &root).unwrap();
+    assert!(!pending_file.exists(), "damaged pending-deletes list must be removed");
+    assert_eq!(fs::read(&stored).unwrap(), new_bytes);
+}
+
+/// Repair #7: A `.gram` whose size disagrees with its manifest reports `damaged: true, installed: false`,
+/// can be deleted and re-downloaded, and `manage_model(..., true)` never stamps the mtime of an
+/// uncompared or mismatched file.
+#[tokio::test]
+async fn damaged_gram_is_reported_deletable_and_install_never_stamps_uncompared_mtime() {
+    let _serial = wanxiang::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("user");
+    fs::create_dir_all(&root).unwrap();
+    let host = AddonHost::new(&root);
+    host.write_bundled_keytao();
+    package_migration::start_app(&host.core, &root).unwrap();
+
+    let original = b"VALID-WANXIANG-GRAM-MODEL-PAYLOAD-32B";
+    let orig_manifest = install_fake_model(&root, original);
+    let stored = root.join("models/wanxiang-lts-zh-hans.gram");
+
+    // (a) Truncate to 10 bytes (size != manifest.size): reported as damaged, not installed.
+    fs::write(&stored, b"TRUNCATED!").unwrap();
+    let ov = grammar_models::status(&host.core, &root).unwrap();
+    let item = ov.models.iter().find(|m| m.id == WANXIANG_HANS_ID).unwrap();
+    assert!(!item.installed, "truncated .gram must not report installed");
+    assert!(item.damaged, "truncated .gram must report damaged");
+    assert!(grammar_models::model_path(&root, WANXIANG_HANS_ID).is_none());
+
+    // (b) Corrupt in-place with SAME length and a distinct mtime: manage_model(..., true)
+    // must reject it and must NOT stamp the corrupted file's mtime onto the manifest.
+    let corrupted = b"CORRUPTED-GRAM-FILE-DIFFERENT-SHA256!";
+    assert_eq!(corrupted.len(), original.len());
+    fs::write(&stored, corrupted).unwrap();
+    let bumped = SystemTime::now() + Duration::from_secs(120);
+    fs::File::options()
+        .write(true)
+        .open(&stored)
+        .unwrap()
+        .set_modified(bumped)
+        .unwrap();
+
+    assert!(
+        grammar_models::manage_model(&host.core, WANXIANG_HANS_ID, true, &host)
+            .await
+            .is_err(),
+        "manage_model(..., true) must reject same-size corrupted file"
+    );
+    let after_manifest = grammar_models::read_model_manifest(
+        &root,
+        grammar_models::find_spec(WANXIANG_HANS_ID).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        !after_manifest.matches_stat(&stored),
+        "installing must never stamp the mtime of a mismatched file"
+    );
+    assert_eq!(after_manifest.sha256, orig_manifest.sha256);
+
+    // (c) Truncated/damaged .gram CAN be deleted via manage_model(..., false), clearing damaged state.
+    fs::write(&stored, b"TRUNCATED!").unwrap();
+    let after_del = grammar_models::manage_model(&host.core, WANXIANG_HANS_ID, false, &host)
+        .await
+        .expect("damaged .gram with manifest must be deletable");
+    let del_item = after_del
+        .models
+        .iter()
+        .find(|m| m.id == WANXIANG_HANS_ID)
+        .unwrap();
+    assert!(!del_item.installed && !del_item.damaged);
+    assert!(!stored.exists());
+}
+
+/// Repair #2: Leftover cleanup touches only KeyTao's own names in their own folders
+/// and only when the lease file exists and can be locked.
+#[test]
+fn stale_leftover_cleanup_requires_own_folder_own_prefix_and_lockable_lease() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("user");
+    let user_dir = root.join(".repair-my-notes");
+    fs::create_dir_all(&user_dir).unwrap();
+    let user_file = user_dir.join("important.yaml");
+    fs::write(&user_file, b"# user notes in root/.repair-my-notes\n").unwrap();
+
+    let cache = root.join("cache");
+    let cache_no_lease = cache.join(".repair-no-lease");
+    fs::create_dir_all(&cache_no_lease).unwrap();
+    let cache_no_lease_file = cache_no_lease.join("keep.txt");
+    fs::write(&cache_no_lease_file, b"keep").unwrap();
+    fs::File::open(&cache_no_lease)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH))
+        .unwrap();
+
+    // Active locked download in models/ survives a +25h clock jump.
+    let models = root.join("models");
+    fs::create_dir_all(&models).unwrap();
+    let lock = crate::package_fs::file_lease(&models.join(wanxiang::MODELS_LOCK_FILE), false).unwrap();
+    let active_tmp = models.join(".keytao-wanxiang-gram-active");
+    fs::write(&active_tmp, b"downloading").unwrap();
+
+    let now = SystemTime::now() + Duration::from_secs(25 * 60 * 60);
+    wanxiang::prune_stale_download_leftovers_at(&root, now, Duration::from_secs(24 * 60 * 60));
+    packages::prune_stale_repair_stages(&cache);
+
+    assert!(user_file.is_file(), "root/.repair-my-notes must be kept");
+    assert!(cache_no_lease_file.is_file(), "cache/.repair-* without lease must be kept");
+    assert!(active_tmp.is_file(), "active locked copy must survive +25h clock jump");
+    drop(lock);
+}
+
+/// Repair #3: Uninstalling a `local-*` or shared scheme never strips a file in the
+/// backup by its content hash; only KeyTao's private `.keytao-shared-*` alias or
+/// a hard link sharing the exact `file_identity` of `models/<file>` is removed.
+#[tokio::test]
+async fn uninstall_backup_never_strips_local_or_shared_model_by_content_hash() {
+    let _serial = wanxiang::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("user");
+    fs::create_dir_all(&root).unwrap();
+    let host = AddonHost::new(&root);
+    host.write_bundled_keytao();
+    package_migration::start_app(&host.core, &root).unwrap();
+
+    let model_bytes = b"IDENTICAL-CATALOG-GRAM-BYTES-LOCAL-IMPORT";
+    install_fake_model(&root, model_bytes);
+    let stored = root.join("models/wanxiang-lts-zh-hans.gram");
+
+    // (a) Local scheme with its own bundled wanxiang-lts-zh-hans.gram (same bytes, separate inode).
+    let import_dir = temp.path().join("local-src");
+    fs::create_dir_all(&import_dir).unwrap();
+    fs::write(
+        import_dir.join("myown.schema.yaml"),
+        b"schema:\n  schema_id: myown\n  name: MyOwn\nengine:\n  translators: [table_translator]\ntranslator:\n  dictionary: myown\ngrammar:\n  language: wanxiang-lts-zh-hans\n",
+    )
+    .unwrap();
+    fs::write(
+        import_dir.join("myown.dict.yaml"),
+        "---\nname: myown\nversion: '1'\n...\n词\tci\n".as_bytes(),
+    )
+    .unwrap();
+    fs::write(import_dir.join("wanxiang-lts-zh-hans.gram"), model_bytes).unwrap();
+    let local_key = packages::import_local_scheme(&host.core, &import_dir, "MyOwn", None).unwrap();
+    host.deploy_package(&local_key).await.unwrap();
+    fs::write(root.join(format!("runtime/{local_key}/custom_phrase.txt")), b"w\tc\n").unwrap();
+
+    packages::uninstall_runtime(&host.core, &root, &local_key, || Ok(())).unwrap();
+
+    let uninstalled_base = root.join(format!("migrations/uninstalled/{local_key}"));
+    let kept_local = fs::read_dir(&uninstalled_base)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.path().join("wanxiang-lts-zh-hans.gram").is_file());
+    assert!(kept_local, "local scheme's bundled .gram must be kept in uninstall backup");
+
+    // (b) Shared scheme backup: separate-inode same-content file stays; private alias and same-inode link are stripped.
+    let shared_backup = root.join("migrations/uninstalled/xmjd/origin");
+    fs::create_dir_all(&shared_backup).unwrap();
+    let own_copy = shared_backup.join("wanxiang-lts-zh-hans.gram");
+    fs::write(&own_copy, model_bytes).unwrap();
+    let private_alias = shared_backup.join(".keytao-shared-wanxiang-lts-zh-hans.gram");
+    fs::write(&private_alias, model_bytes).unwrap();
+    let oct_bytes = b"OCTAGRAM-HARDLINK-BACKUP";
+    install_fake_catalog_model(&root, OCTAGRAM_HANS_ID, oct_bytes);
+    let hardlinked = shared_backup.join("zh-hans-t-essay-bgw.gram");
+    fs::hard_link(root.join("models/zh-hans-t-essay-bgw.gram"), &hardlinked).unwrap();
+
+    grammar_models::strip_managed_models_in_backup(&root, &shared_backup);
+
+    assert!(own_copy.is_file(), "separate-inode same-content file in shared backup must stay");
+    assert!(!private_alias.exists(), "KeyTao private .keytao-shared-* alias must be stripped");
+    assert!(!hardlinked.exists(), "same-inode hard link to models/<file> must be stripped");
+    assert!(stored.is_file());
+}
+
+/// Repair #8: Cloud upload strips KeyTao-generated blocks (`managed_custom::strip`)
+/// and omits `lua/keytao_grammar_hint.lua` when nothing else refers to it; downloading
+/// a scheme that already contains such blocks from an earlier upload also deploys cleanly.
+#[tokio::test]
+async fn cloud_upload_strips_managed_blocks_and_hint_script_and_downloads_legacy_blocks_cleanly() {
+    let _serial = wanxiang::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("user");
+    fs::create_dir_all(&root).unwrap();
+    let host = AddonHost::new(&root);
+    host.write_bundled_keytao();
+    package_migration::start_app(&host.core, &root).unwrap();
+
+    install_fake_model(&root, b"UPLOAD-BUNDLE-MODEL-LEAK-PAYLOAD");
+    grammar_models::set_schema_model(
+        &host.core,
+        "builtin/keytao",
+        "keytao",
+        Some(WANXIANG_HANS_ID),
+        &host,
+    )
+    .await
+    .unwrap();
+
+    let shared = crate::deploy::deploy_shared_data_dir(&host.core, &root);
+    let bundle = crate::upload_bundle::build(&root, Some(&shared), &["keytao".into()]).unwrap();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bundle.bytes)).unwrap();
+    assert!(
+        archive.by_name("keytao.custom.yaml").is_err(),
+        "empty-after-strip custom.yaml must be omitted from upload bundle"
+    );
+    assert!(
+        archive.by_name(crate::grammar_hint::SCRIPT_PATH).is_err(),
+        "unreferenced lua/keytao_grammar_hint.lua must be omitted from upload bundle"
+    );
+
+    // If the user also has their own custom YAML, upload keeps ONLY the user's part.
+    let rt_custom = root.join("runtime/builtin/keytao/keytao.custom.yaml");
+    let raw_generated = fs::read_to_string(&rt_custom).unwrap();
+    assert!(raw_generated.contains("../../../models/wanxiang-lts-zh-hans"));
+    fs::write(
+        &rt_custom,
+        format!("patch:\n  speller/max_code_length: 4\n{raw_generated}"),
+    )
+    .unwrap();
+    let bundle_with_user =
+        crate::upload_bundle::build(&root, Some(&shared), &["keytao".into()]).unwrap();
+    let mut archive2 = zip::ZipArchive::new(std::io::Cursor::new(&bundle_with_user.bytes)).unwrap();
+    let mut custom_yaml = String::new();
+    archive2
+        .by_name("keytao.custom.yaml")
+        .unwrap()
+        .read_to_string(&mut custom_yaml)
+        .unwrap();
+    assert!(custom_yaml.contains("speller/max_code_length: 4"));
+    assert!(!custom_yaml.contains("../../../models/"));
+    assert!(!custom_yaml.contains("../../models/"));
+    assert!(archive2.by_name(crate::grammar_hint::SCRIPT_PATH).is_err());
+
+    // Downloading a legacy cloud archive that ALREADY contains `# keytao-generated`
+    // (`../../../models/wanxiang-lts-zh-hans`) and `lua/keytao_grammar_hint.lua` works cleanly.
+    let legacy_archive = make_zip(&[
+        (
+            "xmjd.schema.yaml",
+            b"schema:\n  schema_id: xmjd\n  name: XMJD\nengine:\n  translators: [table_translator]\ntranslator:\n  dictionary: xmjd\n".to_vec(),
+        ),
+        (
+            "xmjd.dict.yaml",
+            "---\nname: xmjd\nversion: '1'\n...\n测\tc\t10\n".as_bytes().to_vec(),
+        ),
+        (
+            "xmjd.custom.yaml",
+            format!("patch:\n  speller/max_code_length: 4\n{raw_generated}").into_bytes(),
+        ),
+        (
+            crate::grammar_hint::SCRIPT_PATH,
+            crate::grammar_hint::SCRIPT.as_bytes().to_vec(),
+        ),
+    ]);
+    packages::store_cloud_archive(
+        &host.core,
+        "xmjd",
+        Some("legacy-1"),
+        "cloud",
+        None,
+        &legacy_archive,
+        &root,
+    )
+    .unwrap();
+    host.deploy_package("xmjd").await.unwrap();
+
+    let deployed_custom = fs::read_to_string(root.join("runtime/xmjd/xmjd.custom.yaml")).unwrap();
+    assert!(deployed_custom.contains("speller/max_code_length: 4"));
+    assert!(
+        !deployed_custom.contains("../../../models/"),
+        "stale depth-3 managed block from legacy upload must be stripped on deploy:\n{deployed_custom}"
+    );
+    assert!(
+        !root.join("runtime/xmjd").join(crate::grammar_hint::SCRIPT_PATH).exists(),
+        "stale generated hint script must not linger when no model is enabled"
+    );
+    assert_eq!(compiled_grammar_language(&root, "xmjd", "xmjd"), None);
+
+    // Enabling a model on the downloaded legacy package writes the right depth (`../../models/`).
+    grammar_models::set_schema_model(&host.core, "xmjd", "xmjd", Some(WANXIANG_HANS_ID), &host)
+        .await
+        .unwrap();
+    assert_eq!(
+        compiled_grammar_language(&root, "xmjd", "xmjd").as_deref(),
+        Some("../../models/wanxiang-lts-zh-hans")
+    );
+}
+
+/// Repair #9: While an outdated Linux IME daemon is still running after a package
+/// upgrade, deploy holds back `../../models/<id>` (using bare name + hard link)
+/// until the old daemon exits, then switches cleanly to `../../models/<id>`.
+#[tokio::test]
+async fn outdated_desktop_ime_holds_back_relative_model_path_until_restarted() {
+    struct OutdatedImeGuard;
+    impl OutdatedImeGuard {
+        fn enter() -> Self {
+            grammar_models::SIMULATE_OUTDATED_DESKTOP_IME.store(true, Ordering::SeqCst);
+            Self
+        }
+    }
+    impl Drop for OutdatedImeGuard {
+        fn drop(&mut self) {
+            grammar_models::SIMULATE_OUTDATED_DESKTOP_IME.store(false, Ordering::SeqCst);
+        }
+    }
+
+    let _serial = wanxiang::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("user");
+    fs::create_dir_all(&root).unwrap();
+    let host = AddonHost::new(&root);
+    host.write_bundled_keytao();
+    package_migration::start_app(&host.core, &root).unwrap();
+
+    packages::store_cloud_archive(
+        &host.core,
+        "xmjd",
+        Some("v1"),
+        "official",
+        None,
+        &fake_scheme_archive("xmjd", "星空键道", &[]),
+        &root,
+    )
+    .unwrap();
+    host.deploy_package("xmjd").await.unwrap();
+    install_fake_model(&root, b"OUTDATED-LINUX-IME-HOLDBACK-MODEL");
+
+    {
+        let _old_ime = OutdatedImeGuard::enter();
+        grammar_models::set_schema_model(&host.core, "xmjd", "xmjd", Some(WANXIANG_HANS_ID), &host)
+            .await
+            .unwrap();
+        assert_eq!(
+            compiled_grammar_language(&root, "xmjd", "xmjd").as_deref(),
+            Some("wanxiang-lts-zh-hans"),
+            "while outdated IME is running, bare model name must be held back"
+        );
+        assert!(root.join("runtime/xmjd/wanxiang-lts-zh-hans.gram").is_file());
+    }
+
+    // Old IME process has now exited -> next deploy moves to ../../models/ and retires the link.
+    host.deploy_package("xmjd").await.unwrap();
+    assert_eq!(
+        compiled_grammar_language(&root, "xmjd", "xmjd").as_deref(),
+        Some("../../models/wanxiang-lts-zh-hans")
+    );
+    assert!(!root.join("runtime/xmjd/wanxiang-lts-zh-hans.gram").exists());
+    assert!(root.join("models/wanxiang-lts-zh-hans.gram").is_file());
+}
+
+/// Table test for Repairs #1–#3: "what a cleanup must not touch".
+/// Covers: own files with similar names, files of the same size, same inode,
+/// future and past clocks, symbolic links, and a second volume (simulated identity).
+#[test]
+fn cleanup_must_not_touch_table_for_pending_deletes_leftovers_and_backups() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        PendingSimilarNameNotInCatalog,
+        PendingSameSizeDifferentMtime,
+        PendingSameInodeOverwritten,
+        PendingFutureClockMtime,
+        PendingPastClockMtime,
+        PendingSecondVolumeSimulated,
+        #[cfg(unix)]
+        PendingSymlinkTarget,
+        LeftoverSimilarNameOwnFile,
+        LeftoverWrongFolderOwnPrefix,
+        LeftoverNoLeaseFile,
+        LeftoverLockedFutureClockJump,
+        LeftoverFutureFileMtime,
+        #[cfg(unix)]
+        LeftoverSymlinks,
+        BackupSimilarNameOwnFile,
+        BackupSameSizeSameBytesDifferentInode,
+        BackupSameInodeOfUserFileNotStore,
+        #[cfg(unix)]
+        BackupSymlinks,
+    }
+
+    let cases: &[(&str, Case)] = &[
+        ("pending: similar name outside catalog", Case::PendingSimilarNameNotInCatalog),
+        ("pending: same size, different mtime", Case::PendingSameSizeDifferentMtime),
+        ("pending: same inode overwritten in place", Case::PendingSameInodeOverwritten),
+        ("pending: future clock mtime mismatch", Case::PendingFutureClockMtime),
+        ("pending: past clock mtime mismatch", Case::PendingPastClockMtime),
+        ("pending: second volume (simulated identity)", Case::PendingSecondVolumeSimulated),
+        #[cfg(unix)]
+        ("pending: symlink at models/<file>", Case::PendingSymlinkTarget),
+        ("leftover: own files with similar names", Case::LeftoverSimilarNameOwnFile),
+        ("leftover: KeyTao prefix in wrong folder", Case::LeftoverWrongFolderOwnPrefix),
+        ("leftover: no lease file", Case::LeftoverNoLeaseFile),
+        ("leftover: locked active temp under +25h clock jump", Case::LeftoverLockedFutureClockJump),
+        ("leftover: file with future mtime", Case::LeftoverFutureFileMtime),
+        #[cfg(unix)]
+        ("leftover: symlinks with KeyTao prefixes", Case::LeftoverSymlinks),
+        ("backup: own file with similar name", Case::BackupSimilarNameOwnFile),
+        ("backup: same size & bytes, different inode", Case::BackupSameSizeSameBytesDifferentInode),
+        ("backup: same inode of user file (not models/)", Case::BackupSameInodeOfUserFileNotStore),
+        #[cfg(unix)]
+        ("backup: symlinks for catalog and private names", Case::BackupSymlinks),
+    ];
+
+    for &(label, case) in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("user");
+        fs::create_dir_all(root.join("models")).unwrap();
+        fs::create_dir_all(root.join("cache")).unwrap();
+        fs::create_dir_all(root.join("runtime/xmjd")).unwrap();
+        let pending_path = root.join("models/.keytao-pending-deletes.json");
+        let now = SystemTime::now();
+        let past = now - Duration::from_secs(48 * 60 * 60);
+        let future = now + Duration::from_secs(2 * 60 * 60);
+
+        match case {
+            Case::PendingSimilarNameNotInCatalog => {
+                let target = root.join("models/wanxiang-lts-zh-hans.gram.bak");
+                fs::write(&target, b"USER-BACKUP").unwrap();
+                let (id, size, (secs, nanos)) = wanxiang::file_stat_identity(&target).unwrap();
+                let json = serde_json::json!([{
+                    "path": "models/wanxiang-lts-zh-hans.gram.bak",
+                    "volume": id.volume, "index": id.index, "size": size,
+                    "mtime_secs": secs, "mtime_nanos": nanos
+                }]);
+                fs::write(&pending_path, serde_json::to_vec(&json).unwrap()).unwrap();
+                assert!(!grammar_models::is_pending_delete(&root, &target), "{label}");
+                grammar_models::retry_pending_model_deletes(&root);
+                assert!(target.is_file(), "{label}");
+                assert!(!pending_path.exists(), "{label}: mismatched entry must be dropped");
+            }
+            Case::PendingSameSizeDifferentMtime => {
+                let target = root.join("models/wanxiang-lts-zh-hans.gram");
+                fs::write(&target, b"EXACT-16-BYTES!!").unwrap();
+                let (id, size, (secs, nanos)) = wanxiang::file_stat_identity(&target).unwrap();
+                let json = serde_json::json!([{
+                    "path": "models/wanxiang-lts-zh-hans.gram",
+                    "volume": id.volume, "index": id.index, "size": size,
+                    "mtime_secs": secs - 10, "mtime_nanos": nanos
+                }]);
+                fs::write(&pending_path, serde_json::to_vec(&json).unwrap()).unwrap();
+                assert!(!grammar_models::is_pending_delete(&root, &target), "{label}");
+                grammar_models::retry_pending_model_deletes(&root);
+                assert!(target.is_file(), "{label}");
+                assert!(!pending_path.exists(), "{label}");
+            }
+            Case::PendingSameInodeOverwritten => {
+                let target = root.join("models/wanxiang-lts-zh-hans.gram");
+                fs::write(&target, b"OLD").unwrap();
+                let (id, size, (secs, nanos)) = wanxiang::file_stat_identity(&target).unwrap();
+                let json = serde_json::json!([{
+                    "path": "models/wanxiang-lts-zh-hans.gram",
+                    "volume": id.volume, "index": id.index, "size": size,
+                    "mtime_secs": secs, "mtime_nanos": nanos
+                }]);
+                fs::write(&pending_path, serde_json::to_vec(&json).unwrap()).unwrap();
+                // Overwrite in place keeping the same inode.
+                fs::write(&target, b"NEW-CONTENT-LONGER").unwrap();
+                assert!(!grammar_models::is_pending_delete(&root, &target), "{label}");
+                grammar_models::retry_pending_model_deletes(&root);
+                assert_eq!(fs::read(&target).unwrap(), b"NEW-CONTENT-LONGER", "{label}");
+            }
+            Case::PendingFutureClockMtime => {
+                let target = root.join("models/wanxiang-lts-zh-hans.gram");
+                fs::write(&target, b"FUTURE-CLOCK").unwrap();
+                fs::File::options().write(true).open(&target).unwrap().set_modified(future).unwrap();
+                let (id, size, (secs, nanos)) = wanxiang::file_stat_identity(&target).unwrap();
+                let json = serde_json::json!([{
+                    "path": "models/wanxiang-lts-zh-hans.gram",
+                    "volume": id.volume, "index": id.index, "size": size,
+                    "mtime_secs": secs - 60, "mtime_nanos": nanos
+                }]);
+                fs::write(&pending_path, serde_json::to_vec(&json).unwrap()).unwrap();
+                grammar_models::retry_pending_model_deletes(&root);
+                assert!(target.is_file(), "{label}");
+            }
+            Case::PendingPastClockMtime => {
+                let target = root.join("models/wanxiang-lts-zh-hans.gram");
+                fs::write(&target, b"PAST-CLOCK").unwrap();
+                fs::File::options().write(true).open(&target).unwrap().set_modified(past).unwrap();
+                let (id, size, (secs, nanos)) = wanxiang::file_stat_identity(&target).unwrap();
+                let json = serde_json::json!([{
+                    "path": "models/wanxiang-lts-zh-hans.gram",
+                    "volume": id.volume, "index": id.index, "size": size,
+                    "mtime_secs": secs + 60, "mtime_nanos": nanos
+                }]);
+                fs::write(&pending_path, serde_json::to_vec(&json).unwrap()).unwrap();
+                grammar_models::retry_pending_model_deletes(&root);
+                assert!(target.is_file(), "{label}");
+            }
+            Case::PendingSecondVolumeSimulated => {
+                let target = root.join("models/wanxiang-lts-zh-hans.gram");
+                fs::write(&target, b"SECOND-VOLUME-FILE").unwrap();
+                let (id, size, (secs, nanos)) = wanxiang::file_stat_identity(&target).unwrap();
+                let json = serde_json::json!([{
+                    "path": "models/wanxiang-lts-zh-hans.gram",
+                    "volume": id.volume.wrapping_add(1),
+                    "index": id.index, "size": size,
+                    "mtime_secs": secs, "mtime_nanos": nanos
+                }]);
+                fs::write(&pending_path, serde_json::to_vec(&json).unwrap()).unwrap();
+                assert!(!grammar_models::is_pending_delete(&root, &target), "{label}");
+                grammar_models::retry_pending_model_deletes(&root);
+                assert!(target.is_file(), "{label}");
+                assert!(!pending_path.exists(), "{label}");
+            }
+            #[cfg(unix)]
+            Case::PendingSymlinkTarget => {
+                let real = temp.path().join("real-user-model.gram");
+                fs::write(&real, b"USER-SYMLINK-TARGET").unwrap();
+                let (id, size, (secs, nanos)) = wanxiang::file_stat_identity(&real).unwrap();
+                let link = root.join("models/wanxiang-lts-zh-hans.gram");
+                std::os::unix::fs::symlink(&real, &link).unwrap();
+                let json = serde_json::json!([{
+                    "path": "models/wanxiang-lts-zh-hans.gram",
+                    "volume": id.volume, "index": id.index, "size": size,
+                    "mtime_secs": secs, "mtime_nanos": nanos
+                }]);
+                fs::write(&pending_path, serde_json::to_vec(&json).unwrap()).unwrap();
+                assert!(!grammar_models::is_pending_delete(&root, &link), "{label}");
+                grammar_models::retry_pending_model_deletes(&root);
+                assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "{label}");
+                assert!(real.is_file(), "{label}");
+            }
+            Case::LeftoverSimilarNameOwnFile => {
+                fs::write(root.join(".keytao-wanxiang-stage.lock"), b"").unwrap();
+                fs::write(root.join("models").join(wanxiang::MODELS_LOCK_FILE), b"").unwrap();
+                fs::write(root.join(".keytao-package-deploy.lock"), b"").unwrap();
+                let keep = [
+                    root.join(".keytao-download-user"),
+                    root.join(".keytao-gram-user"),
+                    root.join("models/.keytao-gram-user"),
+                    root.join("models/.keytao-download-user"),
+                    root.join("models/my.keytao-wanxiang-gram-1"),
+                    root.join("runtime/xmjd/.keytao-wanxiang-gram-user"),
+                    root.join("runtime/xmjd/.keytao-gram-user"),
+                ];
+                for p in &keep {
+                    fs::write(p, b"keep").unwrap();
+                    fs::File::options().write(true).open(p).unwrap().set_modified(past).unwrap();
+                }
+                wanxiang::prune_stale_download_leftovers_at(&root, now, Duration::from_secs(24 * 60 * 60));
+                keytao_core::isolated_deploy::prune_stale_deploy_artifacts_at(&root, now, Duration::from_secs(24 * 60 * 60));
+                for p in &keep {
+                    assert!(p.is_file(), "{label}: {}", p.display());
+                }
+            }
+            Case::LeftoverWrongFolderOwnPrefix => {
+                fs::write(root.join(".keytao-wanxiang-stage.lock"), b"").unwrap();
+                fs::write(root.join("models").join(wanxiang::MODELS_LOCK_FILE), b"").unwrap();
+                let keep_files = [
+                    root.join(".keytao-wanxiang-gram-wrong-dir"),
+                    root.join("cache/.keytao-wanxiang-gram-wrong-dir"),
+                    root.join("cache/.keytao-wanxiang-grammar-wrong-dir"),
+                    root.join("models/.keytao-wanxiang-grammar-wrong-dir"),
+                ];
+                for p in &keep_files {
+                    fs::write(p, b"keep").unwrap();
+                    fs::File::options().write(true).open(p).unwrap().set_modified(past).unwrap();
+                }
+                let wrong_repair = root.join("models/.repair-user");
+                fs::create_dir_all(&wrong_repair).unwrap();
+                fs::write(wrong_repair.join("lease"), b"").unwrap();
+                fs::write(wrong_repair.join("keep.txt"), b"keep").unwrap();
+                wanxiang::prune_stale_download_leftovers_at(&root, now, Duration::from_secs(24 * 60 * 60));
+                for p in &keep_files {
+                    assert!(p.is_file(), "{label}: {}", p.display());
+                }
+                assert!(wrong_repair.join("keep.txt").is_file(), "{label}");
+            }
+            Case::LeftoverNoLeaseFile => {
+                let f1 = root.join(".keytao-wanxiang-grammar-nolease");
+                let f2 = root.join("models/.keytao-wanxiang-gram-nolease");
+                let d1 = root.join("cache/.repair-nolease");
+                let d2 = root.join("runtime/xmjd/.keytao-materialize-nolease");
+                fs::create_dir_all(&d1).unwrap();
+                fs::create_dir_all(&d2).unwrap();
+                fs::write(&f1, b"keep").unwrap();
+                fs::write(&f2, b"keep").unwrap();
+                fs::write(d1.join("a"), b"keep").unwrap();
+                fs::write(d2.join("a"), b"keep").unwrap();
+                for p in [&f1, &f2] {
+                    fs::File::options().write(true).open(p).unwrap().set_modified(past).unwrap();
+                }
+                fs::File::open(&d1).unwrap().set_times(fs::FileTimes::new().set_modified(past)).unwrap();
+                fs::File::open(&d2).unwrap().set_times(fs::FileTimes::new().set_modified(past)).unwrap();
+                // Even if deploy lock exists, missing materialize lock keeps .keytao-materialize-*!
+                fs::write(root.join(".keytao-package-deploy.lock"), b"").unwrap();
+                wanxiang::prune_stale_download_leftovers_at(&root, now, Duration::from_secs(24 * 60 * 60));
+                packages::prune_stale_repair_stages(&root.join("cache"));
+                keytao_core::isolated_deploy::prune_stale_deploy_artifacts_at(&root, now, Duration::from_secs(24 * 60 * 60));
+                assert!(f1.is_file(), "{label}: root");
+                assert!(f2.is_file(), "{label}: models");
+                assert!(d1.join("a").is_file(), "{label}: cache/.repair");
+                assert!(d2.join("a").is_file(), "{label}: runtime/.keytao-materialize");
+            }
+            Case::LeftoverLockedFutureClockJump => {
+                let stage_lock = crate::package_fs::file_lease(&root.join(".keytao-wanxiang-stage.lock"), false).unwrap();
+                let models_lock = crate::package_fs::file_lease(&root.join("models").join(wanxiang::MODELS_LOCK_FILE), false).unwrap();
+                let f1 = root.join(".keytao-wanxiang-grammar-active");
+                let f2 = root.join("models/.keytao-wanxiang-gram-active");
+                fs::write(&f1, b"active").unwrap();
+                fs::write(&f2, b"active").unwrap();
+                let jumped = now + Duration::from_secs(48 * 60 * 60);
+                wanxiang::prune_stale_download_leftovers_at(&root, jumped, Duration::from_secs(24 * 60 * 60));
+                assert!(f1.is_file(), "{label}: root active");
+                assert!(f2.is_file(), "{label}: models active");
+                drop((stage_lock, models_lock));
+            }
+            Case::LeftoverFutureFileMtime => {
+                fs::write(root.join(".keytao-wanxiang-stage.lock"), b"").unwrap();
+                fs::write(root.join("models").join(wanxiang::MODELS_LOCK_FILE), b"").unwrap();
+                let f = root.join("models/.keytao-wanxiang-gram-future");
+                fs::write(&f, b"future").unwrap();
+                fs::File::options().write(true).open(&f).unwrap().set_modified(future).unwrap();
+                wanxiang::prune_stale_download_leftovers_at(&root, now, Duration::from_secs(24 * 60 * 60));
+                assert!(f.is_file(), "{label}");
+            }
+            #[cfg(unix)]
+            Case::LeftoverSymlinks => {
+                fs::write(root.join(".keytao-wanxiang-stage.lock"), b"").unwrap();
+                fs::write(root.join("models").join(wanxiang::MODELS_LOCK_FILE), b"").unwrap();
+                fs::write(root.join(".keytao-package-deploy.lock"), b"").unwrap();
+                let ext_file = temp.path().join("external-file");
+                let ext_dir = temp.path().join("external-dir");
+                fs::write(&ext_file, b"keep").unwrap();
+                fs::create_dir_all(&ext_dir).unwrap();
+                fs::write(ext_dir.join("keep"), b"keep").unwrap();
+                let l1 = root.join("models/.keytao-wanxiang-gram-sym");
+                let l2 = root.join("cache/.repair-sym");
+                let l3 = root.join("runtime/xmjd/.keytao-link-sym");
+                std::os::unix::fs::symlink(&ext_file, &l1).unwrap();
+                std::os::unix::fs::symlink(&ext_dir, &l2).unwrap();
+                std::os::unix::fs::symlink(&ext_file, &l3).unwrap();
+                wanxiang::prune_stale_download_leftovers_at(&root, now + Duration::from_secs(48 * 60 * 60), Duration::from_secs(24 * 60 * 60));
+                packages::prune_stale_repair_stages(&root.join("cache"));
+                keytao_core::isolated_deploy::prune_stale_deploy_artifacts_at(&root, now + Duration::from_secs(48 * 60 * 60), Duration::from_secs(24 * 60 * 60));
+                assert!(fs::symlink_metadata(&l1).unwrap().file_type().is_symlink(), "{label}");
+                assert!(fs::symlink_metadata(&l2).unwrap().file_type().is_symlink(), "{label}");
+                assert!(fs::symlink_metadata(&l3).unwrap().file_type().is_symlink(), "{label}");
+                assert!(ext_file.is_file() && ext_dir.join("keep").is_file(), "{label}");
+            }
+            Case::BackupSimilarNameOwnFile => {
+                let bytes = b"MODEL-PAYLOAD-SIMILAR";
+                install_fake_model(&root, bytes);
+                let backup = root.join("migrations/uninstalled/xmjd/o");
+                fs::create_dir_all(&backup).unwrap();
+                let f = backup.join("wanxiang-lts-zh-hans.gram.bak");
+                fs::write(&f, bytes).unwrap();
+                grammar_models::strip_managed_models_in_backup(&root, &backup);
+                assert!(f.is_file(), "{label}");
+            }
+            Case::BackupSameSizeSameBytesDifferentInode => {
+                let bytes = b"MODEL-PAYLOAD-SAME-CONTENT";
+                install_fake_model(&root, bytes);
+                let backup = root.join("migrations/uninstalled/xmjd/o");
+                fs::create_dir_all(&backup).unwrap();
+                let f = backup.join("wanxiang-lts-zh-hans.gram");
+                fs::write(&f, bytes).unwrap();
+                grammar_models::strip_managed_models_in_backup(&root, &backup);
+                assert!(f.is_file(), "{label}");
+            }
+            Case::BackupSameInodeOfUserFileNotStore => {
+                let bytes = b"MODEL-PAYLOAD-USER-INODE";
+                install_fake_model(&root, bytes);
+                let user_copy = temp.path().join("user-own.gram");
+                fs::write(&user_copy, bytes).unwrap();
+                let backup = root.join("migrations/uninstalled/xmjd/o");
+                fs::create_dir_all(&backup).unwrap();
+                let f = backup.join("wanxiang-lts-zh-hans.gram");
+                fs::hard_link(&user_copy, &f).unwrap();
+                grammar_models::strip_managed_models_in_backup(&root, &backup);
+                assert!(f.is_file(), "{label}");
+            }
+            #[cfg(unix)]
+            Case::BackupSymlinks => {
+                let bytes = b"MODEL-PAYLOAD-SYMLINK";
+                install_fake_model(&root, bytes);
+                let backup = root.join("migrations/uninstalled/xmjd/o");
+                fs::create_dir_all(&backup).unwrap();
+                let l1 = backup.join("wanxiang-lts-zh-hans.gram");
+                let l2 = backup.join(".keytao-shared-wanxiang-lts-zh-hans.gram");
+                std::os::unix::fs::symlink(root.join("models/wanxiang-lts-zh-hans.gram"), &l1).unwrap();
+                std::os::unix::fs::symlink(root.join("models/wanxiang-lts-zh-hans.gram"), &l2).unwrap();
+                grammar_models::strip_managed_models_in_backup(&root, &backup);
+                assert!(fs::symlink_metadata(&l1).unwrap().file_type().is_symlink(), "{label}");
+                assert!(fs::symlink_metadata(&l2).unwrap().file_type().is_symlink(), "{label}");
+            }
+        }
+    }
+}
+
+/// Repeatable benchmark: first deploy after an update from alpha.4 with a 373 MB sparse `.gram`
+/// (hard links ON vs OFF).
+#[tokio::test]
+#[ignore = "repeatable alpha.4 upgrade deploy benchmark; run with --ignored --nocapture"]
+async fn measure_first_deploy_after_alpha4_upgrade() {
+    const MODEL_SIZE: u64 = 390_786_092;
+    let _serial = wanxiang::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for no_hl in [false, true] {
+        wanxiang::FORCE_NO_HARDLINK.store(no_hl, Ordering::SeqCst);
+        let label = if no_hl { "NO-HARDLINK" } else { "HARDLINK" };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("user");
+        fs::create_dir_all(&root).unwrap();
+        let host = AddonHost::new(&root);
+        host.write_bundled_keytao();
+        package_migration::start_app(&host.core, &root).unwrap();
+
+        packages::store_cloud_archive(
+            &host.core,
+            "xmjd",
+            Some("v1"),
+            "official",
+            None,
+            &fake_scheme_archive("xmjd", "星空键道", &[]),
+            &root,
+        )
+        .unwrap();
+        host.deploy_package("xmjd").await.unwrap();
+        install_sparse_model(&root, MODEL_SIZE);
+        let stored = root.join("models/wanxiang-lts-zh-hans.gram");
+        let rt_gram = root.join("runtime/xmjd/wanxiang-lts-zh-hans.gram");
+        if no_hl {
+            // Legacy alpha.4 no-hardlink layout: separate sparse file + legacy manifest without mtime.
+            let f = fs::File::create(&rt_gram).unwrap();
+            f.set_len(MODEL_SIZE).unwrap();
+            let (sha, size) = wanxiang::fingerprint(&stored).unwrap();
+            let legacy_manifest = serde_json::json!({
+                "version": "2026.12",
+                "size": size,
+                "sha256": sha,
+            });
+            fs::write(
+                root.join(".keytao-wanxiang-grammar.json"),
+                serde_json::to_vec(&legacy_manifest).unwrap(),
+            )
+            .unwrap();
+        } else {
+            fs::hard_link(&stored, &rt_gram).unwrap();
+        }
+        // Mark xmjd as selecting wanxiang-lts-zh-hans and simulate alpha.4 bare build.
+        crate::runtime_materialize::update_package_grammar_model(
+            &root,
+            "xmjd",
+            Some(WANXIANG_HANS_ID),
+        )
+        .unwrap();
+        fs::write(
+            root.join("runtime/xmjd/build/xmjd.schema.yaml"),
+            "schema:\n  schema_id: xmjd\ngrammar:\n  language: wanxiang-lts-zh-hans\n",
+        )
+        .unwrap();
+
+        let t0 = Instant::now();
+        host.deploy_package("xmjd").await.unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(
+            compiled_grammar_language(&root, "xmjd", "xmjd").as_deref(),
+            Some("../../models/wanxiang-lts-zh-hans")
+        );
+        assert!(!rt_gram.exists());
+        assert!(stored.is_file());
+        println!("ALPHA4_FIRST_DEPLOY ({label}): {ms:.2} ms");
+        wanxiang::FORCE_NO_HARDLINK.store(false, Ordering::SeqCst);
+    }
 }
