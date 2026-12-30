@@ -1302,7 +1302,7 @@ fn current_theme_cache(force_refresh: bool) -> MutexGuard<'static, ThemeCache> {
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "missing".to_string());
         let resolver = crate::panel::windows_theme_resolver();
-        let theme = resolver.current_arc();
+        let theme = resolver.current();
         append_diagnostic(format!(
             "embedded_composition setting={} theme={theme_path}",
             u8::from(theme.ui.embedded_composition)
@@ -1312,8 +1312,8 @@ fn current_theme_cache(force_refresh: bool) -> MutexGuard<'static, ThemeCache> {
             fonts_dir,
             fonts_dir_stamp,
             font_generation: 1,
-            signature: value_signature(theme.as_ref()),
-            theme,
+            signature: value_signature(&theme),
+            theme: Arc::new(theme),
             checked_at: Instant::now(),
         })
     });
@@ -1322,29 +1322,16 @@ fn current_theme_cache(force_refresh: bool) -> MutexGuard<'static, ThemeCache> {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if force_refresh || cache.checked_at.elapsed() >= THEME_POLL_INTERVAL {
         cache.checked_at = Instant::now();
-        if force_refresh {
-            cache.resolver.invalidate();
-        }
-        let theme = if force_refresh {
-            cache.resolver.current_arc()
-        } else {
-            cache.resolver.current_for_key_path()
-        };
+        let theme = cache.resolver.current();
+        let signature = value_signature(&theme);
         let next_fonts_stamp = cache.fonts_dir.as_deref().and_then(fonts_dir_stamp);
-        let theme_changed = !Arc::ptr_eq(&cache.theme, &theme);
-        if force_refresh || theme_changed || next_fonts_stamp != cache.fonts_dir_stamp {
-            let signature = if theme_changed || force_refresh {
-                value_signature(theme.as_ref())
-            } else {
-                cache.signature
-            };
-            if force_refresh || signature != cache.signature || next_fonts_stamp != cache.fonts_dir_stamp {
-                cache.font_generation = cache.font_generation.wrapping_add(1);
-            }
-            cache.signature = signature;
-            cache.theme = theme;
+        if force_refresh || signature != cache.signature || next_fonts_stamp != cache.fonts_dir_stamp
+        {
+            cache.font_generation = cache.font_generation.wrapping_add(1);
         }
         cache.fonts_dir_stamp = next_fonts_stamp;
+        cache.signature = signature;
+        cache.theme = Arc::new(theme);
     }
     cache
 }
@@ -1398,7 +1385,6 @@ pub(crate) fn start_engine_warmup(shared_state: &SharedState) {
     let dll_guard = DllActivityGuard::new();
     let spawn_result = std::thread::Builder::new()
         .name("keytao-ime-warmup".into())
-        .stack_size(256 * 1024)
         .spawn(move || {
             let result = TsfState::build_engine(private);
             let engine_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1495,7 +1481,6 @@ pub(crate) fn start_reload_if_needed(shared_state: &SharedState) -> bool {
     keytao_core::rt_log!(Level::Info, "lifecycle", "engine_reload_start");
     let spawn_result = std::thread::Builder::new()
         .name("keytao-ime-reload".into())
-        .stack_size(256 * 1024)
         .spawn(move || {
             let bundle = TsfState::build_engine(private);
             refresh_current_theme(|theme| {
