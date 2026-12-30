@@ -163,6 +163,113 @@ class KeytaoImeInteractionPolicyTest {
     }
 
     @Test
+    fun `shouldRecordClipboardNow covers hidden, shown, sensitive field, sensitive clip, history off, and cleared states`() {
+        fun decision(
+            configLoaded: Boolean = true,
+            historyEnabled: Boolean = true,
+            hideSensitive: Boolean = true,
+            inputViewShown: Boolean = false,
+            hasActiveEditor: Boolean = false,
+            sensitiveField: Boolean = false,
+            clipMarkedSensitive: Boolean = false,
+            captureSuppressedFromSensitiveField: Boolean = false,
+            clearedOrDeletedCurrentClip: Boolean = false,
+            source: ClipboardCaptureSource = ClipboardCaptureSource.CLIP_CHANGED,
+        ): Boolean = shouldRecordClipboardNow(
+            ClipboardRecordDecisionInput(
+                configLoaded = configLoaded,
+                historyEnabled = historyEnabled,
+                hideSensitive = hideSensitive,
+                inputViewShown = inputViewShown,
+                hasActiveEditor = hasActiveEditor,
+                sensitiveField = sensitiveField,
+                clipMarkedSensitive = clipMarkedSensitive,
+                captureSuppressedFromSensitiveField = captureSuppressedFromSensitiveField,
+                clearedOrDeletedCurrentClip = clearedOrDeletedCurrentClip,
+                source = source,
+            ),
+        )
+
+        // History off or config not loaded: never record (shown or hidden).
+        assertFalse(decision(configLoaded = false))
+        assertFalse(decision(historyEnabled = false, inputViewShown = false))
+        assertFalse(decision(historyEnabled = false, inputViewShown = true))
+
+        // Hidden with no active editor: records normal copies; stale last-field sensitive flag must NOT block.
+        assertTrue(decision(inputViewShown = false, hasActiveEditor = false, sensitiveField = false))
+        assertTrue(decision(inputViewShown = false, hasActiveEditor = false, sensitiveField = true))
+
+        // Hidden while a password/sensitive field is STILL focused (active editor): stricter rule blocks it.
+        assertFalse(decision(inputViewShown = false, hasActiveEditor = true, sensitiveField = true, hideSensitive = true))
+        assertTrue(decision(inputViewShown = false, hasActiveEditor = true, sensitiveField = true, hideSensitive = false))
+
+        // Shown in normal vs sensitive field.
+        assertTrue(decision(inputViewShown = true, hasActiveEditor = true, sensitiveField = false))
+        assertFalse(decision(inputViewShown = true, hasActiveEditor = true, sensitiveField = true, hideSensitive = true))
+        assertTrue(decision(inputViewShown = true, hasActiveEditor = true, sensitiveField = true, hideSensitive = false))
+
+        // Clip marked EXTRA_IS_SENSITIVE: blocked when hideSensitive is on, allowed when off.
+        assertFalse(decision(clipMarkedSensitive = true, hideSensitive = true))
+        assertTrue(decision(clipMarkedSensitive = true, hideSensitive = false))
+
+        // Suppression from a prior sensitive field blocks EXISTING_CLIP on reopen,
+        // but a brand-new CLIP_CHANGED outside a sensitive field is recorded.
+        assertFalse(decision(captureSuppressedFromSensitiveField = true, source = ClipboardCaptureSource.EXISTING_CLIP))
+        assertTrue(decision(captureSuppressedFromSensitiveField = true, source = ClipboardCaptureSource.CLIP_CHANGED))
+
+        // Cleared or deleted current clip stays suppressed on EXISTING_CLIP,
+        // while a new copy of the same text (CLIP_CHANGED) is recorded.
+        assertFalse(decision(clearedOrDeletedCurrentClip = true, source = ClipboardCaptureSource.EXISTING_CLIP))
+        assertTrue(decision(clearedOrDeletedCurrentClip = true, source = ClipboardCaptureSource.CLIP_CHANGED))
+    }
+
+    @Test
+    fun `isCoercedUriText filters media URIs and content URI coercions while keeping plain text`() {
+        assertFalse(isCoercedUriText("hello", null, null, null))
+        assertFalse(isCoercedUriText("https://example.com", null, null, null))
+        assertTrue(isCoercedUriText("caption", "content://media/1", "content", "image/jpeg"))
+        assertTrue(isCoercedUriText("content://provider/doc/1", "content://provider/doc/1", "content", "text/plain"))
+        assertFalse(isCoercedUriText("real copied text", "content://provider/doc/1", "content", "text/plain"))
+    }
+
+    @Test
+    fun `PendingClipboardQueue preserves arrival order, bounds capacity, and merges into history newest-first`() {
+        val queue = PendingClipboardQueue<StoredClipboardItem>(capacity = 3)
+        assertTrue(queue.isEmpty())
+        queue.enqueue(StoredClipboardItem("A", 100L, text = "A"))
+        queue.enqueue(StoredClipboardItem("B", 200L, text = "B"))
+        queue.enqueue(StoredClipboardItem("C", 300L, text = "C"))
+        queue.enqueue(StoredClipboardItem("D", 400L, text = "D"))
+
+        assertEquals(3, queue.size)
+        val drained = queue.drain()
+        assertEquals(listOf("B", "C", "D"), drained.map { it.key })
+        assertTrue(queue.isEmpty())
+
+        val history = ClipboardHistoryState(historyLimit = 50)
+        history.remember(StoredClipboardItem("OLD", 50L, text = "OLD"))
+        drained.forEach { history.remember(it) }
+        assertEquals(listOf("D", "C", "B", "OLD"), history.items.map { it.key })
+
+        // Same-timestamp copies still preserve arrival order (newest first) when drained into history.
+        val sameTsQueue = PendingClipboardQueue<StoredClipboardItem>(capacity = 10)
+        sameTsQueue.enqueue(StoredClipboardItem("X", 500L, text = "X"))
+        sameTsQueue.enqueue(StoredClipboardItem("Y", 500L, text = "Y"))
+        sameTsQueue.enqueue(StoredClipboardItem("Z", 500L, text = "Z"))
+        val sameTsHistory = ClipboardHistoryState(historyLimit = 50)
+        sameTsQueue.drain().forEach { sameTsHistory.remember(it) }
+        assertEquals(listOf("Z", "Y", "X"), sameTsHistory.items.map { it.key })
+
+        // Multi-item clip timestamps keep items in clip order even if completed out of order.
+        val multiHistory = ClipboardHistoryState(historyLimit = 50)
+        val base = 1_000L
+        multiHistory.remember(StoredClipboardItem("third", clipboardItemTimestamp(base, 2), text = "third"))
+        multiHistory.remember(StoredClipboardItem("first", clipboardItemTimestamp(base, 0), text = "first"))
+        multiHistory.remember(StoredClipboardItem("second", clipboardItemTimestamp(base, 1), text = "second"))
+        assertEquals(listOf("first", "second", "third"), multiHistory.items.map { it.key })
+    }
+
+    @Test
     fun `standard backspace cadence matches the mobile UX contract`() {
         val profile = KeytaoImeInteractionTuning.backspaceProfile(DeleteSpeed.STANDARD)
         val policy = BackspaceRepeatPolicy(profile)

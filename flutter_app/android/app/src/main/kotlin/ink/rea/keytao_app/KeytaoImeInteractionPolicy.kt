@@ -303,6 +303,112 @@ internal data class ClipboardSuggestionOffer(
     val timestamp: Long,
 )
 
+internal enum class ClipboardCaptureSource {
+    CLIP_CHANGED,
+    EXISTING_CLIP,
+}
+
+internal data class ClipboardRecordDecisionInput(
+    val configLoaded: Boolean,
+    val historyEnabled: Boolean,
+    val hideSensitive: Boolean,
+    val inputViewShown: Boolean,
+    val hasActiveEditor: Boolean,
+    val sensitiveField: Boolean,
+    val clipMarkedSensitive: Boolean,
+    val captureSuppressedFromSensitiveField: Boolean,
+    val clearedOrDeletedCurrentClip: Boolean,
+    val source: ClipboardCaptureSource,
+)
+
+internal fun shouldRecordClipboardNow(input: ClipboardRecordDecisionInput): Boolean {
+    if (!input.configLoaded || !input.historyEnabled) return false
+    if (input.hideSensitive) {
+        // While hidden with no active editor, the last field must not decide.
+        // If the service knows a sensitive field is still focused (even without a keyboard),
+        // take the stricter choice and do not record.
+        val activeSensitiveField = (input.inputViewShown || input.hasActiveEditor) && input.sensitiveField
+        if (activeSensitiveField) return false
+        if (input.clipMarkedSensitive) return false
+        if (input.source == ClipboardCaptureSource.EXISTING_CLIP && input.captureSuppressedFromSensitiveField) {
+            return false
+        }
+    }
+    if (input.source == ClipboardCaptureSource.EXISTING_CLIP && input.clearedOrDeletedCurrentClip) {
+        return false
+    }
+    return true
+}
+
+internal fun shouldReadClipboardForRecording(
+    configLoaded: Boolean,
+    historyEnabled: Boolean,
+    hideSensitive: Boolean,
+    inputViewShown: Boolean,
+    hasActiveEditor: Boolean,
+    sensitiveField: Boolean,
+    captureSuppressedFromSensitiveField: Boolean,
+    source: ClipboardCaptureSource,
+): Boolean = shouldRecordClipboardNow(
+    ClipboardRecordDecisionInput(
+        configLoaded = configLoaded,
+        historyEnabled = historyEnabled,
+        hideSensitive = hideSensitive,
+        inputViewShown = inputViewShown,
+        hasActiveEditor = hasActiveEditor,
+        sensitiveField = sensitiveField,
+        clipMarkedSensitive = false,
+        captureSuppressedFromSensitiveField = captureSuppressedFromSensitiveField,
+        clearedOrDeletedCurrentClip = false,
+        source = source,
+    ),
+)
+
+internal fun isCoercedUriText(
+    text: String,
+    uriString: String?,
+    uriScheme: String?,
+    mimeType: String?,
+): Boolean {
+    if (uriString == null) return false
+    if (mimeType != null && !mimeType.startsWith("text/")) return true
+    if (text == uriString || text.trim() == uriString) return true
+    if (uriScheme == "content" && text.trim() == uriString) return true
+    return false
+}
+
+internal fun clipboardItemTimestamp(baseTimestamp: Long, index: Int): Long =
+    if (index <= 0) baseTimestamp else (baseTimestamp - index).coerceAtLeast(1L)
+
+internal class PendingClipboardQueue<T>(
+    val capacity: Int = 50,
+) {
+    private val queue = ArrayDeque<T>()
+
+    val size: Int get() = queue.size
+
+    fun isEmpty(): Boolean = queue.isEmpty()
+
+    fun enqueue(item: T) {
+        if (capacity <= 0) return
+        while (queue.size >= capacity) {
+            queue.removeFirst()
+        }
+        queue.addLast(item)
+    }
+
+    fun drain(): List<T> {
+        if (queue.isEmpty()) return emptyList()
+        val drained = queue.toList()
+        queue.clear()
+        return drained
+    }
+
+    fun clear() {
+        queue.clear()
+    }
+}
+
 internal fun shouldShowClipboardHistory(hideSensitive: Boolean, sensitiveField: Boolean): Boolean =
     !hideSensitive || !sensitiveField
 
