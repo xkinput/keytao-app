@@ -260,6 +260,11 @@ class FakeCore implements RustLibApi {
   @override
   Future<LocalSchemaDto> crateApiCoreCheckLocalSchema() async => local;
   @override
+  Future<InputHabitsSettingsDto> crateApiCoreGetInputHabitsSettings() async =>
+      const InputHabitsSettingsDto(enabled: true);
+  @override
+  Future<BigInt> crateApiCoreGetInputHabitsCount() async => BigInt.zero;
+  @override
   Future<String> crateApiCoreInputEngine() async => 'rime';
   @override
   Future<bool> crateApiCoreInputEngineEnabled() async => inputEngineEnabled;
