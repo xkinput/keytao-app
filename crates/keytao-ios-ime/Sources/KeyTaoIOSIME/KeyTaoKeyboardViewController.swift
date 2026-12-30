@@ -920,7 +920,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     func keyboardViewNeedsFullAccessForHaptics(_ view: KeyTaoIOSKeyboardView) {
-        showMessage("请在系统设置中允许 KeyTao 完全访问后使用按键振动")
+        showNotice("请在系统设置中允许 KeyTao 完全访问后使用按键振动")
     }
 
     func keyboardViewDidDismissClipboardSuggestion(_ view: KeyTaoIOSKeyboardView) {
@@ -1108,7 +1108,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     /// without the default paging bindings types into the composition (D4).
     private func changeCandidatePage(backward: Bool) {
         guard engineCapabilities.nativePaging else {
-            showMessage("当前 RIME 运行库不支持候选翻页")
+            showNotice("当前 RIME 运行库不支持候选翻页")
             return
         }
         apply(engine.changePage(backward: backward))
@@ -1143,7 +1143,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             ? engineCapabilities.globalCandidateSelection
             : engineCapabilities.candidateSelection
         guard supported else {
-            showMessage("当前 RIME 运行库不支持点击选词")
+            showNotice("当前 RIME 运行库不支持点击选词")
             return
         }
         let firstIndex = global ? (currentState.candidates.first?.index ?? currentState.page * currentState.pageSize) : 0
@@ -1165,15 +1165,15 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     func performCandidateWordAction(globalIndex: Int, request: KeyTaoCandidateWordRequest, action: String) {
         guard candidateWordRequest(globalIndex: globalIndex, word: request.word, schema: request.schema) == request else {
-            showMessage("候选词已变化，请重新选择")
+            showNotice("候选词已变化，请重新选择")
             return
         }
         guard hasFullAccess else {
-            showMessage("请开启键盘「允许完全访问」以编辑词库")
+            showNotice("请开启键盘「允许完全访问」以编辑词库")
             return
         }
         guard KeyTaoIOSAppGroup.resolve() != nil else {
-            showMessage("签名缺少 App Group，请重新签名 KeyTao")
+            showNotice("签名缺少 App Group，请重新签名 KeyTao")
             return
         }
         if action == "insert_code_word" {
@@ -1194,12 +1194,12 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 apply(engine.clearComposition())
                 openContainingApp(page: "ime/open")
             case .occupied:
-                showMessage("已有词条请求，请先在 KeyTao App 中处理")
+                showNotice("已有词条请求，请先在 KeyTao App 中处理")
             case .tooLarge:
-                showMessage("词条请求过长，请在 KeyTao App 中编辑")
+                showNotice("词条请求过长，请在 KeyTao App 中编辑")
             }
         } catch {
-            showMessage("无法写入词库编辑请求")
+            showNotice("无法写入词库编辑请求")
         }
     }
 
@@ -1212,7 +1212,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
         let result = engine.deleteCandidate(index)
         apply(result.state)
-        showMessage(result.deleted ? "已删除用户词" : "未能删除用户词")
+        showNotice(result.deleted ? "已删除用户词" : "未能删除用户词")
         return result.deleted
     }
 
@@ -1343,7 +1343,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 self.loadClipboardChangeMonitorIfNeeded()
                 self.clipboardChangeMonitor.suppress(changeCount: changeCount)
                 self.saveClipboardChangeMonitor()
-                self.showMessage("已复制到剪贴板，请在输入框长按粘贴")
+                self.showNotice("已复制到剪贴板，请在输入框长按粘贴")
             }
         }
     }
@@ -1424,7 +1424,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         let scheme = key == "colorScheme" ? value : currentScheme
         let accent: String? = key == "accentColor" ? value : nil
         guard engine.persistThemeUi(colorScheme: scheme, accentHex: accent) else {
-            showMessage("主题设置保存失败")
+            showNotice("主题设置保存失败")
             return
         }
         engine.releaseCaches()
@@ -2122,7 +2122,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             targetSchemaID = schemas.first(where: { $0.id != englishSchemaID })?.id
         }
         guard let targetSchemaID else {
-            showMessage("没有可用的中文输入方案")
+            showNotice("没有可用的中文输入方案")
             refreshRimeOptions()
             return
         }
@@ -2144,7 +2144,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
 
         guard var state = engine.selectSchema(targetSchemaID) else {
-            showMessage("无法切换输入方案")
+            showNotice("无法切换输入方案")
             refreshRimeOptions()
             return
         }
@@ -2161,7 +2161,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
         apply(state)
         if !failedOptions.isEmpty {
-            showMessage("无法恢复 Rime 选项：\(failedOptions.joined(separator: "、"))")
+            showNotice("无法恢复 Rime 选项：\(failedOptions.joined(separator: "、"))")
         }
         refreshRimeOptions()
     }
@@ -2181,7 +2181,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 }
                 apply(state)
             }
-            if state?.accepted != true { showMessage("无法切换输入方案") }
+            if state?.accepted != true { showNotice("无法切换输入方案") }
             refreshRimeOptions()
             return
         }
@@ -2195,7 +2195,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         guard let state = engine.selectSchema(schemaID) else {
-            showMessage("无法切换输入方案")
+            showNotice("无法切换输入方案")
             refreshRimeOptions()
             return
         }
@@ -2222,7 +2222,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         guard let state else {
-            showMessage("无法更新 Rime 选项")
+            showNotice("无法更新 Rime 选项")
             return
         }
         apply(state)
@@ -2383,7 +2383,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             let code = currentState.candidatePanel.preedit ?? currentState.preedit
             if !code.isEmpty, clipboardAccessPolicy.canShowHistory {
                 guard hasFullAccess else {
-                    showMessage("请在系统设置中允许 KeyTao 完全访问后使用剪贴板")
+                    showNotice("请在系统设置中允许 KeyTao 完全访问后使用剪贴板")
                     return true
                 }
                 UIPasteboard.general.string = code
@@ -2404,7 +2404,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         guard hasFullAccess else {
-            showMessage("请在系统设置中允许 KeyTao 完全访问后使用剪贴板")
+            showNotice("请在系统设置中允许 KeyTao 完全访问后使用剪贴板")
             return
         }
         guard let selectedText = textDocumentProxy.selectedText, !selectedText.isEmpty else {
@@ -2421,11 +2421,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func pasteClipboard() {
         guard hasFullAccess else {
-            showMessage("请在系统设置中允许 KeyTao 完全访问后使用剪贴板")
+            showNotice("请在系统设置中允许 KeyTao 完全访问后使用剪贴板")
             return
         }
         guard let text = currentClipboardText() else {
-            showMessage("剪贴板为空")
+            showNotice("剪贴板为空")
             return
         }
         commitDirect(text)
@@ -2821,7 +2821,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             clipboardHistoryNeedsSave = false
         } catch {
-            showMessage("剪贴板历史保存失败")
+            showNotice("剪贴板历史保存失败")
         }
     }
 
@@ -3253,7 +3253,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                     ?? currentState.page * currentState.pageSize
                 apply(engine.selectCandidateGlobal(index))
             } else {
-                showMessage("当前 RIME 运行库不支持提交首选")
+                showNotice("当前 RIME 运行库不支持提交首选")
                 return false
             }
             guard inputContextIsCurrent(generation, documentIdentifier: documentIdentifier) else { return false }
@@ -3421,7 +3421,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         closeWordCard()
         guard let keyboardView, let container = keyboardView.superview else { return }
         guard !hostTraits.isSensitive, !hostTraits.bypassesRime else {
-            showMessage("当前输入框不支持 AI")
+            showNotice("当前输入框不支持 AI")
             return
         }
         let anchor = keyboardView.aiToolbarAnchorCenter().map { keyboardView.convert($0, to: container) }
@@ -3627,7 +3627,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private func openWordCard(word: String, code: String, packageKey: String?, fromCandidateMenu: Bool) {
         handleVoiceUserInteraction()
         guard !hostTraits.bypassesRime, !hostTraits.isSensitive else {
-            showMessage("当前输入框不支持快捷加词")
+            showNotice("当前输入框不支持快捷加词")
             return
         }
         if wordCardModel.isOpen && word.isEmpty && code.isEmpty {
@@ -3642,7 +3642,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         )
         switch outcome {
         case .denied(let message):
-            showMessage(message)
+            showNotice(message)
         case .opened:
             wordCardSubmitGeneration &+= 1
             wordCardSubmitting = false
@@ -3697,7 +3697,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private func pasteIntoWordCard() {
         guard wordCardModel.isOpen else { return }
         guard let text = currentClipboardText() else {
-            showMessage("剪贴板为空")
+            showNotice("剪贴板为空")
             return
         }
         if wordCardModel.pasteIntoWord(text) {
@@ -3755,7 +3755,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                             coreMessage: result.message
                         )
                         self.closeWordCard()
-                        self.showMessage(message)
+                        self.showNotice(message)
                     } else {
                         self.wordCardModel.showError(result.error ?? "保存词条失败")
                         self.updateCloudBar()
@@ -4610,11 +4610,17 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         refreshInputAvailability()
-        showMessage(unavailableMessage)
+        if !inputAvailable {
+            showMessage(unavailableMessage)
+        }
     }
 
     private func showMessage(_ message: String) {
         keyboardView?.updateAvailability(message: message)
+    }
+
+    private func showNotice(_ message: String, duration: TimeInterval = 2.5) {
+        keyboardView?.showSwitchHint(message, duration: duration)
     }
 
     private func openContainingApp(page: String?, aiReason: String? = nil) {
@@ -4625,12 +4631,12 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             components?.queryItems = [URLQueryItem(name: "reason", value: aiReason)]
         }
         guard let url = components?.url else {
-            showMessage("请打开 KeyTao App")
+            showNotice("请打开 KeyTao App")
             return
         }
         extensionContext?.open(url) { [weak self] success in
             if !success {
-                self?.showMessage("请打开 KeyTao App")
+                self?.showNotice("请打开 KeyTao App")
             }
         }
     }
