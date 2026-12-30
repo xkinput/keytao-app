@@ -517,6 +517,10 @@ struct PendingText {
     attempts: u32,
 }
 
+/// Window after a focus-out cancels a running dictation during which a tray
+/// menu click ends silently instead of starting a new dictation (L1).
+const VOICE_MENU_POST_CANCEL_SUPPRESS_MS: u64 = 5_000;
+
 struct VoiceInner {
     dictation: Option<Dictation>,
     owner: Option<FieldId>,
@@ -531,6 +535,7 @@ struct VoiceInner {
     reduce_motion: bool,
     next_monitor_gen: u64,
     monitor_active_gen: Option<u64>,
+    last_focus_out_cancel_ms: Option<u64>,
 }
 
 impl Default for VoiceInner {
@@ -549,6 +554,7 @@ impl Default for VoiceInner {
             reduce_motion: false,
             next_monitor_gen: 1,
             monitor_active_gen: None,
+            last_focus_out_cancel_ms: None,
         }
     }
 }
@@ -839,6 +845,12 @@ impl DaemonVoice {
         }
     }
 
+    fn is_running_dictation(inner: &mut VoiceInner) -> bool {
+        inner.dictation.as_mut().is_some_and(|d| {
+            d.is_active() && matches!(d.view().phase, Phase::Listening | Phase::Converting)
+        })
+    }
+
     fn needs_session_monitor(inner: &mut VoiceInner) -> bool {
         !inner.pending_texts.is_empty()
             || inner
@@ -937,6 +949,7 @@ impl DaemonVoice {
     ) -> KeyIntercept {
         let (intercept, sync_monitor) = {
             let mut inner = self.lock();
+            inner.last_focus_out_cancel_ms = None;
             if inner.owner.is_some_and(|o| o != field) {
                 Self::cancel_locked(&mut inner, true);
                 (KeyIntercept::PassThrough, Self::update_desired_monitor_locked(&mut inner))
@@ -1019,6 +1032,7 @@ impl DaemonVoice {
 
         let (outcome, sync_monitor) = {
             let mut inner = self.lock();
+            inner.last_focus_out_cancel_ms = None;
             if inner.dictation.is_none() {
                 if let Some(spec) = resolved_spec {
                     inner.dictation = Some(Dictation::new(spec));
@@ -1051,6 +1065,49 @@ impl DaemonVoice {
         outcome
     }
 
+    /// Handle a tray-menu voice toggle trigger for `field`, carrying the
+    /// `CLOCK_BOOTTIME` click timestamp from the request file.
+    pub fn on_menu_voice_toggle(
+        &self,
+        field: FieldId,
+        policy_composing: bool,
+        engine_enabled: bool,
+        clicked_at_ms: u64,
+    ) -> ToggleOutcome {
+        self.on_menu_voice_toggle_at(
+            field,
+            policy_composing,
+            engine_enabled,
+            clicked_at_ms,
+            Instant::now(),
+        )
+    }
+
+    pub fn on_menu_voice_toggle_at(
+        &self,
+        field: FieldId,
+        policy_composing: bool,
+        engine_enabled: bool,
+        clicked_at_ms: u64,
+        now: Instant,
+    ) -> ToggleOutcome {
+        if !policy_composing || !engine_enabled {
+            return ToggleOutcome::Ignored;
+        }
+        {
+            let mut inner = self.lock();
+            let cancel_ms = inner.last_focus_out_cancel_ms.take();
+            if !Self::is_running_dictation(&mut inner)
+                && cancel_ms.is_some_and(|c| {
+                    clicked_at_ms >= c && clicked_at_ms - c < VOICE_MENU_POST_CANCEL_SUPPRESS_MS
+                })
+            {
+                return ToggleOutcome::Ignored;
+            }
+        }
+        self.on_voice_toggle_at(field, policy_composing, engine_enabled, now)
+    }
+
     /// Focus moved into `field`. Cancels any dictation owned by another field.
     pub fn on_focus_in(&self, field: FieldId) -> bool {
         let (cancelled, sync_monitor) = {
@@ -1073,10 +1130,31 @@ impl DaemonVoice {
     /// sensitive content type, or client disconnect. Cancels immediately and
     /// drops any pending text for `field`.
     pub fn end_field(&self, field: FieldId) -> bool {
+        self.end_field_inner(field, false, None)
+    }
+
+    /// Focus-out variant of [`Self::end_field`]: remembers the `CLOCK_BOOTTIME`
+    /// timestamp when a running dictation (not an error message) was cancelled
+    /// so a tray-menu click less than 5 s later ends silently instead of
+    /// restarting dictation.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn end_field_on_focus_out(&self, field: FieldId) -> bool {
+        self.end_field_on_focus_out_at(field, crate::voice_wiring::boottime_millis())
+    }
+
+    pub fn end_field_on_focus_out_at(&self, field: FieldId, now_ms: Option<u64>) -> bool {
+        self.end_field_inner(field, true, now_ms)
+    }
+
+    fn end_field_inner(&self, field: FieldId, focus_out: bool, now_ms: Option<u64>) -> bool {
         let (cancelled, sync_monitor) = {
             let mut inner = self.lock();
             if inner.owner == Some(field) {
+                let was_running = focus_out && Self::is_running_dictation(&mut inner);
                 Self::cancel_locked(&mut inner, true);
+                if was_running {
+                    inner.last_focus_out_cancel_ms = now_ms;
+                }
                 (true, Self::update_desired_monitor_locked(&mut inner))
             } else {
                 (false, false)
@@ -1269,6 +1347,7 @@ impl DaemonVoice {
             inner.composition_open = false;
             inner.pending_texts.clear();
             inner.monitor_active_gen = None;
+            inner.last_focus_out_cancel_ms = None;
             Self::hide_immediately(&mut inner);
             d
         };
@@ -3093,6 +3172,128 @@ while True:
             ]
         );
         let _ = std::fs::remove_dir_all(&helper_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn menu_click_within_5s_of_focus_out_cancel_starts_nothing_and_clears_properly() {
+        let body = format!(
+            r#"{}
+while True:
+    frame = read_frame()
+    if frame is None:
+        break
+    kind, msg = frame
+    if kind == FRAME_START:
+        send_frame(FRAME_READY, {{"id": msg["id"]}})
+    elif kind == FRAME_FINISH:
+        send_frame(FRAME_DONE, {{"id": msg["id"], "text": "ok"}})
+"#,
+            python_helper_common()
+        );
+        let (dir, script) = fake_helper_script(&body);
+        let model_slot = Arc::new(Mutex::new(Some(PathBuf::from("/fake/model.gguf"))));
+        let model_for_resolver = Arc::clone(&model_slot);
+        let voice = DaemonVoice::with_resolvers(
+            move || Some(helper_spec(&script)),
+            move || model_for_resolver.lock().unwrap().clone(),
+            || true,
+        );
+
+        let start_running = |v: &DaemonVoice| {
+            assert!(matches!(
+                v.on_voice_toggle(FIELD_A, true, true),
+                ToggleOutcome::Handled(_)
+            ));
+            wait_tick(v, FIELD_A, false, |t| {
+                t.bar
+                    .as_ref()
+                    .is_some_and(|b| b.phase == VoiceBarPhase::Listening)
+            });
+        };
+
+        // 1) Focus-out cancels running dictation -> menu click < 5 s later starts nothing.
+        start_running(&voice);
+        assert!(voice.end_field_on_focus_out_at(FIELD_A, Some(10_000)));
+        assert!(matches!(
+            voice.on_menu_voice_toggle(FIELD_A, true, true, 14_999),
+            ToggleOutcome::Ignored
+        ));
+        assert!(!voice.is_active_for(FIELD_A));
+
+        // The suppressed click itself cleared the memory -> next click starts normally.
+        assert!(matches!(
+            voice.on_menu_voice_toggle(FIELD_A, true, true, 14_999),
+            ToggleOutcome::Handled(_)
+        ));
+        assert!(voice.is_active_for(FIELD_A));
+        voice.end_field(FIELD_A);
+
+        // 2) Key press between focus-out and menu click clears memory -> click starts.
+        start_running(&voice);
+        assert!(voice.end_field_on_focus_out_at(FIELD_A, Some(20_000)));
+        let _ = voice.on_key_press(FIELD_A, b'a' as u32, 0, false, false);
+        assert!(matches!(
+            voice.on_menu_voice_toggle(FIELD_A, true, true, 21_000),
+            ToggleOutcome::Handled(_)
+        ));
+        voice.end_field(FIELD_A);
+
+        // 3) Keyboard shortcut is NOT affected by focus-out memory, and clears it.
+        start_running(&voice);
+        assert!(voice.end_field_on_focus_out_at(FIELD_A, Some(30_000)));
+        assert!(matches!(
+            voice.on_voice_toggle(FIELD_A, true, true),
+            ToggleOutcome::Handled(_)
+        ));
+        assert!(voice.is_active_for(FIELD_A));
+        voice.end_field(FIELD_A);
+
+        // 4) Menu click >= 5 s after focus-out starts normally.
+        start_running(&voice);
+        assert!(voice.end_field_on_focus_out_at(FIELD_A, Some(40_000)));
+        assert!(matches!(
+            voice.on_menu_voice_toggle(FIELD_A, true, true, 45_000),
+            ToggleOutcome::Handled(_)
+        ));
+        voice.end_field(FIELD_A);
+
+        // 5) Non-focus-out end_field (reset/destroy/disable/password) does NOT suppress.
+        start_running(&voice);
+        assert!(voice.end_field(FIELD_A));
+        assert!(matches!(
+            voice.on_menu_voice_toggle(FIELD_A, true, true, 50_100),
+            ToggleOutcome::Handled(_)
+        ));
+        voice.end_field(FIELD_A);
+
+        // 6) Focus-out while showing an error message (NoModel) does NOT suppress.
+        *model_slot.lock().unwrap() = None;
+        let err_tick = match voice.on_voice_toggle(FIELD_A, true, true) {
+            ToggleOutcome::Handled(t) => t,
+            other => panic!("expected NoModel bar, got {other:?}"),
+        };
+        assert_eq!(
+            err_tick.bar.as_ref().map(|b| b.phase),
+            Some(VoiceBarPhase::NoModel)
+        );
+        assert!(voice.end_field_on_focus_out_at(FIELD_A, Some(60_000)));
+        *model_slot.lock().unwrap() = Some(PathBuf::from("/fake/model.gguf"));
+        assert!(matches!(
+            voice.on_menu_voice_toggle(FIELD_A, true, true, 61_000),
+            ToggleOutcome::Handled(_)
+        ));
+        voice.end_field(FIELD_A);
+
+        // 7) Failed clock on focus-out does not suppress.
+        start_running(&voice);
+        assert!(voice.end_field_on_focus_out_at(FIELD_A, None));
+        assert!(matches!(
+            voice.on_menu_voice_toggle(FIELD_A, true, true, 70_000),
+            ToggleOutcome::Handled(_)
+        ));
+
+        voice.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

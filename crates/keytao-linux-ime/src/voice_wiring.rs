@@ -23,9 +23,13 @@ use crate::{
 /// before ending silently.
 pub const VOICE_MENU_REQUEST_TTL: Duration = Duration::from_secs(3);
 
+/// How long a newly focused field must keep focus without changing before a
+/// waiting tray-menu click may be claimed (so a delayed `SetContentType` for a
+/// password field arrives first).
+pub const VOICE_MENU_FOCUS_SETTLE: Duration = Duration::from_millis(50);
+
 /// Subdirectory under `XDG_RUNTIME_DIR` holding the single-claim voice-menu
-/// request token shared between the tray daemon and KWin's virtual-keyboard
-/// process.
+/// request token shared across backends and processes.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const VOICE_MENU_REQUEST_DIR: &str = "keytao-voice";
 
@@ -36,25 +40,33 @@ pub const VOICE_MENU_REQUEST_FILE: &str = "request";
 
 static VOICE_REQUEST_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Monotonic millisecond clock shared across processes on the same host.
+/// Boot-time millisecond clock (`CLOCK_BOOTTIME` on Linux, which advances
+/// across suspend/hibernate). Returns `None` if `clock_gettime` fails.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn monotonic_millis() -> u64 {
+pub fn boottime_millis() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    const CLOCK_ID: libc::clockid_t = libc::CLOCK_BOOTTIME;
+    #[cfg(not(target_os = "linux"))]
+    const CLOCK_ID: libc::clockid_t = libc::CLOCK_MONOTONIC;
+
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    let rc = unsafe { libc::clock_gettime(CLOCK_ID, &mut ts) };
     if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
-        (ts.tv_sec as u64)
-            .saturating_mul(1_000)
-            .saturating_add((ts.tv_nsec as u64) / 1_000_000)
+        Some(
+            (ts.tv_sec as u64)
+                .saturating_mul(1_000)
+                .saturating_add((ts.tv_nsec as u64) / 1_000_000),
+        )
     } else {
-        0
+        None
     }
 }
 
 /// Ensure `<base_dir>/keytao-voice` is a real `0700` directory owned by the
-/// current user (never following a symlink).
+/// current user (never following a symlink, checking special mode bits too).
 pub fn ensure_private_voice_dir(base_dir: &Path) -> io::Result<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
@@ -78,34 +90,66 @@ pub fn ensure_private_voice_dir(base_dir: &Path) -> io::Result<PathBuf> {
             "voice request directory is not owned by the current user",
         ));
     }
-    if meta.mode() & 0o777 != 0o700 {
+    if meta.mode() & 0o7777 != 0o700 {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     }
     Ok(dir)
 }
 
-/// Publish a tray-menu voice toggle request valid for [`VOICE_MENU_REQUEST_TTL`].
+/// Publish a tray-menu voice toggle request holding `clicked_at_ms` (from
+/// `CLOCK_BOOTTIME`), valid for [`VOICE_MENU_REQUEST_TTL`].
 ///
-/// The temporary file is created in `base_dir` with mode `0600` (`O_NOFOLLOW`)
-/// and atomically renamed INTO `<base_dir>/keytao-voice/request` so an
-/// `IN_MOVED_TO` inotify watch on `keytao-voice` wakes exactly once.
-pub fn publish_voice_menu_request_in(base_dir: &Path, now_ms: u64) -> io::Result<u64> {
-    use std::os::unix::fs::OpenOptionsExt;
+/// The temporary file is created in `base_dir` with mode `0600` (`O_NOFOLLOW`,
+/// retrying on `AlreadyExists`) and atomically renamed INTO
+/// `<base_dir>/keytao-voice/request` so an `IN_MOVED_TO` inotify watch wakes
+/// once. An empty directory leftover owned by the current user at `request` is
+/// removed once before retrying; any other non-file leftover fails.
+pub fn publish_voice_menu_request_in(
+    base_dir: &Path,
+    clicked_at_ms: Option<u64>,
+) -> io::Result<u64> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
+    let clicked_at_ms = clicked_at_ms.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::Other, "boottime clock unavailable")
+    })?;
     let dir = ensure_private_voice_dir(base_dir)?;
-    let deadline_ms = now_ms.saturating_add(VOICE_MENU_REQUEST_TTL.as_millis() as u64);
-    let seq = VOICE_REQUEST_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = base_dir.join(format!(
-        ".keytao-voice-req.{}.{seq}.tmp",
-        std::process::id()
-    ));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp_path)?;
-    if let Err(err) = writeln!(file, "{deadline_ms}") {
+    let (mut file, tmp_path) = {
+        let mut last_err = None;
+        let mut created = None;
+        for _ in 0..16 {
+            let seq = VOICE_REQUEST_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = base_dir.join(format!(
+                ".keytao-voice-req.{}.{seq}.tmp",
+                std::process::id()
+            ));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&tmp_path)
+            {
+                Ok(file) => {
+                    created = Some((file, tmp_path));
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        match created {
+            Some(pair) => pair,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    io::Error::new(io::ErrorKind::AlreadyExists, "temp request path collided")
+                }));
+            }
+        }
+    };
+    if let Err(err) = writeln!(file, "{clicked_at_ms}") {
         drop(file);
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
@@ -113,41 +157,52 @@ pub fn publish_voice_menu_request_in(base_dir: &Path, now_ms: u64) -> io::Result
     drop(file);
     let target = dir.join(VOICE_MENU_REQUEST_FILE);
     if let Err(err) = fs::rename(&tmp_path, &target) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
+        let uid = unsafe { libc::geteuid() };
+        let recovered = fs::symlink_metadata(&target)
+            .ok()
+            .is_some_and(|meta| meta.file_type().is_dir() && meta.uid() == uid)
+            && fs::remove_dir(&target).is_ok()
+            && fs::rename(&tmp_path, &target).is_ok();
+        if !recovered {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
     }
-    Ok(deadline_ms)
+    Ok(clicked_at_ms)
 }
 
 /// Atomically claim the pending voice-menu request in `base_dir` if one exists
-/// and has not expired at `now_ms`.
+/// and its click time satisfies `clicked <= now && now - clicked <= 3000`.
 ///
 /// Renaming the request file OUT of `keytao-voice/` guarantees at most one
 /// backend across all threads and processes claims a click, while emitting
 /// `IN_MOVED_FROM` rather than `IN_MOVED_TO` so sibling watchers stay asleep.
-pub fn claim_voice_menu_request_in(base_dir: &Path, now_ms: u64) -> bool {
+pub fn claim_voice_menu_request_in(base_dir: &Path, now_ms: Option<u64>) -> Option<u64> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
+    let now_ms = now_ms?;
     let dir = base_dir.join(VOICE_MENU_REQUEST_DIR);
-    let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
-        return false;
-    };
+    let dir_meta = fs::symlink_metadata(&dir).ok()?;
     let uid = unsafe { libc::geteuid() };
     if !dir_meta.file_type().is_dir() || dir_meta.uid() != uid {
-        return false;
+        return None;
     }
 
     let req_path = dir.join(VOICE_MENU_REQUEST_FILE);
+    let req_meta = fs::symlink_metadata(&req_path).ok()?;
+    if !req_meta.file_type().is_file() {
+        return None;
+    }
     let seq = VOICE_REQUEST_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let claim_path = base_dir.join(format!(
         ".keytao-voice-claim.{}.{seq}",
         std::process::id()
     ));
     if fs::rename(&req_path, &claim_path).is_err() {
-        return false;
+        return None;
     }
 
-    let deadline_ms = (|| -> Option<u64> {
+    let clicked_at_ms = (|| -> Option<u64> {
         let file = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
@@ -162,7 +217,199 @@ pub fn claim_voice_menu_request_in(base_dir: &Path, now_ms: u64) -> bool {
         content.trim().parse::<u64>().ok()
     })();
     let _ = fs::remove_file(&claim_path);
-    deadline_ms.is_some_and(|deadline| now_ms <= deadline)
+    let ttl_ms = VOICE_MENU_REQUEST_TTL.as_millis() as u64;
+    clicked_at_ms.filter(|&clicked| clicked <= now_ms && now_ms - clicked <= ttl_ms)
+}
+
+/// Decision for whether a backend may claim a waiting tray-menu click now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuClaimDecision {
+    Idle,
+    Wait(Duration),
+    ClaimNow,
+}
+
+/// Per-backend local state tracking whether a tray click may be waiting and
+/// whether focus has settled for [`VOICE_MENU_FOCUS_SETTLE`] without a change.
+#[derive(Debug, Default)]
+pub struct MenuVoiceGate {
+    focused_since: Option<Instant>,
+    click_waiting_until: Option<Instant>,
+}
+
+impl MenuVoiceGate {
+    /// Record that a field gained focus. Returns `true` only when a tray click
+    /// is already waiting (so idle focus changes do zero work).
+    pub fn on_focus_in(&mut self, now: Instant) -> bool {
+        self.focused_since = Some(now);
+        self.has_waiting_click(now)
+    }
+
+    /// Record that the backend lost focus.
+    pub fn on_focus_out(&mut self) {
+        self.focused_since = None;
+    }
+
+    /// Record that this backend's inotify descriptor saw a click.
+    pub fn on_click_notified(&mut self, now: Instant) {
+        self.click_waiting_until = Some(now + VOICE_MENU_REQUEST_TTL);
+    }
+
+    /// Whether this backend still has an unexpired local waiting click.
+    pub fn has_waiting_click(&mut self, now: Instant) -> bool {
+        match self.click_waiting_until {
+            Some(until) if now < until => true,
+            Some(_) => {
+                self.click_waiting_until = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Whether to claim now, wait for focus to settle, or stay idle.
+    pub fn decision(&mut self, now: Instant, policy_composing: bool) -> MenuClaimDecision {
+        if !self.has_waiting_click(now) {
+            return MenuClaimDecision::Idle;
+        }
+        self.peek_decision(now, policy_composing)
+    }
+
+    fn peek_decision(&self, now: Instant, policy_composing: bool) -> MenuClaimDecision {
+        if !policy_composing || !self.click_waiting_until.is_some_and(|until| now < until) {
+            return MenuClaimDecision::Idle;
+        }
+        let Some(since) = self.focused_since else {
+            return MenuClaimDecision::Idle;
+        };
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed < VOICE_MENU_FOCUS_SETTLE {
+            MenuClaimDecision::Wait(VOICE_MENU_FOCUS_SETTLE - elapsed)
+        } else {
+            MenuClaimDecision::ClaimNow
+        }
+    }
+
+    /// Poll timeout in ms while a click waits and focus is settling, else `-1`.
+    pub fn poll_timeout_ms(&self, now: Instant, focused_and_composing: bool) -> i32 {
+        match self.peek_decision(now, focused_and_composing) {
+            MenuClaimDecision::Wait(d) => d.as_millis().clamp(1, i32::MAX as u128) as i32,
+            MenuClaimDecision::ClaimNow => 0,
+            MenuClaimDecision::Idle => -1,
+        }
+    }
+
+    /// Clear the local waiting flag after a claim attempt (whether it claimed a
+    /// click or found nothing).
+    pub fn finish_claim_attempt(&mut self) {
+        self.click_waiting_until = None;
+    }
+}
+
+/// Classification of `pollfd.revents` for auxiliary descriptors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PollFdStatus {
+    Idle,
+    Readable,
+    Error,
+}
+
+/// Classify `poll()` revents: read only on `POLLIN`; drop on error/hangup/invalid.
+pub const fn classify_poll_revents(revents: libc::c_short) -> PollFdStatus {
+    if revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        PollFdStatus::Error
+    } else if revents & libc::POLLIN != 0 {
+        PollFdStatus::Readable
+    } else {
+        PollFdStatus::Idle
+    }
+}
+
+/// Linux `IN_MOVED_TO` and `IN_IGNORED` mask bits (fixed ABI values).
+pub const INOTIFY_MOVED_TO: u32 = 0x0000_0080;
+pub const INOTIFY_IGNORED: u32 = 0x0000_8000;
+
+/// Parsed events from a raw Linux `inotify` read buffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InotifyVoiceEvents {
+    pub clicked: bool,
+    pub ignored: bool,
+}
+
+/// Parse Linux `struct inotify_event` records from `buf`.
+/// Only `IN_MOVED_TO` counts as a click; `IN_IGNORED` signals the watch died.
+pub fn parse_inotify_voice_events(buf: &[u8]) -> InotifyVoiceEvents {
+    const HEADER_LEN: usize = 16;
+    let mut out = InotifyVoiceEvents::default();
+    let mut offset = 0usize;
+    while offset + HEADER_LEN <= buf.len() {
+        let mask = u32::from_ne_bytes(buf[offset + 4..offset + 8].try_into().unwrap());
+        let name_len = u32::from_ne_bytes(buf[offset + 12..offset + 16].try_into().unwrap()) as usize;
+        if mask & INOTIFY_MOVED_TO != 0 {
+            out.clicked = true;
+        }
+        if mask & INOTIFY_IGNORED != 0 {
+            out.ignored = true;
+        }
+        let Some(next) = offset.checked_add(HEADER_LEN).and_then(|n| n.checked_add(name_len)) else {
+            break;
+        };
+        offset = next;
+    }
+    out
+}
+
+/// Check whether `focus_win` still exists on the X server and X11 `input_focus`
+/// belongs to `focus_win`/`client_win`, an ancestor, or a descendant (XIM
+/// clients often place X11 focus on a child focus-proxy window).
+pub fn x11_window_has_focus(
+    focus_win: u32,
+    client_win: u32,
+    input_focus: u32,
+    root: u32,
+    mut query_parent: impl FnMut(u32) -> Option<u32>,
+) -> bool {
+    if focus_win == 0 || input_focus == 0 || input_focus == 1 || input_focus == root {
+        return false;
+    }
+    let Some(focus_parent) = query_parent(focus_win) else {
+        return false;
+    };
+    let is_target = |win: u32| win == focus_win || (client_win != 0 && win == client_win);
+    if is_target(input_focus) {
+        return true;
+    }
+    let mut has_ancestor =
+        |mut cur: u32, start_at_parent: bool, matches: &dyn Fn(u32) -> bool| -> bool {
+            if start_at_parent {
+                let Some(parent) = query_parent(cur) else {
+                    return false;
+                };
+                if parent == cur {
+                    return false;
+                }
+                cur = parent;
+            }
+            for _ in 0..32 {
+                if cur == 0 || cur == root {
+                    return false;
+                }
+                if matches(cur) {
+                    return true;
+                }
+                match query_parent(cur) {
+                    Some(parent) if parent != cur => cur = parent,
+                    _ => return false,
+                }
+            }
+            false
+        };
+    // Descendant (focus proxy inside focus_win/client_win) or ancestor (enclosing window).
+    has_ancestor(input_focus, true, &is_target)
+        || has_ancestor(focus_parent, false, &|w| w == input_focus)
+        || (client_win != 0
+            && client_win != focus_win
+            && has_ancestor(client_win, true, &|w| w == input_focus))
 }
 
 /// Existing wlroots deactivate debounce window (180 ms).
@@ -195,9 +442,17 @@ pub trait VoiceController {
         policy_composing: bool,
         engine_enabled: bool,
     ) -> ToggleOutcome;
+    fn on_menu_voice_toggle(
+        &self,
+        field: FieldId,
+        policy_composing: bool,
+        engine_enabled: bool,
+        clicked_at_ms: u64,
+    ) -> ToggleOutcome;
     fn report_commit_result(&self, field: FieldId, pending_id: u64, accepted: bool);
     fn on_focus_in(&self, field: FieldId) -> bool;
     fn end_field(&self, field: FieldId) -> bool;
+    fn end_field_on_focus_out(&self, field: FieldId) -> bool;
     fn on_daemon_disabled(&self) -> bool;
 }
 
@@ -211,6 +466,22 @@ impl VoiceController for DaemonVoice {
         DaemonVoice::on_voice_toggle(self, field, policy_composing, engine_enabled)
     }
 
+    fn on_menu_voice_toggle(
+        &self,
+        field: FieldId,
+        policy_composing: bool,
+        engine_enabled: bool,
+        clicked_at_ms: u64,
+    ) -> ToggleOutcome {
+        DaemonVoice::on_menu_voice_toggle(
+            self,
+            field,
+            policy_composing,
+            engine_enabled,
+            clicked_at_ms,
+        )
+    }
+
     fn report_commit_result(&self, field: FieldId, pending_id: u64, accepted: bool) {
         DaemonVoice::report_commit_result(self, field, pending_id, accepted);
     }
@@ -221,6 +492,10 @@ impl VoiceController for DaemonVoice {
 
     fn end_field(&self, field: FieldId) -> bool {
         DaemonVoice::end_field(self, field)
+    }
+
+    fn end_field_on_focus_out(&self, field: FieldId) -> bool {
+        DaemonVoice::end_field_on_focus_out(self, field)
     }
 
     fn on_daemon_disabled(&self) -> bool {
@@ -457,8 +732,20 @@ impl WlrootsVoiceState {
 
     /// Single "this field has ended" entry point for wlroots.
     pub fn end_field(&mut self, voice: &dyn VoiceController) -> bool {
+        self.end_field_inner(voice, false)
+    }
+
+    pub fn end_field_on_focus_out(&mut self, voice: &dyn VoiceController) -> bool {
+        self.end_field_inner(voice, true)
+    }
+
+    fn end_field_inner(&mut self, voice: &dyn VoiceController, focus_out: bool) -> bool {
         let had_bar = self.voice_bar.is_some();
-        let cancelled = voice.end_field(self.field_id());
+        let cancelled = if focus_out {
+            voice.end_field_on_focus_out(self.field_id())
+        } else {
+            voice.end_field(self.field_id())
+        };
         self.field_epoch = self.field_epoch.wrapping_add(1);
         self.clear_voice_ui();
         had_bar || cancelled
@@ -515,7 +802,7 @@ impl WlrootsVoiceState {
                         continued_field: true,
                     }
                 } else {
-                    let voice_ended = self.end_field(voice);
+                    let voice_ended = self.end_field_on_focus_out(voice);
                     let _ = voice.on_focus_in(self.field_id());
                     WlrootsDoneEffect {
                         next_active,
@@ -554,7 +841,7 @@ impl WlrootsVoiceState {
         self.deactivated_snapshot = None;
         self.active = false;
         self.current_surrounding = None;
-        let _ = self.end_field(voice);
+        let _ = self.end_field_on_focus_out(voice);
         true
     }
 
@@ -565,7 +852,7 @@ impl WlrootsVoiceState {
             && self.pending_active != Some(false)
     }
 
-    pub fn apply_tick<H: WlrootsVoiceHost>(
+    pub fn apply_tick<H: WlrootsVoiceHost + ?Sized>(
         &mut self,
         tick: VoiceTick,
         voice: &dyn VoiceController,
@@ -626,18 +913,27 @@ impl WlrootsVoiceState {
         }
     }
 
-    fn handle_toggle_inner<H: WlrootsVoiceHost>(
+    fn handle_toggle_inner<H: WlrootsVoiceHost + ?Sized>(
         &mut self,
         physical_key: Option<LinuxPhysicalKey>,
+        clicked_at_ms: Option<u64>,
         commit_open_composition: bool,
         voice: &dyn VoiceController,
         host: &mut H,
     ) -> bool {
-        let outcome = voice.on_voice_toggle(
-            self.field_id(),
-            host.policy_composing(),
-            host.engine_enabled(),
-        );
+        let outcome = match clicked_at_ms {
+            Some(ts) => voice.on_menu_voice_toggle(
+                self.field_id(),
+                host.policy_composing(),
+                host.engine_enabled(),
+                ts,
+            ),
+            None => voice.on_voice_toggle(
+                self.field_id(),
+                host.policy_composing(),
+                host.engine_enabled(),
+            ),
+        };
         match outcome {
             ToggleOutcome::Handled(tick) => {
                 // Finding 9: record swallowed key ONLY when voice took a physical press.
@@ -661,18 +957,19 @@ impl WlrootsVoiceState {
         voice: &dyn VoiceController,
         host: &mut H,
     ) -> bool {
-        self.handle_toggle_inner(Some(physical_key), commit_open_composition, voice, host)
+        self.handle_toggle_inner(Some(physical_key), None, commit_open_composition, voice, host)
     }
 
     /// Trigger voice toggle from the tray menu (no physical key to swallow).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn handle_menu_toggle<H: WlrootsVoiceHost>(
+    pub fn handle_menu_toggle<H: WlrootsVoiceHost + ?Sized>(
         &mut self,
+        clicked_at_ms: u64,
         commit_open_composition: bool,
         voice: &dyn VoiceController,
         host: &mut H,
     ) -> bool {
-        self.handle_toggle_inner(None, commit_open_composition, voice, host)
+        self.handle_toggle_inner(None, Some(clicked_at_ms), commit_open_composition, voice, host)
     }
 }
 
@@ -724,15 +1021,28 @@ impl KdeVoiceState {
     /// `Activate`, `Deactivate`, `Reset`, sensitive `ContentType`, and reload
     /// disable).
     pub fn end_field(&mut self, voice: &dyn VoiceController) -> bool {
+        self.end_field_inner(voice, false)
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn end_field_on_focus_out(&mut self, voice: &dyn VoiceController) -> bool {
+        self.end_field_inner(voice, true)
+    }
+
+    fn end_field_inner(&mut self, voice: &dyn VoiceController, focus_out: bool) -> bool {
         let had_ui = self.voice_bar.is_some() || self.voice_aux_last.is_some();
-        let cancelled = voice.end_field(self.field_id());
+        let cancelled = if focus_out {
+            voice.end_field_on_focus_out(self.field_id())
+        } else {
+            voice.end_field(self.field_id())
+        };
         self.field_epoch = self.field_epoch.wrapping_add(1);
         self.voice_bar = None;
         self.voice_poll_ms = -1;
         had_ui || cancelled
     }
 
-    pub fn apply_tick<H: KdeVoiceHost>(
+    pub fn apply_tick<H: KdeVoiceHost + ?Sized>(
         &mut self,
         tick: VoiceTick,
         voice: &dyn VoiceController,
@@ -804,18 +1114,28 @@ impl KdeVoiceState {
         }
     }
 
-    fn handle_toggle_inner<H: KdeVoiceHost>(
+    fn handle_toggle_inner<H: KdeVoiceHost + ?Sized>(
         &mut self,
         physical_key: Option<LinuxPhysicalKey>,
+        clicked_at_ms: Option<u64>,
         commit_open_composition: bool,
         voice: &dyn VoiceController,
         host: &mut H,
     ) -> bool {
-        match voice.on_voice_toggle(
-            self.field_id(),
-            host.policy_composing(),
-            host.engine_enabled(),
-        ) {
+        let outcome = match clicked_at_ms {
+            Some(ts) => voice.on_menu_voice_toggle(
+                self.field_id(),
+                host.policy_composing(),
+                host.engine_enabled(),
+                ts,
+            ),
+            None => voice.on_voice_toggle(
+                self.field_id(),
+                host.policy_composing(),
+                host.engine_enabled(),
+            ),
+        };
+        match outcome {
             ToggleOutcome::Handled(tick) => {
                 if let Some(key) = physical_key {
                     host.record_swallowed(key);
@@ -837,18 +1157,19 @@ impl KdeVoiceState {
         voice: &dyn VoiceController,
         host: &mut H,
     ) -> bool {
-        self.handle_toggle_inner(Some(physical_key), commit_open_composition, voice, host)
+        self.handle_toggle_inner(Some(physical_key), None, commit_open_composition, voice, host)
     }
 
     /// Trigger voice toggle from the tray menu (no physical key to swallow).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn handle_menu_toggle<H: KdeVoiceHost>(
+    pub fn handle_menu_toggle<H: KdeVoiceHost + ?Sized>(
         &mut self,
+        clicked_at_ms: u64,
         commit_open_composition: bool,
         voice: &dyn VoiceController,
         host: &mut H,
     ) -> bool {
-        self.handle_toggle_inner(None, commit_open_composition, voice, host)
+        self.handle_toggle_inner(None, Some(clicked_at_ms), commit_open_composition, voice, host)
     }
 }
 
@@ -944,7 +1265,25 @@ impl X11VoiceState {
     /// Single "this field has ended" entry point for X11/XIM (`DestroyIC`,
     /// `ResetIC`, `UnsetFocus`, `SetICValues` focus-window change, `DestroyNotify`).
     pub fn end_field(&mut self, field: FieldId, voice: &dyn VoiceController) -> bool {
-        let cancelled = voice.end_field(field);
+        self.end_field_inner(field, voice, false)
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn end_field_on_focus_out(&mut self, field: FieldId, voice: &dyn VoiceController) -> bool {
+        self.end_field_inner(field, voice, true)
+    }
+
+    fn end_field_inner(
+        &mut self,
+        field: FieldId,
+        voice: &dyn VoiceController,
+        focus_out: bool,
+    ) -> bool {
+        let cancelled = if focus_out {
+            voice.end_field_on_focus_out(field)
+        } else {
+            voice.end_field(field)
+        };
         if cancelled || self.owner_field == Some(field) {
             self.owner_field = None;
             self.voice_poll_ms = -1;
@@ -1082,9 +1421,14 @@ impl X11VoiceState {
         engine_enabled: bool,
         voice: &dyn VoiceController,
     ) -> Option<VoiceTick> {
-        let tick = self.handle_menu_toggle(field, engine_enabled, voice)?;
-        swallowed_ai_keys.record_swallowed(physical_key);
-        Some(tick)
+        match voice.on_voice_toggle(field, true, engine_enabled) {
+            ToggleOutcome::Handled(tick) => {
+                self.owner_field = Some(field);
+                swallowed_ai_keys.record_swallowed(physical_key);
+                Some(tick)
+            }
+            ToggleOutcome::HelperMissing | ToggleOutcome::Ignored => None,
+        }
     }
 
     /// Trigger voice toggle from the tray menu (no physical key to swallow).
@@ -1092,10 +1436,11 @@ impl X11VoiceState {
     pub fn handle_menu_toggle(
         &mut self,
         field: FieldId,
+        clicked_at_ms: u64,
         engine_enabled: bool,
         voice: &dyn VoiceController,
     ) -> Option<VoiceTick> {
-        match voice.on_voice_toggle(field, true, engine_enabled) {
+        match voice.on_menu_voice_toggle(field, true, engine_enabled, clicked_at_ms) {
             ToggleOutcome::Handled(tick) => {
                 self.owner_field = Some(field);
                 Some(tick)
@@ -1279,12 +1624,10 @@ pub fn handle_ibus_voice_toggle(
     engine_enabled: bool,
     voice: &dyn VoiceController,
 ) -> Option<VoiceTick> {
-    let tick = handle_ibus_voice_toggle_without_key(
-        field,
-        policy_composing,
-        engine_enabled,
-        voice,
-    )?;
+    let tick = match voice.on_voice_toggle(field, policy_composing, engine_enabled) {
+        ToggleOutcome::Handled(tick) => tick,
+        ToggleOutcome::HelperMissing | ToggleOutcome::Ignored => return None,
+    };
     swallowed_ai_keys.record_swallowed(physical_key);
     Some(tick)
 }
@@ -1294,11 +1637,12 @@ pub fn handle_ibus_voice_toggle(
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn handle_ibus_voice_toggle_without_key(
     field: FieldId,
+    clicked_at_ms: u64,
     policy_composing: bool,
     engine_enabled: bool,
     voice: &dyn VoiceController,
 ) -> Option<VoiceTick> {
-    match voice.on_voice_toggle(field, policy_composing, engine_enabled) {
+    match voice.on_menu_voice_toggle(field, policy_composing, engine_enabled, clicked_at_ms) {
         ToggleOutcome::Handled(tick) => Some(tick),
         ToggleOutcome::HelperMissing | ToggleOutcome::Ignored => None,
     }
@@ -1377,6 +1721,16 @@ mod tests {
                 .unwrap_or_else(|| ToggleOutcome::Handled(VoiceTick::idle()))
         }
 
+        fn on_menu_voice_toggle(
+            &self,
+            field: FieldId,
+            policy: bool,
+            enabled: bool,
+            _clicked_at_ms: u64,
+        ) -> ToggleOutcome {
+            self.on_voice_toggle(field, policy, enabled)
+        }
+
         fn report_commit_result(&self, field: FieldId, pending_id: u64, accepted: bool) {
             self.0
                 .lock()
@@ -1393,6 +1747,10 @@ mod tests {
         fn end_field(&self, field: FieldId) -> bool {
             self.0.lock().unwrap().ended_fields.push(field);
             true
+        }
+
+        fn end_field_on_focus_out(&self, field: FieldId) -> bool {
+            self.end_field(field)
         }
 
         fn on_daemon_disabled(&self) -> bool {
@@ -2366,7 +2724,7 @@ mod tests {
             commit: None,
             next_poll: Some(Duration::from_millis(80)),
         }));
-        assert!(wl.handle_menu_toggle(true, &voice, &mut wl_host));
+        assert!(wl.handle_menu_toggle(1_000, true, &voice, &mut wl_host));
         assert!(
             wl_host.swallowed.is_empty(),
             "menu click has no physical key and must not swallow any key"
@@ -2378,7 +2736,7 @@ mod tests {
         wl_host.commits.clear();
         wl_host.policy_composing = false;
         wl_host.composition_open = true;
-        assert!(!wl.handle_menu_toggle(true, &voice, &mut wl_host));
+        assert!(!wl.handle_menu_toggle(1_000, true, &voice, &mut wl_host));
         assert!(wl_host.commits.is_empty());
         assert!(wl_host.swallowed.is_empty());
 
@@ -2395,7 +2753,7 @@ mod tests {
             commit: None,
             next_poll: Some(Duration::from_millis(80)),
         }));
-        assert!(kde.handle_menu_toggle(true, &voice, &mut kde_host));
+        assert!(kde.handle_menu_toggle(1_000, true, &voice, &mut kde_host));
         assert!(kde_host.swallowed.is_empty());
         assert_eq!(kde_host.commits, vec!["TOGGLE_COMP"]);
 
@@ -2403,7 +2761,7 @@ mod tests {
         kde_host.commits.clear();
         kde_host.engine_enabled = false;
         kde_host.composition_open = true;
-        assert!(!kde.handle_menu_toggle(true, &voice, &mut kde_host));
+        assert!(!kde.handle_menu_toggle(1_000, true, &voice, &mut kde_host));
         assert!(kde_host.commits.is_empty());
 
         // 3) X11 menu toggle sets owner only when handled and never touches SwallowedAiKeys.
@@ -2415,7 +2773,7 @@ mod tests {
             ic_id: 1,
             seq: 1,
         };
-        assert!(x11.handle_menu_toggle(x11_field, false, &voice).is_none());
+        assert!(x11.handle_menu_toggle(x11_field, 1_000, false, &voice).is_none());
         assert_eq!(x11.owner_field, None);
         voice.set_toggle(ToggleOutcome::Handled(VoiceTick {
             dictation: 3,
@@ -2424,24 +2782,33 @@ mod tests {
             commit: None,
             next_poll: Some(Duration::from_millis(80)),
         }));
-        assert!(x11.handle_menu_toggle(x11_field, true, &voice).is_some());
+        assert!(x11.handle_menu_toggle(x11_field, 1_000, true, &voice).is_some());
         assert_eq!(x11.owner_field, Some(x11_field));
 
         // 4) IBus / GNOME menu toggle honors password & disabled gates without swallowing any key.
         let ibus_field = FieldId::IbusContext(7);
-        assert!(handle_ibus_voice_toggle_without_key(ibus_field, false, true, &voice).is_none());
-        assert!(handle_ibus_voice_toggle_without_key(ibus_field, true, false, &voice).is_none());
+        assert!(
+            handle_ibus_voice_toggle_without_key(ibus_field, 1_000, false, true, &voice).is_none()
+        );
+        assert!(
+            handle_ibus_voice_toggle_without_key(ibus_field, 1_000, true, false, &voice).is_none()
+        );
         voice.set_toggle(ToggleOutcome::Handled(VoiceTick::idle()));
-        assert!(handle_ibus_voice_toggle_without_key(ibus_field, true, true, &voice).is_some());
+        assert!(
+            handle_ibus_voice_toggle_without_key(ibus_field, 1_000, true, true, &voice).is_some()
+        );
 
         // Missing helper returns None across all menu toggles.
         let unavailable = FakeVoice::default();
-        assert!(handle_ibus_voice_toggle_without_key(ibus_field, true, true, &unavailable).is_none());
-        assert!(x11.handle_menu_toggle(x11_field, true, &unavailable).is_none());
+        assert!(
+            handle_ibus_voice_toggle_without_key(ibus_field, 1_000, true, true, &unavailable)
+                .is_none()
+        );
+        assert!(x11.handle_menu_toggle(x11_field, 1_000, true, &unavailable).is_none());
     }
 
     #[test]
-    fn voice_menu_request_file_is_single_claim_expires_after_three_seconds_and_rejects_symlinks() {
+    fn voice_menu_request_file_clock_rules_single_claim_and_hardening() {
         use std::os::unix::fs::PermissionsExt;
 
         let base = std::env::temp_dir().join(format!(
@@ -2451,29 +2818,48 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
 
-        // Publish at t = 10_000 -> deadline = 13_000, dir is 0700.
-        let deadline = publish_voice_menu_request_in(&base, 10_000).unwrap();
-        assert_eq!(deadline, 13_000);
-        let dir_meta = fs::symlink_metadata(base.join(VOICE_MENU_REQUEST_DIR)).unwrap();
-        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
-
-        // Exactly one claimant succeeds even at the exact 3-second boundary.
-        assert!(claim_voice_menu_request_in(&base, 13_000));
-        assert!(
-            !claim_voice_menu_request_in(&base, 13_000),
-            "a second backend must never claim the same request"
-        );
-
-        // Past 3 seconds (13_001) expires silently and removes the request file.
-        publish_voice_menu_request_in(&base, 10_000).unwrap();
-        assert!(!claim_voice_menu_request_in(&base, 13_001));
+        // Failed clock = no click (publish fails and writes nothing; claim returns None).
+        assert!(publish_voice_menu_request_in(&base, None).is_err());
         assert!(!base
             .join(VOICE_MENU_REQUEST_DIR)
             .join(VOICE_MENU_REQUEST_FILE)
             .exists());
 
+        // Publish at t = 10_000 -> stores clicked_at_ms = 10_000, dir is 0700.
+        let clicked = publish_voice_menu_request_in(&base, Some(10_000)).unwrap();
+        assert_eq!(clicked, 10_000);
+        let dir_meta = fs::symlink_metadata(base.join(VOICE_MENU_REQUEST_DIR)).unwrap();
+        assert_eq!(dir_meta.permissions().mode() & 0o7777, 0o700);
+
+        // Failed clock on claim returns None and does not claim the click.
+        assert_eq!(claim_voice_menu_request_in(&base, None), None);
+
+        // Exactly one claimant succeeds even at the exact 3-second boundary.
+        assert_eq!(claim_voice_menu_request_in(&base, Some(13_000)), Some(10_000));
+        assert_eq!(
+            claim_voice_menu_request_in(&base, Some(13_000)),
+            None,
+            "a second backend must never claim the same request"
+        );
+
+        // Past 3 seconds (13_001) expires silently and removes the request file.
+        publish_voice_menu_request_in(&base, Some(10_000)).unwrap();
+        assert_eq!(claim_voice_menu_request_in(&base, Some(13_001)), None);
+        assert!(!base
+            .join(VOICE_MENU_REQUEST_DIR)
+            .join(VOICE_MENU_REQUEST_FILE)
+            .exists());
+
+        // L3: future / pre-reboot timestamp (clicked > now) is rejected.
+        publish_voice_menu_request_in(&base, Some(86_400_000)).unwrap();
+        assert_eq!(
+            claim_voice_menu_request_in(&base, Some(10_000)),
+            None,
+            "future / pre-reboot request must never be claimed"
+        );
+
         // Concurrent claimants: across 8 threads, exactly 1 wins.
-        publish_voice_menu_request_in(&base, 20_000).unwrap();
+        publish_voice_menu_request_in(&base, Some(20_000)).unwrap();
         let barrier = Arc::new(std::sync::Barrier::new(8));
         let mut handles = Vec::new();
         for _ in 0..8 {
@@ -2481,7 +2867,7 @@ mod tests {
             let dir = base.clone();
             handles.push(std::thread::spawn(move || {
                 b.wait();
-                claim_voice_menu_request_in(&dir, 20_500)
+                claim_voice_menu_request_in(&dir, Some(20_500)).is_some()
             }));
         }
         let winners = handles
@@ -2497,9 +2883,249 @@ mod tests {
         fs::create_dir_all(&sym_base).unwrap();
         fs::create_dir_all(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, sym_base.join(VOICE_MENU_REQUEST_DIR)).unwrap();
-        assert!(publish_voice_menu_request_in(&sym_base, 30_000).is_err());
-        assert!(!claim_voice_menu_request_in(&sym_base, 30_000));
+        assert!(publish_voice_menu_request_in(&sym_base, Some(30_000)).is_err());
+        assert_eq!(claim_voice_menu_request_in(&sym_base, Some(30_000)), None);
+
+        // S1: empty directory leftover owned by us at keytao-voice/request is removed.
+        let req_path = base
+            .join(VOICE_MENU_REQUEST_DIR)
+            .join(VOICE_MENU_REQUEST_FILE);
+        fs::create_dir(&req_path).unwrap();
+        assert_eq!(claim_voice_menu_request_in(&base, Some(40_000)), None);
+        assert_eq!(
+            publish_voice_menu_request_in(&base, Some(40_000)).unwrap(),
+            40_000
+        );
+        assert_eq!(claim_voice_menu_request_in(&base, Some(40_500)), Some(40_000));
+
+        // S1: non-empty directory leftover at keytao-voice/request is NOT removed.
+        fs::create_dir(&req_path).unwrap();
+        fs::write(req_path.join("keep"), b"x").unwrap();
+        assert!(publish_voice_menu_request_in(&base, Some(41_000)).is_err());
+        assert!(req_path.join("keep").exists());
+        let _ = fs::remove_dir_all(&req_path);
+
+        // S6: colliding temp file name retries on AlreadyExists and succeeds.
+        let next_seq = VOICE_REQUEST_FILE_SEQ.load(Ordering::Relaxed);
+        let colliding = base.join(format!(
+            ".keytao-voice-req.{}.{next_seq}.tmp",
+            std::process::id()
+        ));
+        fs::write(&colliding, b"stale").unwrap();
+        assert_eq!(
+            publish_voice_menu_request_in(&base, Some(42_000)).unwrap(),
+            42_000
+        );
+        assert_eq!(claim_voice_menu_request_in(&base, Some(42_100)), Some(42_000));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn focus_settle_gate_waits_for_password_field_and_claims_immediately_when_already_focused() {
+        let t0 = Instant::now();
+        let mut gate = MenuVoiceGate::default();
+
+        // Idle focus change does nothing and sets no timer.
+        assert!(!gate.on_focus_in(t0));
+        assert_eq!(gate.decision(t0, true), MenuClaimDecision::Idle);
+        assert_eq!(gate.poll_timeout_ms(t0, true), -1);
+
+        // Exception: field already had settled focus when click came -> claim at once.
+        let t_click = t0 + Duration::from_millis(100);
+        gate.on_click_notified(t_click);
+        assert_eq!(gate.decision(t_click, true), MenuClaimDecision::ClaimNow);
+        gate.finish_claim_attempt();
+        assert_eq!(gate.decision(t_click, true), MenuClaimDecision::Idle);
+        assert_eq!(gate.poll_timeout_ms(t_click, true), -1);
+
+        // L2: click arrives while unfocused -> focus_in arrives -> must wait 50 ms.
+        gate.on_focus_out();
+        let t1 = t_click + Duration::from_millis(100);
+        gate.on_click_notified(t1);
+        assert_eq!(gate.decision(t1, true), MenuClaimDecision::Idle);
+        assert_eq!(gate.poll_timeout_ms(t1, false), -1);
+
+        // Password field focuses at t1 + 20 ms with default composing=true, then
+        // SetContentType(PASSWORD) arrives 15 ms later (before 50 ms settle).
+        let t_focus = t1 + Duration::from_millis(20);
+        assert!(gate.on_focus_in(t_focus));
+        assert_eq!(
+            gate.decision(t_focus, true),
+            MenuClaimDecision::Wait(Duration::from_millis(50))
+        );
+        assert_eq!(gate.poll_timeout_ms(t_focus, true), 50);
+
+        let t_pw = t_focus + Duration::from_millis(15);
+        assert_eq!(gate.decision(t_pw, false), MenuClaimDecision::Idle);
+        assert_eq!(gate.poll_timeout_ms(t_pw, false), -1);
+        assert_eq!(
+            gate.decision(t_focus + Duration::from_millis(60), false),
+            MenuClaimDecision::Idle
+        );
+
+        // Focus moves to a normal field at t_pw + 10 ms -> resets 50 ms settle window.
+        let t_normal = t_pw + Duration::from_millis(10);
+        assert!(gate.on_focus_in(t_normal));
+        assert_eq!(
+            gate.decision(t_normal + Duration::from_millis(49), true),
+            MenuClaimDecision::Wait(Duration::from_millis(1))
+        );
+        assert_eq!(
+            gate.decision(t_normal + Duration::from_millis(50), true),
+            MenuClaimDecision::ClaimNow
+        );
+        gate.finish_claim_attempt();
+
+        // Waiting click expires silently after 3 seconds.
+        gate.on_focus_out();
+        let t2 = t_normal + Duration::from_secs(1);
+        gate.on_click_notified(t2);
+        assert!(gate.has_waiting_click(t2 + Duration::from_millis(2999)));
+        assert!(!gate.has_waiting_click(t2 + Duration::from_secs(3)));
+        assert!(!gate.on_focus_in(t2 + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn two_waiting_backends_claim_one_click_only_once_and_both_clear_waiting_state() {
+        let base = std::env::temp_dir().join(format!(
+            "keytao-two-backends-claim-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let t0 = Instant::now();
+        let mut backend_a = MenuVoiceGate::default();
+        let mut backend_b = MenuVoiceGate::default();
+        backend_a.on_focus_in(t0);
+        backend_b.on_focus_in(t0);
+
+        let t1 = t0 + Duration::from_millis(100);
+        publish_voice_menu_request_in(&base, Some(50_000)).unwrap();
+        backend_a.on_click_notified(t1);
+        backend_b.on_click_notified(t1);
+
+        assert_eq!(backend_a.decision(t1, true), MenuClaimDecision::ClaimNow);
+        let claimed_a = claim_voice_menu_request_in(&base, Some(50_010));
+        backend_a.finish_claim_attempt();
+        assert_eq!(claimed_a, Some(50_000));
+
+        assert_eq!(backend_b.decision(t1, true), MenuClaimDecision::ClaimNow);
+        let claimed_b = claim_voice_menu_request_in(&base, Some(50_010));
+        backend_b.finish_claim_attempt();
+        assert_eq!(claimed_b, None);
+
+        // Both backends cleared their local waiting state (no further syscalls).
+        assert!(!backend_a.has_waiting_click(t1));
+        assert!(!backend_b.has_waiting_click(t1));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn descriptor_error_drops_fd_and_poll_loop_does_not_spin() {
+        // Create a pipe and immediately close its read end to get a guaranteed POLLNVAL fd.
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let bad_fd = fds[0];
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+
+        let mut aux_fd = Some(bad_fd);
+        let mut iterations = 0usize;
+        let mut dropped = false;
+        while let Some(fd) = aux_fd {
+            iterations += 1;
+            assert!(iterations <= 2, "poll loop must drop bad fd instead of spinning");
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+            assert!(ready > 0);
+            match classify_poll_revents(pfd.revents) {
+                PollFdStatus::Error => {
+                    aux_fd = None;
+                    dropped = true;
+                }
+                PollFdStatus::Readable | PollFdStatus::Idle => {
+                    panic!("expected Error for closed fd, got revents={:#x}", pfd.revents);
+                }
+            }
+        }
+        assert!(dropped);
+        assert_eq!(iterations, 1);
+        assert_eq!(classify_poll_revents(0), PollFdStatus::Idle);
+        assert_eq!(classify_poll_revents(libc::POLLIN), PollFdStatus::Readable);
+        assert_eq!(
+            classify_poll_revents(libc::POLLIN | libc::POLLHUP),
+            PollFdStatus::Error
+        );
+        assert_eq!(classify_poll_revents(libc::POLLERR), PollFdStatus::Error);
+    }
+
+    #[test]
+    fn parse_inotify_voice_events_counts_only_moved_to_and_flags_ignored() {
+        fn encode_event(mask: u32, name: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&1i32.to_ne_bytes());
+            v.extend_from_slice(&mask.to_ne_bytes());
+            v.extend_from_slice(&0u32.to_ne_bytes());
+            v.extend_from_slice(&(name.len() as u32).to_ne_bytes());
+            v.extend_from_slice(name);
+            v
+        }
+
+        // IN_MOVED_FROM / IN_DELETE do not count as a click.
+        let mut buf = encode_event(0x0000_0040, b"request\0");
+        assert_eq!(
+            parse_inotify_voice_events(&buf),
+            InotifyVoiceEvents {
+                clicked: false,
+                ignored: false,
+            }
+        );
+
+        // IN_MOVED_TO counts as a click; IN_IGNORED flags re-subscribe.
+        buf.extend_from_slice(&encode_event(INOTIFY_MOVED_TO, b"request\0"));
+        buf.extend_from_slice(&encode_event(INOTIFY_IGNORED, b""));
+        assert_eq!(
+            parse_inotify_voice_events(&buf),
+            InotifyVoiceEvents {
+                clicked: true,
+                ignored: true,
+            }
+        );
+    }
+
+    #[test]
+    fn x11_window_has_focus_checks_existence_and_ancestor_or_descendant() {
+        // Window tree: root(5) -> top(10) -> client(20) -> focus(30) -> proxy(40)
+        //              root(5) -> other_app(90)
+        let parents = |w: u32| -> Option<u32> {
+            match w {
+                10 => Some(5),
+                20 => Some(10),
+                30 => Some(20),
+                40 => Some(30),
+                90 => Some(5),
+                _ => None, // destroyed / missing
+            }
+        };
+        // Exact match, descendant focus-proxy, and ancestor top-level window all pass.
+        assert!(x11_window_has_focus(30, 20, 30, 5, parents));
+        assert!(x11_window_has_focus(30, 20, 20, 5, parents));
+        assert!(x11_window_has_focus(30, 20, 40, 5, parents));
+        assert!(x11_window_has_focus(30, 20, 10, 5, parents));
+        // Unrelated window, root, NONE, PointerRoot(1), or destroyed focus_win all fail.
+        assert!(!x11_window_has_focus(30, 20, 90, 5, parents));
+        assert!(!x11_window_has_focus(30, 20, 5, 5, parents));
+        assert!(!x11_window_has_focus(30, 20, 1, 5, parents));
+        assert!(!x11_window_has_focus(30, 20, 0, 5, parents));
+        assert!(!x11_window_has_focus(999, 20, 20, 5, parents));
     }
 }
