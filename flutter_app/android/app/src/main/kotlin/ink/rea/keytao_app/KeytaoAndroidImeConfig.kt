@@ -499,10 +499,24 @@ data class KeytaoAndroidImeConfig(
         }
 
         @Synchronized
+        fun isStale(context: Context, reloadStamp: String? = null): Boolean {
+            val userRoot = KeytaoAndroidPaths.userRootOrNull(context)
+            val userConfig = userRoot?.let { File(it, "android_ime.json") }
+            val userKeyboardFile = userRoot?.let { File(it, "keyboard.yaml") }
+            val keyboardsDir = userRoot?.let { File(it, "keyboards") }
+            val stamp = reloadStamp ?: themeReloadStampSignature(userRoot)
+            val signature = "${fileSignature(userConfig)}|${fileSignature(userKeyboardFile)}|${directoryMtimeSignature(keyboardsDir)}|$stamp"
+            return cachedConfig == null || signature != cachedSignature
+        }
+
+        @Synchronized
         fun load(context: Context): KeytaoAndroidImeConfig {
-            val userConfig = KeytaoAndroidPaths.imeConfigFileOrNull(context)
-            val userKeyboardFile = KeytaoAndroidPaths.keyboardFileOrNull(context)
-            val signature = "${fileSignature(userConfig)}|${fileSignature(userKeyboardFile)}"
+            val userRoot = KeytaoAndroidPaths.userRootOrNull(context)
+            val userConfig = userRoot?.let { File(it, "android_ime.json") }
+            val userKeyboardFile = userRoot?.let { File(it, "keyboard.yaml") }
+            val keyboardsDir = userRoot?.let { File(it, "keyboards") }
+            val stamp = themeReloadStampSignature(userRoot)
+            val signature = "${fileSignature(userConfig)}|${fileSignature(userKeyboardFile)}|${directoryMtimeSignature(keyboardsDir)}|$stamp"
             cachedConfig?.let { config ->
                 if (signature == cachedSignature) return config
             }

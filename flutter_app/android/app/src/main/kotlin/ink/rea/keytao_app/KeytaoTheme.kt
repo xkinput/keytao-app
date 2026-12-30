@@ -299,10 +299,12 @@ class KeytaoImeTheme private constructor(
 ) {
     private val ui = root.getJSONObject("ui")
     private val font = root.getJSONObject("font")
+    internal val effectiveFontFilePath: String? =
+        if (font.isNull("effectiveFile")) null else font.optString("effectiveFile").takeIf { it.isNotEmpty() }
     private val fontFamily = if (font.isNull("effectiveFamily")) {
         if (font.optString("family") == "serif") Typeface.SERIF else Typeface.DEFAULT
     } else {
-        val file = if (font.isNull("effectiveFile")) null else font.optString("effectiveFile").takeIf { it.isNotEmpty() }
+        val file = effectiveFontFilePath
         val loaded = file?.let { path ->
             val key = KeytaoFontLoadKey(path, font.optInt("effectiveIndex"), fontsDirSignature, reloadStamp)
             fontLoadGate.load(key) { fontPath, index ->
@@ -315,6 +317,7 @@ class KeytaoImeTheme private constructor(
     private val modeHint = root.getJSONObject("modeHint")
     private val mobile = root.getJSONObject("mobile")
     val keyboard = mobile.getJSONObject("keyboard")
+    internal val backgroundImageId: String? = keyboard.optString("backgroundImage").takeIf { it.isNotEmpty() }
     val hasPressFx = keyboard.hasPressFx()
     private val motion = keyboard.optJSONObject("motion")
     val motionKeyPressMs: Long = motion?.optDouble("keyPressDuration", Double.NaN)
@@ -574,6 +577,13 @@ object KeytaoSystemPalette {
     }
 
     @Synchronized
+    fun hasPaletteChanged(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+        val reading = runCatching { read(context) }.getOrElse { return false }
+        return !synced || reading != lastReading
+    }
+
+    @Synchronized
     fun sync(context: Context): Boolean {
         val path = KeytaoAndroidPaths.themeFileOrNull(context) ?: return false
         val reading = runCatching { read(context) }.getOrElse { return false }
@@ -588,15 +598,18 @@ object KeytaoSystemPalette {
 object KeytaoThemeResolver {
     private val cache = KeytaoThemeCache<KeytaoImeTheme>()
     private var cachedSystemScheme: String? = null
+    private var cachedAssetSignature: String? = null
 
     /**
      * Fast-path returning the already-resolved theme without touching FUSE when the
-     * caller knows no watched theme/reload files have changed and the day/night mode matches.
+     * caller knows no watched theme/reload files have changed and both day/night mode
+     * and the Material You dynamic palette match.
      */
     @Synchronized
     fun cachedForCurrentSchemeOrNull(context: Context): KeytaoImeTheme? {
         val scheme = systemColorScheme(context)
         if (cachedSystemScheme != scheme) return null
+        if (KeytaoSystemPalette.hasPaletteChanged(context)) return null
         return cache.lastValue()
     }
 
@@ -614,22 +627,38 @@ object KeytaoThemeResolver {
 
     @Synchronized
     fun isStale(context: Context, reloadStamp: String?): Boolean {
+        if (KeytaoSystemPalette.sync(context)) return true
         val userTheme = KeytaoAndroidPaths.themeFileOrNull(context)
         val userRoot = userTheme?.parentFile
         val fontsDir = userRoot?.let { File(it, "fonts") }
         val stamp = effectiveReloadStamp(userRoot, reloadStamp)
-        val signature = themeCacheSignature(userTheme, fontsDir, stamp, systemColorScheme(context))
-        return cache.isStale(signature)
+        val paletteFile = userRoot?.let { File(it, "themes/.system-palette.json") }
+        val signature = themeCacheSignature(userTheme, fontsDir, stamp, systemColorScheme(context), paletteFile)
+        if (cache.isStale(signature)) return true
+        val cached = cache.lastValue() ?: return true
+        val assetSig = activeThemeAssetSignature(userRoot, cached)
+        return assetSig != cachedAssetSignature
+    }
+
+    private fun activeThemeAssetSignature(userRoot: File?, theme: KeytaoImeTheme?): String {
+        val effectiveFile = theme?.effectiveFontFilePath?.let(::File)
+        val bgFile = KeyboardBackgroundImage.file(userRoot, theme?.backgroundImageId)
+        return "${fileSignature(effectiveFile)}|${fileSignature(bgFile)}"
     }
 
     private fun resolveLocked(context: Context, userTheme: File?, reloadStamp: String): KeytaoImeTheme {
         KeytaoSystemPalette.sync(context)
         KeytaoImeTheme.loadDefault(context)
-        val fontsDir = userTheme?.parentFile?.let { File(it, "fonts") }
+        val userRoot = userTheme?.parentFile
+        val fontsDir = userRoot?.let { File(it, "fonts") }
         val fontsDirSig = directoryMtimeSignature(fontsDir)
         val scheme = systemColorScheme(context)
-        val signature = themeCacheSignature(userTheme, fontsDirSig, reloadStamp, scheme)
-        cache.getIfMatching(signature)?.let { return it }
+        val paletteFile = userRoot?.let { File(it, "themes/.system-palette.json") }
+        val signature = themeCacheSignature(userTheme, fontsDirSig, reloadStamp, scheme, paletteFile)
+        cache.getIfMatching(signature)?.let { cached ->
+            val assetSig = activeThemeAssetSignature(userRoot, cached)
+            if (assetSig == cachedAssetSignature) return cached
+        }
         val resolvedJson = KeytaoNativeBridge.resolveThemeJson(null, userTheme?.absolutePath, scheme)
         if (resolvedJson == null && (userTheme?.isFile == true || userTheme == null)) {
             cache.lastValue()?.let { return it }
@@ -646,8 +675,12 @@ object KeytaoThemeResolver {
             fontsDirSignature = fontsDirSig,
             reloadStamp = reloadStamp,
         )
+        val effectiveFile = theme.effectiveFontFilePath?.let(::File)
+        val bgFile = KeyboardBackgroundImage.file(userRoot, theme.backgroundImageId)
+        val assetSig = "${fileSignature(effectiveFile)}|${fileSignature(bgFile)}"
         cache.put(signature, theme)
         cachedSystemScheme = scheme
+        cachedAssetSignature = assetSig
         return theme
     }
 
@@ -655,6 +688,7 @@ object KeytaoThemeResolver {
     fun invalidate() {
         cache.invalidate()
         cachedSystemScheme = null
+        cachedAssetSignature = null
     }
 
     private fun effectiveReloadStamp(userRoot: File?, reloadStamp: String?): String = when {
@@ -755,48 +789,76 @@ internal fun themeCacheSignature(
     fontsDirSignature: String,
     reloadStamp: String?,
     scheme: String,
-): String = "${fileSignature(userTheme)}|$fontsDirSignature|${reloadStamp ?: "-"}|$scheme"
+    systemPaletteFile: File? = null,
+): String = "${fileSignature(userTheme)}|$fontsDirSignature|${reloadStamp ?: "-"}|$scheme|${fileSignature(systemPaletteFile)}"
 
 internal fun themeCacheSignature(
     userTheme: File?,
     fontsDir: File?,
     reloadStamp: String?,
     scheme: String,
-): String = themeCacheSignature(userTheme, directoryMtimeSignature(fontsDir), reloadStamp, scheme)
+    systemPaletteFile: File? = null,
+): String = themeCacheSignature(userTheme, directoryMtimeSignature(fontsDir), reloadStamp, scheme, systemPaletteFile)
 
 @Volatile
 internal var keytaoFileStatObserver: ((String) -> Unit)? = null
 
-internal fun directoryMtimeSignature(dir: File?): String {
-    if (dir == null) return "-"
-    val path = dir.absolutePath
+internal fun singleNodeStatSignature(file: File?): String {
+    if (file == null) return "-"
+    val path = file.absolutePath
     keytaoFileStatObserver?.invoke(path)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
         return runCatching {
             val st = Os.stat(path)
-            if (OsConstants.S_ISDIR(st.st_mode)) {
-                "$path:${st.st_dev}:${st.st_ino}:${st.st_mtim.tv_sec}:${st.st_mtim.tv_nsec}"
-            } else {
-                "$path:-"
-            }
+            "$path:${st.st_dev}:${st.st_ino}:${st.st_size}:${st.st_mtim.tv_sec}:${st.st_mtim.tv_nsec}:${st.st_ctim.tv_sec}:${st.st_ctim.tv_nsec}"
         }.getOrDefault("$path:-")
     }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
         return runCatching {
             val st = Os.stat(path)
-            if (OsConstants.S_ISDIR(st.st_mode)) {
-                "$path:${st.st_dev}:${st.st_ino}:${st.st_mtime}"
-            } else {
-                "$path:-"
-            }
+            "$path:${st.st_dev}:${st.st_ino}:${st.st_size}:${st.st_mtime}:${st.st_ctime}"
         }.getOrDefault("$path:-")
     }
-    return if (dir.isDirectory) "$path:${dir.lastModified()}" else "$path:-"
+    if (!file.exists()) return "$path:-"
+    return runCatching {
+        val attrs = java.nio.file.Files.readAttributes(
+            file.toPath(),
+            "unix:dev,ino,size,lastModifiedTime,ctime",
+        )
+        val mtime = (attrs["lastModifiedTime"] as? java.nio.file.attribute.FileTime)?.toInstant()
+        val ctime = (attrs["ctime"] as? java.nio.file.attribute.FileTime)?.toInstant()
+        "$path:${attrs["dev"]}:${attrs["ino"]}:${attrs["size"]}:${mtime?.epochSecond ?: 0}:${mtime?.nano ?: 0}:${ctime?.epochSecond ?: 0}:${ctime?.nano ?: 0}"
+    }.getOrElse {
+        "$path:${file.length()}:${file.lastModified()}"
+    }
+}
+
+internal fun directoryMtimeSignature(dir: File?): String {
+    if (dir == null) return "-"
+    val path = dir.absolutePath
+    val dirSig = singleNodeStatSignature(dir)
+    if (dirSig.endsWith(":-") || !dir.isDirectory) return "$path:-"
+    val children = dir.listFiles() ?: return dirSig
+    if (children.isEmpty()) return dirSig
+    children.sortBy { it.name }
+    return buildString {
+        append(dirSig)
+        val limit = minOf(children.size, 64)
+        for (i in 0 until limit) {
+            val child = children[i]
+            if (child.isFile) {
+                append('|').append(singleNodeStatSignature(child))
+            }
+        }
+    }
 }
 
 internal fun fileSignature(file: java.io.File?): String {
     if (file == null) return "-"
-    keytaoFileStatObserver?.invoke(file.absolutePath)
-    val metadata = if (file.isFile) "${file.length()}:${file.lastModified()}" else "-"
-    return "${file.absolutePath}:$metadata"
+    val path = file.absolutePath
+    if (!file.isFile) {
+        keytaoFileStatObserver?.invoke(path)
+        return "$path:-"
+    }
+    return singleNodeStatSignature(file)
 }

@@ -2,6 +2,7 @@ package ink.rea.keytao_app
 
 import android.animation.ValueAnimator
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -240,7 +241,8 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
         val nextMarginPx = (marginDp.coerceIn(0f, 24f) * resources.displayMetrics.density).roundToInt()
         val nextNormalHeightPx = (normalHeightDp.coerceAtLeast(1f) * resources.displayMetrics.density).roundToInt()
         val nextSafeBottomInsetPx = (safeBottomInsetDp.coerceIn(0f, 80f) * resources.displayMetrics.density).roundToInt()
-        val layoutChanged = this.isLandscape != isLandscape ||
+        val orientationChanged = this.isLandscape != isLandscape
+        val layoutChanged = orientationChanged ||
             layoutState != nextNormalized ||
             marginPx != nextMarginPx ||
             normalHeightPx != nextNormalHeightPx ||
@@ -256,11 +258,19 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
         }
         aiPanel?.updateBottomInset(effectiveAiBottomInsetPx())
         sideSwitchView.destination = layoutState.oneHandedSide.opposite
-        if (layoutState.mode != KeyboardLayoutMode.FLOATING) {
+        if (layoutState.mode != KeyboardLayoutMode.FLOATING || orientationChanged) {
             resetDragState()
         }
         if (layoutChanged) {
             requestLayout()
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val nextLandscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
+        if (nextLandscape != isLandscape && dragMode != FloatingDragMode.NONE) {
+            cancelDrag()
         }
     }
 
@@ -546,17 +556,28 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
         child.offsetLeftAndRight(dx)
         child.offsetTopAndBottom(dy)
         if (voiceBarView.visibility != GONE) {
-            voiceBarView.offsetLeftAndRight(dx)
-            voiceBarView.offsetTopAndBottom(dy)
+            voiceBarView.offsetLeftAndRight(child.left - voiceBarView.left)
+            voiceBarView.offsetTopAndBottom(child.top - voiceBarView.top)
         }
-        aiPanel?.let { panel ->
-            panel.offsetLeftAndRight(dx)
-            panel.offsetTopAndBottom(dy)
-            aiBounds = CloudBarBounds(panel.left, panel.top, panel.right, panel.bottom)
+        aiBounds = aiPanel?.let { panel ->
+            val panelTop = if (panel.live) (child.top - aiLiveBarHeight).coerceAtLeast(0) else child.top
+            panel.offsetLeftAndRight(child.left - panel.left)
+            panel.offsetTopAndBottom(panelTop - panel.top)
+            CloudBarBounds(panel.left, panel.top, panel.right, panel.bottom)
         }
-        if (floatingCodeView.visibility == VISIBLE && floatingCodeView.width > 0) {
-            floatingCodeView.offsetLeftAndRight(dx)
-            floatingCodeView.offsetTopAndBottom(dy)
+        val aiBarTop = if (aiPanel?.live == true && aiBounds != null) aiBounds!!.top else null
+        val codeBounds = floatingCodeBounds(
+            visible = floatingCodeView.visibility == VISIBLE,
+            keyboardLeft = child.left,
+            keyboardTop = child.top,
+            keyboardRight = child.right,
+            aiBarTop = aiBarTop,
+            measuredWidth = floatingCodeView.measuredWidth,
+            height = floatingCodeHeight,
+        )
+        if (codeBounds != null) {
+            floatingCodeView.offsetLeftAndRight(codeBounds.left - floatingCodeView.left)
+            floatingCodeView.offsetTopAndBottom(codeBounds.top - floatingCodeView.top)
         }
         invalidate()
         return true
@@ -603,6 +624,7 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
     private fun cancelDrag() {
         val finalState = layoutState
         resetDragState()
+        requestLayout()
         listener?.onLayoutStateChanged(finalState, true)
     }
 
