@@ -170,16 +170,16 @@ class CurrentSchemeCard extends StatelessWidget {
     return [
       if (c.showsActiveDeploySteps)
         _DeploySteps(c)
-      else if (c.startupStatus case final label?)
+      else if (c.startupStatus case final label?
+          when label != '正在读取本机配置' && label != '正在读取输入方案')
         Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           spacing: AppSpace.s8,
           children: [
-            if (label != '正在读取本机配置')
-              const StatusLine(
-                '正在读取本机配置',
-                icon: AppIcons.circleCheck,
-              ),
+            const StatusLine(
+              '正在读取本机配置',
+              icon: AppIcons.circleCheck,
+            ),
             StatusLine(label, busy: true),
           ],
         ),
@@ -276,7 +276,42 @@ class _Heading extends StatelessWidget {
         (c.activeSchemeDownloaded
             ? schemeDisplayName(c.activeSchemeKey)
             : null);
-    final title = name ?? status ?? AppStrings.checking;
+    if (name == null &&
+        c.local == null &&
+        c.startupError == null &&
+        !c.isUsingLibjd) {
+      return Semantics(
+        container: true,
+        label: c.startupStatus ?? '加载中',
+        child: SizedBox(
+          height: 64,
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: AppSpace.s8,
+            children: [
+              Container(
+                width: 148,
+                height: 28,
+                decoration: AppDecoration(
+                  color: palette.control,
+                  radius: AppRadius.sm,
+                ),
+              ),
+              Container(
+                width: 84,
+                height: 14,
+                decoration: AppDecoration(
+                  color: palette.control,
+                  radius: AppRadius.xs,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    final title = name ?? status ?? '';
     final caption = name == null ? null : status;
     final syncError = c.rimeSyncError ?? c.rimeSyncSettings?.lastSyncError;
     final lastSync = c.rimeSyncSettings?.lastSyncAt.toInt() ?? 0;
