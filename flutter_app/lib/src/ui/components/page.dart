@@ -293,6 +293,11 @@ class _PageScaffoldState extends State<PageScaffold> {
                       note.depth == 0 &&
                       _sync(note.metrics, note.scrollDelta ?? 0),
                   child: CustomScrollView(
+                    key: PageStorageKey<Object>(
+                      widget.key is PageStorageKey
+                          ? ('page-scroll', (widget.key! as PageStorageKey).value)
+                          : ('page-scroll', widget.title),
+                    ),
                     physics: widget.onRefresh == null
                         ? null
                         : const AlwaysScrollableScrollPhysics(),

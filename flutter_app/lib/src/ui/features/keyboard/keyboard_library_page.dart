@@ -161,26 +161,29 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
           ],
         ),
       ],
-      sliver: _LibrarySliverGrid(
-        count: keyboards.isEmpty ? 6 : keyboards.length,
-        itemBuilder: (context, index, width) => keyboards.isEmpty
-            ? _KeyboardCard(
-                key: ValueKey('keyboard-skeleton-$index'),
-                width: width,
-                picture: const _BlankPicture(),
-                title: const Skeleton(lines: 2, label: '正在加载键盘方案…'),
-              )
-            : _card(
-                keyboards[index],
+      children: [
+        ?notice,
+        if (_importing) const AppCard(children: [AppProgress(label: '正在导入')]),
+        _LibraryGrid(
+          children: [
+            if (keyboards.isEmpty)
+              for (var i = 0; i < 6; i++)
+                (width) => _KeyboardCard(
+                  key: ValueKey('keyboard-skeleton-$i'),
+                  width: width,
+                  picture: const _BlankPicture(),
+                  title: const Skeleton(lines: 2, label: '正在加载键盘方案…'),
+                ),
+            for (final keyboard in keyboards)
+              (width) => _card(
+                keyboard,
                 width: width,
                 theme: theme,
                 schemeName: schemeName,
                 free: free,
               ),
-      ),
-      children: [
-        ?notice,
-        if (_importing) const AppCard(children: [AppProgress(label: '正在导入')]),
+          ],
+        ),
       ],
     );
   }
@@ -288,13 +291,13 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
   }
 }
 
-/// Lazy row-major sliver grid matching `.kb-lib`: 1 column on phones (12 gap),
-/// 2 on medium, 3 on expanded (gutter gap), with equal row heights.
-class _LibrarySliverGrid extends StatelessWidget {
-  const _LibrarySliverGrid({required this.count, required this.itemBuilder});
-  final int count;
-  final Widget Function(BuildContext context, int index, double width)
-  itemBuilder;
+/// Row-major grid matching `.kb-lib`: 1 column on phones (12 gap), 2 on
+/// medium, 3 on expanded (gutter gap), with equal row heights. Every card is
+/// a direct child so its [Key] keeps state (such as an open menu) across
+/// reorders.
+class _LibraryGrid extends StatelessWidget {
+  const _LibraryGrid({required this.children});
+  final List<Widget Function(double width)> children;
 
   @override
   Widget build(BuildContext context) {
@@ -305,28 +308,13 @@ class _LibrarySliverGrid extends StatelessWidget {
       WidthClass.expanded || WidthClass.large => 3,
     };
     final gap = width == WidthClass.compact ? AppSpace.s12 : width.gutter;
-    final rowCount = (count + columns - 1) ~/ columns;
-    return SliverLayoutBuilder(
-      builder: (context, constraints) {
-        final cellWidth =
-            (constraints.crossAxisExtent - gap * (columns - 1)) / columns;
-        return SliverList.builder(
-          itemCount: rowCount,
-          itemBuilder: (context, row) {
-            final start = row * columns;
-            final end = math.min(start + columns, count);
-            return Padding(
-              padding: EdgeInsets.only(bottom: row == rowCount - 1 ? 0 : gap),
-              child: _RowGrid(
-                columns: columns,
-                gap: gap,
-                children: [
-                  for (var i = start; i < end; i++)
-                    itemBuilder(context, i, cellWidth),
-                ],
-              ),
-            );
-          },
+    return LayoutBuilder(
+      builder: (context, box) {
+        final cellWidth = (box.maxWidth - gap * (columns - 1)) / columns;
+        return _RowGrid(
+          columns: columns,
+          gap: gap,
+          children: [for (final build in children) build(cellWidth)],
         );
       },
     );

@@ -191,11 +191,13 @@ IconData? iconForKeySign(
 Border? themePreviewBorder(bool highlighted) =>
     highlighted ? Border.all(color: const Color(0xFFE02020), width: 0.5) : null;
 
-Widget themePreviewOutline(Widget child, bool highlighted) => DecoratedBox(
-  position: DecorationPosition.foreground,
-  decoration: BoxDecoration(border: themePreviewBorder(highlighted)),
-  child: child,
-);
+Widget themePreviewOutline(Widget child, bool highlighted) => highlighted
+    ? DecoratedBox(
+        position: DecorationPosition.foreground,
+        decoration: BoxDecoration(border: themePreviewBorder(true)),
+        child: child,
+      )
+    : child;
 
 CustomPainter? themePreviewCandidateIndicator(Object? color, double paddingX) {
   if (color is! Map<String, dynamic> || color['alpha'] == 0 || paddingX <= 0) {
@@ -644,6 +646,7 @@ class MobileKeyboardPreview extends StatelessWidget {
     this.onFocusPreviewKey,
     this.pressedKey,
     this.backgroundCacheWidth,
+    this.staticPaint = false,
   });
 
   final Map<String, dynamic> theme;
@@ -685,6 +688,11 @@ class MobileKeyboardPreview extends StatelessWidget {
   final String? pressedKey;
   final int? backgroundCacheWidth;
 
+  /// When true (non-interactive thumbnails), paints simple key rows on one
+  /// [CustomPaint] canvas instead of building hundreds of per-key render
+  /// objects and retained text paragraphs.
+  final bool staticPaint;
+
   static const _letterRows = [
     ('qwertyuiop', '1234567890'),
     ('asdfghjkl', r'☑#$%&*()_'),
@@ -709,6 +717,10 @@ class MobileKeyboardPreview extends StatelessWidget {
   static final _cjk = RegExp(r'[\u3400-\u9fff]');
   static final _layoutCache = Expando<Map<String, dynamic>>();
   static final _overrideLayoutCache = <String, Map<String, dynamic>>{};
+  static const _maxOverrideLayouts = 12;
+
+  /// Clears parsed layout-JSON overrides cached across previews.
+  static void clearLayoutCache() => _overrideLayoutCache.clear();
 
   static const _bundledEditActions = <String, String>{
     'a': 'selectAll',
@@ -786,11 +798,15 @@ class MobileKeyboardPreview extends StatelessWidget {
     if (layoutOverride != null) return layoutOverride;
     final override = layoutJsonOverride;
     if (override != null && override.isNotEmpty) {
-      if (_overrideLayoutCache.length > 32) {
-        _overrideLayoutCache.clear();
+      final cached = _overrideLayoutCache.remove(override);
+      if (cached != null) {
+        return _overrideLayoutCache[override] = cached;
       }
-      return _overrideLayoutCache[override] ??=
-          jsonDecode(override) as Map<String, dynamic>;
+      final parsed = jsonDecode(override) as Map<String, dynamic>;
+      while (_overrideLayoutCache.length >= _maxOverrideLayouts) {
+        _overrideLayoutCache.remove(_overrideLayoutCache.keys.first);
+      }
+      return _overrideLayoutCache[override] = parsed;
     }
     final settings = keyboardSettings;
     final json = settings?.keyboardLayoutJson;
@@ -2042,50 +2058,56 @@ class MobileKeyboardPreview extends StatelessWidget {
             ),
           );
         } else {
-          return Stack(
-            children: [
-              Center(
-                child: legendMotion(
-                  edit(
-                    icon == null
-                        ? Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 4),
-                            child: FittedBox(
-                              fit: BoxFit.scaleDown,
-                              child: themePreviewOutline(
-                                styledKeyText(
-                                  label,
-                                  textStyle(
-                                    (label.length > 2 || _cjk.hasMatch(label)
-                                            ? 15
-                                            : 20) *
-                                        fontScale,
-                                    foreground,
-                                    _weight(style['fontWeight']),
-                                  ),
-                                ),
-                                legend,
+          final center = Center(
+            child: legendMotion(
+              edit(
+                icon == null
+                    ? Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: themePreviewOutline(
+                            styledKeyText(
+                              label,
+                              textStyle(
+                                (label.length > 2 || _cjk.hasMatch(label)
+                                        ? 15
+                                        : 20) *
+                                    fontScale,
+                                foreground,
+                                _weight(style['fontWeight']),
                               ),
                             ),
-                          )
-                        : themePreviewOutline(
-                            drawIcon(24 * fontScale, foreground),
                             legend,
                           ),
-                    (action == 'shift' || action == 'backspace') && !spec.accent
-                        ? backgroundTarget
-                        : '${target}foreground',
-                    '$label 字色',
-                    focusRow: layerRow,
-                    focusCol: layerCol,
-                  ),
-                ),
+                        ),
+                      )
+                    : themePreviewOutline(
+                        drawIcon(24 * fontScale, foreground),
+                        legend,
+                      ),
+                (action == 'shift' || action == 'backspace') && !spec.accent
+                    ? backgroundTarget
+                    : '${target}foreground',
+                '$label 字色',
+                focusRow: layerRow,
+                focusCol: layerCol,
               ),
-              if (action == 'space' &&
-                  spaceVoiceAvailable &&
-                  !showCandidates &&
-                  !spec.hasLongPressBindingFor(asciiMode) &&
-                  width >= 72)
+            ),
+          );
+          final showSpaceVoice =
+              action == 'space' &&
+              spaceVoiceAvailable &&
+              !showCandidates &&
+              !spec.hasLongPressBindingFor(asciiMode) &&
+              width >= 72;
+          if (!showSpaceVoice && hint == null && bottomHint == null) {
+            return center;
+          }
+          return Stack(
+            children: [
+              center,
+              if (showSpaceVoice)
                 Positioned.fill(
                   right: 8,
                   child: Align(
@@ -2168,7 +2190,9 @@ class MobileKeyboardPreview extends StatelessWidget {
                 ),
                 ripple: frame?.ripple(_color(style, 'pressedBackground')),
               ),
-              foregroundDecoration: BoxDecoration(border: highlightBorder),
+              foregroundDecoration: highlightBorder == null
+                  ? null
+                  : BoxDecoration(border: highlightBorder),
               child: frame?.swapForeground == true || frame?.popsLabel == true
                   ? buildBody(
                       frame!.swapForeground
@@ -2239,28 +2263,318 @@ class MobileKeyboardPreview extends StatelessWidget {
         spacing: horizontalGap,
         children: [
           for (final (colIndex, spec) in row.indexed)
-            Padding(
-              padding: EdgeInsets.only(
-                left: unitWidth * spec.gapLeft + insetX,
-                right: unitWidth * spec.gapRight + insetX,
-                top: insetY,
-                bottom: insetY,
-              ),
-              child: key(
+            if (spec.gapLeft == 0 &&
+                spec.gapRight == 0 &&
+                insetX == 0 &&
+                insetY == 0)
+              key(
                 spec,
-                width: math.max(0.0, unitWidth * spec.weight - 2 * insetX),
-                heightOverride: math.max(0.0, keyHeight - 2 * insetY),
+                width: math.max(0.0, unitWidth * spec.weight),
+                heightOverride: math.max(0.0, keyHeight),
                 accentSample: sampleAccent && spec.label == '，',
                 layerRow: layerRow,
                 layerCol: layerRow == null ? null : colIndex,
+              )
+            else
+              Padding(
+                padding: EdgeInsets.only(
+                  left: unitWidth * spec.gapLeft + insetX,
+                  right: unitWidth * spec.gapRight + insetX,
+                  top: insetY,
+                  bottom: insetY,
+                ),
+                child: key(
+                  spec,
+                  width: math.max(0.0, unitWidth * spec.weight - 2 * insetX),
+                  heightOverride: math.max(0.0, keyHeight - 2 * insetY),
+                  accentSample: sampleAccent && spec.label == '，',
+                  layerRow: layerRow,
+                  layerCol: layerRow == null ? null : colIndex,
+                ),
               ),
-            ),
         ],
       );
     }
 
     Widget buildRowsSurface() {
       final hasSpans = rows.any((row) => row.any((k) => k.rowSpan > 1));
+      final canStaticPaint =
+          staticPaint &&
+          !hasSpans &&
+          onEditField == null &&
+          onKeyTap == null &&
+          !fxActive &&
+          selectedKey == null &&
+          keyOutline == null &&
+          path.isEmpty &&
+          pressedKey == null &&
+          !rows.any(
+            (row) => row.any(
+              (k) =>
+                  k.stack.isNotEmpty ||
+                  (!asciiMode && k.slots != null && k.slots!.hasContent) ||
+                  (showMnemonics && k.mnemonic != null && k.mnemonic!.hasText),
+            ),
+          );
+      if (canStaticPaint) {
+        final paintKeys = <_StaticKeyPaint>[];
+        for (var rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+          final row = rows[rowIndex];
+          if (row.isEmpty) continue;
+          final layerRow = rowIndex >= rowOffset ? rowIndex - rowOffset : null;
+          final rowW = rowWidthFor(row, rowIndex);
+          final unitWidth = rowUnitWidth(row, rowW);
+          var x = (width - rowW) / 2;
+          final top = rowStart + rowIndex * (keyHeight + verticalGap) + insetY;
+          final h = math.max(0.0, keyHeight - 2 * insetY);
+          for (var colIndex = 0; colIndex < row.length; colIndex++) {
+            final spec = row[colIndex];
+            final cellLeft = x + unitWidth * spec.gapLeft + insetX;
+            final w = math.max(0.0, unitWidth * spec.weight - 2 * insetX);
+            final rect = Rect.fromLTWH(cellLeft, top, w, h);
+            x += unitWidth * spec.spanWeight + horizontalGap;
+
+            final resolvedCmd = spec.raw.isNotEmpty
+                ? resolveTapCommand(
+                    spec.raw,
+                    english: asciiMode,
+                    layer: layerName,
+                  )
+                : null;
+            final action =
+                (resolvedCmd?['type'] as String?) ??
+                (asciiMode ? (spec.asciiAction ?? spec.action) : spec.action);
+            final actionValue =
+                (resolvedCmd?['value'] as String?) ??
+                (asciiMode
+                    ? (spec.asciiActionValue ?? spec.actionValue)
+                    : spec.actionValue);
+            final shiftedLabel = labelOf(spec, resolvedCmd);
+            final groupName = spec.group;
+            final groupStyle = resolveGroup(groupName);
+            final function =
+                functionCommands.contains(action) ||
+                (groupName == 'tone' && groupStyle == null);
+            final customFnText = showsCustomFunctionKeyText(
+              spec.icon,
+              action,
+              shiftedLabel,
+            );
+            final label = switch (action) {
+              'space'
+                  when schemeName.isNotEmpty &&
+                      isDefaultSpaceLabel(shiftedLabel, spec.weight) =>
+                schemeName,
+              'mode' => customFnText ? shiftedLabel : '',
+              _ => shiftedLabel,
+            };
+            final shiftOn = action == 'shift' && shifted;
+            final filledIcon = spec.icon == 'filled' || shiftOn;
+            final signIcon = spec.icon == 'label'
+                ? null
+                : iconForKeySign(spec.raw, label, filled: filledIcon);
+            final icon = switch (action) {
+              'enter' when customFnText => null,
+              'enter'
+                  when label.isEmpty ||
+                      signIcon != null ||
+                      keyboard['enterIcon'] == true &&
+                          const {'换行', 'Return'}.contains(label) =>
+                signIcon ?? AppIcons.cornerDownLeft,
+              'backspace' =>
+                shouldUseBackspaceIcon(spec.icon, label)
+                    ? (spec.icon == 'filled'
+                          ? AppIcons.backspaceFilled
+                          : AppIcons.backspace)
+                    : null,
+              'shift' =>
+                shouldUseShiftIcon(spec.icon, label)
+                    ? (label == '⇪'
+                          ? (filledIcon
+                                ? AppIcons.arrowBigUpLinesFilled
+                                : AppIcons.arrowBigUpLines)
+                          : (filledIcon
+                                ? AppIcons.arrowBigUpFilled
+                                : AppIcons.arrowBigUp))
+                    : null,
+              'keyboardPicker' when !customFnText => AppIcons.world,
+              'nextInputMethod' when label.isEmpty && spec.icon != 'label' =>
+                AppIcons.world,
+              'dismissKeyboard' when !customFnText => AppIcons.chevronDown,
+              'mode' when !customFnText => switch (actionValue) {
+                'chinese' => AppIcons.alphabetChinese,
+                'english' || 'ascii' => AppIcons.alphabetLatin,
+                _ => asciiMode
+                    ? AppIcons.alphabetLatin
+                    : AppIcons.alphabetChinese,
+              },
+              _ => signIcon,
+            };
+            final keyId = asciiMode
+                ? spec.asciiValue ?? spec.value ?? spec.label
+                : spec.value ?? spec.label;
+            final rowStyle =
+                keyRows is Map<String, dynamic> &&
+                    layerRow != null &&
+                    layerName == 'letters' &&
+                    !function &&
+                    action != 'shift' &&
+                    RegExp(r'^[a-z0-9]$').hasMatch(keyId)
+                ? keyRows['$layerRow']
+                : null;
+            final idStyle = keyIds is Map<String, dynamic>
+                ? keyIds[keyId]
+                : null;
+            final style = {
+              ...baseKey,
+              ...types[function ? 'function' : 'character']
+                  as Map<String, dynamic>,
+              if (rowStyle is Map<String, dynamic>) ...rowStyle,
+              if (const {'space', 'enter', 'backspace', 'shift'}
+                  .contains(action))
+                ...types[action] as Map<String, dynamic>,
+              if (spec.accent || (sampleAccent && spec.label == '，'))
+                ...classes['accent'] as Map<String, dynamic>,
+              if (idStyle is Map<String, dynamic>) ...idStyle,
+              if (shiftOn) ...states['shiftOn'] as Map<String, dynamic>,
+            };
+            final fontScale = _metric(style, 'fontScale');
+            final groupBg = _parseHexColor(
+              groupStyle?['background'] as String?,
+            );
+            final bgColor =
+                groupBg?.withValues(alpha: groupBg.a * groupOpacity) ??
+                _color(style, 'background');
+            final stops = style['backgroundGradient'];
+            final keyGradient =
+                groupBg == null &&
+                    glassHighlight == null &&
+                    stops is List &&
+                    stops.length >= 2 &&
+                    stops.length <= 3
+                ? themePreviewGradient(style)
+                : null;
+            final foreground =
+                _parseHexColor(groupStyle?['foreground'] as String?) ??
+                _color(style, 'foreground');
+            final groupHintColor = _parseHexColor(
+              groupStyle?['hintForeground'] as String?,
+            );
+            final hintColor = groupHintColor ?? _color(style, 'hintForeground');
+            final swipeHintStyle = style['swipeHintForeground'];
+            final swipeHintColor =
+                groupHintColor ??
+                (swipeHintStyle is Map<String, dynamic>
+                    ? _rgbaColor(swipeHintStyle)
+                    : hintColor);
+            String? visibleHint(String? text) =>
+                text == null ||
+                    keyboardSettings?.keyHintVisible == false ||
+                    text.characters.length == 1 &&
+                        style['swipeHintVisible'] == false
+                ? null
+                : text;
+            final hint = visibleHint(spec.slots?.topRight ?? spec.hint);
+            final bottomHint = visibleHint(spec.bottomHint);
+            final borderColor =
+                _parseHexColor(groupStyle?['borderColor'] as String?) ??
+                _color(style, 'borderColor');
+            final borderWidth = groupStyle?['borderColor'] != null
+                ? math.max(1.0, _metric(style, 'borderWidth'))
+                : _metric(style, 'borderWidth');
+            final cornerRadius = _metric(style, 'cornerRadius');
+            final decoration = _KeySurfaceDecoration(
+              color: keyGradient != null ? null : bgColor,
+              gradient: keyGradient ?? glassHighlight,
+              borderRadius: BorderRadius.circular(cornerRadius),
+              border: Border.all(
+                color: borderColor,
+                width: borderWidth,
+                style: borderWidth > 0 ? BorderStyle.solid : BorderStyle.none,
+              ),
+              shadows: _keyShadows(style, pressed: false),
+            );
+            final labelIcon =
+                icon == null ? iconForKeySign(spec.raw, label, filled: filledIcon) : null;
+            final labelBaseStyle = textStyle(
+              (label.length > 2 || _cjk.hasMatch(label) ? 15 : 20) * fontScale,
+              foreground,
+              _weight(style['fontWeight']),
+            );
+            final insetExtra = math.max(
+              0.0,
+              math.min(cornerRadius, w / 2) - 8.0,
+            );
+            final hintX = 5.0 + insetExtra * 0.45;
+            final hintY = 3.0 + insetExtra * 0.18;
+
+            _StaticHintPaint? makeHint(
+              String? text,
+              String align, {
+              required bool top,
+            }) {
+              if (text == null) return null;
+              final hintIcon = iconForKeySign(spec.raw, text);
+              final hintSize = 10 * _metric(style, 'hintFontScale');
+              final hintFg =
+                  text.characters.length == 1 ? swipeHintColor : hintColor;
+              final base = textStyle(
+                hintSize,
+                hintFg,
+                hintIcon != null
+                    ? FontWeight.w400
+                    : _weight(style['fontWeight']),
+              );
+              return _StaticHintPaint(
+                text: hintIcon != null
+                    ? String.fromCharCode(hintIcon.codePoint)
+                    : text,
+                style: hintIcon != null ? editIconStyle(base) : base,
+                isIcon: hintIcon != null,
+                align: align,
+                top: top,
+              );
+            }
+
+            paintKeys.add(
+              _StaticKeyPaint(
+                rect: rect,
+                decoration: decoration,
+                icon: icon,
+                iconSize: 24 * fontScale,
+                iconColor: foreground,
+                label: labelIcon != null
+                    ? String.fromCharCode(labelIcon.codePoint)
+                    : label,
+                labelStyle: labelIcon != null
+                    ? editIconStyle(labelBaseStyle)
+                    : labelBaseStyle,
+                labelIsIcon: labelIcon != null,
+                hint: makeHint(
+                  hint,
+                  spec.slots?.topRight != null ? 'right' : hintAlign,
+                  top: true,
+                ),
+                bottomHint: makeHint(bottomHint, bottomHintAlign, top: false),
+                hintX: hintX,
+                hintY: hintY,
+                showSpaceVoice:
+                    action == 'space' &&
+                    spaceVoiceAvailable &&
+                    !showCandidates &&
+                    !spec.hasLongPressBindingFor(asciiMode) &&
+                    w >= 72,
+                spaceVoiceColor: hintColor,
+              ),
+            );
+          }
+        }
+        return SizedBox(
+          height: configuredHeight,
+          width: width,
+          child: CustomPaint(painter: _StaticKeyboardRowsPainter(paintKeys)),
+        );
+      }
       if (!hasSpans) {
         return SizedBox(
           height: configuredHeight,
@@ -3800,6 +4114,260 @@ class MobileKeyboardPreview extends StatelessWidget {
           ? content
           : ExcludeSemantics(child: IgnorePointer(child: content)),
     );
+  }
+}
+
+class _StaticHintPaint {
+  const _StaticHintPaint({
+    required this.text,
+    required this.style,
+    required this.isIcon,
+    required this.align,
+    required this.top,
+  });
+
+  final String text;
+  final TextStyle style;
+  final bool isIcon;
+  final String align;
+  final bool top;
+
+  @override
+  bool operator ==(Object other) =>
+      other is _StaticHintPaint &&
+      text == other.text &&
+      style == other.style &&
+      isIcon == other.isIcon &&
+      align == other.align &&
+      top == other.top;
+
+  @override
+  int get hashCode => Object.hash(text, style, isIcon, align, top);
+}
+
+class _StaticKeyPaint {
+  const _StaticKeyPaint({
+    required this.rect,
+    required this.decoration,
+    required this.icon,
+    required this.iconSize,
+    required this.iconColor,
+    required this.label,
+    required this.labelStyle,
+    required this.labelIsIcon,
+    required this.hint,
+    required this.bottomHint,
+    required this.hintX,
+    required this.hintY,
+    required this.showSpaceVoice,
+    required this.spaceVoiceColor,
+  });
+
+  final Rect rect;
+  final _KeySurfaceDecoration decoration;
+  final IconData? icon;
+  final double iconSize;
+  final Color iconColor;
+  final String label;
+  final TextStyle labelStyle;
+  final bool labelIsIcon;
+  final _StaticHintPaint? hint;
+  final _StaticHintPaint? bottomHint;
+  final double hintX;
+  final double hintY;
+  final bool showSpaceVoice;
+  final Color spaceVoiceColor;
+
+  @override
+  bool operator ==(Object other) =>
+      other is _StaticKeyPaint &&
+      rect == other.rect &&
+      decoration == other.decoration &&
+      icon == other.icon &&
+      iconSize == other.iconSize &&
+      iconColor == other.iconColor &&
+      label == other.label &&
+      labelStyle == other.labelStyle &&
+      labelIsIcon == other.labelIsIcon &&
+      hint == other.hint &&
+      bottomHint == other.bottomHint &&
+      hintX == other.hintX &&
+      hintY == other.hintY &&
+      showSpaceVoice == other.showSpaceVoice &&
+      spaceVoiceColor == other.spaceVoiceColor;
+
+  @override
+  int get hashCode => Object.hash(
+    rect,
+    decoration,
+    icon,
+    iconSize,
+    iconColor,
+    label,
+    labelStyle,
+    labelIsIcon,
+    hint,
+    bottomHint,
+    hintX,
+    hintY,
+    showSpaceVoice,
+    spaceVoiceColor,
+  );
+}
+
+class _StaticKeyboardRowsPainter extends CustomPainter {
+  const _StaticKeyboardRowsPainter(this.keys);
+
+  final List<_StaticKeyPaint> keys;
+
+  static void _paintIcon(
+    Canvas canvas,
+    IconData icon,
+    double size,
+    Color color,
+    Offset center,
+  ) {
+    final tp = TextPainter(
+      text: TextSpan(
+        text: String.fromCharCode(icon.codePoint),
+        style: TextStyle(
+          inherit: false,
+          color: color,
+          fontSize: size,
+          fontFamily: icon.fontFamily,
+          package: icon.fontPackage,
+          height: 1.0,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+    )..layout();
+    tp.paint(canvas, Offset(center.dx - tp.width / 2, center.dy - tp.height / 2));
+    tp.dispose();
+  }
+
+  static void _paintTextCentered(
+    Canvas canvas,
+    String text,
+    TextStyle style,
+    Rect bounds, {
+    required bool isIcon,
+  }) {
+    if (text.isEmpty) return;
+    final metrics = isIcon ? null : ThemeFontInkCache.instance.lookup(style);
+    final activeMeasured =
+        metrics != null && metrics.measured && !metrics.isWellBehaved;
+    final desiredSize = style.fontSize ?? 14.0;
+    final expandLineBox =
+        metrics != null &&
+        (metrics.needsSafeLineHeight ||
+            (activeMeasured &&
+                style.height != null &&
+                style.height! < metrics.inkHeightEm + 0.02));
+    final effectiveStyle = expandLineBox
+        ? style.copyWith(
+            height: math.max(2.6, metrics.inkHeightEm + 1.4),
+            leadingDistribution: TextLeadingDistribution.even,
+          )
+        : style;
+    final tp = TextPainter(
+      text: TextSpan(text: text, style: effectiveStyle),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+    )..layout();
+    final boxHeight = activeMeasured
+        ? metrics.lineHeightFor(desiredSize)
+        : tp.height;
+    final availW = math.max(0.0, bounds.width - 8.0);
+    final availH = bounds.height;
+    var scale = 1.0;
+    if (tp.width > availW && tp.width > 0) {
+      scale = math.min(scale, availW / tp.width);
+    }
+    if (boxHeight > availH && boxHeight > 0) {
+      scale = math.min(scale, availH / boxHeight);
+    }
+    final baselineOffsetY = activeMeasured
+        ? metrics.centeredBaseline(boxHeight, desiredSize) -
+              tp.computeDistanceToActualBaseline(TextBaseline.alphabetic)
+        : 0.0;
+    canvas.save();
+    canvas.translate(bounds.center.dx, bounds.center.dy);
+    if (scale < 1.0) canvas.scale(scale, scale);
+    tp.paint(canvas, Offset(-tp.width / 2, -boxHeight / 2 + baselineOffsetY));
+    canvas.restore();
+    tp.dispose();
+  }
+
+  static void _paintHint(
+    Canvas canvas,
+    _StaticHintPaint hint,
+    Rect keyRect,
+    double hintX,
+    double hintY,
+  ) {
+    final tp = TextPainter(
+      text: TextSpan(text: hint.text, style: hint.style),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+    )..layout();
+    final x = switch (hint.align) {
+      'right' => keyRect.right - hintX - tp.width,
+      'center' => keyRect.center.dx - tp.width / 2,
+      _ => keyRect.left + hintX,
+    };
+    final y = hint.top ? keyRect.top + hintY : keyRect.bottom - hintY - tp.height;
+    tp.paint(canvas, Offset(x, y));
+    tp.dispose();
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    for (final k in keys) {
+      final boxPainter = k.decoration.createBoxPainter();
+      boxPainter.paint(
+        canvas,
+        k.rect.topLeft,
+        ImageConfiguration(size: k.rect.size),
+      );
+      boxPainter.dispose();
+      if (k.icon case final icon?) {
+        _paintIcon(canvas, icon, k.iconSize, k.iconColor, k.rect.center);
+      } else {
+        _paintTextCentered(
+          canvas,
+          k.label,
+          k.labelStyle,
+          k.rect,
+          isIcon: k.labelIsIcon,
+        );
+      }
+      if (k.showSpaceVoice) {
+        _paintIcon(
+          canvas,
+          AppIcons.microphone,
+          14,
+          k.spaceVoiceColor,
+          Offset(k.rect.right - 15, k.rect.center.dy),
+        );
+      }
+      if (k.hint case final hint?) {
+        _paintHint(canvas, hint, k.rect, k.hintX, k.hintY);
+      }
+      if (k.bottomHint case final bottomHint?) {
+        _paintHint(canvas, bottomHint, k.rect, k.hintX, k.hintY);
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _StaticKeyboardRowsPainter oldDelegate) {
+    if (identical(keys, oldDelegate.keys)) return false;
+    if (keys.length != oldDelegate.keys.length) return true;
+    for (var i = 0; i < keys.length; i++) {
+      if (keys[i] != oldDelegate.keys[i]) return true;
+    }
+    return false;
   }
 }
 

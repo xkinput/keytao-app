@@ -17,11 +17,28 @@ class TryOut extends StatefulWidget {
   State<TryOut> createState() => _TryOutState();
 }
 
+final _tryOutDrafts = Expando<TextEditingValue>();
+
 class _TryOutState extends State<TryOut> {
-  final _text = TextEditingController();
+  late final TextEditingController _text = TextEditingController.fromValue(
+    _tryOutDrafts[widget.controller] ?? TextEditingValue.empty,
+  )..addListener(_saveDraft);
+
+  void _saveDraft() {
+    _tryOutDrafts[widget.controller] = _text.value;
+  }
+
+  @override
+  void didUpdateWidget(covariant TryOut oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      _text.value = _tryOutDrafts[widget.controller] ?? TextEditingValue.empty;
+    }
+  }
 
   @override
   void dispose() {
+    _text.removeListener(_saveDraft);
     _text.dispose();
     super.dispose();
   }

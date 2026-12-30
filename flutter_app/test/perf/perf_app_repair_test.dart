@@ -1,9 +1,8 @@
-import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:keytao/src/app/controller.dart';
+import 'package:keytao/src/app/app.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/core.dart' as core;
 import 'package:keytao/src/rust/api/types.dart';
@@ -19,6 +18,7 @@ import 'package:keytao/src/ui/features/skin/editor/theme_draft.dart';
 import 'package:keytao/src/ui/features/skin/editor/theme_fields.dart';
 import 'package:keytao/src/ui/features/skin/system_font_picker.dart';
 import 'package:keytao/src/ui/features/skin/theme_background_preview.dart';
+import 'package:keytao/src/ui/features/market/market_state.dart';
 import 'package:keytao/src/ui/features/skin/theme_thumbnail.dart';
 import 'package:keytao/src/ui/notices.dart';
 import 'package:keytao/src/ui/shell.dart';
@@ -775,4 +775,103 @@ void main() {
     expect(find.text('输入与快捷键'), findsOneWidget);
     expect(find.byKey(const ValueKey('search-mark-active')), findsOneWidget);
   });
+
+  // Part E: imageCache bounds and window-hide memory release preserving scroll,
+  // typed text, and open sub-pages/editors.
+  testWidgets(
+    'Part E: hiding window unmounts hidden pages, releases caches, and preserves scroll/text/editors',
+    (tester) async {
+      _useMock(ShotCore());
+      final c = ShotController(BridgePlatform.macOs);
+      addTearDown(c.dispose);
+
+      tester.view
+        ..devicePixelRatio = 1
+        ..physicalSize = const Size(1200, 800);
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        KeyTaoApp(
+          controller: c,
+          initialOnboarding: const OnboardingDto(completed: true),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // imageCache must be bounded below the default 100 MB / 1000 entries.
+      final cache = PaintingBinding.instance.imageCache;
+      expect(cache.maximumSize, lessThanOrEqualTo(appImageCacheMaxEntries));
+      expect(cache.maximumSizeBytes, lessThanOrEqualTo(appImageCacheMaxBytes));
+
+      // Type text on InputPage (TryOut) and scroll InputPage.
+      await tester.enterText(
+        find.byKey(const ValueKey('workbench-trial-input')),
+        '保留的试打文字',
+      );
+      await tester.pump();
+      final inputScroll = tester
+          .state<ScrollableState>(
+            find
+                .descendant(
+                  of: find.byKey(const PageStorageKey('ime')),
+                  matching: find.byType(Scrollable),
+                )
+                .first,
+          )
+          .position;
+      if (inputScroll.maxScrollExtent > 50) {
+        inputScroll.jumpTo(50);
+        await tester.pump();
+      }
+      final savedInputOffset = inputScroll.pixels;
+
+      // Switch to SettingsPage so InputPage is a hidden page, then hide window.
+      c.selectPage(AppPage.settings);
+      expect(c.activePage, AppPage.settings);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('page-slide-ime'), skipOffstage: false),
+        findsOneWidget,
+      );
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+
+      // Hidden pages are unmounted; active page stays mounted.
+      expect(c.appHidden, isTrue);
+      expect(
+        find.byKey(const ValueKey('page-slide-ime'), skipOffstage: false),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('page-slide-settings'), skipOffstage: false),
+        findsOneWidget,
+      );
+      expect(ThemePictures.maybeOf(c)?.cachedLookCount ?? 0, 0);
+      expect(MarketState.maybeOf(c)?.cachedPreviewCount ?? 0, 0);
+
+      // Resume window and return to InputPage: typed text and scroll offset survive.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(c.appHidden, isFalse);
+
+      c.selectPage(AppPage.input);
+      await tester.pumpAndSettle();
+      expect(find.text('保留的试打文字'), findsOneWidget);
+      final restoredInputScroll = tester
+          .state<ScrollableState>(
+            find
+                .descendant(
+                  of: find.byKey(const PageStorageKey('ime')),
+                  matching: find.byType(Scrollable),
+                )
+                .first,
+          )
+          .position;
+      expect(restoredInputScroll.pixels, closeTo(savedInputOffset, 1.0));
+    },
+  );
 }

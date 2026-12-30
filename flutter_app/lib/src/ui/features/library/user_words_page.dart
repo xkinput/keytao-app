@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
 
@@ -76,7 +77,10 @@ class _UserWordsPageState extends _UserWordsLogic {
   // Memoized per-row extent measurement for SliverVariedExtentList so
   // 20,000+ rows jump quickly while never overflowing at any width/textScale.
   Object? _extentLayoutKey;
-  final Map<int, double> _measuredExtents = {};
+  _WordRowMetrics? _cachedMetrics;
+  Float64List _cachedExtents = Float64List(0);
+  Object? _cachedSliverCardKey;
+  Widget? _cachedSliverCard;
 
   _View _view() {
     final c = widget.controller;
@@ -410,30 +414,32 @@ class _UserWordsPageState extends _UserWordsLogic {
           locale,
           _filterCacheKey,
         );
-        if (_extentLayoutKey != layoutKey) {
+        if (_extentLayoutKey != layoutKey || _cachedMetrics == null) {
           _extentLayoutKey = layoutKey;
-          _measuredExtents.clear();
+          _cachedExtents = Float64List(rows.length);
+          _cachedMetrics = _WordRowMetrics(
+            innerWidth: innerWidth,
+            columns: columns,
+            ticks: ticks,
+            density: density,
+            scaler: scaler,
+            boldText: boldText,
+            direction: direction,
+            defaults: defaults,
+            locale: locale,
+            codeTextStyle: codeStyle(context),
+          );
         }
-        final metrics = _WordRowMetrics(
-          innerWidth: innerWidth,
-          columns: columns,
-          ticks: ticks,
-          density: density,
-          scaler: scaler,
-          boldText: boldText,
-          direction: direction,
-          defaults: defaults,
-          locale: locale,
-          codeTextStyle: codeStyle(context),
-        );
+        final metrics = _cachedMetrics!;
+        final extents = _cachedExtents;
 
         double extentFor(int index) {
-          final cached = _measuredExtents[index];
-          if (cached != null) return cached;
+          final cached = extents[index];
+          if (cached > 0) return cached;
           final row = rows[index];
           final entry = row.entry;
           if (_isPendingDelete(row)) {
-            return _measuredExtents[index] = metrics.measureDeleted(entry.word);
+            return extents[index] = metrics.measureDeleted(entry.word);
           }
           final badgeLabels = _badgeLabels(row, view);
           final isButtonAction = entry.remove || row.status == 'stock';
@@ -442,8 +448,8 @@ class _UserWordsPageState extends _UserWordsLogic {
             badgeLabels,
             isButtonAction: isButtonAction,
           );
-          if (fast != null) return fast;
-          return _measuredExtents[index] = metrics.measureRow(
+          if (fast != null) return extents[index] = fast;
+          return extents[index] = metrics.measureRow(
             entry.word,
             badgeLabels,
             isButtonAction: isButtonAction,
@@ -465,7 +471,24 @@ class _UserWordsPageState extends _UserWordsLogic {
           );
         }
 
-        return SliverCard(
+        final sliverCardKey = (
+          layoutKey,
+          view.editingBlocked,
+          view.browsingBlocked,
+          view.blocked,
+          view.cloudBlocked,
+          view.keytao,
+          view.member,
+          view.canContribute,
+          _selectedRevision,
+          _pendingDelete,
+          _undoable,
+        );
+        if (_cachedSliverCardKey == sliverCardKey && _cachedSliverCard != null) {
+          return _cachedSliverCard!;
+        }
+        _cachedSliverCardKey = sliverCardKey;
+        return _cachedSliverCard = SliverCard(
           sliver: SliverMainAxisGroup(
             slivers: [
               if (columns)

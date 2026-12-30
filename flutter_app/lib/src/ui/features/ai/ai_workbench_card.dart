@@ -62,6 +62,20 @@ class AiWorkbenchCard extends StatefulWidget {
   State<AiWorkbenchCard> createState() => _AiWorkbenchCardState();
 }
 
+class _AiWorkbenchMemory {
+  TextEditingValue input = TextEditingValue.empty;
+  bool translate = false;
+  bool liveMode = false;
+  String style = 'natural';
+  String targetLang = 'en';
+  String committedText = '';
+  _WorkbenchRun? run;
+  int lastHandledNonce = 0;
+  int? lastAccountId;
+}
+
+final _aiWorkbenchMemory = Expando<_AiWorkbenchMemory>();
+
 class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
   static const _modes = {false: '润色', true: '翻译'};
   static const _styles = {
@@ -127,15 +141,66 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
     targetLang: _targetLang,
   );
 
+  void _saveMemory() {
+    final memory = _aiWorkbenchMemory[widget.controller] ??=
+        _AiWorkbenchMemory();
+    memory
+      ..input = _inputController.value
+      ..translate = _translate
+      ..liveMode = _liveMode
+      ..style = _style
+      ..targetLang = _targetLang
+      ..committedText = _committedText
+      ..run = _run?.running == true ? null : _run
+      ..lastHandledNonce = _lastHandledNonce
+      ..lastAccountId = _lastAccountId;
+  }
+
+  void _restoreMemory() {
+    final memory = _aiWorkbenchMemory[widget.controller];
+    final accountId = widget.controller.accountUser?.id;
+    if (memory == null) {
+      _lastAccountId = accountId;
+      return;
+    }
+    if (memory.lastAccountId != accountId) {
+      _lastAccountId = accountId;
+      if (accountId == null) {
+        _committedText = '';
+        _inputController.clear();
+      } else {
+        _inputController.value = memory.input;
+        _committedText = memory.committedText;
+      }
+      _translate = memory.translate;
+      _liveMode = memory.liveMode;
+      _style = memory.style;
+      _targetLang = memory.targetLang;
+      _run = null;
+      _lastHandledNonce = memory.lastHandledNonce;
+      return;
+    }
+    _inputController.value = memory.input;
+    _translate = memory.translate;
+    _liveMode = memory.liveMode;
+    _style = memory.style;
+    _targetLang = memory.targetLang;
+    _committedText = memory.committedText;
+    _run = memory.run;
+    _lastHandledNonce = memory.lastHandledNonce;
+    _lastAccountId = memory.lastAccountId;
+  }
+
   @override
   void initState() {
     super.initState();
-    _lastAccountId = widget.controller.accountUser?.id;
+    _restoreMemory();
     _wasOnAiPage = widget.controller.activePage == AppPage.ai;
     _inputController.addListener(_onTextControllerChanged);
     widget.controller.addListener(_onControllerChanged);
     widget.controller.activePageChanges.addListener(_onControllerChanged);
     _syncLaunchRequest();
+    if (_hasOutput) _reportOutputState();
   }
 
   @override
@@ -146,7 +211,7 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
       oldWidget.controller.activePageChanges.removeListener(
         _onControllerChanged,
       );
-      _lastAccountId = widget.controller.accountUser?.id;
+      _restoreMemory();
       _wasOnAiPage = widget.controller.activePage == AppPage.ai;
       widget.controller.addListener(_onControllerChanged);
       widget.controller.activePageChanges.addListener(_onControllerChanged);
@@ -156,6 +221,7 @@ class _AiWorkbenchCardState extends State<AiWorkbenchCard> {
 
   @override
   void dispose() {
+    _saveMemory();
     _inputController.removeListener(_onTextControllerChanged);
     widget.controller.removeListener(_onControllerChanged);
     widget.controller.activePageChanges.removeListener(_onControllerChanged);

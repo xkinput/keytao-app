@@ -1279,6 +1279,14 @@ class AppController extends ChangeNotifier {
   ValueListenable<AppPage> get activePageChanges => _activePage;
   AppPage get activePage => _activePage.value;
   set activePage(AppPage value) => _activePage.value = value;
+  final _appHidden = ValueNotifier<bool>(false);
+  ValueListenable<bool> get appHiddenChanges => _appHidden;
+  bool get appHidden => _appHidden.value;
+  void setAppHidden(bool hidden) {
+    if (_disposed || _appHidden.value == hidden) return;
+    _appHidden.value = hidden;
+  }
+  void clearFileExistsCache() => _fileExistsCache.clear();
   late final _reduceMotion = ValueNotifier(info.reduceMotion);
   ValueListenable<bool> get reduceMotionChanges => _reduceMotion;
   bool get reduceMotion => _reduceMotion.value;
@@ -5271,6 +5279,34 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  static bool _debugLogFileEquals(DebugLogFileDto? a, DebugLogFileDto? b) {
+    if (identical(a, b)) return true;
+    if (a == null || b == null) return false;
+    return a.truncated == b.truncated && listEquals(a.lines, b.lines);
+  }
+
+  static bool _debugLogsEquals(DebugLogsDto? a, DebugLogsDto? b) {
+    if (identical(a, b)) return true;
+    if (a == null || b == null) return false;
+    return _debugLogFileEquals(a.ime, b.ime) &&
+        _debugLogFileEquals(a.app, b.app) &&
+        _debugLogFileEquals(a.macosIme, b.macosIme);
+  }
+
+  static bool _runtimeLogSettingsEquals(
+    RuntimeLogSettingsDto? a,
+    RuntimeLogSettingsDto? b,
+  ) {
+    if (identical(a, b)) return true;
+    if (a == null || b == null) return false;
+    return a.enabled == b.enabled &&
+        a.level == b.level &&
+        a.logDir == b.logDir &&
+        a.fileCount == b.fileCount &&
+        a.totalBytes == b.totalBytes &&
+        listEquals(a.files, b.files);
+  }
+
   Future<bool> refreshSchemeUpdates({
     bool retryMissingAddonVersions = true,
     bool forceAddonVersions = false,
@@ -5278,7 +5314,10 @@ class AppController extends ChangeNotifier {
     if (_disposed || schemeUpdatesLoading) return false;
     final request = ++_schemeUpdatesRequest;
     schemeUpdatesLoading = true;
-    _changed();
+    final prevPackages = installedPackages;
+    final prevDismissed = Map<String, String>.of(dismissedSchemeUpdates);
+    final prevUpdates = schemeUpdates;
+    final prevLatest = Map<String, String>.of(_latestSchemeVersions);
     final forced = forceAddonVersions ? _checkAddonUpdates(force: true) : null;
     if (retryMissingAddonVersions && !forceAddonVersions) {
       unawaited(_checkAddonUpdates(retryMissing: true));
@@ -5302,7 +5341,12 @@ class AppController extends ChangeNotifier {
       await forced;
       if (request == _schemeUpdatesRequest) {
         schemeUpdatesLoading = false;
-        _changed();
+        final changed =
+            !listEquals(prevPackages, installedPackages) ||
+            !mapEquals(prevDismissed, dismissedSchemeUpdates) ||
+            !listEquals(prevUpdates, schemeUpdates) ||
+            !mapEquals(prevLatest, _latestSchemeVersions);
+        if (changed) _changed();
       }
     }
   }
@@ -11161,10 +11205,15 @@ class AppController extends ChangeNotifier {
   });
 
   Future<void> _readLogs() async {
+    final prevSettings = logSettings;
+    final prevRuntime = runtimeLog;
+    final prevSystem = systemLogs;
+    final prevError = debugError;
+    final prevNotice = debugNotice;
     logsLoading = true;
     debugError = null;
     debugNotice = null;
-    _changed();
+    _progressChanged();
     Future<String?> read(String prefix, Future<void> Function() action) async {
       try {
         await action();
@@ -11192,7 +11241,17 @@ class AppController extends ChangeNotifier {
       debugError = messages.isEmpty ? null : messages.join('；');
     } finally {
       logsLoading = false;
-      _changed();
+      final changed =
+          !_runtimeLogSettingsEquals(prevSettings, logSettings) ||
+          !_debugLogFileEquals(prevRuntime, runtimeLog) ||
+          !_debugLogsEquals(prevSystem, systemLogs) ||
+          prevError != debugError ||
+          prevNotice != debugNotice;
+      if (changed) {
+        _changed();
+      } else {
+        _progressChanged();
+      }
     }
   }
 
@@ -11271,6 +11330,7 @@ class AppController extends ChangeNotifier {
     billingService.dispose();
     _disposed = true;
     _activePage.dispose();
+    _appHidden.dispose();
     _progressChanges.dispose();
     _cancelAiRefresh();
     _claimAiTrialCancel?.call();

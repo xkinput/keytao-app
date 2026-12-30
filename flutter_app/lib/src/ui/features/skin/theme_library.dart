@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -39,6 +40,16 @@ class ThemeLibrarySection extends StatefulWidget {
   State<ThemeLibrarySection> createState() => _ThemeLibrarySectionState();
 }
 
+class _ThemeLibraryMemory {
+  List<ThemeSummaryDto> themes = const [];
+  List<ThemeSummaryDto> hiddenThemes = const [];
+  String? lastCurrentId;
+  final Map<String, String> forkedFrom = {};
+  bool loaded = false;
+}
+
+final _themeLibraryMemory = Expando<_ThemeLibraryMemory>();
+
 class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
   List<ThemeSummaryDto> _themes = [];
   List<ThemeSummaryDto> _hiddenThemes = [];
@@ -55,6 +66,7 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
   bool _working = false;
   String? _applyingId;
   String? _error;
+  ValueListenable<bool>? _visibility;
 
   /// What an import changed: the title and one line per change.
   (String, List<String>)? _imported;
@@ -64,10 +76,35 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
   bool get _enabled =>
       _ready && !_controller.savingTheme && !_loading && !_working;
   bool get _canSave => _enabled && _controller.canSaveTheme;
+  bool get _isVisible => _visibility?.value ?? true;
   ThemeSummaryDto? get _current =>
       _themes.where((theme) => theme.current).firstOrNull;
 
   late final SearchReveal _reveal = SearchReveal.of(_controller);
+
+  void _restoreFromMemory() {
+    final memory = _themeLibraryMemory[_controller];
+    if (memory == null || !memory.loaded) return;
+    _themes = List<ThemeSummaryDto>.of(memory.themes);
+    _hiddenThemes = List<ThemeSummaryDto>.of(memory.hiddenThemes);
+    _lastCurrentId = memory.lastCurrentId;
+    _forkedFrom
+      ..clear()
+      ..addAll(memory.forkedFrom);
+    _loaded = true;
+  }
+
+  void _saveToMemory() {
+    final memory = _themeLibraryMemory[_controller] ??= _ThemeLibraryMemory();
+    memory
+      ..themes = List<ThemeSummaryDto>.of(_themes)
+      ..hiddenThemes = List<ThemeSummaryDto>.of(_hiddenThemes)
+      ..lastCurrentId = _lastCurrentId
+      ..loaded = _loaded;
+    memory.forkedFrom
+      ..clear()
+      ..addAll(_forkedFrom);
+  }
 
   @override
   void initState() {
@@ -77,13 +114,40 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
     _storageReady = _ready;
     _savingTheme = _controller.savingTheme;
     _canSaveTheme = _controller.canSaveTheme;
+    _restoreFromMemory();
     _controller.addListener(_controllerChanged);
     _reveal.addListener(_revealChanged);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _isVisible) unawaited(_load());
+    });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final next = PageVisibilityScope.maybeOf(context);
+    if (!identical(_visibility, next)) {
+      _visibility?.removeListener(_onVisibilityChanged);
+      _visibility = next;
+      _visibility?.addListener(_onVisibilityChanged);
+    }
+    if (_isVisible && _reloadPending && !_working && !_loading) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _isVisible) unawaited(_load());
+      });
+    }
+  }
+
+  void _onVisibilityChanged() {
+    if (!mounted || !_isVisible) return;
+    if (_reloadPending && !_working && !_loading && !_controller.savingTheme) {
+      unawaited(_load());
+    }
   }
 
   @override
   void dispose() {
+    _visibility?.removeListener(_onVisibilityChanged);
     _reveal.removeListener(_revealChanged);
     _controller.removeListener(_controllerChanged);
     super.dispose();
@@ -112,14 +176,26 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
     _savingTheme = _controller.savingTheme;
     _canSaveTheme = _controller.canSaveTheme;
     if (reloadNeeded) _reloadPending = true;
-    if (_reloadPending && !_working && !_loading && !_controller.savingTheme) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+    if (_reloadPending &&
+        _isVisible &&
+        !_working &&
+        !_loading &&
+        !_controller.savingTheme) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _isVisible) unawaited(_load());
+      });
     }
     if (uiChanged && mounted) setState(() {});
   }
 
   Future<void> _load() async {
-    if (!mounted || !_ready || _loading || _controller.savingTheme) return;
+    if (!mounted ||
+        !_ready ||
+        !_isVisible ||
+        _loading ||
+        _controller.savingTheme) {
+      return;
+    }
     _reloadPending = false;
     setState(() => _loading = true);
     try {
@@ -157,6 +233,7 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
         _lastCurrentId = current?.id;
         _loaded = true;
       });
+      _saveToMemory();
       if (isFreshFork && !_working && _imported == null) {
         _notice('已存为我的主题「${current.name}」');
       }

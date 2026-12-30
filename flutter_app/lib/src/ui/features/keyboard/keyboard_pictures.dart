@@ -64,6 +64,7 @@ class KeyboardPicture extends StatefulWidget {
     required this.mnemonics,
     this.radius = AppRadius.md,
     this.backgroundCacheWidth,
+    this.repaintBoundary = true,
   });
 
   final AppController controller;
@@ -72,6 +73,7 @@ class KeyboardPicture extends StatefulWidget {
   final bool mnemonics;
   final double radius;
   final int? backgroundCacheWidth;
+  final bool repaintBoundary;
 
   @override
   State<KeyboardPicture> createState() => _KeyboardPictureState();
@@ -88,28 +90,32 @@ class _KeyboardPictureState extends State<KeyboardPicture> {
         old.layoutJson != widget.layoutJson ||
         old.mnemonics != widget.mnemonics ||
         old.radius != widget.radius ||
-        old.backgroundCacheWidth != widget.backgroundCacheWidth) {
+        old.backgroundCacheWidth != widget.backgroundCacheWidth ||
+        old.repaintBoundary != widget.repaintBoundary) {
       _drawn = null;
     }
   }
 
   @override
-  Widget build(BuildContext context) => _drawn ??= PhoneFrame(
-    radius: widget.radius,
-    child: RepaintBoundary(
-      child: MobileKeyboardPreview(
-        theme: widget.theme,
-        userRoot: widget.controller.info.userRoot,
-        schemeName: widget.schemeName,
-        layoutJsonOverride: widget.layoutJson,
-        spaceVoiceAvailable: widget.controller.previewSpaceVoiceAvailable,
-        mnemonicHintsOverride: widget.mnemonics,
-        showToolbar: false,
-        fullHeight: true,
-        backgroundCacheWidth: widget.backgroundCacheWidth,
-      ),
-    ),
-  );
+  Widget build(BuildContext context) {
+    if (_drawn case final cached?) return cached;
+    final preview = MobileKeyboardPreview(
+      theme: widget.theme,
+      userRoot: widget.controller.info.userRoot,
+      schemeName: widget.schemeName,
+      layoutJsonOverride: widget.layoutJson,
+      spaceVoiceAvailable: widget.controller.previewSpaceVoiceAvailable,
+      mnemonicHintsOverride: widget.mnemonics,
+      showToolbar: false,
+      fullHeight: true,
+      backgroundCacheWidth: widget.backgroundCacheWidth,
+      staticPaint: !widget.repaintBoundary,
+    );
+    return _drawn = PhoneFrame(
+      radius: widget.radius,
+      child: widget.repaintBoundary ? RepaintBoundary(child: preview) : preview,
+    );
+  }
 }
 
 /// Draws a keyboard at phone width. With [deviceHeight], Android and iOS keep
@@ -199,6 +205,7 @@ class KeyboardThumb extends StatelessWidget {
                 layoutJson: layoutJson,
                 mnemonics: mnemonics,
                 radius: 24,
+                repaintBoundary: false,
                 backgroundCacheWidth: themeBackgroundCacheWidth(
                   box.maxWidth,
                   dpr,

@@ -1,5 +1,6 @@
 import 'dart:async' show unawaited;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/gestures.dart'
     show
         DragStartBehavior,
@@ -360,6 +361,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       collapse: _collapse[c.activePage],
       child: _PageDeck(
         activePage: c.activePage,
+        hiddenListenable: c.appHiddenChanges,
         animate: !AppMotion.reduced(context),
         touchOnly: c.isMobile,
         collapse: _collapse,
@@ -377,6 +379,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 class _PageDeck extends StatefulWidget {
   const _PageDeck({
     required this.activePage,
+    required this.hiddenListenable,
     required this.animate,
     required this.touchOnly,
     required this.collapse,
@@ -385,6 +388,7 @@ class _PageDeck extends StatefulWidget {
   });
 
   final AppPage activePage;
+  final ValueListenable<bool> hiddenListenable;
   final bool animate;
   final bool touchOnly;
   final Map<AppPage, ValueNotifier<double>> collapse;
@@ -424,25 +428,47 @@ class _PageDeckState extends State<_PageDeck>
   _PageDragOwner? _dragOwner;
 
   bool _warmUpScheduled = false;
+  late bool _appHidden = widget.hiddenListenable.value;
 
   @override
   void initState() {
     super.initState();
+    widget.hiddenListenable.addListener(_onHiddenChanged);
     _ensureMounted(widget.activePage);
     _syncVisibility();
-    _scheduleWarmUp();
+    if (!_appHidden) _scheduleWarmUp();
+  }
+
+  void _onHiddenChanged() {
+    final next = widget.hiddenListenable.value;
+    if (next == _appHidden || !mounted) return;
+    setState(() {
+      _appHidden = next;
+      if (_appHidden) {
+        _dragOwner = null;
+        _outgoing = null;
+        _incoming = null;
+        _slide.value = 1;
+        _mountedPages.removeWhere((page, _) => page != widget.activePage);
+        _retainedConstraints.removeWhere((page, _) => page != widget.activePage);
+      } else {
+        _ensureMounted(widget.activePage);
+      }
+      _syncVisibility();
+    });
+    if (!_appHidden) _scheduleWarmUp();
   }
 
   /// Mounts remaining pages offstage one per frame after the first frame so
   /// startup pays only for the active page while keeping hidden pages ready
   /// for instant swipes and offstage layout retention.
   void _scheduleWarmUp() {
-    if (_warmUpScheduled) return;
+    if (_appHidden || _warmUpScheduled) return;
     if (_mountedPages.length >= widget.builders.length) return;
     _warmUpScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _warmUpScheduled = false;
-      if (!mounted) return;
+      if (!mounted || _appHidden) return;
       for (final page in widget.builders.keys) {
         if (!_mountedPages.containsKey(page)) {
           setState(() {
@@ -458,6 +484,7 @@ class _PageDeckState extends State<_PageDeck>
 
   void _ensureMounted(AppPage? page) {
     if (page == null) return;
+    if (_appHidden && page != widget.activePage) return;
     final builder = widget.builders[page];
     if (builder == null) return;
     _mountedPages.putIfAbsent(page, builder);
@@ -465,6 +492,7 @@ class _PageDeckState extends State<_PageDeck>
 
   bool _isVisible(AppPage page) {
     final active = page == widget.activePage;
+    if (_appHidden) return active;
     final entering =
         _incoming ?? (_outgoing == null ? null : widget.activePage);
     final leaving = _incoming == null ? _outgoing : widget.activePage;
@@ -482,6 +510,22 @@ class _PageDeckState extends State<_PageDeck>
   @override
   void didUpdateWidget(covariant _PageDeck oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.hiddenListenable, widget.hiddenListenable)) {
+      oldWidget.hiddenListenable.removeListener(_onHiddenChanged);
+      widget.hiddenListenable.addListener(_onHiddenChanged);
+      _appHidden = widget.hiddenListenable.value;
+    }
+    if (_appHidden) {
+      _dragOwner = null;
+      _outgoing = null;
+      _incoming = null;
+      _slide.value = 1;
+      _mountedPages.removeWhere((page, _) => page != widget.activePage);
+      _retainedConstraints.removeWhere((page, _) => page != widget.activePage);
+      _ensureMounted(widget.activePage);
+      _syncVisibility();
+      return;
+    }
     // Drop cached pages if the set of available pages changed (e.g. bridgeReady
     // transitioned from false -> true, replacing placeholder ShellPage).
     if (oldWidget.builders.length != widget.builders.length) {
@@ -526,6 +570,7 @@ class _PageDeckState extends State<_PageDeck>
 
   @override
   void dispose() {
+    widget.hiddenListenable.removeListener(_onHiddenChanged);
     _slide.dispose();
     for (final notifier in _visibility.values) {
       notifier.dispose();

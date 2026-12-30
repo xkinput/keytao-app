@@ -26,7 +26,9 @@ class ThemePictures extends ChangeNotifier {
   static ThemePictures of(AppController controller) =>
       _all[controller] ??= ThemePictures._(controller);
 
-  static const _maxLooks = 40;
+  static ThemePictures? maybeOf(AppController controller) => _all[controller];
+
+  static const _maxLooks = 16;
 
   final AppController _controller;
   final _looks = <String, ThemeLooks>{};
@@ -34,6 +36,26 @@ class ThemePictures extends ChangeNotifier {
   final _fresh = <String>{};
   final _queue = <String>[];
   bool _loading = false;
+
+  int get cachedLookCount => _looks.length;
+
+  /// Releases resolved theme previews that no mounted thumbnail is currently
+  /// listening to, keeping active thumbnails intact.
+  void evictUnused() {
+    _queue.removeWhere((id) {
+      final notifier = _notifiers[id];
+      return notifier == null || !notifier.hasListeners;
+    });
+    final stale = <String>[
+      for (final id in {..._looks.keys, ..._notifiers.keys})
+        if (_notifiers[id]?.hasListeners != true) id,
+    ];
+    for (final id in stale) {
+      _looks.remove(id);
+      _fresh.remove(id);
+      _notifiers.remove(id)?.dispose();
+    }
+  }
 
   ThemeLooks? _touchLook(String id) {
     final existing = _looks.remove(id);
@@ -97,9 +119,19 @@ class ThemePictures extends ChangeNotifier {
         _looks.remove(id);
         _looks[id] = resolved;
         while (_looks.length > _maxLooks) {
-          final oldest = _looks.keys.first;
-          _looks.remove(oldest);
-          _fresh.remove(oldest);
+          String? victim;
+          for (final candidate in _looks.keys) {
+            if (_notifiers[candidate]?.hasListeners != true) {
+              victim = candidate;
+              break;
+            }
+          }
+          victim ??= _looks.keys.first;
+          _looks.remove(victim);
+          _fresh.remove(victim);
+          if (_notifiers[victim]?.hasListeners != true) {
+            _notifiers.remove(victim)?.dispose();
+          }
         }
         _notifiers[id]?.value = resolved;
       } catch (failure) {
@@ -346,7 +378,43 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
   }
 
   @override
+  void initState() {
+    super.initState();
+    widget.controller.appHiddenChanges.addListener(_onHiddenChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant _ThemeThumbnailBody oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.appHiddenChanges.removeListener(_onHiddenChanged);
+      widget.controller.appHiddenChanges.addListener(_onHiddenChanged);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.appHiddenChanges.removeListener(_onHiddenChanged);
+    super.dispose();
+  }
+
+  void _onHiddenChanged() {
+    if (!mounted) return;
+    if (widget.controller.appHidden) {
+      _cachedContent = null;
+      _cachedLooks = null;
+    }
+    setState(() {});
+  }
+
+  @override
   Widget build(BuildContext context) {
+    if (widget.controller.appHidden) {
+      return AspectRatio(
+        aspectRatio: ThemeThumbnail.ratio,
+        child: _summaryOnly(),
+      );
+    }
     final dpr = MediaQuery.devicePixelRatioOf(context);
     return AspectRatio(
       aspectRatio: ThemeThumbnail.ratio,
@@ -357,6 +425,50 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
           ),
         ),
       ),
+    );
+  }
+
+  Widget _summaryOnly() => ExcludeSemantics(
+    child: IgnorePointer(
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          _summarySide(widget.lightColors, dark: false),
+          ClipPath(
+            clipper: const _NightClipper(),
+            child: _summarySide(widget.darkColors, dark: true),
+          ),
+          const CustomPaint(painter: _SlashPainter()),
+        ],
+      ),
+    ),
+  );
+
+  Widget _summarySide(ThemePreviewColorsDto colors, {required bool dark}) {
+    final palette = AppPalette.resolve(
+      dark ? Brightness.dark : Brightness.light,
+      glass: false,
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Expanded(
+          flex: ThemeThumbnail._candidates,
+          child: ColoredBox(
+            color: palette.stageFill,
+            child: Center(
+              child: CustomPaint(
+                size: const Size(156, 36),
+                painter: _CandidateSummaryPainter(colors),
+              ),
+            ),
+          ),
+        ),
+        Expanded(
+          flex: ThemeThumbnail._keyboard,
+          child: CustomPaint(painter: _KeyboardSummaryPainter(colors)),
+        ),
+      ],
     );
   }
 
@@ -446,6 +558,7 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
                         selectedIndex: 1,
                         candidates: _previewCandidates,
                         backgroundCacheWidth: backgroundCacheWidth,
+                        repaintBoundary: false,
                       ),
               ),
             ),
@@ -514,6 +627,7 @@ class _FontLoadedKeyboard extends StatelessWidget {
     fullHeight: true,
     fontFamily: family,
     backgroundCacheWidth: backgroundCacheWidth,
+    staticPaint: true,
   );
 
   @override
