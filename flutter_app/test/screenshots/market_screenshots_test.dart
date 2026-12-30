@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/market.dart';
+import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/features/market/market_detail.dart';
 import 'package:keytao/src/ui/features/market/market_mine_page.dart';
@@ -76,11 +77,21 @@ class _Market {
     RustLib.initMock(api: core);
     app = MarketController(s.platform, core, userRoot: _root);
     app.candidatePageSize = 5;
+    core.account = const AccountUserDto(
+      id: 7,
+      nickname: '键友',
+      email: 'user@example.invalid',
+    );
+    app.accountUser = core.account;
     core.seedInstalledTheme('t-01');
     final activeTheme = core.seedInstalledTheme('t-02', active: true);
     app.activeThemeId = activeTheme.id;
+    core.marks['t-01'] = true;
+    core.marks['t-02'] = false;
     core.seedInstalledKeyboard('k-01', app.keyboards);
     core.seedInstalledKeyboard('k-02', app.keyboards, active: true);
+    core.marks['k-01'] = true;
+    core.marks['k-02'] = false;
     app.keyboards = List.of(core.localKeyboards);
     setUp?.call(core, app);
     openSkin(app, SkinTab.theme);
@@ -98,6 +109,16 @@ Future<void> _browse(_Market m) async {
   final s = m.s;
   await m.open();
   await s.shootFull('market');
+
+  if (parity == null) {
+    // Open sort menu to verify tick and menu placement
+    await s.tap(find.byKey(const ValueKey('market-sort-button')));
+    await s.settle();
+    await s.shoot('market-sort-menu');
+    // Close sort menu by re-selecting 下载最多
+    await s.tap(find.text('下载最多').last);
+    await s.settle();
+  }
 
   // Switch to keyboards tab
   await s.tap(
@@ -132,6 +153,26 @@ Future<void> _detail(_Market m) async {
   await s.tap(find.byKey(const ValueKey(true)));
   await s.settle();
   await s.shoot('market-detail-theme-dark');
+
+  if (parity == null) {
+    // Detail for installed & liked theme t-01 (shows stats + 使用 + pink heart)
+    Navigator.of(
+      m.tester.element(find.byType(MarketPage, skipOffstage: false)),
+    ).pop();
+    await s.settle();
+    final t1 = m.core.themeSeeds[0].item;
+    unawaited(
+      openMarketDetail(
+        m.tester.element(find.byType(MarketPage)),
+        m.app,
+        t1,
+        initialDark: false,
+      ),
+    );
+    await s.settle();
+    await s.settle();
+    await s.shoot('market-detail-liked');
+  }
 
   // Close detail and open keyboard detail for k-03
   Navigator.of(

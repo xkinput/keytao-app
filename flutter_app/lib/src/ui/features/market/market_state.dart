@@ -15,9 +15,11 @@ import '../../../rust/api/market.dart'
         MarketErrorDto,
         MarketInstallResultDto,
         MarketItemDto,
+        MarketItemStatsDto,
         MarketKindDto,
         MarketLoadedItemDto,
-        MarketReportReasonDto;
+        MarketReportReasonDto,
+        MarketSortDto;
 import '../../../rust/api/types.dart';
 import '../skin/theme_thumbnail.dart' show ThemeLooks;
 import 'market_share_support.dart'
@@ -56,6 +58,7 @@ class MarketState extends ChangeNotifier {
     _lastThemeRevision = controller.themeLibraryRevision;
     _lastKeyboards = controller.keyboards;
     _cachedActiveThemeId = controller.activeThemeId;
+    _lastAccountId = controller.accountUser?.id;
     controller.addListener(_onControllerChanged);
     _catalogRevision = marketCatalogRevision(controller);
     _catalogRevision.addListener(_onCatalogChanged);
@@ -87,6 +90,7 @@ class MarketState extends ChangeNotifier {
   bool _catalogDirty = false;
 
   MarketKindDto _kind = MarketKindDto.theme;
+  MarketSortDto _sort = MarketSortDto.downloads;
   String _query = '';
   String _submittedQuery = '';
   List<MarketItemDto> _items = [];
@@ -112,6 +116,21 @@ class MarketState extends ChangeNotifier {
   String? _cachedActiveThemeId;
   int _lastThemeRevision = -1;
   List<KeyboardSummaryDto> _lastKeyboards = const [];
+  int? _lastAccountId;
+
+  bool _listStatsSupported = true;
+  bool _marksUnsupported = false;
+  final Map<String, MarketItemStatsDto> _statsOverrides = {};
+  final Map<String, bool> _marks = {};
+  final Set<String> _ownItemIds = {};
+  String? _ownAuthorId;
+  int _authSeq = 0;
+  int _syncedAccountSeq = -1;
+  Future<void>? _accountSyncFuture;
+  final Map<String, bool> _optimisticLike = {};
+  final Map<String, bool> _desiredLike = {};
+  final Set<String> _likeActive = {};
+  final Map<String, Future<void>> _pendingDownloadReports = {};
 
   // Bounded LRU preview cache keyed by '$itemId:$contentHash'.
   final LinkedHashMap<String, MarketPreviewEntry> _previewCache =
@@ -131,6 +150,7 @@ class MarketState extends ChangeNotifier {
   bool _hasWatchers(String key) => (_previewWatchers[key] ?? 0) > 0;
 
   MarketKindDto get kind => _kind;
+  MarketSortDto get sort => _sort;
   String get query => _query;
   String get submittedQuery => _submittedQuery;
   bool get loading => _loading;
@@ -141,6 +161,39 @@ class MarketState extends ChangeNotifier {
   String? get error => _error;
   String? get loadMoreError => _loadMoreError;
   String? get applyingId => _applyingId;
+  bool get statsSupported => _listStatsSupported && !_marksUnsupported;
+
+  bool isOwnItem(MarketItemDto item) {
+    if (controller.accountUser == null) return false;
+    return _ownItemIds.contains(item.id) ||
+        (_ownAuthorId != null && item.author.id == _ownAuthorId);
+  }
+
+  bool hasMark(String itemId) => _marks.containsKey(itemId);
+
+  bool canLike(MarketItemDto item) {
+    if (!statsSupported) return false;
+    if (needsAppUpdate(item)) return false;
+    if (isOwnItem(item)) return false;
+    if (isDownloading(item.id) || downloadError(item.id) != null) return false;
+    return isInstalled(item) || _marks.containsKey(item.id);
+  }
+
+  bool isLiked(MarketItemDto item) =>
+      _optimisticLike[item.id] ?? _marks[item.id] ?? false;
+
+  int downloadCountOf(MarketItemDto item) =>
+      _statsOverrides[item.id]?.downloadCount ?? item.downloadCount;
+
+  int likeCountOf(MarketItemDto item) {
+    final base = _statsOverrides[item.id]?.likeCount ?? item.likeCount;
+    final optimistic = _optimisticLike[item.id];
+    if (optimistic == null) return base;
+    final confirmed = _marks[item.id] ?? false;
+    if (optimistic == confirmed) return base;
+    final next = base + (optimistic ? 1 : -1);
+    return next < 0 ? 0 : next;
+  }
 
   int get cachedPreviewCount => _previewCache.length;
   int get inFlightPreviewCount => _inFlightPreviews.length;
@@ -208,7 +261,27 @@ class MarketState extends ChangeNotifier {
       unawaited(syncLocalState());
       dirty = true;
     }
+    final nextAccountId = controller.accountUser?.id;
+    if (nextAccountId != _lastAccountId) {
+      _lastAccountId = nextAccountId;
+      _handleAccountChanged(nextAccountId);
+      dirty = true;
+    }
     if (dirty) _notify();
+  }
+
+  void _handleAccountChanged(int? accountId) {
+    _authSeq++;
+    _syncedAccountSeq = -1;
+    _accountSyncFuture = null;
+    _marks.clear();
+    _ownItemIds.clear();
+    _ownAuthorId = null;
+    _optimisticLike.clear();
+    _desiredLike.clear();
+    if (accountId != null) {
+      unawaited(syncAccountMarketState());
+    }
   }
 
   void _onCatalogChanged() {
@@ -239,6 +312,9 @@ class MarketState extends ChangeNotifier {
   /// withdrawing).
   Future<void> ensureLoaded() async {
     unawaited(syncLocalState());
+    if (controller.accountUser != null) {
+      unawaited(syncAccountMarketState());
+    }
     if (_initialized) {
       await refreshIfCatalogChanged();
       return;
@@ -252,7 +328,80 @@ class MarketState extends ChangeNotifier {
   Future<void> refreshIfCatalogChanged() async {
     if (_disposed || !_catalogDirty) return;
     _catalogDirty = false;
+    if (controller.accountUser != null) {
+      unawaited(syncAccountMarketState(force: true));
+    }
     await _fetchFirstPage(showSkeleton: _items.isEmpty);
+  }
+
+  /// Loads the signed-in user's download/like marks and own items silently.
+  Future<void> syncAccountMarketState({bool force = false}) {
+    if (_disposed || controller.accountUser == null) {
+      return Future<void>.value();
+    }
+    if (!force && _syncedAccountSeq == _authSeq) {
+      return Future<void>.value();
+    }
+    if (!force && _accountSyncFuture != null) {
+      return _accountSyncFuture!;
+    }
+    final seq = _authSeq;
+    late final Future<void> run;
+    run = () async {
+      await Future.wait([
+        _loadMarks(seq),
+        _loadOwnItems(seq),
+      ]);
+      if (_disposed || seq != _authSeq) return;
+      _syncedAccountSeq = seq;
+      _notify();
+    }().whenComplete(() {
+      if (identical(_accountSyncFuture, run)) {
+        _accountSyncFuture = null;
+      }
+    });
+    _accountSyncFuture = run;
+    return run;
+  }
+
+  Future<void> _loadMarks(int seq) async {
+    try {
+      final list = await market.marketMarks();
+      if (_disposed || seq != _authSeq) return;
+      _marksUnsupported = false;
+      _marks
+        ..clear()
+        ..addEntries(list.map((m) => MapEntry(m.id, m.liked)));
+    } catch (failure) {
+      if (_disposed || seq != _authSeq) return;
+      if (failure is MarketErrorDto) {
+        if (failure.code == MarketErrorCodeDto.notFound) {
+          _marksUnsupported = true;
+          _marks.clear();
+          _optimisticLike.clear();
+          _desiredLike.clear();
+        } else if (failure.code == MarketErrorCodeDto.unauthorized) {
+          unawaited(controller.reloadAccountSession(checkSchemeProfile: false));
+        }
+      }
+    }
+  }
+
+  Future<void> _loadOwnItems(int seq) async {
+    try {
+      final result = await market.marketMine();
+      if (_disposed || seq != _authSeq) return;
+      _ownItemIds
+        ..clear()
+        ..addAll(result.items.map((item) => item.id));
+      _ownAuthorId = result.items.firstOrNull?.author.id;
+    } catch (failure) {
+      if (_disposed || seq != _authSeq) return;
+      if (failure is MarketErrorDto &&
+          failure.code == MarketErrorCodeDto.unauthorized) {
+        unawaited(controller.reloadAccountSession(checkSchemeProfile: false));
+      }
+    }
   }
 
   /// Re-reads locally installed market items, blocked authors, and the active
@@ -283,6 +432,19 @@ class MarketState extends ChangeNotifier {
     if (_kind == next) return;
     _searchTimer?.cancel();
     _kind = next;
+    _items = [];
+    _nextCursor = null;
+    _error = null;
+    _loadMoreError = null;
+    _loadingMore = false;
+    unawaited(_fetchFirstPage(showSkeleton: true));
+  }
+
+  void setSort(MarketSortDto next) {
+    if (_sort == next) return;
+    _searchTimer?.cancel();
+    _sort = next;
+    _submittedQuery = _query.trim();
     _items = [];
     _nextCursor = null;
     _error = null;
@@ -324,8 +486,10 @@ class MarketState extends ChangeNotifier {
   Future<void> refresh() async {
     _searchTimer?.cancel();
     _submittedQuery = _query.trim();
+    _marksUnsupported = false;
     await Future.wait([
       syncLocalState(),
+      if (controller.accountUser != null) syncAccountMarketState(force: true),
       _fetchFirstPage(showSkeleton: _items.isEmpty),
     ]);
   }
@@ -334,11 +498,13 @@ class MarketState extends ChangeNotifier {
     _offline = false;
     _error = null;
     _loadMoreError = null;
+    _marksUnsupported = false;
     _downloadErrors.clear();
     _brokenPreviews.clear();
     _notify();
     await Future.wait([
       syncLocalState(),
+      if (controller.accountUser != null) syncAccountMarketState(force: true),
       _fetchFirstPage(showSkeleton: _items.isEmpty),
     ]);
     // Re-queue mounted cards whose previews were still idle due to offline state.
@@ -358,6 +524,7 @@ class MarketState extends ChangeNotifier {
   Future<void> _fetchFirstPage({required bool showSkeleton}) async {
     final seq = ++_listSeq;
     final kind = _kind;
+    final sort = _sort;
     final q = _submittedQuery;
     if (showSkeleton) {
       _loading = true;
@@ -372,13 +539,23 @@ class MarketState extends ChangeNotifier {
         kind: kind,
         query: q.isEmpty ? null : q,
         cursor: null,
+        sort: sort,
       );
       if (_disposed || seq != _listSeq) return;
+      final seen = <String>{};
+      final deduped = <MarketItemDto>[];
       for (final item in page.items) {
         _authorNames[item.author.id] = item.author.name;
+        if (seen.add(item.id)) {
+          deduped.add(item);
+        }
       }
-      _items = List<MarketItemDto>.of(page.items);
+      _items = deduped;
       _nextCursor = page.nextCursor;
+      if (page.items.isNotEmpty) {
+        _listStatsSupported = page.statsSupported;
+      }
+      _statsOverrides.clear();
       _offline = false;
       _error = null;
       _hasLoaded = true;
@@ -406,6 +583,7 @@ class MarketState extends ChangeNotifier {
     final seq = _listSeq;
     final cursor = _nextCursor;
     final kind = _kind;
+    final sort = _sort;
     final q = _submittedQuery;
     _loadingMore = true;
     _loadMoreError = null;
@@ -416,6 +594,7 @@ class MarketState extends ChangeNotifier {
         kind: kind,
         query: q.isEmpty ? null : q,
         cursor: cursor,
+        sort: sort,
       );
       if (_disposed || seq != _listSeq) return;
       final seen = {for (final item in _items) item.id};
@@ -426,6 +605,9 @@ class MarketState extends ChangeNotifier {
         }
       }
       _nextCursor = page.nextCursor;
+      if (page.items.isNotEmpty && !page.statsSupported) {
+        _listStatsSupported = false;
+      }
       _offline = false;
     } catch (failure) {
       if (_disposed || seq != _listSeq) return;
@@ -695,6 +877,10 @@ class MarketState extends ChangeNotifier {
       );
       _downloads.remove(item.id);
       _notify();
+      if (result.disposition != 'alreadyInstalled' ||
+          !_marks.containsKey(item.id)) {
+        unawaited(_reportDownloadInBackground(item));
+      }
       return result;
     } catch (failure) {
       if (_disposed) rethrow;
@@ -744,6 +930,114 @@ class MarketState extends ChangeNotifier {
     }
   }
 
+  Future<void> _reportDownloadInBackground(MarketItemDto item) {
+    if (!statsSupported || _disposed) return Future<void>.value();
+    final existing = _pendingDownloadReports[item.id];
+    if (existing != null) return existing;
+    final authSeq = _authSeq;
+    final signedIn = controller.accountUser != null;
+    final future = () async {
+      try {
+        final stats = await market.marketRecordDownload(id: item.id);
+        if (_disposed) return;
+        _statsOverrides[item.id] = stats;
+        if (signedIn && authSeq == _authSeq && !isOwnItem(item)) {
+          _marks[item.id] = stats.liked;
+        }
+        _notify();
+      } catch (_) {
+        // Silent failure: download reporting never spoils the installation.
+      } finally {
+        _pendingDownloadReports.remove(item.id);
+      }
+    }();
+    _pendingDownloadReports[item.id] = future;
+    return future;
+  }
+
+  /// Toggles like optimistically with per-item serialization: rapid taps
+  /// coalesce and finish in the final requested state, with at most one
+  /// network request in flight per item.
+  void toggleLike(
+    MarketItemDto item, {
+    void Function(Object failure)? onError,
+  }) {
+    if (_disposed ||
+        !statsSupported ||
+        isOwnItem(item) ||
+        controller.accountUser == null) {
+      return;
+    }
+    final target = !isLiked(item);
+    _optimisticLike[item.id] = target;
+    _desiredLike[item.id] = target;
+    _notify();
+    unawaited(_drainLikeQueue(item, onError: onError));
+  }
+
+  Future<void> _drainLikeQueue(
+    MarketItemDto item, {
+    void Function(Object failure)? onError,
+  }) async {
+    final itemId = item.id;
+    if (_likeActive.contains(itemId)) return;
+    _likeActive.add(itemId);
+    final authSeq = _authSeq;
+    try {
+      final pendingDl = _pendingDownloadReports[itemId];
+      if (pendingDl != null) {
+        await pendingDl;
+      }
+      while (!_disposed && authSeq == _authSeq) {
+        final target = _desiredLike.remove(itemId);
+        if (target == null) break;
+        if (_marks.containsKey(itemId) && _marks[itemId] == target) {
+          if (!_desiredLike.containsKey(itemId)) {
+            _optimisticLike.remove(itemId);
+            _notify();
+          }
+          continue;
+        }
+        final reportDownloadFirst =
+            !_marks.containsKey(itemId) && isInstalled(item);
+        try {
+          final stats = await market.marketSetLike(
+            id: itemId,
+            liked: target,
+            reportDownloadFirst: reportDownloadFirst,
+          );
+          if (_disposed || authSeq != _authSeq) return;
+          _statsOverrides[itemId] = stats;
+          _marks[itemId] = stats.liked;
+          if (!_desiredLike.containsKey(itemId)) {
+            _optimisticLike.remove(itemId);
+            _notify();
+          }
+        } catch (failure) {
+          if (_disposed || authSeq != _authSeq) return;
+          if (_desiredLike.containsKey(itemId)) {
+            continue;
+          }
+          _optimisticLike.remove(itemId);
+          if (failure is MarketErrorDto) {
+            if (failure.code == MarketErrorCodeDto.ownItem) {
+              _ownItemIds.add(itemId);
+              _ownAuthorId ??= item.author.id;
+            } else if (failure.code == MarketErrorCodeDto.unauthorized) {
+              unawaited(
+                controller.reloadAccountSession(checkSchemeProfile: false),
+              );
+            }
+          }
+          _notify();
+          onError?.call(failure);
+        }
+      }
+    } finally {
+      _likeActive.remove(itemId);
+    }
+  }
+
   Future<void> report(
     String itemId, {
     required MarketReportReasonDto reason,
@@ -779,12 +1073,16 @@ class MarketState extends ChangeNotifier {
   @visibleForTesting
   void debugSetState({
     MarketKindDto? kind,
+    MarketSortDto? sort,
     String? query,
     List<MarketItemDto>? items,
     String? nextCursor,
     bool clearNextCursor = false,
     bool? loading,
     bool? offline,
+    bool? statsSupported,
+    Map<String, bool>? marks,
+    Set<String>? ownItemIds,
     Map<String, double?>? downloads,
     Map<String, String>? downloadErrors,
     Set<String>? blockedAuthors,
@@ -794,6 +1092,7 @@ class MarketState extends ChangeNotifier {
     _hasLoaded = true;
     _listSeq++;
     if (kind != null) _kind = kind;
+    if (sort != null) _sort = sort;
     if (query != null) {
       _query = query;
       _submittedQuery = query;
@@ -811,6 +1110,20 @@ class MarketState extends ChangeNotifier {
     }
     if (loading != null) _loading = loading;
     if (offline != null) _offline = offline;
+    if (statsSupported != null) {
+      _listStatsSupported = statsSupported;
+      _marksUnsupported = !statsSupported;
+    }
+    if (marks != null) {
+      _marks
+        ..clear()
+        ..addAll(marks);
+    }
+    if (ownItemIds != null) {
+      _ownItemIds
+        ..clear()
+        ..addAll(ownItemIds);
+    }
     if (downloads != null) {
       _downloads
         ..clear()

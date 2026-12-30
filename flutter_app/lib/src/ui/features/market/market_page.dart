@@ -581,6 +581,21 @@ class _MarketPageState extends State<MarketPage> {
 
   Future<void> _use(MarketItemDto item) => useMarketItem(context, _state, item);
 
+  Future<void> _like(MarketItemDto item) =>
+      toggleMarketLike(context, widget.controller, _state, item);
+
+  static const _sortOptions = <(MarketSortDto, String)>[
+    (MarketSortDto.downloads, '下载最多'),
+    (MarketSortDto.newest, '最新'),
+    (MarketSortDto.likes, '喜欢最多'),
+  ];
+
+  static String _sortLabel(MarketSortDto sort) => switch (sort) {
+    MarketSortDto.downloads => '下载最多',
+    MarketSortDto.newest => '最新',
+    MarketSortDto.likes => '喜欢最多',
+  };
+
   static int _columnsFor(double windowWidth) => switch (windowWidth) {
     >= 1360 => 5,
     >= 1080 => 4,
@@ -749,33 +764,65 @@ class _MarketPageState extends State<MarketPage> {
               },
             ),
     );
-    if (touch) {
-      return Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: AppSpace.s8,
-        children: [segmented, search],
-      );
-    }
+    final sortMenu = AppMenu(
+      groups: [
+        [
+          for (final (value, label) in _sortOptions)
+            MenuEntry(
+              label,
+              checked: _state.sort == value,
+              onPress: () => _state.setSort(value),
+            ),
+        ],
+      ],
+      trigger: (context, {required open, required toggle, required focusNode}) =>
+          AppButton(
+            _sortLabel(_state.sort),
+            key: const ValueKey('market-sort-button'),
+            rank: ButtonRank.secondary,
+            iconEnd: AppIcons.chevronDown,
+            expanded: open,
+            focusNode: focusNode,
+            semanticsLabel: '排序：${_sortLabel(_state.sort)}',
+            onPress: toggle,
+          ),
+    );
     return LayoutBuilder(
       builder: (context, box) {
-        final searchMax = box.maxWidth < 460 ? box.maxWidth : 360.0;
-        if (box.maxWidth < 400) {
+        if (touch || box.maxWidth < 520) {
+          final maxSortWidth = box.maxWidth * 0.55;
           return Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             spacing: AppSpace.s8,
-            children: [segmented, search],
+            children: [
+              segmented,
+              Row(
+                spacing: AppSpace.s8,
+                children: [
+                  Expanded(child: search),
+                  Flexible(
+                    flex: 0,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(maxWidth: maxSortWidth),
+                      child: sortMenu,
+                    ),
+                  ),
+                ],
+              ),
+            ],
           );
         }
+        final searchMax = box.maxWidth < 720 ? 220.0 : 280.0;
         return Row(
-          spacing: AppSpace.s12,
+          spacing: AppSpace.s8,
           children: [
             segmented,
             const Spacer(),
+            sortMenu,
             ConstrainedBox(
               constraints: BoxConstraints(
-                minWidth: 220,
+                minWidth: 180,
                 maxWidth: searchMax,
               ),
               child: search,
@@ -935,6 +982,7 @@ class _MarketPageState extends State<MarketPage> {
         onOpen: () => unawaited(openMarketDetail(context, widget.controller, item)),
         onDownload: () => unawaited(_download(item)),
         onUse: () => unawaited(_use(item)),
+        onLike: () => unawaited(_like(item)),
       );
     }
     if (index < totalCells) {

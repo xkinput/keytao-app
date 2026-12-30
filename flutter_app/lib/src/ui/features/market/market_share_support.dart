@@ -83,6 +83,32 @@ String formatMarketDate(String publishedAt) {
   return trimmed.length >= 10 ? trimmed.substring(0, 10) : trimmed;
 }
 
+/// Formats a download or like counter: `1,286`, and from `10,000` on `1.2 万`
+/// (one decimal place, no trailing `.0`).
+String formatMarketCount(int count) {
+  if (count <= 0) return '0';
+  if (count < 1000) return '$count';
+  if (count < 10000) return _withThousandsSeparator(count);
+  final tenths = count ~/ 1000;
+  final whole = tenths ~/ 10;
+  final frac = tenths % 10;
+  final head = _withThousandsSeparator(whole);
+  return frac == 0 ? '$head 万' : '$head.$frac 万';
+}
+
+String _withThousandsSeparator(int value) {
+  final digits = value.toString();
+  if (digits.length <= 3) return digits;
+  final buf = StringBuffer();
+  final lead = digits.length % 3;
+  if (lead > 0) buf.write(digits.substring(0, lead));
+  for (var i = lead; i < digits.length; i += 3) {
+    if (buf.isNotEmpty) buf.write(',');
+    buf.write(digits.substring(i, i + 3));
+  }
+  return buf.toString();
+}
+
 /// Categorized market error for UI presentation.
 class MarketUiError {
   const MarketUiError({
@@ -179,6 +205,16 @@ MarketUiError classifyMarketError(Object failure) {
         return MarketUiError(
           code: failure.code,
           message: _safeUserMessage(raw, '需要更新 App 后再使用'),
+        );
+      case MarketErrorCodeDto.notDownloaded:
+        return MarketUiError(
+          code: failure.code,
+          message: _safeUserMessage(raw, '下载后才能喜欢'),
+        );
+      case MarketErrorCodeDto.ownItem:
+        return MarketUiError(
+          code: failure.code,
+          message: _safeUserMessage(raw, '不能喜欢自己分享的内容'),
         );
     }
   }

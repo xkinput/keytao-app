@@ -15,7 +15,7 @@ import 'package:keytao/src/ui/features/keyboard/keyboard_library_page.dart';
 import 'package:keytao/src/ui/features/market/market_detail.dart';
 import 'package:keytao/src/ui/features/market/market_page.dart';
 import 'package:keytao/src/ui/features/market/market_share_support.dart'
-    show classifyMarketError, notifyMarketCatalogChanged;
+    show classifyMarketError, formatMarketCount, notifyMarketCatalogChanged;
 import 'package:keytao/src/ui/features/market/market_state.dart';
 import 'package:keytao/src/ui/features/search/search_index.dart';
 import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart'
@@ -1716,6 +1716,538 @@ void main() {
           await tester.tap(find.text('关闭'));
           await tester.pump(const Duration(milliseconds: 250));
         }
+      },
+    );
+  });
+
+  group('Market stats, sorting, likes & compatibility', () {
+    test('formatMarketCount formats commas and 万 cleanly without trailing .0', () {
+      expect(formatMarketCount(-5), '0');
+      expect(formatMarketCount(0), '0');
+      expect(formatMarketCount(418), '418');
+      expect(formatMarketCount(999), '999');
+      expect(formatMarketCount(1000), '1,000');
+      expect(formatMarketCount(1286), '1,286');
+      expect(formatMarketCount(9999), '9,999');
+      expect(formatMarketCount(10000), '1 万');
+      expect(formatMarketCount(10999), '1 万');
+      expect(formatMarketCount(12000), '1.2 万');
+      expect(formatMarketCount(12860), '1.2 万');
+      expect(formatMarketCount(20000), '2 万');
+      expect(formatMarketCount(105000), '10.5 万');
+      expect(formatMarketCount(10000000), '1,000 万');
+    });
+
+    testWidgets(
+      'card and detail show counts, heart only after download or in marks, never on own items, with exact heights and semantics',
+      (tester) async {
+        final core = MarketCore();
+        core.account = const AccountUserDto(
+          id: 7,
+          nickname: '键友',
+          email: 'user@example.invalid',
+        );
+        // t-01 installed & liked in marks; t-02 installed & active & unliked;
+        // t-03 not downloaded; t-04 not installed locally but in marks; t-05 own item installed.
+        core.seedInstalledTheme('t-01');
+        core.seedInstalledTheme('t-02', active: true);
+        core.seedInstalledTheme('t-05');
+        core.marks['t-01'] = true;
+        core.marks['t-02'] = false;
+        core.marks['t-04'] = false;
+        core.mineItems.add(core.themeSeeds[4].item);
+
+        // PC (pointer) check
+        final (:app, core: _) = await _pumpMarketApp(
+          tester,
+          platform: BridgePlatform.macOs,
+          size: const Size(1200, 840),
+          core: core,
+          openMarketDirectly: true,
+        );
+        app.accountUser = core.account;
+        app.notifyListeners();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        // Counts visible on cards
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('market-card-downloads-t-01')),
+            matching: find.text('2,316'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('market-card-likes-t-01')),
+            matching: find.text('418'),
+          ),
+          findsOneWidget,
+        );
+
+        // Heart presence rules
+        expect(find.byKey(const ValueKey('market-like-t-01')), findsOneWidget);
+        expect(find.byKey(const ValueKey('market-like-t-02')), findsOneWidget);
+        expect(find.byKey(const ValueKey('market-like-t-03')), findsNothing);
+        expect(find.byKey(const ValueKey('market-like-t-04')), findsOneWidget);
+        expect(find.byKey(const ValueKey('market-like-t-05')), findsNothing);
+
+        // PC heart height matches control height (32 px) and stands right of 使用
+        final pcHeartRect = tester.getRect(
+          find.byKey(const ValueKey('market-like-t-01')),
+        );
+        expect(pcHeartRect.height, 32.0);
+        expect(pcHeartRect.width, 32.0);
+
+        // Semantics labels and toggled states
+        final semHandle = tester.ensureSemantics();
+        try {
+          final likedNode = tester.getSemantics(
+            find.byKey(const ValueKey('market-like-t-01')),
+          );
+          expect(likedNode.label, '取消喜欢');
+          expect(likedNode.flagsCollection.isButton, isTrue);
+          expect(likedNode.flagsCollection.isToggled.name, 'isTrue');
+
+          final unlikedNode = tester.getSemantics(
+            find.byKey(const ValueKey('market-like-t-02')),
+          );
+          expect(unlikedNode.label, '喜欢');
+          expect(unlikedNode.flagsCollection.isButton, isTrue);
+          expect(unlikedNode.flagsCollection.isToggled.name, 'isFalse');
+        } finally {
+          semHandle.dispose();
+        }
+
+        // Desktop detail dialog shows stats in author/date line and heart right of main button
+        await tester.tap(find.byKey(const ValueKey('market-card-open-t-01')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(
+          find.byKey(const ValueKey('market-detail-downloads-t-01')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('market-detail-likes-t-01')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('market-detail-like-t-01')),
+          findsOneWidget,
+        );
+
+        // Touch (phone) height = 44 px and detail page has stats + heart
+        final (app: phoneApp, core: _) = await _pumpMarketApp(
+          tester,
+          platform: BridgePlatform.ios,
+          size: const Size(390, 844),
+          core: core,
+          openMarketDirectly: true,
+        );
+        phoneApp.accountUser = core.account;
+        phoneApp.notifyListeners();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        final touchHeartRect = tester.getRect(
+          find.byKey(const ValueKey('market-like-t-01')),
+        );
+        expect(touchHeartRect.height, 44.0);
+        expect(touchHeartRect.width, 44.0);
+
+        // Open phone detail page
+        await tester.tap(find.byKey(const ValueKey('market-card-open-t-01')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(
+          find.byKey(const ValueKey('market-detail-downloads-t-01')),
+          findsOneWidget,
+        );
+        final detailHeartRect = tester.getRect(
+          find.byKey(const ValueKey('market-detail-like-t-01')),
+        );
+        expect(detailHeartRect.height, 44.0);
+      },
+    );
+
+    testWidgets(
+      'like updates optimistically, rolls back with toast on refusal, serializes rapid taps to final state, and replaces counts from server',
+      (tester) async {
+        final core = MarketCore();
+        core.account = const AccountUserDto(
+          id: 7,
+          nickname: '键友',
+          email: 'user@example.invalid',
+        );
+        core.seedInstalledTheme('t-01');
+        core.seedInstalledTheme('t-02');
+        // t-01 has no mark yet (simulating old App download); t-02 has a mark.
+        core.marks['t-02'] = false;
+
+        final (:app, core: _) = await _pumpMarketApp(
+          tester,
+          platform: BridgePlatform.macOs,
+          size: const Size(1200, 840),
+          core: core,
+          openMarketDirectly: true,
+        );
+        app.accountUser = core.account;
+        app.notifyListeners();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        // 1. Rapid taps on t-02: tap 1 (like) in flight, tap 2 (unlike), tap 3 (like) ->
+        // at most 1 concurrent request, finishes in liked=true with server counts replacing list.
+        final firstReq = Completer<MarketItemStatsDto>();
+        var callIndex = 0;
+        core.onSetLike = (id, liked, reportFirst) {
+          callIndex++;
+          if (callIndex == 1) return firstReq.future;
+          return Future.value(
+            MarketItemStatsDto(
+              downloadCount: 1900,
+              likeCount: liked ? 270 : 269,
+              liked: liked,
+            ),
+          );
+        };
+
+        final heart2 = find.byKey(const ValueKey('market-like-t-02'));
+        await tester.tap(heart2); // -> true (request 1 starts)
+        await tester.pump();
+        // Optimistic immediate update: 265 -> 266
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('market-card-likes-t-02')),
+            matching: find.text('266'),
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(heart2); // -> false (queued)
+        await tester.pump();
+        await tester.tap(heart2); // -> true (replaces queued)
+        await tester.pump();
+        expect(core.peakActiveLikes, 1);
+        expect(core.likeCalls, hasLength(1));
+
+        // Complete request 1 with updated server numbers (1,900 / 270)
+        firstReq.complete(
+          const MarketItemStatsDto(
+            downloadCount: 1900,
+            likeCount: 270,
+            liked: true,
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(core.peakActiveLikes, 1);
+        expect(MarketState.of(app).isLiked(core.themeSeeds[1].item), isTrue);
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('market-card-downloads-t-02')),
+            matching: find.text('1,900'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('market-card-likes-t-02')),
+            matching: find.text('270'),
+          ),
+          findsOneWidget,
+        );
+
+        // 2. Rapid double tap: like -> unlike ends in false with serialized requests.
+        final unlikeHold = Completer<MarketItemStatsDto>();
+        final relikeHold = Completer<MarketItemStatsDto>();
+        var seq = 0;
+        core.onSetLike = (id, liked, _) {
+          seq++;
+          return seq == 1 ? unlikeHold.future : relikeHold.future;
+        };
+        await tester.tap(heart2); // -> false
+        await tester.pump();
+        await tester.tap(heart2); // -> true
+        await tester.pump();
+        await tester.tap(heart2); // -> false
+        await tester.pump();
+        expect(core.peakActiveLikes, 1);
+        unlikeHold.complete(
+          const MarketItemStatsDto(
+            downloadCount: 1900,
+            likeCount: 269,
+            liked: false,
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(MarketState.of(app).isLiked(core.themeSeeds[1].item), isFalse);
+
+        // 3. Server refusal rolls back optimistic state and shows normal toast.
+        core.onSetLike = null;
+        core.likeError = const MarketErrorDto(
+          code: MarketErrorCodeDto.rateLimited,
+          message: '操作过于频繁，请稍后再试',
+          retryAfterSecs: 30,
+        );
+        await tester.tap(heart2);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(MarketState.of(app).isLiked(core.themeSeeds[1].item), isFalse);
+        expect(find.textContaining('操作过于频繁'), findsOneWidget);
+
+        // 4. Liking locally installed item without a mark passes reportDownloadFirst=true.
+        core.likeError = null;
+        await tester.tap(find.byKey(const ValueKey('market-like-t-01')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(core.likeCalls.last.id, 't-01');
+        expect(core.likeCalls.last.liked, isTrue);
+        expect(core.likeCalls.last.reportDownloadFirst, isTrue);
+        await tester.pump(const Duration(seconds: 5));
+      },
+    );
+
+    testWidgets(
+      'tapping heart while logged out opens login dialog, likes after sign-in, and logout drops marks',
+      (tester) async {
+        final core = MarketCore();
+        core.seedInstalledTheme('t-01');
+
+        final (:app, core: _) = await _pumpMarketApp(
+          tester,
+          platform: BridgePlatform.macOs,
+          size: const Size(1200, 840),
+          core: core,
+          openMarketDirectly: true,
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+
+        // Heart is shown for locally installed item even while logged out.
+        await tester.tap(find.byKey(const ValueKey('market-like-t-01')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+
+        // Login dialog opens; no like request was sent yet.
+        expect(core.likeCalls, isEmpty);
+        expect(
+          find.byKey(const ValueKey('login-browser-button')),
+          findsOneWidget,
+        );
+
+        // Expand password login and submit inside the dialog.
+        await tester.tap(find.text('或使用账号密码直接登录'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        final dialogInputs = find.descendant(
+          of: find.byType(DialogPane),
+          matching: find.byType(EditableText),
+        );
+        await tester.enterText(dialogInputs.at(0), 'tester');
+        await tester.enterText(dialogInputs.at(1), 'secret');
+        await tester.tap(
+          find.descendant(
+            of: find.byType(DialogPane),
+            matching: find.widgetWithText(AppButton, '登录'),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        expect(app.accountUser, isNotNull);
+        expect(core.marksCalls, greaterThanOrEqualTo(1));
+        expect(core.likeCalls.where((c) => c.id == 't-01'), hasLength(1));
+        expect(MarketState.of(app).isLiked(core.themeSeeds[0].item), isTrue);
+
+        // Logging out drops marks immediately.
+        await app.logout();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(MarketState.of(app).isLiked(core.themeSeeds[0].item), isFalse);
+        expect(MarketState.of(app).hasMark('t-01'), isFalse);
+        await tester.pump(const Duration(seconds: 5));
+      },
+    );
+
+    testWidgets(
+      'sorting defaults to 下载最多, sits between tabs and search on PC and right of search on phone, keeps query & kind across session, and deduplicates while paging',
+      (tester) async {
+        final core = MarketCore(pageSize: 6);
+        final (:app, core: _) = await _pumpMarketApp(
+          tester,
+          platform: BridgePlatform.macOs,
+          size: const Size(1200, 840),
+          core: core,
+          openMarketDirectly: true,
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+
+        // Default sort is downloads
+        expect(core.listCalls.first.sort, MarketSortDto.downloads);
+        final tabsRect = tester.getRect(
+          find.byKey(const ValueKey('market-kind-segmented')),
+        );
+        final sortRect = tester.getRect(
+          find.byKey(const ValueKey('market-sort-button')),
+        );
+        final searchRect = tester.getRect(
+          find.byKey(const ValueKey('market-search-field')),
+        );
+        expect(sortRect.left, greaterThan(tabsRect.right));
+        expect(sortRect.right, lessThan(searchRect.left));
+
+        // Enter a search query first
+        await tester.enterText(
+          find.byKey(const ValueKey('market-search-field')),
+          '雨',
+        );
+        await tester.pump(const Duration(milliseconds: 350));
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(MarketState.of(app).submittedQuery, '雨');
+
+        // Open sort menu and pick 喜欢最多
+        await tester.tap(find.byKey(const ValueKey('market-sort-button')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(find.text('最新'), findsOneWidget);
+        expect(find.text('喜欢最多'), findsOneWidget);
+        await tester.tap(find.text('喜欢最多'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        final afterSort = core.listCalls.last;
+        expect(afterSort.sort, MarketSortDto.likes);
+        expect(afterSort.query, '雨');
+        expect(afterSort.cursor, isNull);
+        // Among items matching '雨', 雾竹烟雨 (502 likes) must now come before 青瓷微雨 (418 likes)
+        expect(MarketState.of(app).visibleItems.first.id, 't-03');
+
+        // Switching kind to 键盘 preserves sort choice (likes)
+        await tester.tap(
+          find.descendant(
+            of: find.byKey(const ValueKey('market-kind-segmented')),
+            matching: find.byKey(const ValueKey(MarketKindDto.keyboard)),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(core.listCalls.last.kind, MarketKindDto.keyboard);
+        expect(core.listCalls.last.sort, MarketSortDto.likes);
+        expect(MarketState.of(app).sort, MarketSortDto.likes);
+
+        // Paging deduplicates overlapping items
+        core.onListSorted = (kind, query, cursor, sort) async {
+          if (cursor == null) {
+            return MarketListPageDto(
+              items: [core.themeSeeds[0].item, core.themeSeeds[1].item],
+              nextCursor: 'p2',
+            );
+          }
+          return MarketListPageDto(
+            items: [core.themeSeeds[1].item, core.themeSeeds[2].item],
+            nextCursor: null,
+          );
+        };
+        MarketState.of(app).clearSearch();
+        MarketState.of(app).setKind(MarketKindDto.theme);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        await MarketState.of(app).loadMore();
+        await tester.pump();
+        expect(
+          MarketState.of(app).visibleItems.map((e) => e.id).toList(),
+          ['t-01', 't-02', 't-03'],
+        );
+
+        // Phone layout: sort button stands right of search field
+        await _pumpMarketApp(
+          tester,
+          platform: BridgePlatform.ios,
+          size: const Size(390, 844),
+          openMarketDirectly: true,
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+        final phoneSearchRect = tester.getRect(
+          find.byKey(const ValueKey('market-search-field')),
+        );
+        final phoneSortRect = tester.getRect(
+          find.byKey(const ValueKey('market-sort-button')),
+        );
+        expect(phoneSortRect.left, greaterThanOrEqualTo(phoneSearchRect.right));
+        expect(phoneSortRect.top, closeTo(phoneSearchRect.top, 2.0));
+      },
+    );
+
+    testWidgets(
+      'old server without new endpoints (404 marks and no stats fields) shows no hearts and no error',
+      (tester) async {
+        final core = MarketCore()..statsSupported = false;
+        core.account = const AccountUserDto(
+          id: 7,
+          nickname: '键友',
+          email: 'user@example.invalid',
+        );
+        core.seedInstalledTheme('t-01');
+        core.seedInstalledTheme('t-02', active: true);
+
+        final (:app, core: _) = await _pumpMarketApp(
+          tester,
+          platform: BridgePlatform.macOs,
+          size: const Size(1200, 840),
+          core: core,
+          openMarketDirectly: true,
+        );
+        app.accountUser = core.account;
+        app.notifyListeners();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        expect(find.byKey(const ValueKey('market-card-t-01')), findsOneWidget);
+        expect(find.byKey(const ValueKey('market-like-t-01')), findsNothing);
+        expect(find.byKey(const ValueKey('market-like-t-02')), findsNothing);
+        expect(find.byKey(const ValueKey('market-card-downloads-t-01')), findsNothing);
+        expect(find.byType(NoticeBanner), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'installed and active cards with heart buttons have no overflow at 320 px and 200% text scale',
+      (tester) async {
+        final core = MarketCore();
+        core.account = const AccountUserDto(
+          id: 7,
+          nickname: '键友',
+          email: 'user@example.invalid',
+        );
+        core.seedInstalledTheme('t-01');
+        core.seedInstalledTheme('t-02', active: true);
+        core.marks['t-01'] = true;
+        core.marks['t-02'] = false;
+
+        final (:app, core: _) = await _pumpMarketApp(
+          tester,
+          platform: BridgePlatform.ios,
+          size: const Size(320, 780),
+          core: core,
+          openMarketDirectly: true,
+          textScale: 2.0,
+        );
+        app.accountUser = core.account;
+        app.notifyListeners();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(tester.takeException(), isNull);
+        expect(find.byKey(const ValueKey('market-like-t-01')), findsOneWidget);
+        expect(find.byKey(const ValueKey('market-like-t-02')), findsOneWidget);
+
+        // Open detail page at 320 px @ 2.0 scale with stats + heart
+        await tester.tap(find.byKey(const ValueKey('market-card-open-t-01')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(tester.takeException(), isNull);
+        expect(find.byKey(const ValueKey('market-detail-like-t-01')), findsOneWidget);
       },
     );
   });

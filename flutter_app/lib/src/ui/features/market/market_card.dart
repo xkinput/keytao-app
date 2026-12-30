@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import 'package:forui/forui.dart' show FTooltip;
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
@@ -8,6 +9,7 @@ import '../../components/components.dart';
 import '../../components/status.dart' show LoadingPulse;
 import '../keyboard/keyboard_pictures.dart';
 import '../skin/theme_thumbnail.dart';
+import 'market_share_support.dart' show formatMarketCount;
 import 'market_state.dart';
 
 /// Shared action button for a market item card or detail view:
@@ -100,7 +102,7 @@ class MarketItemAction extends StatelessWidget {
     }
 
     if (state.isActive(item)) {
-      return _UsingButton(block: block);
+      return _UsingButton(block: block, compact: compact && !inDetail);
     }
 
     if (state.isInstalled(item)) {
@@ -125,8 +127,9 @@ class MarketItemAction extends StatelessWidget {
 
 /// Soft accent disabled button matching `.m-btn-using` in the prototype.
 class _UsingButton extends StatelessWidget {
-  const _UsingButton({required this.block});
+  const _UsingButton({required this.block, this.compact = false});
   final bool block;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -141,7 +144,11 @@ class _UsingButton extends StatelessWidget {
         child: Container(
           constraints: BoxConstraints(minHeight: density.control),
           padding: EdgeInsets.symmetric(
-            horizontal: density.isTouch ? AppSpace.s16 : AppSpace.s12,
+            horizontal: compact
+                ? AppSpace.s8
+                : density.isTouch
+                ? AppSpace.s16
+                : AppSpace.s12,
           ),
           decoration: AppDecoration(
             gradient: palette.softFill,
@@ -150,9 +157,13 @@ class _UsingButton extends StatelessWidget {
           child: Row(
             mainAxisSize: block ? MainAxisSize.max : MainAxisSize.min,
             mainAxisAlignment: MainAxisAlignment.center,
-            spacing: AppSpace.s8,
+            spacing: compact ? AppSpace.s4 : AppSpace.s8,
             children: [
-              Icon(AppIcons.check, size: density.icon, color: ink),
+              Icon(
+                AppIcons.check,
+                size: compact ? AppIconSize.small : density.icon,
+                color: ink,
+              ),
               Flexible(
                 child: Text(
                   '使用中',
@@ -170,6 +181,151 @@ class _UsingButton extends StatelessWidget {
   }
 }
 
+/// Compact download or like counter with a 14 px icon and muted tabular text.
+class MarketStatCount extends StatelessWidget {
+  const MarketStatCount({
+    super.key,
+    required this.icon,
+    required this.count,
+  });
+
+  final IconData icon;
+  final int count;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      spacing: AppSpace.s4,
+      children: [
+        Icon(icon, size: 14, color: palette.muted),
+        Flexible(
+          child: Text(
+            formatMarketCount(count),
+            maxLines: 1,
+            softWrap: false,
+            overflow: TextOverflow.ellipsis,
+            style: AppType.caption
+                .merge(AppType.tabular)
+                .copyWith(color: palette.muted),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Square heart toggle button placed right of the main action on cards and
+/// detail views once the item is downloaded (or present in marks).
+class MarketLikeButton extends StatelessWidget {
+  const MarketLikeButton({
+    super.key,
+    required this.item,
+    required this.state,
+    required this.onPress,
+    this.inDetail = false,
+  });
+
+  final MarketItemDto item;
+  final MarketState state;
+  final VoidCallback onPress;
+  final bool inDetail;
+
+  static const _lightPinkInk = Color(0xFFD6336C);
+  static const _lightPinkFill = Color(0xFFFBE3EC);
+  static const _lightPinkHover = Color(0xFFF6D0DF);
+  static const _lightPinkPress = Color(0xFFF1BDD2);
+
+  static const _darkPinkInk = Color(0xFFFF75A0);
+  static const _darkPinkFill = Color(0x9E591834);
+  static const _darkPinkHover = Color(0xBD6E2042);
+  static const _darkPinkPress = Color(0xD980264E);
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final density = AppDensity.of(context);
+    final liked = state.isLiked(item);
+    final label = liked ? '取消喜欢' : '喜欢';
+    final size = density.control;
+    final radius = density.controlRadius;
+    final iconSize = density.isTouch ? AppIconSize.normal : 18.0;
+
+    return Semantics(
+      container: true,
+      child: FTooltip(
+        tipBuilder: (context, _) => ExcludeSemantics(child: Text(label)),
+        child: Pressable(
+          key: ValueKey(
+            inDetail ? 'market-detail-like-${item.id}' : 'market-like-${item.id}',
+          ),
+          label: label,
+          container: false,
+          toggled: liked,
+          radius: radius,
+          onPress: onPress,
+          builder: (context, pressState) {
+            final hovered = pressState == PressState.hovered;
+            final pressed = pressState == PressState.pressed;
+            final Color iconColor;
+            final AppDecoration decoration;
+            if (liked) {
+              iconColor = palette.isDark ? _darkPinkInk : _lightPinkInk;
+              final fill = palette.isDark
+                  ? (pressed
+                        ? _darkPinkPress
+                        : hovered
+                        ? _darkPinkHover
+                        : _darkPinkFill)
+                  : (pressed
+                        ? _lightPinkPress
+                        : hovered
+                        ? _lightPinkHover
+                        : _lightPinkFill);
+              decoration = AppDecoration(color: fill, radius: radius);
+            } else {
+              iconColor = hovered || pressed ? palette.ink : palette.mutedControl;
+              decoration = palette.tinted
+                  ? AppDecoration(
+                      color: palette.tint,
+                      gradient: hovered
+                          ? (palette.hover, palette.hover)
+                          : pressed
+                          ? (palette.control, palette.control)
+                          : null,
+                      highlight: palette.highlight,
+                      radius: radius,
+                    )
+                  : AppDecoration(
+                      color: pressed
+                          ? palette.controlPress
+                          : hovered
+                          ? palette.controlHover
+                          : palette.control,
+                      radius: radius,
+                    );
+            }
+            return AnimatedContainer(
+              duration: AppMotion.of(context, AppMotion.fast),
+              curve: AppMotion.ease,
+              width: size,
+              height: size,
+              alignment: Alignment.center,
+              decoration: decoration,
+              child: Icon(
+                liked ? AppIcons.heartFilled : AppIcons.heart,
+                size: iconSize,
+                color: iconColor,
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
 /// One card in the online market grid. Lazily watches its preview while mounted
 /// near the viewport and releases pending interest on unmount.
 class MarketCard extends StatefulWidget {
@@ -181,6 +337,7 @@ class MarketCard extends StatefulWidget {
     required this.onOpen,
     required this.onDownload,
     required this.onUse,
+    required this.onLike,
   });
 
   final AppController controller;
@@ -189,6 +346,7 @@ class MarketCard extends StatefulWidget {
   final VoidCallback onOpen;
   final VoidCallback onDownload;
   final VoidCallback onUse;
+  final VoidCallback onLike;
 
   @override
   State<MarketCard> createState() => _MarketCardState();
@@ -300,6 +458,30 @@ class _MarketCardState extends State<MarketCard> {
                         overflow: TextOverflow.ellipsis,
                         style: AppType.caption.copyWith(color: palette.muted),
                       ),
+                      if (widget.state.statsSupported)
+                        Padding(
+                          padding: const EdgeInsets.only(top: AppSpace.s2),
+                          child: Wrap(
+                            spacing: AppSpace.s12,
+                            runSpacing: AppSpace.s2,
+                            children: [
+                              MarketStatCount(
+                                key: ValueKey(
+                                  'market-card-downloads-${widget.item.id}',
+                                ),
+                                icon: AppIcons.download,
+                                count: widget.state.downloadCountOf(widget.item),
+                              ),
+                              MarketStatCount(
+                                key: ValueKey(
+                                  'market-card-likes-${widget.item.id}',
+                                ),
+                                icon: AppIcons.heart,
+                                count: widget.state.likeCountOf(widget.item),
+                              ),
+                            ],
+                          ),
+                        ),
                     ],
                   ),
                 ),
@@ -308,12 +490,25 @@ class _MarketCardState extends State<MarketCard> {
           ),
           Padding(
             padding: EdgeInsets.fromLTRB(side, 0, side, AppSpace.s12),
-            child: MarketItemAction(
-              item: widget.item,
-              state: widget.state,
-              compact: compact,
-              onDownload: widget.onDownload,
-              onUse: widget.onUse,
+            child: Row(
+              spacing: AppSpace.s8,
+              children: [
+                Expanded(
+                  child: MarketItemAction(
+                    item: widget.item,
+                    state: widget.state,
+                    compact: compact,
+                    onDownload: widget.onDownload,
+                    onUse: widget.onUse,
+                  ),
+                ),
+                if (widget.state.canLike(widget.item))
+                  MarketLikeButton(
+                    item: widget.item,
+                    state: widget.state,
+                    onPress: widget.onLike,
+                  ),
+              ],
             ),
           ),
         ],
@@ -503,6 +698,16 @@ class MarketCardSkeleton extends StatelessWidget {
                       ),
                       FractionallySizedBox(
                         widthFactor: 0.52,
+                        child: Container(
+                          height: 12,
+                          decoration: AppDecoration(
+                            color: palette.control,
+                            radius: AppRadius.xs,
+                          ),
+                        ),
+                      ),
+                      FractionallySizedBox(
+                        widthFactor: 0.64,
                         child: Container(
                           height: 12,
                           decoration: AppDecoration(

@@ -48,6 +48,8 @@ MarketItemDto makeMarketTheme({
   int formatVersion = 3,
   String publishedAt = '2026-12-27',
   String? contentHash,
+  int downloadCount = 0,
+  int likeCount = 0,
 }) => MarketItemDto(
   id: id,
   kind: MarketKindDto.theme,
@@ -58,6 +60,8 @@ MarketItemDto makeMarketTheme({
   contentHash: contentHash ?? marketHash('theme:$id'),
   contentBytes: BigInt.from(2048),
   publishedAt: publishedAt,
+  downloadCount: downloadCount,
+  likeCount: likeCount,
 );
 
 MarketItemDto makeMarketKeyboard({
@@ -68,6 +72,8 @@ MarketItemDto makeMarketKeyboard({
   String description = '',
   int formatVersion = 2,
   String publishedAt = '2026-12-27',
+  int downloadCount = 0,
+  int likeCount = 0,
 }) => MarketItemDto(
   id: id,
   kind: MarketKindDto.keyboard,
@@ -78,9 +84,12 @@ MarketItemDto makeMarketKeyboard({
   contentHash: marketHash('keyboard:$id'),
   contentBytes: BigInt.from(4096),
   publishedAt: publishedAt,
+  downloadCount: downloadCount,
+  likeCount: likeCount,
 );
 
-/// Prototype catalog matching `.agent-runs/redesign/parity/market-states.md`.
+/// Prototype catalog matching `.agent-runs/redesign/parity/market-states.md`
+/// and `.agent-runs/redesign/market-stats/make.py`.
 List<MarketSeedItem> prototypeThemeSeeds() => [
   MarketSeedItem(
     backingThemeId: 'keytao.peach',
@@ -91,6 +100,8 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
       authorName: '林间松',
       description: '偏冷调青瓷配色，浅色通透、深色耐看，适合长时间文字录入。',
       publishedAt: '2026-12-27',
+      downloadCount: 2316,
+      likeCount: 418,
     ),
   ),
   MarketSeedItem(
@@ -102,6 +113,8 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
       authorName: '南风知意',
       description: '深蓝底配暖琥珀高亮，夜间码字不刺眼。',
       publishedAt: '2026-12-26',
+      downloadCount: 1874,
+      likeCount: 265,
     ),
   ),
   MarketSeedItem(
@@ -113,6 +126,8 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
       authorName: '砚台',
       description: '内置水墨雾竹配柔和青灰键帽，保留清晰对比度。',
       publishedAt: '2026-12-25',
+      downloadCount: 1530,
+      likeCount: 502,
     ),
   ),
   MarketSeedItem(
@@ -124,6 +139,8 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
       authorName: '白露未晞',
       description: '淡粉梅色系，圆润键角，深色模式自动转为绛紫调。',
       publishedAt: '2026-12-24',
+      downloadCount: 1206,
+      likeCount: 331,
     ),
   ),
   MarketSeedItem(
@@ -135,6 +152,8 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
       authorName: '竹影清风',
       description: '宣纸米色竖排候选，仿古籍印刷观感。',
       publishedAt: '2026-12-23',
+      downloadCount: 874,
+      likeCount: 96,
     ),
   ),
   MarketSeedItem(
@@ -146,6 +165,8 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
       authorName: '微澜',
       description: '清透蓝白玻璃质感，大圆角候选中英区分明显。',
       publishedAt: '2026-12-22',
+      downloadCount: 652,
+      likeCount: 143,
     ),
   ),
   MarketSeedItem(
@@ -157,6 +178,8 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
       authorName: '北辰',
       description: '柔紫液态玻璃，注释置于词条下方，层次分明。',
       publishedAt: '2026-12-21',
+      downloadCount: 431,
+      likeCount: 88,
     ),
   ),
   MarketSeedItem(
@@ -168,6 +191,8 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
       authorName: '拾光',
       description: '复古机械键帽立体阴影，暖棕咖配色。',
       publishedAt: '2026-12-20',
+      downloadCount: 207,
+      likeCount: 64,
     ),
   ),
   MarketSeedItem(
@@ -179,6 +204,8 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
       authorName: '云端客',
       description: '内置靛蓝潮汐配青碧高亮，昼夜两套色调独立调校。',
       publishedAt: '2026-12-19',
+      downloadCount: 190,
+      likeCount: 52,
     ),
   ),
   MarketSeedItem(
@@ -190,6 +217,8 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
       authorName: '山月',
       description: '敦煌岩彩暖金与石青撞色，带细颗粒纸纹。',
       publishedAt: '2026-12-18',
+      downloadCount: 175,
+      likeCount: 49,
     ),
   ),
   MarketSeedItem(
@@ -201,6 +230,8 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
       authorName: '半夏',
       description: '胶囊圆角按键配薄荷绿回车，轻快明朗。',
       publishedAt: '2026-12-17',
+      downloadCount: 160,
+      likeCount: 41,
     ),
   ),
   MarketSeedItem(
@@ -212,6 +243,8 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
       authorName: '键友',
       description: '仿电子纸黑白低干扰排版，无多余阴影与渐变。',
       publishedAt: '2026-12-16',
+      downloadCount: 145,
+      likeCount: 38,
     ),
   ),
   MarketSeedItem(
@@ -223,6 +256,8 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
       authorName: '青禾',
       description: '传统朱砂红高亮，配素雅浅灰底。',
       publishedAt: '2026-12-15',
+      downloadCount: 130,
+      likeCount: 35,
     ),
   ),
   MarketSeedItem(
@@ -234,6 +269,8 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
       authorName: '知秋',
       description: '三色渐变底配点阵纹理，深色模式偏极夜紫。',
       publishedAt: '2026-12-14',
+      downloadCount: 115,
+      likeCount: 30,
     ),
   ),
   MarketSeedItem(
@@ -245,6 +282,8 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
       authorName: '苏叶',
       description: '等宽字体配复古扫描线，深色切换荧光绿终端。',
       publishedAt: '2026-12-13',
+      downloadCount: 100,
+      likeCount: 24,
     ),
   ),
   MarketSeedItem(
@@ -256,6 +295,8 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
       authorName: '雾里看花',
       description: '钴蓝配素白瓷面，清爽利落。',
       publishedAt: '2026-12-12',
+      downloadCount: 85,
+      likeCount: 19,
     ),
   ),
   MarketSeedItem(
@@ -268,6 +309,8 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
       description: '晚霞渐变背景，暖橘与玫红过渡自然。',
       formatVersion: 4,
       publishedAt: '2026-12-11',
+      downloadCount: 70,
+      likeCount: 15,
     ),
   ),
   MarketSeedItem(
@@ -279,6 +322,8 @@ List<MarketSeedItem> prototypeThemeSeeds() => [
       authorName: '南风知意',
       description: '经典磨砂玻璃半透明面板，适配任意桌面壁纸。',
       publishedAt: '2026-12-10',
+      downloadCount: 55,
+      likeCount: 12,
     ),
   ),
 ];
@@ -293,6 +338,8 @@ List<MarketSeedItem> prototypeKeyboardSeeds() => [
       authorName: '林间松',
       description: '保留分号与斜杠编码键，优化上滑光标与剪贴板编辑手势。',
       publishedAt: '2026-12-27',
+      downloadCount: 1640,
+      likeCount: 280,
     ),
   ),
   MarketSeedItem(
@@ -304,6 +351,8 @@ List<MarketSeedItem> prototypeKeyboardSeeds() => [
       authorName: '北辰',
       description: '基于 Colemak-DH 的 30 键音形布局，高频键集中在主行。',
       publishedAt: '2026-12-25',
+      downloadCount: 1120,
+      likeCount: 390,
     ),
   ),
   MarketSeedItem(
@@ -315,6 +364,8 @@ List<MarketSeedItem> prototypeKeyboardSeeds() => [
       authorName: '青禾',
       description: '大键面十五宫格，内置顶部数字行与左侧快捷标点栏。',
       publishedAt: '2026-12-23',
+      downloadCount: 930,
+      likeCount: 175,
     ),
   ),
   MarketSeedItem(
@@ -326,6 +377,8 @@ List<MarketSeedItem> prototypeKeyboardSeeds() => [
       authorName: '半夏',
       description: '精简九宫格拼音排布，左侧常驻高频中文标点，适合单手拇指输入。',
       publishedAt: '2026-12-21',
+      downloadCount: 740,
+      likeCount: 120,
     ),
   ),
   MarketSeedItem(
@@ -337,6 +390,8 @@ List<MarketSeedItem> prototypeKeyboardSeeds() => [
       authorName: '拾光',
       description: '4×4 宽大按键减少误触，兼顾全拼与三拼习惯。',
       publishedAt: '2026-12-19',
+      downloadCount: 520,
+      likeCount: 95,
     ),
   ),
   MarketSeedItem(
@@ -349,6 +404,8 @@ List<MarketSeedItem> prototypeKeyboardSeeds() => [
       description: '标准 QWERTY 排布配键道6 完整音形助记，方便新手上手。',
       formatVersion: 3,
       publishedAt: '2026-12-17',
+      downloadCount: 310,
+      likeCount: 44,
     ),
   ),
 ];
@@ -371,17 +428,30 @@ class MarketCore extends SkinCore {
   final Set<String> blockedAuthors = {};
   final List<({String id, MarketReportReasonDto reason, String? detail})>
   reports = [];
-  final List<({MarketKindDto kind, String? query, String? cursor})> listCalls =
-      [];
+  final List<
+    ({MarketKindDto kind, String? query, String? cursor, MarketSortDto? sort})
+  >
+  listCalls = [];
   final List<String> loadCalls = [];
+  final List<String> downloadReportCalls = [];
+  final List<({String id, bool liked, bool reportDownloadFirst})> likeCalls =
+      [];
+  int marksCalls = 0;
+  int mineCalls = 0;
   final List<String> appliedKeyboards = [];
   final List<KeyboardSummaryDto> localKeyboards = [];
   AccountUserDto? account;
+  final Map<String, bool> marks = {};
+  final List<MarketItemDto> mineItems = [];
+  final Map<String, ({int downloadCount, int likeCount})> serverCounts = {};
 
   int activeLoads = 0;
   int peakActiveLoads = 0;
+  int activeLikes = 0;
+  int peakActiveLikes = 0;
 
   bool offline = false;
+  bool statsSupported = true;
   bool failNextPage = false;
   bool failInstall = false;
   String? failingInstallId;
@@ -389,6 +459,10 @@ class MarketCore extends SkinCore {
   Object? reportError;
   Object? installError;
   Object? blockError;
+  Object? downloadReportError;
+  Object? likeError;
+  Object? marksError;
+  Object? mineError;
   Completer<void>? keyboardLibraryHold;
 
   /// Optional custom hooks for race-condition / concurrency / slow-load tests.
@@ -398,6 +472,20 @@ class MarketCore extends SkinCore {
     String? cursor,
   )?
   onList;
+  Future<MarketListPageDto> Function(
+    MarketKindDto kind,
+    String? query,
+    String? cursor,
+    MarketSortDto? sort,
+  )?
+  onListSorted;
+  Future<MarketItemStatsDto> Function(String id)? onRecordDownload;
+  Future<MarketItemStatsDto> Function(
+    String id,
+    bool liked,
+    bool reportDownloadFirst,
+  )?
+  onSetLike;
   Future<MarketLoadedItemDto> Function(MarketItemDto item)? onLoad;
   Future<MarketInstallResultDto> Function(MarketItemDto item)? onInstall;
   Future<List<KeyboardSummaryDto>> Function()? onGetKeyboardLibrary;
@@ -493,10 +581,56 @@ class MarketCore extends SkinCore {
     return null;
   }
 
+  ({int downloadCount, int likeCount}) _countsFor(MarketItemDto item) {
+    final override = serverCounts[item.id];
+    if (override != null) return override;
+    return (downloadCount: item.downloadCount, likeCount: item.likeCount);
+  }
+
+  MarketItemDto _withLiveCounts(MarketItemDto item) {
+    if (!statsSupported) {
+      return MarketItemDto(
+        id: item.id,
+        kind: item.kind,
+        name: item.name,
+        description: item.description,
+        author: item.author,
+        formatVersion: item.formatVersion,
+        contentHash: item.contentHash,
+        contentBytes: item.contentBytes,
+        publishedAt: item.publishedAt,
+        downloadCount: 0,
+        likeCount: 0,
+        status: item.status,
+        note: item.note,
+      );
+    }
+    final c = _countsFor(item);
+    if (c.downloadCount == item.downloadCount && c.likeCount == item.likeCount) {
+      return item;
+    }
+    return MarketItemDto(
+      id: item.id,
+      kind: item.kind,
+      name: item.name,
+      description: item.description,
+      author: item.author,
+      formatVersion: item.formatVersion,
+      contentHash: item.contentHash,
+      contentBytes: item.contentBytes,
+      publishedAt: item.publishedAt,
+      downloadCount: c.downloadCount,
+      likeCount: c.likeCount,
+      status: item.status,
+      note: item.note,
+    );
+  }
+
   Future<MarketListPageDto> _defaultList(
     MarketKindDto kind,
     String? query,
     String? cursor,
+    MarketSortDto? sort,
   ) async {
     if (listError != null) throw listError!;
     if (offline) {
@@ -517,15 +651,139 @@ class MarketCore extends SkinCore {
       for (final seed in source)
         if (!blockedAuthors.contains(seed.item.author.id) &&
             (q.isEmpty || seed.item.name.toLowerCase().contains(q)))
-          seed.item,
+          _withLiveCounts(seed.item),
     ];
+    final effectiveSort = sort ?? MarketSortDto.downloads;
+    if (statsSupported) {
+      filtered.sort((a, b) {
+        final primary = switch (effectiveSort) {
+          MarketSortDto.downloads => b.downloadCount.compareTo(a.downloadCount),
+          MarketSortDto.likes => b.likeCount.compareTo(a.likeCount),
+          MarketSortDto.newest => b.publishedAt.compareTo(a.publishedAt),
+        };
+        if (primary != 0) return primary;
+        final byDate = b.publishedAt.compareTo(a.publishedAt);
+        if (byDate != 0) return byDate;
+        return a.id.compareTo(b.id);
+      });
+    }
     final offset = cursor == null ? 0 : (int.tryParse(cursor) ?? 0);
     final end = (offset + pageSize).clamp(0, filtered.length);
     final items = offset >= filtered.length
         ? <MarketItemDto>[]
         : filtered.sublist(offset, end);
     final nextCursor = end < filtered.length ? '$end' : null;
-    return MarketListPageDto(items: items, nextCursor: nextCursor);
+    return MarketListPageDto(
+      items: items,
+      nextCursor: nextCursor,
+      statsSupported: statsSupported,
+    );
+  }
+
+  Future<MarketItemStatsDto> _defaultRecordDownload(String id) async {
+    if (!statsSupported) {
+      throw const MarketErrorDto(
+        code: MarketErrorCodeDto.notFound,
+        message: '未找到该市场内容',
+      );
+    }
+    if (offline) {
+      throw const MarketErrorDto(
+        code: MarketErrorCodeDto.offline,
+        message: '网络不可用，请检查网络连接',
+      );
+    }
+    if (downloadReportError != null) throw downloadReportError!;
+    final seed = _findSeed(id);
+    if (seed == null) {
+      throw const MarketErrorDto(
+        code: MarketErrorCodeDto.notFound,
+        message: '未找到该市场内容',
+      );
+    }
+    final c = _countsFor(seed.item);
+    final isOwn = mineItems.any((m) => m.id == id || m.author.id == seed.item.author.id);
+    if (!isOwn && !marks.containsKey(id)) {
+      final next = (downloadCount: c.downloadCount + 1, likeCount: c.likeCount);
+      serverCounts[id] = next;
+      if (account != null) marks[id] = false;
+      return MarketItemStatsDto(
+        downloadCount: next.downloadCount,
+        likeCount: next.likeCount,
+        liked: marks[id] ?? false,
+      );
+    }
+    return MarketItemStatsDto(
+      downloadCount: c.downloadCount,
+      likeCount: c.likeCount,
+      liked: marks[id] ?? false,
+    );
+  }
+
+  Future<MarketItemStatsDto> _defaultSetLike(
+    String id,
+    bool liked,
+    bool reportDownloadFirst,
+  ) async {
+    if (!statsSupported) {
+      throw const MarketErrorDto(
+        code: MarketErrorCodeDto.notFound,
+        message: '未找到该市场内容',
+      );
+    }
+    if (offline) {
+      throw const MarketErrorDto(
+        code: MarketErrorCodeDto.offline,
+        message: '网络不可用，请检查网络连接',
+      );
+    }
+    if (account == null) {
+      throw const MarketErrorDto(
+        code: MarketErrorCodeDto.unauthorized,
+        message: '请先登录 KeyTao 账号',
+      );
+    }
+    if (likeError != null) throw likeError!;
+    final seed = _findSeed(id);
+    if (seed == null) {
+      throw const MarketErrorDto(
+        code: MarketErrorCodeDto.notFound,
+        message: '未找到该市场内容',
+      );
+    }
+    if (mineItems.any((m) => m.id == id || m.author.id == seed.item.author.id)) {
+      throw const MarketErrorDto(
+        code: MarketErrorCodeDto.ownItem,
+        message: '不能喜欢自己分享的内容',
+      );
+    }
+    if (reportDownloadFirst && !marks.containsKey(id)) {
+      final c = _countsFor(seed.item);
+      serverCounts[id] = (
+        downloadCount: c.downloadCount + 1,
+        likeCount: c.likeCount,
+      );
+      marks[id] = false;
+    }
+    if (!marks.containsKey(id)) {
+      throw const MarketErrorDto(
+        code: MarketErrorCodeDto.notDownloaded,
+        message: '下载后才能喜欢',
+      );
+    }
+    final prev = marks[id]!;
+    final c = _countsFor(seed.item);
+    var nextLikes = c.likeCount;
+    if (prev != liked) {
+      nextLikes = (c.likeCount + (liked ? 1 : -1)).clamp(0, 1 << 30);
+      marks[id] = liked;
+      serverCounts[id] = (downloadCount: c.downloadCount, likeCount: nextLikes);
+    }
+    return MarketItemStatsDto(
+      downloadCount: c.downloadCount,
+      likeCount: nextLikes,
+      liked: liked,
+    );
   }
 
   Future<MarketLoadedItemDto> _defaultLoad(MarketItemDto item) async {
@@ -715,10 +973,72 @@ class MarketCore extends SkinCore {
         final kind = args[#kind] as MarketKindDto;
         final query = args[#query] as String?;
         final cursor = args[#cursor] as String?;
-        listCalls.add((kind: kind, query: query, cursor: cursor));
+        final sort = args[#sort] as MarketSortDto?;
+        listCalls.add((kind: kind, query: query, cursor: cursor, sort: sort));
+        if (onListSorted != null) {
+          return onListSorted!(kind, query, cursor, sort);
+        }
         return onList != null
             ? onList!(kind, query, cursor)
-            : _defaultList(kind, query, cursor);
+            : _defaultList(kind, query, cursor, sort);
+      case #crateApiMarketMarketRecordDownload:
+        final id = args[#id] as String;
+        downloadReportCalls.add(id);
+        return onRecordDownload != null
+            ? onRecordDownload!(id)
+            : _defaultRecordDownload(id);
+      case #crateApiMarketMarketSetLike:
+        final id = args[#id] as String;
+        final liked = args[#liked] as bool;
+        final reportDownloadFirst = args[#reportDownloadFirst] as bool;
+        likeCalls.add((
+          id: id,
+          liked: liked,
+          reportDownloadFirst: reportDownloadFirst,
+        ));
+        activeLikes++;
+        if (activeLikes > peakActiveLikes) peakActiveLikes = activeLikes;
+        final likeFuture = onSetLike != null
+            ? onSetLike!(id, liked, reportDownloadFirst)
+            : _defaultSetLike(id, liked, reportDownloadFirst);
+        return likeFuture.whenComplete(() => activeLikes--);
+      case #crateApiMarketMarketMarks:
+        marksCalls++;
+        if (marksError != null) return Future<List<MarketMarkDto>>.error(marksError!);
+        if (!statsSupported) {
+          return Future<List<MarketMarkDto>>.error(
+            const MarketErrorDto(
+              code: MarketErrorCodeDto.notFound,
+              message: '未找到该市场内容',
+            ),
+          );
+        }
+        if (account == null) {
+          return Future<List<MarketMarkDto>>.error(
+            const MarketErrorDto(
+              code: MarketErrorCodeDto.unauthorized,
+              message: '请先登录 KeyTao 账号',
+            ),
+          );
+        }
+        return Future.value([
+          for (final entry in marks.entries)
+            MarketMarkDto(id: entry.key, liked: entry.value),
+        ]);
+      case #crateApiMarketMarketMine:
+        mineCalls++;
+        if (mineError != null) return Future<MarketMineResultDto>.error(mineError!);
+        if (account == null) {
+          return Future<MarketMineResultDto>.error(
+            const MarketErrorDto(
+              code: MarketErrorCodeDto.unauthorized,
+              message: '请先登录 KeyTao 账号',
+            ),
+          );
+        }
+        return Future.value(
+          MarketMineResultDto(items: List.of(mineItems), limit: 30),
+        );
       case #crateApiMarketMarketLoad:
         final item = args[#item] as MarketItemDto;
         loadCalls.add(item.id);
@@ -807,6 +1127,40 @@ class MarketController extends SkinController {
   }
 
   final MarketCore marketCore;
+
+  @override
+  Future<bool> login(String name, String password) async {
+    if (loggingIn) return false;
+    loggingIn = true;
+    accountError = null;
+    notifyListeners();
+    try {
+      accountUser =
+          await marketCore.noSuchMethod(
+                Invocation.method(#crateApiCoreAccountLogin, const [], {
+                  #name: name,
+                  #password: password,
+                }),
+              )
+              as AccountUserDto;
+      return true;
+    } catch (failure) {
+      accountError = failure.toString();
+      return false;
+    } finally {
+      loggingIn = false;
+      notifyListeners();
+    }
+  }
+
+  @override
+  Future<void> logout() async {
+    await marketCore.noSuchMethod(
+      Invocation.method(#crateApiCoreAccountLogout, const [], const {}),
+    );
+    accountUser = null;
+    notifyListeners();
+  }
 
   @override
   Future<void> reloadAccountSession({bool checkSchemeProfile = true}) async {

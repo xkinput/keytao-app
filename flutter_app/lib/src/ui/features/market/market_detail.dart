@@ -9,6 +9,7 @@ import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../mobile_keyboard_preview.dart';
 import '../../shell_frame.dart' show openSubPage;
+import '../account/login.dart' show showAccountDialog;
 import '../keyboard/keyboard_pictures.dart';
 import '../skin/candidate_panel_preview.dart';
 import '../skin/theme_thumbnail.dart' show ThemeThumbnail;
@@ -106,6 +107,50 @@ Future<void> useMarketItem(
       showToast(context, classifyMarketError(failure).message);
     }
   }
+}
+
+Future<void> toggleMarketLike(
+  BuildContext context,
+  AppController controller,
+  MarketState state,
+  MarketItemDto item,
+) async {
+  if (controller.accountUser == null) {
+    await showAccountDialog(
+      context,
+      controller,
+      onSignedIn: () {
+        if (!context.mounted) return;
+        unawaited(_likeAfterSignIn(context, state, item));
+      },
+    );
+    return;
+  }
+  state.toggleLike(
+    item,
+    onError: (failure) {
+      if (context.mounted) {
+        showToast(context, classifyMarketError(failure).message);
+      }
+    },
+  );
+}
+
+Future<void> _likeAfterSignIn(
+  BuildContext context,
+  MarketState state,
+  MarketItemDto item,
+) async {
+  await state.syncAccountMarketState();
+  if (!context.mounted || !state.canLike(item) || state.isLiked(item)) return;
+  state.toggleLike(
+    item,
+    onError: (failure) {
+      if (context.mounted) {
+        showToast(context, classifyMarketError(failure).message);
+      }
+    },
+  );
 }
 
 Future<void> _blockAuthor(
@@ -265,6 +310,15 @@ class _MarketDetailDialogState extends State<_MarketDetailDialog> {
               unawaited(downloadMarketItem(context, _state, widget.item)),
           onUse: () => unawaited(useMarketItem(context, _state, widget.item)),
         ),
+        if (_state.canLike(widget.item))
+          MarketLikeButton(
+            item: widget.item,
+            state: _state,
+            inDetail: true,
+            onPress: () => unawaited(
+              toggleMarketLike(context, widget.controller, _state, widget.item),
+            ),
+          ),
       ],
       child: _MarketDetailContent(
         controller: widget.controller,
@@ -384,6 +438,7 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
                   Wrap(
                     spacing: AppSpace.s12,
                     runSpacing: AppSpace.s4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       Text(
                         item.author.name,
@@ -395,6 +450,18 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
                             .merge(AppType.tabular)
                             .copyWith(color: palette.muted),
                       ),
+                      if (widget.state.statsSupported) ...[
+                        MarketStatCount(
+                          key: ValueKey('market-detail-downloads-${item.id}'),
+                          icon: AppIcons.download,
+                          count: widget.state.downloadCountOf(item),
+                        ),
+                        MarketStatCount(
+                          key: ValueKey('market-detail-likes-${item.id}'),
+                          icon: AppIcons.heart,
+                          count: widget.state.likeCountOf(item),
+                        ),
+                      ],
                     ],
                   ),
                 ],
@@ -419,14 +486,36 @@ class _MarketDetailContentState extends State<_MarketDetailContent> {
             style: AppType.body.copyWith(color: palette.ink),
           ),
         if (!widget.inDialog)
-          MarketItemAction(
-            item: item,
-            state: widget.state,
-            inDetail: true,
-            block: true,
-            onDownload: () =>
-                unawaited(downloadMarketItem(context, widget.state, item)),
-            onUse: () => unawaited(useMarketItem(context, widget.state, item)),
+          Row(
+            spacing: AppSpace.s8,
+            children: [
+              Expanded(
+                child: MarketItemAction(
+                  item: item,
+                  state: widget.state,
+                  inDetail: true,
+                  block: true,
+                  onDownload: () =>
+                      unawaited(downloadMarketItem(context, widget.state, item)),
+                  onUse: () =>
+                      unawaited(useMarketItem(context, widget.state, item)),
+                ),
+              ),
+              if (widget.state.canLike(item))
+                MarketLikeButton(
+                  item: item,
+                  state: widget.state,
+                  inDetail: true,
+                  onPress: () => unawaited(
+                    toggleMarketLike(
+                      context,
+                      widget.controller,
+                      widget.state,
+                      item,
+                    ),
+                  ),
+                ),
+            ],
           ),
       ],
     );
