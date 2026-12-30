@@ -259,9 +259,8 @@ tasks.matching {
     dependsOn("stageKeytaoSpeechLibs")
 }
 
-tasks.matching {
-    it.name.startsWith("merge") && it.name.endsWith("Assets") && !it.name.contains("AndroidTest")
-}.configureEach {
+// Flutter adds its assets after the merge of the Android assets.
+tasks.matching { it.name.startsWith("copyFlutterAssets") }.configureEach {
     val pruneScript = repoRoot.resolve("scripts/prune-unused-flutter-fonts.py")
     val python = if (System.getProperty("os.name").startsWith("Windows")) "python" else "python3"
     doLast {
