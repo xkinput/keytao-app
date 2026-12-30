@@ -605,7 +605,20 @@ private enum KeyTaoRawJsonLayerExtractor {
             let count = bytes.count
             var i = 0
             func skipWS() { while i < count && (bytes[i] == 0x20 || bytes[i] == 0x09 || bytes[i] == 0x0A || bytes[i] == 0x0D) { i += 1 } }
-            func isHex(_ b: UInt8) -> Bool { (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66) }
+            func hexVal(_ b: UInt8) -> UInt16? {
+                if b >= 0x30 && b <= 0x39 { return UInt16(b - 0x30) }
+                if b >= 0x41 && b <= 0x46 { return UInt16(b - 0x41 + 10) }
+                if b >= 0x61 && b <= 0x66 { return UInt16(b - 0x61 + 10) }
+                return nil
+            }
+            func parseHex4(at idx: Int) -> UInt16? {
+                guard idx + 3 < count,
+                      let h0 = hexVal(bytes[idx]),
+                      let h1 = hexVal(bytes[idx + 1]),
+                      let h2 = hexVal(bytes[idx + 2]),
+                      let h3 = hexVal(bytes[idx + 3]) else { return nil }
+                return (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+            }
             func scanString(allowEscape: Bool = true) -> (Int, Int)? {
                 guard i < count, bytes[i] == 0x22 else { return nil }
                 let s = i; i += 1
@@ -617,8 +630,16 @@ private enum KeyTaoRawJsonLayerExtractor {
                         guard allowEscape, i + 1 < count else { return nil }
                         let e = bytes[i + 1]
                         if e == 0x75 {
-                            guard i + 5 < count, isHex(bytes[i + 2]), isHex(bytes[i + 3]), isHex(bytes[i + 4]), isHex(bytes[i + 5]) else { return nil }
-                            i += 6
+                            guard let u1 = parseHex4(at: i + 2) else { return nil }
+                            if u1 >= 0xD800 && u1 <= 0xDBFF {
+                                guard i + 11 < count, bytes[i + 6] == 0x5C, bytes[i + 7] == 0x75,
+                                      let u2 = parseHex4(at: i + 8), u2 >= 0xDC00, u2 <= 0xDFFF else { return nil }
+                                i += 12
+                            } else if u1 >= 0xDC00 && u1 <= 0xDFFF {
+                                return nil
+                            } else {
+                                i += 6
+                            }
                         } else if e == 0x22 || e == 0x5C || e == 0x2F || e == 0x62 || e == 0x66 || e == 0x6E || e == 0x72 || e == 0x74 {
                             i += 2
                         } else { return nil }
@@ -653,53 +674,65 @@ private enum KeyTaoRawJsonLayerExtractor {
                 if b == 0x66 && i + 4 < count && bytes[i+1] == 0x61 && bytes[i+2] == 0x6C && bytes[i+3] == 0x73 && bytes[i+4] == 0x65 { i += 5; return (s, i) }
                 if b == 0x6E && i + 3 < count && bytes[i+1] == 0x75 && bytes[i+2] == 0x6C && bytes[i+3] == 0x6C { i += 4; return (s, i) }
                 if b == 0x2D { i += 1; guard i < count else { return nil } }
-                if bytes[i] == 0x30 { i += 1 }
-                else if bytes[i] >= 0x31 && bytes[i] <= 0x39 { while i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 { i += 1 } }
+                var intDigits = 0
+                if bytes[i] == 0x30 { i += 1; intDigits = 1 }
+                else if bytes[i] >= 0x31 && bytes[i] <= 0x39 {
+                    while i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 {
+                        i += 1; intDigits += 1
+                        if intDigits > 15 { return nil }
+                    }
+                }
                 else { return nil }
-                if i < count && bytes[i] == 0x2E { i += 1; guard i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 else { return nil }; while i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 { i += 1 } }
-                if i < count && (bytes[i] == 0x65 || bytes[i] == 0x45) {
-                    i += 1; if i < count && (bytes[i] == 0x2B || bytes[i] == 0x2D) { i += 1 }
-                    guard i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 else { return nil }
+                if i < count && bytes[i] == 0x2E {
+                    i += 1; guard i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 else { return nil }
                     while i < count && bytes[i] >= 0x30 && bytes[i] <= 0x39 { i += 1 }
+                }
+                if i < count && (bytes[i] == 0x65 || bytes[i] == 0x45) {
+                    // Exponents (including overflow/underflow forms) fall back to Foundation.
+                    return nil
                 }
                 return (s, i)
             }
             func plainKey(_ r: (Int, Int)) -> String { String(decoding: UnsafeBufferPointer(rebasing: bytes[(r.0 + 1)..<(r.1 - 1)]), as: UTF8.self) }
-            // Verifies a validated layer slice starts with `[[{..."label":"...` (guaranteed non-empty after normalization).
+            // Verifies a validated layer slice starts with `[[{...}]]` where the first key object has
+            // a direct, unescaped, non-duplicate `"label"` key with a string value (guaranteed non-empty).
             func layerSliceHasLabeledKey(_ r: (Int, Int)) -> Bool {
-                var p = r.0; func ws() { while p < r.1 && (bytes[p] == 0x20 || bytes[p] == 0x09 || bytes[p] == 0x0A || bytes[p] == 0x0D) { p += 1 } }
-                ws(); guard p < r.1, bytes[p] == 0x5B else { return false }; p += 1
-                ws(); guard p < r.1, bytes[p] == 0x5B else { return false }; p += 1
-                ws(); guard p < r.1, bytes[p] == 0x7B else { return false }
-                let needle: [UInt8] = [0x22, 0x6C, 0x61, 0x62, 0x65, 0x6C, 0x22] // "label"
-                let limit = min(r.1, p + 512)
-                var q = p
-                while q + needle.count + 2 < limit {
-                    if bytes[q] == 0x22 && (0..<needle.count).allSatisfy({ bytes[q + $0] == needle[$0] }) {
-                        var k = q + needle.count
-                        while k < limit && (bytes[k] == 0x20 || bytes[k] == 0x09 || bytes[k] == 0x0A || bytes[k] == 0x0D) { k += 1 }
-                        if k < limit && bytes[k] == 0x3A {
-                            k += 1
-                            while k < limit && (bytes[k] == 0x20 || bytes[k] == 0x09 || bytes[k] == 0x0A || bytes[k] == 0x0D) { k += 1 }
-                            if k < limit && bytes[k] == 0x22 { return true }
-                        }
+                let saved = i; defer { i = saved }; i = r.0
+                skipWS(); guard i < r.1, bytes[i] == 0x5B else { return false }; i += 1
+                skipWS(); guard i < r.1, bytes[i] == 0x5B else { return false }; i += 1
+                skipWS(); guard i < r.1, bytes[i] == 0x7B else { return false }; i += 1
+                skipWS(); if i < r.1 && bytes[i] == 0x7D { return false }
+                var seenKeys: Set<String> = []
+                var hasStringLabel = false
+                while true {
+                    skipWS(); guard let kr = scanString(allowEscape: false), kr.1 <= r.1 else { return false }
+                    let k = plainKey(kr)
+                    guard seenKeys.insert(k).inserted else { return false }
+                    skipWS(); guard i < r.1, bytes[i] == 0x3A else { return false }; i += 1
+                    guard let vr = scanValue(depth: 5), vr.1 <= r.1 else { return false }
+                    if k == "label" {
+                        guard bytes[vr.0] == 0x22 else { return false }
+                        hasStringLabel = true
                     }
-                    q += 1
+                    skipWS(); guard i < r.1 else { return false }
+                    if bytes[i] == 0x2C { i += 1; continue }
+                    if bytes[i] == 0x7D { return hasStringLabel }
+                    return false
                 }
-                return false
             }
             func parseLayers(_ r: (Int, Int)) -> [String: Data]? {
                 let saved = i; defer { i = saved }; i = r.0
                 skipWS(); guard i < r.1, bytes[i] == 0x7B else { return nil }; i += 1; skipWS()
                 var map: [String: Data] = [:]; var seen: Set<String> = []
-                if i < r.1 && bytes[i] == 0x7D { return map }
+                if i < r.1 && bytes[i] == 0x7D { i += 1; return i == r.1 ? map : nil }
                 while true {
                     skipWS(); guard let kr = scanString(allowEscape: false) else { return nil }
-                    let rawKey = plainKey(kr); guard seen.insert(rawKey).inserted else { return nil }
+                    let rawKey = plainKey(kr)
+                    let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !key.isEmpty, rawKey == key, seen.insert(key).inserted else { return nil }
                     skipWS(); guard i < r.1, bytes[i] == 0x3A else { return nil }; i += 1
                     guard let vr = scanValue(depth: 2), vr.1 <= r.1 else { return nil }
-                    let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !key.isEmpty && key != "letters" && key != "numbers" && key != "symbols" {
+                    if key != "letters" && key != "numbers" && key != "symbols" {
                         // Any non-array (e.g. {"rows":...}) or empty/unlabeled array falls back to full JSONDecoder.
                         guard layerSliceHasLabeledKey(vr) else { return nil }
                         map[key] = data.subdata(in: vr.0..<vr.1)
@@ -1618,11 +1651,13 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         let message: String
     }
 
+    static var disableRawLayerExtractorForTesting = false
+
     static func decodeKeyboardWithProblem(json: String?) -> (config: KeyTaoIOSImeConfig?, problem: DecodedKeyboardProblem?) {
         guard let json, let data = json.data(using: .utf8) else {
             return (nil, nil)
         }
-        let extracted = KeyTaoRawJsonLayerExtractor.extract(from: data)
+        let extracted = Self.disableRawLayerExtractorForTesting ? nil : KeyTaoRawJsonLayerExtractor.extract(from: data)
         let headerData = extracted?.strippedHeader ?? data
         KeyTaoDecodeCounters.keyboardHeaderDecodes += 1
         guard let keyboard = try? JSONDecoder().decode(KeyTaoThemeKeyboard.self, from: headerData) else {
