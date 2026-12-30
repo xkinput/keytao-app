@@ -327,11 +327,17 @@ final class KeyTaoRuntime {
     private func refreshAiShortcuts() {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let userDir = resolveUserDataDir(home: home)
-        _ = KeyTaoVoiceEngineStore.shared.refresh(userDir: userDir)
-        guard let ptr = userDir.withCString({ keytao_ai_shortcuts_json_at($0) }) else { return }
-        defer { keytao_free_string(ptr) }
-        if let shortcuts = KeyTaoAiShortcuts.decode(json: String(cString: ptr)),
-           KeyTaoAiShortcutsStore.shared.update(shortcuts) {
+        let previousEngine = KeyTaoVoiceEngineStore.shared.current
+        let nextEngine = KeyTaoVoiceEngineStore.shared.refresh(userDir: userDir)
+        let engineChanged = previousEngine != nextEngine
+        var shortcutsChanged = false
+        if let ptr = userDir.withCString({ keytao_ai_shortcuts_json_at($0) }) {
+            defer { keytao_free_string(ptr) }
+            if let shortcuts = KeyTaoAiShortcuts.decode(json: String(cString: ptr)) {
+                shortcutsChanged = KeyTaoAiShortcutsStore.shared.update(shortcuts)
+            }
+        }
+        if shortcutsChanged || engineChanged {
             DispatchQueue.main.async {
                 NotificationCenter.default.post(name: Self.aiShortcutsDidChangeNotification, object: nil)
             }

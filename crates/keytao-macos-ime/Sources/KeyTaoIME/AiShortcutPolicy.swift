@@ -138,9 +138,16 @@ struct KeyTaoAiShortcuts: Decodable, Equatable {
         to menu: NSMenu,
         assistantAction: Selector,
         liveTranslateAction: Selector,
-        livePolishAction: Selector
+        livePolishAction: Selector,
+        voiceAction: Selector? = nil,
+        voiceAvailable: Bool = true,
+        voiceTarget: AnyObject? = nil
     ) {
-        for item in menu.items {
+        var livePolishIndex: Int?
+        var livePolishTarget: AnyObject?
+        var voiceItem: NSMenuItem?
+
+        for (index, item) in menu.items.enumerated() {
             switch item.action {
             case assistantAction:
                 item.title = menuTitle(base: "AI 润色与翻译", binding: assistant)
@@ -148,9 +155,34 @@ struct KeyTaoAiShortcuts: Decodable, Equatable {
                 item.title = menuTitle(base: "边输边译", binding: liveTranslate)
             case livePolishAction:
                 item.title = menuTitle(base: "边输边润色", binding: livePolish)
+                livePolishIndex = index
+                livePolishTarget = item.target
+            case let action where voiceAction != nil && action == voiceAction:
+                voiceItem = item
             default:
                 break
             }
+        }
+
+        guard let voiceAction else { return }
+        if voiceAvailable {
+            let title = menuTitle(base: "语音输入", binding: voice)
+            if let voiceItem {
+                voiceItem.title = title
+            } else {
+                let item = NSMenuItem(title: title, action: voiceAction, keyEquivalent: "")
+                item.target = voiceTarget ?? livePolishTarget
+                item.isEnabled = true
+                if let livePolishIndex {
+                    menu.insertItem(item, at: livePolishIndex + 1)
+                } else if let separatorIndex = menu.items.firstIndex(where: { $0.isSeparatorItem }) {
+                    menu.insertItem(item, at: separatorIndex)
+                } else {
+                    menu.addItem(item)
+                }
+            }
+        } else if let voiceItem {
+            menu.removeItem(voiceItem)
         }
     }
 
