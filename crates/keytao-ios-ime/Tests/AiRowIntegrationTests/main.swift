@@ -24,6 +24,7 @@ final class StubRuntime {
     var customProviderInstalled = false
     var quickAddCalledOnMainThread: Bool?
     var quickAddCallCount = 0
+    var quickAddDelayMs: UInt32 = 0
     var onProcessKey: ((UInt32) -> KeyTaoImeState?)?
     var onSelectCandidate: ((Int) -> KeyTaoImeState?)?
 
@@ -37,6 +38,8 @@ final class StubRuntime {
         clearCompositionCalls = 0
         clearPredictionContextCalls = 0
         candidateWordRequest = nil
+        quickAddCallCount = 0
+        quickAddDelayMs = 0
         onProcessKey = nil
         onSelectCandidate = nil
     }
@@ -78,6 +81,13 @@ func stub_create_session() -> UnsafeMutableRawPointer? {
 @_cdecl("keytao_engine_capabilities")
 func stub_engine_capabilities() -> UInt32 { 0xFFFF }
 
+@_cdecl("keytao_text_to_keysym")
+func stub_text_to_keysym(_ text: UnsafePointer<CChar>?) -> UInt32 {
+    guard let text, let s = String(validatingUTF8: text), s.count == 1,
+          let scalar = s.unicodeScalars.first, scalar.isASCII else { return 0 }
+    return scalar.value
+}
+
 @_cdecl("keytao_schema_availability_json")
 func stub_schema_availability(_: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
     strdup(#"{"installed":true,"deployed":true,"deploying":false}"#)
@@ -101,9 +111,9 @@ func stub_session_process_key(_: UnsafeMutableRawPointer?, _ key: UInt32, _: UIn
         rt.currentState = custom.withoutTransientCommit()
         return rt.encode(custom)
     }
-    // Simulate legacy core behavior: digits 1..9 commit unlabeled AI entries if prediction/cloudStart wasn't cleared!
-    if key >= 0x31 && key <= 0x39 {
-        let d = Int(key - 0x31)
+    // Simulate legacy core behavior: digits 1..9 (and 0 on 10-candidate schemas) commit unlabeled AI entries if prediction/cloudStart wasn't cleared!
+    if (key >= 0x31 && key <= 0x39) || key == 0x30 {
+        let d = key == 0x30 ? 9 : Int(key - 0x31)
         if rt.currentState.prediction, d < rt.currentState.candidates.count {
             var next = KeyTaoImeState.empty
             next.committed = rt.currentState.candidates[d].text
@@ -199,6 +209,7 @@ func stub_quick_add(
     _ word: UnsafePointer<CChar>?, _ code: UnsafePointer<CChar>?
 ) -> UnsafeMutablePointer<CChar>? {
     let rt = StubRuntime.shared
+    if rt.quickAddDelayMs > 0 { usleep(rt.quickAddDelayMs * 1000) }
     rt.quickAddCalledOnMainThread = Thread.isMainThread
     rt.quickAddCallCount += 1
     let w = word.map { String(cString: $0) } ?? ""
@@ -630,14 +641,14 @@ func test5_PostCommitPriority() {
     view.layoutIfNeeded()
     expect(view.replacesToolbarWithCloudBar && !view.candidateAiBarForTesting.isHidden, "T5: post-commit AI comes back after backspace preview clears")
 
-    // 3. Clipboard suggestion takes priority, then AI comes back.
+    // 3. A new clipboard copy ends an active post-commit AI row; it does NOT come back when cleared.
     view.update(clipboardFullAccess: true)
     view.update(clipboardSuggestion: "刚刚复制的文字", copiedAt: Date().timeIntervalSince1970)
     view.layoutIfNeeded()
     expect(!view.replacesToolbarWithCloudBar && view.candidateAiBarForTesting.isHidden, "T5: clipboard suggestion must take priority over post-commit AI")
     view.clearClipboardSuggestion(consume: false)
     view.layoutIfNeeded()
-    expect(view.replacesToolbarWithCloudBar && !view.candidateAiBarForTesting.isHidden, "T5: post-commit AI comes back after clipboard suggestion clears")
+    expect(!view.replacesToolbarWithCloudBar && view.candidateAiBarForTesting.isHidden, "T5: post-commit AI must NOT come back after a new copy ended it")
 }
 
 // MARK: - Test 7: 编辑词条 vs 插入词条
@@ -857,6 +868,328 @@ func runPerfBenchmark() {
                  dragLayoutMs / Double(frames), dragLayoutAllocs / UInt64(frames), dragLayoutBytes / UInt64(frames), frames))
 }
 
+// MARK: - Test 8: Unified Clipboard & AI Rules
+
+func test8_ClipboardAndAiRules() {
+    let vc = makeController()
+    let kbView = vc.keyboardViewForTesting()!
+    kbView.update(clipboardFullAccess: true)
+
+    // 1. A new copy ends an active post-commit AI row and it never comes back.
+    let post = makePostCommitState(texts: ["到了告诉你", "你来接我吗"])
+    StubRuntime.shared.currentState = post
+    vc.setCurrentStateForTesting(post)
+    kbView.layoutIfNeeded()
+    expect(kbView.replacesToolbarWithCloudBar && !kbView.candidateAiBarForTesting.isHidden,
+           "T8: post-commit AI visible before copy")
+
+    let now = Date().timeIntervalSince1970
+    let items = [
+        KeyTaoClipboardSuggestionItem(key: "第一条", text: "第一条", copiedAt: now),
+        KeyTaoClipboardSuggestionItem(key: "第二条", text: "第二条", copiedAt: now - 1),
+        KeyTaoClipboardSuggestionItem(key: "第三条", text: "第三条", copiedAt: now - 2),
+    ]
+    kbView.update(clipboardSuggestions: items)
+    kbView.layoutIfNeeded()
+    expect(kbView.candidateAiBarForTesting.isHidden && !kbView.replacesToolbarWithCloudBar,
+           "T8: new copy must end active AI row")
+    expect(kbView.visibleClipboardSuggestionTextsForTesting == ["第一条", "第二条", "第三条"],
+           "T8: all 3 clipboard entries visible")
+
+    // 2. While clipboard entries are present, arriving AI predictions must NOT show an AI row.
+    StubRuntime.shared.currentState = post
+    vc.refreshCloudPredictionForTesting()
+    kbView.updateCloudPredictions(candidates: post.candidates, postCommit: true, loading: false, nowMs: 2000)
+    kbView.layoutIfNeeded()
+    expect(kbView.candidateAiBarForTesting.isHidden && !kbView.replacesToolbarWithCloudBar,
+           "T8: no AI row may show while clipboard entries are present")
+
+    // 3. Tapping one entry pastes it and keeps the remaining entries so user can paste several in a row.
+    vc.mockProxy.resetCounters()
+    let firstID = kbView.visibleClipboardSuggestionIDsForTesting[0]
+    kbView.dispatchKeyCommandForTesting(.panel("pasteClipboardSuggestion:\(firstID)"))
+    kbView.layoutIfNeeded()
+    expect(vc.mockProxy.insertedTexts == ["第一条"], "T8: tapping first clipboard entry inserts '第一条'")
+    expect(kbView.visibleClipboardSuggestionTextsForTesting == ["第二条", "第三条"],
+           "T8: tapping one clipboard entry must keep the others, got \(kbView.visibleClipboardSuggestionTextsForTesting)")
+    expect(kbView.candidateAiBarForTesting.isHidden, "T8: AI stays hidden while remaining clipboard entries are present")
+
+    let secondID = kbView.visibleClipboardSuggestionIDsForTesting[0]
+    kbView.dispatchKeyCommandForTesting(.panel("pasteClipboardSuggestion:\(secondID)"))
+    kbView.layoutIfNeeded()
+    expect(vc.mockProxy.insertedTexts == ["第一条", "第二条"], "T8: tapping second clipboard entry inserts '第二条'")
+    expect(kbView.visibleClipboardSuggestionTextsForTesting == ["第三条"],
+           "T8: third entry still stays for sequential paste")
+
+    // 4a. Direct commit ("writes something else") clears remaining clipboard entries (and AI does not come back).
+    vc.handleCommandForTesting(.directInput("！"))
+    kbView.layoutIfNeeded()
+    expect(kbView.visibleClipboardSuggestionTextsForTesting.isEmpty,
+           "T8: direct commit must clear remaining clipboard entries")
+    expect(kbView.candidateAiBarForTesting.isHidden && !kbView.replacesToolbarWithCloudBar,
+           "T8: ended AI row must not come back after clipboard clears")
+
+    // 4b. Composition clears remaining clipboard entries.
+    kbView.update(clipboardSuggestions: [KeyTaoClipboardSuggestionItem(key: "待清空A", text: "待清空A", copiedAt: now)])
+    kbView.layoutIfNeeded()
+    expect(kbView.visibleClipboardSuggestionTextsForTesting == ["待清空A"], "T8: setup for composition clear")
+    let typing = makeTypingState(preedit: "sj", nativeTexts: ["时间"])
+    StubRuntime.shared.currentState = typing
+    vc.applyStateForTesting(typing)
+    kbView.layoutIfNeeded()
+    expect(kbView.visibleClipboardSuggestionTextsForTesting.isEmpty,
+           "T8: starting a composition must clear clipboard entries")
+    vc.setCurrentStateForTesting(.empty)
+
+    // 4c. Voice input clears remaining clipboard entries.
+    kbView.update(clipboardSuggestions: [KeyTaoClipboardSuggestionItem(key: "待清空B", text: "待清空B", copiedAt: now)])
+    kbView.layoutIfNeeded()
+    kbView.updateVoiceInput(featureAvailable: true, fieldAllowed: true, phase: .listening)
+    kbView.updateVoiceInput(featureAvailable: true, fieldAllowed: true, phase: .idle)
+    kbView.layoutIfNeeded()
+    expect(kbView.visibleClipboardSuggestionTextsForTesting.isEmpty,
+           "T8: voice phase must clear clipboard entries so they do not return after voice ends")
+
+    kbView.update(clipboardSuggestions: [KeyTaoClipboardSuggestionItem(key: "待清空C", text: "待清空C", copiedAt: now)])
+    kbView.layoutIfNeeded()
+    vc.voiceInsertTextForTesting("语音内容")
+    kbView.layoutIfNeeded()
+    expect(kbView.visibleClipboardSuggestionTextsForTesting.isEmpty,
+           "T8: voice commit must clear clipboard entries")
+}
+
+// MARK: - Test 9 (Proof 1): Word-card save and transient notices do not freeze candidate bar
+
+func test9_WordCardSaveAndTransientNoticesProof1() {
+    let vc = makeController()
+    let kbView = vc.keyboardViewForTesting()!
+
+    // 1. Word card save via Enter uses auto-hiding notice, not permanent availabilityMessage.
+    vc.openWordCardForTesting(word: "高铁站", code: "gtz")
+    vc.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.enter, value: nil, fallbackValue: nil))
+    for _ in 0..<30 where vc.isWordCardOpenForTesting {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+    }
+    expect(!vc.isWordCardOpenForTesting, "T9: word card closed after quick-add")
+
+    let typing = makeTypingState(preedit: "sj", nativeTexts: ["时间", "事件", "世间", "实践"], cloudTexts: ["时间还没定"])
+    StubRuntime.shared.currentState = typing
+    vc.setCurrentStateForTesting(typing)
+    kbView.layoutIfNeeded()
+    expect(kbView.lastInlineCandidateFrameForTesting != nil,
+           "T9 (P1): after saving a word, typing 'sj' must display inline candidates")
+    expect(!kbView.candidateAiBarForTesting.isHidden,
+           "T9 (P1): after saving a word, typing AI bar must be visible")
+
+    // 2. Other transient notices (e.g. haptics without full access, AI in sensitive field) also clear on next state update.
+    vc.keyboardViewNeedsFullAccessForHaptics(kbView)
+    vc.setCurrentStateForTesting(typing)
+    kbView.layoutIfNeeded()
+    expect(kbView.lastInlineCandidateFrameForTesting != nil,
+           "T9: transient notice from haptics must not freeze candidate bar")
+
+    // 3. After toast expires (2.6s), post-commit AI bar must show cleanly.
+    vc.openWordCardForTesting(word: "测试词", code: "csc")
+    vc.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.enter, value: nil, fallbackValue: nil))
+    for _ in 0..<30 where vc.isWordCardOpenForTesting {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+    }
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 2.6))
+    let post = makePostCommitState(texts: ["到了告诉你"])
+    StubRuntime.shared.currentState = post
+    vc.setCurrentStateForTesting(post)
+    kbView.layoutIfNeeded()
+    expect(kbView.replacesToolbarWithCloudBar && !kbView.candidateAiBarForTesting.isHidden,
+           "T9 (P1): after word-card notice auto-hides, post-commit AI bar must show")
+}
+
+// MARK: - Test 10 (Proof 2): cachedInlineCandidateMetrics invalidates on all width/label inputs
+
+func test10_InlineCandidateMetricsCacheProof2() {
+    var themeA = theme
+    themeA.mobile.candidateBar.showComment = true
+    themeA.mobile.candidateBar.commentPosition = "inline"
+    themeA.mobile.candidateBar.paddingX = 18
+    themeA.mobile.candidateBar.inlineGap = 10
+    themeA.mobile.candidateBar.labelSuffix = "."
+
+    var themeB = theme
+    themeB.mobile.candidateBar.showComment = false
+    themeB.mobile.candidateBar.commentPosition = "inline"
+    themeB.mobile.candidateBar.paddingX = 2
+    themeB.mobile.candidateBar.inlineGap = 2
+    themeB.mobile.candidateBar.labelSuffix = ""
+
+    let texts = ["时间", "事件", "世间", "实践"]
+    let cands = texts.enumerated().map { KeyTaoCandidate(text: $1, comment: "sj", index: $0) }
+    let panelCands = texts.enumerated().map {
+        KeyTaoPanelCandidate(index: $0, label: "\($0 + 1)", text: $1, comment: "sj", selected: $0 == 0)
+    }
+    var state = KeyTaoImeState(
+        preedit: "sj", cursor: 2, selStart: 0, selEnd: 0,
+        candidates: cands, highlightedCandidateIndex: 0,
+        pageSize: 4, page: 0, isLastPage: true, committed: "",
+        selectKeys: "123456789", asciiMode: false,
+        schemaId: "keytao", schemaName: "键道6", accepted: true,
+        candidatePanel: KeyTaoPanelModel(
+            preedit: "sj", candidates: panelCands,
+            navigation: KeyTaoPanelNavigation(canGoPrevious: false, canGoNext: false)
+        )
+    )
+    state.cloudStart = nil
+
+    let engine = KeyTaoIOSEngine()
+    let switchedView = KeyTaoIOSKeyboardView(engine: engine, config: config, theme: themeA, state: state)
+    switchedView.frame = CGRect(x: 0, y: 0, width: 411, height: config.candidateBarHeightDp + config.effectiveKeyboardHeightDp)
+    switchedView.layoutIfNeeded()
+    let widthA = switchedView.candidateContentWidthForTesting
+    let measuresBefore = switchedView.candidateMeasureCountForTesting
+    expect(switchedView.inlineCandidateLabelsForTesting == ["1.", "2.", "3.", "4."],
+           "T10 (P2): Theme A labels should have '.' suffix, got \(switchedView.inlineCandidateLabelsForTesting)")
+
+    switchedView.update(theme: themeB)
+    switchedView.layoutIfNeeded()
+    let switchedWidthB = switchedView.candidateContentWidthForTesting
+    let measuresAfter = switchedView.candidateMeasureCountForTesting
+
+    let freshViewB = KeyTaoIOSKeyboardView(engine: engine, config: config, theme: themeB, state: state)
+    freshViewB.frame = CGRect(x: 0, y: 0, width: 411, height: config.candidateBarHeightDp + config.effectiveKeyboardHeightDp)
+    freshViewB.layoutIfNeeded()
+    let freshWidthB = freshViewB.candidateContentWidthForTesting
+
+    expect(abs(widthA - freshWidthB) > 20, "T10 (P2): Theme A and Theme B widths must differ")
+    expect(measuresAfter > measuresBefore,
+           "T10 (P2): theme change must re-measure inline candidates (before=\(measuresBefore), after=\(measuresAfter))")
+    expect(abs(switchedWidthB - freshWidthB) < 0.5,
+           "T10 (P2): switched width (\(switchedWidthB)) must match fresh Theme B width (\(freshWidthB))")
+    expect(switchedView.inlineCandidateLabelsForTesting == ["1", "2", "3", "4"],
+           "T10 (P2): Theme B labels must drop '.' suffix, got \(switchedView.inlineCandidateLabelsForTesting)")
+}
+
+// MARK: - Test 11: Gate Recovery, Edited Keys & Async Quick-Add Concurrency
+
+func test11_GateRecoveryAndAsyncQuickAdd() {
+    let vc = makeController()
+
+    vc.openWordCardForTesting(word: "测试", code: "cs")
+    vc.viewWillDisappear(false)
+    vc.viewWillAppear(false)
+    expect(!vc.isWordCardOpenForTesting, "T11: viewWillDisappear/viewWillAppear closes word card")
+    vc.mockProxy.resetCounters()
+    vc.handleCommandForTesting(.directInput("ok"))
+    drainMainQueue()
+    expect(vc.mockProxy.insertedTexts == ["ok"], "T11: host writes recover after hide/show")
+
+    vc.openWordCardForTesting(word: "测试", code: "cs")
+    vc.mockProxy.mockDocId = UUID()
+    vc.textWillChange(nil)
+    expect(!vc.isWordCardOpenForTesting, "T11: field change closes word card")
+
+    vc.openWordCardForTesting(word: "测试", code: "cs")
+    vc.didReceiveMemoryWarning()
+    expect(!vc.isWordCardOpenForTesting, "T11: didReceiveMemoryWarning closes word card")
+
+    // Double submit + hide mid-add
+    vc.openWordCardForTesting(word: "异步词", code: "ybc")
+    StubRuntime.shared.quickAddCallCount = 0
+    StubRuntime.shared.quickAddDelayMs = 80
+    vc.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.enter, value: nil, fallbackValue: nil))
+    vc.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.enter, value: nil, fallbackValue: nil))
+    vc.viewWillDisappear(false)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
+    expect(StubRuntime.shared.quickAddCallCount == 1,
+           "T11: double-tap submit must dispatch only once (\(StubRuntime.shared.quickAddCallCount))")
+    expect(!vc.isWordCardOpenForTesting, "T11: word card stays closed after hide mid-add")
+}
+
+// MARK: - Test 12: Small 1 to Small 5
+
+func test12_Small1To5Regressions() {
+    let vc = makeController()
+    let kbView = vc.keyboardViewForTesting()!
+
+    // Small 1: Edited key with .panel("addWord") through KeyTaoIOSKeyboardView opens word card.
+    expect(!vc.isWordCardOpenForTesting, "Small1 setup: card closed")
+    kbView.dispatchKeyCommandForTesting(.panel("addWord"))
+    expect(vc.isWordCardOpenForTesting, "Small1: .panel('addWord') dispatched through KeyTaoIOSKeyboardView must open word card")
+
+    // Small 2: rimeInput(",", fallbackValue: "，") in 编码 appends ASCII ',' instead of fullwidth '，'.
+    vc.openWordCardForTesting(word: "测试", code: "cs")
+    expect(vc.wordCardActiveFieldForTesting == .code, "Small2 setup: code field focused")
+    vc.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.rimeInput, value: ",", fallbackValue: "，"))
+    expect(vc.wordCardCodeForTesting == "cs,",
+           "Small2: rimeInput comma in 编码 must append ASCII ',', got '\(vc.wordCardCodeForTesting)'")
+    vc.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.input, value: ";", fallbackValue: "；"))
+    expect(vc.wordCardCodeForTesting == "cs,;",
+           "Small2: input semicolon in 编码 must append ASCII ';', got '\(vc.wordCardCodeForTesting)'")
+    vc.viewWillDisappear(false)
+    vc.viewWillAppear(false)
+
+    // Small 3: Multi-char rimeInput starting with digit AND digit '0' on 10-candidate schema never commit unlabeled AI.
+    let vc3 = makeController()
+    let tenCandidates = (0..<10).map { "词\($0)" }
+    var post10 = makePostCommitState(texts: tenCandidates)
+    post10.selectKeys = "1234567890"
+    StubRuntime.shared.currentState = post10
+    vc3.setCurrentStateForTesting(post10)
+    vc3.mockProxy.resetCounters()
+    vc3.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.input, value: "0", fallbackValue: "0"))
+    expect(!vc3.mockProxy.insertedTexts.contains("词9"),
+           "Small3: digit '0' on 10-candidate schema must NOT commit unlabeled AI '词9', got \(vc3.mockProxy.insertedTexts)")
+    expect(vc3.mockProxy.insertedTexts == ["0"],
+           "Small3: digit '0' must insert literal '0', got \(vc3.mockProxy.insertedTexts)")
+
+    let typingWithAi = makeTypingState(preedit: "sj", nativeTexts: ["时间", "事件"], cloudTexts: ["时间还没定"])
+    StubRuntime.shared.currentState = typingWithAi
+    vc3.setCurrentStateForTesting(typingWithAi)
+    vc3.mockProxy.resetCounters()
+    vc3.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.rimeInput, value: "3a", fallbackValue: "3a"))
+    expect(!vc3.mockProxy.insertedTexts.contains("时间还没定"),
+           "Small3: multi-char rimeInput '3a' must NOT commit unlabeled AI '时间还没定', got \(vc3.mockProxy.insertedTexts)")
+
+    // Small 4: Finger-locked inline correction (replace != nil) when liveCloud swapped to batchB clears batchB.
+    let vc4 = makeController()
+    let kbView4 = vc4.keyboardViewForTesting()!
+    vc4.mockProxy.mockBefore = "时"
+    vc4.mockProxy.resetCounters()
+    let batchA = makePostCommitState(texts: ["时间还没定"], firstReplace: "时")
+    let batchB = makePostCommitState(texts: ["完全不同的新批次"])
+    StubRuntime.shared.currentState = batchA
+    vc4.setCurrentStateForTesting(batchA)
+    kbView4.layoutIfNeeded()
+    kbView4.simulateAiBarInteractionForTesting(true)
+    // Live engine swaps to batchB mid-touch!
+    StubRuntime.shared.currentState = batchB
+    vc4.setCurrentStateForTesting(batchB)
+    kbView4.layoutIfNeeded()
+    kbView4.simulateAiChipTapForTesting(index: 0, point: CGPoint(x: 100, y: 20), downMs: 1500)
+    kbView4.simulateAiBarInteractionForTesting(false)
+    kbView4.layoutIfNeeded()
+    expect(vc4.mockProxy.mockBefore == "时间还没定",
+           "Small4: finger-locked inline correction commits touched '时间还没定', got '\(vc4.mockProxy.mockBefore)'")
+    expect(!kbView4.replacesToolbarWithCloudBar && kbView4.candidateAiBarForTesting.isHidden,
+           "Small4: batchB must NOT remain visible after committing finger-locked inline correction")
+
+    // Small 5: Dynamic Type preferredContentSizeCategory change while word card is open refreshes wordCardView immediately.
+    let vc5 = makeController()
+    vc5.openWordCardForTesting(word: "字体", code: "zt")
+    let parentVC = UIViewController()
+    parentVC.addChild(vc5)
+    parentVC.view.addSubview(vc5.view)
+    vc5.didMove(toParent: parentVC)
+    parentVC.setOverrideTraitCollection(UITraitCollection(preferredContentSizeCategory: .medium), forChild: vc5)
+    let updatesBefore = vc5.wordCardUpdateCountForTesting
+    let prev = vc5.traitCollection
+    parentVC.setOverrideTraitCollection(UITraitCollection(preferredContentSizeCategory: .accessibilityExtraExtraLarge), forChild: vc5)
+    vc5.traitCollectionDidChange(prev)
+    let updatesAfter = vc5.wordCardUpdateCountForTesting
+    expect(updatesAfter > updatesBefore,
+           "Small5: Dynamic Type change while word card open must immediately refresh wordCardView (before=\(updatesBefore), after=\(updatesAfter))")
+    vc5.willMove(toParent: nil)
+    vc5.view.removeFromSuperview()
+    vc5.removeFromParent()
+}
+
 let benchOnly = CommandLine.arguments.contains("--bench")
 if benchOnly {
     runPerfBenchmark()
@@ -867,6 +1200,11 @@ if benchOnly {
     test4_WordCardSingleOwnerAndCollisions()
     test5_PostCommitPriority()
     test7_CandidateMenuEditVsInsert()
+    test8_ClipboardAndAiRules()
+    test9_WordCardSaveAndTransientNoticesProof1()
+    test10_InlineCandidateMetricsCacheProof2()
+    test11_GateRecoveryAndAsyncQuickAdd()
+    test12_Small1To5Regressions()
     testStartupOrderAndPasswordToggle()
     testDigitNeverCommitsUnlabeledAi()
     runPerfBenchmark()

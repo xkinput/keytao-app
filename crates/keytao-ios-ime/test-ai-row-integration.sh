@@ -63,6 +63,7 @@ skip = {
     'keytao_schema_availability_json',
     'keytao_isolated_schema_state_at',
     'keytao_engine_capabilities',
+    'keytao_text_to_keysym',
 }
 for m in re.finditer(r'^([A-Za-z_][A-Za-z0-9_ *\t]+?)\b(keytao_[a-z0-9_]+)\s*\(([^;]*)\)\s*;', hdr, re.M):
     ret, name, args = m.group(1).strip(), m.group(2), m.group(3).strip()
