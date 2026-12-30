@@ -613,6 +613,20 @@ class KeytaoImeInteractionPolicyTest {
     }
 
     @Test
+    fun `a new copy of deleted content is recorded again`() {
+        val changed = ClipboardCaptureSource.CLIP_CHANGED
+        val existing = ClipboardCaptureSource.EXISTING_CLIP
+        assertTrue(isNewClipboardCopy(changed, clipTimestamp = 200L, lastObservedTimestamp = 100L))
+        assertTrue(isNewClipboardCopy(existing, clipTimestamp = 200L, lastObservedTimestamp = 100L))
+        // The same copy reported twice, or read again, keeps the deleted marks.
+        assertFalse(isNewClipboardCopy(changed, clipTimestamp = 100L, lastObservedTimestamp = 100L))
+        assertFalse(isNewClipboardCopy(existing, clipTimestamp = 100L, lastObservedTimestamp = 0L))
+        // Android before 8 has no timestamp: only the change callback tells.
+        assertTrue(isNewClipboardCopy(changed, clipTimestamp = 0L, lastObservedTimestamp = 0L))
+        assertFalse(isNewClipboardCopy(existing, clipTimestamp = 0L, lastObservedTimestamp = 0L))
+    }
+
+    @Test
     fun `shouldCaptureExistingClipboardAfterRestore captures startup copies while hidden`() {
         assertTrue(
             shouldCaptureExistingClipboardAfterRestore(

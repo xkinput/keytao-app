@@ -3958,27 +3958,23 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             return
         }
 
-        // Deleted marks stay active while clipboard still holds deleted content,
-        // and end as soon as the clipboard changes to other content.
-        val hasOtherContent = textItems.any { (_, text) ->
-            !deletedClipboardMarks.isDeleted(clipboardTextFingerprint(text)) &&
-                (source == ClipboardCaptureSource.CLIP_CHANGED ||
-                    !clipboardHistoryLoaded ||
-                    clipboardHistory.items.none { !it.isMedia && it.key == text })
-        } || mediaItems.any { (_, uri, _) ->
-            val fp = clipboardMediaFingerprint(uri.toString())
-            !deletedClipboardMarks.isDeleted(fp) &&
-                (source == ClipboardCaptureSource.CLIP_CHANGED ||
-                    !clipboardHistoryLoaded ||
-                    clipboardMedia.none { it.sourceFingerprint == fp })
-        }
+        // Deleted marks stay active while the clipboard still holds the deleted copy.
+        val endsDeletedMarks = isNewClipboardCopy(source, clipTimestamp, lastObservedClipTimestamp) ||
+            textItems.any { (_, text) ->
+                !deletedClipboardMarks.isDeleted(clipboardTextFingerprint(text)) &&
+                    (!clipboardHistoryLoaded || clipboardHistory.items.none { !it.isMedia && it.key == text })
+            } || mediaItems.any { (_, uri, _) ->
+                val fp = clipboardMediaFingerprint(uri.toString())
+                !deletedClipboardMarks.isDeleted(fp) &&
+                    (!clipboardHistoryLoaded || clipboardMedia.none { it.sourceFingerprint == fp })
+            }
 
         var stateMutated = false
         if (source == ClipboardCaptureSource.CLIP_CHANGED && clipboardCaptureSuppressed) {
             clipboardCaptureSuppressed = false
             stateMutated = true
         }
-        if (hasOtherContent) {
+        if (endsDeletedMarks) {
             if (deletedClipboardMarks.clear()) stateMutated = true
             lastSeenClipboardMedia = null
             lastSeenClipboardMediaFingerprints.clear()

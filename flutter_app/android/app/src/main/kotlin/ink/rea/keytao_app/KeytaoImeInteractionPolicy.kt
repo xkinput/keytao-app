@@ -394,6 +394,15 @@ internal fun evaluateClipboardDescription(
     return ClipboardDescriptionAction.READ
 }
 
+/** A new copy ends the marks of deleted entries, also when it brings the same content again. */
+internal fun isNewClipboardCopy(
+    source: ClipboardCaptureSource,
+    clipTimestamp: Long,
+    lastObservedTimestamp: Long,
+): Boolean =
+    if (clipTimestamp > 0L && lastObservedTimestamp > 0L) clipTimestamp != lastObservedTimestamp
+    else source == ClipboardCaptureSource.CLIP_CHANGED
+
 internal fun shouldCaptureExistingClipboardAfterRestore(
     configLoaded: Boolean,
     historyEnabled: Boolean,

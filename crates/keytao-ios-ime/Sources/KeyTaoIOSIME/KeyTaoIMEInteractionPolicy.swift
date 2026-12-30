@@ -3472,6 +3472,11 @@ struct KeyTaoClipboardChangeMonitor: Equatable {
         if lastObservedChangeCount == changeCount {
             return false
         }
+        // A higher count is a new copy, also of text that was deleted before. The
+        // count starts again after a reboot, then the deleted marks still apply.
+        if let last = lastObservedChangeCount, changeCount > last {
+            deletedFingerprints.removeAll()
+        }
         suppressedChangeCount = nil
         lastObservedChangeCount = changeCount
         return true

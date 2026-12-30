@@ -1824,6 +1824,18 @@ do {
            "deleted media fingerprint survives controller recreation")
     expect(KeyTaoClipboardChangeMonitor.mediaDigest(fromKey: "media:deadbeef.1111.png"), "deadbeef",
            "mediaDigest extracts digest from media key")
+    // After a reboot the count starts again: the pasteboard still holds the deleted copy.
+    var rebooted = recreated
+    expect(rebooted.beginReadIfChanged(changeCount: 3, visible: true, hasFullAccess: true, configLoaded: true, access: allowed), true,
+           "a restarted change count is read")
+    expect(rebooted.isDeleted(fingerprint: KeyTaoClipboardChangeMonitor.textFingerprint("secret")), true,
+           "deleted text stays deleted after a reboot")
+    // Copying the deleted text again is a new copy and must be recorded.
+    var copiedAgain = recreated
+    expect(copiedAgain.beginReadIfChanged(changeCount: 101, visible: true, hasFullAccess: true, configLoaded: true, access: allowed), true,
+           "a new copy is read")
+    expect(copiedAgain.isDeleted(fingerprint: KeyTaoClipboardChangeMonitor.textFingerprint("secret")), false,
+           "a new copy of deleted text is recorded again")
     // Bounded to 64 fingerprints.
     for i in 0..<80 {
         recreated.markDeleted(fingerprint: "fp-\(i)")
