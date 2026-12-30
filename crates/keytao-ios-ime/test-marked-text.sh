@@ -30,6 +30,7 @@ fi
         'private func resetInputContextCaches(' \
         'private func refreshInputDocumentIfNeeded(' \
         'private func withHostTextMutation<' \
+        'private func rememberTextToRepeat(' \
         'private func insertHostText(' \
         'private func clearHostMarkedText(' \
         'private func apply(_ state: KeyTaoImeState)' \
