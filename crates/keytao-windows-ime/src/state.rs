@@ -673,14 +673,15 @@ impl TsfState {
         crate::voice_state::voice_shortcut_enabled(engine_supports, self.voice.is_unsupported())
     }
 
-    pub(crate) fn deployment_in_progress(&self) -> bool {
+    /// True only while a deployment keeps the user from typing. A deployment
+    /// next to a usable session does not count: typing goes on, and nothing
+    /// wakes this thread at its end, so shortcuts dropped here would stay dead
+    /// until the next ordinary key.
+    pub(crate) fn deployment_blocks_typing(&self) -> bool {
         self.deployment_hint
             .as_deref()
             .is_some_and(|hint| hint.starts_with("正在部署"))
-            || user_data_dir().is_some_and(|root| {
-                self.deployment_state.blocks_input(root)
-                    || keytao_core::deployment_in_progress(root)
-            })
+            || user_data_dir().is_some_and(|root| self.deployment_state.blocks_input(root))
     }
 
     pub(crate) fn engine_ready(&self) -> bool {
@@ -962,7 +963,7 @@ fn decide_preserved_specs_for_state(
         engine_ready: st.engine_ready()
             && !st.reload_in_progress
             && !st.reload_needed()
-            && !st.deployment_in_progress(),
+            && !st.deployment_blocks_typing(),
         no_engine_error: st.engine_error.is_none(),
         supports_voice: st.supports_voice(),
     };
