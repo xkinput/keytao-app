@@ -161,6 +161,23 @@ pub(crate) fn dispatch_request<E: ServerSessionEngine>(
         Request::VoiceToggle => {
             session.refresh_voice_allowed(voice);
             if !session.voice_allowed {
+                let reason = if !voice_allowed_for_connection(
+                    session.token_is_appcontainer,
+                    session.integrity_level,
+                    true,
+                ) {
+                    "appcontainer"
+                } else if !voice.helper_exists() {
+                    "helper_missing"
+                } else {
+                    "unsupported"
+                };
+                keytao_core::rt_log!(
+                    keytao_core::runtime_log::Level::Info,
+                    "input",
+                    "voice_start_refused",
+                    reason = reason
+                );
                 Response::Err(EngineError::Unsupported)
             } else {
                 voice.toggle(session.id)

@@ -99,8 +99,8 @@ final class VoiceBarPanel: NSPanel, VoiceBarPresenting {
         near cursorRect: NSRect?,
         reduceMotion: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     ) {
-        guard view.phase != .hidden && view.phase != .starting else {
-            hide(animated: view.phase == .hidden && !reduceMotion)
+        guard view.phase != .hidden else {
+            hide(animated: !reduceMotion)
             return
         }
 

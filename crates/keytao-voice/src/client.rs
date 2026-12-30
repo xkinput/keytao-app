@@ -91,6 +91,7 @@ impl AwakeInstant {
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     Hidden,
+    Starting,
     Listening,
     Converting,
     NoPermission,
@@ -622,7 +623,7 @@ impl Dictation {
                             let reused_child = st.active_child_gen.is_some();
                             st.text.clear();
                             st.level = 0.0;
-                            st.phase = Phase::Hidden;
+                            st.phase = Phase::Starting;
                             st.epoch += 1;
                             st.stage = InternalStage::Starting {
                                 id,

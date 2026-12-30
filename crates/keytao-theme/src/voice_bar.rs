@@ -113,6 +113,7 @@ pub enum VoiceBarPhase {
     NoMicrophone,
     NoModel,
     Failed,
+    StartFailed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +171,12 @@ pub const fn error_phase_spec(phase: VoiceBarPhase) -> Option<VoiceBarErrorSpec>
         VoiceBarPhase::Failed => Some(VoiceBarErrorSpec {
             icon: None,
             text: "没有识别成功",
+            button_label: None,
+            button_action: None,
+        }),
+        VoiceBarPhase::StartFailed => Some(VoiceBarErrorSpec {
+            icon: None,
+            text: "语音输入没有启动",
             button_label: None,
             button_action: None,
         }),
@@ -1480,6 +1487,7 @@ mod tests {
                 None,
             ),
             (VoiceBarPhase::Failed, None, "没有识别成功", None),
+            (VoiceBarPhase::StartFailed, None, "语音输入没有启动", None),
         ];
 
         for (phase, expected_icon, expected_text, expected_btn) in cases {

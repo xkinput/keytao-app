@@ -241,6 +241,13 @@ fn windows_voice_bar_renders_all_states_and_optional_contact_sheet() {
 
     let states: &[(&str, VoiceBarPhase, &str, f32, Duration)] = &[
         (
+            "starting",
+            VoiceBarPhase::Converting,
+            "",
+            0.0,
+            Duration::from_millis(240),
+        ),
+        (
             "listening-empty",
             VoiceBarPhase::Listening,
             "",
@@ -284,6 +291,13 @@ fn windows_voice_bar_renders_all_states_and_optional_contact_sheet() {
             Duration::ZERO,
         ),
         ("failed", VoiceBarPhase::Failed, "", 0.0, Duration::ZERO),
+        (
+            "start-failed",
+            VoiceBarPhase::StartFailed,
+            "",
+            0.0,
+            Duration::ZERO,
+        ),
     ];
 
     let build_themes = |scheme: EffectiveColorScheme| -> Vec<(&'static str, ResolvedImeTheme)> {

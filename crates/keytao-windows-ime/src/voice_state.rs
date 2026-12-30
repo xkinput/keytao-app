@@ -18,8 +18,10 @@ pub(crate) const VOICE_POLL_INTERVAL_MS: u32 = 33;
 pub(crate) const VOICE_ANIM_INTERVAL_MS: u32 = 16;
 pub(crate) const VOICE_COMMIT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const VOICE_FIELD_UNKNOWN_TIMEOUT: Duration = Duration::from_millis(300);
-pub(crate) const VOICE_START_ESC_TIMEOUT: Duration = Duration::from_secs(1);
 pub(crate) const VOICE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const VOICE_START_ESC_TIMEOUT: Duration = VOICE_REQUEST_TIMEOUT;
+pub(crate) const VOICE_LOCAL_ERROR_TIMEOUT: Duration = Duration::from_secs(4);
+pub(crate) const VOICE_START_FAILED_TEXT: &str = "语音输入没有启动";
 pub(crate) const VOICE_MENU_FOCUS_CANCEL_WINDOW: Duration = Duration::from_secs(1);
 pub(crate) const VOICE_MENU_START_TIMEOUT: Duration = Duration::from_millis(500);
 /// Windows `SECURITY_MANDATORY_MEDIUM_RID` (`S-1-16-8192`).
@@ -224,6 +226,10 @@ pub(crate) struct VoiceController {
     unsupported: bool,
     active: bool,
     awaiting_start: Option<Instant>,
+    local_error_since: Option<Instant>,
+    start_pressed_at: Option<Instant>,
+    logged_listening_dictation: Option<(u64, u64)>,
+    last_start_latency: Option<Duration>,
     hide_immediately: bool,
     last_view: VoiceView,
     pending_commit: Option<PendingVoiceCommit>,
@@ -259,8 +265,16 @@ impl VoiceController {
                     && !finished_this))
     }
 
+    pub(crate) fn is_awaiting_start(&self) -> bool {
+        self.awaiting_start.is_some()
+    }
+
+    pub(crate) fn take_start_latency(&mut self) -> Option<Duration> {
+        self.last_start_latency.take()
+    }
+
     pub(crate) fn wants_poll_timer(&self) -> bool {
-        self.is_active()
+        self.is_active() || self.local_error_since.is_some()
     }
 
     pub(crate) fn should_hide_immediately(&self, composing: bool) -> bool {
@@ -282,18 +296,15 @@ impl VoiceController {
         if composing {
             return false;
         }
-        let dictation_running = matches!(
+        if let Some(pressed_at) = self.awaiting_start {
+            return now.saturating_duration_since(pressed_at) < VOICE_START_ESC_TIMEOUT;
+        }
+        matches!(
             self.last_view.phase,
             VoicePhase::Listening | VoicePhase::Converting
         ) || (self.last_view.dictation != 0
             && self.last_view.phase == VoicePhase::Hidden
-            && self.last_view.finished.is_none());
-        if dictation_running {
-            return true;
-        }
-        self.awaiting_start.is_some_and(|pressed_at| {
-            now.saturating_duration_since(pressed_at) < VOICE_START_ESC_TIMEOUT
-        })
+            && self.last_view.finished.is_none())
     }
 
     pub(crate) fn is_showing_error(&self) -> bool {
@@ -367,12 +378,36 @@ impl VoiceController {
     fn reset_active_state(&mut self) {
         self.active = false;
         self.awaiting_start = None;
+        self.local_error_since = None;
+        self.start_pressed_at = None;
         self.last_view = VoiceView::default();
         self.pending_commit = None;
         self.pending_ack = 0;
         self.started_generation = None;
         self.field_unknown_since = None;
         self.consecutive_errors = 0;
+    }
+
+    fn show_local_start_error(&mut self, now: Instant) {
+        self.active = false;
+        self.awaiting_start = None;
+        self.start_pressed_at = None;
+        self.local_error_since = Some(now);
+        self.hide_immediately = false;
+        self.consecutive_errors = 0;
+        self.last_view = VoiceView {
+            epoch: self.last_view.epoch.wrapping_add(1).max(1),
+            dictation: 0,
+            phase: VoicePhase::Failed,
+            text: VOICE_START_FAILED_TEXT.to_owned(),
+            level: 0.0,
+            finished_id: None,
+            finished: None,
+        };
+    }
+
+    pub(crate) fn on_start_refused(&mut self, now: Instant) {
+        self.show_local_start_error(now);
     }
 
     fn check_field(&mut self, field: FieldSnapshot, now: Instant) -> FieldDecision {
@@ -420,28 +455,53 @@ impl VoiceController {
             self.field_unknown_since = None;
             self.active = true;
             self.awaiting_start = Some(now);
+            self.start_pressed_at = Some(now);
+            self.local_error_since = None;
             self.hide_immediately = false;
             self.consecutive_errors = 0;
+            self.last_view = VoiceView {
+                epoch: self.last_view.epoch.wrapping_add(1).max(1),
+                dictation: 0,
+                phase: VoicePhase::Converting,
+                text: String::new(),
+                level: 0.0,
+                finished_id: None,
+                finished: None,
+            };
         } else if (self.last_view.dictation == 0 && self.last_view.phase == VoicePhase::Hidden)
             || self.is_showing_error()
         {
-            if self.is_showing_error() {
-                self.last_view = VoiceView::default();
-            }
             self.awaiting_start = Some(now);
+            self.start_pressed_at = Some(now);
+            self.local_error_since = None;
             self.hide_immediately = false;
+            self.last_view = VoiceView {
+                epoch: self.last_view.epoch.wrapping_add(1).max(1),
+                dictation: 0,
+                phase: VoicePhase::Converting,
+                text: String::new(),
+                level: 0.0,
+                finished_id: None,
+                finished: None,
+            };
         }
         actions.push(VoiceClientAction::SendToggle);
         actions
     }
 
     pub(crate) fn on_cancel(&mut self) -> Vec<VoiceClientAction> {
-        if !self.is_active() && self.last_view.phase == VoicePhase::Hidden {
+        let was_active = self.is_active();
+        if !was_active && self.last_view.phase == VoicePhase::Hidden && self.local_error_since.is_none()
+        {
             return Vec::new();
         }
         self.reset_active_state();
         self.hide_immediately = true;
-        vec![VoiceClientAction::SendCancel]
+        if was_active {
+            vec![VoiceClientAction::SendCancel]
+        } else {
+            vec![VoiceClientAction::CloseIdle]
+        }
     }
 
     fn ack_action_for(&mut self, connection_id: u64, dictation_id: u64) -> VoiceClientAction {
@@ -463,9 +523,15 @@ impl VoiceController {
     ) -> Vec<VoiceClientAction> {
         let mut actions = Vec::new();
         if matches!(result, VoiceRpcResult::Unsupported) {
+            let show_error =
+                self.is_active() && self.check_field(field, now) != FieldDecision::Cancel;
             self.unsupported = true;
             self.reset_active_state();
-            self.hide_immediately = true;
+            if show_error {
+                self.show_local_start_error(now);
+            } else {
+                self.hide_immediately = true;
+            }
             actions.push(VoiceClientAction::CloseIdle);
             actions.push(VoiceClientAction::DisableVoiceForSession);
             return actions;
@@ -482,18 +548,15 @@ impl VoiceController {
             VoiceRpcResult::Unsupported => unreachable!(),
             VoiceRpcResult::TransientError => {
                 if self.awaiting_start.take().is_some() {
-                    // First failed VoiceToggle ends the start at once:
-                    // awaiting_start is cleared, no poll loop, waiting texts stay.
-                    self.active = false;
-                    self.last_view = VoiceView::default();
-                    self.consecutive_errors = 0;
+                    // First failed or timed-out VoiceToggle shows the short
+                    // start-failed bar for 4 s; waiting texts stay intact.
+                    self.show_local_start_error(now);
                     if field_decision == FieldDecision::OkToWrite {
                         self.try_dispatch_pending_commit(composing, now, &mut actions);
                     }
                     if !self.is_active() {
                         self.started_generation = None;
                         self.field_unknown_since = None;
-                        self.hide_immediately = true;
                         actions.push(VoiceClientAction::CloseIdle);
                     }
                 } else {
@@ -514,6 +577,18 @@ impl VoiceController {
                 self.consecutive_errors = 0;
                 self.current_connection_id = connection_id;
                 self.awaiting_start = None;
+                self.local_error_since = None;
+                if view.phase == VoicePhase::Listening && view.dictation != 0 {
+                    if let Some(pressed) = self.start_pressed_at.take() {
+                        if self.logged_listening_dictation != Some((connection_id, view.dictation)) {
+                            self.logged_listening_dictation = Some((connection_id, view.dictation));
+                            self.last_start_latency =
+                                Some(now.saturating_duration_since(pressed));
+                        }
+                    }
+                } else if view.phase != VoicePhase::Converting {
+                    self.start_pressed_at = None;
+                }
                 if view.phase != VoicePhase::Hidden {
                     self.hide_immediately = false;
                 }
@@ -573,6 +648,19 @@ impl VoiceController {
         composing: bool,
         now: Instant,
     ) -> Vec<VoiceClientAction> {
+        if let Some(since) = self.local_error_since {
+            if now.saturating_duration_since(since) >= VOICE_LOCAL_ERROR_TIMEOUT {
+                self.local_error_since = None;
+                if !self.active {
+                    self.last_view = VoiceView::default();
+                }
+                if !self.is_active() {
+                    return vec![VoiceClientAction::CloseIdle];
+                }
+            } else if !self.is_active() {
+                return Vec::new();
+            }
+        }
         if !self.is_active() {
             return vec![VoiceClientAction::CloseIdle];
         }

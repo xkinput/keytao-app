@@ -530,12 +530,70 @@ pub fn is_application_shortcut(vk: u16, mods: u32, has_composition: bool) -> boo
     true
 }
 
-/// On Windows, AltGr arrives as Left Control + Right Alt (`VK_LCONTROL` +
-/// `VK_RMENU`). Reject any Ctrl+Alt chord where Right Alt is held or Left Alt
-/// is not held so Polish and other AltGr layouts keep typing their letters.
-pub fn is_altgr_chord(mods: u32, lmenu_down: bool, rmenu_down: bool) -> bool {
-    mods & (RIME_MOD_CONTROL | RIME_MOD_ALT) == (RIME_MOD_CONTROL | RIME_MOD_ALT)
-        && (rmenu_down || !lmenu_down)
+/// Probe whether a keyboard layout (`HKL`) defines any AltGr character
+/// (any character in `U+0021..=U+05FF` or `€` requiring Ctrl+Alt via
+/// `VkKeyScanExW`). Side-effect free across all Windows versions; cached per
+/// non-zero `HKL` while `HKL == 0` counts as having AltGr and is never cached.
+pub fn layout_has_altgr(hkl: windows::Win32::UI::Input::KeyboardAndMouse::HKL) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    use windows::Win32::UI::Input::KeyboardAndMouse::VkKeyScanExW;
+
+    static CACHE: OnceLock<Mutex<crate::preserved_keys::HklAltGrCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(crate::preserved_keys::HklAltGrCache::default()));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.get_or_probe(hkl.0 as isize, || {
+        crate::preserved_keys::layout_has_altgr_with_vk_scan(|ch| unsafe { VkKeyScanExW(ch, hkl) })
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ALTGR_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub struct AltGrOverrideGuard(Option<bool>);
+
+#[cfg(test)]
+impl Drop for AltGrOverrideGuard {
+    fn drop(&mut self) {
+        TEST_ALTGR_OVERRIDE.with(|cell| cell.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub fn set_test_layout_has_altgr(value: Option<bool>) -> AltGrOverrideGuard {
+    let prev = TEST_ALTGR_OVERRIDE.with(|cell| cell.replace(value));
+    AltGrOverrideGuard(prev)
+}
+
+pub fn current_layout_has_altgr() -> bool {
+    #[cfg(test)]
+    if let Some(override_val) = TEST_ALTGR_OVERRIDE.with(|cell| cell.get()) {
+        return override_val;
+    }
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
+    layout_has_altgr(unsafe { GetKeyboardLayout(0) })
+}
+
+pub fn vk_for_char_in_layout(
+    ch: char,
+    hkl: windows::Win32::UI::Input::KeyboardAndMouse::HKL,
+) -> Option<u32> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VkKeyScanExW;
+    let code = u16::try_from(ch as u32).ok()?;
+    let result = unsafe { VkKeyScanExW(code, hkl) };
+    if result == -1 {
+        return None;
+    }
+    let shift_state = ((result as u16) >> 8) & 0xFF;
+    // Ignore characters that themselves require Ctrl or Alt on this layout.
+    if shift_state & (2 | 4) != 0 {
+        return None;
+    }
+    Some(u32::from((result as u16) & 0xFF))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -555,30 +613,31 @@ pub fn ai_shortcut_binding(
 ) -> Option<MatchedAiShortcut> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_LMENU, VK_RMENU};
 
-    let lmenu_down = unsafe { GetKeyState(VK_LMENU.0 as i32) as u16 & 0x8000 != 0 };
-    let rmenu_down = unsafe { GetKeyState(VK_RMENU.0 as i32) as u16 & 0x8000 != 0 };
-    ai_shortcut_binding_with_alt_state(vk, lparam, mods, lmenu_down, rmenu_down, state)
+    if state.ai_bindings.is_empty() && state.ai_shortcuts.is_empty() {
+        return None;
+    }
+    let (lmenu_down, rmenu_down, has_altgr) =
+        if mods & (RIME_MOD_CONTROL | RIME_MOD_ALT) == (RIME_MOD_CONTROL | RIME_MOD_ALT) {
+            (
+                unsafe { GetKeyState(VK_LMENU.0 as i32) as u16 & 0x8000 != 0 },
+                unsafe { GetKeyState(VK_RMENU.0 as i32) as u16 & 0x8000 != 0 },
+                current_layout_has_altgr(),
+            )
+        } else {
+            (false, false, false)
+        };
+    ai_shortcut_binding_with_alt_state_and_layout(
+        vk, lparam, mods, lmenu_down, rmenu_down, has_altgr, state,
+    )
 }
 
-#[cfg(test)]
-pub fn ai_shortcut_key_with_alt_state(
+pub fn ai_shortcut_binding_with_alt_state_and_layout(
     vk: u16,
     lparam: isize,
     mods: u32,
     lmenu_down: bool,
     rmenu_down: bool,
-    state: &keytao_core::ImeState,
-) -> Option<(u32, u32)> {
-    ai_shortcut_binding_with_alt_state(vk, lparam, mods, lmenu_down, rmenu_down, state)
-        .map(|hit| (hit.keysym, hit.mods))
-}
-
-pub fn ai_shortcut_binding_with_alt_state(
-    vk: u16,
-    lparam: isize,
-    mods: u32,
-    lmenu_down: bool,
-    rmenu_down: bool,
+    layout_has_altgr: bool,
     state: &keytao_core::ImeState,
 ) -> Option<MatchedAiShortcut> {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -587,19 +646,19 @@ pub fn ai_shortcut_binding_with_alt_state(
         || key_policy::is_system_reserved_modifier(mods)
         || is_shift_vk(vk)
         || is_caps_lock_vk(vk)
-        || is_altgr_chord(mods, lmenu_down, rmenu_down)
+        || crate::preserved_keys::is_altgr_chord_for_layout(
+            mods,
+            lmenu_down,
+            rmenu_down,
+            layout_has_altgr,
+        )
     {
         return None;
     }
     let key = VIRTUAL_KEY(vk);
     let control = mods & RIME_MOD_CONTROL != 0;
     let alt = mods & RIME_MOD_ALT != 0;
-    let chord = mods & !RIME_MOD_LOCK;
-    if (chord == RIME_MOD_CONTROL && key == VK_SPACE)
-        || (chord == (RIME_MOD_CONTROL | RIME_MOD_SHIFT) && key == VK_ESCAPE)
-        || (chord == (RIME_MOD_CONTROL | RIME_MOD_ALT) && key == VK_DELETE)
-        || (alt && matches!(key, VK_F4 | VK_TAB | VK_ESCAPE | VK_SPACE))
-    {
+    if crate::preserved_keys::is_reserved_shortcut_chord(u32::from(vk), mods, false) {
         return None;
     }
 
@@ -654,17 +713,29 @@ pub fn voice_shortcut_key(
 ) -> Option<(u32, u32)> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_LMENU, VK_RMENU};
 
-    let lmenu_down = unsafe { GetKeyState(VK_LMENU.0 as i32) as u16 & 0x8000 != 0 };
-    let rmenu_down = unsafe { GetKeyState(VK_RMENU.0 as i32) as u16 & 0x8000 != 0 };
-    voice_shortcut_key_with_alt_state(vk, lparam, mods, lmenu_down, rmenu_down, state)
+    state.voice_shortcut?;
+    let (lmenu_down, rmenu_down, has_altgr) =
+        if mods & (RIME_MOD_CONTROL | RIME_MOD_ALT) == (RIME_MOD_CONTROL | RIME_MOD_ALT) {
+            (
+                unsafe { GetKeyState(VK_LMENU.0 as i32) as u16 & 0x8000 != 0 },
+                unsafe { GetKeyState(VK_RMENU.0 as i32) as u16 & 0x8000 != 0 },
+                current_layout_has_altgr(),
+            )
+        } else {
+            (false, false, false)
+        };
+    voice_shortcut_key_with_alt_state_and_layout(
+        vk, lparam, mods, lmenu_down, rmenu_down, has_altgr, state,
+    )
 }
 
-pub fn voice_shortcut_key_with_alt_state(
+pub fn voice_shortcut_key_with_alt_state_and_layout(
     vk: u16,
     lparam: isize,
     mods: u32,
     lmenu_down: bool,
     rmenu_down: bool,
+    layout_has_altgr: bool,
     state: &keytao_core::ImeState,
 ) -> Option<(u32, u32)> {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -673,19 +744,19 @@ pub fn voice_shortcut_key_with_alt_state(
     if key_policy::is_system_reserved_modifier(mods)
         || is_shift_vk(vk)
         || is_caps_lock_vk(vk)
-        || is_altgr_chord(mods, lmenu_down, rmenu_down)
+        || crate::preserved_keys::is_altgr_chord_for_layout(
+            mods,
+            lmenu_down,
+            rmenu_down,
+            layout_has_altgr,
+        )
     {
         return None;
     }
     let key = VIRTUAL_KEY(vk);
     let control = mods & RIME_MOD_CONTROL != 0;
     let alt = mods & RIME_MOD_ALT != 0;
-    let chord = mods & !RIME_MOD_LOCK;
-    if (chord == RIME_MOD_CONTROL && key == VK_SPACE)
-        || (chord == (RIME_MOD_CONTROL | RIME_MOD_SHIFT) && key == VK_ESCAPE)
-        || (chord == (RIME_MOD_CONTROL | RIME_MOD_ALT) && key == VK_DELETE)
-        || (alt && matches!(key, VK_F4 | VK_TAB | VK_ESCAPE | VK_SPACE))
-    {
+    if crate::preserved_keys::is_reserved_shortcut_chord(u32::from(vk), mods, false) {
         return None;
     }
 
@@ -738,12 +809,15 @@ pub fn schema_shortcut_key(
     let control = mods & RIME_MOD_CONTROL != 0;
     let alt = mods & RIME_MOD_ALT != 0;
     let chord = mods & !RIME_MOD_LOCK;
-    if (chord == RIME_MOD_CONTROL && key == VK_SPACE)
-        || (chord == (RIME_MOD_CONTROL | RIME_MOD_SHIFT) && key == VK_ESCAPE)
-        || (alt && matches!(key, VK_F4 | VK_TAB | VK_ESCAPE | VK_SPACE))
-        || (control && alt && (key == VK_DELETE || unsafe {
-            GetKeyState(VK_RMENU.0 as i32) as u16 & 0x8000 != 0
-        }))
+    let lmenu_down = unsafe { GetKeyState(VK_LMENU.0 as i32) as u16 & 0x8000 != 0 };
+    let rmenu_down = unsafe { GetKeyState(VK_RMENU.0 as i32) as u16 & 0x8000 != 0 };
+    if crate::preserved_keys::is_reserved_shortcut_chord(u32::from(vk), mods, true)
+        || crate::preserved_keys::is_altgr_chord_for_layout(
+            mods,
+            lmenu_down,
+            rmenu_down,
+            current_layout_has_altgr(),
+        )
     {
         return None;
     }
@@ -1230,46 +1304,73 @@ mod tests {
         AiShortcuts::for_platform(AiShortcutPlatform::Windows).apply_to_state(&mut state, &[]);
         let ctrl_alt = RIME_MOD_CONTROL | RIME_MOD_ALT;
 
-        // AltGr (Ctrl + Right Alt) must pass through for Polish and other layouts.
-        assert!(super::is_altgr_chord(ctrl_alt, false, true));
-        assert!(!super::is_altgr_chord(ctrl_alt, true, false));
-        for vk in [VK_A, VK_T, VK_P] {
+        // AltGr (Ctrl + Right Alt) must pass through on layouts with AltGr,
+        // while layouts without AltGr (US, zh-CN) accept Right Alt like Left Alt.
+        assert!(crate::preserved_keys::is_altgr_chord_for_layout(
+            ctrl_alt, false, true, true
+        ));
+        assert!(!crate::preserved_keys::is_altgr_chord_for_layout(
+            ctrl_alt, true, false, true
+        ));
+        for (vk, letter) in [(VK_A, b'a'), (VK_T, b't'), (VK_P, b'p')] {
             assert_eq!(
-                super::ai_shortcut_key_with_alt_state(vk.0, 0, ctrl_alt, false, true, &state),
+                super::ai_shortcut_binding_with_alt_state_and_layout(
+                    vk.0, 0, ctrl_alt, false, true, true, &state
+                ),
                 None
             );
             assert_eq!(
-                super::ai_shortcut_key_with_alt_state(vk.0, 0, ctrl_alt, true, true, &state),
+                super::ai_shortcut_binding_with_alt_state_and_layout(
+                    vk.0, 0, ctrl_alt, true, true, true, &state
+                ),
                 None
+            );
+            assert_eq!(
+                super::ai_shortcut_binding_with_alt_state_and_layout(
+                    vk.0, 0, ctrl_alt, false, true, false, &state
+                )
+                .map(|hit| (hit.keysym, hit.mods)),
+                Some((u32::from(letter), ctrl_alt))
             );
         }
+        assert_eq!(
+            super::ai_shortcut_binding_with_alt_state_and_layout(
+                VK_B.0, 0, ctrl_alt, false, true, false, &state
+            ),
+            None
+        );
 
         // Left Ctrl + Left Alt matches the three defaults even with CapsLock on.
         for (vk, letter) in [(VK_A, b'a'), (VK_T, b't'), (VK_P, b'p')] {
             assert_eq!(
-                super::ai_shortcut_key_with_alt_state(
+                super::ai_shortcut_binding_with_alt_state_and_layout(
                     vk.0,
                     0,
                     ctrl_alt | RIME_MOD_LOCK,
                     true,
                     false,
+                    true,
                     &state
-                ),
+                )
+                .map(|hit| (hit.keysym, hit.mods)),
                 Some((u32::from(letter), ctrl_alt))
             );
         }
         // Unbound letter and extra Shift do not match.
         assert_eq!(
-            super::ai_shortcut_key_with_alt_state(VK_B.0, 0, ctrl_alt, true, false, &state),
+            super::ai_shortcut_binding_with_alt_state_and_layout(
+                VK_B.0, 0, ctrl_alt, true, false, true, &state
+            ),
             None
         );
         assert_eq!(
-            super::ai_shortcut_key_with_alt_state(
+            super::ai_shortcut_binding_with_alt_state_and_layout(
                 VK_A.0,
                 0,
                 ctrl_alt | RIME_MOD_SHIFT,
                 true,
                 false,
+                true,
                 &state
             ),
             None
@@ -1285,23 +1386,41 @@ mod tests {
         AiShortcuts::for_platform(AiShortcutPlatform::Windows).apply_to_state(&mut state, &[]);
         let ctrl_alt = RIME_MOD_CONTROL | RIME_MOD_ALT;
 
+        // Layout WITH AltGr rejects Right Alt; layout WITHOUT AltGr accepts it.
         assert_eq!(
-            super::voice_shortcut_key_with_alt_state(VK_R.0, 0, ctrl_alt, false, true, &state),
+            super::voice_shortcut_key_with_alt_state_and_layout(
+                VK_R.0, 0, ctrl_alt, false, true, true, &state
+            ),
             None
         );
         assert_eq!(
-            super::voice_shortcut_key_with_alt_state(
+            super::voice_shortcut_key_with_alt_state_and_layout(
+                VK_R.0, 0, ctrl_alt, false, true, false, &state
+            ),
+            Some((u32::from(b'r'), ctrl_alt))
+        );
+        assert_eq!(
+            super::voice_shortcut_key_with_alt_state_and_layout(
+                VK_B.0, 0, ctrl_alt, false, true, false, &state
+            ),
+            None
+        );
+        assert_eq!(
+            super::voice_shortcut_key_with_alt_state_and_layout(
                 VK_R.0,
                 0,
                 ctrl_alt | RIME_MOD_LOCK,
                 true,
                 false,
+                true,
                 &state
             ),
             Some((u32::from(b'r'), ctrl_alt))
         );
         assert_eq!(
-            super::voice_shortcut_key_with_alt_state(VK_B.0, 0, ctrl_alt, true, false, &state),
+            super::voice_shortcut_key_with_alt_state_and_layout(
+                VK_B.0, 0, ctrl_alt, true, false, true, &state
+            ),
             None
         );
     }
