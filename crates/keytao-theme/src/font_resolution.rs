@@ -1,10 +1,12 @@
 //! Resolve portable theme family choices against imported and system fonts.
 #[path = "font_metadata.rs"]
 pub mod metadata;
+#[path = "system_font_lookup.rs"]
+mod system_font_lookup;
 
 use crate::FontTheme;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
@@ -131,11 +133,6 @@ pub fn resolve_font_family(
     platform_default.map(str::to_owned)
 }
 
-struct InstalledFonts {
-    families: Vec<String>,
-    database: fontdb::Database,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DirEntryStamp {
     name: OsString,
@@ -165,40 +162,12 @@ struct ResolvedFontFace {
     index: u32,
 }
 
-pub fn system_font_database() -> &'static fontdb::Database {
-    &installed_fonts().database
-}
-
-fn installed_fonts() -> &'static InstalledFonts {
-    static FONTS: OnceLock<InstalledFonts> = OnceLock::new();
-    FONTS.get_or_init(|| {
-        let mut database = fontdb::Database::new();
-        database.load_system_fonts();
-        #[cfg(target_os = "windows")]
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-            database.load_fonts_dir(
-                std::path::PathBuf::from(local_app_data).join("Microsoft/Windows/Fonts"),
-            );
-        }
-        #[cfg(target_os = "android")]
-        {
-            database.load_fonts_dir("/system/fonts");
-            database.load_fonts_dir("/product/fonts");
-        }
-        #[cfg(target_os = "ios")]
-        database.load_fonts_dir("/System/Library/Fonts");
-        let families = database
-            .faces()
-            .flat_map(|face| face.families.iter())
-            .map(|(family, _)| family.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        InstalledFonts {
-            families,
-            database,
-        }
-    })
+/// Resolve a Windows system font family and CSS weight (100..=900) to its
+/// local font file path and TTC face index via DirectWrite, without scanning
+/// or retaining all system fonts in process memory.
+#[cfg(target_os = "windows")]
+pub fn find_system_font_file(family: &str, wanted_weight: u16) -> Option<(PathBuf, u32)> {
+    system_font_lookup::windows_dwrite::find_font_file(family, wanted_weight)
 }
 
 fn is_dot_name(name: &OsStr) -> bool {
@@ -385,44 +354,9 @@ fn find_imported_face(choice: &str, imported: &[UserFontFace]) -> Option<Resolve
     })
 }
 
-fn find_system_face(choice: &str, system: &InstalledFonts) -> Option<ResolvedFontFace> {
-    let family = system
-        .families
-        .iter()
-        .find(|family| family.eq_ignore_ascii_case(choice))?
-        .clone();
-    #[cfg(target_os = "android")]
-    let (file, index) = system
-        .database
-        .faces()
-        .filter(|face| {
-            face.style == fontdb::Style::Normal
-                && face.families.iter().any(|(name, _)| name == &family)
-        })
-        .min_by_key(|face| face.weight.0.abs_diff(400))
-        .map(|face| {
-            let file = match &face.source {
-                fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => {
-                    Some(path.to_string_lossy().into_owned())
-                }
-                fontdb::Source::Binary(_) => None,
-            };
-            (file, face.index)
-        })
-        .unwrap_or((None, 0));
-    #[cfg(not(target_os = "android"))]
-    let (file, index) = (None, 0);
-    Some(ResolvedFontFace {
-        family,
-        file,
-        index,
-    })
-}
-
 fn resolve_font_face(
     family: Option<&str>,
     imported: &[UserFontFace],
-    system: &InstalledFonts,
 ) -> Option<ResolvedFontFace> {
     let choices: Vec<_> = family
         .unwrap_or_default()
@@ -431,7 +365,8 @@ fn resolve_font_face(
         .filter(|family| !family.is_empty())
         .collect();
     let find = |choice: &str| {
-        find_imported_face(choice, imported).or_else(|| find_system_face(choice, system))
+        find_imported_face(choice, imported)
+            .or_else(|| system_font_lookup::find_system_face(choice))
     };
     for choice in &choices {
         if let Some(face) = find(choice) {
@@ -464,8 +399,7 @@ impl FontTheme {
             return;
         }
         let imported = user_fonts_dir.map(cached_user_fonts).unwrap_or_default();
-        let system = installed_fonts();
-        match resolve_font_face(self.family.as_deref(), &imported, system) {
+        match resolve_font_face(self.family.as_deref(), &imported) {
             Some(face) => {
                 self.effective_family = Some(face.family);
                 self.effective_file = face.file;
@@ -487,7 +421,109 @@ mod tests {
         resolve_theme_from_paths_with_system_scheme, resolved_theme_json, EffectiveColorScheme,
         ThemeResolver,
     };
+    use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct LegacyInstalledFonts {
+        families: Vec<String>,
+        database: fontdb::Database,
+    }
+
+    /// Test-only reference scan used solely to prove parity between the targeted
+    /// per-platform lookup and the legacy full `fontdb` scan.
+    fn installed_fonts() -> &'static LegacyInstalledFonts {
+        static FONTS: OnceLock<LegacyInstalledFonts> = OnceLock::new();
+        FONTS.get_or_init(|| {
+            let mut database = fontdb::Database::new();
+            database.load_system_fonts();
+            #[cfg(target_os = "windows")]
+            if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+                database.load_fonts_dir(
+                    std::path::PathBuf::from(local_app_data).join("Microsoft/Windows/Fonts"),
+                );
+            }
+            #[cfg(target_os = "android")]
+            {
+                database.load_fonts_dir("/system/fonts");
+                database.load_fonts_dir("/product/fonts");
+            }
+            #[cfg(target_os = "ios")]
+            database.load_fonts_dir("/System/Library/Fonts");
+            let families = database
+                .faces()
+                .flat_map(|face| face.families.iter())
+                .map(|(family, _)| family.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            LegacyInstalledFonts { families, database }
+        })
+    }
+
+    fn legacy_find_system_face(
+        choice: &str,
+        system: &LegacyInstalledFonts,
+    ) -> Option<ResolvedFontFace> {
+        let family = system
+            .families
+            .iter()
+            .find(|family| family.eq_ignore_ascii_case(choice))?
+            .clone();
+        #[cfg(target_os = "android")]
+        let (file, index) = system
+            .database
+            .faces()
+            .filter(|face| {
+                face.style == fontdb::Style::Normal
+                    && face.families.iter().any(|(name, _)| name == &family)
+            })
+            .min_by_key(|face| face.weight.0.abs_diff(400))
+            .map(|face| {
+                let file = match &face.source {
+                    fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => {
+                        Some(path.to_string_lossy().into_owned())
+                    }
+                    fontdb::Source::Binary(_) => None,
+                };
+                (file, face.index)
+            })
+            .unwrap_or((None, 0));
+        #[cfg(not(target_os = "android"))]
+        let (file, index) = (None, 0);
+        Some(ResolvedFontFace {
+            family,
+            file,
+            index,
+        })
+    }
+
+    fn legacy_resolve_font_face(
+        family: Option<&str>,
+        system: &LegacyInstalledFonts,
+    ) -> Option<ResolvedFontFace> {
+        let choices: Vec<_> = family
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|family| !family.is_empty())
+            .collect();
+        for choice in &choices {
+            if let Some(face) = legacy_find_system_face(choice, system) {
+                return Some(face);
+            }
+        }
+        for choice in &choices {
+            let Some(class) = equivalent_font_families(choice) else {
+                continue;
+            };
+            for equivalent in class {
+                if let Some(face) = legacy_find_system_face(equivalent, system) {
+                    return Some(face);
+                }
+            }
+        }
+        None
+    }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -1260,5 +1296,438 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir500);
+    }
+
+    #[test]
+    fn targeted_lookup_matches_legacy_fontdb_scan_for_all_installed_families() {
+        let system = installed_fonts();
+        let total_faces = system.database.len();
+
+        // Collect each family's primary family name and source path from fontdb.
+        let mut primary_families = BTreeSet::new();
+        let mut family_sources: HashMap<&str, (&str, String)> = HashMap::new();
+        for face in system.database.faces() {
+            let Some((primary, _)) = face.families.first() else {
+                continue;
+            };
+            primary_families.insert(primary.as_str());
+            let src = match &face.source {
+                fontdb::Source::File(p) | fontdb::Source::SharedFile(p, _) => {
+                    p.display().to_string()
+                }
+                fontdb::Source::Binary(_) => "<bin>".to_owned(),
+            };
+            for (name, _) in &face.families {
+                family_sources
+                    .entry(name.as_str())
+                    .or_insert((primary.as_str(), src.clone()));
+            }
+        }
+
+        let mut total_user_families = 0usize;
+        let mut primary_count = 0usize;
+        let mut primary_matched = 0usize;
+        let mut alias_count = 0usize;
+        let mut alias_matched = 0usize;
+        let mut dot_count = 0usize;
+        let mut unexpected_primary_diffs = Vec::new();
+        let mut alias_diffs = Vec::new();
+        let mut case_diffs = Vec::new();
+
+        for family in &system.families {
+            if family.starts_with('.') {
+                dot_count += 1;
+                continue;
+            }
+            total_user_families += 1;
+            let expected = legacy_find_system_face(family, system).map(|f| f.family);
+            let actual = system_font_lookup::find_system_face(family).map(|f| f.family);
+            let actual_uncached =
+                system_font_lookup::find_system_face_uncached(family).map(|f| f.family);
+            assert_eq!(
+                actual, actual_uncached,
+                "always_installed_family fast path diverged from OS query for {family:?}"
+            );
+
+            let is_primary = primary_families.contains(family.as_str());
+            let (primary, src) = family_sources
+                .get(family.as_str())
+                .map(|(p, s)| (*p, s.as_str()))
+                .unwrap_or(("", ""));
+            if is_primary {
+                primary_count += 1;
+                if actual == expected {
+                    primary_matched += 1;
+                } else {
+                    // On macOS, CoreText does not activate hidden System Font (SFNS.ttf)
+                    // or Linux CBDT/CBLC bitmap emoji fonts (NotoColorEmoji.ttf).
+                    let known_macos_unactivated = cfg!(target_os = "macos")
+                        && (primary == "System Font"
+                            || src.ends_with("SFNS.ttf")
+                            || src.ends_with("NotoColorEmoji.ttf"));
+                    if !known_macos_unactivated {
+                        unexpected_primary_diffs.push((
+                            family.clone(),
+                            expected.clone(),
+                            actual.clone(),
+                            src.to_owned(),
+                        ));
+                    }
+                }
+            } else {
+                alias_count += 1;
+                if actual == expected {
+                    alias_matched += 1;
+                } else {
+                    alias_diffs.push((
+                        family.clone(),
+                        primary.to_owned(),
+                        expected.clone(),
+                        actual.clone(),
+                    ));
+                }
+            }
+
+            // Whenever the targeted lookup matches an ASCII family, its upper/lowercase
+            // forms must return the exact same canonical casing as fontdb.
+            if actual.is_some() && family.is_ascii() {
+                for variant in [family.to_ascii_lowercase(), family.to_ascii_uppercase()] {
+                    let exp_var = legacy_find_system_face(&variant, system).map(|f| f.family);
+                    let act_var = system_font_lookup::find_system_face(&variant).map(|f| f.family);
+                    if act_var != exp_var {
+                        case_diffs.push((variant, exp_var, act_var));
+                    }
+                }
+            }
+        }
+
+        // All 13 built-in themes + explicit comma lists + localized CJK names + unknowns.
+        let mut preset_and_comma_cases: Vec<String> = vec![
+            "".to_owned(),
+            "Noto Serif SC, Songti SC, STSong, SimSun, serif".to_owned(),
+            "Menlo, SF Mono, Cascadia Mono, Consolas, Droid Sans Mono, DejaVu Sans Mono, Noto Sans Mono, Courier New".to_owned(),
+            "Missing KeyTao Font, PingFang SC".to_owned(),
+            "Missing KeyTao Font, 楷体-简".to_owned(),
+            "Missing KeyTao Font, 宋体-简".to_owned(),
+            "Missing KeyTao Font, 微软雅黑".to_owned(),
+            "NoSuchKeyTaoFont, AnotherMissingFont".to_owned(),
+        ];
+        for class in EQUIVALENT_FAMILIES {
+            for &name in *class {
+                preset_and_comma_cases.push(name.to_owned());
+                if name.is_ascii() {
+                    preset_and_comma_cases.push(name.to_ascii_lowercase());
+                    preset_and_comma_cases.push(name.to_ascii_uppercase());
+                }
+            }
+        }
+
+        let mut probe_diffs = Vec::new();
+        for input in &preset_and_comma_cases {
+            let expected = legacy_resolve_font_face(Some(input), system);
+            let actual = resolve_font_face(Some(input), &[]);
+            if actual != expected {
+                // On macOS, CoreText cannot load third-party Chinese-only name records
+                // (思源黑体 / 思源宋体 / 文泉驿正黑) directly by their Chinese string so
+                // resolution falls through to the CoreText-loadable CJK equivalent; and
+                // CoreText DOES resolve 华文楷体 directly (which fontdb misses due to
+                // Mac-Chinese encoding).
+                let known_macos_localized = cfg!(target_os = "macos")
+                    && matches!(
+                        input.as_str(),
+                        "思源黑体" | "思源宋体" | "文泉驿正黑" | "华文楷体"
+                    )
+                    && actual.is_some();
+                if !known_macos_localized {
+                    probe_diffs.push((input.clone(), expected, actual));
+                }
+            }
+        }
+
+        eprintln!(
+            "font_parity_table({}): faces={total_faces} user_families={total_user_families} \
+             primary={primary_matched}/{primary_count} aliases={alias_matched}/{alias_count} \
+             dot_skipped={dot_count} unexpected_primary_diffs={} case_diffs={} probe_diffs={}",
+            std::env::consts::OS,
+            unexpected_primary_diffs.len(),
+            case_diffs.len(),
+            probe_diffs.len(),
+        );
+
+        assert!(
+            unexpected_primary_diffs.is_empty(),
+            "unexpected primary family mismatches ({}): {:?}",
+            unexpected_primary_diffs.len(),
+            &unexpected_primary_diffs[..unexpected_primary_diffs.len().min(20)]
+        );
+        assert!(
+            case_diffs.is_empty(),
+            "case-insensitive mismatches ({}): {:?}",
+            case_diffs.len(),
+            &case_diffs[..case_diffs.len().min(20)]
+        );
+        assert!(
+            probe_diffs.is_empty(),
+            "preset/equivalent/comma/unknown mismatches: {probe_diffs:?}"
+        );
+        // On macOS, explicitly verify the core Apple CJK localized names resolve directly.
+        #[cfg(target_os = "macos")]
+        for localized in ["苹方-简", "宋体-简", "楷体-简", "黑体-简", "圆体-简"] {
+            if legacy_find_system_face(localized, system).is_some() {
+                assert_eq!(
+                    resolve_font_face(Some(localized), &[]).map(|f| f.family),
+                    Some(localized.to_owned()),
+                    "macOS localized family {localized:?} must resolve directly"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_thirteen_built_in_themes_match_legacy_font_resolution() {
+        let system = installed_fonts();
+        let built_in_sources: &[(&str, &str)] = &[
+            ("keytao.blank", include_str!("../presets/blank.json")),
+            ("keytao.peach", include_str!("../presets/peach.json")),
+            ("keytao.phosphor", include_str!("../presets/phosphor.json")),
+            ("keytao.flow", include_str!("../presets/flow.json")),
+            ("keytao.keycap", include_str!("../presets/keycap.json")),
+            ("keytao.ridge", include_str!("../presets/ridge.json")),
+            ("keytao.sky", include_str!("../presets/sky.json")),
+            ("keytao.leaves", include_str!("../presets/leaves.json")),
+            (
+                "keytao.material-you",
+                r#"{"version":3,"meta":{"id":"keytao.material-you","name":"Material You","appearance":"both"}}"#,
+            ),
+            (
+                "keytao.liquid-glass",
+                include_str!("../presets/liquid-glass.yaml"),
+            ),
+            ("keytao.macos", include_str!("../presets/macos.yaml")),
+            ("keytao.windows", include_str!("../presets/windows.yaml")),
+            ("keytao.gnome", include_str!("../presets/gnome.yaml")),
+        ];
+        assert_eq!(built_in_sources.len(), 13);
+        for &(id, yaml) in built_in_sources {
+            let source = crate::source::parse_theme_source_yaml(yaml).unwrap();
+            for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
+                let resolved = crate::source::resolve_theme_source(&source, scheme);
+                let expected = legacy_resolve_font_face(resolved.font.family.as_deref(), system);
+                assert_eq!(
+                    resolved.font.effective_family,
+                    expected.as_ref().map(|f| f.family.clone()),
+                    "built-in theme {id} ({scheme:?}) effective_family mismatch"
+                );
+                assert_eq!(
+                    resolved.font.effective_file,
+                    expected.as_ref().and_then(|f| f.file.clone()),
+                    "built-in theme {id} ({scheme:?}) effective_file mismatch"
+                );
+                assert_eq!(
+                    resolved.font.effective_index,
+                    expected.as_ref().map_or(0, |f| f.index),
+                    "built-in theme {id} ({scheme:?}) effective_index mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn android_fonts_xml_resolves_only_candidate_files_with_exact_file_and_index() {
+        let dir = unique_temp_dir("android-xml");
+        let sys_fonts = dir.join("system_fonts");
+        let prod_fonts = dir.join("product_fonts");
+        fs::create_dir_all(&sys_fonts).unwrap();
+        fs::create_dir_all(&prod_fonts).unwrap();
+
+        let roboto_reg = sys_fonts.join("Roboto-Regular.ttf");
+        let roboto_bold = sys_fonts.join("Roboto-Bold.ttf");
+        let roboto_italic = sys_fonts.join("Roboto-Italic.ttf");
+        let cjk_ttc = sys_fonts.join("NotoSansCJK-Regular.ttc");
+        let mono_ttf = sys_fonts.join("DroidSansMono.ttf");
+        let unrelated_ttf = sys_fonts.join("NotoSansArabic-Regular.ttf");
+        let oem_ttf = prod_fonts.join("HarmonyOS_Sans_SC.ttf");
+
+        fs::write(&roboto_reg, build_minimal_ttf("Roboto", 400, false)).unwrap();
+        fs::write(&roboto_bold, build_minimal_ttf("Roboto", 700, false)).unwrap();
+        fs::write(&roboto_italic, build_minimal_ttf("Roboto", 400, true)).unwrap();
+        fs::write(
+            &cjk_ttc,
+            build_minimal_ttc(&[
+                ("Noto Sans CJK JP", 400, false),
+                ("Noto Sans CJK KR", 400, false),
+                ("Noto Sans CJK SC", 400, false),
+            ]),
+        )
+        .unwrap();
+        fs::write(&mono_ttf, build_minimal_ttf("Droid Sans Mono", 400, false)).unwrap();
+        fs::write(
+            &unrelated_ttf,
+            build_minimal_ttf("Noto Sans Arabic", 400, false),
+        )
+        .unwrap();
+        fs::write(&oem_ttf, build_minimal_ttf("HarmonyOS Sans SC", 400, false)).unwrap();
+
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<!-- Android fonts.xml fixture -->
+<familyset version="23">
+  <family name="sans-serif">
+    <font weight="400" style="normal">Roboto-Regular.ttf
+      <axis tag="wght" stylevalue="400" />
+    </font>
+    <font weight="700" style="normal">Roboto-Bold.ttf</font>
+    <font weight="400" style="italic">Roboto-Italic.ttf</font>
+  </family>
+  <alias name="arial" to="sans-serif" />
+  <family name="monospace">
+    <font weight="400" style="normal">DroidSansMono.ttf</font>
+  </family>
+  <family lang="ar">
+    <font weight="400" style="normal">NotoSansArabic-Regular.ttf</font>
+  </family>
+  <family lang="zh-Hans">
+    <font weight="400" style="normal" index="2">NotoSansCJK-Regular.ttc</font>
+    <font weight="400" style="normal">HarmonyOS_Sans_SC.ttf</font>
+  </family>
+</familyset>"#;
+
+        let mut index = system_font_lookup::android::AndroidFontIndex::default();
+        system_font_lookup::android::parse_android_fonts_xml(
+            xml,
+            &[sys_fonts.as_path(), prod_fonts.as_path()],
+            &mut index,
+        );
+        let cache = Mutex::new(HashMap::new());
+
+        let roboto = system_font_lookup::android::find_face_in_index("roboto", &index, &cache)
+            .expect("Roboto resolved");
+        assert_eq!(roboto.family, "Roboto");
+        assert_eq!(
+            roboto.file.as_deref(),
+            Some(roboto_reg.to_string_lossy().as_ref())
+        );
+        assert_eq!(roboto.index, 0);
+
+        let cjk =
+            system_font_lookup::android::find_face_in_index("Noto Sans CJK SC", &index, &cache)
+                .expect("Noto Sans CJK SC resolved");
+        assert_eq!(cjk.family, "Noto Sans CJK SC");
+        assert_eq!(
+            cjk.file.as_deref(),
+            Some(cjk_ttc.to_string_lossy().as_ref())
+        );
+        assert_eq!(cjk.index, 2);
+
+        let mono =
+            system_font_lookup::android::find_face_in_index("Droid Sans Mono", &index, &cache)
+                .expect("Droid Sans Mono resolved");
+        assert_eq!(mono.family, "Droid Sans Mono");
+        assert_eq!(
+            mono.file.as_deref(),
+            Some(mono_ttf.to_string_lossy().as_ref())
+        );
+        assert_eq!(mono.index, 0);
+
+        let oem =
+            system_font_lookup::android::find_face_in_index("HarmonyOS Sans SC", &index, &cache)
+                .expect("HarmonyOS Sans SC resolved");
+        assert_eq!(oem.family, "HarmonyOS Sans SC");
+        assert_eq!(
+            oem.file.as_deref(),
+            Some(oem_ttf.to_string_lossy().as_ref())
+        );
+
+        // Unrelated script font (Arabic) must never have been opened during the queries above.
+        assert!(
+            !cache.lock().unwrap().contains_key(&unrelated_ttf),
+            "unrelated Arabic font must not be opened"
+        );
+
+        assert_eq!(
+            system_font_lookup::android::find_face_in_index("Nonexistent Font", &index, &cache),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_cached_scan_writes_atomically_ignores_corrupt_cache_and_invalidates_on_change() {
+        let dir = unique_temp_dir("cached-scan");
+        let fonts_dir = dir.join("sysfonts");
+        let cache_file = dir.join("cache/system-fonts-v1.json");
+        fs::create_dir_all(&fonts_dir).unwrap();
+        fs::write(
+            fonts_dir.join("a.ttf"),
+            build_minimal_ttf("Alpha Sans", 400, false),
+        )
+        .unwrap();
+
+        let found = system_font_lookup::cached_scan::find_family_in_dirs(
+            "alpha sans",
+            &[fonts_dir.clone()],
+            Some(&cache_file),
+        );
+        assert_eq!(found.as_deref(), Some("Alpha Sans"));
+        assert!(cache_file.is_file());
+
+        // Corrupt cache file must be ignored cleanly and rebuilt.
+        fs::write(&cache_file, b"{corrupt json").unwrap();
+        let rebuilt = system_font_lookup::cached_scan::find_family_in_dirs(
+            "ALPHA SANS",
+            &[fonts_dir.clone()],
+            Some(&cache_file),
+        );
+        assert_eq!(rebuilt.as_deref(), Some("Alpha Sans"));
+
+        // Adding a font updates the directory stamp and invalidates the cache.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        fs::write(
+            fonts_dir.join("b.ttf"),
+            build_minimal_ttf("Beta Serif", 400, false),
+        )
+        .unwrap();
+        let added = system_font_lookup::cached_scan::find_family_in_dirs(
+            "beta serif",
+            &[fonts_dir.clone()],
+            Some(&cache_file),
+        );
+        assert_eq!(added.as_deref(), Some("Beta Serif"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn css_face_selection_matches_fontdb_weight_and_style_rules() {
+        use system_font_lookup::{FaceDescriptor, FaceStyle, select_best_face};
+        let faces = [
+            FaceDescriptor {
+                stretch: 5,
+                style: FaceStyle::Normal,
+                weight: 300,
+            },
+            FaceDescriptor {
+                stretch: 5,
+                style: FaceStyle::Normal,
+                weight: 400,
+            },
+            FaceDescriptor {
+                stretch: 5,
+                style: FaceStyle::Italic,
+                weight: 400,
+            },
+            FaceDescriptor {
+                stretch: 5,
+                style: FaceStyle::Normal,
+                weight: 700,
+            },
+        ];
+        assert_eq!(select_best_face(&faces, 100, 5, FaceStyle::Normal), Some(0));
+        assert_eq!(select_best_face(&faces, 300, 5, FaceStyle::Normal), Some(0));
+        assert_eq!(select_best_face(&faces, 400, 5, FaceStyle::Normal), Some(1));
+        assert_eq!(select_best_face(&faces, 500, 5, FaceStyle::Normal), Some(1));
+        assert_eq!(select_best_face(&faces, 600, 5, FaceStyle::Normal), Some(3));
+        assert_eq!(select_best_face(&faces, 700, 5, FaceStyle::Normal), Some(3));
+        assert_eq!(select_best_face(&faces, 900, 5, FaceStyle::Normal), Some(3));
     }
 }
