@@ -15,6 +15,8 @@ use std::{
 use serde::Serialize;
 
 pub const USER_DICTIONARY: &str = "keytao.user.dict.yaml";
+pub const USER_WORD_REMOVALS: &str = "keytao.user.remove.txt";
+pub const USER_WORDS_TABLE_FILE: &str = "keytao_user_words.txt";
 pub const USER_WORDS_LOCK_FILE: &str = ".keytao-user-words.lock";
 pub const USER_WORDS_LOCK_BUSY_MESSAGE: &str = "词库正被其他程序使用，请稍后重试";
 pub const QUICK_ADD_LOCK_TIMEOUT: Duration = Duration::from_secs(1);

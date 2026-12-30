@@ -1425,6 +1425,74 @@ async fn try_fast_skip_all_targets(
     }))
 }
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "ios"
+))]
+async fn try_fast_deploy_user_words_only(
+    core: &Core,
+    root: &Path,
+    shared: &Path,
+    mode: IsolatedDeploy<'_>,
+    targets: &[PackageDeployTarget],
+) -> Result<Option<DeployResult>, DeployAttemptFailure> {
+    if cfg!(target_os = "ios")
+        || targets.iter().any(|t| t.materialize_error.is_some())
+    {
+        return Ok(None);
+    }
+    let mut progress_events = Vec::new();
+    let handled = keytao_core::isolated_deploy::try_deploy_user_words_only(
+        root,
+        shared,
+        None,
+        targets,
+        |progress| progress_events.push(progress),
+    )
+    .map_err(|error| DeployAttemptFailure::from(format!("部署失败: {error}")))?;
+    if !handled {
+        return Ok(None);
+    }
+    let active = RuntimeDirs::active_package_key(root);
+    let publish_deploy = mode.publishes_all() && active.is_some();
+    let mut reload_warning = None;
+    let mut first = targets[0].package_key.clone();
+    for progress in progress_events {
+        if progress.index == 1 {
+            first = progress.package_key.clone();
+            if publish_deploy
+                && !cfg!(target_os = "windows")
+                && progress.step == DeployStep::Done
+            {
+                reload_warning = keytao_core::ReloadStamp::write(root)
+                    .err()
+                    .map(|error| format!("系统输入法重载通知失败：{error}"));
+            }
+        }
+        core.emit(CoreEvent::DeployProgress(progress));
+    }
+    if publish_deploy {
+        persist_result(core, root, true)
+            .map_err(|error| DeployAttemptFailure::from(error.to_string()))?;
+    }
+    finish_isolated_target(core, root, shared, mode, &first)
+        .await
+        .map_err(|error| DeployAttemptFailure {
+            error,
+            failed_packages: vec![first],
+        })?;
+    Ok(Some(DeployResult {
+        success: true,
+        message: "部署成功".into(),
+        warning: merge_warnings([
+            reload_warning,
+            keytao_core::deployment_warning_with_shared(root, shared),
+        ]),
+    }))
+}
+
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 async fn deploy_isolated_desktop_once(
     core: &Core,
@@ -1472,6 +1540,14 @@ async fn deploy_isolated_desktop_once(
     }
     #[cfg(not(target_os = "windows"))]
     if let Some(result) = try_fast_skip_all_targets(core, root, shared_dir, mode, &targets).await? {
+        drop(plan_lock);
+        return Ok(result);
+    }
+    #[cfg(not(target_os = "windows"))]
+    if let Some(result) =
+        try_fast_deploy_user_words_only(core, root, shared_dir, mode, &targets).await?
+    {
+        drop(staged_inputs);
         drop(plan_lock);
         return Ok(result);
     }
@@ -1662,6 +1738,13 @@ async fn deploy_isolated_in_process_once(
         }
     }
     if let Some(result) = try_fast_skip_all_targets(core, root, &shared, mode, &targets).await? {
+        drop(plan_lock);
+        return Ok(result);
+    }
+    if let Some(result) =
+        try_fast_deploy_user_words_only(core, root, &shared, mode, &targets).await?
+    {
+        drop(staged_inputs);
         drop(plan_lock);
         return Ok(result);
     }
@@ -2912,6 +2995,135 @@ mod tests {
                 .is_err()
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn added_user_word_becomes_typable_without_recompiling_dictionary() {
+        use std::{
+            fs,
+            io::{Cursor, Write},
+            sync::{Arc, Mutex},
+        };
+
+        #[derive(Default)]
+        struct Steps(Mutex<Vec<DeployStep>>);
+        impl crate::EventSink for Steps {
+            fn emit(&self, event: CoreEvent) {
+                if let CoreEvent::DeployProgress(progress) = event {
+                    self.0.lock().unwrap().push(progress.step);
+                }
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("user");
+        let shared = temp.path().join("rime-data");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (file, content) in [
+            ("default.yaml", "config_version: '1'\nschema_list: [{schema: keytao}]\n"),
+            ("keytao.schema.yaml", "schema: {schema_id: keytao, name: KeyTao, version: '1'}\nengine:\n  processors: [speller, selector, express_editor]\n  segmentors: [abc_segmentor, fallback_segmentor]\n  translators: [table_translator]\n  filters: [uniquifier]\nspeller: {alphabet: abcdefghijklmnopqrstuvwxyz}\ntranslator: {dictionary: keytao.extended, enable_user_dict: false, enable_completion: true}\n"),
+            ("keytao.extended.dict.yaml", "---\nname: keytao.extended\nversion: '1'\nsort: by_weight\nuse_preset_vocabulary: false\nimport_tables:\n  - keytao.base\n  - keytao.user\n...\n"),
+            ("keytao.base.dict.yaml", "---\nname: keytao.base\nversion: '1'\nsort: by_weight\nuse_preset_vocabulary: false\n...\n甲\ta\t100\n"),
+            ("keytao.user.dict.yaml", "---\nname: keytao.user\nversion: '1'\nsort: original\n...\n"),
+        ] {
+            archive
+                .start_file(file, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(content.as_bytes()).unwrap();
+        }
+        let archive = archive.finish().unwrap().into_inner();
+        let steps = Arc::new(Steps::default());
+        let core = Core::new(
+            crate::AppEnv {
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                resource_dir: temp.path().to_path_buf(),
+                platform: crate::Platform::MacOs,
+                app_version: "fixture".into(),
+            },
+            steps.clone(),
+        )
+        .unwrap();
+        let meta = crate::packages::PackageMeta {
+            scheme_key: "keytao".into(),
+            engine: Default::default(),
+            version: Some("1".into()),
+            installed_at_unix: 1,
+            source: "official".into(),
+            display_name: Some("键道".into()),
+            selection_base_version: None,
+            git: None,
+            manifest: Default::default(),
+            zip_sha256: crate::packages::sha256_reader(archive.as_slice()).unwrap(),
+        };
+        crate::package_store::PackageStore::new(&core)
+            .write_archive(Cursor::new(archive), &meta, None)
+            .unwrap();
+        core.lock_state().installed_packages.insert(
+            "keytao".into(),
+            crate::state::InstalledPackage {
+                version: Some("1".into()),
+            },
+        );
+
+        deploy_isolated_in_process_target(
+            &core,
+            &root,
+            shared.clone(),
+            IsolatedDeploy::Switch {
+                key: "keytao",
+                schema_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let table_bin = root.join("runtime/keytao/build/keytao.extended.table.bin");
+        let before_meta = fs::symlink_metadata(&table_bin).unwrap();
+        let before_mtime = before_meta.modified().unwrap();
+
+        steps.0.lock().unwrap().clear();
+        crate::user_words::add_user_word(&core, "keytao", &root, "极速自造词", "jszz", None)
+            .unwrap();
+        deploy_isolated_in_process_target(
+            &core,
+            &root,
+            shared.clone(),
+            IsolatedDeploy::Refresh("keytao"),
+        )
+        .await
+        .unwrap();
+
+        // Must NOT have invoked Compile step or rebuilt keytao.extended.table.bin.
+        let recorded = steps.0.lock().unwrap().clone();
+        assert!(
+            !recorded.contains(&DeployStep::Compile),
+            "expected user-word add to skip Compile, got {recorded:?}"
+        );
+        assert!(recorded.contains(&DeployStep::Done));
+        let after_meta = fs::symlink_metadata(&table_bin).unwrap();
+        assert_eq!(after_meta.modified().unwrap(), before_mtime);
+
+        // Verify the newly added word is immediately typable in ImeRuntime after reload.
+        let runtime =
+            keytao_core::ImeRuntime::with_dirs(root.clone(), shared.to_string_lossy().into_owned());
+        runtime.reload_without_deploy().unwrap();
+        let session = runtime.create_session().unwrap();
+        let mut last = None;
+        for ch in "jszz".chars() {
+            last = Some(session.process_key_result(ch as u32, 0));
+        }
+        let result = last.unwrap().unwrap();
+        let texts: Vec<String> = result.state.candidates.iter().map(|c| c.text.clone()).collect();
+        assert!(
+            texts.iter().any(|t| t == "极速自造词"),
+            "expected newly added user word in candidates, got {texts:?}"
+        );
+        drop(session);
+        let _ = runtime.shutdown();
     }
 }
 

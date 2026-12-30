@@ -33,7 +33,7 @@ const COPY_STAGE: &str = ".keytao-materialize-copy";
 const STAT_CACHE_FILE: &str = ".keytao-materialize-stat-cache.json";
 const STAT_CACHE_VERSION: u32 = 1;
 const FAST_CACHE_FILE: &str = ".keytao-materialize-fast.json";
-const FAST_CACHE_VERSION: u32 = 1;
+const FAST_CACHE_VERSION: u32 = 2;
 const DEFAULT_CUSTOM: [&str; 2] = ["default.custom.yaml", "default-custom.yaml"];
 const COMMON: [&str; 6] = [
     "default.yaml",
@@ -434,10 +434,18 @@ struct MaterializeFastCache {
     version: u32,
     recorded_at: i64,
     digest: [u8; 32],
+    #[serde(default)]
+    base_digest: Option<[u8; 32]>,
+}
+
+fn is_fast_user_words_file(rel: &str) -> bool {
+    rel == crate::account::USER_DICTIONARY
+        || rel == crate::account::USER_WORD_REMOVALS
+        || rel == keytao_core::user_words::USER_WORDS_TABLE_FILE
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_materialize_fast_digest(
+fn compute_materialize_fast_digests(
     control_root: &Path,
     bundled: &Path,
     runtime: &Path,
@@ -448,69 +456,73 @@ fn compute_materialize_fast_digest(
     overlay: Option<&RuntimeFiles>,
     windows_lua: bool,
     account_files_follow_control_root: bool,
-) -> Option<[u8; 32]> {
-    let cutoff = input_stat_cutoff_secs()?;
-    if runtime.join(PENDING).try_exists().ok()?
-        || runtime.join(crate::dictionary_editor::DIRECTORY).try_exists().ok()?
+) -> (Option<[u8; 32]>, Option<[u8; 32]>) {
+    let Some(cutoff) = input_stat_cutoff_secs() else {
+        return (None, None);
+    };
+    if runtime.join(PENDING).try_exists().ok() != Some(false)
+        || runtime
+            .join(crate::dictionary_editor::DIRECTORY)
+            .try_exists()
+            .ok()
+            != Some(false)
     {
-        return None;
+        return (None, None);
     }
-    let (manifest_stat, manifest_ok) = input_stat_for_cache(&runtime.join(MANIFEST), Some(cutoff)).ok()?;
-    if !manifest_ok {
-        return None;
-    }
+    let manifest_stat = input_stat_for_cache(&runtime.join(MANIFEST), Some(cutoff)).ok();
 
-    let mut hash = Sha256::new();
-    hash.update(b"keytao-materialize-fast/v1\0");
-    hash.update(key.as_bytes());
-    hash.update([0, u8::from(windows_lua), u8::from(account_files_follow_control_root), u8::from(crate::grammar_models::hold_back_relative_model_paths())]);
-    hash.update(serde_json::to_vec(&selection).ok()?);
-    hash.update(serde_json::to_vec(&source_generation).ok()?);
-    hash.update(serde_json::to_vec(&manifest_stat).ok()?);
+    let mut base_hash = Sha256::new();
+    base_hash.update(b"keytao-materialize-fast/v2\0");
+    base_hash.update(key.as_bytes());
+    base_hash.update([
+        0,
+        u8::from(windows_lua),
+        u8::from(account_files_follow_control_root),
+        u8::from(crate::grammar_models::hold_back_relative_model_paths()),
+    ]);
+    let Ok(sel_bytes) = serde_json::to_vec(&selection) else {
+        return (None, None);
+    };
+    let Ok(gen_bytes) = serde_json::to_vec(&source_generation) else {
+        return (None, None);
+    };
+    base_hash.update(sel_bytes);
+    base_hash.update(gen_bytes);
 
-    // Package sources & overlay digests.
     let mut hash_runtime_files = |tag: u8, files: &RuntimeFiles| -> Option<()> {
-        hash.update([tag]);
+        base_hash.update([tag]);
         for (rel, rf) in files {
             let sha = rf.sha256().ok()?;
-            hash.update(rel.as_bytes());
-            hash.update([0]);
-            hash.update(sha.as_bytes());
-            hash.update([0]);
+            base_hash.update(rel.as_bytes());
+            base_hash.update([0]);
+            base_hash.update(sha.as_bytes());
+            base_hash.update([0]);
         }
         Some(())
     };
-    hash_runtime_files(1, sources)?;
-    if let Some(overlay) = overlay {
-        hash_runtime_files(2, overlay)?;
+    if hash_runtime_files(1, sources).is_none() {
+        return (None, None);
     }
-
-    // Control root settings & account files.
-    for rel in [RuntimeDirs::SETTINGS_FILE, keytao_core::english_mode::SETTINGS_FILE] {
-        hash.update(rel.as_bytes());
-        match read_optional(&control_root.join(rel)).ok()? {
-            Some(bytes) => {
-                hash.update([1]);
-                hash.update((bytes.len() as u64).to_le_bytes());
-                hash.update(&bytes);
-            }
-            None => hash.update([0]),
+    if let Some(overlay) = overlay {
+        if hash_runtime_files(2, overlay).is_none() {
+            return (None, None);
         }
     }
-    for rel in [crate::account::USER_DICTIONARY, crate::account::USER_WORD_REMOVALS] {
-        let p = control_root.join(rel);
-        hash.update(rel.as_bytes());
-        match fs::symlink_metadata(&p) {
-            Ok(_) => {
-                let (stat, ok) = input_stat_for_cache(&p, Some(cutoff)).ok()?;
-                if !ok {
-                    return None;
-                }
-                hash.update([1]);
-                hash.update(serde_json::to_vec(&stat).ok()?);
+
+    // Control root settings.
+    for rel in [
+        RuntimeDirs::SETTINGS_FILE,
+        keytao_core::english_mode::SETTINGS_FILE,
+    ] {
+        base_hash.update(rel.as_bytes());
+        match read_optional(&control_root.join(rel)) {
+            Ok(Some(bytes)) => {
+                base_hash.update([1]);
+                base_hash.update((bytes.len() as u64).to_le_bytes());
+                base_hash.update(&bytes);
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => hash.update([0]),
-            Err(_) => return None,
+            Ok(None) => base_hash.update([0]),
+            Err(_) => return (None, None),
         }
     }
 
@@ -519,7 +531,7 @@ fn compute_materialize_fast_digest(
     let mut model_stats = BTreeMap::new();
     if models_dir.is_dir() {
         let mut all_ok = true;
-        walk_files(&models_dir, "", private_path, &mut |path, rel| {
+        if walk_files(&models_dir, "", private_path, &mut |path, rel| {
             match input_stat_for_cache(path, Some(cutoff)) {
                 Ok((stat, true)) => {
                     model_stats.insert(rel.to_owned(), stat);
@@ -530,19 +542,23 @@ fn compute_materialize_fast_digest(
             }
             Ok(())
         })
-        .ok()?;
-        if !all_ok {
-            return None;
+        .is_err()
+            || !all_ok
+        {
+            return (None, None);
         }
     }
-    hash.update([3]);
-    hash.update(serde_json::to_vec(&model_stats).ok()?);
+    base_hash.update([3]);
+    let Ok(model_bytes) = serde_json::to_vec(&model_stats) else {
+        return (None, None);
+    };
+    base_hash.update(model_bytes);
 
     // Bundled files stats.
     let mut bundled_stats = BTreeMap::new();
     if !bundled.as_os_str().is_empty() && bundled.is_dir() {
         let mut all_ok = true;
-        walk_files(bundled, "", private_path, &mut |path, rel| {
+        if walk_files(bundled, "", private_path, &mut |path, rel| {
             match input_stat_for_cache(path, Some(cutoff)) {
                 Ok((stat, true)) => {
                     bundled_stats.insert(rel.to_owned(), stat);
@@ -553,42 +569,242 @@ fn compute_materialize_fast_digest(
             }
             Ok(())
         })
-        .ok()?;
-        if !all_ok {
-            return None;
+        .is_err()
+            || !all_ok
+        {
+            return (None, None);
         }
     }
-    hash.update([4]);
-    hash.update(serde_json::to_vec(&bundled_stats).ok()?);
+    base_hash.update([4]);
+    let Ok(bundled_bytes) = serde_json::to_vec(&bundled_stats) else {
+        return (None, None);
+    };
+    base_hash.update(bundled_bytes);
 
-    // Runtime files stats (excluding settings/habits ignored by prepare_runtime).
-    let mut runtime_stats = BTreeMap::new();
-    let mut all_ok = true;
-    walk_files(runtime, "", private_path, &mut |path, rel| {
+    // Runtime files stats: split non-user-words files (into base_hash) vs user-words files (into full_hash).
+    let mut base_runtime_stats = BTreeMap::new();
+    let mut user_words_runtime_stats = BTreeMap::new();
+    let mut base_ok = true;
+    let mut uw_ok = true;
+    if walk_files(runtime, "", private_path, &mut |path, rel| {
         if rel == keytao_core::english_mode::SETTINGS_FILE
             || rel == keytao_core::input_habits::HABITS_FILE
             || rel == keytao_core::input_habits::HABITS_LOCK_FILE
+            || crate::generic_rime::is_excluded_path(rel)
         {
             return Ok(());
         }
-        match input_stat_for_cache(path, Some(cutoff)) {
-            Ok((stat, true)) => {
-                runtime_stats.insert(rel.to_owned(), stat);
+        if is_fast_user_words_file(rel) {
+            match input_stat_for_cache(path, Some(cutoff)) {
+                Ok((stat, true)) => {
+                    user_words_runtime_stats.insert(rel.to_owned(), stat);
+                }
+                _ => {
+                    uw_ok = false;
+                }
             }
-            _ => {
-                all_ok = false;
+        } else {
+            match input_stat_for_cache(path, Some(cutoff)) {
+                Ok((stat, true)) => {
+                    base_runtime_stats.insert(rel.to_owned(), stat);
+                }
+                _ => {
+                    base_ok = false;
+                }
             }
         }
         Ok(())
     })
-    .ok()?;
-    if !all_ok {
-        return None;
+    .is_err()
+        || !base_ok
+    {
+        return (None, None);
     }
-    hash.update([5]);
-    hash.update(serde_json::to_vec(&runtime_stats).ok()?);
+    base_hash.update([5]);
+    let Ok(base_rt_bytes) = serde_json::to_vec(&base_runtime_stats) else {
+        return (None, None);
+    };
+    base_hash.update(base_rt_bytes);
 
-    Some(hash.finalize().into())
+    let base_digest: [u8; 32] = base_hash.clone().finalize().into();
+
+    // Full digest adds MANIFEST stat + control_root user words + runtime user words.
+    let Some((manifest_stat, true)) = manifest_stat else {
+        return (None, Some(base_digest));
+    };
+    if !uw_ok {
+        return (None, Some(base_digest));
+    }
+    let mut full_hash = base_hash;
+    let Ok(m_bytes) = serde_json::to_vec(&manifest_stat) else {
+        return (None, Some(base_digest));
+    };
+    full_hash.update(m_bytes);
+    let Ok(uw_rt_bytes) = serde_json::to_vec(&user_words_runtime_stats) else {
+        return (None, Some(base_digest));
+    };
+    full_hash.update(uw_rt_bytes);
+    for rel in [
+        crate::account::USER_DICTIONARY,
+        crate::account::USER_WORD_REMOVALS,
+    ] {
+        let p = control_root.join(rel);
+        full_hash.update(rel.as_bytes());
+        match fs::symlink_metadata(&p) {
+            Ok(_) => match input_stat_for_cache(&p, Some(cutoff)) {
+                Ok((stat, true)) => {
+                    let Ok(sb) = serde_json::to_vec(&stat) else {
+                        return (None, Some(base_digest));
+                    };
+                    full_hash.update([1]);
+                    full_hash.update(sb);
+                }
+                _ => return (None, Some(base_digest)),
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => full_hash.update([0]),
+            Err(_) => return (None, Some(base_digest)),
+        }
+    }
+
+    (Some(full_hash.finalize().into()), Some(base_digest))
+}
+
+/// Fast-stage ONLY `keytao.user.dict.yaml`, `keytao.user.remove.txt`, `keytao_user_words.txt`,
+/// and `.keytao-runtime.json` when `base_digest` proves all other inputs are unchanged.
+fn try_fast_stage_user_words_only(
+    control_root: &Path,
+    runtime: &Path,
+    key: &str,
+    sources: &RuntimeFiles,
+) -> Result<Option<Option<tempfile::TempDir>>, CoreError> {
+    let table_path = safe(runtime, keytao_core::user_words::USER_WORDS_TABLE_FILE)?;
+    if !fs::symlink_metadata(&table_path).is_ok_and(|m| m.is_file()) {
+        return Ok(None);
+    }
+    let manifest_path = safe(runtime, MANIFEST)?;
+    let Some(manifest_bytes) = read_optional(&manifest_path)? else {
+        return Ok(None);
+    };
+    let mut manifest: Manifest = match serde_json::from_slice(&manifest_bytes) {
+        Ok(m) => m,
+        Err(_) => return Ok(None),
+    };
+    if manifest.validate(key).is_err() {
+        return Ok(None);
+    }
+    // If the user manually overrode runtime account files, fall back to full prepare_runtime.
+    for rel in [
+        crate::account::USER_DICTIONARY,
+        crate::account::USER_WORD_REMOVALS,
+        keytao_core::user_words::USER_WORDS_TABLE_FILE,
+    ] {
+        if manifest.manually_edited(rel) || manifest.user_owned.contains_key(rel) {
+            return Ok(None);
+        }
+    }
+
+    let mut desired: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+    for rel in [
+        crate::account::USER_DICTIONARY,
+        crate::account::USER_WORD_REMOVALS,
+    ] {
+        let ctrl_path = safe(control_root, rel)?;
+        let ctrl_bytes = read_optional(&ctrl_path)?;
+        let bytes = match ctrl_bytes {
+            Some(b) => Some(b),
+            None => sources
+                .get(rel)
+                .map(|rf| rf.read().map(Cow::into_owned))
+                .transpose()?,
+        };
+        desired.insert(rel.to_owned(), bytes);
+    }
+    let user_dict_bytes = desired
+        .get(crate::account::USER_DICTIONARY)
+        .and_then(|v| v.as_deref());
+    let projected = project_user_words_stabledb(user_dict_bytes);
+    desired.insert(
+        keytao_core::user_words::USER_WORDS_TABLE_FILE.to_owned(),
+        Some(projected),
+    );
+
+    let mut writes: Vec<(PathBuf, Vec<u8>, Option<String>)> = Vec::new();
+    let mut removals: Vec<(PathBuf, String)> = Vec::new();
+    for (rel, target_opt) in &desired {
+        let path = safe(runtime, rel)?;
+        let existing_bytes = read_optional(&path)?;
+        let existing_sha = existing_bytes
+            .as_deref()
+            .map(sha256_reader)
+            .transpose()?;
+        // If someone edited the runtime copy directly, fall back to full prepare_runtime.
+        if let Some(ref actual) = existing_sha {
+            if manifest.fingerprint(rel) != Some(actual) {
+                return Ok(None);
+            }
+        }
+        match target_opt {
+            Some(target_bytes) => {
+                let target_sha = sha256_reader(target_bytes.as_slice())?;
+                if existing_sha.as_deref() != Some(target_sha.as_str()) {
+                    writes.push((path, target_bytes.clone(), existing_sha));
+                }
+                if manifest.owned.contains_key(rel) && sources.contains_key(rel) && existing_bytes.as_deref() == Some(target_bytes.as_slice()) {
+                    // unchanged owned file
+                } else {
+                    manifest.owned.remove(rel);
+                    manifest.generated.insert(rel.clone(), target_sha);
+                }
+            }
+            None => {
+                manifest.owned.remove(rel);
+                manifest.generated.remove(rel);
+                if let Some(actual) = existing_sha {
+                    removals.push((path, actual));
+                }
+            }
+        }
+    }
+
+    let next_manifest_bytes = serde_json::to_vec(&manifest)?;
+    if next_manifest_bytes != manifest_bytes {
+        let prev_sha = sha256_reader(manifest_bytes.as_slice())?;
+        writes.push((manifest_path, next_manifest_bytes, Some(prev_sha)));
+    }
+    if writes.is_empty() && removals.is_empty() {
+        return Ok(Some(None));
+    }
+
+    let stage = tempfile::Builder::new()
+        .prefix(STAGED_INPUTS_PREFIX)
+        .tempdir_in(runtime)?;
+    let mut edits = BTreeMap::new();
+    for (path, bytes, previous_sha256) in writes {
+        let relative = path.strip_prefix(runtime).unwrap();
+        RuntimeFile::Bytes(bytes).write_staged(&stage.path().join(relative))?;
+        edits.insert(
+            relative.to_owned(),
+            StagedInput {
+                previous_sha256,
+                replace: true,
+            },
+        );
+    }
+    for (path, digest) in removals {
+        let relative = path.strip_prefix(runtime).unwrap();
+        edits.insert(
+            relative.to_owned(),
+            StagedInput {
+                previous_sha256: Some(digest),
+                replace: false,
+            },
+        );
+    }
+    write_file(
+        &stage.path().join(STAGED_INPUTS_MANIFEST),
+        &serde_json::to_vec(&edits)?,
+    )?;
+    Ok(Some(Some(stage)))
 }
 
 fn verified_sources(
@@ -1626,8 +1842,8 @@ fn prepare_runtime_with_cache(
         Err(error) => return Err(error.into()),
     }
     let fast_cache_path = runtime.join(FAST_CACHE_FILE);
-    let fast_digest = if stage {
-        compute_materialize_fast_digest(
+    let (fast_digest, base_digest) = if stage {
+        compute_materialize_fast_digests(
             control_root,
             bundled,
             &runtime,
@@ -1640,18 +1856,29 @@ fn prepare_runtime_with_cache(
             account_files_follow_control_root,
         )
     } else {
-        None
+        (None, None)
     };
-    if let Some(digest) = fast_digest {
+    if stage && (fast_digest.is_some() || base_digest.is_some()) {
         if let Some(now) = current_unix_secs() {
             if let Ok(Some(bytes)) = read_optional(&fast_cache_path) {
                 if let Ok(cached) = serde_json::from_slice::<MaterializeFastCache>(&bytes) {
                     if cached.version == FAST_CACHE_VERSION
                         && cached.recorded_at > 0
                         && now >= cached.recorded_at
-                        && cached.digest == digest
                     {
-                        return Ok(None);
+                        if fast_digest == Some(cached.digest) {
+                            return Ok(None);
+                        }
+                        if base_digest.is_some() && cached.base_digest == base_digest {
+                            if let Some(staged) = try_fast_stage_user_words_only(
+                                control_root,
+                                &runtime,
+                                key,
+                                &sources,
+                            )? {
+                                return Ok(staged);
+                            }
+                        }
                     }
                 }
             }
@@ -1804,7 +2031,8 @@ fn prepare_runtime_with_cache(
         let tracked = previous.fingerprint(relative);
         let preserve = preserves_runtime_data(Path::new(relative));
         let is_account_user_file = relative == crate::account::USER_DICTIONARY
-            || relative == crate::account::USER_WORD_REMOVALS;
+            || relative == crate::account::USER_WORD_REMOVALS
+            || relative == keytao_core::user_words::USER_WORDS_TABLE_FILE;
         let seeds_file = owned.contains_key(relative)
             || bundled_files.contains_key(relative)
             || generated.contains_key(relative)
@@ -1945,6 +2173,33 @@ fn prepare_runtime_with_cache(
         &user,
         &mut generated,
     )?;
+    let uses_user_words_stabledb = generated
+        .iter()
+        .any(|(path, bytes)| {
+            path.ends_with(".custom.yaml")
+                && std::str::from_utf8(bytes)
+                    .is_ok_and(|text| text.contains("table_translator@keytao_user_words"))
+        });
+    if uses_user_words_stabledb {
+        let user_dict_bytes = user
+            .get(crate::account::USER_DICTIONARY)
+            .map(|b| Cow::Borrowed(b.as_slice()))
+            .or_else(|| {
+                generated
+                    .get(crate::account::USER_DICTIONARY)
+                    .map(|b| Cow::Borrowed(b.as_slice()))
+            })
+            .or_else(|| {
+                owned
+                    .get(crate::account::USER_DICTIONARY)
+                    .and_then(|rf| rf.read().ok())
+            });
+        let table = project_user_words_stabledb(user_dict_bytes.as_deref());
+        generated.insert(
+            keytao_core::user_words::USER_WORDS_TABLE_FILE.into(),
+            table,
+        );
+    }
     if runtime
         .join(crate::dictionary_editor::DIRECTORY)
         .try_exists()?
@@ -2029,6 +2284,7 @@ fn prepare_runtime_with_cache(
                 version: FAST_CACHE_VERSION,
                 recorded_at,
                 digest,
+                base_digest,
             };
             if let Ok(bytes) = serde_json::to_vec(&cache) {
                 let _ = keytao_core::write_file_atomic(&fast_cache_path, &bytes);
@@ -2804,6 +3060,82 @@ fn regenerate_custom(
         }
     }
     Ok(())
+}
+
+fn project_user_words_stabledb(dict_bytes: Option<&[u8]>) -> Vec<u8> {
+    let mut out = String::from("# keytao-user-words-stabledb v1\n");
+    let Some(bytes) = dict_bytes else {
+        return out.into_bytes();
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return out.into_bytes();
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = text.lines();
+    let mut header = String::new();
+    let mut found_end = false;
+    for line in lines.by_ref() {
+        if line.trim() == "..." {
+            found_end = true;
+            break;
+        }
+        header.push_str(line);
+        header.push('\n');
+    }
+    let mut text_idx = 0usize;
+    let mut code_idx = 1usize;
+    let mut weight_idx = Some(2usize);
+    if found_end {
+        if let Ok(yaml) = serde_yaml::from_str::<Value>(&header) {
+            if let Some(cols) = yaml.get("columns").and_then(Value::as_sequence) {
+                let mut t = None;
+                let mut c = None;
+                let mut w = None;
+                for (idx, col) in cols.iter().enumerate() {
+                    match col.as_str() {
+                        Some("text") => t = Some(idx),
+                        Some("code") => c = Some(idx),
+                        Some("weight") => w = Some(idx),
+                        _ => {}
+                    }
+                }
+                if let (Some(ti), Some(ci)) = (t, c) {
+                    text_idx = ti;
+                    code_idx = ci;
+                    weight_idx = w;
+                }
+            }
+        }
+    } else {
+        // No header separator: treat all lines as body.
+        lines = text.lines();
+    }
+    for line in lines {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        let Some(word) = cols.get(text_idx).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(code) = cols.get(code_idx).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let weight = weight_idx
+            .and_then(|i| cols.get(i))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && s.parse::<i32>().is_ok());
+        out.push_str(word);
+        out.push('\t');
+        out.push_str(code);
+        if let Some(w) = weight {
+            out.push('\t');
+            out.push_str(w);
+        }
+        out.push('\n');
+    }
+    out.into_bytes()
 }
 
 fn optional_sha256(path: &Path) -> Result<Option<String>, CoreError> {
