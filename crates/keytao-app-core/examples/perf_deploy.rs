@@ -333,9 +333,43 @@ struct RunSample {
     logical_writes: u64,
     hashed_bytes: u64,
     files_hashed: u64,
+    sync_ms: f64,
+    sync_files: u64,
     peak_mb: f64,
     rebuilt: usize,
     total_outputs: usize,
+}
+
+fn dir_disk_usage(root: &Path) -> (u64, u64, usize) {
+    fn walk(dir: &Path, logical: &mut u64, allocated: &mut u64, count: &mut usize) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                walk(&path, logical, allocated, count);
+            } else if meta.is_file() {
+                *count += 1;
+                *logical += meta.len();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    *allocated += meta.blocks() * 512;
+                }
+                #[cfg(not(unix))]
+                {
+                    *allocated += meta.len();
+                }
+            }
+        }
+    }
+    let (mut logical, mut allocated, mut count) = (0, 0, 0);
+    walk(root, &mut logical, &mut allocated, &mut count);
+    (logical, allocated, count)
 }
 
 fn median_and_worst(values: &[f64]) -> (f64, f64) {
@@ -368,13 +402,15 @@ fn print_scenario(label: &str, samples: &[RunSample]) {
     let write_mb = s.logical_writes.max(s.written_bytes) as f64 / (1024.0 * 1024.0);
     let hash_mb = s.hashed_bytes as f64 / (1024.0 * 1024.0);
     println!(
-        "{label:<34} med={med:8.1}ms worst={worst:8.1}ms | prep={:6.1} stg={:5.1} cmp={:7.1} val={:5.1} prn={:4.1} pub={:5.1} | rd={read_mb:5.1}MB wr={write_mb:5.1}MB hash={hash_mb:5.1}MB({}) | rss={:5.1}MB | rebuilt={}/{}",
+        "{label:<34} med={med:8.1}ms worst={worst:8.1}ms | prep={:6.1} stg={:5.1} cmp={:7.1} val={:5.1} prn={:4.1} pub={:5.1} sync={:5.1}({}) | rd={read_mb:5.1}MB wr={write_mb:5.1}MB hash={hash_mb:5.1}MB({}) | rss={:5.1}MB | rebuilt={}/{}",
         s.steps.prepare_ms,
         s.steps.stage_ms,
         s.steps.compile_ms,
         s.steps.validate_ms,
         s.steps.prune_ms,
         s.steps.publish_ms,
+        s.sync_ms,
+        s.sync_files,
         s.files_hashed,
         s.peak_mb,
         s.rebuilt,
@@ -524,6 +560,8 @@ where
         logical_writes: m1.logical_writes.saturating_sub(m0.logical_writes),
         hashed_bytes: counters.bytes_hashed,
         files_hashed: counters.files_hashed,
+        sync_ms: counters.sync_barrier_ns as f64 / 1_000_000.0,
+        sync_files: counters.sync_barrier_files,
         peak_mb: m1.phys_footprint as f64 / (1024.0 * 1024.0),
         rebuilt,
         total_outputs,
@@ -588,6 +626,22 @@ async fn bench_package_suite(
         })
         .await?;
         s_install.push(sample);
+        if rep == 0 {
+            let rt_root = host.root.join("runtime");
+            let (rt_log, rt_alloc, rt_cnt) = dir_disk_usage(&rt_root);
+            let pkg_rt = RuntimeDirs::isolated_user_data_dir(&host.root, &key).unwrap();
+            let (pkg_log, pkg_alloc, pkg_cnt) = dir_disk_usage(&pkg_rt);
+            println!(
+                "  [disk after first_install] runtime_total={:.2}MB (alloc={:.2}MB, {} files) | pkg_runtime={:.2}MB (alloc={:.2}MB, {} files) | artifact_cache_exists={}",
+                rt_log as f64 / (1024.0 * 1024.0),
+                rt_alloc as f64 / (1024.0 * 1024.0),
+                rt_cnt,
+                pkg_log as f64 / (1024.0 * 1024.0),
+                pkg_alloc as f64 / (1024.0 * 1024.0),
+                pkg_cnt,
+                rt_root.join(".artifact-cache").exists(),
+            );
+        }
 
         // Wait past the 2s ctime/mtime cacheability cutoff (calling set_times would bump ctime to now!)
         // and warm one noop so steady-state stat caches are populated just like on subsequent launches.
@@ -675,6 +729,21 @@ async fn bench_package_suite(
                 })
                 .await?;
                 s_dict_edit.push(sample);
+                if rep == 0 {
+                    let rt_root = host.root.join("runtime");
+                    let (rt_log, rt_alloc, rt_cnt) = dir_disk_usage(&rt_root);
+                    let pkg_rt = RuntimeDirs::isolated_user_data_dir(&host.root, &key).unwrap();
+                    let (pkg_log, pkg_alloc, pkg_cnt) = dir_disk_usage(&pkg_rt);
+                    println!(
+                        "  [disk after updates] runtime_total={:.2}MB (alloc={:.2}MB, {} files) | pkg_runtime={:.2}MB (alloc={:.2}MB, {} files)",
+                        rt_log as f64 / (1024.0 * 1024.0),
+                        rt_alloc as f64 / (1024.0 * 1024.0),
+                        rt_cnt,
+                        pkg_log as f64 / (1024.0 * 1024.0),
+                        pkg_alloc as f64 / (1024.0 * 1024.0),
+                        pkg_cnt,
+                    );
+                }
             }
         }
 
