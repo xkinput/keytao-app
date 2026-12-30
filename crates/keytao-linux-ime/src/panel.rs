@@ -6,7 +6,8 @@
 use std::{
     borrow::Cow,
     cell::{RefCell, RefMut},
-    collections::{HashMap, HashSet},
+    collections::{hash_map::DefaultHasher, HashMap, HashSet},
+    hash::{Hash, Hasher},
     path::Path as StdPath,
     process::Command,
     sync::mpsc::Receiver,
@@ -41,8 +42,9 @@ use x11rb::{
     protocol::{
         randr::ConnectionExt as _,
         xproto::{
-            AtomEnum, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux,
-            EventMask, ImageFormat, PropMode, Screen, VisualClass, WindowClass,
+            AtomEnum, ChangeWindowAttributesAux, ColormapAlloc, ConfigureWindowAux,
+            ConnectionExt as _, CreateWindowAux, EventMask, ImageFormat, PropMode, Screen,
+            VisualClass, WindowClass,
         },
     },
     rust_connection::RustConnection,
@@ -54,7 +56,166 @@ const COLOR_GLYPH_HEIGHT_FACTOR: f32 = 1.05;
 const COLOR_GLYPH_WIDTH_FACTOR: f32 = 1.35;
 const MAX_COLLECTION_FACES: isize = 32;
 const MAX_CACHED_GLYPHS: usize = 512;
+const MAX_TEXT_WIDTH_CACHE: usize = 256;
 const MAX_GLYPH_EXTENT_FACTOR: f32 = 8.0;
+pub(crate) const IDLE_CACHE_TRIM_DELAY: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+struct NativeFrameCache {
+    layout_sig: u64,
+    base_pm: Pixmap,
+    frame_pm: Pixmap,
+    slot_visuals: Vec<(bool, bool, bool)>,
+    slot_pad: f32,
+}
+
+#[derive(Clone)]
+struct CompositeCache {
+    shadow_sig: u64,
+    total_w: u32,
+    total_h: u32,
+    native_ox: i32,
+    native_oy: i32,
+    shadow_rgba: Option<Vec<u8>>,
+    bgra: Vec<u8>,
+}
+
+fn text_width_cache_key(text: &str, size_bits: u32, weight_css: u16) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    size_bits.hash(&mut hasher);
+    weight_css.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn copy_pixmap_rect(dst: &mut Pixmap, src: &Pixmap, x0: u32, y0: u32, x1: u32, y1: u32) {
+    let w = dst.width();
+    let h = dst.height();
+    let x0 = x0.min(w);
+    let y0 = y0.min(h);
+    let x1 = x1.min(w);
+    let y1 = y1.min(h);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let stride = w as usize * 4;
+    let row_bytes = (x1 - x0) as usize * 4;
+    let dst_data = dst.data_mut();
+    let src_data = src.data();
+    for y in y0..y1 {
+        let off = y as usize * stride + x0 as usize * 4;
+        dst_data[off..off + row_bytes].copy_from_slice(&src_data[off..off + row_bytes]);
+    }
+}
+
+/// Premultiplied SrcOver composite of `src_rgba` (at `(ox, oy)`) over optional
+/// `shadow_rgba` directly into `dst_bgra` for canvas rect `[cx0..cx1, cy0..cy1]`.
+#[allow(clippy::too_many_arguments)]
+fn composite_rgba_over_shadow_to_bgra(
+    dst_bgra: &mut [u8],
+    shadow_rgba: Option<&[u8]>,
+    total_w: u32,
+    total_h: u32,
+    src_rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    ox: i32,
+    oy: i32,
+    cx0: u32,
+    cy0: u32,
+    cx1: u32,
+    cy1: u32,
+) {
+    let cx0 = cx0.min(total_w);
+    let cy0 = cy0.min(total_h);
+    let cx1 = cx1.min(total_w);
+    let cy1 = cy1.min(total_h);
+    for y in cy0..cy1 {
+        let sy = y as i32 - oy;
+        let row_dst = y as usize * total_w as usize * 4;
+        for x in cx0..cx1 {
+            let sx = x as i32 - ox;
+            let dst_off = row_dst + x as usize * 4;
+            let (dr, dg, db, da) = if let Some(sh) = shadow_rgba {
+                (sh[dst_off], sh[dst_off + 1], sh[dst_off + 2], sh[dst_off + 3])
+            } else {
+                (0, 0, 0, 0)
+            };
+            let (r, g, b, a) =
+                if sx >= 0 && sy >= 0 && (sx as u32) < src_w && (sy as u32) < src_h {
+                    let src_off = (sy as usize * src_w as usize + sx as usize) * 4;
+                    let sr = src_rgba[src_off];
+                    let sg = src_rgba[src_off + 1];
+                    let sb = src_rgba[src_off + 2];
+                    let sa = src_rgba[src_off + 3];
+                    if sa == 255 || da == 0 {
+                        (sr, sg, sb, sa)
+                    } else if sa == 0 {
+                        (dr, dg, db, da)
+                    } else {
+                        let inv_a = 255u32 - sa as u32;
+                        let blend = |s: u8, d: u8| -> u8 {
+                            ((s as u32 + ((d as u32 * inv_a + 127) / 255)).min(255)) as u8
+                        };
+                        (
+                            blend(sr, dr),
+                            blend(sg, dg),
+                            blend(sb, db),
+                            blend(sa, da),
+                        )
+                    }
+                } else {
+                    (dr, dg, db, da)
+                };
+            dst_bgra[dst_off] = b;
+            dst_bgra[dst_off + 1] = g;
+            dst_bgra[dst_off + 2] = r;
+            dst_bgra[dst_off + 3] = a;
+        }
+    }
+}
+
+fn union_dirty_rect(
+    acc: Option<(u32, u32, u32, u32)>,
+    rect: (u32, u32, u32, u32),
+) -> Option<(u32, u32, u32, u32)> {
+    let (x, y, w, h) = rect;
+    if w == 0 || h == 0 {
+        return acc;
+    }
+    Some(match acc {
+        None => (x, y, w, h),
+        Some((ax, ay, aw, ah)) => {
+            let x0 = ax.min(x);
+            let y0 = ay.min(y);
+            let x1 = ax.saturating_add(aw).max(x.saturating_add(w));
+            let y1 = ay.saturating_add(ah).max(y.saturating_add(h));
+            (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+        }
+    })
+}
+
+fn rect_to_clamped_bounds(rect: PanelRect, pad: f32, max_w: u32, max_h: u32) -> (u32, u32, u32, u32) {
+    let x0 = (rect.x - pad).floor().max(0.0) as u32;
+    let y0 = (rect.y - pad).floor().max(0.0) as u32;
+    let x1 = (rect.x + rect.width + pad).ceil().max(0.0) as u32;
+    let y1 = (rect.y + rect.height + pad).ceil().max(0.0) as u32;
+    (x0.min(max_w), y0.min(max_h), x1.min(max_w), y1.min(max_h))
+}
+
+fn hash_rgba(h: &mut DefaultHasher, c: RgbaColor) {
+    c.red.hash(h);
+    c.green.hash(h);
+    c.blue.hash(h);
+    c.alpha.hash(h);
+}
+
+fn hash_rect(h: &mut DefaultHasher, r: PanelRect) {
+    r.x.to_bits().hash(h);
+    r.y.to_bits().hash(h);
+    r.width.to_bits().hash(h);
+    r.height.to_bits().hash(h);
+}
 
 fn imported_font_size_allowed(len: u64) -> bool {
     len > 0 && len <= keytao_theme::font_resolution::metadata::MAX_FONT_FILE_BYTES
@@ -789,6 +950,9 @@ pub struct PanelRenderer {
     weight_faces: RefCell<HashMap<u16, WeightFaces>>,
     glyph_cache: RefCell<HashMap<(char, u32, u16), Option<GlyphLayout>>>,
     ink_metrics_cache: RefCell<HashMap<(u32, u16), keytao_theme::text_metrics::InkMetrics>>,
+    text_width_cache: RefCell<HashMap<u64, (String, u32, u16, f32)>>,
+    native_frame_cache: Option<NativeFrameCache>,
+    composite_cache: Option<CompositeCache>,
     font_family: String,
     font_file: Option<String>,
     font_index: u32,
@@ -809,6 +973,10 @@ pub struct WaylandPanel {
     pub logical_height: u32,
     pub hit_areas: PanelHitAreas,
     pub box_rects: Vec<PanelRect>,
+    /// Physical dirty sub-rectangle `(x, y, w, h)` in buffer coordinates when
+    /// only candidate highlight/hover changed on an identical layout. `Some((0, 0, 0, 0))`
+    /// indicates an unchanged frame; `None` indicates a full frame.
+    pub dirty_rect: Option<(u32, u32, u32, u32)>,
 }
 
 pub struct RenderedVoiceBar {
@@ -838,6 +1006,10 @@ pub struct RenderedPanel {
     pub box_rects: Vec<PanelRect>,
     pub shadow_inset: i32,
     pub native_offset_x: i32,
+    /// Tight dirty rectangle `(x, y, w, h)` in pixel coordinates when an
+    /// incremental repaint updated only changed candidate slots. `Some((0, 0, 0, 0))`
+    /// means nothing changed; `None` means the entire buffer was repainted.
+    pub dirty_rect: Option<(u32, u32, u32, u32)>,
 }
 
 impl RenderedPanel {
@@ -850,6 +1022,7 @@ impl RenderedPanel {
             box_rects: Vec::new(),
             shadow_inset: 0,
             native_offset_x: 0,
+            dirty_rect: None,
         }
     }
 }
@@ -1037,6 +1210,9 @@ pub struct X11OverlayPanel {
     conn: std::sync::Arc<RustConnection>,
     root: u32,
     panel_win: u32,
+    panel_pixmap: Option<(u32, u32, u32)>,
+    last_geom: Option<(i32, i32, u32, u32)>,
+    last_shape_rects: Vec<PanelRect>,
     gc: u32,
     depth: u8,
     visual: u32,
@@ -1615,6 +1791,9 @@ impl X11OverlayPanel {
             conn: std::sync::Arc::new(conn),
             root,
             panel_win,
+            panel_pixmap: None,
+            last_geom: None,
+            last_shape_rects: Vec::new(),
             gc,
             depth,
             visual,
@@ -1690,6 +1869,159 @@ impl X11OverlayPanel {
         )
     }
 
+    fn free_panel_pixmap(&mut self) {
+        if let Some((pixmap, _, _)) = self.panel_pixmap.take() {
+            let _ = self.conn.change_window_attributes(
+                self.panel_win,
+                &ChangeWindowAttributesAux::new().background_pixel(0),
+            );
+            let _ = self.conn.free_pixmap(pixmap);
+        }
+        self.last_geom = None;
+        self.last_shape_rects.clear();
+    }
+
+    /// Atomically present pixels via an off-screen `Pixmap` bound as
+    /// `background_pixmap` before `configure_window` / `map_window`, avoiding
+    /// the resize-then-put_image flash where X11 shows old pixels at the new size.
+    #[allow(clippy::too_many_arguments)]
+    fn present_panel_pixmap(
+        &mut self,
+        pixels: &[u8],
+        w: u32,
+        h: u32,
+        x: i32,
+        y: i32,
+        box_rects: &[PanelRect],
+        dirty_rect: Option<(u32, u32, u32, u32)>,
+    ) {
+        let geom = (x, y, w, h);
+        let size_changed = self.panel_pixmap.map(|(_, pw, ph)| (pw, ph)) != Some((w, h));
+        let unchanged_pixels = self.visible && !size_changed && dirty_rect == Some((0, 0, 0, 0));
+        let geom_changed = self.last_geom != Some(geom);
+        let shape_changed = size_changed || self.last_shape_rects != box_rects;
+        if unchanged_pixels && !geom_changed && !shape_changed {
+            return;
+        }
+
+        let mut old_pixmap = None;
+        let pixmap = if size_changed {
+            let Ok(new_pm) = self.conn.generate_id() else {
+                return;
+            };
+            if self
+                .conn
+                .create_pixmap(self.depth, new_pm, self.panel_win, w as u16, h as u16)
+                .is_err()
+            {
+                return;
+            }
+            old_pixmap = self.panel_pixmap.replace((new_pm, w, h)).map(|(id, _, _)| id);
+            new_pm
+        } else {
+            self.panel_pixmap.unwrap().0
+        };
+
+        if !unchanged_pixels {
+            if let Some((dx, dy, dw, dh)) = dirty_rect.filter(|_| !size_changed && self.visible) {
+                if dw > 0 && dh > 0 && dx + dw <= w && dy + dh <= h {
+                    let stride = w as usize * 4;
+                    let row_bytes = dw as usize * 4;
+                    let mut sub = Vec::with_capacity(row_bytes * dh as usize);
+                    for row in dy..(dy + dh) {
+                        let start = row as usize * stride + dx as usize * 4;
+                        sub.extend_from_slice(&pixels[start..start + row_bytes]);
+                    }
+                    self.conn
+                        .put_image(
+                            ImageFormat::Z_PIXMAP,
+                            pixmap,
+                            self.gc,
+                            dw as u16,
+                            dh as u16,
+                            dx as i16,
+                            dy as i16,
+                            0,
+                            self.depth,
+                            &sub,
+                        )
+                        .ok();
+                }
+            } else {
+                self.conn
+                    .put_image(
+                        ImageFormat::Z_PIXMAP,
+                        pixmap,
+                        self.gc,
+                        w as u16,
+                        h as u16,
+                        0,
+                        0,
+                        0,
+                        self.depth,
+                        pixels,
+                    )
+                    .ok();
+            }
+        }
+
+        if size_changed || !self.visible {
+            self.conn
+                .change_window_attributes(
+                    self.panel_win,
+                    &ChangeWindowAttributesAux::new().background_pixmap(pixmap),
+                )
+                .ok();
+        }
+        if geom_changed {
+            self.conn
+                .configure_window(
+                    self.panel_win,
+                    &ConfigureWindowAux::new().x(x).y(y).width(w).height(h),
+                )
+                .ok();
+            self.last_geom = Some(geom);
+        }
+        if shape_changed {
+            apply_x11_panel_shape(
+                self.conn.as_ref(),
+                self.shape_opcode,
+                self.panel_win,
+                self.supports_alpha,
+                box_rects,
+                (w, h),
+            );
+            self.last_shape_rects = box_rects.to_vec();
+        }
+
+        if !self.visible {
+            self.conn.map_window(self.panel_win).ok();
+            self.visible = true;
+        } else if !unchanged_pixels {
+            let (cx, cy, cw, ch) = match dirty_rect.filter(|_| !size_changed) {
+                Some((dx, dy, dw, dh)) if dw > 0 && dh > 0 => {
+                    (dx as i16, dy as i16, dw as u16, dh as u16)
+                }
+                _ => (0, 0, w as u16, h as u16),
+            };
+            self.conn
+                .clear_area(false, self.panel_win, cx, cy, cw, ch)
+                .ok();
+        }
+
+        if let Some(old) = old_pixmap {
+            self.conn.free_pixmap(old).ok();
+        }
+        self.conn.flush().ok();
+    }
+
+    pub fn trim_idle_caches(&mut self) {
+        if !self.visible && !self.voice_visible {
+            self.free_panel_pixmap();
+            self.renderer.trim_idle_caches();
+        }
+    }
+
     pub fn show(&mut self, state: &ImeState, anchor: CursorAnchor) {
         let theme = self.renderer.theme_resolver.current_for_key_path();
         if !crate::engine::panel_has_composition(state, &theme.ui) {
@@ -1735,6 +2067,7 @@ impl X11OverlayPanel {
             box_rects,
             shadow_inset: inset,
             native_offset_x,
+            dirty_rect,
         } = rendered;
         if w == 0 || h == 0 {
             self.hide();
@@ -1742,47 +2075,23 @@ impl X11OverlayPanel {
         }
         let prefer_above = state_prefers_above_anchor(state);
         self.hit_areas = hit_areas;
-        let (x, y) = self.window_origin(anchor, (w, h), inset, native_offset_x, prefer_above, false);
+        let (x, y) = x11_panel_position_with_options(
+            (anchor.x, anchor.y),
+            caret_height,
+            (w, h),
+            inset,
+            native_offset_x,
+            prefer_above,
+            monitor,
+            self.renderer.screen_margin(),
+            self.caret_gap(),
+        );
         self.last_window_size = (w, h);
         self.last_inset = inset;
         self.last_native_offset_x = native_offset_x;
         self.last_prefer_above = prefer_above;
         self.last_centered = false;
-        self.conn
-            .configure_window(
-                self.panel_win,
-                &ConfigureWindowAux::new().x(x).y(y).width(w).height(h),
-            )
-            .ok();
-        apply_x11_panel_shape(
-            self.conn.as_ref(),
-            self.shape_opcode,
-            self.panel_win,
-            self.supports_alpha,
-            &box_rects,
-            (w, h),
-        );
-
-        if !self.visible {
-            self.conn.map_window(self.panel_win).ok();
-            self.visible = true;
-        }
-
-        self.conn
-            .put_image(
-                ImageFormat::Z_PIXMAP,
-                self.panel_win,
-                self.gc,
-                w as u16,
-                h as u16,
-                0,
-                0,
-                0,
-                self.depth,
-                &pixels,
-            )
-            .ok();
-        self.conn.flush().ok();
+        self.present_panel_pixmap(&pixels, w, h, x, y, &box_rects, dirty_rect);
     }
 
     pub fn show_mode_hint(&mut self, ascii_mode: bool, anchor: CursorAnchor) -> Option<Instant> {
@@ -1808,10 +2117,14 @@ impl X11OverlayPanel {
             self.last_prefer_above,
             self.last_centered,
         );
-        self.conn
-            .configure_window(self.panel_win, &ConfigureWindowAux::new().x(x).y(y))
-            .ok();
-        self.conn.flush().ok();
+        let geom = (x, y, self.last_window_size.0, self.last_window_size.1);
+        if self.last_geom != Some(geom) {
+            self.conn
+                .configure_window(self.panel_win, &ConfigureWindowAux::new().x(x).y(y))
+                .ok();
+            self.last_geom = Some(geom);
+            self.conn.flush().ok();
+        }
         let new_hit = self
             .conn
             .query_pointer(self.panel_win)
@@ -1842,41 +2155,7 @@ impl X11OverlayPanel {
         self.last_native_offset_x = 0;
         self.last_prefer_above = false;
         self.last_centered = true;
-        self.conn
-            .configure_window(
-                self.panel_win,
-                &ConfigureWindowAux::new().x(x).y(y).width(w).height(h),
-            )
-            .ok();
-        apply_x11_panel_shape(
-            self.conn.as_ref(),
-            self.shape_opcode,
-            self.panel_win,
-            self.supports_alpha,
-            &[],
-            (w, h),
-        );
-
-        if !self.visible {
-            self.conn.map_window(self.panel_win).ok();
-            self.visible = true;
-        }
-
-        self.conn
-            .put_image(
-                ImageFormat::Z_PIXMAP,
-                self.panel_win,
-                self.gc,
-                w as u16,
-                h as u16,
-                0,
-                0,
-                0,
-                self.depth,
-                pixels,
-            )
-            .ok();
-        self.conn.flush().ok();
+        self.present_panel_pixmap(pixels, w, h, x, y, &[], None);
     }
 
     pub fn hide(&mut self) {
@@ -1886,6 +2165,7 @@ impl X11OverlayPanel {
         self.last_window_size = (0, 0);
         if self.visible {
             self.conn.unmap_window(self.panel_win).ok();
+            self.free_panel_pixmap();
             self.conn.flush().ok();
             self.visible = false;
         }
@@ -2091,6 +2371,7 @@ impl X11OverlayPanel {
 
 impl Drop for X11OverlayPanel {
     fn drop(&mut self) {
+        self.free_panel_pixmap();
         if let Some(win) = self.voice_win {
             self.conn.destroy_window(win).ok();
         }
@@ -2184,6 +2465,7 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
             });
         }
         let mut mode_hint_until: Option<Instant> = None;
+        let mut idle_trim_until: Option<Instant> = None;
         let mut composition: Option<(
             ImeState,
             crate::engine::ImeSession,
@@ -2194,7 +2476,7 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
             let animating = panel
                 .as_ref()
                 .is_some_and(|panel| panel.card_entrance.is_active());
-            let timeout = match (mode_hint_until, animating) {
+            let mut timeout = match (mode_hint_until, animating) {
                 (Some(deadline), true) => {
                     let now = Instant::now();
                     if now >= deadline {
@@ -2203,6 +2485,7 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                                 panel.show(state, *anchor);
                             } else {
                                 panel.hide();
+                                idle_trim_until = Some(Instant::now() + IDLE_CACHE_TRIM_DELAY);
                             }
                         }
                         mode_hint_until = None;
@@ -2222,6 +2505,7 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                                 panel.show(state, *anchor);
                             } else {
                                 panel.hide();
+                                idle_trim_until = Some(Instant::now() + IDLE_CACHE_TRIM_DELAY);
                             }
                         }
                         mode_hint_until = None;
@@ -2232,6 +2516,18 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                 (None, true) => Some(Duration::from_millis(16)),
                 (None, false) => None,
             };
+            if let Some(trim_deadline) = idle_trim_until {
+                let now = Instant::now();
+                if now >= trim_deadline {
+                    idle_trim_until = None;
+                    if let Some(panel) = panel.as_mut() {
+                        panel.trim_idle_caches();
+                    }
+                    continue;
+                }
+                let rem = trim_deadline.saturating_duration_since(now);
+                timeout = Some(timeout.map_or(rem, |t| t.min(rem)));
+            }
             let msg = match timeout {
                 Some(wait) => match rx.recv_timeout(wait) {
                     Ok(msg) => Some(msg),
@@ -2377,6 +2673,7 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                     } => {
                         mode_hint_until = None;
                         panel.pointer.clear();
+                        idle_trim_until = None;
                         panel.show(&state, anchor);
                         composition = Some((state, session, menu, anchor));
                     }
@@ -2428,14 +2725,17 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                         panel.hide_voice();
                     }
                     OverlayPanelMessage::ModeHint { ascii_mode, anchor } => {
+                        idle_trim_until = None;
                         composition = None;
                         mode_hint_until = panel.show_mode_hint(ascii_mode, anchor);
                     }
                     OverlayPanelMessage::SwitchHint { text, anchor } => {
+                        idle_trim_until = None;
                         panel.show_deployment_hint(&text, anchor);
                         mode_hint_until = Some(Instant::now() + panel.renderer.mode_hint_duration());
                     }
                     OverlayPanelMessage::DeploymentHint { text, anchor } => {
+                        idle_trim_until = None;
                         mode_hint_until = None;
                         composition = None;
                         panel.show_deployment_hint(text, anchor);
@@ -2444,6 +2744,7 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                         mode_hint_until = None;
                         composition = None;
                         panel.hide();
+                        idle_trim_until = Some(Instant::now() + IDLE_CACHE_TRIM_DELAY);
                     }
                 }
             }
@@ -2482,6 +2783,9 @@ impl PanelRenderer {
             weight_faces: RefCell::default(),
             glyph_cache: RefCell::default(),
             ink_metrics_cache: RefCell::default(),
+            text_width_cache: RefCell::default(),
+            native_frame_cache: None,
+            composite_cache: None,
             font_family: String::new(),
             font_file: None,
             font_index: 0,
@@ -2576,14 +2880,17 @@ impl PanelRenderer {
             self.scale = scale;
             self.glyph_cache.get_mut().clear();
             self.ink_metrics_cache.get_mut().clear();
+            self.text_width_cache.get_mut().clear();
+            self.native_frame_cache = None;
+            self.composite_cache = None;
         }
         // Wayland input-panel / input-popup surfaces have no window-geometry
         // offset protocol: compositors anchor surface (0, 0) directly to the
         // text-input cursor rectangle. Exterior shadow padding would shift the
         // visible panel 24 logical px away from the caret on every side.
-        let (pixels, width, height, mut hit_areas, mut box_rects) = if let Some(text) = text_hint {
+        let (pixels, width, height, mut hit_areas, mut box_rects, dirty_rect) = if let Some(text) = text_hint {
             let (pixels, width, height) = self.render_text_hint_with_shadow(text, theme, false);
-            (pixels, width, height, PanelHitAreas::default(), Vec::new())
+            (pixels, width, height, PanelHitAreas::default(), Vec::new(), None)
         } else if let Some(state) = state {
             let rendered = self.render_panel(
                 state,
@@ -2601,12 +2908,13 @@ impl PanelRenderer {
                 rendered.height,
                 rendered.hit_areas,
                 rendered.box_rects,
+                rendered.dirty_rect,
             )
         } else {
             let model = theme.mode_hint_model(ascii_mode);
             let (pixels, width, height) =
                 self.render_text_hint_with_shadow(&model.text, theme, false);
-            (pixels, width, height, PanelHitAreas::default(), Vec::new())
+            (pixels, width, height, PanelHitAreas::default(), Vec::new(), None)
         };
         if width == 0 || height == 0 || pixels.is_empty() {
             return WaylandPanel {
@@ -2618,6 +2926,7 @@ impl PanelRenderer {
                 logical_height: 0,
                 hit_areas: PanelHitAreas::default(),
                 box_rects: Vec::new(),
+                dirty_rect: None,
             };
         }
         let logical_width = (width as f64 / scale as f64).ceil().max(1.0) as u32;
@@ -2647,6 +2956,37 @@ impl PanelRenderer {
             logical_height,
             hit_areas,
             box_rects,
+            dirty_rect,
+        }
+    }
+
+    /// Release glyph bitmaps, text measurement caches, decoded theme background,
+    /// and incremental frame/composite buffers after the panel stays hidden.
+    /// Keeps the FreeType library and base font source so the next key stays fast.
+    pub fn trim_idle_caches(&mut self) {
+        {
+            let mut glyphs = self.glyph_cache.borrow_mut();
+            glyphs.clear();
+            glyphs.shrink_to_fit();
+        }
+        {
+            let mut ink = self.ink_metrics_cache.borrow_mut();
+            ink.clear();
+            ink.shrink_to_fit();
+        }
+        {
+            let mut widths = self.text_width_cache.borrow_mut();
+            widths.clear();
+            widths.shrink_to_fit();
+        }
+        self.native_frame_cache = None;
+        self.composite_cache = None;
+        self.background.clear();
+        self.background_loaded_by_panel = false;
+        self.background_loaded_by_voice = false;
+        #[cfg(target_env = "gnu")]
+        unsafe {
+            libc::malloc_trim(0);
         }
     }
 
@@ -2766,6 +3106,9 @@ impl PanelRenderer {
             self.scale = scale;
             self.glyph_cache.get_mut().clear();
             self.ink_metrics_cache.get_mut().clear();
+            self.text_width_cache.get_mut().clear();
+            self.native_frame_cache = None;
+            self.composite_cache = None;
         }
         // Wayland input-popup / input-panel surfaces anchor (0, 0) directly to
         // the text-input caret without window-geometry offsets, matching
@@ -3888,68 +4231,10 @@ impl PanelRenderer {
                         .map_or(f32::INFINITY, |avail| (avail - card_reserved_height).max(1.0)),
                 );
             let height_f = (content_height + panel_pad_top + panel_pad_bottom).min(max_native_h);
+            let target_w = (width_f.ceil().max(1.0) as u32).min(max_width.floor().max(1.0) as u32);
+            let target_h = (height_f.ceil().max(1.0) as u32).min(MAX_PIXMAP_HEIGHT);
 
-            let Some(mut pm) =
-                allocate_panel_pixmap(width_f, height_f, max_width, MAX_PIXMAP_HEIGHT as f32)
-            else {
-                tracing::warn!("candidate panel: failed to allocate pixmap {width_f}x{height_f}");
-                return RenderedPanel::empty();
-            };
-            let (width, height) = (pm.width(), pm.height());
-            if !self.supports_alpha {
-                let color = theme.panel.background;
-                pm.fill(Color::from_rgba8(color.red, color.green, color.blue, 255));
-            }
-            self.note_panel_background_use(theme.panel.background_image.as_deref());
-            self.background.draw(
-                &mut pm,
-                theme.panel.background_image.as_deref(),
-                self.s(theme.panel.corner_radius),
-                theme.panel.background,
-                theme.panel.border_color,
-                self.s(theme.panel.border_width),
-                None,
-                theme.panel.material,
-                Finish::panel(&theme, self.s(1.0)),
-            );
-
-            let mut y = panel_pad_top;
-            if let Some(preedit) = model.preedit.as_ref() {
-                let preedit_top = y + (header_row_height - preedit_ink.line_height()) * 0.5;
-                let baseline = preedit_ink.centered_baseline(y, header_row_height);
-                if theme.ui.hide_candidate_panel {
-                    draw_rounded_rect(
-                        &mut pm,
-                        panel_pad_left + preedit_padding,
-                        preedit_top,
-                        self.text_width(preedit, preedit_size),
-                        preedit_ink.line_height(),
-                        0.0,
-                        theme.candidate.selected_background,
-                        theme.candidate.selected_background,
-                        0.0,
-                    );
-                }
-                let preedit_color = if theme.ui.hide_candidate_panel {
-                    theme.candidate.selected_foreground
-                } else {
-                    theme.candidate.foreground
-                };
-                self.draw_text_with_caret(
-                    &mut pm,
-                    preedit,
-                    panel_pad_left + preedit_padding,
-                    baseline,
-                    bgra(preedit_color),
-                    preedit_size,
-                    self.theme_weight,
-                    preedit_caret.map(|index| {
-                        (index, ai_card::effective_preedit_caret_color(preedit_color))
-                    }),
-                );
-                y += preedit_height;
-            }
-
+            let y_candidates = panel_pad_top + if model.preedit.is_some() { preedit_height } else { 0.0 };
             let header_right_x = panel_pad_left
                 + content_width
                     .max(header_width)
@@ -3961,7 +4246,7 @@ impl PanelRenderer {
             let mut native_areas = layout(&PanelGeometry {
                 vertical: model.orientation == PanelOrientation::Vertical,
                 pad_x: panel_pad_left,
-                top: y,
+                top: y_candidates,
                 gap: panel_gap,
                 option_widths: &option_widths,
                 option_heights: option_heights.as_deref(),
@@ -3973,88 +4258,304 @@ impl PanelRenderer {
                     .then_some((header_right_x, panel_pad_top + header_row_height * 0.5)),
             });
 
-            // Rule 8: when cloud_focused, dim ONLY native candidates and their
-            // separators to 0.65 while leaving preedit, arrows, and panel background at 1.0.
-            let mut dim_layer = (parts.native_opacity < 0.999)
-                .then(|| Pixmap::new(width, height))
-                .flatten();
-            let cand_target = dim_layer.as_mut().unwrap_or(&mut pm);
-            for (index, (candidate, rect)) in parts
+            let can_cache_native = !parts.shows_card && parts.native_opacity >= 0.999 && card_entrance.is_none();
+            let slot_visuals: Vec<(bool, bool, bool)> = parts
                 .native
                 .iter()
-                .zip(native_areas.candidates.iter())
-                .enumerate()
-            {
-                if rect.width <= 0.0 {
-                    continue;
+                .map(|c| {
+                    (
+                        c.selected,
+                        hovered == Some(PanelClick::Candidate(c.index)),
+                        pressed == Some(PanelClick::Candidate(c.index)),
+                    )
+                })
+                .collect();
+            let layout_sig = if can_cache_native {
+                let mut h = DefaultHasher::new();
+                target_w.hash(&mut h);
+                target_h.hash(&mut h);
+                self.scale.to_bits().hash(&mut h);
+                self.supports_alpha.hash(&mut h);
+                self.font_family.hash(&mut h);
+                self.font_file.hash(&mut h);
+                self.font_index.hash(&mut h);
+                font_weight_css(self.theme_weight).hash(&mut h);
+                theme.ui.hide_candidate_panel.hash(&mut h);
+                (model.orientation == PanelOrientation::Vertical).hash(&mut h);
+                theme.panel.background_image.hash(&mut h);
+                self.background
+                    .image_revision(theme.panel.background_image.as_deref())
+                    .hash(&mut h);
+                hash_rgba(&mut h, theme.panel.background);
+                hash_rgba(&mut h, theme.panel.border_color);
+                theme.panel.border_width.to_bits().hash(&mut h);
+                theme.panel.corner_radius.to_bits().hash(&mut h);
+                hash_rgba(&mut h, theme.candidate.background);
+                hash_rgba(&mut h, theme.candidate.selected_background);
+                hash_rgba(&mut h, theme.candidate.hover_background);
+                hash_rgba(&mut h, theme.candidate.pressed_background);
+                hash_rgba(&mut h, theme.candidate.border_color);
+                hash_rgba(&mut h, theme.candidate.selected_border_color);
+                theme.candidate.border_width.to_bits().hash(&mut h);
+                theme.candidate.corner_radius.to_bits().hash(&mut h);
+                hash_rgba(&mut h, theme.candidate.foreground);
+                hash_rgba(&mut h, theme.candidate.selected_foreground);
+                hash_rgba(&mut h, theme.candidate.pressed_foreground);
+                hash_rgba(&mut h, theme.candidate.label_color);
+                hash_rgba(&mut h, theme.candidate.selected_label_color);
+                hash_rgba(&mut h, theme.candidate.comment_color);
+                hash_rgba(&mut h, theme.candidate.selected_comment_color);
+                theme.candidate.separator_visible.hash(&mut h);
+                hash_rgba(&mut h, theme.candidate.separator_color);
+                model.preedit.hash(&mut h);
+                preedit_caret.hash(&mut h);
+                (hovered == Some(PanelClick::PreviousPage)
+                    || pressed == Some(PanelClick::PreviousPage))
+                .hash(&mut h);
+                (hovered == Some(PanelClick::NextPage) || pressed == Some(PanelClick::NextPage))
+                    .hash(&mut h);
+                native_areas.previous_page.is_some().hash(&mut h);
+                native_areas.next_page.is_some().hash(&mut h);
+                parts.native.len().hash(&mut h);
+                for (cand, rect) in parts.native.iter().zip(native_areas.candidates.iter()) {
+                    hash_rect(&mut h, *rect);
+                    cand.label.hash(&mut h);
+                    cand.text.hash(&mut h);
+                    cand.comment.hash(&mut h);
+                    cand.replace.hash(&mut h);
                 }
-                self.draw_candidate_option(
-                    cand_target,
-                    candidate,
-                    *rect,
-                    stacked[index],
-                    label_size,
-                    font_size,
-                    comment_size,
-                    &theme,
-                    align_stacked_row,
-                    rect.width < natural_widths[index],
-                    hovered == Some(PanelClick::Candidate(candidate.index)),
-                    pressed == Some(PanelClick::Candidate(candidate.index)),
-                );
-                if theme.candidate.separator_visible
-                    && last_visible.is_some_and(|last| index < last)
-                {
-                    let (sx, sy, sw, sh) = if model.orientation == PanelOrientation::Vertical {
-                        (
-                            rect.x,
-                            rect.y + rect.height + panel_gap * 0.5,
-                            rect.width,
-                            self.scale,
-                        )
+                Some(h.finish())
+            } else {
+                None
+            };
+
+            let mut native_dirty_rect: Option<(u32, u32, u32, u32)> = None;
+            let pm = if let Some(sig) = layout_sig {
+                if let Some(mut cache) = self.native_frame_cache.take() {
+                    if cache.layout_sig == sig
+                        && cache.frame_pm.width() == target_w
+                        && cache.frame_pm.height() == target_h
+                        && cache.slot_visuals.len() == slot_visuals.len()
+                    {
+                        let mut dirty: Option<(u32, u32, u32, u32)> = None;
+                        for (index, ((candidate, rect), (&old_vis, &new_vis))) in parts
+                            .native
+                            .iter()
+                            .zip(native_areas.candidates.iter())
+                            .zip(cache.slot_visuals.iter().zip(slot_visuals.iter()))
+                            .enumerate()
+                        {
+                            if old_vis == new_vis || rect.width <= 0.0 {
+                                continue;
+                            }
+                            let (x0, y0, x1, y1) =
+                                rect_to_clamped_bounds(*rect, cache.slot_pad, target_w, target_h);
+                            copy_pixmap_rect(&mut cache.frame_pm, &cache.base_pm, x0, y0, x1, y1);
+                            self.draw_candidate_option(
+                                &mut cache.frame_pm,
+                                candidate,
+                                *rect,
+                                stacked[index],
+                                label_size,
+                                font_size,
+                                comment_size,
+                                &theme,
+                                align_stacked_row,
+                                rect.width < natural_widths[index],
+                                new_vis.1,
+                                new_vis.2,
+                            );
+                            dirty = union_dirty_rect(
+                                dirty,
+                                (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)),
+                            );
+                        }
+                        cache.slot_visuals = slot_visuals.clone();
+                        let out_pm = cache.frame_pm.clone();
+                        self.native_frame_cache = Some(cache);
+                        native_dirty_rect = Some(dirty.unwrap_or((0, 0, 0, 0)));
+                        Some(out_pm)
                     } else {
-                        (
-                            rect.x + rect.width + panel_gap * 0.5,
-                            rect.y,
-                            self.scale,
-                            rect.height,
-                        )
-                    };
-                    draw_rounded_rect(
-                        cand_target,
-                        sx,
-                        sy,
-                        sw,
-                        sh,
-                        0.0,
-                        theme.candidate.separator_color,
-                        theme.candidate.separator_color,
-                        0.0,
-                    );
+                        None
+                    }
+                } else {
+                    None
                 }
-            }
-            if let Some(layer) = dim_layer {
-                let paint = PixmapPaint {
-                    opacity: parts.native_opacity,
-                    ..PixmapPaint::default()
+            } else {
+                self.native_frame_cache = None;
+                None
+            };
+
+            let (pm, width, height) = if let Some(pm) = pm {
+                let (w, h) = (pm.width(), pm.height());
+                (pm, w, h)
+            } else {
+                let Some(mut pm) =
+                    allocate_panel_pixmap(width_f, height_f, max_width, MAX_PIXMAP_HEIGHT as f32)
+                else {
+                    tracing::warn!(
+                        "candidate panel: failed to allocate pixmap {width_f}x{height_f}"
+                    );
+                    return RenderedPanel::empty();
                 };
-                pm.draw_pixmap(0, 0, layer.as_ref(), &paint, Transform::identity(), None);
-            }
-            for (rect, glyph, target) in [
-                (native_areas.previous_page, "‹", PanelClick::PreviousPage),
-                (native_areas.next_page, "›", PanelClick::NextPage),
-            ] {
-                if let Some(rect) = rect {
-                    self.draw_navigation_button(
+                let (width, height) = (pm.width(), pm.height());
+                if !self.supports_alpha {
+                    let color = theme.panel.background;
+                    pm.fill(Color::from_rgba8(color.red, color.green, color.blue, 255));
+                }
+                self.note_panel_background_use(theme.panel.background_image.as_deref());
+                self.background.draw(
+                    &mut pm,
+                    theme.panel.background_image.as_deref(),
+                    self.s(theme.panel.corner_radius),
+                    theme.panel.background,
+                    theme.panel.border_color,
+                    self.s(theme.panel.border_width),
+                    None,
+                    theme.panel.material,
+                    Finish::panel(&theme, self.s(1.0)),
+                );
+
+                if let Some(preedit) = model.preedit.as_ref() {
+                    let y = panel_pad_top;
+                    let preedit_top = y + (header_row_height - preedit_ink.line_height()) * 0.5;
+                    let baseline = preedit_ink.centered_baseline(y, header_row_height);
+                    if theme.ui.hide_candidate_panel {
+                        draw_rounded_rect(
+                            &mut pm,
+                            panel_pad_left + preedit_padding,
+                            preedit_top,
+                            self.text_width(preedit, preedit_size),
+                            preedit_ink.line_height(),
+                            0.0,
+                            theme.candidate.selected_background,
+                            theme.candidate.selected_background,
+                            0.0,
+                        );
+                    }
+                    let preedit_color = if theme.ui.hide_candidate_panel {
+                        theme.candidate.selected_foreground
+                    } else {
+                        theme.candidate.foreground
+                    };
+                    self.draw_text_with_caret(
                         &mut pm,
-                        rect,
-                        glyph == "‹",
-                        font_size,
-                        &theme,
-                        hovered == Some(target) || pressed == Some(target),
+                        preedit,
+                        panel_pad_left + preedit_padding,
+                        baseline,
+                        bgra(preedit_color),
+                        preedit_size,
+                        self.theme_weight,
+                        preedit_caret.map(|index| {
+                            (index, ai_card::effective_preedit_caret_color(preedit_color))
+                        }),
                     );
                 }
-            }
+                for (rect, glyph, target) in [
+                    (native_areas.previous_page, "‹", PanelClick::PreviousPage),
+                    (native_areas.next_page, "›", PanelClick::NextPage),
+                ] {
+                    if let Some(rect) = rect {
+                        self.draw_navigation_button(
+                            &mut pm,
+                            rect,
+                            glyph == "‹",
+                            font_size,
+                            &theme,
+                            hovered == Some(target) || pressed == Some(target),
+                        );
+                    }
+                }
+                if theme.candidate.separator_visible {
+                    for (index, rect) in native_areas.candidates.iter().enumerate() {
+                        if rect.width <= 0.0 || !last_visible.is_some_and(|last| index < last) {
+                            continue;
+                        }
+                        let (sx, sy, sw, sh) = if model.orientation == PanelOrientation::Vertical {
+                            (
+                                rect.x,
+                                rect.y + rect.height + panel_gap * 0.5,
+                                rect.width,
+                                self.scale,
+                            )
+                        } else {
+                            (
+                                rect.x + rect.width + panel_gap * 0.5,
+                                rect.y,
+                                self.scale,
+                                rect.height,
+                            )
+                        };
+                        draw_rounded_rect(
+                            &mut pm,
+                            sx,
+                            sy,
+                            sw,
+                            sh,
+                            0.0,
+                            theme.candidate.separator_color,
+                            theme.candidate.separator_color,
+                            0.0,
+                        );
+                    }
+                }
+                let base_pm_for_cache = layout_sig.map(|_| pm.clone());
+
+                // Rule 8: when cloud_focused, dim ONLY native candidates and their
+                // separators to 0.65 while leaving preedit, arrows, and panel background at 1.0.
+                let mut dim_layer = (parts.native_opacity < 0.999)
+                    .then(|| Pixmap::new(width, height))
+                    .flatten();
+                let cand_target = dim_layer.as_mut().unwrap_or(&mut pm);
+                for (index, (candidate, rect)) in parts
+                    .native
+                    .iter()
+                    .zip(native_areas.candidates.iter())
+                    .enumerate()
+                {
+                    if rect.width <= 0.0 {
+                        continue;
+                    }
+                    self.draw_candidate_option(
+                        cand_target,
+                        candidate,
+                        *rect,
+                        stacked[index],
+                        label_size,
+                        font_size,
+                        comment_size,
+                        &theme,
+                        align_stacked_row,
+                        rect.width < natural_widths[index],
+                        hovered == Some(PanelClick::Candidate(candidate.index)),
+                        pressed == Some(PanelClick::Candidate(candidate.index)),
+                    );
+                }
+                if let Some(layer) = dim_layer {
+                    let paint = PixmapPaint {
+                        opacity: parts.native_opacity,
+                        ..PixmapPaint::default()
+                    };
+                    pm.draw_pixmap(0, 0, layer.as_ref(), &paint, Transform::identity(), None);
+                }
+                if let (Some(sig), Some(base_pm)) = (layout_sig, base_pm_for_cache) {
+                    let border_w = self.s(theme.candidate.border_width);
+                    let slot_pad = if border_w > 0.0 {
+                        (border_w * 0.5).ceil() + 1.0
+                    } else {
+                        (panel_gap * 0.5).floor().clamp(0.0, 1.0)
+                    };
+                    self.native_frame_cache = Some(NativeFrameCache {
+                        layout_sig: sig,
+                        base_pm,
+                        frame_pm: pm.clone(),
+                        slot_visuals,
+                        slot_pad,
+                    });
+                }
+                (pm, width, height)
+            };
+
             for rect in native_areas
                 .candidates
                 .iter_mut()
@@ -4064,15 +4565,16 @@ impl PanelRenderer {
                 rect.width = rect.width.min((width as f32 - rect.x).max(0.0));
                 rect.height = rect.height.min((height as f32 - rect.y).max(0.0));
             }
-            Some((pm, self.s(theme.panel.corner_radius), native_areas))
+            Some((pm, self.s(theme.panel.corner_radius), native_areas, native_dirty_rect))
         } else {
+            self.native_frame_cache = None;
             None
         };
 
         let placement = ai_card::stack(
             native_box
                 .as_ref()
-                .map(|(pm, _, _)| (pm.width() as f32, pm.height() as f32)),
+                .map(|(pm, _, _, _)| (pm.width() as f32, pm.height() as f32)),
             card_box
                 .as_ref()
                 .map(|(pm, _, _)| (pm.width() as f32, pm.height() as f32)),
@@ -4088,9 +4590,6 @@ impl PanelRenderer {
         let total_h = content_h
             .saturating_add(inset.saturating_mul(2))
             .min(MAX_PIXMAP_HEIGHT);
-        let Some(mut canvas) = Pixmap::new(total_w, total_h) else {
-            return RenderedPanel::empty();
-        };
 
         // Without a compositor (24-bit X11), do not slide or alpha-fade the card
         // inside a static XShape bounding box (which would expose a black strip).
@@ -4100,7 +4599,7 @@ impl PanelRenderer {
             (0.0, 1.0)
         };
         let inset_f = inset as f32;
-        let native_pos = native_box.as_ref().map(|(pm, radius, _)| {
+        let native_pos = native_box.as_ref().map(|(pm, radius, _, _)| {
             (
                 inset_f + placement.native_x,
                 inset_f + placement.native_y,
@@ -4119,9 +4618,137 @@ impl PanelRenderer {
             )
         });
 
+        let mut box_rects = Vec::with_capacity(2);
+        let mut final_areas = PanelHitAreas {
+            candidates: vec![
+                PanelRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 0.0,
+                };
+                total_candidates
+            ],
+            previous_page: None,
+            next_page: None,
+        };
+
+        // Fast incremental composite path when only native candidate slots changed.
+        let shadow_sig = {
+            let mut h = DefaultHasher::new();
+            total_w.hash(&mut h);
+            total_h.hash(&mut h);
+            inset.hash(&mut h);
+            self.scale.to_bits().hash(&mut h);
+            if let Some(s) = shadow.as_ref() {
+                true.hash(&mut h);
+                s.margin.to_bits().hash(&mut h);
+                s.offset_y.to_bits().hash(&mut h);
+                s.blur_radius.to_bits().hash(&mut h);
+                s.themed.hash(&mut h);
+                hash_rgba(&mut h, s.color);
+                if let Some(c) = s.contact {
+                    true.hash(&mut h);
+                    c.offset_y.to_bits().hash(&mut h);
+                    c.blur_radius.to_bits().hash(&mut h);
+                    hash_rgba(&mut h, c.color);
+                } else {
+                    false.hash(&mut h);
+                }
+            } else {
+                false.hash(&mut h);
+            }
+            if let Some((_, radius, _, _)) = native_box.as_ref() {
+                radius.to_bits().hash(&mut h);
+            }
+            h.finish()
+        };
+
+        if card_box.is_none() && card_entrance.is_none() {
+            if let Some((native_pm, _, native_areas, Some(dirty))) = native_box.as_ref() {
+                let ox = inset_f + placement.native_x;
+                let oy = inset_f + placement.native_y;
+                let ox_i = ox.round() as i32;
+                let oy_i = oy.round() as i32;
+                if let Some(comp) = self.composite_cache.as_mut().filter(|c| {
+                    c.shadow_sig == shadow_sig
+                        && c.total_w == total_w
+                        && c.total_h == total_h
+                        && c.native_ox == ox_i
+                        && c.native_oy == oy_i
+                }) {
+                    let canvas_dirty = if dirty == &(0, 0, 0, 0) {
+                        (0, 0, 0, 0)
+                    } else {
+                        let (dx, dy, dw, dh) = *dirty;
+                        let cx0 = (ox_i + dx as i32).max(0) as u32;
+                        let cy0 = (oy_i + dy as i32).max(0) as u32;
+                        let cx1 = (ox_i + (dx + dw) as i32).max(0).min(total_w as i32) as u32;
+                        let cy1 = (oy_i + (dy + dh) as i32).max(0).min(total_h as i32) as u32;
+                        composite_rgba_over_shadow_to_bgra(
+                            &mut comp.bgra,
+                            comp.shadow_rgba.as_deref(),
+                            total_w,
+                            total_h,
+                            native_pm.data(),
+                            native_pm.width(),
+                            native_pm.height(),
+                            ox_i,
+                            oy_i,
+                            cx0,
+                            cy0,
+                            cx1,
+                            cy1,
+                        );
+                        (cx0, cy0, cx1.saturating_sub(cx0), cy1.saturating_sub(cy0))
+                    };
+                    box_rects.push(PanelRect {
+                        x: ox,
+                        y: oy,
+                        width: native_pm.width() as f32,
+                        height: native_pm.height() as f32,
+                    });
+                    for (candidate, mut rect) in
+                        parts.native.iter().zip(native_areas.candidates.iter().copied())
+                    {
+                        if rect.width > 0.0 && candidate.index < final_areas.candidates.len() {
+                            rect.x += ox;
+                            rect.y += oy;
+                            final_areas.candidates[candidate.index] = rect;
+                        }
+                    }
+                    final_areas.previous_page = native_areas.previous_page.map(|mut r| {
+                        r.x += ox;
+                        r.y += oy;
+                        r
+                    });
+                    final_areas.next_page = native_areas.next_page.map(|mut r| {
+                        r.x += ox;
+                        r.y += oy;
+                        r
+                    });
+                    return RenderedPanel {
+                        pixels: comp.bgra.clone(),
+                        width: total_w,
+                        height: total_h,
+                        hit_areas: final_areas,
+                        box_rects,
+                        shadow_inset: inset as i32,
+                        native_offset_x: placement.native_x.round() as i32,
+                        dirty_rect: Some(canvas_dirty),
+                    };
+                }
+            }
+        }
+
+        let Some(mut canvas) = Pixmap::new(total_w, total_h) else {
+            return RenderedPanel::empty();
+        };
+
+        let mut cached_shadow_rgba: Option<Vec<u8>> = None;
         if let Some(shadow) = shadow {
             if let Some(mut shadow_layer) = Pixmap::new(total_w, total_h) {
-                if let Some((pm, radius, _)) = native_box.as_ref() {
+                if let Some((pm, radius, _, _)) = native_box.as_ref() {
                     if let Some((sb, _)) =
                         shadow_backdrop(pm.width(), pm.height(), *radius, &shadow, self.scale)
                     {
@@ -4171,6 +4798,9 @@ impl PanelRenderer {
                         );
                     }
                 }
+                if card_box.is_none() && card_entrance.is_none() {
+                    cached_shadow_rgba = Some(shadow_layer.data().to_vec());
+                }
                 canvas.draw_pixmap(
                     0,
                     0,
@@ -4182,24 +4812,11 @@ impl PanelRenderer {
             }
         }
 
-        let mut box_rects = Vec::with_capacity(2);
-        let mut final_areas = PanelHitAreas {
-            candidates: vec![
-                PanelRect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 0.0,
-                    height: 0.0,
-                };
-                total_candidates
-            ],
-            previous_page: None,
-            next_page: None,
-        };
-
-        if let Some((native_pm, _, native_areas)) = native_box {
+        let mut native_origin_for_cache = None;
+        if let Some((native_pm, _, native_areas, _)) = native_box {
             let ox = inset_f + placement.native_x;
             let oy = inset_f + placement.native_y;
+            native_origin_for_cache = Some((ox.round() as i32, oy.round() as i32));
             canvas.draw_pixmap(
                 ox.round() as i32,
                 oy.round() as i32,
@@ -4233,6 +4850,7 @@ impl PanelRenderer {
             });
         }
 
+        let has_card_box = card_box.is_some();
         if let Some((card_pm, _, card_hits)) = card_box {
             let ox = inset_f + placement.card_x;
             let oy = inset_f + placement.card_y;
@@ -4269,6 +4887,22 @@ impl PanelRenderer {
             px.swap(0, 2); // R↔B
         }
 
+        if !has_card_box && card_entrance.is_none() {
+            if let Some((ox_i, oy_i)) = native_origin_for_cache {
+                self.composite_cache = Some(CompositeCache {
+                    shadow_sig,
+                    total_w,
+                    total_h,
+                    native_ox: ox_i,
+                    native_oy: oy_i,
+                    shadow_rgba: cached_shadow_rgba,
+                    bgra: out.clone(),
+                });
+            }
+        } else {
+            self.composite_cache = None;
+        }
+
         RenderedPanel {
             pixels: out,
             width: total_w,
@@ -4281,6 +4915,7 @@ impl PanelRenderer {
             } else {
                 0
             },
+            dirty_rect: None,
         }
     }
 
@@ -4734,6 +5369,9 @@ impl PanelRenderer {
         self.font_index = index;
         self.glyph_cache.get_mut().clear();
         self.ink_metrics_cache.get_mut().clear();
+        self.text_width_cache.get_mut().clear();
+        self.native_frame_cache = None;
+        self.composite_cache = None;
         if let Some(path) = file {
             // Stamp first: a file replaced during the load must count as changed.
             let stamp = imported_font_stamp(path);
@@ -5220,7 +5858,21 @@ impl PanelRenderer {
     }
 
     fn text_width_weighted(&self, text: &str, size: f32, weight: FontWeight) -> f32 {
-        text.chars()
+        if text.is_empty() {
+            return 0.0;
+        }
+        let size_bits = size.to_bits();
+        let weight_css = font_weight_css(weight);
+        let key = text_width_cache_key(text, size_bits, weight_css);
+        if let Some((cached_text, cached_size, cached_weight, width)) =
+            self.text_width_cache.borrow().get(&key)
+        {
+            if *cached_size == size_bits && *cached_weight == weight_css && cached_text == text {
+                return *width;
+            }
+        }
+        let width: f32 = text
+            .chars()
             .filter(|ch| !is_zero_width_selector(*ch))
             .map(|ch| {
                 if ch == '\u{200A}' {
@@ -5230,7 +5882,13 @@ impl PanelRenderer {
                         .map_or(size * 0.5, |layout| layout.advance)
                 }
             })
-            .sum()
+            .sum();
+        let mut cache = self.text_width_cache.borrow_mut();
+        if cache.len() >= MAX_TEXT_WIDTH_CACHE {
+            cache.clear();
+        }
+        cache.insert(key, (text.to_owned(), size_bits, weight_css, width));
+        width
     }
 
     fn text_bounds(&self, text: &str, size: f32) -> (f32, f32, f32, f32) {

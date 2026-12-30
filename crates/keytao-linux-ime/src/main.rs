@@ -265,7 +265,7 @@ const RELOAD_SAFETY_NET: std::time::Duration = std::time::Duration::from_secs(5)
 #[cfg(any(target_os = "linux", test))]
 const RELOAD_RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 fn reload_wait(retry_pending: bool) -> std::time::Duration {
     if retry_pending {
         RELOAD_RETRY_WAIT
@@ -274,20 +274,71 @@ fn reload_wait(retry_pending: bool) -> std::time::Duration {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn reload_wait_with_watch(
+    retry_pending: bool,
+    inotify_covers_runtime: bool,
+) -> Option<std::time::Duration> {
+    if retry_pending {
+        Some(RELOAD_RETRY_WAIT)
+    } else if inotify_covers_runtime {
+        None
+    } else {
+        Some(RELOAD_SAFETY_NET)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn add_inotify_dir_watch(fd: std::os::fd::RawFd, dir: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_ATTRIB;
+    unsafe { libc::inotify_add_watch(fd, path.as_ptr(), mask) >= 0 }
+}
+
+/// Attach watches to `runtime/` and its package directories (depth <= 2) so
+/// request files under `runtime/<package>/` wake the reload watcher immediately
+/// without polling on a 5 s timer.
+#[cfg(target_os = "linux")]
+fn attach_runtime_watches(fd: std::os::fd::RawFd, root: &std::path::Path) -> bool {
+    let runtime = root.join("runtime");
+    if !runtime.is_dir() || !add_inotify_dir_watch(fd, &runtime) {
+        return false;
+    }
+    if let Ok(entries) = std::fs::read_dir(&runtime) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = add_inotify_dir_watch(fd, &path);
+                if let Ok(sub_entries) = std::fs::read_dir(&path) {
+                    for sub in sub_entries.flatten() {
+                        let sub_path = sub.path();
+                        if sub_path.is_dir() {
+                            let _ = add_inotify_dir_watch(fd, &sub_path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Nudge the reload watcher whenever an entry in `dir` (the stamp's directory)
-/// is written, created, renamed in or re-attributed. A spurious wake costs one
-/// claim and one `gate.pending()`.
-// ponytail: a deleted or replaced `dir` drops the watch silently; the 5 s
-// safety net then covers the stamp until the daemon restarts.
+/// or `dir/runtime/<package>/` is written, created, renamed in or re-attributed.
+/// Sets `runtime_covered` while `runtime/` watches are active so the reload
+/// watcher can block indefinitely (0 idle wake-ups/s).
 #[cfg(target_os = "linux")]
 fn watch_stamp_dir(
     dir: &std::path::Path,
     wake: std::sync::mpsc::SyncSender<()>,
+    runtime_covered: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
+    use std::sync::atomic::Ordering;
 
-    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
     // CLOEXEC: deploy, redeploy and xdg-open children must not inherit it.
     let raw = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
     if raw < 0 {
@@ -297,13 +348,15 @@ fn watch_stamp_dir(
         ));
     }
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_ATTRIB;
-    if unsafe { libc::inotify_add_watch(fd.as_raw_fd(), path.as_ptr(), mask) } < 0 {
+    if !add_inotify_dir_watch(fd.as_raw_fd(), dir) {
         return Err(format!(
             "inotify_add_watch: {}",
             std::io::Error::last_os_error()
         ));
     }
+    let covered = attach_runtime_watches(fd.as_raw_fd(), dir);
+    runtime_covered.store(covered, Ordering::Release);
+    let root = dir.to_path_buf();
     std::thread::Builder::new()
         .name("reload-stamp-watch".into())
         .spawn(move || {
@@ -318,9 +371,14 @@ fn watch_stamp_dir(
                     if read < 0 && error.kind() == std::io::ErrorKind::Interrupted {
                         continue;
                     }
+                    runtime_covered.store(false, Ordering::Release);
                     tracing::warn!("reload stamp watch stopped ({error}); checking every 5 s");
                     return;
                 }
+                // Re-attach runtime/package watches in case a migration or package
+                // switch created new directories.
+                let covered = attach_runtime_watches(fd.as_raw_fd(), &root);
+                runtime_covered.store(covered, Ordering::Release);
                 if let Err(std::sync::mpsc::TrySendError::Disconnected(())) = wake.try_send(()) {
                     return;
                 }
@@ -339,6 +397,15 @@ mod reload_wait_tests {
             std::time::Duration::from_millis(500)
         );
         assert_eq!(super::reload_wait(false), std::time::Duration::from_secs(5));
+        assert_eq!(
+            super::reload_wait_with_watch(true, true),
+            Some(std::time::Duration::from_millis(500))
+        );
+        assert_eq!(super::reload_wait_with_watch(false, true), None);
+        assert_eq!(
+            super::reload_wait_with_watch(false, false),
+            Some(std::time::Duration::from_secs(5))
+        );
     }
 }
 
@@ -402,9 +469,10 @@ fn install_reload_watcher(
         return false;
     };
     let (claim_tx, claim_rx) = std::sync::mpsc::sync_channel(1);
+    let runtime_covered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Watch before the first pass so no stamp write can fall between them.
     if let Some(dir) = gate.path().parent() {
-        if let Err(error) = watch_stamp_dir(dir, claim_tx.clone()) {
+        if let Err(error) = watch_stamp_dir(dir, claim_tx.clone(), std::sync::Arc::clone(&runtime_covered)) {
             tracing::warn!(
                 "cannot watch {} ({error}); reload stamp checked every 5 s",
                 dir.display()
@@ -420,8 +488,19 @@ fn install_reload_watcher(
         .spawn(move || {
             let mut retry_pending = false;
             loop {
-                // A handled key, a stamp-directory change, a retry or the safety net.
-                let _ = claim_rx.recv_timeout(reload_wait(std::mem::take(&mut retry_pending)));
+                // Block indefinitely when inotify covers both root and runtime/;
+                // only a pending package switch or missing watch needs a timer.
+                let covered = runtime_covered.load(std::sync::atomic::Ordering::Acquire);
+                match reload_wait_with_watch(std::mem::take(&mut retry_pending), covered) {
+                    Some(timeout) => {
+                        let _ = claim_rx.recv_timeout(timeout);
+                    }
+                    None => {
+                        if claim_rx.recv().is_err() {
+                            return;
+                        }
+                    }
+                }
                 if let Some(root) = gate.path().parent() {
                     if let Some(action) = keytao_core::deploy_child::claim_lua_action(root) {
                         open_word_window(root, &action);
@@ -587,7 +666,10 @@ fn main() {
             match acquire_single_instance_lock(&runtime_dir.join(lock_name)) {
                 Ok(lock) => {
                     if !requested_backends.ibus_engine {
-                        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .expect("tokio runtime");
                         match rt.block_on(claim_dbus_single_instance()) {
                             DbusInstanceOutcome::Primary => {}
                             DbusInstanceOutcome::AlreadyOwned(owner) => {
@@ -761,7 +843,9 @@ fn main() {
             let frontend = frontend::Frontend::new("ibus", &frontend_tx);
             std::thread::spawn(move || {
                 tracing::info!("IBus D-Bus backend started for Chromium/CEF apps");
-                tokio::runtime::Runtime::new()
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
                     .expect("tokio runtime")
                     .block_on(ibus_backend::run(engine_ibus, frontend));
                 tracing::warn!("IBus D-Bus backend exited");
@@ -810,7 +894,9 @@ fn main() {
             let frontend = frontend::Frontend::new("ibus-engine", &frontend_tx);
             let reconnect = !requested_backends.ibus_engine;
             std::thread::spawn(move || {
-                tokio::runtime::Runtime::new()
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
                     .expect("tokio runtime")
                     .block_on(gnome_ibus_engine::run(engine_ibus, frontend, reconnect));
                 tracing::warn!("IBus engine backend exited");

@@ -257,6 +257,7 @@ impl IBusFactory {
                     panel_available: self.panel_available.clone(),
                     content_type: ContentTypeState::new(),
                     surrounding_text: IbusSurroundingText::default(),
+                    ui_state: Mutex::new(GnomeUiState::default()),
                     voice_task: voice_task.clone(),
                     signal_ctxt,
                 },
@@ -329,6 +330,19 @@ fn next_gnome_field_id() -> u64 {
     NEXT_GNOME_FIELD_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+#[derive(Default)]
+struct GnomeUiState {
+    preedit: Option<(String, usize, bool)>,
+    lookup_visible: bool,
+}
+
+impl GnomeUiState {
+    fn clear(&mut self) {
+        self.preedit = None;
+        self.lookup_visible = false;
+    }
+}
+
 pub struct IBusEngine {
     field_id: Arc<AtomicU64>,
     menu_voice: Arc<ibus_shared::MenuVoiceSync>,
@@ -346,6 +360,7 @@ pub struct IBusEngine {
     panel_available: Arc<AtomicBool>,
     content_type: ContentTypeState,
     surrounding_text: IbusSurroundingText,
+    ui_state: Mutex<GnomeUiState>,
     voice_task: Arc<Mutex<voice_wiring::VoiceTickerSlot<tokio::task::AbortHandle>>>,
     /// Signal context for paths that do not get one from the caller, such as the
     /// `ContentType` property setter.
@@ -467,6 +482,10 @@ impl IBusEngine {
                     IBUS_ENGINE_PREEDIT_CLEAR,
                 )
                 .await;
+                self.ui_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .preedit = None;
                 if let Some(comp_text) = self
                     .session
                     .commit_composition()
@@ -632,6 +651,10 @@ impl IBusEngine {
     }
 
     async fn clear_ui(&self, ctxt: &SignalContext<'_>) {
+        self.ui_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         let _ = IBusEngine::hide_preedit_text(ctxt).await;
         let _ = IBusEngine::hide_lookup_table(ctxt).await;
         self.overlay(OverlayPanelMessage::Hide);
@@ -697,6 +720,10 @@ impl IBusEngine {
                     IBUS_ENGINE_PREEDIT_CLEAR,
                 )
                 .await;
+                self.ui_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .preedit = None;
                 if ime_state.delete_before > 0 {
                     if !allow_inline_replacement {
                         tracing::debug!(
@@ -740,30 +767,62 @@ impl IBusEngine {
 
         let (preedit, cursor) = client_preedit(&ime_state, &theme.ui, true);
         if preedit.is_empty() {
-            let _ = IBusEngine::hide_preedit_text(ctxt).await;
+            let had_preedit = self
+                .ui_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .preedit
+                .take()
+                .is_some();
+            if had_preedit {
+                let _ = IBusEngine::hide_preedit_text(ctxt).await;
+            }
         } else {
-            let _ = IBusEngine::update_preedit_text(
-                ctxt,
-                ibus_preedit_text_variant(preedit, hide_candidate_panel, &self.theme_resolver),
-                cursor as u32,
-                true,
-                IBUS_ENGINE_PREEDIT_CLEAR,
-            )
-            .await;
+            let next_preedit = (preedit.to_owned(), cursor, hide_candidate_panel);
+            let preedit_changed = {
+                let mut ui = self
+                    .ui_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if ui.preedit.as_ref() == Some(&next_preedit) {
+                    false
+                } else {
+                    ui.preedit = Some(next_preedit);
+                    true
+                }
+            };
+            if preedit_changed {
+                let _ = IBusEngine::update_preedit_text(
+                    ctxt,
+                    ibus_preedit_text_variant(preedit, hide_candidate_panel, &self.theme_resolver),
+                    cursor as u32,
+                    true,
+                    IBUS_ENGINE_PREEDIT_CLEAR,
+                )
+                .await;
+            }
         }
 
-        if ime_state.candidates.is_empty() || hide_candidate_panel {
-            let _ = IBusEngine::hide_lookup_table(ctxt).await;
+        let draws_candidates = self.draws_candidates();
+        if ime_state.candidates.is_empty() || hide_candidate_panel || draws_candidates {
+            let was_lookup = {
+                let mut ui = self
+                    .ui_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                std::mem::replace(&mut ui.lookup_visible, false)
+            };
+            if was_lookup {
+                let _ = IBusEngine::hide_lookup_table(ctxt).await;
+            }
         } else {
             let model = state_to_panel_model(&ime_state, &self.theme_resolver);
-            // Either the desktop panel renders the table or we draw it, never
-            // both.
-            let _ = IBusEngine::update_lookup_table(
-                ctxt,
-                ibus_lookup_table_value(&model),
-                !self.draws_candidates(),
-            )
-            .await;
+            self.ui_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .lookup_visible = true;
+            let _ = IBusEngine::update_lookup_table(ctxt, ibus_lookup_table_value(&model), true)
+                .await;
         }
 
         if self.draws_candidates() {
@@ -1920,6 +1979,7 @@ mod tests {
             panel_available: Arc::new(AtomicBool::new(false)),
             content_type: ContentTypeState::new(),
             surrounding_text: IbusSurroundingText::default(),
+            ui_state: Mutex::new(super::GnomeUiState::default()),
             voice_task: Arc::new(Mutex::new(crate::voice_wiring::VoiceTickerSlot::default())),
             signal_ctxt: Some(signal_ctxt.clone()),
         };
