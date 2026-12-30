@@ -422,7 +422,7 @@ do {
     expect(view.delegate?.events == [chordEvent(100)], "same-field callback keeps held chord keys pressed")
     expect(reset.editUndoStack.isEmpty && reset.editRedoStack.isEmpty, "same-field callback clears undo and redo stacks")
     expect(reset.backspaceRestoreStack.isEmpty, "same-field callback clears backspace restore stack")
-    expect(reset.lastCommittedText == nil, "same-field callback clears last committed text")
+    expect(reset.lastCommittedText == "你好", "same-field callback keeps the text to repeat")
     expect(reset.doubleSpacePeriodTracker.resetCount == 1, "same-field callback resets double-space tracker")
     expect(reset.invalidateCloudCount == 1, "same-field callback clears cloud prediction context")
     expect(reset.cancelBackspaceSelectionCount == 1, "same-field callback cancels open backspace selection")
