@@ -199,16 +199,24 @@ class _GitSchemeState extends State<_GitScheme> {
             ),
           _field('git-scheme-name', _name, '方案名称（可选）', '留空自动识别方案名称'),
           if (_submitting && (c.isInstalling || c.isDeploying))
-            if (c.installProgress != null || c.installFraction != null)
-              AppProgress(
-                label: c.installProgress?.message ?? c.progress,
-                value: switch (c.installProgress) {
-                  final progress? => progress.percent.clamp(0, 100) / 100,
-                  null => c.installFraction,
-                },
-              )
-            else if (c.progress.isNotEmpty)
-              AppProgress(label: c.progress),
+            ListenableBuilder(
+              listenable: c.progressListenable,
+              builder: (context, _) {
+                if (c.installProgress != null || c.installFraction != null) {
+                  return AppProgress(
+                    label: c.installProgress?.message ?? c.progress,
+                    value: switch (c.installProgress) {
+                      final progress? => progress.percent.clamp(0, 100) / 100,
+                      null => c.installFraction,
+                    },
+                  );
+                }
+                if (c.progress.isNotEmpty) {
+                  return AppProgress(label: c.progress);
+                }
+                return const SizedBox.shrink();
+              },
+            ),
           if (_error case final error? when error.isNotEmpty)
             NoticeBanner(tone: Tone.error, title: error),
         ],

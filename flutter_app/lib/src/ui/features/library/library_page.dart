@@ -49,27 +49,53 @@ class _LibraryPageState extends State<LibraryPage> {
       (c.installedPackages.isNotEmpty || c.local?.installed == true);
 
   @override
+  void initState() {
+    super.initState();
+    c.addListener(_onControllerChanged);
+    c.activePageChanges.addListener(_onControllerChanged);
+  }
+
+  @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     _inFront = ModalRoute.isCurrentOf(context) ?? true;
     unawaited(_load());
   }
 
-  /// The shell builds this page again whenever the controller has news.
   @override
   void didUpdateWidget(covariant LibraryPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != c) {
+      oldWidget.controller.removeListener(_onControllerChanged);
+      oldWidget.controller.activePageChanges.removeListener(
+        _onControllerChanged,
+      );
+      c.addListener(_onControllerChanged);
+      c.activePageChanges.addListener(_onControllerChanged);
+    }
     unawaited(_load());
   }
 
+  @override
+  void dispose() {
+    c.removeListener(_onControllerChanged);
+    c.activePageChanges.removeListener(_onControllerChanged);
+    super.dispose();
+  }
+
+  void _onControllerChanged() {
+    if (mounted) unawaited(_load());
+  }
+
   Future<void> _load() async {
+    final inFront = ModalRoute.of(context)?.isCurrent ?? _inFront;
     final scheme = c.activeSchemeKey;
     final others = [
       for (final package in c.installedPackages)
         if (package.schemeKey != scheme) package.schemeKey,
     ];
     final key = (c.userWordsRevision, scheme, others.join(','));
-    if (!_inFront || c.activePage != AppPage.library || !_ready) return;
+    if (!inFront || c.activePage != AppPage.library || !_ready) return;
     if (key == _loaded) return;
     _loaded = key;
     ({
@@ -122,7 +148,12 @@ class _LibraryPageState extends State<LibraryPage> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => VisibleListenableBuilder(
+    listenable: c,
+    builder: (context, _) => _build(context),
+  );
+
+  Widget _build(BuildContext context) {
     final wide = WidthClass.of(context) >= WidthClass.expanded;
     // Not those of the scheme that was in use before.
     final known = _words?.scheme == c.activeSchemeKey ? _words : null;

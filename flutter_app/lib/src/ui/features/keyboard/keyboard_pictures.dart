@@ -9,6 +9,8 @@ import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../../mobile_keyboard_preview.dart';
 import '../skin/candidate_panel_preview.dart';
+import '../skin/theme_background_preview.dart'
+    show themeBackgroundCacheHeight, themeBackgroundCacheWidth;
 
 /// The saved input theme for pictures of a keyboard. [dark] picks a side of
 /// it, otherwise the setting decides.
@@ -62,6 +64,9 @@ class KeyboardPicture extends StatefulWidget {
     required this.layoutJson,
     required this.mnemonics,
     this.radius = AppRadius.md,
+    this.backgroundCacheWidth,
+    this.backgroundCacheHeight,
+    this.repaintBoundary = true,
   });
 
   final AppController controller;
@@ -69,6 +74,9 @@ class KeyboardPicture extends StatefulWidget {
   final String schemeName, layoutJson;
   final bool mnemonics;
   final double radius;
+  final int? backgroundCacheWidth;
+  final int? backgroundCacheHeight;
+  final bool repaintBoundary;
 
   @override
   State<KeyboardPicture> createState() => _KeyboardPictureState();
@@ -84,27 +92,35 @@ class _KeyboardPictureState extends State<KeyboardPicture> {
         old.schemeName != widget.schemeName ||
         old.layoutJson != widget.layoutJson ||
         old.mnemonics != widget.mnemonics ||
-        old.radius != widget.radius) {
+        old.radius != widget.radius ||
+        old.backgroundCacheWidth != widget.backgroundCacheWidth ||
+        old.backgroundCacheHeight != widget.backgroundCacheHeight ||
+        old.repaintBoundary != widget.repaintBoundary) {
       _drawn = null;
     }
   }
 
   @override
-  Widget build(BuildContext context) => _drawn ??= PhoneFrame(
-    radius: widget.radius,
-    child: RepaintBoundary(
-      child: MobileKeyboardPreview(
-        theme: widget.theme,
-        userRoot: widget.controller.info.userRoot,
-        schemeName: widget.schemeName,
-        layoutJsonOverride: widget.layoutJson,
-        spaceVoiceAvailable: widget.controller.previewSpaceVoiceAvailable,
-        mnemonicHintsOverride: widget.mnemonics,
-        showToolbar: false,
-        fullHeight: true,
-      ),
-    ),
-  );
+  Widget build(BuildContext context) {
+    if (_drawn case final cached?) return cached;
+    final preview = MobileKeyboardPreview(
+      theme: widget.theme,
+      userRoot: widget.controller.info.userRoot,
+      schemeName: widget.schemeName,
+      layoutJsonOverride: widget.layoutJson,
+      spaceVoiceAvailable: widget.controller.previewSpaceVoiceAvailable,
+      mnemonicHintsOverride: widget.mnemonics,
+      showToolbar: false,
+      fullHeight: true,
+      backgroundCacheWidth: widget.backgroundCacheWidth,
+      backgroundCacheHeight: widget.backgroundCacheHeight,
+      staticPaint: !widget.repaintBoundary,
+    );
+    return _drawn = PhoneFrame(
+      radius: widget.radius,
+      child: widget.repaintBoundary ? RepaintBoundary(child: preview) : preview,
+    );
+  }
 }
 
 /// Draws a keyboard at phone width. With [deviceHeight], Android and iOS keep
@@ -177,17 +193,36 @@ class KeyboardThumb extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final shown = variant ?? activeVariantOf(keyboard);
+    final layoutJson = shown?.previewLayoutJson ?? keyboard.previewLayoutJson;
+    final mnemonics = showsMnemonics(keyboard, variant: shown);
+    final dots = AppPalette.of(context).dots;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
     return ExcludeSemantics(
-      child: CustomPaint(
-        painter: StageDots(AppPalette.of(context).dots),
-        child: FittedBox(
-          child: KeyboardPicture(
-            controller: controller,
-            theme: theme,
-            schemeName: schemeName,
-            layoutJson: shown?.previewLayoutJson ?? keyboard.previewLayoutJson,
-            mnemonics: showsMnemonics(keyboard, variant: shown),
-            radius: 24,
+      child: RepaintBoundary(
+        child: LayoutBuilder(
+          builder: (context, box) => CustomPaint(
+            painter: StageDots(dots),
+            child: FittedBox(
+              child: KeyboardPicture(
+                controller: controller,
+                theme: theme,
+                schemeName: schemeName,
+                layoutJson: layoutJson,
+                mnemonics: mnemonics,
+                radius: 24,
+                repaintBoundary: false,
+                backgroundCacheWidth: themeBackgroundCacheWidth(
+                  box.maxWidth,
+                  dpr,
+                ),
+                backgroundCacheHeight: themeBackgroundCacheHeight(
+                  box.maxHeight.isFinite
+                      ? box.maxHeight
+                      : box.maxWidth / KeyboardThumb.ratio,
+                  dpr,
+                ),
+              ),
+            ),
           ),
         ),
       ),

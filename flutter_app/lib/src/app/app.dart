@@ -8,13 +8,44 @@ import '../ui/components/components.dart' show showToast;
 import '../ui/features/input/schema_selection.dart';
 import '../ui/features/library/dictionary_page.dart';
 import '../ui/features/library/quick_add.dart';
+import '../ui/features/market/market_state.dart';
+import '../ui/features/skin/candidate_panel_preview.dart'
+    show CandidatePanelPreviewCache;
+import '../ui/features/skin/theme_thumbnail.dart' show ThemePictures;
 import '../ui/menus.dart';
+import '../ui/mobile_keyboard_preview.dart' show MobileKeyboardPreview;
 import '../ui/features/onboarding/onboarding_page.dart';
 import '../ui/shell.dart';
 import '../ui/shell_frame.dart' show mayCloseWindow;
 import '../ui/theme.dart';
 import 'controller.dart';
 import 'options.dart';
+
+/// Bounds the Flutter decoded-image cache so high-resolution theme backgrounds
+/// cannot grow GPU and heap memory toward the default 100 MB ceiling, while
+/// keeping enough headroom for the built-in background presets and thumbnails.
+const int appImageCacheMaxEntries = 64;
+const int appImageCacheMaxBytes = 48 << 20;
+
+void configureAppImageCache() {
+  final cache = PaintingBinding.instance.imageCache;
+  if (cache.maximumSize > appImageCacheMaxEntries) {
+    cache.maximumSize = appImageCacheMaxEntries;
+  }
+  if (cache.maximumSizeBytes > appImageCacheMaxBytes) {
+    cache.maximumSizeBytes = appImageCacheMaxBytes;
+  }
+}
+
+/// Drops recreatable unused images and preview caches for [controller].
+void releaseAppMemoryCaches(AppController controller) {
+  ThemePictures.maybeOf(controller)?.evictUnused();
+  MarketState.maybeOf(controller)?.evictUnusedPreviews();
+  MobileKeyboardPreview.clearLayoutCache();
+  controller.clearCandidatePanelPreviewCache();
+  controller.clearFileExistsCache();
+  PaintingBinding.instance.imageCache.clear();
+}
 
 class KeyTaoApp extends StatefulWidget {
   const KeyTaoApp({
@@ -28,7 +59,7 @@ class KeyTaoApp extends StatefulWidget {
   State<KeyTaoApp> createState() => _KeyTaoAppState();
 }
 
-class _KeyTaoAppState extends State<KeyTaoApp> {
+class _KeyTaoAppState extends State<KeyTaoApp> with WidgetsBindingObserver {
   late bool? _completed = widget.initialOnboarding?.completed;
   late UiColorSchemeDto _scheme = _currentScheme;
   late final AppLifecycleListener _lifecycle;
@@ -41,17 +72,29 @@ class _KeyTaoAppState extends State<KeyTaoApp> {
   @override
   void initState() {
     super.initState();
+    configureAppImageCache();
+    WidgetsBinding.instance.addObserver(this);
     widget.controller.setOnboardingBlocking(_onboardingBlocking);
     widget.controller.addListener(_onStartupChanged);
     _lifecycle = AppLifecycleListener(
       onResume: widget.controller.onResume,
-      onHide: widget.controller.onPause,
-      onPause: widget.controller.onPause,
+      onHide: _onAppHidden,
+      onPause: _onAppHidden,
       onDetach: widget.controller.onPause,
       onExitRequested: () async =>
           await _mayClose() ? AppExitResponse.exit : AppExitResponse.cancel,
     );
     mayCloseCurrentWindow = _mayClose;
+  }
+
+  void _onAppHidden() {
+    widget.controller.onPause();
+    releaseAppMemoryCaches(widget.controller);
+  }
+
+  @override
+  void didHaveMemoryPressure() {
+    releaseAppMemoryCaches(widget.controller);
   }
 
   @override
@@ -95,6 +138,7 @@ class _KeyTaoAppState extends State<KeyTaoApp> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     widget.controller.removeListener(_onStartupChanged);
     widget.controller.setOnboardingBlocking(false);
     if (mayCloseCurrentWindow == _mayClose) mayCloseCurrentWindow = null;
@@ -253,6 +297,7 @@ class _AppActionPresenterState extends State<_AppActionPresenter> {
         }
       }
     });
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   @override

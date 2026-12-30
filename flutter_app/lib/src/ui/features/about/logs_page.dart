@@ -29,6 +29,7 @@ void openLogs(
     context,
     controller,
     (_) => LogsPage(controller: controller, source: source),
+    listenable: Listenable.merge([controller, controller.progressListenable]),
   );
 }
 

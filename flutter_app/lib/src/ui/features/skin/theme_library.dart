@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -55,6 +56,7 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
   bool _working = false;
   String? _applyingId;
   String? _error;
+  ValueListenable<bool>? _visibility;
 
   /// What an import changed: the title and one line per change.
   (String, List<String>)? _imported;
@@ -64,6 +66,7 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
   bool get _enabled =>
       _ready && !_controller.savingTheme && !_loading && !_working;
   bool get _canSave => _enabled && _controller.canSaveTheme;
+  bool get _isVisible => _visibility?.value ?? true;
   ThemeSummaryDto? get _current =>
       _themes.where((theme) => theme.current).firstOrNull;
 
@@ -79,11 +82,37 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
     _canSaveTheme = _controller.canSaveTheme;
     _controller.addListener(_controllerChanged);
     _reveal.addListener(_revealChanged);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _isVisible) unawaited(_load());
+    });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final next = PageVisibilityScope.maybeOf(context);
+    if (!identical(_visibility, next)) {
+      _visibility?.removeListener(_onVisibilityChanged);
+      _visibility = next;
+      _visibility?.addListener(_onVisibilityChanged);
+    }
+    if (_isVisible && _reloadPending && !_working && !_loading) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _isVisible) unawaited(_load());
+      });
+    }
+  }
+
+  void _onVisibilityChanged() {
+    if (!mounted || !_isVisible) return;
+    if (_reloadPending && !_working && !_loading && !_controller.savingTheme) {
+      unawaited(_load());
+    }
   }
 
   @override
   void dispose() {
+    _visibility?.removeListener(_onVisibilityChanged);
     _reveal.removeListener(_revealChanged);
     _controller.removeListener(_controllerChanged);
     super.dispose();
@@ -112,14 +141,26 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
     _savingTheme = _controller.savingTheme;
     _canSaveTheme = _controller.canSaveTheme;
     if (reloadNeeded) _reloadPending = true;
-    if (_reloadPending && !_working && !_loading && !_controller.savingTheme) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+    if (_reloadPending &&
+        _isVisible &&
+        !_working &&
+        !_loading &&
+        !_controller.savingTheme) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _isVisible) unawaited(_load());
+      });
     }
     if (uiChanged && mounted) setState(() {});
   }
 
   Future<void> _load() async {
-    if (!mounted || !_ready || _loading || _controller.savingTheme) return;
+    if (!mounted ||
+        !_ready ||
+        !_isVisible ||
+        _loading ||
+        _controller.savingTheme) {
+      return;
+    }
     _reloadPending = false;
     setState(() => _loading = true);
     try {

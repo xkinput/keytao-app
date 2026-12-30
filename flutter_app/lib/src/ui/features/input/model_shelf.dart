@@ -147,6 +147,17 @@ class _ModelCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = controller;
+    if (c.isManagingGrammarModel(model.id)) {
+      return VisibleListenableBuilder(
+        listenable: c.progressListenable,
+        builder: (context, _) => _buildCard(context),
+      );
+    }
+    return _buildCard(context);
+  }
+
+  Widget _buildCard(BuildContext context) {
+    final c = controller;
     final palette = AppPalette.of(context);
     final managing = c.isManagingGrammarModel(model.id);
     final cancel = managing && c.canCancelWanxiangGrammarDownload;

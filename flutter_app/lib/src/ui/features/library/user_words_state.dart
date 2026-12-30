@@ -39,6 +39,11 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
   final Set<WordKey> _pending = {};
   final Set<WordKey> _submitted = {};
   final Set<WordKey> _published = {};
+  int _selectedRevision = 0;
+  int _pendingRevision = 0;
+  int _submittedRevision = 0;
+  int _publishedRevision = 0;
+  int _writeQueueRevision = 0;
   UserWordDto? get _pendingDelete => _undoable?.entry;
   _PendingDeletion? _undoable;
   Timer? _undoTimer;
@@ -93,6 +98,9 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
         _pending.clear();
         _submitted.clear();
         _selected.clear();
+        _pendingRevision++;
+        _submittedRevision++;
+        _selectedRevision++;
         _contributes = null;
       });
       unawaited(_loadContribution());
@@ -197,6 +205,8 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
               wordKey(entry['word'] as String, entry['code'] as String),
           ]);
         _selected.removeAll(_pending);
+        _pendingRevision++;
+        _selectedRevision++;
       });
     } catch (failure) {
       if (!current()) return;
@@ -280,6 +290,7 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
               if (_canSubmit(comparison))
                 wordKey(comparison.entry.word, comparison.entry.code),
           });
+          _selectedRevision++;
           _error = _loadError = comparisonError;
         });
       }
@@ -520,6 +531,7 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
     if (item == null) return;
     _undoable = null;
     _writeQueue.add(item);
+    _writeQueueRevision++;
     if (!_disposed && mounted) setState(() {});
     _startDrain();
   }
@@ -589,6 +601,7 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
         if (item.scheme == _scheme) wroteForCurrentScheme = true;
       } finally {
         _writeQueue.removeAt(0);
+        _writeQueueRevision++;
         _syncSchemePending(item.scheme);
       }
       if (!_disposed && mounted) {
@@ -750,6 +763,9 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
         _selected
           ..removeAll(_published)
           ..removeAll(_pending);
+        _publishedRevision++;
+        _pendingRevision++;
+        _selectedRevision++;
       });
       if (submissionObjects(preview['items']).isEmpty) {
         c.showToast('这些词条已发布或正在审核');
@@ -798,6 +814,9 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
             _pending.add(key);
             _selected.remove(key);
           }
+          _submittedRevision++;
+          _pendingRevision++;
+          _selectedRevision++;
         });
         break;
       }
@@ -871,6 +890,10 @@ abstract class _UserWordsLogic extends State<UserWordsPage> {
       _submitted.clear();
       _published.clear();
       _pending.clear();
+      _selectedRevision++;
+      _submittedRevision++;
+      _publishedRevision++;
+      _pendingRevision++;
       _stockRequest++;
       _stockDebounce?.cancel();
       _stockWords = [];

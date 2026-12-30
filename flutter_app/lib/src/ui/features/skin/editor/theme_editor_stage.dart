@@ -30,28 +30,31 @@ class ThemeEditorStage extends StatelessWidget {
   final List<Widget> controls;
 
   @override
-  Widget build(BuildContext context) {
-    final look = draft.view?.look;
-    // As high for both platforms: switching moves nothing.
-    return PreviewStage.keyboard(
-      label: draft.name,
-      loading: look == null,
-      controls: [
-        if (draft.mobile)
-          AppIconButton(
-            AppIcons.playerPlay,
-            label: '试按',
-            onPress: look == null ? null : draft.playDemo,
-          ),
-        ...controls,
-      ],
-      child: look == null
-          ? null
-          : RepaintBoundary(
-              child: draft.mobile ? _keyboard(look) : _candidates(look),
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: draft.previewListenable,
+    builder: (context, _) {
+      final look = draft.view?.look;
+      // As high for both platforms: switching moves nothing.
+      return PreviewStage.keyboard(
+        label: draft.name,
+        loading: look == null,
+        controls: [
+          if (draft.mobile)
+            AppIconButton(
+              AppIcons.playerPlay,
+              label: '试按',
+              onPress: look == null ? null : draft.playDemo,
             ),
-    );
-  }
+          ...controls,
+        ],
+        child: look == null
+            ? null
+            : RepaintBoundary(
+                child: draft.mobile ? _keyboard(look) : _candidates(look),
+              ),
+      );
+    },
+  );
 
   Widget _keyboard(Json look) {
     final c = draft.controller;
