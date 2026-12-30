@@ -28,7 +28,7 @@ use keytao_theme::voice_bar::{
     VoiceBarPhase,
 };
 use windows::{
-    core::Result,
+    core::{Interface, Result},
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
         Graphics::Gdi::{
@@ -36,19 +36,20 @@ use windows::{
             ReleaseDC, ScreenToClient, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
             BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
         },
+        System::Threading::{GetCurrentProcessId, GetCurrentThreadId},
         UI::{
             Input::KeyboardAndMouse::GetFocus,
             TextServices::ITfContext,
             WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow,
-                GetWindowLongPtrW, GetWindowRect, IsWindow, KillTimer, PostMessageW,
-                RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-                UpdateLayeredWindow, CW_USEDEFAULT, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT,
-                HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-                SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED,
-                WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_SETTINGCHANGE,
-                WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-                WS_EX_TOPMOST, WS_POPUP,
+                CreateWindowExW, DefWindowProcW, DestroyWindow, GetAncestor, GetForegroundWindow,
+                GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindow, KillTimer,
+                PostMessageW, RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos,
+                ShowWindow, UpdateLayeredWindow, CW_USEDEFAULT, GA_ROOT, GWLP_USERDATA, HTCLIENT,
+                HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+                SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_APP, WM_DISPLAYCHANGE,
+                WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST,
+                WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             },
         },
     },
@@ -74,7 +75,8 @@ use crate::{
         sync_voice_window_with, ReattachOutcome, VoiceSyncHost, VoiceWindowDesired, VoiceWorker,
     },
     voice_state::{
-        FieldMatch, FieldSnapshot, VoiceClientAction, VoiceRpcResult, VOICE_ANIM_INTERVAL_MS,
+        FieldMatch, FieldSnapshot, FocusCallbackDecision, FocusReturnDecision, FocusReturnSnapshot,
+        MenuCloseAction, VoiceClientAction, VoiceRpcResult, VOICE_ANIM_INTERVAL_MS,
         VOICE_POLL_INTERVAL_MS,
     },
 };
@@ -922,6 +924,419 @@ pub(crate) fn capture_field_snapshot(shared_state: &SharedState) -> FieldSnapsho
         context: context_match,
         hwnd: hwnd_match,
         blocked_or_password: !keyboard_open || native_pw || compartment_blocked,
+        menu_focus_suspended: is_menu_focus_suspended(shared_state),
+    }
+}
+
+fn foreground_window_info() -> (Option<isize>, bool, bool) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return (None, false, false);
+        }
+        let mut pid = 0u32;
+        let tid = GetWindowThreadProcessId(fg, Some(&mut pid));
+        let is_ours = tid != 0 && pid == GetCurrentProcessId();
+        let is_our_thread = tid != 0 && tid == GetCurrentThreadId();
+        (Some(fg.0 as isize), is_ours, is_our_thread)
+    }
+}
+
+pub(crate) fn window_belongs_to_current_process(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        let mut pid = 0u32;
+        let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        tid != 0 && pid == GetCurrentProcessId()
+    }
+}
+
+pub(crate) fn is_live_own_process_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe { IsWindow(hwnd).as_bool() && window_belongs_to_current_process(hwnd) }
+}
+
+/// Resolve the top-level window of the field this thread currently owns before
+/// the native language-bar menu opens: focused document's active view window
+/// (`ITfContext::GetActiveView` + `ITfContextView::GetWnd`), else `GetFocus`,
+/// promoted with `GetAncestor(GA_ROOT)`, verified live and in this process.
+pub(crate) fn capture_thread_field_root_window(shared_state: &SharedState) -> Option<HWND> {
+    let focused_ctx = focused_top_context(shared_state);
+    let view_hwnd = focused_ctx.as_ref().and_then(|ctx| {
+        unsafe { ctx.GetActiveView() }
+            .ok()
+            .and_then(|view| unsafe { view.GetWnd() }.ok())
+            .filter(|hwnd| !hwnd.0.is_null())
+    });
+    drop(focused_ctx);
+    let field_hwnd = view_hwnd.or_else(|| {
+        let focus = unsafe { GetFocus() };
+        (!focus.0.is_null()).then_some(focus)
+    })?;
+    let root = unsafe { GetAncestor(field_hwnd, GA_ROOT) };
+    is_live_own_process_window(root).then_some(root)
+}
+
+fn com_object_identity(ctx: &ITfContext) -> usize {
+    ctx.cast::<windows::core::IUnknown>()
+        .map_or(ctx.as_raw() as usize, |unk| unk.as_raw() as usize)
+}
+
+fn focused_top_context(shared_state: &SharedState) -> Option<ITfContext> {
+    let (thread_mgr, fallback_ctx) = {
+        let st = shared_state.borrow();
+        (
+            st.thread_mgr.clone(),
+            st.thread_mgr
+                .is_none()
+                .then(|| st.key_context.clone())
+                .flatten(),
+        )
+    };
+    match &thread_mgr {
+        Some(mgr) => unsafe { mgr.GetFocus() }
+            .ok()
+            .and_then(|doc| unsafe { doc.GetTop() }.ok()),
+        None => fallback_ctx,
+    }
+}
+
+fn arm_voice_menu_timer(shared_state: &SharedState) -> bool {
+    let weak = Rc::downgrade(shared_state);
+    crate::state::with_detached_windows(shared_state, false, |candidate_win, _| {
+        candidate_win.arm_voice_menu_focus(&weak)
+    })
+    .unwrap_or(false)
+}
+
+fn arm_voice_menu_timer_or_abort(shared_state: &SharedState) {
+    if !arm_voice_menu_timer(shared_state) {
+        let run_reset = shared_state.borrow_mut().voice_menu.reset();
+        if run_reset {
+            crate::state::reset_input_for_focus_change(shared_state);
+        }
+    }
+}
+
+fn disarm_voice_menu_timer(shared_state: &SharedState) {
+    let _ = crate::state::with_detached_windows(shared_state, false, |candidate_win, _| {
+        candidate_win.disarm_voice_menu_focus();
+    });
+}
+
+pub(crate) fn begin_voice_menu(shared_state: &SharedState, owner_hwnd: HWND) {
+    let mut st = shared_state.borrow_mut();
+    let had_active_voice = st.voice.is_active();
+    st.voice_menu
+        .begin_menu(owner_hwnd.0 as isize, had_active_voice);
+}
+
+pub(crate) fn finish_voice_menu_before_restore(
+    shared_state: &SharedState,
+    selected_voice: bool,
+    menu_dismissed: bool,
+    menu_still_foreground: bool,
+    voice_target_hwnd: Option<isize>,
+    foreign_previous_foreground: Option<isize>,
+) -> MenuCloseAction {
+    shared_state
+        .borrow_mut()
+        .voice_menu
+        .finish_menu_before_restore(
+            selected_voice,
+            menu_dismissed,
+            menu_still_foreground,
+            voice_target_hwnd,
+            foreign_previous_foreground,
+            Instant::now(),
+        )
+}
+
+pub(crate) fn finish_voice_menu_after_restore(
+    shared_state: &SharedState,
+    close_action: MenuCloseAction,
+    selected_voice: bool,
+) {
+    shared_state
+        .borrow_mut()
+        .voice_menu
+        .mark_menu_restore_finished();
+    match close_action {
+        MenuCloseAction::RunDeferredReset => {
+            disarm_voice_menu_timer(shared_state);
+            crate::state::reset_input_for_focus_change(shared_state);
+        }
+        MenuCloseAction::WaitForRestore if !selected_voice => {
+            arm_voice_menu_timer_or_abort(shared_state);
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn abort_voice_menu_on_drop(shared_state: &SharedState) {
+    let run_reset = shared_state.borrow_mut().voice_menu.reset();
+    disarm_voice_menu_timer(shared_state);
+    if run_reset {
+        crate::state::reset_input_for_focus_change(shared_state);
+    }
+}
+
+pub(crate) fn has_active_voice_menu_guard(shared_state: &SharedState) -> bool {
+    shared_state
+        .borrow()
+        .voice_menu
+        .suppresses_focus_callbacks()
+}
+
+pub(crate) fn is_menu_focus_suspended(shared_state: &SharedState) -> bool {
+    if !shared_state
+        .borrow()
+        .voice_menu
+        .suppresses_focus_callbacks()
+    {
+        return false;
+    }
+    let (fg_hwnd, _, _) = foreground_window_info();
+    shared_state
+        .borrow()
+        .voice_menu
+        .is_focus_suspended(fg_hwnd, Instant::now())
+}
+
+pub(crate) fn has_focused_top_context(shared_state: &SharedState) -> bool {
+    let ctx = focused_top_context(shared_state);
+    let present = ctx.is_some();
+    drop(ctx);
+    present
+}
+
+pub(crate) fn should_suppress_focus_reset(
+    shared_state: &SharedState,
+    returning_context: Option<&ITfContext>,
+    is_kill_focus: bool,
+) -> bool {
+    if !shared_state
+        .borrow()
+        .voice_menu
+        .suppresses_focus_callbacks()
+    {
+        return false;
+    }
+    let (fg_hwnd, fg_is_ours, _) = foreground_window_info();
+    let expected_ctx = shared_state.borrow().voice_context.clone();
+    let returning_same_context = match (returning_context, expected_ctx.as_ref()) {
+        (Some(ret), Some(exp)) => Some(same_com_object(ret, exp)),
+        _ => None,
+    };
+    drop(expected_ctx);
+    let (decision, now_idle) = {
+        let mut st = shared_state.borrow_mut();
+        let decision = st.voice_menu.on_focus_callback(
+            fg_hwnd,
+            fg_is_ours,
+            returning_same_context,
+            is_kill_focus,
+        );
+        (decision, st.voice_menu.is_idle())
+    };
+    if decision == FocusCallbackDecision::NormalReset && now_idle {
+        disarm_voice_menu_timer(shared_state);
+    }
+    decision == FocusCallbackDecision::SuppressReset
+}
+
+pub(crate) fn should_suppress_key_focus_reset(
+    shared_state: &SharedState,
+    is_kill_focus: bool,
+) -> bool {
+    if !shared_state
+        .borrow()
+        .voice_menu
+        .suppresses_focus_callbacks()
+    {
+        return false;
+    }
+    let returning_context = (!is_kill_focus)
+        .then(|| focused_top_context(shared_state))
+        .flatten();
+    let suppress =
+        should_suppress_focus_reset(shared_state, returning_context.as_ref(), is_kill_focus);
+    drop(returning_context);
+    suppress
+}
+
+pub(crate) fn trigger_voice_from_context_menu(shared_state: &SharedState) {
+    if !shared_state.borrow().supports_voice() {
+        let _ = shared_state.borrow_mut().voice_menu.reset();
+        disarm_voice_menu_timer(shared_state);
+        return;
+    }
+    if shared_state.borrow().voice_menu.is_ready_for_timer() {
+        arm_voice_menu_timer_or_abort(shared_state);
+    }
+}
+
+pub(crate) fn trigger_voice_from_direct_menu_select(shared_state: &SharedState) {
+    if !shared_state.borrow().supports_voice() {
+        let _ = shared_state.borrow_mut().voice_menu.reset();
+        disarm_voice_menu_timer(shared_state);
+        return;
+    }
+    let (fg_hwnd, fg_is_ours, _) = foreground_window_info();
+    let armed = {
+        let mut st = shared_state.borrow_mut();
+        let had_active_voice = st.voice.is_active();
+        st.voice_menu.begin_direct_menu_select(
+            fg_hwnd,
+            fg_is_ours,
+            had_active_voice,
+            Instant::now(),
+        )
+    };
+    if armed {
+        arm_voice_menu_timer_or_abort(shared_state);
+    }
+}
+
+pub(crate) fn note_focus_callback_for_voice_menu(shared_state: &SharedState) {
+    let should_arm = {
+        let mut st = shared_state.borrow_mut();
+        if !st.voice_menu.is_awaiting_focus_return() {
+            return;
+        }
+        st.voice_menu.note_focus_callback();
+        st.voice_menu.is_ready_for_timer()
+    };
+    if should_arm {
+        let _ = arm_voice_menu_timer(shared_state);
+    }
+}
+
+pub(crate) fn poll_voice_menu_focus(shared_state: &SharedState) -> bool {
+    if !shared_state.borrow().voice_menu.is_awaiting_focus_return() {
+        return false;
+    }
+    let (fg_hwnd, fg_is_ours, fg_is_our_thread) = foreground_window_info();
+    let focus_hwnd = unsafe { GetFocus() };
+    let focus_hwnd_raw = (!focus_hwnd.0.is_null()).then_some(focus_hwnd.0 as isize);
+    let thread_has_focus = focus_hwnd_raw.is_some() || fg_is_our_thread;
+    let focused_ctx = focused_top_context(shared_state);
+    let focused_context_id = focused_ctx.as_ref().map(com_object_identity);
+    let (input_generation, started_ctx, started_hwnd, voice_still_active, had_active_voice) = {
+        let st = shared_state.borrow();
+        (
+            st.input_generation,
+            st.voice_context.clone(),
+            st.voice_hwnd,
+            st.voice.is_active(),
+            st.voice_menu.had_active_voice(),
+        )
+    };
+    let voice_field_match = if !had_active_voice {
+        FieldMatch::Same
+    } else {
+        let ctx_match = match (&started_ctx, &focused_ctx) {
+            (Some(started), Some(focused)) => {
+                if same_com_object(started, focused) {
+                    FieldMatch::Same
+                } else {
+                    FieldMatch::Different
+                }
+            }
+            (Some(_), None) => FieldMatch::Unknown,
+            (None, _) => FieldMatch::Same,
+        };
+        let hwnd_match = match started_hwnd {
+            None => FieldMatch::Same,
+            Some(expected) => match focus_hwnd_raw {
+                Some(actual) => {
+                    if actual == expected {
+                        FieldMatch::Same
+                    } else {
+                        FieldMatch::Different
+                    }
+                }
+                None => {
+                    if fg_hwnd == Some(expected) {
+                        FieldMatch::Same
+                    } else {
+                        FieldMatch::Unknown
+                    }
+                }
+            },
+        };
+        if ctx_match == FieldMatch::Different || hwnd_match == FieldMatch::Different {
+            FieldMatch::Different
+        } else if ctx_match == FieldMatch::Unknown || hwnd_match == FieldMatch::Unknown {
+            FieldMatch::Unknown
+        } else {
+            FieldMatch::Same
+        }
+    };
+    drop(started_ctx);
+
+    let snapshot = FocusReturnSnapshot {
+        foreground_hwnd: fg_hwnd,
+        foreground_is_ours: fg_is_ours,
+        focus_hwnd: focus_hwnd_raw,
+        focused_context_id,
+        input_generation,
+        thread_has_focus,
+        voice_field_match,
+        voice_still_active,
+    };
+    let decision = shared_state
+        .borrow_mut()
+        .voice_menu
+        .evaluate_focus_return(snapshot, Instant::now());
+
+    match decision {
+        FocusReturnDecision::Idle => {
+            drop(focused_ctx);
+            false
+        }
+        FocusReturnDecision::Wait => {
+            drop(focused_ctx);
+            true
+        }
+        FocusReturnDecision::ExecuteToggle => {
+            disarm_voice_menu_timer(shared_state);
+            if let Some(ctx) = focused_ctx {
+                if shared_state.borrow().supports_voice() {
+                    if input_is_blocked_fresh(shared_state, &ctx) {
+                        if had_active_voice {
+                            cancel_voice(shared_state);
+                        }
+                    } else if crate::key_event_sink::commit_open_composition_for_voice_menu(
+                        shared_state,
+                        &ctx,
+                    ) {
+                        toggle_voice(shared_state, &ctx);
+                    }
+                }
+            }
+            false
+        }
+        FocusReturnDecision::ResumeActiveVoice => {
+            drop(focused_ctx);
+            disarm_voice_menu_timer(shared_state);
+            if shared_state.borrow().voice.is_active() {
+                handle_poll_timer(shared_state);
+            }
+            false
+        }
+        FocusReturnDecision::Abort { run_deferred_reset } => {
+            drop(focused_ctx);
+            disarm_voice_menu_timer(shared_state);
+            if run_deferred_reset {
+                crate::state::reset_input_for_focus_change(shared_state);
+            }
+            false
+        }
     }
 }
 
@@ -1234,6 +1649,7 @@ pub(crate) fn destroy_voice(shared_state: &SharedState) {
     let (worker, win, old_context, result_hwnd, mailbox) = {
         let mut st = shared_state.borrow_mut();
         let _ = st.voice.on_cancel();
+        let _ = st.voice_menu.reset();
         st.voice_hwnd = None;
         (
             st.voice_worker.take(),
@@ -1246,6 +1662,7 @@ pub(crate) fn destroy_voice(shared_state: &SharedState) {
     result_hwnd.store(0, Ordering::Release);
     mailbox.lock().unwrap_or_else(|p| p.into_inner()).clear();
     drop(old_context);
+    disarm_voice_menu_timer(shared_state);
     if let Some(worker) = worker {
         worker.stop();
     }

@@ -90,6 +90,7 @@ const DEPLOYMENT_HINT_TIMER_ID: usize = 4;
 const DEFERRED_KEY_TIMER_ID: usize = 5;
 const PREDICTION_POLL_TIMER_ID: usize = 6;
 const CARD_ENTRANCE_TIMER_ID: usize = 7;
+const VOICE_MENU_FOCUS_TIMER_ID: usize = 8;
 const CARD_ENTRANCE_TICK_MS: u32 = 16;
 const PENDING_IME_UI_MESSAGE: u32 = WM_APP + 0x4B;
 const CLEAR_HOST_BACKDROP_MESSAGE: u32 = WM_APP + 0x4C;
@@ -539,6 +540,16 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             tick_card_entrance(hwnd);
             return LRESULT(0);
         }
+        WM_TIMER if wparam.0 == VOICE_MENU_FOCUS_TIMER_ID => {
+            if let Some(state) = click_target(hwnd).and_then(|target| target.state.upgrade()) {
+                if !crate::voice_win::poll_voice_menu_focus(&state) {
+                    let _ = KillTimer(hwnd, VOICE_MENU_FOCUS_TIMER_ID);
+                }
+            } else {
+                let _ = KillTimer(hwnd, VOICE_MENU_FOCUS_TIMER_ID);
+            }
+            return LRESULT(0);
+        }
         // Let clicks pass through transparent areas (gap, shadow halo, card header,
         // loading-only pill, and empty space beside the narrower box) while keeping
         // clickable candidate options and page buttons responsive.
@@ -618,6 +629,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             let _ = KillTimer(hwnd, CARET_RETRY_TIMER_ID);
             let _ = KillTimer(hwnd, LAYOUT_REPOSITION_TIMER_ID);
             let _ = KillTimer(hwnd, CARD_ENTRANCE_TIMER_ID);
+            let _ = KillTimer(hwnd, VOICE_MENU_FOCUS_TIMER_ID);
             let raw = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             if raw != 0 {
                 let target = Box::from_raw(raw as *mut ClickTarget);
@@ -1214,6 +1226,31 @@ impl CandidateWindow {
         }
         unsafe {
             let _ = KillTimer(self.hwnd, PREDICTION_POLL_TIMER_ID);
+        }
+    }
+
+    pub(crate) fn arm_voice_menu_focus(&mut self, state: &WeakState) -> bool {
+        if !self.has_live_window()
+            && !self.ensure_window(crate::state::fallback_focus_window(), state)
+        {
+            return false;
+        }
+        unsafe {
+            SetTimer(
+                self.hwnd,
+                VOICE_MENU_FOCUS_TIMER_ID,
+                crate::voice_state::VOICE_MENU_FOCUS_TICK_INTERVAL.as_millis() as u32,
+                None,
+            ) != 0
+        }
+    }
+
+    pub(crate) fn disarm_voice_menu_focus(&mut self) {
+        if !self.has_live_window() {
+            return;
+        }
+        unsafe {
+            let _ = KillTimer(self.hwnd, VOICE_MENU_FOCUS_TIMER_ID);
         }
     }
 
