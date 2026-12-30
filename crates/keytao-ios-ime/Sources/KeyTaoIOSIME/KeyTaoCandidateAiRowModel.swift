@@ -12,11 +12,21 @@ public struct KeyTaoCandidateAiItem: Equatable {
     public let index: Int
     public let text: String
     public let replace: String?
+    public let deleteChars: Int?
+    public let replaceTail: String?
 
-    public init(index: Int, text: String, replace: String? = nil) {
+    public init(
+        index: Int,
+        text: String,
+        replace: String? = nil,
+        deleteChars: Int? = nil,
+        replaceTail: String? = nil
+    ) {
         self.index = index
         self.text = text
         self.replace = replace
+        self.deleteChars = deleteChars
+        self.replaceTail = replaceTail
     }
 }
 
@@ -251,10 +261,20 @@ public struct KeyTaoCandidateAiRowModel {
         handleDragMoved = false
         appearedAtMs = nil
         if suggestions.isEmpty {
-            mode = .none
-            visibleSuggestions = []
-            visibleSuggestionsCode = ""
-            isInteractingWithSuggestions = false
+            if isInteractingWithSuggestions && !visibleSuggestions.isEmpty {
+                mode = .afterCommit
+                deferredWhileInteracting = PendingArrival(
+                    suggestions: [],
+                    code: "",
+                    generation: codeGeneration,
+                    revealAtMs: 0
+                )
+            } else {
+                mode = .none
+                visibleSuggestions = []
+                visibleSuggestionsCode = ""
+                isInteractingWithSuggestions = false
+            }
         } else {
             mode = .afterCommit
             if isInteractingWithSuggestions && !visibleSuggestions.isEmpty {
@@ -314,6 +334,15 @@ public struct KeyTaoCandidateAiRowModel {
             return
         }
         if !composing {
+            if mode == .afterCommit && isInteractingWithSuggestions && !visibleSuggestions.isEmpty {
+                deferredWhileInteracting = PendingArrival(
+                    suggestions: [],
+                    code: "",
+                    generation: codeGeneration,
+                    revealAtMs: 0
+                )
+                return
+            }
             if compositionActive || mode != .none {
                 endComposition()
             }

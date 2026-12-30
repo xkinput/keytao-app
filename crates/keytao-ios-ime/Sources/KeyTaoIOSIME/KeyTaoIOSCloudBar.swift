@@ -35,6 +35,7 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
     private var contentCenterYOffset: CGFloat = 0
 
     private var areaFillColor: UIColor = .clear
+    private var areaFillIsOpaque = true
     private var softEdgeColor: UIColor = .clear
     private var panelCornerRadius: CGFloat = 10
     private var trailingFadeColor: UIColor = .clear
@@ -210,7 +211,7 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
         scroll.frame = CGRect(x: scrollX, y: scrollTop, width: scrollWidth, height: max(0, h - scrollTop))
 
         let showFade = !scroll.isHidden
-            && (currentLayout.placement == .overlay || currentLayout.placement == .afterCommit)
+            && (currentLayout.placement == .overlay || (currentLayout.placement == .afterCommit && areaFillIsOpaque))
             && scrollWidth > Self.trailingFadeWidth * 2
         trailingFadeLayer.isHidden = !showFade
         if showFade {
@@ -297,7 +298,8 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
         theme: KeyTaoImeTheme,
         barHeight: CGFloat,
         fontScale: CGFloat,
-        freeRoomCenterYOffset: CGFloat = 0
+        freeRoomCenterYOffset: CGFloat = 0,
+        hasBackdrop: Bool = false
     ) {
         let layoutChanged = layout != currentLayout || abs(freeRoomCenterYOffset - contentCenterYOffset) > 0.5
         currentLayout = layout
@@ -356,7 +358,22 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
             minRatio: 3.0
         )
 
-        areaFillColor = effectiveAreaBase.uiColor
+        if layout.placement == .afterCommit {
+            let rawAfterBg = toolbar.background.rgba
+            if hasBackdrop {
+                areaFillColor = .clear
+                areaFillIsOpaque = false
+            } else if hasBgImage || rawAfterBg.alpha < 255 {
+                areaFillColor = rawAfterBg.uiColor
+                areaFillIsOpaque = rawAfterBg.alpha >= 250
+            } else {
+                areaFillColor = effectiveAreaBase.uiColor
+                areaFillIsOpaque = true
+            }
+        } else {
+            areaFillColor = effectiveAreaBase.uiColor
+            areaFillIsOpaque = true
+        }
         trailingFadeColor = effectiveAreaBase.uiColor
         panelCornerRadius = max(8, min(14, style.cornerRadius + 4))
         softEdgeColor = isDark
@@ -367,7 +384,8 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
         handleControl.tintColor = accentRgba.uiColor
         handleControl.isDraggable = (layout.placement == .overlay || layout.placement == .freeRoom)
         handleControl.isUserInteractionEnabled = (layout.placement == .overlay || layout.placement == .freeRoom)
-        handleControl.showsBackdropPill = (layout.placement == .freeRoom && hasBgImage)
+        handleControl.showsBackdropPill = hasBgImage
+            && (layout.placement == .freeRoom || (layout.placement == .afterCommit && !areaFillIsOpaque))
         handleControl.backdropPillColor = overlayBase.uiColor.withAlphaComponent(0.90)
         handleControl.updateAccessibility(
             interactive: layout.placement == .overlay || layout.placement == .freeRoom,
@@ -824,8 +842,8 @@ private final class KeyTaoIOSCloudChipButton: UIButton {
     }
 
     @objc private func handleTouchUpInside() {
-        onTouchStateChanged?(false)
         onTap?(touchDownPointInKeyboard, touchDownTimeMs)
+        onTouchStateChanged?(false)
     }
 
     @objc private func handleTouchEndOther() {
