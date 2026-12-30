@@ -111,6 +111,7 @@ void main() {
       for (final (id, label) in [
         ('ime', desktop ? '输入工作台' : '输入'),
         ('skin', desktop ? '皮肤与键盘' : '皮肤'),
+        ('market', desktop ? '在线市场' : '市场'),
         ('library', desktop ? '词库与设置' : '词库'),
         ('ai', desktop ? 'AI 智能服务' : 'AI'),
         ('settings', desktop ? '输入设置' : '设置'),
@@ -214,6 +215,7 @@ void main() {
       expect(controller.visiblePages, const [
         AppPage.input,
         AppPage.skin,
+        AppPage.market,
         AppPage.library,
         AppPage.ai,
         AppPage.settings,
@@ -223,6 +225,7 @@ void main() {
 
       for (final page in const [
         AppPage.skin,
+        AppPage.market,
         AppPage.library,
         AppPage.ai,
         AppPage.settings,

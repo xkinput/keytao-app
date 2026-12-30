@@ -136,6 +136,15 @@ pub struct KeyboardSummary {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct KeyboardVariantEditResult {
+    pub summary: KeyboardSummary,
+    pub open_id: String,
+    #[serde(skip)]
+    pub compiled_changed: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct KeyboardDocument {
     pub id: String,
     pub name: String,
@@ -1616,6 +1625,33 @@ fn set_meta_fields(value: &mut Value, id: Option<&str>, name: Option<&str>) {
     }
 }
 
+fn set_meta_variant_name(value: &mut Value, variant_name: Option<&str>) {
+    fn update(obj: &mut Map<String, Value>, variant_name: Option<&str>) {
+        match variant_name {
+            Some(name) => {
+                let meta = obj
+                    .entry("meta")
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(meta_obj) = meta.as_object_mut() {
+                    meta_obj.insert("variantName".into(), Value::String(name.to_string()));
+                }
+            }
+            None => {
+                if let Some(meta_obj) = obj.get_mut("meta").and_then(Value::as_object_mut) {
+                    meta_obj.remove("variantName");
+                }
+            }
+        }
+    }
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    update(obj, variant_name);
+    if let Some(kb_obj) = obj.get_mut("keyboard").and_then(Value::as_object_mut) {
+        update(kb_obj, variant_name);
+    }
+}
+
 fn write_compiled_or_rollback(
     keyboard_path: &Path,
     compiled: &str,
@@ -1627,6 +1663,66 @@ fn write_compiled_or_rollback(
         }
         err
     })
+}
+
+fn write_source_and_optional_compiled(
+    keyboard_path: &Path,
+    target_path: &Path,
+    serialized: &str,
+    compiled: Option<&str>,
+    compiled_first: bool,
+    old_source_paths: &[PathBuf],
+    remove_others: bool,
+) -> Result<(), String> {
+    if let Some(compiled_yaml) = compiled {
+        let (first, second) = if compiled_first {
+            (
+                (keyboard_path, compiled_yaml.as_bytes()),
+                (target_path, serialized.as_bytes()),
+            )
+        } else {
+            (
+                (target_path, serialized.as_bytes()),
+                (keyboard_path, compiled_yaml.as_bytes()),
+            )
+        };
+        crate::write_two_files_atomic(first, second)
+            .map_err(|e| format!("写入文件失败: {e}"))?;
+    } else {
+        write_atomic(target_path, serialized.as_bytes())?;
+    }
+    if remove_others {
+        remove_other_source_paths(old_source_paths, target_path);
+    }
+    Ok(())
+}
+
+fn rewrite_compiled_last_variants(
+    keyboard_path: &Path,
+    last_variants: &BTreeMap<String, String>,
+) -> Result<Option<String>, String> {
+    let existing = match fs::read_to_string(keyboard_path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("读取 keyboard.yaml 失败: {err}")),
+    };
+    let mut value: Value =
+        serde_yaml::from_str(&existing).map_err(|e| format!("解析 keyboard.yaml 失败: {e}"))?;
+    let object = value
+        .as_object_mut()
+        .ok_or("keyboard.yaml 根节点必须是对象")?;
+    if last_variants.is_empty() {
+        object.remove(KEYBOARD_LAST_VARIANTS_FIELD);
+    } else {
+        let mut lv_map = Map::new();
+        for (k, v) in last_variants.iter().take(MAX_LAST_VARIANTS) {
+            lv_map.insert(k.clone(), Value::String(v.clone()));
+        }
+        object.insert(KEYBOARD_LAST_VARIANTS_FIELD.into(), Value::Object(lv_map));
+    }
+    serde_yaml::to_string(&value)
+        .map(Some)
+        .map_err(|e| format!("序列化 keyboard.yaml 失败: {e}"))
 }
 
 fn user_keyboard_matches_hash(user_kb: &StoredKeyboard, stored_hash: &str) -> bool {
@@ -3927,11 +4023,10 @@ pub fn save_keyboard_document(
     drop(source_value);
     let (stored, _) = parse_stored_keyboard(&serialized, &final_id, false)?;
 
-    let target_existed = fs::symlink_metadata(&target_path).is_ok();
-    write_atomic(&target_path, serialized.as_bytes())?;
-
     let was_active = active.id == final_id;
     let should_apply = apply || was_active;
+    let mut compiled_to_write = None;
+    let mut next_active_variant = None;
     if should_apply {
         active.remember_active_variant();
         let compile_variant_id = if stored.has_variants() {
@@ -3944,34 +4039,528 @@ pub fn save_keyboard_document(
                 active.variant.as_deref().unwrap_or(MAIN_VARIANT_ID)
             };
             let chosen = stored.variant(chosen_id).unwrap_or(&stored.variants[0]);
-            active.last_variants.insert(final_id.clone(), chosen.id.clone());
+            active
+                .last_variants
+                .insert(final_id.clone(), chosen.id.clone());
             Some(chosen.id.clone())
         } else {
             None
         };
         let merged_value = stored.merged_value_for_variant(compile_variant_id.as_deref())?;
-        let compiled = compile_merged_keyboard_yaml(
+        compiled_to_write = Some(compile_merged_keyboard_yaml(
             &final_id,
             compile_variant_id.as_deref(),
             &merged_value,
             &active.last_variants,
-        )?;
-        write_compiled_or_rollback(
-            keyboard_path,
-            &compiled,
-            (!target_existed).then_some(target_path.as_path()),
-        )?;
-        active.id = final_id;
-        active.variant = compile_variant_id;
+        )?);
+        next_active_variant = compile_variant_id;
     }
-    if !forked {
-        if let Some(src) = source {
-            remove_other_source_paths(&src.source_paths, &target_path);
-        }
+    write_source_and_optional_compiled(
+        keyboard_path,
+        &target_path,
+        &serialized,
+        compiled_to_write.as_deref(),
+        false,
+        owned_paths,
+        !forked && source.is_some(),
+    )?;
+    if should_apply {
+        active.id = final_id;
+        active.variant = next_active_variant;
     }
     drop(guard);
 
     to_summary(&stored, &active)
+}
+
+fn load_variant_edit_source(
+    keyboard_path: &Path,
+    base_id: &str,
+    user_items: &[StoredKeyboard],
+    default_rows_cache: &mut Option<Vec<Vec<MobileKey>>>,
+) -> Result<(StoredKeyboard, String, bool), String> {
+    let builtin_source = find_builtin_yaml(base_id).and_then(|(bid, yaml)| {
+        parse_stored_keyboard_inner(
+            Cow::Borrowed(yaml),
+            bid,
+            None,
+            true,
+            false,
+            default_rows_cache,
+        )
+        .ok()
+        .map(|(kb, _, _)| kb)
+    });
+    let source = builtin_source
+        .or_else(|| user_items.iter().find(|k| k.id == base_id).cloned())
+        .ok_or_else(|| format!("未找到键盘方案：{base_id}"))?;
+    let existing = collect_taken_ids(keyboard_path, user_items);
+    let (final_id, forked) = if source.built_in
+        || is_built_in_id(base_id)
+        || validate_keyboard_id(base_id).is_err()
+    {
+        (suggest_non_conflicting_id(base_id, &existing), true)
+    } else {
+        (validate_keyboard_id(base_id)?, false)
+    };
+    Ok((source, final_id, forked))
+}
+
+fn prepare_editable_variant_doc(
+    source: &StoredKeyboard,
+    final_id: &str,
+    forked: bool,
+) -> Result<Value, String> {
+    let mut doc = portable_keyboard_value(&source.raw_yaml)?;
+    if forked {
+        let forked_name = source
+            .built_in
+            .then(|| format!("{}（自定义）", source.name));
+        set_meta_fields(&mut doc, Some(final_id), forked_name.as_deref());
+    } else if source.remapped_from.is_some() {
+        set_meta_fields(&mut doc, Some(final_id), None);
+    }
+    Ok(doc)
+}
+
+enum VariantCommitMode<'a> {
+    Add { new_vid: &'a str, apply: bool },
+    Rename { target_vid: &'a str },
+    Delete { target_vid: &'a str },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_variant_edit(
+    keyboard_path: &Path,
+    source: &StoredKeyboard,
+    final_id: String,
+    forked: bool,
+    doc: Value,
+    mut active: ActiveKeyboardState,
+    guard: StoreLock,
+    mode: VariantCommitMode<'_>,
+) -> Result<KeyboardVariantEditResult, String> {
+    canonical_keyboard_json(&doc)?;
+
+    let owned_paths = if !forked {
+        source.source_paths.as_slice()
+    } else {
+        &[]
+    };
+    let target_path = resolve_write_target_path(
+        keyboard_path,
+        &final_id,
+        owned_paths,
+        !forked && source.remapped_from.is_none(),
+    );
+    let serialized = serialize_source_for_path(&target_path, &doc)?;
+    drop(doc);
+    let (stored, _) = parse_stored_keyboard(&serialized, &final_id, false)?;
+
+    let was_source_active = active.id == source.id;
+    let mut compiled_to_write = None;
+    let mut next_active_id = None;
+    let mut next_active_variant = None;
+    let compiled_first = matches!(mode, VariantCommitMode::Delete { .. }) && !forked;
+
+    match mode {
+        VariantCommitMode::Add { new_vid, apply } => {
+            if apply || (was_source_active && forked) {
+                active.remember_active_variant();
+                let chosen_id = if apply {
+                    new_vid
+                } else {
+                    active
+                        .variant
+                        .as_deref()
+                        .filter(|v| stored.variant(v).is_some())
+                        .unwrap_or(MAIN_VARIANT_ID)
+                };
+                let chosen = stored.variant(chosen_id).unwrap_or(&stored.variants[0]);
+                active
+                    .last_variants
+                    .insert(final_id.clone(), chosen.id.clone());
+                let merged_value = stored.merged_value_for_variant(Some(&chosen.id))?;
+                compiled_to_write = Some(compile_merged_keyboard_yaml(
+                    &final_id,
+                    Some(&chosen.id),
+                    &merged_value,
+                    &active.last_variants,
+                )?);
+                next_active_id = Some(final_id.clone());
+                next_active_variant = Some(chosen.id.clone());
+            }
+        }
+        VariantCommitMode::Rename { .. } => {
+            if was_source_active && forked {
+                active.remember_active_variant();
+                let chosen_id = active
+                    .variant
+                    .as_deref()
+                    .filter(|v| stored.variant(v).is_some())
+                    .unwrap_or(MAIN_VARIANT_ID);
+                let chosen = stored.variant(chosen_id).unwrap_or(&stored.variants[0]);
+                active
+                    .last_variants
+                    .insert(final_id.clone(), chosen.id.clone());
+                let merged_value = stored.merged_value_for_variant(Some(&chosen.id))?;
+                compiled_to_write = Some(compile_merged_keyboard_yaml(
+                    &final_id,
+                    Some(&chosen.id),
+                    &merged_value,
+                    &active.last_variants,
+                )?);
+                next_active_id = Some(final_id.clone());
+                next_active_variant = Some(chosen.id.clone());
+            }
+        }
+        VariantCommitMode::Delete { target_vid } => {
+            if was_source_active {
+                let needs_compiled = forked
+                    || active.variant.as_deref() == Some(target_vid)
+                    || !stored.has_variants()
+                    || active
+                        .last_variants
+                        .get(&final_id)
+                        .is_some_and(|v| v == target_vid);
+                if needs_compiled {
+                    active.remember_active_variant();
+                    let compile_variant_id = if stored.has_variants() {
+                        let chosen_id = if active.variant.as_deref() == Some(target_vid) {
+                            MAIN_VARIANT_ID
+                        } else {
+                            active
+                                .variant
+                                .as_deref()
+                                .filter(|v| stored.variant(v).is_some())
+                                .unwrap_or(MAIN_VARIANT_ID)
+                        };
+                        let chosen = stored.variant(chosen_id).unwrap_or(&stored.variants[0]);
+                        active
+                            .last_variants
+                            .insert(final_id.clone(), chosen.id.clone());
+                        Some(chosen.id.clone())
+                    } else {
+                        active.last_variants.remove(&final_id);
+                        None
+                    };
+                    let merged_value =
+                        stored.merged_value_for_variant(compile_variant_id.as_deref())?;
+                    compiled_to_write = Some(compile_merged_keyboard_yaml(
+                        &final_id,
+                        compile_variant_id.as_deref(),
+                        &merged_value,
+                        &active.last_variants,
+                    )?);
+                    next_active_id = Some(final_id.clone());
+                    next_active_variant = compile_variant_id;
+                }
+            } else if !forked {
+                let was_last_used = active
+                    .last_variants
+                    .get(&final_id)
+                    .is_some_and(|v| v == target_vid);
+                let needs_cleanup = was_last_used
+                    || (!stored.has_variants() && active.last_variants.contains_key(&final_id));
+                if needs_cleanup {
+                    if stored.has_variants() {
+                        active
+                            .last_variants
+                            .insert(final_id.clone(), MAIN_VARIANT_ID.to_string());
+                    } else {
+                        active.last_variants.remove(&final_id);
+                    }
+                    compiled_to_write =
+                        rewrite_compiled_last_variants(keyboard_path, &active.last_variants)?;
+                }
+            }
+        }
+    }
+
+    let compiled_changed = compiled_to_write.is_some();
+    write_source_and_optional_compiled(
+        keyboard_path,
+        &target_path,
+        &serialized,
+        compiled_to_write.as_deref(),
+        compiled_first,
+        owned_paths,
+        !forked,
+    )?;
+    if let Some(id) = next_active_id {
+        active.id = id;
+        active.variant = next_active_variant;
+    }
+    drop(guard);
+
+    let summary = to_summary(&stored, &active)?;
+    let open_id = match mode {
+        VariantCommitMode::Add { new_vid, .. } => format!("{final_id}#{new_vid}"),
+        VariantCommitMode::Rename { target_vid } => format!("{final_id}#{target_vid}"),
+        VariantCommitMode::Delete { .. } => {
+            if stored.has_variants() {
+                format!("{final_id}#{MAIN_VARIANT_ID}")
+            } else {
+                final_id
+            }
+        }
+    };
+    Ok(KeyboardVariantEditResult {
+        summary,
+        open_id,
+        compiled_changed,
+    })
+}
+
+fn ensure_unique_variant_name(
+    source: &StoredKeyboard,
+    candidate: &str,
+    ignore_variant_id: Option<&str>,
+) -> Result<(), String> {
+    if source.variants.iter().any(|v| {
+        ignore_variant_id.is_none_or(|ignored| v.id != ignored) && v.name.trim() == candidate
+    }) {
+        return Err(format!("变体名称「{candidate}」已存在"));
+    }
+    Ok(())
+}
+
+fn next_free_variant_id(doc: &Value) -> String {
+    let existing: BTreeSet<&str> = doc
+        .get("variants")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|entry| entry.get("id").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut n: usize = 2;
+    loop {
+        let candidate = format!("v{n}");
+        if !existing.contains(candidate.as_str()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+pub fn add_keyboard_variant(
+    keyboard_path: &Path,
+    source_id: &str,
+    name: &str,
+    main_variant_name: Option<&str>,
+    apply: bool,
+) -> Result<KeyboardVariantEditResult, String> {
+    let trimmed_name =
+        validate_variant_name(Some(name)).ok_or("变体名称长度须为 1–20 字符")?;
+
+    let guard = lock_store_write(keyboard_path)?;
+    let mut default_rows_cache = None;
+    let user_items = load_user_keyboards_with_cache(keyboard_path, &mut default_rows_cache);
+    let active = read_active_state_for_items(keyboard_path, &user_items);
+    let (base_id, requested_variant) = migrate_keyboard_ref(source_id);
+    let (source, final_id, forked) =
+        load_variant_edit_source(keyboard_path, &base_id, &user_items, &mut default_rows_cache)?;
+
+    let (source_variant_id, initial_main_name) = if source.has_variants() {
+        let last_for_src = active.preferred_variant_for(&source.id);
+        let chosen = source
+            .resolve_variant(requested_variant.as_deref(), last_for_src)?
+            .ok_or_else(|| format!("未找到键盘变体：{source_id}"))?;
+        ensure_unique_variant_name(&source, &trimmed_name, None)?;
+        (chosen.id.clone(), None)
+    } else {
+        if let Some(v) = requested_variant.as_deref() {
+            if v != MAIN_VARIANT_ID {
+                return Err(format!("未找到键盘变体：{source_id}"));
+            }
+        }
+        let main_name = validate_variant_name(main_variant_name)
+            .ok_or("现有布局的名称长度须为 1–20 字符")?;
+        if main_name == trimmed_name {
+            return Err(format!("变体名称「{trimmed_name}」已存在"));
+        }
+        (MAIN_VARIANT_ID.to_string(), Some(main_name))
+    };
+
+    let mut doc = prepare_editable_variant_doc(&source, &final_id, forked)?;
+    if let Some(main_name) = initial_main_name.as_deref() {
+        set_meta_variant_name(&mut doc, Some(main_name));
+    }
+
+    let existing_count = doc
+        .get("variants")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if existing_count >= MAX_KEYBOARD_VARIANTS {
+        return Err(format!(
+            "变体数量已达上限（最多 {MAX_KEYBOARD_VARIANTS} 个）"
+        ));
+    }
+
+    let new_vid = next_free_variant_id(&doc);
+    let new_entry = if source_variant_id == MAIN_VARIANT_ID {
+        let mut map = Map::new();
+        map.insert("id".into(), Value::String(new_vid.clone()));
+        map.insert("name".into(), Value::String(trimmed_name));
+        Value::Object(map)
+    } else {
+        let mut cloned = doc
+            .get("variants")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter().find(|entry| {
+                    entry.get("id").and_then(Value::as_str) == Some(source_variant_id.as_str())
+                })
+            })
+            .and_then(Value::as_object)
+            .cloned()
+            .ok_or_else(|| format!("未找到键盘变体：{source_id}"))?;
+        cloned.insert("id".into(), Value::String(new_vid.clone()));
+        cloned.insert("name".into(), Value::String(trimmed_name));
+        Value::Object(cloned)
+    };
+
+    {
+        let obj = doc.as_object_mut().ok_or("键盘配置根节点必须是对象")?;
+        let variants_val = obj
+            .entry("variants")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if !variants_val.is_array() {
+            *variants_val = Value::Array(Vec::new());
+        }
+        variants_val.as_array_mut().unwrap().push(new_entry);
+    }
+
+    commit_variant_edit(
+        keyboard_path,
+        &source,
+        final_id,
+        forked,
+        doc,
+        active,
+        guard,
+        VariantCommitMode::Add {
+            new_vid: &new_vid,
+            apply,
+        },
+    )
+}
+
+pub fn rename_keyboard_variant(
+    keyboard_path: &Path,
+    id: &str,
+    new_name: &str,
+) -> Result<KeyboardVariantEditResult, String> {
+    let trimmed_name =
+        validate_variant_name(Some(new_name)).ok_or("变体名称长度须为 1–20 字符")?;
+
+    let guard = lock_store_write(keyboard_path)?;
+    let mut default_rows_cache = None;
+    let user_items = load_user_keyboards_with_cache(keyboard_path, &mut default_rows_cache);
+    let active = read_active_state_for_items(keyboard_path, &user_items);
+    let (base_id, requested_variant) = migrate_keyboard_ref(id);
+    let (source, final_id, forked) =
+        load_variant_edit_source(keyboard_path, &base_id, &user_items, &mut default_rows_cache)?;
+
+    if !source.has_variants() {
+        return Err("该键盘没有可重命名的变体".into());
+    }
+    let last_for_src = active.preferred_variant_for(&source.id);
+    let target_variant = source
+        .resolve_variant(requested_variant.as_deref(), last_for_src)?
+        .ok_or_else(|| format!("未找到键盘变体：{id}"))?;
+    let target_vid = target_variant.id.clone();
+    ensure_unique_variant_name(&source, &trimmed_name, Some(&target_vid))?;
+
+    let mut doc = prepare_editable_variant_doc(&source, &final_id, forked)?;
+    if target_vid == MAIN_VARIANT_ID {
+        set_meta_variant_name(&mut doc, Some(&trimmed_name));
+    } else {
+        let slot = doc
+            .get_mut("variants")
+            .and_then(Value::as_array_mut)
+            .and_then(|arr| {
+                arr.iter_mut().find(|entry| {
+                    entry.get("id").and_then(Value::as_str) == Some(target_vid.as_str())
+                })
+            })
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| format!("未找到键盘变体：{id}"))?;
+        slot.insert("name".into(), Value::String(trimmed_name));
+    }
+
+    commit_variant_edit(
+        keyboard_path,
+        &source,
+        final_id,
+        forked,
+        doc,
+        active,
+        guard,
+        VariantCommitMode::Rename {
+            target_vid: &target_vid,
+        },
+    )
+}
+
+pub fn delete_keyboard_variant(
+    keyboard_path: &Path,
+    id: &str,
+) -> Result<KeyboardVariantEditResult, String> {
+    let guard = lock_store_write(keyboard_path)?;
+    let mut default_rows_cache = None;
+    let user_items = load_user_keyboards_with_cache(keyboard_path, &mut default_rows_cache);
+    let active = read_active_state_for_items(keyboard_path, &user_items);
+    let (base_id, requested_variant) = migrate_keyboard_ref(id);
+    let (source, final_id, forked) =
+        load_variant_edit_source(keyboard_path, &base_id, &user_items, &mut default_rows_cache)?;
+
+    if !source.has_variants() {
+        return Err("该键盘没有可删除的变体".into());
+    }
+    let last_for_src = active.preferred_variant_for(&source.id);
+    let target_variant = source
+        .resolve_variant(requested_variant.as_deref(), last_for_src)?
+        .ok_or_else(|| format!("未找到键盘变体：{id}"))?;
+    let target_vid = target_variant.id.clone();
+    if target_vid == MAIN_VARIANT_ID {
+        return Err("主布局变体不可删除".into());
+    }
+
+    let mut doc = prepare_editable_variant_doc(&source, &final_id, forked)?;
+    let remaining_empty = {
+        let arr = doc
+            .get_mut("variants")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| format!("未找到键盘变体：{id}"))?;
+        let pos = arr
+            .iter()
+            .position(|entry| entry.get("id").and_then(Value::as_str) == Some(target_vid.as_str()))
+            .ok_or_else(|| format!("未找到键盘变体：{id}"))?;
+        arr.remove(pos);
+        arr.is_empty()
+    };
+    if remaining_empty {
+        if let Some(obj) = doc.as_object_mut() {
+            obj.remove("variants");
+        }
+        set_meta_variant_name(&mut doc, None);
+    }
+
+    commit_variant_edit(
+        keyboard_path,
+        &source,
+        final_id,
+        forked,
+        doc,
+        active,
+        guard,
+        VariantCommitMode::Delete {
+            target_vid: &target_vid,
+        },
+    )
 }
 
 pub fn duplicate_keyboard(
@@ -8027,6 +8616,824 @@ rows:
         let imp_doc = get_keyboard_document(&path, &imported.id).unwrap();
         let imp_json: Value = serde_json::from_str(&imp_doc.layout_json).unwrap();
         assert_eq!(imp_json["rows"][0][1]["longPress"]["value"], "clearAll");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn variant_add_copies_main_or_variant_enforces_names_ids_and_limit() {
+        let (dir, path) = temp_keyboard_path("variant-add");
+        let dir_kb = keyboards_dir(&path);
+        fs::create_dir_all(&dir_kb).unwrap();
+        let src_file = dir_kb.join("my.board.yaml");
+        fs::write(
+            &src_file,
+            r#"version: 2
+adaptiveHeight: true
+customRoot: keep-root
+meta:
+  id: my.board
+  name: 我的键盘
+  description: 保留说明
+  customMeta: keep-meta
+height: 266
+rows:
+  - - { label: q, value: q }
+    - { label: w, value: w }
+"#,
+        )
+        .unwrap();
+
+        // First variant on a keyboard without variants requires valid main_variant_name.
+        assert!(add_keyboard_variant(&path, "my.board", "单手", None, false).is_err());
+        assert!(add_keyboard_variant(&path, "my.board", "单手", Some("   "), false).is_err());
+        assert!(
+            add_keyboard_variant(&path, "my.board", "单手", Some(&"甲".repeat(21)), false).is_err()
+        );
+        assert!(add_keyboard_variant(&path, "my.board", "默认", Some(" 默认 "), false).is_err());
+        assert!(add_keyboard_variant(&path, "my.board", "   ", Some("标准"), false).is_err());
+        assert!(
+            add_keyboard_variant(&path, "my.board", &"乙".repeat(21), Some("标准"), false).is_err()
+        );
+
+        // Add first variant copying main -> stores no differences, sets meta.variantName, gets id v2.
+        let r1 = add_keyboard_variant(&path, "my.board", "  单手  ", Some("  标准  "), false)
+            .unwrap();
+        assert_eq!(r1.open_id, "my.board#v2");
+        assert!(!r1.summary.current);
+        assert_eq!(
+            r1.summary
+                .variants
+                .iter()
+                .map(|v| (v.id.as_str(), v.name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("my.board#main", "标准"), ("my.board#v2", "单手")]
+        );
+        let raw1: Value = serde_yaml::from_str(&fs::read_to_string(&src_file).unwrap()).unwrap();
+        assert_eq!(raw1["adaptiveHeight"], Value::Bool(true));
+        assert_eq!(raw1["customRoot"], serde_json::json!("keep-root"));
+        assert_eq!(raw1["meta"]["description"], serde_json::json!("保留说明"));
+        assert_eq!(raw1["meta"]["customMeta"], serde_json::json!("keep-meta"));
+        assert_eq!(raw1["meta"]["variantName"], serde_json::json!("标准"));
+        assert_eq!(
+            raw1["variants"][0],
+            serde_json::json!({ "id": "v2", "name": "单手" }),
+            "copy of main must store no differences"
+        );
+
+        // Duplicate name against main or existing variant is rejected.
+        assert!(add_keyboard_variant(&path, "my.board#main", "标准", None, false).is_err());
+        assert!(add_keyboard_variant(&path, "my.board#main", "单手", None, false).is_err());
+
+        // Inject custom diff + unknown field on v2, then copy v2 -> takes over entry with unknown fields.
+        let mut with_extra = raw1.clone();
+        with_extra["variants"][0]["height"] = serde_json::json!(290);
+        with_extra["variants"][0]["adaptiveHeight"] = serde_json::json!(false);
+        with_extra["variants"][0]["unknownVarField"] = serde_json::json!({"k": 42});
+        fs::write(&src_file, serde_yaml::to_string(&with_extra).unwrap()).unwrap();
+
+        let r2 = add_keyboard_variant(&path, "my.board#v2", "左手", None, false).unwrap();
+        assert_eq!(r2.open_id, "my.board#v3");
+        let raw2: Value = serde_yaml::from_str(&fs::read_to_string(&src_file).unwrap()).unwrap();
+        assert_eq!(raw2["variants"][1]["id"], serde_json::json!("v3"));
+        assert_eq!(raw2["variants"][1]["name"], serde_json::json!("左手"));
+        assert_eq!(raw2["variants"][1]["height"], serde_json::json!(290));
+        assert_eq!(raw2["variants"][1]["adaptiveHeight"], Value::Bool(false));
+        assert_eq!(
+            raw2["variants"][1]["unknownVarField"],
+            serde_json::json!({"k": 42})
+        );
+
+        // Delete v2, then add again -> reuses smallest free id `v2`!
+        let del = delete_keyboard_variant(&path, "my.board#v2").unwrap();
+        assert_eq!(del.open_id, "my.board#main");
+        let r3 = add_keyboard_variant(&path, "my.board#main", "紧凑", None, false).unwrap();
+        assert_eq!(r3.open_id, "my.board#v2");
+        assert_eq!(
+            r3.summary
+                .variants
+                .iter()
+                .map(|v| (v.id.as_str(), v.name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("my.board#main", "标准"),
+                ("my.board#v3", "左手"),
+                ("my.board#v2", "紧凑"),
+            ]
+        );
+
+        // Fill up to MAX_KEYBOARD_VARIANTS (8 non-main), then the 9th must fail.
+        for i in 3..=MAX_KEYBOARD_VARIANTS {
+            let res =
+                add_keyboard_variant(&path, "my.board#main", &format!("变体{i}"), None, false)
+                    .unwrap();
+            assert_eq!(res.summary.variants.len(), i + 1);
+        }
+        assert!(
+            add_keyboard_variant(&path, "my.board#main", "超限变体", None, false).is_err(),
+            "adding beyond MAX_KEYBOARD_VARIANTS must fail"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn variant_rename_main_and_non_main_preserves_order_and_fields() {
+        let (dir, path) = temp_keyboard_path("variant-rename");
+        let dir_kb = keyboards_dir(&path);
+        fs::create_dir_all(&dir_kb).unwrap();
+        let src_file = dir_kb.join("my.ren.yaml");
+        fs::write(
+            &src_file,
+            r#"version: 2
+adaptiveHeight: true
+meta:
+  id: my.ren
+  name: 重命名测试
+  variantName: 主布局
+rows:
+  - - { label: a, value: a }
+variants:
+  - id: alt1
+    name: 副一
+    unknownX: 1
+  - id: alt2
+    name: 副二
+    unknownY: 2
+"#,
+        )
+        .unwrap();
+
+        // Rename main updates meta.variantName.
+        let r_main = rename_keyboard_variant(&path, "my.ren#main", "  主方案  ").unwrap();
+        assert_eq!(r_main.open_id, "my.ren#main");
+        assert_eq!(
+            r_main
+                .summary
+                .variants
+                .iter()
+                .map(|v| (v.id.as_str(), v.name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("my.ren#main", "主方案"),
+                ("my.ren#alt1", "副一"),
+                ("my.ren#alt2", "副二"),
+            ]
+        );
+
+        // Duplicate name or invalid length fails.
+        assert!(rename_keyboard_variant(&path, "my.ren#alt1", "主方案").is_err());
+        assert!(rename_keyboard_variant(&path, "my.ren#alt1", "副二").is_err());
+        assert!(rename_keyboard_variant(&path, "my.ren#alt1", "   ").is_err());
+        assert!(rename_keyboard_variant(&path, "my.ren#alt1", &"名".repeat(21)).is_err());
+
+        // Rename non-main preserves order, unknown fields, and adaptiveHeight.
+        let r_alt = rename_keyboard_variant(&path, "my.ren#alt1", "新副一").unwrap();
+        assert_eq!(r_alt.open_id, "my.ren#alt1");
+        let raw: Value = serde_yaml::from_str(&fs::read_to_string(&src_file).unwrap()).unwrap();
+        assert_eq!(raw["adaptiveHeight"], Value::Bool(true));
+        assert_eq!(raw["meta"]["variantName"], serde_json::json!("主方案"));
+        assert_eq!(raw["variants"][0]["id"], serde_json::json!("alt1"));
+        assert_eq!(raw["variants"][0]["name"], serde_json::json!("新副一"));
+        assert_eq!(raw["variants"][0]["unknownX"], serde_json::json!(1));
+        assert_eq!(raw["variants"][1]["id"], serde_json::json!("alt2"));
+        assert_eq!(raw["variants"][1]["unknownY"], serde_json::json!(2));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn variant_delete_handles_main_rejection_active_last_used_and_last_one() {
+        let (dir, path) = temp_keyboard_path("variant-delete");
+        let dir_kb = keyboards_dir(&path);
+        fs::create_dir_all(&dir_kb).unwrap();
+        let src_file = dir_kb.join("my.del.yaml");
+        fs::write(
+            &src_file,
+            r#"version: 2
+meta:
+  id: my.del
+  name: 删除测试
+  variantName: 主
+rows:
+  - - { label: M, value: m }
+variants:
+  - id: v2
+    name: 副二
+    rows:
+      - - { label: V2, value: v2 }
+  - id: v3
+    name: 副三
+    rows:
+      - - { label: V3, value: v3 }
+"#,
+        )
+        .unwrap();
+
+        // Main cannot be deleted.
+        assert!(delete_keyboard_variant(&path, "my.del#main").is_err());
+
+        // 1. Delete active variant -> main takes its place and keyboard.yaml is rewritten.
+        apply_keyboard(&path, "my.del#v2").unwrap();
+        let ime_before =
+            crate::mobile_layout::resolve_mobile_layout_from_paths(None, Some(&path)).unwrap();
+        assert_eq!(ime_before.rows[0][0].label, "V2");
+
+        let d1 = delete_keyboard_variant(&path, "my.del#v2").unwrap();
+        assert_eq!(d1.open_id, "my.del#main");
+        assert!(d1.summary.current);
+        assert!(d1.summary.variants[0].current);
+        assert_eq!(d1.summary.variants.len(), 2);
+        let ime_after =
+            crate::mobile_layout::resolve_mobile_layout_from_paths(None, Some(&path)).unwrap();
+        assert_eq!(ime_after.rows[0][0].label, "M");
+        assert_eq!(ime_after.variant_id.as_deref(), Some("main"));
+
+        // 2. Make v3 the last-used variant on my.del, then switch active to qwerty26.
+        // Deleting v3 (last-used AND last non-main variant) updates keyboard.yaml's lastVariants
+        // while keeping qwerty26 active, and removes `variants` & `meta.variantName`.
+        apply_keyboard(&path, "my.del#v3").unwrap();
+        apply_keyboard(&path, "keytao.qwerty26").unwrap();
+        let compiled_before = fs::read_to_string(&path).unwrap();
+        assert!(compiled_before.contains("my.del: v3"));
+
+        let d2 = delete_keyboard_variant(&path, "my.del#v3").unwrap();
+        assert_eq!(d2.open_id, "my.del");
+        assert!(!d2.summary.current);
+        assert!(d2.summary.variants.is_empty());
+        let raw_after: Value =
+            serde_yaml::from_str(&fs::read_to_string(&src_file).unwrap()).unwrap();
+        assert!(raw_after.get("variants").is_none());
+        assert!(raw_after["meta"].get("variantName").is_none());
+        let compiled_after = fs::read_to_string(&path).unwrap();
+        assert!(compiled_after.contains("keyboardId: keytao.qwerty26"));
+        assert!(!compiled_after.contains("my.del: v3"));
+
+        // 3. Also verify deleting a last-used variant when OTHER variants still remain sets lastVariants[id] = main.
+        add_keyboard_variant(&path, "my.del", "甲", Some("主"), false).unwrap();
+        add_keyboard_variant(&path, "my.del#main", "乙", None, false).unwrap();
+        apply_keyboard(&path, "my.del#v2").unwrap();
+        apply_keyboard(&path, "keytao.qwerty26").unwrap();
+        let d3 = delete_keyboard_variant(&path, "my.del#v2").unwrap();
+        assert_eq!(d3.open_id, "my.del#main");
+        assert!(!d3.summary.current);
+        let compiled_d3 = fs::read_to_string(&path).unwrap();
+        assert!(compiled_d3.contains("keyboardId: keytao.qwerty26"));
+        assert!(compiled_d3.contains("my.del: main"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn variant_ops_on_builtin_fork_active_and_inactive_and_rollback_on_write_failure() {
+        let (dir, path) = temp_keyboard_path("variant-builtin");
+
+        // 1. Built-in NOT active: add/rename/delete fork without activating copy.
+        apply_keyboard(&path, "keytao.qwerty26").unwrap();
+        let add_inactive =
+            add_keyboard_variant(&path, "keytao.keytao26#semicolon", "单手", None, false).unwrap();
+        assert_eq!(add_inactive.summary.name, "键道6（自定义）");
+        assert!(!add_inactive.summary.built_in);
+        assert!(!add_inactive.summary.current);
+        assert!(add_inactive.open_id.ends_with("#v2"));
+        assert_eq!(
+            list_keyboards(&path)
+                .unwrap()
+                .iter()
+                .find(|k| k.current)
+                .unwrap()
+                .id,
+            "keytao.qwerty26"
+        );
+
+        let ren_inactive =
+            rename_keyboard_variant(&path, "keytao.lssp_3x5#main", "三乘五").unwrap();
+        assert_eq!(ren_inactive.summary.name, "李氏三拼（自定义）");
+        assert!(!ren_inactive.summary.current);
+        assert_eq!(ren_inactive.summary.variants[0].name, "三乘五");
+
+        let del_inactive = delete_keyboard_variant(&path, "keytao.japanese#romaji").unwrap();
+        assert_eq!(del_inactive.summary.name, "日语（自定义）");
+        assert!(!del_inactive.summary.current);
+        assert!(del_inactive.summary.variants.is_empty());
+        assert_eq!(del_inactive.open_id, del_inactive.summary.id);
+
+        // 2. Built-in ACTIVE:
+        //    - add with apply=false: copy becomes active with the SAME active variant (semicolon), open_id is new v2.
+        apply_keyboard(&path, "keytao.keytao26#semicolon").unwrap();
+        let add_active_no_apply =
+            add_keyboard_variant(&path, "keytao.keytao26#main", "右手", None, false).unwrap();
+        assert!(add_active_no_apply.summary.current);
+        assert!(add_active_no_apply.open_id.ends_with("#v2"));
+        let active_var = add_active_no_apply
+            .summary
+            .variants
+            .iter()
+            .find(|v| v.current)
+            .unwrap();
+        assert!(
+            active_var.id.ends_with("#semicolon"),
+            "copy must stay on previously active semicolon variant when apply=false"
+        );
+
+        //    - add with apply=true: copy becomes active with the NEW variant.
+        apply_keyboard(&path, "keytao.keytao26#semicolon").unwrap();
+        let add_active_apply =
+            add_keyboard_variant(&path, "keytao.keytao26#main", "左手", None, true).unwrap();
+        assert!(add_active_apply.summary.current);
+        let active_var2 = add_active_apply
+            .summary
+            .variants
+            .iter()
+            .find(|v| v.current)
+            .unwrap();
+        assert_eq!(active_var2.id, add_active_apply.open_id);
+
+        //    - rename on active built-in: copy becomes active with the same variant.
+        apply_keyboard(&path, "keytao.lssp_3x5#4x4").unwrap();
+        let ren_active = rename_keyboard_variant(&path, "keytao.lssp_3x5#main", "标准3x5").unwrap();
+        assert!(ren_active.summary.current);
+        assert!(ren_active.open_id.ends_with("#main"));
+        assert!(ren_active
+            .summary
+            .variants
+            .iter()
+            .find(|v| v.current)
+            .unwrap()
+            .id
+            .ends_with("#4x4"));
+
+        //    - delete active variant on active built-in: copy becomes active on main (no variants left).
+        apply_keyboard(&path, "keytao.japanese#romaji").unwrap();
+        let del_active = delete_keyboard_variant(&path, "keytao.japanese#romaji").unwrap();
+        assert!(del_active.summary.current);
+        assert!(del_active.summary.variants.is_empty());
+        assert_eq!(del_active.open_id, del_active.summary.id);
+
+        // 3. Failure while writing keyboard.yaml leaves neither a half copy nor another active keyboard.
+        let (fail_dir, fail_path) = temp_keyboard_path("variant-fail");
+        // Make keyboard.yaml a directory so write_atomic(keyboard_path) fails (while read returns IsADirectory -> default active = keytao.qwerty26).
+        fs::create_dir_all(&fail_path).unwrap();
+        let kb_dir = keyboards_dir(&fail_path);
+        let err = add_keyboard_variant(&fail_path, "keytao.qwerty26", "单手", Some("标准"), true);
+        assert!(err.is_err(), "writing to directory keyboard.yaml must fail");
+        let files_left: Vec<_> = fs::read_dir(&kb_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(
+            files_left.is_empty(),
+            "failed built-in fork must roll back its newly created copy, found: {files_left:?}"
+        );
+
+        // Also verify rollback when modifying an existing active user keyboard fails to write keyboard.yaml.
+        let (fail_user_dir, fail_user_path) = temp_keyboard_path("variant-fail-user");
+        let fail_user_kb_dir = keyboards_dir(&fail_user_path);
+        fs::create_dir_all(&fail_user_kb_dir).unwrap();
+        let user_file = fail_user_kb_dir.join("my.failkb.yaml");
+        let original_user_yaml = r#"version: 2
+meta:
+  id: my.failkb
+  name: 回滚测试
+  variantName: 主
+rows:
+  - - { label: a, value: a }
+variants:
+  - id: v2
+    name: 副二
+"#;
+        fs::write(&user_file, original_user_yaml).unwrap();
+        apply_keyboard(&fail_user_path, "my.failkb#v2").unwrap();
+        // Replace keyboard.yaml with a read-only parent? Easier: make keyboard.yaml a directory after copying active state?
+        // Actually if keyboard.yaml is a directory, active falls back to qwerty26, so pass apply=true to force writing keyboard.yaml!
+        fs::remove_file(&fail_user_path).unwrap();
+        fs::create_dir_all(&fail_user_path).unwrap();
+        let err_user =
+            add_keyboard_variant(&fail_user_path, "my.failkb#main", "副三", None, true);
+        assert!(err_user.is_err());
+        assert_eq!(
+            fs::read_to_string(&user_file).unwrap(),
+            original_user_yaml,
+            "failed write to keyboard.yaml must restore original user keyboard file"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(fail_dir);
+        let _ = fs::remove_dir_all(fail_user_dir);
+    }
+
+    #[test]
+    fn variant_round_trip_add_edit_save_main_keeps_inheritance() {
+        let (dir, path) = temp_keyboard_path("variant-roundtrip");
+        let dir_kb = keyboards_dir(&path);
+        fs::create_dir_all(&dir_kb).unwrap();
+        let src_file = dir_kb.join("my.inherit.yaml");
+        fs::write(
+            &src_file,
+            r##"version: 2
+meta:
+  id: my.inherit
+  name: 继承测试
+height: 260
+keyGroups:
+  g1:
+    light: { background: "#111111", foreground: "#EEEEEE" }
+rows:
+  - - { label: q, value: q, group: g1 }
+    - { label: w, value: w }
+symbolRows:
+  - - { label: "，", value: "，" }
+"##,
+        )
+        .unwrap();
+
+        // 1. Add v2 as copy of main.
+        let added =
+            add_keyboard_variant(&path, "my.inherit", "变体二", Some("主"), false).unwrap();
+        assert_eq!(added.open_id, "my.inherit#v2");
+
+        // 2. Edit ONLY `rows` on v2 and save.
+        let v2_doc = get_keyboard_document(&path, "my.inherit#v2").unwrap();
+        let mut v2_val: Value = serde_json::from_str(&v2_doc.layout_json).unwrap();
+        v2_val["rows"][0][0]["label"] = serde_json::json!("Q2");
+        save_keyboard_document(&path, "my.inherit#v2", &v2_val.to_string(), false).unwrap();
+
+        // 3. Edit `height`, `symbolRows`, and `keyGroups.g1` on main and save.
+        let main_doc = get_keyboard_document(&path, "my.inherit#main").unwrap();
+        let mut main_val: Value = serde_json::from_str(&main_doc.layout_json).unwrap();
+        main_val["height"] = serde_json::json!(296);
+        main_val["symbolRows"][0][0]["label"] = serde_json::json!("！");
+        main_val["keyGroups"]["g1"]["light"]["background"] = serde_json::json!("#222222");
+        save_keyboard_document(&path, "my.inherit#main", &main_val.to_string(), false).unwrap();
+
+        // 4. Reload v2: its edited rows remain, while height, symbolRows, and keyGroups inherit main!
+        let v2_after = get_keyboard_document(&path, "my.inherit#v2").unwrap();
+        let v2_after_val: Value = serde_json::from_str(&v2_after.layout_json).unwrap();
+        assert_eq!(v2_after_val["rows"][0][0]["label"], serde_json::json!("Q2"));
+        assert_eq!(v2_after_val["height"].as_f64(), Some(296.0));
+        assert_eq!(
+            v2_after_val["symbolRows"][0][0]["label"],
+            serde_json::json!("！")
+        );
+        assert_eq!(
+            v2_after_val["keyGroups"]["g1"]["light"]["background"],
+            serde_json::json!("#222222")
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn m2_two_file_atomic_write_handles_disk_full_rename_order_and_zero_space_rollback() {
+        use crate::atomic_write_faults::{with_hook, HookState};
+
+        let has_tmp_files = |dir: &Path| {
+            fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        };
+
+        let (dir, path) = temp_keyboard_path("m2-disk-full");
+        let dir_kb = keyboards_dir(&path);
+        fs::create_dir_all(&dir_kb).unwrap();
+        let src_file = dir_kb.join("my.del.yaml");
+        let original_src = r#"version: 2
+meta:
+  id: my.del
+  name: 空间不足测试
+  variantName: 主
+rows:
+  - - { label: M, value: m }
+variants:
+  - id: v2
+    name: 副二
+    rows:
+      - - { label: V2, value: v2 }
+"#;
+        fs::write(&src_file, original_src).unwrap();
+        apply_keyboard(&path, "my.del#v2").unwrap();
+        let original_compiled = fs::read_to_string(&path).unwrap();
+
+        // 1a. Disk runs out of space on the first temp file (ENOSPC): neither file changes, no .tmp left.
+        let (res, _) = with_hook(
+            HookState {
+                write_budget: Some(original_src.len() + 32),
+                ..Default::default()
+            },
+            || delete_keyboard_variant(&path, "my.del#v2"),
+        );
+        assert!(res.is_err(), "delete must fail when disk lacks space");
+        assert_eq!(
+            fs::read_to_string(&src_file).unwrap(),
+            original_src,
+            "ENOSPC must not leave source file mutated without keyboard.yaml"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            original_compiled,
+            "ENOSPC must leave keyboard.yaml unchanged"
+        );
+        assert!(!has_tmp_files(&dir), "no .tmp left in root dir");
+        assert!(!has_tmp_files(&dir_kb), "no .tmp left in keyboards dir");
+
+        // 1b. Disk has space for backup + first temp file, then hits ENOSPC on the second temp file:
+        //     zero renames happen, both target files stay untouched, and all temp files are removed.
+        let (res_second_tmp, hook_second_tmp) = with_hook(
+            HookState {
+                write_budget: Some(original_compiled.len() * 2 + 16),
+                ..Default::default()
+            },
+            || delete_keyboard_variant(&path, "my.del#v2"),
+        );
+        assert!(
+            res_second_tmp.is_err(),
+            "delete must fail when second temp file hits ENOSPC"
+        );
+        assert!(
+            hook_second_tmp.writes.len() >= 3,
+            "backup + first temp + failing second temp must be attempted before any rename: {:?}",
+            hook_second_tmp.writes
+        );
+        assert!(
+            hook_second_tmp.renames.is_empty(),
+            "no rename may occur if staging the second temp file failed: {:?}",
+            hook_second_tmp.renames
+        );
+        assert_eq!(fs::read_to_string(&src_file).unwrap(), original_src);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original_compiled);
+        assert!(!has_tmp_files(&dir), "no .tmp left in root dir");
+        assert!(!has_tmp_files(&dir_kb), "no .tmp left in keyboards dir");
+
+        // 2. Delete on existing user keyboard renames keyboard.yaml FIRST, then source file.
+        //    When the 2nd rename fails with 0 bytes left on disk (no writes allowed after 1st rename),
+        //    keyboard.yaml rolls back via rename from its pre-written backup copy.
+        let (res2, hook2) = with_hook(
+            HookState {
+                fail_rename_at: Some(2),
+                fail_writes_after_first_rename: true,
+                ..Default::default()
+            },
+            || delete_keyboard_variant(&path, "my.del#v2"),
+        );
+        assert!(res2.is_err(), "2nd rename failure must return Err");
+        assert_eq!(
+            hook2.renames.first().map(PathBuf::as_path),
+            Some(path.as_path()),
+            "deleting an existing keyboard variant must rename keyboard.yaml first"
+        );
+        assert_eq!(
+            hook2.renames.get(1).map(PathBuf::as_path),
+            Some(src_file.as_path()),
+            "source file must be renamed second when deleting"
+        );
+        assert_eq!(
+            hook2.renames.get(2).map(PathBuf::as_path),
+            Some(path.as_path()),
+            "rollback must rename pre-written backup back over keyboard.yaml"
+        );
+        assert_eq!(fs::read_to_string(&src_file).unwrap(), original_src);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original_compiled);
+        assert!(!has_tmp_files(&dir));
+        assert!(!has_tmp_files(&dir_kb));
+
+        // 3. Adding (with apply=true) renames source file FIRST, then keyboard.yaml;
+        //    when 2nd rename fails with 0 space left, source rolls back via rename.
+        let (res3, hook3) = with_hook(
+            HookState {
+                fail_rename_at: Some(2),
+                fail_writes_after_first_rename: true,
+                ..Default::default()
+            },
+            || add_keyboard_variant(&path, "my.del#main", "副三", None, true),
+        );
+        assert!(res3.is_err());
+        assert_eq!(
+            hook3.renames.first().map(PathBuf::as_path),
+            Some(src_file.as_path()),
+            "adding a variant must rename source file first"
+        );
+        assert_eq!(
+            hook3.renames.get(1).map(PathBuf::as_path),
+            Some(path.as_path()),
+            "keyboard.yaml must be renamed second when adding"
+        );
+        assert_eq!(
+            hook3.renames.get(2).map(PathBuf::as_path),
+            Some(src_file.as_path()),
+            "rollback must rename pre-written backup back over source file"
+        );
+        assert_eq!(fs::read_to_string(&src_file).unwrap(), original_src);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original_compiled);
+        assert!(!has_tmp_files(&dir));
+        assert!(!has_tmp_files(&dir_kb));
+
+        // 4. Making an own copy (forking active built-in, even on delete) renames source file FIRST,
+        //    and removes the new copy if the 2nd rename fails.
+        apply_keyboard(&path, "keytao.japanese#romaji").unwrap();
+        let compiled_jp = fs::read_to_string(&path).unwrap();
+        let (res4, hook4) = with_hook(
+            HookState {
+                fail_rename_at: Some(2),
+                fail_writes_after_first_rename: true,
+                ..Default::default()
+            },
+            || delete_keyboard_variant(&path, "keytao.japanese#romaji"),
+        );
+        assert!(res4.is_err());
+        let expected_fork = dir_kb.join("my.japanese.yaml");
+        assert_eq!(
+            hook4.renames.first().map(PathBuf::as_path),
+            Some(expected_fork.as_path()),
+            "making an own copy must rename the new source file first"
+        );
+        assert_eq!(
+            hook4.renames.get(1).map(PathBuf::as_path),
+            Some(path.as_path()),
+        );
+        assert!(
+            !expected_fork.exists(),
+            "failed fork must remove the newly created copy"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), compiled_jp);
+        assert!(!has_tmp_files(&dir));
+        assert!(!has_tmp_files(&dir_kb));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn m3_variant_ops_preserve_unknown_and_excess_entries_and_limit_counts_all_entries() {
+        let (dir, path) = temp_keyboard_path("m3-unknown-variants");
+        let dir_kb = keyboards_dir(&path);
+        fs::create_dir_all(&dir_kb).unwrap();
+
+        // 1. Add, rename, and delete next to unknown/skipped variants keep them verbatim.
+        let src_file = dir_kb.join("my.unk.yaml");
+        fs::write(
+            &src_file,
+            r#"version: 2
+meta:
+  id: my.unk
+  name: 未知变体保留
+  variantName: 主布局
+rows:
+  - - { label: a, value: a }
+variants:
+  - id: v2
+    name: 已知变体
+  - id: future_v3
+    name: 未来变体
+    rows: []
+    futureMode: quantum
+  - id: future_v4
+    futureOnly: true
+"#,
+        )
+        .unwrap();
+
+        let added = add_keyboard_variant(&path, "my.unk#main", "新增", None, false).unwrap();
+        assert_eq!(added.open_id, "my.unk#v3");
+        let raw_after_add: Value =
+            serde_yaml::from_str(&fs::read_to_string(&src_file).unwrap()).unwrap();
+        let vars_add = raw_after_add["variants"].as_array().unwrap();
+        assert_eq!(vars_add.len(), 4);
+        assert_eq!(vars_add[1]["id"], serde_json::json!("future_v3"));
+        assert_eq!(vars_add[1]["futureMode"], serde_json::json!("quantum"));
+        assert_eq!(vars_add[2]["id"], serde_json::json!("future_v4"));
+        assert_eq!(vars_add[2]["futureOnly"], Value::Bool(true));
+
+        rename_keyboard_variant(&path, "my.unk#v2", "已知改名").unwrap();
+        let raw_after_ren: Value =
+            serde_yaml::from_str(&fs::read_to_string(&src_file).unwrap()).unwrap();
+        let vars_ren = raw_after_ren["variants"].as_array().unwrap();
+        assert_eq!(vars_ren.len(), 4);
+        assert_eq!(vars_ren[0]["name"], serde_json::json!("已知改名"));
+        assert_eq!(vars_ren[1]["futureMode"], serde_json::json!("quantum"));
+        assert_eq!(vars_ren[2]["futureOnly"], Value::Bool(true));
+
+        delete_keyboard_variant(&path, "my.unk#v3").unwrap();
+        let del_last_known = delete_keyboard_variant(&path, "my.unk#v2").unwrap();
+        assert_eq!(del_last_known.open_id, "my.unk");
+        assert!(del_last_known.summary.variants.is_empty());
+        let raw_after_del: Value =
+            serde_yaml::from_str(&fs::read_to_string(&src_file).unwrap()).unwrap();
+        let vars_del = raw_after_del["variants"].as_array().unwrap();
+        assert_eq!(vars_del.len(), 2);
+        assert_eq!(vars_del[0]["id"], serde_json::json!("future_v3"));
+        assert_eq!(vars_del[0]["futureMode"], serde_json::json!("quantum"));
+        assert_eq!(vars_del[1]["id"], serde_json::json!("future_v4"));
+        assert_eq!(vars_del[1]["futureOnly"], Value::Bool(true));
+
+        // 2. File with ONLY an unknown entry `v2` keeps it and allocates `v3` when adding.
+        let only_unk_file = dir_kb.join("my.onlyunk.yaml");
+        fs::write(
+            &only_unk_file,
+            r#"version: 2
+meta:
+  id: my.onlyunk
+  name: 仅未知变体
+rows:
+  - - { label: a, value: a }
+variants:
+  - id: v2
+    futureOnly: true
+"#,
+        )
+        .unwrap();
+        let add_only =
+            add_keyboard_variant(&path, "my.onlyunk", "新变体", Some("主"), false).unwrap();
+        assert_eq!(add_only.open_id, "my.onlyunk#v3");
+        let raw_only: Value =
+            serde_yaml::from_str(&fs::read_to_string(&only_unk_file).unwrap()).unwrap();
+        let vars_only = raw_only["variants"].as_array().unwrap();
+        assert_eq!(vars_only.len(), 2);
+        assert_eq!(vars_only[0]["id"], serde_json::json!("v2"));
+        assert_eq!(vars_only[0]["futureOnly"], Value::Bool(true));
+        assert_eq!(vars_only[1]["id"], serde_json::json!("v3"));
+
+        // 3. The limit of 8 counts ALL entries in the file (7 valid + 1 unknown = 8 -> cannot add 9th).
+        let cap_file = dir_kb.join("my.cap.yaml");
+        let mut cap_yaml = String::from(
+            "version: 2\nmeta:\n  id: my.cap\n  name: 上限测试\n  variantName: 主\nrows:\n  - - { label: a, value: a }\nvariants:\n",
+        );
+        for i in 2..=8 {
+            cap_yaml.push_str(&format!("  - id: v{i}\n    name: 变体{i}\n"));
+        }
+        cap_yaml.push_str("  - id: future_v9\n    futureOnly: true\n");
+        fs::write(&cap_file, &cap_yaml).unwrap();
+        assert!(
+            add_keyboard_variant(&path, "my.cap#main", "第九个", None, false).is_err(),
+            "limit of 8 must count unknown/skipped entries too"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn s4_add_and_rename_on_active_custom_keyboard_skip_keyboard_yaml_rewrite() {
+        use crate::atomic_write_faults::{with_hook, HookState};
+
+        let (dir, path) = temp_keyboard_path("s4-no-rewrite");
+        let dir_kb = keyboards_dir(&path);
+        fs::create_dir_all(&dir_kb).unwrap();
+        let src_file = dir_kb.join("my.s4.yaml");
+        fs::write(
+            &src_file,
+            r#"version: 2
+meta:
+  id: my.s4
+  name: 不重写测试
+  variantName: 主
+rows:
+  - - { label: a, value: a }
+variants:
+  - id: v2
+    name: 副二
+"#,
+        )
+        .unwrap();
+        apply_keyboard(&path, "my.s4#v2").unwrap();
+
+        // Add (apply=false) on already-custom active keyboard must NOT write keyboard.yaml.
+        let (add_res, add_hook) = with_hook(HookState::default(), || {
+            add_keyboard_variant(&path, "my.s4#main", "副三", None, false)
+        });
+        assert!(!add_res.unwrap().compiled_changed);
+        assert!(
+            add_hook.writes.iter().all(|(p, _)| p != &path),
+            "add(apply=false) on active custom keyboard must not write keyboard.yaml: {:?}",
+            add_hook.writes
+        );
+        assert!(
+            add_hook.renames.iter().all(|p| p != &path),
+            "add(apply=false) on active custom keyboard must not rename keyboard.yaml"
+        );
+
+        // Rename on already-custom active keyboard must NOT write keyboard.yaml.
+        let (ren_res, ren_hook) = with_hook(HookState::default(), || {
+            rename_keyboard_variant(&path, "my.s4#v2", "新副二")
+        });
+        assert!(!ren_res.unwrap().compiled_changed);
+        assert!(
+            ren_hook.writes.iter().all(|(p, _)| p != &path),
+            "rename on active custom keyboard must not write keyboard.yaml: {:?}",
+            ren_hook.writes
+        );
+
+        // Deleting a non-active variant while another variant remains active must NOT write keyboard.yaml.
+        let (del_res, del_hook) = with_hook(HookState::default(), || {
+            delete_keyboard_variant(&path, "my.s4#v3")
+        });
+        assert!(!del_res.unwrap().compiled_changed);
+        assert!(
+            del_hook.writes.iter().all(|(p, _)| p != &path),
+            "deleting non-active variant while others remain must not write keyboard.yaml: {:?}",
+            del_hook.writes
+        );
 
         let _ = fs::remove_dir_all(dir);
     }

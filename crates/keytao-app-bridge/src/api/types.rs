@@ -736,6 +736,14 @@ pub struct KeyboardSummaryDto {
     pub variants: Vec<KeyboardVariantSummaryDto>,
 }
 
+#[flutter_rust_bridge::frb]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyboardVariantEditResultDto {
+    pub summary: KeyboardSummaryDto,
+    pub open_id: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyboardDocumentDto {

@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -20,7 +19,6 @@ import 'package:keytao/src/ui/features/market/market_state.dart';
 import 'package:keytao/src/ui/features/search/search_index.dart';
 import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart'
     show CandidatePanelPreview;
-import 'package:keytao/src/ui/features/skin/skin_page.dart';
 import 'package:keytao/src/ui/shell.dart';
 import 'package:keytao/src/ui/shell_frame.dart';
 import 'package:keytao/src/ui/theme.dart';
@@ -56,7 +54,7 @@ Future<({MarketController app, MarketCore core})> _pumpMarketApp(
   addTearDown(RustLib.dispose);
 
   final app = MarketController(platform, marketCore);
-  app.selectPage(AppPage.skin);
+  app.selectPage(openMarketDirectly ? AppPage.market : AppPage.skin);
   addTearDown(app.dispose);
 
   await tester.pumpWidget(
@@ -68,96 +66,13 @@ Future<({MarketController app, MarketCore core})> _pumpMarketApp(
     ),
   );
   await tester.pump();
-  await tester.pump(const Duration(milliseconds: 50));
-
-  if (openMarketDirectly) {
-    unawaited(openMarket(tester.element(find.byType(SkinPage)), app));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 100));
-  }
+  await tester.pump(const Duration(milliseconds: 100));
   return (app: app, core: marketCore);
 }
 
 void main() {
   group('Market entry & search index', () {
-    testWidgets('desktop shows header entry and opens market page', (
-      tester,
-    ) async {
-      await _pumpMarketApp(tester, size: const Size(1200, 840));
-
-      final entry = find.byKey(const ValueKey('market-entry-top'));
-      expect(entry, findsOneWidget);
-      expect(find.byKey(const ValueKey('market-entry-row')), findsNothing);
-      expect(find.text('在线市场'), findsOneWidget);
-
-      await tester.tap(entry);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
-      expect(find.byType(MarketPage), findsOneWidget);
-    });
-
-    testWidgets('narrow window shows full-width entry row below title bar', (
-      tester,
-    ) async {
-      await _pumpMarketApp(
-        tester,
-        platform: BridgePlatform.ios,
-        size: const Size(390, 844),
-      );
-
-      final row = find.byKey(const ValueKey('market-entry-row'));
-      expect(row, findsOneWidget);
-      expect(find.byKey(const ValueKey('market-entry-top')), findsNothing);
-
-      final rect = tester.getRect(row);
-      expect(rect.width, greaterThan(340));
-      final stage = find.byType(PreviewStage).first;
-      expect(rect.bottom, lessThanOrEqualTo(tester.getRect(stage).top));
-    });
-
-    testWidgets('entry awning lifts 1 px on hover and stays still under reduced motion', (
-      tester,
-    ) async {
-      // Normal motion
-      await _pumpMarketApp(tester, size: const Size(1200, 840));
-      final entry = find.byKey(const ValueKey('market-entry-top'));
-      expect(entry, findsOneWidget);
-
-      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
-      await mouse.addPointer(location: Offset.zero);
-      await tester.pump();
-      await mouse.moveTo(tester.getCenter(entry));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 250));
-
-      expect(
-        find.byKey(const ValueKey('market-store-awning-lifted')),
-        findsOneWidget,
-      );
-      await mouse.removePointer();
-      await tester.pump();
-
-      // Reduced motion
-      await _pumpMarketApp(
-        tester,
-        size: const Size(1200, 840),
-        disableAnimations: true,
-      );
-      final entryReduced = find.byKey(const ValueKey('market-entry-top'));
-      final mouse2 = await tester.createGesture(kind: PointerDeviceKind.mouse);
-      addTearDown(mouse2.removePointer);
-      await mouse2.addPointer(location: Offset.zero);
-      await tester.pump();
-      await mouse2.moveTo(tester.getCenter(entryReduced));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 250));
-      expect(
-        find.byKey(const ValueKey('market-store-awning-lifted')),
-        findsNothing,
-      );
-    });
-
-    testWidgets('search index contains 在线市场 entry under 皮肤与键盘', (
+    testWidgets('search index contains 在线市场 as a top-level page', (
       tester,
     ) async {
       final (:app, :core) = await _pumpMarketApp(tester);
@@ -165,7 +80,7 @@ void main() {
       final marketEntry = entries.where((e) => e.id == 'page:market').firstOrNull;
       expect(marketEntry, isNotNull);
       expect(marketEntry!.name, '在线市场');
-      expect(marketEntry.path, '皮肤与键盘');
+      expect(marketEntry.path, isNull);
     });
   });
 
@@ -511,6 +426,7 @@ void main() {
       await tester.tap(find.descendant(of: card4, matching: find.text('重试')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 50));
       expect(find.descendant(of: card4, matching: find.text('使用')), findsOneWidget);
     });
 
@@ -872,7 +788,7 @@ void main() {
         );
         await tester.pump(const Duration(milliseconds: 100));
 
-        expect(find.bySemanticsLabel('返回'), findsOneWidget);
+        expect(find.bySemanticsLabel('返回'), findsNothing);
         expect(find.bySemanticsLabel('我的分享'), findsOneWidget);
         expect(find.bySemanticsLabel('分享'), findsOneWidget);
         expect(find.bySemanticsLabel('浏览类型'), findsOneWidget);
@@ -1308,6 +1224,7 @@ void main() {
         expect(state.isInstalled(k2), isTrue);
         expect(app.keyboards.any((k) => k.id == 'custom.mkt.${k1.id}'), isTrue);
         expect(app.keyboards.any((k) => k.id == 'custom.mkt.${k2.id}'), isTrue);
+        await tester.pump(const Duration(milliseconds: 50));
         await tester.pump(const Duration(milliseconds: 50));
       },
     );

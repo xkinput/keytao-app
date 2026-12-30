@@ -18,6 +18,7 @@ import 'features/about/about_page.dart';
 import 'features/input/input_page.dart';
 import 'features/keyboard/recommended_keyboard_dialog.dart';
 import 'features/library/library_page.dart';
+import 'features/market/market_page.dart';
 import 'features/search/search_reveal.dart' show SearchReveal;
 import 'features/settings/settings_page.dart';
 import 'features/settings/tools_page.dart';
@@ -322,6 +323,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       AppPage.input: InputPage(controller: c),
       if (c.bridgeReady) ...{
         AppPage.skin: SkinPage(controller: c),
+        AppPage.market: MarketPage(controller: c),
         AppPage.library: LibraryPage(controller: c),
         AppPage.ai: AiPage(controller: c),
         AppPage.settings: InputSettingsPage(controller: c),

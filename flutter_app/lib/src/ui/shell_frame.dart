@@ -31,6 +31,7 @@ extension PageIcon on AppPage {
 
   /// Below an icon there is room for two characters.
   String get short => switch (this) {
+    AppPage.market => '市场',
     AppPage.library => '词库',
     AppPage.ai => 'AI',
     AppPage.settings => '设置',
@@ -42,6 +43,7 @@ extension PageIcon on AppPage {
     AppPage.scheme => AppIcons.download,
     AppPage.settings => AppIcons.settings,
     AppPage.skin => AppIcons.palette,
+    AppPage.market => AppIcons.buildingStore,
     AppPage.library => AppIcons.books,
     AppPage.ai => AppIcons.sparkles,
     AppPage.about => AppIcons.infoCircle,
@@ -991,6 +993,7 @@ class _NavigationItems extends StatelessWidget {
   Widget _mark(BuildContext context) {
     final palette = AppPalette.of(context);
     return DecoratedBox(
+      key: const ValueKey('nav-active-mark'),
       decoration: AppDecoration(
         gradient: palette.softFill,
         highlight: palette.highlight,

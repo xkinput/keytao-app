@@ -351,7 +351,7 @@ void main() {
         if (i == 0 || seen[i - 1] != place) place,
     ];
 
-    expect(places(await tab(10)), ['sidebar', 'page']);
+    expect(places(await tab(11)), ['sidebar', 'page']);
     await _open(
       tester,
       controller,

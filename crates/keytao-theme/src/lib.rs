@@ -227,13 +227,12 @@ fn retry_windows_replace<T>(action: impl FnMut() -> std::io::Result<T>) -> std::
     retry_replace_with(action, std::thread::sleep, cfg!(windows))
 }
 
-fn write_file_atomic_with(
+fn stage_temp_file_with(
     path: &Path,
     content: &[u8],
     on_open: impl FnOnce(&fs::File),
-    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
     remove_temp: impl FnOnce(&Path) -> std::io::Result<()>,
-) -> std::io::Result<()> {
+) -> std::io::Result<PathBuf> {
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = path
         .parent()
@@ -259,26 +258,200 @@ fn write_file_atomic_with(
         file.sync_all()
         // `file` drops (closes) here before rename or temporary-file removal.
     };
-    let outcome = write_outcome.and_then(|()| rename(&temporary, path));
+    if let Err(err) = write_outcome {
+        let _ = remove_temp(&temporary);
+        return Err(err);
+    }
+    Ok(temporary)
+}
+
+fn remove_temp_file(tmp: &Path) -> std::io::Result<()> {
+    retry_windows_replace(|| match fs::remove_file(tmp) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    })
+}
+
+fn rename_temp_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    atomic_write_faults::before_rename(dst)?;
+    retry_windows_replace(|| fs::rename(tmp, dst))
+}
+
+fn stage_temp_file(path: &Path, content: &[u8]) -> std::io::Result<PathBuf> {
+    #[cfg(test)]
+    atomic_write_faults::before_write(path, content.len())?;
+    stage_temp_file_with(path, content, |_| {}, remove_temp_file)
+}
+
+fn write_file_atomic_with(
+    path: &Path,
+    content: &[u8],
+    on_open: impl FnOnce(&fs::File),
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    mut remove_temp: impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let temporary = stage_temp_file_with(path, content, on_open, &mut remove_temp)?;
+    let outcome = rename(&temporary, path);
     if outcome.is_err() {
         let _ = remove_temp(&temporary);
     }
     outcome
 }
 
+#[cfg(test)]
+pub(crate) mod atomic_write_faults {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    #[derive(Default)]
+    pub(crate) struct HookState {
+        /// Remaining bytes allowed to be written across temp files; `None` = unlimited.
+        pub(crate) write_budget: Option<usize>,
+        /// Optional 1-based rename call index that fails with an I/O error.
+        pub(crate) fail_rename_at: Option<usize>,
+        /// When true, once the first rename runs, any further temp-file write fails with StorageFull.
+        pub(crate) fail_writes_after_first_rename: bool,
+        pub(crate) rename_count: usize,
+        pub(crate) renames: Vec<PathBuf>,
+        pub(crate) writes: Vec<(PathBuf, usize)>,
+    }
+
+    thread_local! {
+        static STATE: RefCell<Option<HookState>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn with_hook<R>(state: HookState, f: impl FnOnce() -> R) -> (R, HookState) {
+        STATE.with(|slot| *slot.borrow_mut() = Some(state));
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                STATE.with(|slot| {
+                    let _ = slot.borrow_mut().take();
+                });
+            }
+        }
+        let reset = Reset;
+        let out = f();
+        std::mem::forget(reset);
+        let final_state = STATE.with(|slot| slot.borrow_mut().take().unwrap_or_default());
+        (out, final_state)
+    }
+
+    pub(crate) fn before_write(target: &Path, len: usize) -> std::io::Result<()> {
+        STATE.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            let Some(state) = borrow.as_mut() else {
+                return Ok(());
+            };
+            state.writes.push((target.to_path_buf(), len));
+            if state.fail_writes_after_first_rename && state.rename_count > 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "simulated disk full after rename",
+                ));
+            }
+            if let Some(budget) = state.write_budget.as_mut() {
+                if len > *budget {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::StorageFull,
+                        "simulated disk full (ENOSPC)",
+                    ));
+                }
+                *budget -= len;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn before_rename(dst: &Path) -> std::io::Result<()> {
+        STATE.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            let Some(state) = borrow.as_mut() else {
+                return Ok(());
+            };
+            state.rename_count += 1;
+            state.renames.push(dst.to_path_buf());
+            if state.fail_rename_at == Some(state.rename_count) {
+                return Err(std::io::Error::other("simulated rename failure"));
+            }
+            Ok(())
+        })
+    }
+}
+
 pub(crate) fn write_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    write_file_atomic_with(
-        path,
-        content,
-        |_| {},
-        |tmp, dst| retry_windows_replace(|| fs::rename(tmp, dst)),
-        |tmp| {
-            retry_windows_replace(|| match fs::remove_file(tmp) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                other => other,
-            })
-        },
-    )
+    #[cfg(test)]
+    atomic_write_faults::before_write(path, content.len())?;
+    write_file_atomic_with(path, content, |_| {}, rename_temp_file, remove_temp_file)
+}
+
+/// Write and sync two files' temporary copies (plus a pre-written rollback copy
+/// of `first` when it already exists) before performing any rename.
+///
+/// Renames `first` then `second`. If the second rename fails, `first` is
+/// restored via rename from its pre-written backup (needing no extra disk
+/// space), or removed if it did not exist before.
+pub(crate) fn write_two_files_atomic(
+    first: (&Path, &[u8]),
+    second: (&Path, &[u8]),
+) -> std::io::Result<()> {
+    let first_backup = if fs::symlink_metadata(first.0).is_ok() {
+        let old_bytes = fs::read(first.0)?;
+        Some(stage_temp_file(first.0, &old_bytes)?)
+    } else {
+        None
+    };
+
+    let first_tmp = match stage_temp_file(first.0, first.1) {
+        Ok(tmp) => tmp,
+        Err(err) => {
+            if let Some(backup) = first_backup.as_deref() {
+                let _ = remove_temp_file(backup);
+            }
+            return Err(err);
+        }
+    };
+
+    let second_tmp = match stage_temp_file(second.0, second.1) {
+        Ok(tmp) => tmp,
+        Err(err) => {
+            let _ = remove_temp_file(&first_tmp);
+            if let Some(backup) = first_backup.as_deref() {
+                let _ = remove_temp_file(backup);
+            }
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = rename_temp_file(&first_tmp, first.0) {
+        let _ = remove_temp_file(&first_tmp);
+        let _ = remove_temp_file(&second_tmp);
+        if let Some(backup) = first_backup.as_deref() {
+            let _ = remove_temp_file(backup);
+        }
+        return Err(err);
+    }
+
+    if let Err(err) = rename_temp_file(&second_tmp, second.0) {
+        let _ = remove_temp_file(&second_tmp);
+        match first_backup.as_deref() {
+            Some(backup) => {
+                if rename_temp_file(backup, first.0).is_err() {
+                    let _ = remove_temp_file(backup);
+                }
+            }
+            None => {
+                let _ = remove_temp_file(first.0);
+            }
+        }
+        return Err(err);
+    }
+
+    if let Some(backup) = first_backup.as_deref() {
+        let _ = remove_temp_file(backup);
+    }
+    Ok(())
 }
 
 fn write_theme_yaml_atomic(theme_path: &Path, root: &serde_yaml::Value) -> Result<(), String> {

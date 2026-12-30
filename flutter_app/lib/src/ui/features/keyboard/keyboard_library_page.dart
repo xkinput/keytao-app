@@ -40,9 +40,6 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
   /// The keyboard that is being switched to.
   String? _applying;
 
-  /// Previewed variant id per inactive keyboard.
-  final _previewVariants = <String, String>{};
-
   /// An import that worked, but not in full.
   ({String title, String text})? _warning;
 
@@ -198,12 +195,8 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
     required String schemeName,
     required bool free,
   }) {
-    final KeyboardSummaryDto(:id, :name, :current, :variants) = keyboard;
-    final shownVariant = variants.isEmpty
-        ? null
-        : current
-        ? activeVariantOf(keyboard)
-        : variantOf(keyboard, _previewVariants[id]);
+    final KeyboardSummaryDto(:id, :name, :current) = keyboard;
+    final shownVariant = controller.shownKeyboardVariant(keyboard);
     final shownSchemas =
         shownVariant?.recommendedSchemas ?? keyboard.recommendedSchemas;
     final recommendedItems = resolveRecommendedSchemeItems(
@@ -242,27 +235,13 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
         if (current) const StatusBadge('使用中', tone: Tone.accent),
         if (!keyboard.builtIn) const StatusBadge('自定义'),
       ],
-      variants: variants.isEmpty
-          ? null
-          : Segmented<String>(
-              key: ValueKey('keyboard-variants-$id'),
-              label: '$name变体',
-              full: true,
-              options: {for (final v in variants) v.id: v.name},
-              value: shownVariant?.id,
-              onChanged: !free
-                  ? null
-                  : (nextId) {
-                      if (nextId == shownVariant?.id) return;
-                      final next = variantOf(keyboard, nextId);
-                      if (next == null) return;
-                      if (current) {
-                        _apply(keyboard, variant: next);
-                      } else {
-                        setState(() => _previewVariants[id] = next.id);
-                      }
-                    },
-            ),
+      variantPill: KeyboardVariantPill.forKeyboard(
+        controller: controller,
+        keyboard: keyboard,
+        current: shownVariant,
+        enabled: free,
+        onApply: (next) => _apply(keyboard, variant: next),
+      ),
       recommended: recommendedLine.isEmpty
           ? null
           : _RecommendedButton(
@@ -469,8 +448,8 @@ List<List<MenuEntry>> keyboardMenu({
     ],
 ];
 
-/// Picture above the title, optional variant control, recommended schemes line,
-/// and action bar.
+/// Picture above the title, optional variant pill on the picture, recommended
+/// schemes line, and action bar.
 class _KeyboardCard extends StatelessWidget {
   const _KeyboardCard({
     super.key,
@@ -479,7 +458,7 @@ class _KeyboardCard extends StatelessWidget {
     required this.picture,
     required this.title,
     this.tags = const [],
-    this.variants,
+    this.variantPill,
     this.recommended,
     this.actions = const [],
     this.more,
@@ -488,7 +467,7 @@ class _KeyboardCard extends StatelessWidget {
   final bool selected;
   final Widget picture, title;
   final List<Widget> tags, actions;
-  final Widget? variants, recommended, more;
+  final Widget? variantPill, recommended, more;
 
   @override
   Widget build(BuildContext context) {
@@ -496,9 +475,29 @@ class _KeyboardCard extends StatelessWidget {
     final scaler = MediaQuery.textScalerOf(context);
     const padding = AppSpace.s16;
     final innerWidth = width - 2 * padding - 2 * AppDecoration.borderWidth;
-    final thumb = ClipRRect(
-      borderRadius: BorderRadius.circular(AppRadius.md),
-      child: SizedBox(width: double.infinity, height: 176, child: picture),
+    final thumb = SizedBox(
+      width: double.infinity,
+      height: 176,
+      child: Stack(
+        fit: StackFit.expand,
+        clipBehavior: Clip.none,
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(AppRadius.md),
+            child: picture,
+          ),
+          if (variantPill case final pill?)
+            PositionedDirectional(
+              start: 0,
+              bottom: 0,
+              end: AppSpace.s8,
+              child: Align(
+                alignment: AlignmentDirectional.bottomStart,
+                child: pill,
+              ),
+            ),
+        ],
+      ),
     );
     final buttons = more == null
         ? null
@@ -556,7 +555,6 @@ class _KeyboardCard extends StatelessWidget {
               title,
               ?badges,
             ],
-            ?variants,
             ?recommended,
           ],
         ),

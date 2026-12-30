@@ -13,7 +13,6 @@ import 'package:keytao/src/ui/features/market/market_mine_page.dart';
 import 'package:keytao/src/ui/features/market/market_page.dart';
 import 'package:keytao/src/ui/features/market/market_share_page.dart';
 import 'package:keytao/src/ui/features/market/market_state.dart';
-import 'package:keytao/src/ui/features/skin/skin_page.dart';
 import 'package:keytao/src/ui/features/skin/theme_background_preview.dart';
 import 'package:keytao/src/ui/shell_frame.dart';
 
@@ -38,6 +37,7 @@ void main() {
   group('login', () => _shots(_login));
   group('blocked', () => _shots(_blocked));
   group('narrow-scale', () => _shots(_narrowScale));
+  group('tab', () => _shots(_tab));
 }
 
 void _shots(Future<void> Function(_Market m) body) => shots((s) async {
@@ -94,10 +94,8 @@ class _Market {
     core.marks['k-02'] = false;
     app.keyboards = List.of(core.localKeyboards);
     setUp?.call(core, app);
-    openSkin(app, SkinTab.theme);
-    await s.open(app, page: AppPage.skin);
+    await s.open(app, page: openBrowse ? AppPage.market : AppPage.skin);
     if (openBrowse) {
-      unawaited(openMarket(tester.element(find.byType(SkinPage)), app));
       await s.settle();
       await s.settle();
     }
@@ -284,12 +282,12 @@ Future<void> _share(_Market m) async {
   final shareCore = MarketShareCore();
   RustLib.initMock(api: shareCore);
   final c = MarketShareController(s.platform, shareCore);
-  c.activePage = AppPage.skin;
+  c.activePage = AppPage.market;
   shareCore.addOwnKeyboard(c);
 
   await s.open(
     c,
-    page: AppPage.skin,
+    page: AppPage.market,
     home: ShellFrame(
       controller: c,
       child: MarketSharePage(controller: c),
@@ -307,12 +305,12 @@ Future<void> _mine(_Market m) async {
   final shareCore = MarketShareCore();
   RustLib.initMock(api: shareCore);
   final c = MarketShareController(s.platform, shareCore);
-  c.activePage = AppPage.skin;
+  c.activePage = AppPage.market;
   shareCore.seedPrototypeMine(c);
 
   await s.open(
     c,
-    page: AppPage.skin,
+    page: AppPage.market,
     home: ShellFrame(
       controller: c,
       child: MarketMinePage(controller: c),
@@ -370,10 +368,10 @@ Future<void> _narrowScale(_Market m) async {
     s.tester.platformDispatcher.textScaleFactorTestValue = scale;
     try {
       final app = MarketController(s.platform, core);
-      app.activePage = AppPage.skin;
+      app.activePage = AppPage.market;
       await s.open(
         app,
-        page: AppPage.skin,
+        page: AppPage.market,
         home: ShellFrame(
           controller: app,
           child: MarketDetailPage(controller: app, item: kbItem),
@@ -384,6 +382,36 @@ Future<void> _narrowScale(_Market m) async {
     } finally {
       s.tester.platformDispatcher.clearTextScaleFactorTestValue();
       s.tester.view.physicalSize = const Size(390, 844);
+    }
+  }
+}
+
+/// Captures the 在线市场 navigation tab viewports (390/700/1200 light & dark,
+/// plus 320 light at 100% and 200% text) for visual review against the
+/// approved mockup.
+Future<void> _tab(_Market m) async {
+  if (parity != null) return;
+  final s = m.s;
+  await m.open();
+  await s.shoot('market-tab');
+
+  if (s.phone && s.brightness == Brightness.light) {
+    for (final (name, scale) in const [
+      ('320', 1.0),
+      ('320-200pct', 2.0),
+    ]) {
+      try {
+        await m.open();
+        s.tester.view.physicalSize = const Size(320, 780);
+        if (scale != 1.0) {
+          s.tester.platformDispatcher.textScaleFactorTestValue = scale;
+        }
+        await s.settle();
+        await s.shoot('market-tab-$name');
+      } finally {
+        s.tester.platformDispatcher.clearTextScaleFactorTestValue();
+        s.tester.view.physicalSize = s.size;
+      }
     }
   }
 }
