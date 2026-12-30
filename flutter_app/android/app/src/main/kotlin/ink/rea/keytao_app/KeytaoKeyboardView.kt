@@ -7651,38 +7651,15 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun resolveLongPressCommand(key: KeySpec): KeyCommand =
         applyShift(longPressCommand(key, isEnglishMode, actionForMode(key)))
 
-    private fun explicitAlternates(key: KeySpec): List<AlternateOption> {
-        val source = if (isEnglishMode && key.asciiAlternates.isNotEmpty()) {
-            key.asciiAlternates
-        } else {
-            key.alternates
-        }
-        if (source.isEmpty()) {
-            val hasLegacyLongPress = key.longPress != null ||
-                (isEnglishMode && key.asciiLongPress != null) ||
-                !key.hint.isNullOrBlank()
-            if (!hasLegacyLongPress) return emptyList()
-            val command = resolveLongPressCommand(key)
-            return listOf(
-                AlternateOption(
-                    label = editAlternateLabel(command)
-                        ?: command.value?.takeIf { it.isNotEmpty() }
-                        ?: key.hint ?: displayLabel(key),
-                    command = command,
-                )
-            )
-        }
-        return source.map { alternate ->
-            val text = alternate.value ?: alternate.rimeValue ?: alternate.label
-            val command = when {
-                alternate.hasExplicitAction -> alternate.action
-                !isEnglishMode && alternate.rimeValue != null -> alternate.action
-                keyboardLayer.isSymbolLayer() -> KeyCommand.directInput(text)
-                else -> KeyCommand.input(text)
-            }
-            AlternateOption(alternate.label, applyShift(command))
-        }
-    }
+    private fun explicitAlternates(key: KeySpec): List<AlternateOption> =
+        resolveExplicitAlternates(
+            key = key,
+            english = isEnglishMode,
+            isSymbolLayer = keyboardLayer.isSymbolLayer(),
+            shiftActive = isShiftActive(),
+            chordComposer = state.chordComposer,
+            fallbackLabel = displayLabel(key),
+        ).map { (label, command) -> AlternateOption(label, command) }
 
     private fun editAlternateLabel(command: KeyCommand): String? {
         if (command.type != KeyCommandTypes.EDIT) return null
@@ -7810,42 +7787,20 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         return command.applyingShift(isShiftActive(), state.chordComposer)
     }
 
-    private fun displayLabel(key: KeySpec): String {
-        if (key.action.type == KeyCommandTypes.SHIFT && KeytaoTablerIcons.isShiftSign(key.label)) {
-            return if (shiftState == KeyboardShiftState.LOCKED) KeytaoTablerIcons.FALLBACK_CAPS_LOCK else key.label
-        }
-        if (key.action.type == KeyCommandTypes.ENTER) {
-            enterLabelOverride?.let { return it }
-        }
-        if (key.action.type == KeyCommandTypes.SPACE) {
-            if (usesCategorizedSymbolKeyboard()) return key.label
-            if (emojiSearchQuery != null && unifiedSearchEnglishMode) return "English"
-            if (key.label.isNotBlank() && key.label != "空格" && key.weight < 1.5f) return key.label
-            return state.schemaName.ifBlank { key.label }
-        }
-        if (key.action.type == KeyCommandTypes.MODE) {
-            val ownLabel = labelForMode(key)
-            if (ownLabel.trim().isNotEmpty() && (key.icon == "label" || ownLabel.trim() !in defaultModeLabels)) {
-                return ownLabel
-            }
-            val modeText = if (isEnglishMode) theme.modeHintEnglishText else theme.modeHintChineseText
-            return modeText.ifBlank { languageModeLabel(isEnglishMode) }
-        }
-        val label = labelForMode(key)
-        if (key.action.type == KeyCommandTypes.KEYBOARD_MODE &&
-            key.action.value == "letters" &&
-            label.equals("abc", ignoreCase = true) &&
-            !usesCategorizedSymbolKeyboard()
-        ) {
-            return "键盘"
-        }
-        val value = valueForMode(key)
-        return if (isShiftActive() && value.length == 1 && value[0].isLetter()) {
-            label.uppercase()
-        } else {
-            label
-        }
-    }
+    private fun displayLabel(key: KeySpec): String =
+        resolveKeyDisplayLabel(
+            key = key,
+            command = actionForMode(key),
+            english = isEnglishMode,
+            shiftState = shiftState,
+            schemaName = state.schemaName,
+            enterLabelOverride = enterLabelOverride,
+            usesCategorizedSymbolKeyboard = usesCategorizedSymbolKeyboard(),
+            emojiSearchEnglish = emojiSearchQuery != null && unifiedSearchEnglishMode,
+            modeHintEnglishText = theme.modeHintEnglishText,
+            modeHintChineseText = theme.modeHintChineseText,
+            defaultModeLabels = defaultModeLabels,
+        )
 
     private fun isTemporaryEnglishActive(): Boolean {
         if (isEnglishMode || state.isPackageSwitcher) return false
@@ -8308,53 +8263,22 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         rebuildInteractiveRects()
     }
 
-    private fun actionForMode(key: KeySpec): KeyCommand {
-        if (keyboardLayer.isSymbolLayer() && key.action.isTextInputCommand()) {
-            return KeyCommand.directInput(valueForMode(key))
-        }
-        if (isEnglishMode) {
-            key.asciiAction?.let { return it }
-            key.asciiValue?.let { return KeyCommand.input(it) }
-        } else {
-            key.rimeValue?.let { return KeyCommand.rimeInput(it, key.value) }
-            key.asciiValue?.takeIf { it != key.value }?.let { return KeyCommand.rimeInput(it, key.value) }
-        }
-        return key.action
-    }
+    private fun actionForMode(key: KeySpec): KeyCommand =
+        resolveTapCommand(key, isEnglishMode, keyboardLayer.isSymbolLayer())
 
     private fun stackViewport(index: Int, key: KeyRect) = KeyStackViewport(
         key.spec.stack.size, key.rect.height(), min(keyboardVerticalGap(), dp(6f)).coerceAtLeast(0f),
         key.spec.stackItemHeightDp?.let { dp(it) }, dp(24f), stackOffsets[index] ?: 0f,
     )
 
-    private fun actionForMode(item: KeyStackItem): KeyCommand {
-        if (keyboardLayer.isSymbolLayer() && item.isTextInputItem()) {
-            return KeyCommand.directInput(valueForMode(item))
-        }
-        if (isEnglishMode) {
-            item.asciiAction?.let { return it }
-            item.asciiValue?.let { return KeyCommand.input(it) }
-        } else {
-            item.rimeValue?.let { return KeyCommand.rimeInput(it, item.value ?: item.label) }
-            item.asciiValue?.takeIf { it != (item.value ?: item.label) }?.let {
-                return KeyCommand.rimeInput(it, item.value ?: item.label)
-            }
-        }
-        item.action?.let { return it }
-        return KeyCommand.input(item.value ?: item.label)
-    }
+    private fun actionForMode(item: KeyStackItem): KeyCommand =
+        resolveStackItemCommand(item, isEnglishMode, keyboardLayer.isSymbolLayer())
 
-    private fun labelForMode(key: KeySpec): String {
-        return if (isEnglishMode) {
-            key.asciiLabel ?: key.asciiValue ?: key.label
-        } else {
-            key.label
-        }
-    }
+    private fun labelForMode(key: KeySpec): String = labelForKeyMode(key, isEnglishMode)
 
     private fun stackLabelForMode(item: KeyStackItem): String {
         return if (isEnglishMode) {
-            item.asciiLabel ?: item.asciiValue ?: item.label
+            item.asciiLabel ?: item.label
         } else {
             item.label
         }
@@ -10092,7 +10016,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             return true
         }
         if (isBackspaceKey(key.spec)) {
-            if (usesSelectionBackspaceGesture()) {
+            if (hasConfiguredBackspaceLongPress(key.spec, isEnglishMode)) {
+                touch.backspaceGestureUnits = 0
+                registerLongPress(pointerId, touch)
+            } else if (usesSelectionBackspaceGesture()) {
                 touch.backspaceGestureUnits = 0
                 activeKeyTouches.begin(
                     pointerId = pointerId,
@@ -10123,11 +10050,15 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun registerLongPress(pointerId: Int, touch: KeyTouch) {
         val spec = touch.key.spec
         val voiceLongPress = !voiceLongPressSuppressed && isVoiceInputOffered(spec)
-        val hasLongPressAction = spec.longPress != null ||
-            spec.asciiLongPress != null ||
-            !spec.hint.isNullOrBlank() ||
-            explicitAlternates(spec).isNotEmpty() ||
-            isRepeatableKey(spec)
+        val hasLongPressAction = if (isBackspaceKey(spec)) {
+            hasConfiguredBackspaceLongPress(spec, isEnglishMode)
+        } else {
+            spec.longPress != null ||
+                spec.asciiLongPress != null ||
+                !spec.hint.isNullOrBlank() ||
+                explicitAlternates(spec).isNotEmpty() ||
+                isRepeatableKey(spec)
+        }
         activeKeyTouches.begin(
             pointerId = pointerId,
             state = touch,
@@ -10554,6 +10485,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             return false
         }
 
+        val explicitSwipe = if (deltaY < 0f) touch.key.spec.swipeUp else touch.key.spec.swipeDown
+        if (explicitSwipe != null) {
+            dispatchKeyCommand(applyShift(explicitSwipe))
+            performConfiguredHaptic(strong = true, soundEffect = keySoundEffect(explicitSwipe))
+            return true
+        }
         listener?.onKeyCommand(backspaceGestureCommand(if (deltaY < 0f) "deleteAll" else "restoreAll"))
         performConfiguredHaptic(strong = true, soundEffect = AudioManager.FX_KEYPRESS_DELETE)
         return true
@@ -11261,7 +11198,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             if (english) "点按切换到中文" else "点按切换到英文"
         internal fun modeKeyIconGlyph(key: KeySpec, command: KeyCommand, english: Boolean): String? {
             if (command.type != KeyCommandTypes.MODE || key.icon == "label") return null
-            val raw = key.label.trim()
+            val raw = labelForKeyMode(key, english).trim()
             if (raw.isNotEmpty() && raw !in defaultModeLabels) return null
             return when (command.value) {
                 "chinese" -> MODE_ICON_CHINESE

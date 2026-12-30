@@ -223,6 +223,268 @@ internal fun acceptsVerticalSwipeRelease(
     minHorizontalLimitPx = minHorizontalLimitPx,
 )
 
+internal fun isTextCommandType(type: String): Boolean =
+    type == KeyCommandTypes.INPUT ||
+        type == KeyCommandTypes.DIRECT_INPUT ||
+        type == KeyCommandTypes.RIME_INPUT
+
+/**
+ * R2 partner table: equal strings, full-width block U+FF01..FF5E against ASCII,
+ * and the Chinese punctuation pairs shipped in built-in layouts.
+ */
+internal fun isAsciiPartner(value: String, ascii: String): Boolean {
+    if (value == ascii) return true
+    if (value.length == 1 && ascii.length == 1) {
+        val vc = value[0].code
+        if (vc in 0xFF01..0xFF5E && vc - 0xFEE0 == ascii[0].code) return true
+    }
+    return when (value) {
+        "。" -> ascii == "."
+        "、" -> ascii == "/" || ascii == "\\" || ascii == ","
+        "…" -> ascii == "..." || ascii == "^"
+        "……" -> ascii == "^" || ascii == "..."
+        "—", "——" -> ascii == "_" || ascii == "-"
+        "·" -> ascii == "`" || ascii == "."
+        "￥", "¥" -> ascii == "$"
+        "“", "”" -> ascii == "\""
+        "‘", "’" -> ascii == "'"
+        "《", "〈" -> ascii == "<"
+        "》", "〉" -> ascii == ">"
+        "「", "『", "【" -> ascii == "[" || ascii == "{"
+        "」", "』", "】" -> ascii == "]" || ascii == "}"
+        else -> false
+    }
+}
+
+internal fun areTextPartners(a: String, b: String): Boolean =
+    a == b || isAsciiPartner(a, b) || isAsciiPartner(b, a)
+
+internal fun isExplicitKeyAction(action: KeyCommand?, keyValue: String, hasExplicitAction: Boolean): Boolean {
+    if (!hasExplicitAction || action == null) return false
+    if (!isTextCommandType(action.type)) return true
+    val v = action.value
+    return !v.isNullOrEmpty() && v != keyValue
+}
+
+internal fun resolveTapCommand(key: KeySpec, english: Boolean, isSymbolLayer: Boolean): KeyCommand {
+    val activeAction = if (english) key.asciiAction ?: (if (key.hasExplicitAction) key.action else null) else (if (key.hasExplicitAction) key.action else null)
+    val isTextKey = activeAction == null || isTextCommandType(activeAction.type)
+    if (isSymbolLayer && isTextKey) {
+        val value = if (english) key.asciiValue?.takeIf { it.isNotEmpty() } ?: key.value else key.value
+        if (activeAction != null && isExplicitKeyAction(activeAction, value, true)) {
+            return activeAction
+        }
+        return KeyCommand.directInput(value)
+    }
+    if (english) {
+        key.asciiAction?.let { return it }
+        key.asciiValue?.takeIf { it.isNotEmpty() }?.let { return KeyCommand.input(it) }
+        return key.action
+    }
+    if (isExplicitKeyAction(key.action, key.value, key.hasExplicitAction)) {
+        return key.action
+    }
+    key.rimeValue?.takeIf { it.isNotEmpty() }?.let { return KeyCommand.rimeInput(it, key.value) }
+    key.asciiValue?.takeIf { it.isNotEmpty() && it != key.value && isAsciiPartner(key.value, it) }?.let {
+        return KeyCommand.rimeInput(it, key.value)
+    }
+    if (key.hasExplicitAction && !key.action.value.isNullOrEmpty()) {
+        return key.action
+    }
+    return KeyCommand.input(key.value)
+}
+
+internal fun resolveStackItemCommand(item: KeyStackItem, english: Boolean, isSymbolLayer: Boolean): KeyCommand {
+    val itemValue = item.value ?: item.label
+    val activeAction = if (english) item.asciiAction ?: item.action else item.action
+    val isTextItem = activeAction == null || isTextCommandType(activeAction.type)
+    if (isSymbolLayer && isTextItem) {
+        val value = if (english) item.asciiValue?.takeIf { it.isNotEmpty() } ?: itemValue else itemValue
+        if (activeAction != null && isExplicitKeyAction(activeAction, value, true)) {
+            return activeAction
+        }
+        return KeyCommand.directInput(value)
+    }
+    if (english) {
+        item.asciiAction?.let { return it }
+        item.asciiValue?.takeIf { it.isNotEmpty() }?.let { return KeyCommand.input(it) }
+        item.action?.let { return it }
+        return KeyCommand.input(itemValue)
+    }
+    if (isExplicitKeyAction(item.action, itemValue, item.action != null)) {
+        return item.action!!
+    }
+    item.rimeValue?.takeIf { it.isNotEmpty() }?.let { return KeyCommand.rimeInput(it, itemValue) }
+    item.asciiValue?.takeIf { it.isNotEmpty() && it != itemValue && isAsciiPartner(itemValue, it) }?.let {
+        return KeyCommand.rimeInput(it, itemValue)
+    }
+    if (item.action != null && !item.action.value.isNullOrEmpty()) {
+        return item.action
+    }
+    return KeyCommand.input(itemValue)
+}
+
+internal fun commandsMatchForAlternate(a: KeyCommand, b: KeyCommand): Boolean {
+    if (isTextCommandType(a.type) && isTextCommandType(b.type)) {
+        return areTextPartners(a.value.orEmpty(), b.value.orEmpty())
+    }
+    return a.type == b.type && a.value == b.value
+}
+
+internal fun editAlternateDisplayLabel(command: KeyCommand): String? {
+    if (command.type != KeyCommandTypes.EDIT) return null
+    return when (command.value) {
+        "selectAll" -> "全选"
+        "toggleSelection" -> "切换选区"
+        "copy" -> "复制"
+        "cut" -> "剪切"
+        "paste" -> "粘贴"
+        "lineStart" -> "移至行首"
+        "lineEnd" -> "移至行尾"
+        "cursorLeft" -> "光标左移"
+        "cursorRight" -> "光标右移"
+        "cursorUp" -> "光标上移"
+        "cursorDown" -> "光标下移"
+        "clearAll" -> "清空内容"
+        "tab" -> "制表符"
+        else -> null
+    }
+}
+
+internal fun resolveExplicitAlternates(
+    key: KeySpec,
+    english: Boolean,
+    isSymbolLayer: Boolean,
+    shiftActive: Boolean = false,
+    chordComposer: Boolean = false,
+    fallbackLabel: String = key.label,
+): List<Pair<String, KeyCommand>> {
+    val source = if (english && key.asciiAlternates.isNotEmpty()) {
+        key.asciiAlternates
+    } else {
+        key.alternates
+    }
+    val configuredLp = (if (english) key.asciiLongPress else null) ?: key.longPress
+    val modeAction = resolveTapCommand(key, english, isSymbolLayer)
+    if (source.isEmpty()) {
+        val isBackspace = modeAction.type == KeyCommandTypes.BACKSPACE
+        val hasLegacyLongPress = configuredLp != null || (!isBackspace && !key.hint.isNullOrBlank())
+        if (!hasLegacyLongPress) return emptyList()
+        val command = longPressCommand(key, english, modeAction).applyingShift(shiftActive, chordComposer)
+        val label = editAlternateDisplayLabel(command)
+            ?: command.value?.takeIf { it.isNotEmpty() }
+            ?: key.hint
+            ?: fallbackLabel
+        return listOf(label to command)
+    }
+    val options = source.map { alternate ->
+        val text = alternate.value ?: alternate.rimeValue ?: alternate.label
+        val command = when {
+            alternate.hasExplicitAction -> alternate.action
+            !english && alternate.rimeValue != null -> alternate.action
+            isSymbolLayer -> KeyCommand.directInput(text)
+            else -> KeyCommand.input(text)
+        }
+        alternate.label to command.applyingShift(shiftActive, chordComposer)
+    }.toMutableList()
+    if (configuredLp != null) {
+        val lpCommand = configuredLp.applyingShift(shiftActive, chordComposer)
+        if (options.none { (_, cmd) -> commandsMatchForAlternate(cmd, lpCommand) }) {
+            val label = editAlternateDisplayLabel(lpCommand)
+                ?: lpCommand.value?.takeIf { it.isNotEmpty() }
+                ?: key.hint
+                ?: fallbackLabel
+            options.add(0, label to lpCommand)
+        }
+    }
+    return options
+}
+
+internal fun hasConfiguredBackspaceLongPress(key: KeySpec, english: Boolean): Boolean =
+    (english && key.asciiLongPress != null) ||
+        key.longPress != null ||
+        key.alternates.isNotEmpty() ||
+        (english && key.asciiAlternates.isNotEmpty())
+
+internal fun isDefaultSpaceLabel(label: String, weight: Float): Boolean {
+    val trimmed = label.trim()
+    if (trimmed.isEmpty() || trimmed == "空格" || trimmed == "スペース" || trimmed.equals("space", ignoreCase = true)) {
+        return true
+    }
+    return trimmed == "空白" && weight >= 1.5f
+}
+
+internal fun isDefaultEnterLabel(label: String): Boolean {
+    val trimmed = label.trim()
+    return trimmed.isEmpty() ||
+        trimmed in setOf("\u21B5", "\u21A9", "\u23CE", "换行", "回车", "确认") ||
+        trimmed.equals("return", ignoreCase = true) ||
+        trimmed.equals("enter", ignoreCase = true)
+}
+
+internal fun shouldUseShiftIcon(key: KeySpec, label: String): Boolean {
+    if (key.icon == "label") return false
+    if (key.icon == "outline" || key.icon == "filled") return true
+    val cleaned = KeytaoEditIcons.stripVariationSelectors(label)
+    return cleaned.isEmpty() || KeytaoTablerIcons.isShiftSign(cleaned)
+}
+
+internal fun shouldUseBackspaceIcon(key: KeySpec, label: String): Boolean {
+    if (key.icon == "label") return false
+    if (key.icon == "outline" || key.icon == "filled") return true
+    val cleaned = KeytaoEditIcons.stripVariationSelectors(label)
+    return cleaned.isEmpty() || cleaned == "\u232B"
+}
+
+internal fun labelForKeyMode(key: KeySpec, english: Boolean): String =
+    if (english) key.asciiLabel ?: key.label else key.label
+
+internal fun resolveKeyDisplayLabel(
+    key: KeySpec,
+    command: KeyCommand,
+    english: Boolean,
+    shiftState: KeyboardShiftState,
+    schemaName: String,
+    enterLabelOverride: String?,
+    usesCategorizedSymbolKeyboard: Boolean,
+    emojiSearchEnglish: Boolean,
+    modeHintEnglishText: String,
+    modeHintChineseText: String,
+    defaultModeLabels: Set<String>,
+): String {
+    val rawLabel = labelForKeyMode(key, english)
+    if (command.type == KeyCommandTypes.SHIFT && KeytaoTablerIcons.isShiftSign(rawLabel)) {
+        return if (shiftState == KeyboardShiftState.LOCKED) KeytaoTablerIcons.FALLBACK_CAPS_LOCK else rawLabel
+    }
+    if (command.type == KeyCommandTypes.ENTER) {
+        if (enterLabelOverride != null && isDefaultEnterLabel(rawLabel)) {
+            return enterLabelOverride
+        }
+        return rawLabel
+    }
+    if (command.type == KeyCommandTypes.SPACE) {
+        if (usesCategorizedSymbolKeyboard) return rawLabel
+        if (emojiSearchEnglish) return "English"
+        if (isDefaultSpaceLabel(rawLabel, key.weight)) {
+            return schemaName.ifBlank { rawLabel }
+        }
+        return rawLabel
+    }
+    if (command.type == KeyCommandTypes.MODE) {
+        if (rawLabel.trim().isNotEmpty() && (key.icon == "label" || rawLabel.trim() !in defaultModeLabels)) {
+            return rawLabel
+        }
+        val modeText = if (english) modeHintEnglishText else modeHintChineseText
+        return modeText.ifBlank { if (english) "英" else "中" }
+    }
+    val value = if (english) key.asciiValue?.takeIf { it.isNotEmpty() } ?: key.value else key.value
+    return if (shiftState != KeyboardShiftState.OFF && value.length == 1 && value[0].isLetter()) {
+        rawLabel.uppercase()
+    } else {
+        rawLabel
+    }
+}
+
 internal fun longPressCommand(key: KeySpec, english: Boolean, modeAction: KeyCommand): KeyCommand =
     (if (english) key.asciiLongPress else null)
         ?: key.longPress

@@ -150,6 +150,11 @@ data class KeySpec(
     val slots: KeySlots? = null,
     val mnemonic: KeyMnemonic? = null,
     val action: KeyCommand = KeyCommand.input(value),
+    val hasExplicitAction: Boolean = action.type !in setOf(
+        KeyCommandTypes.INPUT,
+        KeyCommandTypes.DIRECT_INPUT,
+        KeyCommandTypes.RIME_INPUT,
+    ) || (!action.value.isNullOrEmpty() && action.value != value),
     val asciiAction: KeyCommand? = null,
     val swipeUp: KeyCommand? = null,
     val swipeDown: KeyCommand? = null,
@@ -1400,10 +1405,17 @@ data class KeytaoAndroidImeConfig(
         private fun normalizeNumberRows(rows: List<List<KeySpec>>): List<List<KeySpec>> {
             return normalizeRows(rows).map { row ->
                 row.map { key ->
-                    if (key.label == "#+=" && key.action.type == KeyCommandTypes.INPUT) {
+                    val uneditedAction = !key.hasExplicitAction ||
+                        (key.action.type == KeyCommandTypes.INPUT &&
+                            (key.action.value.isNullOrEmpty() || key.action.value == "#+="))
+                    if (key.label == "#+=" &&
+                        uneditedAction &&
+                        (key.value.isEmpty() || key.value == "#+=")
+                    ) {
                         key.copy(
                             value = "",
                             action = KeyCommand(KeyCommandTypes.KEYBOARD_MODE, "symbols:last"),
+                            hasExplicitAction = true,
                         )
                     } else {
                         key
@@ -1415,10 +1427,14 @@ data class KeytaoAndroidImeConfig(
         private fun normalizeRows(rows: List<List<KeySpec>>): List<List<KeySpec>> {
             return rows.map { row ->
                 row.map { key ->
-                    when (key.label) {
-                        "，" -> key.withAsciiVariant(",", ",")
-                        "。" -> key.withAsciiVariant(".", ".")
-                        else -> key
+                    if (!key.hasExplicitAction && key.value == key.label) {
+                        when (key.label) {
+                            "，" -> key.withAsciiVariant(",", ",")
+                            "。" -> key.withAsciiVariant(".", ".")
+                            else -> key
+                        }
+                    } else {
+                        key
                     }
                 }
             }
@@ -1456,16 +1472,27 @@ data class KeytaoAndroidImeConfig(
             return value.toFloat().coerceIn(0f, 3f)
         }
 
+        private fun optNonEmptyString(json: JSONObject, name: String): String? {
+            if (!json.has(name) || json.isNull(name)) return null
+            return json.optString(name, "").takeIf { it.isNotEmpty() }
+        }
+
+        internal fun parseKeyJsonForTest(json: JSONObject, row: Int = 0): KeySpec = parseKey(json, row)
+
+        internal fun parseStackItemJsonForTest(json: JSONObject): KeyStackItem =
+            parseKeyStack(JSONArray().put(json)).single()
+
         private fun parseKey(json: JSONObject, row: Int): KeySpec {
-            val label = json.optString("label", "")
-            val value = json.optString("value", label)
+            val label = if (json.has("label") && !json.isNull("label")) json.optString("label", "") else ""
+            val value = if (json.has("value") && !json.isNull("value")) json.optString("value", label) else label
+            val rawAction = parseOptionalCommand(json.opt("action"))
             return KeySpec(
                 label = label,
                 value = value,
                 accessibilityLabel = json.optString("accessibilityLabel").takeIf { it.isNotBlank() && it != "null" },
-                asciiLabel = json.optString("asciiLabel").takeIf { it.isNotBlank() },
-                asciiValue = json.optString("asciiValue").takeIf { it.isNotBlank() },
-                rimeValue = json.optString("rimeValue").takeIf { it.isNotBlank() },
+                asciiLabel = optNonEmptyString(json, "asciiLabel"),
+                asciiValue = optNonEmptyString(json, "asciiValue"),
+                rimeValue = optNonEmptyString(json, "rimeValue"),
                 weight = json.optDouble("weight", 1.0).toFloat().coerceIn(0.25f, 8f),
                 gapLeft = parseKeyGap(json, "gapLeft"),
                 gapRight = parseKeyGap(json, "gapRight"),
@@ -1475,7 +1502,8 @@ data class KeytaoAndroidImeConfig(
                 bottomHint = json.optString("bottomHint").takeIf { it.isNotBlank() && it != "null" },
                 slots = parseKeySlots(json.optJSONObject("slots")),
                 mnemonic = parseKeyMnemonic(json.optJSONObject("mnemonic")),
-                action = parseCommand(json.opt("action"), value),
+                action = rawAction ?: KeyCommand.input(value),
+                hasExplicitAction = rawAction != null,
                 asciiAction = parseOptionalCommand(json.opt("asciiAction")),
                 swipeUp = parseOptionalCommand(json.opt("swipeUp")),
                 swipeDown = parseOptionalCommand(json.opt("swipeDown")),
@@ -1581,15 +1609,15 @@ data class KeytaoAndroidImeConfig(
             return buildList {
                 for (index in 0 until stack.length()) {
                     val item = stack.optJSONObject(index) ?: continue
-                    val label = item.optString("label", "")
-                    val value = item.optString("value").takeIf { it.isNotBlank() }
+                    val label = if (item.has("label") && !item.isNull("label")) item.optString("label", "") else ""
+                    val value = if (item.has("value") && !item.isNull("value")) item.optString("value", "") else null
                     add(
                         KeyStackItem(
                             label = label,
                             value = value,
-                            asciiLabel = item.optString("asciiLabel").takeIf { it.isNotBlank() },
-                            asciiValue = item.optString("asciiValue").takeIf { it.isNotBlank() },
-                            rimeValue = item.optString("rimeValue").takeIf { it.isNotBlank() },
+                            asciiLabel = optNonEmptyString(item, "asciiLabel"),
+                            asciiValue = optNonEmptyString(item, "asciiValue"),
+                            rimeValue = optNonEmptyString(item, "rimeValue"),
                             action = parseOptionalCommand(item.opt("action")),
                             asciiAction = parseOptionalCommand(item.opt("asciiAction")),
                         ),

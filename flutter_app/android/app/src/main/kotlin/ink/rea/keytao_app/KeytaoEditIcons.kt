@@ -114,6 +114,17 @@ internal object KeytaoEditIcons {
         shiftLocked: Boolean = false,
         enterIcon: Boolean = false,
     ): String? {
+        if (command?.type == KeyCommandTypes.SHIFT) {
+            if (!shouldUseShiftIcon(key, text.orEmpty())) return null
+            return when {
+                shiftLocked -> if (filled) KeytaoTablerIcons.ARROW_BIG_UP_LINES_FILLED else KeytaoTablerIcons.ARROW_BIG_UP_LINES
+                else -> if (filled) KeytaoTablerIcons.ARROW_BIG_UP_FILLED else KeytaoTablerIcons.ARROW_BIG_UP
+            }
+        }
+        if (command?.type == KeyCommandTypes.BACKSPACE) {
+            if (!shouldUseBackspaceIcon(key, text.orEmpty())) return null
+            return if (filled) KeytaoTablerIcons.BACKSPACE_FILLED else KeytaoTablerIcons.BACKSPACE
+        }
         if (text.isNullOrBlank()) return null
         val cleaned = stripVariationSelectors(text)
         if (cleaned.isEmpty()) return null
