@@ -28,6 +28,11 @@ name: IME regressions
         required: false
         type: boolean
         default: false
+      perf_measure:
+        description: 'Only run Windows and Linux desktop IME performance measurement'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -85,6 +90,7 @@ jobs:
         with:
           key: linux-ime-regressions
       - name: Test shared runtime, FFI and Linux backends
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.perf_measure && !inputs.panel_pictures) }}
         env:
           CARGO_TERM_COLOR: never
         run: |
@@ -123,11 +129,24 @@ jobs:
       # The App and the CDN list change separately; a list that this App cannot read stops every
       # download, and no other test sees the live one. The second try is for a network fault.
       - name: Read the live CDN with this App
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.perf_measure && !inputs.panel_pictures) }}
         env:
           CARGO_TERM_COLOR: never
         run: |
           live() { cargo test --locked -p keytao-app-core --lib -- --ignored --exact cdn::tests::the_public_cdn_serves_the_built_in_content; }
           live || { sleep 20; live; }
+      - name: Run Linux desktop IME perf measurement
+        if: github.event_name == 'workflow_dispatch' && inputs.perf_measure
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          for attempt in 1 2 3; do
+            sudo apt-get -o Acquire::Retries=5 update && sudo apt-get -o Acquire::Retries=5 install -y --fix-missing --no-install-recommends \
+              xvfb dbus-x11 libx11-dev fonts-noto-cjk weston && break
+            [ "$attempt" -lt 3 ] || exit 1
+            sleep $((attempt * 5))
+          done
+          bash scripts/perf-linux-ime.sh
       - name: Generate Linux candidate panel pictures
         if: github.event_name == 'workflow_dispatch' && inputs.panel_pictures
         env:
@@ -182,7 +201,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./scripts/fetch-librime-windows.ps1 -Arch x64
       - name: Test Windows IME
-        if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.panel_pictures || inputs.flicker_trace)) }}
+        if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.panel_pictures || inputs.flicker_trace || inputs.perf_measure)) }}
         shell: pwsh
         run: |
           . ./vendor/librime/windows-x64/env.ps1
@@ -190,7 +209,7 @@ jobs:
       # Same compiler and CRT as scripts/build-windows-ime.ps1 -Arch arm64, in minutes
       # instead of a whole trial release.
       - name: Build the ARM64 voice helper
-        if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.panel_pictures || inputs.flicker_trace)) }}
+        if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.panel_pictures || inputs.flicker_trace || inputs.perf_measure)) }}
         shell: pwsh
         run: |
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath | Select-Object -First 1
@@ -204,8 +223,14 @@ jobs:
         run: |
           . ./vendor/librime/windows-x64/env.ps1
           cargo test --locked -p keytao-windows-ime --lib candidate_win::flicker_screen_tests::desktop_candidate_bar_flicker_capture -- --exact --ignored --nocapture --test-threads=1
+      - name: Run Windows desktop IME perf measurement
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.perf_measure }}
+        shell: pwsh
+        run: |
+          . ./vendor/librime/windows-x64/env.ps1
+          ./scripts/perf-windows-ime.ps1
       - name: Render Windows panel pictures
-        if: ${{ github.event_name == 'workflow_dispatch' && (!inputs.flicker_trace || inputs.panel_pictures) }}
+        if: ${{ github.event_name == 'workflow_dispatch' && (!inputs.flicker_trace && !inputs.perf_measure || inputs.panel_pictures) }}
         shell: pwsh
         env:
           KEYTAO_PANEL_SHOTS: ${{ runner.temp }}\panel-windows
@@ -215,7 +240,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $env:KEYTAO_PANEL_SHOTS | Out-Null
           cargo test --locked -p keytao-windows-ime --lib panel_pictures -- --nocapture
       - name: Upload Windows panel pictures
-        if: ${{ github.event_name == 'workflow_dispatch' && (!inputs.flicker_trace || inputs.panel_pictures) }}
+        if: ${{ github.event_name == 'workflow_dispatch' && (!inputs.flicker_trace && !inputs.perf_measure || inputs.panel_pictures) }}
         uses: actions/upload-artifact@v7
         with:
           name: panel-windows
@@ -223,7 +248,7 @@ jobs:
           if-no-files-found: error
 
   apple-policy:
-    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.panel_pictures || inputs.flicker_trace)) }}
+    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.panel_pictures || inputs.flicker_trace || inputs.perf_measure)) }}
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
