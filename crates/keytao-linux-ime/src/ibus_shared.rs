@@ -158,6 +158,7 @@ pub struct IbusDeploymentHint {
     publication: tokio::sync::Mutex<()>,
     reload_task: OnceLock<tokio::task::AbortHandle>,
     prediction_task: OnceLock<tokio::task::AbortHandle>,
+    voice_toggle_task: OnceLock<tokio::task::AbortHandle>,
 }
 
 #[derive(Clone)]
@@ -191,6 +192,7 @@ impl IbusDeploymentHint {
             publication: tokio::sync::Mutex::new(()),
             reload_task: OnceLock::new(),
             prediction_task: OnceLock::new(),
+            voice_toggle_task: OnceLock::new(),
         })
     }
 
@@ -230,6 +232,27 @@ impl IbusDeploymentHint {
                         break;
                     };
                     on_prediction(context).await;
+                }
+            })
+            .abort_handle()
+        });
+    }
+
+    pub fn watch_voice_toggle<F, R>(self: &Arc<Self>, mut on_voice_toggle: F)
+    where
+        F: FnMut(zbus::object_server::SignalContext<'static>) -> R + Send + 'static,
+        R: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut voice_toggle = crate::reload_bus::subscribe_voice_toggle_async();
+        let this = Arc::downgrade(self);
+        self.voice_toggle_task.get_or_init(|| {
+            tokio::spawn(async move {
+                while voice_toggle.changed().await.is_ok() {
+                    let Some(context) = this.upgrade().and_then(|this| this.context.clone())
+                    else {
+                        break;
+                    };
+                    on_voice_toggle(context).await;
                 }
             })
             .abort_handle()
@@ -482,6 +505,9 @@ impl Drop for IbusDeploymentHint {
             task.abort();
         }
         if let Some(task) = self.prediction_task.get() {
+            task.abort();
+        }
+        if let Some(task) = self.voice_toggle_task.get() {
             task.abort();
         }
     }

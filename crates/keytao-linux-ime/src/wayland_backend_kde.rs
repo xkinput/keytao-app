@@ -401,6 +401,97 @@ impl App {
         self.apply_voice_tick(tick, qh);
     }
 
+    fn maybe_claim_menu_voice_toggle(&mut self, qh: &QueueHandle<Self>) -> bool {
+        if !self.active || self.context.is_none() {
+            return false;
+        }
+        if !reload_bus::claim_voice_toggle_request() {
+            return false;
+        }
+        self.handle_menu_voice_toggle(qh);
+        true
+    }
+
+    fn handle_menu_voice_toggle(&mut self, qh: &QueueHandle<Self>) {
+        crate::engine::sync_voice_available(&self.session, voice::global().is_available());
+        let has_open_comp = self.has_open_composition();
+        let theme = self.theme_resolver.current();
+        let mut voice_state = std::mem::take(&mut self.voice);
+        let mut bar_sync = None;
+        {
+            struct MenuToggleHost<'a> {
+                app: &'a mut App,
+                theme: &'a ResolvedImeTheme,
+                bar_sync: &'a mut Option<(bool, bool)>,
+            }
+            impl KdeVoiceHost for MenuToggleHost<'_> {
+                fn has_context(&self) -> bool {
+                    self.app.context.is_some()
+                }
+                fn active(&self) -> bool {
+                    self.app.active
+                }
+                fn policy_composing(&self) -> bool {
+                    self.app.session.input_policy().composing
+                }
+                fn engine_enabled(&self) -> bool {
+                    reload_bus::engine_enabled()
+                }
+                fn has_open_composition(&self) -> bool {
+                    self.app.has_open_composition()
+                }
+                fn uses_kimpanel_only(&self) -> bool {
+                    self.app.uses_kimpanel_only_for_voice()
+                }
+                fn commit_composition_alone(&mut self) {
+                    if let Some(committed) = self.app.session.commit_composition() {
+                        self.app.commit_state_to_context(&committed, self.theme);
+                    }
+                    self.app.clear_kimpanel();
+                    self.app.ime_state = None;
+                }
+                fn commit_toggle_composition(&mut self) {
+                    self.commit_composition_alone();
+                }
+                fn commit_voice_text(&mut self, text: &str) -> bool {
+                    let Some(ctx) = &self.app.context else {
+                        return false;
+                    };
+                    ctx.commit_string(self.app.serial, text.to_owned());
+                    self.app.surrounding_text.apply_commit("", text);
+                    true
+                }
+                fn sync_kimpanel_aux(&mut self, text: Option<String>) {
+                    if self.app.uses_kimpanel_only_for_voice() {
+                        if let Some(kimpanel) = &self.app.kimpanel {
+                            kimpanel.show_deployment_hint(text.as_deref());
+                        }
+                    }
+                }
+                fn sync_voice_bar(&mut self, has_bar: bool, had_bar: bool) {
+                    *self.bar_sync = Some((has_bar, had_bar));
+                }
+                fn record_swallowed(&mut self, _key: crate::ai_actions::LinuxPhysicalKey) {}
+            }
+            let mut host = MenuToggleHost {
+                app: self,
+                theme: &theme,
+                bar_sync: &mut bar_sync,
+            };
+            let _ = voice_state.handle_menu_toggle(has_open_comp, voice::global(), &mut host);
+        }
+        self.voice = voice_state;
+        if self.uses_kimpanel_only_for_voice() {
+            self.voice_buttons.clear();
+            self.voice_pressed = None;
+        }
+        if let Some((has_bar, had_bar)) = bar_sync {
+            self.sync_voice_bar_ui(has_bar, had_bar, qh);
+        } else if self.panel_visible && self.ime_state.is_none() && self.voice.voice_bar.is_none() {
+            self.redraw_panel(qh);
+        }
+    }
+
     /// Stop using the context as soon as KWin deactivates or replaces it.
     fn reset_context_state(&mut self) {
         let _ = self.end_voice_field();
@@ -2028,12 +2119,15 @@ fn run_event_loop(
     let qh = queue.handle();
     let reload_signal = reload_bus::subscribe();
     let prediction_signal = reload_bus::subscribe_prediction();
+    let voice_signal = reload_bus::subscribe_voice_toggle();
+    let cross_process_voice = reload_bus::subscribe_voice_toggle_cross_process();
     let mut activity = Some(crate::hot_update::activity());
     loop {
         activity.get_or_insert_with(crate::hot_update::activity);
         queue
             .dispatch_pending(app)
             .map_err(|e| format!("KDE Wayland dispatch: {e}"))?;
+        app.maybe_claim_menu_voice_toggle(&qh);
         app.refresh_deployment_hint(None, &qh);
         if take_expired_deadline(&mut app.mode_hint_until) {
             let mut state = app.ime_state.take()
@@ -2109,6 +2203,20 @@ fn run_event_loop(
                 revents: 0,
             });
         }
+        if let Some(signal) = &voice_signal {
+            pfds.push(libc::pollfd {
+                fd: signal.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        if let Some(signal) = &cross_process_voice {
+            pfds.push(libc::pollfd {
+                fd: signal.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         let ready =
             unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if ready < 0 {
@@ -2149,6 +2257,12 @@ fn run_event_loop(
             if signal.take() {
                 app.handle_prediction(&qh);
             }
+        }
+        if let Some(signal) = &voice_signal {
+            let _ = signal.take();
+        }
+        if let Some(signal) = &cross_process_voice {
+            let _ = signal.take();
         }
     }
 }

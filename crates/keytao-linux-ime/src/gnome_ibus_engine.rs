@@ -218,12 +218,14 @@ impl IBusFactory {
             cursor.clone(),
         );
         let engine_field = Arc::new(AtomicU64::new(next_gnome_field_id()));
+        let focused = Arc::new(AtomicBool::new(false));
         let voice_task = Arc::new(Mutex::new(voice_wiring::VoiceTickerSlot::default()));
         server
             .at(
                 path.clone(),
                 IBusEngine {
                     field_id: engine_field.clone(),
+                    focused: focused.clone(),
                     session: session.clone(),
                     control_alt_tap: ControlAltTap::default(),
                     swallowed_ai_keys: crate::ai_actions::SwallowedAiKeys::default(),
@@ -249,6 +251,7 @@ impl IBusFactory {
                 path.clone(),
                 IBusEngineService {
                     field_id: engine_field,
+                    focused,
                     voice_task,
                     session,
                     deployment: deployment.clone(),
@@ -281,6 +284,16 @@ impl IBusFactory {
                 }
             }
         });
+        deployment.watch_voice_toggle(|ctxt| async move {
+            let server = ctxt.connection().object_server();
+            if let Ok(engine) = server.interface::<_, IBusEngine>(ctxt.path()).await {
+                let _ = engine
+                    .get()
+                    .await
+                    .maybe_claim_menu_voice_toggle(&ctxt)
+                    .await;
+            }
+        });
         zvariant::OwnedObjectPath::try_from(path)
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
     }
@@ -308,6 +321,7 @@ fn next_gnome_field_id() -> u64 {
 
 pub struct IBusEngine {
     field_id: Arc<AtomicU64>,
+    focused: Arc<AtomicBool>,
     session: ImeSession,
     control_alt_tap: ControlAltTap,
     swallowed_ai_keys: crate::ai_actions::SwallowedAiKeys,
@@ -539,6 +553,56 @@ impl IBusEngine {
             if tokio::task::try_id() != Some(old.id()) {
                 old.abort();
             }
+        }
+    }
+
+    async fn maybe_claim_menu_voice_toggle(&self, ctxt: &SignalContext<'_>) -> bool {
+        if !self.focused.load(Ordering::Acquire) {
+            return false;
+        }
+        if !crate::reload_bus::claim_voice_toggle_request() {
+            return false;
+        }
+        self.trigger_menu_voice_toggle(ctxt).await;
+        true
+    }
+
+    async fn trigger_menu_voice_toggle(&self, ctxt: &SignalContext<'_>) {
+        crate::engine::sync_voice_available(&self.session, voice::global().is_available());
+        let Some(tick) = voice_wiring::handle_ibus_voice_toggle_without_key(
+            self.current_field_id(),
+            self.session.input_policy().composing,
+            crate::reload_bus::engine_enabled(),
+            voice::global(),
+        ) else {
+            return;
+        };
+        if let Some(text) = self
+            .session
+            .commit_composition()
+            .as_ref()
+            .and_then(|s| s.committed.as_deref())
+            .filter(|t| !t.is_empty())
+        {
+            let _ = IBusEngine::update_preedit_text(
+                ctxt,
+                ibus_text_variant(""),
+                0,
+                false,
+                IBUS_ENGINE_PREEDIT_CLEAR,
+            )
+            .await;
+            let _ = IBusEngine::commit_text(ctxt, ibus_text_variant(text)).await;
+            self.surrounding_text.apply_commit("", text);
+            let _ = Self::require_surrounding_text(ctxt).await;
+        }
+        self.clear_ui(ctxt).await;
+        self.deployment
+            .apply_state(&ImeState::empty(), false, false)
+            .await;
+        let dictation = tick.dictation;
+        if let Some(delay) = self.apply_voice_tick(tick, ctxt, None).await {
+            self.ensure_voice_ticker(dictation, delay);
         }
     }
 
@@ -941,6 +1005,7 @@ impl IBusEngine {
     }
 
     async fn focus_in(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
+        self.focused.store(true, Ordering::Release);
         self.stop_voice_task();
         let new_field = self.rotate_field_id();
         crate::engine::sync_voice_available(&self.session, voice::global().is_available());
@@ -954,9 +1019,11 @@ impl IBusEngine {
         self.deployment.reset().await;
         let _ = Self::require_surrounding_text(&ctxt).await;
         self.register_mode_property(&ctxt).await;
+        let _ = self.maybe_claim_menu_voice_toggle(&ctxt).await;
     }
 
     async fn focus_out(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
+        self.focused.store(false, Ordering::Release);
         self.end_voice_field().await;
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
@@ -996,6 +1063,7 @@ impl IBusEngine {
     }
 
     async fn disable(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
+        self.focused.store(false, Ordering::Release);
         self.end_voice_field().await;
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
@@ -1104,6 +1172,7 @@ impl IBusEngine {
 /// answering it would leak one object and one librime session per input context.
 pub struct IBusEngineService {
     field_id: Arc<AtomicU64>,
+    focused: Arc<AtomicBool>,
     voice_task: Arc<Mutex<voice_wiring::VoiceTickerSlot<tokio::task::AbortHandle>>>,
     session: ImeSession,
     deployment: Arc<ibus_shared::IbusDeploymentHint>,
@@ -1120,6 +1189,7 @@ impl IBusEngineService {
     ) -> zbus::fdo::Result<()> {
         let _activity = crate::hot_update::activity();
         tracing::info!("IBus Engine: Destroy {}", ctxt.path());
+        self.focused.store(false, Ordering::Release);
         runtime_log::drain_key_stats();
         let _ = voice::global().end_field(FieldId::GnomeEngine(
             self.field_id.load(Ordering::Acquire),
@@ -1824,6 +1894,7 @@ mod tests {
         );
         let ibus_engine = IBusEngine {
             field_id: Arc::new(AtomicU64::new(next_gnome_field_id())),
+            focused: Arc::new(AtomicBool::new(false)),
             session: session.clone(),
             control_alt_tap: ControlAltTap::default(),
             swallowed_ai_keys: crate::ai_actions::SwallowedAiKeys::default(),
