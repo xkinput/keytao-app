@@ -3983,4 +3983,225 @@ mod tests {
         super::poll_engine_builds(&state);
         assert_eq!(mismatched.drop_calls.load(Ordering::SeqCst), 1);
     }
+
+    macro_rules! review_unused_methods {
+        ($(fn $name:ident(&self $(, $arg:ident: $ty:ty)*) -> $ret:ty;)*) => {
+            $(#[allow(unused_variables)]
+            fn $name(&self $(, $arg: $ty)*) -> windows::core::Result<$ret> {
+                Err(windows::Win32::Foundation::E_NOTIMPL.into())
+            })*
+        };
+    }
+
+    #[windows::core::implement(windows::Win32::UI::TextServices::ITfThreadMgr)]
+    struct ReviewStubThreadMgr;
+
+    impl windows::Win32::UI::TextServices::ITfThreadMgr_Impl for ReviewStubThreadMgr_Impl {
+        review_unused_methods! {
+            fn Activate(&self) -> u32;
+            fn Deactivate(&self) -> ();
+            fn CreateDocumentMgr(&self) -> windows::Win32::UI::TextServices::ITfDocumentMgr;
+            fn EnumDocumentMgrs(&self) -> windows::Win32::UI::TextServices::IEnumTfDocumentMgrs;
+            fn GetFocus(&self) -> windows::Win32::UI::TextServices::ITfDocumentMgr;
+            fn SetFocus(&self, focus: Option<&windows::Win32::UI::TextServices::ITfDocumentMgr>) -> ();
+            fn AssociateFocus(&self, window: windows::Win32::Foundation::HWND, focus: Option<&windows::Win32::UI::TextServices::ITfDocumentMgr>) -> windows::Win32::UI::TextServices::ITfDocumentMgr;
+            fn IsThreadFocus(&self) -> windows::Win32::Foundation::BOOL;
+            fn GetFunctionProvider(&self, clsid: *const windows::core::GUID) -> windows::Win32::UI::TextServices::ITfFunctionProvider;
+            fn EnumFunctionProviders(&self) -> windows::Win32::UI::TextServices::IEnumTfFunctionProviders;
+            fn GetGlobalCompartment(&self) -> windows::Win32::UI::TextServices::ITfCompartmentMgr;
+        }
+    }
+
+    #[windows::core::implement(windows::Win32::UI::TextServices::ITfContext)]
+    struct ReviewStubContext;
+
+    impl windows::Win32::UI::TextServices::ITfContext_Impl for ReviewStubContext_Impl {
+        review_unused_methods! {
+            fn RequestEditSession(&self, tid: u32, session: Option<&windows::Win32::UI::TextServices::ITfEditSession>, flags: windows::Win32::UI::TextServices::TF_CONTEXT_EDIT_CONTEXT_FLAGS) -> windows::core::HRESULT;
+            fn InWriteSession(&self, tid: u32) -> windows::Win32::Foundation::BOOL;
+            fn GetSelection(&self, ec: u32, index: u32, count: u32, selection: *mut windows::Win32::UI::TextServices::TF_SELECTION, fetched: *mut u32) -> ();
+            fn SetSelection(&self, ec: u32, count: u32, selection: *const windows::Win32::UI::TextServices::TF_SELECTION) -> ();
+            fn GetStart(&self, ec: u32) -> windows::Win32::UI::TextServices::ITfRange;
+            fn GetEnd(&self, ec: u32) -> windows::Win32::UI::TextServices::ITfRange;
+            fn GetActiveView(&self) -> windows::Win32::UI::TextServices::ITfContextView;
+            fn EnumViews(&self) -> windows::Win32::UI::TextServices::IEnumTfContextViews;
+            fn GetStatus(&self) -> windows::Win32::UI::TextServices::TS_STATUS;
+            fn GetProperty(&self, guid: *const windows::core::GUID) -> windows::Win32::UI::TextServices::ITfProperty;
+            fn GetAppProperty(&self, guid: *const windows::core::GUID) -> windows::Win32::UI::TextServices::ITfReadOnlyProperty;
+            fn TrackProperties(&self, props: *const *const windows::core::GUID, count: u32, app_props: *const *const windows::core::GUID, app_count: u32) -> windows::Win32::UI::TextServices::ITfReadOnlyProperty;
+            fn EnumProperties(&self) -> windows::Win32::UI::TextServices::IEnumTfProperties;
+            fn CreateRangeBackup(&self, ec: u32, range: Option<&windows::Win32::UI::TextServices::ITfRange>) -> windows::Win32::UI::TextServices::ITfRangeBackup;
+            fn GetDocumentMgr(&self) -> windows::Win32::UI::TextServices::ITfDocumentMgr;
+        }
+    }
+
+    struct ReviewReloadEngine {
+        reload_needed: bool,
+    }
+
+    impl super::ImeEngineBackend for ReviewReloadEngine {
+        fn build(&self) -> Result<super::EngineHandle, String> {
+            unreachable!()
+        }
+        fn reload_needed(&self) -> bool {
+            self.reload_needed
+        }
+        fn supports_voice(&self) -> bool {
+            true
+        }
+        fn drop_session(&self) {}
+        fn process_key(&self, _: u32, _: u32) -> Option<keytao_core::KeyProcessResult> {
+            unreachable!()
+        }
+        fn process_keys(&self, _: &[(u32, u32)]) -> Option<keytao_core::KeyProcessResult> {
+            unreachable!()
+        }
+        fn process_enter(&self) -> Option<keytao_core::KeyProcessResult> {
+            unreachable!()
+        }
+        fn select_candidate_on_page(&self, _: usize) -> Option<keytao_core::ImeState> {
+            unreachable!()
+        }
+        fn change_page(&self, _: bool) -> Option<keytao_core::ImeState> {
+            unreachable!()
+        }
+        fn reset(&self) -> Option<keytao_core::ImeState> {
+            unreachable!()
+        }
+        fn state(&self) -> keytao_core::ImeState {
+            let mut ime = keytao_core::ImeState::empty();
+            ime.schema_id = "xmjd6".into();
+            keytao_core::ai_shortcuts::AiShortcuts::for_platform(
+                keytao_core::ai_shortcuts::AiShortcutPlatform::Windows,
+            )
+            .apply_to_state(&mut ime, &[]);
+            ime
+        }
+        fn set_input_policy(
+            &self,
+            _: keytao_core::InputContextPolicy,
+        ) -> Option<keytao_core::ImeState> {
+            None
+        }
+        fn set_context_ascii_mode(&self, _: Option<bool>) -> Option<keytao_core::ImeState> {
+            None
+        }
+        fn set_english_mode(&self, _: bool) -> Result<keytao_core::ImeState, String> {
+            unreachable!()
+        }
+    }
+
+    fn review_state_with_engine(reload_needed: bool) -> super::SharedState {
+        let state = super::new_shared_state();
+        let tm: windows::Win32::UI::TextServices::ITfThreadMgr = ReviewStubThreadMgr.into();
+        let ctx: windows::Win32::UI::TextServices::ITfContext = ReviewStubContext.into();
+        let bundle = super::EngineBundle {
+            runtime: Arc::new(ReviewReloadEngine { reload_needed }),
+            session: super::EngineHandle {
+                schema_id: "xmjd6".into(),
+            },
+            private: false,
+            reload_stamp_path: None,
+            reload_stamp_signature: None,
+        };
+        {
+            let mut st = state.borrow_mut();
+            st.thread_mgr = Some(tm);
+            st.client_id = 1;
+            st.input_context_source = Some(ctx);
+            st.keyboard_open = true;
+            st.input_context = super::ContextInputState::unrestricted();
+            st.input_engine_enabled = true;
+            st.install_engine(bundle);
+        }
+        state
+    }
+
+    #[test]
+    fn incomplete_ime_state_must_not_shadow_known_shortcuts() {
+        let state = review_state_with_engine(false);
+        let mut st = state.borrow_mut();
+        assert!(st.shortcut_state().and_then(|s| s.voice_shortcut).is_some());
+        assert!(!st.shortcut_state().unwrap().ai_bindings.is_empty());
+
+        // Storing an incomplete state (empty schema_id) keeps known_shortcuts intact,
+        // so shortcut_state() must still return known_shortcuts instead of the empty state.
+        st.store_ime_state(keytao_core::ImeState::empty());
+        assert!(
+            st.shortcut_state().and_then(|s| s.voice_shortcut).is_some(),
+            "empty ime_state must not shadow known_shortcuts.voice_shortcut"
+        );
+        assert!(
+            !st.shortcut_state().unwrap().ai_bindings.is_empty(),
+            "empty ime_state must not shadow known_shortcuts.ai_bindings"
+        );
+    }
+
+    #[test]
+    fn decide_preserved_specs_must_be_empty_when_reload_needed() {
+        let state = review_state_with_engine(true);
+        let st = state.borrow();
+        assert!(st.reload_needed());
+        let specs = super::decide_preserved_specs_for_state(
+            &st,
+            windows::Win32::UI::Input::KeyboardAndMouse::HKL::default(),
+            true,
+        );
+        assert!(
+            specs.is_empty(),
+            "stale PreserveKey registrations must clear when runtime.reload_needed() is true, got {specs:?}"
+        );
+    }
+
+    #[test]
+    fn decide_preserved_specs_must_be_empty_when_password_probe_failed() {
+        let state = review_state_with_engine(false);
+        {
+            let mut st = state.borrow_mut();
+            st.input_context = super::ContextInputState {
+                keyboard_disabled: super::ContextProbe::Clear,
+                empty_context: super::ContextProbe::Clear,
+                password: super::ContextProbe::ProbeFailed,
+                password_probe_failed: true,
+            };
+        }
+        let st = state.borrow();
+        let specs = super::decide_preserved_specs_for_state(
+            &st,
+            windows::Win32::UI::Input::KeyboardAndMouse::HKL::default(),
+            true,
+        );
+        assert!(
+            specs.is_empty(),
+            "PreserveKey must not register before password scope is verified (ProbeFailed), got {specs:?}"
+        );
+    }
+
+    #[test]
+    fn terminate_input_now_and_failed_timer_arm_must_not_leave_chord_repeat_stuck() {
+        let state = super::new_shared_state();
+        let gen = state.borrow().input_generation;
+
+        // A: When candidate_win is detached/unavailable so no release timer can be armed,
+        // mark_chord_handled must not leave preserved_repeat latched forever.
+        state.borrow_mut().candidate_win = None;
+        super::mark_chord_handled(&state, gen, u32::from(b'R'));
+        assert!(
+            !state.borrow().preserved_repeat.is_active(),
+            "ChordRepeatGuard must not stay latched when release timer failed to arm"
+        );
+
+        // B: OnKillThreadFocus calls terminate_input_now(); it must clear preserved_repeat
+        // so the latch and timer do not outlive thread focus.
+        state.borrow_mut().candidate_win = Some(crate::candidate_win::CandidateWindow::new());
+        state
+            .borrow_mut()
+            .preserved_repeat
+            .mark_handled(gen, u32::from(b'A'), Instant::now());
+        super::terminate_input_now(&state);
+        assert!(
+            !state.borrow().preserved_repeat.is_active(),
+            "terminate_input_now (OnKillThreadFocus) must clear ChordRepeatGuard"
+        );
+    }
 }
