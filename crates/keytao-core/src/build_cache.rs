@@ -16,12 +16,119 @@ use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, BufRead, BufReader, Read},
     path::{Component, Path, PathBuf},
-    time::SystemTime,
+    time::{Instant, SystemTime},
 };
+
+thread_local! {
+    static SYNC_BARRIER_NS: Cell<u64> = const { Cell::new(0) };
+    static SYNC_BARRIER_FILES: Cell<u64> = const { Cell::new(0) };
+}
+
+pub(crate) fn reset_sync_barrier_counters() {
+    SYNC_BARRIER_NS.with(|c| c.set(0));
+    SYNC_BARRIER_FILES.with(|c| c.set(0));
+}
+
+pub(crate) fn sync_barrier_counters() -> (u64, u64) {
+    (
+        SYNC_BARRIER_NS.with(Cell::get),
+        SYNC_BARRIER_FILES.with(Cell::get),
+    )
+}
+
+/// Flush a batch of newly written files with a single durability barrier before
+/// publishing a receipt, manifest, or generation marker:
+/// - Linux/Android: `syncfs` on `dir`, falling back to `fsync` per file if `syncfs` fails.
+/// - macOS/iOS: plain `libc::fsync` per written file and one `F_FULLFSYNC` barrier at the end.
+/// - Windows: `FlushFileBuffers` (`File::sync_all`) per written file.
+pub fn sync_written_files(dir: &Path, files: &[PathBuf]) -> io::Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let started = Instant::now();
+    let result = sync_written_files_platform(dir, files);
+    let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    SYNC_BARRIER_NS.with(|c| c.set(c.get().saturating_add(elapsed_ns)));
+    SYNC_BARRIER_FILES.with(|c| c.set(c.get().saturating_add(files.len() as u64)));
+    result
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn sync_written_files_platform(dir: &Path, files: &[PathBuf]) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    if let Ok(dir_file) = fs::File::open(dir) {
+        // SAFETY: `dir_file` is an open descriptor on the filesystem containing `dir`.
+        if unsafe { libc::syscall(libc::SYS_syncfs, dir_file.as_raw_fd() as libc::c_long) } == 0 {
+            return Ok(());
+        }
+    }
+    for path in files {
+        fs::File::open(path)?.sync_all()?;
+    }
+    if let Ok(dir_file) = fs::File::open(dir) {
+        let _ = dir_file.sync_all();
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn sync_written_files_platform(dir: &Path, files: &[PathBuf]) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    fn fsync_fd(fd: libc::c_int) -> io::Result<()> {
+        loop {
+            // SAFETY: `fd` is a valid open file descriptor.
+            if unsafe { libc::fsync(fd) } == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+    let mut last_file = None;
+    for path in files {
+        let file = fs::File::open(path)?;
+        fsync_fd(file.as_raw_fd())?;
+        last_file = Some(file);
+    }
+    let mut fullsync_ok = false;
+    for target in [fs::File::open(dir).ok(), last_file].into_iter().flatten() {
+        let fd = target.as_raw_fd();
+        // SAFETY: `fd` is a valid open file descriptor; F_FULLFSYNC flushes the drive cache.
+        if unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) } == 0 {
+            fullsync_ok = true;
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if !matches!(
+            err.raw_os_error(),
+            Some(libc::ENOTSUP | libc::EINVAL | libc::ENOTTY)
+        ) {
+            return Err(err);
+        }
+    }
+    if !fullsync_ok {
+        if let Ok(dir_file) = fs::File::open(dir) {
+            fsync_fd(dir_file.as_raw_fd())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn sync_written_files_platform(_dir: &Path, files: &[PathBuf]) -> io::Result<()> {
+    for path in files {
+        // FlushFileBuffers requires write access on Windows.
+        fs::File::options().write(true).open(path)?.sync_all()?;
+    }
+    Ok(())
+}
 
 pub(crate) const ARTIFACT_INDEX_FILE: &str = ".keytao-artifact-index.json";
 const ARTIFACT_INDEX_VERSION: u32 = 1;

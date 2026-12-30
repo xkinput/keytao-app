@@ -463,6 +463,9 @@ fn compute_materialize_fast_digest(
     else {
         return None;
     };
+    if manifest_stat.length() == 0 {
+        return None;
+    }
 
     let mut hash = Sha256::new();
     hash.update(b"keytao-materialize-fast/v3\0");
@@ -1144,9 +1147,13 @@ fn publish_package_sources(
         }
     }
     let stage = tempfile::Builder::new().prefix(".sources-").tempdir_in(parent)?;
+    let mut staged_paths = Vec::with_capacity(files.len());
     for (relative, source) in files {
-        source.write_staged(&safe(stage.path(), relative)?)?;
+        let target = safe(stage.path(), relative)?;
+        source.write_staged(&target)?;
+        staged_paths.push(target);
     }
+    keytao_core::sync_written_files(parent, &staged_paths)?;
     crate::package_store::publish_directory(&destination, stage.path(), crate::package_fs::rename)
 }
 
@@ -1551,19 +1558,23 @@ pub(crate) fn commit_converted_source<'a>(
         Some(tempfile::tempdir_in(runtime)?)
     };
     if let Some(stage) = &stage {
+        let mut staged_paths = Vec::with_capacity(resets.len());
         for relative in resets.keys() {
             let (path, file) = source(relative);
+            let target = stage.path().join(relative);
             RuntimeFile::Disk {
                 path: path.to_owned(),
                 size: file.size,
                 sha256: file.sha256.clone(),
             }
-            .write_staged(&stage.path().join(relative))?;
+            .write_staged(&target)?;
+            staged_paths.push(target);
             manifest.owned.insert(relative.clone(), file.sha256.clone());
             manifest.generated.remove(relative);
             manifest.user_owned.remove(relative);
             manifest.runtime_overrides.remove(relative);
         }
+        keytao_core::sync_written_files(runtime, &staged_paths)?;
         for (relative, digest) in resets {
             let path = safe(runtime, relative)?;
             if optional_sha256(&path)?.as_ref() != Some(digest) {
@@ -1840,7 +1851,23 @@ fn prepare_runtime_with_cache(
         }
         let digest = stat_cache.sha256_of(path)?;
         let changed = tracked != Some(&digest);
-        disk_hashes.insert(relative.to_owned(), digest);
+        disk_hashes.insert(relative.to_owned(), digest.clone());
+        // If an untouched owned/generated YAML or Lua file became 0 bytes (e.g. power loss),
+        // repair it from sources instead of treating the empty file as a user override.
+        let lower = relative.to_ascii_lowercase();
+        let is_empty_corrupt = changed
+            && tracked.is_some()
+            && !previous.runtime_overrides.contains(relative)
+            && !previous.user_owned.contains_key(relative)
+            && fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0)
+            && (lower.ends_with(".yaml") || lower.ends_with(".yml") || lower.ends_with(".lua"))
+            && (owned.contains_key(relative)
+                || bundled_files.contains_key(relative)
+                || generated.contains_key(relative));
+        if is_empty_corrupt {
+            resets.insert(relative.to_owned(), digest);
+            return Ok(());
+        }
         if changed {
             runtime_overrides.insert(relative.to_owned());
         }
@@ -3002,11 +3029,14 @@ fn write_runtime(
     };
     let mut staged_writes = Vec::new();
     if let Some(copy_stage) = &copy_stage {
+        let mut staged_paths = Vec::with_capacity(writes.len());
         for (index, (path, source, _)) in writes.into_iter().enumerate() {
             let staged = copy_stage.path().join(index.to_string());
             source.write_staged(&staged)?;
+            staged_paths.push(staged.clone());
             staged_writes.push((path, staged));
         }
+        keytao_core::sync_written_files(runtime, &staged_paths)?;
     }
     if !staged_writes.is_empty() || !removals.is_empty() {
         write_file(&pending_path, &serde_json::to_vec(&patch)?)?;

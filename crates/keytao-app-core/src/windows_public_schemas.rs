@@ -22,7 +22,7 @@ const PUBLIC_BUILD_KEY_FILE: &str = "public-build-key.txt";
 #[cfg(any(target_os = "windows", test))]
 const PUBLIC_SOURCE_STATS_FILE: &str = ".public-source-stats.json";
 #[cfg(any(target_os = "windows", test))]
-const PUBLIC_SOURCE_STATS_VERSION: u32 = 1;
+const PUBLIC_SOURCE_STATS_VERSION: u32 = 2;
 const PREBUILT_TABLES_FILE: &str = ".keytao-prebuilt-tables.json";
 const LEGACY_LAYOUT_FILE: &str = ".legacy-layout.json";
 const LUA_SNAPSHOTS: &str = ".keytao-package-lua";
@@ -306,6 +306,25 @@ struct PublicSourceStats {
     shared_path: String,
     stats_digest: [u8; 32],
     generation: String,
+    #[serde(default)]
+    build_outputs: BTreeMap<String, u64>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn collect_public_build_outputs(root: &Path, generation: &str) -> Option<BTreeMap<String, u64>> {
+    let snapshot = root.join(generation);
+    let build_dir = keytao_core::RuntimeDirs::flat(&snapshot, &snapshot).staging_dir;
+    let mut out = BTreeMap::new();
+    for entry in std::fs::read_dir(&build_dir).ok()? {
+        let entry = entry.ok()?;
+        let meta = std::fs::symlink_metadata(entry.path()).ok()?;
+        if !meta.is_file() || meta.len() == 0 {
+            return None;
+        }
+        let name = entry.file_name().to_str()?.to_owned();
+        out.insert(name, meta.len());
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -423,7 +442,9 @@ fn public_cache_up_to_date_fast(
     let Ok(Some(cache_gen)) = read_generation_pointer(cache, "current.txt") else {
         return false;
     };
-    if cache_gen != recorded.generation || !compiled_generation(cache, &cache_gen).unwrap_or(false)
+    if cache_gen != recorded.generation
+        || !compiled_generation(cache, &cache_gen).unwrap_or(false)
+        || collect_public_build_outputs(cache, &cache_gen).as_ref() != Some(&recorded.build_outputs)
     {
         return false;
     }
@@ -433,6 +454,8 @@ fn public_cache_up_to_date_fast(
         };
         if active_gen != cache_gen
             || !has_compiled_package_at(root, key).unwrap_or(false)
+            || collect_public_build_outputs(root, &active_gen).as_ref()
+                != Some(&recorded.build_outputs)
         {
             return false;
         }
@@ -460,6 +483,9 @@ fn write_public_source_stats(
     let Ok(Some(generation)) = read_generation_pointer(cache, "current.txt") else {
         return;
     };
+    let Some(build_outputs) = collect_public_build_outputs(cache, &generation) else {
+        return;
+    };
     let data = PublicSourceStats {
         version: PUBLIC_SOURCE_STATS_VERSION,
         recorded_at,
@@ -468,6 +494,7 @@ fn write_public_source_stats(
         shared_path: shared_dir.to_string_lossy().into_owned(),
         stats_digest,
         generation,
+        build_outputs,
     };
     if let Ok(bytes) = serde_json::to_vec(&data) {
         let _ = crate::scheme_files::write_file_atomic(&cache.join(PUBLIC_SOURCE_STATS_FILE), &bytes);

@@ -31,6 +31,8 @@ pub struct InputCheckCounters {
     pub bytes_hashed: u64,
     pub dict_files_hashed: u64,
     pub full_checks: u64,
+    pub sync_barrier_ns: u64,
+    pub sync_barrier_files: u64,
 }
 
 thread_local! {
@@ -46,15 +48,19 @@ pub fn reset_input_check_counters() {
     BYTES_HASHED.with(|c| c.set(0));
     DICT_FILES_HASHED.with(|c| c.set(0));
     FULL_CHECKS_LOCAL.with(|c| c.set(0));
+    crate::build_cache::reset_sync_barrier_counters();
 }
 
 #[doc(hidden)]
 pub fn input_check_counters() -> InputCheckCounters {
+    let (sync_barrier_ns, sync_barrier_files) = crate::build_cache::sync_barrier_counters();
     InputCheckCounters {
         files_hashed: FILES_HASHED.with(|c| c.get()),
         bytes_hashed: BYTES_HASHED.with(|c| c.get()),
         dict_files_hashed: DICT_FILES_HASHED.with(|c| c.get()),
         full_checks: FULL_CHECKS_LOCAL.with(|c| c.get()),
+        sync_barrier_ns,
+        sync_barrier_files,
     }
 }
 
@@ -843,6 +849,21 @@ fn deploy_package_with_mode(
         };
         compile(&staged_dirs, mode)?;
         let _ = crate::build_cache::record_stage_artifact_index(&staged_dirs, &mut hash_file);
+        // Durability barrier: flush all compiled outputs and staged input files BEFORE
+        // writing the receipt and publishing the build generation.
+        let mut written_files: Vec<PathBuf> = edits
+            .iter()
+            .filter_map(|edit| edit.staged_source.clone())
+            .collect();
+        if let Ok(entries) = fs::read_dir(&staged_dirs.staging_dir) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                    written_files.push(entry.path());
+                }
+            }
+        }
+        crate::build_cache::sync_written_files(user, &written_files)
+            .map_err(|error| format!("sync deployment outputs: {error}"))?;
         // Verify that the user dictionary compiled into this build is still the
         // current one before publishing a ready receipt.
         if staged_user_words_matches_control(control_root, dirs, &staged_dirs)? {
@@ -851,6 +872,13 @@ fn deploy_package_with_mode(
             publish_receipt = false;
             let _ = fs::remove_file(staged_dirs.staging_dir.join(RECEIPT));
         }
+    } else if !edits.is_empty() {
+        let staged_sources: Vec<PathBuf> = edits
+            .iter()
+            .filter_map(|edit| edit.staged_source.clone())
+            .collect();
+        crate::build_cache::sync_written_files(user, &staged_sources)
+            .map_err(|error| format!("sync staged inputs: {error}"))?;
     }
     let unchanged = live_runtime_stats.is_some_and(|before| {
         input_stat_signature_runtime(control_root, dirs).is_ok_and(|after| after == before)
@@ -1790,6 +1818,19 @@ fn is_stat_cacheable(stat: &InputStat, cutoff: Option<i64>) -> bool {
     })
 }
 
+fn is_non_empty_expected_input(relative: &Path) -> bool {
+    let Some(name) = relative.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".yaml")
+        || lower.ends_with(".yml")
+        || lower.ends_with(".lua")
+        || lower.ends_with(".gram")
+        || lower.ends_with(".bin")
+        || lower == "essay.txt"
+}
+
 fn walk_input_stats(
     control_root: &Path,
     dirs: &RuntimeDirs,
@@ -1801,7 +1842,8 @@ fn walk_input_stats(
         walk_files(root, shared, &mut |relative, path| {
             if shared || !LUA_RUNTIME_STATE.iter().any(|name| relative == Path::new(name)) {
                 let stat = input_stat(path)?;
-                let cacheable = is_stat_cacheable(&stat, cutoff);
+                let cacheable = is_stat_cacheable(&stat, cutoff)
+                    && !(stat.length == 0 && is_non_empty_expected_input(relative));
                 if !cacheable {
                     all_cacheable = false;
                 }
@@ -2011,11 +2053,16 @@ fn receipt_matches_with_cache(
             return Some(false);
         }
         let schema_path = build.join(SCHEMA_RECEIPT);
+        let schema_meta = fs::symlink_metadata(&schema_path).ok()?;
+        if !schema_meta.is_file() || schema_meta.len() == 0 {
+            return Some(false);
+        }
         let schema_receipt = match cache.and_then(|c| {
             let cached_stat = c.schema_receipt_stat.as_ref()?;
             let cached_sha = c.schema_receipt_sha256?;
             let cur = input_stat(&schema_path).ok()?;
-            (cur == *cached_stat && is_stat_cacheable(&cur, cutoff)).then_some(cached_sha)
+            (cur.length > 0 && cur == *cached_stat && is_stat_cacheable(&cur, cutoff))
+                .then_some(cached_sha)
         }) {
             Some(sha) => sha,
             None => file_hash(&schema_path).ok()?,
@@ -2084,6 +2131,16 @@ fn outputs(build: &Path) -> io::Result<BTreeMap<PathBuf, u64>> {
         }
         let metadata = fs::symlink_metadata(entry.path())?;
         if metadata.is_file() {
+            if metadata.len() == 0
+                && (name == crate::DEPLOYED_FILE
+                    || name == "default.yaml"
+                    || crate::build_prune::is_rime_compiled_output(Path::new(&name)))
+            {
+                return Err(io::Error::other(format!(
+                    "empty build output: {}",
+                    name.to_string_lossy()
+                )));
+            }
             outputs.insert(name.into(), metadata.len());
         }
     }
@@ -3857,5 +3914,172 @@ mod tests {
             compiled_schema.contains("Dem2"),
             "compiled schema must contain updated name Dem2, got:\n{compiled_schema}"
         );
+    }
+
+    #[test]
+    fn truncate_empty_and_delete_each_file_kind_invalidates_fast_check_and_repairs_on_next_deploy() {
+        let dir = crate::preview::PreviewDirectory::create().unwrap();
+        let root = dir.path();
+        let shared = root.join("shared");
+        let key = "builtin/power-loss";
+        let dirs = write_minimal_package_fixture(root, &shared, key, "断电词");
+        // Also add a Lua helper file so we test Lua sources too.
+        fs::create_dir_all(dirs.user_data_dir.join("lua")).unwrap();
+        fs::write(
+            dirs.user_data_dir.join("lua/helper.lua"),
+            "local M = {}\nfunction M.ok() return true end\nreturn M\n",
+        )
+        .unwrap();
+
+        let targets = vec![PackageDeployTarget {
+            package_key: key.into(),
+            package_name: "power-loss".into(),
+            materialize_error: None,
+            staged_inputs: None,
+        }];
+
+        // Initial deploy and warm aggregate stat cache.
+        deploy_packages(root, &shared, None, &targets, |_| {}).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        assert!(all_targets_up_to_date(root, &shared, None, &targets));
+        assert!(all_targets_up_to_date(root, &shared, None, &targets));
+
+        let build = dirs.user_data_dir.join("build");
+        let orig_table = fs::read(build.join("demo.table.bin")).unwrap();
+        let orig_reverse = fs::read(build.join("demo.reverse.bin")).unwrap();
+        let orig_prism = fs::read(build.join("demo.prism.bin")).unwrap();
+        assert!(orig_table.len() > 64);
+        assert!(orig_reverse.len() > 64);
+        assert!(orig_prism.len() > 64);
+
+        let compiled_kinds = [
+            "demo.table.bin",
+            "demo.reverse.bin",
+            "demo.prism.bin",
+            "demo.schema.yaml",
+            "default.yaml",
+            crate::DEPLOYED_FILE,
+            SCHEMA_RECEIPT,
+            RECEIPT,
+        ];
+
+        for file_name in compiled_kinds {
+            for mode in ["truncate", "empty", "delete"] {
+                let target_path = build.join(file_name);
+                let before_len = fs::metadata(&target_path).unwrap().len();
+                match mode {
+                    "truncate" => {
+                        // Keep > 48 bytes when possible so binary magic headers stay intact!
+                        let cut = if before_len > 64 { 60 } else { (before_len / 2).max(1) };
+                        let f = fs::File::options().write(true).open(&target_path).unwrap();
+                        f.set_len(cut).unwrap();
+                    }
+                    "empty" => {
+                        let f = fs::File::options().write(true).open(&target_path).unwrap();
+                        f.set_len(0).unwrap();
+                    }
+                    "delete" => {
+                        fs::remove_file(&target_path).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+
+                assert!(
+                    !all_targets_up_to_date(root, &shared, None, &targets),
+                    "{file_name} ({mode}) must end nothing-changed fast check"
+                );
+                assert!(
+                    !package_receipt_matches(root, &dirs),
+                    "{file_name} ({mode}) must invalidate package_receipt_matches"
+                );
+
+                let mut steps = Vec::new();
+                deploy_packages(root, &shared, None, &targets, |p| steps.push(p.step)).unwrap();
+                assert!(
+                    steps.contains(&DeployStep::Done),
+                    "{file_name} ({mode}) next deploy must rebuild/repair, got {steps:?}"
+                );
+                assert!(
+                    fs::metadata(&target_path).is_ok_and(|m| m.len() > 0),
+                    "{file_name} ({mode}) must be repaired to non-zero size"
+                );
+                assert_eq!(
+                    fs::read(build.join("demo.table.bin")).unwrap(),
+                    orig_table,
+                    "table.bin must be intact after repairing {file_name} ({mode})"
+                );
+                assert_eq!(
+                    fs::read(build.join("demo.reverse.bin")).unwrap(),
+                    orig_reverse,
+                    "reverse.bin must be intact after repairing {file_name} ({mode})"
+                );
+                assert!(package_receipt_matches(root, &dirs));
+            }
+        }
+
+        // Source files: truncate, empty, and delete must each immediately end nothing-changed.
+        let source_kinds = [
+            "demo.dict.yaml",
+            "demo.schema.yaml",
+            "default.custom.yaml",
+            "lua/helper.lua",
+        ];
+        for rel in source_kinds {
+            let path = dirs.user_data_dir.join(rel);
+            let orig = fs::read(&path).unwrap();
+            for mode in ["truncate", "empty", "delete"] {
+                match mode {
+                    "truncate" => {
+                        let f = fs::File::options().write(true).open(&path).unwrap();
+                        f.set_len((orig.len() as u64 / 2).max(1)).unwrap();
+                    }
+                    "empty" => {
+                        let f = fs::File::options().write(true).open(&path).unwrap();
+                        f.set_len(0).unwrap();
+                    }
+                    "delete" => {
+                        fs::remove_file(&path).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(
+                    !all_targets_up_to_date(root, &shared, None, &targets),
+                    "source {rel} ({mode}) must end nothing-changed fast check"
+                );
+                fs::write(&path, &orig).unwrap();
+            }
+        }
+
+        // Verify the repaired deployment still types the expected word via librime.
+        let marker = root.join(RuntimeDirs::MIGRATION_MARKER);
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(
+            &marker,
+            serde_json::json!({
+                "version": RuntimeDirs::MIGRATION_VERSION,
+                "runtime_package": key,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        switch_ready_package(root, &shared, key).unwrap();
+        let runtime = crate::ImeRuntime::with_dirs(root, shared.to_string_lossy().into_owned());
+        runtime.init_without_deploy().unwrap();
+        let session = runtime.create_session().unwrap();
+        let mut last = None;
+        for ch in "cs".chars() {
+            last = Some(session.process_key_result(ch as u32, 0));
+        }
+        let texts: Vec<String> = last
+            .unwrap()
+            .unwrap()
+            .state
+            .candidates
+            .iter()
+            .map(|c| c.text.clone())
+            .collect();
+        assert!(texts.iter().any(|t| t == "断电词"), "got {texts:?}");
+        drop(session);
+        let _ = runtime.shutdown();
     }
 }
