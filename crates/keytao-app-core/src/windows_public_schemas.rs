@@ -414,7 +414,7 @@ fn compute_public_source_stats_digest(
     }
     let cutoff = keytao_core::isolated_deploy::input_stat_cutoff_secs()?;
     let pkg = collect_cacheable_dir_stats(package_dir, cutoff)?;
-    let eng = english_dir.map(|d| collect_cacheable_dir_stats(d, cutoff)).transpose()?;
+    let eng = match english_dir { Some(d) => Some(collect_cacheable_dir_stats(d, cutoff)?), None => None };
     let shared = collect_cacheable_dir_stats(shared_dir, cutoff)?;
     let mut hash = Sha256::new();
     hash.update(b"keytao-windows-public-source-stats/v2\0");
@@ -1113,7 +1113,7 @@ pub fn publish_active_if_needed(root: &Path) -> Result<(), String> {
         == SingleflightOutcome::TimedOut
     {
         keytao_core::rt_log!(
-            keytao_core::runtime_log::Level::Warn,
+            keytao_core::runtime_log::Level::Info,
             "app",
             "windows_public_deploy_wait_timeout",
             package = key,

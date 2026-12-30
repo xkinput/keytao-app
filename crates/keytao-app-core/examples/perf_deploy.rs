@@ -248,7 +248,7 @@ async fn bench_package_suite(
 
         if let Some((schema, opt)) = switch_test {
             rows[4].push(measure_op(&host.root, &key, || async {
-                ime_settings::set_schema_switch(host.clone(), schema, opt, 1).map_err(|e| e.to_string())
+                ime_settings::set_schema_switch(host.clone(), schema, opt, 1).map(|_| ()).map_err(|e| e.to_string())
             }).await?);
         }
         if user_word {
@@ -277,7 +277,7 @@ async fn bench_package_suite(
             rows[1].push(measure_op(&host.root, &key, || deploy::deploy_package(&host.core, &host.root, &key)).await?);
         }
         rows[8].push(measure_op(&host.root, &key, || async {
-            packages::remove_scheme_package(&host.core, &key, &host).await.map_err(|e| e.to_string())
+            packages::remove_scheme_package(&host.core, &key, &host).await.map(|_| ()).map_err(|e| e.to_string())
         }).await?);
     }
     for (label, samples) in [
