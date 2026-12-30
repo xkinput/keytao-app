@@ -421,8 +421,32 @@ print(f"{rss:.3f} {anon:.3f} {threads} {switches}")
 PY
 }
 
+read_proc_threads() {
+  python3 - "$1" <<'PY'
+import glob, sys
+pid = sys.argv[1]
+out = {}
+for p in glob.glob(f"/proc/{pid}/task/*/status"):
+    tid = p.split("/")[-2]
+    name = "?"
+    sw = 0
+    try:
+        with open(p) as f:
+            for line in f:
+                if line.startswith("Name:"): name = line.split(":", 1)[1].strip()
+                elif line.startswith("voluntary_ctxt_switches:") or line.startswith("nonvoluntary_ctxt_switches:"):
+                    sw += int(line.split()[1])
+        out[tid] = (name, sw)
+    except FileNotFoundError:
+        pass
+for tid, (name, sw) in sorted(out.items()):
+    print(f"{tid}\t{name}\t{sw}")
+PY
+}
+
 METRICS_FILE="$WORK_DIR/metrics.tsv"
 : > "$METRICS_FILE"
+THREAD_NOTE=""
 
 for run in $(seq 1 "$RUNS"); do
   rm -f "$XDG_RUNTIME_DIR/keytao-ime.ready"
@@ -452,6 +476,9 @@ PY
 
   sleep 0.8
   read -r RSS0 ANON0 THR0 CS0 <<< "$(read_proc_mem "$DPID")"
+  if [[ "$run" -eq 1 ]]; then
+    read_proc_threads "$DPID" > "$WORK_DIR/threads-before.tsv"
+  fi
   echo -e "daemon_rss_start_mb\t$RSS0" >> "$METRICS_FILE"
   echo -e "daemon_anon_start_mb\t$ANON0" >> "$METRICS_FILE"
   echo -e "daemon_threads_start\t$THR0" >> "$METRICS_FILE"
@@ -459,6 +486,29 @@ PY
   # Idle wake-ups per second over 5s before typing
   sleep 5
   read -r _ _ _ CS1 <<< "$(read_proc_mem "$DPID")"
+  if [[ "$run" -eq 1 ]]; then
+    read_proc_threads "$DPID" > "$WORK_DIR/threads-after.tsv"
+    THREAD_NOTE="$(python3 - "$WORK_DIR/threads-before.tsv" "$WORK_DIR/threads-after.tsv" <<'PY'
+import sys
+def load(p):
+    d = {}
+    with open(p) as f:
+        for line in f:
+            tid, name, sw = line.rstrip("\n").split("\t")
+            d[tid] = (name, int(sw))
+    return d
+a, b = load(sys.argv[1]), load(sys.argv[2])
+parts = []
+for tid, (name, sw1) in sorted(b.items()):
+    sw0 = a.get(tid, (name, sw1))[1]
+    d = sw1 - sw0
+    if d > 0:
+        parts.append(f"{name}:{d}")
+names = sorted(name for name, _ in b.values())
+print("threads=[" + ",".join(names) + "] active_idle_5s=[" + ",".join(parts) + "]")
+PY
+)"
+  fi
   WAKE_IDLE="$(python3 -c "print(f'{($CS1 - $CS0) / 5.0:.3f}')")"
   echo -e "idle_wakeups_per_sec_start\t$WAKE_IDLE" >> "$METRICS_FILE"
 
@@ -499,6 +549,7 @@ if command -v weston >/dev/null 2>&1; then
   sleep 0.8
   if [[ -S "$XDG_RUNTIME_DIR/$W_SOCK" ]]; then
     WAYLAND_NOTE="weston headless"
+    WL_EXITED_REASON=""
     for run in $(seq 1 "$RUNS"); do
       rm -f "$XDG_RUNTIME_DIR/keytao-ime.ready"
       LAST_DAEMON_LOG="$WORK_DIR/wl-$run.log"
@@ -513,10 +564,15 @@ if command -v weston >/dev/null 2>&1; then
         WWAKE="$(python3 -c "print(f'{($WCS1 - $WCS0) / 3.0:.3f}')")"
         echo -e "wayland_rss_start_mb\t$WRSS" >> "$METRICS_FILE"
         echo -e "wayland_idle_wakeups_per_sec\t$WWAKE" >> "$METRICS_FILE"
+      elif [[ -z "$WL_EXITED_REASON" && -f "$LAST_DAEMON_LOG" ]]; then
+        WL_EXITED_REASON="$(grep -E "input_method|Wayland backend stopped|unavailable|exiting" "$LAST_DAEMON_LOG" | tail -n 1 | tr '\r\n' ' ' || true)"
       fi
       kill "$DPID" 2>/dev/null || true
       wait "$DPID" 2>/dev/null || true
     done
+    if [[ -n "$WL_EXITED_REASON" ]]; then
+      WAYLAND_NOTE="weston headless (daemon exited: $WL_EXITED_REASON)"
+    fi
   fi
   kill "$WPID" 2>/dev/null || true
 fi
@@ -524,9 +580,9 @@ fi
 COMMIT="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 LOADAVG="$(cat /proc/loadavg)"
 
-python3 - "$METRICS_FILE" "$COMMIT" "$RUNS" "$LOADAVG" "$BIN_SIZE_MB" "$WAYLAND_NOTE" <<'PY'
+python3 - "$METRICS_FILE" "$COMMIT" "$RUNS" "$LOADAVG" "$BIN_SIZE_MB" "$WAYLAND_NOTE" "$THREAD_NOTE" <<'PY'
 import collections, statistics, sys
-path, commit, runs, loadavg, bin_mb, wl_note = sys.argv[1:7]
+path, commit, runs, loadavg, bin_mb, wl_note, thread_note = sys.argv[1:8]
 data = collections.defaultdict(list)
 with open(path) as f:
     for line in f:
@@ -536,6 +592,8 @@ with open(path) as f:
 print()
 print("================ LINUX DESKTOP IME PERF TABLE ================")
 print(f"Commit: {commit} | Runs: {runs} | loadavg: {loadavg} | Wayland: {wl_note}")
+if thread_note:
+    print(f"Threads: {thread_note}")
 print()
 print("| Metric | Median | Worst | All Runs |")
 print("|---|---:|---:|---|")

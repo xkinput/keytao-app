@@ -445,19 +445,17 @@ public static class KeyTaoPerfHost {
     }
 
     private static void PumpWpfOnce() {
-        DispatcherFrame frame = new DispatcherFrame();
-        Dispatcher.CurrentDispatcher.BeginInvoke(
-            DispatcherPriority.Background,
-            new DispatcherOperationCallback(f => { ((DispatcherFrame)f).Continue = false; return null; }),
-            frame);
-        Dispatcher.PushFrame(frame);
+        // Dispatch Win32 input/TSF messages directly without waiting for a
+        // 60 Hz DispatcherPriority.Background render tick.
+        PumpWin32Once();
     }
 
     private static void PumpWpf(int ms) {
+        // Avoid allocating thousands of DispatcherFrame objects during idle waits.
         Stopwatch sw = Stopwatch.StartNew();
         do {
-            PumpWpfOnce();
-            Thread.Sleep(2);
+            PumpWin32Once();
+            Thread.Sleep(5);
         } while (sw.ElapsedMilliseconds < ms);
     }
 
@@ -583,6 +581,7 @@ public static class KeyTaoPerfHost {
             if (coldPanelMs < 0) throw new InvalidOperationException("Candidate panel did not appear on cold first key");
 
             double memAfterFirstPanel = PrivateBytesMB();
+            double gcAfterFirstPanel = (double)GC.GetTotalMemory(false) / (1024.0 * 1024.0);
             int threadsAfterFirstPanel = ThreadCount();
 
             SendKeyTap((ushort)'J');
@@ -626,7 +625,12 @@ public static class KeyTaoPerfHost {
             WaitForCandidateState(false, 2000, pumpOnce);
             pump(5200);
             double memHidden5s = PrivateBytesMB();
+            double gcHidden5s = (double)GC.GetTotalMemory(false) / (1024.0 * 1024.0);
             int threadsHidden5s = ThreadCount();
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            double memHidden5sAfterGc = PrivateBytesMB();
 
             warmNextMs.Sort();
             double warmMed = warmNextMs[warmNextMs.Count / 2];
@@ -639,6 +643,8 @@ public static class KeyTaoPerfHost {
             EmitMetric("mem_delta_panel_mb", memAfterFirstPanel - memBefore);
             EmitMetric("mem_hidden_5s_mb", memHidden5s);
             EmitMetric("mem_delta_hidden_5s_mb", memHidden5s - memBefore);
+            EmitMetric("mem_delta_hidden_5s_after_gc_mb", memHidden5sAfterGc - memBefore);
+            EmitMetric("gc_managed_delta_hidden_mb", gcHidden5s - gcAfterFirstPanel);
             EmitMetric("threads_delta_load", threadsAfterLoad - threadsBefore);
             EmitMetric("threads_delta_panel", threadsAfterFirstPanel - threadsBefore);
             EmitMetric("threads_delta_hidden_5s", threadsHidden5s - threadsBefore);
@@ -744,6 +750,108 @@ function Invoke-HostRun([string]$Mode, [bool]$Run500, [int]$RunIndex) {
     return $metrics
 }
 
+function Set-VerboseRuntimeLog([bool]$Enable) {
+    $userRoot = Join-Path $env:APPDATA "keytao"
+    $cfgPath = Join-Path $userRoot "runtime-log.json"
+    if ($Enable) {
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($cfgPath, '{"enabled":true,"level":"verbose"}', $utf8NoBom)
+    } elseif (Test-Path -LiteralPath $cfgPath) {
+        Remove-Item -LiteralPath $cfgPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Clear-RuntimeLogs {
+    $logDir = Join-Path $env:APPDATA "keytao\log"
+    if (Test-Path -LiteralPath $logDir -PathType Container) {
+        Get-ChildItem -LiteralPath $logDir -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Read-RuntimeLogEvents([string]$FileName) {
+    $events = New-Object System.Collections.Generic.List[object]
+    $path = Join-Path (Join-Path $env:APPDATA "keytao\log") $FileName
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $events }
+    foreach ($line in (Get-Content -LiteralPath $path -ErrorAction SilentlyContinue)) {
+        if (-not $line -or -not $line.TrimStart().StartsWith("{")) { continue }
+        try {
+            $obj = $line | ConvertFrom-Json
+            if ($obj) { $events.Add($obj) }
+        } catch {}
+    }
+    return $events
+}
+
+function Measure-RealCdnPackageServerMemory([string]$ServerExe) {
+    $results = @{}
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $manifestUrl = "https://dl.keytao.rea.ink/schemes/manifest.json"
+        $resp = Invoke-WebRequest -Uri $manifestUrl -UseBasicParsing -TimeoutSec 15
+        $manifest = $resp.Content | ConvertFrom-Json
+        $targets = @()
+        if ($manifest.schemes) {
+            foreach ($prop in $manifest.schemes.PSObject.Properties) {
+                if ($prop.Name -match 'keytao|jiandao|jd6' -and $prop.Value.url) {
+                    $targets += [pscustomobject]@{ Key = "server_private_jd6_mb"; Name = $prop.Name; Url = [string]$prop.Value.url }
+                    break
+                }
+            }
+        }
+        if ($manifest.addons -and $manifest.addons.wanxiang -and $manifest.addons.wanxiang.variants) {
+            $vProp = $manifest.addons.wanxiang.variants.PSObject.Properties | Where-Object { $_.Name -eq "base" } | Select-Object -First 1
+            if (-not $vProp) { $vProp = $manifest.addons.wanxiang.variants.PSObject.Properties | Select-Object -First 1 }
+            if ($vProp -and $vProp.Value.url) {
+                $targets += [pscustomobject]@{ Key = "server_private_wanxiang_mb"; Name = "wanxiang"; Url = [string]$vProp.Value.url }
+            }
+        }
+        $userRoot = Join-Path $env:APPDATA "keytao"
+        $runtimeRoot = Join-Path $userRoot "runtime"
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        foreach ($t in $targets) {
+            try {
+                $zipPath = Join-Path $OutputDir ("pkg-" + $t.Name + ".zip")
+                $pkgRel = "perf/" + $t.Name
+                $pkgDir = Join-Path $runtimeRoot ("perf\" + $t.Name)
+                if (Test-Path -LiteralPath $pkgDir) { Remove-Item -LiteralPath $pkgDir -Recurse -Force }
+                New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+                Invoke-WebRequest -Uri $t.Url -OutFile $zipPath -UseBasicParsing -TimeoutSec 25
+                Expand-Archive -LiteralPath $zipPath -DestinationPath $pkgDir -Force
+                # Flatten single top-level directory if zip wraps files in a folder.
+                $children = @(Get-ChildItem -LiteralPath $pkgDir)
+                if ($children.Count -eq 1 -and $children[0].PSIsContainer) {
+                    Get-ChildItem -LiteralPath $children[0].FullName | Move-Item -Destination $pkgDir -Force
+                    Remove-Item -LiteralPath $children[0].FullName -Recurse -Force
+                }
+                [System.IO.File]::WriteAllText((Join-Path $runtimeRoot ".keytao-migration.json"), ('{"version":1,"runtime_package":"' + $pkgRel + '"}'), $utf8NoBom)
+                $dep = Start-Process -FilePath $ServerExe -ArgumentList "--deploy" -NoNewWindow -Wait -PassThru
+                if ($dep.ExitCode -eq 0) {
+                    Clear-RuntimeLogs
+                    $s = Start-ImeServerTimed -ServerExe $ServerExe
+                    # Wait up to 15 s for background warmup to finish loading the real package.
+                    $wDeadline = [DateTime]::UtcNow.AddSeconds(15)
+                    while ([DateTime]::UtcNow -lt $wDeadline) {
+                        $ev = Read-RuntimeLogEvents "keytao-windows-ime-server.log" | Where-Object { $_.ev -eq "server_build_end" }
+                        if ($ev) { break }
+                        Start-Sleep -Milliseconds 100
+                    }
+                    Start-Sleep -Milliseconds 300
+                    if ($script:ServerProc -and -not $script:ServerProc.HasExited) {
+                        $script:ServerProc.Refresh()
+                        $results[$t.Key] = $script:ServerProc.PrivateMemorySize64 / 1MB
+                    }
+                    Stop-ImeServer
+                }
+            } catch {
+                Write-Host ("CDN package measurement skipped for {0}: {1}" -f $t.Name, $_.Exception.Message)
+            }
+        }
+    } catch {
+        Write-Host ("CDN manifest unavailable (skipped real-package server memory): {0}" -f $_.Exception.Message)
+    }
+    return $results
+}
+
 $failed = $false
 try {
     $commit = (& git -C $repoRoot rev-parse --short HEAD 2>$null)
@@ -751,44 +859,100 @@ try {
     $staged = Stage-Runtime
     Deploy-PerfScheme -ServerExe $staged.ServerPath
     Build-HostExe
+    Set-VerboseRuntimeLog -Enable $true
 
-    # 1. Server startup time & memory (Runs times)
+    $hostKeys = @("mem_delta_load_mb", "mem_delta_panel_mb", "mem_delta_hidden_5s_mb",
+                  "mem_delta_hidden_5s_after_gc_mb", "gc_managed_delta_hidden_mb",
+                  "mem_after_load_mb", "mem_after_panel_mb", "mem_hidden_5s_mb",
+                  "threads_delta_load", "threads_delta_panel", "threads_delta_hidden_5s",
+                  "activate_ms", "cold_first_panel_ms", "warm_next_panel_med_ms", "warm_next_panel_max_ms")
+
+    # 1. Fresh server + fresh EDIT host for EVERY repetition (3 values for true post-login cold case).
     $srvStartMs = @()
     $srvPrivStart = @()
     $srvWsStart = @()
     $srvThreads = @()
+    $srvPriv500 = @()
+    $freshEditData = @{}
+    foreach ($k in $hostKeys) { $freshEditData[$k] = @() }
+    $logServerBuild = @()
+    $logWarmupTotal = @()
+    $logWarmupEngine = @()
+    $logWarmupFont = @()
+    $logFirstShow = @()
+    $logFirstTheme = @()
+    $logFirstWin = @()
+    $logFirstRend = @()
+    $logFirstRender = @()
+    $logFirstUpload = @()
+    $logEditKeyToPanel = @()
+
     for ($i = 0; $i -lt $Runs; $i++) {
+        Clear-RuntimeLogs
         $s = Start-ImeServerTimed -ServerExe $staged.ServerPath
         $srvStartMs += $s.StartMs
         $srvPrivStart += $s.PrivateMB
         $srvWsStart += $s.WorkingSetMB
         $srvThreads += [double]$s.Threads
-    }
 
-    # 2. Classic EDIT host (Runs times; run 1 also exercises 500 keys on server)
-    $editKeys = @("mem_delta_load_mb", "mem_delta_panel_mb", "mem_delta_hidden_5s_mb",
-                  "mem_after_load_mb", "mem_after_panel_mb", "mem_hidden_5s_mb",
-                  "threads_delta_load", "threads_delta_panel", "threads_delta_hidden_5s",
-                  "activate_ms", "cold_first_panel_ms", "warm_next_panel_med_ms", "warm_next_panel_max_ms")
-    $editData = @{}
-    foreach ($k in $editKeys) { $editData[$k] = @() }
-    $srvPriv500 = @()
-    for ($i = 0; $i -lt $Runs; $i++) {
         $m = Invoke-HostRun -Mode "edit" -Run500 ($i -eq 0) -RunIndex ($i + 1)
-        foreach ($k in $editKeys) { $editData[$k] += $m[$k] }
+        foreach ($k in $hostKeys) { $freshEditData[$k] += $m[$k] }
         if ($script:ServerProc -and -not $script:ServerProc.HasExited) {
             $script:ServerProc.Refresh()
             $srvPriv500 += ($script:ServerProc.PrivateMemorySize64 / 1MB)
         }
+        Start-Sleep -Milliseconds 350
+        foreach ($ev in (Read-RuntimeLogEvents "keytao-windows-ime-server.log")) {
+            if ($ev.ev -eq "server_build_end" -and $null -ne $ev.dur_ms) { $logServerBuild += [double]$ev.dur_ms }
+        }
+        $firstShowSeen = $false
+        foreach ($ev in (Read-RuntimeLogEvents "keytao-windows-ime.log")) {
+            if ($ev.ev -eq "engine_warmup_end" -and $null -ne $ev.dur_ms) {
+                $logWarmupTotal += [double]$ev.dur_ms
+                if ($null -ne $ev.engine_ms) { $logWarmupEngine += [double]$ev.engine_ms }
+                if ($null -ne $ev.font_ms) { $logWarmupFont += [double]$ev.font_ms }
+            } elseif ($ev.ev -eq "candidate_show" -and -not $firstShowSeen -and $null -ne $ev.dur_ms) {
+                $firstShowSeen = $true
+                $logFirstShow += [double]$ev.dur_ms
+                if ($null -ne $ev.theme_ms) { $logFirstTheme += [double]$ev.theme_ms }
+                if ($null -ne $ev.window_ms) { $logFirstWin += [double]$ev.window_ms }
+                if ($null -ne $ev.renderer_ms) { $logFirstRend += [double]$ev.renderer_ms }
+                if ($null -ne $ev.render_ms) { $logFirstRender += [double]$ev.render_ms }
+                if ($null -ne $ev.upload_ms) { $logFirstUpload += [double]$ev.upload_ms }
+            } elseif ($ev.ev -eq "key_to_panel" -and $null -ne $ev.dur_ms) {
+                $logEditKeyToPanel += [double]$ev.dur_ms
+            }
+        }
     }
 
-    # 3. WPF TextBox host (Runs times)
+    # 2. Warm server + fresh EDIT host (3 repetitions, reusing the live server from run 3).
+    $warmEditData = @{}
+    foreach ($k in $hostKeys) { $warmEditData[$k] = @() }
+    for ($i = 0; $i -lt $Runs; $i++) {
+        $m = Invoke-HostRun -Mode "edit" -Run500 $false -RunIndex ($Runs + $i + 1)
+        foreach ($k in $hostKeys) { $warmEditData[$k] += $m[$k] }
+    }
+
+    # 3. Warm server + fresh WPF TextBox host (3 repetitions, isolated DLL logs).
+    Clear-RuntimeLogs
     $wpfData = @{}
-    foreach ($k in $editKeys) { $wpfData[$k] = @() }
+    foreach ($k in $hostKeys) { $wpfData[$k] = @() }
     for ($i = 0; $i -lt $Runs; $i++) {
         $m = Invoke-HostRun -Mode "wpf" -Run500 $false -RunIndex ($i + 1)
-        foreach ($k in $editKeys) { $wpfData[$k] += $m[$k] }
+        foreach ($k in $hostKeys) { $wpfData[$k] += $m[$k] }
     }
+    Start-Sleep -Milliseconds 350
+    $logWpfKeyToPanel = @()
+    foreach ($ev in (Read-RuntimeLogEvents "keytao-windows-ime.log")) {
+        if ($ev.ev -eq "key_to_panel" -and $null -ne $ev.dur_ms) {
+            $logWpfKeyToPanel += [double]$ev.dur_ms
+        }
+    }
+    Stop-ImeServer
+
+    # 4. Real CDN packages server memory (best-effort, non-fatal if CDN unreachable).
+    Clear-RuntimeLogs
+    $cdnMem = Measure-RealCdnPackageServerMemory -ServerExe $staged.ServerPath
 
     Write-Host ""
     Write-Host "================ WINDOWS DESKTOP IME PERF TABLE ================"
@@ -805,26 +969,49 @@ try {
         @{ Name = "server_ws_start_mb"; Vals = $srvWsStart },
         @{ Name = "server_private_after_500keys_mb"; Vals = $srvPriv500 },
         @{ Name = "server_threads"; Vals = $srvThreads },
-        @{ Name = "edit_activate_ms"; Vals = $editData["activate_ms"] },
-        @{ Name = "edit_cold_first_panel_ms"; Vals = $editData["cold_first_panel_ms"] },
-        @{ Name = "edit_warm_next_panel_med_ms"; Vals = $editData["warm_next_panel_med_ms"] },
-        @{ Name = "edit_warm_next_panel_max_ms"; Vals = $editData["warm_next_panel_max_ms"] },
-        @{ Name = "edit_private_delta_load_mb"; Vals = $editData["mem_delta_load_mb"] },
-        @{ Name = "edit_private_delta_panel_mb"; Vals = $editData["mem_delta_panel_mb"] },
-        @{ Name = "edit_private_delta_hidden_5s_mb"; Vals = $editData["mem_delta_hidden_5s_mb"] },
-        @{ Name = "edit_threads_delta_load"; Vals = $editData["threads_delta_load"] },
-        @{ Name = "edit_threads_delta_panel"; Vals = $editData["threads_delta_panel"] },
+        @{ Name = "fresh_srv_edit_activate_ms"; Vals = $freshEditData["activate_ms"] },
+        @{ Name = "fresh_srv_edit_cold_first_panel_ms"; Vals = $freshEditData["cold_first_panel_ms"] },
+        @{ Name = "warm_srv_edit_activate_ms"; Vals = $warmEditData["activate_ms"] },
+        @{ Name = "warm_srv_edit_cold_first_panel_ms"; Vals = $warmEditData["cold_first_panel_ms"] },
+        @{ Name = "edit_warm_next_panel_med_ms"; Vals = $freshEditData["warm_next_panel_med_ms"] },
+        @{ Name = "edit_warm_next_panel_max_ms"; Vals = $freshEditData["warm_next_panel_max_ms"] },
+        @{ Name = "edit_private_delta_load_mb"; Vals = $freshEditData["mem_delta_load_mb"] },
+        @{ Name = "edit_private_delta_panel_mb"; Vals = $freshEditData["mem_delta_panel_mb"] },
+        @{ Name = "edit_private_delta_hidden_5s_mb"; Vals = $freshEditData["mem_delta_hidden_5s_mb"] },
+        @{ Name = "edit_threads_delta_load"; Vals = $freshEditData["threads_delta_load"] },
+        @{ Name = "edit_threads_delta_panel"; Vals = $freshEditData["threads_delta_panel"] },
         @{ Name = "wpf_activate_ms"; Vals = $wpfData["activate_ms"] },
         @{ Name = "wpf_cold_first_panel_ms"; Vals = $wpfData["cold_first_panel_ms"] },
         @{ Name = "wpf_warm_next_panel_med_ms"; Vals = $wpfData["warm_next_panel_med_ms"] },
         @{ Name = "wpf_private_delta_load_mb"; Vals = $wpfData["mem_delta_load_mb"] },
         @{ Name = "wpf_private_delta_panel_mb"; Vals = $wpfData["mem_delta_panel_mb"] },
         @{ Name = "wpf_private_delta_hidden_5s_mb"; Vals = $wpfData["mem_delta_hidden_5s_mb"] },
-        @{ Name = "wpf_threads_delta_load"; Vals = $wpfData["threads_delta_load"] }
+        @{ Name = "wpf_private_delta_hidden_5s_after_gc_mb"; Vals = $wpfData["mem_delta_hidden_5s_after_gc_mb"] },
+        @{ Name = "wpf_gc_managed_delta_hidden_mb"; Vals = $wpfData["gc_managed_delta_hidden_mb"] },
+        @{ Name = "wpf_threads_delta_load"; Vals = $wpfData["threads_delta_load"] },
+        @{ Name = "log_server_build_ms"; Vals = $logServerBuild },
+        @{ Name = "log_warmup_total_ms"; Vals = $logWarmupTotal },
+        @{ Name = "log_warmup_engine_ms"; Vals = $logWarmupEngine },
+        @{ Name = "log_warmup_font_ms"; Vals = $logWarmupFont },
+        @{ Name = "log_edit_first_show_ms"; Vals = $logFirstShow },
+        @{ Name = "log_edit_first_theme_ms"; Vals = $logFirstTheme },
+        @{ Name = "log_edit_first_win_ms"; Vals = $logFirstWin },
+        @{ Name = "log_edit_first_rend_ms"; Vals = $logFirstRend },
+        @{ Name = "log_edit_first_render_ms"; Vals = $logFirstRender },
+        @{ Name = "log_edit_first_upload_ms"; Vals = $logFirstUpload },
+        @{ Name = "log_edit_key_to_panel_med_ms"; Vals = $logEditKeyToPanel },
+        @{ Name = "log_wpf_key_to_panel_med_ms"; Vals = $logWpfKeyToPanel }
     )
+    foreach ($cdnKey in @("server_private_jd6_mb", "server_private_wanxiang_mb")) {
+        if ($cdnMem.ContainsKey($cdnKey)) {
+            $rows += @{ Name = $cdnKey; Vals = @([double]$cdnMem[$cdnKey]) }
+        }
+    }
     foreach ($r in $rows) {
+        if (-not $r.Vals -or $r.Vals.Count -eq 0) { continue }
         $st = Get-Stats -Values $r.Vals
-        Write-Host ("| {0} | {1:F2} | {2:F2} | {3} |" -f $r.Name, $st.Median, $st.Worst, $st.All)
+        $allOut = if ($r.Vals.Count -gt 6) { "n=$($r.Vals.Count)" } else { $st.All }
+        Write-Host ("| {0} | {1:F2} | {2:F2} | {3} |" -f $r.Name, $st.Median, $st.Worst, $allOut)
     }
     Write-Host "================================================================"
 } catch {
@@ -832,6 +1019,7 @@ try {
     Show-FailureDiagnostics
     throw
 } finally {
+    Set-VerboseRuntimeLog -Enable $false
     Stop-ImeServer
     if ($script:RegisteredDll -and (Test-Path -LiteralPath $script:RegisteredDll -PathType Leaf)) {
         try { Start-Process -FilePath "regsvr32.exe" -ArgumentList ('/s /u "' + $script:RegisteredDll + '"') -Wait | Out-Null } catch {}
