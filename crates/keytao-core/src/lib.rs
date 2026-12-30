@@ -11,8 +11,9 @@ mod deployment_state;
 pub mod lua_action;
 pub use deployment_state::{
     current_deploy_progress, deployment_in_progress, deployment_progress_message,
-    mark_deployment_failed, scheme_operation_progress_message, track_usable_input_session,
-    DeployProgress, DeployStep, DeploymentState, SchemeConversionProgress,
+    has_usable_input_session, mark_deployment_failed, scheme_operation_progress_message,
+    track_usable_input_session, DeployProgress, DeployStep, DeploymentState,
+    SchemeConversionProgress,
 };
 #[cfg(test)]
 mod deployment_state_tests;

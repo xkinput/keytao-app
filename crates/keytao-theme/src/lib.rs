@@ -2453,7 +2453,17 @@ fn clamp(value: f32, min: f32, max: f32) -> f32 {
     }
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 fn path_signature(path: &Path) -> String {
+    const MAX_HASHED_BYTES: u64 = 64 * 1024;
     let Ok(meta) = fs::metadata(path) else {
         return format!("{}:missing", path.display());
     };
@@ -2461,9 +2471,42 @@ fn path_signature(path: &Path) -> String {
         .modified()
         .ok()
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_millis())
+        .map(|duration| duration.as_nanos())
         .unwrap_or_default();
-    format!("{}:{mtime}:{}", path.display(), meta.len())
+    let extra = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            format!(
+                ":{}:{}:{}:{}",
+                meta.dev(),
+                meta.ino(),
+                meta.ctime(),
+                meta.ctime_nsec()
+            )
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            format!(":{}:{}", meta.creation_time(), meta.last_write_time())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            String::new()
+        }
+    };
+    let content_hash = if meta.is_file() && meta.len() <= MAX_HASHED_BYTES {
+        fs::read(path)
+            .map(|bytes| format!(":{:016x}", fnv1a_64(&bytes)))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    format!(
+        "{}:{mtime}:{}{extra}{content_hash}",
+        path.display(),
+        meta.len()
+    )
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -4023,5 +4066,51 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &reloaded));
         assert_ne!(first.panel.background, reloaded.panel.background);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof_3_3_theme_resolver_notices_same_mtime_same_size_change_after_ttl() {
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-theme-stale-proof-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let theme_path = dir.join("theme.yaml");
+        let yaml1 = "version: 2\nui:\n  colorScheme: light\n  accentColor: '#1E6BFC'\n";
+        let yaml2 = "version: 2\nui:\n  colorScheme: light\n  accentColor: '#FF3B30'\n";
+        assert_eq!(yaml1.len(), yaml2.len());
+        fs::write(&theme_path, yaml1).unwrap();
+        let orig_mtime = fs::metadata(&theme_path).unwrap().modified().unwrap();
+
+        let resolver = ThemeResolver::with_system_scheme(
+            None,
+            Some(theme_path.clone()),
+            Some(EffectiveColorScheme::Light),
+        );
+        let t1 = resolver.current_cached_within(Duration::from_millis(10));
+        assert_eq!(
+            t1.ui.accent_color,
+            Some(RgbaColor {
+                red: 0x1E,
+                green: 0x6B,
+                blue: 0xFC,
+                alpha: 255,
+            })
+        );
+
+        fs::write(&theme_path, yaml2).unwrap();
+        let f = fs::OpenOptions::new().write(true).open(&theme_path).unwrap();
+        f.set_modified(orig_mtime).unwrap();
+        drop(f);
+
+        std::thread::sleep(Duration::from_millis(20));
+        let t2 = resolver.current_cached_within(Duration::from_millis(10));
+        let _ = fs::remove_dir_all(&dir);
+        assert_ne!(
+            t1.ui.accent_color, t2.ui.accent_color,
+            "ThemeResolver missed same-mtime same-size theme.yaml change after TTL (accent stayed {:?})",
+            t2.ui.accent_color
+        );
     }
 }

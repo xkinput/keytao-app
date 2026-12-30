@@ -213,7 +213,7 @@ fn engine_generation() -> u64 {
     0
 }
 
-pub(crate) fn has_usable_input_session(root: &Path) -> bool {
+pub fn has_usable_input_session(root: &Path) -> bool {
     crate::lock_ignore_poison(&USABLE_SESSIONS)
         .iter()
         .any(|(loaded_root, generation, session)| {

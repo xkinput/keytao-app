@@ -174,6 +174,16 @@ int32_t keytao_isolated_schema_state_at(const char *user_dir, const char *shared
 bool keytao_deployment_blocks_input(void);
 
 /**
+ * Whether the process currently holds a live usable input session for the active root.
+ */
+bool keytao_has_usable_input_session(void);
+
+/**
+ * Release any idle background spare session (for example before system sleep).
+ */
+void keytao_release_spare_session(void);
+
+/**
  * Whether the deployment sentinel belongs to a live deployer. This reads the filesystem.
  */
 bool keytao_deployment_in_progress_at(const char *user_dir);

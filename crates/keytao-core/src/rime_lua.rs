@@ -191,7 +191,9 @@ struct FileStamp {
     len: u64,
     modified: Option<SystemTime>,
     #[cfg(unix)]
-    identity: (u64, u64),
+    identity: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    win_times: (u64, u64),
 }
 
 impl FileStamp {
@@ -204,13 +206,20 @@ impl FileStamp {
                 #[cfg(unix)]
                 let identity = {
                     use std::os::unix::fs::MetadataExt;
-                    (meta.dev(), meta.ino())
+                    (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+                };
+                #[cfg(windows)]
+                let win_times = {
+                    use std::os::windows::fs::MetadataExt;
+                    (meta.creation_time(), meta.last_write_time())
                 };
                 Ok(Some(Self {
                     len: meta.len(),
                     modified: meta.modified().ok(),
                     #[cfg(unix)]
                     identity,
+                    #[cfg(windows)]
+                    win_times,
                 }))
             }
             Ok(_) => Ok(None),

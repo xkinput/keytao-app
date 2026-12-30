@@ -24,9 +24,46 @@ pub(super) struct SchemaKeyPolicy {
     pub(super) user_dictionaries: Option<Vec<String>>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct CompiledSchemaStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    unix_meta: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    win_meta: (u64, u64),
+}
+
+impl CompiledSchemaStamp {
+    fn read(path: &Path) -> Option<Self> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        let unix_meta = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+        };
+        #[cfg(windows)]
+        let win_meta = {
+            use std::os::windows::fs::MetadataExt;
+            (meta.creation_time(), meta.last_write_time())
+        };
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            unix_meta,
+            #[cfg(windows)]
+            win_meta,
+        })
+    }
+}
+
 static VALIDATED_COMPILED_SCHEMAS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    std::sync::Mutex<std::collections::HashMap<(PathBuf, String), CompiledSchemaStamp>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 pub(super) fn clear_validated_compiled_schemas() {
     lock_ignore_poison(&VALIDATED_COMPILED_SCHEMAS).clear();
@@ -173,15 +210,25 @@ impl RimeBackend {
         };
         let preferred = resolved_deployed_schema_id(&dirs);
         if let Some(schema_id) = &preferred {
+            let compiled_path = dirs.staging_dir.join(format!("{schema_id}.schema.yaml"));
+            let stamp = CompiledSchemaStamp::read(&compiled_path);
             let key = (dirs.staging_dir.clone(), schema_id.clone());
-            let already_validated =
-                lock_ignore_poison(&VALIDATED_COMPILED_SCHEMAS).contains(&key);
+            let already_validated = stamp.as_ref().is_some_and(|current| {
+                lock_ignore_poison(&VALIDATED_COMPILED_SCHEMAS)
+                    .get(&key)
+                    .is_some_and(|cached| cached == current)
+            });
             if !already_validated {
-                require_compiled_schema(
-                    &dirs.staging_dir.join(format!("{schema_id}.schema.yaml")),
-                    schema_id,
-                )?;
-                lock_ignore_poison(&VALIDATED_COMPILED_SCHEMAS).insert(key);
+                let result = require_compiled_schema(&compiled_path, schema_id);
+                match (&result, stamp) {
+                    (Ok(()), Some(current)) => {
+                        lock_ignore_poison(&VALIDATED_COMPILED_SCHEMAS).insert(key, current);
+                    }
+                    _ => {
+                        lock_ignore_poison(&VALIDATED_COMPILED_SCHEMAS).remove(&key);
+                    }
+                }
+                result?;
             }
         }
         let user_dictionary_source_available =
@@ -467,22 +514,6 @@ impl ImeBackend for RimeBackend {
             return global_input::InputState::default();
         };
         self.input_state_locked(status.schema_id(), status.is_ascii_mode)
-    }
-
-    fn reset_for_pool(&self) {
-        let _rime = rime_api_lock();
-        save_commit_of_other_session(self.session.session_id);
-        let _ = self.session.commit();
-        unsafe {
-            let api = rime_get_api();
-            if let Some(clear) = rime_api_member!(api, clear_composition) {
-                clear(self.session.session_id);
-            } else {
-                self.session
-                    .process_key(key_event(key_policy::XK_ESCAPE, 0));
-            }
-        }
-        let _ = self.session.commit();
     }
 
     fn switcher_hotkeys(&self) -> &[SchemaShortcut] {

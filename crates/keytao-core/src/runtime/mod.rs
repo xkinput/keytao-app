@@ -345,49 +345,6 @@ pub(crate) struct ImeRuntimeSessionInner {
     pub(crate) last_input_state: Option<global_input::InputState>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-impl Drop for ImeRuntimeSessionInner {
-    fn drop(&mut self) {
-        if !self.ime_host || PROCESS_RIME.using_libjd() {
-            return;
-        }
-        if rime::user_config_needs_flush() {
-            PROCESS_RIME.clear_backend_pool();
-            return;
-        }
-        let Some(engine) = self.engine.take() else {
-            return;
-        };
-        let current_gen = PROCESS_RIME.generation.load(Ordering::SeqCst);
-        if self.generation != current_gen {
-            return;
-        }
-        let Some(initialized) = try_lock_ignore_poison(&PROCESS_RIME.initialized) else {
-            return;
-        };
-        if initialized
-            .as_ref()
-            .is_none_or(|dirs| dirs.user != self.user_data_dir)
-        {
-            return;
-        }
-        let Some(_barrier) = try_read_ignore_poison(&PROCESS_RIME.reload_barrier) else {
-            return;
-        };
-        drop(initialized);
-        if PROCESS_RIME.generation.load(Ordering::SeqCst) != self.generation
-            || PROCESS_RIME.using_libjd()
-        {
-            return;
-        }
-        let Some(_rime) = rime::try_rime_api_lock() else {
-            return;
-        };
-        engine.reset_for_pool();
-        PROCESS_RIME.return_pooled_backend(self.user_data_dir.clone(), self.generation, engine);
-    }
-}
-
 #[cfg(any(
     target_os = "linux",
     target_os = "windows",
@@ -633,14 +590,8 @@ impl ImeRuntime {
             )?;
             deployed = true;
             *initialized = Some(dirs.clone());
-            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-            let warm_dirs = self.0.ime_host.then_some(dirs);
             drop(_barrier);
             drop(initialized);
-            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-            if let Some(warm_dirs) = warm_dirs {
-                PROCESS_RIME.schedule_background_warm(warm_dirs);
-            }
             Ok(())
         })();
         if let Some(started) = started {
@@ -708,14 +659,8 @@ impl ImeRuntime {
             PROCESS_RIME.shutdown_for_dir_change(&mut initialized, &dirs, changed)?;
             rime::setup_resolved_runtime(&dirs.user, &runtime, DeployProcess::InProcess)?;
             *initialized = Some(dirs.clone());
-            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-            let warm_dirs = self.0.ime_host.then_some(dirs);
             drop(_barrier);
             drop(initialized);
-            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-            if let Some(warm_dirs) = warm_dirs {
-                PROCESS_RIME.schedule_background_warm(warm_dirs);
-            }
             Ok(())
         })();
         if let Some(started) = started {
@@ -1198,27 +1143,35 @@ impl ImeRuntime {
                 } else {
                     None
                 };
+                let config_stamp = SessionConfigStamp::read(&dirs.user, &schema_root);
                 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-                let (engine, recycled) = if self.0.ime_host && !libjd {
-                    if let Some(pooled) = PROCESS_RIME.take_pooled_backend(&dirs.user, generation) {
-                        (pooled, true)
+                let engine = if self.0.ime_host && !libjd && !spare {
+                    PROCESS_RIME.record_input_activity();
+                    if let Some(spare_backend) = PROCESS_RIME.take_spare_backend(
+                        &dirs.user,
+                        &schema_root,
+                        generation,
+                        &config_stamp,
+                    ) {
+                        spare_backend
                     } else {
-                        (PROCESS_RIME.create_backend(&dirs.user)?, false)
+                        PROCESS_RIME.create_backend(&dirs.user)?
                     }
                 } else {
-                    (PROCESS_RIME.create_backend(&dirs.user)?, false)
+                    PROCESS_RIME.create_backend(&dirs.user)?
                 };
                 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-                let (engine, recycled) = (PROCESS_RIME.create_backend(&dirs.user)?, false);
-                let config = PROCESS_RIME.session_config(
+                let engine = PROCESS_RIME.create_backend(&dirs.user)?;
+                let config = PROCESS_RIME.session_config_with_stamp(
                     &dirs.user,
                     &schema_root,
                     generation,
                     self.0.ai_shortcut_platform,
+                    config_stamp,
                     engine.as_ref(),
                 );
                 cached_prediction_settings = Some(config.prediction_settings.clone());
-                if self.0.ime_host && !recycled {
+                if self.0.ime_host {
                     engine.apply_reset_switch_request(&schema_root)?;
                 }
                 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -1298,8 +1251,18 @@ impl ImeRuntime {
                 prediction: self.0.prediction.clone(),
             };
             PROCESS_RIME.register(&session);
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+            let refill_dirs = (self.0.ime_host && has_backend && !libjd && !spare)
+                .then(|| session.dirs.clone());
             drop(rime);
             drop(barrier);
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+            if let Some(refill_dirs) = refill_dirs {
+                let delay = std::time::Duration::from_millis(
+                    PROCESS_RIME.spare_fill_delay_ms.load(Ordering::Acquire),
+                );
+                PROCESS_RIME.schedule_spare_session(refill_dirs, delay);
+            }
             Ok(session)
         })();
         if let Some(started) = started {
@@ -1314,6 +1277,12 @@ impl ImeRuntime {
         result
     }
 
+    /// Release any idle background spare session (for example before sleep).
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    pub fn release_spare_session(&self) {
+        PROCESS_RIME.release_spare_session();
+    }
+
     #[doc(hidden)]
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     pub fn set_warm_pool_enabled_for_test(enabled: bool) {
@@ -1321,6 +1290,25 @@ impl ImeRuntime {
         if !enabled {
             PROCESS_RIME.clear_backend_pool();
         }
+    }
+
+    #[doc(hidden)]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    pub fn set_spare_idle_timeout_for_test(timeout: std::time::Duration) {
+        PROCESS_RIME.set_spare_idle_timeout_ms(timeout.as_millis() as u64);
+    }
+
+    #[doc(hidden)]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    pub fn set_spare_fill_delay_for_test(delay: std::time::Duration) {
+        PROCESS_RIME.set_spare_fill_delay_ms(delay.as_millis() as u64);
+    }
+
+    #[doc(hidden)]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    pub fn wait_for_spare_session_for_test(&self, timeout: std::time::Duration) -> bool {
+        self.data_dirs()
+            .is_ok_and(|dirs| PROCESS_RIME.wait_for_spare_session_for_test(&dirs.user, timeout))
     }
 
     #[doc(hidden)]

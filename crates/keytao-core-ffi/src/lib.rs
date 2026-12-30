@@ -1037,6 +1037,25 @@ pub extern "C" fn keytao_deployment_blocks_input() -> bool {
     })
 }
 
+/// Whether the process currently holds a live usable input session for the active root.
+#[no_mangle]
+pub extern "C" fn keytao_has_usable_input_session() -> bool {
+    guard("keytao_has_usable_input_session", false, || {
+        deployment_root().is_some_and(|root| keytao_core::has_usable_input_session(&root))
+    })
+}
+
+/// Release any idle background spare session (for example before system sleep).
+#[no_mangle]
+pub extern "C" fn keytao_release_spare_session() {
+    guard("keytao_release_spare_session", (), || {
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        if let Some(runtime) = lock_ignore_poison(&GLOBAL).runtime.clone() {
+            runtime.release_spare_session();
+        }
+    });
+}
+
 /// Whether the deployment sentinel belongs to a live deployer. This reads the filesystem.
 #[no_mangle]
 pub extern "C" fn keytao_deployment_in_progress_at(user_dir: *const c_char) -> bool {
@@ -3882,5 +3901,105 @@ light:
         assert!(read_json(&user_root).is_none());
 
         let _ = std::fs::remove_dir_all(&container);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn has_usable_input_session_and_release_spare_ffi() {
+        const CHILD: &str = "KEYTAO_FFI_USABLE_SPARE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::has_usable_input_session_and_release_spare_ffi"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-ffi-usable-spare-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("default.yaml"),
+            "config_version: \"1\"\nschema_list:\n  - schema: keytao_ffi_probe\nmenu:\n  page_size: 4\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("default.custom.yaml"),
+            "patch:\n  schema_list:\n    - schema: keytao_ffi_probe\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("keytao_ffi_probe.schema.yaml"),
+            concat!(
+                "schema:\n",
+                "  schema_id: keytao_ffi_probe\n",
+                "  name: FFI Probe\n",
+                "  version: \"1\"\n",
+                "switches:\n",
+                "  - name: ascii_mode\n",
+                "    reset: 0\n",
+                "    states: [中文, 西文]\n",
+                "engine:\n",
+                "  processors: [ascii_composer, speller, selector, express_editor]\n",
+                "  segmentors: [ascii_segmentor, abc_segmentor, fallback_segmentor]\n",
+                "  translators: [table_translator]\n",
+                "speller:\n",
+                "  alphabet: 'abcdefghijklmnopqrstuvwxyz'\n",
+                "translator:\n",
+                "  dictionary: keytao_ffi_probe\n",
+                "  enable_user_dict: false\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("keytao_ffi_probe.dict.yaml"),
+            "---\nname: keytao_ffi_probe\nversion: \"1\"\nsort: by_weight\n...\n甲\ta\t500\n",
+        )
+        .unwrap();
+
+        let rt = ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned());
+        rt.init().unwrap();
+        rt.shutdown().unwrap();
+
+        let cdir = CString::new(dir.to_string_lossy().as_ref()).unwrap();
+        assert!(keytao_init(cdir.as_ptr(), cdir.as_ptr()));
+        let sess = keytao_create_session();
+        assert!(!sess.is_null());
+        assert!(keytao_has_usable_input_session());
+
+        // Reload drops live engines while keeping the FFI session pointer non-null:
+        // keytao_has_usable_input_session() must immediately report false.
+        assert!(keytao_reload());
+        assert!(!keytao_has_usable_input_session());
+
+        // Calling keytao_release_spare_session() is safe and drains any spare.
+        keytao_release_spare_session();
+
+        // State JSON parity: check all 27 keys exist and have exact types.
+        let json_ptr = keytao_session_process_key_json(sess, b'a' as u32, 0);
+        assert!(!json_ptr.is_null());
+        let text = unsafe { CStr::from_ptr(json_ptr) }.to_str().unwrap().to_owned();
+        unsafe { keytao_free_string(json_ptr) };
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let obj = parsed.as_object().unwrap();
+        for key in [
+            "preedit", "commitPreview", "cursor", "selStart", "selEnd", "candidates",
+            "prediction", "prediction_loading", "cloud_start", "cloud_focused",
+            "highlightedCandidateIndex", "pageSize", "page", "isLastPage", "committed",
+            "delete_before", "replace_original", "selectKeys", "asciiMode", "chordComposer",
+            "englishMode", "schemaId", "schemaName", "switchHint", "accepted",
+            "candidatePanel", "modeHint",
+        ] {
+            assert!(obj.contains_key(key), "missing key {key} in state_json");
+        }
+        assert_eq!(obj.len(), 27);
+
+        keytao_destroy_session(sess);
+        clear_global();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -11,7 +11,7 @@ use keytao_core::{ImeRuntime, ImeState};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SEED: u64 = 0x5EED_C0DE_5000_0001;
 const TOTAL_KEYS: usize = 5_000;
@@ -323,6 +323,7 @@ fn run_replay(
     warm_pool: bool,
 ) -> (Vec<KeySnapshot>, (usize, u64, u64)) {
     ImeRuntime::set_warm_pool_enabled_for_test(warm_pool);
+    ImeRuntime::set_spare_fill_delay_for_test(Duration::ZERO);
     ImeRuntime::clear_warm_caches_for_test();
 
     let runtime =
@@ -349,11 +350,15 @@ fn run_replay(
                 if !warm_pool {
                     ImeRuntime::clear_warm_caches_for_test();
                 } else {
+                    assert!(
+                        runtime.wait_for_spare_session_for_test(Duration::from_secs(5)),
+                        "background spare session should be ready before next field"
+                    );
                     let (pool_len, _, _) = runtime.warm_pool_stats_for_test();
                     max_pool_len = max_pool_len.max(pool_len);
                     assert!(
-                        pool_len <= 2,
-                        "warm backend pool must stay bounded (<= 2), got {pool_len}"
+                        pool_len <= 1,
+                        "spare backend slot must hold at most 1 session, got {pool_len}"
                     );
                 }
                 session = runtime.create_session().expect("recreate session");
@@ -367,8 +372,9 @@ fn run_replay(
     let (pool_after_shutdown, _, _) = runtime.warm_pool_stats_for_test();
     assert_eq!(
         pool_after_shutdown, 0,
-        "shutdown must drain the warm backend pool completely"
+        "shutdown must drain the spare session completely"
     );
+    ImeRuntime::set_spare_fill_delay_for_test(Duration::from_millis(120));
     (out, (max_pool_len, hits, config_loads))
 }
 
@@ -424,8 +430,8 @@ fn five_thousand_key_random_equivalence_and_pool_bounds() {
         "expected meaningful candidate states, got {non_empty_candidates}"
     );
     assert!(
-        max_pool_len <= 2,
-        "warm backend pool must stay <= 2, got {max_pool_len}"
+        max_pool_len <= 1,
+        "spare backend slot must stay <= 1, got {max_pool_len}"
     );
     assert!(
         pool_hits as usize >= field_switches.saturating_sub(2),
