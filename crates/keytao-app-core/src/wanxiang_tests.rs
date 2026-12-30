@@ -898,14 +898,17 @@ async fn downloading_shared_grammar_does_not_enable_installed_wanxiang() {
             &fs::read(dirs.staging_dir.join("wanxiang.schema.yaml")).unwrap(),
         )
         .unwrap();
+        let expected_language = selected
+            .map(|id| crate::grammar_models::managed_grammar_language(SCHEMA_ID, id))
+            .unwrap_or_default();
         assert_eq!(
             compiled["grammar"]["language"].as_str(),
-            Some(selected.unwrap_or(""))
+            Some(expected_language.as_str())
         );
         for id in [GRAMMAR_LANGUAGE, octagram] {
-            assert_eq!(
-                dirs.user_data_dir.join(format!("{id}.gram")).exists(),
-                Some(id) == selected
+            assert!(
+                !dirs.user_data_dir.join(format!("{id}.gram")).exists(),
+                "shared model must remain in models/ without linking into runtime/"
             );
         }
     }
@@ -1283,13 +1286,32 @@ async fn standalone_grammar_model_and_per_package_toggle_work_without_wanxiang_i
         .await
         .unwrap();
     assert_eq!(updated.enabled_packages, vec!["builtin/keytao".to_owned()]);
-    assert!(runtime.join(GRAMMAR_FILE).is_file());
+    assert!(!runtime.join(GRAMMAR_FILE).exists());
+    assert!(root.path.join(SHARED_GRAMMAR_FILE).is_file());
+    let compiled: serde_yaml::Value = serde_yaml::from_slice(
+        &fs::read(runtime.join("build/keytao.schema.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        compiled["grammar"]["language"].as_str(),
+        Some("../../../models/wanxiang-lts-zh-hans")
+    );
     assert!(runtime.join(crate::grammar_hint::SCRIPT_PATH).is_file());
 
-    // Disable cleans up enabled_packages and linked .gram.
+    // Disable clears enabled_packages and compiled grammar/language while keeping models/.
     let disabled = set_package_wanxiang_grammar(&host.core, "builtin/keytao", false, &host)
         .await
         .unwrap();
     assert!(disabled.enabled_packages.is_empty());
     assert!(!runtime.join(GRAMMAR_FILE).exists());
+    let compiled_off: serde_yaml::Value = serde_yaml::from_slice(
+        &fs::read(runtime.join("build/keytao.schema.yaml")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        compiled_off["grammar"]["language"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty()
+    );
 }
