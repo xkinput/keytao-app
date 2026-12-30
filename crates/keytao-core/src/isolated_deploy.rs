@@ -937,36 +937,12 @@ fn deploy_package_with_mode(
         };
         compile(&staged_dirs, mode)?;
         let _ = crate::build_cache::record_stage_artifact_index(&staged_dirs, &mut hash_file);
-        // Durability barrier: flush all compiled outputs and staged input files BEFORE
-        // writing the receipt and publishing the build generation.
-        let mut written_files: Vec<PathBuf> = edits
-            .iter()
-            .filter_map(|edit| edit.staged_source.clone())
-            .collect();
-        if let Ok(entries) = fs::read_dir(&staged_dirs.staging_dir) {
-            for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|ft| ft.is_file()) {
-                    written_files.push(entry.path());
-                }
-            }
-        }
-        crate::build_cache::sync_written_files(user, &written_files)
-            .map_err(|error| format!("sync deployment outputs: {error}"))?;
         // Verify that the user dictionary compiled into this build is still the
         // current one before publishing a ready receipt.
-        if staged_user_words_matches_control(control_root, dirs, &staged_dirs)? {
-            write_receipt_with_compile(&staged_dirs.staging_dir, inputs, Some(compile_inputs))?;
-        } else {
+        if !staged_user_words_matches_control(control_root, dirs, &staged_dirs)? {
             publish_receipt = false;
             let _ = fs::remove_file(staged_dirs.staging_dir.join(RECEIPT));
         }
-    } else if !edits.is_empty() {
-        let staged_sources: Vec<PathBuf> = edits
-            .iter()
-            .filter_map(|edit| edit.staged_source.clone())
-            .collect();
-        crate::build_cache::sync_written_files(user, &staged_sources)
-            .map_err(|error| format!("sync staged inputs: {error}"))?;
     }
     let unchanged = live_runtime_stats.is_some_and(|before| {
         input_stat_signature_runtime(control_root, dirs).is_ok_and(|after| after == before)
@@ -986,11 +962,34 @@ fn deploy_package_with_mode(
     }
     let mut applied = 0;
     let publish: Result<_, String> = (|| {
+        let mut written_files = Vec::new();
         for edit in &edits {
             edit.apply_staged(user, false)?;
             applied += 1;
+            if edit.staged_source.is_some() {
+                written_files.push(edit_path(user, &edit.relative)?);
+            }
         }
         if !skip {
+            if let Ok(entries) = fs::read_dir(&staged_dirs.staging_dir) {
+                for entry in entries.flatten() {
+                    if entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                        written_files.push(entry.path());
+                    }
+                }
+            }
+        }
+        // Single durability barrier before writing the receipt and publishing the build.
+        crate::build_cache::sync_written_files(user, &written_files)
+            .map_err(|error| format!("sync deployment outputs: {error}"))?;
+        if !skip {
+            if publish_receipt {
+                write_receipt_with_compile(
+                    &staged_dirs.staging_dir,
+                    inputs,
+                    Some(compile_inputs),
+                )?;
+            }
             if versioned_build {
                 promote_versioned_build(&staged_dirs.staging_dir, user)?;
             } else {
