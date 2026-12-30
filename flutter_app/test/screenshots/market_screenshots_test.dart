@@ -8,6 +8,7 @@ import 'package:keytao/src/app/options.dart';
 import 'package:keytao/src/rust/api/market.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
+import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/features/market/market_detail.dart';
 import 'package:keytao/src/ui/features/market/market_mine_page.dart';
 import 'package:keytao/src/ui/features/market/market_page.dart';
@@ -38,6 +39,8 @@ void main() {
   group('blocked', () => _shots(_blocked));
   group('narrow-scale', () => _shots(_narrowScale));
   group('tab', () => _shots(_tab));
+  group('schemes', () => _shots(_schemes));
+  group('repair3', () => _shots(_repair3));
 }
 
 void _shots(Future<void> Function(_Market m) body) => shots((s) async {
@@ -413,5 +416,296 @@ Future<void> _tab(_Market m) async {
         s.tester.view.physicalSize = s.size;
       }
     }
+  }
+}
+
+/// Captures scheme list, detail, share (normal, too large, no package),
+/// library menu at 390, 700, 1200 (light & dark), plus 320 px @ 200% text.
+Future<void> _schemes(_Market m) async {
+  if (parity != null) return;
+  final s = m.s;
+
+  // 1. Scheme list & detail (configure 26 键 recommending wubi86 via App rule).
+  await m.open(
+    setUp: (core, app) {
+      final base = app.keyboards.first;
+      final wubiKb = KeyboardSummaryDto(
+        id: 'keytao.qwerty26',
+        name: '26 键',
+        description: '',
+        builtIn: true,
+        current: false,
+        hasMnemonics: false,
+        recommendedSchemas: const ['wubi86'],
+        previewLayoutJson: base.previewLayoutJson,
+      );
+      app.keyboards = [...app.keyboards, wubiKb];
+      core.localKeyboards.add(wubiKb);
+    },
+  );
+  await s.tap(
+    find.descendant(
+      of: find.byKey(const ValueKey('market-kind-segmented')),
+      matching: find.byKey(const ValueKey(MarketKindDto.scheme)),
+    ),
+  );
+  await s.settle();
+  await s.shootFull('market-schemes-list');
+
+  // 2. Scheme detail (五笔 86 大词库).
+  await s.tap(find.byKey(const ValueKey('market-card-open-s-01')));
+  await s.settle();
+  await s.settle();
+  await s.shootFull('market-schemes-detail');
+
+  // 3. Share page (normal).
+  RustLib.dispose();
+  final shareCore = MarketShareCore();
+  RustLib.initMock(api: shareCore);
+  final shareApp = MarketShareController(s.platform, shareCore);
+  shareApp.activePage = AppPage.market;
+  await s.open(
+    shareApp,
+    page: AppPage.market,
+    home: ShellFrame(
+      controller: shareApp,
+      child: MarketSharePage(
+        controller: shareApp,
+        kind: MarketKindDto.scheme,
+      ),
+    ),
+  );
+  await s.settle();
+  await s.shootFull('market-schemes-share');
+
+  // 4. Share page (too large).
+  RustLib.dispose();
+  final largeCore = MarketShareCore();
+  largeCore.schemeSharePreviews['local-wubi86-plus'] =
+      MarketSchemeSharePreviewDto(
+        schemeKey: 'local-wubi86-plus',
+        defaultName: '五笔 86 大词库',
+        defaultSource: 'https://github.com/linjiansong/wubi86-plus',
+        info: prototypeSchemeSeeds().first.schemeInfo!,
+        archiveBytes: BigInt.from(35 * 1024 * 1024 + 419430),
+        maxArchiveBytes: BigInt.from(30 * 1024 * 1024),
+        sha256: marketHash('oversize-shot'),
+      );
+  RustLib.initMock(api: largeCore);
+  final largeApp = MarketShareController(s.platform, largeCore);
+  largeApp.activePage = AppPage.market;
+  await s.open(
+    largeApp,
+    page: AppPage.market,
+    home: ShellFrame(
+      controller: largeApp,
+      child: MarketSharePage(
+        controller: largeApp,
+        kind: MarketKindDto.scheme,
+      ),
+    ),
+  );
+  await s.settle();
+  await s.shootFull('market-schemes-share-too-large');
+
+  // 5. Share page (no shareable package).
+  RustLib.dispose();
+  final emptyCore = MarketShareCore(withOwnItems: false);
+  RustLib.initMock(api: emptyCore);
+  final emptyApp = MarketShareController(s.platform, emptyCore);
+  emptyApp.activePage = AppPage.market;
+  await s.open(
+    emptyApp,
+    page: AppPage.market,
+    home: ShellFrame(
+      controller: emptyApp,
+      child: MarketSharePage(
+        controller: emptyApp,
+        kind: MarketKindDto.scheme,
+      ),
+    ),
+  );
+  await s.settle();
+  await s.shootFull('market-schemes-share-empty');
+
+  // 6. Library menu for a shareable scheme (PC menu & phone sheet).
+  RustLib.dispose();
+  final libCore = MarketShareCore();
+  RustLib.initMock(api: libCore);
+  final libApp = MarketShareController(s.platform, libCore);
+  libApp.installedPackages = [
+    ...libApp.installedPackages,
+    const InstalledPackageDto(
+      schemeKey: 'local-wubi86-plus',
+      version: '3.2',
+      active: false,
+      inUse: false,
+      hasPackageZip: true,
+      source: 'local',
+      displayName: '五笔 86 大词库',
+    ),
+  ];
+  await s.open(libApp, page: AppPage.input);
+  await s.settle();
+  final libCard = find.byKey(const ValueKey('shelf-scheme-local-wubi86-plus'));
+  await s.tester.ensureVisible(libCard);
+  await s.settle();
+  if (s.phone) {
+    await s.tap(libCard);
+  } else {
+    await s.tap(
+      find.descendant(of: libCard, matching: find.byIcon(AppIcons.dots)),
+    );
+  }
+  await s.settle();
+  await s.shoot('market-schemes-library-menu');
+
+  // 7. 320 px and 200% text scale checks (light phone).
+  if (s.phone && s.brightness == Brightness.light) {
+    try {
+      await m.open(
+        setUp: (core, app) {
+          final base = app.keyboards.first;
+          final wubiKb = KeyboardSummaryDto(
+            id: 'keytao.qwerty26',
+            name: '26 键',
+            description: '',
+            builtIn: true,
+            current: false,
+            hasMnemonics: false,
+            recommendedSchemas: const ['wubi86'],
+            previewLayoutJson: base.previewLayoutJson,
+          );
+          app.keyboards = [...app.keyboards, wubiKb];
+          core.localKeyboards.add(wubiKb);
+        },
+      );
+      s.tester.view.physicalSize = const Size(320, 780);
+      s.tester.platformDispatcher.textScaleFactorTestValue = 2.0;
+      await s.settle();
+      await s.shoot('market-tab-320-200pct');
+
+      await s.tap(
+        find.descendant(
+          of: find.byKey(const ValueKey('market-kind-segmented')),
+          matching: find.byKey(const ValueKey(MarketKindDto.scheme)),
+        ),
+      );
+      await s.settle();
+      await s.shoot('market-schemes-list-320-200pct');
+
+      await s.tap(find.byKey(const ValueKey('market-card-open-s-01')));
+      await s.settle();
+      await s.settle();
+      await s.shoot('market-schemes-detail-320-200pct');
+    } finally {
+      s.tester.platformDispatcher.clearTextScaleFactorTestValue();
+      s.tester.view.physicalSize = s.size;
+    }
+
+    try {
+      RustLib.dispose();
+      final narrowShareCore = MarketShareCore();
+      RustLib.initMock(api: narrowShareCore);
+      final narrowShareApp = MarketShareController(s.platform, narrowShareCore);
+      narrowShareApp.activePage = AppPage.market;
+      s.tester.view.physicalSize = const Size(320, 780);
+      s.tester.platformDispatcher.textScaleFactorTestValue = 2.0;
+      await s.open(
+        narrowShareApp,
+        page: AppPage.market,
+        home: ShellFrame(
+          controller: narrowShareApp,
+          child: MarketSharePage(
+            controller: narrowShareApp,
+            kind: MarketKindDto.scheme,
+          ),
+        ),
+      );
+      await s.settle();
+      await s.shoot('market-schemes-share-320-200pct');
+    } finally {
+      s.tester.platformDispatcher.clearTextScaleFactorTestValue();
+      s.tester.view.physicalSize = s.size;
+    }
+  }
+}
+
+/// Captures repair-3 states at 390 and 1280:
+/// - scheme share page with upload running
+/// - scheme share page with stop-upload confirmation dialog
+/// - scheme detail page offline with warning notice and 重试 button
+Future<void> _repair3(_Market m) async {
+  if (parity != null) return;
+  final s = m.s;
+  // Only capture 390 (phone) and 1280 (desktop) as requested.
+  if (s.device == 'medium-700') return;
+  final targetSize = s.phone ? const Size(390, 844) : const Size(1280, 820);
+  s.tester.view.physicalSize = targetSize;
+  try {
+    // 1. Share page (upload running) & 2. Stop confirmation dialog.
+    RustLib.dispose();
+    final shareCore = MarketShareCore();
+    final uploadHold = Completer<void>();
+    shareCore.shareHold = uploadHold;
+    RustLib.initMock(api: shareCore);
+    final shareApp = MarketShareController(s.platform, shareCore);
+    shareApp.activePage = AppPage.market;
+    await s.open(
+      shareApp,
+      page: AppPage.market,
+      home: ShellFrame(
+        controller: shareApp,
+        child: MarketSharePage(
+          controller: shareApp,
+          kind: MarketKindDto.scheme,
+          localId: 'local-zrm-git',
+        ),
+      ),
+    );
+    s.tester.view.physicalSize = targetSize;
+    await s.settle();
+
+    final submitBtn = find.byKey(const ValueKey('market-share-submit'));
+    await s.tester.ensureVisible(submitBtn);
+    await s.tester.tap(submitBtn);
+    await s.tester.pump();
+
+    shareApp.cloudTransferProgress = CloudTransferProgressDto(
+      direction: 'upload',
+      schemeKey: 'local-zrm-git',
+      bytesTransferred: BigInt.from(4456448),
+      totalBytes: BigInt.from(8912896),
+    );
+    shareApp.notifyListeners();
+    await s.tester.pump(const Duration(milliseconds: 100));
+    await s.shoot('market-share-uploading');
+
+    // Trigger Back while uploading -> stop question dialog.
+    await s.tester.tap(find.byIcon(AppIcons.arrowLeft));
+    await s.settle();
+    await s.shoot('market-share-stop-confirm');
+
+    // Cancel cleanly before teardown.
+    await s.tester.tap(find.text('停止'));
+    await s.settle();
+
+    // 3. Offline scheme detail page.
+    await m.open();
+    s.tester.view.physicalSize = targetSize;
+    await s.settle();
+    await s.tap(
+      find.descendant(
+        of: find.byKey(const ValueKey('market-kind-segmented')),
+        matching: find.byKey(const ValueKey(MarketKindDto.scheme)),
+      ),
+    );
+    await s.settle();
+    m.core.offline = true;
+    await s.tap(find.byKey(const ValueKey('market-card-open-s-01')));
+    await s.settle();
+    await s.shoot('market-scheme-detail-offline');
+  } finally {
+    s.tester.view.physicalSize = s.size;
   }
 }

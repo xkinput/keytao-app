@@ -979,6 +979,7 @@ fn validate_keyboard_object(
         expect_opt_bool(obj, prefix, field)?;
     }
 
+    expect_opt_string(obj, prefix, "keyRules")?;
     if let Some(nr) = obj.get("numberRow").filter(|v| !v.is_null()) {
         let nr_path = field_path(prefix, "numberRow");
         let Some(s) = nr.as_str() else {
@@ -1092,12 +1093,38 @@ pub fn validate_keyboard_variant_against_main(
     merge_variant_value(&main_merged, variant_obj).map(|_| ())
 }
 
+fn map_has_key_rules(obj: &Map<String, Value>) -> bool {
+    obj.get("keyRules")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
 fn merge_variant_value(
     main_merged: &Value,
     variant_obj: &Map<String, Value>,
 ) -> Result<(Value, PartialMobileLayout), String> {
     validate_keyboard_object(variant_obj, "", true)?;
-    let mut merged = main_merged
+    let mut main_clean = main_merged.clone();
+    let main_has_rules = main_clean
+        .as_object()
+        .is_some_and(map_has_key_rules);
+    if !main_has_rules {
+        strip_legacy_backspace_long_press_in_json(&mut main_clean);
+    }
+    let variant_has_rules = if variant_obj.contains_key("keyRules") {
+        map_has_key_rules(variant_obj)
+    } else {
+        main_has_rules
+    };
+    let variant_clean = if !variant_has_rules {
+        let mut v = Value::Object(variant_obj.clone());
+        strip_legacy_backspace_long_press_in_json(&mut v);
+        v.as_object().cloned().unwrap_or_else(|| variant_obj.clone())
+    } else {
+        variant_obj.clone()
+    };
+    let variant_obj = &variant_clean;
+    let mut merged = main_clean
         .as_object()
         .cloned()
         .ok_or("主键盘根节点必须是对象")?;
@@ -3052,6 +3079,7 @@ const KNOWN_SOURCE_TOP_KEYS: &[&str] = &[
     "meta",
     "inheritsDefaultLayers",
     "adaptiveHeight",
+    "keyRules",
     "numberRow",
     "keyGroups",
     "height",
@@ -3110,6 +3138,94 @@ fn copy_unknown_keys(target: &mut Map<String, Value>, source: Option<&Map<String
     }
 }
 
+fn strip_legacy_backspace_long_press_in_json(doc: &mut Value) {
+    use crate::mobile_layout::{is_legacy_backspace_clear_all, MobileCommand};
+
+    fn parse_cmd(v: Option<&Value>) -> Option<MobileCommand> {
+        v.and_then(|val| serde_json::from_value::<MobileCommand>(val.clone()).ok())
+    }
+
+    fn clean_rows(rows: &mut Value) {
+        let Some(rows_arr) = rows.as_array_mut() else {
+            return;
+        };
+        for row in rows_arr {
+            let Some(keys_arr) = row.as_array_mut() else {
+                continue;
+            };
+            for key in keys_arr {
+                let Some(obj) = key.as_object_mut() else {
+                    continue;
+                };
+                let is_bs = parse_cmd(obj.get("action"))
+                    .is_some_and(|c| c.command_type == "backspace")
+                    || parse_cmd(obj.get("asciiAction"))
+                        .is_some_and(|c| c.command_type == "backspace");
+                if !is_bs {
+                    continue;
+                }
+                if !parse_cmd(obj.get("swipeUp")).is_some_and(|c| is_legacy_backspace_clear_all(&c)) {
+                    continue;
+                }
+                if parse_cmd(obj.get("longPress")).is_some_and(|c| is_legacy_backspace_clear_all(&c)) {
+                    obj.remove("longPress");
+                }
+                if parse_cmd(obj.get("asciiLongPress"))
+                    .is_some_and(|c| is_legacy_backspace_clear_all(&c))
+                {
+                    obj.remove("asciiLongPress");
+                }
+            }
+        }
+    }
+
+    fn clean_container(obj: &mut Map<String, Value>) {
+        for field in [
+            "rows",
+            "asciiRows",
+            "ascii_rows",
+            "numberRows",
+            "number_rows",
+            "symbolRows",
+            "symbol_rows",
+        ] {
+            if let Some(rows) = obj.get_mut(field) {
+                clean_rows(rows);
+            }
+        }
+        for field in ["layers", "pages", "keyboards"] {
+            if let Some(layers) = obj.get_mut(field).and_then(Value::as_object_mut) {
+                for layer in layers.values_mut() {
+                    if let Some(rows) = layer.as_object_mut().and_then(|map| map.get_mut("rows")) {
+                        clean_rows(rows);
+                    } else {
+                        clean_rows(layer);
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(obj) = doc.as_object_mut() else {
+        return;
+    };
+    clean_container(obj);
+    if let Some(kb) = obj.get_mut("keyboard") {
+        strip_legacy_backspace_long_press_in_json(kb);
+    }
+    if let Some(en) = obj.get_mut("english") {
+        strip_legacy_backspace_long_press_in_json(en);
+    }
+    if let Some(variants) = obj.get_mut("variants").and_then(Value::as_array_mut) {
+        for entry in variants {
+            let entry_marked = entry.as_object().is_some_and(map_has_key_rules);
+            if !entry_marked {
+                strip_legacy_backspace_long_press_in_json(entry);
+            }
+        }
+    }
+}
+
 fn layout_to_source_value(
     layout: &MobileLayout,
     variant_name: Option<&str>,
@@ -3133,6 +3249,10 @@ fn layout_to_source_value(
     object.insert(
         "version".into(),
         Value::Number(KEYBOARD_SOURCE_VERSION.into()),
+    );
+    object.insert(
+        "keyRules".into(),
+        Value::String(crate::mobile_layout::KEY_RULES_VERSION.into()),
     );
     object.insert(
         "inheritsDefaultLayers".into(),
@@ -3786,7 +3906,8 @@ pub fn save_keyboard_document(
     if forked {
         layout.adaptive_height = false;
     }
-    let layout = crate::mobile_layout::sanitize(layout);
+    layout.key_rules = Some(crate::mobile_layout::KEY_RULES_VERSION.into());
+    let layout = crate::mobile_layout::sanitize_fields(layout);
 
     let resolved_target_variant: Option<String> = if let Some(src) = source {
         if src.has_variants() {
@@ -3818,8 +3939,19 @@ pub fn save_keyboard_document(
                 .variant(target_var_id)
                 .ok_or_else(|| format!("未找到键盘变体：{id}"))?;
             let mut doc = portable_keyboard_value(&src.raw_yaml)?;
+            let had_key_rules = doc
+                .get("keyRules")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !had_key_rules {
+                strip_legacy_backspace_long_press_in_json(&mut doc);
+            }
             {
                 let obj = doc.as_object_mut().ok_or("键盘配置根节点必须是对象")?;
+                obj.insert(
+                    "keyRules".into(),
+                    Value::String(crate::mobile_layout::KEY_RULES_VERSION.into()),
+                );
                 let meta = obj
                     .entry("meta")
                     .or_insert_with(|| Value::Object(Map::new()));
@@ -3894,7 +4026,20 @@ pub fn save_keyboard_document(
                 .pointer("/meta/variantName")
                 .and_then(Value::as_str)
                 .or_else(|| src.variants.first().map(|v| v.name.as_str()));
-            let rebased_variants = rebase_variants_on_main_save(src, &src_raw_value, &layout)?;
+            let mut rebased_variants = rebase_variants_on_main_save(src, &src_raw_value, &layout)?;
+            let had_key_rules = src_raw_value
+                .get("keyRules")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !had_key_rules {
+                if let Some(variants) = rebased_variants.as_mut() {
+                    if let Some(arr) = variants.as_array_mut() {
+                        for entry in arr {
+                            strip_legacy_backspace_long_press_in_json(entry);
+                        }
+                    }
+                }
+            }
             let existing_src = (!forked).then_some(&src_raw_value);
             layout_to_source_value(
                 &layout,
@@ -8472,6 +8617,142 @@ numberRow: auto
             TEST_USER_FILE_PARSES.with(|c| c.get()),
             0,
             "unrelated user files must never be YAML-parsed even when built-in hash differs"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn key_rules_marker_strips_legacy_backspace_long_press_and_preserves_intentional_saves() {
+        let (dir, path) = temp_keyboard_path("key-rules-backspace");
+        let legacy_yaml = r#"version: 2
+meta:
+  id: my.legacy_bs
+  name: Legacy BS
+rows:
+  - - { label: "a", value: "a" }
+    - { label: "⌫", action: { type: backspace }, swipeUp: { type: edit, value: clearAll }, longPress: { type: edit, value: clearAll } }
+"#;
+        let user_file = dir.join("keyboards").join("my.legacy_bs.yaml");
+        fs::create_dir_all(user_file.parent().unwrap()).unwrap();
+        fs::write(&user_file, legacy_yaml).unwrap();
+        fs::write(&path, legacy_yaml).unwrap();
+
+        // Both editor (get_keyboard_document) and IME (resolve_mobile_layout_from_paths) strip the leftover.
+        let doc = get_keyboard_document(&path, "my.legacy_bs").unwrap();
+        let editor_json: Value = serde_json::from_str(&doc.layout_json).unwrap();
+        assert!(editor_json["rows"][0][1].get("longPress").is_none());
+        let ime_layout =
+            crate::mobile_layout::resolve_mobile_layout_from_paths(None, Some(&path)).unwrap();
+        assert!(ime_layout.rows[0][1].long_press.is_none());
+
+        // User intentionally sets backspace longPress == swipeUp and saves -> keyRules marker preserves it.
+        let mut edited = editor_json;
+        edited["rows"][0][1]["longPress"] = serde_json::json!({"type": "edit", "value": "clearAll"});
+        save_keyboard_document(&path, "my.legacy_bs", &edited.to_string(), true).unwrap();
+
+        let saved_src = fs::read_to_string(&user_file).unwrap();
+        assert!(saved_src.contains("keyRules"), "saved source must carry keyRules marker");
+        let reloaded_doc = get_keyboard_document(&path, "my.legacy_bs").unwrap();
+        let reloaded_json: Value = serde_json::from_str(&reloaded_doc.layout_json).unwrap();
+        assert_eq!(reloaded_json["rows"][0][1]["longPress"]["value"], "clearAll");
+        let reloaded_ime =
+            crate::mobile_layout::resolve_mobile_layout_from_paths(None, Some(&path)).unwrap();
+        assert_eq!(
+            reloaded_ime.rows[0][1]
+                .long_press
+                .as_deref()
+                .and_then(|c| c.value.as_deref()),
+            Some("clearAll")
+        );
+
+        // Share / import round-trip keeps the marker and intentional backspace longPress.
+        let exported = export_keyboard(&path, "my.legacy_bs").unwrap();
+        let imported = import_keyboard(&path, &exported.share_string, false).unwrap();
+        let imp_doc = get_keyboard_document(&path, &imported.id).unwrap();
+        let imp_json: Value = serde_json::from_str(&imp_doc.layout_json).unwrap();
+        assert_eq!(imp_json["rows"][0][1]["longPress"]["value"], "clearAll");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn repair_m6_save_does_not_write_propagated_icon_and_m9_variant_and_containers() {
+        let (dir, path) = temp_keyboard_path("repair-m6-m9");
+        let kb_dir = keyboards_dir(&path);
+        fs::create_dir_all(&kb_dir).unwrap();
+
+        // M6: saving Chinese Shift icon on a keyboard with asciiRows must not write icon into saved asciiRows.
+        let mut qwerty: Value =
+            serde_json::from_str(&get_keyboard_document(&path, "keytao.qwerty26").unwrap().layout_json)
+                .unwrap();
+        qwerty["rows"][2][0]["icon"] = "filled".into();
+        let saved_m6 = save_keyboard_document(&path, "keytao.qwerty26", &qwerty.to_string(), false).unwrap();
+        let saved_yaml = fs::read_to_string(kb_dir.join(format!("{}.yaml", saved_m6.id))).unwrap();
+        let saved_val: Value = serde_yaml::from_str(&saved_yaml).unwrap();
+        assert!(
+            saved_val["asciiRows"][2][0].get("icon").is_none(),
+            "M6: propagated icon must NOT be written into saved asciiRows"
+        );
+
+        // M9: variant with keyRules: v2 must NOT disable stripping legacy clearAll from unmarked parent.
+        let parent_variant_yaml = r#"version: 2
+meta:
+  id: my.m9_var
+  name: M9 Variant
+  variantName: Main
+rows:
+  - - { label: "⌫", action: { type: backspace }, swipeUp: { type: edit, value: clearAll }, longPress: { type: edit, value: clearAll, fallbackValue: null } }
+variants:
+  - id: v2
+    name: V2
+    keyRules: v2
+    height: 250
+"#;
+        fs::write(kb_dir.join("my.m9_var.yaml"), parent_variant_yaml).unwrap();
+        let var_doc = get_keyboard_document(&path, "my.m9_var#v2").unwrap();
+        let var_json: Value = serde_json::from_str(&var_doc.layout_json).unwrap();
+        assert!(
+            var_json["rows"][0][0].get("longPress").is_none(),
+            "M9: unmarked parent clearAll must be stripped even when variant carries keyRules: v2"
+        );
+
+        // M9: saving a variant of a legacy file with object-valued layers & non-clearAll longPress.
+        let containers_yaml = r#"version: 2
+meta:
+  id: my.m9_containers
+  name: M9 Containers
+  variantName: Main
+rows:
+  - - { label: "a", value: "a" }
+    - { label: "⌫", action: { type: backspace }, swipeUp: { type: edit, value: paste }, longPress: { type: edit, value: paste } }
+layers:
+  custom:
+    rows:
+      - - { label: "⌫", action: { type: backspace }, swipeUp: { type: edit, value: clearAll }, longPress: { type: edit, value: clearAll, fallbackValue: null } }
+variants:
+  - id: v2
+    name: V2
+    height: 260
+"#;
+        fs::write(kb_dir.join("my.m9_containers.yaml"), containers_yaml).unwrap();
+        let mut v2_doc: Value =
+            serde_json::from_str(&get_keyboard_document(&path, "my.m9_containers#v2").unwrap().layout_json)
+                .unwrap();
+        v2_doc["height"] = 264.into();
+        save_keyboard_document(&path, "my.m9_containers#v2", &v2_doc.to_string(), false).unwrap();
+        let saved_containers: Value =
+            serde_yaml::from_str(&fs::read_to_string(kb_dir.join("my.m9_containers.yaml")).unwrap())
+                .unwrap();
+        assert!(
+            saved_containers["layers"]["custom"]["rows"][0][0]
+                .get("longPress")
+                .is_none(),
+            "M9: object-valued layer legacy clearAll with fallbackValue:null must be stripped on save"
+        );
+        assert_eq!(
+            saved_containers["rows"][0][1]["longPress"]["value"], "paste",
+            "M9: non-clearAll Backspace longPress must be preserved on save"
         );
 
         let _ = fs::remove_dir_all(dir);

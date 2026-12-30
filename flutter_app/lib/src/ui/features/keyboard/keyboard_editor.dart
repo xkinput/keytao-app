@@ -849,6 +849,8 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
                 ? const []
                 : _smallTools(phone: width == WidthClass.compact),
             withActions: !wide,
+            flickKeysEnabled:
+                widget.controller.androidSettings?.flickKeysEnabled ?? true,
           )
         : wide
         ? BoardPanel(draft: draft, edit: _edit)
@@ -905,6 +907,12 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
                                   open: _open,
                                   onOpen: (open) =>
                                       setState(() => _open = open),
+                                  flickKeysEnabled:
+                                      widget
+                                          .controller
+                                          .androidSettings
+                                          ?.flickKeysEnabled ??
+                                      true,
                                 ),
                               ),
                             ),
@@ -1009,7 +1017,8 @@ class _AddVariantPane extends StatefulWidget {
 class _AddVariantPaneState extends State<_AddVariantPane> {
   final _name = TextEditingController();
   final _mainName = TextEditingController();
-  late String? _sourceId = widget.current?.id ?? widget.variants.firstOrNull?.id;
+  late String? _sourceId =
+      widget.current?.id ?? widget.variants.firstOrNull?.id;
   String? _nameError;
   String? _mainNameError;
 

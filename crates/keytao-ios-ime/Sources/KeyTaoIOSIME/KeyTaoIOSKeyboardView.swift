@@ -542,6 +542,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         var longPressConsumed = false
         var backspaceGestureUnits = 0
         var backspaceGestureConsumed = false
+        var backspaceGestureBegan = false
         var pressedStackIndex: Int?
         var stackDrag: KeyTaoSymbolStackDrag?
         var alternatePanel: AlternatePanel?
@@ -893,10 +894,32 @@ final class KeyTaoIOSKeyboardView: UIView {
     private var keyboardScrollViewportBottom: CGFloat = 0
     private var expandRequestToken = 0
 
+    private struct ResolvedKeyStatesStamp: Equatable {
+        var generation: Int
+        var english: Bool
+        var shiftState: KeyTaoShiftState
+        var shiftHighlighted: Bool
+        var schemaName: String
+        var returnKeyLabel: String?
+        var categorized: Bool
+        var emojiSearchEnglish: Bool
+        var modeHintEnglishText: String
+        var modeHintChineseText: String
+        var enterIcon: Bool
+        var chordComposer: Bool
+        var isSymbolLayer: Bool
+    }
+
     private let keyHitLayout = KeyTaoImmediateHitLayout<KeyRect>()
+    private var keyRectsGeneration = 0
+    private var resolvedKeyStates: [KeyTaoResolvedKeyDrawState] = []
+    private var resolvedKeyStatesStamp: ResolvedKeyStatesStamp?
     private var keyRects: [KeyRect] {
         get { keyHitLayout.items }
-        set { keyHitLayout.rebuild(newValue) }
+        set {
+            keyHitLayout.rebuild(newValue)
+            keyRectsGeneration &+= 1
+        }
     }
     private var keyRectsCategorized = false
     private var activeRowVerticalGap: CGFloat?
@@ -1537,16 +1560,19 @@ final class KeyTaoIOSKeyboardView: UIView {
         showSwitchHint(message, duration: 2.5)
     }
 
-    static func spaceKeyHasConfiguredLongPress(_ key: KeyTaoKeySpec) -> Bool {
-        key.longPress != nil
-            || key.asciiLongPress != nil
-            || (key.hint?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-            || (key.alternates?.isEmpty == false)
-            || (key.asciiAlternates?.isEmpty == false)
+    static func spaceKeyHasConfiguredLongPress(_ key: KeyTaoKeySpec, english: Bool = false) -> Bool {
+        keyTaoHasConfiguredLongPress(key, english: english)
     }
 
     func isVoiceInputOffered(_ key: KeyTaoKeySpec) -> Bool {
-        guard isSpaceKey(key), !usesFullHeightSymbolKeyboard() else { return false }
+        isVoiceInputOfferedFor(
+            isSpace: isSpaceKey(key),
+            hasConfiguredLongPress: keyTaoHasConfiguredLongPress(key, english: isEnglishMode)
+        )
+    }
+
+    private func isVoiceInputOfferedFor(isSpace: Bool, hasConfiguredLongPress: Bool) -> Bool {
+        guard isSpace, !usesFullHeightSymbolKeyboard() else { return false }
         let inputs = KeyTaoVoiceOfferInputs(
             switchEnabled: voiceFeatureAvailable,
             modelInstalled: voiceFeatureAvailable,
@@ -1554,11 +1580,119 @@ final class KeyTaoIOSKeyboardView: UIView {
             hasAppGroup: voiceFeatureAvailable,
             hasComposition: hasActiveComposition,
             searchActive: isEmojiSearching,
-            spaceHasConfiguredLongPress: Self.spaceKeyHasConfiguredLongPress(key),
+            spaceHasConfiguredLongPress: hasConfiguredLongPress,
             isSecureField: !voiceFieldAllowed,
             isNumberOrPhonePad: !voiceFieldAllowed
         )
         return inputs.isOffered
+    }
+
+    private func ensureResolvedKeyStates() {
+        let currentStamp = ResolvedKeyStatesStamp(
+            generation: keyRectsGeneration,
+            english: isEnglishMode,
+            shiftState: shiftState,
+            shiftHighlighted: isShiftKeyHighlighted,
+            schemaName: state.schemaName,
+            returnKeyLabel: hostTraits.returnKeyLabel,
+            categorized: keyRectsCategorized,
+            emojiSearchEnglish: isEmojiSearching && isSearchEnglish,
+            modeHintEnglishText: theme.modeHint.englishText,
+            modeHintChineseText: theme.modeHint.chineseText,
+            enterIcon: theme.mobile.keyboard.enterIcon == true,
+            chordComposer: state.chordComposer,
+            isSymbolLayer: layerMode.id.isSymbolLayer
+        )
+        if resolvedKeyStatesStamp == currentStamp && resolvedKeyStates.count == keyRects.count {
+            return
+        }
+        resolvedKeyStatesStamp = currentStamp
+        resolvedKeyStates.removeAll(keepingCapacity: true)
+        resolvedKeyStates.reserveCapacity(keyRects.count)
+        for item in keyRects {
+            resolvedKeyStates.append(buildResolvedKeyDrawState(item.spec, stamp: currentStamp))
+        }
+    }
+
+    private func buildResolvedKeyDrawState(
+        _ key: KeyTaoKeySpec,
+        stamp: ResolvedKeyStatesStamp? = nil
+    ) -> KeyTaoResolvedKeyDrawState {
+        let english = stamp?.english ?? isEnglishMode
+        let shift = stamp?.shiftState ?? shiftState
+        let shiftHighlighted = stamp?.shiftHighlighted ?? isShiftKeyHighlighted
+        let schemaName = stamp?.schemaName ?? state.schemaName
+        let returnKeyLabel = stamp?.returnKeyLabel ?? hostTraits.returnKeyLabel
+        let categorized = stamp?.categorized ?? keyRectsCategorized
+        let emojiSearchEnglish = stamp?.emojiSearchEnglish ?? (isEmojiSearching && isSearchEnglish)
+        let modeHintEn = stamp?.modeHintEnglishText ?? theme.modeHint.englishText
+        let modeHintZh = stamp?.modeHintChineseText ?? theme.modeHint.chineseText
+        let enterIcon = stamp?.enterIcon ?? (theme.mobile.keyboard.enterIcon == true)
+        let chordComposer = stamp?.chordComposer ?? state.chordComposer
+        let isSymbolLayer = stamp?.isSymbolLayer ?? layerMode.id.isSymbolLayer
+
+        let tapCommand = keyTaoResolveTapCommand(key, english: english, isSymbolLayer: isSymbolLayer)
+        let label = keyTaoDisplayLabel(
+            key,
+            command: tapCommand,
+            english: english,
+            shiftState: shift,
+            schemaName: schemaName,
+            returnKeyLabel: returnKeyLabel,
+            categorizedSymbolKeyboard: categorized,
+            emojiSearchEnglish: emojiSearchEnglish,
+            modeHintEnglishText: modeHintEn,
+            modeHintChineseText: modeHintZh,
+            chordComposer: chordComposer
+        )
+        let rawLabel = keyTaoLabelForMode(key, english: english)
+        let symbolGlyph: String?
+        var isPickerIcon = false
+        switch tapCommand.type {
+        case KeyTaoCommandType.keyboardPicker:
+            if keyTaoShowsCustomFunctionKeyText(key, actionType: KeyTaoCommandType.keyboardPicker, rawLabel: rawLabel) {
+                symbolGlyph = nil
+            } else {
+                symbolGlyph = "\u{eb54}"
+                isPickerIcon = true
+            }
+        case KeyTaoCommandType.dismissKeyboard:
+            symbolGlyph = keyTaoShowsCustomFunctionKeyText(key, actionType: KeyTaoCommandType.dismissKeyboard, rawLabel: rawLabel)
+                ? nil
+                : "\u{ea5f}"
+        case KeyTaoCommandType.keyboardMode where label == "☺" && key.icon != "label":
+            symbolGlyph = "\u{eaf7}"
+        case KeyTaoCommandType.edit where key.icon != "label":
+            symbolGlyph = KeyTaoEditHintGlyphs.iconGlyph(for: label, on: key)
+        case KeyTaoCommandType.mode where !keyTaoShowsCustomFunctionKeyText(key, actionType: KeyTaoCommandType.mode, rawLabel: rawLabel):
+            let targetEnglish = Self.fixedModeIsEnglish(tapCommand.value) ?? english
+            symbolGlyph = targetEnglish ? "\u{f1e1}" : "\u{f8c5}"
+        case KeyTaoCommandType.shift where keyTaoShouldUseShiftIcon(key, label: label):
+            let filled = key.icon == "filled" || shiftHighlighted
+            if shift == .locked {
+                symbolGlyph = filled ? KeyTaoTablerIcons.arrowBigUpLinesFilled : KeyTaoTablerIcons.arrowBigUpLines
+            } else {
+                symbolGlyph = filled ? KeyTaoTablerIcons.arrowBigUpFilled : KeyTaoTablerIcons.arrowBigUp
+            }
+        case KeyTaoCommandType.backspace where keyTaoShouldUseBackspaceIcon(key, label: label):
+            symbolGlyph = key.icon == "filled" ? KeyTaoTablerIcons.backspaceFilled : KeyTaoTablerIcons.backspace
+        case KeyTaoCommandType.enter where !keyTaoShowsCustomFunctionKeyText(key, actionType: KeyTaoCommandType.enter, rawLabel: rawLabel)
+            && (label == "\u{21B5}" || label == "\u{21A9}" || label == "\u{23CE}"
+                || (enterIcon && (label == "换行" || label == "Return"))):
+            symbolGlyph = KeyTaoTablerIcons.cornerDownLeft
+        default:
+            symbolGlyph = key.icon == "label" ? nil : KeyTaoEditHintGlyphs.iconGlyph(for: label, on: key)
+        }
+        return KeyTaoResolvedKeyDrawState(
+            tapCommand: tapCommand,
+            displayLabel: label,
+            symbolGlyph: symbolGlyph,
+            isKeyboardPickerIcon: isPickerIcon,
+            isCharacterKey: (key.stack?.isEmpty != false) && keyTaoIsTextCommandType(tapCommand.type),
+            isBackspaceKey: tapCommand.type == KeyTaoCommandType.backspace,
+            isSpaceKey: tapCommand.type == KeyTaoCommandType.space,
+            hasConfiguredLongPress: keyTaoHasConfiguredLongPress(key, english: english)
+        )
     }
 
     func showSwitchHint(_ message: String, duration: TimeInterval = 1.2) {
@@ -1705,7 +1839,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             return nil
         }
         guard let rect = keyRects.first(where: {
-            $0.role == .key && $0.spec.action?.type == KeyTaoCommandType.keyboardPicker
+            $0.role == .key && actionForMode($0.spec).type == KeyTaoCommandType.keyboardPicker
         })?.rect, !rect.isEmpty else {
             return nil
         }
@@ -2629,6 +2763,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         defer {
             if let started { drawHistogram.record((KeyTaoLog.now() - started) * 1000) }
         }
+        ensureResolvedKeyStates()
         drawBackground()
         if !hasPressFx || rect.intersects(candidateBarDrawingBounds) {
             drawCandidateBar()
@@ -3917,7 +4052,9 @@ final class KeyTaoIOSKeyboardView: UIView {
         let layout = stackLayout(key)
         let pressedStackIndex = stack.isEmpty ? nil : layout.index(at: point, viewport: key.rect, offset: offset, count: stack.count)
         let isBackspace = stack.isEmpty && isBackspaceKey(key.spec)
+        let customBackspaceLongPress = isBackspace && keyTaoHasConfiguredBackspaceLongPress(key.spec, english: isEnglishMode)
         let selectionBackspace = isBackspace && usesSelectionBackspaceGesture()
+        let immediateBackspaceDown = isBackspace && !selectionBackspace && !customBackspaceLongPress
         activeTouches.begin(
             ActiveTouch(
                 key: key,
@@ -3927,8 +4064,8 @@ final class KeyTaoIOSKeyboardView: UIView {
                 touchStart: point,
                 currentTouchPoint: point,
                 touchStartUptime: ProcessInfo.processInfo.systemUptime,
-                longPressConsumed: isBackspace && !selectionBackspace,
-                backspaceGestureUnits: isBackspace && !selectionBackspace ? 1 : 0,
+                longPressConsumed: immediateBackspaceDown,
+                backspaceGestureUnits: immediateBackspaceDown ? 1 : 0,
                 pressedStackIndex: pressedStackIndex,
                 stackDrag: stack.isEmpty ? nil : KeyTaoSymbolStackDrag(start: point, initialOffset: layout.offset(offset)),
                 cursorGesture: isSpaceKey(key.spec) && !hasActiveComposition
@@ -3962,9 +4099,13 @@ final class KeyTaoIOSKeyboardView: UIView {
                 return
             }
         }
-        if isBackspace {
+        if isBackspace && !customBackspaceLongPress {
             if !selectionBackspace {
                 clearClipboardSuggestion()
+                if var active = activeTouches[identifier] {
+                    active.backspaceGestureBegan = true
+                    activeTouches[identifier] = active
+                }
                 delegate?.keyboardView(self, didTrigger: backspaceGestureCommand("begin"))
                 delegate?.keyboardView(self, didTrigger: actionForMode(key.spec))
             }
@@ -4110,7 +4251,10 @@ final class KeyTaoIOSKeyboardView: UIView {
             panel.selectedIndex = alternateIndex(in: &panel, at: point)
             if let selectedIndex = panel.selectedIndex,
                panel.selectionRect.contains(point) {
-                let command = panel.options[selectedIndex].command
+                let command = keyTaoNormalizeDispatchedCommand(
+                    panel.options[selectedIndex].command,
+                    isBackspaceKey: isBackspaceKey(finishedTouch.key.spec)
+                )
                 performSelectionFeedback(playSound: false)
                 dispatchKeyCommand(command)
                 clearOneShotShift(after: command)
@@ -4123,7 +4267,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                 selectedUnits: finishedTouch.backspaceGestureUnits
             ) {
                 delegate?.keyboardView(self, didTrigger: backspaceGestureCommand(command.action, count: command.count))
-            } else if isBackspaceKey(finishedTouch.key.spec) {
+            } else if finishedTouch.backspaceGestureBegan {
                 delegate?.keyboardView(self, didTrigger: backspaceGestureCommand("end"))
             }
             settleBackspaceDeletionPreview()
@@ -4131,12 +4275,14 @@ final class KeyTaoIOSKeyboardView: UIView {
             return
         }
         if handleBackspaceRelease(for: finishedTouch, at: point) {
-            delegate?.keyboardView(self, didTrigger: backspaceGestureCommand("end"))
+            if finishedTouch.backspaceGestureBegan {
+                delegate?.keyboardView(self, didTrigger: backspaceGestureCommand("end"))
+            }
             settleBackspaceDeletionPreview()
             setNeedsDisplay()
             return
         }
-        if isBackspaceKey(finishedTouch.key.spec), !usesSelectionBackspaceGesture() {
+        if finishedTouch.backspaceGestureBegan {
             delegate?.keyboardView(self, didTrigger: backspaceGestureCommand("end"))
         }
         guard !finishedTouch.longPressConsumed else {
@@ -4322,54 +4468,18 @@ final class KeyTaoIOSKeyboardView: UIView {
         guard key.stack?.isEmpty != false else {
             return false
         }
-        return [
-            KeyTaoCommandType.input,
-            KeyTaoCommandType.directInput,
-            KeyTaoCommandType.rimeInput,
-        ].contains(actionForMode(key).type)
+        return keyTaoIsTextCommandType(actionForMode(key).type)
     }
 
     private func explicitAlternates(_ key: KeyTaoKeySpec) -> [AlternateOption] {
-        let source: [KeyTaoKeyAlternate]
-        if isEnglishMode, let asciiAlternates = key.asciiAlternates, !asciiAlternates.isEmpty {
-            source = asciiAlternates
-        } else {
-            source = key.alternates ?? []
-        }
-        if source.isEmpty {
-            let hasLegacyLongPress = key.longPress != nil ||
-                (isEnglishMode && key.asciiLongPress != nil) ||
-                key.hint?.isEmpty == false
-            guard hasLegacyLongPress else {
-                return []
-            }
-            let command = resolveLongPressCommand(key)
-            return [
-                AlternateOption(
-                    label: editAlternateLabel(command)
-                        ?? command.value.flatMap { $0.isEmpty ? nil : $0 }
-                        ?? key.hint ?? displayLabel(key),
-                    command: command
-                ),
-            ]
-        }
-        return source.map { alternate in
-            let command: KeyTaoKeyCommand
-            if let action = alternate.action {
-                command = action
-            } else if !isEnglishMode, let rimeValue = alternate.rimeValue {
-                command = KeyTaoKeyCommand(
-                    type: KeyTaoCommandType.rimeInput,
-                    value: rimeValue,
-                    fallbackValue: alternate.value ?? alternate.label
-                )
-            } else if layerMode.id.isSymbolLayer {
-                command = .directInput(alternate.value ?? alternate.rimeValue ?? alternate.label)
-            } else {
-                command = .input(alternate.value ?? alternate.rimeValue ?? alternate.label)
-            }
-            return AlternateOption(label: alternate.label, command: applyShift(command))
-        }
+        keyTaoResolveExplicitAlternates(
+            key,
+            english: isEnglishMode,
+            isSymbolLayer: layerMode.id.isSymbolLayer,
+            shiftActive: shiftState != .off,
+            chordComposer: state.chordComposer,
+            fallbackLabel: displayLabel(key)
+        ).map { AlternateOption(label: $0.label, command: $0.command) }
     }
 
     private func editAlternateLabel(_ command: KeyTaoKeyCommand) -> String? {
@@ -6414,7 +6524,8 @@ final class KeyTaoIOSKeyboardView: UIView {
                 UIBezierPath(roundedRect: rect, cornerRadius: min(9, toolbar.buttonCornerRadius, rect.height / 2)).fill()
             }
             let color = pressed ? activeTextColor : iconColor
-            if item.spec.action?.type == KeyTaoCommandType.keyboardMode && item.spec.action?.value == "back" {
+            let tabCmd = actionForMode(item.spec)
+            if tabCmd.type == KeyTaoCommandType.keyboardMode && tabCmd.value == "back" {
                 drawChevronBackIcon(in: rect, color: color, size: 20)
             } else {
                 drawMagnifierIcon(in: rect.insetBy(dx: rect.width * 0.22, dy: rect.height * 0.22), color: color)
@@ -8159,8 +8270,10 @@ final class KeyTaoIOSKeyboardView: UIView {
             return
         }
 
-        let label = displayLabel(key)
-        let command = actionForMode(key).type
+        let resolved = resolvedKeyStates.indices.contains(keyIndex)
+            ? resolvedKeyStates[keyIndex]
+            : buildResolvedKeyDrawState(key)
+        let label = resolved.displayLabel
         var keyRect = insetKey(rect)
         if let fx {
             keyRect.origin.y += fx.offsetY(shadowBlur: style.shadowBlur, shadowOffsetY: style.shadowOffsetY)
@@ -8191,8 +8304,11 @@ final class KeyTaoIOSKeyboardView: UIView {
             }
         }
 
-        let voiceHint = isVoiceInputOffered(key)
-        let baseSize = keyLabelSize(for: label, keySize: keyRect.size, isCharacter: isCharacterKey(key)) * style.fontScale
+        let voiceHint = isVoiceInputOfferedFor(
+            isSpace: resolved.isSpaceKey,
+            hasConfiguredLongPress: resolved.hasConfiguredLongPress
+        )
+        let baseSize = keyLabelSize(for: label, keySize: keyRect.size, isCharacter: resolved.isCharacterKey) * style.fontScale
         let maxLabelWidth = max(0, keyRect.width - (voiceHint ? 32 : 10))
         let font = fittedFont(for: label, size: baseSize, maxWidth: maxLabelWidth, weight: style.fontWeight)
         let foregroundProgress = fx.map { $0.swapForeground ? CGFloat(1) : 0 } ?? pressProgress
@@ -8225,39 +8341,11 @@ final class KeyTaoIOSKeyboardView: UIView {
             }
             return
         }
-        let symbol: String?
-        switch command {
-        case KeyTaoCommandType.keyboardPicker: symbol = "\u{eb54}"
-        case KeyTaoCommandType.dismissKeyboard: symbol = "\u{ea5f}"
-        case KeyTaoCommandType.keyboardMode where label == "☺" && key.icon != "label":
-            symbol = "\u{eaf7}"
-        case KeyTaoCommandType.edit:
-            symbol = KeyTaoEditHintGlyphs.iconGlyph(for: label, on: key)
-        case KeyTaoCommandType.mode where key.icon != "label"
-            && (isEnglishMode ? (key.asciiLabel ?? key.label) : key.label)
-                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
-            let english = Self.fixedModeIsEnglish(actionForMode(key).value) ?? isEnglishMode
-            symbol = english ? "\u{f1e1}" : "\u{f8c5}"
-        case KeyTaoCommandType.shift where key.icon != "label" || ["⇧", "⇪"].contains(label):
-            let filled = key.icon == "filled" || isShiftKeyHighlighted
-            if shiftState == .locked {
-                symbol = filled ? KeyTaoTablerIcons.arrowBigUpLinesFilled : KeyTaoTablerIcons.arrowBigUpLines
-            } else {
-                symbol = filled ? KeyTaoTablerIcons.arrowBigUpFilled : KeyTaoTablerIcons.arrowBigUp
-            }
-        case KeyTaoCommandType.backspace where key.icon != "label" || label == "⌫":
-            symbol = key.icon == "filled" ? KeyTaoTablerIcons.backspaceFilled : KeyTaoTablerIcons.backspace
-        // The names of actions, such as 发送, stay readable.
-        case KeyTaoCommandType.enter where ["↵", "↩", "⏎"].contains(label)
-            || (key.icon != "label" && theme.mobile.keyboard.enterIcon == true && ["换行", "Return"].contains(label)):
-            symbol = KeyTaoTablerIcons.cornerDownLeft
-        default:
-            symbol = key.icon == "label" ? nil : KeyTaoEditHintGlyphs.iconGlyph(for: label, on: key)
-        }
+        let symbol = resolved.symbolGlyph
         let topHint = config.keyHintVisible ? visibleKeyHint(key.slots?.topRight ?? key.hint, style: style) : nil
         let bottomHint = config.keyHintVisible ? visibleKeyHint(key.bottomHint, style: style) : nil
-        if actionForMode(key).type == KeyTaoCommandType.keyboardPicker {
-            drawIcon("\u{eb54}", in: keyRect, color: color,
+        if resolved.isKeyboardPickerIcon, let symbol {
+            drawIcon(symbol, in: keyRect, color: color,
                      size: min(22 * style.fontScale, keyRect.height * 0.55, keyRect.width * 0.6), fallback: label)
         } else if let symbol {
             drawIcon(symbol, in: keyRect, color: color,
@@ -11013,7 +11101,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             return rows
         }
         let hasSwitchKey = rows.contains { row in
-            row.contains { $0.action?.type == KeyTaoCommandType.keyboardPicker }
+            row.contains { actionForMode($0).type == KeyTaoCommandType.keyboardPicker }
         }
         if showsInputModeSwitchKey {
             guard !hasSwitchKey else {
@@ -11028,7 +11116,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             return rows
         }
         return rows.map { row in
-            row.filter { $0.action?.type != KeyTaoCommandType.keyboardPicker }
+            row.filter { actionForMode($0).type != KeyTaoCommandType.keyboardPicker }
         }
     }
 
@@ -12326,6 +12414,13 @@ final class KeyTaoIOSKeyboardView: UIView {
             return false
         }
 
+        if let explicitSwipe = deltaY < 0 ? touch.key.spec.swipeUp : touch.key.spec.swipeDown {
+            let command = keyTaoNormalizeDispatchedCommand(applyShift(explicitSwipe), isBackspaceKey: true)
+            dispatchKeyCommand(command)
+            performConfiguredHaptic(strong: true, soundSlot: soundSlot(for: touch.key.spec))
+            clearOneShotShift(after: command)
+            return true
+        }
         delegate?.keyboardView(
             self,
             didTrigger: backspaceGestureCommand(deltaY < 0 ? "deleteAll" : "restoreAll")
@@ -12385,17 +12480,19 @@ final class KeyTaoIOSKeyboardView: UIView {
             longPress: key.longPress,
             hint: key.hint
         )
+        let tap = actionForMode(key)
         guard let command = keyTaoSwipeCommand(
             direction,
             key: swipeKey,
             english: isEnglishMode,
             flickKeysEnabled: config.flickKeysEnabled,
-            tap: actionForMode(key),
+            tap: tap,
+            isBackspace: tap.type == KeyTaoCommandType.backspace,
             input: KeyTaoKeyCommand.input
         ) else {
             return nil
         }
-        return applyShift(command)
+        return keyTaoNormalizeDispatchedCommand(applyShift(command), isBackspaceKey: tap.type == KeyTaoCommandType.backspace)
     }
 
     /// Space and backspace keep their built-in drags, so their left/right swipes never fire.
@@ -12404,38 +12501,23 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func resolveLongPressCommand(_ key: KeyTaoKeySpec) -> KeyTaoKeyCommand {
+        let tap = actionForMode(key)
+        let isBs = tap.type == KeyTaoCommandType.backspace
+        let raw: KeyTaoKeyCommand
         if isEnglishMode, let asciiLongPress = key.asciiLongPress {
-            return applyShift(asciiLongPress)
+            raw = asciiLongPress
+        } else if let longPress = key.longPress {
+            raw = longPress
+        } else if !isBs, let hint = key.hint, keyTaoIsSingleHintScalar(hint) {
+            raw = .input(hint)
+        } else {
+            raw = tap
         }
-        if let longPress = key.longPress {
-            return applyShift(longPress)
-        }
-        if let hint = key.hint, hint.count == 1 {
-            return applyShift(.input(hint))
-        }
-        return applyShift(actionForMode(key))
+        return keyTaoNormalizeDispatchedCommand(applyShift(raw), isBackspaceKey: isBs)
     }
 
     private func actionForMode(_ key: KeyTaoKeySpec) -> KeyTaoKeyCommand {
-        if layerMode.id.isSymbolLayer && key.isTextInputKey {
-            return .directInput(valueForMode(key))
-        }
-        if isEnglishMode {
-            if let asciiAction = key.asciiAction {
-                return asciiAction
-            }
-            if let asciiValue = key.asciiValue {
-                return .input(asciiValue)
-            }
-        } else {
-            if let rimeValue = key.rimeValue {
-                return KeyTaoKeyCommand(type: KeyTaoCommandType.rimeInput, value: rimeValue, fallbackValue: key.value)
-            }
-            if let asciiValue = key.asciiValue, asciiValue != key.value {
-                return KeyTaoKeyCommand(type: KeyTaoCommandType.rimeInput, value: asciiValue, fallbackValue: key.value)
-            }
-        }
-        return key.action ?? .input(key.value ?? key.label)
+        keyTaoResolveTapCommand(key, english: isEnglishMode, isSymbolLayer: layerMode.id.isSymbolLayer)
     }
 
     private var unsupportedEditVerbs: Set<String> {
@@ -12759,6 +12841,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         if reduceMotion { effects?.clearNeighbors() }
         var snapshotsPending = false
         if !reduceMotion, let effects, effects.hasPendingSnapshots, let window {
+            ensureResolvedKeyStates()
             let blockers = snapshotBlockers()
             snapshotsPending = effects.drainSnapshots(scale: window.screen.scale, drawingBounds: { index in
                 guard allowsPressFxSnapshot(index, blockers: blockers) else { return nil }
@@ -12942,43 +13025,11 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func actionForMode(_ item: KeyTaoKeyStackItem) -> KeyTaoKeyCommand {
-        if layerMode.id.isSymbolLayer && item.isTextInputItem {
-            return .directInput(valueForMode(item))
-        }
-        if isEnglishMode {
-            if let asciiAction = item.asciiAction {
-                return asciiAction
-            }
-            if let asciiValue = item.asciiValue {
-                return .input(asciiValue)
-            }
-        } else {
-            if let rimeValue = item.rimeValue {
-                return KeyTaoKeyCommand(type: KeyTaoCommandType.rimeInput, value: rimeValue, fallbackValue: item.value)
-            }
-            if let asciiValue = item.asciiValue, asciiValue != item.value {
-                return KeyTaoKeyCommand(type: KeyTaoCommandType.rimeInput, value: asciiValue, fallbackValue: item.value)
-            }
-        }
-        return item.action ?? .input(item.value ?? item.label)
+        keyTaoResolveStackItemCommand(item, english: isEnglishMode, isSymbolLayer: layerMode.id.isSymbolLayer)
     }
 
     private func applyShift(_ command: KeyTaoKeyCommand) -> KeyTaoKeyCommand {
-        guard shiftState != .off,
-              command.type == KeyTaoCommandType.input || (state.chordComposer && command.type == KeyTaoCommandType.rimeInput),
-              let value = command.value,
-              value.count == 1,
-              value.range(of: "[A-Za-z]", options: .regularExpression) != nil else {
-            return command
-        }
-        var shifted = command
-        shifted.value = value.uppercased()
-        if state.chordComposer, command.type == KeyTaoCommandType.rimeInput,
-           let fallback = command.fallbackValue, fallback.count == 1,
-           fallback.range(of: "[A-Za-z]", options: .regularExpression) != nil {
-            shifted.fallbackValue = fallback.uppercased()
-        }
-        return shifted
+        keyTaoApplyShift(command, shiftActive: shiftState != .off, chordComposer: state.chordComposer)
     }
 
     private func scheduleLongPressIfNeeded(for identifier: ObjectIdentifier) {
@@ -13067,10 +13118,10 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func keySupportsLongPress(_ key: KeyTaoKeySpec) -> Bool {
-        key.longPress != nil ||
-            key.asciiLongPress != nil ||
-            key.hint?.isEmpty == false ||
-            !explicitAlternates(key).isEmpty ||
+        if isBackspaceKey(key) {
+            return keyTaoHasConfiguredBackspaceLongPress(key, english: isEnglishMode) || isRepeatableKey(key)
+        }
+        return keyTaoHasConfiguredLongPress(key, english: isEnglishMode) ||
             isRepeatableKey(key) ||
             (!voiceLongPressSuppressed && isVoiceInputOffered(key))
     }
@@ -13140,64 +13191,37 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func displayLabel(_ key: KeyTaoKeySpec) -> String {
-        if key.action?.type == KeyTaoCommandType.shift {
-            return shiftState == .locked ? "⇪" : key.label
-        }
-        if key.action?.type == KeyTaoCommandType.enter, let label = hostTraits.returnKeyLabel {
-            return label
-        }
-        if key.action?.type == KeyTaoCommandType.space {
-            if keyRectsCategorized { return "空格" }
-            if keyWeight(key) < 1.5 && !key.label.isEmpty && key.label != "空格" {
-                return key.label
-            }
-            if isEmojiSearching && isSearchEnglish { return "English" }
-            return state.schemaName.isEmpty ? key.label : state.schemaName
-        }
-        if key.action?.type == KeyTaoCommandType.mode {
-            let own = (isEnglishMode ? (key.asciiLabel ?? key.label) : key.label)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !own.isEmpty { return own }
-            let english = Self.fixedModeIsEnglish(actionForMode(key).value) ?? isEnglishMode
-            return english ? theme.modeHint.englishText : theme.modeHint.chineseText
-        }
-        if key.action?.type == KeyTaoCommandType.keyboardMode,
-           key.action?.value == "letters",
-           key.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "abc" {
-            return keyRectsCategorized ? "ABC" : "键盘"
-        }
-        let label = isEnglishMode ? (key.asciiLabel ?? key.asciiValue ?? key.label) : key.label
-        let value = isEnglishMode ? (key.asciiValue ?? key.value ?? key.label) : (key.value ?? key.label)
-        if shiftState != .off, value.count == 1, value.range(of: "[A-Za-z]", options: .regularExpression) != nil {
-            return label.uppercased()
-        }
-        return label
+        keyTaoDisplayLabel(
+            key,
+            command: actionForMode(key),
+            english: isEnglishMode,
+            shiftState: shiftState,
+            schemaName: state.schemaName,
+            returnKeyLabel: hostTraits.returnKeyLabel,
+            categorizedSymbolKeyboard: keyRectsCategorized,
+            emojiSearchEnglish: isEmojiSearching && isSearchEnglish,
+            modeHintEnglishText: theme.modeHint.englishText,
+            modeHintChineseText: theme.modeHint.chineseText,
+            chordComposer: state.chordComposer
+        )
     }
 
     private func keyAccessibilityLabel(_ key: KeyTaoKeySpec) -> String {
-        let explicit = key.accessibilityLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedExplicit = (explicit?.isEmpty == false) ? explicit : nil
-        switch actionForMode(key).type {
-        case KeyTaoCommandType.dismissKeyboard: return resolvedExplicit ?? "收起键盘"
-        case KeyTaoCommandType.keyboardPicker: return "切换键盘"
-        case KeyTaoCommandType.backspace: return resolvedExplicit ?? "删除"
-        case KeyTaoCommandType.enter: return hostTraits.returnKeyLabel ?? resolvedExplicit ?? "换行"
-        case KeyTaoCommandType.shift:
-            if shiftState == .locked { return "大写锁定" }
-            if shiftState == .off && isTemporaryEnglishActive { return "临时英文输入中" }
-            return resolvedExplicit ?? "上档"
-        case KeyTaoCommandType.space: return resolvedExplicit ?? "空格"
-        case KeyTaoCommandType.mode:
-            if let resolvedExplicit { return resolvedExplicit }
-            let english = Self.fixedModeIsEnglish(actionForMode(key).value) ?? isEnglishMode
-            return english ? "英文" : "中文"
-        default: return resolvedExplicit ?? displayLabel(key)
-        }
+        let command = actionForMode(key)
+        return keyTaoAccessibilityLabel(
+            key,
+            command: command,
+            displayLabel: displayLabel(key),
+            english: isEnglishMode,
+            shiftState: shiftState,
+            temporaryEnglishActive: isTemporaryEnglishActive,
+            returnKeyLabel: hostTraits.returnKeyLabel
+        )
     }
 
     private func stackLabelForMode(_ item: KeyTaoKeyStackItem) -> String {
-        if isEnglishMode {
-            return item.asciiLabel ?? item.asciiValue ?? item.label
+        if isEnglishMode, let asciiLabel = item.asciiLabel, !asciiLabel.isEmpty {
+            return asciiLabel
         }
         return item.label
     }

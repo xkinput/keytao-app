@@ -207,6 +207,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  MarketSchemeInfoDto dco_decode_box_autoadd_market_scheme_info_dto(
+    dynamic raw,
+  );
+
+  @protected
+  MarketSchemeSummaryDto dco_decode_box_autoadd_market_scheme_summary_dto(
+    dynamic raw,
+  );
+
+  @protected
   MarketSortDto dco_decode_box_autoadd_market_sort_dto(dynamic raw);
 
   @protected
@@ -432,6 +442,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<List<String>> dco_decode_list_list_String(dynamic raw);
+
+  @protected
   List<LocalImportGroupDto> dco_decode_list_local_import_group_dto(dynamic raw);
 
   @protected
@@ -439,6 +452,21 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<MarketMarkDto> dco_decode_list_market_mark_dto(dynamic raw);
+
+  @protected
+  List<MarketSchemeFileInfoDto> dco_decode_list_market_scheme_file_info_dto(
+    dynamic raw,
+  );
+
+  @protected
+  List<MarketSchemeSchemaInfoDto> dco_decode_list_market_scheme_schema_info_dto(
+    dynamic raw,
+  );
+
+  @protected
+  List<MarketShareCandidateDto> dco_decode_list_market_share_candidate_dto(
+    dynamic raw,
+  );
 
   @protected
   List<PackageKeptBackupDto> dco_decode_list_package_kept_backup_dto(
@@ -588,6 +616,28 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MarketReportReasonDto dco_decode_market_report_reason_dto(dynamic raw);
 
   @protected
+  MarketSchemeFileInfoDto dco_decode_market_scheme_file_info_dto(dynamic raw);
+
+  @protected
+  MarketSchemeInfoDto dco_decode_market_scheme_info_dto(dynamic raw);
+
+  @protected
+  MarketSchemeSchemaInfoDto dco_decode_market_scheme_schema_info_dto(
+    dynamic raw,
+  );
+
+  @protected
+  MarketSchemeSharePreviewDto dco_decode_market_scheme_share_preview_dto(
+    dynamic raw,
+  );
+
+  @protected
+  MarketSchemeSummaryDto dco_decode_market_scheme_summary_dto(dynamic raw);
+
+  @protected
+  MarketShareCandidateDto dco_decode_market_share_candidate_dto(dynamic raw);
+
+  @protected
   MarketSharePreviewDto dco_decode_market_share_preview_dto(dynamic raw);
 
   @protected
@@ -679,6 +729,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   MarketItemStatusDto? dco_decode_opt_box_autoadd_market_item_status_dto(
+    dynamic raw,
+  );
+
+  @protected
+  MarketSchemeInfoDto? dco_decode_opt_box_autoadd_market_scheme_info_dto(
+    dynamic raw,
+  );
+
+  @protected
+  MarketSchemeSummaryDto? dco_decode_opt_box_autoadd_market_scheme_summary_dto(
     dynamic raw,
   );
 
@@ -1100,6 +1160,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  MarketSchemeInfoDto sse_decode_box_autoadd_market_scheme_info_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MarketSchemeSummaryDto sse_decode_box_autoadd_market_scheme_summary_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   MarketSortDto sse_decode_box_autoadd_market_sort_dto(
     SseDeserializer deserializer,
   );
@@ -1397,6 +1467,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<List<String>> sse_decode_list_list_String(SseDeserializer deserializer);
+
+  @protected
   List<LocalImportGroupDto> sse_decode_list_local_import_group_dto(
     SseDeserializer deserializer,
   );
@@ -1408,6 +1481,21 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<MarketMarkDto> sse_decode_list_market_mark_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<MarketSchemeFileInfoDto> sse_decode_list_market_scheme_file_info_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<MarketSchemeSchemaInfoDto> sse_decode_list_market_scheme_schema_info_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<MarketShareCandidateDto> sse_decode_list_market_share_candidate_dto(
     SseDeserializer deserializer,
   );
 
@@ -1607,6 +1695,36 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  MarketSchemeFileInfoDto sse_decode_market_scheme_file_info_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MarketSchemeInfoDto sse_decode_market_scheme_info_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MarketSchemeSchemaInfoDto sse_decode_market_scheme_schema_info_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MarketSchemeSharePreviewDto sse_decode_market_scheme_share_preview_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MarketSchemeSummaryDto sse_decode_market_scheme_summary_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MarketShareCandidateDto sse_decode_market_share_candidate_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   MarketSharePreviewDto sse_decode_market_share_preview_dto(
     SseDeserializer deserializer,
   );
@@ -1716,6 +1834,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   MarketItemStatusDto? sse_decode_opt_box_autoadd_market_item_status_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MarketSchemeInfoDto? sse_decode_opt_box_autoadd_market_scheme_info_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MarketSchemeSummaryDto? sse_decode_opt_box_autoadd_market_scheme_summary_dto(
     SseDeserializer deserializer,
   );
 
@@ -2258,6 +2386,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_market_scheme_info_dto(
+    MarketSchemeInfoDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_market_scheme_summary_dto(
+    MarketSchemeSummaryDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_market_sort_dto(
     MarketSortDto self,
     SseSerializer serializer,
@@ -2627,6 +2767,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_list_String(
+    List<List<String>> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_local_import_group_dto(
     List<LocalImportGroupDto> self,
     SseSerializer serializer,
@@ -2641,6 +2787,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_market_mark_dto(
     List<MarketMarkDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_market_scheme_file_info_dto(
+    List<MarketSchemeFileInfoDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_market_scheme_schema_info_dto(
+    List<MarketSchemeSchemaInfoDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_market_share_candidate_dto(
+    List<MarketShareCandidateDto> self,
     SseSerializer serializer,
   );
 
@@ -2886,6 +3050,42 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_market_scheme_file_info_dto(
+    MarketSchemeFileInfoDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_market_scheme_info_dto(
+    MarketSchemeInfoDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_market_scheme_schema_info_dto(
+    MarketSchemeSchemaInfoDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_market_scheme_share_preview_dto(
+    MarketSchemeSharePreviewDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_market_scheme_summary_dto(
+    MarketSchemeSummaryDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_market_share_candidate_dto(
+    MarketShareCandidateDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_market_share_preview_dto(
     MarketSharePreviewDto self,
     SseSerializer serializer,
@@ -3013,6 +3213,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_market_item_status_dto(
     MarketItemStatusDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_market_scheme_info_dto(
+    MarketSchemeInfoDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_market_scheme_summary_dto(
+    MarketSchemeSummaryDto? self,
     SseSerializer serializer,
   );
 

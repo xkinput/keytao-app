@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:math' as math;
 
+import 'key_commands.dart';
+
 import '../../mobile_keyboard_preview.dart'
     show editActionHintSigns, editIconGlyphFor;
 
@@ -67,7 +69,9 @@ class KeyboardDraft {
         }
       : layout;
 
-  String get _lettersField => english ? 'asciiRows' : 'rows';
+  bool get _hasAsciiRows => (layout['asciiRows'] as List?)?.isNotEmpty == true;
+
+  String get _lettersField => english && _hasAsciiRows ? 'asciiRows' : 'rows';
 
   List<KeyRow> _rowsOf(String layer) => _parse(switch (layer) {
     'letters' => layout[_lettersField],
@@ -127,23 +131,35 @@ class KeyboardDraft {
   );
 
   /// The English letters are a layout of their own, apart from the Chinese
-  /// ones.
-  bool get _ownEnglishLayer => english && _layer == 'letters';
+  /// ones (when `asciiRows` is present).
+  bool get ownEnglishLayer => english && _layer == 'letters' && _hasAsciiRows;
+  bool get _ownEnglishLayer => ownEnglishLayer;
 
   /// Chinese and English share what is edited.
-  bool get shared => english && _layer != 'letters';
+  bool get shared => english && !_ownEnglishLayer;
 
   /// The ascii variant in English, or the base value when unset.
   Object? value(String field) {
     final key = this.key;
     if (key == null) return null;
     if (!english) return key[field];
+    // R6: in English a key without asciiAction but with asciiValue runs
+    // input(asciiValue), so 主动作 is 跟随默认 rather than the Chinese action.
+    if (field == 'action' &&
+        key['asciiAction'] == null &&
+        (key['asciiValue'] as String?)?.isNotEmpty == true) {
+      return null;
+    }
     final ascii = _asciiFields[field];
     if (ascii == null) return key[field];
     if (key.containsKey(ascii)) {
       final own = key[ascii];
       if (_ownEnglishLayer) return own;
-      return own == null || own is List && own.isEmpty ? key[field] : own;
+      return own == null ||
+              (own is String && own.isEmpty) ||
+              (own is List && own.isEmpty)
+          ? key[field]
+          : own;
     }
     return key[field];
   }
@@ -374,9 +390,37 @@ class KeyboardDraft {
   void setValue(String field, Object? value) => editKey((key) {
     final isEmpty =
         value == null || value == '' || (value is List && value.isEmpty);
+    // R6: editing 键面文字 removes accessibilityLabel so VoiceOver/TalkBack
+    // does not keep reading the old name.
+    if (field == 'label') {
+      key.remove('accessibilityLabel');
+    }
+    // R6 + M7.1: editing 输入值 in Chinese removes rimeValue if it matched the
+    // old value, and drops a redundant non-explicit text action so it cannot
+    // hijack the new value.
+    if (!english && field == 'value') {
+      final oldValue =
+          (key['value'] as String?) ?? (key['label'] as String?) ?? '';
+      if (key['rimeValue'] == oldValue) {
+        key.remove('rimeValue');
+      }
+      final rawAction = commandOf(key['action']);
+      if (rawAction != null && !isExplicitAction(rawAction, oldValue)) {
+        key.remove('action');
+      }
+    }
     var target = field;
     if (_ownEnglishLayer) {
       key.remove(_asciiFields[field]);
+      // On asciiRows, setting an explicit action must not stay shadowed by an
+      // inherited asciiValue; keep the old English value on `value` in case
+      // the user clears the action later.
+      if (field == 'action' && !isEmpty) {
+        final oldAsciiValue = key.remove('asciiValue');
+        if (oldAsciiValue is String && oldAsciiValue.isNotEmpty) {
+          key['value'] = oldAsciiValue;
+        }
+      }
     } else if (english) {
       target = _asciiFields[field] ?? field;
     }
@@ -386,6 +430,21 @@ class KeyboardDraft {
       key[target] = '';
     } else {
       key.remove(target);
+    }
+    // M2/M7.2: typing custom 键面文字 on a function key auto-writes icon: "label",
+    // and clearing or restoring a default label removes it.
+    if (field == 'label') {
+      final tapType =
+          resolveTapCommand(key, english: english, layer: _layer)['type']
+              as String?;
+      if (functionIconActionTypes.contains(tapType)) {
+        final text = (value as String?) ?? '';
+        if (text.isNotEmpty && !isDefaultFunctionKeyLabel(tapType, text)) {
+          key['icon'] = 'label';
+        } else if (key['icon'] == 'label') {
+          key.remove('icon');
+        }
+      }
     }
     if (field == 'longPress') {
       final owner = (id, _layer, english, _selected);

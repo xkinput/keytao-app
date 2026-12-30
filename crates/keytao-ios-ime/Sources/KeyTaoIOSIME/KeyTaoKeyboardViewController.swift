@@ -2176,7 +2176,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         case "redo":
             performRedo()
         case "clearAll":
-            break
+            handleBackspaceGesture("deleteAll", count: 1)
         case "forwardDelete":
             forwardDelete()
         case "copy":
@@ -2224,7 +2224,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             let result = engine.processKey(rimeKeyDelete)
             if result.accepted { apply(result) }
             return true
-        case "deleteWord", "undo":
+        case "deleteWord", "undo", "clearAll":
             apply(engine.reset())
             return true
         case "copy", "cut":

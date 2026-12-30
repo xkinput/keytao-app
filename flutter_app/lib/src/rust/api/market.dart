@@ -10,7 +10,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'types.dart';
 
 // These functions are ignored because they are not marked as `pub`: `loaded_item_to_dto`, `runtime_err`, `share_preview_to_dto`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 Future<MarketListPageDto> marketList({
   required MarketKindDto kind,
@@ -60,10 +60,12 @@ Future<MarketItemDto> marketUpdate({
   required String id,
   String? name,
   String? description,
+  String? source,
 }) => RustLib.instance.api.crateApiMarketMarketUpdate(
   id: id,
   name: name,
   description: description,
+  source: source,
 );
 
 Future<void> marketWithdraw({required String id}) =>
@@ -71,6 +73,35 @@ Future<void> marketWithdraw({required String id}) =>
 
 Future<MarketLoadedItemDto> marketLoad({required MarketItemDto item}) =>
     RustLib.instance.api.crateApiMarketMarketLoad(item: item);
+
+Future<MarketSchemeInfoDto> marketSchemeInfo({required MarketItemDto item}) =>
+    RustLib.instance.api.crateApiMarketMarketSchemeInfo(item: item);
+
+Future<List<MarketShareCandidateDto>> marketShareSchemeCandidates() =>
+    RustLib.instance.api.crateApiMarketMarketShareSchemeCandidates();
+
+Future<MarketSchemeSharePreviewDto> marketShareSchemePreview({
+  required String schemeKey,
+}) => RustLib.instance.api.crateApiMarketMarketShareSchemePreview(
+  schemeKey: schemeKey,
+);
+
+Future<MarketItemDto> marketShareScheme({
+  required String schemeKey,
+  required String name,
+  required String description,
+  required String source,
+  required String expectedSha256,
+}) => RustLib.instance.api.crateApiMarketMarketShareScheme(
+  schemeKey: schemeKey,
+  name: name,
+  description: description,
+  source: source,
+  expectedSha256: expectedSha256,
+);
+
+Future<void> marketCancelSchemeShare() =>
+    RustLib.instance.api.crateApiMarketMarketCancelSchemeShare();
 
 Future<MarketSharePreviewDto> marketSharePreview({
   required MarketKindDto kind,
@@ -247,6 +278,9 @@ class MarketItemDto {
   final int likeCount;
   final MarketItemStatusDto? status;
   final String? note;
+  final String? fileUrl;
+  final String? source;
+  final MarketSchemeSummaryDto? scheme;
 
   const MarketItemDto({
     required this.id,
@@ -262,6 +296,9 @@ class MarketItemDto {
     this.likeCount = 0,
     this.status,
     this.note,
+    this.fileUrl,
+    this.source,
+    this.scheme,
   });
 
   @override
@@ -278,7 +315,10 @@ class MarketItemDto {
       downloadCount.hashCode ^
       likeCount.hashCode ^
       status.hashCode ^
-      note.hashCode;
+      note.hashCode ^
+      fileUrl.hashCode ^
+      source.hashCode ^
+      scheme.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -297,7 +337,10 @@ class MarketItemDto {
           downloadCount == other.downloadCount &&
           likeCount == other.likeCount &&
           status == other.status &&
-          note == other.note;
+          note == other.note &&
+          fileUrl == other.fileUrl &&
+          source == other.source &&
+          scheme == other.scheme;
 }
 
 class MarketItemStatsDto {
@@ -327,7 +370,7 @@ class MarketItemStatsDto {
 
 enum MarketItemStatusDto { published, hidden }
 
-enum MarketKindDto { theme, keyboard }
+enum MarketKindDto { theme, scheme, keyboard }
 
 class MarketListPageDto {
   final List<MarketItemDto> items;
@@ -361,6 +404,7 @@ class MarketLoadedItemDto {
   final String? lightPreviewJson;
   final String? darkPreviewJson;
   final KeyboardImportPreviewDto? keyboardPreview;
+  final MarketSchemeInfoDto? schemeInfo;
 
   const MarketLoadedItemDto({
     required this.kind,
@@ -369,6 +413,7 @@ class MarketLoadedItemDto {
     this.lightPreviewJson,
     this.darkPreviewJson,
     this.keyboardPreview,
+    this.schemeInfo,
   });
 
   @override
@@ -378,7 +423,8 @@ class MarketLoadedItemDto {
       fromCache.hashCode ^
       lightPreviewJson.hashCode ^
       darkPreviewJson.hashCode ^
-      keyboardPreview.hashCode;
+      keyboardPreview.hashCode ^
+      schemeInfo.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -390,7 +436,8 @@ class MarketLoadedItemDto {
           fromCache == other.fromCache &&
           lightPreviewJson == other.lightPreviewJson &&
           darkPreviewJson == other.darkPreviewJson &&
-          keyboardPreview == other.keyboardPreview;
+          keyboardPreview == other.keyboardPreview &&
+          schemeInfo == other.schemeInfo;
 }
 
 class MarketMarkDto {
@@ -431,12 +478,246 @@ class MarketMineResultDto {
 
 enum MarketReportReasonDto { infringement, sexual, violence, spam, other }
 
+class MarketSchemeFileInfoDto {
+  final String name;
+  final BigInt size;
+
+  const MarketSchemeFileInfoDto({required this.name, required this.size});
+
+  @override
+  int get hashCode => name.hashCode ^ size.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MarketSchemeFileInfoDto &&
+          runtimeType == other.runtimeType &&
+          name == other.name &&
+          size == other.size;
+}
+
+class MarketSchemeInfoDto {
+  final int version;
+  final List<MarketSchemeSchemaInfoDto> schemas;
+  final BigInt entryCount;
+  final bool hasScripts;
+  final List<MarketSchemeFileInfoDto> files;
+  final int fileCount;
+  final BigInt totalBytes;
+
+  const MarketSchemeInfoDto({
+    required this.version,
+    required this.schemas,
+    required this.entryCount,
+    required this.hasScripts,
+    required this.files,
+    required this.fileCount,
+    required this.totalBytes,
+  });
+
+  @override
+  int get hashCode =>
+      version.hashCode ^
+      schemas.hashCode ^
+      entryCount.hashCode ^
+      hasScripts.hashCode ^
+      files.hashCode ^
+      fileCount.hashCode ^
+      totalBytes.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MarketSchemeInfoDto &&
+          runtimeType == other.runtimeType &&
+          version == other.version &&
+          schemas == other.schemas &&
+          entryCount == other.entryCount &&
+          hasScripts == other.hasScripts &&
+          files == other.files &&
+          fileCount == other.fileCount &&
+          totalBytes == other.totalBytes;
+}
+
+class MarketSchemeSchemaInfoDto {
+  final String id;
+  final String name;
+  final String? version;
+  final List<String> authors;
+  final String? description;
+  final List<List<String>> switches;
+  final int? pageSize;
+  final List<String> reverseLookup;
+  final List<String> dependencies;
+
+  const MarketSchemeSchemaInfoDto({
+    required this.id,
+    required this.name,
+    this.version,
+    required this.authors,
+    this.description,
+    required this.switches,
+    this.pageSize,
+    required this.reverseLookup,
+    required this.dependencies,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      name.hashCode ^
+      version.hashCode ^
+      authors.hashCode ^
+      description.hashCode ^
+      switches.hashCode ^
+      pageSize.hashCode ^
+      reverseLookup.hashCode ^
+      dependencies.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MarketSchemeSchemaInfoDto &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          name == other.name &&
+          version == other.version &&
+          authors == other.authors &&
+          description == other.description &&
+          switches == other.switches &&
+          pageSize == other.pageSize &&
+          reverseLookup == other.reverseLookup &&
+          dependencies == other.dependencies;
+}
+
+class MarketSchemeSharePreviewDto {
+  final String schemeKey;
+  final String defaultName;
+  final String? defaultSource;
+  final MarketSchemeInfoDto info;
+  final BigInt archiveBytes;
+  final BigInt maxArchiveBytes;
+  final String sha256;
+  final List<String> excludedFiles;
+  final int excludedCount;
+
+  const MarketSchemeSharePreviewDto({
+    required this.schemeKey,
+    required this.defaultName,
+    this.defaultSource,
+    required this.info,
+    required this.archiveBytes,
+    required this.maxArchiveBytes,
+    required this.sha256,
+    this.excludedFiles = const [],
+    this.excludedCount = 0,
+  });
+
+  @override
+  int get hashCode =>
+      schemeKey.hashCode ^
+      defaultName.hashCode ^
+      defaultSource.hashCode ^
+      info.hashCode ^
+      archiveBytes.hashCode ^
+      maxArchiveBytes.hashCode ^
+      sha256.hashCode ^
+      excludedFiles.hashCode ^
+      excludedCount.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MarketSchemeSharePreviewDto &&
+          runtimeType == other.runtimeType &&
+          schemeKey == other.schemeKey &&
+          defaultName == other.defaultName &&
+          defaultSource == other.defaultSource &&
+          info == other.info &&
+          archiveBytes == other.archiveBytes &&
+          maxArchiveBytes == other.maxArchiveBytes &&
+          sha256 == other.sha256 &&
+          excludedFiles == other.excludedFiles &&
+          excludedCount == other.excludedCount;
+}
+
+class MarketSchemeSummaryDto {
+  final String? version;
+  final String? author;
+  final int schemaCount;
+  final BigInt entryCount;
+  final bool hasScripts;
+
+  const MarketSchemeSummaryDto({
+    this.version,
+    this.author,
+    required this.schemaCount,
+    required this.entryCount,
+    required this.hasScripts,
+  });
+
+  @override
+  int get hashCode =>
+      version.hashCode ^
+      author.hashCode ^
+      schemaCount.hashCode ^
+      entryCount.hashCode ^
+      hasScripts.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MarketSchemeSummaryDto &&
+          runtimeType == other.runtimeType &&
+          version == other.version &&
+          author == other.author &&
+          schemaCount == other.schemaCount &&
+          entryCount == other.entryCount &&
+          hasScripts == other.hasScripts;
+}
+
+class MarketShareCandidateDto {
+  final String schemeKey;
+  final String displayName;
+  final String? version;
+  final String packageSource;
+  final String? defaultSource;
+
+  const MarketShareCandidateDto({
+    required this.schemeKey,
+    required this.displayName,
+    this.version,
+    required this.packageSource,
+    this.defaultSource,
+  });
+
+  @override
+  int get hashCode =>
+      schemeKey.hashCode ^
+      displayName.hashCode ^
+      version.hashCode ^
+      packageSource.hashCode ^
+      defaultSource.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MarketShareCandidateDto &&
+          runtimeType == other.runtimeType &&
+          schemeKey == other.schemeKey &&
+          displayName == other.displayName &&
+          version == other.version &&
+          packageSource == other.packageSource &&
+          defaultSource == other.defaultSource;
+}
+
 class MarketSharePreviewDto {
   final MarketKindDto kind;
   final String localId;
   final String defaultName;
   final bool removedOwnPictures;
   final BigInt contentBytes;
+  final BigInt maxBytes;
   final String? lightPreviewJson;
   final String? darkPreviewJson;
   final KeyboardImportPreviewDto? keyboardPreview;
@@ -447,6 +728,7 @@ class MarketSharePreviewDto {
     required this.defaultName,
     required this.removedOwnPictures,
     required this.contentBytes,
+    required this.maxBytes,
     this.lightPreviewJson,
     this.darkPreviewJson,
     this.keyboardPreview,
@@ -459,6 +741,7 @@ class MarketSharePreviewDto {
       defaultName.hashCode ^
       removedOwnPictures.hashCode ^
       contentBytes.hashCode ^
+      maxBytes.hashCode ^
       lightPreviewJson.hashCode ^
       darkPreviewJson.hashCode ^
       keyboardPreview.hashCode;
@@ -473,6 +756,7 @@ class MarketSharePreviewDto {
           defaultName == other.defaultName &&
           removedOwnPictures == other.removedOwnPictures &&
           contentBytes == other.contentBytes &&
+          maxBytes == other.maxBytes &&
           lightPreviewJson == other.lightPreviewJson &&
           darkPreviewJson == other.darkPreviewJson &&
           keyboardPreview == other.keyboardPreview;

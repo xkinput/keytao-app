@@ -37,6 +37,7 @@ class PageScaffold extends StatefulWidget {
     required this.title,
     this.onBack,
     this.actions = const [],
+    this.wrapActions = false,
     this.banner,
     this.sticky,
     this.form = false,
@@ -51,6 +52,10 @@ class PageScaffold extends StatefulWidget {
   /// Set on sub-pages: shows the back button.
   final VoidCallback? onBack;
   final List<Widget> actions;
+
+  /// Puts [actions] below the title when both do not fit in one line, for
+  /// short fixed titles that must stay readable.
+  final bool wrapActions;
 
   /// A `NoticeBanner` for the whole page.
   final Widget? banner;
@@ -133,15 +138,23 @@ class _PageScaffoldState extends State<PageScaffold> {
             builder: (context, box) {
               // Next to a keyboard in landscape the field matters more.
               final squeezed = keyboard > 0 && box.maxHeight < 160;
-              final bar = squeezed
-                  ? 0.0
-                  : phone
-                  ? 56.0
-                  : 72.0;
               final side = math.max(
                 width.margin,
                 (box.maxWidth - AppWidth.page) / 2,
               );
+              final titleSize = widget.wrapActions ? _titleSize(phone) : null;
+              final wrapActions =
+                  titleSize != null &&
+                  box.maxWidth - side * 2 - titleSize.width <
+                      MediaQuery.textScalerOf(context).scale(72.0) *
+                              widget.actions.length +
+                          AppSpace.s8 * widget.actions.length;
+              final bar = squeezed
+                  ? 0.0
+                  : math.max(
+                      phone ? 56.0 : 72.0,
+                      wrapActions ? titleSize.height + AppSpace.s12 : 0.0,
+                    );
               // A pinned stage would leave a low window no room for the page.
               final pinned = widget.sticky != null && box.maxHeight >= 600;
               final scroll = NotificationListener<ScrollMetricsNotification>(
@@ -160,6 +173,7 @@ class _PageScaffoldState extends State<PageScaffold> {
                       side: side,
                       inset: inset,
                       pinned: pinned,
+                      wrapActions: wrapActions,
                       end: phone ? AppSpace.s32 : AppSpace.s48,
                     ),
                   ),
@@ -189,6 +203,7 @@ class _PageScaffoldState extends State<PageScaffold> {
                           side: side,
                           top: inset.top,
                           phone: phone,
+                          wrapActions: wrapActions,
                           // Closes the gap above a pinned stage.
                           foot: pinned ? AppSpace.s8 : 0,
                         ),
@@ -204,11 +219,27 @@ class _PageScaffoldState extends State<PageScaffold> {
     );
   }
 
+  Size _titleSize(bool phone) {
+    final painter = TextPainter(
+      text: TextSpan(
+        text: widget.title,
+        style: phone ? AppType.pagePhone : AppType.page,
+      ),
+      maxLines: 1,
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+    )..layout();
+    final size = painter.size;
+    painter.dispose();
+    return size;
+  }
+
   List<Widget> _slivers({
     required double bar,
     required double side,
     required EdgeInsets inset,
     required bool pinned,
+    required bool wrapActions,
     required double end,
   }) {
     final banner = widget.banner, sticky = widget.sticky;
@@ -226,6 +257,18 @@ class _PageScaffoldState extends State<PageScaffold> {
           );
     return [
       _HeaderSpace(bar: bar, top: inset.top, collapse: _collapse),
+      if (wrapActions && widget.actions.isNotEmpty)
+        SliverPadding(
+          padding: EdgeInsets.fromLTRB(side, AppSpace.s4, side, AppSpace.s8),
+          sliver: SliverToBoxAdapter(
+            child: Wrap(
+              key: const ValueKey('page-wrapped-actions'),
+              spacing: AppSpace.s8,
+              runSpacing: AppSpace.s8,
+              children: widget.actions,
+            ),
+          ),
+        ),
       if (banner != null)
         SliverPadding(
           padding: EdgeInsets.fromLTRB(
@@ -294,11 +337,13 @@ class _PageScaffoldState extends State<PageScaffold> {
     required double side,
     required double top,
     required bool phone,
+    required bool wrapActions,
     required double foot,
   }) {
     final shown = 1 - _collapse.value;
     final palette = AppPalette.of(context), scrolled = _scrolled.value;
-    final last = widget.actions.lastOrNull;
+    final visibleActions = wrapActions ? const <Widget>[] : widget.actions;
+    final last = visibleActions.lastOrNull;
     final tail = last is Row ? last.children.lastOrNull : last;
     final icon = tail is AppIconButton || tail is AppMenuButton;
     return SizedBox(
@@ -339,7 +384,7 @@ class _PageScaffoldState extends State<PageScaffold> {
                           ),
                         ),
                       ),
-                      ...widget.actions,
+                      ...visibleActions,
                     ],
                   ),
                 ),
