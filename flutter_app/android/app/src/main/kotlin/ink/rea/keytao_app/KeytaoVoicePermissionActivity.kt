@@ -53,8 +53,11 @@ class KeytaoVoicePermissionActivity : Activity() {
         private const val permanentlyDeniedKey = "permanently_denied"
         private const val rationaleBeforeRequestKey = "rationale_before_request"
 
+        fun hasRecordAudioPermissionOnly(context: Context): Boolean =
+            context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
         fun hasPermission(context: Context): Boolean {
-            val granted = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            val granted = hasRecordAudioPermissionOnly(context)
             if (granted) {
                 context.getSharedPreferences(preferencesName, Context.MODE_PRIVATE).edit()
                     .remove(permanentlyDeniedKey).apply()

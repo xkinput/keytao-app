@@ -54,6 +54,12 @@ impl AppAction {
 }
 
 pub(crate) fn launch_action(action: AppAction) -> Result<()> {
+    keytao_core::rt_log!(
+        keytao_core::runtime_log::Level::Info,
+        "ui",
+        "app_action_launch",
+        action = action.uri()
+    );
     spawn_action(action, |action| open_action_uri(action.uri())).map(|_| ())
 }
 

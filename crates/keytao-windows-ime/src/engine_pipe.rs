@@ -75,6 +75,7 @@ struct Shared {
     epoch: AtomicU64,
     activity: Mutex<GenerationActivity>,
     reaper: OnceLock<Sender<ReaperMessage>>,
+    reload_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Shared {
@@ -364,6 +365,17 @@ impl ImeEngineBackend for PipeEngine {
         self.shared.reload_required.load(Ordering::Acquire)
     }
 
+    fn set_reload_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .shared
+            .reload_wake
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&wake));
+        if self.shared.reload_required.load(Ordering::Acquire) {
+            wake();
+        }
+    }
+
     fn drop_session(&self) {
         self.shared.clear_usable_session();
         self.shared.active.store(false, Ordering::Release);
@@ -375,6 +387,11 @@ impl ImeEngineBackend for PipeEngine {
         self.shared
             .consume_failed_key
             .store(false, Ordering::Release);
+        *self
+            .shared
+            .reload_wake
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         if let Ok(mut inner) = self.shared.inner.try_lock() {
             // Disconnect releases the server session without a second STA wait.
             inner.connection = None;
@@ -1001,6 +1018,15 @@ fn apply_generation_response(
             inner.connection = None;
             log_disconnect(&error.message);
         }
+    }
+    let wake = shared
+        .reload_wake
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    drop(inner);
+    if let Some(wake) = wake {
+        wake();
     }
 }
 

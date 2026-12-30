@@ -229,8 +229,8 @@ impl VoiceTick {
 pub const fn phase_to_bar_phase(phase: Phase) -> VoiceBarPhase {
     match phase {
         Phase::Hidden => VoiceBarPhase::Hidden,
+        Phase::Starting | Phase::Converting => VoiceBarPhase::Converting,
         Phase::Listening => VoiceBarPhase::Listening,
-        Phase::Converting => VoiceBarPhase::Converting,
         Phase::NoPermission => VoiceBarPhase::NoPermission,
         Phase::NoMicrophone => VoiceBarPhase::NoMicrophone,
         Phase::NoModel => VoiceBarPhase::NoModel,
@@ -241,6 +241,9 @@ pub const fn phase_to_bar_phase(phase: Phase) -> VoiceBarPhase {
 /// Auxiliary text for GNOME (`draws_candidates() == false`) and Kimpanel-only
 /// fallback. Never called while a composition is open.
 pub fn auxiliary_text(phase: Phase, text: &str) -> Option<String> {
+    if phase == Phase::Starting {
+        return Some("语音启动中…".to_owned());
+    }
     auxiliary_text_for_bar_phase(phase_to_bar_phase(phase), text)
 }
 
@@ -265,6 +268,7 @@ pub fn auxiliary_text_for_bar_phase(phase: VoiceBarPhase, text: &str) -> Option<
         }
         VoiceBarPhase::NoMicrophone => Some("🎤 没有找到麦克风".to_owned()),
         VoiceBarPhase::Failed => Some("🎤 没有识别成功".to_owned()),
+        VoiceBarPhase::StartFailed => Some("🎤 语音输入没有启动".to_owned()),
     }
 }
 
@@ -855,7 +859,11 @@ impl DaemonVoice {
 
     fn is_running_dictation(inner: &mut VoiceInner) -> bool {
         inner.dictation.as_mut().is_some_and(|d| {
-            d.is_active() && matches!(d.view().phase, Phase::Listening | Phase::Converting)
+            d.is_active()
+                && matches!(
+                    d.view().phase,
+                    Phase::Starting | Phase::Listening | Phase::Converting
+                )
         })
     }
 
@@ -886,6 +894,14 @@ impl DaemonVoice {
             return true;
         }
         (self.helper_resolver)().is_some()
+    }
+
+    #[cfg(test)]
+    pub fn is_listening(&self) -> bool {
+        self.lock()
+            .dictation
+            .as_mut()
+            .is_some_and(|d| d.view().phase == Phase::Listening)
     }
 
     /// True when the controller has never initialized `Dictation` (zero process,
@@ -970,7 +986,7 @@ impl DaemonVoice {
                     .map_or(Phase::Hidden, |d| d.view().phase);
                 if keysym == XK_ESCAPE
                     && (mods & ESC_FORBIDDEN_MODS == 0)
-                    && matches!(phase, Phase::Listening | Phase::Converting)
+                    && matches!(phase, Phase::Starting | Phase::Listening | Phase::Converting)
                 {
                     if let Some(d) = inner.dictation.as_mut() {
                         d.cancel();
@@ -1571,7 +1587,10 @@ impl DaemonVoice {
         };
 
         let bar_animating = target_visible
-            && matches!(view.phase, Phase::Listening | Phase::Converting)
+            && matches!(
+                view.phase,
+                Phase::Starting | Phase::Listening | Phase::Converting
+            )
             && !reduce_motion;
         let (next_poll, dictation) = if fade_animating || bar_animating {
             (Some(POLL_ANIM_INTERVAL), view.dictation)
@@ -3272,6 +3291,63 @@ while True:
         assert!(matches!(
             voice.on_menu_voice_toggle(FIELD_A, true, true, 70_000),
             ToggleOutcome::Handled(_)
+        ));
+
+        voice.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn starting_phase_shows_starting_aux_text_animates_and_suppresses_tray_menu_restart() {
+        assert_eq!(
+            auxiliary_text(Phase::Starting, ""),
+            Some("语音启动中…".to_owned())
+        );
+        assert_eq!(
+            auxiliary_text(Phase::Listening, ""),
+            Some("🎤 …".to_owned())
+        );
+
+        let body = format!(
+            r#"{}
+while True:
+    msg = read_frame()
+    if msg is None:
+        break
+    if msg.get("cmd") == "start":
+        # Stay in Starting (do not emit READY yet) until cancelled.
+        time.sleep(2.0)
+"#,
+            python_helper_common()
+        );
+        let (dir, script) = fake_helper_script(&body);
+        let voice = DaemonVoice::with_resolvers(
+            move || Some(helper_spec(&script)),
+            || Some(PathBuf::from("/fake/model.gguf")),
+            || false,
+        );
+
+        let tick = match voice.on_voice_toggle(FIELD_A, true, true) {
+            ToggleOutcome::Handled(t) => t,
+            other => panic!("expected Starting tick, got {other:?}"),
+        };
+        assert_eq!(tick.auxiliary_text.as_deref(), Some("语音启动中…"));
+        assert_eq!(
+            tick.bar.as_ref().map(|b| b.phase),
+            Some(VoiceBarPhase::Converting)
+        );
+        assert_eq!(
+            tick.next_poll,
+            Some(POLL_ANIM_INTERVAL),
+            "Phase::Starting must animate at POLL_ANIM_INTERVAL"
+        );
+
+        // Focus-out during Phase::Starting must count as running dictation and
+        // suppress an immediate tray-menu restart.
+        assert!(voice.end_field_at(FIELD_A, FieldEnd::FocusOut, Some(10_000)));
+        assert!(matches!(
+            voice.on_menu_voice_toggle(FIELD_A, true, true, 11_000),
+            ToggleOutcome::Ignored
         ));
 
         voice.shutdown();

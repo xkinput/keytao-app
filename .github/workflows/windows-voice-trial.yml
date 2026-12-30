@@ -1,0 +1,81 @@
+name: Windows voice trial
+
+'on':
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag with the public Windows x64 installer asset'
+        required: false
+        type: string
+        default: 'v4.0.0-alpha.4'
+      artifact_name:
+        description: 'Optional installer artifact name (overrides release_tag when set)'
+        required: false
+        type: string
+        default: ''
+      artifact_run_id:
+        description: 'Optional workflow run ID holding artifact_name'
+        required: false
+        type: string
+        default: ''
+      installer_url:
+        description: 'Optional direct URL to a Windows x64 installer exe (overrides release_tag)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  trial:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download installer artifact
+        if: ${{ inputs.artifact_name != '' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.artifact_name }}
+          run-id: ${{ inputs.artifact_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}\trial-installer
+
+      - name: Run Windows voice trial
+        shell: powershell
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outDir = Join-Path $env:RUNNER_TEMP "windows-voice-trial"
+          $params = @{
+            OutputDir  = $outDir
+            Repository = $env:GITHUB_REPOSITORY
+          }
+          if ("${{ inputs.artifact_name }}" -ne "") {
+            $exe = Get-ChildItem -Path (Join-Path $env:RUNNER_TEMP "trial-installer") -Filter "*windows*setup*.exe" -Recurse -File | Select-Object -First 1
+            if (-not $exe) {
+              $exe = Get-ChildItem -Path (Join-Path $env:RUNNER_TEMP "trial-installer") -Filter "*.exe" -Recurse -File | Select-Object -First 1
+            }
+            if (-not $exe) {
+              throw "No installer .exe found inside downloaded artifact '${{ inputs.artifact_name }}'"
+            }
+            $params.InstallerPath = $exe.FullName
+          } elseif ("${{ inputs.installer_url }}" -ne "") {
+            $params.InstallerUrl = "${{ inputs.installer_url }}"
+          } else {
+            $params.ReleaseTag = "${{ inputs.release_tag || 'v4.0.0-alpha.4' }}"
+          }
+          & (Join-Path $env:GITHUB_WORKSPACE "scripts\trial-windows-voice.ps1") @params
+
+      - name: Upload trial pictures and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-voice-trial
+          path: ${{ runner.temp }}\windows-voice-trial
+          if-no-files-found: warn

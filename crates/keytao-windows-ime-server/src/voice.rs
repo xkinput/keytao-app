@@ -101,8 +101,11 @@ pub(crate) fn strip_voice_from_response(response: &mut Response) {
 fn map_phase(phase: Phase) -> VoicePhase {
     match phase {
         Phase::Hidden => VoicePhase::Hidden,
+        // Alpha.4 DLLs stay loaded in running programs after an update and map
+        // unknown VoicePhase values to Hidden; reuse Converting with empty text
+        // on the wire so both old and new DLLs show the loader immediately.
+        Phase::Starting | Phase::Converting => VoicePhase::Converting,
         Phase::Listening => VoicePhase::Listening,
-        Phase::Converting => VoicePhase::Converting,
         Phase::NoPermission => VoicePhase::NoPermission,
         Phase::NoMicrophone => VoicePhase::NoMicrophone,
         Phase::NoModel => VoicePhase::NoModel,
@@ -302,6 +305,12 @@ impl VoiceManager {
         let (helper_spec, model_resolver) = {
             let inner = self.inner.lock();
             if inner.shutting_down {
+                keytao_core::rt_log!(
+                    keytao_core::runtime_log::Level::Info,
+                    "input",
+                    "voice_start_refused",
+                    reason = "unsupported"
+                );
                 return Response::Err(EngineError::Unsupported);
             }
             (
@@ -311,6 +320,12 @@ impl VoiceManager {
         };
         let Some(spec) = helper_spec.filter(|spec| helper_available(Some(spec.program.as_path())))
         else {
+            keytao_core::rt_log!(
+                keytao_core::runtime_log::Level::Info,
+                "input",
+                "voice_start_refused",
+                reason = "helper_missing"
+            );
             return Response::Err(EngineError::Unsupported);
         };
         let (selected_engine, model) = model_resolver();
@@ -339,6 +354,21 @@ impl VoiceManager {
                 .get_or_insert_with(|| Dictation::new(spec))
                 .toggle(model.as_deref());
             let view = inner.snapshot_for_owner(session_id, 0);
+            keytao_core::rt_log!(
+                keytao_core::runtime_log::Level::Info,
+                "input",
+                "voice_toggle",
+                phase = match view.phase {
+                    VoicePhase::Hidden => "Hidden",
+                    VoicePhase::Listening => "Listening",
+                    VoicePhase::Converting => "Converting",
+                    VoicePhase::NoPermission => "NoPermission",
+                    VoicePhase::NoMicrophone => "NoMicrophone",
+                    VoicePhase::NoModel => "NoModel",
+                    VoicePhase::Failed => "Failed",
+                },
+                has_model = model.is_some(),
+            );
             let needs = inner.needs_watchdog();
             let start = needs && !inner.watchdog_running;
             if start {
@@ -1263,7 +1293,8 @@ while True:
         let Response::Voice(v) = mgr.toggle(1) else {
             panic!("expected Voice response");
         };
-        assert_eq!(v.phase, VoicePhase::Hidden);
+        assert_eq!(v.phase, VoicePhase::Converting);
+        assert!(v.text.is_empty());
         assert_ne!(v.dictation, 0);
 
         // Wait until the slow helper has actually received `start` (without sending `ready`).
@@ -1276,7 +1307,8 @@ while True:
         let Response::Voice(polled) = mgr.poll(1, 0) else {
             panic!("expected Voice response");
         };
-        assert_eq!(polled.phase, VoicePhase::Hidden);
+        assert_eq!(polled.phase, VoicePhase::Converting);
+        assert!(polled.text.is_empty());
         assert_eq!(polled.dictation, v.dictation);
 
         let _ = mgr.cancel(1);
