@@ -136,7 +136,7 @@ impl InputContext {
 
     fn has_open_composition(&self) -> bool {
         let state = self.session.peek_state();
-        let theme = self.theme_resolver.current();
+        let theme = self.theme_resolver.current_for_key_path();
         panel_has_composition(&state, &theme.ui)
             || !state.preedit.is_empty()
             || !state.candidates.is_empty()
@@ -471,7 +471,7 @@ impl InputContext {
         }
         let kimpanel_ctxt = self.kimpanel_ctxt.as_ref().filter(|_| is_active);
         let ascii_mode = ime_state.is_english_mode();
-        let theme = self.theme_resolver.current();
+        let theme = self.theme_resolver.current_for_key_path();
         let hide_candidate_panel =
             theme.ui.hide_candidate_panel && !ime_state.is_package_switcher();
         let allow_inline_replacement = ime_state.delete_before > 0
