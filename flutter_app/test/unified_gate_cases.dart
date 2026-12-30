@@ -26,6 +26,7 @@ void unifiedGateCases(BridgePlatform platform) {
   final expectedPages = [
     AppPage.input,
     AppPage.skin,
+    AppPage.market,
     AppPage.library,
     AppPage.ai,
     AppPage.settings,
@@ -149,6 +150,7 @@ void unifiedGateCases(BridgePlatform platform) {
               'ime',
               'scheme',
               'skin',
+              'market',
               'library',
               'ai',
               'about',
@@ -220,6 +222,7 @@ void unifiedGateCases(BridgePlatform platform) {
             final offset = scroll.position.pixels;
             for (final page in [
               AppPage.skin,
+              AppPage.market,
               AppPage.library,
               AppPage.ai,
               AppPage.settings,
@@ -295,10 +298,11 @@ void unifiedGateCases(BridgePlatform platform) {
               try {
                 for (final (key, character, page) in [
                   (LogicalKeyboardKey.digit2, '2', AppPage.skin),
-                  (LogicalKeyboardKey.digit3, '3', AppPage.library),
-                  (LogicalKeyboardKey.digit4, '4', AppPage.ai),
-                  (LogicalKeyboardKey.digit5, '5', AppPage.settings),
-                  if (!mobile) (LogicalKeyboardKey.digit6, '6', AppPage.about),
+                  (LogicalKeyboardKey.digit3, '3', AppPage.market),
+                  (LogicalKeyboardKey.digit4, '4', AppPage.library),
+                  (LogicalKeyboardKey.digit5, '5', AppPage.ai),
+                  (LogicalKeyboardKey.digit6, '6', AppPage.settings),
+                  if (!mobile) (LogicalKeyboardKey.digit7, '7', AppPage.about),
                   (LogicalKeyboardKey.digit1, '1', AppPage.input),
                 ]) {
                   await tester.sendKeyEvent(key, character: character);
