@@ -210,59 +210,6 @@ pub fn parse_inotify_voice_events(buf: &[u8]) -> InotifyVoiceEvents {
     out
 }
 
-/// Check whether `focus_win` still exists on the X server and X11 `input_focus`
-/// belongs to `focus_win`/`client_win`, an ancestor, or a descendant (XIM
-/// clients often place X11 focus on a child focus-proxy window).
-pub fn x11_window_has_focus(
-    focus_win: u32,
-    client_win: u32,
-    input_focus: u32,
-    root: u32,
-    mut query_parent: impl FnMut(u32) -> Option<u32>,
-) -> bool {
-    if focus_win == 0 || input_focus == 0 || input_focus == 1 || input_focus == root {
-        return false;
-    }
-    let Some(focus_parent) = query_parent(focus_win) else {
-        return false;
-    };
-    let is_target = |win: u32| win == focus_win || (client_win != 0 && win == client_win);
-    if is_target(input_focus) {
-        return true;
-    }
-    let mut has_ancestor =
-        |mut cur: u32, start_at_parent: bool, matches: &dyn Fn(u32) -> bool| -> bool {
-            if start_at_parent {
-                let Some(parent) = query_parent(cur) else {
-                    return false;
-                };
-                if parent == cur {
-                    return false;
-                }
-                cur = parent;
-            }
-            for _ in 0..32 {
-                if cur == 0 || cur == root {
-                    return false;
-                }
-                if matches(cur) {
-                    return true;
-                }
-                match query_parent(cur) {
-                    Some(parent) if parent != cur => cur = parent,
-                    _ => return false,
-                }
-            }
-            false
-        };
-    // Descendant (focus proxy inside focus_win/client_win) or ancestor (enclosing window).
-    has_ancestor(input_focus, true, &is_target)
-        || has_ancestor(focus_parent, false, &|w| w == input_focus)
-        || (client_win != 0
-            && client_win != focus_win
-            && has_ancestor(client_win, true, &|w| w == input_focus))
-}
-
 /// Existing wlroots deactivate debounce window (180 ms).
 pub const WLROOTS_DEACTIVATE_DEBOUNCE: Duration = Duration::from_millis(180);
 
@@ -2907,30 +2854,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn x11_window_has_focus_checks_existence_and_ancestor_or_descendant() {
-        // Window tree: root(5) -> top(10) -> client(20) -> focus(30) -> proxy(40)
-        //              root(5) -> other_app(90)
-        let parents = |w: u32| -> Option<u32> {
-            match w {
-                10 => Some(5),
-                20 => Some(10),
-                30 => Some(20),
-                40 => Some(30),
-                90 => Some(5),
-                _ => None, // destroyed / missing
-            }
-        };
-        // Exact match, descendant focus-proxy, and ancestor top-level window all pass.
-        assert!(x11_window_has_focus(30, 20, 30, 5, parents));
-        assert!(x11_window_has_focus(30, 20, 20, 5, parents));
-        assert!(x11_window_has_focus(30, 20, 40, 5, parents));
-        assert!(x11_window_has_focus(30, 20, 10, 5, parents));
-        // Unrelated window, root, NONE, PointerRoot(1), or destroyed focus_win all fail.
-        assert!(!x11_window_has_focus(30, 20, 90, 5, parents));
-        assert!(!x11_window_has_focus(30, 20, 5, 5, parents));
-        assert!(!x11_window_has_focus(30, 20, 1, 5, parents));
-        assert!(!x11_window_has_focus(30, 20, 0, 5, parents));
-        assert!(!x11_window_has_focus(999, 20, 20, 5, parents));
-    }
 }

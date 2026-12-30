@@ -528,16 +528,20 @@ impl KeyTaoHandler {
     /// window origin, which is the best anchor XIM offers for them.
     fn anchor_point(&self, user_ic: &UserInputContext<IcData>) -> (i32, i32) {
         let spot = user_ic.ic.preedit_spot();
-        self.anchor_point_for(ic_focus_win(&user_ic.ic), (spot.x, spot.y))
+        self.try_anchor_point(ic_focus_win(&user_ic.ic), (spot.x, spot.y))
+            .unwrap_or((spot.x as i32, spot.y as i32))
     }
 
-    fn anchor_point_for(&self, focus_win: u32, spot: (i16, i16)) -> (i32, i32) {
+    fn try_anchor_point(&self, focus_win: u32, spot: (i16, i16)) -> Option<(i32, i32)> {
+        if focus_win == 0 {
+            return None;
+        }
         self.conn
             .translate_coordinates(focus_win, self.root, spot.0, spot.1)
+            .ok()?
+            .reply()
             .ok()
-            .and_then(|cookie| cookie.reply().ok())
             .map(|reply| (reply.dst_x as i32, reply.dst_y as i32))
-            .unwrap_or((spot.0 as i32, spot.1 as i32))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1274,6 +1278,10 @@ impl KeyTaoHandler {
     }
 
     fn end_voice_for_ic(&mut self, ic: &InputContext, seq: u64, focus_out: bool) {
+        if self.focused_ic.as_ref().is_some_and(|o| o.is(ic)) {
+            self.focused_ic = None;
+            self.menu_voice_gate.on_focus_out();
+        }
         if let Some(owner_field) = self
             .voice_owner
             .as_ref()
@@ -1306,88 +1314,49 @@ impl KeyTaoHandler {
         }
     }
 
-    fn x11_owner_is_focused(&self, owner: &PanelOwner) -> bool {
-        let Ok(cookie) = self.conn.get_input_focus() else {
-            return false;
+    fn maybe_claim_menu_voice_toggle(&mut self, server: &mut MyServer) {
+        let Some((focus_win, spot)) = self.focused_ic.as_ref().map(|o| (o.focus_win, o.spot)) else {
+            return;
         };
-        let Ok(reply) = cookie.reply() else {
-            return false;
-        };
-        voice_wiring::x11_window_has_focus(
-            owner.focus_win,
-            owner.client_win,
-            reply.focus,
-            self.root,
-            |win| {
-                self.conn
-                    .query_tree(win)
-                    .ok()
-                    .and_then(|c| c.reply().ok())
-                    .map(|tree| tree.parent)
-            },
-        )
-    }
-
-    fn maybe_claim_menu_voice_toggle(&mut self, server: &mut MyServer) -> bool {
-        if self.focused_ic.is_none() {
-            return false;
-        }
         if self.menu_voice_gate.decision(Instant::now(), true)
             != voice_wiring::MenuClaimDecision::ClaimNow
         {
-            return false;
+            return;
         }
-        let owner_still_focused = self
-            .focused_ic
-            .as_ref()
-            .is_some_and(|owner| self.x11_owner_is_focused(owner));
-        if !owner_still_focused {
+        // Clients that lose focus send XIM_UNSET_FOCUS; only dead ones do not.
+        // One translate_coordinates check verifies existence and computes the anchor.
+        let Some(anchor) = self.try_anchor_point(focus_win, spot) else {
             self.focused_ic = None;
             self.menu_voice_gate.on_focus_out();
-            return false;
-        }
-        let clicked_at_ms = reload_bus::claim_voice_toggle_request();
+            return;
+        };
+        let clicked = reload_bus::claim_voice_toggle_request();
         self.menu_voice_gate.finish_claim_attempt();
-        let Some(clicked_at_ms) = clicked_at_ms else {
-            return false;
+        let (Some(clicked_at_ms), Some(owner)) = (clicked, self.focused_ic.clone()) else {
+            return;
         };
-        let Some(owner) = self.focused_ic.clone() else {
-            return false;
-        };
-        self.handle_menu_voice_toggle(server, owner, clicked_at_ms);
-        true
-    }
-
-    fn handle_menu_voice_toggle(
-        &mut self,
-        server: &mut MyServer,
-        owner: PanelOwner,
-        clicked_at_ms: u64,
-    ) {
         crate::engine::sync_voice_available(&owner.session, voice::global().is_available());
-        let field = owner.field_id();
         let Some(tick) = self.voice.handle_menu_toggle(
-            field,
+            owner.field_id(),
             clicked_at_ms,
             reload_bus::engine_enabled(),
             voice::global(),
         ) else {
             return;
         };
-        self.last_anchor = self.anchor_point_for(owner.focus_win, owner.spot);
+        self.last_anchor = anchor;
         let ic = owner.input_context();
-        if let Some(comp_text) = owner
+        if let Some(text) = owner
             .session
             .commit_composition()
             .as_ref()
             .and_then(|s| s.committed.as_deref())
             .filter(|t| !t.is_empty())
         {
-            let _ = server.commit(&ic, comp_text);
+            let _ = server.commit(&ic, text);
         }
         self.hide_panel();
-        let client_win = owner.client_win;
-        let focus_win = owner.focus_win;
+        let (client_win, focus_win) = (owner.client_win, owner.focus_win);
         self.voice_owner = Some(owner);
         self.watch_voice_windows(client_win, focus_win);
         self.apply_voice_tick(server, tick);
@@ -1653,10 +1622,6 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
             self.panel_owner = None;
             self.clicked_state = None;
         }
-        if self.focused_ic.as_ref().is_some_and(|o| o.is(&user_ic.ic)) {
-            self.focused_ic = None;
-            self.menu_voice_gate.on_focus_out();
-        }
         self.end_voice_for_ic(&user_ic.ic, user_ic.user_data.seq, false);
         self.hide_panel();
         Ok(())
@@ -1675,10 +1640,6 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         self.deployment_input_state = None;
         user_ic.user_data.session.clear_composition();
         user_ic.user_data.last_state = None;
-        if self.focused_ic.as_ref().is_some_and(|o| o.is(&user_ic.ic)) {
-            self.focused_ic = None;
-            self.menu_voice_gate.on_focus_out();
-        }
         self.end_voice_for_ic(&user_ic.ic, user_ic.user_data.seq, false);
         self.hide_panel();
         Ok(String::new())
@@ -1777,10 +1738,6 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         // "discard" half of the shared focus-loss contract.
         user_ic.user_data.session.clear_composition();
         user_ic.user_data.last_state = None;
-        if self.focused_ic.as_ref().is_some_and(|o| o.is(&user_ic.ic)) {
-            self.focused_ic = None;
-            self.menu_voice_gate.on_focus_out();
-        }
         self.end_voice_for_ic(&user_ic.ic, user_ic.user_data.seq, true);
         self.hide_panel();
         Ok(())
