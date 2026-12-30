@@ -609,6 +609,7 @@ class AppController extends ChangeNotifier {
   bool _androidStartupMigrationPending = false;
   bool _deferredStartupMigrationPending = false;
   int _cloudPredictionRevision = 0;
+  int _inputHabitsRevision = 0;
   int _mobileKeySoundsRevision = 0;
   int _mobileToolbarButtonsRevision = 0;
   int _activeThemeRevision = 0;
@@ -1208,6 +1209,7 @@ class AppController extends ChangeNotifier {
     String key, {
     required bool activateOnConfirm,
     bool convert = false,
+    bool userChoseScheme = false,
   }) async {
     final schemas = await packageSchemas(key);
     if (schemas.length <= 2) return false;
@@ -1217,7 +1219,13 @@ class AppController extends ChangeNotifier {
             (schemas.where((s) => s.selected).firstOrNull ??
                     schemas.firstOrNull)
                 ?.id;
-        if (id != null) await _convertSchemePackage(key, schemaId: id);
+        if (id != null) {
+          await _convertSchemePackage(
+            key,
+            schemaId: id,
+            userChoseScheme: userChoseScheme,
+          );
+        }
         return true;
       }
       final ids = [
@@ -1509,16 +1517,21 @@ class AppController extends ChangeNotifier {
   int _voiceInputRevision = 0;
   bool iosKeyboardEnabled = false;
   bool? iosKeyboardFullAccess;
+  bool iosAppGroupAvailable = true;
   MacosImeStatusDto? macosIme;
   WindowsImeStatusDto? windowsIme;
   LinuxImeStatusDto? linuxIme;
   AndroidImeInputSettingsDto? androidSettings;
   List<KeyboardSummaryDto> keyboards = [];
+  ActiveKeyboardStatusDto? activeKeyboardStatus;
   final Map<String, String> _previewKeyboardVariants = {};
   List<KeyboardSummaryDto> recommendedKeyboards = [];
   List<KeyboardSummaryDto> pendingRecommendedKeyboards = [];
   ImeUiSettingsDto? uiSettings;
   CloudPredictionSettingsDto? cloudPredictionSettings;
+  InputHabitsSettingsDto? inputHabitsSettings;
+  int inputHabitsCount = 0;
+  bool get inputHabitsEnabled => inputHabitsSettings?.enabled ?? true;
   int? candidatePageSize;
   List<({String text, String comment})> candidatePreviewCandidates = [];
   String? candidatePreviewPreedit;
@@ -3121,7 +3134,7 @@ class AppController extends ChangeNotifier {
           ok = true;
         }
         if (ok && !_disposed) {
-          ok = await switchPackage(key);
+          ok = await switchPackage(key, userChoseScheme: true);
           if (!ok) {
             setupInstallError =
                 packageError ?? error ?? AppStrings.deployFailed;
@@ -3133,7 +3146,7 @@ class AppController extends ChangeNotifier {
         if (!ok) {
           setupInstallError = wanxiangError ?? error ?? AppStrings.installFailed;
         } else if (!_disposed) {
-          ok = await switchPackage(key);
+          ok = await switchPackage(key, userChoseScheme: true);
           if (!ok) {
             setupInstallError =
                 packageError ?? error ?? AppStrings.deployFailed;
@@ -3147,7 +3160,7 @@ class AppController extends ChangeNotifier {
           setupInstallError =
               rimeAddons[key]?.error ?? error ?? AppStrings.installFailed;
         } else if (!_disposed) {
-          ok = await switchPackage(key);
+          ok = await switchPackage(key, userChoseScheme: true);
           if (!ok) {
             setupInstallError =
                 packageError ?? error ?? AppStrings.deployFailed;
@@ -3157,8 +3170,8 @@ class AppController extends ChangeNotifier {
         final alreadyDownloaded =
             installedPackageFor(key)?.hasPackageZip == true;
         ok = alreadyDownloaded
-            ? await switchPackage(key)
-            : await downloadSchemePackage(key);
+            ? await switchPackage(key, userChoseScheme: true)
+            : await downloadSchemePackage(key, userChoseScheme: true);
         if (!ok) {
           setupInstallError =
               packageError ??
@@ -3172,6 +3185,7 @@ class AppController extends ChangeNotifier {
       if (!ok || _disposed) return false;
       if (isMobile &&
           pendingRecommendedKeyboards.isNotEmpty &&
+          !keyboards.any((k) => k.current && !k.builtIn) &&
           !_hasChosenKeyboardFile()) {
         final preferred = pendingRecommendedKeyboards.first.id;
         await applyKeyboardProfile(preferred);
@@ -4140,12 +4154,84 @@ class AppController extends ChangeNotifier {
     final status = await ios.keyboardStatus();
     final enabled = status['enabled'] == true;
     final fullAccess = enabled ? status['fullAccess'] == true : null;
-    if (iosKeyboardEnabled == enabled && iosKeyboardFullAccess == fullAccess) {
+    final appGroup = status.containsKey('appGroupAvailable')
+        ? status['appGroupAvailable'] == true
+        : true;
+    if (iosKeyboardEnabled == enabled &&
+        iosKeyboardFullAccess == fullAccess &&
+        iosAppGroupAvailable == appGroup) {
       return false;
     }
     iosKeyboardEnabled = enabled;
     iosKeyboardFullAccess = fullAccess;
+    iosAppGroupAvailable = appGroup;
     return true;
+  }
+
+  /// On iOS, when App Group is missing or full access is off, the keyboard
+  /// extension cannot read shared own keyboards and runs the bundled default.
+  bool get iosKeyboardCannotReadSharedData =>
+      isIos &&
+      (!iosAppGroupAvailable ||
+          (iosKeyboardEnabled && iosKeyboardFullAccess != true));
+
+  /// Keyboards shown in the App UI. Never claims an own keyboard is in use on
+  /// iOS when the keyboard process cannot read shared storage.
+  List<KeyboardSummaryDto> get displayedKeyboards {
+    if (!iosKeyboardCannotReadSharedData) return keyboards;
+    final active = keyboards.where((k) => k.current).firstOrNull;
+    if (active == null || active.id == 'keytao.qwerty26') return keyboards;
+    return [
+      for (final kb in keyboards)
+        KeyboardSummaryDto(
+          id: kb.id,
+          name: kb.name,
+          description: kb.description,
+          builtIn: kb.builtIn,
+          current: kb.id == 'keytao.qwerty26',
+          hasMnemonics: kb.hasMnemonics,
+          recommendedSchemas: kb.recommendedSchemas,
+          previewLayoutJson: kb.previewLayoutJson,
+          variants: [
+            for (final v in kb.variants)
+              KeyboardVariantSummaryDto(
+                id: v.id,
+                name: v.name,
+                current: false,
+                hasMnemonics: v.hasMnemonics,
+                recommendedSchemas: v.recommendedSchemas,
+                previewLayoutJson: v.previewLayoutJson,
+              ),
+          ],
+        ),
+    ];
+  }
+
+  /// Non-null only when active keyboard resolution had to fall back to the
+  /// bundled default because the active file could not be read.
+  KeyboardProblemDto? get activeKeyboardFallbackProblem {
+    final problem = activeKeyboardStatus?.problem;
+    if (problem != null && problem.fellBackToDefault) return problem;
+    final raw = androidSettings?.keyboardLayoutJson;
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic> &&
+          decoded['problem'] is Map<String, dynamic>) {
+        final p = decoded['problem'] as Map<String, dynamic>;
+        if (p['fellBackToDefault'] == true) {
+          return KeyboardProblemDto(
+            code: p['code'] as String? ?? 'default_fallback',
+            message: p['message'] as String? ?? '当前键盘文件无法读取，已暂时使用默认键盘',
+            requestedId: p['requestedId'] as String?,
+            requestedVariant: p['requestedVariant'] as String?,
+            canReapply: p['canReapply'] == true,
+            fellBackToDefault: true,
+          );
+        }
+      }
+    } catch (_) {}
+    return null;
   }
 
   @visibleForTesting
@@ -4385,6 +4471,16 @@ class AppController extends ChangeNotifier {
             cloudPredictionSettings = settings;
           }
         }),
+      if (!isAndroid || storageReady)
+        read(() async {
+          final habitsRev = _inputHabitsRevision;
+          final settings = await core.getInputHabitsSettings();
+          final count = await core.getInputHabitsCount();
+          if (_inputHabitsRevision == habitsRev) {
+            inputHabitsSettings = settings;
+            inputHabitsCount = count.toInt();
+          }
+        }),
       if (isIos || (isAndroid && storageReady))
         read(() async {
           androidSettings = await core.getAndroidImeInputSettings();
@@ -4495,6 +4591,7 @@ class AppController extends ChangeNotifier {
     if (_disposed || !_foreground) return;
     final switchesRev = _schemaSwitchesRequest;
     final cloudRev = _cloudPredictionRevision;
+    final habitsRev = _inputHabitsRevision;
     final keySoundsRev = _mobileKeySoundsRevision;
     final toolbarRev = _mobileToolbarButtonsRevision;
     final themeRev = _activeThemeRevision;
@@ -4539,6 +4636,17 @@ class AppController extends ChangeNotifier {
             _cloudPredictionRevision == cloudRev &&
             identical(previous, cloudPredictionSettings)) {
           cloudPredictionSettings = settings;
+        }
+      });
+      await step(() async {
+        if (_inputHabitsRevision != habitsRev) return;
+        final settings = await core.getInputHabitsSettings();
+        final count = await core.getInputHabitsCount();
+        if (!_disposed &&
+            _foreground &&
+            _inputHabitsRevision == habitsRev) {
+          inputHabitsSettings = settings;
+          inputHabitsCount = count.toInt();
         }
       });
       await step(() async {
@@ -5627,7 +5735,11 @@ class AppController extends ChangeNotifier {
         await _convertSchemePackage(key, schemaId: schemaId);
       });
 
-  Future<void> _convertSchemePackage(String key, {String? schemaId}) async {
+  Future<void> _convertSchemePackage(
+    String key, {
+    String? schemaId,
+    bool userChoseScheme = false,
+  }) async {
     final previousOperation = operation;
     final previousKey = installingSchemeKey;
     installingSchemeKey = key;
@@ -5638,7 +5750,7 @@ class AppController extends ChangeNotifier {
         key: key,
         schemaId: schemaId,
       );
-      await _refreshAfterPackageSwitch(key);
+      await _refreshAfterPackageSwitch(key, userChoseScheme: userChoseScheme);
       if (skipped > 0) showToast('已转换，跳过 $skipped 条不兼容词条');
     } catch (failure) {
       packageError = errorText(failure);
@@ -5776,7 +5888,10 @@ class AppController extends ChangeNotifier {
     return downloadSchemePackage(key);
   }
 
-  Future<bool> downloadSchemePackage(String key) {
+  Future<bool> downloadSchemePackage(
+    String key, {
+    bool userChoseScheme = false,
+  }) {
     return run(() async {
       installingSchemeKey = key;
       packageError = null;
@@ -5791,9 +5906,10 @@ class AppController extends ChangeNotifier {
             key,
             activateOnConfirm: true,
             convert: true,
+            userChoseScheme: userChoseScheme,
           );
           if (!defer) {
-            await _convertSchemePackage(key);
+            await _convertSchemePackage(key, userChoseScheme: userChoseScheme);
           } else {
             await _readLocal();
           }
@@ -5801,8 +5917,11 @@ class AppController extends ChangeNotifier {
           final defer = await _deferDeployForSchemaSelection(
             key,
             activateOnConfirm: true,
+            userChoseScheme: userChoseScheme,
           );
-          if (!defer) await _switchSchemePackage(key);
+          if (!defer) {
+            await _switchSchemePackage(key, userChoseScheme: userChoseScheme);
+          }
           await _readInstalledPackages();
           if (defer) await _readLocal();
         }
@@ -6109,6 +6228,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<bool> activateSchemePackage(String key) async {
+    final previousKey = activeSchemeKey;
     var package = installedPackageFor(key);
     final addonStatus = switch (key) {
       'easy_en' => addon,
@@ -6120,17 +6240,22 @@ class AppController extends ChangeNotifier {
             addonStatus?.installed == true ||
             usesImportedLibjd(key))) {
       return (activeSchemeKey != key || !isUsingLibjd) &&
-          await switchPackage(key);
+          await switchPackage(key, userChoseScheme: key != previousKey);
     }
     if (package?.active == true && package!.inUse) return false;
     if (addonStatus?.installed != true && package?.hasPackageZip != true) {
       if (package == null || isLocalScheme(key)) return false;
-      if (!await downloadSchemePackage(key)) return false;
+      if (!await downloadSchemePackage(
+        key,
+        userChoseScheme: key != previousKey,
+      )) {
+        return false;
+      }
       package = installedPackageFor(key);
       if (package?.hasPackageZip != true) return false;
       if (package!.inUse || hasPendingSchemaSelectionPrompt) return true;
     }
-    return switchPackage(key);
+    return switchPackage(key, userChoseScheme: key != previousKey);
   }
 
   Future<List<PackageSchemaDto>> packageSchemas(
@@ -6159,7 +6284,7 @@ class AppController extends ChangeNotifier {
       );
       await _readInstalledPackages();
       if (activate) {
-        await _switchSchemePackage(key);
+        await _switchSchemePackage(key, userChoseScheme: true);
       } else if (shouldDeploy) {
         await _readLocal();
         if (local?.installed != true) {
@@ -6176,10 +6301,18 @@ class AppController extends ChangeNotifier {
     }
   });
 
-  Future<void> _switchSchemePackage(String key, {String? schemaId}) async {
+  Future<void> _switchSchemePackage(
+    String key, {
+    String? schemaId,
+    bool userChoseScheme = false,
+  }) async {
     packageError = null;
     if (prefersLibjd && key != 'easy_en' && !usesImportedLibjd(key)) {
-      await _convertSchemePackage(key, schemaId: schemaId);
+      await _convertSchemePackage(
+        key,
+        schemaId: schemaId,
+        userChoseScheme: userChoseScheme,
+      );
       return;
     }
     deployingSchemeKey = key;
@@ -6201,7 +6334,7 @@ class AppController extends ChangeNotifier {
         schemaId: prefersLibjd ? null : schemaId,
         androidDeploy: _androidDeploy,
       );
-      await _refreshAfterPackageSwitch(key);
+      await _refreshAfterPackageSwitch(key, userChoseScheme: userChoseScheme);
     } catch (failure) {
       packageError = errorText(failure);
       try {
@@ -6218,23 +6351,44 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<bool> switchPackage(String key, {String? schemaId}) => run(
-    () => _switchSchemePackage(key, schemaId: schemaId),
+  Future<bool> switchPackage(
+    String key, {
+    String? schemaId,
+    bool userChoseScheme = false,
+  }) => run(
+    () => _switchSchemePackage(
+      key,
+      schemaId: schemaId,
+      userChoseScheme: userChoseScheme,
+    ),
     switchingInput: true,
   );
 
   Future<bool> selectPackageSchema(String packageKey, String schemaId) {
+    final changed =
+        packageKey != activeSchemeKey || schemaId != currentSchemaId;
     if (prefersLibjd) {
-      return switchPackage(packageKey, schemaId: schemaId);
+      return switchPackage(
+        packageKey,
+        schemaId: schemaId,
+        userChoseScheme: changed,
+      );
     }
     final active = isolatedPackages.where((pkg) => pkg.active).firstOrNull;
     if (active != null && active.packageKey == packageKey && active.ready) {
       return selectSchema(schemaId);
     }
-    return switchPackage(packageKey, schemaId: schemaId);
+    return switchPackage(
+      packageKey,
+      schemaId: schemaId,
+      userChoseScheme: changed,
+    );
   }
 
-  Future<void> _refreshAfterPackageSwitch(String key) async {
+  Future<void> _refreshAfterPackageSwitch(
+    String key, {
+    bool userChoseScheme = false,
+  }) async {
     verification = [];
     if (schemeAssets.containsKey(key) || isLocalScheme(key)) {
       _manuallySelectedScheme = true;
@@ -6246,7 +6400,10 @@ class AppController extends ChangeNotifier {
     await _readInstalledPackages();
     await _readLocal();
     if (isMobile) {
-      await _checkRecommendedKeyboardAfterSchemaSwitch(currentSchemaId ?? key);
+      await _checkRecommendedKeyboardAfterSchemaSwitch(
+        currentSchemaId ?? key,
+        prompt: userChoseScheme,
+      );
     }
     if (key == 'wanxiang') {
       wanxiang = await core.wanxiangStatus();
@@ -9762,19 +9919,33 @@ class AppController extends ChangeNotifier {
       });
 
   Future<bool> selectSchema(String schemaId) {
+    final changed = schemaId != currentSchemaId;
     if (prefersLibjd) {
-      return switchPackage(activeSchemeKey, schemaId: schemaId);
+      return switchPackage(
+        activeSchemeKey,
+        schemaId: schemaId,
+        userChoseScheme: changed,
+      );
     }
-    return run(() => _selectSchema(schemaId), switchingInput: true);
+    return run(
+      () => _selectSchema(schemaId, userChoseScheme: changed),
+      switchingInput: true,
+    );
   }
 
-  Future<void> _selectSchema(String schemaId) async {
+  Future<void> _selectSchema(
+    String schemaId, {
+    bool userChoseScheme = true,
+  }) async {
     if (isAndroid) await _requireStorage();
     await core.selectSchema(schemaId: schemaId);
     await _readLocal();
     await _readInstalledPackages();
     if (isMobile) {
-      await _checkRecommendedKeyboardAfterSchemaSwitch(schemaId);
+      await _checkRecommendedKeyboardAfterSchemaSwitch(
+        schemaId,
+        prompt: userChoseScheme,
+      );
     }
     unawaited(refreshCandidatePreview());
   }
@@ -9801,6 +9972,10 @@ class AppController extends ChangeNotifier {
     int? guardRevision,
   }) async {
     final library = await core.getKeyboardLibrary();
+    ActiveKeyboardStatusDto? status;
+    try {
+      status = await core.getActiveKeyboardStatus();
+    } catch (_) {}
     final preferred = await core.getRecommendedKeyboardForSchema(
       schemaId: schemaId,
     );
@@ -9809,6 +9984,7 @@ class AppController extends ChangeNotifier {
       return;
     }
     keyboards = library;
+    activeKeyboardStatus = status;
     recommendedKeyboards = resolveRecommendedKeyboards(
       library,
       schemaId,
@@ -9825,8 +10001,13 @@ class AppController extends ChangeNotifier {
     final revision = ++_keyboardLibraryRevision;
     try {
       final library = await core.getKeyboardLibrary();
+      ActiveKeyboardStatusDto? status;
+      try {
+        status = await core.getActiveKeyboardStatus();
+      } catch (_) {}
       if (_disposed || revision != _keyboardLibraryRevision) return;
       keyboards = library;
+      activeKeyboardStatus = status;
       _changed();
     } catch (_) {}
   }
@@ -9853,13 +10034,20 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> _checkRecommendedKeyboardAfterSchemaSwitch(
-    String schemaId,
-  ) async {
+    String schemaId, {
+    bool prompt = false,
+  }) async {
     try {
       await _readKeyboardLibrary(schemaId);
-      pendingRecommendedKeyboards = recommendedKeyboards.any((k) => k.current)
-          ? []
-          : recommendedKeyboards;
+      final ownKeyboardActive = keyboards.any((k) => k.current && !k.builtIn);
+      if (!prompt ||
+          ownKeyboardActive ||
+          activeKeyboardFallbackProblem != null ||
+          recommendedKeyboards.any((k) => k.current)) {
+        pendingRecommendedKeyboards = [];
+      } else {
+        pendingRecommendedKeyboards = recommendedKeyboards;
+      }
       _changed();
     } catch (failure) {
       debugPrint('Recommended keyboard lookup failed: ${errorText(failure)}');
@@ -10098,6 +10286,40 @@ class AppController extends ChangeNotifier {
           contextChars: current.contextChars,
         ),
       );
+    });
+  }
+
+  Future<void> refreshInputHabits() async {
+    if (_disposed || (isAndroid && !storageReady)) return;
+    final rev = _inputHabitsRevision;
+    try {
+      final settings = await core.getInputHabitsSettings();
+      final count = await core.getInputHabitsCount();
+      if (_disposed || _inputHabitsRevision != rev) return;
+      inputHabitsSettings = settings;
+      inputHabitsCount = count.toInt();
+      _changed();
+    } catch (failure) {
+      debugPrint('Refresh input habits failed: ${errorText(failure)}');
+    }
+  }
+
+  Future<bool> saveInputHabitsEnabled(bool enabled) async {
+    if (isAndroid && !storageReady) return false;
+    return run(() async {
+      _inputHabitsRevision++;
+      inputHabitsSettings = await core.setInputHabitsSettings(
+        settings: InputHabitsSettingsDto(enabled: enabled),
+      );
+    });
+  }
+
+  Future<bool> clearInputHabits() async {
+    if (isAndroid && !storageReady) return false;
+    return run(() async {
+      _inputHabitsRevision++;
+      await core.clearInputHabits();
+      inputHabitsCount = (await core.getInputHabitsCount()).toInt();
     });
   }
 

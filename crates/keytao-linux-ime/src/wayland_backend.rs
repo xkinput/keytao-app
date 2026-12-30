@@ -338,7 +338,8 @@ impl App {
                     let Some(im) = &self.app.input_method else {
                         return false;
                     };
-                    // Never log recognized voice text.
+                    // Never log recognized voice text; break habit chain on voice commit.
+                    self.app.session.invalidate_prediction_context();
                     im.commit_string(text.to_owned());
                     im.commit(serial);
                     self.app.surrounding_text.apply_commit("", text);
@@ -1028,12 +1029,14 @@ impl App {
         // A new press always supersedes whatever was repeating.
         self.key_repeat.cancel();
         if let Some(menu) = self.word_menu.take() {
-            self.redraw_panel(qh);
-            if self.voice.active
+            let handled = self.voice.active
                 && reload_bus::engine_enabled()
                 && self.session.input_policy().composing
-                && menu.press(key_sym(self.xkb_state.as_ref(), evdev_keycode))
-            {
+                && menu.press(key_sym(self.xkb_state.as_ref(), evdev_keycode));
+            let latest = self.session.peek_state();
+            let theme = self.theme_resolver.current_for_key_path();
+            self.show_panel(latest, &theme, qh);
+            if handled {
                 return;
             }
         }
@@ -1260,6 +1263,7 @@ impl App {
                         let Some(im) = &self.app.input_method else {
                             return false;
                         };
+                        self.app.session.invalidate_prediction_context();
                         im.commit_string(text.to_owned());
                         im.commit(serial);
                         self.app.surrounding_text.apply_commit("", text);
@@ -1433,7 +1437,9 @@ impl App {
             if let PanelClick::Candidate(index) = click {
                 menu.choose(index);
             }
-            self.redraw_panel(qh);
+            let latest = self.session.peek_state();
+            let theme = self.theme_resolver.current_for_key_path();
+            self.show_panel(latest, &theme, qh);
             return;
         }
         if self.prune_session_corrections() {

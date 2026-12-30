@@ -192,7 +192,8 @@ impl InputContext {
                 self.clear_ui(ctxt, is_active).await;
             }
             IbusCommitStep::WriteText { id, text } => {
-                // Never log recognized voice text.
+                // Never log recognized voice text; break habit chain on voice commit.
+                self.session.invalidate_prediction_context();
                 let ok = Self::commit_text(ctxt, ibus_text_variant(&text))
                     .await
                     .is_ok();
@@ -1736,7 +1737,7 @@ mod tests {
         fs::write(&dict, text.replace("甲\taa", "格试文本\taa")).unwrap();
         fs::write(
             dir.join(keytao_core::english_mode::SETTINGS_FILE),
-            r#"{"cloudPrediction":{"enabled":true,"delayMs":0,"contextChars":8,"composing":false}}"#,
+            r#"{"cloudPrediction":{"enabled":true,"delayMs":0,"contextChars":8,"composing":false},"inputHabits":{"enabled":false}}"#,
         )
         .unwrap();
         let engine = CoreEngine::with_dirs(&dir, dir.to_string_lossy());

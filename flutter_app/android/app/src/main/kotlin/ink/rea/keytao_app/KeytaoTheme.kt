@@ -59,13 +59,17 @@ internal object KeyboardBackgroundImage {
         "(?:ridge|sky|leaves)-(?:day|night)(?:-panel)?|ink-mist|tidal-blue|dune-light|custom-[0-9a-f]{64}"
     )
 
-    fun file(root: File?, id: String?): File? =
-        if (root != null && id != null && validId.matches(id)) File(root, "theme-backgrounds/$id.png") else null
+    fun file(root: File?, id: String?): File? {
+        if (root == null || id == null || !validId.matches(id)) return null
+        val jpg = File(root, "theme-backgrounds/$id.jpg")
+        return if (jpg.isFile) jpg else File(root, "theme-backgrounds/$id.png")
+    }
 
     fun decode(file: File): Bitmap? {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.path, options)
-        if (options.outMimeType != "image/png" || options.outWidth <= 0 || options.outHeight <= 0) return null
+        if ((options.outMimeType != "image/png" && options.outMimeType != "image/jpeg") ||
+            options.outWidth <= 0 || options.outHeight <= 0) return null
         val longest = max(options.outWidth, options.outHeight)
         options.inSampleSize = 1
         while (longest / options.inSampleSize > 1600) options.inSampleSize *= 2
@@ -582,14 +586,25 @@ object KeytaoThemeResolver {
         val fontsDirSig = directoryMtimeSignature(fontsDir)
         val scheme = systemColorScheme(context)
         val signature = themeCacheSignature(userTheme, fontsDirSig, reloadStamp, scheme)
-        return cache.getOrLoad(signature) {
-            KeytaoImeTheme.fromJson(
-                KeytaoNativeBridge.resolveThemeJson(null, userTheme?.absolutePath, scheme),
+        cache.getIfMatching(signature)?.let { return it }
+        val resolvedJson = KeytaoNativeBridge.resolveThemeJson(null, userTheme?.absolutePath, scheme)
+        if (resolvedJson == null && (userTheme?.isFile == true || userTheme == null)) {
+            cache.lastValue()?.let { return it }
+            return KeytaoImeTheme.fromJson(
+                null,
                 context,
                 fontsDirSignature = fontsDirSig,
                 reloadStamp = reloadStamp,
             )
         }
+        val theme = KeytaoImeTheme.fromJson(
+            resolvedJson,
+            context,
+            fontsDirSignature = fontsDirSig,
+            reloadStamp = reloadStamp,
+        )
+        cache.put(signature, theme)
+        return theme
     }
 
     @Synchronized
@@ -640,6 +655,18 @@ internal class KeytaoThemeCache<T : Any> {
 
     @Synchronized
     fun isStale(signature: String): Boolean = cachedValue == null || signature != cachedSignature
+
+    @Synchronized
+    fun getIfMatching(signature: String): T? = cachedValue?.takeIf { signature == cachedSignature }
+
+    @Synchronized
+    fun lastValue(): T? = cachedValue
+
+    @Synchronized
+    fun put(signature: String, value: T) {
+        cachedSignature = signature
+        cachedValue = value
+    }
 
     @Synchronized
     fun getOrLoad(signature: String, load: () -> T): T {

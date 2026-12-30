@@ -2712,6 +2712,11 @@ pub(crate) fn commit_voice_text(
     dictation_id: u64,
     text: String,
 ) {
+    if let Some(session) = runtime_session(shared_state) {
+        // Small 5: Break habit chain on non-shortcut voice commits over both
+        // in-proc and IPC backends without adding a new IPC opcode.
+        session.key_left_to_application(key_policy::XK_RETURN, 0);
+    }
     let mut host = TsfVoiceCommitHost {
         shared_state,
         resolved: None,
@@ -3810,7 +3815,9 @@ fn apply_ime_state(
             let _ = crate::state::with_detached_windows(&state_arc, false, |win, _| {
                 win.arm_prediction_poll(&weak);
             });
-        } else if ime_state.prediction || ime_state.cloud_start.is_some() {
+        } else if (ime_state.prediction && !ime_state.is_unfocused_habit_prediction())
+            || ime_state.cloud_start.is_some()
+        {
             {
                 let mut st = state_arc.borrow_mut();
                 st.prediction_gate.mark_possible();
@@ -3830,6 +3837,10 @@ fn apply_ime_state(
 const PREDICTION_POLL_INITIAL_TICKS: u16 = 140;
 /// Floor of 4.0s remaining ticks whenever the backend reports active loading.
 const PREDICTION_POLL_LOADING_MIN_TICKS: u16 = 80;
+
+/// Bounded remaining ticks while an unfocused habit list is up so an in-flight
+/// AI reply can still merge `Habit` -> `Mixed`/`Ai`, stopping cleanly afterwards.
+const PREDICTION_POLL_HABIT_AI_TICKS: u16 = 40;
 
 /// Bounded poll called by `PREDICTION_POLL_TIMER_ID` after a key or commit so
 /// asynchronously arriving cloud predictions from `keytao-windows-ime-server`
@@ -3870,6 +3881,8 @@ pub(crate) fn poll_cloud_prediction(shared_state: &SharedState) -> bool {
         let sig = st.ime_state.as_ref().map(|ime| {
             (
                 ime.prediction,
+                ime.prediction_source,
+                ime.cloud_focused,
                 ime.prediction_loading,
                 ime.cloud_start,
                 ime.candidates.len(),
@@ -3888,10 +3901,12 @@ pub(crate) fn poll_cloud_prediction(shared_state: &SharedState) -> bool {
     }
     let has_cloud_update =
         latest.prediction || latest.cloud_start.is_some() || latest.prediction_loading;
-    let was_loading = prev_sig.as_ref().is_some_and(|sig| sig.1);
+    let was_loading = prev_sig.as_ref().is_some_and(|sig| sig.3);
     if has_cloud_update || was_loading {
         let next_sig = Some((
             latest.prediction,
+            latest.prediction_source,
+            latest.cloud_focused,
             latest.prediction_loading,
             latest.cloud_start,
             latest.candidates.len(),
@@ -3899,11 +3914,15 @@ pub(crate) fn poll_cloud_prediction(shared_state: &SharedState) -> bool {
             latest.candidates.last().map(|c| c.text.clone()),
         ));
         if next_sig != prev_sig {
-            let keep_polling = latest.prediction_loading;
+            let keep_polling =
+                latest.prediction_loading || latest.is_unfocused_habit_prediction();
             if let Ok(mut st) = shared_state.try_borrow_mut() {
-                if keep_polling {
+                if latest.prediction_loading {
                     st.prediction_poll_ticks =
                         st.prediction_poll_ticks.max(PREDICTION_POLL_LOADING_MIN_TICKS);
+                } else if latest.is_unfocused_habit_prediction() {
+                    st.prediction_poll_ticks =
+                        st.prediction_poll_ticks.min(PREDICTION_POLL_HABIT_AI_TICKS);
                 } else {
                     st.prediction_poll_ticks = 0;
                     st.prediction_context = None;
@@ -4175,6 +4194,14 @@ pub(crate) fn has_visible_state(state: &ImeState) -> bool {
     !state.preedit.is_empty() || !state.candidates.is_empty()
 }
 
+pub(crate) fn has_active_list_for_key(vk: u16, mods: u32, state: &ImeState) -> bool {
+    if state.is_unfocused_habit_prediction() {
+        crate::key_map::unfocused_habit_list_owns_vk(vk, mods, state)
+    } else {
+        has_visible_state(state)
+    }
+}
+
 pub(crate) fn has_visible_panel_state(state: &ImeState) -> bool {
     has_visible_state(state) || state.prediction_loading
 }
@@ -4436,6 +4463,13 @@ fn should_apply_processed_state(consumed: bool, before: &ImeState, after: &ImeSt
 /// — accepting the key, committing text, or changing the composition — is
 /// eaten so the host never sees it twice.
 fn should_consume_processed_state(accepted: bool, before: &ImeState, after: &ImeState) -> bool {
+    if !accepted
+        && !has_commit(after)
+        && before.is_unfocused_habit_prediction()
+        && !has_visible_state(after)
+    {
+        return false;
+    }
     accepted || has_commit(after) || visible_state_changed(before, after)
 }
 
@@ -4732,6 +4766,36 @@ pub(crate) fn handle_panel_click(shared_state: &SharedState, click: PanelClick) 
     }
 }
 
+pub(crate) fn handle_forget_habit_click(shared_state: &SharedState, word: &str) {
+    let (context, client_id) = {
+        let st = shared_state.borrow();
+        (
+            st.panel_context.clone().or_else(|| st.key_context.clone()),
+            st.client_id,
+        )
+    };
+    let Some(context) = context else {
+        return;
+    };
+    if client_id == 0 || input_is_blocked(shared_state, Some(&context)) {
+        return;
+    }
+    let Some(session) = runtime_session(shared_state) else {
+        return;
+    };
+    if let Some(ime_state) = session.forget_habit_suggestion(word) {
+        let _ = apply_ime_state(
+            &context,
+            client_id,
+            shared_state,
+            ime_state,
+            false,
+            true,
+            None,
+        );
+    }
+}
+
 fn prepare_engine_for_key(
     context: &ITfContext,
     shared_state: &SharedState,
@@ -4899,8 +4963,8 @@ impl KeyEventSink_Impl {
         let (composing, schema_shortcut, ai_shortcut, voice_shortcut, voice_esc, voice_error) = {
             let st = state.borrow();
             let ime_state = st.ime_state.as_ref();
-            let composing =
-                ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic);
+            let composing = ime_state.is_some_and(|ime| has_active_list_for_key(vk, mods, ime))
+                || deferred_input_pending(&state, pic);
             let voice_shortcut = st
                 .supports_voice()
                 .then(|| ime_state.and_then(|ime| voice_shortcut_key(vk, lparam.0, mods, ime)))
@@ -4944,7 +5008,8 @@ impl KeyEventSink_Impl {
             let st = state.borrow();
             let ime_state = st.ime_state.as_ref();
             (
-                ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic),
+                ime_state.is_some_and(|ime| has_active_list_for_key(vk, mods, ime))
+                    || deferred_input_pending(&state, pic),
                 ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
                 ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
                 st.supports_voice()
@@ -4991,7 +5056,7 @@ impl KeyEventSink_Impl {
             (
                 st.engine_ready(),
                 reload_needed,
-                ime_state.is_some_and(has_visible_state),
+                ime_state.is_some_and(|ime| has_active_list_for_key(vk, mods, ime)),
                 ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
                 ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
                 st.supports_voice()
@@ -5100,8 +5165,8 @@ impl KeyEventSink_Impl {
         let (composing, schema_shortcut, ai_shortcut, voice_shortcut, voice_esc, voice_error) = {
             let st = state.borrow();
             let ime_state = st.ime_state.as_ref();
-            let composing =
-                ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic);
+            let composing = ime_state.is_some_and(|ime| has_active_list_for_key(vk, mods, ime))
+                || deferred_input_pending(&state, pic);
             let voice_shortcut = st
                 .supports_voice()
                 .then(|| ime_state.and_then(|ime| voice_shortcut_key(vk, lparam.0, mods, ime)))
@@ -5155,7 +5220,8 @@ impl KeyEventSink_Impl {
                 st.supports_voice()
                     .then(|| ime_state.and_then(|ime| voice_shortcut_key(vk, lparam.0, mods, ime)))
                     .flatten(),
-                ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic),
+                ime_state.is_some_and(|ime| has_active_list_for_key(vk, mods, ime))
+                    || deferred_input_pending(&state, pic),
                 ime_state.map_or(st.ascii_mode, |ime| ime.ascii_mode),
             )
         };
@@ -6214,6 +6280,31 @@ mod tests {
         assert_eq!(resync.delete_before, 0);
         assert_eq!(resync.replace_original, None);
         assert_eq!(resync.switch_hint, None);
+    }
+
+    #[test]
+    fn r4_unfocused_habit_active_list_and_unhandled_key_dismissal() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_SPACE, VK_TAB};
+        let mut unfocused = empty_state();
+        unfocused.prediction = true;
+        unfocused.prediction_source = Some(keytao_core::PredictionSource::Habit);
+        unfocused.cloud_focused = false;
+        unfocused.candidates.push(keytao_core::Candidate {
+            text: "下午".into(),
+            comment: None,
+            ..keytao_core::Candidate::default()
+        });
+        assert!(super::has_active_list_for_key(VK_TAB.0, 0, &unfocused));
+        assert!(super::has_active_list_for_key(VK_DOWN.0, 0, &unfocused));
+        assert!(super::has_active_list_for_key(VK_ESCAPE.0, 0, &unfocused));
+        assert!(!super::has_active_list_for_key(VK_LEFT.0, 0, &unfocused));
+        assert!(!super::has_active_list_for_key(VK_BACK.0, 0, &unfocused));
+        assert!(!super::has_active_list_for_key(VK_SPACE.0, 0, &unfocused));
+        assert!(!should_consume_processed_state(
+            false,
+            &unfocused,
+            &empty_state()
+        ));
     }
 }
 

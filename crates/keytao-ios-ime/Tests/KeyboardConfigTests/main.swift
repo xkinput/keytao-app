@@ -765,6 +765,281 @@ do {
     )
 }
 
+// Permanent upgrade matrix (3.0.4 and alpha.1..alpha.4) + per-field damaged tests.
+do {
+    let candidates = [
+        "../keytao-theme/testdata/upgrade-matrix.json.gz",
+        "crates/keytao-theme/testdata/upgrade-matrix.json.gz",
+        "../../crates/keytao-theme/testdata/upgrade-matrix.json.gz",
+    ]
+    guard let matrixPath = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }) else {
+        failures.append("upgrade-matrix.json.gz not found from \(FileManager.default.currentDirectoryPath)")
+        exit(1)
+    }
+    let attrs = try FileManager.default.attributesOfItem(atPath: matrixPath)
+    let gzSize = (attrs[.size] as? NSNumber)?.intValue ?? 0
+    expect(gzSize <= 300 * 1024, true, "upgrade matrix compressed size <= 300 KB (got \(gzSize))")
+
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/gunzip")
+    proc.arguments = ["-c", matrixPath]
+    let pipe = Pipe()
+    proc.standardOutput = pipe
+    try proc.run()
+    let rawData = pipe.fileHandleForReading.readDataToEndOfFile()
+    proc.waitUntilExit()
+    expect(proc.terminationStatus, 0, "gunzip matrix exited 0")
+
+    let matrix = try JSONSerialization.jsonObject(with: rawData) as! [String: Any]
+    let entries = matrix["entries"] as! [[String: Any]]
+    expect(entries.count, 5, "upgrade matrix has 5 versions (3.0.4 + alpha.1..alpha.4)")
+
+    let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("keytao-ios-upg-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    for entry in entries {
+        let version = entry["version"] as! String
+        let supportsGaps = entry["supportsGaps"] as? Bool ?? false
+        let kbObj = entry["keyboard"] as! [String: Any]
+        let oldTyped = kbObj["oldTyped"] as! [String: Any]
+        let oldTypedData = try JSONSerialization.data(withJSONObject: oldTyped)
+        let oldTypedJson = String(data: oldTypedData, encoding: .utf8)!
+        let iosSettings = entry["iosSettings"] as! [String: Any]
+        let iosSettingsURL = tempDir.appendingPathComponent("ios_ime_\(version).json")
+        try JSONSerialization.data(withJSONObject: iosSettings).write(to: iosSettingsURL)
+
+        let config = KeyTaoIOSImeConfig.load(resolvedKeyboardJson: oldTypedJson, userConfigURL: iosSettingsURL)
+        expect(config.id, oldTyped["id"] as! String, "\(version) id")
+        expect(config.name, oldTyped["name"] as! String, "\(version) name")
+        expect(config.numberRow, oldTyped["numberRow"] as! String, "\(version) numberRow")
+        expect(Int(config.keyboardHeightDp.rounded()), Int((oldTyped["height"] as! Double).rounded()), "\(version) height")
+        expect(Int(config.candidateBarHeightDp.rounded()), Int((oldTyped["candidateBarHeight"] as! Double).rounded()), "\(version) candidateBarHeight")
+        expect(Int(config.horizontalGapDp.rounded()), Int((oldTyped["horizontalGap"] as! Double).rounded()), "\(version) horizontalGap")
+        expect(Int(config.verticalGapDp.rounded()), Int((oldTyped["verticalGap"] as! Double).rounded()), "\(version) verticalGap")
+        expect(Int(config.outerInsetDp.rounded()), Int((oldTyped["outerInset"] as! Double).rounded()), "\(version) outerInset")
+        expect(Int(config.maxKeyHeightDp.rounded()), Int((oldTyped["maxKeyHeight"] as! Double).rounded()), "\(version) maxKeyHeight")
+
+        let expectedRows = oldTyped["rows"] as! [[[String: Any]]]
+        let expectedFirst = expectedRows[0][0]
+        let actualFirst = config.rows[0][0]
+        expect(actualFirst.label, expectedFirst["label"] as! String, "\(version) letter label")
+        expect(actualFirst.value, expectedFirst["value"] as? String, "\(version) letter value")
+        expect(actualFirst.swipeUp?.value, "上", "\(version) swipeUp")
+        expect(actualFirst.swipeDown?.value, "下", "\(version) swipeDown")
+        expect(actualFirst.swipeLeft?.value, "左", "\(version) swipeLeft")
+        expect(actualFirst.swipeRight?.value, "右", "\(version) swipeRight")
+        expect(actualFirst.longPress?.value, "长", "\(version) longPress")
+        expect(actualFirst.alternates?.map(\.label) ?? [], ["备1", "备2"], "\(version) alternates")
+        if supportsGaps {
+            expect(actualFirst.gapLeft, 0.25, "\(version) gapLeft")
+            expect(actualFirst.gapRight, 0.5, "\(version) gapRight")
+        }
+
+        let stackKey = config.numberRows[0].first { !($0.stack?.isEmpty ?? true) }
+        expect(stackKey?.stack?.first?.label, "±", "\(version) stack first")
+        expect(config.numberRows[0].contains { $0.label == "壹" && $0.value == "壹" }, true, "\(version) number layer 壹")
+        expect(config.symbolRows.flatMap { $0 }.contains { $0.label == "※" && $0.value == "※" }, true, "\(version) symbol layer ※")
+
+        // iOS runtime settings survive.
+        expect(config.hapticsEnabled, false, "\(version) hapticsEnabled")
+        expect(config.hapticIntensity, 68, "\(version) hapticIntensity")
+        expect(config.enterKeyBehavior, "newline", "\(version) enterKeyBehavior")
+        expect(config.keyPreviewEnabled, false, "\(version) keyPreviewEnabled")
+        expect(config.longPressDelayMs, 420, "\(version) longPressDelayMs")
+        expect(config.keyboardHeightScale, 115, "\(version) keyboardHeightScale")
+        expect(config.deleteSpeed, "fast", "\(version) deleteSpeed")
+        expect(config.englishMode, "ascii", "\(version) englishMode")
+        expect(config.backspaceGestureMode, "selectThenDelete", "\(version) backspaceGestureMode")
+        expect(config.keySoundEnabled, true, "\(version) keySoundEnabled")
+        expect(config.keySoundVolume, 55, "\(version) keySoundVolume")
+        expect(config.keyHintVisible, false, "\(version) keyHintVisible")
+        expect(config.mnemonicHintsEnabled, true, "\(version) mnemonicHintsEnabled")
+        expect(config.flickKeysEnabled, false, "\(version) flickKeysEnabled")
+        expect(config.numberRowEnabled, true, "\(version) numberRowEnabled")
+        expect(config.doubleSpacePeriodEnabled, false, "\(version) doubleSpacePeriodEnabled")
+        expect(config.symbolAutoReturn, true, "\(version) symbolAutoReturn")
+        expect(config.phrases, ["短语-\(version)", "收到"], "\(version) phrases")
+        expect(config.clipboardHistoryLimit, 80, "\(version) clipboardHistoryLimit")
+        expect(config.clipboardSuggestionEnabled, false, "\(version) clipboardSuggestionEnabled")
+    }
+
+    // One damaged-field test per kind of field on iOS: only that field/key is lost, no bundle layer replaces anything.
+    let baseObj: [String: Any] = [
+        "id": "my.ios_dmg",
+        "name": "苹果容错",
+        "numberRow": "embedded",
+        "height": 266,
+        "candidateBarHeight": 56,
+        "horizontalGap": 6,
+        "verticalGap": 7,
+        "outerInset": 9,
+        "maxKeyHeight": 58,
+        "rows": [[
+            [
+                "label": "甲",
+                "value": "a",
+                "weight": 1.5,
+                "gapLeft": 0.5,
+                "rowSpan": 2,
+                "stackItemHeight": 42,
+                "swipeUp": ["type": "input", "value": "上"],
+                "longPress": ["type": "directInput", "value": "长"],
+                "alternates": [["label": "备A", "value": "备A"]],
+                "stack": [["label": "堆A", "value": "堆A"]],
+                "slots": ["topLeft": "左"],
+                "mnemonic": ["top": "助"],
+            ] as [String: Any],
+            ["label": "乙", "value": "b"],
+        ]],
+        "numberRows": [[["label": "壹", "value": "1"]]],
+        "symbolRows": [[["label": "※", "value": "※"]]],
+        "layers": ["custom_only": [[["label": "层", "value": "L"]]]],
+    ]
+
+    let damagedRuntimeURL = tempDir.appendingPathComponent("ios_ime_damaged.json")
+    try Data(#"{"hapticIntensity": 77, "keyboardHeightScale": "bad", "longPressDelayMs": "bad"}"#.utf8).write(to: damagedRuntimeURL)
+
+    let mutations: [(String, (inout [String: Any]) -> Void)] = [
+        ("numberRow", { $0["numberRow"] = "always" }),
+        ("height", { $0["height"] = "tall" }),
+        ("floating", { $0["floating"] = "bad" }),
+        ("phrases", { $0["phrases"] = "bad" }),
+        ("toolbarButtons", { $0["toolbarButtons"] = [["bad": 1], ["id": "ai"]] }),
+        ("key_weight", {
+            var rows = $0["rows"] as! [[[String: Any]]]; rows[0][0]["weight"] = "wide"; $0["rows"] = rows
+        }),
+        ("key_gapLeft", {
+            var rows = $0["rows"] as! [[[String: Any]]]; rows[0][0]["gapLeft"] = "bad"; $0["rows"] = rows
+        }),
+        ("key_rowSpan", {
+            var rows = $0["rows"] as! [[[String: Any]]]; rows[0][0]["rowSpan"] = "two"; $0["rows"] = rows
+        }),
+        ("key_stackItemHeight", {
+            var rows = $0["rows"] as! [[[String: Any]]]; rows[0][0]["stackItemHeight"] = "bad"; $0["rows"] = rows
+        }),
+        ("key_action", {
+            var rows = $0["rows"] as! [[[String: Any]]]; rows[0][0]["action"] = 123; $0["rows"] = rows
+        }),
+        ("key_swipeUp", {
+            var rows = $0["rows"] as! [[[String: Any]]]; rows[0][0]["swipeUp"] = [:]; $0["rows"] = rows
+        }),
+        ("key_longPress", {
+            var rows = $0["rows"] as! [[[String: Any]]]; rows[0][0]["longPress"] = true; $0["rows"] = rows
+        }),
+        ("key_alternates", {
+            var rows = $0["rows"] as! [[[String: Any]]]; rows[0][0]["alternates"] = [["bad": 1], ["label": "备A", "value": "备A"]]; $0["rows"] = rows
+        }),
+        ("key_stack", {
+            var rows = $0["rows"] as! [[[String: Any]]]; rows[0][0]["stack"] = ["bad", ["label": "堆A", "value": "堆A"]]; $0["rows"] = rows
+        }),
+        ("key_slots", {
+            var rows = $0["rows"] as! [[[String: Any]]]; rows[0][0]["slots"] = "bad"; $0["rows"] = rows
+        }),
+        ("key_mnemonic", {
+            var rows = $0["rows"] as! [[[String: Any]]]; rows[0][0]["mnemonic"] = 42; $0["rows"] = rows
+        }),
+        ("bad_key_in_rows", {
+            var rows = $0["rows"] as! [[Any]]; rows[0].append(["noLabel": 1]); $0["rows"] = rows
+        }),
+        ("bad_key_in_numberRows", {
+            var rows = $0["numberRows"] as! [[Any]]; rows[0].append("bad-key"); $0["numberRows"] = rows
+        }),
+        ("bad_key_in_symbolRows", {
+            var rows = $0["symbolRows"] as! [[Any]]; rows[0].append(123); $0["symbolRows"] = rows
+        }),
+        ("bad_key_in_layer", {
+            $0["layers"] = ["custom_only": [[["label": "层", "value": "L"], ["bad": 1]]]]
+        }),
+    ]
+
+    for (name, mutate) in mutations {
+        var copy = baseObj
+        mutate(&copy)
+        let data = try JSONSerialization.data(withJSONObject: copy)
+        let json = String(data: data, encoding: .utf8)!
+        let parsed = KeyTaoIOSImeConfig.load(resolvedKeyboardJson: json, userConfigURL: damagedRuntimeURL)
+        expect(parsed.id, "my.ios_dmg", "\(name) id")
+        expect(parsed.rows[0][0].label, "甲", "\(name) first key")
+        expect(parsed.rows[0][1].label, "乙", "\(name) second key")
+        expect(parsed.numberRows[0][0].label, "壹", "\(name) numberRows")
+        expect(parsed.symbolRows[0][0].label, "※", "\(name) symbolRows")
+        expect(parsed.customRows["custom_only"]?[0][0].label, "层", "\(name) custom layer")
+        expect(parsed.hapticIntensity, 77, "\(name) valid runtime setting survives bad sibling field")
+        if name != "height" { expect(Int(parsed.keyboardHeightDp.rounded()), 266, "\(name) height") }
+        if name != "numberRow" { expect(parsed.numberRow, "embedded", "\(name) numberRow") }
+        if name != "key_swipeUp" { expect(parsed.rows[0][0].swipeUp?.value, "上", "\(name) swipeUp") }
+        if name != "key_longPress" { expect(parsed.rows[0][0].longPress?.value, "长", "\(name) longPress") }
+    }
+}
+
+// M8 + Small 1: omitted asciiRows uses config.rows across every layer function,
+// and damaged sub-fields inside slots/mnemonic/action/keyGroups/phrases do not drop siblings.
+do {
+    let noAsciiJson = """
+    {
+      "id": "my.no_ascii",
+      "name": "纯自定义",
+      "rows": [[{"label": "自", "value": "z"}]],
+      "numberRows": [[{"label": "壹", "value": "1"}]],
+      "symbolRows": [[{"label": "※", "value": "※"}]]
+    }
+    """
+    let cfg = KeyTaoIOSImeConfig.load(resolvedKeyboardJson: noAsciiJson, userConfigURL: nil)
+    expect(cfg.rows(for: .letters, english: true).first?.first?.label, "自", "omitted asciiRows English mode uses config.rows")
+    expect(cfg.asciiRows.first?.first?.label, "自", "omitted asciiRows populates config.asciiRows from rows")
+    var direct = cfg
+    direct.asciiRows = []
+    expect(direct.rows(for: .letters, english: true).first?.first?.label, "自", "rows(for:english:) with empty asciiRows uses rows")
+
+    let subfieldJson = """
+    {
+      "id": "my.subfields",
+      "name": "子字段容错",
+      "phrases": ["保留", 123],
+      "keyGroups": {
+        "g1": {
+          "light": {"background": "#112233", "foreground": 999},
+          "dark": {"background": "#445566"}
+        },
+        "bad": 42
+      },
+      "rows": [[{
+        "label": "甲",
+        "value": "a",
+        "slots": {"topLeft": "左", "bottomCenter": 123},
+        "mnemonic": {"top": "助", "bottomLines": 456},
+        "action": {"type": "input", "value": "甲", "fallbackValue": 789}
+      }]]
+    }
+    """
+    let sub = KeyTaoIOSImeConfig.load(resolvedKeyboardJson: subfieldJson, userConfigURL: nil)
+    let key = sub.rows[0][0]
+    expect(key.slots?.topLeft, "左", "slots.topLeft survives damaged bottomCenter")
+    expect(key.mnemonic?.top, "助", "mnemonic.top survives damaged bottomLines")
+    expect(key.action?.type, "input", "action.type survives damaged fallbackValue")
+    expect(key.action?.value, "甲", "action.value survives damaged fallbackValue")
+    expect(sub.keyGroups["g1"]?.light?.background, "#112233", "keyGroups light.background survives damaged foreground")
+    expect(sub.keyGroups["g1"]?.dark?.background, "#445566", "keyGroups dark survives damaged light.foreground")
+    expect(sub.phrases, ["保留"], "phrases keeps valid item despite damaged sibling")
+
+    let allBadPhrases = KeyTaoIOSImeConfig.load(
+        resolvedKeyboardJson: """
+        {"id":"my.badp","phrases":[42],"rows":[[{"label":"甲","value":"a"}]]}
+        """,
+        userConfigURL: nil
+    )
+    expect(allBadPhrases.phrases, KeyTaoIOSImeConfig.fallback.phrases, "all-invalid phrases falls back to default")
+
+    let emptyPhrases = KeyTaoIOSImeConfig.load(
+        resolvedKeyboardJson: """
+        {"id":"my.emptyp","phrases":[],"rows":[[{"label":"甲","value":"a"}]]}
+        """,
+        userConfigURL: nil
+    )
+    expect(emptyPhrases.phrases, [], "explicit empty phrases stays empty")
+}
+
 if failures.isEmpty {
     print("keyboard config tests passed (\(checks) checks)")
 } else {

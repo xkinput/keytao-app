@@ -114,6 +114,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AccountUserDto dco_decode_account_user_dto(dynamic raw);
 
   @protected
+  ActiveKeyboardStatusDto dco_decode_active_keyboard_status_dto(dynamic raw);
+
+  @protected
   AddonStatusDto dco_decode_addon_status_dto(dynamic raw);
 
   @protected
@@ -180,12 +183,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64 dco_decode_box_autoadd_i_64(dynamic raw);
 
   @protected
+  InputHabitsSettingsDto dco_decode_box_autoadd_input_habits_settings_dto(
+    dynamic raw,
+  );
+
+  @protected
   InstallProgressDto dco_decode_box_autoadd_install_progress_dto(dynamic raw);
 
   @protected
   KeyboardImportPreviewDto dco_decode_box_autoadd_keyboard_import_preview_dto(
     dynamic raw,
   );
+
+  @protected
+  KeyboardProblemDto dco_decode_box_autoadd_keyboard_problem_dto(dynamic raw);
 
   @protected
   KeyboardSummaryDto dco_decode_box_autoadd_keyboard_summary_dto(dynamic raw);
@@ -341,6 +352,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ImeUiSettingsDto dco_decode_ime_ui_settings_dto(dynamic raw);
 
   @protected
+  InputHabitsSettingsDto dco_decode_input_habits_settings_dto(dynamic raw);
+
+  @protected
   InstallProgressDto dco_decode_install_progress_dto(dynamic raw);
 
   @protected
@@ -372,6 +386,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   KeyboardImportResultDto dco_decode_keyboard_import_result_dto(dynamic raw);
+
+  @protected
+  KeyboardProblemDto dco_decode_keyboard_problem_dto(dynamic raw);
 
   @protected
   KeyboardSummaryDto dco_decode_keyboard_summary_dto(dynamic raw);
@@ -712,6 +729,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   dco_decode_opt_box_autoadd_keyboard_import_preview_dto(dynamic raw);
 
   @protected
+  KeyboardProblemDto? dco_decode_opt_box_autoadd_keyboard_problem_dto(
+    dynamic raw,
+  );
+
+  @protected
   KeyboardSummaryDto? dco_decode_opt_box_autoadd_keyboard_summary_dto(
     dynamic raw,
   );
@@ -1033,6 +1055,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AccountUserDto sse_decode_account_user_dto(SseDeserializer deserializer);
 
   @protected
+  ActiveKeyboardStatusDto sse_decode_active_keyboard_status_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   AddonStatusDto sse_decode_addon_status_dto(SseDeserializer deserializer);
 
   @protected
@@ -1117,12 +1144,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64 sse_decode_box_autoadd_i_64(SseDeserializer deserializer);
 
   @protected
+  InputHabitsSettingsDto sse_decode_box_autoadd_input_habits_settings_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   InstallProgressDto sse_decode_box_autoadd_install_progress_dto(
     SseDeserializer deserializer,
   );
 
   @protected
   KeyboardImportPreviewDto sse_decode_box_autoadd_keyboard_import_preview_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  KeyboardProblemDto sse_decode_box_autoadd_keyboard_problem_dto(
     SseDeserializer deserializer,
   );
 
@@ -1322,6 +1359,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ImeUiSettingsDto sse_decode_ime_ui_settings_dto(SseDeserializer deserializer);
 
   @protected
+  InputHabitsSettingsDto sse_decode_input_habits_settings_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   InstallProgressDto sse_decode_install_progress_dto(
     SseDeserializer deserializer,
   );
@@ -1369,6 +1411,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   KeyboardImportResultDto sse_decode_keyboard_import_result_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  KeyboardProblemDto sse_decode_keyboard_problem_dto(
     SseDeserializer deserializer,
   );
 
@@ -1805,6 +1852,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  KeyboardProblemDto? sse_decode_opt_box_autoadd_keyboard_problem_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   KeyboardSummaryDto? sse_decode_opt_box_autoadd_keyboard_summary_dto(
     SseDeserializer deserializer,
   );
@@ -2223,6 +2275,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_active_keyboard_status_dto(
+    ActiveKeyboardStatusDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_addon_status_dto(
     AddonStatusDto self,
     SseSerializer serializer,
@@ -2326,6 +2384,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_input_habits_settings_dto(
+    InputHabitsSettingsDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_install_progress_dto(
     InstallProgressDto self,
     SseSerializer serializer,
@@ -2334,6 +2398,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_keyboard_import_preview_dto(
     KeyboardImportPreviewDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_keyboard_problem_dto(
+    KeyboardProblemDto self,
     SseSerializer serializer,
   );
 
@@ -2581,6 +2651,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_input_habits_settings_dto(
+    InputHabitsSettingsDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_install_progress_dto(
     InstallProgressDto self,
     SseSerializer serializer,
@@ -2640,6 +2716,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_keyboard_import_result_dto(
     KeyboardImportResultDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_keyboard_problem_dto(
+    KeyboardProblemDto self,
     SseSerializer serializer,
   );
 
@@ -3165,6 +3247,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_keyboard_import_preview_dto(
     KeyboardImportPreviewDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_keyboard_problem_dto(
+    KeyboardProblemDto? self,
     SseSerializer serializer,
   );
 

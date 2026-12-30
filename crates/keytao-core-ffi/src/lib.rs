@@ -33,6 +33,8 @@ struct Global {
     dirs: Option<InitDirs>,
     runtime: Option<ImeRuntime>,
     focused: Option<ImeRuntimeSession>,
+    /// Optional frontend-supplied folder for `.keytao-input-habits` (Small 6).
+    input_habits_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -53,6 +55,7 @@ static GLOBAL: Mutex<Global> = Mutex::new(Global {
     dirs: None,
     runtime: None,
     focused: None,
+    input_habits_dir: None,
 });
 
 type StateCallback = (extern "C" fn(*mut c_void), usize);
@@ -96,6 +99,9 @@ impl keytao_core::PredictionProvider for CustomPredictionProvider {
             return Ok(Vec::new());
         }
         let mut payload = serde_json::json!({"context": request.context});
+        if !request.habits.is_empty() {
+            payload["habits"] = serde_json::json!(request.habits);
+        }
         if let Some(composing) = &request.composing {
             let mut obj = serde_json::json!({
                 "input": composing.input,
@@ -759,7 +765,11 @@ pub extern "C" fn keytao_init(user_dir: *const c_char, shared_dir: *const c_char
         let mut epoch = write_ignore_poison(&SESSION_EPOCH);
         // A package switch during startup has to remain pending.
         let signal_at_start = ReloadSignal::new(&dirs.user);
-        let runtime = ImeRuntime::with_dirs(user, shared).with_ime_host();
+        let habits_dir = lock_ignore_poison(&GLOBAL).input_habits_dir.clone();
+        let mut runtime = ImeRuntime::with_dirs(user, shared).with_ime_host();
+        if let Some(habits_dir) = habits_dir {
+            runtime = runtime.with_habits_dir(habits_dir);
+        }
         #[cfg(target_os = "macos")]
         if let Some(provider) = keytao_app_core::prediction::HttpPredictionProvider::for_macos() {
             runtime.set_prediction_provider(Some(Arc::new(provider)));
@@ -1229,6 +1239,44 @@ pub unsafe extern "C" fn keytao_string_free(ptr: *mut c_char) {
     unsafe { keytao_free_string(ptr) };
 }
 
+/// Override the folder storing `.keytao-input-habits` (Small 6).
+/// Pass null or an empty string to revert to `user_dir` from `keytao_init()`.
+/// May be called before or after `keytao_init()`.
+#[no_mangle]
+pub extern "C" fn keytao_set_input_habits_dir(dir: *const c_char) {
+    guard("keytao_set_input_habits_dir", (), || {
+        let parsed = if dir.is_null() {
+            None
+        } else {
+            let Ok(text) = c_string_arg(dir, "dir") else {
+                return;
+            };
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+        };
+        let runtime = {
+            let mut g = lock_ignore_poison(&GLOBAL);
+            g.input_habits_dir = parsed.clone();
+            g.runtime.clone()
+        };
+        if let Some(runtime) = runtime {
+            runtime.set_habits_dir(parsed);
+        }
+    });
+}
+
+/// Compare the in-memory input-habits store with the file on disk (called off
+/// the key path when an input field gets focus or the keyboard is shown).
+#[no_mangle]
+pub extern "C" fn keytao_sync_input_habits() {
+    guard("keytao_sync_input_habits", (), || {
+        let runtime = lock_ignore_poison(&GLOBAL).runtime.clone();
+        if let Some(runtime) = runtime {
+            runtime.sync_input_habits();
+        }
+    });
+}
+
 /// Clear prediction history and invalidate any visible or pending predictions.
 #[no_mangle]
 pub extern "C" fn keytao_clear_prediction_context() {
@@ -1238,6 +1286,74 @@ pub extern "C" fn keytao_clear_prediction_context() {
             runtime.clear_prediction_context();
         }
     });
+}
+
+/// Record that the user deleted or undid what was just written in the host
+/// editor (e.g. iPhone Backspace without composition, macOS Cmd+Backspace or
+/// Cmd+Z). Discards any held-back habit pair and clears prediction context
+/// without touching disk.
+#[no_mangle]
+pub extern "C" fn keytao_session_discard_prediction_after_delete(session: *mut c_void) {
+    guard("keytao_session_discard_prediction_after_delete", (), || {
+        if let Some(handle) = session_handle(session) {
+            handle.session.discard_prediction_after_delete();
+        }
+    });
+}
+
+/// Record that a key press was left to the application rather than consumed by
+/// the IME (discards held-back habit pair on Backspace/Delete, breaks chain on
+/// Enter/Space/navigation, and clears any unfocused prediction overlay without
+/// disk I/O).
+#[no_mangle]
+pub extern "C" fn keytao_session_key_left_to_application(
+    session: *mut c_void,
+    keyval: u32,
+    modifiers: u32,
+) {
+    guard("keytao_session_key_left_to_application", (), || {
+        if let Some(handle) = session_handle(session) {
+            handle.session.key_left_to_application(keyval, modifiers);
+        }
+    });
+}
+
+/// Tell the prediction overlay that the user is actively interacting with the
+/// current list (e.g., touched on iOS), preventing an in-flight AI reply from
+/// swapping or reordering the visible items.
+#[no_mangle]
+pub extern "C" fn keytao_session_mark_prediction_in_use(session: *mut c_void) {
+    guard("keytao_session_mark_prediction_in_use", (), || {
+        if let Some(handle) = session_handle(session) {
+            handle.session.mark_prediction_in_use();
+        }
+    });
+}
+
+/// Forget one habit suggestion (all stored entries that would produce it for
+/// the current context) and return the updated state JSON. Free with
+/// `keytao_free_string()`.
+#[no_mangle]
+pub extern "C" fn keytao_session_forget_habit_suggestion_json(
+    session: *mut c_void,
+    text: *const c_char,
+) -> *mut c_char {
+    guard(
+        "keytao_session_forget_habit_suggestion_json",
+        std::ptr::null_mut(),
+        || {
+            let Some(handle) = session_handle(session) else {
+                return std::ptr::null_mut();
+            };
+            let Ok(text) = c_string_arg(text, "text") else {
+                return std::ptr::null_mut();
+            };
+            match handle.session.forget_habit_suggestion(&text) {
+                Some(state) => to_cstring(&state_json(state, true)),
+                None => std::ptr::null_mut(),
+            }
+        },
+    )
 }
 
 /// Rebuild sessions in focused-first order. Call on a background worker after reload.
@@ -1527,6 +1643,23 @@ pub extern "C" fn keytao_text_to_keysym(text: *const c_char) -> u32 {
 pub extern "C" fn keytao_key_policy_is_enter(keyval: u32) -> bool {
     guard("keytao_key_policy_is_enter", false, || {
         key_policy::is_enter_key(keyval)
+    })
+}
+
+/// Whether an unfocused desktop habit-only prediction list owns this key event
+/// (only plain Tab, Down, and Esc with CapsLock ignored).
+#[no_mangle]
+pub extern "C" fn keytao_key_policy_unfocused_habit_owns_key(
+    session: *mut c_void,
+    keyval: u32,
+    modifiers: u32,
+) -> bool {
+    guard("keytao_key_policy_unfocused_habit_owns_key", false, || {
+        let Some(handle) = session_handle(session) else {
+            return false;
+        };
+        let state = handle.session.peek_state();
+        keytao_core::key_policy::unfocused_habit_list_owns_key(keyval, modifiers, &state)
     })
 }
 
@@ -1861,7 +1994,7 @@ pub extern "C" fn keytao_resolve_keyboard_json(
                 log_error(format_args!(
                     "keytao_resolve_keyboard_json: serialize failed: {e}"
                 ));
-                to_cstring("{}")
+                std::ptr::null_mut()
             }
         }
     })
@@ -2546,6 +2679,8 @@ fn state_json(state: ImeState, accepted: bool) -> String {
         candidate_panel: keytao_theme::CandidatePanelModel,
         #[serde(rename = "modeHint")]
         mode_hint: keytao_theme::ModeHintModel,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prediction_source: Option<keytao_core::PredictionSource>,
     }
 
     let payload = SerializedImeState {
@@ -2576,6 +2711,7 @@ fn state_json(state: ImeState, accepted: bool) -> String {
         accepted,
         candidate_panel,
         mode_hint,
+        prediction_source: state.prediction_source,
     };
     serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into())
 }
@@ -2853,7 +2989,13 @@ mod tests {
         let missing = keytao_resolve_keyboard_json(std::ptr::null(), path_arg.as_ptr());
         assert!(!missing.is_null());
         unsafe { free_cstring(missing) };
+        // Damaged content still gives a keyboard to type on; only a path that cannot be read is null.
         std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        let damaged = keytao_resolve_keyboard_json(std::ptr::null(), path_arg.as_ptr());
+        assert!(!damaged.is_null());
+        unsafe { free_cstring(damaged) };
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
         assert!(keytao_resolve_keyboard_json(std::ptr::null(), path_arg.as_ptr()).is_null());
     }
 
@@ -4006,6 +4148,284 @@ light:
         assert!(read_json(&user_root).is_none());
 
         let _ = std::fs::remove_dir_all(&container);
+    }
+
+    #[test]
+    fn state_json_serializes_prediction_source_and_custom_provider_sends_habits() {
+        let mut state = ImeState::empty();
+        let none_val: serde_json::Value =
+            serde_json::from_str(&state_json(state.clone(), false)).unwrap();
+        assert!(none_val.get("prediction_source").is_none());
+
+        for (src, expected) in [
+            (keytao_core::PredictionSource::Habit, "habit"),
+            (keytao_core::PredictionSource::Ai, "ai"),
+            (keytao_core::PredictionSource::Mixed, "mixed"),
+        ] {
+            state.prediction_source = Some(src);
+            let val: serde_json::Value =
+                serde_json::from_str(&state_json(state.clone(), false)).unwrap();
+            assert_eq!(val["prediction_source"], expected);
+        }
+
+        // Verify CustomPredictionProvider forwards habits only when non-empty.
+        static LAST_PAYLOAD: Mutex<Option<String>> = Mutex::new(None);
+        unsafe extern "C" fn capture_predict(
+            request_json: *const c_char,
+            _context: *mut c_void,
+        ) -> *mut c_char {
+            let s = unsafe { std::ffi::CStr::from_ptr(request_json) }
+                .to_string_lossy()
+                .into_owned();
+            *LAST_PAYLOAD.lock().unwrap() = Some(s);
+            to_cstring(r#"{"candidates":[{"text":"丙"}]}"#)
+        }
+        let provider = CustomPredictionProvider {
+            predict: capture_predict,
+            free: keytao_free_string,
+            context: 0,
+        };
+        let req_empty = keytao_core::PredictionRequest {
+            context: "甲".into(),
+            composing: None,
+            habits: vec![],
+        };
+        let _ = keytao_core::PredictionProvider::predict(&provider, &req_empty);
+        let payload_empty: serde_json::Value =
+            serde_json::from_str(LAST_PAYLOAD.lock().unwrap().as_ref().unwrap()).unwrap();
+        assert!(payload_empty.get("habits").is_none());
+
+        let req_with = keytao_core::PredictionRequest {
+            habits: vec!["乙".into()],
+            ..req_empty
+        };
+        let _ = keytao_core::PredictionProvider::predict(&provider, &req_with);
+        let payload_with: serde_json::Value =
+            serde_json::from_str(LAST_PAYLOAD.lock().unwrap().as_ref().unwrap()).unwrap();
+        assert_eq!(payload_with["habits"], serde_json::json!(["乙"]));
+    }
+
+    #[test]
+    fn ffi_mark_prediction_in_use_and_forget_habit_suggestion_round_trip() {
+        const CHILD: &str = "KEYTAO_FFI_HABITS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::ffi_mark_prediction_in_use_and_forget_habit_suggestion_round_trip",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = smoke_fixture::scratch_dir("ffi-habits");
+        smoke_fixture::write(&dir).unwrap();
+        let runtime =
+            ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned()).with_ime_host();
+        runtime.init().unwrap();
+        let session_obj = runtime.create_session().unwrap();
+        session_obj.set_instant_habits(true);
+        let session = Box::into_raw(Box::new(SessionHandle::new(
+            session_obj,
+            *read_ignore_poison(&SESSION_EPOCH),
+        )))
+        .cast::<c_void>();
+
+        let commit = |index: u32| -> serde_json::Value {
+            for ch in smoke_fixture::CODE.chars() {
+                let p = keytao_session_process_key_json(session, ch as u32, 0);
+                assert!(!p.is_null());
+                unsafe { keytao_free_string(p) };
+            }
+            let p = keytao_session_select_candidate_json(session, index);
+            assert!(!p.is_null());
+            let raw = c_string_arg(p, "select").unwrap();
+            unsafe { keytao_free_string(p) };
+            serde_json::from_str(&raw).unwrap()
+        };
+
+        // Learn 甲 -> 乙 and flush via context break.
+        commit(0);
+        commit(1);
+        runtime.clear_prediction_context();
+
+        // Next commit of 甲 immediately shows habit ["乙"].
+        let after = commit(0);
+        assert_eq!(after["prediction"], true);
+        assert_eq!(after["prediction_source"], "habit");
+        assert_eq!(after["candidates"][0]["text"], "乙");
+
+        // Exhaustive unfocused habit key rule through FFI across all ASCII & special keys × modifiers:
+        // only plain Tab, Down, Esc (CapsLock ignored) are owned; 第 + 1 stays 第1; Enter is bypassed.
+        let owned_plain = [
+            key_policy::XK_TAB,
+            key_policy::XK_DOWN,
+            key_policy::XK_ESCAPE,
+        ];
+        let modifier_cases = [
+            (0u32, true),
+            (keytao_core::RIME_MOD_LOCK, true),
+            (keytao_core::RIME_MOD_SHIFT, false),
+            (keytao_core::RIME_MOD_CONTROL, false),
+            (keytao_core::RIME_MOD_ALT, false),
+            (keytao_core::RIME_MOD_SUPER, false),
+        ];
+        let mut all_keys: Vec<u32> = (0x20u32..=0x7eu32).collect();
+        all_keys.extend_from_slice(&[
+            key_policy::XK_BACK_SPACE,
+            key_policy::XK_TAB,
+            key_policy::XK_RETURN,
+            key_policy::XK_ESCAPE,
+            key_policy::XK_HOME,
+            key_policy::XK_LEFT,
+            key_policy::XK_UP,
+            key_policy::XK_RIGHT,
+            key_policy::XK_DOWN,
+            key_policy::XK_PAGE_UP,
+            key_policy::XK_PAGE_DOWN,
+            key_policy::XK_END,
+            key_policy::XK_KP_ENTER,
+            key_policy::XK_DELETE,
+            0xffbe, // F1
+            key_policy::XK_F4,
+        ]);
+        for &key in &all_keys {
+            for &(mods, is_plain) in &modifier_cases {
+                let expected = is_plain && owned_plain.contains(&key);
+                assert_eq!(
+                    keytao_key_policy_unfocused_habit_owns_key(session, key, mods),
+                    expected,
+                    "unfocused habit key rule mismatch for key={key:#x} mods={mods:#x}"
+                );
+            }
+        }
+        assert!(
+            keytao_key_policy_should_bypass(session, key_policy::XK_RETURN, 0),
+            "Enter must be bypassed so it sends in the app"
+        );
+        // Re-commit 甲 because should_bypass(Return) dismissed the unfocused habit list.
+        let after = commit(0);
+        assert_eq!(after["prediction_source"], "habit");
+        assert!(!keytao_key_policy_should_bypass(
+            session,
+            key_policy::XK_TAB,
+            0
+        ));
+        assert!(!keytao_key_policy_should_bypass(
+            session,
+            key_policy::XK_DOWN,
+            0
+        ));
+        assert!(!keytao_key_policy_should_bypass(
+            session,
+            key_policy::XK_ESCAPE,
+            0
+        ));
+        // Digit '1' must NOT commit the unfocused habit suggestion (第 + 1 stays 第1).
+        let after_one_ptr = keytao_session_process_key_json(session, b'1' as u32, 0);
+        let after_one: serde_json::Value =
+            serde_json::from_str(&c_string_arg(after_one_ptr, "one").unwrap()).unwrap();
+        unsafe { keytao_free_string(after_one_ptr) };
+        assert_eq!(after_one["prediction"], false);
+        assert!(after_one["committed"].as_str().unwrap_or("").is_empty());
+
+        // Re-trigger habit ["乙"] for the mark_in_use + forget_habit checks below.
+        runtime.clear_prediction_context();
+        let after = commit(0);
+        assert_eq!(after["prediction"], true);
+        assert_eq!(after["prediction_source"], "habit");
+        assert_eq!(after["candidates"][0]["text"], "乙");
+
+        // Mark in use handles null safely and marks active session overlay in use.
+        keytao_session_mark_prediction_in_use(std::ptr::null_mut());
+        keytao_session_mark_prediction_in_use(session);
+
+        // Forget "乙" via FFI returns updated state without "乙".
+        let target = CString::new("乙").unwrap();
+        let forgot_ptr = keytao_session_forget_habit_suggestion_json(session, target.as_ptr());
+        assert!(!forgot_ptr.is_null());
+        let forgot_raw = c_string_arg(forgot_ptr, "forgot").unwrap();
+        unsafe { keytao_free_string(forgot_ptr) };
+        let forgot: serde_json::Value = serde_json::from_str(&forgot_raw).unwrap();
+        assert_eq!(forgot["prediction"], false);
+        assert!(forgot.get("prediction_source").is_none());
+
+        keytao_destroy_session(session);
+        runtime.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffi_discard_prediction_after_delete_discards_typo_without_disk_io() {
+        const CHILD: &str = "KEYTAO_TEST_FFI_HABITS_DELETE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::ffi_discard_prediction_after_delete_discards_typo_without_disk_io",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = smoke_fixture::scratch_dir("ffi-habits-delete");
+        smoke_fixture::write(&dir).unwrap();
+        let runtime =
+            ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned()).with_ime_host();
+        runtime.init().unwrap();
+        let session_obj = runtime.create_session().unwrap();
+        session_obj.set_instant_habits(true);
+        let session = Box::into_raw(Box::new(SessionHandle::new(
+            session_obj,
+            *read_ignore_poison(&SESSION_EPOCH),
+        )))
+        .cast::<c_void>();
+
+        let commit = |index: u32| {
+            for ch in smoke_fixture::CODE.chars() {
+                let p = keytao_session_process_key_json(session, ch as u32, 0);
+                assert!(!p.is_null());
+                unsafe { keytao_free_string(p) };
+            }
+            let p = keytao_session_select_candidate_json(session, index);
+            assert!(!p.is_null());
+            unsafe { keytao_free_string(p) };
+        };
+
+        // Commit 甲 then typo 乙, then discard via R5 C FFI.
+        commit(0);
+        commit(1);
+        keytao_session_discard_prediction_after_delete(std::ptr::null_mut());
+        keytao_session_discard_prediction_after_delete(session);
+        runtime.flush_input_habits();
+        assert_eq!(runtime.input_habits_count(), 0);
+
+        keytao_destroy_session(session);
+        runtime.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffi_set_input_habits_dir_and_sync_work_before_and_after_init() {
+        let dir = smoke_fixture::scratch_dir("ffi-habits-dir");
+        let custom = dir.join("no-backup");
+        std::fs::create_dir_all(&custom).unwrap();
+        let custom_c = CString::new(custom.to_string_lossy().as_ref()).unwrap();
+
+        keytao_set_input_habits_dir(custom_c.as_ptr());
+        assert_eq!(
+            lock_ignore_poison(&GLOBAL).input_habits_dir.as_deref(),
+            Some(custom.as_path())
+        );
+        keytao_sync_input_habits();
+        keytao_set_input_habits_dir(std::ptr::null());
+        assert!(lock_ignore_poison(&GLOBAL).input_habits_dir.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

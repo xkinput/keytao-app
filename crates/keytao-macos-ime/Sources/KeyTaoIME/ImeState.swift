@@ -26,9 +26,14 @@ struct KeyTaoPanelModel: Decodable {
     var preeditCaretRange: NSRange? = nil
     var isPackageSwitcher: Bool = false
     var isPrediction: Bool = false
+    var predictionSource: String? = nil
     var isPredictionLoading: Bool = false
     var cloudStart: Int? = nil
     var cloudFocused: Bool = false
+
+    var isUnfocusedHabitPrediction: Bool {
+        isPrediction && predictionSource == "habit" && !cloudFocused
+    }
     var schemaID: String = ""
     var orientation: CandidatePanelOrientation
     var candidates: [KeyTaoPanelCandidate]
@@ -79,6 +84,7 @@ struct KeyTaoImeState: Decodable {
     var modeHint: KeyTaoModeHintModel
     var switchHint: String? = nil
     var prediction = false
+    var predictionSource: String? = nil
     var predictionLoading = false
     var cloudStart: Int? = nil
     var cloudFocused: Bool = false
@@ -89,6 +95,10 @@ struct KeyTaoImeState: Decodable {
 
     var hasPredictionCandidates: Bool {
         prediction && !candidatePanel.candidates.isEmpty
+    }
+
+    var isUnfocusedHabitPrediction: Bool {
+        prediction && predictionSource == "habit" && !cloudFocused
     }
 
     var isPackageSwitcher: Bool {
@@ -129,6 +139,7 @@ struct KeyTaoImeState: Decodable {
         case modeHint
         case switchHint
         case prediction
+        case predictionSource = "prediction_source"
         case predictionLoading = "prediction_loading"
         case cloudStart = "cloud_start"
         case cloudFocused = "cloud_focused"
@@ -158,6 +169,7 @@ struct KeyTaoImeState: Decodable {
         modeHint = Self.decode(container, .modeHint, empty.modeHint)
         switchHint = Self.decode(container, .switchHint, empty.switchHint)
         prediction = Self.decode(container, .prediction, empty.prediction)
+        predictionSource = Self.decode(container, .predictionSource, empty.predictionSource)
         predictionLoading = Self.decode(container, .predictionLoading, empty.predictionLoading)
         cloudStart = Self.decode(container, .cloudStart, empty.cloudStart)
         cloudFocused = Self.decode(container, .cloudFocused, empty.cloudFocused)

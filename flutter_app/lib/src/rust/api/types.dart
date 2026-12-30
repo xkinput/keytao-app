@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`
 
 class AccountBadgeDto {
   final String key;
@@ -119,6 +119,34 @@ class AccountUserDto {
           email == other.email &&
           level == other.level &&
           badges == other.badges;
+}
+
+class ActiveKeyboardStatusDto {
+  final String id;
+  final String? variant;
+  final String name;
+  final KeyboardProblemDto? problem;
+
+  const ActiveKeyboardStatusDto({
+    required this.id,
+    this.variant,
+    required this.name,
+    this.problem,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^ variant.hashCode ^ name.hashCode ^ problem.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ActiveKeyboardStatusDto &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          variant == other.variant &&
+          name == other.name &&
+          problem == other.problem;
 }
 
 class AndroidImeInputSettingsDto {
@@ -350,6 +378,10 @@ class BridgeConfig {
   /// An absolute path. When set, all bridge hosts use this root exclusively.
   final String? userRootOverride;
 
+  /// Optional absolute folder for `.keytao-input-habits` (Small 6, e.g.
+  /// Android `noBackupFilesDir`). Defaults to the user root when omitted.
+  final String? inputHabitsDirOverride;
+
   const BridgeConfig({
     required this.dataDir,
     required this.cacheDir,
@@ -357,6 +389,7 @@ class BridgeConfig {
     required this.appVersion,
     required this.platform,
     this.userRootOverride,
+    this.inputHabitsDirOverride,
   });
 
   @override
@@ -366,7 +399,8 @@ class BridgeConfig {
       resourceDir.hashCode ^
       appVersion.hashCode ^
       platform.hashCode ^
-      userRootOverride.hashCode;
+      userRootOverride.hashCode ^
+      inputHabitsDirOverride.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -378,7 +412,8 @@ class BridgeConfig {
           resourceDir == other.resourceDir &&
           appVersion == other.appVersion &&
           platform == other.platform &&
-          userRootOverride == other.userRootOverride;
+          userRootOverride == other.userRootOverride &&
+          inputHabitsDirOverride == other.inputHabitsDirOverride;
 }
 
 /// Exactly one payload is present for progress/status events; action/ready have none.
@@ -858,6 +893,22 @@ class ImeUiSettingsDto {
           message == other.message;
 }
 
+class InputHabitsSettingsDto {
+  final bool enabled;
+
+  const InputHabitsSettingsDto({required this.enabled});
+
+  @override
+  int get hashCode => enabled.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is InputHabitsSettingsDto &&
+          runtimeType == other.runtimeType &&
+          enabled == other.enabled;
+}
+
 class InstallProgressDto {
   final String stage;
   final int percent;
@@ -1195,6 +1246,45 @@ class KeyboardImportResultDto {
           name == other.name &&
           disposition == other.disposition &&
           warnings == other.warnings;
+}
+
+class KeyboardProblemDto {
+  final String code;
+  final String message;
+  final String? requestedId;
+  final String? requestedVariant;
+  final bool canReapply;
+  final bool fellBackToDefault;
+
+  const KeyboardProblemDto({
+    required this.code,
+    required this.message,
+    this.requestedId,
+    this.requestedVariant,
+    required this.canReapply,
+    required this.fellBackToDefault,
+  });
+
+  @override
+  int get hashCode =>
+      code.hashCode ^
+      message.hashCode ^
+      requestedId.hashCode ^
+      requestedVariant.hashCode ^
+      canReapply.hashCode ^
+      fellBackToDefault.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is KeyboardProblemDto &&
+          runtimeType == other.runtimeType &&
+          code == other.code &&
+          message == other.message &&
+          requestedId == other.requestedId &&
+          requestedVariant == other.requestedVariant &&
+          canReapply == other.canReapply &&
+          fellBackToDefault == other.fellBackToDefault;
 }
 
 class KeyboardSummaryDto {

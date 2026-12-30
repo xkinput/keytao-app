@@ -903,6 +903,9 @@ Future<ThemeImportResultDto> importTheme({
 Future<List<KeyboardSummaryDto>> getKeyboardLibrary() =>
     RustLib.instance.api.crateApiCoreGetKeyboardLibrary();
 
+Future<ActiveKeyboardStatusDto> getActiveKeyboardStatus() =>
+    RustLib.instance.api.crateApiCoreGetActiveKeyboardStatus();
+
 Future<KeyboardSummaryDto> applyKeyboard({required String id}) =>
     RustLib.instance.api.crateApiCoreApplyKeyboard(id: id);
 
@@ -1089,6 +1092,20 @@ Future<CloudPredictionSettingsDto> setCloudPredictionSettings({
 }) => RustLib.instance.api.crateApiCoreSetCloudPredictionSettings(
   settings: settings,
 );
+
+Future<InputHabitsSettingsDto> getInputHabitsSettings() =>
+    RustLib.instance.api.crateApiCoreGetInputHabitsSettings();
+
+Future<InputHabitsSettingsDto> setInputHabitsSettings({
+  required InputHabitsSettingsDto settings,
+}) =>
+    RustLib.instance.api.crateApiCoreSetInputHabitsSettings(settings: settings);
+
+Future<BigInt> getInputHabitsCount() =>
+    RustLib.instance.api.crateApiCoreGetInputHabitsCount();
+
+Future<void> clearInputHabits() =>
+    RustLib.instance.api.crateApiCoreClearInputHabits();
 
 Future<String> previewCandidates({int? size}) =>
     RustLib.instance.api.crateApiCorePreviewCandidates(size: size);

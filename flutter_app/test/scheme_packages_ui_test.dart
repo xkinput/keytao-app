@@ -163,7 +163,11 @@ class _PackageController extends ViewController {
   }
 
   @override
-  Future<bool> switchPackage(String key, {String? schemaId}) =>
+  Future<bool> switchPackage(
+    String key, {
+    String? schemaId,
+    bool userChoseScheme = false,
+  }) =>
       activateSchemePackage(schemaId == null ? key : '$key:$schemaId');
 
   @override
@@ -173,7 +177,10 @@ class _PackageController extends ViewController {
   }
 
   @override
-  Future<bool> downloadSchemePackage(String key) async {
+  Future<bool> downloadSchemePackage(
+    String key, {
+    bool userChoseScheme = false,
+  }) async {
     actions.add('download:$key');
     return true;
   }

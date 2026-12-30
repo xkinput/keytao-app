@@ -2339,7 +2339,16 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                             {
                                 active.choose(index);
                             }
-                            panel.show(state, *anchor);
+                            let latest = session.peek_state();
+                            if latest.preedit.is_empty()
+                                && latest.candidates.is_empty()
+                                && !latest.prediction_loading
+                            {
+                                panel.hide();
+                                composition = None;
+                            } else {
+                                panel.show(&latest, *anchor);
+                            }
                         } else if let (3, Some(crate::panel_hit::PanelClick::Candidate(index))) =
                             (button, hit)
                         {
@@ -3146,9 +3155,14 @@ impl PanelRenderer {
                     card_label_size,
                     card_theme.font.weight,
                 );
-                // Keep `card_inline_gap` even when an item has no number (e.g.
-                // 10th AI suggestion), matching macOS and Windows.
-                let label_slot = label_width + card_inline_gap;
+                // Keep `card_inline_gap` for labeled AI/mixed lists (e.g. 10th item),
+                // matching macOS and Windows; omit it for unlabeled unfocused habit chips
+                // so horizontal padding stays symmetric around the text.
+                let label_slot = if parts.compact_unlabeled_card && candidate.label.is_empty() {
+                    0.0
+                } else {
+                    label_width + card_inline_gap
+                };
                 if let Some(wrong) = candidate.replace.as_deref().filter(|s| !s.is_empty()) {
                     let runs = self.build_correction_runs(
                         wrong,
@@ -3230,14 +3244,23 @@ impl PanelRenderer {
             Finish::panel(theme, self.s(1.0)),
         );
 
-        ai_sparkle::draw_ai_sparkle(
-            &mut pm,
-            card_layout.icon.x + card_layout.icon.width * 0.5,
-            card_layout.icon.y + card_layout.icon.height * 0.5,
-            card_layout.icon.width,
-            ai_color,
-            None,
-        );
+        match parts.card_icon {
+            ai_card::CardIcon::Sparkle => ai_sparkle::draw_ai_sparkle(
+                &mut pm,
+                card_layout.icon.x + card_layout.icon.width * 0.5,
+                card_layout.icon.y + card_layout.icon.height * 0.5,
+                card_layout.icon.width,
+                ai_color,
+                None,
+            ),
+            ai_card::CardIcon::History => ai_sparkle::draw_habit_history(
+                &mut pm,
+                card_layout.icon.x + card_layout.icon.width * 0.5,
+                card_layout.icon.y + card_layout.icon.height * 0.5,
+                card_layout.icon.width,
+                ai_color,
+            ),
+        }
 
         let fg = theme.candidate.foreground;
         if let Some(tab_rect) = card_layout.tab {
@@ -3282,12 +3305,16 @@ impl PanelRenderer {
 
         let mut option_hits = Vec::with_capacity(parts.card.len());
         let strike_color = ai_card::CORRECTION_STRIKE_COLOR;
+        let soft_first_colors = parts
+            .soft_first_option
+            .then(|| ai_card::habit_first_option_colors(theme));
 
-        for ((candidate, measure), rect) in parts
+        for (opt_idx, ((candidate, measure), rect)) in parts
             .card
             .iter()
             .zip(&measures)
             .zip(&card_layout.options)
+            .enumerate()
         {
             let opt_rect = PanelRect {
                 x: rect.x,
@@ -3298,6 +3325,7 @@ impl PanelRenderer {
             option_hits.push((candidate.index, opt_rect));
             let is_hovered = hovered == Some(PanelClick::Candidate(candidate.index));
             let is_pressed = pressed == Some(PanelClick::Candidate(candidate.index));
+            let is_soft_first = opt_idx == 0 && soft_first_colors.is_some();
             let candidate_theme = &theme.candidate;
             let background = if is_pressed {
                 candidate_theme.pressed_background
@@ -3305,6 +3333,8 @@ impl PanelRenderer {
                 candidate_theme.selected_background
             } else if is_hovered {
                 candidate_theme.hover_background
+            } else if let Some((soft_bg, _)) = soft_first_colors.filter(|_| is_soft_first) {
+                soft_bg
             } else {
                 candidate_theme.background
             };
@@ -3359,11 +3389,17 @@ impl PanelRenderer {
                 candidate_theme.pressed_foreground
             } else if candidate.selected {
                 candidate_theme.selected_foreground
+            } else if let Some((_, soft_fg)) = soft_first_colors.filter(|_| is_soft_first) {
+                soft_fg
             } else {
                 candidate_theme.foreground
             };
             let label_x = opt_rect.x + card_pad_x;
-            let text_x = label_x + measure.label_width + card_inline_gap;
+            let text_x = if parts.compact_unlabeled_card && candidate.label.is_empty() {
+                label_x
+            } else {
+                label_x + measure.label_width + card_inline_gap
+            };
             let right = opt_rect.x + opt_rect.width - card_pad_x;
 
             if let Some(lines) = measure.correction_lines.as_ref() {
@@ -3543,6 +3579,7 @@ impl PanelRenderer {
                 cloud_start: state.cloud_start,
                 cloud_focused: state.cloud_focused,
                 loading: state.prediction_loading,
+                habit_only: state.prediction_source == Some(keytao_core::PredictionSource::Habit),
             },
         );
         if !parts.shows_native && !parts.shows_card {
@@ -8953,6 +8990,99 @@ mod tests {
             std::env::set_var("KEYTAO_IME_THEME_PATH", value);
         } else {
             std::env::remove_var("KEYTAO_IME_THEME_PATH");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn habit_panel_pictures() {
+        let Some(source) = load_font() else {
+            eprintln!("skipping habit_panel_pictures: no CJK font found");
+            return;
+        };
+        let out_dir = std::env::var_os("KEYTAO_HABIT_PANEL_SHOTS")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from);
+        if let Some(dir) = &out_dir {
+            std::fs::create_dir_all(dir).expect("create KEYTAO_HABIT_PANEL_SHOTS directory");
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-linux-habit-pictures-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let theme_file = dir.join("theme.yaml");
+        keytao_theme::theme_store::apply_theme(
+            &theme_file,
+            keytao_theme::theme_store::GNOME_THEME_ID,
+        )
+        .expect("apply keytao.gnome theme");
+
+        let mut unfocused_state = ImeState::empty();
+        unfocused_state.prediction = true;
+        unfocused_state.prediction_source = Some(keytao_core::PredictionSource::Habit);
+        unfocused_state.cloud_focused = false;
+        unfocused_state.candidates = ["下午", "开会", "见"]
+            .into_iter()
+            .map(|text| Candidate {
+                text: text.into(),
+                ..Candidate::default()
+            })
+            .collect();
+        unfocused_state.page_size = unfocused_state.candidates.len();
+
+        let mut focused_state = unfocused_state.clone();
+        focused_state.cloud_focused = true;
+        focused_state.select_keys = Some("123".into());
+
+        let scale = 2.0_f32;
+        let mut renderer = PanelRenderer::with_scale(source, scale).expect("build PanelRenderer");
+
+        for (scheme, scheme_name) in [
+            (keytao_theme::EffectiveColorScheme::Light, "light"),
+            (keytao_theme::EffectiveColorScheme::Dark, "dark"),
+        ] {
+            let base_theme = keytao_theme::resolve_theme_from_paths_with_system_scheme(
+                None,
+                Some(&theme_file),
+                scheme,
+            );
+            for (orientation, orient_name) in [
+                (PanelOrientation::Horizontal, "horizontal"),
+                (PanelOrientation::Vertical, "vertical"),
+            ] {
+                let mut theme = base_theme.clone();
+                theme.panel.orientation = orientation;
+                let (u_pixels, uw, uh, _) =
+                    renderer.render_themed(&unfocused_state, 1920.0 * scale, &theme, true);
+                let (f_pixels, fw, fh, _) =
+                    renderer.render_themed(&focused_state, 1920.0 * scale, &theme, true);
+                assert!(uw > 0 && uh > 0 && !u_pixels.is_empty());
+                assert!(fw > 0 && fh > 0 && !f_pixels.is_empty());
+                assert_ne!(
+                    u_pixels, f_pixels,
+                    "unfocused and focused habit panel must differ ({orient_name}-{scheme_name})"
+                );
+                if let Some(out) = &out_dir {
+                    for (tag, mut pixels, w, h) in
+                        [("unfocused", u_pixels, uw, uh), ("focused", f_pixels, fw, fh)]
+                    {
+                        for px in pixels.chunks_exact_mut(4) {
+                            px.swap(0, 2);
+                        }
+                        let pixmap = Pixmap::from_vec(
+                            pixels,
+                            IntSize::from_wh(w, h).expect("valid pixmap size"),
+                        )
+                        .expect("wrap rendered buffer");
+                        let path = out.join(format!(
+                            "linux-habit-{tag}-{orient_name}-{scheme_name}.png"
+                        ));
+                        pixmap.save_png(&path).expect("save Linux habit PNG");
+                    }
+                }
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

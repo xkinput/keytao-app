@@ -6,7 +6,7 @@ use crate::{
     CoreError, ime_host::ImeHost, ime_paths::*,
     scheme_files::write_file_atomic,
 };
-use keytao_core::{PredictionSettings, english_mode::SETTINGS_FILE};
+use keytao_core::{InputHabitsSettings, PredictionSettings, english_mode::SETTINGS_FILE};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::path::PathBuf;
@@ -82,6 +82,43 @@ pub fn set_cloud_prediction_settings(
     update_ime_settings(&root, CLOUD_PREDICTION_SETTING, Some(value))?;
     host.write_reload_stamp(&root)?;
     Ok(settings)
+}
+
+pub fn get_input_habits_settings(host: impl ImeHost) -> Result<InputHabitsSettings, String> {
+    Ok(InputHabitsSettings::read(&host.user_root()?))
+}
+
+pub fn set_input_habits_settings(
+    host: impl ImeHost,
+    settings: InputHabitsSettings,
+) -> Result<InputHabitsSettings, String> {
+    let root = host.user_root()?;
+    let _ = crate::packages::safe_path(&root, SETTINGS_FILE)?;
+    let updated = InputHabitsSettings::write_enabled(&root, settings.enabled)?;
+    #[cfg(target_os = "windows")]
+    host.publish_english_settings(
+        keytao_core::english_mode::read_english_mode(&root)
+            == keytao_core::english_mode::EnglishMode::Schema,
+    )?;
+    host.write_reload_stamp(&root)?;
+    Ok(updated)
+}
+
+pub fn get_input_habits_count(host: impl ImeHost) -> Result<u64, String> {
+    let habits_dir = host.input_habits_dir()?;
+    Ok(keytao_core::input_habits::HabitStore::count_on_disk(
+        &habits_dir,
+        keytao_core::input_habits::unix_now_secs(),
+    ) as u64)
+}
+
+pub fn clear_input_habits(host: impl ImeHost) -> Result<(), String> {
+    let root = host.user_root()?;
+    let habits_dir = host.input_habits_dir()?;
+    keytao_core::input_habits::HabitStore::clear_on_disk(&habits_dir)?;
+    keytao_core::notify_input_habits_cleared(&habits_dir);
+    host.write_reload_stamp(&root)?;
+    Ok(())
 }
 
 #[derive(Serialize, Clone)]
@@ -841,7 +878,7 @@ fn save_mobile_ime_input_settings_file(
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("创建移动端输入法配置目录失败: {e}"))?;
     }
-    let mut config = read_json_object(path);
+    let mut config = read_json_object_for_write(path)?;
     let mut haptics = config
         .get("haptics")
         .and_then(|value| value.as_object())
@@ -1896,6 +1933,28 @@ fn read_json_object(path: &Path) -> serde_json::Map<String, serde_json::Value> {
         .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default()
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn read_json_object_for_write(
+    path: &Path,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(serde_json::Map::new());
+        }
+        Err(err) => return Err(format!("读取移动端输入法配置失败 {}: {err}", path.display())),
+    };
+    if content.trim().is_empty() {
+        return Ok(serde_json::Map::new());
+    }
+    let value: serde_json::Value = serde_json::from_str(&content)
+        .map_err(|err| format!("解析移动端输入法配置失败 {}: {err}", path.display()))?;
+    value
+        .as_object()
+        .cloned()
+        .ok_or_else(|| format!("移动端输入法配置根节点必须是对象: {}", path.display()))
 }
 
 fn normalize_key_sound_profile(raw: Option<&str>) -> String {
@@ -3049,7 +3108,7 @@ mod tests {
             ime_ui_settings_from_paths(path, None, String::new()).unwrap();
             assert_eq!(images.is_dir(), bundled, "{name}");
             assert_eq!(
-                images.join(format!("{id}.png")).is_file(),
+                images.join(format!("{id}.jpg")).is_file(),
                 bundled,
                 "{name}"
             );
@@ -4762,6 +4821,314 @@ mod tests {
             )
             .await
             .is_err()
+        );
+    }
+
+    #[test]
+    fn input_habits_settings_count_clear_and_unknown_keys() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Clone)]
+        struct Host {
+            root: PathBuf,
+            stamps: Arc<AtomicUsize>,
+        }
+        impl ImeHost for Host {
+            fn user_root(&self) -> Result<PathBuf, String> {
+                Ok(self.root.clone())
+            }
+            fn write_reload_stamp(&self, _: &Path) -> Result<Option<PathBuf>, String> {
+                self.stamps.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            }
+            #[cfg(target_os = "windows")]
+            fn publish_english_settings(&self, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+            #[cfg(target_os = "windows")]
+            fn publish_schema_switches(&self) -> Result<(), String> {
+                Ok(())
+            }
+            #[cfg(target_os = "android")]
+            fn deploy_ime_data(&self) -> Result<serde_json::Value, String> {
+                unreachable!()
+            }
+            #[cfg(target_os = "linux")]
+            fn managed_helper(&self) -> &crate::ime_status::linux::ManagedImeHelper {
+                unreachable!()
+            }
+            #[cfg(target_os = "linux")]
+            fn suspend_for_deploy(&self, _: String, _: String) -> keytao_core::ImeRuntime {
+                unreachable!()
+            }
+            #[cfg(target_os = "linux")]
+            fn resume_after_deploy(&self) -> Result<(), String> {
+                unreachable!()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = Host {
+            root: dir.path().to_path_buf(),
+            stamps: Arc::new(AtomicUsize::new(0)),
+        };
+
+        // Defaults to enabled = true and count = 0.
+        assert!(get_input_habits_settings(host.clone()).unwrap().enabled);
+        assert_eq!(get_input_habits_count(host.clone()).unwrap(), 0);
+
+        // Preserve unrelated top-level keys and unknown future keys inside inputHabits.
+        std::fs::write(
+            dir.path().join(SETTINGS_FILE),
+            br#"{"cloudPrediction":{"enabled":true},"inputHabits":{"enabled":true,"futureKey":7}}"#,
+        )
+        .unwrap();
+        let saved = set_input_habits_settings(host.clone(), InputHabitsSettings { enabled: false })
+            .unwrap();
+        assert!(!saved.enabled);
+        assert!(!get_input_habits_settings(host.clone()).unwrap().enabled);
+        assert_eq!(host.stamps.load(Ordering::SeqCst), 1);
+
+        let raw: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join(SETTINGS_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(raw["cloudPrediction"]["enabled"], true);
+        assert_eq!(raw["inputHabits"]["enabled"], false);
+        assert_eq!(raw["inputHabits"]["futureKey"], 7);
+
+        // Seed habits on disk, verify count, then clear.
+        let now = keytao_core::input_habits::unix_now_secs();
+        let mut store = keytao_core::input_habits::HabitStore::new();
+        store.learn_pair(None, "明天", "下午", now);
+        store.learn_pair(Some("明天"), "下午", "开会", now);
+        store.flush_to_disk(dir.path(), now);
+        assert_eq!(get_input_habits_count(host.clone()).unwrap(), 3);
+
+        clear_input_habits(host.clone()).unwrap();
+        assert_eq!(get_input_habits_count(host.clone()).unwrap(), 0);
+        assert_eq!(host.stamps.load(Ordering::SeqCst), 2);
+
+        // Small 6: Custom `input_habits_dir` overrides storage folder independently of `user_root`.
+        #[derive(Clone)]
+        struct SeparateHabitsHost {
+            root: PathBuf,
+            habits_dir: PathBuf,
+        }
+        impl ImeHost for SeparateHabitsHost {
+            fn user_root(&self) -> Result<PathBuf, String> {
+                Ok(self.root.clone())
+            }
+            fn input_habits_dir(&self) -> Result<PathBuf, String> {
+                Ok(self.habits_dir.clone())
+            }
+            fn write_reload_stamp(&self, _: &Path) -> Result<Option<PathBuf>, String> {
+                Ok(None)
+            }
+            #[cfg(target_os = "windows")]
+            fn publish_english_settings(&self, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+            #[cfg(target_os = "windows")]
+            fn publish_schema_switches(&self) -> Result<(), String> {
+                Ok(())
+            }
+            #[cfg(target_os = "android")]
+            fn deploy_ime_data(&self) -> Result<serde_json::Value, String> {
+                unreachable!()
+            }
+            #[cfg(target_os = "linux")]
+            fn managed_helper(&self) -> &crate::ime_status::linux::ManagedImeHelper {
+                unreachable!()
+            }
+            #[cfg(target_os = "linux")]
+            fn suspend_for_deploy(&self, _: String, _: String) -> keytao_core::ImeRuntime {
+                unreachable!()
+            }
+            #[cfg(target_os = "linux")]
+            fn resume_after_deploy(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let custom_dir = dir.path().join("no-backup-dir");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let separate = SeparateHabitsHost {
+            root: dir.path().to_path_buf(),
+            habits_dir: custom_dir.clone(),
+        };
+        let mut custom_store = keytao_core::input_habits::HabitStore::new();
+        custom_store.learn_pair(None, "自定义", "目录", now);
+        custom_store.flush_to_disk(&custom_dir, now);
+        assert_eq!(get_input_habits_count(separate.clone()).unwrap(), 1);
+        assert_eq!(get_input_habits_count(host.clone()).unwrap(), 0);
+        clear_input_habits(separate.clone()).unwrap();
+        assert_eq!(get_input_habits_count(separate).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn input_habits_file_excluded_from_upload_export_sync_orphans_and_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("user");
+        let data_dir = dir.path().join("app-data");
+        let cache_dir = dir.path().join("app-cache");
+        let resource_dir = dir.path().join("resources");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&resource_dir).unwrap();
+
+        let now = keytao_core::input_habits::unix_now_secs();
+        let mut store = keytao_core::input_habits::HabitStore::new();
+        store.learn_pair(None, "机密词甲", "机密词乙", now);
+        store.flush_to_disk(&root, now);
+        assert!(root.join(keytao_core::input_habits::HABITS_FILE).is_file());
+
+        // 1. upload_bundle / market share / package activation refuse habits & lock files.
+        assert!(crate::package_activation::refused_user_data(
+            keytao_core::input_habits::HABITS_FILE
+        ));
+        assert!(crate::package_activation::refused_user_data(
+            keytao_core::input_habits::HABITS_LOCK_FILE
+        ));
+        assert!(crate::package_activation::user_file(
+            keytao_core::input_habits::HABITS_FILE
+        ));
+
+        // Build a minimal valid Rime schema in `root` and run upload_bundle::build.
+        std::fs::write(
+            root.join("demo.schema.yaml"),
+            "schema:\n  schema_id: demo\n  name: Demo\nengine:\n  translators:\n    - table_translator\ntranslator:\n  dictionary: demo\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("demo.dict.yaml"),
+            "---\nname: demo\nversion: '1'\n...\n甲\taa\n",
+        )
+        .unwrap();
+        let bundle = crate::upload_bundle::build(&root, None, &["demo".into()]).unwrap();
+        assert!(
+            !bundle.files.iter().any(|name| name.contains("input-habits")),
+            "upload_bundle must never include habits file: {:?}",
+            bundle.files
+        );
+
+        // 2. Scheme export ZIP never includes habits file.
+        struct NoopSink;
+        impl crate::EventSink for NoopSink {
+            fn emit(&self, _: crate::CoreEvent) {}
+        }
+        let core = crate::Core::new(
+            crate::AppEnv {
+                data_dir: data_dir.clone(),
+                cache_dir: cache_dir.clone(),
+                resource_dir: resource_dir.clone(),
+                app_version: "4.0.0-test".into(),
+                platform: crate::Platform::MacOs,
+            },
+            std::sync::Arc::new(NoopSink),
+        )
+        .unwrap();
+        let import_zip = dir.path().join("import-src.zip");
+        {
+            use std::io::Write;
+            let file = std::fs::File::create(&import_zip).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("demo.schema.yaml", opts).unwrap();
+            zip.write_all(
+                b"schema:\n  schema_id: demo\n  name: Demo\nengine:\n  translators:\n    - table_translator\ntranslator:\n  dictionary: demo\n",
+            )
+            .unwrap();
+            zip.start_file("demo.dict.yaml", opts).unwrap();
+            zip.write_all(b"---\nname: demo\nversion: '1'\n...\n\xe7\x94\xb2\taa\n")
+                .unwrap();
+            zip.finish().unwrap();
+        }
+        let key =
+            crate::packages::import_local_scheme(&core, &import_zip, "Demo", None).unwrap();
+        let export_zip = dir.path().join("exported.zip");
+        crate::packages::export_scheme_package_zip(&core, &key, &export_zip).unwrap();
+        let archive = zip::ZipArchive::new(std::fs::File::open(&export_zip).unwrap()).unwrap();
+        for name in archive.file_names() {
+            assert!(
+                !name.contains("input-habits"),
+                "exported scheme zip must never include habits: {name}"
+            );
+        }
+
+        // 3. Account sync profile never includes habits file or habit text.
+        let profile = crate::scheme_sync::export_profile(&core).unwrap();
+        let profile_text = profile.to_string();
+        assert!(!profile_text.contains("inputHabits"));
+        assert!(!profile_text.contains("input-habits"));
+        assert!(!profile_text.contains("机密词"));
+
+        // 4. package_migration recognizes habits & lock as control-root entries,
+        //    and package_orphans never reports them as orphans.
+        assert!(crate::package_migration::control_entry(
+            keytao_core::input_habits::HABITS_FILE
+        ));
+        assert!(crate::package_migration::control_entry(
+            keytao_core::input_habits::HABITS_LOCK_FILE
+        ));
+        let orphans = crate::package_orphans::report(&core, &root).unwrap();
+        assert!(
+            !orphans.files.iter().any(|f| f.path.contains("input-habits")),
+            "habits file must never appear in package_orphans"
+        );
+
+        // 5. Diagnostic runtime logs never include habits file or habit text.
+        #[derive(Clone)]
+        struct LogHost(PathBuf);
+        impl ImeHost for LogHost {
+            fn user_root(&self) -> Result<PathBuf, String> {
+                Ok(self.0.clone())
+            }
+            fn write_reload_stamp(&self, _: &Path) -> Result<Option<PathBuf>, String> {
+                Ok(None)
+            }
+            #[cfg(target_os = "windows")]
+            fn publish_english_settings(&self, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+            #[cfg(target_os = "windows")]
+            fn publish_schema_switches(&self) -> Result<(), String> {
+                Ok(())
+            }
+            #[cfg(target_os = "android")]
+            fn deploy_ime_data(&self) -> Result<serde_json::Value, String> {
+                unreachable!()
+            }
+            #[cfg(target_os = "linux")]
+            fn managed_helper(&self) -> &crate::ime_status::linux::ManagedImeHelper {
+                unreachable!()
+            }
+            #[cfg(target_os = "linux")]
+            fn suspend_for_deploy(&self, _: String, _: String) -> keytao_core::ImeRuntime {
+                unreachable!()
+            }
+            #[cfg(target_os = "linux")]
+            fn resume_after_deploy(&self) -> Result<(), String> {
+                unreachable!()
+            }
+        }
+        let log_host = LogHost(root.clone());
+        let log_settings = crate::logs::get_runtime_log_settings(&core, &log_host)
+            .await
+            .unwrap();
+        let log_json = serde_json::to_string(&log_settings).unwrap();
+        assert!(!log_json.contains("input-habits"));
+        let runtime_logs = crate::logs::read_runtime_log(&core, &log_host, None)
+            .await
+            .unwrap();
+        assert!(
+            !runtime_logs
+                .lines
+                .iter()
+                .any(|line| line.contains("机密词") || line.contains("input-habits"))
         );
     }
 }

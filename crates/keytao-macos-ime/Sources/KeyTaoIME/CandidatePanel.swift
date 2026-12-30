@@ -15,6 +15,8 @@ class CandidatePanel: NSPanel {
     var onSelect: ((Int) -> Void)?
     var onPageChange: ((Bool) -> Void)?
     var wordActionContext: ((Int) -> CandidateWordContext?)?
+    var onMarkPredictionInUse: (() -> Void)?
+    var onForgetHabit: ((String) -> Void)?
 
     private let rootView = TransparentPassThroughView()
     private let containerView = NSView()
@@ -24,10 +26,13 @@ class CandidatePanel: NSPanel {
     private let cloudContent = NSView()
     private let cloudBackdrop = PanelBackdrop()
     private let cloudSparkle = AiSparkleIndicatorView()
+    private let cloudHistory = HabitHistoryIndicatorView()
     private let cloudTabKeycap = NSView()
     private let cloudTabHint = ThemeInkTextView()
     private let cloudDivider = NSView()
     private var cloudOptions: [CandidateOptionView] = []
+    private var currentCloudCandidates: [KeyTaoPanelCandidate] = []
+    private var currentCloudAllowsForget = false
     private let shadowBackdrop = PanelShadowBackdropView()
     private let preeditField = ThemeInkTextView()
     private let candidateContent = NSView()
@@ -116,6 +121,8 @@ class CandidatePanel: NSPanel {
         cloudCard.isHidden = true
         cloudBackdrop.attach(to: cloudCard, content: cloudContent)
         cloudContent.addSubview(cloudSparkle)
+        cloudHistory.isHidden = true
+        cloudContent.addSubview(cloudHistory)
         cloudTabHint.auditLabel = "cloudTab"
         cloudTabHint.auditBoxView = cloudTabKeycap
         cloudTabHint.auditCheckCentered = false
@@ -219,7 +226,9 @@ class CandidatePanel: NSPanel {
             candidateContent.alphaValue = targetCandidateAlpha
         }
         let cloudSize = layoutCloud(cloudCandidates, loading: showsCloudLoading, start: cloudStart ?? 0,
-                                    focused: model.isPrediction || model.cloudFocused,
+                                    isPrediction: model.isPrediction,
+                                    predictionSource: model.predictionSource,
+                                    cloudFocused: model.cloudFocused,
                                     maxWidth: maxWidth, theme: theme)
         let cloudGap: CGFloat = showsCloud && showNative ? 4 : 0
         let maxHeight = min(theme.panel.maxHeight, max(1, visibleFrame.height - theme.panel.screenMargin * 2
@@ -635,10 +644,14 @@ class CandidatePanel: NSPanel {
         super.orderOut(sender)
     }
 
-    private func layoutCloud(_ candidates: [KeyTaoPanelCandidate], loading: Bool, start: Int, focused: Bool,
+    private func layoutCloud(_ candidates: [KeyTaoPanelCandidate], loading: Bool, start: Int,
+                             isPrediction: Bool, predictionSource: String?, cloudFocused: Bool,
                              maxWidth: CGFloat, theme: ImeTheme) -> NSSize {
+        currentCloudCandidates = candidates
+        currentCloudAllowsForget = isPrediction && (predictionSource == "habit" || predictionSource == "mixed")
         guard !candidates.isEmpty || loading else {
             cloudSparkle.stopAnimating()
+            cloudHistory.isHidden = true
             return .zero
         }
         let ink = theme.candidate.foreground
@@ -658,6 +671,8 @@ class CandidatePanel: NSPanel {
             }
             cloudTabKeycap.isHidden = true
             cloudDivider.isHidden = true
+            cloudHistory.isHidden = true
+            cloudSparkle.isHidden = false
             let rowHeight = ceil(max(iconWidth + 4, 24))
             let width = min(min(maxWidth, CloudCardLayout.maximumWidth), ceil(rowHeight + CloudCardLayout.padX * 2))
             let height = rowHeight + CloudCardLayout.padY * 2
@@ -669,6 +684,11 @@ class CandidatePanel: NSPanel {
             return NSSize(width: width, height: height)
         }
 
+        let isHabitCard = isPrediction && predictionSource == "habit"
+        let unfocusedHabit = isHabitCard && !cloudFocused
+        let focused = isHabitCard ? cloudFocused : (isPrediction || cloudFocused)
+        let softFirstColors = unfocusedHabit ? VoiceBarLayoutEngine.habitFirstOptionColors(theme: theme) : nil
+
         cloudDivider.isHidden = false
         var style = theme.candidate
         style.minHeight = max(24, style.minHeight * 0.78)
@@ -678,6 +698,18 @@ class CandidatePanel: NSPanel {
             let option = CandidateOptionView(style: style)
             option.target = self
             option.action = #selector(candidateClicked(_:))
+            option.makeWordMenu = { [weak self] index in
+                guard let self, isShowingCandidates, currentCloudAllowsForget,
+                      let row = currentCloudCandidates.first(where: { $0.index == index }) else {
+                    return nil
+                }
+                onMarkPredictionInUse?()
+                let menu = NSMenu()
+                let item = menu.addItem(withTitle: "忘记", action: #selector(forgetHabitAction(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = row.text
+                return menu
+            }
             cloudContent.addSubview(option)
             cloudOptions.append(option)
         }
@@ -685,11 +717,20 @@ class CandidatePanel: NSPanel {
             option.isHidden = index >= candidates.count
             guard !option.isHidden else { continue }
             var candidate = candidates[index]
-            let number = (focused ? candidate.index - start : candidate.index) + 1
-            candidate.label = (1...9).contains(number) ? String(number) : ""
-            candidate.selected = focused && candidate.selected
+            if unfocusedHabit {
+                candidate.label = ""
+                candidate.selected = false
+            } else {
+                let number = (focused ? candidate.index - start : candidate.index) + 1
+                candidate.label = (1...9).contains(number) ? String(number) : ""
+                candidate.selected = focused && candidate.selected
+            }
+            let softHighlight = (index == 0) ? softFirstColors : nil
             option.update(candidate, style: style, fonts: fonts,
-                          usesNativeGlass: cloudBackdrop.usesNativeGlass, usesDarkGlass: cloudBackdrop.usesDarkGlass)
+                          usesNativeGlass: cloudBackdrop.usesNativeGlass, usesDarkGlass: cloudBackdrop.usesDarkGlass,
+                          softBackground: softHighlight?.background,
+                          softForeground: softHighlight?.foreground,
+                          compactUnlabeled: unfocusedHabit)
         }
 
         let active = cloudOptions.prefix(candidates.count)
@@ -719,8 +760,18 @@ class CandidatePanel: NSPanel {
         let rowY = layout.topRowY
         let iconFrame = NSRect(x: CloudCardLayout.padX, y: rowY + (rowHeight - iconWidth) / 2,
                                width: iconWidth, height: iconWidth)
-        cloudSparkle.frame = iconFrame
-        cloudSparkle.update(color: aiColor, loading: loading)
+        if isHabitCard {
+            cloudSparkle.stopAnimating()
+            cloudSparkle.isHidden = true
+            cloudHistory.isHidden = false
+            cloudHistory.frame = iconFrame
+            cloudHistory.update(color: aiColor)
+        } else {
+            cloudHistory.isHidden = true
+            cloudSparkle.isHidden = false
+            cloudSparkle.frame = iconFrame
+            cloudSparkle.update(color: aiColor, loading: loading)
+        }
         cloudTabKeycap.isHidden = layout.tabOrigin == nil
         if let origin = layout.tabOrigin {
             cloudTabKeycap.frame = NSRect(x: origin.x, y: origin.y + (rowHeight - hintHeight) / 2,
@@ -790,6 +841,11 @@ class CandidatePanel: NSPanel {
 
     @objc private func openWordAction(_ sender: NSMenuItem) {
         (sender.representedObject as? CandidateWordContext)?.open()
+    }
+
+    @objc private func forgetHabitAction(_ sender: NSMenuItem) {
+        guard isShowingCandidates, let text = sender.representedObject as? String, !text.isEmpty else { return }
+        onForgetHabit?(text)
     }
 
     @objc private func candidateClicked(_ sender: NSControl) {
@@ -889,6 +945,9 @@ private final class CandidateOptionView: NSControl {
     private var stacksComment = false
     private var usesNativeGlass = false
     private var usesDarkGlass = true
+    private var softBackground: ThemeColor? = nil
+    private var softForeground: ThemeColor? = nil
+    private var compactUnlabeled = false
     private struct AppliedSnapshot: Equatable {
         let label: String
         let text: String
@@ -903,6 +962,9 @@ private final class CandidateOptionView: NSControl {
         let fontStyle: ImeTheme.Font?
         let usesNativeGlass: Bool
         let usesDarkGlass: Bool
+        let softBackground: ThemeColor?
+        let softForeground: ThemeColor?
+        let compactUnlabeled: Bool
     }
     private var lastAppliedSnapshot: AppliedSnapshot?
     private let glassRim = PanelBackdrop.GlassRimView()
@@ -938,12 +1000,17 @@ private final class CandidateOptionView: NSControl {
     }
 
     func update(_ candidate: KeyTaoPanelCandidate, style: ImeTheme.CandidateOption, fonts: CandidatePanelFonts,
-                usesNativeGlass: Bool, usesDarkGlass: Bool) {
+                usesNativeGlass: Bool, usesDarkGlass: Bool,
+                softBackground: ThemeColor? = nil, softForeground: ThemeColor? = nil,
+                compactUnlabeled: Bool = false) {
         revision &+= 1
         tag = candidate.index
         self.style = style
         self.usesNativeGlass = usesNativeGlass
         self.usesDarkGlass = usesDarkGlass
+        self.softBackground = softBackground
+        self.softForeground = softForeground
+        self.compactUnlabeled = compactUnlabeled
         self.currentFonts = fonts
         isSelectedOption = candidate.selected
         labelString = candidate.label
@@ -983,11 +1050,15 @@ private final class CandidateOptionView: NSControl {
         applyChromeOnly()
     }
 
+    private var labelSlotWidth: CGFloat {
+        (compactUnlabeled && labelString.isEmpty) ? 0 : (labelSize.width + style.inlineGap)
+    }
+
     var naturalWidth: CGFloat {
         let gap = style.inlineGap
         let commentWidth = commentField.isHidden ? 0 : commentSize.width + gap
         let wordWidth = stacksComment ? max(textSize.width, commentSize.width) : textSize.width + commentWidth
-        return labelSize.width + gap + wordWidth + style.paddingX * 2
+        return labelSlotWidth + wordWidth + style.paddingX * 2
     }
 
     private func combinedInkEnvelope(includeComment: Bool) -> (minY: CGFloat, maxY: CGFloat) {
@@ -1052,9 +1123,10 @@ private final class CandidateOptionView: NSControl {
         let padding = style.paddingX
         let gap = style.inlineGap
         let contentWidth = max(0, bounds.width - padding * 2)
-        let labelWidth = min(labelSize.width, max(0, contentWidth - gap))
-        let wordX = padding + labelWidth + gap
-        let wordWidth = max(0, contentWidth - labelWidth - gap)
+        let omitLabelSlot = compactUnlabeled && labelString.isEmpty
+        let labelWidth = omitLabelSlot ? 0 : min(labelSize.width, max(0, contentWidth - gap))
+        let wordX = omitLabelSlot ? padding : (padding + labelWidth + gap)
+        let wordWidth = omitLabelSlot ? contentWidth : max(0, contentWidth - labelWidth - gap)
         let textWidth: CGFloat
         let commentWidth: CGFloat
         if stacksComment {
@@ -1214,7 +1286,8 @@ private final class CandidateOptionView: NSControl {
             || (isSelectedOption && (style.selectedIndicatorColor?.alpha ?? 0) > 0)
         let background = pressed ? style.pressedBackground
             : isSelectedOption ? style.selectedBackground
-            : hovered ? style.hoverBackground : style.background
+            : hovered ? style.hoverBackground
+            : softBackground ?? style.background
         layer?.backgroundColor = selectedGradient == nil ? background.cgColor : nil
         layer?.cornerRadius = style.cornerRadius
         let showsGlassRim = usesNativeGlass && isSelectedOption
@@ -1237,7 +1310,10 @@ private final class CandidateOptionView: NSControl {
                 style: style,
                 fontStyle: prev.fontStyle,
                 usesNativeGlass: usesNativeGlass,
-                usesDarkGlass: usesDarkGlass
+                usesDarkGlass: usesDarkGlass,
+                softBackground: prev.softBackground,
+                softForeground: prev.softForeground,
+                compactUnlabeled: prev.compactUnlabeled
             )
         }
         if hasCustomChrome || drewCustomChrome {
@@ -1260,7 +1336,10 @@ private final class CandidateOptionView: NSControl {
             style: style,
             fontStyle: currentFonts?.fontStyle,
             usesNativeGlass: usesNativeGlass,
-            usesDarkGlass: usesDarkGlass
+            usesDarkGlass: usesDarkGlass,
+            softBackground: softBackground,
+            softForeground: softForeground,
+            compactUnlabeled: compactUnlabeled
         )
         if lastAppliedSnapshot == snapshot {
             return
@@ -1272,6 +1351,7 @@ private final class CandidateOptionView: NSControl {
                 || prev.style != snapshot.style
                 || prev.usesNativeGlass != snapshot.usesNativeGlass
                 || prev.usesDarkGlass != snapshot.usesDarkGlass
+                || prev.softBackground != snapshot.softBackground
         } ?? true
         lastAppliedSnapshot = snapshot
 
@@ -1279,7 +1359,8 @@ private final class CandidateOptionView: NSControl {
             || (isSelectedOption && (style.selectedIndicatorColor?.alpha ?? 0) > 0)
         let background = pressed ? style.pressedBackground
             : isSelectedOption ? style.selectedBackground
-            : hovered ? style.hoverBackground : style.background
+            : hovered ? style.hoverBackground
+            : softBackground ?? style.background
         if chromeChanged {
             layer?.backgroundColor = selectedGradient == nil ? background.cgColor : nil
             layer?.cornerRadius = style.cornerRadius
@@ -1291,7 +1372,9 @@ private final class CandidateOptionView: NSControl {
             layer?.borderColor = (isSelectedOption ? style.selectedBorderColor : style.borderColor).cgColor
         }
         let labelColor = (isSelectedOption ? style.selectedLabelColor : style.labelColor).nsColor
-        let foreground = (pressed ? style.pressedForeground : isSelectedOption ? style.selectedForeground : style.foreground).nsColor
+        let foreground = (pressed ? style.pressedForeground
+            : isSelectedOption ? style.selectedForeground
+            : softForeground ?? style.foreground).nsColor
         let commentColor = (isSelectedOption ? style.selectedCommentColor : style.commentColor).nsColor
         if let fonts = currentFonts {
             labelField.setPlainText(labelString, font: fonts.label, color: labelColor)
@@ -1565,5 +1648,77 @@ private final class AiSparkleIndicatorView: NSView {
         group.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
         group.beginTime = now - offset
         return group
+    }
+}
+
+/// Static vector Tabler `history` icon for habit-only suggestion cards.
+private final class HabitHistoryIndicatorView: NSView {
+    private let shapeLayer = CAShapeLayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        shapeLayer.fillColor = nil
+        shapeLayer.lineCap = .round
+        shapeLayer.lineJoin = .round
+        layer?.addSublayer(shapeLayer)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func layout() {
+        super.layout()
+        updateGeometry()
+    }
+
+    func update(color: NSColor) {
+        shapeLayer.strokeColor = color.cgColor
+        updateGeometry()
+    }
+
+    private func updateGeometry() {
+        let size = min(bounds.width, bounds.height)
+        guard size > 1 else { return }
+        let unit = size / 24.0
+        let ox = (bounds.width - size) / 2
+        let oy = (bounds.height - size) / 2
+        // Flip Y from top-down 24x24 SVG viewBox into AppKit bottom-up layer coordinates.
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: ox + x * unit, y: oy + (24.0 - y) * unit)
+        }
+
+        let path = CGMutablePath()
+        // Clock hands: M 12 8 L 12 12 L 14 14
+        path.move(to: pt(12, 8))
+        path.addLine(to: pt(12, 12))
+        path.addLine(to: pt(14, 14))
+
+        // Arc: M 3.05 11 A 9 9 0 1 1 3.55 15 (clockwise in top-down SVG coords)
+        let startAngle = atan2(-1.0, -8.95)
+        var endAngle = atan2(3.0, -8.45)
+        if endAngle <= startAngle { endAngle += 2.0 * .pi }
+        let steps = 48
+        for i in 0...steps {
+            let t = CGFloat(i) / CGFloat(steps)
+            let angle = startAngle + (endAngle - startAngle) * t
+            let p = pt(12.0 + 9.0 * cos(angle), 12.0 + 9.0 * sin(angle))
+            if i == 0 {
+                path.move(to: p)
+            } else {
+                path.addLine(to: p)
+            }
+        }
+
+        // Counterclockwise arrowhead: M 3.05 20 L 3.05 15 L 8.05 15
+        path.move(to: pt(3.05, 20))
+        path.addLine(to: pt(3.05, 15))
+        path.addLine(to: pt(8.05, 15))
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        shapeLayer.frame = bounds
+        shapeLayer.lineWidth = max(1.25, 2.0 * unit)
+        shapeLayer.path = path
+        CATransaction.commit()
     }
 }

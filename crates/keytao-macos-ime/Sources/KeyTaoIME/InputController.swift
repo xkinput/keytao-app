@@ -59,6 +59,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
     private var aiShortcutsObserver: NSObjectProtocol?
     private var stateObserver: NSObjectProtocol?
     private var deploymentObserver: NSObjectProtocol?
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var showingDeploymentHint = false
     private var normalCandidateModel: KeyTaoPanelModel?
     private enum PendingSyntheticEvent {
@@ -150,6 +151,18 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
             guard let self, self.isActive else { return }
             self.showDeploymentIndicator(client: self.client())
         }
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for name in [
+            NSWorkspace.didDeactivateApplicationNotification,
+            NSWorkspace.didHideApplicationNotification,
+            NSWorkspace.didTerminateApplicationNotification,
+        ] {
+            workspaceObservers.append(
+                wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                    self?.hostApplicationWentAway(note)
+                }
+            )
+        }
     }
 
     deinit {
@@ -165,6 +178,9 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         }
         if let deploymentObserver {
             NotificationCenter.default.removeObserver(deploymentObserver)
+        }
+        for observer in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
         if let session {
             KeyTaoRuntime.shared.releaseSession(session)
@@ -203,7 +219,24 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         let hadSession = session != nil
         ensureSession()
         if hadSession { KeyTaoRuntime.shared.requestPrewarm() }
+        DispatchQueue.global(qos: .utility).async {
+            keytao_sync_input_habits()
+        }
         refreshSessionState(from: client)
+    }
+
+    private func hostApplicationWentAway(_ notification: Notification) {
+        guard !hasComposition,
+              normalCandidateModel?.isPrediction == true
+                || normalCandidateModel?.isPredictionLoading == true
+                || candidatePanel?.isShowingCandidates == true else { return }
+        if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+           let clientBundle = activeClient?.bundleIdentifier(),
+           let appBundle = app.bundleIdentifier,
+           appBundle != clientBundle {
+            return
+        }
+        dismissVisiblePredictionPopup()
     }
 
     override func deactivateServer(_ sender: Any!) {
@@ -359,11 +392,21 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         let modifiers = rimeModifiers(from: event.modifierFlags)
         if modifiers & rimeModifierSuper != 0 {
             // Command chords are reserved by the window system; librime never
-            // binds them on macOS. Clear prediction context so Cmd+A/V/X/Z/Enter
-            // cannot leave stale history or late ghost suggestions behind.
+            // binds them on macOS. Discard any held-back habit pair on
+            // Cmd+Backspace / Cmd+ForwardDelete / Cmd+Z (Small 4 / R5), and
+            // clear prediction context on all other Command chords.
             if hasMarkedText && !hasComposition { commitComposition(sender) }
             if !hasComposition {
-                keytao_clear_prediction_context()
+                let isDeleteOrUndo = event.keyCode == kVK_Delete
+                    || event.keyCode == kVK_ForwardDelete
+                    || ((event.keyCode == kVK_ANSI_Z
+                        || event.charactersIgnoringModifiers?.lowercased() == "z")
+                        && modifiers & rimeModifierShift == 0)
+                if isDeleteOrUndo, let session = self.session {
+                    keytao_session_discard_prediction_after_delete(session)
+                } else {
+                    keytao_clear_prediction_context()
+                }
                 if normalCandidateModel?.isPrediction == true {
                     normalCandidateModel = nil
                     hideCandidates()
@@ -394,11 +437,19 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         // flag skips the call only during real composition. Core routes
         // prediction keys even while the placeholder owns marked text.
         if !hasComposition, keytao_key_policy_should_bypass(session, keyval, modifiers) {
-            if hasMarkedText { commitComposition(sender) }
-            // Bypassed submit/edit/navigation keys (Enter, Backspace, Delete,
-            // Escape, Tab, arrows, Home/End/PageUp/PageDown) change or leave
-            // the committed tail, so clear cached prediction history and cancel
-            // any in-flight request before it can pop up a stale card.
+            let hadStandalonePrediction = normalCandidateModel?.isPrediction == true
+                || normalCandidateModel?.isPredictionLoading == true
+            if hasMarkedText {
+                clearMarkedText(client: sender as? IMKTextInput)
+            }
+            if hadStandalonePrediction {
+                normalCandidateModel = nil
+                hideCandidates()
+            }
+            // Notify core off the disk path: discards held-back habit pair on
+            // Backspace/Delete, breaks habit chain on Enter/Space/navigation,
+            // and clears any unfocused prediction overlay.
+            keytao_session_key_left_to_application(session, keyval, modifiers)
             if Self.clearsPredictionContextOnBypass(keyval) {
                 keytao_clear_prediction_context()
             }
@@ -791,6 +842,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         var model = state.candidatePanel
         model.isPackageSwitcher = state.isPackageSwitcher
         model.isPrediction = state.prediction
+        model.predictionSource = state.predictionSource
         model.isPredictionLoading = state.predictionLoading
         model.cloudStart = state.cloudStart
         model.cloudFocused = state.cloudFocused
@@ -1183,6 +1235,19 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
             else { return nil }
             return CandidateWordContext.read(session: session, row: row, schema: model.schemaID)
         }
+        panel.onMarkPredictionInUse = { [weak self] in
+            guard let self, self.isActive, self.inputContextGeneration.isCurrent(generation),
+                  let session = self.session else { return }
+            keytao_session_mark_prediction_in_use(session)
+        }
+        panel.onForgetHabit = { [weak self, weak client] text in
+            guard let self, let client, self.isActive, self.inputContextGeneration.isCurrent(generation),
+                  let session = self.session else { return }
+            let json = text.withCString { keytao_session_forget_habit_suggestion_json(session, $0) }
+            if let state = KeyTaoImeState.consuming(json) {
+                self.apply(state, to: client)
+            }
+        }
 
         measureKeyStage(\.panelUpdate) {
             panel.update(model: model, theme: theme, windowLevel: windowLevel, near: rect,
@@ -1194,6 +1259,8 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         candidatePanel?.onSelect = nil
         candidatePanel?.onPageChange = nil
         candidatePanel?.wordActionContext = nil
+        candidatePanel?.onMarkPredictionInUse = nil
+        candidatePanel?.onForgetHabit = nil
         if immediate {
             candidatePanel?.orderOut(nil)
         } else {

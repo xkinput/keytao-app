@@ -15,6 +15,9 @@ pub struct BridgeConfig {
     pub platform: BridgePlatform,
     /// An absolute path. When set, all bridge hosts use this root exclusively.
     pub user_root_override: Option<String>,
+    /// Optional absolute folder for `.keytao-input-habits` (Small 6, e.g.
+    /// Android `noBackupFilesDir`). Defaults to the user root when omitted.
+    pub input_habits_dir_override: Option<String>,
 }
 
 #[flutter_rust_bridge::frb]
@@ -497,6 +500,12 @@ pub struct CloudPredictionSettingsDto {
     pub context_chars: u32,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputHabitsSettingsDto {
+    pub enabled: bool,
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThemePreviewColorsDto {
@@ -719,6 +728,28 @@ pub struct KeyboardVariantSummaryDto {
     pub has_mnemonics: bool,
     pub recommended_schemas: Vec<String>,
     pub preview_layout_json: String,
+}
+
+#[flutter_rust_bridge::frb]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyboardProblemDto {
+    pub code: String,
+    pub message: String,
+    pub requested_id: Option<String>,
+    pub requested_variant: Option<String>,
+    pub can_reapply: bool,
+    pub fell_back_to_default: bool,
+}
+
+#[flutter_rust_bridge::frb]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveKeyboardStatusDto {
+    pub id: String,
+    pub variant: Option<String>,
+    pub name: String,
+    pub problem: Option<KeyboardProblemDto>,
 }
 
 #[flutter_rust_bridge::frb]

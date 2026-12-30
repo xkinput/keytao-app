@@ -35,7 +35,7 @@ impl ImeRuntimeSession {
                 commits.step(&result.state, raw);
                 Some(result)
             },
-            |result| result.as_ref().map(|result| &result.state),
+            |result| result.as_mut().map(|result| &mut result.state),
         )
     }
 
@@ -59,7 +59,7 @@ impl ImeRuntimeSession {
                 self.dismiss_prediction();
                 self.select_schema_now(schema_id)
             },
-            |result| result.as_ref().ok(),
+            |result| result.as_mut().ok(),
         )
     }
 
@@ -106,7 +106,7 @@ impl ImeRuntimeSession {
                 .or_else(|| self.prediction_state())
                 .or_else(|| self.with_input_change(|engine| engine.change_page(backward)))
             },
-            Option::as_ref,
+            Option::as_mut,
         )
     }
 
@@ -115,11 +115,15 @@ impl ImeRuntimeSession {
             |_| {
                 let mut pending = lock_ignore_poison(&self.pending);
                 pending.armed_modifier_tap = None;
+                if let Some(pair) = pending.prediction.habit_chain.finalize_and_break() {
+                    self.prediction.learn_pending_habit(pair);
+                    self.prediction.schedule_habit_flush(true);
+                }
                 drop(pending);
                 let overlay = self.dismiss_prediction();
                 self.with_input_change(|engine| engine.reset()).or(overlay)
             },
-            Option::as_ref,
+            Option::as_mut,
         )
     }
 
@@ -134,7 +138,7 @@ impl ImeRuntimeSession {
                 self.dismiss_prediction();
                 self.with_mode_change(|engine| engine.set_ascii_mode(enabled))
             },
-            Option::as_ref,
+            Option::as_mut,
         )
     }
 
@@ -147,11 +151,11 @@ impl ImeRuntimeSession {
                     enabled.map_or(0, |enabled| 1 + u8::from(enabled)),
                     Ordering::Release,
                 );
-                self.with_engine(|engine| {
+                self.with_engine_state(|engine| {
                     enabled.map_or_else(|| engine.state(), |enabled| engine.set_ascii_mode(enabled))
                 })
             },
-            Option::as_ref,
+            Option::as_mut,
         )
     }
 
@@ -181,7 +185,7 @@ impl ImeRuntimeSession {
                 })
                 .ok_or_else(|| "Rime session is unavailable".to_string())?
             },
-            |result| result.as_ref().ok(),
+            |result| result.as_mut().ok(),
         )
     }
 
@@ -215,7 +219,7 @@ impl ImeRuntimeSession {
                 self.dismiss_prediction();
                 self.with_mode_change(|engine| engine.set_option(option_name, enabled))
             },
-            Option::as_ref,
+            Option::as_mut,
         )
     }
 
@@ -287,7 +291,7 @@ impl ImeRuntimeSession {
                 })
                 .flatten()
             },
-            Option::as_ref,
+            Option::as_mut,
         )
     }
 
@@ -331,7 +335,7 @@ impl ImeRuntimeSession {
                 })
                 .flatten()
             },
-            Option::as_ref,
+            Option::as_mut,
         )
     }
 

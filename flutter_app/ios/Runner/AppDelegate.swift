@@ -304,10 +304,15 @@ enum KeyTaoIOSBundledData {
         return object.value(forKey: "identifier") as? String == keyboardIdentifier
       }
     }
+    let group = KeyTaoIOSAppGroup.resolve()
     let fullAccess: Any = enabled
-      ? (KeyTaoIOSAppGroup.resolve()?.defaults?.bool(forKey: "keyboardFullAccess") == true) as Any
+      ? (group?.defaults?.bool(forKey: "keyboardFullAccess") == true) as Any
       : NSNull()
-    return ["enabled": enabled, "fullAccess": fullAccess]
+    return [
+      "enabled": enabled,
+      "fullAccess": fullAccess,
+      "appGroupAvailable": group != nil,
+    ]
   }
 
   private func previewKeySound(_ arguments: Any?, result: @escaping FlutterResult) {
@@ -710,6 +715,12 @@ enum KeyTaoIOSBundledData {
     let userRoot = appGroup.userRoot
     for directory in [data, cache, userRoot] {
       try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+    var noBackup = URLResourceValues()
+    noBackup.isExcludedFromBackup = true
+    var habitsFile = userRoot.appendingPathComponent(".keytao-input-habits", isDirectory: false)
+    if manager.fileExists(atPath: habitsFile.path) {
+      try? habitsFile.setResourceValues(noBackup)
     }
 
     guard let resources = Bundle.main.resourceURL,

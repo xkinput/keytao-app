@@ -25,6 +25,19 @@ impl ImeRuntimeSession {
         })
     }
 
+    /// An answer the host keeps: it decides from the last one whether a chord is
+    /// ours, so every answer has to carry the active shortcuts.
+    pub(super) fn with_engine_state(
+        &self,
+        action: impl FnOnce(&dyn ImeBackend) -> ImeState,
+    ) -> Option<ImeState> {
+        self.with_engine_access(false, false, |engine, _, mode, _, _| {
+            let mut state = action(engine);
+            self.apply_mode_to_state(mode, &mut state);
+            state
+        })
+    }
+
     /// Same as [`ImeRuntimeSession::with_engine`], but the action also sees the
     /// input context policy, so that policy checks and the librime call they
     /// guard cannot be split by another thread.
@@ -470,13 +483,14 @@ impl ImeRuntimeSession {
     }
 
     fn refresh_if_needed(&self, inner: &mut ImeRuntimeSessionInner) -> Result<(), String> {
-        Self::rebuild_engine(inner, &self.dirs.user, &self.pending)
+        Self::rebuild_engine(inner, &self.dirs.user, &self.pending, &self.prediction)
     }
 
     pub(crate) fn rebuild_engine(
         inner: &mut ImeRuntimeSessionInner,
         root: &Path,
         pending: &Mutex<PendingRuntimeInput>,
+        prediction: &crate::prediction::PredictionRuntime,
     ) -> Result<(), String> {
         let current = PROCESS_RIME.generation.load(Ordering::SeqCst);
         if inner.generation == current && inner.engine.is_some() {
@@ -501,11 +515,15 @@ impl ImeRuntimeSession {
                 inner.ai_shortcut_platform,
                 engine.as_ref(),
             );
+            prediction.set_habits_enabled(config.habits_settings.enabled);
             {
                 let mut pending = lock_ignore_poison(pending);
-                if pending.prediction.settings != config.prediction_settings {
+                if pending.prediction.settings != config.prediction_settings
+                    || pending.prediction.habits_settings != config.habits_settings
+                {
                     pending.prediction.clear();
                     pending.prediction.settings = config.prediction_settings.clone();
+                    pending.prediction.habits_settings = config.habits_settings.clone();
                 }
             }
             inner.english_mode.configure_with_keys(

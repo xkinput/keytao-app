@@ -251,11 +251,14 @@ class KeytaoAndroidChannel(
 
     private fun paths(reply: Reply) {
         KeytaoNativeBridge.configureLibjd(activity.dataDir.absolutePath)
+        val inputHabitsDir = activity.noBackupFilesDir.absolutePath
+        KeytaoNativeBridge.setInputHabitsDir(inputHabitsDir)
         // These are path lookups only; never resolve or probe the shared directory.
         reply.success(mapOf(
             "dataDir" to KeytaoAndroidPaths.appDataDir(activity).absolutePath,
             "cacheDir" to activity.cacheDir.absolutePath,
             "keytaoRoot" to KeytaoAndroidPaths.sharedRoot().absolutePath,
+            "inputHabitsDir" to inputHabitsDir,
         ))
     }
 

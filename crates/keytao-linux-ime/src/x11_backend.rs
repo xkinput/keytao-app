@@ -220,6 +220,11 @@ enum PredictionUpdateAction {
     None,
 }
 
+fn should_hide_panel_on_bypass(before_state: &ImeState) -> bool {
+    before_state.preedit.is_empty()
+        && (before_state.candidates.is_empty() || before_state.is_unfocused_habit_prediction())
+}
+
 fn prediction_update_action(state: &ImeState, panel_visible: bool) -> PredictionUpdateAction {
     let mut sanitized = state.clone();
     crate::surrounding::strip_unverified_corrections(
@@ -695,6 +700,10 @@ impl KeyTaoHandler {
             &crate::surrounding::SurroundingText::default(),
         );
         let state = &sanitized;
+        if state.preedit.is_empty() && state.candidates.is_empty() && !state.prediction_loading {
+            self.hide_panel();
+            return;
+        }
         self.word_menu = None;
         self.pointer.clear();
         self.panel_words = state
@@ -1360,6 +1369,10 @@ impl KeyTaoHandler {
     }
 
     fn end_voice_for_destroyed_window(&mut self, window: u32) {
+        let owner_destroyed = self
+            .panel_owner
+            .as_ref()
+            .is_some_and(|o| o.client_win == window || o.focus_win == window);
         if self
             .focused_ic
             .as_ref()
@@ -1367,6 +1380,10 @@ impl KeyTaoHandler {
         {
             self.focused_ic = None;
             self.menu_voice_gate.on_focus_out();
+        }
+        if owner_destroyed {
+            self.panel_owner = None;
+            self.hide_panel();
         }
         let conn = Arc::clone(&self.conn);
         let ended = end_voice_for_destroyed_window_core(
@@ -1431,15 +1448,16 @@ impl KeyTaoHandler {
                     }
                 }
                 fn commit_voice_text(&mut self, text: &str) -> bool {
-                    let Some(ic) = self
+                    let Some((ic, session)) = self
                         .handler
                         .voice_owner
                         .as_ref()
-                        .map(PanelOwner::input_context)
+                        .map(|o| (o.input_context(), o.session.clone()))
                     else {
                         return false;
                     };
-                    // Never log recognized voice text.
+                    // Never log recognized voice text; break habit chain on voice commit.
+                    session.invalidate_prediction_context();
                     self.server.commit(&ic, text).is_ok()
                 }
                 fn show_voice_bar(&mut self, frame: &voice::VoiceBarFrame) {
@@ -1701,6 +1719,7 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         user_ic.user_data.control_alt_tap.clear();
         user_ic.user_data.swallowed_ai_keys.clear();
         user_ic.user_data.session.clear_inline_corrections();
+        user_ic.user_data.session.sync_input_habits();
         crate::engine::sync_voice_available(
             &user_ic.user_data.session,
             voice::global().is_available(),
@@ -1947,9 +1966,16 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         }
         self.refresh_deployment_hint();
         if key_policy::should_bypass_empty_composition(keysym, effective_mods, &before_state) {
-            // System-reserved chords also bypass Rime while composing. They
-            // must not hide UI for a composition the session still retains.
-            if before_state.preedit.is_empty() && before_state.candidates.is_empty() {
+            // R3: System-reserved chords also bypass Rime while composing; they
+            // must not hide UI for a real composition, but an unfocused habit
+            // list must be hidden and core notified via `key_left_to_application`.
+            if !key_policy::is_modifier_keysym(keysym) {
+                user_ic
+                    .user_data
+                    .session
+                    .key_left_to_application(keysym, effective_mods);
+            }
+            if should_hide_panel_on_bypass(&before_state) {
                 user_ic.user_data.last_state = None;
                 if let Some(text) = self.deployment_text {
                     self.show_deployment_hint(text);
@@ -2521,5 +2547,27 @@ mod tests {
 
         controller.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r3_bypass_hides_panel_for_unfocused_habit_but_not_composition() {
+        let mut unfocused_habit = keytao_core::ImeState::empty();
+        unfocused_habit.prediction = true;
+        unfocused_habit.prediction_source = Some(keytao_core::PredictionSource::Habit);
+        unfocused_habit.cloud_focused = false;
+        unfocused_habit.candidates.push(keytao_core::Candidate {
+            text: "下午".into(),
+            comment: None,
+            ..keytao_core::Candidate::default()
+        });
+        assert!(super::should_hide_panel_on_bypass(&unfocused_habit));
+
+        let mut focused_habit = unfocused_habit.clone();
+        focused_habit.cloud_focused = true;
+        assert!(!super::should_hide_panel_on_bypass(&focused_habit));
+
+        let mut composing = keytao_core::ImeState::empty();
+        composing.preedit = "mt".into();
+        assert!(!super::should_hide_panel_on_bypass(&composing));
     }
 }

@@ -88,6 +88,7 @@ fn extract_state(engine: &RimeBackend, committed: Option<String>) -> ImeState {
         sel_end,
         candidates,
         prediction: false,
+        prediction_source: None,
         prediction_loading: false,
         cloud_start: None,
         cloud_focused: false,

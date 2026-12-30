@@ -10,6 +10,7 @@ pub(crate) struct BridgeHost {
     core: Arc<Core>,
     // Resolve once, using the core's real desktop root unless explicitly overridden.
     root: PathBuf,
+    habits_dir: PathBuf,
     #[cfg(target_os = "windows")]
     pub(crate) actions: keytao_app_core::app_actions::AppActions,
     #[cfg(target_os = "linux")]
@@ -126,10 +127,11 @@ impl BridgeHost {
             .ok_or_else(|| "Cannot determine KeyTao user root; set user_root_override".into())
     }
 
-    pub(crate) fn new(core: Arc<Core>, root: PathBuf) -> Self {
+    pub(crate) fn new(core: Arc<Core>, root: PathBuf, habits_dir: PathBuf) -> Self {
         Self {
             core,
             root,
+            habits_dir,
             #[cfg(target_os = "windows")]
             actions: Default::default(),
             #[cfg(target_os = "linux")]
@@ -217,6 +219,10 @@ impl ImeHost for BridgeHost {
         Ok(self.root.clone())
     }
 
+    fn input_habits_dir(&self) -> Result<PathBuf, String> {
+        Ok(self.habits_dir.clone())
+    }
+
     fn write_reload_stamp(&self, _root: &Path) -> Result<Option<PathBuf>, String> {
         self.stamp()
     }
@@ -269,7 +275,7 @@ mod tests {
             Arc::new(crate::runtime::BridgeEvents::default()),
         )
         .unwrap();
-        let host = BridgeHost::new(core, resolved);
+        let host = BridgeHost::new(core, resolved.clone(), resolved);
         let install = InstallHost::new(host.clone(), || async { String::new() });
         assert_eq!(SchemeHost::user_root(&install).unwrap(), root);
         assert_eq!(ImeHost::user_root(&host).unwrap(), root);
@@ -323,7 +329,7 @@ mod tests {
             Some(shared.to_string_lossy().into_owned()),
         );
         assert_eq!(
-            BridgeHost::new(core, root.clone()).deploy_paths(),
+            BridgeHost::new(core, root.clone(), root.clone()).deploy_paths(),
             (root, shared)
         );
     }
@@ -345,7 +351,7 @@ mod tests {
             Arc::new(crate::runtime::BridgeEvents::default()),
         )
         .unwrap();
-        let host = BridgeHost::new(core, root.clone());
+        let host = BridgeHost::new(core, root.clone(), root.clone());
         let candidates = [
             resources.join("rime-data"),
             resources.join("SharedSupport"),

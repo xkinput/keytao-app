@@ -264,9 +264,52 @@ char *keytao_ai_transform_json(const char *request_json);
 void keytao_string_free(char *ptr);
 
 /**
+ * Override the folder storing `.keytao-input-habits` (Small 6).
+ * Pass null or an empty string to revert to `user_dir` from `keytao_init()`.
+ * May be called before or after `keytao_init()`.
+ */
+void keytao_set_input_habits_dir(const char *dir);
+
+/**
+ * Compare the in-memory input-habits store with the file on disk (called off
+ * the key path when an input field gets focus or the keyboard is shown).
+ */
+void keytao_sync_input_habits(void);
+
+/**
  * Clear prediction history and invalidate any visible or pending predictions.
  */
 void keytao_clear_prediction_context(void);
+
+/**
+ * Record that the user deleted or undid what was just written in the host
+ * editor (e.g. iPhone Backspace without composition, macOS Cmd+Backspace or
+ * Cmd+Z). Discards any held-back habit pair and clears prediction context
+ * without touching disk.
+ */
+void keytao_session_discard_prediction_after_delete(void *session);
+
+/**
+ * Record that a key press was left to the application rather than consumed by
+ * the IME (discards held-back habit pair on Backspace/Delete, breaks chain on
+ * Enter/Space/navigation, and clears any unfocused prediction overlay without
+ * disk I/O).
+ */
+void keytao_session_key_left_to_application(void *session, uint32_t keyval, uint32_t modifiers);
+
+/**
+ * Tell the prediction overlay that the user is actively interacting with the
+ * current list (e.g., touched on iOS), preventing an in-flight AI reply from
+ * swapping or reordering the visible items.
+ */
+void keytao_session_mark_prediction_in_use(void *session);
+
+/**
+ * Forget one habit suggestion (all stored entries that would produce it for
+ * the current context) and return the updated state JSON. Free with
+ * `keytao_free_string()`.
+ */
+char *keytao_session_forget_habit_suggestion_json(void *session, const char *text);
 
 /**
  * Rebuild sessions in focused-first order. Call on a background worker after reload.
@@ -356,6 +399,12 @@ uint32_t keytao_text_to_keysym(const char *text);
  * Whether a keysym is `Return` or keypad `Return`.
  */
 bool keytao_key_policy_is_enter(uint32_t keyval);
+
+/**
+ * Whether an unfocused desktop habit-only prediction list owns this key event
+ * (only plain Tab, Down, and Esc with CapsLock ignored).
+ */
+bool keytao_key_policy_unfocused_habit_owns_key(void *session, uint32_t keyval, uint32_t modifiers);
 
 /**
  * Whether a key must be handed straight to the application instead of librime.

@@ -1434,6 +1434,11 @@ pub(crate) fn build_public_english_settings_bytes(
             payload[keytao_core::ai_shortcuts::VOICE_HOTKEY_SETTING] = serde_json::json!(spec);
         }
     }
+    let input_habits = keytao_core::InputHabitsSettings::read(root);
+    if !input_habits.enabled {
+        payload[keytao_core::input_habits::INPUT_HABITS_SETTING] =
+            serde_json::json!({ "enabled": false });
+    }
     serde_json::to_vec(&payload).map_err(|error| error.to_string())
 }
 
@@ -1973,6 +1978,7 @@ mod tests {
             serde_json::to_vec(&serde_json::json!({
                 "englishMode": "schema",
                 "voiceHotkey": "disabled",
+                "inputHabits": { "enabled": false },
             }))
             .unwrap(),
         )
@@ -1980,6 +1986,7 @@ mod tests {
         let bytes = build_public_english_settings_bytes(root.path(), true).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value["voiceHotkey"], "disabled");
+        assert_eq!(value["inputHabits"]["enabled"], false);
         assert!(!is_public_asset_for_test(Path::new(
             keytao_core::english_mode::SETTINGS_LOCK_FILE
         )));

@@ -1,6 +1,6 @@
 //! Review proofs for perf/ime-core.
 //!
-//! Run with `--test-threads=1` because librime is a process-wide singleton.
+//! librime is a process-wide singleton, so every test holds [`engine`].
 
 #![cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 
@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const XK_BACKSPACE: u32 = 0xff08;
@@ -29,6 +30,11 @@ fn scratch_dir(tag: &str) -> PathBuf {
     ));
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+fn engine() -> MutexGuard<'static, ()> {
+    static ENGINE: Mutex<()> = Mutex::new(());
+    ENGINE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 struct TempDir(PathBuf);
@@ -212,6 +218,7 @@ fn type_ascii(session: &keytao_core::ImeRuntimeSession, s: &str) -> keytao_core:
 
 #[test]
 fn proof_1_1_switcher_open_across_field_switch_does_not_break_recycled_session() {
+    let _engine = engine();
     let dir = TempDir(scratch_dir("switcher-leak"));
     write_basic_default(&dir.0, &["keytao_alpha", "keytao_beta"]);
     for (id, word) in [("keytao_alpha", "甲"), ("keytao_beta", "乙")] {
@@ -254,6 +261,7 @@ fn proof_1_1_switcher_open_across_field_switch_does_not_break_recycled_session()
 
 #[test]
 fn proof_1_2_lua_option_does_not_leak_across_recycled_sessions() {
+    let _engine = engine();
     let dir = TempDir(scratch_dir("lua-opt-leak"));
     write_lua_state_fixture(&dir.0);
 
@@ -292,6 +300,7 @@ fn proof_1_2_lua_option_does_not_leak_across_recycled_sessions() {
 
 #[test]
 fn proof_1_3_lua_property_does_not_leak_across_recycled_sessions() {
+    let _engine = engine();
     let dir = TempDir(scratch_dir("lua-prop-leak"));
     write_lua_state_fixture(&dir.0);
 
@@ -317,6 +326,7 @@ fn proof_1_3_lua_property_does_not_leak_across_recycled_sessions() {
 
 #[test]
 fn proof_1_4_commit_history_does_not_leak_from_private_field_to_next_field() {
+    let _engine = engine();
     let dir = TempDir(scratch_dir("commit-hist-leak"));
     write_lua_state_fixture(&dir.0);
 
@@ -347,6 +357,7 @@ fn proof_1_4_commit_history_does_not_leak_from_private_field_to_next_field() {
 
 #[test]
 fn proof_1_5_lua_env_table_does_not_leak_across_recycled_sessions() {
+    let _engine = engine();
     let dir = TempDir(scratch_dir("lua-env-leak"));
     write_lua_state_fixture(&dir.0);
 
@@ -374,6 +385,7 @@ fn proof_1_5_lua_env_table_does_not_leak_across_recycled_sessions() {
 
 #[test]
 fn proof_1_6_chord_composer_state_does_not_leak_across_recycled_sessions() {
+    let _engine = engine();
     let dir = TempDir(scratch_dir("chord-leak"));
     write_basic_default(&dir.0, &["keytao-bj"]);
     let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/chord");
@@ -469,6 +481,7 @@ fn write_userdict_fixture(dir: &Path) {
 
 #[test]
 fn proof_2_1a_backspace_in_next_field_does_not_revert_previous_fields_learned_word() {
+    let _engine = engine();
     fn run_case(pool_enabled: bool) -> Vec<String> {
         let dir = TempDir(scratch_dir(if pool_enabled { "ud-bksp-pool" } else { "ud-bksp-base" }));
         write_userdict_fixture(&dir.0);
@@ -514,6 +527,7 @@ fn proof_2_1a_backspace_in_next_field_does_not_revert_previous_fields_learned_wo
 #[cfg(unix)]
 #[test]
 fn proof_2_1b_process_exit_after_leaving_field_preserves_learned_word() {
+    let _engine = engine();
     if let Ok(child_dir) = std::env::var("KEYTAO_PROOF_CHILD_DIR") {
         let pool_enabled = std::env::var("KEYTAO_PROOF_CHILD_POOL").as_deref() == Ok("1");
         let dir = PathBuf::from(child_dir);
@@ -577,6 +591,7 @@ fn proof_2_1b_process_exit_after_leaving_field_preserves_learned_word() {
 #[cfg(unix)]
 #[test]
 fn proof_2_2_idle_process_releases_userdb_lock_after_all_sessions_dropped() {
+    let _engine = engine();
     fn lock_free_from_other_process(lock_file: &Path) -> bool {
         let script = r#"
 import fcntl, os, sys
@@ -631,6 +646,7 @@ except BlockingIOError:
 
 #[test]
 fn proof_3_1_cached_session_config_notices_same_mtime_same_size_hotkey_edit() {
+    let _engine = engine();
     let dir = TempDir(scratch_dir("cfg-stale"));
     write_basic_default(&dir.0, &["keytao_alpha"]);
     fs::write(dir.0.join("keytao_alpha.schema.yaml"), simple_schema_yaml("keytao_alpha")).unwrap();
@@ -676,6 +692,7 @@ fn proof_3_1_cached_session_config_notices_same_mtime_same_size_hotkey_edit() {
 
 #[test]
 fn proof_3_2_validated_compiled_schema_cache_detects_deleted_schema_without_finalize() {
+    let _engine = engine();
     let dir = TempDir(scratch_dir("validated-schema"));
     write_basic_default(&dir.0, &["keytao_alpha"]);
     fs::write(dir.0.join("keytao_alpha.schema.yaml"), simple_schema_yaml("keytao_alpha")).unwrap();
@@ -709,6 +726,7 @@ fn proof_3_2_validated_compiled_schema_cache_detects_deleted_schema_without_fina
 #[cfg(unix)]
 #[test]
 fn verify_4_1_500_field_switches_two_schemes_bounded_memory() {
+    let _engine = engine();
     let dir = TempDir(scratch_dir("mem-500"));
     write_basic_default(&dir.0, &["keytao_alpha", "keytao_beta"]);
     for (id, word) in [("keytao_alpha", "甲"), ("keytao_beta", "乙")] {
@@ -769,6 +787,7 @@ fn verify_4_1_500_field_switches_two_schemes_bounded_memory() {
 #[cfg(unix)]
 #[test]
 fn proof_m4_spare_session_released_on_idle_timeout_and_sleep() {
+    let _engine = engine();
     fn lock_free_from_other_process(lock_file: &Path) -> bool {
         let script = r#"
 import fcntl, os, sys
@@ -850,6 +869,7 @@ except BlockingIOError:
 
 #[test]
 fn proof_m4_settings_change_discards_prepared_spare_session() {
+    let _engine = engine();
     let dir = TempDir(scratch_dir("spare-settings-discard"));
     write_basic_default(&dir.0, &["keytao_alpha"]);
     fs::write(dir.0.join("keytao_alpha.schema.yaml"), simple_schema_yaml("keytao_alpha")).unwrap();
@@ -905,6 +925,7 @@ fn proof_m4_settings_change_discards_prepared_spare_session() {
 
 #[test]
 fn proof_m4_spare_matches_fresh_across_keytao_rime_ice_wanxiang_schemas() {
+    let _engine = engine();
     #[derive(Debug, PartialEq, Eq)]
     struct StepSnap {
         accepted: bool,

@@ -73,9 +73,24 @@ object KeytaoAndroidPaths {
     }
 
     fun userRootOrNull(context: Context): File? {
-        cachedRoot?.let { return it }
         val appContext = context.applicationContext
         val override = testRootOverride
+        cachedRoot?.let { cached ->
+            if (override != null || (hasStorageAccess(appContext) && isUnlockedAndMounted(appContext))) {
+                return cached
+            }
+            synchronized(this) {
+                if (cachedRoot === cached) {
+                    cachedRoot = null
+                    lastStatus = if (!isUnlockedAndMounted(appContext)) {
+                        StorageStatus.NOT_UNLOCKED_OR_NOT_MOUNTED
+                    } else {
+                        StorageStatus.PERMISSION_MISSING
+                    }
+                    lastFailedRootAttemptNs = null
+                }
+            }
+        }
         resolveUserRoot(
             unlockedAndMounted = { override != null || isUnlockedAndMounted(appContext) },
             hasAccess = { override != null || hasStorageAccess(appContext) },

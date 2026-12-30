@@ -12,7 +12,7 @@ macro_rules! bundled_image {
             include_bytes!(concat!(
                 "../../keytao-theme/backgrounds/",
                 $id,
-                ".png"
+                ".jpg"
             )),
         )
     };
@@ -37,6 +37,8 @@ pub(crate) fn is_bundled_background(id: &str) -> bool {
     IMAGES.iter().any(|(name, _)| *name == id)
 }
 
+const LEGACY_PNG_KEPT: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
 pub(crate) fn install_theme_backgrounds(theme_path: &Path) -> Result<(), String> {
     let directory = theme_path.with_file_name("theme-backgrounds");
     std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
@@ -44,18 +46,32 @@ pub(crate) fn install_theme_backgrounds(theme_path: &Path) -> Result<(), String>
         return Err("Invalid theme background directory".into());
     }
     for &(id, bytes) in IMAGES {
-        let path = directory.join(format!("{id}.png"));
+        let path = directory.join(format!("{id}.jpg"));
+        let mut needs_write = true;
         match std::fs::symlink_metadata(&path) {
             Ok(metadata) if !metadata.is_file() => {
                 return Err("Invalid theme background file".into())
             }
-            Ok(metadata) if metadata.len() == bytes.len() as u64 => continue,
+            Ok(metadata) if metadata.len() == bytes.len() as u64 => {
+                needs_write = false;
+            }
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 return Err(error.to_string())
             }
             _ => (),
         }
-        keytao_core::write_file_atomic(&path, bytes).map_err(|error| error.to_string())?;
+        if needs_write {
+            keytao_core::write_file_atomic(&path, bytes).map_err(|error| error.to_string())?;
+        }
+        // An input method of the previous version keeps running after an update and still reads
+        // the PNG, so the old bundled file goes a week later. Other files are never touched.
+        let settled = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|written| written.elapsed().is_ok_and(|age| age >= LEGACY_PNG_KEPT));
+        let legacy = directory.join(format!("{id}.png"));
+        if settled && std::fs::symlink_metadata(&legacy).is_ok_and(|metadata| metadata.is_file()) {
+            let _ = std::fs::remove_file(&legacy);
+        }
     }
     Ok(())
 }
@@ -122,7 +138,13 @@ fn notify_mobile(host: &impl ImeHost, path: &Path) -> Result<(), String> {
 }
 
 pub fn get_theme_library(host: impl ImeHost) -> Result<Vec<ThemeSummary>, String> {
-    theme_store::list_themes(&theme_path(&host)?)
+    let path = theme_path(&host)?;
+    if (path.is_file() || theme_store::has_adjustments_file(&path))
+        && let Ok(true) = theme_store::refresh_current_theme(&path)
+    {
+        let _ = notify_mobile(&host, &path);
+    }
+    theme_store::list_themes(&path)
 }
 
 pub fn get_theme_editor(host: impl ImeHost) -> Result<String, String> {
@@ -272,8 +294,8 @@ mod tests {
         install_theme_backgrounds(&theme).unwrap();
         let images = root.path().join("theme-backgrounds");
         for &(id, embedded) in IMAGES {
-            let bytes = std::fs::read(images.join(format!("{id}.png"))).unwrap();
-            assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+            let bytes = std::fs::read(images.join(format!("{id}.jpg"))).unwrap();
+            assert_eq!(&bytes[..3], b"\xff\xd8\xff");
             assert_eq!(bytes.as_slice(), embedded);
             assert!(is_bundled_background(id));
         }
@@ -292,8 +314,8 @@ mod tests {
                 let kb_id = source[variant]["mobile"]["keyboard"]["backgroundImage"]
                     .as_str()
                     .unwrap();
-                assert!(images.join(format!("{panel_id}.png")).is_file());
-                assert!(images.join(format!("{kb_id}.png")).is_file());
+                assert!(images.join(format!("{panel_id}.jpg")).is_file());
+                assert!(images.join(format!("{kb_id}.jpg")).is_file());
                 assert!(preset_images.insert(panel_id.to_owned()));
                 assert!(preset_images.insert(kb_id.to_owned()));
             }
@@ -301,11 +323,22 @@ mod tests {
         assert_eq!(preset_images.len(), 12);
         let custom = images.join("custom-image.png");
         let old_installed = images.join("ink-mist.png");
+        let legacy_bundled = images.join("ridge-day.png");
         std::fs::write(&custom, b"personal").unwrap();
         std::fs::write(&old_installed, b"old-installed").unwrap();
-        std::fs::remove_file(images.join("ridge-day.png")).unwrap();
+        std::fs::write(&legacy_bundled, b"legacy-png").unwrap();
+        std::fs::remove_file(images.join("ridge-day.jpg")).unwrap();
         install_theme_backgrounds(&theme).unwrap();
-        assert!(images.join("ridge-day.png").is_file());
+        assert!(images.join("ridge-day.jpg").is_file());
+        assert!(legacy_bundled.is_file(), "a running input method of the old version needs it");
+        std::fs::File::options()
+            .write(true)
+            .open(images.join("ridge-day.jpg"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - LEGACY_PNG_KEPT)
+            .unwrap();
+        install_theme_backgrounds(&theme).unwrap();
+        assert!(!legacy_bundled.exists(), "the old bundled picture goes after a week");
         assert_eq!(std::fs::read(custom).unwrap(), b"personal");
         assert_eq!(std::fs::read(old_installed).unwrap(), b"old-installed");
     }
