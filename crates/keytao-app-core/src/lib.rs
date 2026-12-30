@@ -57,6 +57,7 @@ pub mod package_schemas;
 pub mod scheme;
 pub mod scheme_files;
 pub mod scheme_host;
+pub mod scheme_info;
 pub mod scheme_types;
 pub mod update;
 pub mod user_words;
