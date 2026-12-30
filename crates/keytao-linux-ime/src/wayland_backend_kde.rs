@@ -156,8 +156,6 @@ struct App {
     panel_redraw_pending: bool,
     panel_visible: bool,
     panel_showing_voice: bool,
-    last_panel_physical_size: Option<(i32, i32)>,
-    idle_trim_until: Option<Instant>,
     /// Where the candidates on screen were drawn; empty unless candidates are.
     panel_hit_areas: PanelHitAreas,
     pointer: Option<WlPointer>,
@@ -177,7 +175,6 @@ struct PopupBuffer<'a> {
     buffer: &'a WlBuffer,
     physical: (i32, i32),
     logical: (i32, i32),
-    damage_physical: Option<(i32, i32, i32, i32)>,
 }
 
 impl App {
@@ -224,8 +221,6 @@ impl App {
             panel_redraw_pending: false,
             panel_visible: false,
             panel_showing_voice: false,
-            last_panel_physical_size: None,
-            idle_trim_until: None,
             panel_hit_areas: PanelHitAreas::default(),
             pointer: None,
             pointer_pos: None,
@@ -497,11 +492,7 @@ impl App {
 
     /// Milliseconds until the next timer fires, or -1 when nothing is pending.
     fn poll_timeout_ms(&self) -> i32 {
-        let base = poll_timeout_ms([
-            self.mode_hint_until,
-            self.key_repeat.next_deadline(),
-            self.idle_trim_until,
-        ]);
+        let base = poll_timeout_ms([self.mode_hint_until, self.key_repeat.next_deadline()]);
         let mut timeout = panel_poll_timeout_ms(
             base,
             self.panel_visible && self.card_entrance.is_active(),
@@ -657,32 +648,20 @@ impl App {
         };
         match next {
             Some(buf) => {
-                self.idle_trim_until = None;
-                let same_size =
-                    self.panel_visible && self.last_panel_physical_size == Some(buf.physical);
                 surface.attach(Some(buf.buffer), 0, 0);
                 if surface.version() >= 4 {
-                    if let Some((dx, dy, dw, dh)) = buf.damage_physical.filter(|_| same_size) {
-                        surface.damage_buffer(dx, dy, dw, dh);
-                    } else {
-                        surface.damage_buffer(0, 0, buf.physical.0, buf.physical.1);
-                    }
+                    surface.damage_buffer(0, 0, buf.physical.0, buf.physical.1);
                 } else {
                     surface.damage(0, 0, buf.logical.0, buf.logical.1);
                 }
                 surface.commit();
-                self.last_panel_physical_size = Some(buf.physical);
                 self.panel_visible = true;
                 self.panel_showing_voice = showing_voice;
             }
             None => {
                 surface.attach(None, 0, 0);
                 surface.commit();
-                self.last_panel_physical_size = None;
-                if self.panel_visible {
-                    self.panel_visible = false;
-                    self.idle_trim_until = Some(Instant::now() + crate::panel::IDLE_CACHE_TRIM_DELAY);
-                }
+                self.panel_visible = false;
                 if self.panel_showing_voice {
                     self.panel_showing_voice = false;
                     if let Some(renderer) = self.renderer.as_mut() {
@@ -719,7 +698,6 @@ impl App {
                 buffer: &buffer,
                 physical: (1, 1),
                 logical: (1, 1),
-                damage_physical: None,
             }),
             false,
         );
@@ -823,7 +801,6 @@ impl App {
                         buffer: &buffer,
                         physical: (rendered.width as i32, rendered.height as i32),
                         logical: (rendered.logical_width as i32, rendered.logical_height as i32),
-                        damage_physical: None,
                     }),
                     true,
                 );
@@ -865,7 +842,6 @@ impl App {
             logical_height,
             hit_areas,
             box_rects,
-            dirty_rect,
         } = self.renderer.as_mut().unwrap().render_wayland_with_entrance(
             state,
             self.ascii_mode,
@@ -878,14 +854,6 @@ impl App {
         );
         if w == 0 || h == 0 || pixels.is_empty() {
             self.hide_panel_popup();
-            return;
-        }
-        if self.panel_visible
-            && !self.panel_showing_voice
-            && self.last_panel_physical_size == Some((w as i32, h as i32))
-            && dirty_rect == Some((0, 0, 0, 0))
-        {
-            self.panel_hit_areas = hit_areas;
             return;
         }
         let buffer = match self.panel_buffers.write(
@@ -921,15 +889,11 @@ impl App {
         self.panel_scale
             .configure_surface(&surface, logical_width, logical_height);
         self.panel_hit_areas = hit_areas;
-        let damage_physical = dirty_rect
-            .filter(|&(_, _, dw, dh)| dw > 0 && dh > 0)
-            .map(|(dx, dy, dw, dh)| (dx as i32, dy as i32, dw as i32, dh as i32));
         self.commit_panel_buffer(
             Some(PopupBuffer {
                 buffer: &buffer,
                 physical: (w as i32, h as i32),
                 logical: (logical_width as i32, logical_height as i32),
-                damage_physical,
             }),
             false,
         );
@@ -2140,15 +2104,6 @@ fn run_event_loop(
             state.switch_hint = None;
             let theme = app.theme_resolver.current_for_key_path();
             app.show_panel(state, &theme, &qh);
-        }
-
-        if take_expired_deadline(&mut app.idle_trim_until) {
-            if !app.panel_visible {
-                let _ = app.panel_buffers.release_idle();
-                if let Some(renderer) = app.renderer.as_mut() {
-                    renderer.trim_idle_caches();
-                }
-            }
         }
 
         if app.key_repeat.due() {

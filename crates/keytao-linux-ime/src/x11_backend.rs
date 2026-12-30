@@ -33,7 +33,6 @@ use crate::{
         query_x11_shape_opcode, state_prefers_above_anchor, x11_available_panel_body_height,
         x11_monitor_rect_for_point, x11_panel_position_with_options, x11_panel_visual,
         CardEntrance, MonitorRect, PanelPointerState, PanelRenderer, RenderedPanel,
-        IDLE_CACHE_TRIM_DELAY,
     },
     panel_hit::{PanelClick, PanelHitAreas, PanelRect},
     reload_bus,
@@ -264,9 +263,6 @@ struct KeyTaoHandler {
     root: Window,
     panel_win: Window,
     panel_pixmap: Option<(u32, u32, u32)>,
-    last_panel_geom: Option<(i32, i32, u32, u32)>,
-    last_panel_shape: Vec<PanelRect>,
-    idle_trim_until: Option<Instant>,
     panel_depth: u8,
     panel_visual: u32,
     panel_colormap: u32,
@@ -416,9 +412,6 @@ impl KeyTaoHandler {
             root,
             panel_win,
             panel_pixmap: None,
-            last_panel_geom: None,
-            last_panel_shape: Vec::new(),
-            idle_trim_until: None,
             panel_depth: depth,
             panel_visual: visual,
             panel_colormap: colormap,
@@ -566,23 +559,6 @@ impl KeyTaoHandler {
             );
             let _ = self.conn.free_pixmap(pixmap);
         }
-        self.last_panel_geom = None;
-        self.last_panel_shape.clear();
-    }
-
-    fn maybe_trim_idle_caches(&mut self) {
-        if self
-            .idle_trim_until
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            self.idle_trim_until = None;
-            if !self.panel_visible && !self.voice_visible {
-                self.free_panel_pixmap();
-                if let Some(renderer) = self.renderer.as_mut() {
-                    renderer.trim_idle_caches();
-                }
-            }
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -597,14 +573,11 @@ impl KeyTaoHandler {
         native_offset_x: i32,
         prefer_above: bool,
         box_rects: &[PanelRect],
-        monitor_hint: Option<MonitorRect>,
-        dirty_rect: Option<(u32, u32, u32, u32)>,
     ) {
         if w == 0 || h == 0 || pixels.is_empty() {
             self.hide_panel();
             return;
         }
-        self.idle_trim_until = None;
         let margin = self
             .renderer
             .as_ref()
@@ -612,14 +585,12 @@ impl KeyTaoHandler {
         if let Some(renderer) = self.renderer.as_ref() {
             self.last_line_height = renderer.fallback_line_height();
         }
-        let monitor = monitor_hint.unwrap_or_else(|| {
-            x11_monitor_rect_for_point(
-                self.conn.as_ref(),
-                self.root,
-                anchor,
-                (self.screen_width, self.screen_height),
-            )
-        });
+        let monitor = x11_monitor_rect_for_point(
+            self.conn.as_ref(),
+            self.root,
+            anchor,
+            (self.screen_width, self.screen_height),
+        );
         let anchor_x = if centered {
             anchor.0 - (w as i32 - inset * 2) / 2
         } else {
@@ -639,19 +610,10 @@ impl KeyTaoHandler {
             PANEL_CARET_GAP,
         );
 
-        // Atomically upload into an off-screen Pixmap and bind it as
-        // background_pixmap before configure_window / map_window so X11 never
-        // exposes stale pixels at the new window size.
-        let geom = (x, y, w, h);
+        // Upload into an off-screen Pixmap and bind it as background_pixmap
+        // before configure_window / map_window so X11 never exposes stale
+        // pixels at the new window size.
         let size_changed = self.panel_pixmap.map(|(_, pw, ph)| (pw, ph)) != Some((w, h));
-        let unchanged_pixels =
-            self.panel_visible && !size_changed && dirty_rect == Some((0, 0, 0, 0));
-        let geom_changed = self.last_panel_geom != Some(geom);
-        let shape_changed = size_changed || self.last_panel_shape != box_rects;
-        if unchanged_pixels && !geom_changed && !shape_changed {
-            return;
-        }
-
         let mut old_pixmap = None;
         let pixmap = if size_changed {
             let Ok(new_pm) = self.conn.generate_id() else {
@@ -670,51 +632,20 @@ impl KeyTaoHandler {
             self.panel_pixmap.unwrap().0
         };
 
-        if !unchanged_pixels {
-            if let Some((dx, dy, dw, dh)) =
-                dirty_rect.filter(|_| !size_changed && self.panel_visible)
-            {
-                if dw > 0 && dh > 0 && dx + dw <= w && dy + dh <= h {
-                    let stride = w as usize * 4;
-                    let row_bytes = dw as usize * 4;
-                    let mut sub = Vec::with_capacity(row_bytes * dh as usize);
-                    for row in dy..(dy + dh) {
-                        let start = row as usize * stride + dx as usize * 4;
-                        sub.extend_from_slice(&pixels[start..start + row_bytes]);
-                    }
-                    self.conn
-                        .put_image(
-                            ImageFormat::Z_PIXMAP,
-                            pixmap,
-                            self.gc,
-                            dw as u16,
-                            dh as u16,
-                            dx as i16,
-                            dy as i16,
-                            0,
-                            self.panel_depth,
-                            &sub,
-                        )
-                        .ok();
-                }
-            } else {
-                self.conn
-                    .put_image(
-                        ImageFormat::Z_PIXMAP,
-                        pixmap,
-                        self.gc,
-                        w as u16,
-                        h as u16,
-                        0,
-                        0,
-                        0,
-                        self.panel_depth,
-                        pixels,
-                    )
-                    .ok();
-            }
-        }
-
+        self.conn
+            .put_image(
+                ImageFormat::Z_PIXMAP,
+                pixmap,
+                self.gc,
+                w as u16,
+                h as u16,
+                0,
+                0,
+                0,
+                self.panel_depth,
+                pixels,
+            )
+            .ok();
         if size_changed || !self.panel_visible {
             self.conn
                 .change_window_attributes(
@@ -723,42 +654,29 @@ impl KeyTaoHandler {
                 )
                 .ok();
         }
-        if geom_changed {
-            self.conn
-                .configure_window(
-                    self.panel_win,
-                    &ConfigureWindowAux::new().x(x).y(y).width(w).height(h),
-                )
-                .ok();
-            self.last_panel_geom = Some(geom);
-        }
-        if shape_changed {
-            apply_x11_panel_shape(
-                self.conn.as_ref(),
-                self.shape_opcode,
+        self.conn
+            .configure_window(
                 self.panel_win,
-                self.supports_alpha,
-                box_rects,
-                (w, h),
-            );
-            self.last_panel_shape = box_rects.to_vec();
-        }
+                &ConfigureWindowAux::new().x(x).y(y).width(w).height(h),
+            )
+            .ok();
+        apply_x11_panel_shape(
+            self.conn.as_ref(),
+            self.shape_opcode,
+            self.panel_win,
+            self.supports_alpha,
+            box_rects,
+            (w, h),
+        );
 
         if !self.panel_visible {
             self.conn.map_window(self.panel_win).ok();
             self.panel_visible = true;
-        } else if !unchanged_pixels {
-            let (cx, cy, cw, ch) = match dirty_rect.filter(|_| !size_changed) {
-                Some((dx, dy, dw, dh)) if dw > 0 && dh > 0 => {
-                    (dx as i16, dy as i16, dw as u16, dh as u16)
-                }
-                _ => (0, 0, w as u16, h as u16),
-            };
+        } else {
             self.conn
-                .clear_area(false, self.panel_win, cx, cy, cw, ch)
+                .clear_area(false, self.panel_win, 0, 0, w as u16, h as u16)
                 .ok();
         }
-
         if let Some(old) = old_pixmap {
             self.conn.free_pixmap(old).ok();
         }
@@ -818,6 +736,8 @@ impl KeyTaoHandler {
             }
             return;
         }
+        let (root_x, root_y) = self.anchor_point(user_ic);
+        self.last_anchor = (root_x, root_y);
         self.draw_composition(state);
     }
 
@@ -906,7 +826,6 @@ impl KeyTaoHandler {
             box_rects,
             shadow_inset: inset,
             native_offset_x,
-            dirty_rect,
         } = renderer.render_panel_with_pointer(
             state,
             monitor.width as f32,
@@ -928,8 +847,6 @@ impl KeyTaoHandler {
             native_offset_x,
             state_prefers_above_anchor(state),
             &box_rects,
-            Some(monitor),
-            dirty_rect,
         );
     }
 
@@ -1045,19 +962,7 @@ impl KeyTaoHandler {
         self.card_entrance.clear();
         self.last_drawn_state = None;
         let anchor = self.last_anchor;
-        self.draw_panel(
-            &pixels,
-            w,
-            h,
-            anchor,
-            true,
-            inset,
-            0,
-            false,
-            &[],
-            None,
-            None,
-        );
+        self.draw_panel(&pixels, w, h, anchor, true, inset, 0, false, &[]);
         self.mode_hint_until = Some(Instant::now() + duration);
     }
 
@@ -1074,19 +979,7 @@ impl KeyTaoHandler {
         self.card_entrance.clear();
         self.last_drawn_state = None;
         let anchor = self.last_anchor;
-        self.draw_panel(
-            &pixels,
-            w,
-            h,
-            anchor,
-            false,
-            inset,
-            0,
-            false,
-            &[],
-            None,
-            None,
-        );
+        self.draw_panel(&pixels, w, h, anchor, false, inset, 0, false, &[]);
         self.conn.flush().ok();
     }
 
@@ -1173,17 +1066,6 @@ impl KeyTaoHandler {
             }
             None => -1,
         };
-        if let Some(deadline) = self.idle_trim_until {
-            let now = Instant::now();
-            let ms = if deadline <= now {
-                0
-            } else {
-                (deadline - now).as_millis().min(i32::MAX as u128) as i32
-            };
-            if timeout < 0 || ms < timeout {
-                timeout = ms;
-            }
-        }
         if self.panel_visible && self.card_entrance.is_active() && (timeout < 0 || timeout > 16) {
             timeout = 16;
         }
@@ -1724,7 +1606,6 @@ impl KeyTaoHandler {
             self.free_panel_pixmap();
             self.conn.flush().ok();
             self.panel_visible = false;
-            self.idle_trim_until = Some(Instant::now() + IDLE_CACHE_TRIM_DELAY);
         }
     }
 }
@@ -2375,7 +2256,6 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
 
         handler.refresh_deployment_hint();
         handler.expire_mode_hint();
-        handler.maybe_trim_idle_caches();
         handler.tick_prediction_animation();
         handler.maybe_claim_menu_voice_toggle(&mut server);
         handler.tick_voice(&mut server);

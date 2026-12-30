@@ -66,23 +66,6 @@ impl WaylandPanelBuffers {
         }
     }
 
-    /// Release the SHM memfd mapping, pool, and buffers once the popup has been
-    /// hidden and no buffer is still held by the compositor.
-    pub fn release_idle(&mut self) -> bool {
-        if self.slots.iter().flatten().any(|slot| slot.busy) {
-            return false;
-        }
-        for slot in &mut self.slots {
-            if let Some(buf) = slot.take() {
-                buf.proxy.destroy();
-            }
-        }
-        if let Some((_, pool, _)) = self.pool.take() {
-            pool.destroy();
-        }
-        true
-    }
-
     #[cfg(test)]
     pub fn release_all(&mut self) {
         for slot in self.slots.iter_mut().flatten() {
