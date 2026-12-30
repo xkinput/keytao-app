@@ -145,6 +145,23 @@ pub struct MobileKeyboardMeta {
     pub recommended_schemas: Vec<String>,
 }
 
+/// Non-fatal or fallback diagnostic attached when active keyboard resolution
+/// had to repair damaged fields or fall back from the active file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyboardProblem {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_variant: Option<String>,
+    #[serde(default)]
+    pub can_reapply: bool,
+    #[serde(default)]
+    pub fell_back_to_default: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MobileLayout {
@@ -199,6 +216,8 @@ pub struct MobileLayout {
     pub symbol_rows: Vec<Vec<MobileKey>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub layers: BTreeMap<String, Vec<Vec<MobileKey>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<KeyboardProblem>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -376,6 +395,7 @@ impl Default for MobileLayout {
             number_rows: Vec::new(),
             symbol_rows: Vec::new(),
             layers: BTreeMap::new(),
+            problem: None,
         }
     }
 }
@@ -415,34 +435,7 @@ pub fn resolve_mobile_layout_from_paths(
         let Some(path) = user_layout_path else {
             return Ok(crate::keyboard_store::default_builtin_layout());
         };
-        let content = match fs::read_to_string(path) {
-            Ok(content) => content,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(crate::keyboard_store::default_builtin_layout());
-            }
-            Err(error) => return Err(error),
-        };
-        if content == DEFAULT_MOBILE_LAYOUT_YAML {
-            return Ok(crate::keyboard_store::default_builtin_layout());
-        }
-        if let Some(builtin) =
-            crate::keyboard_store::resolve_compiled_builtin_for_path(path, &content)
-        {
-            return Ok(builtin);
-        }
-        let partial = parse_mobile_layout_yaml(&content);
-        drop(content);
-        let mut layout = bundled_layout(true);
-        let mut explicit_adaptive_height = None;
-        if let Some(partial) = partial {
-            if partial.adaptive_height.is_some() {
-                explicit_adaptive_height = partial.adaptive_height;
-            }
-            layout.apply(partial);
-        }
-        layout.built_in = false;
-        layout.adaptive_height = explicit_adaptive_height.unwrap_or(false);
-        return Ok(sanitize(layout));
+        return crate::keyboard_store::resolve_active_keyboard_io(path).map(|r| r.layout);
     }
 
     let mut layout = bundled_layout(true);
@@ -474,7 +467,16 @@ pub fn resolve_mobile_layout_from_paths(
             continue;
         }
         from_builtin = false;
-        if let Some(partial) = parse_mobile_layout_yaml(&content) {
+        let parsed = parse_mobile_layout_yaml_tolerant(&content);
+        if !parsed.warnings.is_empty() {
+            let (hint_id, _) = extract_header_hints(&content);
+            log_keyboard_fallback(
+                hint_id.as_deref().unwrap_or(&layout.id),
+                "field_repaired",
+                &parsed.warnings.join("; "),
+            );
+        }
+        if let Some(partial) = parsed.partial {
             if partial.adaptive_height.is_some() {
                 explicit_adaptive_height = partial.adaptive_height;
             }
@@ -512,7 +514,16 @@ pub(crate) fn resolve_mobile_layout_from_yaml_with_built_in(
     content: &str,
     built_in: bool,
 ) -> MobileLayout {
-    match parse_mobile_layout_yaml(content) {
+    let parsed = parse_mobile_layout_yaml_tolerant(content);
+    if !parsed.warnings.is_empty() {
+        let (hint_id, _) = extract_header_hints(content);
+        log_keyboard_fallback(
+            hint_id.as_deref().unwrap_or(DEFAULT_KEYBOARD_ID),
+            "field_repaired",
+            &parsed.warnings.join("; "),
+        );
+    }
+    match parsed.partial {
         Some(partial) => resolve_mobile_layout_from_partial(partial, built_in),
         None => {
             let mut layout = bundled_layout(true);
@@ -795,17 +806,776 @@ pub(crate) fn default_layer_names() -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
+pub(crate) fn log_keyboard_fallback(id: &str, stage: &str, reason: &str) {
+    let clean_id = if id.trim().is_empty() { "unknown" } else { id.trim() };
+    let clean_reason = reason.replace(['\n', '\r'], " ");
+    eprintln!("[keytao-keyboard-fallback] id={clean_id} stage={stage} reason={clean_reason}");
+}
+
+/// Best-effort extraction of `(id, variant)` from header lines even when the
+/// rest of `keyboard.yaml` has broken YAML syntax.
+pub(crate) fn extract_header_hints(content: &str) -> (Option<String>, Option<String>) {
+    let filled = |value: String| {
+        let trimmed = value.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    };
+    if let Ok(val) = serde_yaml::from_str::<serde_yaml::Value>(content) {
+        let map = val
+            .as_mapping()
+            .and_then(|m| {
+                m.get(serde_yaml::Value::String("keyboard".into()))
+                    .and_then(serde_yaml::Value::as_mapping)
+                    .or(Some(m))
+            });
+        if let Some(map) = map {
+            let get_str = |m: &serde_yaml::Mapping, key: &str| {
+                m.get(serde_yaml::Value::String(key.into()))
+                    .and_then(serde_yaml::Value::as_str)
+                    .and_then(|s| filled(s.to_string()))
+            };
+            let id = get_str(map, "keyboardId").or_else(|| {
+                map.get(serde_yaml::Value::String("meta".into()))
+                    .and_then(serde_yaml::Value::as_mapping)
+                    .and_then(|meta| get_str(meta, "id"))
+            });
+            let variant = get_str(map, "keyboardVariant");
+            if id.is_some() || variant.is_some() {
+                return (id, variant);
+            }
+        }
+    }
+    // Line scan fallback for truncated / syntactically broken YAML or JSON.
+    let mut keyboard_id = None;
+    let mut meta_id = None;
+    let mut keyboard_variant = None;
+    let mut in_meta = false;
+    for raw_line in content.lines() {
+        let line = raw_line.trim_end();
+        if line.is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        let trimmed = line.trim();
+        if indent == 0 {
+            in_meta = trimmed == "meta:" || trimmed.starts_with("meta: {");
+            if let Some(rest) = trimmed.strip_prefix("keyboardId:") {
+                keyboard_id = filled(rest.split('#').next().unwrap_or("").to_string());
+            } else if let Some(rest) = trimmed.strip_prefix("keyboardVariant:") {
+                keyboard_variant = filled(rest.split('#').next().unwrap_or("").to_string());
+            } else if let Some(rest) = trimmed.strip_prefix("\"keyboardId\":") {
+                keyboard_id = filled(rest.trim_end_matches(',').to_string());
+            } else if let Some(rest) = trimmed.strip_prefix("\"keyboardVariant\":") {
+                keyboard_variant = filled(rest.trim_end_matches(',').to_string());
+            }
+            if in_meta && trimmed.contains("id:") {
+                if let Some(after) = trimmed.split("id:").nth(1) {
+                    let cand = after.split([',', '}', '#']).next().unwrap_or("");
+                    if meta_id.is_none() {
+                        meta_id = filled(cand.to_string());
+                    }
+                }
+            }
+        } else if in_meta {
+            if let Some(rest) = trimmed.strip_prefix("id:") {
+                if meta_id.is_none() {
+                    meta_id = filled(rest.split('#').next().unwrap_or("").to_string());
+                }
+            }
+        }
+    }
+    (keyboard_id.or(meta_id), keyboard_variant)
+}
+
 /// The `(id, variant_id)` the IME shows for `content`; a file it cannot read counts as
 /// the default keyboard, as in [`resolve_mobile_layout_from_paths`].
 pub(crate) fn extract_layout_id_and_variant(content: &str) -> (String, Option<String>) {
     let filled = |value: &String| !value.trim().is_empty();
-    let partial = parse_mobile_layout_yaml(content).unwrap_or_default();
+    let partial = parse_mobile_layout_yaml_tolerant(content).partial.unwrap_or_default();
     let id = partial
         .keyboard_id
         .filter(filled)
         .or_else(|| partial.meta.and_then(|meta| meta.id).filter(filled))
         .unwrap_or_else(|| DEFAULT_KEYBOARD_ID.to_string());
     (id, partial.keyboard_variant.filter(filled))
+}
+
+pub(crate) struct TolerantParseResult {
+    pub partial: Option<PartialMobileLayout>,
+    pub warnings: Vec<String>,
+    pub rows_damaged: bool,
+    pub syntax_error: Option<String>,
+}
+
+fn yaml_get<'a>(
+    map: &'a serde_yaml::Mapping,
+    names: &[&'static str],
+) -> Option<(&'static str, &'a serde_yaml::Value)> {
+    for &name in names {
+        if let Some(val) = map.get(serde_yaml::Value::String(name.into())) {
+            return Some((name, val));
+        }
+    }
+    None
+}
+
+fn parse_field_tolerant<T: for<'de> Deserialize<'de>>(
+    map: &serde_yaml::Mapping,
+    names: &[&'static str],
+    path_prefix: &str,
+    warnings: &mut Vec<String>,
+) -> Option<T> {
+    let (name, val) = yaml_get(map, names)?;
+    if val.is_null() {
+        return None;
+    }
+    match T::deserialize(val) {
+        Ok(parsed) => Some(parsed),
+        Err(err) => {
+            let field = if path_prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{path_prefix}.{name}")
+            };
+            warnings.push(format!("{field}: {err}"));
+            None
+        }
+    }
+}
+
+fn parse_string_list_tolerant(
+    val: &serde_yaml::Value,
+    path: &str,
+    warnings: &mut Vec<String>,
+) -> Option<Vec<String>> {
+    if val.is_null() {
+        return None;
+    }
+    let Some(seq) = val.as_sequence() else {
+        warnings.push(format!("{path}: expected sequence"));
+        return None;
+    };
+    let mut out = Vec::with_capacity(seq.len());
+    for (i, item) in seq.iter().enumerate() {
+        match String::deserialize(item) {
+            Ok(s) => out.push(s),
+            Err(err) => warnings.push(format!("{path}[{i}]: {err}")),
+        }
+    }
+    Some(out)
+}
+
+fn parse_command_tolerant(
+    map: &serde_yaml::Mapping,
+    name: &'static str,
+    path_prefix: &str,
+    warnings: &mut Vec<String>,
+) -> Option<MobileCommand> {
+    let (_, val) = yaml_get(map, &[name])?;
+    if val.is_null() {
+        return None;
+    }
+    if let Ok(cmd) = MobileCommand::deserialize(val) {
+        return Some(cmd);
+    }
+    let path = format!("{path_prefix}.{name}");
+    let Some(cmd_map) = val.as_mapping() else {
+        warnings.push(format!("{path}: expected command object"));
+        return None;
+    };
+    let Some(command_type) = parse_field_tolerant::<String>(cmd_map, &["type"], &path, warnings) else {
+        warnings.push(format!("{path}: missing command type"));
+        return None;
+    };
+    Some(MobileCommand {
+        command_type,
+        value: parse_field_tolerant(cmd_map, &["value"], &path, warnings),
+        fallback_value: parse_field_tolerant(cmd_map, &["fallbackValue"], &path, warnings),
+    })
+}
+
+fn parse_alternates_tolerant(
+    map: &serde_yaml::Mapping,
+    name: &'static str,
+    path_prefix: &str,
+    warnings: &mut Vec<String>,
+) -> Vec<MobileKeyAlternate> {
+    let Some((_, val)) = yaml_get(map, &[name]) else {
+        return Vec::new();
+    };
+    if val.is_null() {
+        return Vec::new();
+    }
+    let path = format!("{path_prefix}.{name}");
+    let Some(seq) = val.as_sequence() else {
+        warnings.push(format!("{path}: expected sequence"));
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (i, item) in seq.iter().enumerate() {
+        if let Ok(alt) = MobileKeyAlternate::deserialize(item) {
+            out.push(alt);
+            continue;
+        }
+        let item_path = format!("{path}[{i}]");
+        let Some(m) = item.as_mapping() else {
+            warnings.push(format!("{item_path}: expected object"));
+            continue;
+        };
+        let Some(label) = parse_field_tolerant::<String>(m, &["label"], &item_path, warnings) else {
+            warnings.push(format!("{item_path}: missing label"));
+            continue;
+        };
+        out.push(MobileKeyAlternate {
+            label,
+            value: parse_field_tolerant(m, &["value"], &item_path, warnings),
+            rime_value: parse_field_tolerant(m, &["rimeValue"], &item_path, warnings),
+            action: parse_command_tolerant(m, "action", &item_path, warnings),
+        });
+    }
+    out
+}
+
+fn parse_stack_tolerant(
+    map: &serde_yaml::Mapping,
+    path_prefix: &str,
+    warnings: &mut Vec<String>,
+) -> Vec<MobileKeyStackItem> {
+    let Some((_, val)) = yaml_get(map, &["stack"]) else {
+        return Vec::new();
+    };
+    if val.is_null() {
+        return Vec::new();
+    }
+    let path = format!("{path_prefix}.stack");
+    let Some(seq) = val.as_sequence() else {
+        warnings.push(format!("{path}: expected sequence"));
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (i, item) in seq.iter().enumerate() {
+        if let Ok(stack_item) = MobileKeyStackItem::deserialize(item) {
+            out.push(stack_item);
+            continue;
+        }
+        let item_path = format!("{path}[{i}]");
+        let Some(m) = item.as_mapping() else {
+            warnings.push(format!("{item_path}: expected object"));
+            continue;
+        };
+        let Some(label) = parse_field_tolerant::<String>(m, &["label"], &item_path, warnings) else {
+            warnings.push(format!("{item_path}: missing label"));
+            continue;
+        };
+        out.push(MobileKeyStackItem {
+            label,
+            value: parse_field_tolerant(m, &["value"], &item_path, warnings),
+            ascii_label: parse_field_tolerant(m, &["asciiLabel"], &item_path, warnings),
+            ascii_value: parse_field_tolerant(m, &["asciiValue"], &item_path, warnings),
+            rime_value: parse_field_tolerant(m, &["rimeValue"], &item_path, warnings),
+            action: parse_command_tolerant(m, "action", &item_path, warnings),
+            ascii_action: parse_command_tolerant(m, "asciiAction", &item_path, warnings),
+        });
+    }
+    out
+}
+
+fn parse_slots_tolerant(
+    map: &serde_yaml::Mapping,
+    path_prefix: &str,
+    warnings: &mut Vec<String>,
+) -> Option<Box<MobileKeySlots>> {
+    let (_, val) = yaml_get(map, &["slots"])?;
+    if val.is_null() {
+        return None;
+    }
+    if let Ok(slots) = MobileKeySlots::deserialize(val) {
+        return Some(Box::new(slots));
+    }
+    let path = format!("{path_prefix}.slots");
+    let Some(m) = val.as_mapping() else {
+        warnings.push(format!("{path}: expected object"));
+        return None;
+    };
+    let bottom_lines = yaml_get(m, &["bottomLines"])
+        .and_then(|(_, v)| parse_string_list_tolerant(v, &format!("{path}.bottomLines"), warnings))
+        .unwrap_or_default();
+    Some(Box::new(MobileKeySlots {
+        top_left: parse_field_tolerant(m, &["topLeft"], &path, warnings),
+        top_center: parse_field_tolerant(m, &["topCenter"], &path, warnings),
+        top_right: parse_field_tolerant(m, &["topRight"], &path, warnings),
+        center_left: parse_field_tolerant(m, &["centerLeft"], &path, warnings),
+        center_right: parse_field_tolerant(m, &["centerRight"], &path, warnings),
+        label_sub: parse_field_tolerant(m, &["labelSub"], &path, warnings),
+        bottom_left: parse_field_tolerant(m, &["bottomLeft"], &path, warnings),
+        bottom_center: parse_field_tolerant(m, &["bottomCenter"], &path, warnings),
+        bottom_right: parse_field_tolerant(m, &["bottomRight"], &path, warnings),
+        bottom_lines,
+    }))
+}
+
+fn parse_mnemonic_tolerant(
+    map: &serde_yaml::Mapping,
+    path_prefix: &str,
+    warnings: &mut Vec<String>,
+) -> Option<Box<MobileKeyMnemonic>> {
+    let (_, val) = yaml_get(map, &["mnemonic"])?;
+    if val.is_null() {
+        return None;
+    }
+    if let Ok(mnemonic) = MobileKeyMnemonic::deserialize(val) {
+        return Some(Box::new(mnemonic));
+    }
+    let path = format!("{path_prefix}.mnemonic");
+    let Some(m) = val.as_mapping() else {
+        warnings.push(format!("{path}: expected object"));
+        return None;
+    };
+    let bottom_lines = yaml_get(m, &["bottomLines"])
+        .and_then(|(_, v)| parse_string_list_tolerant(v, &format!("{path}.bottomLines"), warnings))
+        .unwrap_or_default();
+    Some(Box::new(MobileKeyMnemonic {
+        top: parse_field_tolerant(m, &["top"], &path, warnings),
+        top_badge: parse_field_tolerant(m, &["topBadge"], &path, warnings),
+        bottom_lines,
+        tone: parse_field_tolerant(m, &["tone"], &path, warnings),
+        group: parse_field_tolerant(m, &["group"], &path, warnings),
+        hide_regular_slots: parse_field_tolerant(m, &["hideRegularSlots"], &path, warnings)
+            .unwrap_or(true),
+    }))
+}
+
+fn parse_key_tolerant(
+    val: &serde_yaml::Value,
+    path: &str,
+    warnings: &mut Vec<String>,
+) -> Option<MobileKey> {
+    if let Ok(key) = MobileKey::deserialize(val) {
+        return Some(key);
+    }
+    let Some(m) = val.as_mapping() else {
+        warnings.push(format!("{path}: expected key object"));
+        return None;
+    };
+    let Some(label) = parse_field_tolerant::<String>(m, &["label"], path, warnings) else {
+        warnings.push(format!("{path}: missing valid label, key skipped"));
+        return None;
+    };
+    let parse_gap = |name: &'static str| {
+        yaml_get(m, &[name]).and_then(|(_, v)| deserialize_lossy_key_gap(v).ok().flatten())
+    };
+    Some(MobileKey {
+        label,
+        accessibility_label: parse_field_tolerant(m, &["accessibilityLabel"], path, warnings),
+        icon: parse_field_tolerant(m, &["icon"], path, warnings),
+        value: parse_field_tolerant(m, &["value"], path, warnings),
+        ascii_label: parse_field_tolerant(m, &["asciiLabel"], path, warnings),
+        ascii_value: parse_field_tolerant(m, &["asciiValue"], path, warnings),
+        rime_value: parse_field_tolerant(m, &["rimeValue"], path, warnings),
+        hint: parse_field_tolerant(m, &["hint"], path, warnings),
+        bottom_hint: parse_field_tolerant(m, &["bottomHint"], path, warnings),
+        weight: parse_field_tolerant(m, &["weight"], path, warnings),
+        gap_left: parse_gap("gapLeft"),
+        gap_right: parse_gap("gapRight"),
+        style: parse_field_tolerant(m, &["style"], path, warnings),
+        group: parse_field_tolerant(m, &["group"], path, warnings),
+        slots: parse_slots_tolerant(m, path, warnings),
+        mnemonic: parse_mnemonic_tolerant(m, path, warnings),
+        action: parse_command_tolerant(m, "action", path, warnings).map(Box::new),
+        ascii_action: parse_command_tolerant(m, "asciiAction", path, warnings).map(Box::new),
+        swipe_up: parse_command_tolerant(m, "swipeUp", path, warnings).map(Box::new),
+        swipe_down: parse_command_tolerant(m, "swipeDown", path, warnings).map(Box::new),
+        swipe_left: parse_command_tolerant(m, "swipeLeft", path, warnings).map(Box::new),
+        swipe_right: parse_command_tolerant(m, "swipeRight", path, warnings).map(Box::new),
+        long_press: parse_command_tolerant(m, "longPress", path, warnings).map(Box::new),
+        ascii_long_press: parse_command_tolerant(m, "asciiLongPress", path, warnings).map(Box::new),
+        alternates: parse_alternates_tolerant(m, "alternates", path, warnings),
+        ascii_alternates: parse_alternates_tolerant(m, "asciiAlternates", path, warnings),
+        row_span: parse_field_tolerant(m, &["rowSpan"], path, warnings),
+        stack_item_height: parse_field_tolerant(m, &["stackItemHeight"], path, warnings),
+        stack: parse_stack_tolerant(m, path, warnings),
+    })
+}
+
+fn parse_rows_tolerant(
+    val: &serde_yaml::Value,
+    path: &str,
+    warnings: &mut Vec<String>,
+) -> Option<Vec<Vec<MobileKey>>> {
+    if val.is_null() {
+        return None;
+    }
+    if let Ok(rows) = Vec::<Vec<MobileKey>>::deserialize(val) {
+        return Some(rows);
+    }
+    let Some(seq) = val.as_sequence() else {
+        warnings.push(format!("{path}: expected rows sequence"));
+        return None;
+    };
+    let mut rows = Vec::with_capacity(seq.len());
+    for (r, row_val) in seq.iter().enumerate() {
+        let row_path = format!("{path}[{r}]");
+        let Some(row_seq) = row_val.as_sequence() else {
+            warnings.push(format!("{row_path}: expected key row sequence"));
+            continue;
+        };
+        let mut keys = Vec::with_capacity(row_seq.len());
+        for (k, key_val) in row_seq.iter().enumerate() {
+            if let Some(key) = parse_key_tolerant(key_val, &format!("{row_path}[{k}]"), warnings) {
+                keys.push(key);
+            }
+        }
+        if !keys.is_empty() {
+            rows.push(keys);
+        }
+    }
+    Some(rows)
+}
+
+fn parse_meta_tolerant(
+    map: &serde_yaml::Mapping,
+    warnings: &mut Vec<String>,
+) -> Option<MobileKeyboardMeta> {
+    let (_, val) = yaml_get(map, &["meta"])?;
+    if val.is_null() {
+        return None;
+    }
+    if let Ok(meta) = MobileKeyboardMeta::deserialize(val) {
+        return Some(meta);
+    }
+    let Some(m) = val.as_mapping() else {
+        warnings.push("meta: expected object".into());
+        return None;
+    };
+    let recommended_schemas = yaml_get(m, &["recommendedSchemas"])
+        .and_then(|(_, v)| parse_string_list_tolerant(v, "meta.recommendedSchemas", warnings))
+        .unwrap_or_default();
+    Some(MobileKeyboardMeta {
+        id: parse_field_tolerant(m, &["id"], "meta", warnings),
+        name: parse_field_tolerant(m, &["name"], "meta", warnings),
+        variant_name: parse_field_tolerant(m, &["variantName"], "meta", warnings),
+        author: parse_field_tolerant(m, &["author"], "meta", warnings),
+        description: parse_field_tolerant(m, &["description"], "meta", warnings),
+        recommended_schemas,
+    })
+}
+
+fn parse_floating_tolerant(
+    map: &serde_yaml::Mapping,
+    warnings: &mut Vec<String>,
+) -> Option<PartialMobileFloatingLayout> {
+    let (_, val) = yaml_get(map, &["floating"])?;
+    if val.is_null() {
+        return None;
+    }
+    if let Ok(floating) = PartialMobileFloatingLayout::deserialize(val) {
+        return Some(floating);
+    }
+    let Some(m) = val.as_mapping() else {
+        warnings.push("floating: expected object".into());
+        return None;
+    };
+    let parse_profile = |name: &'static str, warnings: &mut Vec<String>| -> Option<PartialMobileFloatingProfile> {
+        let (_, v) = yaml_get(m, &[name])?;
+        if v.is_null() {
+            return None;
+        }
+        let path = format!("floating.{name}");
+        let Some(pm) = v.as_mapping() else {
+            warnings.push(format!("{path}: expected object"));
+            return None;
+        };
+        Some(PartialMobileFloatingProfile {
+            enabled: parse_field_tolerant(pm, &["enabled"], &path, warnings),
+            scale: parse_field_tolerant(pm, &["scale"], &path, warnings),
+        })
+    };
+    Some(PartialMobileFloatingLayout {
+        margin: parse_field_tolerant(m, &["margin", "marginDp"], "floating", warnings),
+        portrait: parse_profile("portrait", warnings),
+        landscape: parse_profile("landscape", warnings),
+    })
+}
+
+fn parse_key_groups_tolerant(
+    map: &serde_yaml::Mapping,
+    warnings: &mut Vec<String>,
+) -> Option<BTreeMap<String, MobileKeyGroup>> {
+    let (_, val) = yaml_get(map, &["keyGroups"])?;
+    if val.is_null() {
+        return None;
+    }
+    if let Ok(groups) = BTreeMap::<String, MobileKeyGroup>::deserialize(val) {
+        return Some(groups);
+    }
+    let Some(m) = val.as_mapping() else {
+        warnings.push("keyGroups: expected object".into());
+        return None;
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in m {
+        let Some(name) = k.as_str() else { continue };
+        let path = format!("keyGroups.{name}");
+        if let Ok(group) = MobileKeyGroup::deserialize(v) {
+            out.insert(name.to_string(), group);
+            continue;
+        }
+        let Some(gm) = v.as_mapping() else {
+            warnings.push(format!("{path}: expected object"));
+            continue;
+        };
+        let parse_style = |mode: &'static str, warnings: &mut Vec<String>| -> Option<MobileKeyGroupStyle> {
+            let (_, sv) = yaml_get(gm, &[mode])?;
+            if sv.is_null() {
+                return None;
+            }
+            let spath = format!("{path}.{mode}");
+            if let Ok(style) = MobileKeyGroupStyle::deserialize(sv) {
+                return Some(style);
+            }
+            let Some(sm) = sv.as_mapping() else {
+                warnings.push(format!("{spath}: expected object"));
+                return None;
+            };
+            Some(MobileKeyGroupStyle {
+                background: parse_field_tolerant(sm, &["background"], &spath, warnings),
+                foreground: parse_field_tolerant(sm, &["foreground"], &spath, warnings),
+                hint_foreground: parse_field_tolerant(sm, &["hintForeground"], &spath, warnings),
+                border_color: parse_field_tolerant(sm, &["borderColor"], &spath, warnings),
+            })
+        };
+        out.insert(
+            name.to_string(),
+            MobileKeyGroup {
+                light: parse_style("light", warnings),
+                dark: parse_style("dark", warnings),
+            },
+        );
+    }
+    Some(out)
+}
+
+fn parse_toolbar_buttons_tolerant(
+    map: &serde_yaml::Mapping,
+    warnings: &mut Vec<String>,
+) -> Option<Vec<MobileToolbarButton>> {
+    let (_, val) = yaml_get(map, &["toolbarButtons"])?;
+    if val.is_null() {
+        return None;
+    }
+    if let Ok(buttons) = Vec::<MobileToolbarButton>::deserialize(val) {
+        return Some(buttons);
+    }
+    let Some(seq) = val.as_sequence() else {
+        warnings.push("toolbarButtons: expected sequence".into());
+        return None;
+    };
+    let mut out = Vec::new();
+    for (i, item) in seq.iter().enumerate() {
+        if let Ok(btn) = MobileToolbarButton::deserialize(item) {
+            out.push(btn);
+            continue;
+        }
+        let path = format!("toolbarButtons[{i}]");
+        let Some(m) = item.as_mapping() else {
+            warnings.push(format!("{path}: expected object"));
+            continue;
+        };
+        let Some(id) = parse_field_tolerant::<String>(m, &["id"], &path, warnings) else {
+            warnings.push(format!("{path}: missing id"));
+            continue;
+        };
+        out.push(MobileToolbarButton {
+            id,
+            label: parse_field_tolerant(m, &["label"], &path, warnings).unwrap_or_default(),
+            action: parse_command_tolerant(m, "action", &path, warnings),
+            long_press: parse_command_tolerant(m, "longPress", &path, warnings),
+            icon: parse_field_tolerant(m, &["icon"], &path, warnings),
+            enabled: parse_field_tolerant(m, &["enabled"], &path, warnings).unwrap_or(true),
+        });
+    }
+    Some(out)
+}
+
+fn parse_layers_tolerant(
+    map: &serde_yaml::Mapping,
+    warnings: &mut Vec<String>,
+) -> Option<BTreeMap<String, Option<Vec<Vec<MobileKey>>>>> {
+    let (field_name, val) = yaml_get(map, &["layers", "pages", "keyboards"])?;
+    if val.is_null() {
+        return None;
+    }
+    let Some(m) = val.as_mapping() else {
+        warnings.push(format!("{field_name}: expected object"));
+        return None;
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in m {
+        let Some(name) = k.as_str() else { continue };
+        if v.is_null() {
+            out.insert(name.to_string(), None);
+            continue;
+        }
+        let layer_path = format!("{field_name}.{name}");
+        let rows_val = if let Some(lm) = v.as_mapping() {
+            match yaml_get(lm, &["rows"]) {
+                Some((_, r)) => r,
+                None => {
+                    warnings.push(format!("{layer_path}: missing rows"));
+                    continue;
+                }
+            }
+        } else {
+            v
+        };
+        if let Some(rows) = parse_rows_tolerant(rows_val, &layer_path, warnings) {
+            if !rows.is_empty() {
+                out.insert(name.to_string(), Some(rows));
+            }
+        }
+    }
+    Some(out)
+}
+
+pub(crate) fn parse_mobile_layout_yaml_tolerant(content: &str) -> TolerantParseResult {
+    // Fast path for clean files: zero extra allocations.
+    if let Ok(file) = serde_yaml::from_str::<PartialMobileLayout>(content) {
+        return TolerantParseResult {
+            partial: file.into_layout(),
+            warnings: Vec::new(),
+            rows_damaged: false,
+            syntax_error: None,
+        };
+    }
+    #[derive(Deserialize)]
+    struct LegacyThemeLayout {
+        keyboard: Option<PartialMobileLayout>,
+    }
+    if let Ok(theme) = serde_yaml::from_str::<LegacyThemeLayout>(content) {
+        if let Some(kb) = theme.keyboard {
+            return TolerantParseResult {
+                partial: kb.into_layout(),
+                warnings: Vec::new(),
+                rows_damaged: false,
+                syntax_error: None,
+            };
+        }
+    }
+
+    let root = match serde_yaml::from_str::<serde_yaml::Value>(content) {
+        Ok(val) => val,
+        Err(err) => {
+            return TolerantParseResult {
+                partial: None,
+                warnings: vec![format!("yaml syntax error: {err}")],
+                rows_damaged: false,
+                syntax_error: Some(err.to_string()),
+            };
+        }
+    };
+    let Some(root_map) = root.as_mapping() else {
+        return TolerantParseResult {
+            partial: None,
+            warnings: vec!["root is not a mapping".into()],
+            rows_damaged: false,
+            syntax_error: Some("root is not a mapping".into()),
+        };
+    };
+    let map = match yaml_get(root_map, &["keyboard"]) {
+        Some((_, kb_val)) => match kb_val.as_mapping() {
+            Some(kb_map) => kb_map,
+            None => {
+                return TolerantParseResult {
+                    partial: None,
+                    warnings: vec!["keyboard section is not a mapping".into()],
+                    rows_damaged: false,
+                    syntax_error: Some("keyboard section is not a mapping".into()),
+                };
+            }
+        },
+        None => root_map,
+    };
+
+    let mut warnings = Vec::new();
+    let had_non_null_rows = yaml_get(map, &["rows"]).is_some_and(|(_, v)| !v.is_null());
+    let rows = yaml_get(map, &["rows"])
+        .and_then(|(_, v)| parse_rows_tolerant(v, "rows", &mut warnings));
+    let rows_damaged = had_non_null_rows
+        && !rows
+            .as_ref()
+            .is_some_and(|r| r.iter().any(|row| !row.is_empty()));
+
+    let partial = PartialMobileLayout {
+        keyboard: None,
+        version: parse_field_tolerant(map, &["version"], "", &mut warnings),
+        meta: parse_meta_tolerant(map, &mut warnings),
+        keyboard_id: parse_field_tolerant(map, &["keyboardId"], "", &mut warnings),
+        keyboard_variant: parse_field_tolerant(map, &["keyboardVariant"], "", &mut warnings),
+        keyboard_name: parse_field_tolerant(map, &["keyboardName"], "", &mut warnings),
+        adaptive_height: parse_field_tolerant(map, &["adaptiveHeight"], "", &mut warnings),
+        key_rules: parse_field_tolerant(map, &["keyRules"], "", &mut warnings),
+        inherits_default_layers: parse_field_tolerant(
+            map,
+            &["inheritsDefaultLayers"],
+            "",
+            &mut warnings,
+        ),
+        number_row: parse_field_tolerant(map, &["numberRow"], "", &mut warnings),
+        key_groups: parse_key_groups_tolerant(map, &mut warnings),
+        height: parse_field_tolerant(map, &["height", "keyboardHeightDp"], "", &mut warnings),
+        candidate_bar_height: parse_field_tolerant(
+            map,
+            &["candidateBarHeight", "candidateBarHeightDp"],
+            "",
+            &mut warnings,
+        ),
+        bottom_inset: parse_field_tolerant(
+            map,
+            &["bottomInset", "keyboardBottomInsetDp"],
+            "",
+            &mut warnings,
+        ),
+        horizontal_gap: parse_field_tolerant(
+            map,
+            &["horizontalGap", "horizontalGapDp"],
+            "",
+            &mut warnings,
+        ),
+        vertical_gap: parse_field_tolerant(
+            map,
+            &["verticalGap", "verticalGapDp"],
+            "",
+            &mut warnings,
+        ),
+        outer_inset: parse_field_tolerant(map, &["outerInset", "outerInsetDp"], "", &mut warnings),
+        max_key_height: parse_field_tolerant(
+            map,
+            &["maxKeyHeight", "maxKeyHeightDp"],
+            "",
+            &mut warnings,
+        ),
+        symbol_auto_return: parse_field_tolerant(map, &["symbolAutoReturn"], "", &mut warnings),
+        hint_align: parse_field_tolerant(map, &["hintAlign"], "", &mut warnings),
+        bottom_hint_align: parse_field_tolerant(map, &["bottomHintAlign"], "", &mut warnings),
+        phrases: yaml_get(map, &["phrases"])
+            .and_then(|(_, v)| parse_string_list_tolerant(v, "phrases", &mut warnings)),
+        toolbar_buttons: parse_toolbar_buttons_tolerant(map, &mut warnings),
+        floating: parse_floating_tolerant(map, &mut warnings),
+        rows,
+        ascii_rows: yaml_get(map, &["asciiRows"])
+            .and_then(|(_, v)| parse_rows_tolerant(v, "asciiRows", &mut warnings)),
+        number_rows: yaml_get(map, &["numberRows"])
+            .and_then(|(_, v)| parse_rows_tolerant(v, "numberRows", &mut warnings)),
+        symbol_rows: yaml_get(map, &["symbolRows"])
+            .and_then(|(_, v)| parse_rows_tolerant(v, "symbolRows", &mut warnings)),
+        layers: parse_layers_tolerant(map, &mut warnings),
+    };
+
+    TolerantParseResult {
+        partial: partial.into_layout(),
+        warnings,
+        rows_damaged,
+        syntax_error: None,
+    }
 }
 
 fn bundled_layout(inherit_layers: bool) -> MobileLayout {
@@ -832,16 +1602,7 @@ pub(crate) fn parse_mobile_layout_value_strict(
 }
 
 fn parse_mobile_layout_yaml(content: &str) -> Option<PartialMobileLayout> {
-    if let Ok(file) = serde_yaml::from_str::<PartialMobileLayout>(content) {
-        return file.into_layout();
-    }
-    #[derive(Deserialize)]
-    struct LegacyThemeLayout {
-        keyboard: Option<PartialMobileLayout>,
-    }
-    serde_yaml::from_str::<LegacyThemeLayout>(content)
-        .ok()
-        .and_then(|theme| theme.keyboard)
+    parse_mobile_layout_yaml_tolerant(content).partial
 }
 
 fn sanitize_key(key: &mut MobileKey) {
@@ -1574,6 +2335,69 @@ impl PartialMobileLayout {
             Some(rows) => !rows.is_empty() && rows.iter().all(|row| !row.is_empty()),
             None => self.inherits_default_layers == Some(true) && self.has_layout_or_meta_value(),
         }
+    }
+
+    /// Whether an active `keyboard.yaml` carries an actual layout (either valid
+    /// `rows`, `inheritsDefaultLayers: true` with metadata/settings, or partial
+    /// overlay settings rather than a header-only stub or an own keyboard whose
+    /// rows were wiped out).
+    pub(crate) fn has_usable_active_layout(&self) -> bool {
+        if self
+            .rows
+            .as_ref()
+            .is_some_and(|rows| rows.iter().any(|row| !row.is_empty()))
+        {
+            return true;
+        }
+        if self.inherits_default_layers == Some(true) && self.has_layout_or_meta_value() {
+            return true;
+        }
+        let has_explicit_id = self
+            .keyboard_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .meta
+                .as_ref()
+                .and_then(|m| m.id.as_deref())
+                .is_some_and(|s| !s.trim().is_empty());
+        if !has_explicit_id && (self.rows.is_some() || self.number_rows.is_some() || self.symbol_rows.is_some()) {
+            return true;
+        }
+        self.number_row.is_some()
+            || self
+                .key_groups
+                .as_ref()
+                .is_some_and(|groups| !groups.is_empty())
+            || self.height.is_some()
+            || self.candidate_bar_height.is_some()
+            || self.bottom_inset.is_some()
+            || self.horizontal_gap.is_some()
+            || self.vertical_gap.is_some()
+            || self.outer_inset.is_some()
+            || self.max_key_height.is_some()
+            || self.symbol_auto_return.is_some()
+            || self.hint_align.is_some()
+            || self.bottom_hint_align.is_some()
+            || self.phrases.is_some()
+            || self.toolbar_buttons.is_some()
+            || self.floating.is_some()
+            || self
+                .ascii_rows
+                .as_ref()
+                .is_some_and(|rows| rows.iter().any(|row| !row.is_empty()))
+            || self
+                .number_rows
+                .as_ref()
+                .is_some_and(|rows| rows.iter().any(|row| !row.is_empty()))
+            || self
+                .symbol_rows
+                .as_ref()
+                .is_some_and(|rows| rows.iter().any(|row| !row.is_empty()))
+            || self
+                .layers
+                .as_ref()
+                .is_some_and(|layers| !layers.is_empty())
     }
 
     fn has_layout_or_meta_value(&self) -> bool {

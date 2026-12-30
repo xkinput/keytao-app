@@ -776,7 +776,7 @@ pub async fn set_android_ime_input_settings(
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("创建移动端输入法配置目录失败: {e}"))?;
             }
-            let mut config = read_json_object(&path);
+            let mut config = read_json_object_for_write(&path)?;
             let mut haptics = config
                 .get("haptics")
                 .and_then(|value| value.as_object())
@@ -1744,6 +1744,28 @@ fn read_json_object(path: &Path) -> serde_json::Map<String, serde_json::Value> {
         .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default()
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn read_json_object_for_write(
+    path: &Path,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(serde_json::Map::new());
+        }
+        Err(err) => return Err(format!("读取移动端输入法配置失败 {}: {err}", path.display())),
+    };
+    if content.trim().is_empty() {
+        return Ok(serde_json::Map::new());
+    }
+    let value: serde_json::Value = serde_json::from_str(&content)
+        .map_err(|err| format!("解析移动端输入法配置失败 {}: {err}", path.display()))?;
+    value
+        .as_object()
+        .cloned()
+        .ok_or_else(|| format!("移动端输入法配置根节点必须是对象: {}", path.display()))
 }
 
 fn normalize_key_sound_profile(raw: Option<&str>) -> String {

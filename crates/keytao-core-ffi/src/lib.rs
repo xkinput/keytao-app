@@ -1838,7 +1838,7 @@ pub extern "C" fn keytao_resolve_keyboard_json(
                 log_error(format_args!(
                     "keytao_resolve_keyboard_json: serialize failed: {e}"
                 ));
-                to_cstring("{}")
+                std::ptr::null_mut()
             }
         }
     })
