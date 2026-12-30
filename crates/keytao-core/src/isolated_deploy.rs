@@ -133,6 +133,12 @@ pub struct StagedInput {
     pub replace: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompileMode {
+    Full,
+    ValidateOnly,
+}
+
 pub fn deploy_packages(
     control_root: &Path,
     shared: &Path,
@@ -145,13 +151,19 @@ pub fn deploy_packages(
         return Ok(());
     }
     crate::with_rime_finalized(|| {
-        deploy_packages_with(
+        deploy_packages_with_mode(
             control_root,
             shared,
             package_data_root,
             targets,
             progress,
-            |dirs, steps| rime::deploy_resolved_runtime(control_root, dirs, steps),
+            true,
+            |dirs, mode, steps| match mode {
+                CompileMode::Full => rime::deploy_resolved_runtime(control_root, dirs, steps),
+                CompileMode::ValidateOnly => {
+                    rime::deploy_validate_only_resolved_runtime(control_root, dirs, steps)
+                }
+            },
         )
     })
 }
@@ -278,13 +290,34 @@ fn try_skip_all_packages(
     Ok(true)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn deploy_packages_with(
     control_root: &Path,
     shared: &Path,
     package_data_root: Option<&Path>,
     targets: &[PackageDeployTarget],
-    mut progress: impl FnMut(DeployProgress),
+    progress: impl FnMut(DeployProgress),
     mut compile: impl FnMut(&RuntimeDirs, &mut dyn FnMut(DeployStep)) -> Result<(), String>,
+) -> Result<(), String> {
+    deploy_packages_with_mode(
+        control_root,
+        shared,
+        package_data_root,
+        targets,
+        progress,
+        false,
+        |dirs, _mode, steps| compile(dirs, steps),
+    )
+}
+
+fn deploy_packages_with_mode(
+    control_root: &Path,
+    shared: &Path,
+    package_data_root: Option<&Path>,
+    targets: &[PackageDeployTarget],
+    mut progress: impl FnMut(DeployProgress),
+    allow_build_seeding: bool,
+    mut compile: impl FnMut(&RuntimeDirs, CompileMode, &mut dyn FnMut(DeployStep)) -> Result<(), String>,
 ) -> Result<(), String> {
     let unique: HashSet<_> = targets.iter().map(|target| &target.package_key).collect();
     if targets.is_empty() || unique.len() != targets.len() {
@@ -345,11 +378,12 @@ fn deploy_packages_with(
                 })
                 .or_else(|| RuntimeDirs::for_package(control_root, shared, &target.package_key))
                 .ok_or_else(|| format!("cannot resolve runtime for {}", target.package_key))?;
-            deploy_package(
+            deploy_package_with_mode(
                 control_root,
                 &dirs,
                 target.staged_inputs.as_deref(),
-                |stage| compile(stage, &mut |step| emit(step, None)),
+                allow_build_seeding,
+                |stage, mode| compile(stage, mode, &mut |step| emit(step, None)),
             )
         })();
         match result {
@@ -670,11 +704,24 @@ fn switch_package(
     Ok(())
 }
 
+#[cfg(test)]
 fn deploy_package(
     control_root: &Path,
     dirs: &RuntimeDirs,
     staged_inputs: Option<&str>,
     compile: impl FnOnce(&RuntimeDirs) -> Result<(), String>,
+) -> Result<DeployStep, String> {
+    deploy_package_with_mode(control_root, dirs, staged_inputs, false, |stage, _mode| {
+        compile(stage)
+    })
+}
+
+fn deploy_package_with_mode(
+    control_root: &Path,
+    dirs: &RuntimeDirs,
+    staged_inputs: Option<&str>,
+    allow_build_seeding: bool,
+    compile: impl FnOnce(&RuntimeDirs, CompileMode) -> Result<(), String>,
 ) -> Result<DeployStep, String> {
     let user = &dirs.user_data_dir;
     let _lock = lock(&user.join(MATERIALIZE_LOCK), true)?;
@@ -731,7 +778,7 @@ fn deploy_package(
         if (!is_runtime_model_file(relative) && preserves_runtime_data(relative))
             || fs::hard_link(path, &copy).is_err()
         {
-            fs::copy(path, copy)?;
+            crate::build_cache::clone_or_copy_isolated(path, &copy)?;
         }
         Ok(())
     })
@@ -749,6 +796,7 @@ fn deploy_package(
     } else {
         input_signature_runtime(control_root, &staged_dirs, &mut hash_file)?
     };
+    let compile_inputs = compile_signature_runtime(control_root, &staged_dirs, &mut hash_file)?;
     let user_words_current_before =
         staged_user_words_matches_control(control_root, dirs, &staged_dirs)?;
     let skip = !edits.is_empty()
@@ -756,12 +804,76 @@ fn deploy_package(
         && user_words_current_before
         && receipt_matches(&build, &inputs);
     let mut publish_receipt = true;
+    let mut artifact_index = None;
     if !skip {
-        compile(&staged_dirs)?;
+        let can_validate_only = allow_build_seeding
+            && !cfg!(target_os = "ios")
+            && build.is_dir()
+            && previous_compile_inputs_match(&build, &compile_inputs);
+        let (mode, seeded) = if can_validate_only {
+            match crate::build_cache::seed_all_for_validate_only(&build, &staged_dirs.staging_dir) {
+                Ok(seeded) => (CompileMode::ValidateOnly, seeded),
+                Err(_) => {
+                    let _ = remove_directory(&staged_dirs.staging_dir);
+                    let seeded = crate::build_cache::seed_stage_build(
+                        control_root,
+                        &staged_dirs,
+                        build.is_dir().then_some(build.as_path()),
+                        &mut hash_file,
+                    );
+                    if staged_dirs.prebuilt_data_dir != staged_dirs.shared_data_dir.join("build") {
+                        let _ = crate::build_cache::seed_verified_prebuilt_binaries(
+                            &staged_dirs,
+                            &staged_dirs.prebuilt_data_dir,
+                        );
+                    }
+                    let shared_prebuilt = staged_dirs.shared_data_dir.join("prebuilt");
+                    if shared_prebuilt.is_dir() {
+                        let _ = crate::build_cache::seed_verified_prebuilt_binaries(
+                            &staged_dirs,
+                            &shared_prebuilt,
+                        );
+                    }
+                    (CompileMode::Full, seeded)
+                }
+            }
+        } else {
+            let seeded = if allow_build_seeding && !cfg!(target_os = "ios") {
+                let s = crate::build_cache::seed_stage_build(
+                    control_root,
+                    &staged_dirs,
+                    build.is_dir().then_some(build.as_path()),
+                    &mut hash_file,
+                );
+                if staged_dirs.prebuilt_data_dir != staged_dirs.shared_data_dir.join("build") {
+                    let _ = crate::build_cache::seed_verified_prebuilt_binaries(
+                        &staged_dirs,
+                        &staged_dirs.prebuilt_data_dir,
+                    );
+                }
+                let shared_prebuilt = staged_dirs.shared_data_dir.join("prebuilt");
+                if shared_prebuilt.is_dir() {
+                    let _ = crate::build_cache::seed_verified_prebuilt_binaries(
+                        &staged_dirs,
+                        &shared_prebuilt,
+                    );
+                }
+                s
+            } else {
+                Vec::new()
+            };
+            (CompileMode::Full, seeded)
+        };
+        compile(&staged_dirs, mode)?;
+        if !seeded.is_empty() {
+            crate::build_cache::deduplicate_unchanged_seeded_files(&staged_dirs.staging_dir, &seeded);
+        }
+        artifact_index =
+            crate::build_cache::record_stage_artifact_index(&staged_dirs, &mut hash_file);
         // Verify that the user dictionary compiled into this build is still the
         // current one before publishing a ready receipt.
         if staged_user_words_matches_control(control_root, dirs, &staged_dirs)? {
-            write_receipt(&staged_dirs.staging_dir, inputs)?;
+            write_receipt_with_compile(&staged_dirs.staging_dir, inputs, Some(compile_inputs))?;
         } else {
             publish_receipt = false;
             let _ = fs::remove_file(staged_dirs.staging_dir.join(RECEIPT));
@@ -839,6 +951,9 @@ fn deploy_package(
             Some(build.clone())
         };
         if let Some(final_build) = final_build {
+            if let Some(ref index) = artifact_index {
+                crate::build_cache::store_in_artifact_cache(control_root, &final_build, index);
+            }
             persist_deploy_input_cache(control_root, dirs, &final_build, inputs, &file_hashes);
         }
     }
@@ -861,7 +976,7 @@ impl InputEdit {
                 && preserves_runtime_data(&self.relative)
             {
                 fs::create_dir_all(path.parent().unwrap())
-                    .and_then(|()| fs::copy(source, &path))
+                    .and_then(|()| crate::build_cache::clone_or_copy_isolated(source, &path))
                     .map(|_| ())
             } else {
                 link_or_copy_atomic(source, &path)
@@ -1327,6 +1442,7 @@ fn remove_retired_build(user: &Path, build: &Path) -> io::Result<()> {
         if !metadata.is_file()
             || (name != RECEIPT
                 && name != SCHEMA_RECEIPT
+                && name != crate::build_cache::ARTIFACT_INDEX_FILE
                 && receipt.outputs.get(Path::new(&name)) != Some(&metadata.len()))
         {
             return Ok(());
@@ -1405,6 +1521,8 @@ fn promote_build(staged: &Path, build: &Path) -> Result<(), String> {
 #[derive(Deserialize, Serialize)]
 struct Receipt {
     package_inputs: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compile_inputs: Option<[u8; 32]>,
     schema_receipt: [u8; 32],
     outputs: BTreeMap<PathBuf, u64>,
 }
@@ -1940,9 +2058,35 @@ fn receipt_matches_with_cache(
     })() == Some(true)
 }
 
+fn previous_compile_inputs_match(build: &Path, compile_inputs: &[u8; 32]) -> bool {
+    (|| {
+        let receipt: Receipt =
+            serde_json::from_slice(&read_regular_bytes(&build.join(RECEIPT)).ok()?).ok()?;
+        if receipt.compile_inputs.as_ref() != Some(compile_inputs) {
+            return Some(false);
+        }
+        let schema_receipt = file_hash(&build.join(SCHEMA_RECEIPT)).ok()?;
+        if receipt.schema_receipt != schema_receipt {
+            return Some(false);
+        }
+        let outputs = outputs(build).ok()?;
+        Some(receipt.outputs == outputs)
+    })() == Some(true)
+}
+
+#[cfg(test)]
 fn write_receipt(build: &Path, inputs: [u8; 32]) -> Result<(), String> {
+    write_receipt_with_compile(build, inputs, None)
+}
+
+fn write_receipt_with_compile(
+    build: &Path,
+    inputs: [u8; 32],
+    compile_inputs: Option<[u8; 32]>,
+) -> Result<(), String> {
     let receipt = Receipt {
         package_inputs: inputs,
+        compile_inputs,
         schema_receipt: file_hash(&build.join(SCHEMA_RECEIPT))
             .map_err(|error| error.to_string())?,
         outputs: outputs(build).map_err(|error| error.to_string())?,
@@ -1956,7 +2100,10 @@ fn outputs(build: &Path) -> io::Result<BTreeMap<PathBuf, u64>> {
     for entry in fs::read_dir(build)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name == RECEIPT || name == SCHEMA_RECEIPT {
+        if name == RECEIPT
+            || name == SCHEMA_RECEIPT
+            || name == crate::build_cache::ARTIFACT_INDEX_FILE
+        {
             continue;
         }
         let metadata = fs::symlink_metadata(entry.path())?;
@@ -2002,6 +2149,28 @@ fn input_signature(
         dirs,
         b"keytao-package-inputs/v1\0",
         true,
+        hash_file,
+    )
+}
+
+fn is_runtime_only_input(relative: &Path) -> bool {
+    relative
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"))
+}
+
+fn compile_signature_runtime(
+    control_root: &Path,
+    dirs: &RuntimeDirs,
+    hash_file: impl FnMut(&Path) -> io::Result<[u8; 32]>,
+) -> Result<[u8; 32], String> {
+    input_signature_with_filter(
+        control_root,
+        dirs,
+        b"keytao-package-compile-inputs/v1\0",
+        false,
+        |relative| !is_runtime_only_input(relative),
         hash_file,
     )
 }
@@ -2272,6 +2441,24 @@ fn input_signature_with<T: Clone + Serialize>(
     dirs: &RuntimeDirs,
     domain: &[u8],
     include_control_user_words: bool,
+    file_value: impl FnMut(&Path) -> io::Result<T>,
+) -> Result<[u8; 32], String> {
+    input_signature_with_filter(
+        control_root,
+        dirs,
+        domain,
+        include_control_user_words,
+        |_| true,
+        file_value,
+    )
+}
+
+fn input_signature_with_filter<T: Clone + Serialize>(
+    control_root: &Path,
+    dirs: &RuntimeDirs,
+    domain: &[u8],
+    include_control_user_words: bool,
+    include_relative: impl Fn(&Path) -> bool,
     mut file_value: impl FnMut(&Path) -> io::Result<T>,
 ) -> Result<[u8; 32], String> {
     let mut hash = Sha256::new();
@@ -2282,7 +2469,9 @@ fn input_signature_with<T: Clone + Serialize>(
     let mut collect = |root: &Path, shared| -> Result<BTreeMap<PathBuf, T>, String> {
         let mut files = BTreeMap::new();
         walk_files(root, shared, &mut |relative, path| {
-            if shared || !LUA_RUNTIME_STATE.iter().any(|name| relative == Path::new(name)) {
+            if include_relative(relative)
+                && (shared || !LUA_RUNTIME_STATE.iter().any(|name| relative == Path::new(name)))
+            {
                 files.insert(relative.to_path_buf(), file_value(path)?);
             }
             Ok(())
@@ -2294,8 +2483,10 @@ fn input_signature_with<T: Clone + Serialize>(
     let mut user = collect(&dirs.user_data_dir, false)?;
     // Use the packaged template for mutable copies to retain receipts written before they changed.
     for name in LUA_RUNTIME_STATE {
-        if let Some((path, template)) = shared.get_key_value(Path::new(name)) {
-            user.insert(path.clone(), template.clone());
+        if include_relative(Path::new(name)) {
+            if let Some((path, template)) = shared.get_key_value(Path::new(name)) {
+                user.insert(path.clone(), template.clone());
+            }
         }
     }
     let prebuilt = (dirs.prebuilt_data_dir != dirs.shared_data_dir.join("build")

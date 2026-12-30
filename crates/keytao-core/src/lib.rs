@@ -2,6 +2,14 @@
 //! Every consumer (the Flutter app via keytao-app-bridge, the C FFI and the
 //! platform IMEs) links against this crate as its rime back-end.
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "android",
+    target_os = "ios"
+))]
+pub mod build_cache;
 mod build_prune;
 pub use build_prune::{is_rime_compiled_output, prune_rime_build_artifacts};
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
