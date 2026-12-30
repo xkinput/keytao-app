@@ -1837,6 +1837,10 @@ impl Drop for CandidateWindow {
 }
 
 #[cfg(test)]
+#[path = "flicker_screen_tests.rs"]
+mod flicker_screen_tests;
+
+#[cfg(test)]
 mod tests {
     use keytao_theme::{
         CandidateOptionModel, CandidatePanelModel, PageNavigationModel, PanelOrientation,
