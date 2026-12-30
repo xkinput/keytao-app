@@ -3070,7 +3070,7 @@ layers:
       ]
     - *emojiFooter
   # repeatCommit is handled by both platform controllers and replays the last
-  # direct commit without inserting this key's label as literal text.
+  # commit (word, character or paste) without inserting this key's label as literal text.
   editor:
     # The arrow keys form a cross around 选择 in an even 5×5 grid.
     # The reference labels ☑ ✁ ❐ ▣ ⏍ ⎵ come from its bundled iconfont.ttf,

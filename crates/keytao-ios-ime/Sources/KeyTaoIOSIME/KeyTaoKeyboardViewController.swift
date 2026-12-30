@@ -669,7 +669,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         editUndoStack.removeAll()
         editRedoStack.removeAll()
         doubleSpacePeriodTracker.reset()
-        lastCommittedText = nil
+        // The text to repeat is not bound to the caret: only another field forgets it.
+        if resetNavigation { lastCommittedText = nil }
         if keepComposition {
             return
         }
@@ -3122,9 +3123,6 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         guard !text.isEmpty, commitPendingComposition() else { return }
         invalidatePredictionBeforeHostEdit()
         guard insertHostText(text) else { return }
-        if keyboardView?.isEmojiSearching != true {
-            lastCommittedText = hostTraits.isSensitive ? nil : text
-        }
         currentState = engine.nativeReady ? engine.state().withoutTransientCommit() : currentState.withoutTransientCommit()
         updateKeyboardState()
         keyboardView?.didCommitDirectInput()
@@ -3187,6 +3185,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         let deleteCount = original[origIdx...].count
         let insertSuffix = String(state.committed[commIdx...])
         backspaceRestoreStack.removeAll()
+        rememberTextToRepeat(state.committed)
         withHostTextMutation {
             for _ in 0..<deleteCount { proxy.deleteBackward() }
             if !insertSuffix.isEmpty {
@@ -3471,6 +3470,12 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         return result
     }
 
+    /// What `repeatCommit` types again, whichever way the text was committed.
+    private func rememberTextToRepeat(_ text: String) {
+        guard !text.isEmpty else { return }
+        lastCommittedText = hostTraits.isSensitive ? nil : text
+    }
+
     @discardableResult
     private func insertHostText(_ text: String, intoSearch: Bool = true) -> Bool {
         guard !text.isEmpty else {
@@ -3483,6 +3488,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         let documentIdentifier = currentDocumentIdentifier()
         backspaceRestoreStack.removeAll()
         recordEditForUndo(.insert, text: text)
+        if text != "\n" { rememberTextToRepeat(text) }
         if !allowDuringSearch {
             clearHostMarkedText()
             guard inputContextIsCurrent(generation, documentIdentifier: documentIdentifier) else { return false }

@@ -615,7 +615,8 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         restoreAllOnNextDirectionalRestore = false
         recentCommittedUnits.clear()
         doubleSpacePeriodTracker.reset()
-        lastCommittedText = null
+        // Some apps restart the same field after every commit.
+        if (!restarting) lastCommittedText = null
         keyboardView?.updateState(currentState)
         syncFloatingCodeView()
         refreshVoiceInput()
@@ -1837,7 +1838,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                         if (committed) {
                             discardPendingHostBackspace()
                             backspaceRestoreStack.clear()
-                            rememberCommittedText(result)
+                            rememberCommit(result)
                         }
                         committed
                     }
@@ -2094,8 +2095,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     override fun onEmojiSearchResult(emoji: String) {
         if (emojiSearchQuery == null || emoji.isBlank()) return
         if (hostInputGate.commitSearchResult(currentInputConnection, emoji)) {
-            rememberCommittedText(emoji)
-            lastCommittedText = emoji.takeIf { privacyMode.allowsTextRecall }
+            rememberCommit(emoji)
         }
     }
 
@@ -2983,6 +2983,13 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (recentCommittedUnits.subList(fromIndex, recentCommittedUnits.size) == deletedUnits) {
             recentCommittedUnits.subList(fromIndex, recentCommittedUnits.size).clear()
         }
+    }
+
+    /** A commit of the user, whichever way it took; `repeatCommit` types it again. */
+    private fun rememberCommit(text: String) {
+        if (text.isEmpty()) return
+        rememberCommittedText(text)
+        lastCommittedText = text.takeIf { privacyMode.allowsTextRecall }
     }
 
     private fun rememberCommittedText(text: String) {
@@ -5201,8 +5208,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         restoreAllOnNextDirectionalRestore = false
         editorConnection.beginBatchEdit()
         if (hostInputGate.commitVoiceText(editorConnection, text)) {
-            rememberCommittedText(text)
-            lastCommittedText = text.takeIf { it.isNotEmpty() && privacyMode.allowsTextRecall }
+            rememberCommit(text)
         }
         composing = false
         selectionModeActive = false
@@ -5240,8 +5246,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         restoreAllOnNextDirectionalRestore = false
         connection.beginBatchEdit()
         hostInputGate.commitText(connection, text, routeToSearch = false)
-        rememberCommittedText(text)
-        lastCommittedText = text.takeIf { it.isNotEmpty() && privacyMode.allowsTextRecall }
+        rememberCommit(text)
         composing = false
         selectionModeActive = false
         connection.endBatchEdit()
@@ -5360,7 +5365,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                             if (state.deleteBefore > 0 && !inserted) {
                                 engine.invalidatePredictionContext()
                             } else {
-                                rememberCommittedText(state.committed)
+                                rememberCommit(state.committed)
                             }
                             didCommit = true
                             composing = false

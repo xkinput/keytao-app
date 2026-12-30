@@ -177,14 +177,14 @@ class ThemeCard extends StatelessWidget {
   /// Null for the current theme and while nothing can be saved.
   final VoidCallback? onApply;
 
-  /// Two lines of text.
+  /// One line of text, and room for the menu button.
   static double _nameHeight(BuildContext context) {
     final density = AppDensity.of(context);
     const style = AppType.body;
     final line = MediaQuery.textScalerOf(context).scale(style.fontSize!);
     return math.max(
-      density.isTouch ? 56 : 48,
-      line * style.height! * 2 + AppSpace.s4,
+      density.isTouch ? 44 : 36,
+      line * style.height! + AppSpace.s8,
     );
   }
 
@@ -253,7 +253,7 @@ class ThemeCard extends StatelessWidget {
                   ),
                   child: Text(
                     theme.name,
-                    maxLines: 2,
+                    maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: AppType.body.copyWith(
                       color: current ? palette.onAccentSoft : palette.ink,
