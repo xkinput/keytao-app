@@ -14,6 +14,7 @@ arrow-big-up-lines-filled
 arrow-forward-up
 arrow-left
 arrow-right
+arrows-exchange
 backspace
 backspace-filled
 book

@@ -22,6 +22,7 @@ abstract final class AppIcons {
   static const arrowForwardUp = IconData(0xeb78, fontFamily: _family);
   static const arrowLeft = IconData(0xea19, fontFamily: _family);
   static const arrowRight = IconData(0xea1f, fontFamily: _family);
+  static const arrowsExchange = IconData(0xf1f4, fontFamily: _family);
   static const backspace = IconData(0xea2d, fontFamily: _family);
   static const backspaceFilled = IconData(0xf7dc, fontFamily: _family);
   static const book = IconData(0xea39, fontFamily: _family);
