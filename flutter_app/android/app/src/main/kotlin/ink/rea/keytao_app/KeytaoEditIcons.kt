@@ -68,19 +68,22 @@ internal object KeytaoEditIcons {
         KeyCommandTypes.RIME_INPUT,
     )
 
-    fun allCommandsOf(key: KeySpec): List<KeyCommand> {
-        val result = ArrayList<KeyCommand>(12)
-        result.add(key.action)
-        key.asciiAction?.let(result::add)
-        key.longPress?.let(result::add)
-        key.asciiLongPress?.let(result::add)
-        key.swipeUp?.let(result::add)
-        key.swipeDown?.let(result::add)
-        key.swipeLeft?.let(result::add)
-        key.swipeRight?.let(result::add)
-        for (alt in key.alternates) result.add(alt.action)
-        for (alt in key.asciiAlternates) result.add(alt.action)
-        return result
+    private inline fun anyCommandOf(key: KeySpec, predicate: (KeyCommand) -> Boolean): Boolean {
+        if (predicate(key.action)) return true
+        key.asciiAction?.let { if (predicate(it)) return true }
+        key.longPress?.let { if (predicate(it)) return true }
+        key.asciiLongPress?.let { if (predicate(it)) return true }
+        key.swipeUp?.let { if (predicate(it)) return true }
+        key.swipeDown?.let { if (predicate(it)) return true }
+        key.swipeLeft?.let { if (predicate(it)) return true }
+        key.swipeRight?.let { if (predicate(it)) return true }
+        for (i in key.alternates.indices) {
+            if (predicate(key.alternates[i].action)) return true
+        }
+        for (i in key.asciiAlternates.indices) {
+            if (predicate(key.asciiAlternates[i].action)) return true
+        }
+        return false
     }
 
     private fun commandTypesText(command: KeyCommand, cleanedTarget: String): Boolean {
@@ -93,7 +96,7 @@ internal object KeytaoEditIcons {
     }
 
     fun keyHasEditAction(key: KeySpec): Boolean {
-        return allCommandsOf(key).any { it.type == KeyCommandTypes.EDIT }
+        return anyCommandOf(key) { it.type == KeyCommandTypes.EDIT }
     }
 
     /**
@@ -103,8 +106,7 @@ internal object KeytaoEditIcons {
      *   types exactly that text (comparing without U+FE0E / U+FE0F).
      * - Otherwise it becomes an icon only when [key] (or [command]) has a command
      *   that types nothing.
-     * - SHIFT and BACKSPACE keep any own text label; only system signs (⇧ ⇪ ⌫)
-     *   map to icons.
+     * - Function keys follow the unified `icon: "label"` / default-label rule.
      */
     fun resolveKeySignGlyph(
         text: String?,
@@ -125,6 +127,13 @@ internal object KeytaoEditIcons {
             if (!shouldUseBackspaceIcon(key, text.orEmpty())) return null
             return if (filled) KeytaoTablerIcons.BACKSPACE_FILLED else KeytaoTablerIcons.BACKSPACE
         }
+        if (command?.type == KeyCommandTypes.KEYBOARD_PICKER) {
+            return if (showsCustomFunctionKeyText(key, KeyCommandTypes.KEYBOARD_PICKER, text.orEmpty())) null else KeytaoTablerIcons.WORLD
+        }
+        if (command?.type == KeyCommandTypes.DISMISS_KEYBOARD) {
+            return if (showsCustomFunctionKeyText(key, KeyCommandTypes.DISMISS_KEYBOARD, text.orEmpty())) null else KeytaoTablerIcons.CHEVRON_DOWN
+        }
+        if (key.icon == "label") return null
         if (text.isNullOrBlank()) return null
         val cleaned = stripVariationSelectors(text)
         if (cleaned.isEmpty()) return null
@@ -134,10 +143,9 @@ internal object KeytaoEditIcons {
         val candidateGlyph = editSignCanonicalMap[cleaned]
             ?: KeytaoTablerIcons.signGlyph(cleaned, filled = filled, shiftLocked = shiftLocked)
             ?: return null
-        val commands = allCommandsOf(key)
-        if (commands.any { commandTypesText(it, cleaned) }) return null
+        if (anyCommandOf(key) { commandTypesText(it, cleaned) }) return null
         if (command != null && commandTypesText(command, cleaned)) return null
-        val hasNonTypingCommand = commands.any { it.type !in textTypingCommandTypes } ||
+        val hasNonTypingCommand = anyCommandOf(key) { it.type !in textTypingCommandTypes } ||
             (command != null && command.type !in textTypingCommandTypes)
         return if (hasNonTypingCommand) candidateGlyph else null
     }

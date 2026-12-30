@@ -118,6 +118,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             bottom = rect.bottom,
             isRowSpan = spec.rowSpan.coerceIn(1, 8) > 1,
         ),
+        var resolved: ResolvedKeyDrawState? = null,
     )
     private data class SearchStripItem(
         val text: String,
@@ -366,14 +367,159 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun isVoiceInputOffered(key: KeySpec): Boolean {
-        return emojiSearchQuery == null && !usesCategorizedSymbolKeyboard() && isSpaceKey(key) && KeytaoVoiceInput.isOffered(
+        return isVoiceInputOfferedFor(isSpaceKey(key), hasConfiguredKeyLongPress(key, isEnglishMode))
+    }
+
+    private fun isVoiceInputOfferedFor(isSpace: Boolean, hasConfiguredAction: Boolean): Boolean {
+        return emojiSearchQuery == null && !usesCategorizedSymbolKeyboard() && isSpace && KeytaoVoiceInput.isOffered(
             recognitionAvailable = voiceRecognitionAvailable,
             privacyAllowed = voicePrivacyAllowed,
             hasComposition = hasActiveComposition(),
-            hasConfiguredAction = key.longPress != null || key.asciiLongPress != null || !key.hint.isNullOrBlank() ||
-                key.alternates.isNotEmpty() || key.asciiAlternates.isNotEmpty(),
+            hasConfiguredAction = hasConfiguredAction,
             permanentlyDenied = voicePermanentlyDenied,
             searchActive = emojiSearchQuery != null,
+        )
+    }
+
+    private var resolvedCacheLayout: List<KeyRect>? = null
+    private var resolvedCacheEnglish: Boolean = false
+    private var resolvedCacheShift: KeyboardShiftState = KeyboardShiftState.OFF
+    private var resolvedCacheSchema: String = ""
+    private var resolvedCacheEnterOverride: String? = null
+    private var resolvedCacheCategorized: Boolean = false
+    private var resolvedCacheEmojiSearchEnglish: Boolean = false
+    private var resolvedCacheModeEn: String = ""
+    private var resolvedCacheModeZh: String = ""
+    private var resolvedCacheEnterIcon: Boolean = false
+    private var resolvedCacheHasIconFont: Boolean = false
+    private var resolvedCacheChordComposer: Boolean = false
+    private var resolvedCacheKeyHintVisible: Boolean = true
+    private var resolvedCacheIsSymbolLayer: Boolean = false
+
+    private fun ensureResolvedKeyStates(layout: List<KeyRect>) {
+        val english = isEnglishMode
+        val shift = shiftState
+        val schema = state.schemaName
+        val enterOverride = enterLabelOverride
+        val categorized = usesCategorizedSymbolKeyboard()
+        val emojiEn = emojiSearchQuery != null && unifiedSearchEnglishMode
+        val modeEn = theme.modeHintEnglishText
+        val modeZh = theme.modeHintChineseText
+        val enterIcon = theme.enterIcon
+        val hasIconFont = iconPaint.typeface != null
+        val chordComposer = state.chordComposer
+        val hintVisible = config.keyHintVisible
+        val isSymLayer = keyboardLayer.isSymbolLayer()
+        if (resolvedCacheLayout === layout &&
+            resolvedCacheEnglish == english &&
+            resolvedCacheShift == shift &&
+            resolvedCacheSchema == schema &&
+            resolvedCacheEnterOverride == enterOverride &&
+            resolvedCacheCategorized == categorized &&
+            resolvedCacheEmojiSearchEnglish == emojiEn &&
+            resolvedCacheModeEn == modeEn &&
+            resolvedCacheModeZh == modeZh &&
+            resolvedCacheEnterIcon == enterIcon &&
+            resolvedCacheHasIconFont == hasIconFont &&
+            resolvedCacheChordComposer == chordComposer &&
+            resolvedCacheKeyHintVisible == hintVisible &&
+            resolvedCacheIsSymbolLayer == isSymLayer
+        ) {
+            return
+        }
+        resolvedCacheLayout = layout
+        resolvedCacheEnglish = english
+        resolvedCacheShift = shift
+        resolvedCacheSchema = schema
+        resolvedCacheEnterOverride = enterOverride
+        resolvedCacheCategorized = categorized
+        resolvedCacheEmojiSearchEnglish = emojiEn
+        resolvedCacheModeEn = modeEn
+        resolvedCacheModeZh = modeZh
+        resolvedCacheEnterIcon = enterIcon
+        resolvedCacheHasIconFont = hasIconFont
+        resolvedCacheChordComposer = chordComposer
+        resolvedCacheKeyHintVisible = hintVisible
+        resolvedCacheIsSymbolLayer = isSymLayer
+        val shiftActive = shift != KeyboardShiftState.OFF
+        val shiftLocked = shift == KeyboardShiftState.LOCKED
+        for (i in layout.indices) {
+            val kr = layout[i]
+            kr.resolved = buildResolvedKeyDrawState(
+                key = kr.spec,
+                english = english,
+                isSymbolLayer = isSymLayer,
+                shiftState = shift,
+                shiftActive = shiftActive,
+                shiftLocked = shiftLocked,
+                schemaName = schema,
+                enterLabelOverride = enterOverride,
+                categorized = categorized,
+                emojiSearchEnglish = emojiEn,
+                modeHintEnglishText = modeEn,
+                modeHintChineseText = modeZh,
+                enterIcon = enterIcon,
+                hasIconFont = hasIconFont,
+                chordComposer = chordComposer,
+                keyHintVisible = hintVisible,
+            )
+        }
+    }
+
+    private fun buildResolvedKeyDrawState(
+        key: KeySpec,
+        english: Boolean,
+        isSymbolLayer: Boolean,
+        shiftState: KeyboardShiftState,
+        shiftActive: Boolean,
+        shiftLocked: Boolean,
+        schemaName: String,
+        enterLabelOverride: String?,
+        categorized: Boolean,
+        emojiSearchEnglish: Boolean,
+        modeHintEnglishText: String,
+        modeHintChineseText: String,
+        enterIcon: Boolean,
+        hasIconFont: Boolean,
+        chordComposer: Boolean,
+        keyHintVisible: Boolean,
+    ): ResolvedKeyDrawState {
+        val command = resolveTapCommand(key, english, isSymbolLayer)
+        val label = resolveKeyDisplayLabel(
+            key = key,
+            command = command,
+            english = english,
+            shiftState = shiftState,
+            schemaName = schemaName,
+            enterLabelOverride = enterLabelOverride,
+            usesCategorizedSymbolKeyboard = categorized,
+            emojiSearchEnglish = emojiSearchEnglish,
+            modeHintEnglishText = modeHintEnglishText,
+            modeHintChineseText = modeHintChineseText,
+            defaultModeLabels = defaultModeLabels,
+            chordComposer = chordComposer,
+        )
+        val filled = key.icon == "filled" || (command.type == KeyCommandTypes.SHIFT && shiftActive)
+        val signDraw = KeytaoEditIcons.resolveKeySignDraw(
+            text = label,
+            key = key,
+            hasIconFont = hasIconFont,
+            command = command,
+            filled = filled,
+            shiftLocked = shiftLocked,
+            enterIcon = enterIcon,
+            allowIcon = key.icon != "label",
+            englishMode = english,
+        )
+        return ResolvedKeyDrawState(
+            tapCommand = command,
+            displayLabel = label,
+            signDraw = signDraw,
+            isBackspaceKey = command.type == KeyCommandTypes.BACKSPACE,
+            isSpaceKey = command.type == KeyCommandTypes.SPACE,
+            hasConfiguredLongPress = hasConfiguredKeyLongPress(key, english),
+            hasTopHint = keyHintVisible && !(key.slots?.topRight ?: key.hint).isNullOrBlank(),
+            hasBottomHint = keyHintVisible && !key.bottomHint.isNullOrBlank(),
         )
     }
 
@@ -2388,29 +2534,17 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 KeyVisualRole.PAGE_SEGMENT_SYMBOL -> "符号"
                 KeyVisualRole.TAB_ITEM -> displayLabel(key.spec).ifBlank { key.spec.label }
                 KeyVisualRole.TAB_ACTION -> if (command.type == KeyCommandTypes.KEYBOARD_MODE && command.value == "back") "返回" else "搜索表情和符号"
-                KeyVisualRole.KEY -> {
-                    val declared = key.spec.accessibilityLabel?.takeIf(String::isNotBlank)
-                    when (command.type) {
-                        KeyCommandTypes.BACKSPACE -> declared ?: "退格"
-                        KeyCommandTypes.ENTER -> enterLabelOverride ?: declared ?: "回车"
-                        KeyCommandTypes.SHIFT -> when {
-                            shiftState == KeyboardShiftState.LOCKED -> "大写锁定"
-                            shiftState == KeyboardShiftState.ONCE -> "大写，输入一次后关闭"
-                            isTemporaryEnglishActive() -> "临时英文输入中"
-                            else -> "切换大小写"
-                        }
-                        KeyCommandTypes.SPACE -> {
-                            val base = declared ?: "空格"
-                            if (isVoiceInputOffered(key.spec)) "$base，长按语音输入" else base
-                        }
-                        KeyCommandTypes.MODE -> declared ?: if (modeKeyIconGlyph(key.spec, command, isEnglishMode) != null) {
-                            languageModeAccessibilityLabel(isEnglishMode)
-                        } else {
-                            displayLabel(key.spec).ifBlank { key.spec.label }.ifBlank { languageModeAccessibilityLabel(isEnglishMode) }
-                        }
-                        else -> declared ?: displayLabel(key.spec).ifBlank { key.spec.label }.ifBlank { "按键" }
-                    }
-                }
+                KeyVisualRole.KEY -> resolveKeyAccessibilityLabel(
+                    key = key.spec,
+                    command = command,
+                    displayLabel = displayLabel(key.spec),
+                    english = isEnglishMode,
+                    shiftState = shiftState,
+                    temporaryEnglishActive = isTemporaryEnglishActive(),
+                    enterLabelOverride = enterLabelOverride,
+                    voiceInputOffered = isVoiceInputOffered(key.spec),
+                    modeIconActive = modeKeyIconGlyph(key.spec, command, isEnglishMode) != null,
+                )
             }
             val keySelected = when (key.role) {
                 KeyVisualRole.PAGE_SEGMENT_EMOJI -> keyboardLayer.isEmojiLayer()
@@ -6308,6 +6442,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun drawKeyboard(canvas: Canvas, fx: KeytaoPressFx?) {
         val layout = keyRects
+        ensureResolvedKeyStates(layout)
         val top = keyboardTop()
         val categorized = usesCategorizedSymbolKeyboard()
         if (emojiSearchQuery != null) {
@@ -6751,8 +6886,26 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
         val keyRect = fx?.rect?.apply { set(rect) } ?: RectF(rect)
         keyRect.inset(dp(theme.keyInsetXDp), dp(theme.keyInsetYDp))
-        val label = displayLabel(key)
-        val command = actionForMode(key)
+        val drawState = bounds.resolved ?: buildResolvedKeyDrawState(
+            key = key,
+            english = isEnglishMode,
+            isSymbolLayer = keyboardLayer.isSymbolLayer(),
+            shiftState = shiftState,
+            shiftActive = isShiftActive(),
+            shiftLocked = shiftState == KeyboardShiftState.LOCKED,
+            schemaName = state.schemaName,
+            enterLabelOverride = enterLabelOverride,
+            categorized = usesCategorizedSymbolKeyboard(),
+            emojiSearchEnglish = emojiSearchQuery != null && unifiedSearchEnglishMode,
+            modeHintEnglishText = theme.modeHintEnglishText,
+            modeHintChineseText = theme.modeHintChineseText,
+            enterIcon = theme.enterIcon,
+            hasIconFont = iconPaint.typeface != null,
+            chordComposer = state.chordComposer,
+            keyHintVisible = config.keyHintVisible,
+        )
+        val label = drawState.displayLabel
+        val command = drawState.tapCommand
         val mnemonicActive = config.mnemonicHintsEnabled &&
             config.hasMnemonics &&
             keyboardLayer == "letters" &&
@@ -6782,12 +6935,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             try {
                 canvas.translate(0f, dp(-3f * envelope))
                 canvas.scale(scale, scale, keyRect.centerX(), keyRect.centerY())
-                drawKeyContent(canvas, key, keyRect, label, command, activeMnemonic, style, foregroundProgress)
+                drawKeyContent(canvas, key, keyRect, label, command, drawState, activeMnemonic, style, foregroundProgress)
             } finally {
                 canvas.restoreToCount(checkpoint)
             }
         } else {
-            drawKeyContent(canvas, key, keyRect, label, command, activeMnemonic, style, foregroundProgress)
+            drawKeyContent(canvas, key, keyRect, label, command, drawState, activeMnemonic, style, foregroundProgress)
         }
         if (fx != null && slot != null) fx.drawCoating(canvas, keyRect, dp(style.cornerRadius), slot)
     }
@@ -6798,6 +6951,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         keyRect: RectF,
         label: String,
         command: KeyCommand,
+        drawState: ResolvedKeyDrawState,
         activeMnemonic: KeyMnemonic?,
         style: KeytaoKeyStyle,
         pressProgress: Float,
@@ -6807,34 +6961,21 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             return
         }
         val slots = key.slots
+        val voiceHint = isVoiceInputOfferedFor(drawState.isSpaceKey, drawState.hasConfiguredLongPress)
         if (slots != null && slots.hasContent() && !isEnglishMode) {
             drawSlottedKeyContent(canvas, key, command, keyRect, label, slots, style, pressProgress)
-            if (isVoiceInputOffered(key) && slots.topRight.isNullOrBlank()) {
+            if (voiceHint && slots.topRight.isNullOrBlank()) {
                 drawVoiceHintIcon(canvas, keyRect, style)
             }
             return
         }
-        val voiceHint = isVoiceInputOffered(key)
-        val filled = key.icon == "filled" || (command.type == KeyCommandTypes.SHIFT && isShiftActive())
-        val resolved = KeytaoEditIcons.resolveKeySignDraw(
-            text = label,
-            key = key,
-            hasIconFont = iconPaint.typeface != null,
-            command = command,
-            filled = filled,
-            shiftLocked = shiftState == KeyboardShiftState.LOCKED,
-            enterIcon = theme.enterIcon,
-            allowIcon = key.icon != "label",
-            englishMode = isEnglishMode,
-        )
+        val resolved = drawState.signDraw
         val foreground = keyForegroundColor(style, pressProgress)
         if (resolved.useIconFont) {
             val size = minOf(dp(24f) * style.fontScale, keyRect.width() * 0.63f, keyRect.height() * 0.5f)
             drawIcon(canvas, resolved.text, keyRect.centerX(), keyRect.centerY(), size, foreground)
         } else {
-            val hasTopHint = config.keyHintVisible && !(key.slots?.topRight ?: key.hint).isNullOrBlank()
-            val hasBottomHint = config.keyHintVisible && !key.bottomHint.isNullOrBlank()
-            val maxRatio = if (hasTopHint || hasBottomHint) 0.68f else 0.80f
+            val maxRatio = if (drawState.hasTopHint || drawState.hasBottomHint) 0.68f else 0.80f
             textPaint.textAlign = Paint.Align.CENTER
             val nominalSp = keyLabelSizeSp(resolved.text)
             val verticalFitted = fitTextSize(sp(nominalSp * style.fontScale), keyRect.height(), maxFillRatio = maxRatio)
@@ -7780,7 +7921,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         touch.alternatePanel = null
         touch.longPressConsumed = true
         performConfiguredSelectionFeedback(playSound = false)
-        dispatchKeyCommand(option.command)
+        dispatchKeyCommand(normalizeDispatchedKeyCommand(option.command, isBackspaceKey(touch.key.spec)))
     }
 
     private fun applyShift(command: KeyCommand): KeyCommand {
@@ -7800,6 +7941,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             modeHintEnglishText = theme.modeHintEnglishText,
             modeHintChineseText = theme.modeHintChineseText,
             defaultModeLabels = defaultModeLabels,
+            chordComposer = state.chordComposer,
         )
 
     private fun isTemporaryEnglishActive(): Boolean {
@@ -10053,11 +10195,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val hasLongPressAction = if (isBackspaceKey(spec)) {
             hasConfiguredBackspaceLongPress(spec, isEnglishMode)
         } else {
-            spec.longPress != null ||
-                spec.asciiLongPress != null ||
-                !spec.hint.isNullOrBlank() ||
-                explicitAlternates(spec).isNotEmpty() ||
-                isRepeatableKey(spec)
+            hasConfiguredKeyLongPress(spec, isEnglishMode) || isRepeatableKey(spec)
         }
         activeKeyTouches.begin(
             pointerId = pointerId,
@@ -10078,7 +10216,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                         } else if (isRepeatableKey(activeTouch.key.spec)) {
                             startRepeatingKey(pointerId, activeTouch.key)
                         } else {
-                            val command = resolveLongPressCommand(activeTouch.key.spec)
+                            val command = normalizeDispatchedKeyCommand(
+                                resolveLongPressCommand(activeTouch.key.spec),
+                                isBackspaceKey(activeTouch.key.spec),
+                            )
                             val fxTouch = currentPressFxTouch(activeTouch)
                             dispatchKeyCommand(command)
                             showKeyCommandOverlay(command, fxTouch)
@@ -10170,7 +10311,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 ?.let(panel.options::get)
                 ?.let { option ->
                     performConfiguredSelectionFeedback(playSound = false)
-                    dispatchKeyCommand(option.command)
+                    dispatchKeyCommand(normalizeDispatchedKeyCommand(option.command, isBackspaceKey(touch.key.spec)))
                 }
             return true
         }
@@ -10266,12 +10407,14 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         feedbackAlreadyDelivered: Boolean = false,
         touch: KeyTouch? = null,
     ) {
-        val command = resolveCommand(key.spec, deltaX, deltaY) ?: return
+        val raw = resolveCommand(key.spec, deltaX, deltaY) ?: return
+        val command = normalizeDispatchedKeyCommand(raw, isBackspaceKey(key.spec))
         activateResolvedKeyCommand(command, feedbackAlreadyDelivered, touch)
     }
 
     private fun activateKeyForDirection(key: KeyRect, direction: SwipeDirection) {
-        val command = resolveCommandForDirection(key.spec, direction) ?: return
+        val raw = resolveCommandForDirection(key.spec, direction) ?: return
+        val command = normalizeDispatchedKeyCommand(raw, isBackspaceKey(key.spec))
         activateResolvedKeyCommand(command, feedbackAlreadyDelivered = false, touch = null)
     }
 
@@ -10487,8 +10630,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
         val explicitSwipe = if (deltaY < 0f) touch.key.spec.swipeUp else touch.key.spec.swipeDown
         if (explicitSwipe != null) {
-            dispatchKeyCommand(applyShift(explicitSwipe))
-            performConfiguredHaptic(strong = true, soundEffect = keySoundEffect(explicitSwipe))
+            val normalized = normalizeDispatchedKeyCommand(applyShift(explicitSwipe), isBackspaceKey = true)
+            dispatchKeyCommand(normalized)
+            performConfiguredHaptic(strong = true, soundEffect = keySoundEffect(normalized))
             return true
         }
         listener?.onKeyCommand(backspaceGestureCommand(if (deltaY < 0f) "deleteAll" else "restoreAll"))
@@ -11197,9 +11341,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         internal fun languageModeAccessibilityHint(english: Boolean): String =
             if (english) "点按切换到中文" else "点按切换到英文"
         internal fun modeKeyIconGlyph(key: KeySpec, command: KeyCommand, english: Boolean): String? {
-            if (command.type != KeyCommandTypes.MODE || key.icon == "label") return null
-            val raw = labelForKeyMode(key, english).trim()
-            if (raw.isNotEmpty() && raw !in defaultModeLabels) return null
+            if (command.type != KeyCommandTypes.MODE) return null
+            if (showsCustomFunctionKeyText(key, KeyCommandTypes.MODE, labelForKeyMode(key, english))) return null
             return when (command.value) {
                 "chinese" -> MODE_ICON_CHINESE
                 "ascii", "english" -> MODE_ICON_ENGLISH
