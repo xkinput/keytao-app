@@ -42,8 +42,7 @@ class _KeyTaoAppState extends State<KeyTaoApp> {
   void initState() {
     super.initState();
     widget.controller.setOnboardingBlocking(_onboardingBlocking);
-    widget.controller.navigationListenable.addListener(_onStartupChanged);
-    widget.controller.themeSchemeListenable.addListener(_onStartupChanged);
+    widget.controller.addListener(_onStartupChanged);
     _lifecycle = AppLifecycleListener(
       onResume: widget.controller.onResume,
       onHide: widget.controller.onPause,
@@ -59,15 +58,9 @@ class _KeyTaoAppState extends State<KeyTaoApp> {
   void didUpdateWidget(covariant KeyTaoApp oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
-      oldWidget.controller.navigationListenable.removeListener(
-        _onStartupChanged,
-      );
-      oldWidget.controller.themeSchemeListenable.removeListener(
-        _onStartupChanged,
-      );
+      oldWidget.controller.removeListener(_onStartupChanged);
       oldWidget.controller.setOnboardingBlocking(false);
-      widget.controller.navigationListenable.addListener(_onStartupChanged);
-      widget.controller.themeSchemeListenable.addListener(_onStartupChanged);
+      widget.controller.addListener(_onStartupChanged);
     }
     widget.controller.setOnboardingBlocking(_onboardingBlocking);
   }
@@ -102,8 +95,7 @@ class _KeyTaoAppState extends State<KeyTaoApp> {
 
   @override
   void dispose() {
-    widget.controller.navigationListenable.removeListener(_onStartupChanged);
-    widget.controller.themeSchemeListenable.removeListener(_onStartupChanged);
+    widget.controller.removeListener(_onStartupChanged);
     widget.controller.setOnboardingBlocking(false);
     if (mayCloseCurrentWindow == _mayClose) mayCloseCurrentWindow = null;
     _lifecycle.dispose();

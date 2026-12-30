@@ -309,6 +309,7 @@ class _ControllerSignals {
       Object.hashAll([
         noticesHash,
         c.activePage == AppPage.ai,
+        c.aiWorkbenchRequest?.nonce,
         c.accountUser,
         c.aiEntitlement,
         c.aiEntitlementError,
