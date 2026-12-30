@@ -4431,7 +4431,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 paint.style = Paint.Style.FILL
                 paint.color = separator.toArgb()
                 val x = (plainEnd + rect.left) / 2f
-                canvas.drawRect(x - dp(0.5f), rect.centerY() - dp(11f), x + dp(0.5f), rect.centerY() + dp(11f), paint)
+                val sepWidth = max(1f, dp(1f)).roundToInt().toFloat()
+                val sepLeft = (x - sepWidth / 2f).roundToInt().toFloat()
+                val sepTop = (rect.centerY() - dp(11f)).roundToInt().toFloat()
+                val sepBottom = (rect.centerY() + dp(11f)).roundToInt().toFloat()
+                canvas.drawRect(sepLeft, sepTop, sepLeft + sepWidth, sepBottom, paint)
             }
             plainEnd = if (plain) rect.right else Float.NaN
             drawCandidateOption(canvas, item, rect, pressed, stacked)
