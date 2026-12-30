@@ -162,17 +162,19 @@ class KeytaoPerfAndroidSecondReviewInstrumentedTest {
             val invalidateCount = AtomicInteger(0)
             lateinit var view: KeytaoKeyboardView
             runOnMainSync {
-                view = object : KeytaoKeyboardView(ctx, initialConfig = cfg, initialTheme = theme) {
-                    override fun invalidate() {
+                val parent = object : android.widget.FrameLayout(ctx) {
+                    override fun onDescendantInvalidated(child: android.view.View, target: android.view.View) {
                         invalidateCount.incrementAndGet()
-                        super.invalidate()
+                        super.onDescendantInvalidated(child, target)
                     }
                 }
-                view.measure(
+                view = KeytaoKeyboardView(ctx, initialConfig = cfg, initialTheme = theme)
+                parent.addView(view, android.view.ViewGroup.LayoutParams(1080, 860))
+                parent.measure(
                     android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY),
                     android.view.View.MeasureSpec.makeMeasureSpec(860, android.view.View.MeasureSpec.EXACTLY),
                 )
-                view.layout(0, 0, 1080, 860)
+                parent.layout(0, 0, 1080, 860)
                 invokePrivate(view, "updateBackgroundImage")
             }
 
@@ -225,19 +227,27 @@ class KeytaoPerfAndroidSecondReviewInstrumentedTest {
             assertNotNull(secondBmp)
             assertNotSame("Expected replacement background bitmap to swap in", firstBmp, secondBmp)
 
-            // Delete the active background file and verify keyboardImage clears AND invalidate() is called.
+            // Delete the active background file and verify keyboardImage clears AND invalidate() marks view dirty.
             assertTrue(bgFile.delete())
-            var invBefore = 0
-            var invAfter = 0
+            var dirtyBefore = true
+            var dirtyAfter = false
             var afterDeleteBmp: Bitmap? = secondBmp
             runOnMainSync {
-                invBefore = invalidateCount.get()
+                val scratch = Bitmap.createBitmap(1080, 860, Bitmap.Config.ARGB_8888)
+                try {
+                    val c = android.graphics.Canvas(scratch)
+                    view.draw(c)
+                } finally {
+                    scratch.recycle()
+                }
+                dirtyBefore = view.isDirty
                 invokePrivate(view, "updateBackgroundImage")
-                invAfter = invalidateCount.get()
+                dirtyAfter = view.isDirty
                 afterDeleteBmp = getPrivateField(view, "keyboardImage") as? Bitmap
             }
             assertNull("Deleted background file must clear keyboardImage", afterDeleteBmp)
-            assertTrue("Deleting active background file must call invalidate()", invAfter > invBefore)
+            assertFalse("Expected view clean right after draw", dirtyBefore)
+            assertTrue("Deleting active background file must call invalidate() (view.isDirty)", dirtyAfter)
         } finally {
             KeytaoAndroidPaths.setUserRootForTests(ctx, null)
             testRoot.deleteRecursively()
