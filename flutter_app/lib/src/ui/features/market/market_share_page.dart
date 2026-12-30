@@ -923,38 +923,63 @@ class _MarketSharePageState extends State<MarketSharePage> {
                       .copyWith(color: over ? palette.error : palette.ink),
                 ),
               ),
-              if (info.fileCount > 0) ...[
-                Container(height: 1, color: palette.line),
-                _ShareSummaryRow(
+              if (info.fileCount > 0)
+                ..._fileRow(
                   key: const ValueKey('market-share-files'),
                   label: '文件',
+                  count: info.fileCount,
                   onPress: () =>
                       unawaited(showMarketSchemeFilesDialog(context, info)),
-                  child: Row(
-                    spacing: AppSpace.s8,
-                    children: [
-                      Expanded(
-                        child: Text(
-                          '${info.fileCount} 个',
-                          style: AppType.body
-                              .merge(AppType.tabular)
-                              .copyWith(color: palette.ink),
-                        ),
-                      ),
-                      Icon(
-                        AppIcons.chevronRight,
-                        size: AppIconSize.small,
-                        color: palette.mutedControl,
-                      ),
-                    ],
+                ),
+              if (preview.excludedCount > 0)
+                ..._fileRow(
+                  key: const ValueKey('market-share-excluded'),
+                  label: '不上传',
+                  count: preview.excludedCount,
+                  onPress: () => unawaited(
+                    showMarketExcludedFilesDialog(context, preview),
                   ),
                 ),
-              ],
             ],
           ),
         ),
       ],
     );
+  }
+
+  List<Widget> _fileRow({
+    required Key key,
+    required String label,
+    required int count,
+    required VoidCallback onPress,
+  }) {
+    final palette = AppPalette.of(context);
+    return [
+      Container(height: 1, color: palette.line),
+      _ShareSummaryRow(
+        key: key,
+        label: label,
+        onPress: onPress,
+        child: Row(
+          spacing: AppSpace.s8,
+          children: [
+            Expanded(
+              child: Text(
+                '$count 个',
+                style: AppType.body
+                    .merge(AppType.tabular)
+                    .copyWith(color: palette.ink),
+              ),
+            ),
+            Icon(
+              AppIcons.chevronRight,
+              size: AppIconSize.small,
+              color: palette.mutedControl,
+            ),
+          ],
+        ),
+      ),
+    ];
   }
 
   Widget? _buildUploadProgress(BuildContext context) {

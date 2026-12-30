@@ -493,6 +493,14 @@ void main() {
         await tester.tap(find.text('关闭'));
         await settleMarket(tester);
 
+        // Files that stay on this device are listed by name.
+        await tester.tap(find.byKey(const ValueKey('market-share-excluded')));
+        await settleMarket(tester);
+        expect(find.text('不上传的文件（3 个）'), findsOneWidget);
+        expect(find.text('custom_phrase.txt'), findsOneWidget);
+        await tester.tap(find.text('关闭'));
+        await settleMarket(tester);
+
         // Empty source blocked by validation.
         await tester.ensureVisible(find.byKey(const ValueKey('market-share-submit')));
         await tester.tap(find.byKey(const ValueKey('market-share-submit')));

@@ -189,14 +189,39 @@ Widget buildMarketSchemeTile(
 Future<void> showMarketSchemeFilesDialog(
   BuildContext context,
   MarketSchemeInfoDto info,
-) => showAppDialog<void>(
+) => _showFilesDialog(
+  context,
+  title: '文件（${info.fileCount} 个）',
+  files: [for (final file in info.files) (file.name, file.size)],
+  omitted: info.fileCount > info.files.length
+      ? '仅显示体积最大的 ${info.files.length} 个文件，共 ${info.fileCount} 个'
+      : null,
+);
+
+/// Opens the list of files that stay on this computer when a scheme is shared.
+Future<void> showMarketExcludedFilesDialog(
+  BuildContext context,
+  MarketSchemeSharePreviewDto preview,
+) => _showFilesDialog(
+  context,
+  title: '不上传的文件（${preview.excludedCount} 个）',
+  files: [for (final name in preview.excludedFiles) (name, null)],
+  omitted: preview.excludedCount > preview.excludedFiles.length
+      ? '仅显示前 ${preview.excludedFiles.length} 个'
+      : null,
+);
+
+Future<void> _showFilesDialog(
+  BuildContext context, {
+  required String title,
+  required List<(String, BigInt?)> files,
+  String? omitted,
+}) => showAppDialog<void>(
   context,
   builder: (dialogContext) {
     final palette = AppPalette.of(dialogContext);
-    final files = info.files;
-    final hasMoreOmitted = info.fileCount > files.length;
     return DialogPane(
-      title: '文件（${info.fileCount} 个）',
+      title: title,
       actions: [
         AppButton('关闭', onPress: () => Navigator.pop(dialogContext)),
       ],
@@ -210,9 +235,9 @@ Future<void> showMarketSchemeFilesDialog(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               spacing: AppSpace.s8,
               children: [
-                if (hasMoreOmitted)
+                if (omitted != null)
                   Text(
-                    '仅显示体积最大的 ${files.length} 个文件，共 ${info.fileCount} 个',
+                    omitted,
                     style: AppType.caption.copyWith(color: palette.muted),
                   ),
                 ConstrainedBox(
@@ -223,7 +248,7 @@ Future<void> showMarketSchemeFilesDialog(
                     separatorBuilder: (_, _) =>
                         Container(height: 1, color: palette.line),
                     itemBuilder: (_, index) {
-                      final file = files[index];
+                      final (name, size) = files[index];
                       return Padding(
                         padding: const EdgeInsets.symmetric(
                           vertical: AppSpace.s8,
@@ -233,18 +258,19 @@ Future<void> showMarketSchemeFilesDialog(
                           children: [
                             Expanded(
                               child: Text(
-                                file.name,
+                                name,
                                 style: AppType.body.copyWith(
                                   color: palette.ink,
                                 ),
                               ),
                             ),
-                            Text(
-                              formatMarketBytes(file.size),
-                              style: AppType.caption
-                                  .merge(AppType.tabular)
-                                  .copyWith(color: palette.muted),
-                            ),
+                            if (size != null)
+                              Text(
+                                formatMarketBytes(size),
+                                style: AppType.caption
+                                    .merge(AppType.tabular)
+                                    .copyWith(color: palette.muted),
+                              ),
                           ],
                         ),
                       );

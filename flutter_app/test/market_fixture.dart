@@ -1888,6 +1888,8 @@ class MarketShareCore extends SkinCore {
       archiveBytes: BigInt.from(3355443),
       maxArchiveBytes: BigInt.from(30 * 1024 * 1024),
       sha256: marketHash('share:local-wubi86-plus'),
+      excludedFiles: const ['custom_phrase.txt', 'user.yaml', 'wubi86.userdb'],
+      excludedCount: 3,
     );
     schemeSharePreviews['local-zrm-git'] = MarketSchemeSharePreviewDto(
       schemeKey: 'local-zrm-git',
