@@ -70,9 +70,11 @@ use crate::{
     panel_placement::{
         allows_no_text_fallback, clamp_utf16_fetched, clamped_estimated_anchor_x,
         classify_tail_shift, correction_tail_matches, decide_anchor_on_redraw,
-        decide_key_passthrough_action, estimated_text_advance, verify_tsf_read_utf16,
+        decide_key_passthrough_action, estimated_text_advance,
+        prefer_last_shown_over_corner_fallback, verify_tsf_read_utf16,
         word_rect_precedes_caret, AnchorRedrawDecision, CaretMeasurementSource,
-        PassedThroughKeyAction, ShownCorrectionAnchor, SurroundingReplaceOutcome, TailShiftStatus,
+        PassedThroughKeyAction, ScreenPoint, ScreenRect, ShownCorrectionAnchor,
+        SurroundingReplaceOutcome, TailShiftStatus,
     },
     solo_shift::{modifier_tap_matches, modifier_tap_should_apply, record_modifier_tap},
     state::{
@@ -401,6 +403,7 @@ pub(crate) struct PendingWindowUpdate {
     show_mode_hint: bool,
     embedded: bool,
     reposition_only: bool,
+    preedit_changed: bool,
     key_started: Option<Instant>,
 }
 
@@ -1197,6 +1200,7 @@ pub(crate) enum CaretSource {
     Cache,
     System,
     Accessibility,
+    Clipped,
     View,
     Window,
 }
@@ -1869,7 +1873,7 @@ fn resolve_caret(
                     top: y,
                     owner_hwnd: probe.owner_hwnd,
                 },
-                CaretSource::View,
+                CaretSource::Clipped,
             ));
         }
     }
@@ -1904,16 +1908,18 @@ fn resolve_caret(
         // host DPI virtualization disagrees with rcMonitor): clamp to the active
         // monitor work area so the candidate window never vanishes completely.
         if let Some(work) = active_monitor_work_area(probe.owner_hwnd) {
-            let (x, y) = match probe.clipped_position {
+            let (x, y, source) = match probe.clipped_position {
                 Some((raw_x, raw_y)) => (
                     raw_x.clamp(work.left, work.right),
                     raw_y.clamp(work.top, work.bottom),
+                    CaretSource::Clipped,
                 ),
                 None => {
                     let width = work.right - work.left;
                     (
                         work.left + (width / 3).min(360),
                         (work.bottom - 96).max(work.top + 32),
+                        CaretSource::Window,
                     )
                 }
             };
@@ -1930,7 +1936,7 @@ fn resolve_caret(
                     top: y,
                     owner_hwnd: probe.owner_hwnd,
                 },
-                CaretSource::Window,
+                source,
             ));
         }
     }
@@ -2861,6 +2867,11 @@ pub(crate) fn flush_pending_window_update(shared_state: &SharedState) {
     if !window_update_is_current(shared_state, &update, generation) {
         return;
     }
+    if !update.reposition_only && update.preedit_changed {
+        let _ = crate::state::with_detached_windows(shared_state, false, |win, _| {
+            win.note_key_input();
+        });
+    }
     let (has_visible_panel, skip_accessibility) = {
         let st = shared_state.borrow();
         let has_visible_panel =
@@ -2884,6 +2895,55 @@ pub(crate) fn flush_pending_window_update(shared_state: &SharedState) {
         has_visible_panel,
         skip_accessibility,
     );
+    let caret = {
+        let st = shared_state.borrow();
+        let panel_visible = st
+            .candidate_win
+            .as_ref()
+            .is_some_and(crate::candidate_win::CandidateWindow::is_visible);
+        let is_corner = matches!(
+            caret.map(|(_, src)| src),
+            Some(CaretSource::View | CaretSource::Window)
+        );
+        let held = if panel_visible && is_corner {
+            st.last_shown_caret.filter(|shown| {
+                let visible_client =
+                    visible_owner_client(update.caret.owner_hwnd).filter(valid_panel_area);
+                let current_area = visible_client
+                    .map(|client| {
+                        update
+                            .caret
+                            .viewport
+                            .filter(valid_panel_area)
+                            .and_then(|view| intersect_panel_areas(view, client))
+                            .unwrap_or(client)
+                    })
+                    .map(|r| ScreenRect {
+                        left: r.left,
+                        top: r.top,
+                        right: r.right,
+                        bottom: r.bottom,
+                    });
+                prefer_last_shown_over_corner_fallback(
+                    panel_visible,
+                    is_corner,
+                    shown.owner_hwnd.0 as usize,
+                    update.caret.owner_hwnd.0 as usize,
+                    ScreenPoint {
+                        x: shown.x,
+                        y: shown.y,
+                    },
+                    current_area,
+                )
+            })
+        } else {
+            None
+        };
+        match held {
+            Some(shown) => Some((shown, CaretSource::Cache)),
+            None => caret,
+        }
+    };
     // Accessibility providers can synchronously reenter TSF and move focus,
     // even to another document in the same HWND. Never resurrect the old panel
     // after such a callback or overwrite a newer pending update.
@@ -3219,9 +3279,11 @@ fn apply_ime_state(
         }
 
         let mut committing_composition = false;
+        let mut preedit_changed = false;
         let composition_owns_text = Cell::new(composition.is_some());
         let apply_result = (|| -> Result<()> {
             if let Some(committed) = committed {
+                preedit_changed = true;
                 let committed_len = committed.chars().count();
                 let mut replaced_surrounding = false;
                 if ime_state_clone.delete_before > 0 && composition.is_none() {
@@ -3418,6 +3480,7 @@ fn apply_ime_state(
                         track_composition_in_flight(&state_arc_for_session, None);
                         forget_written_preedit(&state_arc_for_session, comp.as_raw() as usize);
                         composition = None;
+                        preedit_changed = true;
                     }
                 }
                 CompositionTarget::Preedit => {
@@ -3456,6 +3519,7 @@ fn apply_ime_state(
                             (&state_arc_for_session, input_generation),
                             &composition_owns_text,
                         )?;
+                        preedit_changed = true;
                     }
                 }
             }
@@ -3596,6 +3660,15 @@ fn apply_ime_state(
         let live_panel_anchor = panel_anchor.filter(|anchor| anchor.composition().is_some());
         let mode_changed = {
             let mut st = state_arc_for_session.borrow_mut();
+            if !preedit_changed {
+                preedit_changed = st.ime_state.as_ref().map_or(
+                    !effective_ime_state.preedit.is_empty(),
+                    |prev| {
+                        prev.preedit != effective_ime_state.preedit
+                            || prev.cursor != effective_ime_state.cursor
+                    },
+                );
+            }
             let mode_changed = effective_ime_state.is_english_mode() != st.english_mode;
             let same_panel_context = st
                 .panel_context
@@ -3645,6 +3718,7 @@ fn apply_ime_state(
                 show_mode_hint,
                 embedded,
                 reposition_only: false,
+                preedit_changed,
                 key_started,
             });
         }
@@ -3844,11 +3918,14 @@ pub(crate) fn poll_cloud_prediction(shared_state: &SharedState) -> bool {
                 st.prediction_poll_ticks =
                     st.prediction_poll_ticks.max(PREDICTION_POLL_LOADING_MIN_TICKS);
             }
-            if client_area_animations_enabled() {
-                let _ = crate::state::with_detached_windows(shared_state, false, |win, _| {
+            let _ = crate::state::with_detached_windows(shared_state, false, |win, _| {
+                if !win.try_reveal_deferred_loading()
+                    && win.is_showing_loading_pill()
+                    && client_area_animations_enabled()
+                {
                     win.refresh_pointer();
-                });
-            }
+                }
+            });
         }
     }
     let keep_alive = shared_state
@@ -3970,6 +4047,7 @@ pub(crate) fn reposition_ime_windows(
         show_mode_hint,
         embedded,
         reposition_only: true,
+        preedit_changed: false,
         key_started: None,
     });
     // The synchronous TSF read session has returned. Let the deferred UI flush
@@ -5813,6 +5891,7 @@ mod tests {
         assert!(!should_arm_caret_reprobe(Some(CaretSource::Probe)));
         assert!(should_arm_caret_reprobe(Some(CaretSource::Cache)));
         assert!(should_arm_caret_reprobe(Some(CaretSource::System)));
+        assert!(should_arm_caret_reprobe(Some(CaretSource::Clipped)));
         assert!(should_arm_caret_reprobe(None));
     }
 
