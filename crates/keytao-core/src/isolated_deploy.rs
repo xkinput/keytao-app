@@ -1170,48 +1170,48 @@ fn deploy_package_with_mode(
                 Ok(seeded) => (CompileMode::ValidateOnly, seeded),
                 Err(_) => {
                     let _ = remove_directory(&staged_dirs.staging_dir);
-                    let seeded = crate::build_cache::seed_stage_build(
+                    let mut seeded = crate::build_cache::seed_stage_build(
                         control_root,
                         &staged_dirs,
                         build.is_dir().then_some(build.as_path()),
                         &mut hash_file,
                     );
-                    if staged_dirs.prebuilt_data_dir != staged_dirs.shared_data_dir.join("build") {
-                        let _ = crate::build_cache::seed_verified_prebuilt_binaries(
+                    if staged_dirs.prebuilt_data_dir.is_dir() {
+                        seeded.extend(crate::build_cache::seed_verified_prebuilt_binaries(
                             &staged_dirs,
                             &staged_dirs.prebuilt_data_dir,
-                        );
+                        ));
                     }
                     let shared_prebuilt = staged_dirs.shared_data_dir.join("prebuilt");
                     if shared_prebuilt.is_dir() {
-                        let _ = crate::build_cache::seed_verified_prebuilt_binaries(
+                        seeded.extend(crate::build_cache::seed_verified_prebuilt_binaries(
                             &staged_dirs,
                             &shared_prebuilt,
-                        );
+                        ));
                     }
                     (CompileMode::Full, seeded)
                 }
             }
         } else {
             let seeded = if allow_build_seeding && !cfg!(target_os = "ios") {
-                let s = crate::build_cache::seed_stage_build(
+                let mut s = crate::build_cache::seed_stage_build(
                     control_root,
                     &staged_dirs,
                     build.is_dir().then_some(build.as_path()),
                     &mut hash_file,
                 );
-                if staged_dirs.prebuilt_data_dir != staged_dirs.shared_data_dir.join("build") {
-                    let _ = crate::build_cache::seed_verified_prebuilt_binaries(
+                if staged_dirs.prebuilt_data_dir.is_dir() {
+                    s.extend(crate::build_cache::seed_verified_prebuilt_binaries(
                         &staged_dirs,
                         &staged_dirs.prebuilt_data_dir,
-                    );
+                    ));
                 }
                 let shared_prebuilt = staged_dirs.shared_data_dir.join("prebuilt");
                 if shared_prebuilt.is_dir() {
-                    let _ = crate::build_cache::seed_verified_prebuilt_binaries(
+                    s.extend(crate::build_cache::seed_verified_prebuilt_binaries(
                         &staged_dirs,
                         &shared_prebuilt,
-                    );
+                    ));
                 }
                 s
             } else {

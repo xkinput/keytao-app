@@ -65,8 +65,11 @@ impl Crc32 {
         table
     };
 
+    /// Create a CRC-32 hasher matching librime's `ChecksumComputer(0)` (`boost::crc_32_type(0)`),
+    /// which overrides the default `0xFFFF_FFFF` initial remainder with `0` and still XORs the
+    /// final value with `0xFFFF_FFFF`.
     pub const fn new() -> Self {
-        Self { state: 0xFFFF_FFFF }
+        Self { state: 0 }
     }
 
     pub fn update(&mut self, bytes: &[u8]) {
@@ -1066,26 +1069,41 @@ fn evict_artifact_cache_lru(cache_root: &Path) {
     }
 }
 
-/// Seed prebuilt `.table.bin` / `.reverse.bin` (and compatible `.prism.bin`) shipped
-/// inside a package's `prebuilt/` directory after validating binary headers and exact
-/// CRC-32 `dict_file_checksum` against the package's `.dict.yaml` source closure.
+/// Optional `prebuilt/manifest.json` shipped by a CDN/local package alongside
+/// `prebuilt/*.table.bin` and `prebuilt/*.reverse.bin`.
+#[derive(Deserialize, Serialize)]
+pub struct PrebuiltManifest {
+    pub version: u32,
+    /// Map of filename (e.g. `"wanxiang.table.bin"`) -> lowercase hex SHA-256.
+    pub sha256: BTreeMap<String, String>,
+}
+
+/// Seed prebuilt `.table.bin` / `.reverse.bin` shipped inside a package's `prebuilt/`
+/// (or `prebuilt_data_dir`) after validating optional `manifest.json` SHA-256, binary
+/// header magic/format version, and exact CRC-32 `dict_file_checksum` against the
+/// package's `.dict.yaml` source closure. Returns seeded entries for post-compile
+/// deduplication.
 pub(crate) fn seed_verified_prebuilt_binaries(
     staged_dirs: &RuntimeDirs,
     prebuilt_dir: &Path,
-) -> usize {
+) -> Vec<SeededFile> {
+    let mut seeded = Vec::new();
     if !prebuilt_dir.is_dir() {
-        return 0;
+        return seeded;
     }
     let Some(librime_version) = crate::librime_runtime_version() else {
-        return 0;
+        return seeded;
     };
+    let manifest: Option<PrebuiltManifest> = fs::read(prebuilt_dir.join("manifest.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .filter(|m: &PrebuiltManifest| m.version == 1);
     let user_dir = &staged_dirs.user_data_dir;
     let shared_dir = &staged_dirs.shared_data_dir;
     let mut crc_cache: BTreeMap<String, Option<u32>> = BTreeMap::new();
-    let mut count = 0;
 
     let Ok(entries) = fs::read_dir(prebuilt_dir) else {
-        return 0;
+        return seeded;
     };
     for entry in entries.flatten() {
         let src = entry.path();
@@ -1109,6 +1127,22 @@ pub(crate) fn seed_verified_prebuilt_binaries(
         if dst.exists() {
             continue;
         }
+        if let Some(ref manifest) = manifest {
+            let Some(expected_sha) = manifest.sha256.get(name) else {
+                continue;
+            };
+            let Ok(mut file) = fs::File::open(&src) else {
+                continue;
+            };
+            let mut hasher = Sha256::new();
+            if io::copy(&mut file, &mut hasher).is_err() {
+                continue;
+            }
+            let actual_sha = hex_sha256(&hasher.finalize().into());
+            if actual_sha != *expected_sha {
+                continue;
+            }
+        }
         let Some(header) = read_rime_binary_header(&src) else {
             continue;
         };
@@ -1127,9 +1161,14 @@ pub(crate) fn seed_verified_prebuilt_binaries(
         if expected_crc != Some(header.dict_file_checksum) {
             continue;
         }
-        if clone_or_copy_isolated(&src, &dst).is_ok() {
-            count += 1;
+        if let Ok((len, mtime)) = clone_or_copy_isolated(&src, &dst) {
+            seeded.push(SeededFile {
+                name: name.to_owned(),
+                origin: src,
+                len,
+                mtime,
+            });
         }
     }
-    count
+    seeded
 }

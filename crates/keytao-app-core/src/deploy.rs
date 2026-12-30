@@ -3137,6 +3137,260 @@ mod tests {
         drop(session);
         let _ = runtime.shutdown();
     }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn local_package_with_prebuilt_tables_skips_dict_compile_and_falls_back_on_edit() {
+        use std::{
+            collections::BTreeMap,
+            fs,
+            io::{Cursor, Write},
+            sync::Arc,
+        };
+
+        struct NoopSink;
+        impl crate::EventSink for NoopSink {
+            fn emit(&self, _event: CoreEvent) {}
+        }
+
+        let schema_yaml = "schema: {schema_id: prebuilt_demo, name: PrebuiltDemo, version: '1'}\nengine:\n  processors: [speller, selector, express_editor]\n  segmentors: [abc_segmentor, fallback_segmentor]\n  translators: [table_translator]\n  filters: [uniquifier]\nspeller: {alphabet: abcdefghijklmnopqrstuvwxyz}\ntranslator: {dictionary: prebuilt_demo, enable_user_dict: false, enable_completion: true}\n";
+        let dict_yaml = "---\nname: prebuilt_demo\nversion: '1'\nsort: by_weight\nuse_preset_vocabulary: false\n...\n预编词\tybc\t1000\n验证词\tyzc\t500\n";
+        let default_yaml = "config_version: '1'\nschema_list: [{schema: prebuilt_demo}]\n";
+
+        async fn compile_fresh(
+            tag: &str,
+            default_yaml: &str,
+            schema_yaml: &str,
+            dict_yaml: &str,
+        ) -> (Vec<u8>, Vec<u8>) {
+            struct Noop;
+            impl crate::EventSink for Noop {
+                fn emit(&self, _event: CoreEvent) {}
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("user");
+            let shared = temp.path().join("rime-data");
+            fs::create_dir_all(&root).unwrap();
+            fs::create_dir_all(&shared).unwrap();
+            let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for (file, content) in [
+                ("default.yaml", default_yaml),
+                ("prebuilt_demo.schema.yaml", schema_yaml),
+                ("prebuilt_demo.dict.yaml", dict_yaml),
+            ] {
+                archive
+                    .start_file(file, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                archive.write_all(content.as_bytes()).unwrap();
+            }
+            let archive = archive.finish().unwrap().into_inner();
+            let core = Core::new(
+                crate::AppEnv {
+                    data_dir: temp.path().join("data"),
+                    cache_dir: temp.path().join("cache"),
+                    resource_dir: temp.path().to_path_buf(),
+                    platform: crate::Platform::MacOs,
+                    app_version: tag.into(),
+                },
+                Arc::new(Noop),
+            )
+            .unwrap();
+            let key = "local-prebuilt-src";
+            let meta = crate::packages::PackageMeta {
+                scheme_key: key.into(),
+                engine: Default::default(),
+                version: None,
+                installed_at_unix: 1,
+                source: "local".into(),
+                display_name: None,
+                selection_base_version: None,
+                git: None,
+                manifest: Default::default(),
+                zip_sha256: crate::packages::sha256_reader(archive.as_slice()).unwrap(),
+            };
+            crate::package_store::PackageStore::new(&core)
+                .write_archive(Cursor::new(archive), &meta, None)
+                .unwrap();
+            core.lock_state().installed_packages.insert(
+                key.into(),
+                crate::state::InstalledPackage { version: None },
+            );
+            deploy_isolated_in_process_target(
+                &core,
+                &root,
+                shared,
+                IsolatedDeploy::Switch {
+                    key,
+                    schema_id: None,
+                },
+            )
+            .await
+            .unwrap();
+            let build = root.join(format!("runtime/{key}/build"));
+            (
+                fs::read(build.join("prebuilt_demo.table.bin")).unwrap(),
+                fs::read(build.join("prebuilt_demo.reverse.bin")).unwrap(),
+            )
+        }
+
+        // 1. Determinism proof: two completely independent builds produce byte-identical binaries.
+        let (table_a, rev_a) = compile_fresh("build-a", default_yaml, schema_yaml, dict_yaml).await;
+        let (table_b, rev_b) = compile_fresh("build-b", default_yaml, schema_yaml, dict_yaml).await;
+        assert_eq!(table_a, table_b, "table.bin must be byte-identical across builds");
+        assert_eq!(rev_a, rev_b, "reverse.bin must be byte-identical across builds");
+
+        // 2. Pack a local zip with prebuilt/ table + reverse + manifest.json.
+        let mut sha_map = BTreeMap::new();
+        sha_map.insert(
+            "prebuilt_demo.table.bin".to_owned(),
+            crate::packages::sha256_reader(table_a.as_slice()).unwrap(),
+        );
+        sha_map.insert(
+            "prebuilt_demo.reverse.bin".to_owned(),
+            crate::packages::sha256_reader(rev_a.as_slice()).unwrap(),
+        );
+        let manifest_bytes = serde_json::to_vec(&keytao_core::build_cache::PrebuiltManifest {
+            version: 1,
+            sha256: sha_map,
+        })
+        .unwrap();
+
+        let mut pkg_zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (file, content) in [
+            ("default.yaml", default_yaml.as_bytes()),
+            ("prebuilt_demo.schema.yaml", schema_yaml.as_bytes()),
+            ("prebuilt_demo.dict.yaml", dict_yaml.as_bytes()),
+            ("prebuilt/prebuilt_demo.table.bin", table_a.as_slice()),
+            ("prebuilt/prebuilt_demo.reverse.bin", rev_a.as_slice()),
+            ("prebuilt/manifest.json", manifest_bytes.as_slice()),
+        ] {
+            pkg_zip
+                .start_file(file, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            pkg_zip.write_all(content).unwrap();
+        }
+        let pkg_bytes = pkg_zip.finish().unwrap().into_inner();
+
+        // 3. Install & deploy in a brand-new workspace (no prior build, no artifact cache).
+        let temp_c = tempfile::tempdir().unwrap();
+        let root_c = temp_c.path().join("user");
+        let shared_c = temp_c.path().join("rime-data");
+        fs::create_dir_all(&root_c).unwrap();
+        fs::create_dir_all(&shared_c).unwrap();
+        let core_c = Core::new(
+            crate::AppEnv {
+                data_dir: temp_c.path().join("data"),
+                cache_dir: temp_c.path().join("cache"),
+                resource_dir: temp_c.path().to_path_buf(),
+                platform: crate::Platform::MacOs,
+                app_version: "prebuilt-c".into(),
+            },
+            Arc::new(NoopSink),
+        )
+        .unwrap();
+        let zip_path = temp_c.path().join("prebuilt_demo.zip");
+        fs::write(&zip_path, &pkg_bytes).unwrap();
+        let imported = crate::packages::import_local_scheme_selected(
+            &core_c,
+            &zip_path,
+            "prebuilt_demo",
+            None,
+            None,
+        )
+        .unwrap();
+        let key_c = imported;
+        deploy_isolated_in_process_target(
+            &core_c,
+            &root_c,
+            shared_c.clone(),
+            IsolatedDeploy::Switch {
+                key: &key_c,
+                schema_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Verify the shipped prebuilt binaries were hardlinked/reused untouched into build/.
+        let shipped_table = root_c.join(format!(
+            "scheme-packages/local/{key_c}/files/prebuilt/prebuilt_demo.table.bin"
+        ));
+        let built_table = root_c.join(format!("runtime/{key_c}/build/prebuilt_demo.table.bin"));
+        let hdr = keytao_core::build_cache::read_rime_binary_header(&shipped_table).unwrap();
+        let closure = keytao_core::build_cache::dict_source_closure(
+            &root_c.join(format!("runtime/{key_c}")),
+            &root_c.join(format!("scheme-packages/local/{key_c}/files")),
+            "prebuilt_demo",
+        )
+        .unwrap();
+        let crc = keytao_core::build_cache::compute_dict_closure_crc32(&closure).unwrap();
+        assert_eq!(hdr.dict_file_checksum, crc, "header crc mismatch; closure={closure:?}");
+        assert_eq!(fs::read(&built_table).unwrap(), table_a);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                fs::symlink_metadata(&shipped_table).unwrap().ino(),
+                fs::symlink_metadata(&built_table).unwrap().ino(),
+                "prebuilt table.bin should be reused without recompiling (same inode)"
+            );
+        }
+
+        // Verify typing works with the reused prebuilt table!
+        let runtime = keytao_core::ImeRuntime::with_dirs(
+            root_c.clone(),
+            shared_c.to_string_lossy().into_owned(),
+        );
+        runtime.reload_without_deploy().unwrap();
+        let session = runtime.create_session().unwrap();
+        let mut last = None;
+        for ch in "ybc".chars() {
+            last = Some(session.process_key_result(ch as u32, 0));
+        }
+        let texts: Vec<String> = last
+            .unwrap()
+            .unwrap()
+            .state
+            .candidates
+            .iter()
+            .map(|c| c.text.clone())
+            .collect();
+        assert!(texts.iter().any(|t| t == "预编词"), "got {texts:?}");
+        drop(session);
+        let _ = runtime.shutdown();
+
+        // 4. Fallback proof: edit dict.yaml in runtime so CRC-32 no longer matches prebuilt.
+        let runtime_dict = root_c.join(format!("runtime/{key_c}/prebuilt_demo.dict.yaml"));
+        let mut edited = fs::read_to_string(&runtime_dict).unwrap();
+        edited.push_str("新编词\txbc\t2000\n");
+        fs::write(&runtime_dict, edited).unwrap();
+        deploy_isolated_in_process_target(
+            &core_c,
+            &root_c,
+            shared_c.clone(),
+            IsolatedDeploy::Refresh(&key_c),
+        )
+        .await
+        .unwrap();
+        assert_ne!(fs::read(&built_table).unwrap(), table_a);
+        runtime.reload_without_deploy().unwrap();
+        let session = runtime.create_session().unwrap();
+        let mut last = None;
+        for ch in "xbc".chars() {
+            last = Some(session.process_key_result(ch as u32, 0));
+        }
+        let texts: Vec<String> = last
+            .unwrap()
+            .unwrap()
+            .state
+            .candidates
+            .iter()
+            .map(|c| c.text.clone())
+            .collect();
+        assert!(texts.iter().any(|t| t == "新编词"), "got {texts:?}");
+        drop(session);
+        let _ = runtime.shutdown();
+    }
 }
 
 #[cfg(target_os = "ios")]
