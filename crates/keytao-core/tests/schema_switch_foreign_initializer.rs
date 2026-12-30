@@ -1,7 +1,15 @@
 use keytao_core::{list_schema_switches, release_idle_rime_config, set_schema_switch};
 use librime_sys::{rime_get_api, RimeTraits};
-use std::ffi::{CStr, CString};
+use std::ffi::{c_char, CString};
 use std::path::Path;
+
+unsafe fn read_user_data_dir(api: &librime_sys::RimeApi) -> Vec<u8> {
+    let mut buffer = vec![0u8; 4096];
+    unsafe { api.get_user_data_dir_s.unwrap()(buffer.as_mut_ptr().cast::<c_char>(), buffer.len()) };
+    let len = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
+    buffer.truncate(len);
+    buffer
+}
 
 fn write_config(dir: &Path) {
     std::fs::create_dir_all(dir.join("build")).unwrap();
@@ -43,9 +51,7 @@ fn switch_settings_do_not_take_over_a_foreign_librime_initializer() {
         traits.user_data_dir = foreign_path.as_ptr();
         traits.shared_data_dir = foreign_path.as_ptr();
         api.initialize.unwrap()(&mut traits);
-        let foreign_bytes = CStr::from_ptr(api.get_user_data_dir.unwrap()())
-            .to_bytes()
-            .to_vec();
+        let foreign_bytes = read_user_data_dir(api);
 
         let error = "librime is initialized for another user directory";
         assert_eq!(list_schema_switches(&app).unwrap_err(), error);
@@ -56,10 +62,7 @@ fn switch_settings_do_not_take_over_a_foreign_librime_initializer() {
         assert!(!app.join(keytao_core::SCHEMA_SWITCH_REQUEST_FILE).exists());
         assert_eq!(list_schema_switches(&other).unwrap_err(), error);
         assert_eq!(release_idle_rime_config(&app).unwrap_err(), error);
-        assert_eq!(
-            CStr::from_ptr(api.get_user_data_dir.unwrap()()).to_bytes(),
-            foreign_bytes
-        );
+        assert_eq!(read_user_data_dir(api), foreign_bytes);
         api.finalize.unwrap()();
     }
     std::fs::remove_dir_all(root).unwrap();

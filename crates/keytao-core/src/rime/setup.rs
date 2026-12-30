@@ -412,17 +412,42 @@ pub(super) fn setup_rime(
             if let Some(set_notification_handler) = (*api).set_notification_handler {
                 set_notification_handler(Some(notification_handler), std::ptr::null_mut());
             }
-            // Windows librime returns ANSI bytes here, even when the input path was UTF-8.
-            *lock_ignore_poison(&RIME_USER_DATA_DIR) = rime_api_member!(api, get_user_data_dir)
-                .and_then(|get| {
-                    let current = get();
-                    (!current.is_null()).then(|| {
-                        (
-                            PathBuf::from(dirs.user_data_dir.to_string_lossy().as_ref()),
-                            CStr::from_ptr(current).to_bytes().to_vec(),
-                        )
-                    })
-                });
+            *lock_ignore_poison(&RIME_USER_DATA_DIR) = rime_user_data_dir_bytes(api).map(|bytes| {
+                (
+                    PathBuf::from(dirs.user_data_dir.to_string_lossy().as_ref()),
+                    bytes,
+                )
+            });
         }
     });
+}
+
+pub(super) unsafe fn rime_user_data_dir_bytes(api: *const RimeApi) -> Option<Vec<u8>> {
+    // Prefer `get_user_data_dir_s` (UTF-8): on Windows the deprecated `get_user_data_dir`
+    // calls `std::filesystem::path::string()`, which throws a C++ exception across FFI
+    // when the path contains characters outside the system ANSI code page.
+    if let Some(get_s) = rime_api_member!(api, get_user_data_dir_s) {
+        let mut buffer = vec![0u8; 32 * 1024];
+        unsafe { get_s(buffer.as_mut_ptr().cast::<c_char>(), buffer.len()) };
+        let len = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
+        buffer.truncate(len);
+        return Some(buffer);
+    }
+    let get = rime_api_member!(api, get_user_data_dir)?;
+    let current = unsafe { get() };
+    (!current.is_null()).then(|| unsafe { CStr::from_ptr(current) }.to_bytes().to_vec())
+}
+
+pub(super) unsafe fn rime_shared_data_dir(api: *const RimeApi) -> Option<PathBuf> {
+    if let Some(get_s) = rime_api_member!(api, get_shared_data_dir_s) {
+        let mut buffer = vec![0u8; 32 * 1024];
+        unsafe { get_s(buffer.as_mut_ptr().cast::<c_char>(), buffer.len()) };
+        let len = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
+        return std::str::from_utf8(&buffer[..len])
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+    }
+    let get = rime_api_member!(api, get_shared_data_dir)?;
+    cstr_to_str(unsafe { get() }).map(PathBuf::from)
 }
