@@ -2,12 +2,21 @@
 
 use crate::{
     Core, CoreError,
-    account::{API_BASE, ApiClient},
+    account::{API_BASE, ApiClient, account_id, same_account},
+    cdn::DEFAULT_CDN_BASE_URL,
+    events::CloudTransferProgress,
+    http_client::{ClientProfile, cached_client},
     ime_host::ImeHost,
     keyboard_library,
-    scheme::build_client,
+    package_store::PackageStore,
+    scheme::{build_client, build_client_with_redirects},
+    scheme_info::{
+        self, MAX_SCHEME_INFO_BYTES, MAX_SCHEME_PACKAGE_BYTES, MarketSchemeSummary,
+        SCHEME_INFO_VERSION, SchemeInfo, validate_scheme_info_json,
+    },
     theme_library,
 };
+use futures_util::StreamExt;
 use keytao_theme::{
     THEME_SOURCE_VERSION,
     editor::resolve_theme_editor_preview,
@@ -26,9 +35,9 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fmt, fs,
-    io::{ErrorKind, Write as _},
+    io::{ErrorKind, Read as _, Write as _},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{LazyLock, Mutex},
     time::{Duration, SystemTime},
 };
 
@@ -50,14 +59,34 @@ const MAX_MARKET_VARIANT_ID_LEN: usize = 32;
 const MAX_MARKET_VARIANT_NAME_CHARS: usize = 20;
 const DEFAULT_LIST_LIMIT: u32 = 24;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_SOURCE_CHARS: usize = 300;
+const BUNDLED_SCHEME_KEY_PREFIX: &str = "local-bundled-";
 
 static STATE_LOCK: Mutex<()> = Mutex::new(());
 static INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static SHARE_SCHEME_CANCEL: LazyLock<tokio::sync::watch::Sender<u64>> =
+    LazyLock::new(|| tokio::sync::watch::channel(0u64).0);
+
+/// Requests cancellation of any in-flight scheme share upload.
+/// Checked before creating the upload ticket, during streaming PUT, and immediately
+/// before the publishing `POST /api/market/items` request so nothing is published after stop.
+pub fn cancel_scheme_share() {
+    SHARE_SCHEME_CANCEL.send_modify(|seq| *seq = seq.wrapping_add(1));
+}
+
+fn check_scheme_share_cancelled(cancel_gen: u64) -> Result<(), MarketError> {
+    if *SHARE_SCHEME_CANCEL.borrow() != cancel_gen {
+        return Err(MarketError::invalid("已停止分享"));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MarketKind {
     Theme,
+    Scheme,
     Keyboard,
 }
 
@@ -65,6 +94,7 @@ impl MarketKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Theme => "theme",
+            Self::Scheme => "scheme",
             Self::Keyboard => "keyboard",
         }
     }
@@ -72,6 +102,7 @@ impl MarketKind {
     pub const fn max_content_bytes(self) -> usize {
         match self {
             Self::Theme => MAX_THEME_SOURCE_BYTES,
+            Self::Scheme => MAX_SCHEME_PACKAGE_BYTES,
             Self::Keyboard => MAX_KEYBOARD_CONTENT_BYTES,
         }
     }
@@ -79,6 +110,7 @@ impl MarketKind {
     pub const fn is_supported_format_version(self, version: u32) -> bool {
         match self {
             Self::Theme => version == THEME_SOURCE_VERSION,
+            Self::Scheme => version == SCHEME_INFO_VERSION,
             Self::Keyboard => version >= 1 && version <= KEYBOARD_SOURCE_VERSION,
         }
     }
@@ -217,13 +249,37 @@ where
     })
 }
 
+fn deserialize_string_or_null<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_optional_status<'de, D>(
+    deserializer: D,
+) -> Result<Option<MarketItemStatus>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::String(s)) => match s.as_str() {
+            "PUBLISHED" => Some(MarketItemStatus::Published),
+            "HIDDEN" => Some(MarketItemStatus::Hidden),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketItem {
     pub id: String,
     pub kind: MarketKind,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_null")]
     pub description: String,
     pub author: MarketAuthor,
     pub format_version: u32,
@@ -234,10 +290,20 @@ pub struct MarketItem {
     pub download_count: u32,
     #[serde(default, deserialize_with = "deserialize_market_count")]
     pub like_count: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_status",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub status: Option<MarketItemStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<MarketSchemeSummary>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,9 +359,18 @@ pub struct MarketLoadedKeyboard {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketLoadedScheme {
+    pub info: SchemeInfo,
+    pub content_hash: String,
+    pub from_cache: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum MarketLoadedItem {
     Theme(MarketLoadedTheme),
+    Scheme(MarketLoadedScheme),
     Keyboard(MarketLoadedKeyboard),
 }
 
@@ -307,12 +382,42 @@ pub struct MarketSharePreview {
     pub default_name: String,
     pub removed_own_pictures: bool,
     pub content_bytes: u64,
+    pub max_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub light_preview_json: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dark_preview_json: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyboard_preview: Option<KeyboardImportPreview>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketShareCandidate {
+    pub scheme_key: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub package_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_source: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketSchemeSharePreview {
+    pub scheme_key: String,
+    pub default_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_source: Option<String>,
+    pub info: SchemeInfo,
+    pub archive_bytes: u64,
+    pub max_archive_bytes: u64,
+    pub sha256: String,
+    #[serde(default)]
+    pub excluded_files: Vec<String>,
+    #[serde(default)]
+    pub excluded_count: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -359,17 +464,6 @@ impl StorePaths {
     }
 }
 
-#[derive(Deserialize)]
-struct ItemEnvelope {
-    item: MarketItem,
-}
-
-#[derive(Deserialize)]
-struct MarksEnvelope {
-    #[serde(default)]
-    items: Vec<MarketMark>,
-}
-
 // --- Shared text cleaning (Contract Change 2) ---
 
 fn is_stripped_market_char(c: char) -> bool {
@@ -409,7 +503,189 @@ fn clean_market_item(mut item: MarketItem) -> MarketItem {
         .note
         .map(|n| clean_market_text(&n))
         .filter(|n| !n.is_empty());
+    item.file_url = item
+        .file_url
+        .map(|u| u.trim().to_owned())
+        .filter(|u| !u.is_empty());
+    item.source = item
+        .source
+        .map(|s| clean_market_text(&s))
+        .filter(|s| !s.is_empty());
+    if let Some(ref mut summary) = item.scheme {
+        summary.version = summary
+            .version
+            .take()
+            .map(|v| clean_market_text(&v))
+            .filter(|v| !v.is_empty());
+        summary.author = summary
+            .author
+            .take()
+            .map(|a| clean_market_text(&a))
+            .filter(|a| !a.is_empty());
+    }
     item
+}
+
+fn parse_market_items_skipping_unknown(raw_items: Vec<Value>) -> Vec<MarketItem> {
+    let mut items = Vec::with_capacity(raw_items.len());
+    for raw in raw_items {
+        match serde_json::from_value::<MarketItem>(raw) {
+            Ok(item) => items.push(clean_market_item(item)),
+            Err(error) => {
+                tracing::warn!(%error, "Skipped market item with unknown kind or unreadable shape");
+            }
+        }
+    }
+    items
+}
+
+fn parse_single_market_item(value: Value, parse_err: &'static str) -> Result<MarketItem, MarketError> {
+    let item_val = value.get("item").cloned().unwrap_or(value);
+    if let Some(kind_str) = item_val.get("kind").and_then(Value::as_str)
+        && !matches!(kind_str, "theme" | "scheme" | "keyboard")
+    {
+        return Err(MarketError::needs_app_update());
+    }
+    let item: MarketItem =
+        serde_json::from_value(item_val).map_err(|_| MarketError::invalid(parse_err))?;
+    Ok(clean_market_item(item))
+}
+
+fn market_cdn_base() -> String {
+    std::env::var("KEYTAO_CDN_BASE_URL")
+        .unwrap_or_else(|_| DEFAULT_CDN_BASE_URL.into())
+        .trim()
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+fn validate_market_file_url(
+    file_url: Option<&str>,
+    cdn_base: &str,
+) -> Result<reqwest::Url, MarketError> {
+    let raw = file_url
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| MarketError::new(MarketErrorCode::NotFound, "该条目暂无可下载文件"))?;
+    let base_trimmed = cdn_base.trim().trim_end_matches('/');
+    let expected_prefix = format!("{base_trimmed}/market/");
+    if !raw.starts_with(&expected_prefix) {
+        return Err(MarketError::invalid("文件下载地址不在允许的 CDN 范围内"));
+    }
+    let base = reqwest::Url::parse(base_trimmed)
+        .map_err(|_| MarketError::invalid("市场 CDN 地址配置无效"))?;
+    let url = reqwest::Url::parse(raw)
+        .map_err(|_| MarketError::invalid("文件下载地址格式无效"))?;
+    let scheme_ok = if url.scheme() == "https" {
+        true
+    } else {
+        #[cfg(test)]
+        {
+            url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    };
+    if !scheme_ok
+        || url.scheme() != base.scheme()
+        || url.host_str() != base.host_str()
+        || url.port_or_known_default() != base.port_or_known_default()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.path().starts_with("/market/")
+        || url.path().len() <= "/market/".len()
+        || url.path().contains("..")
+        || url.path().contains('\\')
+    {
+        return Err(MarketError::invalid("文件下载地址不在允许的 CDN 范围内"));
+    }
+    Ok(url)
+}
+
+fn validate_upload_url(raw: &str) -> Result<reqwest::Url, MarketError> {
+    let url = reqwest::Url::parse(raw.trim())
+        .map_err(|_| MarketError::invalid("方案包上传地址无效"))?;
+    let scheme_ok = if url.scheme() == "https" {
+        true
+    } else {
+        #[cfg(test)]
+        {
+            url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    };
+    if !scheme_ok
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.host_str().is_none()
+    {
+        return Err(MarketError::invalid("方案包上传地址无效"));
+    }
+    Ok(url)
+}
+
+fn market_storage_client() -> Result<reqwest::Client, MarketError> {
+    cached_client(ClientProfile::CloudStorage, || {
+        let builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(8));
+        #[cfg(test)]
+        let builder = builder.no_proxy();
+        builder
+    })
+    .map_err(MarketError::invalid)
+}
+
+fn ensure_market_account(core: &Core, expected: Option<i64>) -> Result<(), MarketError> {
+    if expected.is_some() && same_account(&core.state(), expected) {
+        Ok(())
+    } else {
+        Err(MarketError::new(
+            MarketErrorCode::Unauthorized,
+            "登录状态已更改，请重新登录",
+        ))
+    }
+}
+
+/// Sanitize a Git repository URL for use as the default `source` field on share:
+/// requires HTTPS and removes username, password, query parameters (tokens), and fragment.
+pub fn sanitize_git_source_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let mut url = reqwest::Url::parse(trimmed).ok()?;
+    if url.scheme() != "https" || url.host_str().is_none() {
+        return None;
+    }
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    let cleaned = clean_market_text(url.as_str().trim_end_matches('/'));
+    if cleaned.is_empty() || cleaned.chars().count() > MAX_SOURCE_CHARS {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// Whether an installed package is eligible to be shared as a market scheme.
+/// Only user-brought Rime packages (local files/folders, Git, own cloud packages) are allowed.
+/// Built-in, bundled, catalogue/recommended, and market-installed packages are refused.
+pub fn is_shareable_scheme_package(
+    key: &str,
+    meta: &crate::packages::PackageMeta,
+) -> bool {
+    crate::scheme::is_local_scheme_key(key)
+        && !key.starts_with(BUNDLED_SCHEME_KEY_PREFIX)
+        && !crate::packages::git_import::is_recommended_scheme(key)
+        && meta.engine.is_rime()
+        && matches!(meta.source.as_str(), "local" | "git" | "cloud")
 }
 
 fn clean_meta_texts(value: &mut Value, fallback_name: Option<&str>) -> Result<(), MarketError> {
@@ -689,25 +965,32 @@ async fn list_at(
     );
     let response = send_public(core, api_base, Method::GET, &path, None).await?;
     let value = read_json_value(response).await?;
-    let stats_supported = value
+    let obj = value
+        .as_object()
+        .ok_or_else(|| MarketError::invalid("解析市场列表失败"))?;
+    let raw_items = obj
         .get("items")
         .and_then(Value::as_array)
-        .is_none_or(|arr| {
-            arr.is_empty()
-                || arr
-                    .iter()
-                    .any(|it| it.get("downloadCount").is_some() || it.get("likeCount").is_some())
-        });
-    let mut page: MarketListPage =
-        serde_json::from_value(value).map_err(|_| MarketError::invalid("解析市场列表失败"))?;
-    page.stats_supported = stats_supported;
-    page.items = page.items.into_iter().map(clean_market_item).collect();
+        .cloned()
+        .ok_or_else(|| MarketError::invalid("解析市场列表失败"))?;
+    let stats_supported = raw_items.is_empty()
+        || raw_items
+            .iter()
+            .any(|it| it.get("downloadCount").is_some() || it.get("likeCount").is_some());
+    let next_cursor = obj
+        .get("nextCursor")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mut items = parse_market_items_skipping_unknown(raw_items);
     let blocked: HashSet<String> = blocked_authors(core).into_iter().collect();
     if !blocked.is_empty() {
-        page.items
-            .retain(|item| !blocked.contains(&item.author.id));
+        items.retain(|item| !blocked.contains(&item.author.id));
     }
-    Ok(page)
+    Ok(MarketListPage {
+        items,
+        next_cursor,
+        stats_supported,
+    })
 }
 
 pub async fn record_download(core: &Core, id: &str) -> Result<MarketItemStats, MarketError> {
@@ -794,13 +1077,20 @@ pub async fn marks(core: &Core) -> Result<Vec<MarketMark>, MarketError> {
 async fn marks_at(core: &Core, api_base: &str) -> Result<Vec<MarketMark>, MarketError> {
     let response = send_authenticated(core, api_base, Method::GET, "/api/market/marks", None).await?;
     let value = read_json_value(response).await?;
-    let envelope: MarksEnvelope =
-        serde_json::from_value(value).map_err(|_| MarketError::invalid("解析市场标记列表失败"))?;
-    Ok(envelope
-        .items
-        .into_iter()
-        .filter(|m| !m.id.trim().is_empty())
-        .collect())
+    let raw_items = value
+        .as_object()
+        .and_then(|obj| obj.get("items"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| MarketError::invalid("解析市场标记列表失败"))?;
+    let mut marks = Vec::with_capacity(raw_items.len());
+    for raw in raw_items {
+        if let Ok(mark) = serde_json::from_value::<MarketMark>(raw.clone())
+            && !mark.id.trim().is_empty()
+        {
+            marks.push(mark);
+        }
+    }
+    Ok(marks)
 }
 
 pub async fn get_item(core: &Core, id: &str) -> Result<MarketItem, MarketError> {
@@ -819,10 +1109,7 @@ async fn get_item_at(core: &Core, api_base: &str, id: &str) -> Result<MarketItem
         send_public(core, api_base, Method::GET, &path, None).await?
     };
     let value = read_json_value(response).await?;
-    let item_val = value.get("item").cloned().unwrap_or(value);
-    let item: MarketItem =
-        serde_json::from_value(item_val).map_err(|_| MarketError::invalid("解析市场条目失败"))?;
-    Ok(clean_market_item(item))
+    parse_single_market_item(value, "解析市场条目失败")
 }
 
 pub async fn mine(core: &Core) -> Result<MarketMineResult, MarketError> {
@@ -830,12 +1117,27 @@ pub async fn mine(core: &Core) -> Result<MarketMineResult, MarketError> {
 }
 
 async fn mine_at(core: &Core, api_base: &str) -> Result<MarketMineResult, MarketError> {
-    let response = send_authenticated(core, api_base, Method::GET, "/api/market/mine", None).await?;
+    let response =
+        send_authenticated(core, api_base, Method::GET, "/api/market/mine?schemes=1", None)
+            .await?;
     let value = read_json_value(response).await?;
-    let mut result: MarketMineResult =
-        serde_json::from_value(value).map_err(|_| MarketError::invalid("解析我的分享列表失败"))?;
-    result.items = result.items.into_iter().map(clean_market_item).collect();
-    Ok(result)
+    let obj = value
+        .as_object()
+        .ok_or_else(|| MarketError::invalid("解析我的分享列表失败"))?;
+    let raw_items = obj
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .ok_or_else(|| MarketError::invalid("解析我的分享列表失败"))?;
+    let limit = obj
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| MarketError::invalid("解析我的分享列表失败"))?;
+    Ok(MarketMineResult {
+        items: parse_market_items_skipping_unknown(raw_items),
+        limit,
+    })
 }
 
 pub async fn report(
@@ -875,8 +1177,9 @@ pub async fn update(
     id: &str,
     name: Option<&str>,
     description: Option<&str>,
+    source: Option<&str>,
 ) -> Result<MarketItem, MarketError> {
-    update_at(core, API_BASE, id, name, description).await
+    update_at(core, API_BASE, id, name, description, source).await
 }
 
 async fn update_at(
@@ -885,6 +1188,7 @@ async fn update_at(
     id: &str,
     name: Option<&str>,
     description: Option<&str>,
+    source: Option<&str>,
 ) -> Result<MarketItem, MarketError> {
     let encoded_id = validate_item_id(id)?;
     let mut body = serde_json::Map::new();
@@ -902,18 +1206,22 @@ async fn update_at(
         }
         body.insert("description".into(), Value::String(cleaned));
     }
+    if let Some(source) = source {
+        let cleaned = clean_market_text(source);
+        if cleaned.is_empty() || cleaned.chars().count() > MAX_SOURCE_CHARS {
+            return Err(MarketError::invalid("来源长度需为 1–300 个字符"));
+        }
+        body.insert("source".into(), Value::String(cleaned));
+    }
     if body.is_empty() {
-        return Err(MarketError::invalid("请提供要修改的名称或简介"));
+        return Err(MarketError::invalid("请提供要修改的名称、简介或来源"));
     }
     let path = format!("/api/market/items/{encoded_id}");
     let response =
         send_authenticated(core, api_base, Method::PATCH, &path, Some(&Value::Object(body)))
             .await?;
     let value = read_json_value(response).await?;
-    let item_val = value.get("item").cloned().unwrap_or(value);
-    let item: MarketItem =
-        serde_json::from_value(item_val).map_err(|_| MarketError::invalid("解析更新响应失败"))?;
-    Ok(clean_market_item(item))
+    parse_single_market_item(value, "解析更新响应失败")
 }
 
 pub async fn withdraw(core: &Core, id: &str) -> Result<(), MarketError> {
@@ -932,32 +1240,68 @@ async fn withdraw_at(core: &Core, api_base: &str, id: &str) -> Result<(), Market
 
 // --- Local state (installed items + blocked authors) ---
 
-fn load_state_lossy(data_dir: &Path) -> MarketLocalState {
+fn read_state_object_lossy(data_dir: &Path) -> serde_json::Map<String, Value> {
     let path = data_dir.join(MARKET_STATE_FILE);
     match fs::read(&path) {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(state) => state,
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(Value::Object(obj)) => obj,
+            Ok(_) => {
+                tracing::warn!(path = %path.display(), "Damaged market state file treated as empty");
+                serde_json::Map::new()
+            }
             Err(error) => {
                 tracing::warn!(%error, path = %path.display(), "Damaged market state file treated as empty");
-                MarketLocalState::default()
+                serde_json::Map::new()
             }
         },
-        Err(err) if err.kind() == ErrorKind::NotFound => MarketLocalState::default(),
+        Err(err) if err.kind() == ErrorKind::NotFound => serde_json::Map::new(),
         Err(error) => {
             tracing::warn!(%error, path = %path.display(), "Unreadable market state file treated as empty");
-            MarketLocalState::default()
+            serde_json::Map::new()
         }
     }
 }
 
-fn save_state_atomic(data_dir: &Path, state: &MarketLocalState) -> Result<(), MarketError> {
+fn parse_state_from_object(
+    obj: &serde_json::Map<String, Value>,
+) -> (MarketLocalState, serde_json::Map<String, Value>) {
+    let mut state = MarketLocalState::default();
+    let mut preserved_unknown_installed = serde_json::Map::new();
+    if let Some(Value::Object(map)) = obj.get("installed") {
+        for (id, raw) in map {
+            match serde_json::from_value::<InstalledMarketItem>(raw.clone()) {
+                Ok(entry) => {
+                    state.installed.insert(id.clone(), entry);
+                }
+                Err(_) => {
+                    preserved_unknown_installed.insert(id.clone(), raw.clone());
+                }
+            }
+        }
+    }
+    if let Some(Value::Array(authors)) = obj.get("blockedAuthors") {
+        for author in authors {
+            if let Some(id) = author.as_str() {
+                state.blocked_authors.insert(id.to_owned());
+            }
+        }
+    }
+    (state, preserved_unknown_installed)
+}
+
+fn load_state_lossy(data_dir: &Path) -> MarketLocalState {
+    let obj = read_state_object_lossy(data_dir);
+    parse_state_from_object(&obj).0
+}
+
+fn save_state_value_atomic(data_dir: &Path, value: &Value) -> Result<(), MarketError> {
     fs::create_dir_all(data_dir).map_err(|e| MarketError::invalid(e.to_string()))?;
     let mut temp = tempfile::Builder::new()
         .prefix(".market-state-")
         .suffix(".tmp")
         .tempfile_in(data_dir)
         .map_err(|e| MarketError::invalid(e.to_string()))?;
-    serde_json::to_writer_pretty(temp.as_file_mut(), state)
+    serde_json::to_writer_pretty(temp.as_file_mut(), value)
         .map_err(|e| MarketError::invalid(e.to_string()))?;
     temp.as_file()
         .sync_all()
@@ -972,9 +1316,22 @@ fn update_local_state(
     mutate: impl FnOnce(&mut MarketLocalState),
 ) -> Result<(), MarketError> {
     let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut state = load_state_lossy(&core.env().data_dir);
+    let data_dir = &core.env().data_dir;
+    let mut root = read_state_object_lossy(data_dir);
+    let (mut state, mut installed_map) = parse_state_from_object(&root);
     mutate(&mut state);
-    save_state_atomic(&core.env().data_dir, &state)
+    for (id, entry) in state.installed {
+        let serialized =
+            serde_json::to_value(entry).map_err(|e| MarketError::invalid(e.to_string()))?;
+        installed_map.insert(id, serialized);
+    }
+    root.insert("installed".into(), Value::Object(installed_map));
+    root.insert(
+        "blockedAuthors".into(),
+        serde_json::to_value(&state.blocked_authors)
+            .map_err(|e| MarketError::invalid(e.to_string()))?,
+    );
+    save_state_value_atomic(data_dir, &Value::Object(root))
 }
 
 pub fn blocked_authors(core: &Core) -> Vec<String> {
@@ -1029,6 +1386,7 @@ fn installed_items_in(
         return Ok(raw);
     }
     let need_themes = raw.values().any(|entry| entry.kind == MarketKind::Theme);
+    let need_schemes = raw.values().any(|entry| entry.kind == MarketKind::Scheme);
     let need_keyboards = raw.values().any(|entry| entry.kind == MarketKind::Keyboard);
     let existing_themes: Option<HashSet<String>> = if need_themes {
         Some(
@@ -1036,6 +1394,25 @@ fn installed_items_in(
                 .map_err(MarketError::invalid)?
                 .into_iter()
                 .map(|theme| theme.id)
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let existing_schemes: Option<HashSet<String>> = if need_schemes {
+        let state = core.state();
+        let store = PackageStore::new(core);
+        Some(
+            state
+                .installed_packages
+                .keys()
+                .filter(|key| {
+                    store
+                        .checked_package_path(key)
+                        .is_ok_and(|path| path.is_dir())
+                        && store.read_meta(key).ok().flatten().is_some()
+                })
+                .cloned()
                 .collect(),
         )
     } else {
@@ -1056,6 +1433,9 @@ fn installed_items_in(
         .into_iter()
         .filter(|(_, entry)| match entry.kind {
             MarketKind::Theme => existing_themes
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&entry.local_id)),
+            MarketKind::Scheme => existing_schemes
                 .as_ref()
                 .is_some_and(|ids| ids.contains(&entry.local_id)),
             MarketKind::Keyboard => existing_keyboards
@@ -1091,6 +1471,23 @@ fn find_live_installed_item(
                 .into_iter()
                 .find(|theme| theme.id == entry.local_id);
             Ok(found.map(|theme| (theme.id, theme.name)))
+        }
+        MarketKind::Scheme => {
+            if !core.state().installed_packages.contains_key(&entry.local_id) {
+                return Ok(None);
+            }
+            let store = PackageStore::new(core);
+            if !store
+                .checked_package_path(&entry.local_id)
+                .is_ok_and(|path| path.is_dir())
+            {
+                return Ok(None);
+            }
+            let meta = store.read_meta(&entry.local_id).ok().flatten();
+            Ok(meta.map(|m| {
+                let name = m.display_name.unwrap_or_else(|| entry.local_id.clone());
+                (entry.local_id, name)
+            }))
         }
         MarketKind::Keyboard => {
             let found = keyboard_store::list_keyboards(&paths.keyboard_path)
@@ -1339,6 +1736,7 @@ fn validate_market_meta_id(kind: MarketKind, id: &str) -> Result<(), MarketError
     let (min_len, allow_upper) = match kind {
         MarketKind::Theme => (3usize, false),
         MarketKind::Keyboard => (1usize, true),
+        MarketKind::Scheme => return Err(MarketError::invalid("方案条目不使用 meta.id 校验")),
     };
     if id.len() < min_len || id.len() > 64 || !id.is_ascii() {
         return Err(MarketError::invalid("meta.id 长度或格式无效"));
@@ -1485,12 +1883,15 @@ fn validate_market_document(kind: MarketKind, value: &Value) -> Result<(), Marke
     if json_container_depth(value) > MAX_MARKET_JSON_DEPTH {
         return Err(MarketError::invalid(match kind {
             MarketKind::Keyboard => "该键盘配置结构较新，需要更新版 KeyTao 才能读取",
-            MarketKind::Theme => "JSON 嵌套层数超过 12 层上限",
+            MarketKind::Theme | MarketKind::Scheme => "JSON 嵌套层数超过 12 层上限",
         }));
     }
     validate_nfc_unique_keys(value).map_err(MarketError::invalid)?;
 
     match kind {
+        MarketKind::Scheme => {
+            return Err(MarketError::invalid("方案内容请使用方案信息校验"));
+        }
         MarketKind::Theme => {
             let version = object
                 .get("version")
@@ -1737,12 +2138,45 @@ fn prune_cache_to(cache_dir: &Path, max_bytes: u64, keep_hash: Option<&str>) {
     }
 }
 
+fn read_cached_scheme_info(cache_dir: &Path, item_id: &str, expected_hash: &str) -> Option<SchemeInfo> {
+    let path = cache_dir.join(format!("scheme-{item_id}-{expected_hash}.json"));
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SCHEME_INFO_BYTES as u64 {
+        let _ = fs::remove_file(&path);
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    if bytes.len() > MAX_SCHEME_INFO_BYTES {
+        let _ = fs::remove_file(&path);
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let Ok(info) = validate_scheme_info_json(&text) else {
+        let _ = fs::remove_file(&path);
+        return None;
+    };
+    if let Ok(file) = fs::OpenOptions::new().write(true).open(&path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+    Some(info)
+}
+
+fn write_cached_scheme_info(cache_dir: &Path, item_id: &str, hash: &str, bytes: &[u8]) {
+    let key = format!("scheme-{item_id}-{hash}");
+    write_cached_content(cache_dir, &key, bytes);
+}
+
 async fn fetch_verified_content(
     core: &Core,
     api_base: &str,
+    cdn_base: &str,
     item: &MarketItem,
+    allow_hidden_owner_content: bool,
 ) -> Result<(String, String, bool), MarketError> {
     let encoded_id = validate_item_id(&item.id)?;
+    if item.kind == MarketKind::Scheme {
+        return Err(MarketError::invalid("方案条目请通过方案接口读取"));
+    }
     if !item.kind.is_supported_format_version(item.format_version) {
         return Err(MarketError::needs_app_update());
     }
@@ -1752,28 +2186,48 @@ async fn fetch_verified_content(
         return Err(MarketError::too_large("内容体积超出限制"));
     }
 
+    // Owner's own HIDDEN theme/keyboard preview: authenticated `/content`, verified by
+    // size and hash, never cached (`private, no-store`). Published items are strictly CDN-only.
+    if allow_hidden_owner_content
+        && item.status == Some(MarketItemStatus::Hidden)
+        && item.file_url.is_none()
+    {
+        let path = format!("/api/market/items/{encoded_id}/content");
+        let response = send_authenticated(core, api_base, Method::GET, &path, None).await?;
+        let (bytes, actual_hash) = read_bounded_bytes(response, max_bytes).await?;
+        if bytes.len() as u64 != item.content_bytes || actual_hash != expected_hash {
+            return Err(MarketError::invalid("内容校验失败，哈希或大小不匹配"));
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|_| MarketError::invalid("内容不是有效的 UTF-8 文本"))?;
+        parse_and_validate_content(item.kind, &text)?;
+        return Ok((text, expected_hash, false));
+    }
+
+    let file_url = validate_market_file_url(item.file_url.as_deref(), cdn_base)?;
+
     let cache_dir = cache_dir_for(core);
-    if let Some(cached) = read_cached_content(&cache_dir, &expected_hash, max_bytes) {
+    if let Some(cached) = read_cached_content(&cache_dir, &expected_hash, max_bytes)
+        && cached.len() as u64 == item.content_bytes
+    {
         parse_and_validate_content(item.kind, &cached)?;
         return Ok((cached, expected_hash, true));
     }
 
-    let path = format!("/api/market/items/{encoded_id}/content");
-    let response = if core.state().authenticated_account_id().is_some() {
-        match send_authenticated(core, api_base, Method::GET, &path, None).await {
-            Ok(resp) if resp.status() != StatusCode::UNAUTHORIZED => resp,
-            Ok(resp) if item.status == Some(MarketItemStatus::Hidden) => resp,
-            Err(err) if item.status == Some(MarketItemStatus::Hidden) => return Err(err),
-            Err(err) if err.code == MarketErrorCode::Offline => return Err(err),
-            _ => send_public(core, api_base, Method::GET, &path, None).await?,
-        }
-    } else {
-        send_public(core, api_base, Method::GET, &path, None).await?
-    };
+    let client = build_client_with_redirects(core, false).map_err(MarketError::invalid)?;
+    let response = client
+        .get(file_url)
+        .timeout(REQUEST_TIMEOUT)
+        .send()
+        .await
+        .map_err(|_| MarketError::offline("网络不可用，请检查网络连接"))?;
+    if response.status().is_redirection() {
+        return Err(MarketError::invalid("文件下载地址不允许重定向"));
+    }
 
     let (bytes, actual_hash) = read_bounded_bytes(response, max_bytes).await?;
-    if actual_hash != expected_hash {
-        return Err(MarketError::invalid("内容校验失败，哈希不匹配"));
+    if bytes.len() as u64 != item.content_bytes || actual_hash != expected_hash {
+        return Err(MarketError::invalid("内容校验失败，哈希或大小不匹配"));
     }
     let text = String::from_utf8(bytes)
         .map_err(|_| MarketError::invalid("内容不是有效的 UTF-8 文本"))?;
@@ -1782,12 +2236,384 @@ async fn fetch_verified_content(
     Ok((text, expected_hash, false))
 }
 
-// --- Share preview & share ---
+pub async fn load_scheme_info(
+    core: &Core,
+    item: &MarketItem,
+) -> Result<SchemeInfo, MarketError> {
+    let (info, _) = load_scheme_info_at(core, API_BASE, item).await?;
+    Ok(info)
+}
+
+async fn load_scheme_info_at(
+    core: &Core,
+    api_base: &str,
+    item: &MarketItem,
+) -> Result<(SchemeInfo, bool), MarketError> {
+    let encoded_id = validate_item_id(&item.id)?;
+    if item.kind != MarketKind::Scheme {
+        return Err(MarketError::invalid("仅方案条目支持读取方案信息"));
+    }
+    if !item.kind.is_supported_format_version(item.format_version) {
+        return Err(MarketError::needs_app_update());
+    }
+    let expected_hash = normalize_sha256_hex(&item.content_hash)?;
+    let is_hidden = item.status == Some(MarketItemStatus::Hidden);
+    let cache_dir = cache_dir_for(core);
+    if !is_hidden
+        && let Some(cached) = read_cached_scheme_info(&cache_dir, &item.id, &expected_hash)
+    {
+        return Ok((cached, true));
+    }
+
+    let path = format!("/api/market/items/{encoded_id}/content");
+    let response = if core.state().authenticated_account_id().is_some() {
+        match send_authenticated(core, api_base, Method::GET, &path, None).await {
+            Ok(resp) if resp.status() != StatusCode::UNAUTHORIZED => resp,
+            Ok(resp) if is_hidden => resp,
+            Err(err) if is_hidden => return Err(err),
+            Err(err) if err.code == MarketErrorCode::Offline => return Err(err),
+            _ => send_public(core, api_base, Method::GET, &path, None).await?,
+        }
+    } else {
+        send_public(core, api_base, Method::GET, &path, None).await?
+    };
+
+    let (bytes, _) = read_bounded_bytes(response, MAX_SCHEME_INFO_BYTES).await?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| MarketError::invalid("方案信息不是有效的 UTF-8 文本"))?;
+    let info = validate_scheme_info_json(&text)?;
+    if !is_hidden {
+        write_cached_scheme_info(&cache_dir, &item.id, &expected_hash, text.as_bytes());
+    }
+    Ok((info, false))
+}
+
+// --- Share candidates, share preview & share ---
+
+pub fn share_scheme_candidates(core: &Core) -> Result<Vec<MarketShareCandidate>, MarketError> {
+    let store = PackageStore::new(core);
+    let state = core.state();
+    let mut candidates = Vec::new();
+    for (key, pkg) in &state.installed_packages {
+        if !store
+            .checked_package_path(key)
+            .is_ok_and(|path| path.is_dir())
+        {
+            continue;
+        }
+        let Ok(Some(meta)) = store.read_meta(key) else {
+            continue;
+        };
+        if !is_shareable_scheme_package(key, &meta) {
+            continue;
+        }
+        let display_name = meta
+            .display_name
+            .as_deref()
+            .map(clean_market_text)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| key.clone());
+        let default_source = meta
+            .git
+            .as_ref()
+            .and_then(|g| sanitize_git_source_url(&g.repo_url));
+        candidates.push(MarketShareCandidate {
+            scheme_key: key.clone(),
+            display_name,
+            version: pkg.version.clone().or(meta.version),
+            package_source: meta.source,
+            default_source,
+        });
+    }
+    candidates.sort_by(|a, b| {
+        a.display_name
+            .cmp(&b.display_name)
+            .then_with(|| a.scheme_key.cmp(&b.scheme_key))
+    });
+    Ok(candidates)
+}
+
+pub fn share_scheme_preview(
+    core: &Core,
+    scheme_key: &str,
+) -> Result<MarketSchemeSharePreview, MarketError> {
+    crate::scheme::validate_scheme_key(scheme_key).map_err(MarketError::invalid)?;
+    let store = PackageStore::new(core);
+    let meta = store
+        .read_meta(scheme_key)
+        .map_err(map_core_error)?
+        .ok_or_else(|| MarketError::new(MarketErrorCode::NotFound, "本地方案不存在"))?;
+    if !is_shareable_scheme_package(scheme_key, &meta) {
+        return Err(MarketError::invalid(
+            "内置、官方目录和从在线市场安装的方案不支持再次分享",
+        ));
+    }
+    let built = scheme_info::build_market_scheme_from_store(core, scheme_key, false, None)?;
+    let raw_name = meta
+        .display_name
+        .as_deref()
+        .map(clean_market_text)
+        .filter(|s| !s.is_empty())
+        .or_else(|| built.info.schemas.first().map(|s| s.name.clone()))
+        .unwrap_or_else(|| scheme_key.to_owned());
+    let default_name: String = raw_name.chars().take(64).collect();
+    let default_source = meta
+        .git
+        .as_ref()
+        .and_then(|g| sanitize_git_source_url(&g.repo_url));
+    Ok(MarketSchemeSharePreview {
+        scheme_key: scheme_key.to_owned(),
+        default_name,
+        default_source,
+        info: built.info,
+        archive_bytes: built.archive_bytes,
+        max_archive_bytes: MAX_SCHEME_PACKAGE_BYTES as u64,
+        sha256: built.sha256,
+        excluded_files: built.excluded_files,
+        excluded_count: built.excluded_count,
+    })
+}
+
+pub async fn share_scheme(
+    core: &Core,
+    scheme_key: &str,
+    name: &str,
+    description: &str,
+    source: &str,
+    expected_sha256: &str,
+) -> Result<MarketItem, MarketError> {
+    share_scheme_at(
+        core,
+        API_BASE,
+        scheme_key,
+        name,
+        description,
+        source,
+        expected_sha256,
+    )
+    .await
+}
+
+async fn share_scheme_at(
+    core: &Core,
+    api_base: &str,
+    scheme_key: &str,
+    name: &str,
+    description: &str,
+    source: &str,
+    expected_sha256: &str,
+) -> Result<MarketItem, MarketError> {
+    let mut cancel_rx = SHARE_SCHEME_CANCEL.subscribe();
+    let cancel_gen = *cancel_rx.borrow_and_update();
+
+    crate::scheme::validate_scheme_key(scheme_key).map_err(MarketError::invalid)?;
+    let name = clean_market_text(name);
+    if name.is_empty() || name.chars().count() > 64 {
+        return Err(MarketError::invalid("名称长度需为 1–64 个字符"));
+    }
+    let description = clean_market_text(description);
+    if description.chars().count() > 200 {
+        return Err(MarketError::invalid("简介不能超过 200 个字符"));
+    }
+    let source = clean_market_text(source);
+    if source.is_empty() || source.chars().count() > MAX_SOURCE_CHARS {
+        return Err(MarketError::invalid("来源长度需为 1–300 个字符"));
+    }
+    let expected_sha256 = normalize_sha256_hex(expected_sha256)?;
+    let account = account_id(core);
+    if account.is_none() {
+        return Err(MarketError::new(
+            MarketErrorCode::Unauthorized,
+            "请先登录 KeyTao 账号",
+        ));
+    }
+
+    let store = PackageStore::new(core);
+    let meta = store
+        .read_meta(scheme_key)
+        .map_err(map_core_error)?
+        .ok_or_else(|| MarketError::new(MarketErrorCode::NotFound, "本地方案不存在"))?;
+    if !is_shareable_scheme_package(scheme_key, &meta) {
+        return Err(MarketError::invalid(
+            "内置、官方目录和从在线市场安装的方案不支持再次分享",
+        ));
+    }
+
+    // Re-read the stored package and rebuild the deterministic ZIP off the async runtime.
+    let build_key = scheme_key.to_owned();
+    let built = if let Some(build_core) = core.self_ref.upgrade() {
+        tokio::task::spawn_blocking(move || {
+            scheme_info::build_market_scheme_from_store(
+                &build_core,
+                &build_key,
+                true,
+                Some(MAX_SCHEME_PACKAGE_BYTES as u64),
+            )
+        })
+        .await
+        .map_err(|e| MarketError::invalid(format!("打包方案失败：{e}")))??
+    } else {
+        scheme_info::build_market_scheme_from_store(
+            core,
+            &build_key,
+            true,
+            Some(MAX_SCHEME_PACKAGE_BYTES as u64),
+        )?
+    };
+    check_scheme_share_cancelled(cancel_gen)?;
+    if built.archive_bytes > MAX_SCHEME_PACKAGE_BYTES as u64 {
+        return Err(MarketError::too_large("方案包超过 30 MB 上限"));
+    }
+    if built.sha256 != expected_sha256 {
+        return Err(MarketError::invalid("本地方案包已更改，请重新预览后再分享"));
+    }
+    let info_json = built.info.to_bounded_json()?;
+    validate_scheme_info_json(&info_json)?;
+
+    ensure_market_account(core, account)?;
+    check_scheme_share_cancelled(cancel_gen)?;
+
+    let archive_size = built.archive_bytes;
+    let progress = CloudTransferProgress {
+        direction: "upload".into(),
+        scheme_key: scheme_key.to_owned(),
+        bytes_transferred: 0,
+        total_bytes: archive_size,
+    };
+    core.emit(crate::CoreEvent::CloudTransferProgress(progress.clone()));
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PackageUploadTicket {
+        package_id: String,
+        upload_url: String,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+    }
+
+    let pkg_body = json!({
+        "size": archive_size,
+        "sha256": built.sha256,
+    });
+    let ticket_resp = tokio::select! {
+        biased;
+        _ = cancel_rx.changed() => {
+            return Err(MarketError::invalid("已停止分享"));
+        }
+        res = send_authenticated(
+            core,
+            api_base,
+            Method::POST,
+            "/api/market/packages",
+            Some(&pkg_body),
+        ) => res?,
+    };
+    check_scheme_share_cancelled(cancel_gen)?;
+    let ticket_val = read_json_value(ticket_resp).await?;
+    let ticket: PackageUploadTicket =
+        serde_json::from_value(ticket_val).map_err(|_| MarketError::invalid("解析上传凭据失败"))?;
+    if ticket.package_id.trim().is_empty() {
+        return Err(MarketError::invalid("上传凭据缺少 packageId"));
+    }
+    let upload_url = validate_upload_url(&ticket.upload_url)?;
+
+    ensure_market_account(core, account)?;
+    check_scheme_share_cancelled(cancel_gen)?;
+
+    // Stream the deterministic ZIP from the temporary file with CloudTransferProgress.
+    let zip_file = built
+        .zip_file
+        .ok_or_else(|| MarketError::invalid("缺少待上传的方案压缩包"))?;
+    let client = market_storage_client()?;
+    let mut put_req = client.put(upload_url).timeout(TRANSFER_TIMEOUT);
+    for (k, v) in ticket.headers {
+        if k.eq_ignore_ascii_case(reqwest::header::CONTENT_LENGTH.as_str()) {
+            continue;
+        }
+        put_req = put_req.header(k, v);
+    }
+
+    let sink = core.sink.clone();
+    let stream = futures_util::stream::unfold(
+        (zip_file, 0u64, progress),
+        move |(mut file, mut sent, mut progress)| {
+            let sink = sink.clone();
+            async move {
+                if *SHARE_SCHEME_CANCEL.borrow() != cancel_gen {
+                    return Some((
+                        Err(std::io::Error::new(ErrorKind::Interrupted, "share cancelled")),
+                        (file, archive_size, progress),
+                    ));
+                }
+                if sent >= archive_size {
+                    return None;
+                }
+                let mut chunk = vec![0u8; 64 * 1024];
+                match file.as_file_mut().read(&mut chunk) {
+                    Ok(0) => None,
+                    Ok(n) => {
+                        chunk.truncate(n);
+                        sent = sent.saturating_add(n as u64);
+                        progress.bytes_transferred = sent;
+                        sink.emit(crate::CoreEvent::CloudTransferProgress(progress.clone()));
+                        Some((Ok::<_, std::io::Error>(chunk), (file, sent, progress)))
+                    }
+                    Err(err) => Some((Err(err), (file, archive_size, progress))),
+                }
+            }
+        },
+    );
+    let put_send = put_req
+        .header(reqwest::header::CONTENT_LENGTH, archive_size)
+        .body(reqwest::Body::wrap_stream(stream))
+        .send();
+    let put_resp = tokio::select! {
+        biased;
+        _ = cancel_rx.changed() => {
+            return Err(MarketError::invalid("已停止分享"));
+        }
+        res = put_send => match res {
+            Ok(resp) => resp,
+            Err(_) => {
+                check_scheme_share_cancelled(cancel_gen)?;
+                return Err(MarketError::offline("方案包上传失败，请检查网络连接"));
+            }
+        }
+    };
+    check_scheme_share_cancelled(cancel_gen)?;
+    if !put_resp.status().is_success() {
+        return Err(parse_error_response(put_resp).await);
+    }
+
+    ensure_market_account(core, account)?;
+    // Final cancel check immediately before the publishing request (R7).
+    check_scheme_share_cancelled(cancel_gen)?;
+
+    let publish_body = json!({
+        "kind": "scheme",
+        "name": name,
+        "description": description,
+        "source": source,
+        "packageId": ticket.package_id,
+        "content": info_json,
+    });
+    let publish_resp = send_authenticated(
+        core,
+        api_base,
+        Method::POST,
+        "/api/market/items",
+        Some(&publish_body),
+    )
+    .await?;
+    let value = read_json_value(publish_resp).await?;
+    parse_single_market_item(value, "解析分享响应失败")
+}
 
 fn prepare_share_content_in(
     paths: &StorePaths,
     kind: MarketKind,
     local_id: &str,
+    enforce_size_limit: bool,
 ) -> Result<(String, String, bool), MarketError> {
     match kind {
         MarketKind::Theme => {
@@ -1800,7 +2626,7 @@ fn prepare_share_content_in(
             let canonical = canonical_json(&value).map_err(MarketError::invalid)?;
             let source = parse_theme_source_json(&canonical).map_err(MarketError::invalid)?;
             let json = export_theme_source_json(&source).map_err(MarketError::invalid)?;
-            if json.len() > kind.max_content_bytes() {
+            if enforce_size_limit && json.len() > kind.max_content_bytes() {
                 return Err(MarketError::too_large("主题内容超过 64 KiB 上限"));
             }
             let name = clean_market_text(source.name());
@@ -1815,7 +2641,7 @@ fn prepare_share_content_in(
             validate_market_document(kind, &value)?;
             let json =
                 keyboard_store::canonical_keyboard_json(&value).map_err(MarketError::invalid)?;
-            if json.len() > kind.max_content_bytes() {
+            if enforce_size_limit && json.len() > kind.max_content_bytes() {
                 return Err(MarketError::too_large("键盘内容超过 256 KiB 上限"));
             }
             let name = clean_market_text(
@@ -1826,6 +2652,7 @@ fn prepare_share_content_in(
             );
             Ok((json, name, removed_own_pictures))
         }
+        MarketKind::Scheme => Err(MarketError::invalid("方案分享请使用方案专用接口")),
     }
 }
 
@@ -1844,8 +2671,9 @@ fn share_preview_in(
     local_id: &str,
 ) -> Result<MarketSharePreview, MarketError> {
     let (content, default_name, removed_own_pictures) =
-        prepare_share_content_in(paths, kind, local_id)?;
+        prepare_share_content_in(paths, kind, local_id, false)?;
     let content_bytes = content.len() as u64;
+    let max_bytes = kind.max_content_bytes() as u64;
     match kind {
         MarketKind::Theme => {
             let light =
@@ -1858,6 +2686,7 @@ fn share_preview_in(
                 default_name,
                 removed_own_pictures,
                 content_bytes,
+                max_bytes,
                 light_preview_json: Some(light),
                 dark_preview_json: Some(dark),
                 keyboard_preview: None,
@@ -1872,11 +2701,13 @@ fn share_preview_in(
                 default_name,
                 removed_own_pictures,
                 content_bytes,
+                max_bytes,
                 light_preview_json: None,
                 dark_preview_json: None,
                 keyboard_preview: Some(preview),
             })
         }
+        MarketKind::Scheme => Err(MarketError::invalid("方案分享请使用方案专用接口")),
     }
 }
 
@@ -1909,7 +2740,7 @@ async fn share_at(
     if description.chars().count() > 200 {
         return Err(MarketError::invalid("简介不能超过 200 个字符"));
     }
-    let (content, _, _) = prepare_share_content_in(paths, kind, local_id)?;
+    let (content, _, _) = prepare_share_content_in(paths, kind, local_id, true)?;
     let body = json!({
         "kind": kind,
         "name": name,
@@ -1919,9 +2750,7 @@ async fn share_at(
     let response =
         send_authenticated(core, api_base, Method::POST, "/api/market/items", Some(&body)).await?;
     let value = read_json_value(response).await?;
-    let envelope: ItemEnvelope =
-        serde_json::from_value(value).map_err(|_| MarketError::invalid("解析分享响应失败"))?;
-    Ok(clean_market_item(envelope.item))
+    parse_single_market_item(value, "解析分享响应失败")
 }
 
 // --- Load (preview) & Install ---
@@ -1932,17 +2761,39 @@ pub async fn load(
     item: &MarketItem,
 ) -> Result<MarketLoadedItem, MarketError> {
     let paths = StorePaths::from_host(host)?;
-    load_at(core, API_BASE, &paths, item).await
+    let cdn_base = market_cdn_base();
+    load_at_with_cdn(core, API_BASE, &cdn_base, &paths, item).await
 }
 
+#[cfg(test)]
 async fn load_at(
     core: &Core,
     api_base: &str,
     paths: &StorePaths,
     item: &MarketItem,
 ) -> Result<MarketLoadedItem, MarketError> {
+    load_at_with_cdn(core, api_base, api_base, paths, item).await
+}
+
+async fn load_at_with_cdn(
+    core: &Core,
+    api_base: &str,
+    cdn_base: &str,
+    paths: &StorePaths,
+    item: &MarketItem,
+) -> Result<MarketLoadedItem, MarketError> {
     validate_item_id(&item.id)?;
-    let (content, content_hash, from_cache) = fetch_verified_content(core, api_base, item).await?;
+    if item.kind == MarketKind::Scheme {
+        let expected_hash = normalize_sha256_hex(&item.content_hash)?;
+        let (info, from_cache) = load_scheme_info_at(core, api_base, item).await?;
+        return Ok(MarketLoadedItem::Scheme(MarketLoadedScheme {
+            info,
+            content_hash: expected_hash,
+            from_cache,
+        }));
+    }
+    let (content, content_hash, from_cache) =
+        fetch_verified_content(core, api_base, cdn_base, item, true).await?;
     match item.kind {
         MarketKind::Theme => {
             let (sanitized, _) = prepare_incoming_theme_json(&content, Some(&item.name))?;
@@ -1967,7 +2818,102 @@ async fn load_at(
                 from_cache,
             }))
         }
+        MarketKind::Scheme => unreachable!(),
     }
+}
+
+async fn download_verified_scheme_zip(
+    core: &Core,
+    cdn_base: &str,
+    item: &MarketItem,
+    expected_hash: &str,
+) -> Result<tempfile::NamedTempFile, MarketError> {
+    let file_url = validate_market_file_url(item.file_url.as_deref(), cdn_base)?;
+    if item.content_bytes == 0 || item.content_bytes > MAX_SCHEME_PACKAGE_BYTES as u64 {
+        return Err(if item.content_bytes == 0 {
+            MarketError::invalid("方案包大小无效")
+        } else {
+            MarketError::too_large("方案包超过 30 MB 上限")
+        });
+    }
+
+    let mut progress = CloudTransferProgress {
+        direction: "download".into(),
+        scheme_key: item.id.clone(),
+        bytes_transferred: 0,
+        total_bytes: item.content_bytes,
+    };
+    core.emit(crate::CoreEvent::CloudTransferProgress(progress.clone()));
+
+    let client = build_client_with_redirects(core, false).map_err(MarketError::invalid)?;
+    let response = client
+        .get(file_url)
+        .timeout(TRANSFER_TIMEOUT)
+        .send()
+        .await
+        .map_err(|_| MarketError::offline("网络不可用，请检查网络连接"))?;
+    if response.status().is_redirection() {
+        return Err(MarketError::invalid("文件下载地址不允许重定向"));
+    }
+    if !response.status().is_success() {
+        return Err(parse_error_response(response).await);
+    }
+    let declared_bytes = item.content_bytes;
+    if response
+        .content_length()
+        .is_some_and(|len| len > declared_bytes)
+    {
+        return Err(if response
+            .content_length()
+            .is_some_and(|len| len > MAX_SCHEME_PACKAGE_BYTES as u64)
+        {
+            MarketError::too_large("方案包超过 30 MB 上限")
+        } else {
+            MarketError::invalid("方案包校验失败，哈希或大小不匹配")
+        });
+    }
+
+    let cache_dir = core.env().cache_dir.clone();
+    fs::create_dir_all(&cache_dir).map_err(|e| MarketError::invalid(e.to_string()))?;
+    let mut temp_zip = tempfile::Builder::new()
+        .prefix(".market-scheme-")
+        .suffix(".zip")
+        .tempfile_in(&cache_dir)
+        .map_err(|e| MarketError::invalid(e.to_string()))?;
+
+    let mut digest = Sha256::new();
+    let mut stream = response.bytes_stream();
+    while let Some(next_chunk) = tokio::time::timeout(REQUEST_TIMEOUT, stream.next())
+        .await
+        .map_err(|_| MarketError::offline("下载超时，请重试"))?
+    {
+        let chunk = next_chunk.map_err(|_| MarketError::offline("网络连接中断，请重试"))?;
+        let next_total = progress.bytes_transferred.saturating_add(chunk.len() as u64);
+        if next_total > declared_bytes {
+            return Err(if next_total > MAX_SCHEME_PACKAGE_BYTES as u64 {
+                MarketError::too_large("方案包超过 30 MB 上限")
+            } else {
+                MarketError::invalid("方案包校验失败，哈希或大小不匹配")
+            });
+        }
+        temp_zip
+            .as_file_mut()
+            .write_all(&chunk)
+            .map_err(|e| MarketError::invalid(format!("写入临时方案包失败：{e}")))?;
+        digest.update(&chunk);
+        progress.bytes_transferred = next_total;
+        core.emit(crate::CoreEvent::CloudTransferProgress(progress.clone()));
+    }
+    temp_zip
+        .as_file_mut()
+        .flush()
+        .map_err(|e| MarketError::invalid(format!("刷新临时方案包失败：{e}")))?;
+
+    let actual_hash = format!("{:x}", digest.finalize());
+    if progress.bytes_transferred != item.content_bytes || actual_hash != expected_hash {
+        return Err(MarketError::invalid("方案包校验失败，哈希或大小不匹配"));
+    }
+    Ok(temp_zip)
 }
 
 pub async fn install(
@@ -1976,12 +2922,23 @@ pub async fn install(
     item: &MarketItem,
 ) -> Result<MarketInstallResult, MarketError> {
     let paths = StorePaths::from_host(host)?;
-    install_at(core, API_BASE, &paths, item).await
+    let cdn_base = market_cdn_base();
+    install_at_with_cdn(core, &cdn_base, &paths, item).await
 }
 
+#[cfg(test)]
 async fn install_at(
     core: &Core,
-    api_base: &str,
+    cdn_base: &str,
+    paths: &StorePaths,
+    item: &MarketItem,
+) -> Result<MarketInstallResult, MarketError> {
+    install_at_with_cdn(core, cdn_base, paths, item).await
+}
+
+async fn install_at_with_cdn(
+    core: &Core,
+    cdn_base: &str,
     paths: &StorePaths,
     item: &MarketItem,
 ) -> Result<MarketInstallResult, MarketError> {
@@ -1993,6 +2950,8 @@ async fn install_at(
     if item.content_bytes > item.kind.max_content_bytes() as u64 {
         return Err(MarketError::too_large("内容体积超出限制"));
     }
+    // Validate CDN fileUrl up front before acquiring locks or doing work.
+    validate_market_file_url(item.file_url.as_deref(), cdn_base)?;
 
     let _install_guard = INSTALL_LOCK.lock().await;
 
@@ -2010,7 +2969,92 @@ async fn install_at(
         });
     }
 
-    let (content, content_hash, _) = fetch_verified_content(core, api_base, item).await?;
+    if item.kind == MarketKind::Scheme {
+        let temp_zip = download_verified_scheme_zip(core, cdn_base, item, &expected_hash).await?;
+        let item_declares_scripts = item.scheme.as_ref().is_some_and(|s| s.has_scripts);
+        let item_id = item.id.clone();
+        let item_name = item.name.clone();
+        let item_version = item.scheme.as_ref().and_then(|s| s.version.clone());
+        // Single-reader inspection + extraction + library import off the async executor:
+        // whatever `inspect_and_extract_market_zip` did not see cannot reach the library.
+        let run_import = move |import_core: &Core| -> Result<(String, String), MarketError> {
+            let cache_dir = import_core.env().cache_dir.clone();
+            fs::create_dir_all(&cache_dir).map_err(|e| MarketError::invalid(e.to_string()))?;
+            let stage = tempfile::Builder::new()
+                .prefix(".market-extract-")
+                .tempdir_in(&cache_dir)
+                .map_err(|e| MarketError::invalid(format!("创建临时解压目录失败：{e}")))?;
+
+            let zip_info =
+                scheme_info::inspect_and_extract_market_zip(temp_zip.path(), stage.path())?;
+            if !item_declares_scripts && zip_info.has_scripts {
+                return Err(MarketError::invalid(
+                    "方案包包含未声明的 Lua 脚本，已拒绝安装",
+                ));
+            }
+
+            let display_name = {
+                let cleaned = clean_market_text(&item_name);
+                if cleaned.is_empty() {
+                    zip_info
+                        .schemas
+                        .first()
+                        .map(|s| s.name.clone())
+                        .unwrap_or_else(|| item_id.clone())
+                } else {
+                    cleaned
+                }
+            };
+            let version = item_version
+                .or_else(|| zip_info.schemas.first().and_then(|s| s.version.clone()));
+            let slug_hint = zip_info.schemas.first().map(|s| s.id.clone());
+            let origin = format!("market:{item_id}");
+            let local_id = crate::packages::import_market_scheme_from_stage(
+                import_core,
+                stage.path(),
+                &display_name,
+                version.as_deref(),
+                &origin,
+                slug_hint.as_deref(),
+            )
+            .map_err(map_core_error)?;
+            Ok((local_id, display_name))
+        };
+        let (local_id, display_name) = if let Some(import_core) = core.self_ref.upgrade() {
+            tokio::task::spawn_blocking(move || run_import(&import_core))
+                .await
+                .map_err(|e| MarketError::invalid(format!("安装方案压缩包失败：{e}")))??
+        } else {
+            run_import(core)?
+        };
+
+        let state_write = update_local_state(core, |state| {
+            state.installed.insert(
+                item.id.clone(),
+                InstalledMarketItem {
+                    kind: MarketKind::Scheme,
+                    local_id: local_id.clone(),
+                    content_hash: expected_hash.clone(),
+                },
+            );
+        });
+        if let Err(err) = state_write {
+            let _ = PackageStore::new(core).remove(&local_id);
+            return Err(err);
+        }
+        return Ok(MarketInstallResult {
+            item_id: item.id.clone(),
+            kind: MarketKind::Scheme,
+            local_id,
+            local_name: display_name,
+            disposition: "imported".into(),
+            content_hash: expected_hash,
+            warnings: Vec::new(),
+        });
+    }
+
+    let (content, content_hash, _) =
+        fetch_verified_content(core, API_BASE, cdn_base, item, false).await?;
     let (local_id, local_name, disposition, warnings) = match item.kind {
         MarketKind::Theme => {
             let (sanitized, has_bundled) =
@@ -2039,6 +3083,7 @@ async fn install_at(
                 imported.warnings,
             )
         }
+        MarketKind::Scheme => unreachable!(),
     };
     let state_write = update_local_state(core, |state| {
         state.installed.insert(
@@ -2058,6 +3103,9 @@ async fn install_at(
                 }
                 MarketKind::Keyboard => {
                     let _ = keyboard_store::delete_keyboard(&paths.keyboard_path, &local_id);
+                }
+                MarketKind::Scheme => {
+                    let _ = PackageStore::new(core).remove(&local_id);
                 }
             }
         }

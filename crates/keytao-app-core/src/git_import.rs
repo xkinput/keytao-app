@@ -1024,6 +1024,7 @@ async fn import_git_scheme_inner(
                 git: Some(normalized),
                 selected_schemas: selected.as_ref().map(|schemas| schemas.as_slice()),
                 recommended_key: recommendation.map(|entry| entry.key),
+                ..Default::default()
             },
         )
     };
@@ -1086,6 +1087,10 @@ const RECOMMENDED_SCHEMES: &[RecommendedGitScheme] = &[
 
 pub(super) fn recommended_scheme(key: &str) -> Option<&'static RecommendedGitScheme> {
     RECOMMENDED_SCHEMES.iter().find(|entry| entry.key == key)
+}
+
+pub(crate) fn is_recommended_scheme(key: &str) -> bool {
+    recommended_scheme(key).is_some()
 }
 
 pub(crate) fn recommended_scheme_repos() -> impl Iterator<Item = (&'static str, &'static str)> {

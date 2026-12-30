@@ -5,11 +5,14 @@ import 'package:material_ui/material_ui.dart';
 import '../../../app/builtin_schemes.dart';
 import '../../../app/controller.dart';
 import '../../../app/options.dart';
+import '../../../rust/api/market.dart' show MarketKindDto;
 import '../../../rust/api/types.dart';
 import '../../app_icons.dart';
 import '../../components/components.dart';
 import '../library/cloud_transfer.dart';
 import '../library/user_words_page.dart';
+import '../market/market_share_page.dart' show openMarketShare;
+import '../market/market_share_support.dart' show isShareableSchemePackage;
 import 'add_scheme.dart';
 import 'changelog.dart';
 import 'git_scheme.dart';
@@ -140,6 +143,8 @@ SchemeView packageView(
     nextVersion: update?.latestVersion,
     origin: isBundledSchemePackage(key)
         ? '内置'
+        : package?.source == 'market'
+        ? '在线市场'
         : package?.git != null
         ? 'Git'
         : isLocal
@@ -310,6 +315,19 @@ List<List<MenuEntry>> _menu(
           ),
     ],
     [
+      if (isShareableSchemePackage(c, key, package))
+        MenuEntry(
+          '分享到在线市场',
+          icon: AppIcons.buildingStore,
+          onPress: free(
+            () => openMarketShare(
+              context,
+              c,
+              kind: MarketKindDto.scheme,
+              localId: key,
+            ),
+          ),
+        ),
       if (package.hasPackageZip) exportEntry(c, key),
       if (active && c.accountUser != null)
         MenuEntry(

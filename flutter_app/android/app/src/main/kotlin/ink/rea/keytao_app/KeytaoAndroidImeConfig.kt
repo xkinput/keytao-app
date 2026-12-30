@@ -150,6 +150,11 @@ data class KeySpec(
     val slots: KeySlots? = null,
     val mnemonic: KeyMnemonic? = null,
     val action: KeyCommand = KeyCommand.input(value),
+    val hasExplicitAction: Boolean = action.type !in setOf(
+        KeyCommandTypes.INPUT,
+        KeyCommandTypes.DIRECT_INPUT,
+        KeyCommandTypes.RIME_INPUT,
+    ) || (!action.value.isNullOrEmpty() && action.value != value),
     val asciiAction: KeyCommand? = null,
     val swipeUp: KeyCommand? = null,
     val swipeDown: KeyCommand? = null,
@@ -454,6 +459,7 @@ data class KeytaoAndroidImeConfig(
             "eb7d1c456fcd78bc8505aed56ad4dad2d491327f1fbe7fce90fe1a1d438b0a09",
             "6d6dd33d7c28255a08bb7a5baa170a8fd58c58a45c60441b6c00af2aec25d1b4",
             "857d930fe2ac0ef2df587a2550fe421c27def0e9bce3ab7ea7abd9ed8382877d",
+            "d0e665d23172a11c465a3666c506e28208de74445c0d9313f4013cfc56108d20",
         )
 
         private var cachedSignature: String? = null
@@ -707,9 +713,9 @@ data class KeytaoAndroidImeConfig(
                     mergedStringList(root, fallbackRoot, "toolbarSymbolActionOrder"),
                 ),
                 toolbarSymbolPinnedCount = mergedInt(root, fallbackRoot, "toolbarSymbolPinnedCount", 5).coerceIn(1, 12),
-                keyboardId = root.optString("id").takeIf { it.isNotBlank() } ?: "keytao.qwerty26",
-                keyboardVariant = root.optString("variantId").takeIf { it.isNotBlank() && it != "null" },
-                keyboardName = root.optString("name").takeIf { it.isNotBlank() } ?: "标准 26 键",
+                keyboardId = optJsonString(root, "id")?.takeIf { it.isNotBlank() } ?: "keytao.qwerty26",
+                keyboardVariant = optJsonString(root, "variantId")?.takeIf { it.isNotBlank() },
+                keyboardName = optJsonString(root, "name")?.takeIf { it.isNotBlank() } ?: "标准 26 键",
                 builtIn = if (root.has("builtIn")) {
                     root.optBoolean("builtIn", false)
                 } else {
@@ -722,10 +728,10 @@ data class KeytaoAndroidImeConfig(
                 },
                 hasMnemonics = root.optBoolean("hasMnemonics", false) ||
                     rows.any { row -> row.any { it.mnemonic?.isNonEmpty() == true } },
-                numberRowMode = root.optString("numberRow").takeIf { it in setOf("auto", "embedded", "hidden") } ?: "auto",
+                numberRowMode = optJsonString(root, "numberRow")?.takeIf { it in setOf("auto", "embedded", "hidden") } ?: "auto",
                 keyGroups = parseKeyGroups(root.optJSONObject("keyGroups")),
-                hintAlign = parseHintAlign(root.optString("hintAlign"), HintAlign.LEFT),
-                bottomHintAlign = parseHintAlign(root.optString("bottomHintAlign"), HintAlign.RIGHT),
+                hintAlign = parseHintAlign(optJsonString(root, "hintAlign").orEmpty(), HintAlign.LEFT),
+                bottomHintAlign = parseHintAlign(optJsonString(root, "bottomHintAlign").orEmpty(), HintAlign.RIGHT),
             )
         }
 
@@ -837,7 +843,7 @@ data class KeytaoAndroidImeConfig(
                     else -> config.hapticIntensity
                 }.coerceIn(1, 100),
                 enterKeyBehavior = if (runtimeRoot.has("enterKeyBehavior")) {
-                    normalizeEnterKeyBehavior(runtimeRoot.optString("enterKeyBehavior"))
+                    normalizeEnterKeyBehavior(optJsonString(runtimeRoot, "enterKeyBehavior").orEmpty())
                 } else {
                     config.enterKeyBehavior
                 },
@@ -860,17 +866,17 @@ data class KeytaoAndroidImeConfig(
                     config.keyboardHeightScale
                 },
                 deleteSpeed = if (runtimeRoot.has("deleteSpeed")) {
-                    normalizeDeleteSpeed(runtimeRoot.optString("deleteSpeed"))
+                    normalizeDeleteSpeed(optJsonString(runtimeRoot, "deleteSpeed").orEmpty())
                 } else {
                     config.deleteSpeed
                 },
                 englishMode = if (runtimeRoot.has("englishMode")) {
-                    normalizeEnglishMode(runtimeRoot.optString("englishMode"))
+                    normalizeEnglishMode(optJsonString(runtimeRoot, "englishMode").orEmpty())
                 } else {
                     config.englishMode
                 },
                 backspaceGestureMode = if (runtimeRoot.has("backspaceGestureMode")) {
-                    normalizeBackspaceGestureMode(runtimeRoot.optString("backspaceGestureMode"))
+                    normalizeBackspaceGestureMode(optJsonString(runtimeRoot, "backspaceGestureMode").orEmpty())
                 } else {
                     config.backspaceGestureMode
                 },
@@ -920,31 +926,27 @@ data class KeytaoAndroidImeConfig(
                     config.keySoundVolume
                 },
                 keySoundProfile = if (runtimeRoot.has("keySoundProfile")) {
-                    normalizeKeySoundProfile(runtimeRoot.optString("keySoundProfile"))
+                    normalizeKeySoundProfile(optJsonString(runtimeRoot, "keySoundProfile").orEmpty())
                 } else {
                     config.keySoundProfile
                 },
                 keySoundCustomStandard = if (runtimeRoot.has("keySoundCustomStandard")) {
-                    if (runtimeRoot.isNull("keySoundCustomStandard")) null
-                    else KeytaoKeySoundPlayer.sanitizeFilename(runtimeRoot.optString("keySoundCustomStandard"))
+                    optJsonString(runtimeRoot, "keySoundCustomStandard")?.let(KeytaoKeySoundPlayer::sanitizeFilename)
                 } else {
                     config.keySoundCustomStandard
                 },
                 keySoundCustomDelete = if (runtimeRoot.has("keySoundCustomDelete")) {
-                    if (runtimeRoot.isNull("keySoundCustomDelete")) null
-                    else KeytaoKeySoundPlayer.sanitizeFilename(runtimeRoot.optString("keySoundCustomDelete"))
+                    optJsonString(runtimeRoot, "keySoundCustomDelete")?.let(KeytaoKeySoundPlayer::sanitizeFilename)
                 } else {
                     config.keySoundCustomDelete
                 },
                 keySoundCustomSpace = if (runtimeRoot.has("keySoundCustomSpace")) {
-                    if (runtimeRoot.isNull("keySoundCustomSpace")) null
-                    else KeytaoKeySoundPlayer.sanitizeFilename(runtimeRoot.optString("keySoundCustomSpace"))
+                    optJsonString(runtimeRoot, "keySoundCustomSpace")?.let(KeytaoKeySoundPlayer::sanitizeFilename)
                 } else {
                     config.keySoundCustomSpace
                 },
                 keySoundCustomReturn = if (runtimeRoot.has("keySoundCustomReturn")) {
-                    if (runtimeRoot.isNull("keySoundCustomReturn")) null
-                    else KeytaoKeySoundPlayer.sanitizeFilename(runtimeRoot.optString("keySoundCustomReturn"))
+                    optJsonString(runtimeRoot, "keySoundCustomReturn")?.let(KeytaoKeySoundPlayer::sanitizeFilename)
                 } else {
                     config.keySoundCustomReturn
                 },
@@ -1081,7 +1083,7 @@ data class KeytaoAndroidImeConfig(
             if (array == null) return emptyList()
             return buildList {
                 for (index in 0 until array.length()) {
-                    array.optString(index).trim().takeIf(String::isNotEmpty)?.let(::add)
+                    optJsonArrayString(array, index)?.trim()?.takeIf(String::isNotEmpty)?.let(::add)
                 }
             }.distinct()
         }
@@ -1303,8 +1305,8 @@ data class KeytaoAndroidImeConfig(
 
         private fun mergedString(root: JSONObject, fallbackRoot: JSONObject?, name: String, defaultValue: String): String {
             return when {
-                root.has(name) -> root.optString(name, defaultValue)
-                fallbackRoot?.has(name) == true -> fallbackRoot.optString(name, defaultValue)
+                root.has(name) -> optJsonString(root, name) ?: defaultValue
+                fallbackRoot?.has(name) == true -> optJsonString(fallbackRoot, name) ?: defaultValue
                 else -> defaultValue
             }
         }
@@ -1400,10 +1402,17 @@ data class KeytaoAndroidImeConfig(
         private fun normalizeNumberRows(rows: List<List<KeySpec>>): List<List<KeySpec>> {
             return normalizeRows(rows).map { row ->
                 row.map { key ->
-                    if (key.label == "#+=" && key.action.type == KeyCommandTypes.INPUT) {
+                    val uneditedAction = !key.hasExplicitAction ||
+                        (key.action.type == KeyCommandTypes.INPUT &&
+                            (key.action.value.isNullOrEmpty() || key.action.value == "#+="))
+                    if (key.label == "#+=" &&
+                        uneditedAction &&
+                        (key.value.isEmpty() || key.value == "#+=")
+                    ) {
                         key.copy(
                             value = "",
                             action = KeyCommand(KeyCommandTypes.KEYBOARD_MODE, "symbols:last"),
+                            hasExplicitAction = true,
                         )
                     } else {
                         key
@@ -1415,10 +1424,14 @@ data class KeytaoAndroidImeConfig(
         private fun normalizeRows(rows: List<List<KeySpec>>): List<List<KeySpec>> {
             return rows.map { row ->
                 row.map { key ->
-                    when (key.label) {
-                        "，" -> key.withAsciiVariant(",", ",")
-                        "。" -> key.withAsciiVariant(".", ".")
-                        else -> key
+                    if (!key.hasExplicitAction && key.value == key.label) {
+                        when (key.label) {
+                            "，" -> key.withAsciiVariant(",", ",")
+                            "。" -> key.withAsciiVariant(".", ".")
+                            else -> key
+                        }
+                    } else {
+                        key
                     }
                 }
             }
@@ -1456,26 +1469,55 @@ data class KeytaoAndroidImeConfig(
             return value.toFloat().coerceIn(0f, 3f)
         }
 
+        /**
+         * Single optional JSON text reader (M3): missing or JSON null -> null;
+         * every other value unchanged (including spaces and empty strings),
+         * avoiding AOSP org.json.JSONObject.optString turning JSON null into "null".
+         */
+        internal fun optJsonString(json: JSONObject, name: String): String? {
+            if (!json.has(name) || json.isNull(name)) return null
+            val raw = json.opt(name) ?: return null
+            if (raw == JSONObject.NULL) return null
+            return raw as? String ?: raw.toString()
+        }
+
+        internal fun optJsonArrayString(array: JSONArray, index: Int): String? {
+            if (array.isNull(index)) return null
+            val raw = array.opt(index) ?: return null
+            if (raw == JSONObject.NULL) return null
+            return raw as? String ?: raw.toString()
+        }
+
+        private fun optNonEmptyString(json: JSONObject, name: String): String? =
+            optJsonString(json, name)?.takeIf { it.isNotEmpty() }
+
+        internal fun parseKeyJsonForTest(json: JSONObject, row: Int = 0): KeySpec = parseKey(json, row)
+
+        internal fun parseStackItemJsonForTest(json: JSONObject): KeyStackItem =
+            parseKeyStack(JSONArray().put(json)).single()
+
         private fun parseKey(json: JSONObject, row: Int): KeySpec {
-            val label = json.optString("label", "")
-            val value = json.optString("value", label)
+            val label = optJsonString(json, "label") ?: ""
+            val value = optJsonString(json, "value") ?: label
+            val rawAction = parseOptionalCommand(json.opt("action"))
             return KeySpec(
                 label = label,
                 value = value,
-                accessibilityLabel = json.optString("accessibilityLabel").takeIf { it.isNotBlank() && it != "null" },
-                asciiLabel = json.optString("asciiLabel").takeIf { it.isNotBlank() },
-                asciiValue = json.optString("asciiValue").takeIf { it.isNotBlank() },
-                rimeValue = json.optString("rimeValue").takeIf { it.isNotBlank() },
+                accessibilityLabel = optJsonString(json, "accessibilityLabel")?.takeIf { it.isNotBlank() },
+                asciiLabel = optNonEmptyString(json, "asciiLabel"),
+                asciiValue = optNonEmptyString(json, "asciiValue"),
+                rimeValue = optNonEmptyString(json, "rimeValue"),
                 weight = json.optDouble("weight", 1.0).toFloat().coerceIn(0.25f, 8f),
                 gapLeft = parseKeyGap(json, "gapLeft"),
                 gapRight = parseKeyGap(json, "gapRight"),
-                style = json.optString("style").takeIf { it.isNotBlank() },
-                group = json.optString("group").takeIf { it.isNotBlank() },
-                hint = json.optString("hint").takeIf { it.isNotBlank() },
-                bottomHint = json.optString("bottomHint").takeIf { it.isNotBlank() && it != "null" },
+                style = optJsonString(json, "style")?.takeIf { it.isNotBlank() },
+                group = optJsonString(json, "group")?.takeIf { it.isNotBlank() },
+                hint = optJsonString(json, "hint")?.takeIf { it.isNotBlank() },
+                bottomHint = optJsonString(json, "bottomHint")?.takeIf { it.isNotBlank() },
                 slots = parseKeySlots(json.optJSONObject("slots")),
                 mnemonic = parseKeyMnemonic(json.optJSONObject("mnemonic")),
-                action = parseCommand(json.opt("action"), value),
+                action = rawAction ?: KeyCommand.input(value),
+                hasExplicitAction = rawAction != null,
                 asciiAction = parseOptionalCommand(json.opt("asciiAction")),
                 swipeUp = parseOptionalCommand(json.opt("swipeUp")),
                 swipeDown = parseOptionalCommand(json.opt("swipeDown")),
@@ -1489,7 +1531,7 @@ data class KeytaoAndroidImeConfig(
                 stack = parseKeyStack(json.optJSONArray("stack")),
                 stackItemHeightDp = (json.opt("stackItemHeight") as? Number)?.toFloat()
                     ?.takeIf { it.isFinite() }?.coerceIn(24f, 96f),
-                icon = json.optString("icon").takeIf { it.isNotBlank() && it != "null" },
+                icon = optJsonString(json, "icon")?.takeIf { it.isNotBlank() },
                 row = row,
             )
         }
@@ -1499,19 +1541,19 @@ data class KeytaoAndroidImeConfig(
             val lines = mutableListOf<String>()
             json.optJSONArray("bottomLines")?.let { arr ->
                 for (i in 0 until arr.length()) {
-                    arr.optString(i).takeIf { it.isNotBlank() }?.let(lines::add)
+                    optJsonArrayString(arr, i)?.takeIf { it.isNotBlank() }?.let(lines::add)
                 }
             }
             val slots = KeySlots(
-                topLeft = json.optString("topLeft").takeIf { it.isNotBlank() },
-                topCenter = json.optString("topCenter").takeIf { it.isNotBlank() },
-                topRight = json.optString("topRight").takeIf { it.isNotBlank() },
-                centerLeft = json.optString("centerLeft").takeIf { it.isNotBlank() },
-                centerRight = json.optString("centerRight").takeIf { it.isNotBlank() },
-                labelSub = json.optString("labelSub").takeIf { it.isNotBlank() },
-                bottomLeft = json.optString("bottomLeft").takeIf { it.isNotBlank() },
-                bottomCenter = json.optString("bottomCenter").takeIf { it.isNotBlank() },
-                bottomRight = json.optString("bottomRight").takeIf { it.isNotBlank() },
+                topLeft = optJsonString(json, "topLeft")?.takeIf { it.isNotBlank() },
+                topCenter = optJsonString(json, "topCenter")?.takeIf { it.isNotBlank() },
+                topRight = optJsonString(json, "topRight")?.takeIf { it.isNotBlank() },
+                centerLeft = optJsonString(json, "centerLeft")?.takeIf { it.isNotBlank() },
+                centerRight = optJsonString(json, "centerRight")?.takeIf { it.isNotBlank() },
+                labelSub = optJsonString(json, "labelSub")?.takeIf { it.isNotBlank() },
+                bottomLeft = optJsonString(json, "bottomLeft")?.takeIf { it.isNotBlank() },
+                bottomCenter = optJsonString(json, "bottomCenter")?.takeIf { it.isNotBlank() },
+                bottomRight = optJsonString(json, "bottomRight")?.takeIf { it.isNotBlank() },
                 bottomLines = lines,
             )
             return slots.takeIf { it.hasContent() }
@@ -1522,15 +1564,15 @@ data class KeytaoAndroidImeConfig(
             val lines = mutableListOf<String>()
             json.optJSONArray("bottomLines")?.let { arr ->
                 for (i in 0 until arr.length()) {
-                    arr.optString(i).takeIf { it.isNotBlank() }?.let(lines::add)
+                    optJsonArrayString(arr, i)?.takeIf { it.isNotBlank() }?.let(lines::add)
                 }
             }
             val mnemonic = KeyMnemonic(
-                top = json.optString("top").takeIf { it.isNotBlank() },
-                topBadge = json.optString("topBadge").takeIf { it.isNotBlank() },
+                top = optJsonString(json, "top")?.takeIf { it.isNotBlank() },
+                topBadge = optJsonString(json, "topBadge")?.takeIf { it.isNotBlank() },
                 bottomLines = lines,
-                tone = json.optString("tone").takeIf { it.isNotBlank() },
-                group = json.optString("group").takeIf { it.isNotBlank() },
+                tone = optJsonString(json, "tone")?.takeIf { it.isNotBlank() },
+                group = optJsonString(json, "group")?.takeIf { it.isNotBlank() },
                 hideRegularSlots = json.optBoolean("hideRegularSlots", true),
             )
             return mnemonic.takeIf { it.isNonEmpty() }
@@ -1552,10 +1594,10 @@ data class KeytaoAndroidImeConfig(
         private fun parseKeyGroupStyle(json: JSONObject?): KeyGroupStyle? {
             if (json == null) return null
             return KeyGroupStyle(
-                background = json.optString("background").takeIf { it.isNotBlank() },
-                foreground = json.optString("foreground").takeIf { it.isNotBlank() },
-                hintForeground = json.optString("hintForeground").takeIf { it.isNotBlank() },
-                borderColor = json.optString("borderColor").takeIf { it.isNotBlank() },
+                background = optJsonString(json, "background")?.takeIf { it.isNotBlank() },
+                foreground = optJsonString(json, "foreground")?.takeIf { it.isNotBlank() },
+                hintForeground = optJsonString(json, "hintForeground")?.takeIf { it.isNotBlank() },
+                borderColor = optJsonString(json, "borderColor")?.takeIf { it.isNotBlank() },
             )
         }
 
@@ -1564,9 +1606,9 @@ data class KeytaoAndroidImeConfig(
             return buildList {
                 for (index in 0 until alternates.length()) {
                     val alternate = alternates.optJSONObject(index) ?: continue
-                    val label = alternate.optString("label").takeIf { it.isNotBlank() } ?: continue
-                    val value = alternate.optString("value").takeIf { it.isNotBlank() }
-                    val rimeValue = alternate.optString("rimeValue").takeIf { it.isNotBlank() }
+                    val label = optJsonString(alternate, "label")?.takeIf { it.isNotEmpty() } ?: continue
+                    val value = optJsonString(alternate, "value")
+                    val rimeValue = optJsonString(alternate, "rimeValue")?.takeIf { it.isNotEmpty() }
                     val explicitAction = parseOptionalCommand(alternate.opt("action"))
                     val action = explicitAction
                         ?: rimeValue?.let { KeyCommand.rimeInput(it, value ?: label) }
@@ -1581,15 +1623,15 @@ data class KeytaoAndroidImeConfig(
             return buildList {
                 for (index in 0 until stack.length()) {
                     val item = stack.optJSONObject(index) ?: continue
-                    val label = item.optString("label", "")
-                    val value = item.optString("value").takeIf { it.isNotBlank() }
+                    val label = optJsonString(item, "label") ?: ""
+                    val value = optJsonString(item, "value")
                     add(
                         KeyStackItem(
                             label = label,
                             value = value,
-                            asciiLabel = item.optString("asciiLabel").takeIf { it.isNotBlank() },
-                            asciiValue = item.optString("asciiValue").takeIf { it.isNotBlank() },
-                            rimeValue = item.optString("rimeValue").takeIf { it.isNotBlank() },
+                            asciiLabel = optNonEmptyString(item, "asciiLabel"),
+                            asciiValue = optNonEmptyString(item, "asciiValue"),
+                            rimeValue = optNonEmptyString(item, "rimeValue"),
                             action = parseOptionalCommand(item.opt("action")),
                             asciiAction = parseOptionalCommand(item.opt("asciiAction")),
                         ),
@@ -1606,12 +1648,12 @@ data class KeytaoAndroidImeConfig(
                 for (index in 0 until buttons.length()) {
                     if (size >= 24) break
                     val obj = buttons.optJSONObject(index) ?: continue
-                    val id = obj.optString("id").trim()
+                    val id = optJsonString(obj, "id")?.trim().orEmpty()
                     if (id.isEmpty() || !seen.add(id)) continue
-                    val label = obj.optString("label").trim()
+                    val label = optJsonString(obj, "label")?.trim().orEmpty()
                     val action = parseOptionalCommand(obj.opt("action"))
                     val longPress = parseOptionalCommand(obj.opt("longPress"))
-                    val icon = obj.optString("icon").trim().takeIf { it.isNotEmpty() }
+                    val icon = optJsonString(obj, "icon")?.trim()?.takeIf { it.isNotEmpty() }
                     val enabled = obj.optBoolean("enabled", true)
                     if (action == null && id !in builtInIds) continue
                     add(
@@ -1636,9 +1678,9 @@ data class KeytaoAndroidImeConfig(
         private fun parseCommand(value: Any?, fallbackValue: String): KeyCommand {
             return when (value) {
                 is JSONObject -> {
-                    val type = value.optString("type", KeyCommandTypes.INPUT)
-                    val commandValue = value.optString("value").takeIf { it.isNotBlank() }
-                    val commandFallbackValue = value.optString("fallbackValue").takeIf { it.isNotBlank() }
+                    val type = optJsonString(value, "type")?.takeIf { it.isNotEmpty() } ?: KeyCommandTypes.INPUT
+                    val commandValue = optJsonString(value, "value")
+                    val commandFallbackValue = optJsonString(value, "fallbackValue")
                     KeyCommand(type, commandValue, commandFallbackValue)
                 }
                 is String -> KeyCommand.input(value)

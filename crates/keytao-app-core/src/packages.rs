@@ -14,6 +14,7 @@ use std::{
 mod local_import;
 #[cfg(test)]
 pub(crate) use local_import::extract_filtered_zip_for_test;
+pub(crate) use local_import::import_market_scheme_from_stage;
 pub use local_import::{
     LocalImportGroup, LocalImportInspection, import_local_scheme, import_local_scheme_selected,
     inspect_local_scheme,

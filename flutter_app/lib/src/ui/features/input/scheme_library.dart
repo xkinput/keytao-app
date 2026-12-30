@@ -508,7 +508,9 @@ SchemeLibraryTag _tagOf(AppController c, String key) {
   }
   final installed = c.installedPackageFor(key);
   if (!recommendedSchemes.containsKey(key) &&
-      (installed?.source == 'local' || installed?.git != null)) {
+      (installed?.source == 'local' ||
+          installed?.source == 'market' ||
+          installed?.git != null)) {
     return SchemeLibraryTag.mine;
   }
   final name = '$key ${c.packageDisplayName(key)}'.toLowerCase();

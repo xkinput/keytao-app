@@ -74,26 +74,26 @@ layers:
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `label` | `string` | 主显示文本 |
-| `accessibilityLabel` | `string?` | 可选的无障碍朗读标签（TalkBack / VoiceOver 优先使用此值，省略时回退命令/显示标签） |
+| `label` | `string` | 主显示文本。空格键仅当标签为空或 `空格`/`Space`/`スペース`（以及宽键 `weight >= 1.5` 上的 `空白`）时由方案名替换，用户手改文字始终原样显示；回车键仅当标签为空或 `↵`/`↩`/`⏎`/`换行`/`回车`/`确认`/`Return`/`Enter` 时由输入框动作名替换；`ABC` 指向主键盘时按原文字显示。 |
+| `accessibilityLabel` | `string?` | 可选的无障碍朗读标签（TalkBack / VoiceOver 优先使用此值，省略时回退命令/显示标签；在编辑器中修改 `label` 时自动清除旧值） |
 | `value` | `string?` | 默认输入值（省略 `action` 时自动生成 `input` 命令） |
-| `asciiLabel` / `asciiValue` | `string?` | 英文 / ASCII 模式下的标签与输入值 |
-| `rimeValue` | `string?` | 发往 Rime 引擎的编码串（如三拼主键发送 `q`–`b`、注音发送大千键位、日语 12 键发送 `kagiroi_flick` 单字母编码） |
+| `asciiLabel` / `asciiValue` | `string?` | 英文 / ASCII 模式下的标签与输入值。英文模式下点击按 `asciiAction` → `asciiValue` → `action`/`value` 生效；中文模式下仅当 `asciiValue` 与 `value` 互为全半角/中英标点搭档（U+FF01–FF5E 及内置标点搭档表）且未设置显式 `action` 与 `rimeValue` 时，才作为 `rimeInput` 编码发往 Rime（回退 `value`），修改 `value` 后残留的不相关 `asciiValue` 不再劫持中文输入。 |
+| `rimeValue` | `string?` | 中文模式下发往 Rime 引擎的编码串（如三拼主键发送 `q`–`b`、注音发送大千键位、日语 12 键发送 `kagiroi_flick` 单字母编码），优先级低于显式 `action`、高于 `asciiValue` 搭档与 `value`；英文模式和符号层不读取此字段。 |
 | `weight` | `f32?` | 相对键宽（clamp `0.25..=8.0`，默认 `1.0`） |
 | `rowSpan` | `u8?` | 纵向跨行数（`1..=8`），可用于左侧符号栈列（如三拼/九键）或行尾跨行键（如日语 12 键跨第 3–4 行的回车键） |
-| `stack` | `MobileKeyStackItem[]` | 常用符号列表，按数组顺序显示，超出可见区域时可上下滑动。轻点一项输入它的内容。 |
+| `stack` | `MobileKeyStackItem[]` | 常用符号列表，按数组顺序显示，超出可见区域时可上下滑动。轻点一项输入它的内容（遵循与普通键相同的中文/英文/符号层解析顺序）。 |
 | `stackItemHeight` | `f32?` | 每个符号项的高度，范围 24–96 dp（iOS 为 pt）。省略时按区域高度平均显示至多四项，每项至少 24。 |
 | `style` | `string?` | 兼容 v1 `"accent"` |
 | `group` | `string?` | 引用顶层 `keyGroups.<name>` 或内置语义组（如 `tone`：未定义 `keyGroups.tone` 时采用当前主题功能键配色，用户自定义 `keyGroups.tone` 优先） |
 | `hint` | `string?` | 普通键的左上角提示。自定义位置使用 `slots`。 |
-| `icon` | `string?` | Shift 和回删键的键面样式。可选 `outline`（默认线框）、`filled`（实心）、`label`（显示键面文字）。中英切换键设为 `label` 时固定显示 `label` 的文字，不随中英状态变成图标。 |
+| `icon` | `string?` | Shift 和回删键的键面样式。未写时仅标签为空或为已知图标符号（`⇧`/`⇪`/`⌫`）显示图标，自定义文字直接显示；显式设为 `outline`（线框）或 `filled`（实心）时强制显示图标，设为 `label` 时始终显示键面文字。中英切换键设为 `label` 时固定显示 `label` 的文字，不随中英状态变成图标。 |
 | `slots` | `MobileKeySlots?` | 常规键面多区域小字（见 2.3） |
 | `mnemonic` | `MobileKeyMnemonic?` | 键盘助记数据（见 2.4） |
-| `action` / `asciiAction` | `MobileCommand?` | 点击命令 |
-| `swipeUp` / `swipeDown` | `MobileCommand?` | 上滑 / 下滑命令 |
-| `swipeLeft` / `swipeRight` | `MobileCommand?` | 左滑 / 右滑命令（可选） |
-| `longPress` / `asciiLongPress` | `MobileCommand?` | 长按命令 |
-| `alternates` / `asciiAlternates` | `MobileKeyAlternate[]` | 长按候选弹窗 |
+| `action` / `asciiAction` | `MobileCommand?` | 点击命令。中文模式下非符号层按 **显式 `action` → `rimeValue` → 搭档 `asciiValue` → `value`** 生效；其中文本命令（`input`、`directInput`、`rimeInput`）若其 `value` 为空或与按键 `value` 相同，不视作覆盖 `rimeValue`/搭档 `asciiValue` 的显式动作。符号层文本键维持 `directInput`。 |
+| `swipeUp` / `swipeDown` | `MobileCommand?` | 上滑 / 下滑命令（退格键若显式配置 `swipeUp`/`swipeDown` 优先执行，未配置时维持上滑清空/下滑恢复手势） |
+| `swipeLeft` / `swipeRight` | `MobileCommand?` | 左滑 / 右滑命令（可选；空格与退格保留内置左右滑动手势，不使用此二字段） |
+| `longPress` / `asciiLongPress` | `MobileCommand?` | 当前语言的长按命令。退格键未配置长按时按住连续删除，配置了长按（无论是否与 `swipeUp` 相同）即执行长按命令；旧版未带顶层 `keyRules` 标记的文档在读取时自动清除与 `swipeUp` 相同的历史残留退格 `longPress`，新保存的文档带 `keyRules: "v2"` 原样保留。空格键配置长按时优先于语音输入。 |
+| `alternates` / `asciiAlternates` | `MobileKeyAlternate[]` | 长按候选弹窗。若当前语言同时配置了 `longPress`/`asciiLongPress` 且候选中没有任何一项与之等价（文本命令按相等或标点搭档表判等），则自动将该长按命令插入为第一项默认候选，不再被候选列表隐藏。 |
 
 T9 键盘、三拼和数字键盘共用这套符号栏。用 `rowSpan` 调整整栏高度，增删 `stack` 条目即可改变数量。例如，数字层可用以下按键配置。
 
