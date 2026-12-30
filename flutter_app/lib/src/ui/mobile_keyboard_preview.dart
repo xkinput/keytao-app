@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 import '../app/keyboard_variants.dart' show keyboardBaseId;
 import '../rust/api/types.dart';
 import 'app_icons.dart';
+import 'features/keyboard/key_commands.dart' show resolveTapCommand;
 import 'features/skin/theme_background_preview.dart';
 import 'keyboard_texture.dart';
 import 'theme.dart';
@@ -1467,6 +1468,31 @@ class MobileKeyboardPreview extends StatelessWidget {
       );
     }
 
+    bool isDefaultSpaceLabel(String label, double weight) {
+      final trimmed = label.trim();
+      if (trimmed.isEmpty ||
+          trimmed == '空格' ||
+          trimmed == 'スペース' ||
+          trimmed.toLowerCase() == 'space') {
+        return true;
+      }
+      return trimmed == '空白' && weight >= 1.5;
+    }
+
+    bool shouldUseShiftIcon(String? icon, String label) {
+      if (icon == 'label') return false;
+      if (icon == 'outline' || icon == 'filled') return true;
+      final cleaned = _stripVariationSelectors(label);
+      return cleaned.isEmpty || cleaned == '⇧' || cleaned == '⇪';
+    }
+
+    bool shouldUseBackspaceIcon(String? icon, String label) {
+      if (icon == 'label') return false;
+      if (icon == 'outline' || icon == 'filled') return true;
+      final cleaned = _stripVariationSelectors(label);
+      return cleaned.isEmpty || cleaned == '⌫';
+    }
+
     Widget key(
       _PreviewKey spec, {
       required double width,
@@ -1476,12 +1502,17 @@ class MobileKeyboardPreview extends StatelessWidget {
       int? layerCol,
     }) {
       final effectiveHeight = heightOverride ?? keyHeight;
-      final action = asciiMode
-          ? (spec.asciiAction ?? spec.action)
-          : spec.action;
-      final actionValue = asciiMode
-          ? (spec.asciiActionValue ?? spec.actionValue)
-          : spec.actionValue;
+      final resolvedCmd = spec.raw.isNotEmpty
+          ? resolveTapCommand(spec.raw, english: asciiMode, layer: layerName)
+          : null;
+      final action =
+          (resolvedCmd?['type'] as String?) ??
+          (asciiMode ? (spec.asciiAction ?? spec.action) : spec.action);
+      final actionValue =
+          (resolvedCmd?['value'] as String?) ??
+          (asciiMode
+              ? (spec.asciiActionValue ?? spec.actionValue)
+              : spec.actionValue);
       final shiftedLabel = labelOf(spec);
       final activeMnemonic = showMnemonics ? spec.mnemonic : null;
       final groupName = activeMnemonic?.group ?? spec.group;
@@ -1490,7 +1521,10 @@ class MobileKeyboardPreview extends StatelessWidget {
           functionCommands.contains(action) ||
           (groupName == 'tone' && groupStyle == null);
       final label = switch (action) {
-        'space' when schemeName.isNotEmpty => schemeName,
+        'space'
+            when schemeName.isNotEmpty &&
+                isDefaultSpaceLabel(shiftedLabel, spec.weight) =>
+          schemeName,
         'mode' => shiftedLabel,
         _ => shiftedLabel,
       };
@@ -1502,32 +1536,41 @@ class MobileKeyboardPreview extends StatelessWidget {
           action == 'shift' &&
           (shifted || path == 'mobile.keyboard.keyStates.shiftOn.background');
       final filledIcon = spec.icon == 'filled' || shiftOn;
-      final signIcon = iconForKeySign(spec.raw, label, filled: filledIcon);
-      final icon = switch ((action, spec.icon)) {
-        ('enter', 'label') when signIcon == null => null,
-        ('enter', _)
+      final signIcon = spec.icon == 'label'
+          ? null
+          : iconForKeySign(spec.raw, label, filled: filledIcon);
+      final icon = switch (action) {
+        'enter' when spec.icon == 'label' => null,
+        'enter'
             when signIcon != null ||
                 keyboard['enterIcon'] == true &&
                     const {'换行', 'Return'}.contains(label) =>
           signIcon ?? AppIcons.cornerDownLeft,
-        ('backspace', 'label') || ('shift', 'label') when signIcon == null =>
-          null,
-        ('backspace', 'filled') => AppIcons.backspaceFilled,
-        ('backspace', _) => AppIcons.backspace,
-        ('shift', _) =>
-          label == '⇪'
-              ? (filledIcon
-                    ? AppIcons.arrowBigUpLinesFilled
-                    : AppIcons.arrowBigUpLines)
-              : (filledIcon ? AppIcons.arrowBigUpFilled : AppIcons.arrowBigUp),
-        ('keyboardPicker', _) || ('nextInputMethod', _) when label.isEmpty =>
+        'backspace' =>
+          shouldUseBackspaceIcon(spec.icon, label)
+              ? (spec.icon == 'filled'
+                    ? AppIcons.backspaceFilled
+                    : AppIcons.backspace)
+              : null,
+        'shift' =>
+          shouldUseShiftIcon(spec.icon, label)
+              ? (label == '⇪'
+                    ? (filledIcon
+                          ? AppIcons.arrowBigUpLinesFilled
+                          : AppIcons.arrowBigUpLines)
+                    : (filledIcon
+                          ? AppIcons.arrowBigUpFilled
+                          : AppIcons.arrowBigUp))
+              : null,
+        'keyboardPicker' || 'nextInputMethod' when label.isEmpty =>
           AppIcons.world,
-        ('dismissKeyboard', _) when label.isEmpty => AppIcons.chevronDown,
-        ('mode', _) when shiftedLabel.isEmpty => switch (actionValue) {
-          'chinese' => AppIcons.alphabetChinese,
-          'english' => AppIcons.alphabetLatin,
-          _ => asciiMode ? AppIcons.alphabetLatin : AppIcons.alphabetChinese,
-        },
+        'dismissKeyboard' when label.isEmpty => AppIcons.chevronDown,
+        'mode' when shiftedLabel.isEmpty && spec.icon != 'label' =>
+          switch (actionValue) {
+            'chinese' => AppIcons.alphabetChinese,
+            'english' => AppIcons.alphabetLatin,
+            _ => asciiMode ? AppIcons.alphabetLatin : AppIcons.alphabetChinese,
+          },
         _ => signIcon,
       };
       final keyId = asciiMode

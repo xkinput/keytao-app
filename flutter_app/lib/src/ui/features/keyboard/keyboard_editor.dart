@@ -621,6 +621,8 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
             ? const []
             : _smallTools(phone: width == WidthClass.compact),
         withActions: !wide,
+        flickKeysEnabled:
+            widget.controller.androidSettings?.flickKeysEnabled ?? true,
       );
     }
     final board = BoardPanel(draft: draft, edit: _edit);
@@ -663,6 +665,9 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
                       edit: _edit,
                       open: _open,
                       onOpen: (open) => setState(() => _open = open),
+                      flickKeysEnabled:
+                          widget.controller.androidSettings?.flickKeysEnabled ??
+                          true,
                     ),
                   ),
                 ),

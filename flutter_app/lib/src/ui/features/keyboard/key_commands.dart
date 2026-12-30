@@ -4,6 +4,235 @@ import '../../app_icons.dart';
 import '../../components/components.dart';
 import 'editor_parts.dart';
 
+/// What a gesture on a key resolves to.
+enum KeyGesture { tap, longPress, swipeUp, swipeDown, swipeLeft, swipeRight }
+
+bool _isTextCommandType(String? type) =>
+    type == 'input' || type == 'directInput' || type == 'rimeInput';
+
+/// R2 partner table: equal strings, full-width U+FF01..FF5E against ASCII,
+/// and the Chinese punctuation pairs shipped in built-in layouts.
+bool isAsciiPartner(String value, String ascii) {
+  if (value == ascii) return true;
+  final vr = value.runes;
+  final ar = ascii.runes;
+  if (vr.length == 1 && ar.length == 1) {
+    final v = vr.first;
+    final a = ar.first;
+    if (v >= 0xFF01 && v <= 0xFF5E && v - 0xFEE0 == a) return true;
+  }
+  return switch (value) {
+    '。' => ascii == '.',
+    '、' => ascii == '/' || ascii == r'\' || ascii == ',',
+    '…' => ascii == '...' || ascii == '^',
+    '……' => ascii == '^' || ascii == '...',
+    '—' || '——' => ascii == '_' || ascii == '-',
+    '·' => ascii == '`' || ascii == '.',
+    '￥' || '¥' => ascii == r'$',
+    '“' || '”' => ascii == '"',
+    '‘' || '’' => ascii == "'",
+    '《' || '〈' => ascii == '<',
+    '》' || '〉' => ascii == '>',
+    '「' || '『' || '【' => ascii == '[' || ascii == '{',
+    '」' || '』' || '】' => ascii == ']' || ascii == '}',
+    _ => false,
+  };
+}
+
+bool areTextPartners(String a, String b) =>
+    a == b || isAsciiPartner(a, b) || isAsciiPartner(b, a);
+
+Map<String, dynamic>? _asCommand(Object? raw) =>
+    raw is Map && ((raw['type'] as String?)?.isNotEmpty ?? false)
+        ? Map<String, dynamic>.from(raw)
+        : null;
+
+bool _isExplicitAction(Map<String, dynamic>? action, String keyValue) {
+  if (action == null) return false;
+  final type = action['type'] as String?;
+  if (!_isTextCommandType(type)) return true;
+  final value = action['value'] as String?;
+  return value != null && value.isNotEmpty && value != keyValue;
+}
+
+bool _isSymbolLayer(String layer) =>
+    layer == 'symbols' || layer.startsWith('symbols_');
+
+/// R1 + R2 tap resolution, matching Rust, Android, and iOS.
+Map<String, dynamic> resolveTapCommand(
+  Map<String, dynamic> key, {
+  required bool english,
+  String layer = 'letters',
+}) {
+  final label = (key['label'] as String?) ?? '';
+  final keyValue = (key['value'] as String?) ?? label;
+  final rawAction = _asCommand(key['action']);
+  final activeAction =
+      english ? (_asCommand(key['asciiAction']) ?? rawAction) : rawAction;
+  final isTextKey =
+      activeAction == null ||
+      _isTextCommandType(activeAction['type'] as String?);
+  if (_isSymbolLayer(layer) && isTextKey) {
+    final asciiValue = key['asciiValue'] as String?;
+    final value = english && asciiValue != null && asciiValue.isNotEmpty
+        ? asciiValue
+        : keyValue;
+    if (activeAction != null && _isExplicitAction(activeAction, value)) {
+      return activeAction;
+    }
+    return {'type': 'directInput', 'value': value};
+  }
+  if (english) {
+    final asciiAction = _asCommand(key['asciiAction']);
+    if (asciiAction != null) return asciiAction;
+    final asciiValue = key['asciiValue'] as String?;
+    if (asciiValue != null && asciiValue.isNotEmpty) {
+      return {'type': 'input', 'value': asciiValue};
+    }
+    if (rawAction != null) return rawAction;
+    return {'type': 'input', 'value': keyValue};
+  }
+  if (_isExplicitAction(rawAction, keyValue)) return rawAction!;
+  final rimeValue = key['rimeValue'] as String?;
+  if (rimeValue != null && rimeValue.isNotEmpty) {
+    return {'type': 'rimeInput', 'value': rimeValue, 'fallbackValue': keyValue};
+  }
+  final asciiValue = key['asciiValue'] as String?;
+  if (asciiValue != null &&
+      asciiValue.isNotEmpty &&
+      asciiValue != keyValue &&
+      isAsciiPartner(keyValue, asciiValue)) {
+    return {'type': 'rimeInput', 'value': asciiValue, 'fallbackValue': keyValue};
+  }
+  if (rawAction != null && ((rawAction['value'] as String?)?.isNotEmpty ?? false)) {
+    return rawAction;
+  }
+  return {'type': 'input', 'value': keyValue};
+}
+
+/// R1 + R2 stack-item resolution, matching Rust, Android, and iOS.
+Map<String, dynamic> resolveStackItemCommand(
+  Map<String, dynamic> item, {
+  required bool english,
+  String layer = 'letters',
+}) => resolveTapCommand(item, english: english, layer: layer);
+
+bool commandsMatchForAlternate(
+  Map<String, dynamic> a,
+  Map<String, dynamic> b,
+) {
+  final ta = a['type'] as String?;
+  final tb = b['type'] as String?;
+  if (_isTextCommandType(ta) && _isTextCommandType(tb)) {
+    return areTextPartners(
+      (a['value'] as String?) ?? '',
+      (b['value'] as String?) ?? '',
+    );
+  }
+  return ta == tb && a['value'] == b['value'];
+}
+
+/// R5 alternates resolution, matching Rust, Android, and iOS.
+List<Map<String, dynamic>> resolveExplicitAlternates(
+  Map<String, dynamic> key, {
+  required bool english,
+  String layer = 'letters',
+}) {
+  final rawAsciiAlts = key['asciiAlternates'];
+  final rawAlts = key['alternates'];
+  final source =
+      english && rawAsciiAlts is List && rawAsciiAlts.isNotEmpty
+          ? rawAsciiAlts
+          : (rawAlts is List ? rawAlts : const []);
+  final configuredLp =
+      (english ? _asCommand(key['asciiLongPress']) : null) ??
+      _asCommand(key['longPress']);
+  final tap = resolveTapCommand(key, english: english, layer: layer);
+  final isBackspace = tap['type'] == 'backspace';
+  if (source.isEmpty) {
+    final hint = key['hint'] as String?;
+    final hasLegacyLp =
+        configuredLp != null || (!isBackspace && hint != null && hint.isNotEmpty);
+    if (!hasLegacyLp) return const [];
+    if (configuredLp != null) return [configuredLp];
+    if (hint != null && hint.runes.length == 1) {
+      return [
+        {'type': 'input', 'value': hint},
+      ];
+    }
+    return [tap];
+  }
+  final isSym = _isSymbolLayer(layer);
+  final options = <Map<String, dynamic>>[];
+  for (final item in source) {
+    if (item is! Map) continue;
+    final alt = Map<String, dynamic>.from(item);
+    final action = _asCommand(alt['action']);
+    final label = (alt['label'] as String?) ?? '';
+    final value = alt['value'] as String?;
+    final rimeValue = alt['rimeValue'] as String?;
+    if (action != null) {
+      options.add(action);
+    } else if (!english && rimeValue != null && rimeValue.isNotEmpty) {
+      options.add({
+        'type': 'rimeInput',
+        'value': rimeValue,
+        'fallbackValue': value ?? label,
+      });
+    } else {
+      final text = value ?? rimeValue ?? label;
+      options.add({'type': isSym ? 'directInput' : 'input', 'value': text});
+    }
+  }
+  if (configuredLp != null &&
+      !options.any((cmd) => commandsMatchForAlternate(cmd, configuredLp))) {
+    options.insert(0, configuredLp);
+  }
+  return options;
+}
+
+/// Returns the command that really runs on the phone for [key], [gesture],
+/// [english] mode and [layer], or null when nothing happens (or backspace
+/// repeats on long press).
+Map<String, dynamic>? effectiveKeyCommand(
+  Map<String, dynamic> key,
+  KeyGesture gesture, {
+  required bool english,
+  String layer = 'letters',
+  bool flickKeysEnabled = true,
+}) {
+  final tap = resolveTapCommand(key, english: english, layer: layer);
+  final isBackspace = tap['type'] == 'backspace';
+  final configuredLp =
+      (english ? _asCommand(key['asciiLongPress']) : null) ??
+      _asCommand(key['longPress']);
+  final hint = key['hint'] as String?;
+  Map<String, dynamic>? hintFallback() =>
+      !isBackspace && hint != null && hint.runes.length == 1
+          ? {'type': 'input', 'value': hint}
+          : null;
+  Map<String, dynamic>? swipeFallback() => configuredLp ?? hintFallback();
+
+  return switch (gesture) {
+    KeyGesture.tap => tap,
+    KeyGesture.longPress => () {
+      final alts = resolveExplicitAlternates(
+        key,
+        english: english,
+        layer: layer,
+      );
+      if (alts.isNotEmpty) return alts.first;
+      return configuredLp ?? hintFallback();
+    }(),
+    KeyGesture.swipeUp => _asCommand(key['swipeUp']) ?? (isBackspace ? null : swipeFallback()),
+    KeyGesture.swipeDown =>
+      _asCommand(key['swipeDown']) ??
+          (!isBackspace && flickKeysEnabled ? swipeFallback() : null),
+    KeyGesture.swipeLeft => _asCommand(key['swipeLeft']),
+    KeyGesture.swipeRight => _asCommand(key['swipeRight']),
+  };
+}
+
 /// What a key or a button of the toolbar can do.
 const commandTypes = <String, String>{
   'input': '常规输入',
@@ -229,6 +458,7 @@ class CommandRow extends StatelessWidget {
     required this.label,
     this.icon,
     this.says = '无',
+    this.summary,
     required this.open,
     required this.onOpen,
     required this.fields,
@@ -240,6 +470,9 @@ class CommandRow extends StatelessWidget {
 
   /// Stands for "no command" on the line.
   final String says;
+
+  /// Overrides the collapsed line description with the real effective command.
+  final String? summary;
   final bool open;
   final VoidCallback onOpen;
   final CommandFields fields;
@@ -253,7 +486,7 @@ class CommandRow extends StatelessWidget {
       SettingTile.action(
         icon: icon,
         label: label,
-        value: fields.choices.describe(fields.command, none: says),
+        value: summary ?? fields.choices.describe(fields.command, none: says),
         endIcon: open ? AppIcons.chevronUp : AppIcons.chevronDown,
         expanded: open,
         onPress: onOpen,
