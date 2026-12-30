@@ -2422,11 +2422,60 @@ pub(crate) fn probe_caret_for_voice(shared_state: &SharedState, context: &ITfCon
     });
 }
 
+/// Commit an open composition before toggling voice from the language-bar
+/// context menu, matching the keyboard shortcut rule without requesting a
+/// synchronous edit session that TSF may refuse outside key callbacks.
+pub(crate) fn commit_open_composition_for_voice_menu(
+    shared_state: &SharedState,
+    context: &ITfContext,
+) -> bool {
+    let (composing, client_id, expected_generation, session, had_preedit) = {
+        let st = shared_state.borrow();
+        (
+            crate::voice_win::has_open_composition(&st),
+            st.client_id,
+            st.input_generation,
+            st.session(),
+            st.ime_state
+                .as_ref()
+                .is_some_and(|ime| !ime.preedit.is_empty()),
+        )
+    };
+    if !composing || client_id == 0 {
+        return true;
+    }
+    let Some(session) = session else {
+        return true;
+    };
+    let Some(result) = session.process_enter() else {
+        return shared_state.borrow().input_generation == expected_generation;
+    };
+    let mut clean_state = result.state;
+    clean_state.voice_toggle = false;
+    if has_commit(&clean_state) || had_preedit {
+        let _ = apply_ime_state(
+            context,
+            client_id,
+            shared_state,
+            clean_state,
+            false,
+            true,
+            None,
+        );
+    } else {
+        shared_state.borrow_mut().ime_state = Some(clean_state);
+    }
+    shared_state.borrow().input_generation == expected_generation
+}
+
 /// Amendment 1 rule 1a: after 10 s with a composition still open, commit the
 /// composition ALONE through the normal `process_enter` + `apply_ime_state`
 /// path without touching the waiting voice text or clearing state manually.
 pub(crate) fn commit_open_composition_for_voice(shared_state: &SharedState) {
     let field = crate::voice_win::capture_field_snapshot(shared_state);
+    if field.menu_focus_suspended {
+        return;
+    }
     if field.context == crate::voice_state::FieldMatch::Different
         || field.hwnd == crate::voice_state::FieldMatch::Different
         || field.blocked_or_password
@@ -2485,6 +2534,9 @@ impl crate::voice_runtime::VoiceCommitHost for TsfVoiceCommitHost<'_> {
         use crate::voice_state::FieldMatch;
 
         let field = crate::voice_win::capture_field_snapshot(self.shared_state);
+        if field.menu_focus_suspended {
+            return PreWriteCheck::FieldUnknown;
+        }
         if field.context == FieldMatch::Different
             || field.hwnd == FieldMatch::Different
             || field.blocked_or_password
@@ -5312,6 +5364,12 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
             };
             let gen = state.borrow().input_generation;
             self.ai_tracker.borrow_mut().clear(gen);
+            if crate::voice_win::should_suppress_key_focus_reset(&state, !foreground.as_bool()) {
+                if foreground.as_bool() {
+                    crate::voice_win::on_focus_returned_for_voice_menu(&state);
+                }
+                return Ok(());
+            }
             if !foreground.as_bool() {
                 clear_host_ascii_override(&state);
             }

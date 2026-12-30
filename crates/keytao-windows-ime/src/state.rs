@@ -177,6 +177,8 @@ pub struct TsfState {
     /// cannot be reused and identity is always compared via `IUnknown`.
     pub(crate) voice_context: Option<ITfContext>,
     pub(crate) voice_hwnd: Option<isize>,
+    pub(crate) voice_menu: crate::voice_state::VoiceMenuFocusGuard,
+    pub(crate) voice_menu_context: Option<ITfContext>,
     applied_font_generation: u64,
     pub windows_dirty: bool,
     pub windows_hide_pending: bool,
@@ -379,6 +381,8 @@ impl TsfState {
             voice_win: crate::voice_runtime::DetachedWindowSlot::default(),
             voice_context: None,
             voice_hwnd: None,
+            voice_menu: crate::voice_state::VoiceMenuFocusGuard::default(),
+            voice_menu_context: None,
             applied_font_generation: 0,
             windows_dirty: false,
             windows_hide_pending: false,

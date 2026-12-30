@@ -46,14 +46,16 @@ const MENU_OPEN_APP: u32 = 2;
 const MENU_AI_ASSISTANT: u32 = 3;
 const MENU_AI_LIVE_TRANSLATE: u32 = 4;
 const MENU_AI_LIVE_POLISH: u32 = 5;
+const MENU_VOICE: u32 = 6;
 
 enum ContextMenuEntry {
     AiItem(u32, keytao_core::ai_shortcuts::AiShortcutAction),
+    Voice(u32),
     Item(u32, &'static str),
     Separator,
 }
 
-const MODE_MENU_ITEMS: [ContextMenuEntry; 6] = [
+const MODE_MENU_ITEMS: [ContextMenuEntry; 7] = [
     ContextMenuEntry::AiItem(
         MENU_AI_ASSISTANT,
         keytao_core::ai_shortcuts::AiShortcutAction::Assistant,
@@ -66,6 +68,7 @@ const MODE_MENU_ITEMS: [ContextMenuEntry; 6] = [
         MENU_AI_LIVE_POLISH,
         keytao_core::ai_shortcuts::AiShortcutAction::LivePolish,
     ),
+    ContextMenuEntry::Voice(MENU_VOICE),
     ContextMenuEntry::Separator,
     ContextMenuEntry::Item(MENU_REDEPLOY, "重新部署"),
     ContextMenuEntry::Item(MENU_OPEN_APP, "打开 App"),
@@ -92,7 +95,11 @@ impl LanguageBarModel {
     }
 }
 
-fn dispatch_menu_action(id: u32, launch: impl FnOnce(AppAction) -> Result<()>) -> Result<()> {
+fn dispatch_menu_action(
+    id: u32,
+    launch: impl FnOnce(AppAction) -> Result<()>,
+    toggle_voice: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     match id {
         0 => Ok(()), // TrackPopupMenuEx returns zero when the menu is dismissed.
         MENU_REDEPLOY => launch(AppAction::Redeploy),
@@ -100,6 +107,7 @@ fn dispatch_menu_action(id: u32, launch: impl FnOnce(AppAction) -> Result<()>) -
         MENU_AI_ASSISTANT => launch(AppAction::AiAssistant),
         MENU_AI_LIVE_TRANSLATE => launch(AppAction::AiLiveTranslate),
         MENU_AI_LIVE_POLISH => launch(AppAction::AiLivePolish),
+        MENU_VOICE => toggle_voice(),
         _ => Err(E_INVALIDARG.into()),
     }
 }
@@ -109,11 +117,12 @@ fn handle_button_click(
     toggle: impl FnOnce() -> Result<()>,
     menu: impl FnOnce() -> Result<u32>,
     launch: impl FnOnce(AppAction) -> Result<()>,
+    toggle_voice: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     if click == TF_LBI_CLK_LEFT {
         toggle()
     } else if click == TF_LBI_CLK_RIGHT {
-        dispatch_menu_action(menu()?, launch)
+        dispatch_menu_action(menu()?, launch, toggle_voice)
     } else {
         Ok(())
     }
@@ -153,27 +162,36 @@ fn read_ai_shortcuts_for_menu() -> (
     }
 }
 
-fn create_context_menu() -> Result<OwnedMenu> {
+fn create_context_menu(voice_available: bool) -> Result<OwnedMenu> {
     let (shortcuts, blocked) = read_ai_shortcuts_for_menu();
-    create_context_menu_with_shortcuts_and_blocked(&shortcuts, &blocked)
+    create_context_menu_with_shortcuts_and_blocked(&shortcuts, &blocked, voice_available)
 }
 
 #[cfg(test)]
 fn create_context_menu_with_shortcuts(
     shortcuts: &keytao_core::ai_shortcuts::AiShortcuts,
 ) -> Result<OwnedMenu> {
-    create_context_menu_with_shortcuts_and_blocked(shortcuts, &[])
+    create_context_menu_with_shortcuts_and_blocked(shortcuts, &[], true)
 }
 
 fn create_context_menu_with_shortcuts_and_blocked(
     shortcuts: &keytao_core::ai_shortcuts::AiShortcuts,
     blocked: &[keytao_core::SchemaShortcut],
+    voice_available: bool,
 ) -> Result<OwnedMenu> {
     let menu = OwnedMenu(unsafe { CreatePopupMenu()? });
     for entry in MODE_MENU_ITEMS {
         match entry {
             ContextMenuEntry::AiItem(id, action) => {
                 let label = shortcuts.menu_label_with_blocked(action, blocked);
+                let label: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
+                unsafe { AppendMenuW(menu.0, MF_STRING, id as usize, PCWSTR(label.as_ptr()))? };
+            }
+            ContextMenuEntry::Voice(id) => {
+                if !voice_available {
+                    continue;
+                }
+                let label = shortcuts.voice_menu_label_with_blocked(blocked);
                 let label: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
                 unsafe { AppendMenuW(menu.0, MF_STRING, id as usize, PCWSTR(label.as_ptr()))? };
             }
@@ -209,51 +227,101 @@ impl Drop for MenuOpenGuard {
 struct MenuOwner {
     window: HWND,
     previous_foreground: HWND,
+    state: WeakState,
+    finished: bool,
+}
+
+impl MenuOwner {
+    fn finish(&mut self, selected: u32) {
+        self.finished = true;
+        let selected_voice = selected == MENU_VOICE;
+        let menu_dismissed = selected == 0;
+        let menu_still_foreground = unsafe { GetForegroundWindow() == self.window };
+        let close_action = self.state.upgrade().map(|st| {
+            crate::voice_win::finish_voice_menu_before_restore(
+                &st,
+                selected_voice,
+                menu_dismissed,
+                menu_still_foreground,
+            )
+        });
+        unsafe {
+            // Do not take focus back if the user switched windows while the
+            // menu was open. Dispatch the selected action only after this.
+            if menu_still_foreground && !self.previous_foreground.is_invalid() {
+                let _ = SetForegroundWindow(self.previous_foreground);
+            }
+            let _ = DestroyWindow(self.window);
+        }
+        self.window = HWND::default();
+        if let (Some(st), Some(action)) = (self.state.upgrade(), close_action) {
+            crate::voice_win::finish_voice_menu_after_restore(&st, action, selected_voice);
+        }
+    }
 }
 
 impl Drop for MenuOwner {
     fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
         unsafe {
             // Do not take focus back if the user switched windows while the
             // menu was open. Dispatch the selected App action only after this.
             if GetForegroundWindow() == self.window && !self.previous_foreground.is_invalid() {
                 let _ = SetForegroundWindow(self.previous_foreground);
             }
-            let _ = DestroyWindow(self.window);
+            if !self.window.is_invalid() {
+                let _ = DestroyWindow(self.window);
+            }
+        }
+        if let Some(st) = self.state.upgrade() {
+            crate::voice_win::abort_voice_menu_on_drop(&st);
         }
     }
 }
 
 fn show_context_menu(
     model: &Rc<RefCell<LanguageBarModel>>,
+    state: &WeakState,
     point: &POINT,
     area: Option<RECT>,
 ) -> Result<u32> {
     let Some(_open) = MenuOpenGuard::begin(model) else {
         return Ok(0);
     };
-    let menu = create_context_menu()?;
+    let voice_available = state
+        .upgrade()
+        .is_some_and(|st| st.borrow().supports_voice());
+    let menu = create_context_menu(voice_available)?;
     unsafe {
         // Use our own hidden owner, not an editor's window procedure. A
         // foreground owner lets a tray menu dismiss on an outside click.
         // STATIC is a system class: no DLL callback remains after this call.
-        let owner = MenuOwner {
-            previous_foreground: GetForegroundWindow(),
-            window: CreateWindowExW(
-                WS_EX_TOOLWINDOW,
-                w!("STATIC"),
-                w!("KeyTao input mode menu"),
-                WS_POPUP,
-                point.x,
-                point.y,
-                0,
-                0,
-                HWND::default(),
-                HMENU::default(),
-                HINSTANCE::default(),
-                None,
-            )?,
+        let previous_foreground = GetForegroundWindow();
+        let window = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!("KeyTao input mode menu"),
+            WS_POPUP,
+            point.x,
+            point.y,
+            0,
+            0,
+            HWND::default(),
+            HMENU::default(),
+            HINSTANCE::default(),
+            None,
+        )?;
+        let mut owner = MenuOwner {
+            window,
+            previous_foreground,
+            state: state.clone(),
+            finished: false,
         };
+        if let Some(st) = state.upgrade() {
+            crate::voice_win::begin_voice_menu(&st, owner.window, owner.previous_foreground);
+        }
         let _ = SetForegroundWindow(owner.window);
         let mut flags = TPM_NONOTIFY | TPM_RETURNCMD | TPM_RIGHTBUTTON;
         if GetSystemMetrics(SM_MENUDROPALIGNMENT) != 0 {
@@ -265,7 +333,7 @@ fn show_context_menu(
         });
         // Only this native menu owns right-click display. BTN_MENU would add a
         // separate TSF menu route / traditional language-bar dropdown arrow.
-        Ok(TrackPopupMenuEx(
+        let selected = TrackPopupMenuEx(
             menu.0,
             flags.0,
             point.x,
@@ -273,7 +341,9 @@ fn show_context_menu(
             owner.window,
             params.as_ref().map(|value| value as *const _),
         )
-        .0 as u32)
+        .0 as u32;
+        owner.finish(selected);
+        Ok(selected)
     }
 }
 
@@ -419,8 +489,18 @@ impl ITfLangBarItemButton_Impl for LanguageBarButton_Impl {
                     }
                     Ok(())
                 },
-                || show_context_menu(&self.model, point, unsafe { area.as_ref().copied() }),
+                || {
+                    show_context_menu(&self.model, &self.state, point, unsafe {
+                        area.as_ref().copied()
+                    })
+                },
                 launch_action,
+                || {
+                    if let Some(state) = self.state.upgrade() {
+                        crate::voice_win::trigger_voice_from_menu(&state);
+                    }
+                    Ok(())
+                },
             );
             if let Err(error) = &result {
                 log_language_bar_error("language_bar_menu", error);
@@ -436,7 +516,14 @@ impl ITfLangBarItemButton_Impl for LanguageBarButton_Impl {
     }
 
     fn OnMenuSelect(&self, id: u32) -> Result<()> {
-        guard(|| dispatch_menu_action(id, launch_action))
+        guard(|| {
+            dispatch_menu_action(id, launch_action, || {
+                if let Some(state) = self.state.upgrade() {
+                    crate::voice_win::trigger_voice_from_menu(&state);
+                }
+                Ok(())
+            })
+        })
     }
 
     fn GetIcon(&self) -> Result<HICON> {
