@@ -197,6 +197,7 @@ final class KeyTaoIOSKeyboardView: NSObject {
     var state = KeyTaoImeState.empty
     var shiftState = KeyTaoShiftState.off
     var hostTraits = ChordGateHostTraits()
+    var wordCardModel = KeyTaoWordCardModel()
     var englishSchemaID: String?
     var currentRimeSchemaID: String?
     var isEmojiSearching = false
@@ -459,6 +460,7 @@ final class ChordGateHarness {
     var runtimeStarting = false
     var currentState = KeyTaoImeState.empty
     var hostTraits = ChordGateHostTraits()
+    var wordCardModel = KeyTaoWordCardModel()
     var englishSchemaID: String?
     var currentRimeSchemaID: String?
     var onRefresh: () -> Void = {}
