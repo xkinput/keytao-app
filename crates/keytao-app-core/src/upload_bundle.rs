@@ -814,9 +814,33 @@ fn build_from(
         collector.scan(&id, &source, !deployed)?;
         let custom = format!("{id}.custom.yaml");
         if collector.source(&custom)?.try_exists()? {
-            collector.add(&id, &custom)?;
-            let value = yaml(&collector.files[&custom].contents()?, &custom)?;
-            collector.scan(&id, &value, !deployed)?;
+            allowed(&custom)?;
+            let custom_path = collector.source(&custom)?;
+            let raw = fs::read(&custom_path)
+                .map_err(|e| failure(format!("方案 {id}：无法读取引用文件 {custom}: {e}")))?;
+            let text =
+                std::str::from_utf8(&raw).map_err(|e| failure(format!("{custom}: {e}")))?;
+            let stripped = if crate::managed_custom::is_unedited_template_seed(text)
+                .map_err(failure)?
+            {
+                String::new()
+            } else {
+                crate::managed_custom::strip(text).map_err(failure)?
+            };
+            if !stripped.trim().is_empty() {
+                collector
+                    .schemas
+                    .get_mut(&id)
+                    .unwrap()
+                    .sources
+                    .insert(custom.clone());
+                collector
+                    .files
+                    .entry(custom.clone())
+                    .or_insert_with(|| BundleFile::Contents(stripped.into_bytes()));
+                let value = yaml(&collector.files[&custom].contents()?, &custom)?;
+                collector.scan(&id, &value, !deployed)?;
+            }
         }
         if deployed {
             let value = yaml(&fs::read(compiled_path)?, &compiled)?;
@@ -844,10 +868,33 @@ fn build_from(
                         package_default = Some(fs::read(source)?);
                     }
                 } else if !collector.files.contains_key(name)
+                    && !name
+                        .strip_suffix(".custom.yaml")
+                        .is_some_and(|id| collector.schemas.contains_key(id))
                     && !name.ends_with(".dict.yaml")
                     && (name.contains('/') || !name.ends_with(".schema.yaml"))
                     && allowed(name).is_ok()
                 {
+                    if name.ends_with(".custom.yaml") {
+                        let raw = fs::read(source)?;
+                        if crate::managed_custom::is_generated(name, &raw)
+                            && let Ok(text) = std::str::from_utf8(&raw)
+                            && let Ok(stripped) = if crate::managed_custom::is_unedited_template_seed(text)
+                                .unwrap_or(false)
+                            {
+                                Ok(String::new())
+                            } else {
+                                crate::managed_custom::strip(text)
+                            }
+                        {
+                            if !stripped.trim().is_empty() {
+                                collector
+                                    .files
+                                    .insert(name.to_owned(), BundleFile::Contents(stripped.into_bytes()));
+                            }
+                            return Ok(());
+                        }
+                    }
                     assets.insert(name.to_owned(), fs::metadata(source)?.len());
                 }
                 Ok(())
@@ -905,6 +952,47 @@ fn build_from(
             let mut inputs = BTreeSet::new();
             dictionary_inputs(id, &collector.files, &mut inputs)?;
             schema.dictionary_sources.insert(id.clone(), inputs);
+        }
+    }
+    // Leave out KeyTao's generated grammar hint script when nothing remaining
+    // in the stripped upload bundle references it.
+    let hint_path = crate::grammar_hint::SCRIPT_PATH;
+    let hint_is_generated = if let Some(file) = collector.files.get(hint_path) {
+        file.contents()
+            .is_ok_and(|bytes| bytes.as_ref() == crate::grammar_hint::SCRIPT.as_bytes())
+    } else if assets.contains_key(hint_path) {
+        package
+            .and_then(|pkg| crate::packages::safe_path(pkg, hint_path).ok())
+            .and_then(|path| fs::read(path).ok())
+            .is_some_and(|bytes| bytes == crate::grammar_hint::SCRIPT.as_bytes())
+    } else {
+        false
+    };
+    if hint_is_generated {
+        let needle = b"keytao_grammar_hint";
+        let contains_needle = |bytes: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        let referenced_in_collector = collector.files.iter().any(|(name, file)| {
+            name != hint_path && file.contents().is_ok_and(|b| contains_needle(&b))
+        });
+        let referenced_in_assets = !referenced_in_collector
+            && package.is_some_and(|pkg| {
+                assets.keys().any(|name| {
+                    name != hint_path
+                        && (name.ends_with(".yaml")
+                            || name.ends_with(".yml")
+                            || name.ends_with(".lua"))
+                        && crate::packages::safe_path(pkg, name)
+                            .ok()
+                            .and_then(|p| fs::read(p).ok())
+                            .is_some_and(|b| contains_needle(&b))
+                })
+            });
+        if !referenced_in_collector && !referenced_in_assets {
+            collector.files.remove(hint_path);
+            assets.remove(hint_path);
+            for schema in collector.schemas.values_mut() {
+                schema.sources.remove(hint_path);
+            }
         }
     }
     let mut files: Vec<_> = collector.files.keys().chain(assets.keys()).cloned().collect();

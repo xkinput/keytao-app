@@ -640,6 +640,43 @@ fn is_keytao_ime_executable(pid: u32) -> bool {
         .is_some_and(|name| name.starts_with("keytao-ime"))
 }
 
+fn is_outdated_proc_exe(
+    proc_exe: &std::path::Path,
+    proc_id: Option<(u64, u64)>,
+    current_id: Option<(u64, u64)>,
+) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    if proc_exe.as_os_str().as_bytes().ends_with(b" (deleted)") {
+        return true;
+    }
+    matches!((proc_id, current_id), (Some(a), Some(b)) if a != b)
+}
+
+/// Returns true when a running `keytao-ime` daemon still executes an older
+/// (deleted or replaced) binary after a `.deb`/`.rpm` upgrade and has not yet
+/// completed its `hot_update` self-exec.
+pub(crate) fn outdated_ime_running() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let current_id = std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name("keytao-ime"))
+        .and_then(|bin| std::fs::metadata(bin).ok())
+        .map(|meta| (meta.dev(), meta.ino()));
+    for entry in keytao_ime_process_entries() {
+        let exe_path = format!("/proc/{}/exe", entry.pid);
+        let Ok(target) = std::fs::read_link(&exe_path) else {
+            continue;
+        };
+        let proc_id = std::fs::metadata(&exe_path)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()));
+        if is_outdated_proc_exe(&target, proc_id, current_id) {
+            return true;
+        }
+    }
+    false
+}
+
 fn process_has_wayland_socket(pid: u32) -> bool {
     let Ok(environ) = std::fs::read(format!("/proc/{pid}/environ")) else {
         return false;
@@ -930,5 +967,30 @@ mod tests {
             super::find_desktop_in_dirs(&[dir1.path().to_path_buf(), dir2.path().to_path_buf()]),
             Some(expected)
         );
+    }
+
+    #[test]
+    fn outdated_proc_exe_detects_deleted_or_replaced_binary() {
+        use std::path::Path;
+        assert!(super::is_outdated_proc_exe(
+            Path::new("/usr/lib/KeyTao/keytao-ime (deleted)"),
+            Some((1, 100)),
+            Some((1, 100)),
+        ));
+        assert!(super::is_outdated_proc_exe(
+            Path::new("/usr/lib/KeyTao/keytao-ime"),
+            Some((1, 100)),
+            Some((1, 200)),
+        ));
+        assert!(!super::is_outdated_proc_exe(
+            Path::new("/usr/lib/KeyTao/keytao-ime"),
+            Some((1, 100)),
+            Some((1, 100)),
+        ));
+        assert!(!super::is_outdated_proc_exe(
+            Path::new("/usr/lib/KeyTao/keytao-ime"),
+            Some((1, 100)),
+            None,
+        ));
     }
 }
