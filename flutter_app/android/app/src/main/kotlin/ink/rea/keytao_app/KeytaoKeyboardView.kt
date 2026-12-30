@@ -688,6 +688,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private var keyboardScrollViewportBottom = 0f
     private var pendingExpandedCandidateLoad: Runnable? = null
     private val candidateWidthCache = mutableMapOf<String, Float>()
+    private var cachedCandidateWidthMeasureKey: CandidateRowMeasureKey? = null
     private var expandedCandidateItemsCacheSignature = ""
     private var expandedCandidateItemsCache: List<CandidateDrawItem> = emptyList()
     private var keyboardLayoutCache: KeyboardLayoutCache? = null
@@ -944,7 +945,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
         customKeySoundPlayer.updateConfig(next)
         refreshFeedbackSystemStateAsync(force = true)
-        candidateWidthCache.clear()
+        invalidateCandidateRowMeasureCaches()
         invalidateExpandedCandidateItemsCache()
         resetCandidateTouch()
         resetCandidateScroll()
@@ -1155,7 +1156,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         updateKeyboardTexture()
         updateBackgroundImage()
         accentPreviewColor = null
-        candidateWidthCache.clear()
+        invalidateCandidateRowMeasureCaches()
         invalidateExpandedCandidateItemsCache()
         invalidateKeyboardLayoutCache()
         updateKeyboardOutline()
@@ -1301,7 +1302,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private var cachedAiColorsTheme: KeytaoImeTheme? = null
     private var lastFullImeState: KeytaoImeState? = null
     private var cachedAiMeasureSuggestions: List<KeytaoCandidate>? = null
-    private var cachedAiMeasureTheme: KeytaoImeTheme? = null
+    private var cachedAiMeasureKey: CandidateRowMeasureKey? = null
     private var cachedAiMeasureChipH: Float = -1f
     private var cachedAiMeasureFittedSize: Float = 0f
     private var cachedAiMeasureBaselineOffset: Float = 0f
@@ -1310,13 +1311,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private var cachedAiMeasureContentWidth: Float = 0f
     private var cachedInlineCandItems: List<CandidateDrawItem>? = null
     private var cachedInlineCandSignature: String? = null
-    private var cachedInlineCandTheme: KeytaoImeTheme? = null
-    private var cachedInlineCandBarH: Float = -1f
+    private var cachedInlineCandMeasureKey: CandidateRowMeasureKey? = null
     private var cachedInlineCandStacked: Boolean = false
     private var cachedInlineCandWidths: FloatArray = FloatArray(0)
     private var cachedInlineCandBaseWidthNoTrailing: Float = 0f
     private val inlineCandidateRectPool = ArrayList<CandidateRect>()
     private val inlineActiveCandidateRects = ArrayList<CandidateRect>()
+    private val inlineVisibleGlobalIndexes = HashSet<Int>()
     private val aiBackdropRadii = FloatArray(8)
     private val aiBackdropPath = Path()
     private val aiSparklePath = Path()
@@ -1371,8 +1372,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     internal fun notifyTypingKeyPressed() {
         val hadVisible = aiRowModel.hasVisibleSuggestions || aiGeometry.visible
+        val clearedStatus = schemaReady && statusMessage != null
+        if (clearedStatus) clearStatusMessageState()
         aiRowModel.onKey(SystemClock.uptimeMillis(), hasComposition = state.hasComposition)
-        if (hadVisible) {
+        if (hadVisible || clearedStatus) {
             aiWidthAnimator?.cancel()
             aiAnimatedWidthPx = null
             rebuildInteractiveRects()
@@ -1472,6 +1475,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
         state = next
         lastFullImeState = fullState
+        if (next.hasComposition || next.candidatePanel.candidates.isNotEmpty()) {
+            if (schemaReady) clearStatusMessageState()
+            clearRecentClipboardSuggestion()
+        }
         val prevAiMode = aiGeometry.mode
         val prevAiWidth = aiGeometry.width
         listener?.let { aiRowModel.setAiAllowed(it.isCloudSuggestionsAllowed()) }
@@ -1480,13 +1487,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         updateLanguageLayout(wasEnglish)
         interactiveRectsDirty = true
         ViewCompat.setStateDescription(this, rimeProgress ?: visibleDeploymentHint)
-        if (schemaReady) {
-            removeCallbacks(hideStatusMessage)
-            statusMessage = null
-        }
-        if (next.hasComposition || next.candidatePanel.candidates.isNotEmpty()) {
-            clearRecentClipboardSuggestion()
-        }
         rebuildInteractiveRects()
         if (prevAiMode != aiGeometry.mode &&
             (aiGeometry.mode == AiRowMode.OVERLAY_EXPANDED || aiGeometry.mode == AiRowMode.OVERLAY_SHRUNK) &&
@@ -1551,9 +1551,16 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     fun updateAvailability(ready: Boolean, message: String) {
-        removeCallbacks(hideStatusMessage)
+        val wasReady = schemaReady
         schemaReady = ready
-        statusMessage = if (ready) null else message
+        if (!ready) {
+            clearStatusMessageState()
+            statusMessage = message
+            statusMessageActionLabel = null
+        } else if (!wasReady) {
+            clearStatusMessageState()
+            statusMessageActionLabel = null
+        }
         listener?.let {
             val allowed = it.isCloudSuggestionsAllowed()
             val wasAllowed = aiRowModel.aiAllowed
@@ -1587,18 +1594,16 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         actionLabel: String? = null,
         onAction: (() -> Unit)? = null,
     ) {
-        removeCallbacks(hideStatusMessage)
+        clearStatusMessageState()
         statusMessage = message
         statusMessageActionLabel = actionLabel?.takeIf { it.isNotBlank() && onAction != null }
         statusMessageActionCallback = onAction.takeIf { statusMessageActionLabel != null }
-        statusMessageActionPressed = false
-        statusMessageDismissPressed = false
         durationMs?.let { postDelayed(hideStatusMessage, it) }
         rebuildInteractiveRects()
         invalidate()
     }
 
-    private fun dismissStatusMessage() {
+    private fun clearStatusMessageState() {
         removeCallbacks(hideStatusMessage)
         statusMessage = null
         statusMessageActionLabel = null
@@ -1607,6 +1612,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         statusMessageActionPressed = false
         statusMessageDismissRect = null
         statusMessageDismissPressed = false
+    }
+
+    private fun dismissStatusMessage() {
+        clearStatusMessageState()
         rebuildInteractiveRects()
         invalidate()
     }
@@ -1631,6 +1640,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         )
     }
 
+    fun hasRecentClipboardSuggestions(): Boolean = recentClipboardSuggestions.isNotEmpty()
+
     fun showRecentClipboardSuggestions(chips: List<ClipboardSuggestionChip>, timeoutMs: Long = config.clipboardSuggestionTimeoutSec.coerceIn(5, 120) * 1_000L) {
         if (!config.clipboardSuggestionEnabled || timeoutMs <= 0L) return
         val now = System.currentTimeMillis()
@@ -1641,12 +1652,17 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             clearRecentClipboardSuggestion()
             return
         }
+        if (aiRowModel.isPostCommitVisible() || lastFullImeState?.prediction == true) {
+            aiRowModel.onDismissPostCommit()
+            listener?.onDismissCloudPrediction()
+        }
         val idsChanged = valid.map { it.id } != recentClipboardSuggestions.map { it.id }
         val thumbsChanged = !idsChanged && valid.zip(recentClipboardSuggestions).any { (a, b) -> a.thumb !== b.thumb }
         val timeoutChanged = clipboardSuggestionTimeoutMs != timeoutMs
         clipboardSuggestionTimeoutMs = timeoutMs
         if (!idsChanged && !thumbsChanged) {
             recentClipboardSuggestions = valid
+            listener?.let { aiRowModel.setAiAllowed(it.isCloudSuggestionsAllowed()) }
             if (timeoutChanged) scheduleClipboardSuggestionExpiry()
             return
         }
@@ -1664,8 +1680,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         } else {
             recentClipboardSuggestions = valid
         }
+        listener?.let { aiRowModel.setAiAllowed(it.isCloudSuggestionsAllowed()) }
         scheduleClipboardSuggestionExpiry()
         rebuildInteractiveRects()
+        syncAiSparkleAnimator()
         invalidate()
     }
 
@@ -1684,7 +1702,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         if (pressedToolbar?.suggestionChip != null) {
             pressedToolbar = null
         }
+        listener?.let { aiRowModel.setAiAllowed(it.isCloudSuggestionsAllowed()) }
         rebuildInteractiveRects()
+        syncAiSparkleAnimator()
         invalidate()
     }
 
@@ -1700,7 +1720,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             recentClipboardSuggestions = next
             scheduleClipboardSuggestionExpiry()
         }
+        listener?.let { aiRowModel.setAiAllowed(it.isCloudSuggestionsAllowed()) }
         rebuildInteractiveRects()
+        syncAiSparkleAnimator()
         invalidate()
     }
 
@@ -1723,7 +1745,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 clipboardSuggestionScrollX = 0f
                 clipboardSuggestionContentWidth = 0f
             }
+            listener?.let { aiRowModel.setAiAllowed(it.isCloudSuggestionsAllowed()) }
             rebuildInteractiveRects()
+            syncAiSparkleAnimator()
             invalidate()
         }
         scheduleClipboardSuggestionExpiry()
@@ -2379,22 +2403,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 )
                 candidateRects = inlineCandidateLayout(barHeight, baseTrailing + aiGeometry.extraCandidateTrailingSpace)
                 aiChipRects = buildAiChipRects(barHeight, aiGeometry)
-                fun pageButton(left: Float, previous: Boolean): ToolbarRect {
-                    val slot = slot(left)
-                    val hitRect = RectF(slot)
-                    if (!previous) hitRect.intersect(candidateViewport)
-                    return ToolbarRect(
-                        label = if (previous) "上一页" else "下一页",
-                        command = KeyCommand(if (previous) KeyCommandTypes.PREVIOUS_PAGE else KeyCommandTypes.NEXT_PAGE),
-                        rect = hitRect,
-                        drawingRect = candidateControlSurface(slot),
-                        icon = if (previous) ToolbarIcon.BACK else ToolbarIcon.FORWARD,
-                    )
-                }
-                toolbarRects = listOfNotNull(
-                    layout.previousLeft?.let { pageButton(it, previous = true) },
-                    layout.nextLeft(baseContentWidth, candidateScrollX)?.let { pageButton(it, previous = false) },
-                )
+                toolbarRects = candidatePageToolbarRects(layout, barHeight, baseContentWidth)
             }
             CandidateBarContent.POST_COMMIT_AI -> {
                 resetCandidateScroll()
@@ -2641,10 +2650,47 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         )
     }
 
+    private fun invalidateCandidateRowMeasureCaches() {
+        candidateWidthCache.clear()
+        cachedCandidateWidthMeasureKey = null
+        cachedInlineCandSignature = null
+        cachedInlineCandItems = null
+        cachedInlineCandMeasureKey = null
+        cachedAiMeasureSuggestions = null
+        cachedAiMeasureKey = null
+    }
+
+    private fun candidateRowMeasureKey(
+        barHeight: Float,
+        candidateFontScale: Float = config.candidateFontScale,
+        scaledDensity: Float = resources.displayMetrics.scaledDensity,
+        density: Float = resources.displayMetrics.density,
+    ): CandidateRowMeasureKey = CandidateRowMeasureKey(
+        density = density,
+        scaledDensity = scaledDensity,
+        configCandidateFontScale = candidateFontScale,
+        barHeightPx = barHeight,
+        controlHeightPx = barControlHeight(barHeight),
+        typefaceIdentity = System.identityHashCode(theme.typeface),
+        themeCandidateFontScale = theme.candidateFontScale,
+        candidateLabelFontSize = theme.candidateLabelFontSize,
+        candidateCommentFontSize = theme.candidateCommentFontSize,
+        showComment = theme.showComment,
+        commentBelow = theme.commentBelow,
+        candidatePaddingXDp = theme.candidatePaddingXDp,
+        candidateInlineGapDp = theme.candidateInlineGapDp,
+        candidateLabelFormat = theme.candidateLabel("1."),
+    )
+
     private fun ensureInlineCandidateMeasurements(barHeight: Float): Float {
+        val measureKey = candidateRowMeasureKey(
+            barHeight = barHeight,
+            candidateFontScale = config.candidateFontScale,
+            scaledDensity = resources.displayMetrics.scaledDensity,
+            density = resources.displayMetrics.density,
+        )
         if (cachedInlineCandSignature == candidateSignature &&
-            cachedInlineCandTheme === theme &&
-            cachedInlineCandBarH == barHeight &&
+            cachedInlineCandMeasureKey == measureKey &&
             cachedInlineCandItems != null
         ) {
             return cachedInlineCandBaseWidthNoTrailing
@@ -2659,15 +2705,14 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
         var sum = 0f
         for (i in items.indices) {
-            val w = candidateWidth(items[i], stacked)
+            val w = candidateWidth(items[i], stacked, measureKey)
             widths[i] = w
             sum += w
         }
         val total = if (items.isEmpty()) 0f else sum + gap * (items.size - 1).coerceAtLeast(0)
         cachedInlineCandItems = items
         cachedInlineCandSignature = candidateSignature
-        cachedInlineCandTheme = theme
-        cachedInlineCandBarH = barHeight
+        cachedInlineCandMeasureKey = measureKey
         cachedInlineCandStacked = stacked
         cachedInlineCandWidths = widths
         cachedInlineCandBaseWidthNoTrailing = total
@@ -2737,6 +2782,29 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         return inlineActiveCandidateRects
     }
 
+    private fun candidatePageToolbarRects(
+        layout: CandidateStripLayout,
+        barHeight: Float,
+        baseContentWidth: Float,
+    ): List<ToolbarRect> {
+        fun pageButton(left: Float, previous: Boolean): ToolbarRect {
+            val slot = RectF(left, 0f, left + layout.buttonWidth, barHeight)
+            val hitRect = RectF(slot)
+            if (!previous) hitRect.intersect(candidateViewport)
+            return ToolbarRect(
+                label = if (previous) "上一页" else "下一页",
+                command = KeyCommand(if (previous) KeyCommandTypes.PREVIOUS_PAGE else KeyCommandTypes.NEXT_PAGE),
+                rect = hitRect,
+                drawingRect = candidateControlSurface(slot),
+                icon = if (previous) ToolbarIcon.BACK else ToolbarIcon.FORWARD,
+            )
+        }
+        return listOfNotNull(
+            layout.previousLeft?.let { pageButton(it, previous = true) },
+            layout.nextLeft(baseContentWidth, candidateScrollX)?.let { pageButton(it, previous = false) },
+        )
+    }
+
     /** Zero-allocation in-place refresh for candidate horizontal scroll frames. */
     private fun refreshCandidateScrollFrame() {
         val barHeight = dp(config.candidateBarHeightDp)
@@ -2751,6 +2819,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val candidateTop = (barHeight - candidateHeight) / 2f
         val drawBottom = candidateTop + candidateHeight
         inlineActiveCandidateRects.clear()
+        inlineVisibleGlobalIndexes.clear()
         var contentX = candidateViewport.left - candidateScrollX
         var activeIdx = 0
         for (i in items.indices) {
@@ -2762,9 +2831,16 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             val hitLeft = max(drawLeft, candidateViewport.left)
             val hitRight = min(drawRight, candidateViewport.right)
             if (hitRight <= hitLeft) continue
+            val globalIndex = panelCandidateGlobalIndex(item.index)
+            inlineVisibleGlobalIndexes.add(globalIndex)
             if (activeIdx < inlineCandidateRectPool.size) {
                 val pooled = inlineCandidateRectPool[activeIdx]
-                if (pooled.pageIndex == item.index && pooled.label == item.text) {
+                if (pooled.index == globalIndex &&
+                    pooled.pageIndex == item.index &&
+                    pooled.label == item.text &&
+                    pooled.comment == item.comment &&
+                    pooled.command == item.command
+                ) {
                     pooled.rect.set(hitLeft, candidateTop, hitRight, drawBottom)
                     pooled.drawingRect.set(drawLeft, candidateTop, drawRight, drawBottom)
                     inlineActiveCandidateRects.add(pooled)
@@ -2772,7 +2848,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     continue
                 }
             }
-            val globalIndex = panelCandidateGlobalIndex(item.index)
             val entry = CandidateRect(
                 index = globalIndex,
                 rect = RectF(hitLeft, candidateTop, hitRight, drawBottom),
@@ -2791,7 +2866,14 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             inlineActiveCandidateRects.add(entry)
             activeIdx++
         }
+        visibleCandidateGlobalIndexes = inlineVisibleGlobalIndexes
         candidateRects = inlineActiveCandidateRects
+        if (state.candidatePanel.navigation.canGoNext ||
+            toolbarRects.any { it.command.type == KeyCommandTypes.NEXT_PAGE }
+        ) {
+            val layout = CandidateStripLayout(width.toFloat(), gap * 1.5f, dp(48f), state.candidatePanel.navigation)
+            toolbarRects = candidatePageToolbarRects(layout, barHeight, aiBaseCandidateContentWidth)
+        }
         accessibilityTargetCache = null
     }
 
@@ -2842,6 +2924,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val customActions: List<AccessibilityCustomAction> = emptyList(),
         val touchRect: RectF = rect,
         val zOrder: Int = 0,
+        val clickable: Boolean = true,
         val activate: () -> Unit,
     )
 
@@ -3096,6 +3179,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 AiRowMode.OVERLAY_SHRUNK -> "展开"
                 else -> null
             }
+            val handleInteractive = aiGeometry.mode == AiRowMode.OVERLAY_EXPANDED ||
+                aiGeometry.mode == AiRowMode.OVERLAY_SHRUNK ||
+                aiGeometry.mode == AiRowMode.OVERLAY_DRAGGING
             if (handleRect.width() > 0f) {
                 targets.add(
                     AccessibilityTarget(
@@ -3103,7 +3189,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                         handleLabel,
                         handleRect,
                         hint = handleHint,
+                        className = if (handleInteractive) Button::class.java.name else View::class.java.name,
                         zOrder = 1,
+                        clickable = handleInteractive,
                     ) {
                         val prevW = aiGeometry.width
                         if (aiRowModel.toggleHandle(candidateViewport.width(), aiBaseCandidateContentWidth)) {
@@ -3390,22 +3478,24 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             node.className = target.className
             node.contentDescription = target.label
             node.isEnabled = true
-            node.isClickable = true
+            node.isClickable = target.clickable
             node.isSelected = target.selected
             target.checked?.let {
                 node.isCheckable = true
                 node.isChecked = it
             }
-            if (!target.hint.isNullOrBlank()) {
-                node.hintText = target.hint
-                node.addAction(
-                    AccessibilityNodeInfoCompat.AccessibilityActionCompat(
-                        AccessibilityNodeInfoCompat.ACTION_CLICK,
-                        target.hint,
+            if (target.clickable) {
+                if (!target.hint.isNullOrBlank()) {
+                    node.hintText = target.hint
+                    node.addAction(
+                        AccessibilityNodeInfoCompat.AccessibilityActionCompat(
+                            AccessibilityNodeInfoCompat.ACTION_CLICK,
+                            target.hint,
+                        )
                     )
-                )
-            } else {
-                node.addAction(AccessibilityNodeInfoCompat.ACTION_CLICK)
+                } else {
+                    node.addAction(AccessibilityNodeInfoCompat.ACTION_CLICK)
+                }
             }
             if (target.scroll != null) {
                 node.isScrollable = true
@@ -3440,6 +3530,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 AccessibilityNodeInfoCompat.ACTION_SCROLL_FORWARD -> return target.scroll?.invoke(true) ?: false
                 AccessibilityNodeInfoCompat.ACTION_SCROLL_BACKWARD -> return target.scroll?.invoke(false) ?: false
                 AccessibilityNodeInfoCompat.ACTION_CLICK -> {
+                    if (!target.clickable) return false
                     listener?.onUserInteraction()
                     target.activate()
                     return true
@@ -4223,8 +4314,14 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun ensureAiChipMeasurements(suggestions: List<KeytaoCandidate>, barHeight: Float) {
         val chipH = aiChipHeight(barHeight)
+        val measureKey = candidateRowMeasureKey(
+            barHeight = barHeight,
+            candidateFontScale = config.candidateFontScale,
+            scaledDensity = resources.displayMetrics.scaledDensity,
+            density = resources.displayMetrics.density,
+        )
         if (cachedAiMeasureSuggestions == suggestions &&
-            cachedAiMeasureTheme === theme &&
+            cachedAiMeasureKey == measureKey &&
             cachedAiMeasureChipH == chipH
         ) {
             return
@@ -4233,7 +4330,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val chipGap = dp(6f)
         val trailingPad = dp(8f)
         val minChipW = dp(34f)
-        val desiredPx = sp(20f * 0.86f * theme.candidateFontScale)
+        val desiredPx = sp(20f * 0.86f * config.candidateFontScale * theme.candidateFontScale)
         textPaint.typeface = theme.typeface
         val fitted = KeytaoInkText.fitInBox(textPaint, desiredPx, chipH, maxFillRatio = 0.84f)
         textPaint.textSize = fitted.textSizePx
@@ -4253,7 +4350,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             sum += w
         }
         cachedAiMeasureSuggestions = suggestions
-        cachedAiMeasureTheme = theme
+        cachedAiMeasureKey = measureKey
         cachedAiMeasureChipH = chipH
         cachedAiMeasureFittedSize = fitted.textSizePx
         cachedAiMeasureBaselineOffset = fitted.baselineOffsetPx
@@ -5585,6 +5682,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             append('|')
             append(candidateSignature)
             append('|')
+            append(theme.candidateLabel(0))
+            append('|')
+            append(theme.showComment)
+            append(':')
+            append(theme.commentBelow)
+            append('|')
             append(selectedGlobalCandidateIndex())
             append('|')
             if (!functionPanelActive) {
@@ -5850,7 +5953,15 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         else -> "自动"
     }
 
-    private fun candidateWidth(item: CandidateDrawItem, stacked: Boolean): Float {
+    private fun candidateWidth(
+        item: CandidateDrawItem,
+        stacked: Boolean,
+        measureKey: CandidateRowMeasureKey = candidateRowMeasureKey(dp(config.candidateBarHeightDp)),
+    ): Float {
+        if (cachedCandidateWidthMeasureKey != measureKey) {
+            candidateWidthCache.clear()
+            cachedCandidateWidthMeasureKey = measureKey
+        }
         textPaint.typeface = theme.typeface
         val cacheKey = candidateWidthCacheKey(item, stacked)
         candidateWidthCache[cacheKey]?.let { return it }
@@ -11846,7 +11957,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             val wasLongPress = candidateLongPressConsumed
             resetCandidateTouch()
             val dragSlop = touchSlop.toFloat()
-            if (!wasDragging && !wasLongPress &&
+            if (wasDragging) {
+                rebuildInteractiveRects()
+                invalidate()
+            } else if (!wasLongPress &&
                 abs(x - candidateDownX) <= dragSlop && abs(y - candidateDownY) <= dragSlop) {
                 findCandidate(x, y)?.let(::activateInlineCandidate)
             }

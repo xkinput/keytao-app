@@ -176,6 +176,23 @@ internal data class AiRowGeometry(
     val visible: Boolean get() = mode != AiRowMode.HIDDEN && width > 0f
 }
 
+internal data class CandidateRowMeasureKey(
+    val density: Float,
+    val scaledDensity: Float,
+    val configCandidateFontScale: Float,
+    val barHeightPx: Float,
+    val controlHeightPx: Float,
+    val typefaceIdentity: Int,
+    val themeCandidateFontScale: Float,
+    val candidateLabelFontSize: Float,
+    val candidateCommentFontSize: Float?,
+    val showComment: Boolean,
+    val commentBelow: Boolean,
+    val candidatePaddingXDp: Float,
+    val candidateInlineGapDp: Float,
+    val candidateLabelFormat: String,
+)
+
 internal data class AiRowAvailabilityInput(
     val serviceDestroyed: Boolean = false,
     val inputViewShown: Boolean,
@@ -188,6 +205,7 @@ internal data class AiRowAvailabilityInput(
     val aiPanelOpen: Boolean = false,
     val wordCardOpen: Boolean = false,
     val voiceBarOpen: Boolean = false,
+    val clipboardSuggestionsVisible: Boolean = false,
 )
 
 /**
@@ -205,7 +223,8 @@ internal fun canShowAiSuggestions(input: AiRowAvailabilityInput): Boolean =
         !input.searchActive &&
         !input.aiPanelOpen &&
         !input.wordCardOpen &&
-        !input.voiceBarOpen
+        !input.voiceBarOpen &&
+        !input.clipboardSuggestionsVisible
 
 internal data class AiRowColors(
     val overlayBackground: KeytaoRgba,
