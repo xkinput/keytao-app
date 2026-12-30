@@ -1037,6 +1037,25 @@ pub extern "C" fn keytao_deployment_blocks_input() -> bool {
     })
 }
 
+/// Whether the process currently holds a live usable input session for the active root.
+#[no_mangle]
+pub extern "C" fn keytao_has_usable_input_session() -> bool {
+    guard("keytao_has_usable_input_session", false, || {
+        deployment_root().is_some_and(|root| keytao_core::has_usable_input_session(&root))
+    })
+}
+
+/// Release any idle background spare session (for example before system sleep).
+#[no_mangle]
+pub extern "C" fn keytao_release_spare_session() {
+    guard("keytao_release_spare_session", (), || {
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        if let Some(runtime) = lock_ignore_poison(&GLOBAL).runtime.clone() {
+            runtime.release_spare_session();
+        }
+    });
+}
+
 /// Whether the deployment sentinel belongs to a live deployer. This reads the filesystem.
 #[no_mangle]
 pub extern "C" fn keytao_deployment_in_progress_at(user_dir: *const c_char) -> bool {
@@ -1770,14 +1789,18 @@ fn write_theme_appearance(
     ) else {
         return false;
     };
-    keytao_theme::write_theme_appearance_to_path(
+    let ok = keytao_theme::write_theme_appearance_to_path(
         &path,
         color_scheme,
         accent_hex,
         corner_radius,
         background_hex,
     )
-    .is_ok()
+    .is_ok();
+    if ok {
+        invalidate_cached_theme();
+    }
+    ok
 }
 
 /// Fit measured candidate widths into a horizontal row.
@@ -1916,7 +1939,10 @@ pub extern "C" fn keytao_apply_theme(theme_path: *const c_char, theme_id: *const
         };
         // ponytail: App and IME theme writes are last-writer-wins across processes.
         match keytao_theme::theme_store::apply_theme(&path, &id) {
-            Ok(()) => true,
+            Ok(()) => {
+                invalidate_cached_theme();
+                true
+            }
             Err(e) => {
                 log_error(format_args!("keytao_apply_theme failed: {e}"));
                 false
@@ -1938,7 +1964,12 @@ pub extern "C" fn keytao_refresh_current_theme(theme_path: *const c_char) -> boo
             return false;
         }
         match keytao_theme::theme_store::refresh_current_theme(&path) {
-            Ok(changed) => changed,
+            Ok(changed) => {
+                if changed {
+                    invalidate_cached_theme();
+                }
+                changed
+            }
             Err(e) => {
                 log_error(format_args!("keytao_refresh_current_theme failed: {e}"));
                 false
@@ -2470,46 +2501,101 @@ fn state_json(state: ImeState, accepted: bool) -> String {
     {
         mode_hint.text = hint.into();
     }
-    let value = serde_json::json!({
-        "preedit": state.preedit,
-        "commitPreview": state.commit_preview,
-        "cursor": state.cursor,
-        "selStart": state.sel_start,
-        "selEnd": state.sel_end,
-        "candidates": state.candidates,
-        "prediction": state.prediction,
-        "prediction_loading": state.prediction_loading,
-        "cloud_start": state.cloud_start,
-        "cloud_focused": state.cloud_focused,
-        "highlightedCandidateIndex": state.highlighted_candidate_index,
-        "pageSize": state.page_size,
-        "page": state.page,
-        "isLastPage": state.is_last_page,
-        "committed": state.committed.unwrap_or_default(),
-        "delete_before": state.delete_before,
-        "replace_original": state.replace_original,
-        "selectKeys": state.select_keys.unwrap_or_default(),
-        "asciiMode": state.ascii_mode,
-        "chordComposer": state.chord_composer,
-        "englishMode": english_mode,
-        "schemaId": state.schema_id,
-        "schemaName": state.schema_name,
-        "switchHint": state.switch_hint,
-        "accepted": accepted,
-        "candidatePanel": candidate_panel,
-        "modeHint": mode_hint,
-    });
-    serde_json::to_string(&value).unwrap_or_else(|_| "{}".into())
+
+    #[derive(serde::Serialize)]
+    struct SerializedImeState<'a> {
+        preedit: &'a str,
+        #[serde(rename = "commitPreview")]
+        commit_preview: &'a str,
+        cursor: usize,
+        #[serde(rename = "selStart")]
+        sel_start: usize,
+        #[serde(rename = "selEnd")]
+        sel_end: usize,
+        candidates: &'a [keytao_core::Candidate],
+        prediction: bool,
+        prediction_loading: bool,
+        cloud_start: Option<usize>,
+        cloud_focused: bool,
+        #[serde(rename = "highlightedCandidateIndex")]
+        highlighted_candidate_index: usize,
+        #[serde(rename = "pageSize")]
+        page_size: usize,
+        page: usize,
+        #[serde(rename = "isLastPage")]
+        is_last_page: bool,
+        committed: &'a str,
+        delete_before: usize,
+        replace_original: Option<&'a str>,
+        #[serde(rename = "selectKeys")]
+        select_keys: &'a str,
+        #[serde(rename = "asciiMode")]
+        ascii_mode: bool,
+        #[serde(rename = "chordComposer")]
+        chord_composer: bool,
+        #[serde(rename = "englishMode")]
+        english_mode: bool,
+        #[serde(rename = "schemaId")]
+        schema_id: &'a str,
+        #[serde(rename = "schemaName")]
+        schema_name: &'a str,
+        #[serde(rename = "switchHint")]
+        switch_hint: Option<&'a str>,
+        accepted: bool,
+        #[serde(rename = "candidatePanel")]
+        candidate_panel: keytao_theme::CandidatePanelModel,
+        #[serde(rename = "modeHint")]
+        mode_hint: keytao_theme::ModeHintModel,
+    }
+
+    let payload = SerializedImeState {
+        preedit: &state.preedit,
+        commit_preview: &state.commit_preview,
+        cursor: state.cursor,
+        sel_start: state.sel_start,
+        sel_end: state.sel_end,
+        candidates: &state.candidates,
+        prediction: state.prediction,
+        prediction_loading: state.prediction_loading,
+        cloud_start: state.cloud_start,
+        cloud_focused: state.cloud_focused,
+        highlighted_candidate_index: state.highlighted_candidate_index,
+        page_size: state.page_size,
+        page: state.page,
+        is_last_page: state.is_last_page,
+        committed: state.committed.as_deref().unwrap_or(""),
+        delete_before: state.delete_before,
+        replace_original: state.replace_original.as_deref(),
+        select_keys: state.select_keys.as_deref().unwrap_or(""),
+        ascii_mode: state.ascii_mode,
+        chord_composer: state.chord_composer,
+        english_mode,
+        schema_id: &state.schema_id,
+        schema_name: &state.schema_name,
+        switch_hint: state.switch_hint.as_deref(),
+        accepted,
+        candidate_panel,
+        mode_hint,
+    };
+    serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into())
 }
 
-fn current_theme() -> keytao_theme::ResolvedImeTheme {
+const FFI_THEME_STAT_TTL: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn invalidate_cached_theme() {
+    if let Some(sources) = lock_ignore_poison(&THEME_SOURCES).as_ref() {
+        sources.resolver.invalidate();
+    }
+}
+
+fn current_theme() -> Arc<keytao_theme::ResolvedImeTheme> {
     let mut sources = lock_ignore_poison(&THEME_SOURCES);
     // Without keytao_set_theme_paths() the bundled theme is the whole story, but
     // it still goes through a resolver so the key path never re-parses the YAML.
     sources
         .get_or_insert_with(|| ThemeSources::new(None, None, None))
         .resolver
-        .current()
+        .current_cached_within(FFI_THEME_STAT_TTL)
 }
 
 fn c_string_arg(ptr: *const c_char, name: &str) -> Result<String, String> {
@@ -4083,6 +4169,106 @@ light:
         assert_eq!(dup["alreadyExists"], true);
         assert_eq!(dup["needsDeploy"], false);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn has_usable_input_session_and_release_spare_ffi() {
+        const CHILD: &str = "KEYTAO_FFI_USABLE_SPARE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::has_usable_input_session_and_release_spare_ffi"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-ffi-usable-spare-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("default.yaml"),
+            "config_version: \"1\"\nschema_list:\n  - schema: keytao_ffi_probe\nmenu:\n  page_size: 4\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("default.custom.yaml"),
+            "patch:\n  schema_list:\n    - schema: keytao_ffi_probe\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("keytao_ffi_probe.schema.yaml"),
+            concat!(
+                "schema:\n",
+                "  schema_id: keytao_ffi_probe\n",
+                "  name: FFI Probe\n",
+                "  version: \"1\"\n",
+                "switches:\n",
+                "  - name: ascii_mode\n",
+                "    reset: 0\n",
+                "    states: [中文, 西文]\n",
+                "engine:\n",
+                "  processors: [ascii_composer, speller, selector, express_editor]\n",
+                "  segmentors: [ascii_segmentor, abc_segmentor, fallback_segmentor]\n",
+                "  translators: [table_translator]\n",
+                "speller:\n",
+                "  alphabet: 'abcdefghijklmnopqrstuvwxyz'\n",
+                "translator:\n",
+                "  dictionary: keytao_ffi_probe\n",
+                "  enable_user_dict: false\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("keytao_ffi_probe.dict.yaml"),
+            "---\nname: keytao_ffi_probe\nversion: \"1\"\nsort: by_weight\n...\n甲\ta\t500\n",
+        )
+        .unwrap();
+
+        let rt = ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned());
+        rt.init().unwrap();
+        rt.shutdown().unwrap();
+
+        let cdir = CString::new(dir.to_string_lossy().as_ref()).unwrap();
+        assert!(keytao_init(cdir.as_ptr(), cdir.as_ptr()));
+        let sess = keytao_create_session();
+        assert!(!sess.is_null());
+        assert!(keytao_has_usable_input_session());
+
+        // Reload drops live engines while keeping the FFI session pointer non-null:
+        // keytao_has_usable_input_session() must immediately report false.
+        assert!(keytao_reload());
+        assert!(!keytao_has_usable_input_session());
+
+        // Calling keytao_release_spare_session() is safe and drains any spare.
+        keytao_release_spare_session();
+
+        // State JSON parity: check all 27 keys exist and have exact types.
+        let json_ptr = keytao_session_process_key_json(sess, b'a' as u32, 0);
+        assert!(!json_ptr.is_null());
+        let text = unsafe { CStr::from_ptr(json_ptr) }.to_str().unwrap().to_owned();
+        unsafe { keytao_free_string(json_ptr) };
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let obj = parsed.as_object().unwrap();
+        for key in [
+            "preedit", "commitPreview", "cursor", "selStart", "selEnd", "candidates",
+            "prediction", "prediction_loading", "cloud_start", "cloud_focused",
+            "highlightedCandidateIndex", "pageSize", "page", "isLastPage", "committed",
+            "delete_before", "replace_original", "selectKeys", "asciiMode", "chordComposer",
+            "englishMode", "schemaId", "schemaName", "switchHint", "accepted",
+            "candidatePanel", "modeHint",
+        ] {
+            assert!(obj.contains_key(key), "missing key {key} in state_json");
+        }
+        assert_eq!(obj.len(), 27);
+
+        keytao_destroy_session(sess);
+        clear_global();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,6 +1,13 @@
 import Cocoa
 import CKeytaoCore
 
+private final class TransparentPassThroughView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        return hit === self ? nil : hit
+    }
+}
+
 /// A lightweight floating panel that displays Rime candidates.
 /// Positioned just below the cursor of the active text field.
 class CandidatePanel: NSPanel {
@@ -9,7 +16,7 @@ class CandidatePanel: NSPanel {
     var onPageChange: ((Bool) -> Void)?
     var wordActionContext: ((Int) -> CandidateWordContext?)?
 
-    private let rootView = NSView()
+    private let rootView = TransparentPassThroughView()
     private let containerView = NSView()
     private let panelContent = NSView()
     private let backdrop = PanelBackdrop()
@@ -29,7 +36,46 @@ class CandidatePanel: NSPanel {
     private let previousButton = CandidateNavigationButton(symbol: "‹")
     private let nextButton = CandidateNavigationButton(symbol: "›")
     private var fonts: CandidatePanelFonts?
+    private var lastAppliedTheme: ImeTheme?
     private var chromeInset: CGFloat = 0
+    private struct PreeditSnapshot: Equatable {
+        let text: String
+        let caretRange: NSRange?
+        let fontStyle: ImeTheme.Font
+        let foreground: ThemeColor
+        let caretColor: ThemeColor
+    }
+    private var lastPreeditSnapshot: PreeditSnapshot?
+    private struct ScreenGeometry {
+        let frame: NSRect
+        let visibleFrame: NSRect
+        let backingScaleFactor: CGFloat
+    }
+    private var cachedScreens: [ScreenGeometry] = []
+    private var screenParamsObserver: NSObjectProtocol?
+    private var isSoftHidden = false
+    private var softHideWorkItem: DispatchWorkItem?
+    private var shrinkWorkItem: DispatchWorkItem?
+    private var pendingLogicalWindowFrame: NSRect?
+    private var pendingLogicalChromeFrame: NSRect = .zero
+    private var pendingLogicalCloudFrame: NSRect = .zero
+    private var pendingShadowScale: CGFloat = 1
+    private var pendingShowNative = false
+    private var pendingShowsCloud = false
+    private var pendingNativeCornerRadius: CGFloat = 0
+    private var pendingCloudCornerRadius: CGFloat = 0
+
+    var isShowingCandidates: Bool {
+        isVisible && !isSoftHidden
+    }
+
+    deinit {
+        softHideWorkItem?.cancel()
+        shrinkWorkItem?.cancel()
+        if let observer = screenParamsObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
 
     // MARK: - Init
 
@@ -90,6 +136,44 @@ class CandidatePanel: NSPanel {
         panelContent.addSubview(previousButton)
         panelContent.addSubview(nextButton)
         contentView = rootView
+        refreshCachedScreens()
+        screenParamsObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refreshCachedScreens()
+        }
+    }
+
+    private func refreshCachedScreens() {
+        cachedScreens = NSScreen.screens.map {
+            ScreenGeometry(
+                frame: $0.frame,
+                visibleFrame: $0.visibleFrame,
+                backingScaleFactor: $0.backingScaleFactor
+            )
+        }
+    }
+
+    private func screenGeometry(containing rect: NSRect) -> ScreenGeometry? {
+        if cachedScreens.isEmpty {
+            refreshCachedScreens()
+        }
+        if rect.isUsableTextInputRect {
+            let lookup = rect.textInputLookupRect
+            let point = NSPoint(x: rect.minX, y: rect.minY)
+            if let match = cachedScreens.first(where: { $0.frame.intersects(lookup) || $0.frame.contains(point) }) {
+                return match
+            }
+        }
+        return NSScreen.main.map {
+            ScreenGeometry(
+                frame: $0.frame,
+                visibleFrame: $0.visibleFrame,
+                backingScaleFactor: $0.backingScaleFactor
+            )
+        } ?? cachedScreens.first
     }
 
     // MARK: - Update
@@ -109,9 +193,14 @@ class CandidatePanel: NSPanel {
         }
         let showNative = !model.isPrediction
             && (!model.candidates.isEmpty || !(model.preedit?.isEmpty ?? true))
-        containerView.isHidden = !showNative
+        if containerView.isHidden != !showNative {
+            containerView.isHidden = !showNative
+        }
         if level != windowLevel { level = windowLevel }
-        apply(theme)
+        if lastAppliedTheme != theme || backdrop.refreshBackgroundImageIfNeeded(theme.panel.backgroundImage) {
+            apply(theme)
+            lastAppliedTheme = theme
+        }
         let fonts: CandidatePanelFonts
         if let cached = self.fonts, cached.matches(theme.font) {
             fonts = cached
@@ -119,13 +208,16 @@ class CandidatePanel: NSPanel {
             fonts = CandidatePanelFonts(theme.font)
             self.fonts = fonts
         }
-        let screen = NSScreen.screen(containing: cursorRect) ?? NSScreen.main
+        let screen = screenGeometry(containing: cursorRect)
         let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let screenMaxWidth = max(1, visibleFrame.width - theme.panel.screenMargin * 2 - chromeInset * 2)
         let maxWidth = min(screenMaxWidth, max(1, theme.ui.candidatePanelMaxWidth ?? 640))
         let showsCloudLoading = model.isPredictionLoading && cloudCandidates.isEmpty
         let showsCloud = !cloudCandidates.isEmpty || showsCloudLoading
-        candidateContent.alphaValue = showNative && model.cloudFocused ? 0.65 : 1
+        let targetCandidateAlpha: CGFloat = showNative && model.cloudFocused ? 0.65 : 1
+        if candidateContent.alphaValue != targetCandidateAlpha {
+            candidateContent.alphaValue = targetCandidateAlpha
+        }
         let cloudSize = layoutCloud(cloudCandidates, loading: showsCloudLoading, start: cloudStart ?? 0,
                                     focused: model.isPrediction || model.cloudFocused,
                                     maxWidth: maxWidth, theme: theme)
@@ -138,27 +230,44 @@ class CandidatePanel: NSPanel {
         let innerWidth = max(1, maxWidth - horizontalPadding)
 
         var preeditSize = NSSize.zero
-        preeditField.isHidden = model.preedit?.isEmpty ?? true
+        let hidePreedit = model.preedit?.isEmpty ?? true
+        if preeditField.isHidden != hidePreedit {
+            preeditField.isHidden = hidePreedit
+        }
         if let preedit = model.preedit, !preedit.isEmpty {
-            if let caretRange = model.preeditCaretRange {
-                let text = NSMutableAttributedString(string: preedit, attributes: [
-                    .font: fonts.preedit,
-                    .foregroundColor: theme.candidate.foreground.nsColor,
-                ])
-                text.addAttribute(.foregroundColor, value: theme.candidate.preeditCaretColor.nsColor, range: caretRange)
-                preeditField.setAttributedText(text, primaryFont: fonts.preedit)
-            } else {
-                preeditField.setPlainText(preedit, font: fonts.preedit, color: theme.candidate.foreground.nsColor)
+            let preeditSnap = PreeditSnapshot(
+                text: preedit,
+                caretRange: model.preeditCaretRange,
+                fontStyle: fonts.fontStyle,
+                foreground: theme.candidate.foreground,
+                caretColor: theme.candidate.preeditCaretColor
+            )
+            if lastPreeditSnapshot != preeditSnap {
+                lastPreeditSnapshot = preeditSnap
+                if let caretRange = model.preeditCaretRange {
+                    let text = NSMutableAttributedString(string: preedit, attributes: [
+                        .font: fonts.preedit,
+                        .foregroundColor: theme.candidate.foreground.nsColor,
+                    ])
+                    text.addAttribute(.foregroundColor, value: theme.candidate.preeditCaretColor.nsColor, range: caretRange)
+                    preeditField.setAttributedText(text, primaryFont: fonts.preedit)
+                } else {
+                    preeditField.setPlainText(preedit, font: fonts.preedit, color: theme.candidate.foreground.nsColor)
+                }
             }
             preeditSize = preeditField.naturalSize
             preeditSize.width = min(preeditSize.width, innerWidth)
+        } else {
+            lastPreeditSnapshot = nil
         }
 
         let hasPreedit = !(model.preedit?.isEmpty ?? true)
         let embedded = theme.ui.effectiveEmbeddedComposition || !hasPreedit
         let hideNav = theme.navigation.isHidden(horizontal: horizontal, embedded: embedded)
-        previousButton.isHidden = hideNav || !model.navigation.canGoPrevious
-        nextButton.isHidden = hideNav || !model.navigation.canGoNext
+        let hidePrev = hideNav || !model.navigation.canGoPrevious
+        let hideNext = hideNav || !model.navigation.canGoNext
+        if previousButton.isHidden != hidePrev { previousButton.isHidden = hidePrev }
+        if nextButton.isHidden != hideNext { nextButton.isHidden = hideNext }
         let navigation = [previousButton, nextButton].filter { !$0.isHidden }
         for button in navigation {
             button.update(theme.navigation, font: fonts.navigation)
@@ -174,7 +283,7 @@ class CandidatePanel: NSPanel {
             option.target = self
             option.action = #selector(candidateClicked(_:))
             option.makeWordMenu = { [weak self] index in
-                guard let self, isVisible, let context = wordActionContext?(index) else { return nil }
+                guard let self, isShowingCandidates, let context = wordActionContext?(index) else { return nil }
                 return context.menu(target: self, action: #selector(openWordAction(_:)))
             }
             candidateContent.addSubview(option)
@@ -194,7 +303,7 @@ class CandidatePanel: NSPanel {
                           usesNativeGlass: backdrop.usesNativeGlass, usesDarkGlass: backdrop.usesDarkGlass)
         }
         for option in options.dropFirst(model.candidates.count) {
-            option.isHidden = true
+            if !option.isHidden { option.isHidden = true }
         }
 
         var widths = active.map(\.naturalWidth)
@@ -226,8 +335,9 @@ class CandidatePanel: NSPanel {
         }
 
         let visibleOptions = zip(active, widths).filter { option, width in
-            option.isHidden = width <= 0
-            return !option.isHidden
+            let hide = width <= 0
+            if option.isHidden != hide { option.isHidden = hide }
+            return !hide
         }
         let visibleSeparators = theme.candidate.separatorVisible ? max(0, visibleOptions.count - 1) : 0
         while separators.count < visibleSeparators {
@@ -236,10 +346,12 @@ class CandidatePanel: NSPanel {
             candidateContent.addSubview(separator)
             separators.append(separator)
         }
+        let separatorColor = theme.candidate.separatorColor.cgColor
         for (index, separator) in separators.enumerated() {
-            separator.isHidden = index >= visibleSeparators
-            if !separator.isHidden {
-                separator.layer?.backgroundColor = theme.candidate.separatorColor.cgColor
+            let hide = index >= visibleSeparators
+            if separator.isHidden != hide { separator.isHidden = hide }
+            if !hide, separator.layer?.backgroundColor != separatorColor {
+                separator.layer?.backgroundColor = separatorColor
             }
         }
 
@@ -268,8 +380,9 @@ class CandidatePanel: NSPanel {
             width: min(max(max(headerMinWidth, candidateSize.width) + horizontalPadding, theme.panel.minWidth), maxWidth),
             height: min(naturalHeight, maxHeight)
         )
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        let animateCloud = showsCloud && showNative && (cloudCard.isHidden || !isVisible) && !reduceMotion
+        let wantsCloudEntrance = showsCloud && showNative && (cloudCard.isHidden || !isShowingCandidates)
+        let reduceMotion = wantsCloudEntrance ? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion : false
+        let animateCloud = wantsCloudEntrance && !reduceMotion
         let nativeHeight = showNative ? panelSize.height : 0
         let nativeWidth = showNative ? panelSize.width : 0
         let contentWidth = max(nativeWidth, cloudSize.width)
@@ -290,18 +403,49 @@ class CandidatePanel: NSPanel {
             : origin.y < visibleFrame.minY + margin {
             origin.y = aboveY
         }
-        origin.x = min(max(origin.x, visibleFrame.minX + margin), visibleFrame.maxX - windowSize.width - margin)
-        origin.y = min(max(origin.y, visibleFrame.minY + margin), visibleFrame.maxY - windowSize.height - margin)
-        let windowFrame = NSRect(origin: origin, size: windowSize)
-        if frame != windowFrame {
-            setFrame(windowFrame, display: false, animate: false)
-        }
+        origin.x = min(max(origin.x, visibleFrame.minX + margin), visibleFrame.maxX - windowSize.width - margin).rounded()
+        origin.y = min(max(origin.y, visibleFrame.minY + margin), visibleFrame.maxY - windowSize.height - margin).rounded()
+        let logicalWindowFrame = NSRect(
+            origin: origin,
+            size: NSSize(width: windowSize.width.rounded(.up), height: windowSize.height.rounded(.up))
+        )
+        softHideWorkItem?.cancel()
+        softHideWorkItem = nil
+        shrinkWorkItem?.cancel()
+        shrinkWorkItem = nil
 
-        let chromeFrame = NSRect(x: chromeInset + contentWidth - nativeWidth, y: chromeInset,
-                                 width: panelSize.width, height: panelSize.height)
-        let cloudFrame = NSRect(x: chromeInset + contentWidth - cloudSize.width,
-                                y: chromeInset + nativeHeight + cloudGap,
-                                width: cloudSize.width, height: cloudSize.height)
+        let targetWindowFrame: NSRect
+        if isVisible, frame.contains(logicalWindowFrame),
+           frame.width <= visibleFrame.width, frame.height <= visibleFrame.height {
+            targetWindowFrame = frame
+        } else {
+            let maxAvailWidth = max(windowSize.width, visibleFrame.maxX - margin - origin.x)
+            let bucketWidth = min(maxAvailWidth, max(windowSize.width, (windowSize.width / 128.0).rounded(.up) * 128.0))
+            var sized = NSRect(
+                origin: origin,
+                size: NSSize(width: bucketWidth, height: windowSize.height)
+            )
+            if isVisible, abs(frame.minX - origin.x) < 0.5, abs(frame.minY - origin.y) < 0.5 {
+                let keepW = min(maxAvailWidth, max(sized.width, frame.width))
+                let maxAvailHeight = max(windowSize.height, visibleFrame.maxY - margin - origin.y)
+                let keepH = min(maxAvailHeight, max(sized.height, frame.height))
+                sized.size = NSSize(width: keepW, height: keepH)
+            }
+            targetWindowFrame = sized
+        }
+        if frame != targetWindowFrame {
+            setFrame(targetWindowFrame, display: false, animate: false)
+        }
+        let dx = logicalWindowFrame.minX - frame.minX
+        let dy = logicalWindowFrame.minY - frame.minY
+
+        let logicalChromeFrame = NSRect(x: chromeInset + contentWidth - nativeWidth, y: chromeInset,
+                                        width: panelSize.width, height: panelSize.height)
+        let logicalCloudFrame = NSRect(x: chromeInset + contentWidth - cloudSize.width,
+                                       y: chromeInset + nativeHeight + cloudGap,
+                                       width: cloudSize.width, height: cloudSize.height)
+        let chromeFrame = logicalChromeFrame.offsetBy(dx: dx, dy: dy)
+        let cloudFrame = logicalCloudFrame.offsetBy(dx: dx, dy: dy)
         if containerView.frame != chromeFrame {
             containerView.frame = chromeFrame
         }
@@ -313,38 +457,66 @@ class CandidatePanel: NSPanel {
             shadowRects.append((cloudFrame, cloudCard.layer?.cornerRadius ?? 0))
         }
         let scale = screen?.backingScaleFactor ?? backingScaleFactor
-        shadowBackdrop.updateGeometry(in: windowSize, rects: shadowRects, scale: scale)
+        shadowBackdrop.updateGeometry(in: frame.size, rects: shadowRects, scale: scale)
+
+        pendingLogicalWindowFrame = logicalWindowFrame
+        pendingLogicalChromeFrame = logicalChromeFrame
+        pendingLogicalCloudFrame = logicalCloudFrame
+        pendingShadowScale = scale
+        pendingShowNative = showNative
+        pendingShowsCloud = showsCloud
+        pendingNativeCornerRadius = theme.panel.cornerRadius
+        pendingCloudCornerRadius = cloudCard.layer?.cornerRadius ?? 0
+        if frame != logicalWindowFrame {
+            let work = DispatchWorkItem { [weak self] in
+                self?.shrinkToLogicalFrameIfNeeded()
+            }
+            shrinkWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(450), execute: work)
+        }
         let top = panelSize.height - theme.panel.paddingTop
         let panelInnerWidth = max(1, panelSize.width - horizontalPadding)
         let preeditWidthLimit = max(0, (navInHeader ? max(0, panelInnerWidth - navigationTotalWidth - gap) : panelInnerWidth) - 2 * preeditPadding)
         let preeditY = top - headerRowHeight
-        preeditField.frame = NSRect(
+        let nextPreeditFrame = NSRect(
             x: theme.panel.paddingLeft + preeditPadding,
             y: preeditY,
             width: min(preeditSize.width, preeditWidthLimit),
             height: headerRowHeight
         )
-        candidateContent.frame = NSRect(
+        if preeditField.frame != nextPreeditFrame {
+            preeditField.frame = nextPreeditFrame
+        }
+        let nextCandidateFrame = NSRect(
             x: theme.panel.paddingLeft, y: top - preeditHeight - candidateSize.height,
             width: candidateSize.width, height: candidateSize.height
         )
+        if candidateContent.frame != nextCandidateFrame {
+            candidateContent.frame = nextCandidateFrame
+        }
 
         var offset: CGFloat = 0
         for (position, item) in visibleOptions.enumerated() {
             let (option, width) = item
             if position > 0 && visibleSeparators > 0 {
                 let separator = separators[position - 1]
-                separator.frame = horizontal
+                let sepFrame = horizontal
                     ? NSRect(x: offset.rounded(), y: ((candidateSize.height - separatorHeight) / 2).rounded(), width: 1, height: separatorHeight)
                     : NSRect(x: 0, y: candidateSize.height - offset - 1, width: candidateSize.width, height: 1)
+                if separator.frame != sepFrame {
+                    separator.frame = sepFrame
+                }
                 offset += 1 + gap
             }
             let height = alignsFirstRow ? rowHeight : optionHeights[position]
             let x = offset.rounded(.down)
-            option.frame = horizontal
+            let optionFrame = horizontal
                 ? NSRect(x: x, y: ((candidateSize.height - height) / 2).rounded(),
                          width: (offset + width).rounded(.up) - x, height: height)
                 : NSRect(x: 0, y: candidateSize.height - offset - height, width: width, height: height)
+            if option.frame != optionFrame {
+                option.frame = optionFrame
+            }
             option.placeFields(alignsFirstRow: alignsFirstRow)
             offset += (horizontal ? width : height) + gap
         }
@@ -363,16 +535,26 @@ class CandidatePanel: NSPanel {
         }
         for button in navigation {
             let x = navX.rounded()
-            button.frame = NSRect(x: x, y: navY,
-                                  width: max(0, min(rightEdge, (navX + navigationSize).rounded()) - x),
-                                  height: navigationSize)
+            let buttonFrame = NSRect(x: x, y: navY,
+                                     width: max(0, min(rightEdge, (navX + navigationSize).rounded()) - x),
+                                     height: navigationSize)
+            if button.frame != buttonFrame {
+                button.frame = buttonFrame
+            }
             button.placeLabel()
             navX += navigationSize + gap
         }
 
-        shadowBackdrop.isHidden = (!showNative && !showsCloud) || !theme.panel.shadow
-        cloudCard.isHidden = !showsCloud
-        cloudCard.frame = cloudFrame
+        let hideShadow = (!showNative && !showsCloud) || !theme.panel.shadow
+        if shadowBackdrop.isHidden != hideShadow {
+            shadowBackdrop.isHidden = hideShadow
+        }
+        if cloudCard.isHidden != !showsCloud {
+            cloudCard.isHidden = !showsCloud
+        }
+        if cloudCard.frame != cloudFrame {
+            cloudCard.frame = cloudFrame
+        }
         if animateCloud {
             let slide = CABasicAnimation(keyPath: "transform.translation.y")
             slide.fromValue = -12
@@ -393,10 +575,62 @@ class CandidatePanel: NSPanel {
         // If the input method was launched hidden (e.g. `open -j`), AppKit/WindowServer
         // suppresses ordering nonactivating panels until the accessory app is unhidden.
         if NSApp.isHidden { NSApp.unhideWithoutActivation() }
+        if isSoftHidden {
+            isSoftHidden = false
+            ignoresMouseEvents = false
+            alphaValue = 1
+        }
         orderFrontRegardless()
     }
 
+    /// Hide visually between rapid words without tearing down the WindowServer
+    /// backing store immediately; actually closes the window after a short pause.
+    func hideBetweenWords() {
+        cloudSparkle.stopAnimating()
+        shrinkWorkItem?.cancel()
+        shrinkWorkItem = nil
+        guard isVisible else { return }
+        if !isSoftHidden {
+            isSoftHidden = true
+            ignoresMouseEvents = true
+            alphaValue = 0
+        }
+        softHideWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.orderOut(nil)
+        }
+        softHideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(450), execute: work)
+    }
+
+    private func shrinkToLogicalFrameIfNeeded() {
+        shrinkWorkItem = nil
+        guard isShowingCandidates, let logical = pendingLogicalWindowFrame, frame != logical else { return }
+        setFrame(logical, display: false, animate: false)
+        if containerView.frame != pendingLogicalChromeFrame {
+            containerView.frame = pendingLogicalChromeFrame
+        }
+        if cloudCard.frame != pendingLogicalCloudFrame {
+            cloudCard.frame = pendingLogicalCloudFrame
+        }
+        var shadowRects: [(NSRect, CGFloat)] = []
+        if pendingShowNative {
+            shadowRects.append((pendingLogicalChromeFrame, pendingNativeCornerRadius))
+        }
+        if pendingShowsCloud {
+            shadowRects.append((pendingLogicalCloudFrame, pendingCloudCornerRadius))
+        }
+        shadowBackdrop.updateGeometry(in: logical.size, rects: shadowRects, scale: pendingShadowScale)
+    }
+
     override func orderOut(_ sender: Any?) {
+        softHideWorkItem?.cancel()
+        softHideWorkItem = nil
+        shrinkWorkItem?.cancel()
+        shrinkWorkItem = nil
+        isSoftHidden = false
+        ignoresMouseEvents = false
+        alphaValue = 1
         cloudSparkle.stopAnimating()
         super.orderOut(sender)
     }
@@ -559,24 +793,25 @@ class CandidatePanel: NSPanel {
     }
 
     @objc private func candidateClicked(_ sender: NSControl) {
-        guard isVisible, !sender.isHidden, sender.window === self,
+        guard isShowingCandidates, !sender.isHidden, sender.window === self,
               sender.isDescendant(of: candidateContent)
                 || (!cloudCard.isHidden && sender.isDescendant(of: cloudContent)) else { return }
         onSelect?(sender.tag)
     }
 
     @objc private func prevPage(_ sender: NSControl) {
-        guard isVisible, !sender.isHidden, sender.window === self, sender.isDescendant(of: candidateContent) else { return }
+        guard isShowingCandidates, !sender.isHidden, sender.window === self, sender.isDescendant(of: candidateContent) else { return }
         onPageChange?(true)
     }
     @objc private func nextPage(_ sender: NSControl) {
-        guard isVisible, !sender.isHidden, sender.window === self, sender.isDescendant(of: candidateContent) else { return }
+        guard isShowingCandidates, !sender.isHidden, sender.window === self, sender.isDescendant(of: candidateContent) else { return }
         onPageChange?(false)
     }
 }
 
 private struct CandidatePanelFonts {
     private let style: ImeTheme.Font
+    var fontStyle: ImeTheme.Font { style }
     let preedit: NSFont
     let label: NSFont
     let text: NSFont
@@ -654,6 +889,22 @@ private final class CandidateOptionView: NSControl {
     private var stacksComment = false
     private var usesNativeGlass = false
     private var usesDarkGlass = true
+    private struct AppliedSnapshot: Equatable {
+        let label: String
+        let text: String
+        let comment: String
+        let selected: Bool
+        let hovered: Bool
+        let pressed: Bool
+        let replacedText: String?
+        let replaceTail: String?
+        let wrapWidth: CGFloat?
+        let style: ImeTheme.CandidateOption
+        let fontStyle: ImeTheme.Font?
+        let usesNativeGlass: Bool
+        let usesDarkGlass: Bool
+    }
+    private var lastAppliedSnapshot: AppliedSnapshot?
     private let glassRim = PanelBackdrop.GlassRimView()
     private var hovered = false {
         didSet { applyState() }
@@ -722,10 +973,14 @@ private final class CandidateOptionView: NSControl {
     }
 
     func applyCloudAppearance(cornerRadius: CGFloat, usesNativeGlass: Bool, usesDarkGlass: Bool) {
+        let changed = style.cornerRadius != cornerRadius
+            || self.usesNativeGlass != usesNativeGlass
+            || self.usesDarkGlass != usesDarkGlass
         style.cornerRadius = cornerRadius
         self.usesNativeGlass = usesNativeGlass
         self.usesDarkGlass = usesDarkGlass
-        applyState()
+        guard changed else { return }
+        applyChromeOnly()
     }
 
     var naturalWidth: CGFloat {
@@ -833,19 +1088,23 @@ private final class CandidateOptionView: NSControl {
                 row1Base = min(max(row1Base, (-env1.minY).rounded(.up)), (row1H - env1.maxY).rounded(.down))
             }
 
-            labelField.frame = NSRect(x: padding, y: row1OriginY, width: labelWidth, height: row1H)
+            let labelFrame = NSRect(x: padding, y: row1OriginY, width: labelWidth, height: row1H)
+            if labelField.frame != labelFrame { labelField.frame = labelFrame }
             labelField.customBaselineY = row1Base
-            textField.frame = NSRect(x: wordX, y: row1OriginY, width: textWidth, height: row1H)
+            let textFrame = NSRect(x: wordX, y: row1OriginY, width: textWidth, height: row1H)
+            if textField.frame != textFrame { textField.frame = textFrame }
             textField.customBaselineY = textField.isMultiLine ? nil : row1Base
 
             if !commentField.isHidden {
                 if stacksComment {
                     let commentH = commentSize.height
                     let commentOriginY = max(0, row1OriginY - gap * 0.5 - commentH)
-                    commentField.frame = NSRect(x: wordX, y: commentOriginY, width: commentWidth, height: commentH)
+                    let commentFrame = NSRect(x: wordX, y: commentOriginY, width: commentWidth, height: commentH)
+                    if commentField.frame != commentFrame { commentField.frame = commentFrame }
                     commentField.customBaselineY = nil
                 } else {
-                    commentField.frame = NSRect(x: wordX + textWidth + gap, y: row1OriginY, width: commentWidth, height: row1H)
+                    let commentFrame = NSRect(x: wordX + textWidth + gap, y: row1OriginY, width: commentWidth, height: row1H)
+                    if commentField.frame != commentFrame { commentField.frame = commentFrame }
                     commentField.customBaselineY = row1Base
                 }
             }
@@ -855,13 +1114,16 @@ private final class CandidateOptionView: NSControl {
         // Single-line candidate or AI card chip (centered vertically inside bounds).
         if textField.isMultiLine {
             textField.auditCheckCentered = false
-            textField.frame = NSRect(x: wordX, y: 0, width: textWidth, height: bounds.height)
+            let textFrame = NSRect(x: wordX, y: 0, width: textWidth, height: bounds.height)
+            if textField.frame != textFrame { textField.frame = textFrame }
             textField.customBaselineY = nil
             let firstBaseline = textField.resolvedDrawBaselineY()
-            labelField.frame = NSRect(x: padding, y: 0, width: labelWidth, height: bounds.height)
+            let labelFrame = NSRect(x: padding, y: 0, width: labelWidth, height: bounds.height)
+            if labelField.frame != labelFrame { labelField.frame = labelFrame }
             labelField.customBaselineY = firstBaseline
             if !commentField.isHidden {
-                commentField.frame = NSRect(x: wordX + textWidth + gap, y: 0, width: commentWidth, height: bounds.height)
+                let commentFrame = NSRect(x: wordX + textWidth + gap, y: 0, width: commentWidth, height: bounds.height)
+                if commentField.frame != commentFrame { commentField.frame = commentFrame }
                 commentField.customBaselineY = firstBaseline
             }
             return
@@ -873,12 +1135,15 @@ private final class CandidateOptionView: NSControl {
         if -env.minY <= bounds.height - env.maxY {
             baselineY = min(max(baselineY, (-env.minY).rounded(.up)), (bounds.height - env.maxY).rounded(.down))
         }
-        labelField.frame = NSRect(x: padding, y: 0, width: labelWidth, height: bounds.height)
+        let labelFrame = NSRect(x: padding, y: 0, width: labelWidth, height: bounds.height)
+        if labelField.frame != labelFrame { labelField.frame = labelFrame }
         labelField.customBaselineY = baselineY
-        textField.frame = NSRect(x: wordX, y: 0, width: textWidth, height: bounds.height)
+        let textFrame = NSRect(x: wordX, y: 0, width: textWidth, height: bounds.height)
+        if textField.frame != textFrame { textField.frame = textFrame }
         textField.customBaselineY = baselineY
         if !commentField.isHidden {
-            commentField.frame = NSRect(x: wordX + textWidth + gap, y: 0, width: commentWidth, height: bounds.height)
+            let commentFrame = NSRect(x: wordX + textWidth + gap, y: 0, width: commentWidth, height: bounds.height)
+            if commentField.frame != commentFrame { commentField.frame = commentFrame }
             commentField.customBaselineY = baselineY
         }
     }
@@ -942,7 +1207,11 @@ private final class CandidateOptionView: NSControl {
         return ThemeGradient(style.selectedBackgroundGradient, style.selectedBackgroundGradientAngle)
     }
 
-    private func applyState() {
+    private var drewCustomChrome = false
+
+    private func applyChromeOnly() {
+        let hasCustomChrome = selectedGradient != nil
+            || (isSelectedOption && (style.selectedIndicatorColor?.alpha ?? 0) > 0)
         let background = pressed ? style.pressedBackground
             : isSelectedOption ? style.selectedBackground
             : hovered ? style.hoverBackground : style.background
@@ -954,6 +1223,73 @@ private final class CandidateOptionView: NSControl {
         glassRim.appearanceStyle = usesDarkGlass ? .darkSelectedPill : .lightSelectedPill
         layer?.borderWidth = showsGlassRim ? 0 : style.borderWidth
         layer?.borderColor = (isSelectedOption ? style.selectedBorderColor : style.borderColor).cgColor
+        if let prev = lastAppliedSnapshot {
+            lastAppliedSnapshot = AppliedSnapshot(
+                label: prev.label,
+                text: prev.text,
+                comment: prev.comment,
+                selected: prev.selected,
+                hovered: prev.hovered,
+                pressed: prev.pressed,
+                replacedText: prev.replacedText,
+                replaceTail: prev.replaceTail,
+                wrapWidth: prev.wrapWidth,
+                style: style,
+                fontStyle: prev.fontStyle,
+                usesNativeGlass: usesNativeGlass,
+                usesDarkGlass: usesDarkGlass
+            )
+        }
+        if hasCustomChrome || drewCustomChrome {
+            drewCustomChrome = hasCustomChrome
+            needsDisplay = true
+        }
+    }
+
+    private func applyState() {
+        let snapshot = AppliedSnapshot(
+            label: labelString,
+            text: candidateText,
+            comment: commentString,
+            selected: isSelectedOption,
+            hovered: hovered,
+            pressed: pressed,
+            replacedText: replacedText,
+            replaceTail: correctionReplaceTail,
+            wrapWidth: correctionTextWidth,
+            style: style,
+            fontStyle: currentFonts?.fontStyle,
+            usesNativeGlass: usesNativeGlass,
+            usesDarkGlass: usesDarkGlass
+        )
+        if lastAppliedSnapshot == snapshot {
+            return
+        }
+        let chromeChanged = lastAppliedSnapshot.map { prev in
+            prev.selected != snapshot.selected
+                || prev.hovered != snapshot.hovered
+                || prev.pressed != snapshot.pressed
+                || prev.style != snapshot.style
+                || prev.usesNativeGlass != snapshot.usesNativeGlass
+                || prev.usesDarkGlass != snapshot.usesDarkGlass
+        } ?? true
+        lastAppliedSnapshot = snapshot
+
+        let hasCustomChrome = selectedGradient != nil
+            || (isSelectedOption && (style.selectedIndicatorColor?.alpha ?? 0) > 0)
+        let background = pressed ? style.pressedBackground
+            : isSelectedOption ? style.selectedBackground
+            : hovered ? style.hoverBackground : style.background
+        if chromeChanged {
+            layer?.backgroundColor = selectedGradient == nil ? background.cgColor : nil
+            layer?.cornerRadius = style.cornerRadius
+            let showsGlassRim = usesNativeGlass && isSelectedOption
+            glassRim.isHidden = !showsGlassRim
+            if glassRim.radius != style.cornerRadius { glassRim.radius = style.cornerRadius }
+            glassRim.appearanceStyle = usesDarkGlass ? .darkSelectedPill : .lightSelectedPill
+            layer?.borderWidth = showsGlassRim ? 0 : style.borderWidth
+            layer?.borderColor = (isSelectedOption ? style.selectedBorderColor : style.borderColor).cgColor
+        }
         let labelColor = (isSelectedOption ? style.selectedLabelColor : style.labelColor).nsColor
         let foreground = (pressed ? style.pressedForeground : isSelectedOption ? style.selectedForeground : style.foreground).nsColor
         let commentColor = (isSelectedOption ? style.selectedCommentColor : style.commentColor).nsColor
@@ -1025,7 +1361,10 @@ private final class CandidateOptionView: NSControl {
                 textSize = textField.naturalSize
             }
         }
-        needsDisplay = true
+        if chromeChanged && (hasCustomChrome || drewCustomChrome) {
+            drewCustomChrome = hasCustomChrome
+            needsDisplay = true
+        }
     }
 }
 
@@ -1057,13 +1396,18 @@ private final class CandidateNavigationButton: NSControl {
     }
 
     func update(_ style: ImeTheme.Navigation, font: NSFont) {
+        if self.style == style && self.symbolFont == font {
+            return
+        }
         self.style = style
         self.symbolFont = font
         applyState()
     }
 
     func placeLabel() {
-        label.frame = bounds
+        if label.frame != bounds {
+            label.frame = bounds
+        }
     }
 
     override func mouseEntered(with event: NSEvent) {

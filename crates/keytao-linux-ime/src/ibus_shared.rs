@@ -786,7 +786,7 @@ pub fn process_key_event(
                             keyval,
                             mods,
                             &before,
-                            candidate_panel_layout(&theme_resolver.current()),
+                            candidate_panel_layout(&theme_resolver.current_for_key_path()),
                         );
                         let result = session.process_key_result(keysym, mods);
                         if let Some(result) = &result {
@@ -1069,7 +1069,7 @@ pub fn state_to_panel_model(
     state: &ImeState,
     theme_resolver: &ThemeResolver,
 ) -> CandidatePanelModel {
-    let theme = theme_resolver.current();
+    let theme = theme_resolver.current_for_key_path();
     theme.candidate_panel_model(
         state_to_desktop_panel_input(state),
         &UiCapabilities {
