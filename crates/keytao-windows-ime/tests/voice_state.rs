@@ -997,3 +997,47 @@ fn start_timeout_and_unsupported_show_start_failed_bar_for_four_seconds_while_pa
     assert_eq!(u_bar.phase, VoicePhase::Failed);
     assert_eq!(u_bar.text, "语音输入没有启动");
 }
+
+#[test]
+fn unsupported_rpc_after_focus_moves_to_password_field_must_not_show_start_failed_bar() {
+    // Case A: User toggles in a normal field, then moves into a password field
+    // before VoiceRpcResult::Unsupported arrives.
+    let mut ctrl = VoiceController::default();
+    let t0 = Instant::now();
+    let _ = ctrl.on_toggle(1, false, t0);
+
+    let password_field = FieldSnapshot {
+        generation: 2,
+        context: FieldMatch::Different,
+        hwnd: FieldMatch::Different,
+        blocked_or_password: true,
+    };
+    let _ = ctrl.on_rpc_result(
+        1,
+        VoiceRpcResult::Unsupported,
+        password_field,
+        false,
+        t0 + Duration::from_millis(50),
+    );
+    assert!(
+        ctrl.visible_view(false).is_none() && !ctrl.is_showing_error(),
+        "StartFailed bar must never appear when focus is in a password field"
+    );
+
+    // Case B: Focus change already cancelled voice (not active), then a late
+    // VoiceRpcResult::Unsupported arrives while focus is in a password field.
+    let mut ctrl2 = VoiceController::default();
+    let _ = ctrl2.on_toggle(1, false, t0);
+    let _ = ctrl2.on_cancel();
+    let _ = ctrl2.on_rpc_result(
+        1,
+        VoiceRpcResult::Unsupported,
+        password_field,
+        false,
+        t0 + Duration::from_millis(60),
+    );
+    assert!(
+        ctrl2.visible_view(false).is_none() && !ctrl2.is_showing_error(),
+        "late Unsupported after cancel must not show StartFailed over a password field"
+    );
+}

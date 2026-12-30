@@ -278,3 +278,43 @@ fn repeat_guard_suppresses_held_repeats_and_double_delivery_until_release_or_tim
     assert_eq!(keysym_to_vk(b'r' as u32), Some(b'R' as u32));
     assert_eq!(keysym_to_vk(0xFFBE), Some(0x70)); // F1
 }
+
+#[test]
+fn hkl_altgr_cache_must_not_permanently_cache_null_hkl() {
+    let mut cache = HklAltGrCache::default();
+    let mut calls = 0;
+    let _ = cache.get_or_probe(0, || {
+        calls += 1;
+        false
+    });
+    let second = cache.get_or_probe(0, || {
+        calls += 1;
+        true
+    });
+    assert_eq!(calls, 2, "null HKL (0) must not be cached permanently");
+    assert!(second);
+}
+
+#[test]
+fn failed_preserve_conflict_does_not_retry_com_on_unchanged_desired_set() {
+    let ctrl_alt_r = PreservedKeySpec {
+        vk: b'R' as u32,
+        tf_mods: TF_MOD_CONTROL | TF_MOD_LALT,
+        kind: PreservedShortcutKind::Voice {
+            keysym: b'r' as u32,
+            rime_mods: MOD_CONTROL | MOD_ALT,
+        },
+    };
+    let mut reg = PreservedKeyRegistry::default();
+    let first = reg.plan_sync(&[ctrl_alt_r]);
+    assert_eq!(first.to_preserve.len(), 1);
+    // Simulate PreserveKey returning TF_E_ALREADY_EXISTS (conflict with another TIP / Windows).
+    reg.rollback_preserve(first.to_preserve[0].slot);
+
+    // Syncing the exact same unchanged desired set again must not churn PreserveKey endlessly.
+    let second = reg.plan_sync(&[ctrl_alt_r]);
+    assert!(
+        second.to_preserve.is_empty(),
+        "unchanged conflicted shortcut must not be re-attempted on every sync: {second:?}"
+    );
+}
