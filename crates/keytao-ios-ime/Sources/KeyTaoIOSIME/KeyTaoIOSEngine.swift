@@ -849,11 +849,6 @@ final class KeyTaoIOSEngine {
         return config
     }
 
-    func invalidateResolvedSignatures() {
-        lastThemeSignature = nil
-        lastConfigSignature = nil
-    }
-
     private func fileSignature(_ url: URL) -> String {
         var st = stat()
         guard stat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
