@@ -6,11 +6,11 @@ use std::time::{Duration, Instant};
 
 use keytao_ime_ipc::{VoicePhase, VoiceView};
 use voice_state::{
-    is_plain_esc, plan_menu_restore, voice_shortcut_enabled, FieldMatch, FieldSnapshot,
-    FocusCallbackDecision, FocusReturnDecision, FocusReturnSnapshot, MenuCloseAction,
-    MenuRestorePlan, VoiceClientAction, VoiceController, VoiceMenuFocusGuard, VoiceRpcResult,
-    VOICE_COMMIT_TIMEOUT, VOICE_FIELD_UNKNOWN_TIMEOUT, VOICE_MENU_FOCUS_RETURN_TIMEOUT,
-    VOICE_MENU_FOCUS_TICK_INTERVAL, VOICE_START_ESC_TIMEOUT,
+    is_plain_esc, is_taskbar_window_class, voice_menu_click_action, voice_menu_had_voice_at_open,
+    voice_shortcut_enabled, FieldMatch, FieldSnapshot, PendingVoiceMenuStart, VoiceClientAction,
+    VoiceController, VoiceMenuClickAction, VoiceMenuStartTick, VoiceRpcResult,
+    VOICE_COMMIT_TIMEOUT, VOICE_FIELD_UNKNOWN_TIMEOUT, VOICE_MENU_FOCUS_CANCEL_WINDOW,
+    VOICE_MENU_START_TIMEOUT, VOICE_START_ESC_TIMEOUT,
 };
 
 fn view(
@@ -294,7 +294,6 @@ fn focus_or_window_change_cancels_on_poll_and_on_rpc_result_and_unknown_waits_30
         context: FieldMatch::Unknown,
         hwnd: FieldMatch::Same,
         blocked_or_password: false,
-        menu_focus_suspended: false,
     };
     let actions = ctrl.on_rpc_result(
         1,
@@ -325,7 +324,6 @@ fn focus_or_window_change_cancels_on_poll_and_on_rpc_result_and_unknown_waits_30
         context: FieldMatch::Different,
         hwnd: FieldMatch::Same,
         blocked_or_password: false,
-        menu_focus_suspended: false,
     };
     let actions = ctrl.on_rpc_result(
         1,
@@ -622,766 +620,131 @@ fn failed_voice_toggle_ends_start_immediately_without_poll_loop_and_keeps_waitin
 }
 
 #[test]
-fn language_bar_menu_focus_does_not_cancel_running_dictation() {
+fn is_dictating_covers_starting_listening_converting_but_not_errors_or_pending_text() {
     let mut ctrl = VoiceController::default();
-    let mut guard = VoiceMenuFocusGuard::default();
     let t0 = Instant::now();
-    let editor_hwnd = 0x1001_isize;
-    let edit_ctrl_hwnd = 0x1010_isize;
-    let menu_hwnd = 0x2002_isize;
-    let ctx_id = 0xCAFE_usize;
     let field = FieldSnapshot::same(1);
+    assert!(!ctrl.is_dictating());
 
+    // Starting (awaiting_start before first view).
     let _ = ctrl.on_toggle(1, false, t0);
+    assert!(ctrl.is_dictating());
+
+    // Slow helper: nonzero dictation while phase is still Hidden and no finished text.
+    let _ = ctrl.on_rpc_result(1, VoiceRpcResult::View(view(1, VoicePhase::Hidden, "", None)), field, false, t0);
+    assert!(ctrl.is_dictating());
+
+    // Listening and Converting.
+    let _ = ctrl.on_rpc_result(1, VoiceRpcResult::View(view(1, VoicePhase::Listening, "你", None)), field, false, t0);
+    assert!(ctrl.is_dictating());
+    let _ = ctrl.on_rpc_result(1, VoiceRpcResult::View(view(1, VoicePhase::Converting, "你好", None)), field, false, t0);
+    assert!(ctrl.is_dictating());
+
+    // Finished text waiting behind an open composition is active, NOT dictating.
     let _ = ctrl.on_rpc_result(
         1,
-        VoiceRpcResult::View(view(1, VoicePhase::Listening, "正在听写", None)),
+        VoiceRpcResult::View(VoiceView {
+            epoch: 2,
+            dictation: 0,
+            phase: VoicePhase::Hidden,
+            text: String::new(),
+            level: 0.0,
+            finished_id: Some(1),
+            finished: Some("你好".into()),
+        }),
         field,
-        false,
+        true,
         t0,
     );
-
-    // 1. Opening the hidden menu window suspends focus cancellation while dictating.
-    guard.begin_menu(menu_hwnd, ctrl.is_active());
-    assert!(guard.suppresses_focus_callbacks());
-    assert_eq!(
-        guard.on_focus_callback(Some(menu_hwnd), true, None, true),
-        FocusCallbackDecision::SuppressReset
-    );
-    assert!(guard.is_focus_suspended(Some(menu_hwnd), t0 + Duration::from_secs(2)));
-
-    // 2. Poll ticks well past the 300 ms unknown-field timeout do not cancel.
-    let during_menu = FieldSnapshot {
-        generation: 1,
-        context: FieldMatch::Unknown,
-        hwnd: FieldMatch::Different,
-        blocked_or_password: false,
-        menu_focus_suspended: guard.is_focus_suspended(Some(menu_hwnd), t0 + Duration::from_secs(2)),
-    };
-    let poll = ctrl.on_poll_tick(during_menu, false, t0 + Duration::from_secs(2));
-    assert!(!poll.contains(&VoiceClientAction::SendCancel));
     assert!(ctrl.is_active());
+    assert!(!ctrl.is_dictating());
 
-    // 3. User clicks the voice menu entry -> menu restores foreground.
-    let t_click = t0 + Duration::from_secs(2);
-    let plan = plan_menu_restore(true, Some(editor_hwnd), true, None);
-    assert_eq!(
-        plan,
-        MenuRestorePlan {
-            restore_hwnd: Some(editor_hwnd),
-            voice_target_hwnd: Some(editor_hwnd),
-        }
-    );
-    assert_eq!(
-        guard.finish_menu_before_restore(true, false, true, plan.voice_target_hwnd, None, t_click),
-        MenuCloseAction::WaitForRestore
-    );
-    // Synchronous OnSetFocus inside SetForegroundWindow(editor_hwnd) is suppressed
-    // and must not trigger toggle before MenuOwner finishes restoring.
-    assert_eq!(
-        guard.on_focus_callback(Some(editor_hwnd), true, Some(true), false),
-        FocusCallbackDecision::SuppressReset
-    );
-    let restored_snapshot = FocusReturnSnapshot {
-        foreground_hwnd: Some(editor_hwnd),
-        foreground_is_ours: true,
-        focus_hwnd: Some(edit_ctrl_hwnd),
-        focused_context_id: Some(ctx_id),
-        input_generation: 1,
-        thread_has_focus: true,
-        voice_field_match: FieldMatch::Same,
-        voice_still_active: ctrl.is_active(),
-    };
-    assert_eq!(
-        guard.evaluate_focus_return(restored_snapshot, t_click),
-        FocusReturnDecision::Idle
-    );
+    // Error phases are never dictating.
+    for phase in [
+        VoicePhase::NoPermission,
+        VoicePhase::NoMicrophone,
+        VoicePhase::NoModel,
+        VoicePhase::Failed,
+    ] {
+        let mut err_ctrl = VoiceController::default();
+        let _ = err_ctrl.on_toggle(1, false, t0);
+        let _ = err_ctrl.on_rpc_result(1, VoiceRpcResult::View(view(1, phase, "", None)), field, false, t0);
+        assert!(err_ctrl.is_showing_error());
+        assert!(!err_ctrl.is_dictating(), "error phase {phase:?} must not count as dictating");
+    }
+}
 
-    // 4. After MenuOwner finishes, the single 25 ms timer path requires two
-    //    equal ticks before running toggle_voice and writing finished text.
-    guard.mark_menu_restore_finished();
-    let t_tick1 = t_click + VOICE_MENU_FOCUS_TICK_INTERVAL;
-    let t_tick2 = t_tick1 + VOICE_MENU_FOCUS_TICK_INTERVAL;
-    assert_eq!(
-        guard.evaluate_focus_return(restored_snapshot, t_tick1),
-        FocusReturnDecision::Wait
-    );
-    assert_eq!(
-        guard.evaluate_focus_return(restored_snapshot, t_tick2),
-        FocusReturnDecision::ExecuteToggle
-    );
-    assert!(guard.is_idle());
-    let stop_actions = ctrl.on_toggle(1, false, t_tick2);
-    assert_eq!(stop_actions, vec![VoiceClientAction::SendToggle]);
-    let finish_actions = ctrl.on_rpc_result(
-        1,
-        VoiceRpcResult::View(view(1, VoicePhase::Hidden, "", Some("你好世界"))),
-        field,
+#[test]
+fn voice_menu_click_meaning_depends_on_state_at_open_including_finished_and_taskbar() {
+    let t0 = Instant::now();
+
+    // Idle at open -> Start.
+    let voice_at_open = voice_menu_had_voice_at_open(false, None, t0);
+    assert!(!voice_at_open);
+    assert_eq!(voice_menu_click_action(voice_at_open, false), VoiceMenuClickAction::Start);
+
+    // Running at open & still running at click -> StopRunning.
+    let voice_at_open = voice_menu_had_voice_at_open(true, None, t0);
+    assert!(voice_at_open);
+    assert_eq!(voice_menu_click_action(voice_at_open, true), VoiceMenuClickAction::StopRunning);
+
+    // Running at open & finished while menu was open -> DoNothing (never starts a second one).
+    assert_eq!(voice_menu_click_action(voice_at_open, false), VoiceMenuClickAction::DoNothing);
+
+    // Taskbar case: focus change cancelled a running dictation < 1 s before menu opened -> DoNothing.
+    let recent = voice_menu_had_voice_at_open(
         false,
-        t_tick2 + Duration::from_millis(80),
+        Some(t0),
+        t0 + VOICE_MENU_FOCUS_CANCEL_WINDOW - Duration::from_millis(1),
     );
-    assert!(finish_actions.contains(&VoiceClientAction::CommitText {
-        connection_id: 1,
-        dictation_id: 1,
-        text: "你好世界".into(),
-    }));
+    assert!(recent);
+    assert_eq!(voice_menu_click_action(recent, false), VoiceMenuClickAction::DoNothing);
+
+    // Cancelled >= 1 s before menu opened -> normal Start.
+    let old = voice_menu_had_voice_at_open(false, Some(t0), t0 + VOICE_MENU_FOCUS_CANCEL_WINDOW);
+    assert!(!old);
+    assert_eq!(voice_menu_click_action(old, false), VoiceMenuClickAction::Start);
+
+    // Taskbar window class allowlist rejects foreign app windows.
+    for cls in [
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "NotifyIconOverflowWindow",
+        "TopLevelWindowForOverflowXamlIsland",
+    ] {
+        assert!(is_taskbar_window_class(cls));
+    }
+    assert!(!is_taskbar_window_class("Notepad"));
 }
 
 #[test]
-fn language_bar_menu_switching_to_another_program_cancels_running_dictation() {
-    let mut guard = VoiceMenuFocusGuard::default();
+fn pending_voice_menu_start_requires_two_equal_ticks_and_drops_on_other_context_or_deadline() {
     let t0 = Instant::now();
-    let editor_hwnd = 0x1001_isize;
-    let menu_hwnd = 0x2002_isize;
-    let other_app_hwnd = 0x9999_isize;
+    let ctx_a = 0x1001;
+    let ctx_b = 0x2002;
 
-    guard.begin_menu(menu_hwnd, true);
-    assert!(guard.is_focus_suspended(Some(menu_hwnd), t0));
-    assert!(!guard.is_focus_suspended(Some(other_app_hwnd), t0));
+    // Known pre-menu focus window: must see that exact window and context twice in a row.
+    let mut pending = PendingVoiceMenuStart::new(ctx_a, Some(10), t0);
+    assert_eq!(pending.poll(None, Some(ctx_a), t0 + Duration::from_millis(25)), VoiceMenuStartTick::Wait);
+    assert_eq!(pending.poll(Some(99), Some(ctx_a), t0 + Duration::from_millis(50)), VoiceMenuStartTick::Wait);
+    assert_eq!(pending.poll(Some(10), Some(ctx_a), t0 + Duration::from_millis(75)), VoiceMenuStartTick::Wait);
+    // Transient null breaks the streak.
+    assert_eq!(pending.poll(None, Some(ctx_a), t0 + Duration::from_millis(100)), VoiceMenuStartTick::Wait);
+    assert_eq!(pending.poll(Some(10), Some(ctx_a), t0 + Duration::from_millis(125)), VoiceMenuStartTick::Wait);
+    assert_eq!(pending.poll(Some(10), Some(ctx_a), t0 + Duration::from_millis(150)), VoiceMenuStartTick::Start);
 
-    // User clicks into another app -> focus callback immediately resets.
-    assert_eq!(
-        guard.on_focus_callback(Some(other_app_hwnd), false, None, true),
-        FocusCallbackDecision::NormalReset
-    );
-    assert!(guard.is_idle());
+    // Taskbar case (pre-menu GetFocus() was null): accepts any non-null focus HWND stable across 2 ticks.
+    let mut taskbar = PendingVoiceMenuStart::new(ctx_a, None, t0);
+    assert_eq!(taskbar.poll(Some(20), Some(ctx_a), t0 + Duration::from_millis(25)), VoiceMenuStartTick::Wait);
+    assert_eq!(taskbar.poll(Some(21), Some(ctx_a), t0 + Duration::from_millis(50)), VoiceMenuStartTick::Wait);
+    assert_eq!(taskbar.poll(Some(21), Some(ctx_a), t0 + Duration::from_millis(75)), VoiceMenuStartTick::Start);
 
-    // Even if TrackPopupMenuEx ends without an earlier focus callback,
-    // menu_still_foreground=false triggers a deferred reset.
-    guard.begin_menu(menu_hwnd, true);
-    assert_eq!(
-        guard.finish_menu_before_restore(false, true, false, Some(editor_hwnd), None, t0),
-        MenuCloseAction::RunDeferredReset
-    );
-    assert!(guard.is_idle());
-}
+    // Different focused context drops immediately.
+    let mut switched = PendingVoiceMenuStart::new(ctx_a, Some(10), t0);
+    assert_eq!(switched.poll(Some(10), Some(ctx_b), t0 + Duration::from_millis(25)), VoiceMenuStartTick::Drop);
 
-#[test]
-fn language_bar_menu_dismissed_resumes_running_dictation_and_writes_held_text() {
-    let mut ctrl = VoiceController::default();
-    let mut guard = VoiceMenuFocusGuard::default();
-    let t0 = Instant::now();
-    let editor_hwnd = 0x1001_isize;
-    let edit_ctrl_hwnd = 0x1010_isize;
-    let menu_hwnd = 0x2002_isize;
-    let ctx_id = 0xCAFE_usize;
-
-    let _ = ctrl.on_toggle(1, false, t0);
-    let _ = ctrl.on_rpc_result(
-        1,
-        VoiceRpcResult::View(view(1, VoicePhase::Listening, "说话中", None)),
-        FieldSnapshot::same(1),
-        false,
-        t0,
-    );
-
-    guard.begin_menu(menu_hwnd, true);
-    // Finished text arrives while menu owns foreground: must be held, not written or cancelled.
-    let while_open = FieldSnapshot {
-        generation: 1,
-        context: FieldMatch::Unknown,
-        hwnd: FieldMatch::Different,
-        blocked_or_password: false,
-        menu_focus_suspended: guard.is_focus_suspended(Some(menu_hwnd), t0 + Duration::from_secs(1)),
-    };
-    let during_actions = ctrl.on_rpc_result(
-        1,
-        VoiceRpcResult::View(view(1, VoicePhase::Hidden, "", Some("菜单期间完成"))),
-        while_open,
-        false,
-        t0 + Duration::from_secs(1),
-    );
-    assert!(
-        !during_actions
-            .iter()
-            .any(|a| matches!(a, VoiceClientAction::CommitText { .. } | VoiceClientAction::SendCancel)),
-        "must not write or cancel while menu owns foreground"
-    );
-    assert!(ctrl.has_pending_commit());
-
-    // User presses Esc to dismiss the menu -> focus returns to same field ->
-    // two stable ticks emit ResumeActiveVoice.
-    let t1 = t0 + Duration::from_secs(1);
-    assert_eq!(
-        guard.finish_menu_before_restore(false, true, true, Some(editor_hwnd), None, t1),
-        MenuCloseAction::WaitForRestore
-    );
-    guard.mark_menu_restore_finished();
-    let ready = FocusReturnSnapshot {
-        foreground_hwnd: Some(editor_hwnd),
-        foreground_is_ours: true,
-        focus_hwnd: Some(edit_ctrl_hwnd),
-        focused_context_id: Some(ctx_id),
-        input_generation: 1,
-        thread_has_focus: true,
-        voice_field_match: FieldMatch::Same,
-        voice_still_active: ctrl.is_active(),
-    };
-    assert_eq!(
-        guard.evaluate_focus_return(ready, t1 + VOICE_MENU_FOCUS_TICK_INTERVAL),
-        FocusReturnDecision::Wait
-    );
-    assert_eq!(
-        guard.evaluate_focus_return(ready, t1 + VOICE_MENU_FOCUS_TICK_INTERVAL * 2),
-        FocusReturnDecision::ResumeActiveVoice
-    );
-    // Once resumed, the held text writes into the original field immediately.
-    let after = ctrl.on_poll_tick(
-        FieldSnapshot::same(1),
-        false,
-        t1 + VOICE_MENU_FOCUS_TICK_INTERVAL * 2 + Duration::from_millis(10),
-    );
-    assert!(after.contains(&VoiceClientAction::CommitText {
-        connection_id: 1,
-        dictation_id: 1,
-        text: "菜单期间完成".into(),
-    }));
-}
-
-#[test]
-fn no_dictation_running_leaves_every_focus_callback_on_normal_reset() {
-    let mut guard = VoiceMenuFocusGuard::default();
-    let t0 = Instant::now();
-    let editor_hwnd = 0x1001_isize;
-    let menu_hwnd = 0x2002_isize;
-
-    // Opening the menu with no dictation running keeps the guard Idle and never
-    // suppresses focus callbacks (Redeploy / Open App / AI / dismissed / Voice).
-    guard.begin_menu(menu_hwnd, false);
-    assert!(guard.is_idle());
-    assert!(!guard.suppresses_focus_callbacks());
-    assert!(!guard.is_focus_suspended(Some(menu_hwnd), t0));
-    assert_eq!(
-        guard.on_focus_callback(Some(menu_hwnd), true, None, true),
-        FocusCallbackDecision::NormalReset
-    );
-    assert_eq!(
-        guard.on_focus_callback(Some(menu_hwnd), true, None, false),
-        FocusCallbackDecision::NormalReset
-    );
-
-    // Non-voice menu choices and dismiss leave the guard Idle with no deferred reset.
-    assert_eq!(
-        guard.finish_menu_before_restore(false, false, true, Some(editor_hwnd), None, t0),
-        MenuCloseAction::None
-    );
-    assert!(guard.is_idle());
-    assert_eq!(
-        guard.finish_menu_before_restore(false, true, true, Some(editor_hwnd), None, t0),
-        MenuCloseAction::None
-    );
-    assert!(guard.is_idle());
-
-    // Even after selecting Voice and waiting for focus return, every focus callback
-    // still runs NormalReset (never SuppressReset) while the guard keeps waiting.
-    guard.begin_menu(menu_hwnd, false);
-    assert_eq!(
-        guard.finish_menu_before_restore(true, false, true, Some(editor_hwnd), None, t0),
-        MenuCloseAction::WaitForRestore
-    );
-    assert!(!guard.suppresses_focus_callbacks());
-    assert!(!guard.is_focus_suspended(Some(editor_hwnd), t0));
-    assert_eq!(
-        guard.on_focus_callback(Some(editor_hwnd), true, Some(true), true),
-        FocusCallbackDecision::NormalReset
-    );
-    assert_eq!(
-        guard.on_focus_callback(Some(editor_hwnd), true, Some(true), false),
-        FocusCallbackDecision::NormalReset
-    );
-    assert_eq!(
-        guard.on_focus_callback(Some(editor_hwnd), true, None, false),
-        FocusCallbackDecision::NormalReset
-    );
-    assert!(
-        guard.is_awaiting_focus_return(),
-        "normal resets without dictation must not cancel the pending voice start"
-    );
-}
-
-#[test]
-fn late_focus_return_with_three_callbacks_toggles_once_after_last_and_dictation_lives() {
-    let mut ctrl = VoiceController::default();
-    let mut guard = VoiceMenuFocusGuard::default();
-    let t0 = Instant::now();
-    let editor_hwnd = 0x1001_isize;
-    let edit_ctrl_hwnd = 0x1010_isize;
-    let menu_hwnd = 0x2002_isize;
-    let ctx_id = 0xCAFE_usize;
-
-    // Open menu with no dictation running, click Voice, menu closes, focus returns late.
-    guard.begin_menu(menu_hwnd, false);
-    assert_eq!(
-        guard.finish_menu_before_restore(true, false, true, Some(editor_hwnd), None, t0),
-        MenuCloseAction::WaitForRestore
-    );
-    guard.mark_menu_restore_finished();
-    assert!(guard.is_ready_for_timer());
-
-    let t_return = t0 + Duration::from_millis(60);
-    let mut generation = 1u64;
-    let mut toggles = 0usize;
-
-    // Simulate the three callbacks Windows sends back-to-back on late focus return:
-    // 1) OnSetThreadFocus, 2) ThreadMgrEventSink::OnSetFocus, 3) KeyEventSink::OnSetFocus(TRUE).
-    // Callbacks never toggle; without an active dictation they run their normal resets
-    // and only clear stability / ensure the timer is armed.
-    guard.note_focus_callback(); // 1) OnSetThreadFocus
-
-    // 2) ThreadMgrEventSink::OnSetFocus
-    assert_eq!(
-        guard.on_focus_callback(Some(editor_hwnd), true, Some(true), false),
-        FocusCallbackDecision::NormalReset
-    );
-    generation += 1;
-    let _ = ctrl.on_cancel();
-    guard.note_focus_callback();
-
-    // 3) KeyEventSink::OnSetFocus(TRUE)
-    assert_eq!(
-        guard.on_focus_callback(Some(editor_hwnd), true, Some(true), false),
-        FocusCallbackDecision::NormalReset
-    );
-    generation += 1;
-    let _ = ctrl.on_cancel();
-    guard.note_focus_callback();
-
-    assert_eq!(toggles, 0);
-    assert!(!ctrl.is_active());
-
-    let ready = FocusReturnSnapshot {
-        foreground_hwnd: Some(editor_hwnd),
-        foreground_is_ours: true,
-        focus_hwnd: Some(edit_ctrl_hwnd),
-        focused_context_id: Some(ctx_id),
-        input_generation: generation,
-        thread_has_focus: true,
-        voice_field_match: FieldMatch::Same,
-        voice_still_active: false,
-    };
-
-    // First timer tick records the settled state; second equal tick 25 ms later toggles once.
-    let t_tick1 = t_return + VOICE_MENU_FOCUS_TICK_INTERVAL;
-    let t_tick2 = t_tick1 + VOICE_MENU_FOCUS_TICK_INTERVAL;
-    assert_eq!(
-        guard.evaluate_focus_return(ready, t_tick1),
-        FocusReturnDecision::Wait
-    );
-    assert_eq!(
-        guard.evaluate_focus_return(ready, t_tick2),
-        FocusReturnDecision::ExecuteToggle
-    );
-    let _ = ctrl.on_toggle(generation, false, t_tick2);
-    toggles += 1;
-
-    assert_eq!(toggles, 1);
-    assert!(guard.is_idle());
-    assert!(
-        ctrl.is_active(),
-        "new dictation must survive after all three focus callbacks"
-    );
-
-    // Also verify the straddling case: if a callback lands between Tick 1 and Tick 2,
-    // stability resets so the toggle waits for two quiet ticks after the last callback.
-    let mut ctrl2 = VoiceController::default();
-    let mut guard2 = VoiceMenuFocusGuard::default();
-    guard2.begin_menu(menu_hwnd, false);
-    assert_eq!(
-        guard2.finish_menu_before_restore(true, false, true, Some(editor_hwnd), None, t0),
-        MenuCloseAction::WaitForRestore
-    );
-    guard2.mark_menu_restore_finished();
-    let mut gen2 = 10u64;
-    let snap = |g| FocusReturnSnapshot {
-        foreground_hwnd: Some(editor_hwnd),
-        foreground_is_ours: true,
-        focus_hwnd: Some(edit_ctrl_hwnd),
-        focused_context_id: Some(ctx_id),
-        input_generation: g,
-        thread_has_focus: true,
-        voice_field_match: FieldMatch::Same,
-        voice_still_active: false,
-    };
-    assert_eq!(
-        guard2.evaluate_focus_return(snap(gen2), t0 + Duration::from_millis(25)),
-        FocusReturnDecision::Wait
-    );
-    // Late KeyEventSink::OnSetFocus arrives at +35 ms before Tick 2.
-    gen2 += 1;
-    let _ = ctrl2.on_cancel();
-    guard2.note_focus_callback();
-    assert_eq!(
-        guard2.evaluate_focus_return(snap(gen2), t0 + Duration::from_millis(50)),
-        FocusReturnDecision::Wait,
-        "callback between ticks must reset the two-tick stability count"
-    );
-    assert_eq!(
-        guard2.evaluate_focus_return(snap(gen2), t0 + Duration::from_millis(75)),
-        FocusReturnDecision::ExecuteToggle
-    );
-    let _ = ctrl2.on_toggle(gen2, false, t0 + Duration::from_millis(75));
-    assert!(ctrl2.is_active());
-}
-
-#[test]
-fn two_equal_ticks_25ms_apart_are_required_even_when_focused_immediately() {
-    let mut guard = VoiceMenuFocusGuard::default();
-    let t0 = Instant::now();
-    let editor_hwnd = 0x1001_isize;
-    let edit_a = 0x1010_isize;
-    let edit_b = 0x1020_isize;
-    let menu_hwnd = 0x2002_isize;
-
-    guard.begin_menu(menu_hwnd, false);
-    assert_eq!(
-        guard.finish_menu_before_restore(true, false, true, Some(editor_hwnd), None, t0),
-        MenuCloseAction::WaitForRestore
-    );
-    guard.mark_menu_restore_finished();
-
-    let state_a = FocusReturnSnapshot {
-        foreground_hwnd: Some(editor_hwnd),
-        foreground_is_ours: true,
-        focus_hwnd: Some(edit_a),
-        focused_context_id: Some(0xAAA1),
-        input_generation: 3,
-        thread_has_focus: true,
-        voice_field_match: FieldMatch::Same,
-        voice_still_active: false,
-    };
-    let state_b = FocusReturnSnapshot {
-        focus_hwnd: Some(edit_b),
-        focused_context_id: Some(0xBBB2),
-        ..state_a
-    };
-
-    // Tick 1 at +25 ms -> Wait.
-    assert_eq!(
-        guard.evaluate_focus_return(state_a, t0 + Duration::from_millis(25)),
-        FocusReturnDecision::Wait
-    );
-    // Tick too early (+40 ms, only 15 ms after Tick 1) -> still Wait.
-    assert_eq!(
-        guard.evaluate_focus_return(state_a, t0 + Duration::from_millis(40)),
-        FocusReturnDecision::Wait
-    );
-    // Field changes at +50 ms -> Wait (resets stability to state_b at +50 ms).
-    assert_eq!(
-        guard.evaluate_focus_return(state_b, t0 + Duration::from_millis(50)),
-        FocusReturnDecision::Wait
-    );
-    // Same state_b 25 ms later (+75 ms) -> ExecuteToggle.
-    assert_eq!(
-        guard.evaluate_focus_return(state_b, t0 + Duration::from_millis(75)),
-        FocusReturnDecision::ExecuteToggle
-    );
-    assert!(guard.is_idle());
-}
-
-#[test]
-fn foreign_previous_foreground_restores_thread_field_root_for_voice_only() {
-    let mut guard = VoiceMenuFocusGuard::default();
-    let t0 = Instant::now();
-    let taskbar_hwnd = 0x7A5B_isize;
-    let editor_root_hwnd = 0x1001_isize;
-    let edit_ctrl_hwnd = 0x1010_isize;
-    let menu_hwnd = 0x2002_isize;
-    let other_app_hwnd = 0x9999_isize;
-
-    // 1. All non-voice entries keep previous_foreground (taskbar) unchanged.
-    assert_eq!(
-        plan_menu_restore(false, Some(taskbar_hwnd), false, Some(editor_root_hwnd)),
-        MenuRestorePlan {
-            restore_hwnd: Some(taskbar_hwnd),
-            voice_target_hwnd: None,
-        }
-    );
-
-    // 2. Voice entry with foreign previous_foreground and known own field root:
-    //    restores editor_root_hwnd, waits while taskbar is transiently foreground,
-    //    then toggles after two equal ticks on editor_root_hwnd.
-    let plan = plan_menu_restore(true, Some(taskbar_hwnd), false, Some(editor_root_hwnd));
-    assert_eq!(
-        plan,
-        MenuRestorePlan {
-            restore_hwnd: Some(editor_root_hwnd),
-            voice_target_hwnd: Some(editor_root_hwnd),
-        }
-    );
-    guard.begin_menu(menu_hwnd, false);
-    assert_eq!(
-        guard.finish_menu_before_restore(
-            true,
-            false,
-            true,
-            plan.voice_target_hwnd,
-            Some(taskbar_hwnd),
-            t0,
-        ),
-        MenuCloseAction::WaitForRestore
-    );
-    guard.mark_menu_restore_finished();
-
-    // Taskbar still briefly foreground while SetForegroundWindow(editor_root_hwnd) completes.
-    assert_eq!(
-        guard.evaluate_focus_return(
-            FocusReturnSnapshot {
-                foreground_hwnd: Some(taskbar_hwnd),
-                foreground_is_ours: false,
-                focus_hwnd: None,
-                focused_context_id: None,
-                input_generation: 1,
-                thread_has_focus: false,
-                voice_field_match: FieldMatch::Same,
-                voice_still_active: false,
-            },
-            t0 + Duration::from_millis(25),
-        ),
-        FocusReturnDecision::Wait
-    );
-
-    // Foreground arrives on editor_root_hwnd -> two equal ticks -> ExecuteToggle.
-    let editor_ready = FocusReturnSnapshot {
-        foreground_hwnd: Some(editor_root_hwnd),
-        foreground_is_ours: true,
-        focus_hwnd: Some(edit_ctrl_hwnd),
-        focused_context_id: Some(0xCAFE),
-        input_generation: 2,
-        thread_has_focus: true,
-        voice_field_match: FieldMatch::Same,
-        voice_still_active: false,
-    };
-    assert_eq!(
-        guard.evaluate_focus_return(editor_ready, t0 + Duration::from_millis(50)),
-        FocusReturnDecision::Wait
-    );
-    assert_eq!(
-        guard.evaluate_focus_return(editor_ready, t0 + Duration::from_millis(75)),
-        FocusReturnDecision::ExecuteToggle
-    );
-    assert!(guard.is_idle());
-
-    // 3. Voice entry with foreign previous_foreground and NO known own field root:
-    //    does nothing and stays Idle.
-    let no_root_plan = plan_menu_restore(true, Some(taskbar_hwnd), false, None);
-    assert_eq!(
-        no_root_plan,
-        MenuRestorePlan {
-            restore_hwnd: Some(taskbar_hwnd),
-            voice_target_hwnd: None,
-        }
-    );
-    guard.begin_menu(menu_hwnd, false);
-    assert_eq!(
-        guard.finish_menu_before_restore(
-            true,
-            false,
-            true,
-            no_root_plan.voice_target_hwnd,
-            Some(taskbar_hwnd),
-            t0,
-        ),
-        MenuCloseAction::None
-    );
-    assert!(guard.is_idle());
-
-    // 4. If a third foreign program takes foreground while waiting after taskbar restore,
-    //    abort immediately and never start in another program.
-    guard.begin_menu(menu_hwnd, false);
-    assert_eq!(
-        guard.finish_menu_before_restore(
-            true,
-            false,
-            true,
-            Some(editor_root_hwnd),
-            Some(taskbar_hwnd),
-            t0,
-        ),
-        MenuCloseAction::WaitForRestore
-    );
-    guard.mark_menu_restore_finished();
-    assert_eq!(
-        guard.evaluate_focus_return(
-            FocusReturnSnapshot {
-                foreground_hwnd: Some(other_app_hwnd),
-                foreground_is_ours: false,
-                focus_hwnd: None,
-                focused_context_id: Some(0xCAFE),
-                input_generation: 2,
-                thread_has_focus: false,
-                voice_field_match: FieldMatch::Same,
-                voice_still_active: false,
-            },
-            t0 + Duration::from_millis(25),
-        ),
-        FocusReturnDecision::Abort {
-            run_deferred_reset: false
-        }
-    );
-
-    // 5. Direct OnMenuSelect route also refuses foreign foreground.
-    assert!(!guard.begin_direct_menu_select(Some(other_app_hwnd), false, false, t0));
-    assert!(guard.is_idle());
-
-    // 6. Active dictation + taskbar right-click + Voice entry: restores editor_root_hwnd,
-    //    suppresses transient taskbar callbacks, and toggles after two equal ticks.
-    guard.begin_menu(menu_hwnd, true);
-    assert_eq!(
-        guard.finish_menu_before_restore(
-            true,
-            false,
-            true,
-            Some(editor_root_hwnd),
-            Some(taskbar_hwnd),
-            t0,
-        ),
-        MenuCloseAction::WaitForRestore
-    );
-    guard.mark_menu_restore_finished();
-    assert_eq!(
-        guard.on_focus_callback(Some(taskbar_hwnd), false, Some(true), false),
-        FocusCallbackDecision::SuppressReset
-    );
-    let active_editor_ready = FocusReturnSnapshot {
-        voice_still_active: true,
-        ..editor_ready
-    };
-    assert_eq!(
-        guard.evaluate_focus_return(active_editor_ready, t0 + Duration::from_millis(25)),
-        FocusReturnDecision::Wait
-    );
-    assert_eq!(
-        guard.evaluate_focus_return(active_editor_ready, t0 + Duration::from_millis(50)),
-        FocusReturnDecision::ExecuteToggle
-    );
-    assert!(guard.is_idle());
-}
-
-#[test]
-fn language_bar_menu_expiry_and_active_voice_field_checks() {
-    let mut guard = VoiceMenuFocusGuard::default();
-    let t0 = Instant::now();
-    let editor_hwnd = 0x1001_isize;
-    let edit_ctrl_hwnd = 0x1010_isize;
-    let menu_hwnd = 0x2002_isize;
-    let other_app_hwnd = 0x9999_isize;
-
-    let not_ready = FocusReturnSnapshot {
-        foreground_hwnd: Some(editor_hwnd),
-        foreground_is_ours: true,
-        focus_hwnd: Some(edit_ctrl_hwnd),
-        focused_context_id: None,
-        input_generation: 1,
-        thread_has_focus: true,
-        voice_field_match: FieldMatch::Same,
-        voice_still_active: false,
-    };
-
-    // 1. Late focus return that never arrives expires at VOICE_MENU_FOCUS_RETURN_TIMEOUT.
-    guard.begin_menu(menu_hwnd, false);
-    assert_eq!(
-        guard.finish_menu_before_restore(true, false, true, Some(editor_hwnd), None, t0),
-        MenuCloseAction::WaitForRestore
-    );
-    guard.mark_menu_restore_finished();
-    assert_eq!(
-        guard.evaluate_focus_return(
-            not_ready,
-            t0 + VOICE_MENU_FOCUS_RETURN_TIMEOUT - Duration::from_millis(1),
-        ),
-        FocusReturnDecision::Wait
-    );
-    assert_eq!(
-        guard.evaluate_focus_return(not_ready, t0 + VOICE_MENU_FOCUS_RETURN_TIMEOUT),
-        FocusReturnDecision::Abort {
-            run_deferred_reset: false
-        }
-    );
-    assert!(guard.is_idle());
-
-    // 2. Another program taking foreground aborts immediately.
-    guard.begin_menu(menu_hwnd, false);
-    let _ = guard.finish_menu_before_restore(true, false, true, Some(editor_hwnd), None, t0);
-    guard.mark_menu_restore_finished();
-    assert_eq!(
-        guard.evaluate_focus_return(
-            FocusReturnSnapshot {
-                foreground_hwnd: Some(other_app_hwnd),
-                foreground_is_ours: false,
-                focus_hwnd: None,
-                focused_context_id: Some(0xCAFE),
-                input_generation: 1,
-                thread_has_focus: false,
-                voice_field_match: FieldMatch::Same,
-                voice_still_active: false,
-            },
-            t0 + Duration::from_millis(10),
-        ),
-        FocusReturnDecision::Abort {
-            run_deferred_reset: false
-        }
-    );
-
-    // 3. Stopping an active dictation waits if child HWND is temporarily unknown,
-    //    aborts if a different field took focus, and never starts a new dictation
-    //    if the active one already ended before focus returned.
-    guard.begin_menu(menu_hwnd, true);
-    let _ = guard.finish_menu_before_restore(true, false, true, Some(editor_hwnd), None, t0);
-    guard.mark_menu_restore_finished();
-    assert_eq!(
-        guard.evaluate_focus_return(
-            FocusReturnSnapshot {
-                foreground_hwnd: Some(editor_hwnd),
-                foreground_is_ours: true,
-                focus_hwnd: Some(edit_ctrl_hwnd),
-                focused_context_id: Some(0xCAFE),
-                input_generation: 1,
-                thread_has_focus: true,
-                voice_field_match: FieldMatch::Unknown,
-                voice_still_active: true,
-            },
-            t0 + Duration::from_millis(40),
-        ),
-        FocusReturnDecision::Wait
-    );
-    assert_eq!(
-        guard.evaluate_focus_return(
-            FocusReturnSnapshot {
-                foreground_hwnd: Some(editor_hwnd),
-                foreground_is_ours: true,
-                focus_hwnd: Some(edit_ctrl_hwnd),
-                focused_context_id: Some(0xCAFE),
-                input_generation: 1,
-                thread_has_focus: true,
-                voice_field_match: FieldMatch::Different,
-                voice_still_active: true,
-            },
-            t0 + Duration::from_millis(60),
-        ),
-        FocusReturnDecision::Abort {
-            run_deferred_reset: true
-        }
-    );
-
-    guard.begin_menu(menu_hwnd, true);
-    let _ = guard.finish_menu_before_restore(true, false, true, Some(editor_hwnd), None, t0);
-    guard.mark_menu_restore_finished();
-    assert_eq!(
-        guard.evaluate_focus_return(
-            FocusReturnSnapshot {
-                foreground_hwnd: Some(editor_hwnd),
-                foreground_is_ours: true,
-                focus_hwnd: Some(edit_ctrl_hwnd),
-                focused_context_id: Some(0xCAFE),
-                input_generation: 1,
-                thread_has_focus: true,
-                voice_field_match: FieldMatch::Same,
-                voice_still_active: false,
-            },
-            t0 + Duration::from_millis(20),
-        ),
-        FocusReturnDecision::Abort {
-            run_deferred_reset: false
-        }
-    );
+    // Deadline drops even if focus and context match on that tick.
+    let mut expired = PendingVoiceMenuStart::new(ctx_a, Some(10), t0);
+    assert_eq!(expired.poll(Some(10), Some(ctx_a), t0 + Duration::from_millis(475)), VoiceMenuStartTick::Wait);
+    assert_eq!(expired.poll(Some(10), Some(ctx_a), t0 + VOICE_MENU_START_TIMEOUT), VoiceMenuStartTick::Drop);
 }
