@@ -222,6 +222,7 @@ pub struct TsfState {
     pub(crate) modifier_tap_press: Option<(u32, Instant)>,
     session_reset_pending: bool,
     focus_state_refresh_pending: bool,
+    engine_install_sync_pending: bool,
     /// What TSF says about the focused context (password field, disabled
     /// keyboard, empty context). Refreshed on focus changes.
     pub input_context: ContextInputState,
@@ -325,11 +326,18 @@ impl EngineBuildMailbox {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((private, result));
     }
 
-    fn take(&self) -> Option<(bool, Result<EngineBundle, String>)> {
-        self.result
+    fn take_if(
+        &self,
+        predicate: impl FnOnce(bool, &Result<EngineBundle, String>) -> bool,
+    ) -> Option<(bool, Result<EngineBundle, String>)> {
+        let mut slot = self
+            .result
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let matches = slot
+            .as_ref()
+            .is_some_and(|(private, result)| predicate(*private, result));
+        matches.then(|| slot.take()).flatten()
     }
 }
 
@@ -416,6 +424,7 @@ impl TsfState {
             modifier_tap_press: None,
             session_reset_pending: false,
             focus_state_refresh_pending: false,
+            engine_install_sync_pending: false,
             input_context: ContextInputState::default(),
             input_context_source: None,
             input_context_document_mgr: None,
@@ -482,7 +491,7 @@ impl TsfState {
         })
     }
 
-    pub(crate) fn install_engine(&mut self, bundle: EngineBundle) {
+    fn install_engine_core(&mut self, bundle: EngineBundle) {
         self.private_engine = bundle.private;
         self.runtime = Some(bundle.runtime);
         self.session = Some(bundle.session);
@@ -493,6 +502,19 @@ impl TsfState {
         // A fresh session starts with the default policy, so the sensitive
         // policy of the focused context has to be pushed again.
         self.input_policy_applied = None;
+        self.engine_building = false;
+        self.engine_error = None;
+        self.engine_retry_after = None;
+        self.engine_failures = 0;
+        self.reload_retry_after = None;
+        self.engine_install_sync_pending = true;
+    }
+
+    fn finish_pending_engine_install(&mut self) -> bool {
+        if !self.engine_install_sync_pending {
+            return false;
+        }
+        self.engine_install_sync_pending = false;
         if let Some(session) = self.session() {
             let ime_state = session.state();
             if !ime_state.schema_id.is_empty() {
@@ -503,13 +525,17 @@ impl TsfState {
                 }
             }
             self.ime_state = Some(ime_state);
+            self.deployment_loaded();
+            true
+        } else {
+            false
         }
-        self.engine_building = false;
-        self.engine_error = None;
-        self.engine_retry_after = None;
-        self.engine_failures = 0;
-        self.reload_retry_after = None;
-        self.deployment_loaded();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_engine(&mut self, bundle: EngineBundle) {
+        self.install_engine_core(bundle);
+        self.finish_pending_engine_install();
     }
 
     fn deployment_loaded(&mut self) {
@@ -568,6 +594,9 @@ impl TsfState {
     }
 
     pub(crate) fn supports_voice(&self) -> bool {
+        if !current_process_allows_voice() {
+            return false;
+        }
         let engine_supports = self
             .runtime
             .as_ref()
@@ -596,6 +625,7 @@ impl TsfState {
             runtime.drop_session();
         }
         self.session = None;
+        self.engine_install_sync_pending = false;
         self.engine_building = true;
         self.engine_error = None;
         self.engine_retry_after = None;
@@ -635,6 +665,7 @@ impl TsfState {
             runtime.drop_session();
         }
         self.runtime = None;
+        self.engine_install_sync_pending = false;
         self.ime_state = None;
         self.shown_correction_anchor = None;
         self.pending_accessible_correction = None;
@@ -691,11 +722,11 @@ impl TsfState {
         self.input_engine_enabled
     }
 
-    pub(crate) fn finish_reload(&mut self, bundle: Result<EngineBundle, String>) {
+    fn finish_reload_core(&mut self, bundle: Result<EngineBundle, String>) {
         self.reload_in_progress = false;
         match bundle {
             Ok(bundle) => {
-                self.install_engine(bundle);
+                self.install_engine_core(bundle);
                 self.reload_clear_pending = true;
                 self.reload_retry_after = None;
             }
@@ -706,31 +737,50 @@ impl TsfState {
         }
     }
 
+    pub(crate) fn finish_reload(&mut self, bundle: Result<EngineBundle, String>) {
+        self.finish_reload_core(bundle);
+        self.finish_pending_engine_install();
+    }
+
     pub(crate) fn take_reload_clear_pending(&mut self) -> bool {
         std::mem::take(&mut self.reload_clear_pending)
     }
 
-    fn poll_engine_builds(&mut self) {
+    fn drain_engine_builds(&mut self, allow_io: bool) -> bool {
         let current_private = self.input_context.uses_private_runtime();
-        if let Some((private, result)) = self.engine_build_mailbox.take() {
+        let engine_ready = self.engine_ready();
+        if let Some((private, result)) = self.engine_build_mailbox.take_if(|private, result| {
+            allow_io || result.is_err() || (private == current_private && !engine_ready)
+        }) {
             self.engine_building = false;
             match result {
                 Ok(bundle) if private == current_private && !self.engine_ready() => {
-                    self.install_engine(bundle);
+                    self.install_engine_core(bundle);
                 }
                 Ok(bundle) => bundle.runtime.drop_session(),
                 Err(error) if private == current_private => self.finish_engine_build_error(error),
                 Err(_) => {}
             }
         }
-        if let Some((private, result)) = self.reload_mailbox.take() {
+        if let Some((private, result)) = self.reload_mailbox.take_if(|private, result| {
+            allow_io || result.is_err() || private == current_private
+        }) {
             self.reload_in_progress = false;
             if private == current_private {
-                self.finish_reload(result);
+                self.finish_reload_core(result);
             } else if let Ok(bundle) = result {
                 bundle.runtime.drop_session();
             }
         }
+        allow_io && self.finish_pending_engine_install()
+    }
+
+    pub(crate) fn drain_finished_engine_builds_no_io(&mut self) {
+        self.drain_engine_builds(false);
+    }
+
+    fn poll_engine_builds(&mut self) -> bool {
+        self.drain_engine_builds(true)
     }
 
     pub(crate) fn session(&self) -> Option<Arc<dyn ImeEngineBackend>> {
@@ -756,6 +806,17 @@ pub fn new_shared_state() -> SharedState {
 
 pub(crate) fn host_executable_basename() -> Option<&'static str> {
     HOST_EXECUTABLE_BASENAME.get().and_then(Option::as_deref)
+}
+
+fn current_process_allows_voice() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| match crate::pipe_security::current_identity() {
+        Ok(identity) => crate::voice_state::voice_allowed_for_process_identity(
+            Some(identity.is_appcontainer),
+            identity.integrity_level,
+        ),
+        Err(_) => crate::voice_state::voice_allowed_for_process_identity(None, None),
+    })
 }
 
 pub(crate) fn diagnostics_enabled() -> bool {
@@ -1035,8 +1096,12 @@ fn with_conversion_mode_write_guard<F: FnOnce()>(shared_state: &SharedState, f: 
 }
 
 pub(crate) fn poll_engine_builds(shared_state: &SharedState) {
-    let was_ready = shared_state.borrow().engine_ready();
-    shared_state.borrow_mut().poll_engine_builds();
+    let needs_mode_sync = {
+        let mut st = shared_state.borrow_mut();
+        let was_ready = st.engine_ready();
+        let finished_install = st.poll_engine_builds();
+        !was_ready || finished_install
+    };
     // A background build installs a session long after the focus change that
     // decided the policy, and `install_engine` clears the applied marker so this
     // pushes it onto the new session. It cannot wait for the key path: a
@@ -1044,7 +1109,7 @@ pub(crate) fn poll_engine_builds(shared_state: &SharedState) {
     // permissions it must not have.
     sync_input_policy(shared_state);
     refresh_pending_focus_state(shared_state);
-    if !was_ready {
+    if needs_mode_sync {
         let sync_mode = {
             let st = shared_state.borrow();
             (st.engine_ready() && st.mode_synced && !st.focus_state_refresh_pending)
@@ -3355,5 +3420,134 @@ mod tests {
 
         state.borrow_mut().host_allows_ui_window = true;
         assert!(!super::host_is_uiless(&state.borrow()));
+    }
+
+    struct VoiceMailboxEngine {
+        state_calls: AtomicUsize,
+        drop_calls: AtomicUsize,
+    }
+
+    impl super::ImeEngineBackend for VoiceMailboxEngine {
+        fn build(&self) -> Result<super::EngineHandle, String> {
+            unreachable!()
+        }
+        fn reload_needed(&self) -> bool {
+            false
+        }
+        fn supports_voice(&self) -> bool {
+            true
+        }
+        fn drop_session(&self) {
+            self.drop_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        fn process_key(&self, _: u32, _: u32) -> Option<keytao_core::KeyProcessResult> {
+            unreachable!()
+        }
+        fn process_keys(&self, _: &[(u32, u32)]) -> Option<keytao_core::KeyProcessResult> {
+            unreachable!()
+        }
+        fn process_enter(&self) -> Option<keytao_core::KeyProcessResult> {
+            unreachable!()
+        }
+        fn select_candidate_on_page(&self, _: usize) -> Option<keytao_core::ImeState> {
+            unreachable!()
+        }
+        fn change_page(&self, _: bool) -> Option<keytao_core::ImeState> {
+            unreachable!()
+        }
+        fn reset(&self) -> Option<keytao_core::ImeState> {
+            unreachable!()
+        }
+        fn state(&self) -> keytao_core::ImeState {
+            self.state_calls.fetch_add(1, Ordering::SeqCst);
+            let mut state = keytao_core::ImeState::empty();
+            state.schema_id = "xmjd6".into();
+            state
+        }
+        fn set_input_policy(
+            &self,
+            _: keytao_core::InputContextPolicy,
+        ) -> Option<keytao_core::ImeState> {
+            Some(keytao_core::ImeState::empty())
+        }
+        fn set_context_ascii_mode(&self, _: Option<bool>) -> Option<keytao_core::ImeState> {
+            unreachable!()
+        }
+        fn set_english_mode(&self, _: bool) -> Result<keytao_core::ImeState, String> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn no_io_drain_installs_finished_build_for_menu_and_defers_sync_to_poll_once() {
+        let state = super::new_shared_state();
+        state.borrow_mut().input_context = super::ContextInputState::unrestricted();
+        let engine = Arc::new(VoiceMailboxEngine {
+            state_calls: 0.into(),
+            drop_calls: 0.into(),
+        });
+        let bundle = super::EngineBundle {
+            runtime: engine.clone(),
+            session: super::EngineHandle {
+                schema_id: "xmjd6".into(),
+            },
+            private: false,
+            reload_stamp_path: None,
+            reload_stamp_signature: None,
+        };
+        state.borrow().engine_build_mailbox.store(false, Ok(bundle));
+        assert!(!state.borrow().supports_voice());
+
+        // Menu open drains without pipe or file I/O, exposing supports_voice().
+        state.borrow_mut().drain_finished_engine_builds_no_io();
+        {
+            let st = state.borrow();
+            assert!(st.supports_voice());
+            assert!(st.engine_ready());
+            assert!(!st.mode_synced);
+            assert!(st.ime_state.is_none());
+            assert!(st.deployment_loaded_checked_at.is_none());
+        }
+        assert_eq!(engine.state_calls.load(Ordering::SeqCst), 0);
+
+        // First poll_engine_builds (e.g. first key press) finishes mode sync and
+        // deployment check exactly once.
+        super::poll_engine_builds(&state);
+        {
+            let st = state.borrow();
+            assert!(st.mode_synced);
+            assert!(st.ime_state.is_some());
+            assert!(st.deployment_loaded_checked_at.is_some());
+        }
+        assert_eq!(engine.state_calls.load(Ordering::SeqCst), 1);
+
+        super::poll_engine_builds(&state);
+        assert_eq!(engine.state_calls.load(Ordering::SeqCst), 1);
+
+        // Mismatched private/ordinary build is never installed or dropped on no-IO drain,
+        // and is retired on the next full poll_engine_builds.
+        let mismatched = Arc::new(VoiceMailboxEngine {
+            state_calls: 0.into(),
+            drop_calls: 0.into(),
+        });
+        state.borrow_mut().input_context.password = super::ContextProbe::Private;
+        state.borrow().reload_mailbox.store(
+            false,
+            Ok(super::EngineBundle {
+                runtime: mismatched.clone(),
+                session: super::EngineHandle {
+                    schema_id: "xmjd6".into(),
+                },
+                private: false,
+                reload_stamp_path: None,
+                reload_stamp_signature: None,
+            }),
+        );
+        state.borrow_mut().drain_finished_engine_builds_no_io();
+        assert!(state.borrow().session().is_none());
+        assert_eq!(mismatched.drop_calls.load(Ordering::SeqCst), 0);
+
+        super::poll_engine_builds(&state);
+        assert_eq!(mismatched.drop_calls.load(Ordering::SeqCst), 1);
     }
 }

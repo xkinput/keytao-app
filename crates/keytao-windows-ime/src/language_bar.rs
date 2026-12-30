@@ -260,9 +260,11 @@ fn show_context_menu(
     let Some(_open) = MenuOpenGuard::begin(model) else {
         return Ok(0);
     };
-    let voice_available = state
-        .upgrade()
-        .is_some_and(|st| st.borrow().supports_voice());
+    let voice_available = state.upgrade().is_some_and(|st| {
+        let mut st = st.borrow_mut();
+        st.drain_finished_engine_builds_no_io();
+        st.supports_voice()
+    });
     let menu = create_context_menu(voice_available)?;
     unsafe {
         // Use our own hidden owner, not an editor's window procedure. A
@@ -320,7 +322,11 @@ fn show_context_menu(
             params.as_ref().map(|value| value as *const _),
         )
         .0 as u32;
-        if selected == MENU_VOICE {
+        let service_active = state.upgrade().is_some_and(|st| {
+            st.try_borrow()
+                .is_ok_and(|s| s.thread_mgr.is_some() && s.client_id != 0)
+        });
+        if selected == MENU_VOICE && service_active {
             if let Some(target) = open.and_then(|o| o.taskbar_restore_hwnd) {
                 if !target.is_invalid() && IsWindow(target).as_bool() {
                     owner.restore_foreground = target;
@@ -507,7 +513,11 @@ impl ITfLangBarItemButton_Impl for LanguageBarButton_Impl {
     fn OnMenuSelect(&self, id: u32) -> Result<()> {
         guard(|| {
             dispatch_menu_action(id, launch_action, || {
-                if let Some(state) = self.state.upgrade().filter(|s| s.borrow().supports_voice()) {
+                if let Some(state) = self.state.upgrade().filter(|s| {
+                    let mut st = s.borrow_mut();
+                    st.drain_finished_engine_builds_no_io();
+                    st.supports_voice()
+                }) {
                     let open = crate::voice_win::capture_voice_menu_open(&state, HWND::default());
                     crate::voice_win::handle_voice_menu_click(&state, Some(open));
                 }
