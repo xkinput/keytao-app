@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
@@ -37,6 +38,7 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
 
   Timer? _stepTimer;
   ScrollPosition? _scrollPosition;
+  ValueListenable<bool>? _pageSettled;
   bool _visibilityScheduled = false;
 
   int _featureIndex = 0;
@@ -51,6 +53,8 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
   bool _onScreen = false;
 
   bool _initialized = false;
+
+  bool get _isPageSettled => _pageSettled?.value ?? true;
 
   List<ShowcaseFeatureSpec> get _features => showcaseFeaturesFor(
     widget.controller.info.platform,
@@ -73,6 +77,7 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
       _tickersEnabled &&
       _routeCurrent &&
       _appActive &&
+      _isPageSettled &&
       _onScreen;
 
   /// Exposed for white-box verification of timer/ticker shutdown in tests.
@@ -97,11 +102,17 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
     final tickers = TickerMode.valuesOf(context).enabled;
     final routeCurrent = ModalRoute.isCurrentOf(context) ?? true;
     final position = Scrollable.maybeOf(context)?.position;
+    final settled = PageVisibilityScope.settledOf(context);
 
     if (position != _scrollPosition) {
       _scrollPosition?.removeListener(_checkVisibility);
       _scrollPosition = position;
       _scrollPosition?.addListener(_checkVisibility);
+    }
+    if (!identical(settled, _pageSettled)) {
+      _pageSettled?.removeListener(_onPageSettledChanged);
+      _pageSettled = settled;
+      _pageSettled?.addListener(_onPageSettledChanged);
     }
 
     final reducedChanged = reduced != _reducedMotion;
@@ -117,6 +128,15 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
     }
 
     _syncPlayback();
+    if (_isPageSettled) _scheduleVisibilityCheck();
+  }
+
+  void _onPageSettledChanged() {
+    if (!mounted) return;
+    if (!_isPageSettled) {
+      _syncPlayback();
+      return;
+    }
     _scheduleVisibilityCheck();
   }
 
@@ -143,6 +163,7 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
   @override
   void dispose() {
     _stopPlayback();
+    _pageSettled?.removeListener(_onPageSettledChanged);
     _scrollPosition?.removeListener(_checkVisibility);
     WidgetsBinding.instance.removeObserver(this);
     _fillAnim.dispose();
@@ -150,20 +171,22 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
   }
 
   void _scheduleVisibilityCheck() {
-    if (_visibilityScheduled) return;
+    if (!_isPageSettled || _visibilityScheduled) return;
     _visibilityScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _visibilityScheduled = false;
-      if (mounted) _checkVisibility();
+      if (mounted && _isPageSettled) _checkVisibility();
     });
   }
 
   void _checkVisibility() {
+    if (!_isPageSettled) return;
     final visible = _computeOnScreen();
-    if (visible == _onScreen) return;
+    final wasPlaying = _stepTimer?.isActive ?? false;
     _onScreen = visible;
     _syncPlayback();
-    if (mounted) setState(() {});
+    final nowPlaying = _canPlay;
+    if (mounted && (wasPlaying != nowPlaying)) setState(() {});
   }
 
   bool _computeOnScreen() {

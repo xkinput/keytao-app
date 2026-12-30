@@ -34,17 +34,24 @@ class PageVisibilityScope extends InheritedWidget {
   const PageVisibilityScope({
     super.key,
     required this.visible,
+    this.settled,
     required super.child,
   });
 
   final ValueListenable<bool> visible;
 
+  /// True once this page is active and no page-slide transition is in flight.
+  final ValueListenable<bool>? settled;
+
   static ValueListenable<bool>? maybeOf(BuildContext context) =>
       context.getInheritedWidgetOfExactType<PageVisibilityScope>()?.visible;
 
+  static ValueListenable<bool>? settledOf(BuildContext context) =>
+      context.getInheritedWidgetOfExactType<PageVisibilityScope>()?.settled;
+
   @override
   bool updateShouldNotify(PageVisibilityScope oldWidget) =>
-      visible != oldWidget.visible;
+      visible != oldWidget.visible || settled != oldWidget.settled;
 }
 
 /// Like [ListenableBuilder], but defers rebuilds while the enclosing
