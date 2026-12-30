@@ -224,9 +224,11 @@ class KeytaoImeInteractionPolicyTest {
     }
 
     @Test
-    fun `isCoercedUriText filters media URIs and content URI coercions while keeping plain text`() {
+    fun `isCoercedUriText filters media URIs and content URI coercions while keeping plain text and web URLs`() {
         assertFalse(isCoercedUriText("hello", null, null, null))
         assertFalse(isCoercedUriText("https://example.com", null, null, null))
+        assertFalse(isCoercedUriText("https://example.com", "https://example.com", "https", "text/uri-list"))
+        assertFalse(isCoercedUriText("http://example.com/path", "http://example.com/path", "http", "text/plain"))
         assertTrue(isCoercedUriText("caption", "content://media/1", "content", "image/jpeg"))
         assertTrue(isCoercedUriText("content://provider/doc/1", "content://provider/doc/1", "content", "text/plain"))
         assertFalse(isCoercedUriText("real copied text", "content://provider/doc/1", "content", "text/plain"))
@@ -346,6 +348,321 @@ class KeytaoImeInteractionPolicyTest {
         assertFalse(guard.canActivate("chip-c", 120f))
         assertTrue(guard.beginPress("chip-c", 120f, nowMs = 3_250L))
         assertTrue(guard.canActivate("chip-c", 120f))
+
+        // Touch cancel invalidates press and signals pending expiry prune to run immediately.
+        assertTrue(guard.beginPress("chip-d", 120f, nowMs = 4_000L))
+        assertTrue(guard.onTouchCancelled(prunePending = true))
+        assertFalse(guard.canActivate("chip-d", 120f))
+        assertFalse(guard.onTouchCancelled(prunePending = false))
+    }
+
+    @Test
+    fun `evaluateClipboardDescription skips empty, sensitive, and unchanged clips before reading primaryClip`() {
+        assertEquals(
+            ClipboardDescriptionAction.SKIP_EMPTY,
+            evaluateClipboardDescription(
+                hasDescription = false,
+                markedSensitive = false,
+                hideSensitive = true,
+                clipTimestamp = 0L,
+                lastObservedTimestamp = 0L,
+                source = ClipboardCaptureSource.EXISTING_CLIP,
+            ),
+        )
+        assertEquals(
+            ClipboardDescriptionAction.SKIP_SENSITIVE,
+            evaluateClipboardDescription(
+                hasDescription = true,
+                markedSensitive = true,
+                hideSensitive = true,
+                clipTimestamp = 100L,
+                lastObservedTimestamp = 50L,
+                source = ClipboardCaptureSource.CLIP_CHANGED,
+            ),
+        )
+        assertEquals(
+            ClipboardDescriptionAction.READ,
+            evaluateClipboardDescription(
+                hasDescription = true,
+                markedSensitive = true,
+                hideSensitive = false,
+                clipTimestamp = 100L,
+                lastObservedTimestamp = 50L,
+                source = ClipboardCaptureSource.CLIP_CHANGED,
+            ),
+        )
+        assertEquals(
+            ClipboardDescriptionAction.SKIP_UNCHANGED,
+            evaluateClipboardDescription(
+                hasDescription = true,
+                markedSensitive = false,
+                hideSensitive = true,
+                clipTimestamp = 100L,
+                lastObservedTimestamp = 100L,
+                source = ClipboardCaptureSource.EXISTING_CLIP,
+            ),
+        )
+        assertEquals(
+            ClipboardDescriptionAction.READ,
+            evaluateClipboardDescription(
+                hasDescription = true,
+                markedSensitive = false,
+                hideSensitive = true,
+                clipTimestamp = 101L,
+                lastObservedTimestamp = 100L,
+                source = ClipboardCaptureSource.EXISTING_CLIP,
+            ),
+        )
+        assertEquals(
+            ClipboardDescriptionAction.READ,
+            evaluateClipboardDescription(
+                hasDescription = true,
+                markedSensitive = false,
+                hideSensitive = true,
+                clipTimestamp = 100L,
+                lastObservedTimestamp = 100L,
+                source = ClipboardCaptureSource.CLIP_CHANGED,
+            ),
+        )
+    }
+
+    @Test
+    fun `buildClipboardPreview bounds to 120 code points, joins whitespace, and preserves surrogate pairs`() {
+        assertEquals("a b c", buildClipboardPreview("  a \n\t  b   c \r\n "))
+        val huge = "x".repeat(20_000)
+        val preview = buildClipboardPreview(huge)
+        assertEquals(120, preview.codePointCount(0, preview.length))
+
+        // Supplementary emoji (2 UTF-16 chars each = 1 code point) must never be split.
+        val emojis = "\uD83D\uDE00".repeat(150)
+        val emojiPreview = buildClipboardPreview(emojis)
+        assertEquals(120, emojiPreview.codePointCount(0, emojiPreview.length))
+        assertEquals(240, emojiPreview.length)
+
+        // StoredClipboardItem, ClipboardEntry, and ClipboardSuggestionChip precompute bounded preview.
+        val longMultiline = "  第一行\n\n第二行\t" + "测".repeat(500)
+        val stored = StoredClipboardItem("k", 100L, text = longMultiline)
+        assertEquals(120, stored.preview.codePointCount(0, stored.preview.length))
+        assertTrue(stored.preview.startsWith("第一行 第二行 测"))
+        val entry = ClipboardEntry("k", text = longMultiline, timestamp = 100L)
+        assertEquals(stored.preview, entry.preview)
+        val chip = ClipboardSuggestionChip("id", "k", text = longMultiline, timestamp = 100L)
+        assertEquals(stored.preview, chip.preview)
+    }
+
+    @Test
+    fun `resolveClipboardChipSurface always yields a visible surface across opaque, key-surface, and frameless themes`() {
+        val transparent = KeytaoRgba(0, 0, 0, 0)
+        val white = KeytaoRgba(255, 255, 255, 255)
+        val darkInk = KeytaoRgba(28, 28, 26, 255)
+        val lightBar = KeytaoRgba(245, 245, 242, 255)
+        val keyBorder = KeytaoRgba(0, 0, 0, 24)
+        val spaceBg = KeytaoRgba(236, 235, 230, 255)
+        val spaceBorder = KeytaoRgba(28, 28, 26, 26)
+        val opaqueToolbarBg = KeytaoRgba(255, 244, 241, 140)
+        val opaqueToolbarBorder = KeytaoRgba(120, 80, 70, 40)
+
+        // 1. Theme with opaque toolbar button surface uses it directly.
+        val opaque = resolveClipboardChipSurface(
+            toolbarButtonBg = opaqueToolbarBg,
+            toolbarButtonBorder = opaqueToolbarBorder,
+            toolbarButtonBorderWidthDp = 1f,
+            toolbarPressedBg = KeytaoRgba(240, 220, 210, 200),
+            toolbarActiveBorder = opaqueToolbarBorder,
+            toolbarCornerRadiusDp = 10f,
+            toolbarForeground = darkInk,
+            toolbarSelectedForeground = darkInk,
+            keyBg = white,
+            keyPressedBg = white,
+            keyBorder = keyBorder,
+            keyBorderWidthDp = 1f,
+            keyCornerRadiusDp = 8f,
+            keyForeground = darkInk,
+            spaceKeyBg = spaceBg,
+            spaceKeyPressedBg = spaceBg,
+            spaceKeyBorder = spaceBorder,
+            spaceKeyBorderWidthDp = 1f,
+            barBackground = lightBar,
+            pressed = false,
+        )
+        assertEquals(opaqueToolbarBg, opaque.fill)
+        assertEquals(opaqueToolbarBorder, opaque.borderColor)
+
+        // 2. Transparent toolbar (macos/windows/gnome) falls back to key surface + key border.
+        val keyFallback = resolveClipboardChipSurface(
+            toolbarButtonBg = transparent,
+            toolbarButtonBorder = transparent,
+            toolbarButtonBorderWidthDp = 0f,
+            toolbarPressedBg = KeytaoRgba(220, 220, 220, 255),
+            toolbarActiveBorder = transparent,
+            toolbarCornerRadiusDp = 8f,
+            toolbarForeground = darkInk,
+            toolbarSelectedForeground = darkInk,
+            keyBg = white,
+            keyPressedBg = KeytaoRgba(230, 230, 230, 255),
+            keyBorder = keyBorder,
+            keyBorderWidthDp = 1f,
+            keyCornerRadiusDp = 6f,
+            keyForeground = darkInk,
+            spaceKeyBg = spaceBg,
+            spaceKeyPressedBg = spaceBg,
+            spaceKeyBorder = spaceBorder,
+            spaceKeyBorderWidthDp = 1f,
+            barBackground = lightBar,
+            pressed = false,
+        )
+        assertEquals(white, keyFallback.fill)
+        assertEquals(keyBorder, keyFallback.borderColor)
+        assertEquals(1f, keyFallback.borderWidthDp)
+
+        // 3. Transparent toolbar + transparent keys (blank theme) falls back to space key surface + border.
+        val blankFallback = resolveClipboardChipSurface(
+            toolbarButtonBg = transparent,
+            toolbarButtonBorder = transparent,
+            toolbarButtonBorderWidthDp = 0f,
+            toolbarPressedBg = KeytaoRgba(224, 223, 216, 255),
+            toolbarActiveBorder = transparent,
+            toolbarCornerRadiusDp = 16f,
+            toolbarForeground = darkInk,
+            toolbarSelectedForeground = darkInk,
+            keyBg = transparent,
+            keyPressedBg = KeytaoRgba(224, 223, 216, 255),
+            keyBorder = transparent,
+            keyBorderWidthDp = 0f,
+            keyCornerRadiusDp = 16f,
+            keyForeground = darkInk,
+            spaceKeyBg = spaceBg,
+            spaceKeyPressedBg = KeytaoRgba(224, 223, 216, 255),
+            spaceKeyBorder = spaceBorder,
+            spaceKeyBorderWidthDp = 1f,
+            barBackground = lightBar,
+            pressed = false,
+        )
+        assertEquals(spaceBg, blankFallback.fill)
+        assertEquals(spaceBorder, blankFallback.borderColor)
+        assertEquals(1f, blankFallback.borderWidthDp)
+        assertTrue(blankFallback.fill.alpha > 0)
+
+        // 4. Transparent accent candidates (#00000000) must never turn into solid black over dark chips (e.g. gnome dark #5D5D5D).
+        val gnomeDarkKeyBg = KeytaoRgba(93, 93, 93, 255)
+        val accentOnGnomeDark = KeytaoColorMath.readableAccent(
+            candidates = listOf(KeytaoRgba(53, 132, 228, 255), transparent),
+            over = gnomeDarkKeyBg,
+            fallbackForeground = white,
+            minRatio = 3.0,
+        )
+        assertEquals(white, accentOnGnomeDark)
+    }
+
+    @Test
+    fun `clipRectToViewport omits offscreen suggestion chips and nextClipboardSuggestionScrollOffset steps safely`() {
+        // Offscreen chip to the right (covering fixed buttons) is omitted.
+        assertNull(clipRectToViewport(320f, 4f, 420f, 40f, 10f, 4f, 300f, 40f))
+        // Partially visible chip is strictly clipped to viewport right edge so it cannot overlap fixed buttons.
+        val partial = clipRectToViewport(250f, 4f, 360f, 40f, 10f, 4f, 300f, 40f)
+        assertEquals(ClippedRectBounds(250f, 4f, 300f, 40f), partial)
+        // Forward/backward accessibility scrolling clamps within [0, maxScrollX].
+        assertEquals(290f, nextClipboardSuggestionScrollOffset(0f, 450f, 290f, 44f, forward = true))
+        assertEquals(450f, nextClipboardSuggestionScrollOffset(290f, 450f, 290f, 44f, forward = true))
+        assertEquals(160f, nextClipboardSuggestionScrollOffset(450f, 450f, 290f, 44f, forward = false))
+        assertEquals(0f, nextClipboardSuggestionScrollOffset(160f, 450f, 290f, 44f, forward = false))
+    }
+
+    @Test
+    fun `ClipboardDeletedMarks and StoredClipboardItem sourceFingerprint keep deleted media and multi-item entries deleted across restart`() {
+        val marks = ClipboardDeletedMarks(capacity = 3)
+        assertTrue(marks.markDeleted("fp-a"))
+        assertTrue(marks.markDeleted("fp-b"))
+        assertTrue(marks.markDeleted("fp-c"))
+        assertTrue(marks.markDeleted("fp-d"))
+        // Bounded to capacity 3: oldest evicted, newest 3 retained.
+        assertEquals(listOf("fp-b", "fp-c", "fp-d"), marks.snapshot())
+        assertFalse(marks.isDeleted("fp-a"))
+        assertTrue(marks.isDeleted("fp-b"))
+
+        // Round-trip via restore (simulating process restart).
+        val restoredMarks = ClipboardDeletedMarks(capacity = 3)
+        restoredMarks.restore(marks.snapshot())
+        assertTrue(restoredMarks.isDeleted("fp-b"))
+        assertTrue(restoredMarks.isDeleted("fp-d"))
+        // Ends when clipboard changes to other content.
+        assertTrue(restoredMarks.clear())
+        assertTrue(restoredMarks.isEmpty())
+
+        // Media sourceFingerprint survives ClipboardHistoryState JSON round-trip.
+        val history = ClipboardHistoryState(historyLimit = 50)
+        val mediaItem = StoredClipboardItem(
+            key = "media:123",
+            timestamp = 1_000L,
+            fileName = "123.png",
+            mime = "image/png",
+            name = "photo.png",
+            size = 4096L,
+            width = 100,
+            height = 100,
+            sourceFingerprint = "fp-media-uri",
+        )
+        assertTrue(history.remember(mediaItem))
+        // Re-remembering identical item at top returns false (no-op, no redundant persist).
+        assertFalse(history.remember(mediaItem))
+
+        val encoded = history.encode()
+        val reloaded = ClipboardHistoryState(historyLimit = 50)
+        reloaded.restore(encoded)
+        assertEquals("fp-media-uri", reloaded.items.single().sourceFingerprint)
+    }
+
+    @Test
+    fun `shouldCaptureExistingClipboardAfterRestore captures startup copies while hidden`() {
+        assertTrue(
+            shouldCaptureExistingClipboardAfterRestore(
+                configLoaded = true,
+                historyEnabled = true,
+                hideSensitive = true,
+                inputViewShown = false,
+                hasActiveEditor = false,
+                sensitiveField = false,
+                captureSuppressedFromSensitiveField = false,
+            ),
+        )
+        assertFalse(
+            shouldCaptureExistingClipboardAfterRestore(
+                configLoaded = true,
+                historyEnabled = true,
+                hideSensitive = true,
+                inputViewShown = false,
+                hasActiveEditor = true,
+                sensitiveField = true,
+                captureSuppressedFromSensitiveField = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `shouldShowClipboardSuggestionBar hides suggestions during composition and PendingClipboardQueue returns evicted items`() {
+        assertFalse(
+            shouldShowClipboardSuggestionBar(
+                hasCandidates = false,
+                hasComposition = true,
+                hasBackspacePreview = false,
+                expanded = false,
+                hasSuggestions = true,
+            ),
+        )
+        assertTrue(
+            shouldShowClipboardSuggestionBar(
+                hasCandidates = false,
+                hasComposition = false,
+                hasBackspacePreview = false,
+                expanded = false,
+                hasSuggestions = true,
+            ),
+        )
+
+        val queue = PendingClipboardQueue<String>(capacity = 2)
+        assertNull(queue.enqueue("first"))
+        assertNull(queue.enqueue("second"))
+        assertEquals("first", queue.enqueue("third"))
     }
 
     @Test
