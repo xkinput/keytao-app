@@ -113,7 +113,11 @@ pub(crate) fn voice_shortcut_enabled(engine_supports_voice: bool, voice_unsuppor
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum VoiceMenuClickAction { StopRunning, DoNothing, Start }
+pub(crate) enum VoiceMenuClickAction {
+    StopRunning,
+    DoNothing,
+    Start,
+}
 
 pub(crate) fn voice_menu_had_voice_at_open(
     is_dictating: bool,
@@ -125,7 +129,10 @@ pub(crate) fn voice_menu_had_voice_at_open(
             .is_some_and(|at| now.saturating_duration_since(at) < VOICE_MENU_FOCUS_CANCEL_WINDOW)
 }
 
-pub(crate) fn voice_menu_click_action(voice_at_open: bool, is_dictating: bool) -> VoiceMenuClickAction {
+pub(crate) fn voice_menu_click_action(
+    voice_at_open: bool,
+    is_dictating: bool,
+) -> VoiceMenuClickAction {
     match (voice_at_open, is_dictating) {
         (true, true) => VoiceMenuClickAction::StopRunning,
         (true, false) => VoiceMenuClickAction::DoNothing,
@@ -136,13 +143,19 @@ pub(crate) fn voice_menu_click_action(voice_at_open: bool, is_dictating: bool) -
 pub(crate) fn is_taskbar_window_class(class_name: &str) -> bool {
     matches!(
         class_name,
-        "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-            | "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowXamlIsland"
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
     )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum VoiceMenuStartTick { Wait, Start, Drop }
+pub(crate) enum VoiceMenuStartTick {
+    Wait,
+    Start,
+    Drop,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PendingVoiceMenuStart {
@@ -154,7 +167,12 @@ pub(crate) struct PendingVoiceMenuStart {
 
 impl PendingVoiceMenuStart {
     pub(crate) fn new(context_id: usize, focus_hwnd: Option<isize>, now: Instant) -> Self {
-        Self { context_id, focus_hwnd, deadline: now + VOICE_MENU_START_TIMEOUT, matched_hwnd: None }
+        Self {
+            context_id,
+            focus_hwnd,
+            deadline: now + VOICE_MENU_START_TIMEOUT,
+            matched_hwnd: None,
+        }
     }
 
     pub(crate) fn poll(
@@ -208,7 +226,10 @@ impl VoiceController {
     pub(crate) fn is_dictating(&self) -> bool {
         self.active
             && (self.awaiting_start.is_some()
-                || matches!(self.last_view.phase, VoicePhase::Listening | VoicePhase::Converting)
+                || matches!(
+                    self.last_view.phase,
+                    VoicePhase::Listening | VoicePhase::Converting
+                )
                 || (self.last_view.dictation != 0
                     && self.last_view.phase == VoicePhase::Hidden
                     && self.last_view.finished.is_none()))

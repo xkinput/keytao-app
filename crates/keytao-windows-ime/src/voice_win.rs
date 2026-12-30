@@ -40,16 +40,15 @@ use windows::{
             Input::KeyboardAndMouse::GetFocus,
             TextServices::ITfContext,
             WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow,
-                GetWindowLongPtrW, GetWindowRect, IsWindow, KillTimer, PostMessageW,
-                RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-                UpdateLayeredWindow, CW_USEDEFAULT, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT,
-                HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                CreateWindowExW, DefWindowProcW, DestroyWindow, GetAncestor, GetClassNameW,
+                GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsWindow, KillTimer,
+                PostMessageW, RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos,
+                ShowWindow, UpdateLayeredWindow, CW_USEDEFAULT, GA_ROOT, GWLP_USERDATA, HTCLIENT,
+                HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
                 SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED,
                 WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_SETTINGCHANGE,
                 WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
                 WS_EX_TOPMOST, WS_POPUP,
-                GetAncestor, GetClassNameW, GA_ROOT,
             },
         },
     },
@@ -1252,7 +1251,8 @@ pub(crate) struct VoiceMenuOpen {
 }
 
 fn com_identity(ctx: &ITfContext) -> usize {
-    ctx.cast::<IUnknown>().map_or(ctx.as_raw() as usize, |u| u.as_raw() as usize)
+    ctx.cast::<IUnknown>()
+        .map_or(ctx.as_raw() as usize, |u| u.as_raw() as usize)
 }
 
 fn raw_focus_hwnd() -> Option<isize> {
@@ -1260,13 +1260,17 @@ fn raw_focus_hwnd() -> Option<isize> {
     (!h.0.is_null()).then_some(h.0 as isize)
 }
 
-fn focused_top_context(mgr: Option<&windows::Win32::UI::TextServices::ITfThreadMgr>) -> Option<ITfContext> {
+fn focused_top_context(
+    mgr: Option<&windows::Win32::UI::TextServices::ITfThreadMgr>,
+) -> Option<ITfContext> {
     unsafe { mgr?.GetFocus().ok()?.GetTop().ok() }
 }
 
 fn taskbar_restore_root(prev_fg: HWND, ctx: Option<&ITfContext>) -> Option<HWND> {
     let mut buf = [0u16; 64];
-    let len = (!prev_fg.is_invalid()).then(|| unsafe { GetClassNameW(prev_fg, &mut buf) } as usize).unwrap_or(0);
+    let len = (!prev_fg.is_invalid())
+        .then(|| unsafe { GetClassNameW(prev_fg, &mut buf) } as usize)
+        .unwrap_or(0);
     if len == 0 || !is_taskbar_window_class(&String::from_utf16_lossy(&buf[..len])) {
         return None;
     }
@@ -1280,11 +1284,17 @@ pub(crate) fn capture_voice_menu_open(shared_state: &SharedState, prev_fg: HWND)
     let (is_dictating, cancelled_at, mgr) = {
         let mut st = shared_state.borrow_mut();
         st.pending_voice_menu_start = None;
-        (st.voice.is_dictating(), st.voice_focus_cancelled_at, st.thread_mgr.clone())
+        (
+            st.voice.is_dictating(),
+            st.voice_focus_cancelled_at,
+            st.thread_mgr.clone(),
+        )
     };
     let voice_at_open = voice_menu_had_voice_at_open(is_dictating, cancelled_at, Instant::now());
     let ctx = focused_top_context(mgr.as_ref());
-    let taskbar_restore_hwnd = (!voice_at_open).then(|| taskbar_restore_root(prev_fg, ctx.as_ref())).flatten();
+    let taskbar_restore_hwnd = (!voice_at_open)
+        .then(|| taskbar_restore_root(prev_fg, ctx.as_ref()))
+        .flatten();
     VoiceMenuOpen {
         voice_at_open,
         is_dictating,
@@ -1300,24 +1310,41 @@ pub(crate) fn handle_voice_menu_click(shared_state: &SharedState, open: Option<V
         let mut st = shared_state.borrow_mut();
         st.pending_voice_menu_start = None;
         let ready = st.thread_mgr.is_some() && st.client_id != 0 && st.supports_voice();
-        (ready, st.voice.is_dictating(), st.voice_context.clone(), st.voice_hwnd, st.thread_mgr.clone())
+        (
+            ready,
+            st.voice.is_dictating(),
+            st.voice_context.clone(),
+            st.voice_hwnd,
+            st.thread_mgr.clone(),
+        )
     };
-    if !ready { return; }
+    if !ready {
+        return;
+    }
     match voice_menu_click_action(open.voice_at_open, is_dictating) {
         VoiceMenuClickAction::StopRunning => {
             if let (Some(ctx), Some(focused)) = (voice_ctx, focused_top_context(mgr.as_ref())) {
-                if same_com_object(&ctx, &focused) && voice_hwnd.is_none_or(|h| Some(h) == current_focus_hwnd()) {
+                if same_com_object(&ctx, &focused)
+                    && voice_hwnd.is_none_or(|h| Some(h) == current_focus_hwnd())
+                {
                     toggle_voice(shared_state, &ctx);
                 }
             }
         }
         VoiceMenuClickAction::DoNothing => {}
         VoiceMenuClickAction::Start => {
-            let Some(ctx_id) = open.context_id else { return };
-            shared_state.borrow_mut().pending_voice_menu_start =
-                Some(PendingVoiceMenuStart::new(ctx_id, open.focus_hwnd, Instant::now()));
+            let Some(ctx_id) = open.context_id else {
+                return;
+            };
+            shared_state.borrow_mut().pending_voice_menu_start = Some(PendingVoiceMenuStart::new(
+                ctx_id,
+                open.focus_hwnd,
+                Instant::now(),
+            ));
             let weak = Rc::downgrade(shared_state);
-            if with_detached_windows(shared_state, false, |w, _| w.arm_voice_menu_start(&weak)) != Some(true) {
+            if with_detached_windows(shared_state, false, |w, _| w.arm_voice_menu_start(&weak))
+                != Some(true)
+            {
                 shared_state.borrow_mut().pending_voice_menu_start = None;
             }
         }
@@ -1326,27 +1353,49 @@ pub(crate) fn handle_voice_menu_click(shared_state: &SharedState, open: Option<V
 
 pub(crate) fn poll_voice_menu_start(shared_state: &SharedState) -> bool {
     let (mgr, valid) = {
-        let Ok(st) = shared_state.try_borrow() else { return true };
-        if edit_session_active(&st) { return true; }
-        if st.pending_voice_menu_start.is_none() { return false; }
-        (st.thread_mgr.clone(), st.thread_mgr.is_some() && st.client_id != 0 && st.supports_voice() && !st.voice.is_dictating())
+        let Ok(st) = shared_state.try_borrow() else {
+            return true;
+        };
+        if edit_session_active(&st) {
+            return true;
+        }
+        if st.pending_voice_menu_start.is_none() {
+            return false;
+        }
+        (
+            st.thread_mgr.clone(),
+            st.thread_mgr.is_some()
+                && st.client_id != 0
+                && st.supports_voice()
+                && !st.voice.is_dictating(),
+        )
     };
     if !valid {
-        if let Ok(mut st) = shared_state.try_borrow_mut() { st.pending_voice_menu_start = None; }
+        if let Ok(mut st) = shared_state.try_borrow_mut() {
+            st.pending_voice_menu_start = None;
+        }
         return false;
     }
     let focused_ctx = focused_top_context(mgr.as_ref());
     let focused_ctx_id = focused_ctx.as_ref().map(com_identity);
     let focus_hwnd = raw_focus_hwnd();
     let decision = {
-        let Ok(mut st) = shared_state.try_borrow_mut() else { return true };
-        let Some(p) = st.pending_voice_menu_start.as_mut() else { return false };
+        let Ok(mut st) = shared_state.try_borrow_mut() else {
+            return true;
+        };
+        let Some(p) = st.pending_voice_menu_start.as_mut() else {
+            return false;
+        };
         let d = p.poll(focus_hwnd, focused_ctx_id, Instant::now());
-        if d != VoiceMenuStartTick::Wait { st.pending_voice_menu_start = None; }
+        if d != VoiceMenuStartTick::Wait {
+            st.pending_voice_menu_start = None;
+        }
         d
     };
     if decision == VoiceMenuStartTick::Start {
-        if let Some(ctx) = focused_ctx { toggle_voice(shared_state, &ctx); }
+        if let Some(ctx) = focused_ctx {
+            toggle_voice(shared_state, &ctx);
+        }
     }
     decision == VoiceMenuStartTick::Wait
 }

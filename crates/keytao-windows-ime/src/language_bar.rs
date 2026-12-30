@@ -1,6 +1,9 @@
 //! TSF language-bar item for the persistent Chinese/English input mode.
 
-use std::{cell::{Cell, RefCell}, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use windows::{
     core::{implement, w, Error, IUnknown, Interface, Result, BSTR, HRESULT, PCWSTR},
@@ -19,11 +22,11 @@ use windows::{
             },
             WindowsAndMessaging::{
                 AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow,
-                GetForegroundWindow, GetSystemMetrics, LoadImageW, SetForegroundWindow,
-                TrackPopupMenuEx, HICON, HMENU, IMAGE_ICON, LR_DEFAULTCOLOR, MF_SEPARATOR,
-                MF_STRING, SM_CXSMICON, SM_CYSMICON, SM_MENUDROPALIGNMENT, TPMPARAMS,
-                TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, WS_EX_TOOLWINDOW,
-                WS_POPUP, GetWindowThreadProcessId, IsWindow,
+                GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, IsWindow,
+                LoadImageW, SetForegroundWindow, TrackPopupMenuEx, HICON, HMENU, IMAGE_ICON,
+                LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, SM_CXSMICON, SM_CYSMICON,
+                SM_MENUDROPALIGNMENT, TPMPARAMS, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN,
+                TPM_RIGHTBUTTON, WS_EX_TOOLWINDOW, WS_POPUP,
             },
         },
     },
@@ -267,7 +270,11 @@ fn show_context_menu(
         // STATIC is a system class: no DLL callback remains after this call.
         let previous_foreground = GetForegroundWindow();
         let open = voice_available
-            .then(|| state.upgrade().map(|st| crate::voice_win::capture_voice_menu_open(&st, previous_foreground)))
+            .then(|| {
+                state
+                    .upgrade()
+                    .map(|st| crate::voice_win::capture_voice_menu_open(&st, previous_foreground))
+            })
             .flatten();
         menu_open.set(open);
         let keep_foreground = open.is_some_and(|o| o.is_dictating)
@@ -467,7 +474,15 @@ impl ITfLangBarItemButton_Impl for LanguageBarButton_Impl {
                     }
                     Ok(())
                 },
-                || show_context_menu(&self.model, &self.state, point, unsafe { area.as_ref().copied() }, &menu_open),
+                || {
+                    show_context_menu(
+                        &self.model,
+                        &self.state,
+                        point,
+                        unsafe { area.as_ref().copied() },
+                        &menu_open,
+                    )
+                },
                 launch_action,
                 || {
                     if let Some(state) = self.state.upgrade() {
