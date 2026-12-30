@@ -734,22 +734,21 @@ class _PageDeckState extends State<_PageDeck>
                     excluding: !active,
                     child: IgnorePointer(
                       ignoring: !active,
-                      child: TickerMode(
-                        enabled: visible,
-                        child: SlideTransition(
-                          key: ValueKey('page-slide-${page.id}'),
-                          position: moving
-                              ? Tween(
-                                  begin: slot.entering ? offset : Offset.zero,
-                                  end: slot.leaving ? -offset : Offset.zero,
-                                ).animate(_slide)
-                              : const AlwaysStoppedAnimation(Offset.zero),
-                          child: MediaQuery.removeViewInsets(
-                            context: context,
-                            removeBottom: !visible,
-                            child: cachedChild!,
-                          ),
-                        ),
+                      child: SlideTransition(
+                        key: ValueKey('page-slide-${page.id}'),
+                        position: moving
+                            ? Tween(
+                                begin: slot.entering ? offset : Offset.zero,
+                                end: slot.leaving ? -offset : Offset.zero,
+                              ).animate(_slide)
+                            : const AlwaysStoppedAnimation(Offset.zero),
+                        child: !visible && MediaQuery.viewInsetsOf(context).bottom > 0
+                            ? MediaQuery.removeViewInsets(
+                                context: context,
+                                removeBottom: true,
+                                child: cachedChild!,
+                              )
+                            : cachedChild!,
                       ),
                     ),
                   ),
