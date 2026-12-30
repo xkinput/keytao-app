@@ -12997,7 +12997,6 @@ final class KeyTaoIOSKeyboardView: UIView {
         if !isEmojiSearching && action.requiresCompositionCommit {
             guard delegate?.keyboardViewWillEnterDirectInputPage(self) == true else { return }
         }
-        let previousBarContent = candidateBarContent()
         navigation.navigate(to: action)
         ensureKeywordsLoadedIfNeeded()
         if let restoreEnglish = restoredSearchEndEnglish {
@@ -13062,25 +13061,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         } else if clipboardItemsLoading {
             requestClipboardItemsAsync()
         }
-        let keyboardOnlyLayerSwitch = previousPanel == nil
-            && navigation.panel == nil
-            && !wasEmojiSearching
-            && !isEmojiSearching
-            && !previousLayer.isSymbol
-            && !layerMode.isSymbol
-            && !layoutPresentation.isCompact
-            && previousBarContent == candidateBarContent()
-            && !bounds.isEmpty
-        if keyboardOnlyLayerSwitch {
-            invalidateLayoutAndDisplay(in: CGRect(
-                x: 0,
-                y: max(0, keyboardTop() - keyDrawingPadding.height),
-                width: bounds.width,
-                height: max(0, bounds.height - max(0, keyboardTop() - keyDrawingPadding.height))
-            ))
-        } else {
-            invalidateLayoutAndDisplay()
-        }
+        invalidateLayoutAndDisplay()
         let isReset: Bool
         if case .reset = action { isReset = true } else { isReset = false }
         if !isReset && (previousLayer != layerMode || previousPanel != navigation.panel || wasEmojiSearching != isEmojiSearching) {
