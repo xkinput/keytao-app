@@ -575,7 +575,7 @@ List<KeyboardSummaryDto> sixKeyboards({
     ),
     KeyboardSummaryDto(
       id: 'keytao.pinyin9',
-      name: '九键拼音',
+      name: 'T9 键盘',
       description: '九宫格',
       builtIn: true,
       current: currentBase == 'keytao.pinyin9',
@@ -586,7 +586,7 @@ List<KeyboardSummaryDto> sixKeyboards({
         'rime_frost_t9',
         'wanxiang_t9',
       ],
-      previewLayoutJson: sampleLayoutJson(id: 'keytao.pinyin9', name: '九键拼音'),
+      previewLayoutJson: sampleLayoutJson(id: 'keytao.pinyin9', name: 'T9 键盘'),
     ),
     KeyboardSummaryDto(
       id: 'keytao.lssp_3x5',

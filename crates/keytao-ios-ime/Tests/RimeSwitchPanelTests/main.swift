@@ -2279,7 +2279,7 @@ do {
         {"id":"keytao.keytao26#semicolon","name":"分号键盘","current":true,"recommendedSchemas":["keytao","xmjd6"]}
       ]},
       {"id":"keytao.keydo30","name":"Colemak DH","current":false,"recommendedSchemas":["keydo"],"variants":[]},
-      {"id":"keytao.pinyin9","name":"九键拼音","current":false,"recommendedSchemas":["keytao_pinyin_t9","t9"],"variants":[]},
+      {"id":"keytao.pinyin9","name":"T9 键盘","current":false,"recommendedSchemas":["keytao_pinyin_t9","t9"],"variants":[]},
       {"id":"keytao.lssp_3x5","name":"李氏三拼","current":false,"recommendedSchemas":["triple_pinyin_lssp"],"variants":[
         {"id":"keytao.lssp_3x5#main","name":"3×5","current":false,"recommendedSchemas":["triple_pinyin_lssp"]},
         {"id":"keytao.lssp_3x5#4x4","name":"4×4","current":false,"recommendedSchemas":["triple_pinyin_lssp"]}

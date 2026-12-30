@@ -75,7 +75,7 @@ class KeytaoKeyboardVariantsTest {
                 ),
             ),
             kb("keytao.keydo30", "Colemak DH", listOf("keydo")),
-            kb("keytao.pinyin9", "九键拼音", listOf("t9", "rime_frost_t9")),
+            kb("keytao.pinyin9", "T9 键盘", listOf("t9", "rime_frost_t9")),
             kb(
                 "keytao.lssp_3x5",
                 "李氏三拼",
@@ -108,7 +108,7 @@ class KeytaoKeyboardVariantsTest {
             schemaId = "KEYTAO",
         )
         assertEquals(
-            listOf("标准 26 键", "键道6", "Colemak DH", "九键拼音", "李氏三拼", "注音", "笔画", "日语"),
+            listOf("标准 26 键", "键道6", "Colemak DH", "T9 键盘", "李氏三拼", "注音", "笔画", "日语"),
             keytaoOptions.map { it.name },
         )
         assertEquals(listOf("keytao.keytao26"), keytaoOptions.filter { it.recommended }.map { it.id })

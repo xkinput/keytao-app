@@ -95,7 +95,7 @@ layers:
 | `longPress` / `asciiLongPress` | `MobileCommand?` | 长按命令 |
 | `alternates` / `asciiAlternates` | `MobileKeyAlternate[]` | 长按候选弹窗 |
 
-九键拼音、三拼和数字键盘共用这套符号栏。用 `rowSpan` 调整整栏高度，增删 `stack` 条目即可改变数量。例如，数字层可用以下按键配置。
+T9 键盘、三拼和数字键盘共用这套符号栏。用 `rowSpan` 调整整栏高度，增删 `stack` 条目即可改变数量。例如，数字层可用以下按键配置。
 
 ```yaml
 label: "+"
@@ -209,7 +209,7 @@ variants:
 | 1 | `keytao.qwerty26` | 标准 26 键（默认） | — | 否 | `rime_ice`、`rime_frost`、`rime_frost_moqi_single_xh`、`rime_mint`、`rime_mint_flypy`、`wanxiang`、`wanxiang_lite`、`wanxiang_pro`、`wanxiang_pure`、全部 `double_pinyin*` 与 `rime_frost_double_pinyin*`、全部 `luna_*`、`pinyin_simp`、`snow_pinyin`、`terra_pinyin`、`terra_pinyin_12345`、`wubi86`、`wubi98`、`wubi_pinyin`、`wubi_trad`、`wubi86_jidian`、`wubi98_mint`、`rime_frost_wubi86`、全部 `wubi06_*` |
 | 2 | `keytao.keytao26` | 键道6 | `main`（26 键）、`semicolon`（分号键盘） | 是 | `keytao`、`keytao-dz`、`keytao-bj`、`keytao-yjl`、`xmjd6`、`txjx`、`snow_jiandao` |
 | 3 | `keytao.keydo30` | Colemak DH | — | 是 | `keydo` |
-| 4 | `keytao.pinyin9` | 九键拼音 | — | 否 | `keytao_pinyin_t9`、`t9`、`rime_frost_t9`、`wanxiang_t9` |
+| 4 | `keytao.pinyin9` | T9 键盘 | — | 否 | `keytao_pinyin_t9`、`t9`、`rime_frost_t9`、`wanxiang_t9` |
 | 5 | `keytao.lssp_3x5` | 李氏三拼 | `main`（3×5）、`4x4`（4×4） | 否 | `triple_pinyin_lssp` |
 | 6 | `keytao.bopomofo` | 注音 | — | 否 | `bopomofo`、`bopomofo_tw` |
 | 7 | `keytao.stroke` | 笔画 | — | 否 | `stroke`、`rime_frost_stroke_t9` |
@@ -217,7 +217,7 @@ variants:
 
 辅助方案（如 `xmjd6.gbk`、`txjx.danzi`、`keytao-cx` 等）与方案包 key（如 `xmjd`、`xmjd-feiding`）不写入 `recommendedSchemas`。
 
-- **九键拼音**：在 Rime 模式下，从方案库添加并启用内置「九键拼音」，然后选用推荐的「九键拼音」。每个拼音字母点一次所在的键，例如「你好」依次点 MNO、GHI、GHI、ABC、MNO（64426）。点「分词」可手动隔开两个音节，点「重输」清除正在输入的拼码。长按字母组可直接输入对应数字。
+- **T9 键盘**：在 Rime 模式下，从方案库添加并启用内置「九键拼音」，然后选用推荐的「T9 键盘」。每个拼音字母点一次所在的键，例如「你好」依次点 MNO、GHI、GHI、ABC、MNO（64426）。点「分词」可手动隔开两个音节，点「重输」清除正在输入的拼码。长按字母组可直接输入对应数字。
 - **注音**：大千式 11 / 10 / 10 / 10+⌫ + 功能行布局，键码对应 `rime-bopomofo` 的 `zhuyin.yaml`（`1qaz2wsxedcrfv5tgbyhnujm8ik,9ol.0p;/-` 及声调 `6347`），四个声调键使用 `tone` 语义分组（默认采用当前主题的功能键配色，用户自定义 `keyGroups.tone` 时以用户配色为准），首行长按直接输入数字。
 - **笔画**：五笔画九宫格布局，`一 h`、`丨 s`、`丿 p`、`丶 n`、`乛 z`、`分词 '` 并在键底标注「横、竖、撇、点捺、折」。
 - **日语**：12 键主变体支持点击与左/上/右/下四向滑行（点击 `あ`，左 `い`、上 `う`、右 `え`、下 `お`），发送 `kagiroi_flick` 单字母编码，`゛゜小` 发送 `X`；`romaji` 变体提供 26 键罗马字布局并在底行提供直达的 `ー`（`-`）键。

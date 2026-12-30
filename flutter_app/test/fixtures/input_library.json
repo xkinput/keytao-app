@@ -4498,7 +4498,7 @@
         "horizontalGap": 4.0,
         "id": "keytao.pinyin9",
         "maxKeyHeight": 54.0,
-        "name": "九键拼音",
+        "name": "T9 键盘",
         "numberRow": "hidden",
         "outerInset": 6.0,
         "rows": [
@@ -4735,7 +4735,7 @@
         ],
         "verticalGap": 6.0
       },
-      "name": "九键拼音",
+      "name": "T9 键盘",
       "recommendedSchemas": [
         "keytao_pinyin_t9",
         "t9",
