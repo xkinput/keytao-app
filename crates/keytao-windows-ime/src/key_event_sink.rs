@@ -5366,7 +5366,7 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
             self.ai_tracker.borrow_mut().clear(gen);
             if crate::voice_win::should_suppress_key_focus_reset(&state, !foreground.as_bool()) {
                 if foreground.as_bool() {
-                    crate::voice_win::on_focus_returned_for_voice_menu(&state);
+                    crate::voice_win::note_focus_callback_for_voice_menu(&state);
                 }
                 return Ok(());
             }
@@ -5376,6 +5376,9 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
             reset_input_for_focus_change(&state);
             refresh_input_context(&state, None);
             refresh_engine_for_focus(&state);
+            if foreground.as_bool() {
+                crate::voice_win::note_focus_callback_for_voice_menu(&state);
+            }
             Ok(())
         })
     }

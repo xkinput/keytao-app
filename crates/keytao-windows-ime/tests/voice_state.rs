@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 
 use keytao_ime_ipc::{VoicePhase, VoiceView};
 use voice_state::{
-    is_plain_esc, voice_shortcut_enabled, FieldMatch, FieldSnapshot, FocusCallbackDecision,
-    FocusReturnDecision, FocusReturnSnapshot, MenuCloseAction, VoiceClientAction, VoiceController,
-    VoiceMenuFocusGuard, VoiceRpcResult, VOICE_COMMIT_TIMEOUT, VOICE_FIELD_UNKNOWN_TIMEOUT,
-    VOICE_MENU_FOCUS_RETURN_TIMEOUT, VOICE_START_ESC_TIMEOUT,
+    is_plain_esc, plan_menu_restore, voice_shortcut_enabled, FieldMatch, FieldSnapshot,
+    FocusCallbackDecision, FocusReturnDecision, FocusReturnSnapshot, MenuCloseAction,
+    MenuRestorePlan, VoiceClientAction, VoiceController, VoiceMenuFocusGuard, VoiceRpcResult,
+    VOICE_COMMIT_TIMEOUT, VOICE_FIELD_UNKNOWN_TIMEOUT, VOICE_MENU_FOCUS_RETURN_TIMEOUT,
+    VOICE_MENU_FOCUS_TICK_INTERVAL, VOICE_START_ESC_TIMEOUT,
 };
 
 fn view(
@@ -626,7 +627,9 @@ fn language_bar_menu_focus_does_not_cancel_running_dictation() {
     let mut guard = VoiceMenuFocusGuard::default();
     let t0 = Instant::now();
     let editor_hwnd = 0x1001_isize;
+    let edit_ctrl_hwnd = 0x1010_isize;
     let menu_hwnd = 0x2002_isize;
+    let ctx_id = 0xCAFE_usize;
     let field = FieldSnapshot::same(1);
 
     let _ = ctrl.on_toggle(1, false, t0);
@@ -638,8 +641,9 @@ fn language_bar_menu_focus_does_not_cancel_running_dictation() {
         t0,
     );
 
-    // 1. Opening the hidden menu window suspends focus cancellation.
-    guard.begin_menu(menu_hwnd, Some(editor_hwnd), true, ctrl.is_active());
+    // 1. Opening the hidden menu window suspends focus cancellation while dictating.
+    guard.begin_menu(menu_hwnd, ctrl.is_active());
+    assert!(guard.suppresses_focus_callbacks());
     assert_eq!(
         guard.on_focus_callback(Some(menu_hwnd), true, None, true),
         FocusCallbackDecision::SuppressReset
@@ -660,8 +664,16 @@ fn language_bar_menu_focus_does_not_cancel_running_dictation() {
 
     // 3. User clicks the voice menu entry -> menu restores foreground.
     let t_click = t0 + Duration::from_secs(2);
+    let plan = plan_menu_restore(true, Some(editor_hwnd), true, None);
     assert_eq!(
-        guard.finish_menu_before_restore(true, false, true, t_click),
+        plan,
+        MenuRestorePlan {
+            restore_hwnd: Some(editor_hwnd),
+            voice_target_hwnd: Some(editor_hwnd),
+        }
+    );
+    assert_eq!(
+        guard.finish_menu_before_restore(true, false, true, plan.voice_target_hwnd, None, t_click),
         MenuCloseAction::WaitForRestore
     );
     // Synchronous OnSetFocus inside SetForegroundWindow(editor_hwnd) is suppressed
@@ -673,7 +685,9 @@ fn language_bar_menu_focus_does_not_cancel_running_dictation() {
     let restored_snapshot = FocusReturnSnapshot {
         foreground_hwnd: Some(editor_hwnd),
         foreground_is_ours: true,
-        has_focused_context: true,
+        focus_hwnd: Some(edit_ctrl_hwnd),
+        focused_context_id: Some(ctx_id),
+        input_generation: 1,
         thread_has_focus: true,
         voice_field_match: FieldMatch::Same,
         voice_still_active: ctrl.is_active(),
@@ -683,22 +697,28 @@ fn language_bar_menu_focus_does_not_cancel_running_dictation() {
         FocusReturnDecision::Idle
     );
 
-    // 4. After MenuOwner finishes, the click triggers toggle_voice normally
-    //    and finished text writes into the original field.
+    // 4. After MenuOwner finishes, the single 25 ms timer path requires two
+    //    equal ticks before running toggle_voice and writing finished text.
     guard.mark_menu_restore_finished();
+    let t_tick1 = t_click + VOICE_MENU_FOCUS_TICK_INTERVAL;
+    let t_tick2 = t_tick1 + VOICE_MENU_FOCUS_TICK_INTERVAL;
     assert_eq!(
-        guard.evaluate_focus_return(restored_snapshot, t_click),
+        guard.evaluate_focus_return(restored_snapshot, t_tick1),
+        FocusReturnDecision::Wait
+    );
+    assert_eq!(
+        guard.evaluate_focus_return(restored_snapshot, t_tick2),
         FocusReturnDecision::ExecuteToggle
     );
     assert!(guard.is_idle());
-    let stop_actions = ctrl.on_toggle(1, false, t_click);
+    let stop_actions = ctrl.on_toggle(1, false, t_tick2);
     assert_eq!(stop_actions, vec![VoiceClientAction::SendToggle]);
     let finish_actions = ctrl.on_rpc_result(
         1,
         VoiceRpcResult::View(view(1, VoicePhase::Hidden, "", Some("你好世界"))),
         field,
         false,
-        t_click + Duration::from_millis(80),
+        t_tick2 + Duration::from_millis(80),
     );
     assert!(finish_actions.contains(&VoiceClientAction::CommitText {
         connection_id: 1,
@@ -715,7 +735,7 @@ fn language_bar_menu_switching_to_another_program_cancels_running_dictation() {
     let menu_hwnd = 0x2002_isize;
     let other_app_hwnd = 0x9999_isize;
 
-    guard.begin_menu(menu_hwnd, Some(editor_hwnd), true, true);
+    guard.begin_menu(menu_hwnd, true);
     assert!(guard.is_focus_suspended(Some(menu_hwnd), t0));
     assert!(!guard.is_focus_suspended(Some(other_app_hwnd), t0));
 
@@ -728,9 +748,9 @@ fn language_bar_menu_switching_to_another_program_cancels_running_dictation() {
 
     // Even if TrackPopupMenuEx ends without an earlier focus callback,
     // menu_still_foreground=false triggers a deferred reset.
-    guard.begin_menu(menu_hwnd, Some(editor_hwnd), true, true);
+    guard.begin_menu(menu_hwnd, true);
     assert_eq!(
-        guard.finish_menu_before_restore(false, true, false, t0),
+        guard.finish_menu_before_restore(false, true, false, Some(editor_hwnd), None, t0),
         MenuCloseAction::RunDeferredReset
     );
     assert!(guard.is_idle());
@@ -742,7 +762,9 @@ fn language_bar_menu_dismissed_resumes_running_dictation_and_writes_held_text() 
     let mut guard = VoiceMenuFocusGuard::default();
     let t0 = Instant::now();
     let editor_hwnd = 0x1001_isize;
+    let edit_ctrl_hwnd = 0x1010_isize;
     let menu_hwnd = 0x2002_isize;
+    let ctx_id = 0xCAFE_usize;
 
     let _ = ctrl.on_toggle(1, false, t0);
     let _ = ctrl.on_rpc_result(
@@ -753,7 +775,7 @@ fn language_bar_menu_dismissed_resumes_running_dictation_and_writes_held_text() 
         t0,
     );
 
-    guard.begin_menu(menu_hwnd, Some(editor_hwnd), true, true);
+    guard.begin_menu(menu_hwnd, true);
     // Finished text arrives while menu owns foreground: must be held, not written or cancelled.
     let while_open = FieldSnapshot {
         generation: 1,
@@ -777,29 +799,38 @@ fn language_bar_menu_dismissed_resumes_running_dictation_and_writes_held_text() 
     );
     assert!(ctrl.has_pending_commit());
 
-    // User presses Esc to dismiss the menu -> focus returns to same field -> ResumeActiveVoice.
+    // User presses Esc to dismiss the menu -> focus returns to same field ->
+    // two stable ticks emit ResumeActiveVoice.
     let t1 = t0 + Duration::from_secs(1);
     assert_eq!(
-        guard.finish_menu_before_restore(false, true, true, t1),
+        guard.finish_menu_before_restore(false, true, true, Some(editor_hwnd), None, t1),
         MenuCloseAction::WaitForRestore
     );
     guard.mark_menu_restore_finished();
+    let ready = FocusReturnSnapshot {
+        foreground_hwnd: Some(editor_hwnd),
+        foreground_is_ours: true,
+        focus_hwnd: Some(edit_ctrl_hwnd),
+        focused_context_id: Some(ctx_id),
+        input_generation: 1,
+        thread_has_focus: true,
+        voice_field_match: FieldMatch::Same,
+        voice_still_active: ctrl.is_active(),
+    };
     assert_eq!(
-        guard.evaluate_focus_return(
-            FocusReturnSnapshot {
-                foreground_hwnd: Some(editor_hwnd),
-                foreground_is_ours: true,
-                has_focused_context: true,
-                thread_has_focus: true,
-                voice_field_match: FieldMatch::Same,
-                voice_still_active: ctrl.is_active(),
-            },
-            t1,
-        ),
+        guard.evaluate_focus_return(ready, t1 + VOICE_MENU_FOCUS_TICK_INTERVAL),
+        FocusReturnDecision::Wait
+    );
+    assert_eq!(
+        guard.evaluate_focus_return(ready, t1 + VOICE_MENU_FOCUS_TICK_INTERVAL * 2),
         FocusReturnDecision::ResumeActiveVoice
     );
     // Once resumed, the held text writes into the original field immediately.
-    let after = ctrl.on_poll_tick(FieldSnapshot::same(1), false, t1 + Duration::from_millis(10));
+    let after = ctrl.on_poll_tick(
+        FieldSnapshot::same(1),
+        false,
+        t1 + VOICE_MENU_FOCUS_TICK_INTERVAL * 2 + Duration::from_millis(10),
+    );
     assert!(after.contains(&VoiceClientAction::CommitText {
         connection_id: 1,
         dictation_id: 1,
@@ -808,44 +839,31 @@ fn language_bar_menu_dismissed_resumes_running_dictation_and_writes_held_text() 
 }
 
 #[test]
-fn language_bar_menu_waits_for_late_focus_return_and_never_starts_in_another_program() {
+fn language_bar_menu_expiry_and_active_voice_field_checks() {
     let mut guard = VoiceMenuFocusGuard::default();
     let t0 = Instant::now();
     let editor_hwnd = 0x1001_isize;
+    let edit_ctrl_hwnd = 0x1010_isize;
     let menu_hwnd = 0x2002_isize;
     let other_app_hwnd = 0x9999_isize;
 
-    // 1. Late focus return within the 500 ms limit succeeds.
-    guard.begin_menu(menu_hwnd, Some(editor_hwnd), true, false);
-    assert_eq!(
-        guard.finish_menu_before_restore(true, false, true, t0),
-        MenuCloseAction::WaitForRestore
-    );
-    guard.mark_menu_restore_finished();
     let not_ready = FocusReturnSnapshot {
         foreground_hwnd: Some(editor_hwnd),
         foreground_is_ours: true,
-        has_focused_context: false,
+        focus_hwnd: Some(edit_ctrl_hwnd),
+        focused_context_id: None,
+        input_generation: 1,
         thread_has_focus: true,
         voice_field_match: FieldMatch::Same,
         voice_still_active: false,
     };
-    assert_eq!(
-        guard.evaluate_focus_return(not_ready, t0 + Duration::from_millis(100)),
-        FocusReturnDecision::Wait
-    );
-    let ready = FocusReturnSnapshot {
-        has_focused_context: true,
-        ..not_ready
-    };
-    assert_eq!(
-        guard.evaluate_focus_return(ready, t0 + Duration::from_millis(150)),
-        FocusReturnDecision::ExecuteToggle
-    );
 
-    // 2. Late focus return that never arrives expires at VOICE_MENU_FOCUS_RETURN_TIMEOUT.
-    guard.begin_menu(menu_hwnd, Some(editor_hwnd), true, false);
-    let _ = guard.finish_menu_before_restore(true, false, true, t0);
+    // 1. Late focus return that never arrives expires at VOICE_MENU_FOCUS_RETURN_TIMEOUT.
+    guard.begin_menu(menu_hwnd, false);
+    assert_eq!(
+        guard.finish_menu_before_restore(true, false, true, Some(editor_hwnd), None, t0),
+        MenuCloseAction::WaitForRestore
+    );
     guard.mark_menu_restore_finished();
     assert_eq!(
         guard.evaluate_focus_return(
@@ -860,17 +878,20 @@ fn language_bar_menu_waits_for_late_focus_return_and_never_starts_in_another_pro
             run_deferred_reset: false
         }
     );
+    assert!(guard.is_idle());
 
-    // 3. Another program taking foreground aborts immediately and never starts.
-    guard.begin_menu(menu_hwnd, Some(editor_hwnd), true, false);
-    let _ = guard.finish_menu_before_restore(true, false, true, t0);
+    // 2. Another program taking foreground aborts immediately.
+    guard.begin_menu(menu_hwnd, false);
+    let _ = guard.finish_menu_before_restore(true, false, true, Some(editor_hwnd), None, t0);
     guard.mark_menu_restore_finished();
     assert_eq!(
         guard.evaluate_focus_return(
             FocusReturnSnapshot {
                 foreground_hwnd: Some(other_app_hwnd),
                 foreground_is_ours: false,
-                has_focused_context: true,
+                focus_hwnd: None,
+                focused_context_id: Some(0xCAFE),
+                input_generation: 1,
                 thread_has_focus: false,
                 voice_field_match: FieldMatch::Same,
                 voice_still_active: false,
@@ -882,37 +903,20 @@ fn language_bar_menu_waits_for_late_focus_return_and_never_starts_in_another_pro
         }
     );
 
-    // 4. Direct OnMenuSelect route also refuses another program's foreground.
-    guard.begin_direct_menu_select(Some(other_app_hwnd), false, false, t0);
-    assert_eq!(
-        guard.evaluate_focus_return(
-            FocusReturnSnapshot {
-                foreground_hwnd: Some(other_app_hwnd),
-                foreground_is_ours: false,
-                has_focused_context: true,
-                thread_has_focus: false,
-                voice_field_match: FieldMatch::Same,
-                voice_still_active: false,
-            },
-            t0 + VOICE_MENU_FOCUS_RETURN_TIMEOUT,
-        ),
-        FocusReturnDecision::Abort {
-            run_deferred_reset: false
-        }
-    );
-
-    // 5. Stopping an active dictation waits if child HWND is temporarily unknown,
+    // 3. Stopping an active dictation waits if child HWND is temporarily unknown,
     //    aborts if a different field took focus, and never starts a new dictation
     //    if the active one already ended before focus returned.
-    guard.begin_menu(menu_hwnd, Some(editor_hwnd), true, true);
-    let _ = guard.finish_menu_before_restore(true, false, true, t0);
+    guard.begin_menu(menu_hwnd, true);
+    let _ = guard.finish_menu_before_restore(true, false, true, Some(editor_hwnd), None, t0);
     guard.mark_menu_restore_finished();
     assert_eq!(
         guard.evaluate_focus_return(
             FocusReturnSnapshot {
                 foreground_hwnd: Some(editor_hwnd),
                 foreground_is_ours: true,
-                has_focused_context: true,
+                focus_hwnd: Some(edit_ctrl_hwnd),
+                focused_context_id: Some(0xCAFE),
+                input_generation: 1,
                 thread_has_focus: true,
                 voice_field_match: FieldMatch::Unknown,
                 voice_still_active: true,
@@ -926,7 +930,9 @@ fn language_bar_menu_waits_for_late_focus_return_and_never_starts_in_another_pro
             FocusReturnSnapshot {
                 foreground_hwnd: Some(editor_hwnd),
                 foreground_is_ours: true,
-                has_focused_context: true,
+                focus_hwnd: Some(edit_ctrl_hwnd),
+                focused_context_id: Some(0xCAFE),
+                input_generation: 1,
                 thread_has_focus: true,
                 voice_field_match: FieldMatch::Different,
                 voice_still_active: true,
@@ -938,15 +944,17 @@ fn language_bar_menu_waits_for_late_focus_return_and_never_starts_in_another_pro
         }
     );
 
-    guard.begin_menu(menu_hwnd, Some(editor_hwnd), true, true);
-    let _ = guard.finish_menu_before_restore(true, false, true, t0);
+    guard.begin_menu(menu_hwnd, true);
+    let _ = guard.finish_menu_before_restore(true, false, true, Some(editor_hwnd), None, t0);
     guard.mark_menu_restore_finished();
     assert_eq!(
         guard.evaluate_focus_return(
             FocusReturnSnapshot {
                 foreground_hwnd: Some(editor_hwnd),
                 foreground_is_ours: true,
-                has_focused_context: true,
+                focus_hwnd: Some(edit_ctrl_hwnd),
+                focused_context_id: Some(0xCAFE),
+                input_generation: 1,
                 thread_has_focus: true,
                 voice_field_match: FieldMatch::Same,
                 voice_still_active: false,

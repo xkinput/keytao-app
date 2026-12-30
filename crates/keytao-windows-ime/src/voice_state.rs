@@ -21,6 +21,7 @@ pub(crate) const VOICE_FIELD_UNKNOWN_TIMEOUT: Duration = Duration::from_millis(3
 pub(crate) const VOICE_START_ESC_TIMEOUT: Duration = Duration::from_secs(1);
 pub(crate) const VOICE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const VOICE_MENU_FOCUS_RETURN_TIMEOUT: Duration = Duration::from_millis(500);
+pub(crate) const VOICE_MENU_FOCUS_TICK_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_WRITTEN_IDS: usize = 64;
 const MAX_CONSECUTIVE_ERRORS: u8 = 25;
 
@@ -54,6 +55,55 @@ impl FieldSnapshot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MenuRestorePlan {
+    /// Window passed to `SetForegroundWindow` when the hidden menu owner still
+    /// holds foreground.
+    pub restore_hwnd: Option<isize>,
+    /// Own-process window expected to hold foreground for the voice action.
+    /// `None` means no own-process window is known, so voice must not start.
+    pub voice_target_hwnd: Option<isize>,
+}
+
+/// Choose which window `MenuOwner` restores when the native popup menu closes.
+///
+/// For the voice entry only: when `previous_foreground` does not belong to this
+/// process (e.g., right-clicking the taskbar activated `Shell_TrayWnd`), restore
+/// the top-level window of the field this thread held before the menu opened.
+/// All other entries keep `previous_foreground` unchanged.
+pub(crate) fn plan_menu_restore(
+    selected_voice: bool,
+    previous_foreground: Option<isize>,
+    previous_foreground_is_ours: bool,
+    field_root_window: Option<isize>,
+) -> MenuRestorePlan {
+    if selected_voice {
+        if previous_foreground_is_ours && previous_foreground.is_some() {
+            MenuRestorePlan {
+                restore_hwnd: previous_foreground,
+                voice_target_hwnd: previous_foreground,
+            }
+        } else if let Some(root) = field_root_window {
+            MenuRestorePlan {
+                restore_hwnd: Some(root),
+                voice_target_hwnd: Some(root),
+            }
+        } else {
+            MenuRestorePlan {
+                restore_hwnd: previous_foreground,
+                voice_target_hwnd: None,
+            }
+        }
+    } else {
+        MenuRestorePlan {
+            restore_hwnd: previous_foreground,
+            voice_target_hwnd: previous_foreground_is_ours
+                .then_some(previous_foreground)
+                .flatten(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MenuCloseAction {
     None,
     WaitForRestore,
@@ -67,13 +117,34 @@ pub(crate) enum FocusCallbackDecision {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FocusStabilityState {
+    pub foreground_hwnd: Option<isize>,
+    pub focus_hwnd: Option<isize>,
+    pub focused_context_id: Option<usize>,
+    pub input_generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FocusReturnSnapshot {
     pub foreground_hwnd: Option<isize>,
     pub foreground_is_ours: bool,
-    pub has_focused_context: bool,
+    pub focus_hwnd: Option<isize>,
+    pub focused_context_id: Option<usize>,
+    pub input_generation: u64,
     pub thread_has_focus: bool,
     pub voice_field_match: FieldMatch,
     pub voice_still_active: bool,
+}
+
+impl FocusReturnSnapshot {
+    fn stability_state(&self) -> FocusStabilityState {
+        FocusStabilityState {
+            foreground_hwnd: self.foreground_hwnd,
+            focus_hwnd: self.focus_hwnd,
+            focused_context_id: self.focused_context_id,
+            input_generation: self.input_generation,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,20 +160,21 @@ pub(crate) enum FocusReturnDecision {
 enum MenuVoicePhase {
     #[default]
     Idle,
-    MenuOpen {
+    /// Entered only when a dictation is already running when the context menu
+    /// opens. Without an active dictation, the guard stays `Idle` while the
+    /// menu is open so every focus callback behaves as before.
+    MenuOpenWithVoice {
         owner_hwnd: isize,
-        previous_foreground: Option<isize>,
-        previous_foreground_is_ours: bool,
-        had_active_voice: bool,
         deferred_focus_reset: bool,
     },
     AwaitingFocusReturn {
-        previous_foreground: Option<isize>,
-        previous_foreground_is_ours: bool,
+        target_foreground: Option<isize>,
+        foreign_previous_foreground: Option<isize>,
         toggle_pending: bool,
         had_active_voice: bool,
         deferred_focus_reset: bool,
         restoring_menu_focus: bool,
+        stable: Option<(FocusStabilityState, Instant)>,
         deadline: Instant,
     },
 }
@@ -124,32 +196,41 @@ impl VoiceMenuFocusGuard {
         matches!(self.phase, MenuVoicePhase::AwaitingFocusReturn { .. })
     }
 
+    pub(crate) fn is_ready_for_timer(&self) -> bool {
+        matches!(
+            self.phase,
+            MenuVoicePhase::AwaitingFocusReturn {
+                restoring_menu_focus: false,
+                ..
+            }
+        )
+    }
+
     pub(crate) fn had_active_voice(&self) -> bool {
         match self.phase {
             MenuVoicePhase::Idle => false,
-            MenuVoicePhase::MenuOpen {
-                had_active_voice, ..
-            }
-            | MenuVoicePhase::AwaitingFocusReturn {
+            MenuVoicePhase::MenuOpenWithVoice { .. } => true,
+            MenuVoicePhase::AwaitingFocusReturn {
                 had_active_voice, ..
             } => had_active_voice,
         }
     }
 
-    pub(crate) fn begin_menu(
-        &mut self,
-        owner_hwnd: isize,
-        previous_foreground: Option<isize>,
-        previous_foreground_is_ours: bool,
-        had_active_voice: bool,
-    ) {
-        self.phase = MenuVoicePhase::MenuOpen {
-            owner_hwnd,
-            previous_foreground,
-            previous_foreground_is_ours,
-            had_active_voice,
-            deferred_focus_reset: false,
-        };
+    /// Focus callbacks are only suppressed when a dictation was already active
+    /// when the menu opened.
+    pub(crate) fn suppresses_focus_callbacks(&self) -> bool {
+        self.had_active_voice()
+    }
+
+    pub(crate) fn begin_menu(&mut self, owner_hwnd: isize, had_active_voice: bool) {
+        if had_active_voice {
+            self.phase = MenuVoicePhase::MenuOpenWithVoice {
+                owner_hwnd,
+                deferred_focus_reset: false,
+            };
+        } else {
+            self.phase = MenuVoicePhase::Idle;
+        }
     }
 
     pub(crate) fn finish_menu_before_restore(
@@ -157,47 +238,68 @@ impl VoiceMenuFocusGuard {
         selected_voice: bool,
         menu_dismissed: bool,
         menu_still_foreground: bool,
+        voice_target_hwnd: Option<isize>,
+        foreign_previous_foreground: Option<isize>,
         now: Instant,
     ) -> MenuCloseAction {
-        let MenuVoicePhase::MenuOpen {
-            previous_foreground,
-            previous_foreground_is_ours,
-            had_active_voice,
-            deferred_focus_reset,
-            ..
-        } = self.phase
-        else {
-            return MenuCloseAction::None;
-        };
-        if selected_voice {
-            self.phase = MenuVoicePhase::AwaitingFocusReturn {
-                previous_foreground,
-                previous_foreground_is_ours,
-                toggle_pending: true,
-                had_active_voice,
-                deferred_focus_reset,
-                restoring_menu_focus: true,
-                deadline: now + VOICE_MENU_FOCUS_RETURN_TIMEOUT,
-            };
-            MenuCloseAction::WaitForRestore
-        } else if menu_dismissed && had_active_voice && menu_still_foreground {
-            self.phase = MenuVoicePhase::AwaitingFocusReturn {
-                previous_foreground,
-                previous_foreground_is_ours,
-                toggle_pending: false,
-                had_active_voice: true,
-                deferred_focus_reset,
-                restoring_menu_focus: true,
-                deadline: now + VOICE_MENU_FOCUS_RETURN_TIMEOUT,
-            };
-            MenuCloseAction::WaitForRestore
-        } else {
-            self.phase = MenuVoicePhase::Idle;
-            if deferred_focus_reset || (had_active_voice && !menu_still_foreground) {
-                MenuCloseAction::RunDeferredReset
-            } else {
+        match self.phase {
+            MenuVoicePhase::Idle => {
+                if selected_voice && menu_still_foreground {
+                    if let Some(target) = voice_target_hwnd {
+                        self.phase = MenuVoicePhase::AwaitingFocusReturn {
+                            target_foreground: Some(target),
+                            foreign_previous_foreground,
+                            toggle_pending: true,
+                            had_active_voice: false,
+                            deferred_focus_reset: false,
+                            restoring_menu_focus: true,
+                            stable: None,
+                            deadline: now + VOICE_MENU_FOCUS_RETURN_TIMEOUT,
+                        };
+                        return MenuCloseAction::WaitForRestore;
+                    }
+                }
                 MenuCloseAction::None
             }
+            MenuVoicePhase::MenuOpenWithVoice {
+                deferred_focus_reset,
+                ..
+            } => {
+                if selected_voice && menu_still_foreground {
+                    if let Some(target) = voice_target_hwnd {
+                        self.phase = MenuVoicePhase::AwaitingFocusReturn {
+                            target_foreground: Some(target),
+                            foreign_previous_foreground,
+                            toggle_pending: true,
+                            had_active_voice: true,
+                            deferred_focus_reset,
+                            restoring_menu_focus: true,
+                            stable: None,
+                            deadline: now + VOICE_MENU_FOCUS_RETURN_TIMEOUT,
+                        };
+                        return MenuCloseAction::WaitForRestore;
+                    }
+                } else if menu_dismissed && menu_still_foreground {
+                    self.phase = MenuVoicePhase::AwaitingFocusReturn {
+                        target_foreground: voice_target_hwnd,
+                        foreign_previous_foreground,
+                        toggle_pending: false,
+                        had_active_voice: true,
+                        deferred_focus_reset,
+                        restoring_menu_focus: true,
+                        stable: None,
+                        deadline: now + VOICE_MENU_FOCUS_RETURN_TIMEOUT,
+                    };
+                    return MenuCloseAction::WaitForRestore;
+                }
+                self.phase = MenuVoicePhase::Idle;
+                if deferred_focus_reset || !menu_still_foreground {
+                    MenuCloseAction::RunDeferredReset
+                } else {
+                    MenuCloseAction::None
+                }
+            }
+            MenuVoicePhase::AwaitingFocusReturn { .. } => MenuCloseAction::None,
         }
     }
 
@@ -217,19 +319,27 @@ impl VoiceMenuFocusGuard {
         foreground_is_ours: bool,
         had_active_voice: bool,
         now: Instant,
-    ) {
-        if !self.is_idle() {
-            return;
+    ) -> bool {
+        if !self.is_idle() || !foreground_is_ours || foreground.is_none() {
+            return false;
         }
         self.phase = MenuVoicePhase::AwaitingFocusReturn {
-            previous_foreground: foreground,
-            previous_foreground_is_ours: foreground_is_ours,
+            target_foreground: foreground,
+            foreign_previous_foreground: None,
             toggle_pending: true,
             had_active_voice,
             deferred_focus_reset: false,
             restoring_menu_focus: false,
+            stable: None,
             deadline: now + VOICE_MENU_FOCUS_RETURN_TIMEOUT,
         };
+        true
+    }
+
+    pub(crate) fn note_focus_callback(&mut self) {
+        if let MenuVoicePhase::AwaitingFocusReturn { stable, .. } = &mut self.phase {
+            *stable = None;
+        }
     }
 
     pub(crate) fn on_focus_callback(
@@ -241,10 +351,9 @@ impl VoiceMenuFocusGuard {
     ) -> FocusCallbackDecision {
         match self.phase {
             MenuVoicePhase::Idle => FocusCallbackDecision::NormalReset,
-            MenuVoicePhase::MenuOpen {
+            MenuVoicePhase::MenuOpenWithVoice {
                 owner_hwnd,
                 ref mut deferred_focus_reset,
-                ..
             } => {
                 if current_foreground == Some(owner_hwnd) || current_foreground.is_none() {
                     *deferred_focus_reset = true;
@@ -255,42 +364,39 @@ impl VoiceMenuFocusGuard {
                 }
             }
             MenuVoicePhase::AwaitingFocusReturn {
-                previous_foreground,
-                previous_foreground_is_ours,
-                had_active_voice,
-                ref mut deferred_focus_reset,
+                had_active_voice: false,
+                ref mut stable,
                 ..
             } => {
-                if is_kill_focus {
-                    if previous_foreground_is_ours
-                        && current_foreground.is_some()
-                        && (!current_foreground_is_ours
-                            || current_foreground != previous_foreground)
-                    {
-                        self.phase = MenuVoicePhase::Idle;
-                        return FocusCallbackDecision::NormalReset;
-                    }
-                    *deferred_focus_reset = true;
-                    return FocusCallbackDecision::SuppressReset;
-                }
-                if !current_foreground_is_ours && current_foreground.is_some() {
-                    if previous_foreground_is_ours {
-                        self.phase = MenuVoicePhase::Idle;
-                    }
-                    return FocusCallbackDecision::NormalReset;
-                }
-                if previous_foreground_is_ours
-                    && current_foreground.is_some()
-                    && current_foreground != previous_foreground
-                {
+                *stable = None;
+                FocusCallbackDecision::NormalReset
+            }
+            MenuVoicePhase::AwaitingFocusReturn {
+                target_foreground,
+                foreign_previous_foreground,
+                had_active_voice: true,
+                ref mut deferred_focus_reset,
+                ref mut stable,
+                ..
+            } => {
+                *stable = None;
+                let foreground_in_transit = current_foreground.is_none()
+                    || (foreign_previous_foreground.is_some()
+                        && current_foreground == foreign_previous_foreground);
+                let foreground_moved_away = !foreground_in_transit
+                    && (!current_foreground_is_ours
+                        || target_foreground.is_some_and(|t| current_foreground != Some(t)));
+                if foreground_moved_away {
                     self.phase = MenuVoicePhase::Idle;
                     return FocusCallbackDecision::NormalReset;
                 }
+                if is_kill_focus {
+                    *deferred_focus_reset = true;
+                    return FocusCallbackDecision::SuppressReset;
+                }
                 match returning_same_context {
                     Some(false) => {
-                        if had_active_voice {
-                            self.phase = MenuVoicePhase::Idle;
-                        }
+                        self.phase = MenuVoicePhase::Idle;
                         FocusCallbackDecision::NormalReset
                     }
                     Some(true) | None => FocusCallbackDecision::SuppressReset,
@@ -306,12 +412,17 @@ impl VoiceMenuFocusGuard {
     ) -> bool {
         match self.phase {
             MenuVoicePhase::Idle => false,
-            MenuVoicePhase::MenuOpen { owner_hwnd, .. } => {
+            MenuVoicePhase::MenuOpenWithVoice { owner_hwnd, .. } => {
                 current_foreground == Some(owner_hwnd) || current_foreground.is_none()
             }
             MenuVoicePhase::AwaitingFocusReturn {
-                previous_foreground,
-                previous_foreground_is_ours,
+                had_active_voice: false,
+                ..
+            } => false,
+            MenuVoicePhase::AwaitingFocusReturn {
+                target_foreground,
+                foreign_previous_foreground,
+                had_active_voice: true,
                 restoring_menu_focus,
                 deadline,
                 ..
@@ -320,11 +431,13 @@ impl VoiceMenuFocusGuard {
                     true
                 } else if now >= deadline {
                     false
-                } else if previous_foreground_is_ours
-                    && current_foreground.is_some()
-                    && current_foreground != previous_foreground
+                } else if current_foreground.is_none()
+                    || (foreign_previous_foreground.is_some()
+                        && current_foreground == foreign_previous_foreground)
                 {
-                    false
+                    true
+                } else if let Some(target) = target_foreground {
+                    current_foreground == Some(target)
                 } else {
                     true
                 }
@@ -338,12 +451,13 @@ impl VoiceMenuFocusGuard {
         now: Instant,
     ) -> FocusReturnDecision {
         let MenuVoicePhase::AwaitingFocusReturn {
-            previous_foreground,
-            previous_foreground_is_ours,
+            target_foreground,
+            foreign_previous_foreground,
             toggle_pending,
             had_active_voice,
             deferred_focus_reset,
             restoring_menu_focus,
+            ref mut stable,
             deadline,
         } = self.phase
         else {
@@ -358,59 +472,76 @@ impl VoiceMenuFocusGuard {
                 run_deferred_reset: deferred_focus_reset,
             };
         }
-        let foreground_moved_away = previous_foreground_is_ours
-            && snapshot.foreground_hwnd.is_some()
-            && (!snapshot.foreground_is_ours || snapshot.foreground_hwnd != previous_foreground);
+        let foreground_in_transit = snapshot.foreground_hwnd.is_none()
+            || (foreign_previous_foreground.is_some()
+                && snapshot.foreground_hwnd == foreign_previous_foreground);
+        let foreground_moved_away = !foreground_in_transit
+            && (!snapshot.foreground_is_ours
+                || target_foreground.is_some_and(|target| snapshot.foreground_hwnd != Some(target)));
         if foreground_moved_away {
             self.phase = MenuVoicePhase::Idle;
             return FocusReturnDecision::Abort {
                 run_deferred_reset: had_active_voice || deferred_focus_reset,
             };
         }
+        if now >= deadline {
+            self.phase = MenuVoicePhase::Idle;
+            return FocusReturnDecision::Abort {
+                run_deferred_reset: had_active_voice || deferred_focus_reset,
+            };
+        }
         let foreground_ready = snapshot.foreground_is_ours
-            && (!previous_foreground_is_ours || snapshot.foreground_hwnd == previous_foreground);
-        if foreground_ready && snapshot.has_focused_context && snapshot.thread_has_focus {
+            && target_foreground.map_or(true, |target| snapshot.foreground_hwnd == Some(target));
+        let field_ready = if foreground_ready
+            && snapshot.focused_context_id.is_some()
+            && snapshot.thread_has_focus
+        {
             if had_active_voice {
                 match snapshot.voice_field_match {
-                    FieldMatch::Same => {
-                        self.phase = MenuVoicePhase::Idle;
-                        return if toggle_pending {
-                            FocusReturnDecision::ExecuteToggle
-                        } else {
-                            FocusReturnDecision::ResumeActiveVoice
-                        };
-                    }
+                    FieldMatch::Same => true,
                     FieldMatch::Different => {
                         self.phase = MenuVoicePhase::Idle;
                         return FocusReturnDecision::Abort {
                             run_deferred_reset: true,
                         };
                     }
-                    FieldMatch::Unknown => {}
+                    FieldMatch::Unknown => false,
                 }
             } else {
-                self.phase = MenuVoicePhase::Idle;
-                return if toggle_pending {
-                    FocusReturnDecision::ExecuteToggle
-                } else {
-                    FocusReturnDecision::Idle
-                };
-            }
-        }
-        if now >= deadline {
-            self.phase = MenuVoicePhase::Idle;
-            FocusReturnDecision::Abort {
-                run_deferred_reset: had_active_voice || deferred_focus_reset,
+                true
             }
         } else {
-            FocusReturnDecision::Wait
+            false
+        };
+        if !field_ready {
+            *stable = None;
+            return FocusReturnDecision::Wait;
+        }
+        let current = snapshot.stability_state();
+        match *stable {
+            Some((prev, first_seen_at)) if prev == current => {
+                if now.saturating_duration_since(first_seen_at) >= VOICE_MENU_FOCUS_TICK_INTERVAL {
+                    self.phase = MenuVoicePhase::Idle;
+                    if toggle_pending {
+                        FocusReturnDecision::ExecuteToggle
+                    } else {
+                        FocusReturnDecision::ResumeActiveVoice
+                    }
+                } else {
+                    FocusReturnDecision::Wait
+                }
+            }
+            _ => {
+                *stable = Some((current, now));
+                FocusReturnDecision::Wait
+            }
         }
     }
 
     pub(crate) fn reset(&mut self) -> bool {
         let had_deferred = match self.phase {
             MenuVoicePhase::Idle => false,
-            MenuVoicePhase::MenuOpen {
+            MenuVoicePhase::MenuOpenWithVoice {
                 deferred_focus_reset,
                 ..
             }

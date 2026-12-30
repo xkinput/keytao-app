@@ -506,22 +506,33 @@ impl ITfThreadMgrEventSink_Impl for ThreadMgrEventSink_Impl {
     ) -> Result<()> {
         guard(|| {
             if let Some(state) = self.state.upgrade() {
-                let context = pdimfocus.and_then(|manager| unsafe { manager.GetTop() }.ok());
-                let suppress_reset = crate::voice_win::should_suppress_focus_reset(
-                    &state,
-                    context.as_ref(),
-                    pdimfocus.is_none(),
-                );
-                if !suppress_reset {
+                if !crate::voice_win::has_active_voice_menu_guard(&state) {
                     reset_input_for_focus_change(&state);
-                }
-                if context.is_some() || !crate::voice_win::is_menu_focus_suspended(&state) {
+                    let context = pdimfocus.and_then(|manager| unsafe { manager.GetTop() }.ok());
                     refresh_input_context(&state, context.as_ref());
                     refresh_engine_for_focus(&state);
-                }
-                if pdimfocus.is_some() {
-                    refresh_language_bar(&state);
-                    crate::voice_win::on_focus_returned_for_voice_menu(&state);
+                    if pdimfocus.is_some() {
+                        refresh_language_bar(&state);
+                        crate::voice_win::note_focus_callback_for_voice_menu(&state);
+                    }
+                } else {
+                    let context = pdimfocus.and_then(|manager| unsafe { manager.GetTop() }.ok());
+                    let suppress_reset = crate::voice_win::should_suppress_focus_reset(
+                        &state,
+                        context.as_ref(),
+                        pdimfocus.is_none(),
+                    );
+                    if !suppress_reset {
+                        reset_input_for_focus_change(&state);
+                    }
+                    if context.is_some() || !crate::voice_win::is_menu_focus_suspended(&state) {
+                        refresh_input_context(&state, context.as_ref());
+                        refresh_engine_for_focus(&state);
+                    }
+                    if pdimfocus.is_some() {
+                        refresh_language_bar(&state);
+                        crate::voice_win::note_focus_callback_for_voice_menu(&state);
+                    }
                 }
             }
             append_diagnostic(format!(
@@ -626,7 +637,7 @@ impl ITfThreadFocusSink_Impl for ThreadFocusSink_Impl {
                 }
                 refresh_engine_for_focus(&state);
                 refresh_language_bar(&state);
-                crate::voice_win::on_focus_returned_for_voice_menu(&state);
+                crate::voice_win::note_focus_callback_for_voice_menu(&state);
             }
             append_diagnostic("ThreadFocusSink OnSetThreadFocus");
             Ok(())

@@ -1235,7 +1235,14 @@ impl CandidateWindow {
         {
             return false;
         }
-        unsafe { SetTimer(self.hwnd, VOICE_MENU_FOCUS_TIMER_ID, 25, None) != 0 }
+        unsafe {
+            SetTimer(
+                self.hwnd,
+                VOICE_MENU_FOCUS_TIMER_ID,
+                crate::voice_state::VOICE_MENU_FOCUS_TICK_INTERVAL.as_millis() as u32,
+                None,
+            ) != 0
+        }
     }
 
     pub(crate) fn disarm_voice_menu_focus(&mut self) {

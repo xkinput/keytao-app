@@ -227,6 +227,8 @@ impl Drop for MenuOpenGuard {
 struct MenuOwner {
     window: HWND,
     previous_foreground: HWND,
+    previous_foreground_is_ours: bool,
+    field_root_window: Option<HWND>,
     state: WeakState,
     finished: bool,
 }
@@ -237,19 +239,41 @@ impl MenuOwner {
         let selected_voice = selected == MENU_VOICE;
         let menu_dismissed = selected == 0;
         let menu_still_foreground = unsafe { GetForegroundWindow() == self.window };
+        let prev_fg =
+            (!self.previous_foreground.is_invalid()).then_some(self.previous_foreground.0 as isize);
+        let live_field_root = self
+            .field_root_window
+            .filter(|&hwnd| crate::voice_win::is_live_own_process_window(hwnd))
+            .map(|hwnd| hwnd.0 as isize);
+        let plan = crate::voice_state::plan_menu_restore(
+            selected_voice,
+            prev_fg,
+            self.previous_foreground_is_ours,
+            live_field_root,
+        );
+        let foreign_previous_foreground = (!self.previous_foreground_is_ours)
+            .then_some(prev_fg)
+            .flatten();
         let close_action = self.state.upgrade().map(|st| {
             crate::voice_win::finish_voice_menu_before_restore(
                 &st,
                 selected_voice,
                 menu_dismissed,
                 menu_still_foreground,
+                plan.voice_target_hwnd,
+                foreign_previous_foreground,
             )
         });
         unsafe {
             // Do not take focus back if the user switched windows while the
             // menu was open. Dispatch the selected action only after this.
-            if menu_still_foreground && !self.previous_foreground.is_invalid() {
-                let _ = SetForegroundWindow(self.previous_foreground);
+            if menu_still_foreground {
+                if let Some(restore_raw) = plan.restore_hwnd {
+                    let restore_hwnd = HWND(restore_raw as *mut _);
+                    if !restore_hwnd.is_invalid() {
+                        let _ = SetForegroundWindow(restore_hwnd);
+                    }
+                }
             }
             let _ = DestroyWindow(self.window);
         }
@@ -299,6 +323,15 @@ fn show_context_menu(
         // foreground owner lets a tray menu dismiss on an outside click.
         // STATIC is a system class: no DLL callback remains after this call.
         let previous_foreground = GetForegroundWindow();
+        let previous_foreground_is_ours =
+            crate::voice_win::window_belongs_to_current_process(previous_foreground);
+        let field_root_window = (!previous_foreground_is_ours)
+            .then(|| {
+                state
+                    .upgrade()
+                    .and_then(|st| crate::voice_win::capture_thread_field_root_window(&st))
+            })
+            .flatten();
         let window = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             w!("STATIC"),
@@ -316,11 +349,13 @@ fn show_context_menu(
         let mut owner = MenuOwner {
             window,
             previous_foreground,
+            previous_foreground_is_ours,
+            field_root_window,
             state: state.clone(),
             finished: false,
         };
         if let Some(st) = state.upgrade() {
-            crate::voice_win::begin_voice_menu(&st, owner.window, owner.previous_foreground);
+            crate::voice_win::begin_voice_menu(&st, owner.window);
         }
         let _ = SetForegroundWindow(owner.window);
         let mut flags = TPM_NONOTIFY | TPM_RETURNCMD | TPM_RIGHTBUTTON;
@@ -497,7 +532,7 @@ impl ITfLangBarItemButton_Impl for LanguageBarButton_Impl {
                 launch_action,
                 || {
                     if let Some(state) = self.state.upgrade() {
-                        crate::voice_win::trigger_voice_from_menu(&state);
+                        crate::voice_win::trigger_voice_from_context_menu(&state);
                     }
                     Ok(())
                 },
@@ -519,7 +554,7 @@ impl ITfLangBarItemButton_Impl for LanguageBarButton_Impl {
         guard(|| {
             dispatch_menu_action(id, launch_action, || {
                 if let Some(state) = self.state.upgrade() {
-                    crate::voice_win::trigger_voice_from_menu(&state);
+                    crate::voice_win::trigger_voice_from_direct_menu_select(&state);
                 }
                 Ok(())
             })
