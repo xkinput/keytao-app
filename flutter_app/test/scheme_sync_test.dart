@@ -119,6 +119,7 @@ class SyncCore implements RustLibApi {
     numberRowEnabled: false,
     candidateFontScale: 1.0,
     doubleSpacePeriodEnabled: true,
+    embeddedComposition: false,
     symbolAutoReturn: false,
     phrases: ['谢谢'],
     clipboardHistoryEnabled: true,

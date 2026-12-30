@@ -28,6 +28,7 @@ void main() {
       numberRowEnabled: true,
       candidateFontScale: 1.17,
       doubleSpacePeriodEnabled: false,
+      embeddedComposition: true,
       symbolAutoReturn: true,
       phrases: ['Custom phrase'],
       clipboardHistoryEnabled: false,
@@ -70,6 +71,7 @@ void main() {
         numberRowEnabled: original.numberRowEnabled,
         candidateFontScale: original.candidateFontScale,
         doubleSpacePeriodEnabled: original.doubleSpacePeriodEnabled,
+        embeddedComposition: original.embeddedComposition,
         symbolAutoReturn: original.symbolAutoReturn,
         phrases: original.phrases,
         clipboardHistoryEnabled: original.clipboardHistoryEnabled,
@@ -98,6 +100,7 @@ void main() {
     });
     expect(reordered.phrases, ['Second', 'First']);
     expect(reordered.symbolAutoReturn, original.symbolAutoReturn);
+    expect(androidDefaults['embeddedComposition'], false);
     expect(androidDefaults['symbolAutoReturn'], false);
     expect(androidDefaults['phrases'], ['谢谢', '好的', '收到', '稍等', '我在路上']);
     final minimum = patchAndroidSettings(original, {
@@ -148,6 +151,7 @@ void main() {
     expect(defaults.clipboardReturnAfterPaste, isTrue);
     expect(defaults.clipboardHideSensitive, isTrue);
     final reset = patchAndroidSettings(original, androidDefaults);
+    expect(reset.embeddedComposition, isFalse);
     expect(reset.englishMode, 'schema');
     expect(reset.clipboardHistoryEnabled, isTrue);
     expect(reset.clipboardHistoryLimit, 50);
@@ -195,6 +199,7 @@ void main() {
       numberRowEnabled: false,
       candidateFontScale: 1.0,
       doubleSpacePeriodEnabled: false,
+      embeddedComposition: false,
       symbolAutoReturn: false,
       phrases: const [],
       clipboardHistoryEnabled: true,

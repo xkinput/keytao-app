@@ -238,14 +238,53 @@ void main() {
     (BridgePlatform.ios, TargetPlatform.iOS),
   ]) {
     testWidgets(
-      '${platform.name} sets the candidate count, and no panel mode',
+      '${platform.name} sets the candidate count and phone embedded mode',
       (tester) async {
         final c = _Controller(platform);
+        // Theme trap: desktop theme.yaml embeddedComposition: true must not turn on phone switch.
+        final ui = c.uiSettings!;
+        c.uiSettings = ImeUiSettingsDto(
+          colorScheme: ui.colorScheme,
+          effectiveColorScheme: ui.effectiveColorScheme,
+          orientation: ui.orientation,
+          embeddedComposition: true,
+          effectiveEmbeddedComposition: true,
+          hideCandidatePanel: ui.hideCandidatePanel,
+          showTrayModeIndicator: ui.showTrayModeIndicator,
+          accentColor: ui.accentColor,
+          cornerRadius: ui.cornerRadius,
+          backgroundColor: ui.backgroundColor,
+          fontSize: ui.fontSize,
+          themeExists: ui.themeExists,
+          themePath: ui.themePath,
+          message: ui.message,
+        );
         await _pump(tester, c);
         expect(find.text(AppStrings.embedded), findsNothing);
         await _open(tester, '输入与候选');
         expect(find.text('隐藏'), findsNothing);
-        expect(find.text(AppStrings.embedded), findsNothing);
+        final embeddedTile = tester.widget<SettingTile>(
+          find.byKey(const ValueKey('mobile-toggle-embeddedComposition')),
+        );
+        expect(embeddedTile.label, AppStrings.embedded);
+        expect(embeddedTile.description, isNull);
+        AppSwitch embeddedSwitch() => tester.widget<AppSwitch>(
+          find.byWidgetPredicate(
+            (widget) => widget is AppSwitch && widget.label == AppStrings.embedded,
+          ),
+        );
+        expect(embeddedSwitch().value, isFalse);
+        embeddedSwitch().onChanged!(true);
+        await tester.pumpAndSettle();
+        expect(embeddedSwitch().value, isTrue);
+        expect(c.androidSettings!.embeddedComposition, isTrue);
+        embeddedSwitch().onChanged!(false);
+        await tester.pumpAndSettle();
+        expect(embeddedSwitch().value, isFalse);
+        expect(c.patches, [
+          {'embeddedComposition': true},
+          {'embeddedComposition': false},
+        ]);
         for (final (label, size) in [('10', 10), ('跟随方案', null)]) {
           await _tap(tester, find.byType(AppSelect<int>));
           await _tap(tester, find.text(label).last);
