@@ -401,10 +401,18 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private var selectionModeActive = false
     private var schemaReady = true
     private var statusMessage: String? = null
+    private var statusMessageActionLabel: String? = null
+    private var statusMessageActionCallback: (() -> Unit)? = null
+    private var statusMessageActionRect: RectF? = null
+    private var statusMessageActionPressed = false
     private var statusMessageDismissRect: RectF? = null
     private var statusMessageDismissPressed = false
     private val hideStatusMessage = Runnable {
         statusMessage = null
+        statusMessageActionLabel = null
+        statusMessageActionCallback = null
+        statusMessageActionRect = null
+        statusMessageActionPressed = false
         statusMessageDismissRect = null
         statusMessageDismissPressed = false
         rebuildInteractiveRects()
@@ -1292,9 +1300,17 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         invalidate()
     }
 
-    fun showMessage(message: String, durationMs: Long? = null) {
+    fun showMessage(
+        message: String,
+        durationMs: Long? = null,
+        actionLabel: String? = null,
+        onAction: (() -> Unit)? = null,
+    ) {
         removeCallbacks(hideStatusMessage)
         statusMessage = message
+        statusMessageActionLabel = actionLabel?.takeIf { it.isNotBlank() && onAction != null }
+        statusMessageActionCallback = onAction.takeIf { statusMessageActionLabel != null }
+        statusMessageActionPressed = false
         statusMessageDismissPressed = false
         durationMs?.let { postDelayed(hideStatusMessage, it) }
         rebuildInteractiveRects()
@@ -1304,6 +1320,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun dismissStatusMessage() {
         removeCallbacks(hideStatusMessage)
         statusMessage = null
+        statusMessageActionLabel = null
+        statusMessageActionCallback = null
+        statusMessageActionRect = null
+        statusMessageActionPressed = false
         statusMessageDismissRect = null
         statusMessageDismissPressed = false
         rebuildInteractiveRects()
@@ -1869,6 +1889,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         toolbarLogoSize = 0f
         backspacePreviewRect = null
         backspacePreviewDismissRect = null
+        statusMessageActionRect = null
         statusMessageDismissRect = null
         searchBackRect = null
         searchFieldRect = null
@@ -1906,6 +1927,23 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                         dismissLeft + dismissWidth,
                         dismissTop + dismissHeight,
                     )
+                    val actionLabel = statusMessageActionLabel
+                    if (!actionLabel.isNullOrBlank()) {
+                        textPaint.typeface = theme.typeface
+                        fitTextSize(sp(labelSizeSp), dismissHeight)
+                        val actionWidth = (kotlin.math.ceil(textPaint.measureText(actionLabel)) + dp(20f))
+                            .coerceAtLeast(dp(44f))
+                            .coerceAtMost((dismissLeft - gap - leftPadding).coerceAtLeast(0f))
+                        if (actionWidth > dp(24f)) {
+                            val actionRight = (dismissLeft - gap).coerceAtLeast(leftPadding)
+                            statusMessageActionRect = RectF(
+                                (actionRight - actionWidth).coerceAtLeast(leftPadding),
+                                dismissTop,
+                                actionRight,
+                                dismissTop + dismissHeight,
+                            )
+                        }
+                    }
                 }
             }
             CandidateBarContent.FUNCTION_PANEL -> {
@@ -2872,8 +2910,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 backspacePreviewPressed = !backspacePreviewDismissPressed &&
                     !backspacePreviewPendingSelection &&
                     backspacePreviewRect?.contains(event.x, event.y) == true
-                statusMessageDismissPressed = statusMessageDismissRect?.contains(event.x, event.y) == true
-                if (backspacePreviewPressed || backspacePreviewDismissPressed || statusMessageDismissPressed) {
+                statusMessageActionPressed = statusMessageActionRect?.contains(event.x, event.y) == true
+                statusMessageDismissPressed = !statusMessageActionPressed &&
+                    statusMessageDismissRect?.contains(event.x, event.y) == true
+                if (backspacePreviewPressed || backspacePreviewDismissPressed ||
+                    statusMessageActionPressed || statusMessageDismissPressed
+                ) {
                     panelGesturePointerId = pointerId
                     downX = event.x
                     downY = event.y
@@ -3221,6 +3263,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 keyboardDismissConsumed = false
                 backspacePreviewPressed = false
                 backspacePreviewDismissPressed = false
+                statusMessageActionPressed = false
                 statusMessageDismissPressed = false
                 resetExpandedCandidateTouch()
                 keyboardScrollTouchActive = false
@@ -3336,8 +3379,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 return
             }
             CandidateBarContent.STATUS_MESSAGE -> {
+                val actionRect = statusMessageActionRect
                 val dismissRect = statusMessageDismissRect
-                val textRight = (dismissRect?.left?.minus(gap) ?: (width - leftPadding)).coerceAtLeast(leftPadding)
+                val rightBound = actionRect?.left ?: dismissRect?.left
+                val textRight = (rightBound?.minus(gap) ?: (width - leftPadding)).coerceAtLeast(leftPadding)
                 fitTextSize(sp(preeditSizeSp), barControlHeight(barHeight))
                 textPaint.color = statusMessageColor()
                 textPaint.textAlign = Paint.Align.LEFT
@@ -3350,6 +3395,18 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     textPaint,
                 )
                 canvas.restore()
+                if (actionRect != null && !statusMessageActionLabel.isNullOrBlank()) {
+                    drawToolbarSurface(canvas, actionRect, pressed = statusMessageActionPressed, active = true)
+                    val fitted = fitTextSize(sp(labelSizeSp), actionRect.height())
+                    textPaint.color = toolbarForegroundColor(pressed = statusMessageActionPressed, active = true)
+                    textPaint.textAlign = Paint.Align.CENTER
+                    canvas.drawText(
+                        statusMessageActionLabel!!,
+                        actionRect.centerX(),
+                        actionRect.centerY() + fitted.baselineOffsetPx,
+                        textPaint,
+                    )
+                }
                 if (dismissRect != null) {
                     drawBannerBackButton(canvas, dismissRect, statusMessageDismissPressed)
                 }
@@ -10279,6 +10336,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 backspacePreviewPressed = backspacePreviewRect?.contains(x, y) == true
                 invalidate()
             }
+            statusMessageActionPressed -> {
+                statusMessageActionPressed = statusMessageActionRect?.contains(x, y) == true
+                invalidate()
+            }
             statusMessageDismissPressed -> {
                 statusMessageDismissPressed = statusMessageDismissRect?.contains(x, y) == true
                 invalidate()
@@ -10536,6 +10597,19 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             if (activate) {
                 listener?.onKeyCommand(backspaceGestureCommand("restoreGesture"))
                 hideBackspacePreviewRunnable.run()
+            }
+            return true
+        }
+        if (statusMessageActionPressed || statusMessageActionRect?.contains(downX, downY) == true) {
+            val activate = statusMessageActionPressed && statusMessageActionRect?.contains(x, y) == true
+            val callback = statusMessageActionCallback
+            statusMessageActionPressed = false
+            if (activate) {
+                performConfiguredSelectionFeedback(playSound = false)
+                dismissStatusMessage()
+                callback?.invoke()
+            } else {
+                invalidate()
             }
             return true
         }

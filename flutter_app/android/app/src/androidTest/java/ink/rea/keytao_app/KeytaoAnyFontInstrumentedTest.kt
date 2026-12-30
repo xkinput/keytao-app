@@ -1209,7 +1209,6 @@ class KeytaoAnyFontInstrumentedTest {
             onRequestPaste = { null },
             onSwitchField = {},
             onSubmit = { _, _ -> },
-            onOpenAdvanced = { _, _ -> },
             onDismissed = {},
         )
         val qaContent = invokePrivateMethod(quickAdd, "buildContentView") as View

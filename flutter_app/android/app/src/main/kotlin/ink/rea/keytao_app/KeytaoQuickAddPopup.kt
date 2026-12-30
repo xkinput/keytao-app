@@ -14,7 +14,92 @@ import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.TextView
+import androidx.core.view.ViewCompat
 import kotlin.math.roundToInt
+
+internal sealed class WordCardActionPlan {
+    data class OpenAddCard(
+        val packageKey: String?,
+        val schemaId: String?,
+        val initialWord: String,
+        val initialCode: String,
+    ) : WordCardActionPlan()
+
+    data class OpenEditCard(
+        val packageKey: String?,
+        val schemaId: String?,
+        val originalWord: String,
+        val originalCode: String,
+    ) : WordCardActionPlan()
+
+    data class ImmediatePin(
+        val packageKey: String?,
+        val schemaId: String?,
+        val word: String,
+        val code: String,
+    ) : WordCardActionPlan()
+
+    data class ImmediateHide(
+        val packageKey: String?,
+        val schemaId: String?,
+        val word: String,
+        val code: String,
+    ) : WordCardActionPlan()
+
+    data class Unsupported(val action: String) : WordCardActionPlan()
+}
+
+internal fun resolveWordCardAction(
+    request: Map<String, *>,
+    fallbackPackageKey: String?,
+    fallbackSchemaId: String?,
+): WordCardActionPlan {
+    val action = (request["action"] as? String)?.trim().orEmpty()
+    val packageKey = (request["packageKey"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: fallbackPackageKey
+    val schemaId = (request["schema"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: fallbackSchemaId
+    val word = (request["word"] as? String).orEmpty().trim()
+    val code = (request["code"] as? String).orEmpty().trim().lowercase()
+    return when (action) {
+        "", "add_user_word" -> WordCardActionPlan.OpenAddCard(
+            packageKey = packageKey,
+            schemaId = schemaId,
+            initialWord = word,
+            initialCode = code,
+        )
+        "insert_code_word" -> WordCardActionPlan.OpenAddCard(
+            packageKey = packageKey,
+            schemaId = schemaId,
+            initialWord = "",
+            initialCode = code,
+        )
+        "edit_code_order" -> WordCardActionPlan.OpenEditCard(
+            packageKey = packageKey,
+            schemaId = schemaId,
+            originalWord = word,
+            originalCode = code,
+        )
+        "pin_candidate" -> WordCardActionPlan.ImmediatePin(
+            packageKey = packageKey,
+            schemaId = schemaId,
+            word = word,
+            code = code,
+        )
+        "hide_candidate" -> WordCardActionPlan.ImmediateHide(
+            packageKey = packageKey,
+            schemaId = schemaId,
+            word = word,
+            code = code,
+        )
+        else -> WordCardActionPlan.Unsupported(action)
+    }
+}
+
+internal data class QuickAddCardPlacement(
+    val yOffsetFromBottom: Int,
+    val cardTop: Int,
+    val cardBottom: Int,
+    val movedAboveCursorLine: Boolean,
+)
 
 internal fun resolveQuickAddPopupYOffset(
     windowHeight: Int,
@@ -27,9 +112,71 @@ internal fun resolveQuickAddPopupYOffset(
 }
 
 /**
- * Lightweight native IME-attached PopupWindow for instant `ozz` / quick-add word entry.
- * Anchored directly to the IME keyboard window so zero SYSTEM_ALERT_WINDOW permission
- * is required and no secondary Activity or FlutterEngine startup latency occurs.
+ * Places the floating word card above the keyboard (and above any floating code bubble)
+ * without changing IME insets. When the cursor line from `CursorAnchorInfo` would be
+ * covered by the card, moves the card above that line if there is room below [safeTopInset];
+ * otherwise keeps it at the default spot above the keyboard.
+ */
+internal fun resolveQuickAddCardPlacement(
+    windowHeight: Int,
+    safeTopInset: Int,
+    anchorTopInWindow: Int,
+    anchorHeight: Int,
+    cardHeight: Int,
+    marginPx: Int,
+    cursorLineTop: Int? = null,
+    cursorLineBottom: Int? = null,
+    floatingCodeTop: Int? = null,
+): QuickAddCardPlacement {
+    val safeMargin = marginPx.coerceAtLeast(0)
+    val safeCardHeight = cardHeight.coerceAtLeast(1)
+    val safeTop = safeTopInset.coerceAtLeast(0)
+    val effectiveWindowHeight = windowHeight.takeIf { it > 0 } ?: (anchorHeight.coerceAtLeast(0) + safeCardHeight + safeMargin * 2)
+    val defaultAnchorTop = if (windowHeight > 0 && anchorTopInWindow > 0) {
+        minOf(anchorTopInWindow, (effectiveWindowHeight - anchorHeight).coerceAtLeast(0))
+    } else {
+        (effectiveWindowHeight - anchorHeight.coerceAtLeast(0)).coerceAtLeast(0)
+    }
+    val ceilingAboveKeyboard = if (floatingCodeTop != null && floatingCodeTop > 0) {
+        minOf(defaultAnchorTop, floatingCodeTop)
+    } else {
+        defaultAnchorTop
+    }
+    val defaultBottom = (ceilingAboveKeyboard - safeMargin).coerceAtLeast(safeTop + safeCardHeight)
+    val defaultTop = (defaultBottom - safeCardHeight).coerceAtLeast(safeTop)
+    val actualDefaultBottom = defaultTop + safeCardHeight
+
+    val overlapsCursor = cursorLineTop != null &&
+        cursorLineBottom != null &&
+        cursorLineBottom > cursorLineTop &&
+        defaultTop < cursorLineBottom &&
+        actualDefaultBottom > cursorLineTop
+
+    var chosenTop = defaultTop
+    var chosenBottom = actualDefaultBottom
+    var moved = false
+    if (overlapsCursor) {
+        val movedBottom = cursorLineTop - safeMargin
+        val movedTop = movedBottom - safeCardHeight
+        if (movedTop >= safeTop) {
+            chosenTop = movedTop
+            chosenBottom = movedBottom
+            moved = true
+        }
+    }
+    val yOffsetFromBottom = (effectiveWindowHeight - chosenBottom).coerceAtLeast(0)
+    return QuickAddCardPlacement(
+        yOffsetFromBottom = yOffsetFromBottom,
+        cardTop = chosenTop,
+        cardBottom = chosenBottom,
+        movedAboveCursorLine = moved,
+    )
+}
+
+/**
+ * Compact single-row IME-attached PopupWindow for `ozz`, toolbar 加词, `add-word`,
+ * and candidate `edit_code_order`. Floats above the keyboard with zero inset changes
+ * and zero Activity / overlay permission.
  */
 class KeytaoQuickAddPopup(
     private val context: Context,
@@ -37,10 +184,13 @@ class KeytaoQuickAddPopup(
     val schemaId: String?,
     initialWord: String = "",
     initialCode: String = "",
+    val isEditMode: Boolean = false,
+    val originalWord: String = initialWord,
+    val originalCode: String = initialCode.lowercase(),
+    private var darkTheme: Boolean? = null,
     private val onRequestPaste: () -> String?,
     private val onSwitchField: (editingCode: Boolean) -> Unit,
     private val onSubmit: (word: String, code: String) -> Unit,
-    private val onOpenAdvanced: (word: String, code: String) -> Unit,
     private val onDismissed: () -> Unit,
 ) {
     enum class Field { WORD, CODE }
@@ -53,11 +203,17 @@ class KeytaoQuickAddPopup(
     private var errorText: String? = null
 
     private var popupWindow: PopupWindow? = null
+    private var anchorView: View? = null
+    private var contentRoot: LinearLayout? = null
+    private var cardWidthPx: Int = 0
     private lateinit var wordBox: LinearLayout
     private lateinit var codeBox: LinearLayout
+    private lateinit var wordLabelView: TextView
+    private lateinit var codeLabelView: TextView
     private lateinit var wordValueView: TextView
     private lateinit var codeValueView: TextView
-    private lateinit var statusView: TextView
+    private lateinit var pasteButton: TextView
+    private lateinit var errorView: TextView
     private lateinit var saveButton: TextView
 
     val isShowing: Boolean
@@ -69,51 +225,116 @@ class KeytaoQuickAddPopup(
     val isEditingCode: Boolean
         get() = isShowing && activeField == Field.CODE
 
+    val currentWord: String get() = wordText
+    val currentCode: String get() = codeText
+    val currentError: String? get() = errorText
+    val currentActiveField: Field get() = activeField
+
     private val isDark: Boolean
-        get() = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-            Configuration.UI_MODE_NIGHT_YES
+        get() = darkTheme ?: (
+            (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                Configuration.UI_MODE_NIGHT_YES
+            )
 
     private fun dp(value: Float): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, context.resources.displayMetrics).roundToInt()
 
-    fun show(anchor: View) {
-        if (isShowing || anchor.windowToken == null) return
+    fun updateThemeDark(dark: Boolean) {
+        if (darkTheme == dark) return
+        darkTheme = dark
+        applyCardColors()
+        renderState()
+    }
+
+    fun show(
+        anchor: View,
+        cursorLineTop: Int? = null,
+        cursorLineBottom: Int? = null,
+        floatingCodeTop: Int? = null,
+    ): Boolean {
+        if (isShowing || anchor.windowToken == null) return false
+        anchorView = anchor
         val content = buildContentView()
-        val width = minOf(dp(420f), (context.resources.displayMetrics.widthPixels * 0.94f).roundToInt())
+        contentRoot = content
+        val width = minOf(dp(420f), (context.resources.displayMetrics.widthPixels * 0.96f).roundToInt())
+        cardWidthPx = width
         val popup = PopupWindow(content, width, ViewGroup.LayoutParams.WRAP_CONTENT, false).apply {
             isOutsideTouchable = false
             isTouchable = true
             isClippingEnabled = true
-            elevation = dp(12f).toFloat()
+            elevation = dp(10f).toFloat()
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             setOnDismissListener {
                 popupWindow = null
+                anchorView = null
                 onDismissed()
             }
         }
         popupWindow = popup
         renderState()
+        val placement = computePlacement(anchor, content, width, cursorLineTop, cursorLineBottom, floatingCodeTop)
+        return runCatching {
+            popup.showAtLocation(anchor, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL, 0, placement.yOffsetFromBottom)
+            announceFocusedField()
+            true
+        }.getOrElse {
+            popupWindow = null
+            anchorView = null
+            onDismissed()
+            false
+        }
+    }
+
+    fun updatePlacement(
+        cursorLineTop: Int? = null,
+        cursorLineBottom: Int? = null,
+        floatingCodeTop: Int? = null,
+    ) {
+        val popup = popupWindow ?: return
+        val anchor = anchorView ?: return
+        val content = contentRoot ?: return
+        if (!popup.isShowing || anchor.windowToken == null) return
+        val placement = computePlacement(anchor, content, cardWidthPx, cursorLineTop, cursorLineBottom, floatingCodeTop)
+        runCatching {
+            popup.update(0, placement.yOffsetFromBottom, cardWidthPx, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+    }
+
+    private fun computePlacement(
+        anchor: View,
+        content: View,
+        widthPx: Int,
+        cursorLineTop: Int?,
+        cursorLineBottom: Int?,
+        floatingCodeTop: Int?,
+    ): QuickAddCardPlacement {
+        content.measure(
+            View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+        )
+        val measuredH = content.measuredHeight.coerceAtLeast(dp(50f))
         val anchorLocation = IntArray(2)
         anchor.getLocationInWindow(anchorLocation)
         val windowHeight = anchor.rootView?.height?.takeIf { it > 0 }
             ?: context.resources.displayMetrics.heightPixels
-        val yOffset = resolveQuickAddPopupYOffset(
+        val safeTop = dp(8f)
+        return resolveQuickAddCardPlacement(
             windowHeight = windowHeight,
+            safeTopInset = safeTop,
             anchorTopInWindow = anchorLocation[1],
             anchorHeight = anchor.height,
-            marginPx = dp(8f),
+            cardHeight = measuredH,
+            marginPx = dp(6f),
+            cursorLineTop = cursorLineTop,
+            cursorLineBottom = cursorLineBottom,
+            floatingCodeTop = floatingCodeTop,
         )
-        runCatching {
-            popup.showAtLocation(anchor, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL, 0, yOffset)
-        }.onFailure {
-            popupWindow = null
-            onDismissed()
-        }
     }
 
     fun dismiss() {
         val current = popupWindow ?: return
         popupWindow = null
+        anchorView = null
         runCatching { current.dismiss() }
     }
 
@@ -150,8 +371,10 @@ class KeytaoQuickAddPopup(
         if (activeField == field) return
         activeField = field
         preeditText = ""
+        errorText = null
         onSwitchField(field == Field.CODE)
         renderState()
+        announceFocusedField()
     }
 
     fun handleEnter() {
@@ -169,17 +392,30 @@ class KeytaoQuickAddPopup(
         renderState()
     }
 
-    private fun submit() {
+    internal fun submit() {
+        if (busy) return
         val w = wordText.trim()
         val c = codeText.trim().lowercase()
         if (w.isEmpty()) {
             errorText = "请输入词条"
-            focusField(Field.WORD)
+            if (activeField != Field.WORD) {
+                activeField = Field.WORD
+                preeditText = ""
+                onSwitchField(false)
+                announceFocusedField()
+            }
+            renderState()
             return
         }
         if (c.isEmpty()) {
             errorText = "请输入编码"
-            focusField(Field.CODE)
+            if (activeField != Field.CODE) {
+                activeField = Field.CODE
+                preeditText = ""
+                onSwitchField(true)
+                announceFocusedField()
+            }
+            renderState()
             return
         }
         busy = true
@@ -188,206 +424,258 @@ class KeytaoQuickAddPopup(
         onSubmit(w, c)
     }
 
-    private fun buildContentView(): View {
+    @Suppress("DEPRECATION")
+    private fun announceFocusedField() {
+        val root = contentRoot ?: return
+        val text = if (activeField == Field.WORD) "已聚焦词条" else "已聚焦编码"
+        root.announceForAccessibility(text)
+    }
+
+    internal fun buildContentView(): LinearLayout {
         val dark = isDark
-        val cardBg = if (dark) Color.parseColor("#F51E2430") else Color.parseColor("#FAFFFFFF")
-        val cardBorder = if (dark) Color.parseColor("#3DFFFFFF") else Color.parseColor("#24000000")
-        val titleInk = if (dark) Color.parseColor("#F3F6FB") else Color.parseColor("#18202C")
-        val mutedInk = if (dark) Color.parseColor("#9BA6B8") else Color.parseColor("#616E80")
-        val accent = if (dark) Color.parseColor("#6EA8FF") else Color.parseColor("#2563EB")
+        val titleInk = if (dark) Color.parseColor("#F3F6FB") else Color.parseColor("#1C1F26")
+        val mutedInk = if (dark) Color.parseColor("#9BA6B8") else Color.parseColor("#7B8798")
+        val closeInk = if (dark) Color.parseColor("#B6C0D0") else Color.parseColor("#445466")
+        val accent = if (dark) Color.parseColor("#6EA8FF") else Color.parseColor("#3F6FD8")
+        val saveInk = if (dark) Color.parseColor("#111722") else Color.WHITE
 
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14f), dp(11f), dp(14f), dp(11f))
-            background = GradientDrawable().apply {
-                setColor(cardBg)
-                cornerRadius = dp(16f).toFloat()
-                setStroke(dp(1f), cardBorder)
-            }
+            setPadding(dp(7f), dp(6f), dp(6f), dp(6f))
         }
+        contentRoot = root
+        applyCardColors()
 
-        val header = LinearLayout(context).apply {
+        val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-        }
-        val title = KeytaoInkTextView(context).apply {
-            text = "快速加词"
-            applyInkFlowing(14f, Typeface.create(typeface, Typeface.BOLD), extraLineGapDp = 2f)
-            setTextColor(titleInk)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val pasteBtn = buildChipButton("粘贴", mutedInk, dark) {
-            val clip = onRequestPaste()?.trim()
-            if (!clip.isNullOrEmpty()) appendText(clip)
-        }
-        val moreBtn = buildChipButton("完整窗口", mutedInk, dark) {
-            val w = wordText.trim()
-            val c = codeText.trim()
-            dismiss()
-            onOpenAdvanced(w, c)
-        }
-        val iconTf = KeytaoTablerIcons.typeface(context)
-        val closeBtn = buildChipButton(
-            KeytaoTablerIcons.iconTextOrFallback(context, KeytaoTablerIcons.X, KeytaoTablerIcons.FALLBACK_X),
-            mutedInk,
-            dark,
-            iconTypeface = iconTf,
-        ) { dismiss() }.apply {
-            contentDescription = "关闭"
-        }
-        header.addView(title)
-        header.addView(pasteBtn)
-        header.addView(moreBtn)
-        header.addView(closeBtn)
-        root.addView(header)
-
-        val fieldsRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(8f) }
+            )
         }
-        val (wBox, wVal) = buildFieldBox("词条", "输入或粘贴词条", titleInk, mutedInk) {
-            focusField(Field.WORD)
-        }
-        val (cBox, cVal) = buildFieldBox("编码", "输入按键编码", titleInk, mutedInk) {
-            focusField(Field.CODE)
-        }
+
+        val (wBox, wVal, wPaste) = buildWordFieldBox(titleInk, mutedInk, dark)
+        val (cBox, cVal) = buildCodeFieldBox(titleInk, mutedInk)
         wordBox = wBox
         wordValueView = wVal
+        pasteButton = wPaste
         codeBox = cBox
         codeValueView = cVal
-        fieldsRow.addView(
+
+        row.addView(
             wordBox,
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f).apply {
-                marginEnd = dp(8f)
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.25f).apply {
+                marginEnd = dp(5f)
             },
         )
-        fieldsRow.addView(
+        row.addView(
             codeBox,
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(5f)
+            },
         )
-        root.addView(fieldsRow)
 
-        val footer = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(9f) }
-        }
-        statusView = KeytaoInkTextView(context).apply {
-            applyInkFlowing(11.5f, typeface, extraLineGapDp = 1f)
-            setTextColor(mutedInk)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val cancelBtn = KeytaoInkTextView(context).apply {
-            text = "取消"
-            applyInkFlowing(12.5f, typeface, extraLineGapDp = 1f)
-            setTextColor(mutedInk)
-            setPadding(dp(12f), dp(6f), dp(12f), dp(6f))
-            setOnClickListener { if (!busy) dismiss() }
-        }
         saveButton = KeytaoInkTextView(context).apply {
-            text = "添加"
+            text = if (isEditMode) "保存" else "添加"
+            contentDescription = if (isEditMode) "保存词条" else "添加词条"
             applyInkFlowing(12.5f, Typeface.create(typeface, Typeface.BOLD), extraLineGapDp = 1f)
-            setTextColor(Color.WHITE)
-            setPadding(dp(16f), dp(6f), dp(16f), dp(6f))
+            setTextColor(saveInk)
+            gravity = Gravity.CENTER
+            minHeight = dp(36f)
+            setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
             background = GradientDrawable().apply {
                 setColor(accent)
-                cornerRadius = dp(9f).toFloat()
+                cornerRadius = dp(8.5f).toFloat()
             }
             setOnClickListener { submit() }
         }
-        footer.addView(statusView)
-        footer.addView(cancelBtn)
-        footer.addView(saveButton)
-        root.addView(footer)
+        row.addView(
+            saveButton,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = dp(2f) },
+        )
+
+        val iconTf = KeytaoTablerIcons.typeface(context)
+        val closeBtn = KeytaoInkTextView(context).apply {
+            text = KeytaoTablerIcons.iconTextOrFallback(context, KeytaoTablerIcons.X, KeytaoTablerIcons.FALLBACK_X)
+            contentDescription = "关闭"
+            gravity = Gravity.CENTER
+            if (iconTf != null) {
+                typeface = iconTf
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            } else {
+                applyInkFlowing(15f, typeface, extraLineGapDp = 1f)
+            }
+            setTextColor(closeInk)
+            minWidth = dp(30f)
+            minHeight = dp(36f)
+            setPadding(dp(5f), dp(4f), dp(5f), dp(4f))
+            setOnClickListener { if (!busy) dismiss() }
+        }
+        row.addView(
+            closeBtn,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        root.addView(row)
+
+        errorView = KeytaoInkTextView(context).apply {
+            applyInkFlowing(11.5f, typeface, extraLineGapDp = 1f)
+            setTextColor(if (dark) Color.parseColor("#F87171") else Color.parseColor("#DC2626"))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(4f)
+                marginStart = dp(2f)
+                marginEnd = dp(2f)
+            }
+        }
+        root.addView(errorView)
         return root
     }
 
-    private fun buildChipButton(
-        label: String,
-        textColor: Int,
+    private fun applyCardColors() {
+        val root = contentRoot ?: return
+        val dark = isDark
+        val cardBg = if (dark) Color.parseColor("#F51E2430") else Color.parseColor("#FCFDFF")
+        val cardBorder = if (dark) Color.parseColor("#3DFFFFFF") else Color.parseColor("#C3CEDE")
+        root.background = GradientDrawable().apply {
+            setColor(cardBg)
+            cornerRadius = dp(13f).toFloat()
+            setStroke(dp(1f), cardBorder)
+        }
+    }
+
+    private fun buildWordFieldBox(
+        ink: Int,
+        muted: Int,
         dark: Boolean,
-        iconTypeface: Typeface? = null,
-        onClick: () -> Unit,
-    ): TextView =
-        KeytaoInkTextView(context).apply {
-            text = label
-            if (iconTypeface != null) {
-                typeface = iconTypeface
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            } else {
-                applyInkFlowing(11.5f, typeface, extraLineGapDp = 1f)
-            }
-            setTextColor(textColor)
-            setPadding(dp(8f), dp(3f), dp(8f), dp(3f))
+    ): Triple<LinearLayout, TextView, TextView> {
+        val box = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(36f)
+            setPadding(dp(7f), dp(5f), dp(5f), dp(5f))
+            setOnClickListener { focusField(Field.WORD) }
+        }
+        val labelView = KeytaoInkTextView(context).apply {
+            text = "词条"
+            applyInkFlowing(11.5f, typeface, extraLineGapDp = 1f)
+            setTextColor(muted)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = dp(4f) }
+        }
+        wordLabelView = labelView
+        val valueView = KeytaoInkTextView(context).apply {
+            applyInkFlowing(14f, typeface, extraLineGapDp = 1f)
+            setTextColor(ink)
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.START
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val paste = KeytaoInkTextView(context).apply {
+            text = "粘贴"
+            contentDescription = "粘贴词条"
+            applyInkFlowing(11.5f, typeface, extraLineGapDp = 1f)
+            setTextColor(muted)
+            setPadding(dp(6f), dp(2f), dp(6f), dp(2f))
             background = GradientDrawable().apply {
-                setColor(if (dark) Color.parseColor("#18FFFFFF") else Color.parseColor("#0D000000"))
-                cornerRadius = dp(7f).toFloat()
+                setColor(if (dark) Color.parseColor("#1DFFFFFF") else Color.parseColor("#0F000000"))
+                cornerRadius = dp(6f).toFloat()
             }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { marginStart = dp(6f) }
-            setOnClickListener { onClick() }
+            ).apply { marginStart = dp(3f) }
+            setOnClickListener {
+                focusField(Field.WORD)
+                val clip = onRequestPaste()?.trim()
+                if (!clip.isNullOrEmpty()) appendText(clip)
+            }
         }
+        box.addView(labelView)
+        box.addView(valueView)
+        box.addView(paste)
+        return Triple(box, valueView, paste)
+    }
 
-    private fun buildFieldBox(
-        label: String,
-        hint: String,
+    private fun buildCodeFieldBox(
         ink: Int,
         muted: Int,
-        onTap: () -> Unit,
     ): Pair<LinearLayout, TextView> {
         val box = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(10f), dp(6f), dp(10f), dp(7f))
-            setOnClickListener { onTap() }
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(36f)
+            setPadding(dp(7f), dp(5f), dp(6f), dp(5f))
+            setOnClickListener { focusField(Field.CODE) }
         }
         val labelView = KeytaoInkTextView(context).apply {
-            text = label
-            applyInkFlowing(10.5f, typeface, extraLineGapDp = 1f)
+            text = "编码"
+            applyInkFlowing(11.5f, typeface, extraLineGapDp = 1f)
             setTextColor(muted)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = dp(4f) }
         }
+        codeLabelView = labelView
         val valueView = KeytaoInkTextView(context).apply {
-            this.hint = hint
-            setHintTextColor(Color.argb(120, Color.red(muted), Color.green(muted), Color.blue(muted)))
-            applyInkFlowing(14f, typeface, extraLineGapDp = 2f)
+            applyInkFlowing(14f, typeface, extraLineGapDp = 1f)
             setTextColor(ink)
-            maxLines = 1
+            isSingleLine = true
             ellipsize = TextUtils.TruncateAt.START
-            setPadding(0, dp(2f), 0, 0)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         box.addView(labelView)
         box.addView(valueView)
         return box to valueView
     }
 
-    private fun renderState() {
+    internal fun renderState() {
         if (!::wordBox.isInitialized) return
         val dark = isDark
-        val accent = if (dark) Color.parseColor("#6EA8FF") else Color.parseColor("#2563EB")
-        val idleBg = if (dark) Color.parseColor("#17FFFFFF") else Color.parseColor("#0A000000")
-        val activeBg = if (dark) Color.parseColor("#263B82F6") else Color.parseColor("#142563EB")
-        val idleBorder = if (dark) Color.parseColor("#22FFFFFF") else Color.parseColor("#1C000000")
+        val accent = if (dark) Color.parseColor("#6EA8FF") else Color.parseColor("#3F6FD8")
+        val idleBg = if (dark) Color.parseColor("#14FFFFFF") else Color.parseColor("#FFFFFF")
+        val activeBg = if (dark) Color.parseColor("#1F3B82F6") else Color.parseColor("#FFFFFF")
+        val idleBorder = if (dark) Color.parseColor("#2BFFFFFF") else Color.parseColor("#D3DAE5")
         val errColor = if (dark) Color.parseColor("#F87171") else Color.parseColor("#DC2626")
-        val mutedInk = if (dark) Color.parseColor("#9BA6B8") else Color.parseColor("#616E80")
 
         fun styleBox(box: LinearLayout, active: Boolean) {
             box.background = GradientDrawable().apply {
                 setColor(if (active) activeBg else idleBg)
-                cornerRadius = dp(10f).toFloat()
-                setStroke(if (active) dp(1.5f) else dp(1f), if (active) accent else idleBorder)
+                cornerRadius = dp(8.5f).toFloat()
+                setStroke(if (active) dp(1.8f) else dp(1f), if (active) accent else idleBorder)
             }
+            box.isSelected = active
+            ViewCompat.setStateDescription(box, if (active) "已聚焦" else null)
         }
         styleBox(wordBox, activeField == Field.WORD)
         styleBox(codeBox, activeField == Field.CODE)
+
+        (wordBox.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+            lp.weight = if (activeField == Field.WORD) 1.3f else 1.0f
+            wordBox.layoutParams = lp
+        }
+        (codeBox.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+            lp.weight = if (activeField == Field.CODE) 1.15f else 0.9f
+            codeBox.layoutParams = lp
+        }
 
         val shownWord = buildString {
             append(wordText)
@@ -406,15 +694,29 @@ class KeytaoQuickAddPopup(
         }
         wordValueView.text = if (wordText.isEmpty() && preeditText.isEmpty() && activeField != Field.WORD) "" else shownWord
         codeValueView.text = if (codeText.isEmpty() && activeField != Field.CODE) "" else shownCode
+        val dm = context.resources.displayMetrics
+        val widthDp = (if (cardWidthPx > 0) cardWidthPx else dm.widthPixels) / dm.density.coerceAtLeast(1f)
+        val fontScale = context.resources.configuration.fontScale.coerceAtLeast(1f)
+        val compactLabels = widthDp / fontScale < 210f
+        wordLabelView.visibility = if (compactLabels && (wordText.isNotEmpty() || preeditText.isNotEmpty())) View.GONE else View.VISIBLE
+        codeLabelView.visibility = if (compactLabels && codeText.isNotEmpty()) View.GONE else View.VISIBLE
+        pasteButton.visibility = if (wordText.isEmpty() && preeditText.isEmpty() && !busy) View.VISIBLE else View.GONE
 
-        statusView.text = when {
-            busy -> "正在保存…"
-            errorText != null -> errorText
-            activeField == Field.WORD -> "使用下方键盘输入词条，点右侧填编码"
-            else -> "直接敲击按键输入编码，回车添加"
+        wordBox.contentDescription = if (wordText.isEmpty()) "词条输入框，空" else "词条输入框，$wordText"
+        codeBox.contentDescription = if (codeText.isEmpty()) "编码输入框，空" else "编码输入框，$codeText"
+
+        val err = errorText?.takeIf { it.isNotBlank() }
+        if (err != null) {
+            errorView.text = err
+            errorView.setTextColor(errColor)
+            errorView.visibility = View.VISIBLE
+        } else {
+            errorView.text = ""
+            errorView.visibility = View.GONE
         }
-        statusView.setTextColor(if (errorText != null && !busy) errColor else mutedInk)
-        saveButton.text = if (busy) "保存中" else "添加"
-        saveButton.alpha = if (busy) 0.6f else 1f
+
+        val baseSaveLabel = if (isEditMode) "保存" else "添加"
+        saveButton.text = if (busy) "…" else baseSaveLabel
+        saveButton.alpha = if (busy) 0.65f else 1f
     }
 }

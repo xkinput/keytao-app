@@ -38,6 +38,7 @@ import android.util.Log
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.View
+import android.view.inputmethod.CursorAnchorInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputConnection
@@ -215,6 +216,11 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private var searchSavedSchemaId: String? = null
     private var searchMaxContentHeightDp = 420f
     private var quickAddPopup: KeytaoQuickAddPopup? = null
+    private var pendingWordCardPlan: WordCardActionPlan? = null
+    private var cursorLineTopInWindow: Int? = null
+    private var cursorLineBottomInWindow: Int? = null
+    private var cursorMonitorActive = false
+    private val cursorAnchorPoints = FloatArray(4)
     private var pendingModifierTap: KeyEvent? = null
     private var inputAvailable = false
     // Readiness is probed on a background thread, so the first frames of the
@@ -642,6 +648,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         }
         val theme = resolvePresentationTheme()
         keyboardView?.updateTheme(theme)
+        quickAddPopup?.updateThemeDark(theme.isDark)
         applyNavigationBarAppearance(theme)
         applyKeyboardPresentation(loadPresentationConfig())
         keyboardView?.warmUpKeySoundPlayer()
@@ -656,6 +663,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         refreshVoiceRecognitionAvailability()
         refreshVoiceInput()
         if (!configurationChanging) scheduleAvailabilityRefresh()
+        drainPendingWordCardPlan()
         logStartInput("input_view", info, restarting, started)
         logMemorySnapshot("start_input_view")
         if (!startupLatencyLogged) {
@@ -682,7 +690,11 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 configurationChanging = configurationChanging,
             ),
         )
-        if (!configurationChanging) dismissQuickAddPopup()
+        if (!configurationChanging) {
+            pendingWordCardPlan = null
+            dismissQuickAddPopup()
+        }
+        stopCursorAnchorMonitoring()
         if (!configurationChanging) navigationResetOnShow = true
         leaveVoiceInput()
         mainHandler.removeCallbacks(readinessRetry)
@@ -1166,6 +1178,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         }
         val theme = resolvePresentationTheme()
         keyboardView?.updateTheme(theme)
+        quickAddPopup?.updateThemeDark(theme.isDark)
         applyNavigationBarAppearance(theme)
         applyKeyboardPresentation(loadPresentationConfig())
         syncFloatingCodeView()
@@ -4962,33 +4975,187 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         startActivity(intent)
     }
 
+    override fun onUpdateCursorAnchorInfo(cursorAnchorInfo: CursorAnchorInfo?) {
+        super.onUpdateCursorAnchorInfo(cursorAnchorInfo)
+        val info = cursorAnchorInfo ?: run {
+            cursorLineTopInWindow = null
+            cursorLineBottomInWindow = null
+            return
+        }
+        val markerX = info.insertionMarkerHorizontal
+        val markerTop = info.insertionMarkerTop
+        val markerBottom = info.insertionMarkerBottom
+        if (markerTop.isNaN() || markerBottom.isNaN() || markerBottom <= markerTop) {
+            cursorLineTopInWindow = null
+            cursorLineBottomInWindow = null
+            return
+        }
+        val safeX = if (markerX.isNaN()) 0f else markerX
+        cursorAnchorPoints[0] = safeX
+        cursorAnchorPoints[1] = markerTop
+        cursorAnchorPoints[2] = safeX
+        cursorAnchorPoints[3] = markerBottom
+        info.matrix.mapPoints(cursorAnchorPoints)
+        val host = keyboardHost
+        val hostScreenY = if (host != null && host.isAttachedToWindow) {
+            val loc = IntArray(2)
+            host.getLocationOnScreen(loc)
+            loc[1]
+        } else {
+            0
+        }
+        val padPx = (4f * resources.displayMetrics.density).toInt()
+        val topInWindow = cursorAnchorPoints[1].toInt() - hostScreenY - padPx
+        val bottomInWindow = cursorAnchorPoints[3].toInt() - hostScreenY + padPx
+        cursorLineTopInWindow = topInWindow
+        cursorLineBottomInWindow = bottomInWindow
+        quickAddPopup?.updatePlacement(
+            cursorLineTop = cursorLineTopInWindow,
+            cursorLineBottom = cursorLineBottomInWindow,
+            floatingCodeTop = visibleFloatingCodeTop(),
+        )
+    }
+
+    private fun startCursorAnchorMonitoring() {
+        val connection = currentInputConnection ?: return
+        cursorMonitorActive = true
+        runCatching {
+            connection.requestCursorUpdates(
+                InputConnection.CURSOR_UPDATE_IMMEDIATE or InputConnection.CURSOR_UPDATE_MONITOR,
+            )
+        }
+    }
+
+    private fun stopCursorAnchorMonitoring() {
+        if (!cursorMonitorActive) return
+        cursorMonitorActive = false
+        cursorLineTopInWindow = null
+        cursorLineBottomInWindow = null
+        runCatching { currentInputConnection?.requestCursorUpdates(0) }
+    }
+
+    private fun visibleFloatingCodeTop(): Int? {
+        val codeView = keyboardHost?.floatingCodeView ?: return null
+        if (codeView.visibility != View.VISIBLE || codeView.height <= 0) return null
+        val loc = IntArray(2)
+        codeView.getLocationInWindow(loc)
+        return loc[1].takeIf { it > 0 }
+    }
+
     private fun dismissQuickAddPopup() {
         val current = quickAddPopup ?: return
         quickAddPopup = null
         current.dismiss()
+        stopCursorAnchorMonitoring()
         if (currentState.hasComposition) {
             applyState(engine.clearComposition().withoutTransientCommit())
         }
         syncFloatingCodeView()
     }
 
+    private fun drainPendingWordCardPlan() {
+        val plan = pendingWordCardPlan ?: return
+        val anchor = keyboardView ?: return
+        if (anchor.windowToken == null) return
+        pendingWordCardPlan = null
+        executeWordCardPlan(plan)
+    }
+
     private fun openWordWindow(request: Map<String, *>): Boolean {
-        val action = (request["action"] as? String)?.trim().orEmpty()
-        val isQuickAdd = action.isEmpty() || action == "add_user_word"
-        val anchor = keyboardView
-        if (isQuickAdd && anchor != null && anchor.windowToken != null) {
-            showQuickAddPopup(
-                anchor = anchor,
-                packageKey = request["packageKey"] as? String ?: engine.loadedPackageKey(),
-                schemaId = request["schema"] as? String ?: currentState.schemaId,
-                initialWord = (request["word"] as? String).orEmpty(),
-                initialCode = (request["code"] as? String).orEmpty(),
+        val plan = resolveWordCardAction(
+            request = request,
+            fallbackPackageKey = engine.loadedPackageKey(),
+            fallbackSchemaId = currentState.schemaId,
+        )
+        return executeWordCardPlan(plan)
+    }
+
+    private fun executeWordCardPlan(plan: WordCardActionPlan): Boolean {
+        return when (plan) {
+            is WordCardActionPlan.OpenAddCard -> showOrQueueWordCard(
+                packageKey = plan.packageKey,
+                schemaId = plan.schemaId,
+                initialWord = plan.initialWord,
+                initialCode = plan.initialCode,
+                isEditMode = false,
+                originalWord = plan.initialWord,
+                originalCode = plan.initialCode,
+                plan = plan,
             )
+            is WordCardActionPlan.OpenEditCard -> showOrQueueWordCard(
+                packageKey = plan.packageKey,
+                schemaId = plan.schemaId,
+                initialWord = plan.originalWord,
+                initialCode = plan.originalCode,
+                isEditMode = true,
+                originalWord = plan.originalWord,
+                originalCode = plan.originalCode,
+                plan = plan,
+            )
+            is WordCardActionPlan.ImmediatePin -> {
+                runImmediateCandidateWordAction(
+                    packageKey = plan.packageKey,
+                    schemaId = plan.schemaId,
+                    action = "pin_candidate",
+                    word = plan.word,
+                    code = plan.code,
+                )
+                true
+            }
+            is WordCardActionPlan.ImmediateHide -> {
+                runImmediateCandidateWordAction(
+                    packageKey = plan.packageKey,
+                    schemaId = plan.schemaId,
+                    action = "hide_candidate",
+                    word = plan.word,
+                    code = plan.code,
+                )
+                true
+            }
+            is WordCardActionPlan.Unsupported -> {
+                keyboardView?.showMessage("不支持该词条操作", durationMs = 1800L)
+                false
+            }
+        }
+    }
+
+    private fun showOrQueueWordCard(
+        packageKey: String?,
+        schemaId: String?,
+        initialWord: String,
+        initialCode: String,
+        isEditMode: Boolean,
+        originalWord: String,
+        originalCode: String,
+        plan: WordCardActionPlan,
+    ): Boolean {
+        val anchor = keyboardView
+        if (anchor == null) {
+            pendingWordCardPlan = plan
             return true
         }
-        return runCatching { QuickAddActivity.open(this, request) }.onFailure {
-            keyboardView?.showMessage("无法打开词条窗口")
-        }.isSuccess
+        if (anchor.windowToken == null) {
+            pendingWordCardPlan = plan
+            anchor.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {
+                    v.removeOnAttachStateChangeListener(this)
+                    v.post { drainPendingWordCardPlan() }
+                }
+
+                override fun onViewDetachedFromWindow(v: View) = Unit
+            })
+            return true
+        }
+        return showQuickAddPopup(
+            anchor = anchor,
+            packageKey = packageKey,
+            schemaId = schemaId,
+            initialWord = initialWord,
+            initialCode = initialCode,
+            isEditMode = isEditMode,
+            originalWord = originalWord,
+            originalCode = originalCode,
+        )
     }
 
     private fun showQuickAddPopup(
@@ -4997,14 +5164,22 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         schemaId: String?,
         initialWord: String,
         initialCode: String,
-    ) {
+        isEditMode: Boolean = false,
+        originalWord: String = initialWord,
+        originalCode: String = initialCode,
+    ): Boolean {
         dismissQuickAddPopup()
+        startCursorAnchorMonitoring()
         val popup = KeytaoQuickAddPopup(
             context = this,
             packageKey = packageKey,
             schemaId = schemaId,
             initialWord = initialWord,
             initialCode = initialCode,
+            isEditMode = isEditMode,
+            originalWord = originalWord,
+            originalCode = originalCode,
+            darkTheme = resolvePresentationTheme().isDark,
             onRequestPaste = { currentClipboardText() },
             onSwitchField = { editingCode ->
                 if (editingCode && currentState.hasComposition) {
@@ -5012,28 +5187,44 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 }
             },
             onSubmit = { word, code ->
-                submitQuickAddPopupWord(packageKey, schemaId, word, code)
-            },
-            onOpenAdvanced = { word, code ->
-                val advanced = buildMap<String, String> {
-                    put("action", "add_user_word")
-                    packageKey?.let { put("packageKey", it) }
-                    schemaId?.let { put("schema", it) }
-                    if (word.isNotEmpty()) put("word", word)
-                    if (code.isNotEmpty()) put("code", code)
-                }
-                runCatching { QuickAddActivity.open(this, advanced) }.onFailure {
-                    keyboardView?.showMessage("无法打开词条窗口")
+                if (isEditMode) {
+                    submitEditWordCard(packageKey, schemaId, originalWord, originalCode, word, code)
+                } else {
+                    submitQuickAddPopupWord(packageKey, schemaId, word, code)
                 }
             },
             onDismissed = {
                 quickAddPopup = null
+                stopCursorAnchorMonitoring()
                 syncFloatingCodeView()
             },
         )
         quickAddPopup = popup
-        popup.show(anchor)
         syncFloatingCodeView()
+        val shown = popup.show(
+            anchor = anchor,
+            cursorLineTop = cursorLineTopInWindow,
+            cursorLineBottom = cursorLineBottomInWindow,
+            floatingCodeTop = visibleFloatingCodeTop(),
+        )
+        if (!shown) {
+            quickAddPopup = null
+            stopCursorAnchorMonitoring()
+            keyboardView?.showMessage("无法打开词条卡片", durationMs = 1800L)
+        }
+        return shown
+    }
+
+    private fun deployAndReloadAfterWordEdit(needsDeploy: Boolean, skipReload: Boolean = false) {
+        if (needsDeploy) {
+            KeytaoRimeDeployClient.deploy(this) { deployResult ->
+                if (deployResult.success) {
+                    engine.runInBackground { engine.reloadIfNeeded() }
+                }
+            }
+        } else if (!skipReload) {
+            engine.runInBackground { engine.reloadIfNeeded() }
+        }
     }
 
     private fun submitQuickAddPopupWord(
@@ -5056,19 +5247,116 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 }
                 dismissQuickAddPopup()
                 keyboardView?.showMessage(result.message ?: "已添加「$word」($code)", durationMs = 1800L)
-                if (result.needsDeploy) {
-                    KeytaoRimeDeployClient.deploy(this) { deployResult ->
-                        if (deployResult.success) {
-                            engine.runInBackground {
-                                engine.reloadIfNeeded()
-                            }
-                        }
-                    }
-                } else if (!result.alreadyExists) {
-                    engine.runInBackground {
-                        engine.reloadIfNeeded()
-                    }
+                deployAndReloadAfterWordEdit(result.needsDeploy, skipReload = result.alreadyExists)
+            }
+        }
+    }
+
+    private fun submitEditWordCard(
+        packageKey: String?,
+        schemaId: String?,
+        originalWord: String,
+        originalCode: String,
+        newWord: String,
+        newCode: String,
+    ) {
+        val userDir = engine.userDir?.absolutePath ?: KeytaoAndroidPaths.userRootOrNull(this)?.absolutePath
+        if (userDir.isNullOrBlank() || packageKey.isNullOrBlank() || schemaId.isNullOrBlank()) {
+            quickAddPopup?.showError("缺少方案或数据目录")
+            return
+        }
+        engine.runInBackground {
+            val result = KeytaoNativeBridge.candidateWordAction(
+                userDir = userDir,
+                packageKey = packageKey,
+                schemaId = schemaId,
+                action = "replace_candidate",
+                word = originalWord,
+                code = originalCode,
+                newWord = newWord,
+                newCode = newCode,
+            )
+            mainHandler.post {
+                if (!result.ok) {
+                    quickAddPopup?.showError(result.error ?: "保存失败")
+                    return@post
                 }
+                dismissQuickAddPopup()
+                keyboardView?.showMessage(result.message ?: "已更新「$newWord」($newCode)", durationMs = 1800L)
+                deployAndReloadAfterWordEdit(result.needsDeploy)
+            }
+        }
+    }
+
+    private fun runImmediateCandidateWordAction(
+        packageKey: String?,
+        schemaId: String?,
+        action: String,
+        word: String,
+        code: String,
+    ) {
+        val userDir = engine.userDir?.absolutePath ?: KeytaoAndroidPaths.userRootOrNull(this)?.absolutePath
+        if (userDir.isNullOrBlank() || packageKey.isNullOrBlank() || schemaId.isNullOrBlank()) {
+            keyboardView?.showMessage("缺少方案或数据目录", durationMs = 1800L)
+            return
+        }
+        engine.runInBackground {
+            val result = KeytaoNativeBridge.candidateWordAction(
+                userDir = userDir,
+                packageKey = packageKey,
+                schemaId = schemaId,
+                action = action,
+                word = word,
+                code = code,
+            )
+            mainHandler.post {
+                if (!result.ok) {
+                    keyboardView?.showMessage(result.error ?: "操作失败", durationMs = 2200L)
+                    return@post
+                }
+                val resolvedCode = result.resolvedCode ?: code
+                val prevChain = result.previousChain
+                val defaultMsg = if (action == "pin_candidate") "已置顶「$word」" else "已隐藏「$word」"
+                if (prevChain != null) {
+                    keyboardView?.showMessage(
+                        message = result.message ?: defaultMsg,
+                        durationMs = 4500L,
+                        actionLabel = "撤销",
+                        onAction = {
+                            undoCandidateWordAction(userDir, packageKey, schemaId, resolvedCode, prevChain)
+                        },
+                    )
+                } else {
+                    keyboardView?.showMessage(result.message ?: defaultMsg, durationMs = 2200L)
+                }
+                deployAndReloadAfterWordEdit(result.needsDeploy)
+            }
+        }
+    }
+
+    private fun undoCandidateWordAction(
+        userDir: String,
+        packageKey: String,
+        schemaId: String,
+        code: String,
+        previousChain: List<String>,
+    ) {
+        engine.runInBackground {
+            val result = KeytaoNativeBridge.candidateWordAction(
+                userDir = userDir,
+                packageKey = packageKey,
+                schemaId = schemaId,
+                action = "restore_chain",
+                word = "",
+                code = code,
+                restoreChain = previousChain,
+            )
+            mainHandler.post {
+                keyboardView?.showMessage(
+                    if (result.ok) (result.message ?: "已撤销") else (result.error ?: "撤销失败"),
+                    durationMs = 1800L,
+                )
+                if (result.ok) deployAndReloadAfterWordEdit(result.needsDeploy)
             }
         }
     }
