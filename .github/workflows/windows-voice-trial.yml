@@ -23,11 +23,6 @@ name: Windows voice trial
         required: false
         type: string
         default: ''
-      expect_broken:
-        description: 'Do not fail the job when expected passes fail (for baseline alpha.4 runs)'
-        required: false
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -74,9 +69,6 @@ jobs:
             $params.InstallerUrl = "${{ inputs.installer_url }}"
           } else {
             $params.ReleaseTag = "${{ inputs.release_tag || 'v4.0.0-alpha.4' }}"
-          }
-          if ("${{ inputs.expect_broken }}" -eq "true") {
-            $params.ExpectBroken = $true
           }
           & (Join-Path $env:GITHUB_WORKSPACE "scripts\trial-windows-voice.ps1") @params
 
