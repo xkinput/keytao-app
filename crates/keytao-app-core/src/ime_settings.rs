@@ -318,6 +318,7 @@ pub struct AndroidImeInputSettings {
     pub number_row_enabled: bool,
     pub candidate_font_scale: f32,
     pub double_space_period_enabled: bool,
+    pub embedded_composition: bool,
     pub symbol_auto_return: bool,
     pub phrases: Vec<String>,
     pub clipboard_history_enabled: bool,
@@ -334,6 +335,31 @@ pub struct AndroidImeInputSettings {
     pub config_path: Option<String>,
     pub reload_stamp_path: Option<String>,
     pub message: String,
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn mobile_embedded_composition(config: &serde_json::Map<String, serde_json::Value>) -> bool {
+    config
+        .get("embeddedComposition")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn read_mobile_embedded_composition(path: &Path) -> bool {
+    let config = read_json_object(path);
+    mobile_embedded_composition(&config)
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn write_mobile_embedded_composition(
+    config: &mut serde_json::Map<String, serde_json::Value>,
+    embedded_composition: bool,
+) {
+    config.insert(
+        "embeddedComposition".into(),
+        serde_json::Value::Bool(embedded_composition),
+    );
 }
 
 #[cfg(any(target_os = "android", target_os = "ios", test))]
@@ -607,6 +633,7 @@ fn android_ime_haptics_settings_from_config(
         .get("doubleSpacePeriodEnabled")
         .and_then(|value| value.as_bool())
         .unwrap_or(true);
+    let embedded_composition = mobile_embedded_composition(&config);
     let (symbol_auto_return, phrases) = mobile_keyboard_preferences(&config, &keyboard);
     let clipboard = clipboard_preferences(&config);
     let floating = config.get("floating").and_then(|value| value.as_object());
@@ -660,6 +687,7 @@ fn android_ime_haptics_settings_from_config(
         number_row_enabled,
         candidate_font_scale,
         double_space_period_enabled,
+        embedded_composition,
         symbol_auto_return,
         phrases,
         clipboard_history_enabled: clipboard.history_enabled,
@@ -751,6 +779,7 @@ pub async fn set_android_ime_input_settings(
     number_row_enabled: bool,
     candidate_font_scale: f32,
     double_space_period_enabled: bool,
+    embedded_composition: bool,
     symbol_auto_return: bool,
     phrases: Vec<String>,
     clipboard_history_enabled: bool,
@@ -864,6 +893,7 @@ pub async fn set_android_ime_input_settings(
                 "doubleSpacePeriodEnabled".into(),
                 serde_json::Value::Bool(double_space_period_enabled),
             );
+            write_mobile_embedded_composition(&mut config, embedded_composition);
             write_mobile_keyboard_preferences(&mut config, symbol_auto_return, phrases);
             write_clipboard_preferences(
                 &mut config,
@@ -953,6 +983,7 @@ pub async fn set_android_ime_input_settings(
             let _ = key_hint_visible;
             let _ = mnemonic_hints_enabled;
             let _ = flick_keys_enabled;
+            let _ = embedded_composition;
             let _ = floating_portrait_enabled;
             let _ = floating_portrait_scale;
             let _ = floating_landscape_enabled;
@@ -3193,6 +3224,50 @@ mod tests {
             );
             assert_eq!(restored["unrelated"]["keep"], true);
         }
+    }
+
+    #[test]
+    fn mobile_embedded_composition_defaults_off_ignores_theme_yaml_and_preserves_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        // Theme trap: desktop or upgraded theme.yaml carries embeddedComposition: true.
+        std::fs::write(
+            dir.path().join("theme.yaml"),
+            "version: 2\nui:\n  embeddedComposition: true\n",
+        )
+        .unwrap();
+        let phone_path = dir.path().join("android_ime.json");
+        assert!(!read_mobile_embedded_composition(&phone_path));
+
+        // Missing key and unreadable values all default to false.
+        for raw in [
+            "{}",
+            "{not valid json",
+            r#"{"embeddedComposition": null}"#,
+            r#"{"embeddedComposition": "true"}"#,
+            r#"{"embeddedComposition": 1}"#,
+            r#"{"embeddedComposition": []}"#,
+            r#"{"embeddedComposition": {}}"#,
+        ] {
+            std::fs::write(&phone_path, raw).unwrap();
+            assert!(!read_mobile_embedded_composition(&phone_path), "{raw}");
+        }
+
+        // Round-trip preserves unknown fields and never alters theme.yaml.
+        std::fs::write(&phone_path, r#"{"unknownKeep": {"a": 1}}"#).unwrap();
+        let mut config = read_json_object(&phone_path);
+        assert!(!mobile_embedded_composition(&config));
+        for enabled in [true, false] {
+            write_mobile_embedded_composition(&mut config, enabled);
+            let serialized = serde_json::to_vec(&config).unwrap();
+            std::fs::write(&phone_path, &serialized).unwrap();
+            assert_eq!(read_mobile_embedded_composition(&phone_path), enabled);
+            let restored = read_json_object(&phone_path);
+            assert_eq!(restored["unknownKeep"]["a"], 1);
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("theme.yaml")).unwrap(),
+            "version: 2\nui:\n  embeddedComposition: true\n"
+        );
     }
 
     #[test]
