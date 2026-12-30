@@ -29,6 +29,7 @@ APP="$ROOT/usr/lib/KeyTao"
 mkdir -p "$APP" "$ROOT/usr/bin" "$ROOT/usr/share/applications" \
   "$ROOT/usr/share/ibus/component" "$ROOT/etc/xdg/autostart"
 cp -a "$BUNDLE/." "$APP/"
+python3 "$PROJECT_DIR/scripts/prune-unused-flutter-fonts.py" --keep-regular "$APP/data/flutter_assets"
 install -m 755 "$IME" "$APP/keytao-ime"
 install -m 755 "$VOICE" "$APP/keytao-voice"
 install -m 755 "$PROJECT_DIR/packaging/linux/install-update.sh" "$APP/install-update"

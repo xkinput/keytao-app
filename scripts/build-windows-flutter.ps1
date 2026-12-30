@@ -106,6 +106,7 @@ try {
     if (Test-Path -LiteralPath $bundleDir) { Remove-Item -LiteralPath $bundleDir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
     Copy-Item -Path (Join-Path $releaseDir "*") -Destination $bundleDir -Recurse -Force
+    Invoke-Checked $python @((Join-Path $PSScriptRoot "prune-unused-flutter-fonts.py"), (Join-Path $bundleDir "data\flutter_assets"))
 
     # Generate exact owned paths for safe uninstall, including future Flutter
     # native assets. Reject NSIS metacharacters instead of interpolating them.
