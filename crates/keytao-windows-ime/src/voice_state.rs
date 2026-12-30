@@ -22,6 +22,8 @@ pub(crate) const VOICE_START_ESC_TIMEOUT: Duration = Duration::from_secs(1);
 pub(crate) const VOICE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const VOICE_MENU_FOCUS_CANCEL_WINDOW: Duration = Duration::from_secs(1);
 pub(crate) const VOICE_MENU_START_TIMEOUT: Duration = Duration::from_millis(500);
+/// Windows `SECURITY_MANDATORY_MEDIUM_RID` (`S-1-16-8192`).
+pub(crate) const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
 const MAX_WRITTEN_IDS: usize = 64;
 const MAX_CONSECUTIVE_ERRORS: u8 = 25;
 
@@ -112,6 +114,16 @@ pub(crate) fn voice_shortcut_enabled(engine_supports_voice: bool, voice_unsuppor
     engine_supports_voice && !voice_unsupported
 }
 
+/// Same process-identity rule as `keytao-windows-ime-server`'s
+/// `voice_allowed_for_connection` (excluding the server-side helper file check).
+pub(crate) fn voice_allowed_for_process_identity(
+    token_is_appcontainer: Option<bool>,
+    integrity_level: Option<u32>,
+) -> bool {
+    matches!(token_is_appcontainer, Some(false))
+        && integrity_level.is_some_and(|level| level >= SECURITY_MANDATORY_MEDIUM_RID)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VoiceMenuClickAction {
     StopRunning,
@@ -132,10 +144,14 @@ pub(crate) fn voice_menu_had_voice_at_open(
 pub(crate) fn voice_menu_click_action(
     voice_at_open: bool,
     is_dictating: bool,
+    focus_cancelled_at: &mut Option<Instant>,
 ) -> VoiceMenuClickAction {
     match (voice_at_open, is_dictating) {
         (true, true) => VoiceMenuClickAction::StopRunning,
-        (true, false) => VoiceMenuClickAction::DoNothing,
+        (true, false) => {
+            *focus_cancelled_at = None;
+            VoiceMenuClickAction::DoNothing
+        }
         (false, _) => VoiceMenuClickAction::Start,
     }
 }
@@ -181,7 +197,10 @@ impl PendingVoiceMenuStart {
         focused_context_id: Option<usize>,
         now: Instant,
     ) -> VoiceMenuStartTick {
-        if now >= self.deadline || focused_context_id.is_some_and(|id| id != self.context_id) {
+        if now >= self.deadline
+            || (focus_hwnd.is_some()
+                && focused_context_id.is_some_and(|id| id != self.context_id))
+        {
             return VoiceMenuStartTick::Drop;
         }
         let hwnd_ok = focus_hwnd.is_some_and(|h| self.focus_hwnd.is_none_or(|exp| exp == h));
@@ -224,6 +243,11 @@ impl VoiceController {
     }
 
     pub(crate) fn is_dictating(&self) -> bool {
+        let finished_this = self.last_view.finished.is_some()
+            && self
+                .last_view
+                .finished_id
+                .is_none_or(|id| id == self.last_view.dictation);
         self.active
             && (self.awaiting_start.is_some()
                 || matches!(
@@ -232,7 +256,7 @@ impl VoiceController {
                 )
                 || (self.last_view.dictation != 0
                     && self.last_view.phase == VoicePhase::Hidden
-                    && self.last_view.finished.is_none()))
+                    && !finished_this))
     }
 
     pub(crate) fn wants_poll_timer(&self) -> bool {
@@ -398,7 +422,12 @@ impl VoiceController {
             self.awaiting_start = Some(now);
             self.hide_immediately = false;
             self.consecutive_errors = 0;
-        } else if self.last_view.dictation == 0 && self.last_view.phase == VoicePhase::Hidden {
+        } else if (self.last_view.dictation == 0 && self.last_view.phase == VoicePhase::Hidden)
+            || self.is_showing_error()
+        {
+            if self.is_showing_error() {
+                self.last_view = VoiceView::default();
+            }
             self.awaiting_start = Some(now);
             self.hide_immediately = false;
         }
@@ -456,6 +485,7 @@ impl VoiceController {
                     // First failed VoiceToggle ends the start at once:
                     // awaiting_start is cleared, no poll loop, waiting texts stay.
                     self.active = false;
+                    self.last_view = VoiceView::default();
                     self.consecutive_errors = 0;
                     if field_decision == FieldDecision::OkToWrite {
                         self.try_dispatch_pending_commit(composing, now, &mut actions);

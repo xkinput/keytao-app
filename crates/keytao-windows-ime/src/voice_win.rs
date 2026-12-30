@@ -1306,22 +1306,26 @@ pub(crate) fn capture_voice_menu_open(shared_state: &SharedState, prev_fg: HWND)
 
 pub(crate) fn handle_voice_menu_click(shared_state: &SharedState, open: Option<VoiceMenuOpen>) {
     let Some(open) = open else { return };
-    let (ready, is_dictating, voice_ctx, voice_hwnd, mgr) = {
+    let (action, voice_ctx, voice_hwnd, mgr) = {
         let mut st = shared_state.borrow_mut();
         st.pending_voice_menu_start = None;
-        let ready = st.thread_mgr.is_some() && st.client_id != 0 && st.supports_voice();
+        if st.thread_mgr.is_none() || st.client_id == 0 || !st.supports_voice() {
+            return;
+        }
+        let is_dictating = st.voice.is_dictating();
+        let action = voice_menu_click_action(
+            open.voice_at_open,
+            is_dictating,
+            &mut st.voice_focus_cancelled_at,
+        );
         (
-            ready,
-            st.voice.is_dictating(),
+            action,
             st.voice_context.clone(),
             st.voice_hwnd,
             st.thread_mgr.clone(),
         )
     };
-    if !ready {
-        return;
-    }
-    match voice_menu_click_action(open.voice_at_open, is_dictating) {
+    match action {
         VoiceMenuClickAction::StopRunning => {
             if let (Some(ctx), Some(focused)) = (voice_ctx, focused_top_context(mgr.as_ref())) {
                 if same_com_object(&ctx, &focused)

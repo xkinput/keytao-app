@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use keytao_ime_ipc::{VoicePhase, VoiceView};
 use voice_state::{
-    is_plain_esc, is_taskbar_window_class, voice_menu_click_action, voice_menu_had_voice_at_open,
-    voice_shortcut_enabled, FieldMatch, FieldSnapshot, PendingVoiceMenuStart, VoiceClientAction,
-    VoiceController, VoiceMenuClickAction, VoiceMenuStartTick, VoiceRpcResult,
+    is_plain_esc, is_taskbar_window_class, voice_allowed_for_process_identity,
+    voice_menu_click_action, voice_menu_had_voice_at_open, voice_shortcut_enabled, FieldMatch,
+    FieldSnapshot, PendingVoiceMenuStart, VoiceClientAction, VoiceController,
+    VoiceMenuClickAction, VoiceMenuStartTick, VoiceRpcResult, SECURITY_MANDATORY_MEDIUM_RID,
     VOICE_COMMIT_TIMEOUT, VOICE_FIELD_UNKNOWN_TIMEOUT, VOICE_MENU_FOCUS_CANCEL_WINDOW,
     VOICE_MENU_START_TIMEOUT, VOICE_START_ESC_TIMEOUT,
 };
@@ -237,6 +238,30 @@ fn esc_swallowed_only_during_listening_or_converting_without_modifiers() {
     assert!(!voice_shortcut_enabled(false, false));
     assert!(!voice_shortcut_enabled(true, true));
     assert!(voice_shortcut_enabled(true, false));
+
+    // M4: Process identity matches server's voice_allowed_for_connection rule:
+    // Medium or higher non-AppContainer is allowed; AppContainer, low IL, or
+    // unreadable token fails closed.
+    assert!(voice_allowed_for_process_identity(
+        Some(false),
+        Some(SECURITY_MANDATORY_MEDIUM_RID),
+    ));
+    assert!(voice_allowed_for_process_identity(Some(false), Some(0x2100)));
+    assert!(voice_allowed_for_process_identity(Some(false), Some(0x3000)));
+    assert!(!voice_allowed_for_process_identity(
+        Some(false),
+        Some(SECURITY_MANDATORY_MEDIUM_RID - 1),
+    ));
+    assert!(!voice_allowed_for_process_identity(Some(false), Some(0x1000)));
+    assert!(!voice_allowed_for_process_identity(Some(false), None));
+    assert!(!voice_allowed_for_process_identity(
+        Some(true),
+        Some(SECURITY_MANDATORY_MEDIUM_RID),
+    ));
+    assert!(!voice_allowed_for_process_identity(
+        None,
+        Some(SECURITY_MANDATORY_MEDIUM_RID),
+    ));
 
     let _ = ctrl.on_toggle(1, false, t0);
     assert!(ctrl.should_swallow_esc(false, t0));
@@ -659,7 +684,45 @@ fn is_dictating_covers_starting_listening_converting_but_not_errors_or_pending_t
     assert!(ctrl.is_active());
     assert!(!ctrl.is_dictating());
 
-    // Error phases are never dictating.
+    // Legacy view without finished_id whose own text is finished is NOT dictating.
+    let _ = ctrl.on_rpc_result(
+        1,
+        VoiceRpcResult::View(VoiceView {
+            epoch: 2,
+            dictation: 1,
+            phase: VoicePhase::Hidden,
+            text: String::new(),
+            level: 0.0,
+            finished_id: None,
+            finished: Some("你好".into()),
+        }),
+        field,
+        true,
+        t0,
+    );
+    assert!(!ctrl.is_dictating());
+
+    // M3: Dictation #2 starting behind unacked finished text of Dictation #1 IS dictating.
+    let _ = ctrl.on_rpc_result(
+        1,
+        VoiceRpcResult::View(VoiceView {
+            epoch: 3,
+            dictation: 2,
+            phase: VoicePhase::Hidden,
+            text: String::new(),
+            level: 0.0,
+            finished_id: Some(1),
+            finished: Some("你好".into()),
+        }),
+        field,
+        true,
+        t0,
+    );
+    assert!(ctrl.is_dictating());
+
+    // Error phases are never dictating, but starting from an error bar sets
+    // awaiting_start so is_dictating() is true while SendToggle is in flight,
+    // and a timeout/TransientError ends cleanly without leaving a stuck error bar.
     for phase in [
         VoicePhase::NoPermission,
         VoicePhase::NoMicrophone,
@@ -671,39 +734,92 @@ fn is_dictating_covers_starting_listening_converting_but_not_errors_or_pending_t
         let _ = err_ctrl.on_rpc_result(1, VoiceRpcResult::View(view(1, phase, "", None)), field, false, t0);
         assert!(err_ctrl.is_showing_error());
         assert!(!err_ctrl.is_dictating(), "error phase {phase:?} must not count as dictating");
+
+        let retry = err_ctrl.on_toggle(1, false, t0 + Duration::from_millis(50));
+        assert_eq!(retry, vec![VoiceClientAction::SendToggle]);
+        assert!(err_ctrl.is_dictating(), "starting from {phase:?} must count as dictating while in flight");
+        assert!(!err_ctrl.is_showing_error());
+        assert!(err_ctrl.should_swallow_esc(false, t0 + Duration::from_millis(50)));
+        assert!(!err_ctrl.should_swallow_esc(
+            false,
+            t0 + Duration::from_millis(50) + VOICE_START_ESC_TIMEOUT
+        ));
+
+        let timeout = err_ctrl.on_rpc_result(
+            1,
+            VoiceRpcResult::TransientError,
+            field,
+            false,
+            t0 + Duration::from_secs(2),
+        );
+        assert!(timeout.contains(&VoiceClientAction::CloseIdle));
+        assert!(!err_ctrl.is_active());
+        assert!(!err_ctrl.is_dictating());
+        assert!(!err_ctrl.is_showing_error());
+        assert!(err_ctrl.visible_view(false).is_none());
     }
 }
 
 #[test]
 fn voice_menu_click_meaning_depends_on_state_at_open_including_finished_and_taskbar() {
     let t0 = Instant::now();
+    let mut cancelled_at = None;
 
     // Idle at open -> Start.
-    let voice_at_open = voice_menu_had_voice_at_open(false, None, t0);
+    let voice_at_open = voice_menu_had_voice_at_open(false, cancelled_at, t0);
     assert!(!voice_at_open);
-    assert_eq!(voice_menu_click_action(voice_at_open, false), VoiceMenuClickAction::Start);
+    assert_eq!(
+        voice_menu_click_action(voice_at_open, false, &mut cancelled_at),
+        VoiceMenuClickAction::Start
+    );
 
     // Running at open & still running at click -> StopRunning.
-    let voice_at_open = voice_menu_had_voice_at_open(true, None, t0);
+    let voice_at_open = voice_menu_had_voice_at_open(true, cancelled_at, t0);
     assert!(voice_at_open);
-    assert_eq!(voice_menu_click_action(voice_at_open, true), VoiceMenuClickAction::StopRunning);
+    assert_eq!(
+        voice_menu_click_action(voice_at_open, true, &mut cancelled_at),
+        VoiceMenuClickAction::StopRunning
+    );
 
     // Running at open & finished while menu was open -> DoNothing (never starts a second one).
-    assert_eq!(voice_menu_click_action(voice_at_open, false), VoiceMenuClickAction::DoNothing);
+    assert_eq!(
+        voice_menu_click_action(voice_at_open, false, &mut cancelled_at),
+        VoiceMenuClickAction::DoNothing
+    );
 
-    // Taskbar case: focus change cancelled a running dictation < 1 s before menu opened -> DoNothing.
+    // Taskbar case (S1): focus change cancelled a running dictation < 1 s before menu opened ->
+    // first click is DoNothing AND clears focus_cancelled_at so an immediate second click starts.
+    cancelled_at = Some(t0);
     let recent = voice_menu_had_voice_at_open(
         false,
-        Some(t0),
+        cancelled_at,
         t0 + VOICE_MENU_FOCUS_CANCEL_WINDOW - Duration::from_millis(1),
     );
     assert!(recent);
-    assert_eq!(voice_menu_click_action(recent, false), VoiceMenuClickAction::DoNothing);
+    assert_eq!(
+        voice_menu_click_action(recent, false, &mut cancelled_at),
+        VoiceMenuClickAction::DoNothing
+    );
+    assert_eq!(cancelled_at, None);
+    let second_open = voice_menu_had_voice_at_open(
+        false,
+        cancelled_at,
+        t0 + Duration::from_millis(500),
+    );
+    assert!(!second_open);
+    assert_eq!(
+        voice_menu_click_action(second_open, false, &mut cancelled_at),
+        VoiceMenuClickAction::Start
+    );
 
     // Cancelled >= 1 s before menu opened -> normal Start.
-    let old = voice_menu_had_voice_at_open(false, Some(t0), t0 + VOICE_MENU_FOCUS_CANCEL_WINDOW);
+    cancelled_at = Some(t0);
+    let old = voice_menu_had_voice_at_open(false, cancelled_at, t0 + VOICE_MENU_FOCUS_CANCEL_WINDOW);
     assert!(!old);
-    assert_eq!(voice_menu_click_action(old, false), VoiceMenuClickAction::Start);
+    assert_eq!(
+        voice_menu_click_action(old, false, &mut cancelled_at),
+        VoiceMenuClickAction::Start
+    );
 
     // Taskbar window class allowlist rejects foreign app windows.
     for cls in [
@@ -739,9 +855,25 @@ fn pending_voice_menu_start_requires_two_equal_ticks_and_drops_on_other_context_
     assert_eq!(taskbar.poll(Some(21), Some(ctx_a), t0 + Duration::from_millis(50)), VoiceMenuStartTick::Wait);
     assert_eq!(taskbar.poll(Some(21), Some(ctx_a), t0 + Duration::from_millis(75)), VoiceMenuStartTick::Start);
 
-    // Different focused context drops immediately.
+    // M2: While the thread does not have Win32 keyboard focus yet (focus_hwnd == None),
+    // a transient non-matching context waits instead of dropping early, resets any prior
+    // match streak, and still starts once the originating context + focus return for 2 ticks.
+    let mut transient = PendingVoiceMenuStart::new(ctx_a, Some(10), t0);
+    assert_eq!(transient.poll(Some(10), Some(ctx_a), t0 + Duration::from_millis(25)), VoiceMenuStartTick::Wait);
+    assert_eq!(transient.poll(None, Some(ctx_b), t0 + Duration::from_millis(50)), VoiceMenuStartTick::Wait);
+    assert_eq!(transient.poll(Some(10), Some(ctx_a), t0 + Duration::from_millis(75)), VoiceMenuStartTick::Wait);
+    assert_eq!(transient.poll(Some(10), Some(ctx_a), t0 + Duration::from_millis(100)), VoiceMenuStartTick::Start);
+
+    // Waiting without focus still drops once the 500 ms deadline expires.
+    let mut transient_timeout = PendingVoiceMenuStart::new(ctx_a, Some(10), t0);
+    assert_eq!(transient_timeout.poll(None, Some(ctx_b), t0 + Duration::from_millis(475)), VoiceMenuStartTick::Wait);
+    assert_eq!(transient_timeout.poll(None, Some(ctx_b), t0 + VOICE_MENU_START_TIMEOUT), VoiceMenuStartTick::Drop);
+
+    // Different focused context while the thread has focus drops immediately and never starts.
     let mut switched = PendingVoiceMenuStart::new(ctx_a, Some(10), t0);
     assert_eq!(switched.poll(Some(10), Some(ctx_b), t0 + Duration::from_millis(25)), VoiceMenuStartTick::Drop);
+    let mut switched_taskbar = PendingVoiceMenuStart::new(ctx_a, None, t0);
+    assert_eq!(switched_taskbar.poll(Some(20), Some(ctx_b), t0 + Duration::from_millis(25)), VoiceMenuStartTick::Drop);
 
     // Deadline drops even if focus and context match on that tick.
     let mut expired = PendingVoiceMenuStart::new(ctx_a, Some(10), t0);
