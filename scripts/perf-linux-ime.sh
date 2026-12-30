@@ -64,25 +64,46 @@ static double now_ms(void) {
     return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
 }
 
-static int has_override_redirect_window(Display *dpy, Window self_win) {
+static Window find_panel(Display *dpy, Window self_win) {
     Window root_ret, parent_ret, *children = NULL;
     unsigned int nchildren = 0;
     if (!XQueryTree(dpy, DefaultRootWindow(dpy), &root_ret, &parent_ret, &children, &nchildren)) {
-        return 0;
+        return None;
     }
-    int found = 0;
+    Window found = None;
     for (unsigned int i = 0; i < nchildren; i++) {
         if (children[i] == self_win) continue;
         XWindowAttributes attr;
         if (XGetWindowAttributes(dpy, children[i], &attr) &&
             attr.override_redirect && attr.map_state == IsViewable &&
             attr.width > 10 && attr.height > 10) {
-            found = 1;
+            found = children[i];
             break;
         }
     }
     if (children) XFree(children);
     return found;
+}
+
+/* Hash of what the panel shows right now; 0 when it is missing or a single flat colour. */
+static unsigned long panel_picture(Display *dpy, Window self_win) {
+    Window panel = find_panel(dpy, self_win);
+    XWindowAttributes attr;
+    if (panel == None || !XGetWindowAttributes(dpy, panel, &attr)) return 0;
+    XImage *img = XGetImage(dpy, panel, 0, 0, attr.width, attr.height, AllPlanes, ZPixmap);
+    if (!img) return 0;
+    unsigned long first = XGetPixel(img, 0, 0), hash = 5381;
+    int differs = 0;
+    for (int y = 0; y < img->height; y++) {
+        for (int x = 0; x < img->width; x++) {
+            unsigned long px = XGetPixel(img, x, y);
+            differs |= px != first;
+            hash = hash * 33 + px;
+        }
+    }
+    XDestroyImage(img);
+    fprintf(stderr, "panel %dx%d picture %lx\n", attr.width, attr.height, hash);
+    return differs ? hash : 0;
 }
 
 static void pump_events(Display *dpy, int ms) {
@@ -124,7 +145,7 @@ static double wait_panel(Display *dpy, Window win, int want_visible, int timeout
             XNextEvent(dpy, &ev);
             XFilterEvent(&ev, None);
         }
-        if (has_override_redirect_window(dpy, win) == want_visible) {
+        if ((find_panel(dpy, win) != None) == want_visible) {
             return now_ms() - start;
         }
         usleep(1000);
@@ -248,8 +269,19 @@ int main(int argc, char **argv) {
     if (cold_ms < 0) { fprintf(stderr, "Cold panel did not appear\n"); return 4; }
     double total_cold_ms = now_ms() - t0;
 
+    pump_events(dpy, 100);
+    unsigned long shown = panel_picture(dpy, win);
+    send_keysym(dpy, win, XK_Down);
+    pump_events(dpy, 100);
+    unsigned long moved = panel_picture(dpy, win);
     send_keysym(dpy, win, XK_j);
-    pump_events(dpy, 20);
+    pump_events(dpy, 100);
+    unsigned long typed = panel_picture(dpy, win);
+    if (!shown || !moved || !typed || shown == typed) {
+        fprintf(stderr, "Panel is empty or keeps its old picture\n");
+        return 6;
+    }
+    if (shown == moved) fprintf(stderr, "note: Down did not change the picture\n");
     send_keysym(dpy, win, XK_space);
     wait_panel(dpy, win, 0, 2000);
 

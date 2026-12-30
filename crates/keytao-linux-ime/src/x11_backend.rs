@@ -262,7 +262,6 @@ struct KeyTaoHandler {
     conn: Arc<XCBConnection>,
     root: Window,
     panel_win: Window,
-    panel_pixmap: Option<(u32, u32, u32)>,
     panel_depth: u8,
     panel_visual: u32,
     panel_colormap: u32,
@@ -411,7 +410,6 @@ impl KeyTaoHandler {
             conn,
             root,
             panel_win,
-            panel_pixmap: None,
             panel_depth: depth,
             panel_visual: visual,
             panel_colormap: colormap,
@@ -551,16 +549,6 @@ impl KeyTaoHandler {
             .map(|reply| (reply.dst_x as i32, reply.dst_y as i32))
     }
 
-    fn free_panel_pixmap(&mut self) {
-        if let Some((pixmap, _, _)) = self.panel_pixmap.take() {
-            let _ = self.conn.change_window_attributes(
-                self.panel_win,
-                &ChangeWindowAttributesAux::new().background_pixel(0),
-            );
-            let _ = self.conn.free_pixmap(pixmap);
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn draw_panel(
         &mut self,
@@ -610,50 +598,44 @@ impl KeyTaoHandler {
             PANEL_CARET_GAP,
         );
 
-        // Upload into an off-screen Pixmap and bind it as background_pixmap
-        // before configure_window / map_window so X11 never exposes stale
-        // pixels at the new window size.
-        let size_changed = self.panel_pixmap.map(|(_, pw, ph)| (pw, ph)) != Some((w, h));
-        let mut old_pixmap = None;
-        let pixmap = if size_changed {
-            let Ok(new_pm) = self.conn.generate_id() else {
-                return;
-            };
-            if self
-                .conn
-                .create_pixmap(self.panel_depth, new_pm, self.panel_win, w as u16, h as u16)
-                .is_err()
-            {
-                return;
-            }
-            old_pixmap = self.panel_pixmap.replace((new_pm, w, h)).map(|(id, _, _)| id);
-            new_pm
-        } else {
-            self.panel_pixmap.unwrap().0
+        // The finished picture becomes the window background before the window
+        // changes its size, so the server never shows old pixels at the new size.
+        // A fresh pixmap per picture: drawing into a bound background is undefined.
+        let Ok(pixmap) = self.conn.generate_id() else {
+            return;
         };
-
+        if self
+            .conn
+            .create_pixmap(self.panel_depth, pixmap, self.panel_win, w as u16, h as u16)
+            .is_err()
+        {
+            return;
+        }
+        let uploaded = self.conn.put_image(
+            ImageFormat::Z_PIXMAP,
+            pixmap,
+            self.gc,
+            w as u16,
+            h as u16,
+            0,
+            0,
+            0,
+            self.panel_depth,
+            pixels,
+        );
+        if let Err(error) = uploaded {
+            tracing::warn!("X11 candidate panel upload failed: {error}");
+            self.conn.free_pixmap(pixmap).ok();
+            return;
+        }
         self.conn
-            .put_image(
-                ImageFormat::Z_PIXMAP,
-                pixmap,
-                self.gc,
-                w as u16,
-                h as u16,
-                0,
-                0,
-                0,
-                self.panel_depth,
-                pixels,
+            .change_window_attributes(
+                self.panel_win,
+                &ChangeWindowAttributesAux::new().background_pixmap(pixmap),
             )
             .ok();
-        if size_changed || !self.panel_visible {
-            self.conn
-                .change_window_attributes(
-                    self.panel_win,
-                    &ChangeWindowAttributesAux::new().background_pixmap(pixmap),
-                )
-                .ok();
-        }
+        // The window keeps the picture alive.
+        self.conn.free_pixmap(pixmap).ok();
         self.conn
             .configure_window(
                 self.panel_win,
@@ -676,9 +658,6 @@ impl KeyTaoHandler {
             self.conn
                 .clear_area(false, self.panel_win, 0, 0, w as u16, h as u16)
                 .ok();
-        }
-        if let Some(old) = old_pixmap {
-            self.conn.free_pixmap(old).ok();
         }
         self.conn.flush().ok();
     }
@@ -1603,7 +1582,6 @@ impl KeyTaoHandler {
         self.clicked_state = None;
         if self.panel_visible {
             self.conn.unmap_window(self.panel_win).ok();
-            self.free_panel_pixmap();
             self.conn.flush().ok();
             self.panel_visible = false;
         }

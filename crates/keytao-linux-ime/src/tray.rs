@@ -107,6 +107,8 @@ pub fn spawn_tray() {
                 return;
             };
             rt.block_on(async {
+                // Subscribe before the first read, or a change in between is lost.
+                let mut reload = crate::reload_bus::subscribe_async();
                 let tray = KeytaoTray::load_from(keytao_core::default_user_data_dir());
                 // Match ksni 0.2: keep running if org.kde.StatusNotifierWatcher
                 // starts after the IME daemon at login, and re-register if it restarts.
@@ -117,7 +119,6 @@ pub fn spawn_tray() {
                         return;
                     }
                 };
-                let mut reload = crate::reload_bus::subscribe_async();
                 while reload.changed().await.is_ok() {
                     handle.update(|tray| tray.reload_shortcuts()).await;
                 }
