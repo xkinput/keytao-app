@@ -15,6 +15,7 @@ use crate::{
     scheme_host::{SchemeHost, tests::AddonHost},
     wanxiang::{self, GrammarModel},
 };
+use keytao_core::RuntimeDirs;
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
