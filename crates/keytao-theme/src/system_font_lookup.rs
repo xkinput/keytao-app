@@ -8,7 +8,7 @@
 //! - Android: `/system/etc/font_fallback.xml` and `/system/etc/fonts.xml`
 //!   candidate filtering + bounded header-only reads of matching files
 
-use super::{metadata, ResolvedFontFace};
+use super::ResolvedFontFace;
 
 /// Guaranteed platform families that require no system lookup at all.
 /// Kept strictly to fonts shipped on every installation of the target OS.
@@ -228,7 +228,7 @@ pub(super) fn select_best_face(
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod apple {
-    use super::metadata;
+    use super::super::metadata;
     use std::{
         collections::HashSet,
         ffi::{c_void, CStr},
@@ -824,7 +824,7 @@ mod linux {
 
 #[cfg(any(target_os = "android", test))]
 pub(super) mod android {
-    use super::{metadata, ResolvedFontFace};
+    use super::{super::metadata, ResolvedFontFace};
     use std::{
         collections::{HashMap, HashSet},
         path::{Path, PathBuf},
@@ -1266,7 +1266,7 @@ pub(super) mod android {
     test
 ))]
 pub(super) mod cached_scan {
-    use super::metadata;
+    use super::super::metadata;
     use serde::{Deserialize, Serialize};
     use std::{
         collections::BTreeSet,
