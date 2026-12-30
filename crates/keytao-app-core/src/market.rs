@@ -37,7 +37,7 @@ use std::{
     fmt, fs,
     io::{ErrorKind, Read as _, Write as _},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{LazyLock, Mutex},
     time::{Duration, SystemTime},
 };
 
@@ -65,6 +65,22 @@ const BUNDLED_SCHEME_KEY_PREFIX: &str = "local-bundled-";
 
 static STATE_LOCK: Mutex<()> = Mutex::new(());
 static INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static SHARE_SCHEME_CANCEL: LazyLock<tokio::sync::watch::Sender<u64>> =
+    LazyLock::new(|| tokio::sync::watch::channel(0u64).0);
+
+/// Requests cancellation of any in-flight scheme share upload.
+/// Checked before creating the upload ticket, during streaming PUT, and immediately
+/// before the publishing `POST /api/market/items` request so nothing is published after stop.
+pub fn cancel_scheme_share() {
+    SHARE_SCHEME_CANCEL.send_modify(|seq| *seq = seq.wrapping_add(1));
+}
+
+fn check_scheme_share_cancelled(cancel_gen: u64) -> Result<(), MarketError> {
+    if *SHARE_SCHEME_CANCEL.borrow() != cancel_gen {
+        return Err(MarketError::invalid("已停止分享"));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -2387,6 +2403,9 @@ async fn share_scheme_at(
     source: &str,
     expected_sha256: &str,
 ) -> Result<MarketItem, MarketError> {
+    let mut cancel_rx = SHARE_SCHEME_CANCEL.subscribe();
+    let cancel_gen = *cancel_rx.borrow_and_update();
+
     crate::scheme::validate_scheme_key(scheme_key).map_err(MarketError::invalid)?;
     let name = clean_market_text(name);
     if name.is_empty() || name.chars().count() > 64 {
@@ -2441,6 +2460,7 @@ async fn share_scheme_at(
             Some(MAX_SCHEME_PACKAGE_BYTES as u64),
         )?
     };
+    check_scheme_share_cancelled(cancel_gen)?;
     if built.archive_bytes > MAX_SCHEME_PACKAGE_BYTES as u64 {
         return Err(MarketError::too_large("方案包超过 30 MB 上限"));
     }
@@ -2451,6 +2471,7 @@ async fn share_scheme_at(
     validate_scheme_info_json(&info_json)?;
 
     ensure_market_account(core, account)?;
+    check_scheme_share_cancelled(cancel_gen)?;
 
     let archive_size = built.archive_bytes;
     let progress = CloudTransferProgress {
@@ -2474,14 +2495,20 @@ async fn share_scheme_at(
         "size": archive_size,
         "sha256": built.sha256,
     });
-    let ticket_resp = send_authenticated(
-        core,
-        api_base,
-        Method::POST,
-        "/api/market/packages",
-        Some(&pkg_body),
-    )
-    .await?;
+    let ticket_resp = tokio::select! {
+        biased;
+        _ = cancel_rx.changed() => {
+            return Err(MarketError::invalid("已停止分享"));
+        }
+        res = send_authenticated(
+            core,
+            api_base,
+            Method::POST,
+            "/api/market/packages",
+            Some(&pkg_body),
+        ) => res?,
+    };
+    check_scheme_share_cancelled(cancel_gen)?;
     let ticket_val = read_json_value(ticket_resp).await?;
     let ticket: PackageUploadTicket =
         serde_json::from_value(ticket_val).map_err(|_| MarketError::invalid("解析上传凭据失败"))?;
@@ -2491,6 +2518,7 @@ async fn share_scheme_at(
     let upload_url = validate_upload_url(&ticket.upload_url)?;
 
     ensure_market_account(core, account)?;
+    check_scheme_share_cancelled(cancel_gen)?;
 
     // Stream the deterministic ZIP from the temporary file with CloudTransferProgress.
     let zip_file = built
@@ -2511,6 +2539,12 @@ async fn share_scheme_at(
         move |(mut file, mut sent, mut progress)| {
             let sink = sink.clone();
             async move {
+                if *SHARE_SCHEME_CANCEL.borrow() != cancel_gen {
+                    return Some((
+                        Err(std::io::Error::new(ErrorKind::Interrupted, "share cancelled")),
+                        (file, archive_size, progress),
+                    ));
+                }
                 if sent >= archive_size {
                     return None;
                 }
@@ -2529,17 +2563,31 @@ async fn share_scheme_at(
             }
         },
     );
-    let put_resp = put_req
+    let put_send = put_req
         .header(reqwest::header::CONTENT_LENGTH, archive_size)
         .body(reqwest::Body::wrap_stream(stream))
-        .send()
-        .await
-        .map_err(|_| MarketError::offline("方案包上传失败，请检查网络连接"))?;
+        .send();
+    let put_resp = tokio::select! {
+        biased;
+        _ = cancel_rx.changed() => {
+            return Err(MarketError::invalid("已停止分享"));
+        }
+        res = put_send => match res {
+            Ok(resp) => resp,
+            Err(_) => {
+                check_scheme_share_cancelled(cancel_gen)?;
+                return Err(MarketError::offline("方案包上传失败，请检查网络连接"));
+            }
+        }
+    };
+    check_scheme_share_cancelled(cancel_gen)?;
     if !put_resp.status().is_success() {
         return Err(parse_error_response(put_resp).await);
     }
 
     ensure_market_account(core, account)?;
+    // Final cancel check immediately before the publishing request (R7).
+    check_scheme_share_cancelled(cancel_gen)?;
 
     let publish_body = json!({
         "kind": "scheme",

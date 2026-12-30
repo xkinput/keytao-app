@@ -784,6 +784,10 @@ pub async fn market_share_scheme(
     .map_err(Into::into)
 }
 
+pub fn market_cancel_scheme_share() {
+    market::cancel_scheme_share();
+}
+
 pub fn market_share_preview(
     kind: MarketKindDto,
     local_id: String,

@@ -2915,7 +2915,10 @@ async fn share_scheme_over_30mb_preview_reports_size_and_share_refuses_before_up
         "Huge Scheme",
         None,
         &[
-            ("huge.schema.yaml", b"schema:\n  schema_id: huge\n  name: Huge\n"),
+            (
+                "huge.schema.yaml",
+                b"schema:\n  schema_id: huge\n  name: Huge\ngrammar:\n  language: huge\n",
+            ),
             ("huge.gram", &big),
         ],
     );
@@ -3587,5 +3590,134 @@ async fn s5_and_s6_nullable_description_unknown_status_lossy_marks_declared_cap_
         .unwrap_err();
     assert_eq!(dl_err.code, MarketErrorCode::Invalid);
 
+    server.abort();
+}
+
+#[test]
+fn sm3_mixed_case_default_custom_yaml_does_not_collide_on_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let stage = tempfile::tempdir().unwrap();
+    fs::write(
+        stage.path().join("demo.schema.yaml"),
+        b"schema:\n  schema_id: demo\n  name: Demo\n",
+    )
+    .unwrap();
+    fs::write(
+        stage.path().join("Default.Custom.Yaml"),
+        b"patch:\n  schema_list:\n    - schema: demo\n",
+    )
+    .unwrap();
+
+    let key = crate::packages::import_market_scheme_from_stage(
+        &core,
+        stage.path(),
+        "Demo",
+        None,
+        "market:sm3-demo",
+        Some("sm3-demo"),
+    )
+    .unwrap();
+    let store = PackageStore::new(&core);
+    let paths: Vec<String> = store
+        .with_source_inventory(&key, |stored, _| {
+            Ok(stored.files.into_iter().map(|f| f.path).collect())
+        })
+        .unwrap();
+    let default_custom_count = paths
+        .iter()
+        .filter(|p| p.eq_ignore_ascii_case("default.custom.yaml"))
+        .count();
+    assert_eq!(
+        default_custom_count, 1,
+        "SM3: imported package must contain only one default.custom.yaml, got {paths:?}"
+    );
+    assert!(
+        paths.iter().any(|p| p == "default.custom.yaml"),
+        "SM3: canonical lowercase default.custom.yaml expected, got {paths:?}"
+    );
+}
+
+#[tokio::test]
+async fn r7_cancel_scheme_share_stops_before_publishing_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    core.import_legacy_state(Some("tok-cancel".into()), Some(json!({"id": 7})), false)
+        .unwrap();
+
+    seed_stored_package(
+        &core,
+        "local-cancel-demo",
+        "local",
+        "Cancel Demo",
+        None,
+        &[
+            ("demo.schema.yaml", b"schema:\n  schema_id: demo\n  name: Demo\n"),
+            ("demo.dict.yaml", b"---\nname: demo\n...\n\xe4\xb8\x80\ta\n"),
+        ],
+    );
+    let preview = share_scheme_preview(&core, "local-cancel-demo").unwrap();
+
+    let req_log = Arc::new(StdMutex::new(Vec::<(String, String)>::new()));
+    let log_ref = req_log.clone();
+    let url_holder = Arc::new(StdMutex::new(String::new()));
+    let url_holder_ref = url_holder.clone();
+
+    let (url, server) = start_fake_server(move |req| {
+        log_ref
+            .lock()
+            .unwrap()
+            .push((req.method.clone(), req.path.clone()));
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/api/market/packages") => {
+                let base = url_holder_ref.lock().unwrap().clone();
+                FakeAction::json(
+                    "201 Created",
+                    json!({
+                        "packageId": "pkg-cancel-1",
+                        "uploadUrl": format!("{base}/upload/pkg-cancel-1"),
+                        "headers": {}
+                    }),
+                )
+            }
+            ("PUT", "/upload/pkg-cancel-1") => {
+                // User taps 停止 while upload is finishing -> cancel flag flipped before POST /items!
+                cancel_scheme_share();
+                FakeAction::Response {
+                    status: "200 OK",
+                    headers: vec![],
+                    body: vec![],
+                }
+            }
+            ("POST", "/api/market/items") => {
+                panic!("R7 VIOLATION: POST /api/market/items must NEVER be sent after cancel_scheme_share()");
+            }
+            _ => FakeAction::json("404 Not Found", json!({ "error": "not found", "code": "not_found" })),
+        }
+    })
+    .await;
+    *url_holder.lock().unwrap() = url.clone();
+
+    let err = share_scheme_at(
+        &core,
+        &url,
+        "local-cancel-demo",
+        "Cancel Demo",
+        "",
+        "https://github.com/org/demo",
+        &preview.sha256,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.message.contains("停止"),
+        "expected cancellation message, got: {}",
+        err.message
+    );
+    let log = req_log.lock().unwrap().clone();
+    assert!(
+        !log.iter().any(|(_, path)| path == "/api/market/items"),
+        "R7: nothing may be published after stopping; requests were {log:?}"
+    );
     server.abort();
 }
