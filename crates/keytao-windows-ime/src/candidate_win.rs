@@ -52,17 +52,17 @@ use windows::{
         UI::Shell::{FrameworkInputPane, IFrameworkInputPane},
         UI::WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-            DestroyWindow, GetAncestor, GetSystemMetrics, GetWindowLongPtrW, IsWindow,
+            DestroyWindow, GetAncestor, GetSystemMetrics, GetWindow, GetWindowLongPtrW, IsWindow,
             IsWindowVisible, KillTimer, PostMessageW, RegisterClassExW, SetTimer,
             SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenuEx,
             UpdateLayeredWindow, CW_USEDEFAULT, EVENT_OBJECT_IME_CHANGE, EVENT_OBJECT_IME_HIDE,
-            EVENT_OBJECT_IME_SHOW, GA_ROOT, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
-            MA_NOACTIVATE, MF_STRING, OBJID_CLIENT, SM_CMONITORS, SM_CXVIRTUALSCREEN,
-            SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETCLIENTAREAANIMATION,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-            ULW_ALPHA, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
-            WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_RBUTTONUP,
+            EVENT_OBJECT_IME_SHOW, GA_ROOT, GWL_EXSTYLE, GWLP_USERDATA, GW_HWNDPREV, HTCLIENT,
+            HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, MF_STRING, OBJID_CLIENT, SM_CMONITORS,
+            SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+            SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+            SW_HIDE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_NONOTIFY, TPM_RETURNCMD,
+            TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN,
+            WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_RBUTTONUP,
             WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
             WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
         },
@@ -75,9 +75,11 @@ use crate::{
     key_event_sink::{handle_panel_click, PanelClick},
     panel::{ai_focus_from_state, candidate_panel_model, PanelRenderer},
     panel_placement::{
-        can_skip_panel_upload as placement_can_skip_upload, point_in_boxes, popup_position,
-        should_animate_loading_sparkle, should_start_card_entrance, PanelUploadSignature,
-        ScreenRect, UploadGeometry,
+        can_skip_panel_upload as placement_can_skip_upload, decide_raise_topmost, offset_hit_areas,
+        offset_interactive_rects, plan_surface_frame, point_in_boxes, popup_placement,
+        should_animate_loading_sparkle, should_start_card_entrance_for_parts, ComposingLoadingGate,
+        PanelUploadSignature, PopupPlacement, ScreenPoint, ScreenRect, SurfaceFrame, SurfaceState,
+        UploadGeometry,
     },
     state::{append_diagnostic, current_theme, diagnostics_enabled, with_current_theme, WeakState},
 };
@@ -91,6 +93,7 @@ const DEFERRED_KEY_TIMER_ID: usize = 5;
 const PREDICTION_POLL_TIMER_ID: usize = 6;
 const CARD_ENTRANCE_TIMER_ID: usize = 7;
 const VOICE_MENU_START_TIMER_ID: usize = 8;
+const LAYOUT_SETTLE_TIMER_ID: usize = 9;
 const CARD_ENTRANCE_TICK_MS: u32 = 16;
 const PENDING_IME_UI_MESSAGE: u32 = WM_APP + 0x4B;
 const CLEAR_HOST_BACKDROP_MESSAGE: u32 = WM_APP + 0x4C;
@@ -293,7 +296,7 @@ fn to_screen_rect(work: RECT) -> ScreenRect {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn popup_position_for_anchor(
+fn popup_placement_for_anchor(
     work: RECT,
     anchor_x: i32,
     anchor_top: i32,
@@ -304,8 +307,8 @@ fn popup_position_for_anchor(
     shadow_inset: u32,
     native_x: i32,
     prefer_above: bool,
-) -> POINT {
-    let pt = popup_position(
+) -> PopupPlacement {
+    popup_placement(
         to_screen_rect(work),
         anchor_x,
         anchor_top,
@@ -316,8 +319,7 @@ fn popup_position_for_anchor(
         shadow_inset,
         native_x,
         prefer_above,
-    );
-    POINT { x: pt.x, y: pt.y }
+    )
 }
 
 fn popup_position_in(
@@ -329,7 +331,7 @@ fn popup_position_in(
     gap: i32,
     shadow_inset: u32,
 ) -> POINT {
-    popup_position_for_anchor(
+    let pt = popup_placement_for_anchor(
         work,
         caret_x,
         caret_y,
@@ -341,6 +343,8 @@ fn popup_position_in(
         0,
         false,
     )
+    .position;
+    POINT { x: pt.x, y: pt.y }
 }
 
 /// Per-window state, owned by the HWND through `GWLP_USERDATA`.
@@ -362,8 +366,16 @@ struct CachedPanel {
     available_width: f32,
     available_height: f32,
     preedit_caret: Option<usize>,
-    position: POINT,
+    work: ScreenRect,
+    caret_x: i32,
+    anchor_top: i32,
+    caret_y: i32,
+    gap: i32,
+    prefer_above: bool,
+    frame: SurfaceFrame,
     ai_focus: AiFocus,
+    raw_ai_focus: AiFocus,
+    suppressed_loading: bool,
 }
 
 pub(crate) fn client_area_animations_enabled() -> bool {
@@ -501,9 +513,24 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             }
             return LRESULT(0);
         }
+        WM_TIMER if wparam.0 == LAYOUT_SETTLE_TIMER_ID => {
+            let _ = KillTimer(hwnd, LAYOUT_SETTLE_TIMER_ID);
+            if let Some(target) = click_target(hwnd) {
+                if let Some(state) = target.state.upgrade() {
+                    crate::key_event_sink::flush_deferred_layout_update(&state, true);
+                }
+            }
+            return LRESULT(0);
+        }
         WM_TIMER if wparam.0 == MODE_HINT_TIMER_ID => {
             let _ = KillTimer(hwnd, MODE_HINT_TIMER_ID);
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            if let Some(state) = click_target(hwnd).and_then(|target| target.state.upgrade()) {
+                let _ = crate::state::with_detached_windows(&state, false, |_, mode_hint_win| {
+                    mode_hint_win.hide();
+                });
+            } else {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
             return LRESULT(0);
         }
         WM_TIMER if wparam.0 == DEPLOYMENT_HINT_TIMER_ID => {
@@ -627,6 +654,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         WM_NCDESTROY => {
             let _ = KillTimer(hwnd, CARET_RETRY_TIMER_ID);
             let _ = KillTimer(hwnd, LAYOUT_REPOSITION_TIMER_ID);
+            let _ = KillTimer(hwnd, LAYOUT_SETTLE_TIMER_ID);
             let _ = KillTimer(hwnd, CARD_ENTRANCE_TIMER_ID);
             let _ = KillTimer(hwnd, VOICE_MENU_START_TIMER_ID);
             let raw = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -767,6 +795,45 @@ impl LayeredSurface {
             height,
         })
     }
+
+    unsafe fn blit_at(
+        &self,
+        pixels: &[u8],
+        content_w: u32,
+        content_h: u32,
+        ox: u32,
+        oy: u32,
+    ) -> bool {
+        let total_bytes = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|px| px.checked_mul(4));
+        let Some(total_bytes) = total_bytes else {
+            return false;
+        };
+        let row_bytes = (content_w as usize).saturating_mul(4);
+        let needed_src = row_bytes.saturating_mul(content_h as usize);
+        if pixels.len() < needed_src
+            || ox.saturating_add(content_w) > self.width
+            || oy.saturating_add(content_h) > self.height
+        {
+            return false;
+        }
+        if ox == 0 && oy == 0 && content_w == self.width && content_h == self.height {
+            std::ptr::copy_nonoverlapping(pixels.as_ptr(), self.bits, needed_src);
+            return true;
+        }
+        // Clear padded margin to fully transparent BGRA (0,0,0,0) so old frames
+        // never leave ghost pixels and alpha-0 areas stay click-through.
+        std::ptr::write_bytes(self.bits, 0, total_bytes);
+        let dst_stride = (self.width as usize) * 4;
+        let ox_bytes = (ox as usize) * 4;
+        for row in 0..content_h as usize {
+            let src = pixels.as_ptr().add(row * row_bytes);
+            let dst = self.bits.add((oy as usize + row) * dst_stride + ox_bytes);
+            std::ptr::copy_nonoverlapping(src, dst, row_bytes);
+        }
+        true
+    }
 }
 
 impl Drop for LayeredSurface {
@@ -788,6 +855,7 @@ impl Drop for LayeredSurface {
 /// Manages the floating candidate panel window.
 pub struct CandidateWindow {
     hwnd: HWND,
+    retired_hwnd: Option<HWND>,
     // An owner can destroy this popup without going through CandidateWindow.
     // IsWindow alone cannot detect a handle subsequently reused by Windows.
     alive: Rc<Cell<bool>>,
@@ -804,15 +872,22 @@ pub struct CandidateWindow {
     last_upload: Option<PanelUploadSignature>,
     last_upload_geometry: UploadGeometry,
     last_had_card: bool,
+    showing_loading_pill: bool,
+    owner_changed_for_show: bool,
     card_entrance_started: Option<Instant>,
     cached_panel: Option<CachedPanel>,
     surface: Option<LayeredSurface>,
+    surface_state: Option<SurfaceState>,
+    topmost_ceiling: Option<usize>,
+    loading_gate: ComposingLoadingGate,
+    loading_epoch: Instant,
 }
 
 impl CandidateWindow {
     pub fn new() -> Self {
         Self {
             hwnd: HWND(std::ptr::null_mut()),
+            retired_hwnd: None,
             alive: Rc::new(Cell::new(false)),
             display_changed: Rc::new(Cell::new(false)),
             last_display_topology: None,
@@ -827,9 +902,37 @@ impl CandidateWindow {
             last_upload: None,
             last_upload_geometry: UploadGeometry::default(),
             last_had_card: false,
+            showing_loading_pill: false,
+            owner_changed_for_show: false,
             card_entrance_started: None,
             cached_panel: None,
             surface: None,
+            surface_state: None,
+            topmost_ceiling: None,
+            loading_gate: ComposingLoadingGate::default(),
+            loading_epoch: Instant::now(),
+        }
+    }
+
+    pub(crate) fn is_visible(&self) -> bool {
+        self.visible && self.has_live_window()
+    }
+
+    pub(crate) fn is_showing_loading_pill(&self) -> bool {
+        self.visible && self.showing_loading_pill && self.has_live_window()
+    }
+
+    pub(crate) fn note_key_input(&mut self) {
+        self.loading_gate.reset();
+    }
+
+    fn destroy_retired_window(&mut self) {
+        if let Some(old_hwnd) = self.retired_hwnd.take() {
+            unsafe {
+                if !old_hwnd.0.is_null() && IsWindow(old_hwnd).as_bool() {
+                    let _ = DestroyWindow(old_hwnd);
+                }
+            }
         }
     }
 
@@ -852,9 +955,12 @@ impl CandidateWindow {
             self.last_upload = None;
             self.last_upload_geometry = UploadGeometry::default();
             self.last_had_card = false;
+            self.showing_loading_pill = false;
             self.card_entrance_started = None;
             self.cached_panel = None;
             self.surface = None;
+            self.surface_state = None;
+            self.topmost_ceiling = None;
         }
     }
 
@@ -922,15 +1028,36 @@ impl CandidateWindow {
         // WS_EX_TOPMOST or trap the popup behind other windows when switching
         // between a floating/topmost popover and the main window.
         if !self.hwnd.0.is_null() && self.owner_hwnd != owner_hwnd {
-            self.hide();
-            if self.has_live_window() {
-                unsafe {
-                    if DestroyWindow(self.hwnd).is_err() {
-                        return false;
+            self.destroy_retired_window();
+            if self.visible && self.has_live_window() {
+                // Keep the old visible window on screen until the replacement
+                // has uploaded and shown, avoiding a blank hide->show flash.
+                let old_hwnd = self.hwnd;
+                self.stop_card_entrance();
+                self.disarm_caret_reprobe();
+                self.disarm_layout_reposition();
+                self.disarm_layout_settle();
+                self.retired_hwnd = Some(old_hwnd);
+                self.alive = Rc::new(Cell::new(false));
+                self.hwnd = HWND(std::ptr::null_mut());
+                self.owner_hwnd = HWND(std::ptr::null_mut());
+                self.visible = false;
+                self.last_upload = None;
+                self.surface_state = None;
+                self.topmost_ceiling = None;
+                self.owner_changed_for_show = true;
+            } else {
+                self.hide();
+                if self.has_live_window() {
+                    unsafe {
+                        if DestroyWindow(self.hwnd).is_err() {
+                            return false;
+                        }
                     }
                 }
+                self.forget_destroyed_window();
+                self.owner_changed_for_show = true;
             }
-            self.forget_destroyed_window();
         }
         if !self.hwnd.0.is_null() {
             return true;
@@ -948,15 +1075,12 @@ impl CandidateWindow {
             Ok(hwnd) => {
                 self.alive = Rc::new(Cell::new(true));
                 self.display_changed = Rc::new(Cell::new(false));
-                // Mode hints need the same lifetime tracking as candidate popups.
+                // Mode hints need the same lifetime tracking and state access
+                // so timer expiry can release their surface through hide().
                 let target = Box::new(ClickTarget {
                     alive: Rc::clone(&self.alive),
                     display_changed: Rc::clone(&self.display_changed),
-                    state: if self.click_through {
-                        WeakState::new()
-                    } else {
-                        state.clone()
-                    },
+                    state: state.clone(),
                     hit_areas: RefCell::new(PanelHitAreas::default()),
                     interactive_rects: RefCell::new(Vec::new()),
                     caret_reprobe_pending: Cell::new(false),
@@ -971,6 +1095,7 @@ impl CandidateWindow {
                 true
             }
             Err(e) => {
+                self.destroy_retired_window();
                 tracing::warn!("candidate window: failed to create popup window: {e}");
                 keytao_core::rt_log!(
                     Level::Info,
@@ -984,6 +1109,23 @@ impl CandidateWindow {
         }
     }
 
+    unsafe fn first_visible_window_above(hwnd: HWND) -> Option<usize> {
+        let mut cur = hwnd;
+        for _ in 0..128 {
+            let Ok(prev) = GetWindow(cur, GW_HWNDPREV) else {
+                return None;
+            };
+            if prev.0.is_null() || prev == cur {
+                return None;
+            }
+            if IsWindowVisible(prev).as_bool() {
+                return Some(prev.0 as usize);
+            }
+            cur = prev;
+        }
+        None
+    }
+
     /// Re-assert HWND_TOPMOST without activating so the candidate panel stays
     /// above topmost popups/floating drawers (e.g. Electron/CEF sub-windows).
     unsafe fn raise_topmost(&self, show_window: bool) {
@@ -995,6 +1137,34 @@ impl CandidateWindow {
             flags |= SWP_SHOWWINDOW;
         }
         let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+    }
+
+    unsafe fn ensure_topmost(&mut self, was_visible: bool, owner_changed: bool) {
+        if !self.has_live_window() {
+            return;
+        }
+        let ex_style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
+        let has_topmost_style = (ex_style & WS_EX_TOPMOST.0) != 0;
+        let first_above = if was_visible && !owner_changed && has_topmost_style {
+            Self::first_visible_window_above(self.hwnd)
+        } else {
+            None
+        };
+        let decision = decide_raise_topmost(
+            was_visible,
+            owner_changed,
+            has_topmost_style,
+            first_above,
+            self.topmost_ceiling,
+        );
+        if decision.call_set_window_pos {
+            self.raise_topmost(decision.show_window);
+            if self.has_live_window() {
+                self.topmost_ceiling = Self::first_visible_window_above(self.hwnd);
+            }
+        } else {
+            self.topmost_ceiling = decision.next_ceiling;
+        }
     }
 
     /// Work area minus the touch keyboard, if one is showing.
@@ -1201,6 +1371,24 @@ impl CandidateWindow {
         unsafe { SetTimer(self.hwnd, LAYOUT_REPOSITION_TIMER_ID, 16, None) != 0 }
     }
 
+    pub(crate) fn arm_layout_settle(&mut self, state: &WeakState, delay_ms: u32) -> bool {
+        if !self.has_live_window()
+            && !self.ensure_window(crate::state::fallback_focus_window(), state)
+        {
+            return false;
+        }
+        unsafe { SetTimer(self.hwnd, LAYOUT_SETTLE_TIMER_ID, delay_ms.max(1), None) != 0 }
+    }
+
+    pub(crate) fn disarm_layout_settle(&mut self) {
+        if !self.has_live_window() {
+            return;
+        }
+        unsafe {
+            let _ = KillTimer(self.hwnd, LAYOUT_SETTLE_TIMER_ID);
+        }
+    }
+
     pub(crate) fn arm_deferred_keys(&mut self, state: &WeakState) -> bool {
         if !self.has_live_window()
             && !self.ensure_window(crate::state::fallback_focus_window(), state)
@@ -1288,7 +1476,7 @@ impl CandidateWindow {
         }
         let scale = self.cached_panel.as_ref().map_or(1.0, |c| c.scale);
         let entrance = self.current_card_entrance(scale);
-        let (position, rendered) = {
+        let (frame, rendered) = {
             let (Some(cached), Some(renderer), Some(target)) =
                 (&self.cached_panel, &self.renderer, click_target(self.hwnd))
             else {
@@ -1296,7 +1484,11 @@ impl CandidateWindow {
                 return;
             };
             (
-                cached.position,
+                SurfaceFrame {
+                    moved: false,
+                    resized: false,
+                    ..cached.frame
+                },
                 renderer.render_with_pointer_and_motion(
                     &cached.model,
                     cached.scale,
@@ -1313,17 +1505,122 @@ impl CandidateWindow {
             )
         };
         unsafe {
-            self.upload_pixels(
-                &rendered.pixels,
-                rendered.width,
-                rendered.height,
-                position.x,
-                position.y,
-            );
+            self.upload_pixels(&rendered.pixels, rendered.width, rendered.height, frame);
         }
         if entrance.is_some() {
             self.last_upload = None;
         }
+    }
+
+    pub(crate) fn try_reveal_deferred_loading(&mut self) -> bool {
+        if !self.visible {
+            return false;
+        }
+        let Some(cached) = self.cached_panel.as_ref() else {
+            return false;
+        };
+        if !cached.suppressed_loading {
+            return false;
+        }
+        let raw_parts = ai_card::split_panel(&cached.model, cached.raw_ai_focus);
+        let now_ms = self.loading_epoch.elapsed().as_millis() as u64;
+        if !self.loading_gate.resolve(
+            raw_parts.shows_native,
+            raw_parts.loading_only,
+            self.last_had_card,
+            now_ms,
+        ) {
+            return false;
+        }
+        let animations_enabled = client_area_animations_enabled();
+        let (mut rendered, work, caret_x, anchor_top, caret_y, gap, prefer_above, scale, raw_focus) = {
+            let (Some(cached), Some(renderer), Some(target)) =
+                (&self.cached_panel, &self.renderer, click_target(self.hwnd))
+            else {
+                return false;
+            };
+            (
+                renderer.render_with_pointer_and_motion(
+                    &cached.model,
+                    cached.scale,
+                    &cached.theme,
+                    cached.available_width,
+                    cached.available_height,
+                    cached.preedit_caret,
+                    target.hovered.get(),
+                    target.pressed.get(),
+                    cached.raw_ai_focus,
+                    None,
+                    animations_enabled,
+                ),
+                cached.work,
+                cached.caret_x,
+                cached.anchor_top,
+                cached.caret_y,
+                cached.gap,
+                cached.prefer_above,
+                cached.scale,
+                cached.raw_ai_focus,
+            )
+        };
+        let (w, h) = (rendered.width, rendered.height);
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let placed = popup_placement(
+            work,
+            caret_x,
+            anchor_top,
+            caret_y,
+            w,
+            h,
+            gap,
+            rendered.shadow_inset,
+            rendered.native_x,
+            prefer_above,
+        );
+        let frame = plan_surface_frame(
+            self.surface_state,
+            work,
+            placed.position,
+            w,
+            h,
+            scale,
+            placed.placed_above,
+            !self.click_through,
+        );
+        if !unsafe { self.upload_pixels(&rendered.pixels, w, h, frame) } {
+            return false;
+        }
+        offset_hit_areas(
+            &mut rendered.hit_areas,
+            frame.content_offset.0 as f32,
+            frame.content_offset.1 as f32,
+        );
+        offset_interactive_rects(
+            &mut rendered.interactive_rects,
+            frame.content_offset.0 as f32,
+            frame.content_offset.1 as f32,
+        );
+        if let Some(target) = click_target(self.hwnd) {
+            *target.hit_areas.borrow_mut() = rendered.hit_areas;
+            *target.interactive_rects.borrow_mut() = rendered.interactive_rects;
+        }
+        self.last_upload = None;
+        self.last_upload_geometry = UploadGeometry {
+            width: w,
+            height: h,
+            shadow_inset: rendered.shadow_inset,
+            native_x: rendered.native_x,
+        };
+        self.last_had_card = rendered.shows_card;
+        self.showing_loading_pill = rendered.loading_only;
+        if let Some(cached) = self.cached_panel.as_mut() {
+            cached.frame = frame;
+            cached.ai_focus = raw_focus;
+            cached.suppressed_loading = false;
+        }
+        true
     }
 
     /// Show/update the panel near caret position (screen coordinates).
@@ -1357,6 +1654,7 @@ impl CandidateWindow {
                 theme.font.weight,
             )
         {
+            self.destroy_retired_window();
             return false;
         }
         let scale = dpi_scale(
@@ -1391,15 +1689,43 @@ impl CandidateWindow {
         work.right = (work.right - margin).max(work.left + 1);
         work.top += margin;
         work.bottom = (work.bottom - margin).max(work.top + 1);
+        let work_rect = to_screen_rect(work);
         let available_width = (work.right - work.left) as f32;
         let available_height = (work.bottom - work.top) as f32;
         let hovered = click_target(self.hwnd).and_then(|target| target.hovered.get());
         let pressed = click_target(self.hwnd).and_then(|target| target.pressed.get());
-        let ai_focus = if deployment_hint.is_some() {
+        let raw_ai_focus = if deployment_hint.is_some() {
             AiFocus::default()
         } else {
             ai_focus_from_state(ime_state)
         };
+        // Input-pane COM calls can reenter the host after ensure_window().
+        // Recheck before the cached-upload fast path trusts our visible flag.
+        if !self.has_live_window() {
+            self.destroy_retired_window();
+            return false;
+        }
+        if !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            self.visible = false;
+            self.last_had_card = false;
+            self.showing_loading_pill = false;
+            self.surface_state = None;
+            self.topmost_ceiling = None;
+            self.stop_card_entrance();
+        }
+        let raw_parts = ai_card::split_panel(&model, raw_ai_focus);
+        let now_ms = self.loading_epoch.elapsed().as_millis() as u64;
+        let allow_loading = self.loading_gate.resolve(
+            raw_parts.shows_native,
+            raw_parts.loading_only,
+            self.visible && self.last_had_card,
+            now_ms,
+        );
+        let suppressed_loading = raw_parts.loading_only && !allow_loading;
+        let mut ai_focus = raw_ai_focus;
+        if suppressed_loading {
+            ai_focus.loading = false;
+        }
         let parts_preview = ai_card::split_panel(&model, ai_focus);
         let loading_only = parts_preview.loading_only;
         let prefer_above = deployment_hint.is_none() && is_correction_state(ime_state);
@@ -1431,23 +1757,14 @@ impl CandidateWindow {
                 ai_focus.loading,
             ),
         };
-        // Input-pane COM calls can reenter the host after ensure_window().
-        // Recheck before the cached-upload fast path trusts our visible flag.
-        if !self.has_live_window() {
-            return false;
-        }
-        if !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
-            self.visible = false;
-            self.last_had_card = false;
-            self.stop_card_entrance();
-        }
         let animations_enabled = client_area_animations_enabled();
         let had_visible_card = self.visible && self.last_had_card;
         if !parts_preview.shows_card || !parts_preview.shows_native {
             self.stop_card_entrance();
-        } else if should_start_card_entrance(
+        } else if should_start_card_entrance_for_parts(
             parts_preview.shows_card,
             parts_preview.shows_native,
+            parts_preview.loading_only,
             had_visible_card,
             animations_enabled,
         ) {
@@ -1474,7 +1791,7 @@ impl CandidateWindow {
                     && previous.focus == signature.focus
                 {
                     let geom = self.last_upload_geometry;
-                    let position = popup_position_for_anchor(
+                    let placed = popup_placement_for_anchor(
                         work,
                         caret_x,
                         anchor_top,
@@ -1486,21 +1803,28 @@ impl CandidateWindow {
                         geom.native_x,
                         prefer_above,
                     );
-                    signature.position = (position.x, position.y);
+                    signature.position = (placed.position.x, placed.position.y);
                     if placement_can_skip_upload(self.visible, animating, self.last_upload, signature)
                     {
-                        unsafe {
-                            self.raise_topmost(false);
+                        if let Some(cached) = self.cached_panel.as_mut() {
+                            cached.raw_ai_focus = raw_ai_focus;
+                            cached.suppressed_loading = suppressed_loading;
                         }
+                        let owner_changed = std::mem::take(&mut self.owner_changed_for_show);
+                        unsafe {
+                            self.ensure_topmost(true, owner_changed);
+                        }
+                        self.destroy_retired_window();
                         return self.has_live_window();
                     }
                 }
             }
         }
         let Some(renderer) = &self.renderer else {
+            self.destroy_retired_window();
             return false;
         };
-        let rendered = renderer.render_with_pointer_and_motion(
+        let mut rendered = renderer.render_with_pointer_and_motion(
             &model,
             scale,
             &theme,
@@ -1518,12 +1842,14 @@ impl CandidateWindow {
             self.stop_card_entrance();
             if self.visible {
                 self.hide();
+            } else {
+                self.destroy_retired_window();
             }
             return false;
         }
         let inset = rendered.shadow_inset;
         let native_x = rendered.native_x;
-        let position = popup_position_for_anchor(
+        let placed = popup_placement_for_anchor(
             work,
             caret_x,
             anchor_top,
@@ -1535,24 +1861,78 @@ impl CandidateWindow {
             native_x,
             prefer_above,
         );
-        signature.position = (position.x, position.y);
+        let prev_surface = self.visible.then_some(self.surface_state).flatten();
+        let frame = plan_surface_frame(
+            prev_surface,
+            work_rect,
+            placed.position,
+            w,
+            h,
+            scale,
+            placed.placed_above,
+            !self.click_through,
+        );
+        signature.position = (placed.position.x, placed.position.y);
         if diagnostics_enabled() {
             append_diagnostic(format!(
-                "panel show caret=({caret_x},{caret_y}) pos=({},{}) size={w}x{h}",
-                position.x, position.y
+                "panel show caret=({caret_x},{caret_y}) pos=({},{}) size={w}x{h} surf={}x{} win=({},{}) off=({},{})",
+                placed.position.x,
+                placed.position.y,
+                frame.surface_width,
+                frame.surface_height,
+                frame.window_pos.x,
+                frame.window_pos.y,
+                frame.content_offset.0,
+                frame.content_offset.1,
             ));
         }
 
-        if !unsafe { self.upload_pixels(&rendered.pixels, w, h, position.x, position.y) } {
+        if !unsafe { self.upload_pixels(&rendered.pixels, w, h, frame) } {
             // Self-heal if DWM invalidated the layered popup surface after a
             // display switch or monitor disconnect.
             self.reset_for_display_change();
+            let retry_frame = plan_surface_frame(
+                None,
+                work_rect,
+                placed.position,
+                w,
+                h,
+                scale,
+                placed.placed_above,
+                !self.click_through,
+            );
             if !self.ensure_window(owner_hwnd, state)
-                || !unsafe { self.upload_pixels(&rendered.pixels, w, h, position.x, position.y) }
+                || !unsafe { self.upload_pixels(&rendered.pixels, w, h, retry_frame) }
             {
+                self.destroy_retired_window();
                 return false;
             }
         }
+        let active_frame = self
+            .surface_state
+            .map(|st| SurfaceFrame {
+                window_pos: st.position,
+                surface_width: st.width,
+                surface_height: st.height,
+                content_offset: (
+                    (placed.position.x - st.position.x).max(0) as u32,
+                    (placed.position.y - st.position.y).max(0) as u32,
+                ),
+                placed_above: st.placed_above,
+                moved: false,
+                resized: false,
+            })
+            .unwrap_or(frame);
+        offset_hit_areas(
+            &mut rendered.hit_areas,
+            active_frame.content_offset.0 as f32,
+            active_frame.content_offset.1 as f32,
+        );
+        offset_interactive_rects(
+            &mut rendered.interactive_rects,
+            active_frame.content_offset.0 as f32,
+            active_frame.content_offset.1 as f32,
+        );
         if let Some(target) = click_target(self.hwnd) {
             *target.hit_areas.borrow_mut() = rendered.hit_areas;
             *target.interactive_rects.borrow_mut() = rendered.interactive_rects;
@@ -1565,7 +1945,8 @@ impl CandidateWindow {
             native_x,
         };
         self.last_had_card = rendered.shows_card;
-        let _ = (rendered.shows_native, rendered.loading_only);
+        self.showing_loading_pill = rendered.loading_only;
+        let _ = rendered.shows_native;
         self.cached_panel = Some(CachedPanel {
             model,
             theme,
@@ -1573,13 +1954,23 @@ impl CandidateWindow {
             available_width,
             available_height,
             preedit_caret,
-            position,
+            work: work_rect,
+            caret_x,
+            anchor_top,
+            caret_y,
+            gap,
+            prefer_above,
+            frame: active_frame,
             ai_focus,
+            raw_ai_focus,
+            suppressed_loading,
         });
         let was_visible = self.visible;
+        let owner_changed = std::mem::take(&mut self.owner_changed_for_show);
         unsafe {
-            self.raise_topmost(!was_visible);
+            self.ensure_topmost(was_visible, owner_changed);
         }
+        self.destroy_retired_window();
         if !self.has_live_window() {
             return false;
         }
@@ -1607,12 +1998,19 @@ impl CandidateWindow {
 
     pub fn hide(&mut self) {
         self.forget_destroyed_window();
+        self.destroy_retired_window();
         let started = (self.visible && !self.click_through && runtime_log::enabled(Level::Info))
             .then(Instant::now);
         self.last_upload = None;
         self.last_had_card = false;
+        self.showing_loading_pill = false;
+        self.loading_gate.reset();
         self.stop_card_entrance();
         self.cached_panel = None;
+        // Release the layered DIB surface on hide so idle host processes retain 0 bytes.
+        self.surface = None;
+        self.surface_state = None;
+        self.topmost_ceiling = None;
         if let Some(target) = click_target(self.hwnd) {
             target.hovered.set(None);
             target.pressed.set(None);
@@ -1620,6 +2018,7 @@ impl CandidateWindow {
         if !self.hwnd.0.is_null() {
             self.disarm_caret_reprobe();
             self.disarm_layout_reposition();
+            self.disarm_layout_settle();
             unsafe {
                 let _ = KillTimer(self.hwnd, MODE_HINT_TIMER_ID);
                 if self.visible {
@@ -1647,14 +2046,18 @@ impl CandidateWindow {
         }
         let scale = self.cached_panel.as_ref().map_or(1.0, |c| c.scale);
         let card_entrance = self.current_card_entrance(scale);
-        let (position, rendered) = {
+        let (frame, rendered) = {
             let (Some(cached), Some(renderer), Some(target)) =
                 (&self.cached_panel, &self.renderer, click_target(self.hwnd))
             else {
                 return;
             };
             (
-                cached.position,
+                SurfaceFrame {
+                    moved: false,
+                    resized: false,
+                    ..cached.frame
+                },
                 renderer.render_with_pointer_and_motion(
                     &cached.model,
                     cached.scale,
@@ -1671,13 +2074,7 @@ impl CandidateWindow {
             )
         };
         unsafe {
-            self.upload_pixels(
-                &rendered.pixels,
-                rendered.width,
-                rendered.height,
-                position.x,
-                position.y,
-            );
+            self.upload_pixels(&rendered.pixels, rendered.width, rendered.height, frame);
         }
         self.last_upload = None;
     }
@@ -1740,11 +2137,28 @@ impl CandidateWindow {
             inset,
         );
 
+        let frame = plan_surface_frame(
+            self.visible.then_some(self.surface_state).flatten(),
+            to_screen_rect(work),
+            ScreenPoint {
+                x: position.x,
+                y: position.y,
+            },
+            w,
+            h,
+            scale,
+            false,
+            false,
+        );
+
         unsafe {
-            if !self.upload_pixels(&rendered.pixels, w, h, position.x, position.y) {
+            if !self.upload_pixels(&rendered.pixels, w, h, frame) {
+                self.destroy_retired_window();
                 return;
             }
-            self.raise_topmost(true);
+            let owner_changed = std::mem::take(&mut self.owner_changed_for_show);
+            self.ensure_topmost(false, owner_changed);
+            self.destroy_retired_window();
             if !self.has_live_window() {
                 return;
             }
@@ -1755,24 +2169,43 @@ impl CandidateWindow {
     }
 
     /// Upload BGRA pixel buffer via UpdateLayeredWindow (per-pixel alpha).
-    unsafe fn upload_pixels(&mut self, pixels: &[u8], w: u32, h: u32, x: i32, y: i32) -> bool {
+    ///
+    /// Keeps the layered HWND size and DWM redirection surface constant while
+    /// visible by passing `psize = None` (and `pptDst = None` when unmoved) on
+    /// subsequent uploads to the same surface dimensions.
+    unsafe fn upload_pixels(
+        &mut self,
+        pixels: &[u8],
+        content_w: u32,
+        content_h: u32,
+        frame: SurfaceFrame,
+    ) -> bool {
         if !self.has_live_window() {
             return false;
         }
         let screen_dc = GetDC(HWND(std::ptr::null_mut()));
-        let needs_surface = self
-            .surface
-            .as_ref()
-            .is_none_or(|surface| surface.width != w || surface.height != h);
+        let needs_surface = self.surface.as_ref().is_none_or(|surface| {
+            surface.width != frame.surface_width || surface.height != frame.surface_height
+        });
         if needs_surface {
-            self.surface = LayeredSurface::new(screen_dc, w, h);
+            self.surface =
+                LayeredSurface::new(screen_dc, frame.surface_width, frame.surface_height);
         }
         let Some(surface) = self.surface.as_ref() else {
             ReleaseDC(HWND(std::ptr::null_mut()), screen_dc);
             return false;
         };
 
-        std::ptr::copy_nonoverlapping(pixels.as_ptr(), surface.bits, pixels.len());
+        if !surface.blit_at(
+            pixels,
+            content_w,
+            content_h,
+            frame.content_offset.0,
+            frame.content_offset.1,
+        ) {
+            ReleaseDC(HWND(std::ptr::null_mut()), screen_dc);
+            return false;
+        }
 
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
@@ -1780,18 +2213,24 @@ impl CandidateWindow {
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        let pt_dst = POINT { x, y };
+        let pt_dst = POINT {
+            x: frame.window_pos.x,
+            y: frame.window_pos.y,
+        };
         let pt_src = POINT { x: 0, y: 0 };
         let sz = SIZE {
-            cx: w as i32,
-            cy: h as i32,
+            cx: frame.surface_width as i32,
+            cy: frame.surface_height as i32,
         };
+        let already_uploaded = self.surface_state.is_some();
+        let pass_pos = !already_uploaded || frame.moved;
+        let pass_size = !already_uploaded || frame.resized;
 
         let upload_result = UpdateLayeredWindow(
             self.hwnd,
             screen_dc,
-            Some(&pt_dst),
-            Some(&sz),
+            pass_pos.then_some(&pt_dst),
+            pass_size.then_some(&sz),
             surface.mem_dc,
             Some(&pt_src),
             COLORREF(0),
@@ -1809,6 +2248,7 @@ impl CandidateWindow {
         }
         let uploaded = upload_result.is_ok();
         if uploaded {
+            self.surface_state = Some(frame.state());
             self.notify_ime_event(EVENT_OBJECT_IME_CHANGE);
         }
 
@@ -1828,6 +2268,7 @@ impl CandidateWindow {
 
 impl Drop for CandidateWindow {
     fn drop(&mut self) {
+        self.destroy_retired_window();
         unsafe {
             if self.has_live_window() {
                 let _ = DestroyWindow(self.hwnd);
@@ -2329,5 +2770,32 @@ mod tests {
         window.hide();
         assert!(window.card_entrance_started.is_none());
         assert!(!window.last_had_card);
+        assert!(window.surface.is_none());
+        assert!(window.surface_state.is_none());
+        assert!(window.topmost_ceiling.is_none());
+    }
+
+    #[test]
+    fn hide_frees_layered_surface_and_layout_settle_timer_arms_hidden_window() {
+        let state = crate::state::new_shared_state();
+        let weak = std::rc::Rc::downgrade(&state);
+        let mut window = super::CandidateWindow::new();
+        assert!(window.arm_layout_settle(&weak, 16));
+        assert!(window.has_live_window());
+        assert!(!window.visible);
+        window.disarm_layout_settle();
+
+        // Allocate a real DIB surface and confirm hide() drops it immediately.
+        let null_hwnd = windows::Win32::Foundation::HWND::default();
+        let screen_dc = unsafe { windows::Win32::Graphics::Gdi::GetDC(null_hwnd) };
+        window.surface = unsafe { super::LayeredSurface::new(screen_dc, 768, 192) };
+        unsafe {
+            windows::Win32::Graphics::Gdi::ReleaseDC(null_hwnd, screen_dc);
+        }
+        assert!(window.surface.is_some());
+        window.hide();
+        assert!(window.surface.is_none());
+        assert!(window.surface_state.is_none());
+        assert!(window.retired_hwnd.is_none());
     }
 }

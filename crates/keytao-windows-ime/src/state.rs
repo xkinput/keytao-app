@@ -183,6 +183,9 @@ pub struct TsfState {
     pub windows_dirty: bool,
     pub windows_hide_pending: bool,
     pub(crate) pending_window_update: Option<PendingWindowUpdate>,
+    pub(crate) deferred_layout_update: Option<PendingWindowUpdate>,
+    pub(crate) deferred_layout_since: Option<Instant>,
+    pub(crate) last_written_preedit: Option<(usize, String, usize, Option<u32>)>,
     pub(crate) pending_commit_retry: Option<PendingCommitRetry>,
     pub(crate) pending_ime_apply: Option<crate::key_event_sink::PendingImeApply>,
     pub(crate) written_preedits: Vec<(usize, ITfContext, String)>,
@@ -395,6 +398,9 @@ impl TsfState {
             windows_dirty: false,
             windows_hide_pending: false,
             pending_window_update: None,
+            deferred_layout_update: None,
+            deferred_layout_since: None,
+            last_written_preedit: None,
             pending_commit_retry: None,
             deferred_keys: crate::deferred_keys::DeferredKeys::default(),
             deferred_context: None,
@@ -2348,6 +2354,8 @@ pub(crate) fn hide_ime_windows(shared_state: &SharedState) {
         let mut st = shared_state.borrow_mut();
         st.panel_context = None;
         st.pending_window_update = None;
+        st.deferred_layout_update = None;
+        st.deferred_layout_since = None;
         st.caret_rearm_pending = false;
         st.last_shown_caret = None;
         st.last_shown_caret_source = None;
@@ -2383,6 +2391,8 @@ pub(crate) fn defer_ime_ui_hide(shared_state: &SharedState) {
     st.deployment_hint = None;
     st.panel_context = None;
     st.pending_window_update = None;
+    st.deferred_layout_update = None;
+    st.deferred_layout_since = None;
     st.windows_dirty = true;
     st.windows_hide_pending = true;
 }
@@ -2423,6 +2433,12 @@ pub(crate) fn flush_pending_ime_ui(shared_state: &SharedState) {
     crate::key_event_sink::flush_pending_composition_ends(shared_state);
     crate::key_event_sink::flush_pending_commit_retry(shared_state);
     crate::key_event_sink::flush_pending_ime_apply(shared_state);
+    if shared_state.borrow().pending_window_update.is_none()
+        && shared_state.borrow().deferred_layout_update.is_some()
+        && shared_state.borrow().layout_reposition_pending
+    {
+        crate::key_event_sink::flush_deferred_layout_update(shared_state, false);
+    }
     crate::key_event_sink::flush_pending_window_update(shared_state);
     crate::voice_win::on_composition_state_changed(shared_state);
     crate::voice_win::sync_voice_window_if_dirty(shared_state);
@@ -2469,6 +2485,19 @@ pub(crate) fn schedule_layout_reposition(shared_state: &SharedState) {
     if armed != Some(true) {
         shared_state.borrow_mut().layout_reposition_pending = false;
     }
+}
+
+pub(crate) fn schedule_layout_settle(shared_state: &SharedState, delay_ms: u32) -> bool {
+    let weak_state = Rc::downgrade(shared_state);
+    with_detached_windows(shared_state, false, |candidate_win, _mode_hint_win| {
+        candidate_win.arm_layout_settle(&weak_state, delay_ms)
+    }) == Some(true)
+}
+
+pub(crate) fn cancel_layout_settle(shared_state: &SharedState) {
+    let _ = with_detached_windows(shared_state, false, |candidate_win, _mode_hint_win| {
+        candidate_win.disarm_layout_settle();
+    });
 }
 
 pub(crate) fn reset_input_for_focus_change(shared_state: &SharedState) {
@@ -2563,7 +2592,10 @@ fn take_active_composition(
     st.caret_rearm_pending = false;
     st.composition_in_flight = None;
     st.composition_clear_pending = false;
+    st.last_written_preedit = None;
     st.pending_window_update = None;
+    st.deferred_layout_update = None;
+    st.deferred_layout_since = None;
     // The panel is about to be hidden, so no click can still be pending; the
     // stale context must not keep the host object alive.
     st.key_context = None;
@@ -2643,7 +2675,10 @@ pub(crate) fn clear_input_after_composition_terminated(
         st.caret_retry_armed = false;
         st.caret_retry_active = false;
         st.caret_retry_mode_hint = false;
+        st.last_written_preedit = None;
         st.pending_window_update = None;
+        st.deferred_layout_update = None;
+        st.deferred_layout_since = None;
         st.composition_clear_pending = in_write_session;
         if in_write_session {
             st.windows_dirty = true;
@@ -2701,6 +2736,8 @@ pub(crate) fn hide_candidate_window(shared_state: &SharedState) {
         let mut st = shared_state.borrow_mut();
         st.panel_context = None;
         st.pending_window_update = None;
+        st.deferred_layout_update = None;
+        st.deferred_layout_since = None;
         st.caret_rearm_pending = false;
         st.last_shown_caret = None;
         st.last_shown_caret_source = None;

@@ -70,9 +70,11 @@ use crate::{
     panel_placement::{
         allows_no_text_fallback, clamp_utf16_fetched, clamped_estimated_anchor_x,
         classify_tail_shift, correction_tail_matches, decide_anchor_on_redraw,
-        decide_key_passthrough_action, estimated_text_advance, verify_tsf_read_utf16,
-        word_rect_precedes_caret, AnchorRedrawDecision, CaretMeasurementSource,
-        PassedThroughKeyAction, ShownCorrectionAnchor, SurroundingReplaceOutcome, TailShiftStatus,
+        decide_key_passthrough_action, estimated_text_advance,
+        prefer_last_shown_over_corner_fallback, should_defer_for_layout,
+        should_skip_preedit_rewrite, verify_tsf_read_utf16, word_rect_precedes_caret,
+        AnchorRedrawDecision, CaretMeasurementSource, PassedThroughKeyAction,
+        ShownCorrectionAnchor, SurroundingReplaceOutcome, TailShiftStatus, LAYOUT_SETTLE_MAX_MS,
     },
     solo_shift::{modifier_tap_matches, modifier_tap_should_apply, record_modifier_tap},
     state::{
@@ -401,6 +403,8 @@ pub(crate) struct PendingWindowUpdate {
     show_mode_hint: bool,
     embedded: bool,
     reposition_only: bool,
+    doc_edited: bool,
+    preedit_changed: bool,
     key_started: Option<Instant>,
 }
 
@@ -2856,15 +2860,58 @@ pub(crate) fn flush_pending_window_update(shared_state: &SharedState) {
             ensure_layout_sink(shared_state, &update.context);
         } else {
             clear_layout_sink(shared_state);
+            {
+                let mut st = shared_state.borrow_mut();
+                st.deferred_layout_update = None;
+                st.deferred_layout_since = None;
+            }
+            crate::state::cancel_layout_settle(shared_state);
         }
     }
     if !window_update_is_current(shared_state, &update, generation) {
         return;
     }
-    let (has_visible_panel, skip_accessibility) = {
+    if !update.reposition_only && update.preedit_changed {
+        let _ = crate::state::with_detached_windows(shared_state, false, |win, _| {
+            win.note_key_input();
+        });
+    }
+    let (has_visible_panel, skip_accessibility, defer_delay_ms) = {
         let st = shared_state.borrow();
         let has_visible_panel =
             has_visible_panel_state(&update.ime_state) || st.deployment_hint.is_some();
+        let panel_visible = st
+            .candidate_win
+            .as_ref()
+            .is_some_and(crate::candidate_win::CandidateWindow::is_visible);
+        let has_live_probe =
+            update.caret.position.is_some() || update.caret.correction_anchor.is_some();
+        let embedded_stale_probe = panel_visible
+            && update.embedded
+            && update.doc_edited
+            && update.preedit_changed
+            && update
+                .caret
+                .position
+                .is_some_and(|(x, y)| st.last_shown_caret.is_some_and(|c| c.x == x && c.y == y));
+        let elapsed_ms = st
+            .deferred_layout_since
+            .map_or(0, |since| since.elapsed().as_millis() as u64);
+        let defer_delay_ms = if should_defer_for_layout(
+            host_is_uiless(&st),
+            update.reposition_only,
+            has_visible_panel,
+            update.show_mode_hint,
+            st.deployment_hint.is_some(),
+            update.doc_edited,
+            has_live_probe,
+            embedded_stale_probe,
+            elapsed_ms,
+        ) {
+            Some(LAYOUT_SETTLE_MAX_MS.saturating_sub(elapsed_ms).max(1) as u32)
+        } else {
+            None
+        };
         // On background layout retries, avoid repeating MSAA/UIA queries when
         // a real Accessibility/System caret is already displayed; only let a
         // fresh TSF Probe upgrade the position.
@@ -2875,8 +2922,39 @@ pub(crate) fn flush_pending_window_update(shared_state: &SharedState) {
                 st.last_shown_caret_source,
                 Some(CaretSource::Accessibility | CaretSource::System)
             );
-        (has_visible_panel, skip_accessibility)
+        (has_visible_panel, skip_accessibility, defer_delay_ms)
     };
+    if let Some(delay_ms) = defer_delay_ms {
+        {
+            let mut st = shared_state.borrow_mut();
+            st.panel_context = Some(update.context.clone());
+            st.deferred_layout_since.get_or_insert_with(Instant::now);
+            st.deferred_layout_update = Some(update);
+        }
+        if crate::state::schedule_layout_settle(shared_state, delay_ms) {
+            let english = shared_state
+                .borrow()
+                .deferred_layout_update
+                .as_ref()
+                .map(|u| u.ime_state.is_english_mode());
+            if let Some(english) = english {
+                update_language_bar_mode(shared_state, english);
+            }
+            return;
+        }
+        let Some(recovered) = shared_state.borrow_mut().deferred_layout_update.take() else {
+            return;
+        };
+        shared_state.borrow_mut().deferred_layout_since = None;
+        update = recovered;
+    } else if !update.reposition_only {
+        {
+            let mut st = shared_state.borrow_mut();
+            st.deferred_layout_update = None;
+            st.deferred_layout_since = None;
+        }
+        crate::state::cancel_layout_settle(shared_state);
+    }
     let caret = resolve_caret(
         shared_state,
         update.caret.clone(),
@@ -2884,6 +2962,34 @@ pub(crate) fn flush_pending_window_update(shared_state: &SharedState) {
         has_visible_panel,
         skip_accessibility,
     );
+    let caret = {
+        let st = shared_state.borrow();
+        let panel_visible = st
+            .candidate_win
+            .as_ref()
+            .is_some_and(crate::candidate_win::CandidateWindow::is_visible);
+        let is_corner = matches!(
+            caret.map(|(_, src)| src),
+            Some(CaretSource::View | CaretSource::Window)
+        );
+        let fallback_shown = st.last_shown_caret.filter(|shown| {
+            caret_is_inside_owner_monitor(update.caret.owner_hwnd, shown.x, shown.y)
+        });
+        if prefer_last_shown_over_corner_fallback(
+            panel_visible,
+            is_corner,
+            fallback_shown.is_some(),
+        ) {
+            fallback_shown.map(|mut shown| {
+                if !update.caret.owner_hwnd.0.is_null() {
+                    shown.owner_hwnd = update.caret.owner_hwnd;
+                }
+                (shown, CaretSource::Cache)
+            })
+        } else {
+            caret
+        }
+    };
     // Accessibility providers can synchronously reenter TSF and move focus,
     // even to another document in the same HWND. Never resurrect the old panel
     // after such a callback or overwrite a newer pending update.
@@ -3219,9 +3325,13 @@ fn apply_ime_state(
         }
 
         let mut committing_composition = false;
+        let mut doc_edited = false;
+        let mut preedit_changed = false;
         let composition_owns_text = Cell::new(composition.is_some());
         let apply_result = (|| -> Result<()> {
             if let Some(committed) = committed {
+                doc_edited = true;
+                preedit_changed = true;
                 let committed_len = committed.chars().count();
                 let mut replaced_surrounding = false;
                 if ime_state_clone.delete_before > 0 && composition.is_none() {
@@ -3403,6 +3513,7 @@ fn apply_ime_state(
                         Some((&state_arc_for_session, input_generation)),
                     )?;
                     track_composition_in_flight(&state_arc_for_session, None);
+                    state_arc_for_session.borrow_mut().last_written_preedit = None;
                     composition = None;
                     committing_composition = false;
                     composition_owns_text.set(false);
@@ -3417,17 +3528,61 @@ fn apply_ime_state(
                         end_composition(ec, ctx, &comp, None)?;
                         track_composition_in_flight(&state_arc_for_session, None);
                         forget_written_preedit(&state_arc_for_session, comp.as_raw() as usize);
+                        state_arc_for_session.borrow_mut().last_written_preedit = None;
                         composition = None;
+                        doc_edited = true;
+                        preedit_changed = true;
                     }
                 }
                 CompositionTarget::Preedit => {
                     let (preedit, cursor) =
                         composition_text(&ime_state_clone, hide_candidate_panel);
                     if let Some(comp) = composition.as_ref() {
+                        let skip_rewrite = {
+                            let st = state_arc_for_session.borrow();
+                            should_skip_preedit_rewrite(
+                                st.last_written_preedit
+                                    .as_ref()
+                                    .map(|(id, text, cur, atom)| (*id, text.as_str(), *cur, *atom)),
+                                comp.as_raw() as usize,
+                                preedit,
+                                cursor,
+                                display_attribute_atom,
+                            )
+                        };
+                        if !skip_rewrite {
+                            append_key_diagnostic!(
+                                "composition update mode=embedded text_len={}",
+                                preedit.chars().count()
+                            );
+                            update_composition_text(
+                                ec,
+                                ctx,
+                                comp,
+                                preedit,
+                                cursor,
+                                display_attribute_atom,
+                                (&state_arc_for_session, input_generation),
+                                &composition_owns_text,
+                            )?;
+                            state_arc_for_session.borrow_mut().last_written_preedit = Some((
+                                comp.as_raw() as usize,
+                                preedit.to_owned(),
+                                cursor,
+                                display_attribute_atom,
+                            ));
+                            doc_edited = true;
+                            preedit_changed = true;
+                        }
+                    } else {
                         append_key_diagnostic!(
-                            "composition update mode=embedded text_len={}",
+                            "composition start mode=embedded text_len={}",
                             preedit.chars().count()
                         );
+                        finish_pending_composition_ends_first(ec, ctx, &state_arc_for_session)?;
+                        composition = Some(start_composition(ec, ctx, &comp_sink_iface)?);
+                        track_composition_in_flight(&state_arc_for_session, composition.as_ref());
+                        let comp = composition.as_ref().unwrap();
                         update_composition_text(
                             ec,
                             ctx,
@@ -3438,24 +3593,14 @@ fn apply_ime_state(
                             (&state_arc_for_session, input_generation),
                             &composition_owns_text,
                         )?;
-                    } else {
-                        append_key_diagnostic!(
-                            "composition start mode=embedded text_len={}",
-                            preedit.chars().count()
-                        );
-                        finish_pending_composition_ends_first(ec, ctx, &state_arc_for_session)?;
-                        composition = Some(start_composition(ec, ctx, &comp_sink_iface)?);
-                        track_composition_in_flight(&state_arc_for_session, composition.as_ref());
-                        update_composition_text(
-                            ec,
-                            ctx,
-                            composition.as_ref().unwrap(),
-                            preedit,
+                        state_arc_for_session.borrow_mut().last_written_preedit = Some((
+                            comp.as_raw() as usize,
+                            preedit.to_owned(),
                             cursor,
                             display_attribute_atom,
-                            (&state_arc_for_session, input_generation),
-                            &composition_owns_text,
-                        )?;
+                        ));
+                        doc_edited = true;
+                        preedit_changed = true;
                     }
                 }
             }
@@ -3485,9 +3630,12 @@ fn apply_ime_state(
             let mut st = state_arc_for_session.borrow_mut();
             st.composition = None;
             st.composition_context = None;
+            st.last_written_preedit = None;
             st.panel_context = None;
             st.ime_state = None;
             st.pending_window_update = None;
+            st.deferred_layout_update = None;
+            st.deferred_layout_since = None;
             drop(st);
             keytao_core::rt_log!(
                 Level::Info,
@@ -3596,6 +3744,15 @@ fn apply_ime_state(
         let live_panel_anchor = panel_anchor.filter(|anchor| anchor.composition().is_some());
         let mode_changed = {
             let mut st = state_arc_for_session.borrow_mut();
+            if !preedit_changed {
+                preedit_changed = st.ime_state.as_ref().map_or(
+                    !effective_ime_state.preedit.is_empty(),
+                    |prev| {
+                        prev.preedit != effective_ime_state.preedit
+                            || prev.cursor != effective_ime_state.cursor
+                    },
+                );
+            }
             let mode_changed = effective_ime_state.is_english_mode() != st.english_mode;
             let same_panel_context = st
                 .panel_context
@@ -3645,6 +3802,8 @@ fn apply_ime_state(
                 show_mode_hint,
                 embedded,
                 reposition_only: false,
+                doc_edited,
+                preedit_changed,
                 key_started,
             });
         }
@@ -3844,11 +4003,14 @@ pub(crate) fn poll_cloud_prediction(shared_state: &SharedState) -> bool {
                 st.prediction_poll_ticks =
                     st.prediction_poll_ticks.max(PREDICTION_POLL_LOADING_MIN_TICKS);
             }
-            if client_area_animations_enabled() {
-                let _ = crate::state::with_detached_windows(shared_state, false, |win, _| {
+            let _ = crate::state::with_detached_windows(shared_state, false, |win, _| {
+                if !win.try_reveal_deferred_loading()
+                    && win.is_showing_loading_pill()
+                    && client_area_animations_enabled()
+                {
                     win.refresh_pointer();
-                });
-            }
+                }
+            });
         }
     }
     let keep_alive = shared_state
@@ -3970,6 +4132,8 @@ pub(crate) fn reposition_ime_windows(
         show_mode_hint,
         embedded,
         reposition_only: true,
+        doc_edited: false,
+        preedit_changed: false,
         key_started: None,
     });
     // The synchronous TSF read session has returned. Let the deferred UI flush
@@ -4009,6 +4173,10 @@ pub(crate) fn retry_caret_probe(shared_state: &SharedState) {
 }
 
 pub(crate) fn flush_layout_reposition(shared_state: &SharedState) {
+    if shared_state.borrow().deferred_layout_update.is_some() {
+        flush_deferred_layout_update(shared_state, false);
+        return;
+    }
     let context = {
         let mut st = shared_state.borrow_mut();
         if !std::mem::take(&mut st.layout_reposition_pending)
@@ -4021,6 +4189,79 @@ pub(crate) fn flush_layout_reposition(shared_state: &SharedState) {
     if let Some(context) = context {
         reposition_ime_windows(shared_state, &context, false);
     }
+}
+
+/// Flush a candidate-panel update that was briefly held after a document edit
+/// waiting for `OnLayoutChange` (capped by `LAYOUT_SETTLE_MAX_MS`).
+pub(crate) fn flush_deferred_layout_update(shared_state: &SharedState, _deadline_expired: bool) {
+    let mut update = {
+        let mut st = shared_state.borrow_mut();
+        st.deferred_layout_since = None;
+        st.layout_reposition_pending = false;
+        let Some(update) = st.deferred_layout_update.take() else {
+            return;
+        };
+        if st.input_generation != update.input_generation || st.client_id == 0 {
+            return;
+        }
+        update
+    };
+    crate::state::cancel_layout_settle(shared_state);
+
+    let Some(_probe_session_guard) = CaretProbeSessionGuard::enter(shared_state, &update.context)
+    else {
+        let mut st = shared_state.borrow_mut();
+        if st.input_generation == update.input_generation && st.pending_window_update.is_none() {
+            update.doc_edited = false;
+            st.pending_window_update = Some(update);
+        }
+        return;
+    };
+    let (client_id, composition, embedded) = {
+        let st = shared_state.borrow();
+        (
+            st.client_id,
+            st.composition.clone().or_else(|| {
+                st.panel_anchor
+                    .as_ref()
+                    .and_then(PanelAnchor::composition)
+                    .cloned()
+            }),
+            update.embedded,
+        )
+    };
+    let probe = Rc::new(RefCell::new(None));
+    let probe_for_session = Rc::clone(&probe);
+    let ime_state_for_probe = update.ime_state.clone();
+    let session_result = with_read_session(&update.context, client_id, move |ec, ctx| {
+        *probe_for_session.borrow_mut() = Some(probe_caret(
+            ec,
+            ctx,
+            composition.as_ref(),
+            &ime_state_for_probe,
+            embedded,
+        ));
+        Ok(())
+    });
+    if session_result.is_ok() {
+        if let Some(fresh) = probe.borrow_mut().take() {
+            if fresh.position.is_some()
+                || fresh.correction_anchor.is_some()
+                || fresh.stale_correction
+                || update.caret.position.is_none()
+            {
+                update.caret = fresh;
+            }
+        }
+    }
+    if shared_state.borrow().input_generation != update.input_generation {
+        return;
+    }
+    update.doc_edited = false;
+    update.preedit_changed = false;
+    shared_state.borrow_mut().pending_window_update = Some(update);
+    drop(_probe_session_guard);
+    flush_pending_ime_ui(shared_state);
 }
 
 fn ensure_layout_sink(shared_state: &SharedState, context: &ITfContext) {
@@ -5621,26 +5862,42 @@ impl ITfTextLayoutSink_Impl for TextLayoutSink_Impl {
             let Some(context) = pic else {
                 return Ok(());
             };
-            let schedule = {
+            let (wake_deferred, schedule) = {
                 let mut st = state.borrow_mut();
-                // A first GetTextExt can return TF_E_NOLAYOUT before a popup
-                // has ever been shown. Its later layout event must recover it.
-                let has_content = st.ime_state.as_ref().is_some_and(has_visible_panel_state)
+                if lcode == TF_LC_CHANGE
                     && st
-                        .panel_context
+                        .deferred_layout_update
                         .as_ref()
-                        .is_some_and(|active| active.as_raw() == context.as_raw());
-                let schedule = should_schedule_layout_reposition(
-                    has_content,
-                    lcode,
-                    st.layout_reposition_pending,
-                );
-                if schedule {
+                        .is_some_and(|u| u.context.as_raw() == context.as_raw())
+                {
                     st.layout_reposition_pending = true;
+                    (true, false)
+                } else {
+                    // A first GetTextExt can return TF_E_NOLAYOUT before a popup
+                    // has ever been shown. Its later layout event must recover it.
+                    let has_content = st.ime_state.as_ref().is_some_and(has_visible_panel_state)
+                        && st
+                            .panel_context
+                            .as_ref()
+                            .is_some_and(|active| active.as_raw() == context.as_raw());
+                    let schedule = should_schedule_layout_reposition(
+                        has_content,
+                        lcode,
+                        st.layout_reposition_pending,
+                    );
+                    if schedule {
+                        st.layout_reposition_pending = true;
+                    }
+                    (false, schedule)
                 }
-                schedule
             };
-            if schedule {
+            if wake_deferred {
+                append_key_diagnostic!(
+                    "layout change waking deferred update ctx=0x{:x}",
+                    context.as_raw() as usize
+                );
+                crate::state::post_pending_ime_ui(&state);
+            } else if schedule {
                 append_key_diagnostic!(
                     "layout change scheduled ctx=0x{:x}",
                     context.as_raw() as usize
