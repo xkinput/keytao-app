@@ -241,6 +241,9 @@ pub const fn phase_to_bar_phase(phase: Phase) -> VoiceBarPhase {
 /// Auxiliary text for GNOME (`draws_candidates() == false`) and Kimpanel-only
 /// fallback. Never called while a composition is open.
 pub fn auxiliary_text(phase: Phase, text: &str) -> Option<String> {
+    if phase == Phase::Starting {
+        return Some("语音启动中…".to_owned());
+    }
     auxiliary_text_for_bar_phase(phase_to_bar_phase(phase), text)
 }
 
@@ -856,7 +859,11 @@ impl DaemonVoice {
 
     fn is_running_dictation(inner: &mut VoiceInner) -> bool {
         inner.dictation.as_mut().is_some_and(|d| {
-            d.is_active() && matches!(d.view().phase, Phase::Listening | Phase::Converting)
+            d.is_active()
+                && matches!(
+                    d.view().phase,
+                    Phase::Starting | Phase::Listening | Phase::Converting
+                )
         })
     }
 
@@ -1580,7 +1587,10 @@ impl DaemonVoice {
         };
 
         let bar_animating = target_visible
-            && matches!(view.phase, Phase::Listening | Phase::Converting)
+            && matches!(
+                view.phase,
+                Phase::Starting | Phase::Listening | Phase::Converting
+            )
             && !reduce_motion;
         let (next_poll, dictation) = if fade_animating || bar_animating {
             (Some(POLL_ANIM_INTERVAL), view.dictation)
@@ -3281,6 +3291,63 @@ while True:
         assert!(matches!(
             voice.on_menu_voice_toggle(FIELD_A, true, true, 70_000),
             ToggleOutcome::Handled(_)
+        ));
+
+        voice.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn starting_phase_shows_starting_aux_text_animates_and_suppresses_tray_menu_restart() {
+        assert_eq!(
+            auxiliary_text(Phase::Starting, ""),
+            Some("语音启动中…".to_owned())
+        );
+        assert_eq!(
+            auxiliary_text(Phase::Listening, ""),
+            Some("🎤 …".to_owned())
+        );
+
+        let body = format!(
+            r#"{}
+while True:
+    msg = read_frame()
+    if msg is None:
+        break
+    if msg.get("cmd") == "start":
+        # Stay in Starting (do not emit READY yet) until cancelled.
+        time.sleep(2.0)
+"#,
+            python_helper_common()
+        );
+        let (dir, script) = fake_helper_script(&body);
+        let voice = DaemonVoice::with_resolvers(
+            move || Some(helper_spec(&script)),
+            || Some(PathBuf::from("/fake/model.gguf")),
+            || true,
+        );
+
+        let tick = match voice.on_voice_toggle(FIELD_A, true, true) {
+            ToggleOutcome::Handled(t) => t,
+            other => panic!("expected Starting tick, got {other:?}"),
+        };
+        assert_eq!(tick.auxiliary_text.as_deref(), Some("语音启动中…"));
+        assert_eq!(
+            tick.bar.as_ref().map(|b| b.phase),
+            Some(VoiceBarPhase::Converting)
+        );
+        assert_eq!(
+            tick.next_poll,
+            Some(POLL_ANIM_INTERVAL),
+            "Phase::Starting must animate at POLL_ANIM_INTERVAL"
+        );
+
+        // Focus-out during Phase::Starting must count as running dictation and
+        // suppress an immediate tray-menu restart.
+        assert!(voice.end_field_at(FIELD_A, FieldEnd::FocusOut, Some(10_000)));
+        assert!(matches!(
+            voice.on_menu_voice_toggle(FIELD_A, true, true, 11_000),
+            ToggleOutcome::Ignored
         ));
 
         voice.shutdown();
