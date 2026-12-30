@@ -1244,7 +1244,10 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
     }
 
     private func deploymentKeyPressed(client: IMKTextInput?) -> ImeTheme? {
-        if session != nil && KeyTaoRuntime.shared.deploymentHint == nil && !showingDeploymentHint {
+        if session != nil && keytao_has_usable_input_session()
+            && !keytao_deployment_blocks_input()
+            && KeyTaoRuntime.shared.deploymentHint == nil
+            && !showingDeploymentHint {
             return nil
         }
         keytao_deployment_key_pressed()

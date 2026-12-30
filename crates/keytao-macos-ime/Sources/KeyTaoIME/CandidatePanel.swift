@@ -143,7 +143,13 @@ class CandidatePanel: NSPanel {
                 return match
             }
         }
-        return cachedScreens.first
+        return NSScreen.main.map {
+            ScreenGeometry(
+                frame: $0.frame,
+                visibleFrame: $0.visibleFrame,
+                backingScaleFactor: $0.backingScaleFactor
+            )
+        } ?? cachedScreens.first
     }
 
     // MARK: - Update
@@ -167,7 +173,7 @@ class CandidatePanel: NSPanel {
             containerView.isHidden = !showNative
         }
         if level != windowLevel { level = windowLevel }
-        if lastAppliedTheme != theme {
+        if lastAppliedTheme != theme || backdrop.refreshBackgroundImageIfNeeded(theme.panel.backgroundImage) {
             apply(theme)
             lastAppliedTheme = theme
         }
@@ -498,9 +504,7 @@ class CandidatePanel: NSPanel {
         // If the input method was launched hidden (e.g. `open -j`), AppKit/WindowServer
         // suppresses ordering nonactivating panels until the accessory app is unhidden.
         if NSApp.isHidden { NSApp.unhideWithoutActivation() }
-        if !isVisible {
-            orderFrontRegardless()
-        }
+        orderFrontRegardless()
     }
 
     override func orderOut(_ sender: Any?) {
@@ -846,10 +850,14 @@ private final class CandidateOptionView: NSControl {
     }
 
     func applyCloudAppearance(cornerRadius: CGFloat, usesNativeGlass: Bool, usesDarkGlass: Bool) {
+        let changed = style.cornerRadius != cornerRadius
+            || self.usesNativeGlass != usesNativeGlass
+            || self.usesDarkGlass != usesDarkGlass
         style.cornerRadius = cornerRadius
         self.usesNativeGlass = usesNativeGlass
         self.usesDarkGlass = usesDarkGlass
-        applyState()
+        guard changed else { return }
+        applyChromeOnly()
     }
 
     var naturalWidth: CGFloat {
@@ -1077,6 +1085,43 @@ private final class CandidateOptionView: NSControl {
     }
 
     private var drewCustomChrome = false
+
+    private func applyChromeOnly() {
+        let hasCustomChrome = selectedGradient != nil
+            || (isSelectedOption && (style.selectedIndicatorColor?.alpha ?? 0) > 0)
+        let background = pressed ? style.pressedBackground
+            : isSelectedOption ? style.selectedBackground
+            : hovered ? style.hoverBackground : style.background
+        layer?.backgroundColor = selectedGradient == nil ? background.cgColor : nil
+        layer?.cornerRadius = style.cornerRadius
+        let showsGlassRim = usesNativeGlass && isSelectedOption
+        glassRim.isHidden = !showsGlassRim
+        if glassRim.radius != style.cornerRadius { glassRim.radius = style.cornerRadius }
+        glassRim.appearanceStyle = usesDarkGlass ? .darkSelectedPill : .lightSelectedPill
+        layer?.borderWidth = showsGlassRim ? 0 : style.borderWidth
+        layer?.borderColor = (isSelectedOption ? style.selectedBorderColor : style.borderColor).cgColor
+        if let prev = lastAppliedSnapshot {
+            lastAppliedSnapshot = AppliedSnapshot(
+                label: prev.label,
+                text: prev.text,
+                comment: prev.comment,
+                selected: prev.selected,
+                hovered: prev.hovered,
+                pressed: prev.pressed,
+                replacedText: prev.replacedText,
+                replaceTail: prev.replaceTail,
+                wrapWidth: prev.wrapWidth,
+                style: style,
+                fontStyle: prev.fontStyle,
+                usesNativeGlass: usesNativeGlass,
+                usesDarkGlass: usesDarkGlass
+            )
+        }
+        if hasCustomChrome || drewCustomChrome {
+            drewCustomChrome = hasCustomChrome
+            needsDisplay = true
+        }
+    }
 
     private func applyState() {
         let snapshot = AppliedSnapshot(

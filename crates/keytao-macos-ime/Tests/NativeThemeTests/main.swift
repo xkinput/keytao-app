@@ -478,6 +478,65 @@ if let shotsDir = ProcessInfo.processInfo.environment["KEYTAO_NATIVE_THEME_SHOTS
     print("Rendered all 13 themes to \(shotsDir)")
 }
 
+// Proof 6.3 (M6): ImeThemeManager detects same-mtime same-size atomic rename and in-place edit.
+do {
+    let tmpDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("keytao-native-theme-stamp-\(getpid())")
+    try? FileManager.default.removeItem(at: tmpDir)
+    try! FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let prevThemeEnv = ProcessInfo.processInfo.environment["KEYTAO_IME_THEME_PATH"]
+    let prevSchemeEnv = ProcessInfo.processInfo.environment["KEYTAO_IME_SYSTEM_COLOR_SCHEME"]
+    defer {
+        if let prevThemeEnv { setenv("KEYTAO_IME_THEME_PATH", prevThemeEnv, 1) } else { unsetenv("KEYTAO_IME_THEME_PATH") }
+        if let prevSchemeEnv { setenv("KEYTAO_IME_SYSTEM_COLOR_SCHEME", prevSchemeEnv, 1) } else { unsetenv("KEYTAO_IME_SYSTEM_COLOR_SCHEME") }
+    }
+
+    let themeFile = tmpDir.appendingPathComponent("theme.yaml")
+    let tmpFile = tmpDir.appendingPathComponent("theme.yaml.tmp")
+    let yaml1 = "version: 2\nui:\n  colorScheme: light\n  accentColor: '#1E6BFC'\n"
+    let yaml2 = "version: 2\nui:\n  colorScheme: light\n  accentColor: '#FF3B30'\n"
+    let yaml3 = "version: 2\nui:\n  colorScheme: light\n  accentColor: '#34C759'\n"
+    precondition(yaml1.utf8.count == yaml2.utf8.count && yaml2.utf8.count == yaml3.utf8.count)
+
+    try! yaml1.write(to: themeFile, atomically: false, encoding: .utf8)
+    var st1 = stat()
+    precondition(stat(themeFile.path, &st1) == 0)
+
+    setenv("KEYTAO_IME_THEME_PATH", themeFile.path, 1)
+    setenv("KEYTAO_IME_SYSTEM_COLOR_SCHEME", "light", 1)
+    let manager = ImeThemeManager()
+    let t1 = manager.theme()
+    if t1.ui.accentColor != ThemeColor(red: 0x1E, green: 0x6B, blue: 0xFC, alpha: 255) {
+        fputs("FAIL: Proof 6.3 precondition failed: \(String(describing: t1.ui.accentColor))\n", stderr)
+        failures += 1
+    }
+
+    // 1. Atomic replacement (new inode) with identical size and mtime.
+    try! yaml2.write(to: tmpFile, atomically: false, encoding: .utf8)
+    var times = [st1.st_atimespec, st1.st_mtimespec]
+    _ = tmpFile.path.withCString { p in utimensat(AT_FDCWD, p, &times, 0) }
+    _ = rename(tmpFile.path, themeFile.path)
+    let t2 = manager.theme()
+    if t2.ui.accentColor != ThemeColor(red: 0xFF, green: 0x3B, blue: 0x30, alpha: 255) {
+        fputs("FAIL: Proof 6.3 atomic same-mtime same-size replace missed: \(String(describing: t2.ui.accentColor))\n", stderr)
+        failures += 1
+    }
+
+    // 2. In-place overwrite (same inode) with identical size and mtime.
+    var st2 = stat()
+    precondition(stat(themeFile.path, &st2) == 0)
+    try! yaml3.write(to: themeFile, atomically: false, encoding: .utf8)
+    var times2 = [st2.st_atimespec, st2.st_mtimespec]
+    _ = themeFile.path.withCString { p in utimensat(AT_FDCWD, p, &times2, 0) }
+    let t3 = manager.theme()
+    if t3.ui.accentColor != ThemeColor(red: 0x34, green: 0xC7, blue: 0x59, alpha: 255) {
+        fputs("FAIL: Proof 6.3 in-place same-mtime same-size edit missed: \(String(describing: t3.ui.accentColor))\n", stderr)
+        failures += 1
+    }
+}
+
 if failures > 0 {
     fputs("NativeThemeTests FAILED with \(failures) failure(s)\n", stderr)
     exit(1)

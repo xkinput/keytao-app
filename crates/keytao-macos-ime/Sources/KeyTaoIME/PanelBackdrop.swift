@@ -54,6 +54,13 @@ final class PanelBackdrop {
         finish.isHidden = !flat || gradient == nil && highlight == nil
     }
 
+    func refreshBackgroundImageIfNeeded(_ id: String?) -> Bool {
+        guard let id else { return false }
+        let latest = Self.cache.image(for: id)
+        let current = layer.contents as AnyObject?
+        return (latest as AnyObject?) !== current
+    }
+
     func apply(_ id: String?, fill: ThemeColor, material: CandidatePanelMaterial?, radius: CGFloat,
                scheme: EffectiveThemeColorScheme, showsGlassRim: Bool = false,
                strongGlassTint: Bool = false) {
@@ -323,15 +330,24 @@ final class PanelBackdrop {
 
     // Both floating panels are drawn on the main thread and can reuse the decoded image.
     private final class ImageCache {
+        private struct FileStamp: Equatable {
+            let sec: Int
+            let nsec: Int
+            let ctimeSec: Int
+            let ctimeNsec: Int
+            let ino: UInt64
+            let size: Int64
+        }
+
         private var cachedID: String?
-        private var stamp: Date?
-        private var bytes: Int?
+        private var stamp: FileStamp?
         private var nextCheck: TimeInterval = 0
         private var cachedImage: CGImage?
 
         func image(for id: String?) -> CGImage? {
             guard let id else {
                 cachedID = nil
+                stamp = nil
                 cachedImage = nil
                 return nil
             }
@@ -341,17 +357,30 @@ final class PanelBackdrop {
             nextCheck = now + 2
             cachedID = id
             guard PanelBackdrop.isAllowedBackgroundID(id) else {
+                stamp = nil
                 cachedImage = nil
                 return nil
             }
             let url = ImeThemeManager.shared.backgroundsDirectory.appendingPathComponent("\(id).png")
-            let info = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey])
-            guard changed || stamp != info?.contentModificationDate || bytes != info?.fileSize else { return cachedImage }
-            stamp = info?.contentModificationDate
-            bytes = info?.fileSize
+            var st = stat()
+            guard lstat(url.path, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFREG else {
+                stamp = nil
+                cachedImage = nil
+                return nil
+            }
+            let currentStamp = FileStamp(
+                sec: st.st_mtimespec.tv_sec,
+                nsec: st.st_mtimespec.tv_nsec,
+                ctimeSec: st.st_ctimespec.tv_sec,
+                ctimeNsec: st.st_ctimespec.tv_nsec,
+                ino: st.st_ino,
+                size: st.st_size
+            )
+            guard changed || stamp != currentStamp else { return cachedImage }
+            stamp = currentStamp
             cachedImage = nil
-            guard info?.isRegularFile == true, info?.isSymbolicLink != true,
-                  let size = info?.fileSize, size > 0, size <= 16 * 1024 * 1024,
+            guard currentStamp.size > 0, currentStamp.size <= 16 * 1024 * 1024,
                   let source = CGImageSourceCreateWithURL(url as CFURL, nil),
                   CGImageSourceGetType(source) as String? == "public.png",
                   let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],

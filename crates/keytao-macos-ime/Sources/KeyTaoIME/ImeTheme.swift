@@ -298,17 +298,22 @@ final class ImeThemeManager {
     private struct FileStamp: Equatable {
         let sec: Int
         let nsec: Int
+        let ctimeSec: Int
+        let ctimeNsec: Int
+        let ino: UInt64
         let size: Int64
     }
 
     private struct ThemeSignature: Equatable {
         let defaultStamp: FileStamp?
         let userStamp: FileStamp?
+        let userContent: Data?
         let fontsStamp: FileStamp?
         let colorScheme: EffectiveThemeColorScheme
     }
 
     private static let keyPathStatInterval: TimeInterval = 0.5
+    private static let maxStampContentBytes: Int64 = 64 * 1024
 
     private let colorSchemeOverride: EffectiveThemeColorScheme?
     private let lock = NSLock()
@@ -394,10 +399,16 @@ final class ImeThemeManager {
         pushSystemColorSchemeLocked(colorScheme)
         let defaultStamp = defaultThemePath.flatMap { Self.fileStamp(for: $0) }
         let userStamp = Self.fileStamp(for: userThemePath)
+        let userContent: Data? = if let userStamp, userStamp.size <= Self.maxStampContentBytes {
+            try? Data(contentsOf: URL(fileURLWithPath: userThemePath))
+        } else {
+            nil
+        }
         let fontsStamp = Self.dirStamp(for: fontsDirectory.path)
         let signature = ThemeSignature(
             defaultStamp: defaultStamp,
             userStamp: userStamp,
+            userContent: userContent,
             fontsStamp: fontsStamp,
             colorScheme: colorScheme
         )
@@ -496,13 +507,27 @@ final class ImeThemeManager {
     private static func fileStamp(for path: String) -> FileStamp? {
         var st = stat()
         guard stat(path, &st) == 0 else { return nil }
-        return FileStamp(sec: st.st_mtimespec.tv_sec, nsec: st.st_mtimespec.tv_nsec, size: st.st_size)
+        return FileStamp(
+            sec: st.st_mtimespec.tv_sec,
+            nsec: st.st_mtimespec.tv_nsec,
+            ctimeSec: st.st_ctimespec.tv_sec,
+            ctimeNsec: st.st_ctimespec.tv_nsec,
+            ino: st.st_ino,
+            size: st.st_size
+        )
     }
 
     private static func dirStamp(for path: String) -> FileStamp? {
         var st = stat()
         guard stat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
-        return FileStamp(sec: st.st_mtimespec.tv_sec, nsec: st.st_mtimespec.tv_nsec, size: 0)
+        return FileStamp(
+            sec: st.st_mtimespec.tv_sec,
+            nsec: st.st_mtimespec.tv_nsec,
+            ctimeSec: st.st_ctimespec.tv_sec,
+            ctimeNsec: st.st_ctimespec.tv_nsec,
+            ino: st.st_ino,
+            size: 0
+        )
     }
 
     private func systemColorScheme() -> EffectiveThemeColorScheme {

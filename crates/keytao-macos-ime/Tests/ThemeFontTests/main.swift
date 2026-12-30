@@ -724,6 +724,61 @@ do {
         ThemeInkTextView.plainLineCacheMisses == missesAfterBurst,
         "Recent entries after bounded eviction must remain cached"
     )
+
+    // Proof 6.2 (Small 1): attributedText must stay in sync with text on plainLineCache hit.
+    view.setPlainText("甲", font: font, color: color)
+    view.setPlainText("乙", font: font, color: color)
+    view.setPlainText("甲", font: font, color: color)
+    expect(
+        view.attributedText.string == "甲",
+        "ThemeInkTextView.attributedText must match text on plainLineCache hit (got \(view.attributedText.string))"
+    )
+}
+
+// Proof 6.1 (M5): ThemeFontInkMetrics fastFontCache must not return stale metrics on NSFont address reuse.
+do {
+    var seenAddresses = Set<ObjectIdentifier>()
+    var staleMetricsReturned = false
+    var expectedSize: CGFloat = 0
+    var actualSize: CGFloat = 0
+
+    let fontPath = ProcessInfo.processInfo.environment["KEYTAO_TEST_FONT_PATH"] ?? ""
+    if !fontPath.isEmpty,
+       let descs = CTFontManagerCreateFontDescriptorsFromURL(URL(fileURLWithPath: fontPath) as CFURL) as? [CTFontDescriptor],
+       let baseDesc = descs.first {
+        for i in 0..<250 {
+            autoreleasepool {
+                var identity = CGAffineTransform.identity
+                let attrs: [CFString: Any] = [
+                    kCTFontSizeAttribute: CGFloat(12.0),
+                    kCTFontMatrixAttribute: NSValue(bytes: &identity, objCType: "{CGAffineTransform=dddddd}"),
+                ]
+                let desc = CTFontDescriptorCreateCopyWithAttributes(baseDesc, attrs as CFDictionary)
+                let ct = CTFontCreateWithFontDescriptor(desc, 12.0 + CGFloat(i % 3) * 0.001, nil)
+                let ns = ct as NSFont
+                seenAddresses.insert(ObjectIdentifier(ns))
+                _ = ThemeFontInkMetrics.metrics(for: ns)
+            }
+        }
+        for i in 0..<500 {
+            autoreleasepool {
+                let targetSize: CGFloat = 36.0 + CGFloat(i % 7) * 0.001
+                let ct = CTFontCreateWithFontDescriptor(baseDesc, targetSize, nil)
+                let ns = ct as NSFont
+                let m = ThemeFontInkMetrics.metrics(for: ns)
+                if abs(m.pointSize - targetSize) > 1.0 {
+                    staleMetricsReturned = true
+                    expectedSize = targetSize
+                    actualSize = m.pointSize
+                }
+            }
+            if staleMetricsReturned { break }
+        }
+    }
+    expect(
+        !staleMetricsReturned,
+        "ThemeFontInkMetrics fast cache returned stale pointSize=\(actualSize) for \(expectedSize)pt NSFont"
+    )
 }
 
 print("ThemeFontTests passed")

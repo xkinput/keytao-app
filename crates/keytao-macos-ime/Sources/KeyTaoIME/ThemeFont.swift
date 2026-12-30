@@ -647,15 +647,28 @@ struct ThemeFontInkMetrics: Equatable {
         let weightRaw: Int
     }
 
+    private struct RetainedFontKey: Hashable {
+        let font: NSFont
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(ObjectIdentifier(font))
+        }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.font === rhs.font
+        }
+    }
+
     private static let cacheLock = NSLock()
     private static var cache: [CacheKey: ThemeFontInkMetrics] = [:]
-    private static var fastFontCache: [ObjectIdentifier: ThemeFontInkMetrics] = [:]
+    private static var fastFontCache: [RetainedFontKey: ThemeFontInkMetrics] = [:]
     private static let maxCacheEntries = 512
+    private static let maxFastFontEntries = 64
 
     static func metrics(for font: NSFont) -> ThemeFontInkMetrics {
-        let fontId = ObjectIdentifier(font)
+        let fontKey = RetainedFontKey(font: font)
         cacheLock.lock()
-        if let hit = fastFontCache[fontId] {
+        if let hit = fastFontCache[fontKey] {
             cacheLock.unlock()
             return hit
         }
@@ -674,10 +687,10 @@ struct ThemeFontInkMetrics: Equatable {
 
         cacheLock.lock()
         if let hit = cache[key] {
-            if fastFontCache.count >= maxCacheEntries {
+            if fastFontCache.count >= maxFastFontEntries {
                 fastFontCache.removeAll(keepingCapacity: true)
             }
-            fastFontCache[fontId] = hit
+            fastFontCache[fontKey] = hit
             cacheLock.unlock()
             return hit
         }
@@ -689,11 +702,11 @@ struct ThemeFontInkMetrics: Equatable {
         if cache.count >= maxCacheEntries {
             cache.removeAll(keepingCapacity: true)
         }
-        if fastFontCache.count >= maxCacheEntries {
+        if fastFontCache.count >= maxFastFontEntries {
             fastFontCache.removeAll(keepingCapacity: true)
         }
         cache[key] = measured
-        fastFontCache[fontId] = measured
+        fastFontCache[fontKey] = measured
         cacheLock.unlock()
         return measured
     }
@@ -802,13 +815,26 @@ final class ThemeInkTextView: NSView {
 
     private struct PlainLineCacheKey: Hashable {
         let text: String
-        let fontId: ObjectIdentifier
+        let font: NSFont
         let colorKey: UInt32
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(text)
+            hasher.combine(ObjectIdentifier(font))
+            hasher.combine(colorKey)
+        }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.colorKey == rhs.colorKey
+                && lhs.font === rhs.font
+                && lhs.text == rhs.text
+        }
     }
 
     private struct PlainLineEntry {
         let line: CTLine
         let width: CGFloat
+        let attributed: NSAttributedString
     }
 
     // Bounded main-thread cache for shaped single-line CTLine objects (labels,
@@ -897,9 +923,10 @@ final class ThemeInkTextView: NSView {
 
         let extraStroke = strokeColor != nil ? ceil(strokeWidth * 0.5) : 0
         if strokeColor == nil, Thread.isMainThread, let cKey = Self.colorKey(color) {
-            let key = PlainLineCacheKey(text: string, fontId: ObjectIdentifier(font), colorKey: cKey)
+            let key = PlainLineCacheKey(text: string, font: font, colorKey: cKey)
             if let hit = Self.plainLineCache[key] {
                 Self.plainLineCacheHits += 1
+                self.attributedText = hit.attributed
                 cachedSingleLine = hit.line
                 cachedSingleLineWidth = hit.width
                 naturalSize = NSSize(width: ceil(hit.width), height: inkMetrics.lineHeight)
@@ -917,7 +944,7 @@ final class ThemeInkTextView: NSView {
             if Self.plainLineCache.count >= Self.maxPlainLineCacheEntries {
                 Self.plainLineCache.removeAll(keepingCapacity: true)
             }
-            Self.plainLineCache[key] = PlainLineEntry(line: line, width: width)
+            Self.plainLineCache[key] = PlainLineEntry(line: line, width: width, attributed: attributed)
             cachedSingleLine = line
             cachedSingleLineWidth = width
             naturalSize = NSSize(width: ceil(width), height: inkMetrics.lineHeight)
