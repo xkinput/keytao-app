@@ -46,6 +46,8 @@ fn fixture_with_config(
     configure(&dir);
     let runtime = ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned()).with_ime_host();
     runtime.init().unwrap();
+    #[cfg(target_os = "windows")]
+    keytao_core::mark_windows_rime_build_repair_complete(&dir).unwrap();
     (runtime, dir)
 }
 
