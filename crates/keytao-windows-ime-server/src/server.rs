@@ -980,6 +980,14 @@ impl ServerSessionEngine for InProcEngine {
     fn key_left_to_application(&self, keysym: u32, mask: u32) {
         ImeEngineBackend::key_left_to_application(self, keysym, mask);
     }
+
+    fn mark_prediction_in_use(&self) {
+        ImeEngineBackend::mark_prediction_in_use(self);
+    }
+
+    fn forget_habit_suggestion(&self, text: &str) -> Option<keytao_core::ImeState> {
+        ImeEngineBackend::forget_habit_suggestion(self, text)
+    }
 }
 
 fn create_session(
