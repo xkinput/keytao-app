@@ -506,33 +506,12 @@ impl ITfThreadMgrEventSink_Impl for ThreadMgrEventSink_Impl {
     ) -> Result<()> {
         guard(|| {
             if let Some(state) = self.state.upgrade() {
-                if !crate::voice_win::has_active_voice_menu_guard(&state) {
-                    reset_input_for_focus_change(&state);
-                    let context = pdimfocus.and_then(|manager| unsafe { manager.GetTop() }.ok());
-                    refresh_input_context(&state, context.as_ref());
-                    refresh_engine_for_focus(&state);
-                    if pdimfocus.is_some() {
-                        refresh_language_bar(&state);
-                        crate::voice_win::note_focus_callback_for_voice_menu(&state);
-                    }
-                } else {
-                    let context = pdimfocus.and_then(|manager| unsafe { manager.GetTop() }.ok());
-                    let suppress_reset = crate::voice_win::should_suppress_focus_reset(
-                        &state,
-                        context.as_ref(),
-                        pdimfocus.is_none(),
-                    );
-                    if !suppress_reset {
-                        reset_input_for_focus_change(&state);
-                    }
-                    if context.is_some() || !crate::voice_win::is_menu_focus_suspended(&state) {
-                        refresh_input_context(&state, context.as_ref());
-                        refresh_engine_for_focus(&state);
-                    }
-                    if pdimfocus.is_some() {
-                        refresh_language_bar(&state);
-                        crate::voice_win::note_focus_callback_for_voice_menu(&state);
-                    }
+                reset_input_for_focus_change(&state);
+                let context = pdimfocus.and_then(|manager| unsafe { manager.GetTop() }.ok());
+                refresh_input_context(&state, context.as_ref());
+                refresh_engine_for_focus(&state);
+                if pdimfocus.is_some() {
+                    refresh_language_bar(&state);
                 }
             }
             append_diagnostic(format!(
@@ -630,14 +609,9 @@ impl ITfThreadFocusSink_Impl for ThreadFocusSink_Impl {
     fn OnSetThreadFocus(&self) -> Result<()> {
         guard(|| {
             if let Some(state) = self.state.upgrade() {
-                if !crate::voice_win::is_menu_focus_suspended(&state)
-                    || crate::voice_win::has_focused_top_context(&state)
-                {
-                    refresh_input_context(&state, None);
-                }
+                refresh_input_context(&state, None);
                 refresh_engine_for_focus(&state);
                 refresh_language_bar(&state);
-                crate::voice_win::note_focus_callback_for_voice_menu(&state);
             }
             append_diagnostic("ThreadFocusSink OnSetThreadFocus");
             Ok(())
@@ -647,12 +621,10 @@ impl ITfThreadFocusSink_Impl for ThreadFocusSink_Impl {
     fn OnKillThreadFocus(&self) -> Result<()> {
         guard(|| {
             if let Some(state) = self.state.upgrade() {
-                if !crate::voice_win::should_suppress_key_focus_reset(&state, true) {
-                    clear_host_ascii_override(&state);
-                    // The thread stops pumping our edit sessions once focus is gone, so
-                    // a queued composition end would hang around in the document.
-                    terminate_input_now(&state);
-                }
+                clear_host_ascii_override(&state);
+                // The thread stops pumping our edit sessions once focus is gone, so
+                // a queued composition end would hang around in the document.
+                terminate_input_now(&state);
             }
             append_diagnostic("ThreadFocusSink OnKillThreadFocus");
             Ok(())

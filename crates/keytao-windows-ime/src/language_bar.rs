@@ -1,11 +1,15 @@
 //! TSF language-bar item for the persistent Chinese/English input mode.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use windows::{
     core::{implement, w, Error, IUnknown, Interface, Result, BSTR, HRESULT, PCWSTR},
     Win32::{
         Foundation::{BOOL, E_INVALIDARG, HINSTANCE, HWND, POINT, RECT},
+        System::Threading::GetCurrentThreadId,
         UI::{
             TextServices::{
                 ITfCompartmentMgr, ITfLangBarItem, ITfLangBarItemButton, ITfLangBarItemButton_Impl,
@@ -18,11 +22,11 @@ use windows::{
             },
             WindowsAndMessaging::{
                 AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow,
-                GetForegroundWindow, GetSystemMetrics, LoadImageW, SetForegroundWindow,
-                TrackPopupMenuEx, HICON, HMENU, IMAGE_ICON, LR_DEFAULTCOLOR, MF_SEPARATOR,
-                MF_STRING, SM_CXSMICON, SM_CYSMICON, SM_MENUDROPALIGNMENT, TPMPARAMS,
-                TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, WS_EX_TOOLWINDOW,
-                WS_POPUP,
+                GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, IsWindow,
+                LoadImageW, SetForegroundWindow, TrackPopupMenuEx, HICON, HMENU, IMAGE_ICON,
+                LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, SM_CXSMICON, SM_CYSMICON,
+                SM_MENUDROPALIGNMENT, TPMPARAMS, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN,
+                TPM_RIGHTBUTTON, WS_EX_TOOLWINDOW, WS_POPUP,
             },
         },
     },
@@ -226,81 +230,22 @@ impl Drop for MenuOpenGuard {
 
 struct MenuOwner {
     window: HWND,
-    previous_foreground: HWND,
-    previous_foreground_is_ours: bool,
-    field_root_window: Option<HWND>,
-    state: WeakState,
-    finished: bool,
-}
-
-impl MenuOwner {
-    fn finish(&mut self, selected: u32) {
-        self.finished = true;
-        let selected_voice = selected == MENU_VOICE;
-        let menu_dismissed = selected == 0;
-        let menu_still_foreground = unsafe { GetForegroundWindow() == self.window };
-        let prev_fg =
-            (!self.previous_foreground.is_invalid()).then_some(self.previous_foreground.0 as isize);
-        let live_field_root = self
-            .field_root_window
-            .filter(|&hwnd| crate::voice_win::is_live_own_process_window(hwnd))
-            .map(|hwnd| hwnd.0 as isize);
-        let plan = crate::voice_state::plan_menu_restore(
-            selected_voice,
-            prev_fg,
-            self.previous_foreground_is_ours,
-            live_field_root,
-        );
-        let foreign_previous_foreground = (!self.previous_foreground_is_ours)
-            .then_some(prev_fg)
-            .flatten();
-        let close_action = self.state.upgrade().map(|st| {
-            crate::voice_win::finish_voice_menu_before_restore(
-                &st,
-                selected_voice,
-                menu_dismissed,
-                menu_still_foreground,
-                plan.voice_target_hwnd,
-                foreign_previous_foreground,
-            )
-        });
-        unsafe {
-            // Do not take focus back if the user switched windows while the
-            // menu was open. Dispatch the selected action only after this.
-            if menu_still_foreground {
-                if let Some(restore_raw) = plan.restore_hwnd {
-                    let restore_hwnd = HWND(restore_raw as *mut _);
-                    if !restore_hwnd.is_invalid() {
-                        let _ = SetForegroundWindow(restore_hwnd);
-                    }
-                }
-            }
-            let _ = DestroyWindow(self.window);
-        }
-        self.window = HWND::default();
-        if let (Some(st), Some(action)) = (self.state.upgrade(), close_action) {
-            crate::voice_win::finish_voice_menu_after_restore(&st, action, selected_voice);
-        }
-    }
+    restore_foreground: HWND,
+    took_foreground: bool,
 }
 
 impl Drop for MenuOwner {
     fn drop(&mut self) {
-        if self.finished {
-            return;
-        }
         unsafe {
             // Do not take focus back if the user switched windows while the
-            // menu was open. Dispatch the selected App action only after this.
-            if GetForegroundWindow() == self.window && !self.previous_foreground.is_invalid() {
-                let _ = SetForegroundWindow(self.previous_foreground);
+            // menu was open, or if the menu kept the thread's foreground.
+            if self.took_foreground
+                && GetForegroundWindow() == self.window
+                && !self.restore_foreground.is_invalid()
+            {
+                let _ = SetForegroundWindow(self.restore_foreground);
             }
-            if !self.window.is_invalid() {
-                let _ = DestroyWindow(self.window);
-            }
-        }
-        if let Some(st) = self.state.upgrade() {
-            crate::voice_win::abort_voice_menu_on_drop(&st);
+            let _ = DestroyWindow(self.window);
         }
     }
 }
@@ -310,6 +255,7 @@ fn show_context_menu(
     state: &WeakState,
     point: &POINT,
     area: Option<RECT>,
+    menu_open: &Cell<Option<crate::voice_win::VoiceMenuOpen>>,
 ) -> Result<u32> {
     let Some(_open) = MenuOpenGuard::begin(model) else {
         return Ok(0);
@@ -323,41 +269,38 @@ fn show_context_menu(
         // foreground owner lets a tray menu dismiss on an outside click.
         // STATIC is a system class: no DLL callback remains after this call.
         let previous_foreground = GetForegroundWindow();
-        let previous_foreground_is_ours =
-            crate::voice_win::window_belongs_to_current_process(previous_foreground);
-        let field_root_window = (!previous_foreground_is_ours)
+        let open = voice_available
             .then(|| {
                 state
                     .upgrade()
-                    .and_then(|st| crate::voice_win::capture_thread_field_root_window(&st))
+                    .map(|st| crate::voice_win::capture_voice_menu_open(&st, previous_foreground))
             })
             .flatten();
-        let window = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
-            w!("STATIC"),
-            w!("KeyTao input mode menu"),
-            WS_POPUP,
-            point.x,
-            point.y,
-            0,
-            0,
-            HWND::default(),
-            HMENU::default(),
-            HINSTANCE::default(),
-            None,
-        )?;
+        menu_open.set(open);
+        let keep_foreground = open.is_some_and(|o| o.is_dictating)
+            && !previous_foreground.is_invalid()
+            && GetWindowThreadProcessId(previous_foreground, None) == GetCurrentThreadId();
         let mut owner = MenuOwner {
-            window,
-            previous_foreground,
-            previous_foreground_is_ours,
-            field_root_window,
-            state: state.clone(),
-            finished: false,
+            restore_foreground: previous_foreground,
+            took_foreground: !keep_foreground,
+            window: CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("KeyTao input mode menu"),
+                WS_POPUP,
+                point.x,
+                point.y,
+                0,
+                0,
+                HWND::default(),
+                HMENU::default(),
+                HINSTANCE::default(),
+                None,
+            )?,
         };
-        if let Some(st) = state.upgrade() {
-            crate::voice_win::begin_voice_menu(&st, owner.window);
+        if owner.took_foreground {
+            let _ = SetForegroundWindow(owner.window);
         }
-        let _ = SetForegroundWindow(owner.window);
         let mut flags = TPM_NONOTIFY | TPM_RETURNCMD | TPM_RIGHTBUTTON;
         if GetSystemMetrics(SM_MENUDROPALIGNMENT) != 0 {
             flags |= TPM_RIGHTALIGN;
@@ -377,7 +320,13 @@ fn show_context_menu(
             params.as_ref().map(|value| value as *const _),
         )
         .0 as u32;
-        owner.finish(selected);
+        if selected == MENU_VOICE {
+            if let Some(target) = open.and_then(|o| o.taskbar_restore_hwnd) {
+                if !target.is_invalid() && IsWindow(target).as_bool() {
+                    owner.restore_foreground = target;
+                }
+            }
+        }
         Ok(selected)
     }
 }
@@ -515,6 +464,7 @@ impl ITfLangBarItem_Impl for LanguageBarButton_Impl {
 impl ITfLangBarItemButton_Impl for LanguageBarButton_Impl {
     fn OnClick(&self, click: TfLBIClick, point: &POINT, area: *const RECT) -> Result<()> {
         guard(|| {
+            let menu_open = Cell::new(None);
             let result = handle_button_click(
                 click,
                 || {
@@ -525,14 +475,18 @@ impl ITfLangBarItemButton_Impl for LanguageBarButton_Impl {
                     Ok(())
                 },
                 || {
-                    show_context_menu(&self.model, &self.state, point, unsafe {
-                        area.as_ref().copied()
-                    })
+                    show_context_menu(
+                        &self.model,
+                        &self.state,
+                        point,
+                        unsafe { area.as_ref().copied() },
+                        &menu_open,
+                    )
                 },
                 launch_action,
                 || {
                     if let Some(state) = self.state.upgrade() {
-                        crate::voice_win::trigger_voice_from_context_menu(&state);
+                        crate::voice_win::handle_voice_menu_click(&state, menu_open.get());
                     }
                     Ok(())
                 },
@@ -553,8 +507,9 @@ impl ITfLangBarItemButton_Impl for LanguageBarButton_Impl {
     fn OnMenuSelect(&self, id: u32) -> Result<()> {
         guard(|| {
             dispatch_menu_action(id, launch_action, || {
-                if let Some(state) = self.state.upgrade() {
-                    crate::voice_win::trigger_voice_from_direct_menu_select(&state);
+                if let Some(state) = self.state.upgrade().filter(|s| s.borrow().supports_voice()) {
+                    let open = crate::voice_win::capture_voice_menu_open(&state, HWND::default());
+                    crate::voice_win::handle_voice_menu_click(&state, Some(open));
                 }
                 Ok(())
             })

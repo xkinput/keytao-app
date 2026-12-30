@@ -275,7 +275,7 @@ fn on_menu_select_routes_voice_in_process_and_ignores_when_unsupported() {
         button.OnMenuSelect(MENU_VOICE).unwrap();
     }
     assert!(!state.borrow().voice.is_active());
-    assert!(state.borrow().voice_menu.is_idle());
+    assert!(state.borrow().pending_voice_menu_start.is_none());
 }
 
 #[test]

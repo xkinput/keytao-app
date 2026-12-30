@@ -177,7 +177,8 @@ pub struct TsfState {
     /// cannot be reused and identity is always compared via `IUnknown`.
     pub(crate) voice_context: Option<ITfContext>,
     pub(crate) voice_hwnd: Option<isize>,
-    pub(crate) voice_menu: crate::voice_state::VoiceMenuFocusGuard,
+    pub(crate) voice_focus_cancelled_at: Option<Instant>,
+    pub(crate) pending_voice_menu_start: Option<crate::voice_state::PendingVoiceMenuStart>,
     applied_font_generation: u64,
     pub windows_dirty: bool,
     pub windows_hide_pending: bool,
@@ -380,7 +381,8 @@ impl TsfState {
             voice_win: crate::voice_runtime::DetachedWindowSlot::default(),
             voice_context: None,
             voice_hwnd: None,
-            voice_menu: crate::voice_state::VoiceMenuFocusGuard::default(),
+            voice_focus_cancelled_at: None,
+            pending_voice_menu_start: None,
             applied_font_generation: 0,
             windows_dirty: false,
             windows_hide_pending: false,
@@ -2405,7 +2407,7 @@ pub(crate) fn schedule_layout_reposition(shared_state: &SharedState) {
 }
 
 pub(crate) fn reset_input_for_focus_change(shared_state: &SharedState) {
-    crate::voice_win::cancel_voice(shared_state);
+    crate::voice_win::cancel_voice_for_focus_change(shared_state);
     let (anchor, client_id) = {
         let mut st = shared_state.borrow_mut();
         st.prediction_poll_ticks = 0;
@@ -2427,7 +2429,7 @@ pub(crate) fn reset_input_for_focus_change(shared_state: &SharedState) {
 
 /// Try synchronous cleanup before the host stops pumping edit sessions.
 pub(crate) fn terminate_input_now(shared_state: &SharedState) {
-    crate::voice_win::cancel_voice(shared_state);
+    crate::voice_win::cancel_voice_for_focus_change(shared_state);
     let (anchor, client_id) = {
         let mut st = shared_state.borrow_mut();
         (st.panel_anchor.take(), st.client_id)
