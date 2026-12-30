@@ -567,6 +567,7 @@ internal class KeytaoPressFx(private val view: View) {
     val state = KeytaoPressSlots()
     private val bursts = KeytaoPressBursts()
     private val neighbors = KeytaoPressNeighbors()
+    val hasKeyMotion: Boolean get() = neighbors.hasKeyMotion
     private val neighborMatrix = Matrix()
     private var neighborDensity = 1f
     private var neighborGap = 0f

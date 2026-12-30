@@ -223,6 +223,8 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
         return super.onApplyWindowInsets(insets)
     }
 
+    private var lastTheme: KeytaoImeTheme? = null
+
     fun updatePresentation(
         nextState: KeyboardLayoutState,
         marginDp: Float,
@@ -231,21 +233,35 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
         isLandscape: Boolean,
         theme: KeytaoImeTheme,
     ) {
-        this.isLandscape = isLandscape
-        layoutState = nextState.normalized(
+        val nextNormalized = nextState.normalized(
             allowOneHanded = !isLandscape,
             isLandscape = isLandscape,
         )
-        marginPx = (marginDp.coerceIn(0f, 24f) * resources.displayMetrics.density).roundToInt()
-        normalHeightPx = (normalHeightDp.coerceAtLeast(1f) * resources.displayMetrics.density).roundToInt()
-        safeBottomInsetPx = (safeBottomInsetDp.coerceIn(0f, 80f) * resources.displayMetrics.density).roundToInt()
-        updateTheme(theme)
+        val nextMarginPx = (marginDp.coerceIn(0f, 24f) * resources.displayMetrics.density).roundToInt()
+        val nextNormalHeightPx = (normalHeightDp.coerceAtLeast(1f) * resources.displayMetrics.density).roundToInt()
+        val nextSafeBottomInsetPx = (safeBottomInsetDp.coerceIn(0f, 80f) * resources.displayMetrics.density).roundToInt()
+        val layoutChanged = this.isLandscape != isLandscape ||
+            layoutState != nextNormalized ||
+            marginPx != nextMarginPx ||
+            normalHeightPx != nextNormalHeightPx ||
+            safeBottomInsetPx != nextSafeBottomInsetPx
+        this.isLandscape = isLandscape
+        layoutState = nextNormalized
+        marginPx = nextMarginPx
+        normalHeightPx = nextNormalHeightPx
+        safeBottomInsetPx = nextSafeBottomInsetPx
+        if (lastTheme !== theme) {
+            lastTheme = theme
+            updateTheme(theme)
+        }
         aiPanel?.updateBottomInset(effectiveAiBottomInsetPx())
         sideSwitchView.destination = layoutState.oneHandedSide.opposite
         if (layoutState.mode != KeyboardLayoutMode.FLOATING) {
             resetDragState()
         }
-        requestLayout()
+        if (layoutChanged) {
+            requestLayout()
+        }
     }
 
     fun updateTheme(theme: KeytaoImeTheme) {
@@ -507,8 +523,43 @@ class KeytaoKeyboardHost(context: Context) : FrameLayout(context) {
             allowOneHanded = !isLandscape,
             isLandscape = isLandscape,
         )
+        if (dragMode == FloatingDragMode.MOVE && offsetFloatingChildrenInPlace()) {
+            listener?.onLayoutStateChanged(layoutState, false)
+            return
+        }
         requestLayout()
         listener?.onLayoutStateChanged(layoutState, false)
+    }
+
+    /** Moves floating children without triggering full measure/layout traversals on every drag frame. */
+    private fun offsetFloatingChildrenInPlace(): Boolean {
+        val child = getChildAt(0) ?: return false
+        if (child.width <= 0 || child.height <= 0 || width <= 0 || height <= 0) return false
+        val bounds = availableBounds()
+        val horizontalSpace = (bounds.width() - child.width).coerceAtLeast(0f)
+        val verticalSpace = (bounds.height() - child.height).coerceAtLeast(0f)
+        val targetLeft = (bounds.left + horizontalSpace * layoutState.floatingHorizontalPosition).roundToInt()
+        val targetTop = (bounds.top + verticalSpace * layoutState.floatingVerticalPosition).roundToInt()
+        val dx = targetLeft - child.left
+        val dy = targetTop - child.top
+        if (dx == 0 && dy == 0) return true
+        child.offsetLeftAndRight(dx)
+        child.offsetTopAndBottom(dy)
+        if (voiceBarView.visibility != GONE) {
+            voiceBarView.offsetLeftAndRight(dx)
+            voiceBarView.offsetTopAndBottom(dy)
+        }
+        aiPanel?.let { panel ->
+            panel.offsetLeftAndRight(dx)
+            panel.offsetTopAndBottom(dy)
+            aiBounds = CloudBarBounds(panel.left, panel.top, panel.right, panel.bottom)
+        }
+        if (floatingCodeView.visibility == VISIBLE && floatingCodeView.width > 0) {
+            floatingCodeView.offsetLeftAndRight(dx)
+            floatingCodeView.offsetTopAndBottom(dy)
+        }
+        invalidate()
+        return true
     }
 
     private fun finishDrag(event: MotionEvent) {
