@@ -480,21 +480,6 @@ pub fn prefer_last_shown_over_corner_fallback(
         && shown_pos.y <= area.bottom
 }
 
-/// Skip rewriting an active TSF composition via `SetText` only when the
-/// composition identity, preedit text, cursor, display attribute, and live host
-/// caret position all still match what we wrote.
-pub fn should_skip_preedit_rewrite(
-    last_written: Option<(usize, &str, usize, Option<u32>)>,
-    composition_id: usize,
-    preedit: &str,
-    cursor: usize,
-    display_attribute_atom: Option<u32>,
-    host_caret_matches: bool,
-) -> bool {
-    host_caret_matches
-        && last_written == Some((composition_id, preedit, cursor, display_attribute_atom))
-}
-
 /// True when `(x, y)` falls inside one of the visible panel/card boxes.
 /// Gaps, shadow halos, and empty areas beside the narrower box return false so
 /// `WM_NCHITTEST` lets clicks pass through (`HTTRANSPARENT`).
@@ -1308,7 +1293,7 @@ mod tests {
     }
 
     #[test]
-    fn corner_fallback_preedit_skip_and_dirty_rect_rules() {
+    fn corner_fallback_and_dirty_rect_rules() {
         let viewport = ScreenRect {
             left: 100,
             top: 200,
@@ -1379,30 +1364,26 @@ mod tests {
             Some(viewport),
         ));
 
-        // Preedit rewrite skipped only when text+cursor+attr AND live host caret still match.
-        assert!(should_skip_preedit_rewrite(
-            Some((1, "nihao", 5, Some(7))),
-            1,
-            "nihao",
-            5,
-            Some(7),
+        // Unchanged picture at an unchanged place skips uploading again even
+        // after a document preedit rewrite; moving or changing content uploads.
+        let placed = popup_placement(viewport, 320, 400, 420, 260, 72, 4, 16, 0, false);
+        let unchanged = PanelUploadSignature {
+            model: 42,
+            position: (placed.position.x, placed.position.y),
+            scale: 1.0_f32.to_bits(),
+            theme: 7,
+            focus: (false, None, false, false),
+        };
+        assert!(can_skip_panel_upload(true, false, Some(unchanged), unchanged));
+        let moved = popup_placement(viewport, 336, 400, 420, 260, 72, 4, 16, 0, false);
+        assert!(!can_skip_panel_upload(
             true,
-        ));
-        assert!(!should_skip_preedit_rewrite(
-            Some((1, "nihao", 5, Some(7))),
-            1,
-            "nihao",
-            5,
-            Some(7),
             false,
-        ));
-        assert!(!should_skip_preedit_rewrite(
-            Some((1, "nihao", 5, Some(7))),
-            1,
-            "nihaom",
-            6,
-            Some(7),
-            true,
+            Some(unchanged),
+            PanelUploadSignature {
+                position: (moved.position.x, moved.position.y),
+                ..unchanged
+            }
         ));
 
         // Dirty rect covers both cleared old content and newly blitted content.

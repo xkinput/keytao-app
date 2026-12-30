@@ -71,10 +71,10 @@ use crate::{
         allows_no_text_fallback, clamp_utf16_fetched, clamped_estimated_anchor_x,
         classify_tail_shift, correction_tail_matches, decide_anchor_on_redraw,
         decide_key_passthrough_action, estimated_text_advance,
-        prefer_last_shown_over_corner_fallback, should_skip_preedit_rewrite,
-        verify_tsf_read_utf16, word_rect_precedes_caret, AnchorRedrawDecision,
-        CaretMeasurementSource, PassedThroughKeyAction, ScreenPoint, ScreenRect,
-        ShownCorrectionAnchor, SurroundingReplaceOutcome, TailShiftStatus,
+        prefer_last_shown_over_corner_fallback, verify_tsf_read_utf16,
+        word_rect_precedes_caret, AnchorRedrawDecision, CaretMeasurementSource,
+        PassedThroughKeyAction, ScreenPoint, ScreenRect, ShownCorrectionAnchor,
+        SurroundingReplaceOutcome, TailShiftStatus,
     },
     solo_shift::{modifier_tap_matches, modifier_tap_should_apply, record_modifier_tap},
     state::{
@@ -263,56 +263,6 @@ fn set_composition_cursor(
         result?;
     }
     Ok(())
-}
-
-fn host_caret_matches_composition_cursor(
-    ec: u32,
-    context: &ITfContext,
-    composition: &ITfComposition,
-    preedit: &str,
-    cursor: usize,
-) -> bool {
-    unsafe {
-        let mut selections = [TF_SELECTION::default()];
-        let mut fetched = 0u32;
-        if context
-            .GetSelection(ec, TF_DEFAULT_SELECTION, &mut selections, &mut fetched)
-            .is_err()
-            || fetched == 0
-        {
-            return false;
-        }
-        let Some(sel_range) = take_selection_range(&mut selections[0]) else {
-            return false;
-        };
-        if !sel_range.IsEmpty(ec).is_ok_and(BOOL::as_bool) {
-            return false;
-        }
-        let Ok(expected) = composition.GetRange().and_then(|r| r.Clone()) else {
-            return false;
-        };
-        if expected.Collapse(ec, TF_ANCHOR_START).is_err() {
-            return false;
-        }
-        let requested = utf16_offset_from_chars(preedit, cursor) as i32;
-        if requested > 0 {
-            let mut shifted = 0;
-            if expected
-                .ShiftEnd(ec, requested, &mut shifted, std::ptr::null())
-                .is_err()
-                || shifted != requested
-                || expected.Collapse(ec, TF_ANCHOR_END).is_err()
-            {
-                return false;
-            }
-        }
-        sel_range
-            .IsEqualStart(ec, &expected, TF_ANCHOR_START)
-            .is_ok_and(BOOL::as_bool)
-            && sel_range
-                .IsEqualEnd(ec, &expected, TF_ANCHOR_END)
-                .is_ok_and(BOOL::as_bool)
-    }
 }
 
 /// Commit (end) the composition, writing the final committed text.
@@ -2959,15 +2909,15 @@ pub(crate) fn flush_pending_window_update(shared_state: &SharedState) {
             st.last_shown_caret.filter(|shown| {
                 let visible_client =
                     visible_owner_client(update.caret.owner_hwnd).filter(valid_panel_area);
-                let current_area =
-                    match (update.caret.viewport.filter(valid_panel_area), visible_client) {
-                        (Some(view), Some(client)) => {
-                            intersect_panel_areas(view, client).or(Some(client))
-                        }
-                        (None, Some(client)) => Some(client),
-                        (Some(view), None) => Some(view),
-                        (None, None) => None,
-                    }
+                let current_area = visible_client
+                    .map(|client| {
+                        update
+                            .caret
+                            .viewport
+                            .filter(valid_panel_area)
+                            .and_then(|view| intersect_panel_areas(view, client))
+                            .unwrap_or(client)
+                    })
                     .map(|r| ScreenRect {
                         left: r.left,
                         top: r.top,
@@ -3515,7 +3465,6 @@ fn apply_ime_state(
                         Some((&state_arc_for_session, input_generation)),
                     )?;
                     track_composition_in_flight(&state_arc_for_session, None);
-                    state_arc_for_session.borrow_mut().last_written_preedit = None;
                     composition = None;
                     committing_composition = false;
                     composition_owns_text.set(false);
@@ -3530,7 +3479,6 @@ fn apply_ime_state(
                         end_composition(ec, ctx, &comp, None)?;
                         track_composition_in_flight(&state_arc_for_session, None);
                         forget_written_preedit(&state_arc_for_session, comp.as_raw() as usize);
-                        state_arc_for_session.borrow_mut().last_written_preedit = None;
                         composition = None;
                         preedit_changed = true;
                     }
@@ -3539,55 +3487,10 @@ fn apply_ime_state(
                     let (preedit, cursor) =
                         composition_text(&ime_state_clone, hide_candidate_panel);
                     if let Some(comp) = composition.as_ref() {
-                        let cached_matches = {
-                            let st = state_arc_for_session.borrow();
-                            should_skip_preedit_rewrite(
-                                st.last_written_preedit
-                                    .as_ref()
-                                    .map(|(id, text, cur, atom)| (*id, text.as_str(), *cur, *atom)),
-                                comp.as_raw() as usize,
-                                preedit,
-                                cursor,
-                                display_attribute_atom,
-                                true,
-                            )
-                        };
-                        let skip_rewrite = cached_matches
-                            && host_caret_matches_composition_cursor(
-                                ec, ctx, comp, preedit, cursor,
-                            );
-                        if !skip_rewrite {
-                            append_key_diagnostic!(
-                                "composition update mode=embedded text_len={}",
-                                preedit.chars().count()
-                            );
-                            update_composition_text(
-                                ec,
-                                ctx,
-                                comp,
-                                preedit,
-                                cursor,
-                                display_attribute_atom,
-                                (&state_arc_for_session, input_generation),
-                                &composition_owns_text,
-                            )?;
-                            state_arc_for_session.borrow_mut().last_written_preedit = Some((
-                                comp.as_raw() as usize,
-                                preedit.to_owned(),
-                                cursor,
-                                display_attribute_atom,
-                            ));
-                            preedit_changed = true;
-                        }
-                    } else {
                         append_key_diagnostic!(
-                            "composition start mode=embedded text_len={}",
+                            "composition update mode=embedded text_len={}",
                             preedit.chars().count()
                         );
-                        finish_pending_composition_ends_first(ec, ctx, &state_arc_for_session)?;
-                        composition = Some(start_composition(ec, ctx, &comp_sink_iface)?);
-                        track_composition_in_flight(&state_arc_for_session, composition.as_ref());
-                        let comp = composition.as_ref().unwrap();
                         update_composition_text(
                             ec,
                             ctx,
@@ -3598,12 +3501,24 @@ fn apply_ime_state(
                             (&state_arc_for_session, input_generation),
                             &composition_owns_text,
                         )?;
-                        state_arc_for_session.borrow_mut().last_written_preedit = Some((
-                            comp.as_raw() as usize,
-                            preedit.to_owned(),
+                    } else {
+                        append_key_diagnostic!(
+                            "composition start mode=embedded text_len={}",
+                            preedit.chars().count()
+                        );
+                        finish_pending_composition_ends_first(ec, ctx, &state_arc_for_session)?;
+                        composition = Some(start_composition(ec, ctx, &comp_sink_iface)?);
+                        track_composition_in_flight(&state_arc_for_session, composition.as_ref());
+                        update_composition_text(
+                            ec,
+                            ctx,
+                            composition.as_ref().unwrap(),
+                            preedit,
                             cursor,
                             display_attribute_atom,
-                        ));
+                            (&state_arc_for_session, input_generation),
+                            &composition_owns_text,
+                        )?;
                         preedit_changed = true;
                     }
                 }
@@ -3634,7 +3549,6 @@ fn apply_ime_state(
             let mut st = state_arc_for_session.borrow_mut();
             st.composition = None;
             st.composition_context = None;
-            st.last_written_preedit = None;
             st.panel_context = None;
             st.ime_state = None;
             st.pending_window_update = None;
@@ -5977,6 +5891,7 @@ mod tests {
         assert!(!should_arm_caret_reprobe(Some(CaretSource::Probe)));
         assert!(should_arm_caret_reprobe(Some(CaretSource::Cache)));
         assert!(should_arm_caret_reprobe(Some(CaretSource::System)));
+        assert!(should_arm_caret_reprobe(Some(CaretSource::Clipped)));
         assert!(should_arm_caret_reprobe(None));
     }
 

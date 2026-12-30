@@ -539,6 +539,7 @@ fn fallback_inset_stays_inside_small_negative_and_extreme_rectangles() {
 fn fallback_sources_keep_the_bounded_caret_retry_active() {
     for source in [
         super::CaretSource::Accessibility,
+        super::CaretSource::Clipped,
         super::CaretSource::View,
         super::CaretSource::Window,
     ] {

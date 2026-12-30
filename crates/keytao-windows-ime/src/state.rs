@@ -183,7 +183,6 @@ pub struct TsfState {
     pub windows_dirty: bool,
     pub windows_hide_pending: bool,
     pub(crate) pending_window_update: Option<PendingWindowUpdate>,
-    pub(crate) last_written_preedit: Option<(usize, String, usize, Option<u32>)>,
     pub(crate) pending_commit_retry: Option<PendingCommitRetry>,
     pub(crate) pending_ime_apply: Option<crate::key_event_sink::PendingImeApply>,
     pub(crate) written_preedits: Vec<(usize, ITfContext, String)>,
@@ -396,7 +395,6 @@ impl TsfState {
             windows_dirty: false,
             windows_hide_pending: false,
             pending_window_update: None,
-            last_written_preedit: None,
             pending_commit_retry: None,
             deferred_keys: crate::deferred_keys::DeferredKeys::default(),
             deferred_context: None,
@@ -661,7 +659,6 @@ impl TsfState {
         }
         self.reload_in_progress = true;
         self.input_generation = self.input_generation.wrapping_add(1);
-        self.last_written_preedit = None;
         self.pending_commit_retry = None;
         self.session = None;
         if let Some(runtime) = &self.runtime {
@@ -2569,7 +2566,6 @@ fn take_active_composition(
     st.caret_rearm_pending = false;
     st.composition_in_flight = None;
     st.composition_clear_pending = false;
-    st.last_written_preedit = None;
     st.pending_window_update = None;
     // The panel is about to be hidden, so no click can still be pending; the
     // stale context must not keep the host object alive.
@@ -2650,7 +2646,6 @@ pub(crate) fn clear_input_after_composition_terminated(
         st.caret_retry_armed = false;
         st.caret_retry_active = false;
         st.caret_retry_mode_hint = false;
-        st.last_written_preedit = None;
         st.pending_window_update = None;
         st.composition_clear_pending = in_write_session;
         if in_write_session {
@@ -3095,6 +3090,7 @@ mod tests {
             Some(CaretSource::Cache),
             Some(CaretSource::System),
             Some(CaretSource::Accessibility),
+            Some(CaretSource::Clipped),
             Some(CaretSource::View),
             Some(CaretSource::Window),
         ] {
