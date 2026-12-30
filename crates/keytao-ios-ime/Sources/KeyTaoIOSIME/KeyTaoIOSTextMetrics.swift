@@ -59,18 +59,10 @@ enum KeyTaoIOSTextMetrics {
         let minSizeTenths: Int
     }
 
-    private struct WidthCacheKey: Hashable {
-        let text: String
-        let fontName: String
-        let sizeTenths: Int
-    }
-
     private struct LineCacheKey: Hashable {
         let text: String
-        let fontName: String
-        let sizeTenths: Int
-        let rgba: UInt32
-        let truncSpec: Int
+        let font: UIFont
+        let color: CGColor
     }
 
     private struct CachedLine {
@@ -83,8 +75,6 @@ enum KeyTaoIOSTextMetrics {
     private static let maxCacheEntries = 256
     private static var fittedFontCache: [FittedFontCacheKey: CGFloat] = [:]
     private static let maxFittedFontCacheEntries = 256
-    private static var widthCache: [WidthCacheKey: CGFloat] = [:]
-    private static let maxWidthCacheEntries = 384
     private static var lineCache: [LineCacheKey: CachedLine] = [:]
     private static let maxLineCacheEntries = 384
     private(set) static var uncachedMeasureCount = 0
@@ -95,21 +85,8 @@ enum KeyTaoIOSTextMetrics {
         lock.lock()
         cache.removeAll(keepingCapacity: false)
         fittedFontCache.removeAll(keepingCapacity: false)
-        widthCache.removeAll(keepingCapacity: false)
         lineCache.removeAll(keepingCapacity: false)
         lock.unlock()
-    }
-
-    private static func packRGBA(_ color: UIColor) -> UInt32 {
-        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        if color.getRed(&r, green: &g, blue: &b, alpha: &a) {
-            let ri = UInt32(max(0, min(255, Int((r * 255.0).rounded()))))
-            let gi = UInt32(max(0, min(255, Int((g * 255.0).rounded()))))
-            let bi = UInt32(max(0, min(255, Int((b * 255.0).rounded()))))
-            let ai = UInt32(max(0, min(255, Int((a * 255.0).rounded()))))
-            return (ri << 24) | (gi << 16) | (bi << 8) | ai
-        }
-        return UInt32(truncatingIfNeeded: color.hash)
     }
     private static let measurementContext: CGContext? = {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -278,26 +255,8 @@ enum KeyTaoIOSTextMetrics {
 
     static func measureWidth(_ text: String, font: UIFont) -> CGFloat {
         guard !text.isEmpty else { return 0 }
-        let key = WidthCacheKey(
-            text: text,
-            fontName: font.fontName,
-            sizeTenths: Int((font.pointSize * 10).rounded())
-        )
-        lock.lock()
-        if let hit = widthCache[key] {
-            lock.unlock()
-            return hit
-        }
-        lock.unlock()
         let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [.font: font]))
-        let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-        lock.lock()
-        if widthCache.count >= maxWidthCacheEntries {
-            widthCache.removeAll(keepingCapacity: true)
-        }
-        widthCache[key] = width
-        lock.unlock()
-        return width
+        return CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
     }
 
     /// Draws single-line text vertically centered by ink inside `rect` (or
@@ -359,69 +318,60 @@ enum KeyTaoIOSTextMetrics {
         truncation: NSLineBreakMode? = nil
     ) -> CGFloat {
         guard !text.isEmpty, let context = UIGraphicsGetCurrentContext() else { return 0 }
-        let rgba = packRGBA(color)
-        let truncSpec: Int
-        if let truncation, rect.width > 0 {
-            let modeCode: Int
-            switch truncation {
-            case .byTruncatingHead: modeCode = 1
-            case .byTruncatingMiddle: modeCode = 2
-            default: modeCode = 3
-            }
-            truncSpec = (modeCode << 22) | max(1, Int((rect.width * 10).rounded()))
-        } else {
-            truncSpec = 0
-        }
-        let cacheKey = LineCacheKey(
-            text: text,
-            fontName: font.fontName,
-            sizeTenths: Int((font.pointSize * 10).rounded()),
-            rgba: rgba,
-            truncSpec: truncSpec
-        )
-        let line: CTLine
-        let drawnWidth: CGFloat
+        let cgColor = color.cgColor
+        let lineKey = LineCacheKey(text: text, font: font, color: cgColor)
+        let fullLine: CTLine
+        let fullWidth: CGFloat
         lock.lock()
-        let cached = lineCache[cacheKey]
-        lock.unlock()
-        if let cached {
-            line = cached.line
-            drawnWidth = cached.width
+        if let hit = lineCache[lineKey] {
+            fullLine = hit.line
+            fullWidth = hit.width
+            lock.unlock()
         } else {
+            lock.unlock()
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: font,
                 .foregroundColor: color,
-                NSAttributedString.Key(kCTForegroundColorAttributeName as String): color.cgColor,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): cgColor,
             ]
-            let fullLine = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attrs))
-            let fullWidth = CGFloat(CTLineGetTypographicBounds(fullLine, nil, nil, nil))
-
-            if let truncation, rect.width > 0, fullWidth > rect.width {
-                let ctType: CTLineTruncationType
-                switch truncation {
-                case .byTruncatingHead: ctType = .start
-                case .byTruncatingMiddle: ctType = .middle
-                default: ctType = .end
-                }
-                let token = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: attrs))
-                if let truncated = CTLineCreateTruncatedLine(fullLine, Double(rect.width), ctType, token) {
-                    line = truncated
-                    drawnWidth = CGFloat(CTLineGetTypographicBounds(truncated, nil, nil, nil))
-                } else {
-                    // Even "…" is wider than rect.width: draw nothing rather than overflow.
-                    return 0
-                }
-            } else {
-                line = fullLine
-                drawnWidth = fullWidth
-            }
+            let created = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attrs))
+            let width = CGFloat(CTLineGetTypographicBounds(created, nil, nil, nil))
+            fullLine = created
+            fullWidth = width
             lock.lock()
             uncachedLineCreateCount += 1
             if lineCache.count >= maxLineCacheEntries {
                 lineCache.removeAll(keepingCapacity: true)
             }
-            lineCache[cacheKey] = CachedLine(line: line, width: drawnWidth)
+            lineCache[lineKey] = CachedLine(line: created, width: width)
             lock.unlock()
+        }
+
+        let line: CTLine
+        let drawnWidth: CGFloat
+        if let truncation, rect.width > 0, fullWidth > rect.width {
+            let ctType: CTLineTruncationType
+            switch truncation {
+            case .byTruncatingHead: ctType = .start
+            case .byTruncatingMiddle: ctType = .middle
+            default: ctType = .end
+            }
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: color,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): cgColor,
+            ]
+            let token = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: attrs))
+            if let truncated = CTLineCreateTruncatedLine(fullLine, Double(rect.width), ctType, token) {
+                line = truncated
+                drawnWidth = CGFloat(CTLineGetTypographicBounds(truncated, nil, nil, nil))
+            } else {
+                // Even "…" is wider than rect.width: draw nothing rather than overflow.
+                return 0
+            }
+        } else {
+            line = fullLine
+            drawnWidth = fullWidth
         }
 
         let x: CGFloat
