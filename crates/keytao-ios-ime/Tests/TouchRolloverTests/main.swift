@@ -333,6 +333,7 @@ final class ContextResetHarness {
     func currentDocumentIdentifier() -> UUID? { nil }
     func cancelBackspaceSelection() { cancelBackspaceSelectionCount += 1 }
     func resetClipboardState() {}
+    func flushPendingHostInsert(allowDuringSearch: Bool = false) {}
     func clearHostMarkedText() {}
     func invalidateCloudPredictionContext() { invalidateCloudCount += 1 }
     func updateKeyboardState() { keyboardView?.update(state: currentState) }

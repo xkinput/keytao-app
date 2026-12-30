@@ -23,6 +23,8 @@ fi
     sed -n '/^private let rimeKeySpace:/,/^private let rimeKeyDelete:/p' "$CONTROLLER" | sed 's/^private let /let /'
     printf 'extension MarkedTextHarness {\n'
     for decl in 'private var isHostTextProxyLockedBySearch: Bool {' \
+        'private var embeddedCompositionEnabled: Bool {' \
+        'private var hasTypingHostMarkedText: Bool {' \
         'public override func textWillChange(' \
         'public override func textDidChange(' \
         'public override func selectionWillChange(' \
@@ -31,8 +33,12 @@ fi
         'private func refreshInputDocumentIfNeeded(' \
         'private func withHostTextMutation<' \
         'private func insertHostText(' \
+        'private func flushPendingHostInsert(' \
+        'private func scheduleHostMarkedText(' \
+        'private func updateHostMarkedText(' \
         'private func clearHostMarkedText(' \
         'private func apply(_ state: KeyTaoImeState)' \
+        'private func applyInlineCorrection(' \
         'private func updateKeyboardState(' \
         'private func inputContextIsCurrent(' \
         'private func handleEditAction(' \

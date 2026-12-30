@@ -274,6 +274,38 @@ do {
     expect(loaded?.id, "base.kb", "runtime settings file with legacy hostMarkedText=true loads cleanly")
     expect(loaded?.candidateBarHeightDp, 42, "runtime settings keep candidateBarHeightDp alongside legacy hostMarkedText")
     expect(loaded?.hapticsEnabled, false, "runtime settings keep hapticsEnabled alongside legacy hostMarkedText")
+    expect(loaded?.embeddedComposition, false, "legacy hostMarkedText=true must keep embeddedComposition off")
+
+    // Phone embeddedComposition: off by default, ignores theme.yaml, rejects unreadable values.
+    expect(KeyTaoIOSImeConfig.fallback.embeddedComposition, false, "embeddedComposition defaults off")
+    let themeFile = tmpDir.appendingPathComponent("theme.yaml")
+    try Data("version: 2\nui:\n  embeddedComposition: true\n".utf8).write(to: themeFile)
+    for raw in [
+        #"{}"#,
+        #"{"embeddedComposition":null,"candidateBarHeightDp":44}"#,
+        #"{"embeddedComposition":"true","candidateBarHeightDp":44}"#,
+        #"{"embeddedComposition":1,"candidateBarHeightDp":44}"#,
+        #"{"embeddedComposition":[],"candidateBarHeightDp":44}"#,
+        #"{"embeddedComposition":{},"candidateBarHeightDp":44}"#,
+    ] {
+        try Data(raw.utf8).write(to: userFile)
+        let bad = KeyTaoIOSImeConfig.loadIfAvailable(
+            resolvedKeyboardJson: #"{"id":"base.kb","rows":[[{"label":"q"}]]}"#,
+            userConfigURL: userFile
+        )
+        expect(bad?.embeddedComposition, false, "unreadable embeddedComposition defaults off: \(raw)")
+        if raw != #"{}"# {
+            expect(bad?.candidateBarHeightDp, 44, "sibling setting survives unreadable embeddedComposition: \(raw)")
+        }
+    }
+    for enabled in [true, false] {
+        try Data(#"{"embeddedComposition":\#(enabled),"unknownKeep":{"x":1}}"#.utf8).write(to: userFile)
+        let roundTrip = KeyTaoIOSImeConfig.loadIfAvailable(
+            resolvedKeyboardJson: #"{"id":"base.kb","rows":[[{"label":"q"}]]}"#,
+            userConfigURL: userFile
+        )
+        expect(roundTrip?.embeddedComposition, enabled, "runtime embeddedComposition=\(enabled) loads cleanly")
+    }
 }
 
 // Section G: Config reload touch-reset rule (layout change clears touches; setting reload preserves them).

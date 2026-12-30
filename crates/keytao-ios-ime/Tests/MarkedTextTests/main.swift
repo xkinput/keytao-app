@@ -29,11 +29,14 @@ final class FakeTextDocumentProxy {
     let model: HostModel
     private(set) var text = ""
     private(set) var selection = NSRange(location: 0, length: 0)
+    private(set) var markedRange: NSRange? = nil
     private(set) var setMarkedTextCalls = 0
     private(set) var unmarkTextCalls = 0
     private(set) var insertTextCalls = 0
     private(set) var lastMarkedText: String?
+    private var batchUnmark = false
     private var batchInserts: [String] = []
+    private var batchMark: (String, NSRange)?
 
     init(model: HostModel) { self.model = model }
 
@@ -59,6 +62,7 @@ final class FakeTextDocumentProxy {
     func setContent(_ content: String, selection range: NSRange) {
         text = content
         selection = range
+        markedRange = nil
     }
 
     func moveCaret(to utf16Offset: Int) {
@@ -73,11 +77,36 @@ final class FakeTextDocumentProxy {
     func setMarkedText(_ markedText: String, selectedRange: NSRange) {
         setMarkedTextCalls += 1
         lastMarkedText = markedText
+        if model.batchesTurn {
+            batchMark = (markedText, selectedRange)
+            return
+        }
+        applyMark(markedText, selectedRange)
     }
 
     func unmarkText() {
         unmarkTextCalls += 1
         lastMarkedText = nil
+        if model.batchesTurn {
+            batchUnmark = true
+            return
+        }
+        markedRange = nil
+    }
+
+    private func applyMark(_ markedText: String, _ selectedRange: NSRange) {
+        let target = markedRange ?? selection
+        replace(target, with: markedText)
+        let utf16Len = markedText.utf16.count
+        if utf16Len == 0 {
+            markedRange = nil
+            selection = NSRange(location: target.location, length: 0)
+        } else {
+            markedRange = NSRange(location: target.location, length: utf16Len)
+            let loc = max(0, min(utf16Len, selectedRange.location))
+            let len = max(0, min(utf16Len - loc, selectedRange.length))
+            selection = NSRange(location: target.location + loc, length: len)
+        }
     }
 
     func insertText(_ inserted: String) {
@@ -104,8 +133,12 @@ final class FakeTextDocumentProxy {
 
     func endTurn() {
         if model.batchesTurn {
+            if batchUnmark { markedRange = nil }
             batchInserts.forEach(applyInsert)
+            if let (markedText, range) = batchMark { applyMark(markedText, range) }
+            batchUnmark = false
             batchInserts = []
+            batchMark = nil
         }
     }
 
@@ -124,6 +157,7 @@ final class FakeTextDocumentProxy {
             }
         }
         replace(selection, with: inserted)
+        markedRange = nil
         selection = NSRange(location: selection.location + inserted.utf16.count, length: 0)
     }
 
@@ -131,14 +165,16 @@ final class FakeTextDocumentProxy {
         text = (text as NSString).replacingCharacters(in: range, with: replacement)
     }
 
-    /// "你好|": {} marks a selection, | marks the caret.
+    /// "你好|": {} marks a selection, [] marks marked text, | marks the caret.
     var rendered: String {
         let units = Array(text.utf16)
         var out = ""
         for index in 0...units.count {
+            if let m = markedRange, m.length > 0, NSMaxRange(m) == index { out += "]" }
             if selection.length > 0, NSMaxRange(selection) == index { out += "}" }
             if selection.length == 0, selection.location == index { out += "|" }
             if selection.length > 0, selection.location == index { out += "{" }
+            if let m = markedRange, m.length > 0, m.location == index { out += "[" }
             if index < units.count { out += String(utf16CodeUnits: [units[index]], count: 1) }
         }
         return out
@@ -174,9 +210,13 @@ enum UndoEditKindStub { case insert, delete }
 struct HostTraitsStub {
     var isSensitive = false
     var allowsVoiceInput = true
+    var allowsEmbeddedComposition = true
     var forcedLayer: String? = nil
     init() {}
     init(proxy: FakeTextDocumentProxy) {}
+}
+struct BaseConfigStub {
+    var embeddedComposition = false
 }
 typealias KeyTaoHostTraits = HostTraitsStub
 struct VoiceManagerStub {
@@ -275,13 +315,22 @@ final class MarkedTextHarness {
     var needsInputModeSwitchKey = false
     var backspaceGestureComposing = false
     var backspaceGestureRestoreStart = 0
-    var backspaceSelectionActive = false
+    var backspaceSelectionSession: Int? = nil
+    var backspaceSelectionActive: Bool {
+        get { backspaceSelectionSession != nil }
+        set { backspaceSelectionSession = newValue ? 1 : nil }
+    }
+    var baseKeyboardConfig: BaseConfigStub? = BaseConfigStub(embeddedComposition: false)
+    var isVoiceDictationActive = false
     var editUndoStack: [String] = []
     var editRedoStack: [String] = []
     var backspaceRestoreStack: [String] = []
     var doubleSpacePeriodTracker = DoubleSpaceTrackerStub()
     var lastCommittedText: String?
     var markedTextOwnership = KeyTaoMarkedTextOwnership()
+    var hostMarkedTextDeferred = false
+    var hostInsertGeneration: UInt64 = 0
+    var pendingHostInsert: (text: String, document: UUID)? = nil
     var hostTextMutationDepth = 0
     var invalidateCloudCount = 0
     var cancelBackspaceSelectionCount = 0
@@ -297,7 +346,6 @@ final class MarkedTextHarness {
 
     func updateCloudBar() {}
     func recordEditForUndo(_ kind: UndoEditKindStub, text: String) { editUndoStack.append(text) }
-    func applyInlineCorrection(_ state: KeyTaoImeState) -> Bool { false }
     func invalidateCloudPredictionContext() { invalidateCloudCount += 1 }
     func invalidatePredictionBeforeHostEdit() {
         guard !resettingInputContext, !currentState.hasComposition else { return }
@@ -352,7 +400,7 @@ final class MarkedTextHarness {
     func copySelection(cut: Bool) {}
 
     func drainMainQueue() {
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
+        while CFRunLoopRunInMode(.defaultMode, 0, true) == .handledSource {}
     }
 
     func applyOnly(_ committed: String, _ preedit: String, candidate: String = "候选") {
@@ -369,8 +417,11 @@ final class MarkedTextHarness {
     }
 
     func endTurn() {
+        for _ in 0..<4 {
+            textDocumentProxy.endTurn()
+            drainMainQueue()
+        }
         textDocumentProxy.endTurn()
-        drainMainQueue()
     }
 
     func key(committed: String = "", preedit: String, candidate: String = "候选") {
@@ -534,6 +585,126 @@ do {
     voiceCancel.deliverHostTextChange()
     voiceCancel.deliverHostSelectionChange()
     expect("voice-cancel", "late echo from clearing voice marked text keeps q", voiceCancel.currentState.preedit, "q")
+}
+
+// Embedded mode ON: field shows marked text AND candidate bar state keeps preedit at top-left.
+for model in hostModels {
+    let scope = "embedded-\(model.name)"
+
+    // 1. Typing shows code in both field (marked text) and top-left preedit state.
+    let emb = MarkedTextHarness(model: model)
+    emb.baseKeyboardConfig = BaseConfigStub(embeddedComposition: true)
+    emb.type("nkhz")
+    expect(scope, "embedded mode writes marked text to field", emb.textDocumentProxy.rendered, "[nkhz]|")
+    expect(scope, "embedded mode keeps preedit for top-left bar", emb.currentState.preedit, "nkhz")
+    expect(scope, "embedded mode claims markedTextOwnership", emb.markedTextOwnership.text, "nkhz")
+
+    // 2. Commit replaces code cleanly (no duplicate, nothing lost), and 顶功 marks next code.
+    emb.key(committed: "你好", preedit: "w", candidate: "我")
+    expect(scope, "顶功 commit replaces code and marks next letter", emb.textDocumentProxy.rendered, "你好[w]|")
+    expect(scope, "顶功 keeps next letter in top-left bar", emb.currentState.preedit, "w")
+    emb.key(committed: "我", preedit: "")
+    expect(scope, "final commit replaces marked code cleanly", emb.textDocumentProxy.rendered, "你好我|")
+    expect(scope, "after commit ownership text is empty", emb.markedTextOwnership.text, "")
+
+    // 3. Last letter deleted leaves an empty field with no leftover.
+    let del = MarkedTextHarness(model: model)
+    del.baseKeyboardConfig = BaseConfigStub(embeddedComposition: true)
+    del.type("a")
+    expect(scope, "single letter marked in field", del.textDocumentProxy.rendered, "[a]|")
+    del.handleBackspace()
+    del.endTurn()
+    expect(scope, "deleting last letter leaves empty field", del.textDocumentProxy.rendered, "|")
+    expect(scope, "deleting last letter clears preedit", del.currentState.preedit, "")
+    expect(scope, "deleting last letter clears marked range", del.textDocumentProxy.markedRange, nil)
+
+    // 4. Tap into text during open code drops code with nothing left in field.
+    let tap = MarkedTextHarness(model: model)
+    tap.baseKeyboardConfig = BaseConfigStub(embeddedComposition: true)
+    tap.textDocumentProxy.setContent("你好", selection: NSRange(location: 2, length: 0))
+    tap.type("ab")
+    expect(scope, "code marked after existing text", tap.textDocumentProxy.rendered, "你好[ab]|")
+    tap.deliverHostSelectionChange()
+    tap.endTurn()
+    expect(scope, "tap elsewhere removes marked code from field", tap.textDocumentProxy.rendered, "你好|")
+    expect(scope, "tap elsewhere clears open preedit", tap.currentState.preedit, "")
+
+    // 5. Hiding keyboard / switching field leaves no code in field.
+    let hide = MarkedTextHarness(model: model)
+    hide.baseKeyboardConfig = BaseConfigStub(embeddedComposition: true)
+    hide.type("xy")
+    hide.resetInputContextCaches(resetNavigation: true)
+    hide.endTurn()
+    expect(scope, "hiding keyboard removes marked code from field", hide.textDocumentProxy.rendered, "|")
+    expect(scope, "hiding keyboard clears preedit", hide.currentState.preedit, "")
+
+    // 6. Toggling embedded mode on/off while a code is open moves it cleanly.
+    let toggle = MarkedTextHarness(model: model)
+    toggle.baseKeyboardConfig = BaseConfigStub(embeddedComposition: false)
+    toggle.type("ni")
+    expect(scope, "mode off keeps code out of field", toggle.textDocumentProxy.rendered, "|")
+    expect(scope, "mode off shows code in top-left", toggle.currentState.preedit, "ni")
+    toggle.baseKeyboardConfig = BaseConfigStub(embeddedComposition: true)
+    toggle.updateHostMarkedText()
+    toggle.endTurn()
+    expect(scope, "toggling on writes open code into field", toggle.textDocumentProxy.rendered, "[ni]|")
+    expect(scope, "toggling on keeps code in top-left", toggle.currentState.preedit, "ni")
+    toggle.baseKeyboardConfig = BaseConfigStub(embeddedComposition: false)
+    toggle.updateHostMarkedText()
+    toggle.endTurn()
+    expect(scope, "toggling off removes open code from field", toggle.textDocumentProxy.rendered, "|")
+    expect(scope, "toggling off keeps code in top-left", toggle.currentState.preedit, "ni")
+
+    // 7. Password / URL / email / number fields and nil-doc fields never receive marked text.
+    let restricted = MarkedTextHarness(model: model)
+    restricted.baseKeyboardConfig = BaseConfigStub(embeddedComposition: true)
+    restricted.hostTraits.allowsEmbeddedComposition = false
+    restricted.type("abc")
+    expect(scope, "restricted field never marks host text", restricted.textDocumentProxy.rendered, "|")
+    expect(scope, "restricted field makes zero setMarkedText calls", restricted.textDocumentProxy.setMarkedTextCalls, 0)
+    expect(scope, "restricted field keeps code in top-left", restricted.currentState.preedit, "abc")
+
+    let nilDocEmb = MarkedTextHarness(model: model, document: nil)
+    nilDocEmb.baseKeyboardConfig = BaseConfigStub(embeddedComposition: true)
+    nilDocEmb.type("abc")
+    expect(scope, "nil-document field never marks host text", nilDocEmb.textDocumentProxy.setMarkedTextCalls, 0)
+    expect(scope, "nil-document field keeps code in top-left", nilDocEmb.currentState.preedit, "abc")
+
+    // 8. Voice and backspace selection ownership stay protected.
+    let voiceGuard = MarkedTextHarness(model: model)
+    voiceGuard.baseKeyboardConfig = BaseConfigStub(embeddedComposition: true)
+    voiceGuard.isVoiceDictationActive = true
+    voiceGuard.voiceSetMarkedText("语音", selectedRange: NSRange(location: 2, length: 0))
+    voiceGuard.endTurn()
+    voiceGuard.updateHostMarkedText()
+    voiceGuard.endTurn()
+    expect(scope, "updateHostMarkedText never clears active voice marked text", voiceGuard.textDocumentProxy.rendered, "[语音]|")
+
+    let bsGuard = MarkedTextHarness(model: model)
+    bsGuard.baseKeyboardConfig = BaseConfigStub(embeddedComposition: true)
+    bsGuard.backspaceSelectionSession = 1
+    bsGuard.markedTextOwnership.claim(bsGuard.document)
+    bsGuard.textDocumentProxy.setMarkedText("删", selectedRange: NSRange(location: 0, length: 1))
+    bsGuard.endTurn()
+    bsGuard.updateHostMarkedText()
+    bsGuard.endTurn()
+    expect(scope, "updateHostMarkedText never clears backspace selection marked text", bsGuard.textDocumentProxy.markedRange != nil, true)
+}
+
+// Embedded mode AI inline correction (delete_before): flushes pending commit and replaces cleanly.
+do {
+    let ai = MarkedTextHarness(model: HostModel(name: "embedded-ai"))
+    ai.baseKeyboardConfig = BaseConfigStub(embeddedComposition: true)
+    ai.type("nkhz", candidate: "你好")
+    ai.key(committed: "你好", preedit: "")
+    var corr = KeyTaoImeState.empty
+    corr.deleteBefore = 2
+    corr.replaceOriginal = "你好"
+    corr.committed = "您好"
+    corr.accepted = true
+    ai.apply(corr)
+    ai.endTurn()
+    expect("embedded-ai", "AI delete_before replaces committed word without leftover", ai.textDocumentProxy.rendered, "您好|")
 }
 
 // No document identifier (nil): same-field callback keeps code; keyboard close/show drops code and writes nothing.
