@@ -3,18 +3,25 @@ use crate::ai_actions::{
 };
 use keytao_core::ai_shortcuts::AiShortcutAction;
 use ksni::{MenuItem, Tray};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub struct KeytaoTray {
+    user_data_dir: Option<PathBuf>,
     menu_labels: [String; 3],
     voice_label: Option<String>,
 }
 
 impl KeytaoTray {
     fn load() -> Self {
-        let (menu_labels, voice_label) = Self::read_labels();
+        Self::load_from(keytao_core::default_user_data_dir())
+    }
+
+    fn load_from(user_data_dir: Option<PathBuf>) -> Self {
+        let (menu_labels, voice_label) =
+            Self::read_labels_from(user_data_dir.as_deref(), crate::voice::global().is_available());
         Self {
+            user_data_dir,
             menu_labels,
             voice_label,
         }
@@ -27,13 +34,11 @@ impl KeytaoTray {
         )
     }
 
-    fn read_labels() -> ([String; 3], Option<String>) {
-        let root = keytao_core::default_user_data_dir();
-        Self::read_labels_from(root.as_deref(), crate::voice::global().is_available())
-    }
-
     fn reload_shortcuts(&mut self) {
-        let (menu_labels, voice_label) = Self::read_labels();
+        let (menu_labels, voice_label) = Self::read_labels_from(
+            self.user_data_dir.as_deref(),
+            crate::voice::global().is_available(),
+        );
         self.menu_labels = menu_labels;
         self.voice_label = voice_label;
     }
@@ -144,6 +149,13 @@ mod tests {
 
     #[test]
     fn tray_menu_places_voice_entry_fourth_above_separator_and_follows_availability() {
+        let user_dir = std::env::temp_dir().join(format!(
+            "keytao-tray-user-dir-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&user_dir);
+        std::fs::create_dir_all(&user_dir).unwrap();
+
         let helper = keytao_voice::HelperSpec {
             program: std::path::PathBuf::from("/usr/bin/true"),
             args: Vec::new(),
@@ -151,14 +163,14 @@ mod tests {
         };
         let guard = crate::voice::install_test_global_voice(None, None);
 
-        let mut tray = KeytaoTray::load();
+        let mut tray = KeytaoTray::load_from(Some(user_dir.clone()));
         let without_voice = tray.menu();
         assert_eq!(
             menu_summary(&without_voice),
             vec![
-                Some(tray.menu_labels[0].as_str()),
-                Some(tray.menu_labels[1].as_str()),
-                Some(tray.menu_labels[2].as_str()),
+                Some("AI 润色与翻译 (Ctrl+Alt+A)"),
+                Some("边输边译 (Ctrl+Alt+Y)"),
+                Some("边输边润色 (Ctrl+Alt+P)"),
                 None,
                 Some("打开 KeyTao"),
                 None,
@@ -170,15 +182,14 @@ mod tests {
         guard.set_resolvers(Some(helper), None);
         tray.reload_shortcuts();
         let with_voice = tray.menu();
-        let voice_label = tray.voice_label.as_deref().expect("voice label present");
-        assert!(voice_label.starts_with("语音输入"));
+        assert_eq!(tray.voice_label.as_deref(), Some("语音输入 (Ctrl+Alt+R)"));
         assert_eq!(
             menu_summary(&with_voice),
             vec![
-                Some(tray.menu_labels[0].as_str()),
-                Some(tray.menu_labels[1].as_str()),
-                Some(tray.menu_labels[2].as_str()),
-                Some(voice_label),
+                Some("AI 润色与翻译 (Ctrl+Alt+A)"),
+                Some("边输边译 (Ctrl+Alt+Y)"),
+                Some("边输边润色 (Ctrl+Alt+P)"),
+                Some("语音输入 (Ctrl+Alt+R)"),
                 None,
                 Some("打开 KeyTao"),
                 None,
@@ -193,7 +204,16 @@ mod tests {
             _ => panic!("expected StandardItem at index 3"),
         }
 
-        // Clicking the 4th entry wakes the voice toggle bus and publishes a single-claim request.
+        // Custom shortcut in isolated temp dir updates on reload_shortcuts.
+        std::fs::write(
+            user_dir.join(keytao_core::english_mode::SETTINGS_FILE),
+            r#"{"voiceHotkey":"Control+Shift+v"}"#,
+        )
+        .unwrap();
+        tray.reload_shortcuts();
+        assert_eq!(tray.voice_label.as_deref(), Some("语音输入 (Ctrl+Shift+V)"));
+
+        // Clicking the 4th entry wakes the inotify watcher and publishes a single-claim request.
         let runtime_dir = std::env::temp_dir().join(format!(
             "keytao-tray-voice-click-test-{}",
             std::process::id()
@@ -201,14 +221,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&runtime_dir);
         std::fs::create_dir_all(&runtime_dir).unwrap();
         let _rt_guard = crate::reload_bus::install_test_voice_menu_runtime_dir(runtime_dir.clone());
-        let signal = crate::reload_bus::subscribe_voice_toggle().expect("voice eventfd");
-        assert!(!signal.take());
+        let (mut watcher, existing) = crate::reload_bus::VoiceSignalWatcher::new();
+        assert!(!existing);
         if let MenuItem::Standard(standard) = with_voice.into_iter().nth(3).unwrap() {
             (standard.activate)(&mut tray);
         }
-        assert!(signal.take(), "clicking voice menu entry must wake backends");
-        assert!(crate::reload_bus::claim_voice_toggle_request());
-        assert!(!crate::reload_bus::claim_voice_toggle_request());
+        assert!(
+            watcher.handle_revents(libc::POLLIN),
+            "clicking voice menu entry must wake inotify watcher"
+        );
+        assert!(crate::reload_bus::claim_voice_toggle_request().is_some());
+        assert!(crate::reload_bus::claim_voice_toggle_request().is_none());
 
         // Voice disappears again -> reload_shortcuts removes the 4th entry.
         guard.set_resolvers(None, None);
@@ -217,5 +240,6 @@ mod tests {
         assert_eq!(tray.menu().len(), 7);
 
         let _ = std::fs::remove_dir_all(&runtime_dir);
+        let _ = std::fs::remove_dir_all(&user_dir);
     }
 }

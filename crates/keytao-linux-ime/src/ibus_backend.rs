@@ -51,6 +51,7 @@ struct InputContext {
     id: u64,
     path: OwnedObjectPath,
     active: ActiveContext,
+    menu_voice: Arc<ibus_shared::MenuVoiceSync>,
     closed: bool,
     session: ImeSession,
     control_alt_tap: ControlAltTap,
@@ -120,8 +121,16 @@ impl InputContext {
 
     /// Single "this field has ended" entry point for IBus shim contexts.
     async fn end_voice_field(&self) {
+        self.end_voice_field_inner(false).await;
+    }
+
+    async fn end_voice_field_inner(&self, focus_out: bool) {
         let field = self.field_id();
-        let ended = voice::global().end_field(field);
+        let ended = if focus_out {
+            voice::global().end_field_on_focus_out(field)
+        } else {
+            voice::global().end_field(field)
+        };
         let stopped = self.stop_voice_task();
         if ended || stopped {
             self.hide_voice_ui().await;
@@ -277,22 +286,12 @@ impl InputContext {
         }
     }
 
-    async fn maybe_claim_menu_voice_toggle(&self, ctxt: &SignalContext<'_>) -> bool {
-        if self.closed || !self.is_active_now().await {
-            return false;
-        }
-        if !crate::reload_bus::claim_voice_toggle_request() {
-            return false;
-        }
-        self.trigger_menu_voice_toggle(ctxt).await;
-        true
-    }
-
-    async fn trigger_menu_voice_toggle(&self, ctxt: &SignalContext<'_>) {
+    async fn trigger_menu_voice_toggle(&self, ctxt: &SignalContext<'_>, clicked_at_ms: u64) {
         crate::engine::sync_voice_available(&self.session, voice::global().is_available());
         let is_active = self.is_active_now().await;
         let Some(tick) = voice_wiring::handle_ibus_voice_toggle_without_key(
             self.field_id(),
+            clicked_at_ms,
             self.session.input_policy().composing,
             crate::reload_bus::engine_enabled(),
             voice::global(),
@@ -369,13 +368,14 @@ impl InputContext {
         }
     }
 
-    async fn reset_ui(&self, ctxt: Option<&SignalContext<'_>>, deactivate: bool) {
-        self.end_voice_field().await;
+    async fn reset_ui(&self, ctxt: Option<&SignalContext<'_>>, deactivate: bool, focus_out: bool) {
+        self.end_voice_field_inner(focus_out).await;
         let was_active = {
             let mut active = self.active.lock().await;
             let is_active = self.is_active(&active);
             if is_active && deactivate {
                 *active = None;
+                self.menu_voice.on_focus_out();
             }
             is_active
         };
@@ -438,7 +438,9 @@ impl InputContext {
         }
         if change.turned_sensitive {
             tracing::debug!("IBus InputContext: sensitive content type, passing keys through");
-            self.reset_ui(self.signal_ctxt.as_ref(), false).await;
+            self.reset_ui(self.signal_ctxt.as_ref(), false, false).await;
+        } else if change.policy.composing {
+            self.menu_voice.notify_if_waiting();
         }
     }
 
@@ -629,6 +631,7 @@ impl InputContext {
             return;
         }
         self.activate_self().await;
+        self.menu_voice.on_focus_in();
         crate::engine::sync_voice_available(&self.session, voice::global().is_available());
         if voice::global().on_focus_in(self.field_id()) {
             self.hide_voice_ui().await;
@@ -641,7 +644,6 @@ impl InputContext {
         self.deployment.reset().await;
         let _ = Self::require_surrounding_text(&ctxt).await;
         self.publish_current_mode().await;
-        let _ = self.maybe_claim_menu_voice_toggle(&ctxt).await;
     }
 
     async fn focus_out(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
@@ -651,7 +653,7 @@ impl InputContext {
         let _activity = crate::hot_update::activity();
         tracing::debug!("IBus InputContext: FocusOut");
         self.session.clear_composition();
-        self.reset_ui(Some(&ctxt), true).await;
+        self.reset_ui(Some(&ctxt), true, true).await;
         runtime_log::drain_key_stats();
     }
 
@@ -665,7 +667,7 @@ impl InputContext {
         let _activity = crate::hot_update::activity();
         tracing::debug!("IBus InputContext: Reset");
         self.session.clear_composition();
-        self.reset_ui(Some(&ctxt), false).await;
+        self.reset_ui(Some(&ctxt), false, false).await;
     }
 
     async fn set_cursor_location(&self, x: i32, y: i32, _w: i32, h: i32) {
@@ -740,7 +742,7 @@ impl InputContext {
         let _activity = crate::hot_update::activity();
         tracing::debug!("IBus InputContext: Disable");
         self.session.clear_composition();
-        self.reset_ui(Some(&ctxt), true).await;
+        self.reset_ui(Some(&ctxt), true, false).await;
         runtime_log::drain_key_stats();
     }
 
@@ -998,7 +1000,7 @@ async fn remove_input_context(server: &ObjectServer, path: &ObjectPath<'_>) -> z
         input.closed = true;
         runtime_log::drain_key_stats();
         input.session.clear_composition();
-        input.reset_ui(None, true).await;
+        input.reset_ui(None, true, false).await;
     }
     input?;
     service?;
@@ -1042,6 +1044,7 @@ struct IBusBus {
     ctx_counter: Arc<AtomicU64>,
     contexts: ContextOwners,
     active: ActiveContext,
+    menu_voice: Arc<ibus_shared::MenuVoiceSync>,
     kimpanel_ctxt: Option<SignalContext<'static>>,
     x11_panel_tx: crate::panel::OverlaySender,
     x11_panel_available: bool,
@@ -1085,6 +1088,7 @@ impl IBusBus {
             id: n,
             path: path.clone(),
             active: self.active.clone(),
+            menu_voice: self.menu_voice.clone(),
             closed: false,
             session,
             control_alt_tap: ControlAltTap::default(),
@@ -1356,6 +1360,7 @@ pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
     };
     let contexts = ContextOwners::default();
     let active = ActiveContext::default();
+    let menu_voice = Arc::new(ibus_shared::MenuVoiceSync::default());
     let changes = match context_owner_changes(&conn).await {
         Ok(changes) => changes,
         Err(e) => {
@@ -1374,6 +1379,7 @@ pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
                 ctx_counter,
                 contexts: contexts.clone(),
                 active: active.clone(),
+                menu_voice: menu_voice.clone(),
                 kimpanel_ctxt: kimpanel_ctxt.clone(),
                 x11_panel_tx: tx,
                 x11_panel_available,
@@ -1426,7 +1432,7 @@ pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
         () = watch_context_owners(changes, &server, &contexts) => {
             tracing::warn!("IBus D-Bus owner watch closed");
         }
-        () = watch_voice_toggle_requests(&server, &active) => {
+        () = watch_voice_toggle_requests(&server, &active, &menu_voice) => {
             tracing::warn!("IBus voice toggle watch closed");
         }
         () = async {
@@ -1442,22 +1448,40 @@ pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
     }
 }
 
-async fn watch_voice_toggle_requests(server: &ObjectServer, active: &ActiveContext) {
-    let mut voice_toggle = crate::reload_bus::subscribe_voice_toggle_async();
-    while voice_toggle.changed().await.is_ok() {
-        let path = active.lock().await.as_ref().map(|ctx| ctx.path.clone());
-        let Some(path) = path else {
-            continue;
-        };
-        let Ok(iface) = server.interface::<_, InputContext>(&path).await else {
-            continue;
-        };
-        let guard = iface.get().await;
-        let Some(ctxt) = guard.signal_ctxt.clone() else {
-            continue;
-        };
-        let _ = guard.maybe_claim_menu_voice_toggle(&ctxt).await;
-    }
+async fn watch_voice_toggle_requests(
+    server: &ObjectServer,
+    active: &ActiveContext,
+    menu_voice: &ibus_shared::MenuVoiceSync,
+) {
+    menu_voice
+        .run_watcher(|| async {
+            let Some(path) = active.lock().await.as_ref().map(|ctx| ctx.path.clone()) else {
+                return std::ops::ControlFlow::Continue(None);
+            };
+            let Ok(iface) = server.interface::<_, InputContext>(&path).await else {
+                return std::ops::ControlFlow::Continue(None);
+            };
+            let guard = iface.get().await;
+            let ready = !guard.closed
+                && guard.is_active_now().await
+                && guard.session.input_policy().composing;
+            let wait = match menu_voice.decision(ready) {
+                voice_wiring::MenuClaimDecision::ClaimNow => {
+                    let clicked = crate::reload_bus::claim_voice_toggle_request();
+                    menu_voice.finish_claim_attempt();
+                    if let Some(clicked_at_ms) = clicked {
+                        if let Some(ctxt) = guard.signal_ctxt.clone() {
+                            guard.trigger_menu_voice_toggle(&ctxt, clicked_at_ms).await;
+                        }
+                    }
+                    None
+                }
+                voice_wiring::MenuClaimDecision::Wait(delay) => Some(delay),
+                voice_wiring::MenuClaimDecision::Idle => None,
+            };
+            std::ops::ControlFlow::Continue(wait)
+        })
+        .await;
 }
 
 async fn context_owner_changes(
@@ -1533,6 +1557,7 @@ mod tests {
                     ctx_counter: Arc::new(AtomicU64::new(1)),
                     contexts: contexts.clone(),
                     active: ActiveContext::default(),
+                    menu_voice: Arc::new(ibus_shared::MenuVoiceSync::default()),
                     kimpanel_ctxt: Some(SignalContext::new(&server, kimpanel_path).unwrap()),
                     x11_panel_tx: Arc::new(x11_panel_tx),
                     x11_panel_available: true,
@@ -1781,6 +1806,7 @@ mod tests {
                     ctx_counter: Arc::new(AtomicU64::new(1)),
                     contexts: contexts.clone(),
                     active: ActiveContext::default(),
+                    menu_voice: Arc::new(ibus_shared::MenuVoiceSync::default()),
                     kimpanel_ctxt: None,
                     x11_panel_tx: Arc::new(x11_panel_tx),
                     x11_panel_available: false,
@@ -2024,6 +2050,7 @@ mod tests {
                     ctx_counter: Arc::new(AtomicU64::new(1)),
                     contexts: contexts.clone(),
                     active: ActiveContext::default(),
+                    menu_voice: Arc::new(ibus_shared::MenuVoiceSync::default()),
                     kimpanel_ctxt: None,
                     x11_panel_tx: Arc::new(x11_panel_tx),
                     x11_panel_available: false,
@@ -2309,6 +2336,7 @@ mod tests {
             id: 999,
             path: OwnedObjectPath::try_from(path).unwrap(),
             active: ActiveContext::default(),
+            menu_voice: Arc::new(ibus_shared::MenuVoiceSync::default()),
             closed: false,
             session,
             control_alt_tap: ControlAltTap::default(),
@@ -2480,6 +2508,7 @@ mod tests {
             id: 998,
             path: OwnedObjectPath::try_from(path).unwrap(),
             active: ActiveContext::default(),
+            menu_voice: Arc::new(ibus_shared::MenuVoiceSync::default()),
             closed: false,
             session,
             control_alt_tap: ControlAltTap::default(),
