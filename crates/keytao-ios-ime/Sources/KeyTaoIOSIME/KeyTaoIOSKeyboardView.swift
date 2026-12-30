@@ -14242,11 +14242,13 @@ final class KeyTaoIOSKeyboardView: UIView {
         )
         if keyPressDisplayLink == nil {
             keyPressLastTimestamp = 0
-            let displayLink = CADisplayLink(target: WeakDisplayLinkProxy { [weak self] l in guard let self else { l.invalidate(); return }; self.stepKeyPressAnimations(l) }, selector: #selector(WeakDisplayLinkProxy.tick(_:)))
             #if canImport(UIKit)
+            let displayLink = CADisplayLink(target: WeakDisplayLinkProxy { [weak self] l in guard let self else { l.invalidate(); return }; self.stepKeyPressAnimations(l) }, selector: #selector(WeakDisplayLinkProxy.tick(_:)))
             if hasPressFx {
                 displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
             }
+            #else
+            let displayLink = CADisplayLink(target: self, selector: #selector(stepKeyPressAnimations(_:)))
             #endif
             displayLink.add(to: .main, forMode: .common)
             keyPressDisplayLink = displayLink
