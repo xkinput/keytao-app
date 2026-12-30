@@ -515,6 +515,8 @@ class _UserWordsPageState extends _UserWordsLogic {
                 delegate: SliverChildBuilderDelegate(
                   (context, index) => buildLine(index),
                   childCount: rows.length,
+                  addAutomaticKeepAlives: false,
+                  addRepaintBoundaries: false,
                 ),
               ),
             ],
@@ -581,7 +583,7 @@ class _UserWordsPageState extends _UserWordsLogic {
               semanticsLabel: '${entry.remove ? '恢复' : '移除'} ${entry.word}',
               onPress: view.blocked ? null : () => _setRemoved(entry, stock),
             )
-          : AppIconButton(
+          : RowActionIconButton(
               AppIcons.trash,
               label: '删除 ${entry.word}',
               onPress: view.blocked ? null : () => _delete(entry),
