@@ -74,6 +74,8 @@ pub(crate) trait ServerSessionEngine {
     fn set_context_ascii_mode(&self, enabled: Option<bool>) -> Option<ImeState>;
     fn set_english_mode(&self, enabled: bool) -> Result<ImeState, String>;
     fn key_left_to_application(&self, keysym: u32, mask: u32);
+    fn mark_prediction_in_use(&self);
+    fn forget_habit_suggestion(&self, text: &str) -> Option<ImeState>;
 }
 
 pub(crate) struct ClientSession<E> {
@@ -244,6 +246,13 @@ pub(crate) fn dispatch_request<E: ServerSessionEngine>(
                 Request::KeyLeftToApplication { keysym, mask } => {
                     engine.key_left_to_application(*keysym, *mask);
                     Response::Ok
+                }
+                Request::MarkPredictionInUse => {
+                    engine.mark_prediction_in_use();
+                    Response::Ok
+                }
+                Request::ForgetHabitSuggestion { text } => {
+                    Response::State(engine.forget_habit_suggestion(text))
                 }
                 _ => unreachable!(),
             }
@@ -509,6 +518,14 @@ mod tests {
 
         fn key_left_to_application(&self, keysym: u32, mask: u32) {
             keytao_core::ImeRuntimeSession::key_left_to_application(self, keysym, mask);
+        }
+
+        fn mark_prediction_in_use(&self) {
+            keytao_core::ImeRuntimeSession::mark_prediction_in_use(self);
+        }
+
+        fn forget_habit_suggestion(&self, text: &str) -> Option<ImeState> {
+            keytao_core::ImeRuntimeSession::forget_habit_suggestion(self, text)
         }
     }
 

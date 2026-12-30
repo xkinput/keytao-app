@@ -98,7 +98,9 @@ impl ImeRuntimeSession {
                     menu.highlight(index);
                     menu.state()
                 })
-                .or_else(|| self.with_engine(|engine| engine.highlight_candidate_on_page(index)))
+                .or_else(|| {
+                    self.with_engine_state(|engine| engine.highlight_candidate_on_page(index))
+                })
             },
             Option::as_mut,
         )
@@ -118,7 +120,12 @@ impl ImeRuntimeSession {
                     .or_else(|| self.prediction_state())
                     .map(|state| (state, false))
                     .or_else(|| {
-                        self.with_engine(|engine| engine.delete_candidate_on_page_result(index))
+                        self.with_engine_access(false, false, |engine, _, mode, _, _| {
+                            let (mut state, deleted) =
+                                engine.delete_candidate_on_page_result(index);
+                            self.apply_mode_to_state(mode, &mut state);
+                            (state, deleted)
+                        })
                     })
             },
             |result| result.as_mut().map(|(state, _)| state),

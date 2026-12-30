@@ -470,6 +470,7 @@ class AppController extends ChangeNotifier {
   bool _androidStartupMigrationPending = false;
   bool _deferredStartupMigrationPending = false;
   int _cloudPredictionRevision = 0;
+  int _inputHabitsRevision = 0;
   int _mobileKeySoundsRevision = 0;
   int _mobileToolbarButtonsRevision = 0;
   int _activeThemeRevision = 0;
@@ -1378,6 +1379,9 @@ class AppController extends ChangeNotifier {
   List<KeyboardSummaryDto> pendingRecommendedKeyboards = [];
   ImeUiSettingsDto? uiSettings;
   CloudPredictionSettingsDto? cloudPredictionSettings;
+  InputHabitsSettingsDto? inputHabitsSettings;
+  int inputHabitsCount = 0;
+  bool get inputHabitsEnabled => inputHabitsSettings?.enabled ?? true;
   int? candidatePageSize;
   List<({String text, String comment})> candidatePreviewCandidates = [];
   String? candidatePreviewPreedit;
@@ -4133,6 +4137,16 @@ class AppController extends ChangeNotifier {
             cloudPredictionSettings = settings;
           }
         }),
+      if (!isAndroid || storageReady)
+        read(() async {
+          final habitsRev = _inputHabitsRevision;
+          final settings = await core.getInputHabitsSettings();
+          final count = await core.getInputHabitsCount();
+          if (_inputHabitsRevision == habitsRev) {
+            inputHabitsSettings = settings;
+            inputHabitsCount = count.toInt();
+          }
+        }),
       if (isIos || (isAndroid && storageReady))
         read(() async {
           androidSettings = await core.getAndroidImeInputSettings();
@@ -4243,6 +4257,7 @@ class AppController extends ChangeNotifier {
     if (_disposed || !_foreground) return;
     final switchesRev = _schemaSwitchesRequest;
     final cloudRev = _cloudPredictionRevision;
+    final habitsRev = _inputHabitsRevision;
     final keySoundsRev = _mobileKeySoundsRevision;
     final toolbarRev = _mobileToolbarButtonsRevision;
     final themeRev = _activeThemeRevision;
@@ -4287,6 +4302,17 @@ class AppController extends ChangeNotifier {
             _cloudPredictionRevision == cloudRev &&
             identical(previous, cloudPredictionSettings)) {
           cloudPredictionSettings = settings;
+        }
+      });
+      await step(() async {
+        if (_inputHabitsRevision != habitsRev) return;
+        final settings = await core.getInputHabitsSettings();
+        final count = await core.getInputHabitsCount();
+        if (!_disposed &&
+            _foreground &&
+            _inputHabitsRevision == habitsRev) {
+          inputHabitsSettings = settings;
+          inputHabitsCount = count.toInt();
         }
       });
       await step(() async {
@@ -9884,6 +9910,40 @@ class AppController extends ChangeNotifier {
           contextChars: current.contextChars,
         ),
       );
+    });
+  }
+
+  Future<void> refreshInputHabits() async {
+    if (_disposed || (isAndroid && !storageReady)) return;
+    final rev = _inputHabitsRevision;
+    try {
+      final settings = await core.getInputHabitsSettings();
+      final count = await core.getInputHabitsCount();
+      if (_disposed || _inputHabitsRevision != rev) return;
+      inputHabitsSettings = settings;
+      inputHabitsCount = count.toInt();
+      _changed();
+    } catch (failure) {
+      debugPrint('Refresh input habits failed: ${errorText(failure)}');
+    }
+  }
+
+  Future<bool> saveInputHabitsEnabled(bool enabled) async {
+    if (isAndroid && !storageReady) return false;
+    return run(() async {
+      _inputHabitsRevision++;
+      inputHabitsSettings = await core.setInputHabitsSettings(
+        settings: InputHabitsSettingsDto(enabled: enabled),
+      );
+    });
+  }
+
+  Future<bool> clearInputHabits() async {
+    if (isAndroid && !storageReady) return false;
+    return run(() async {
+      _inputHabitsRevision++;
+      await core.clearInputHabits();
+      inputHabitsCount = (await core.getInputHabitsCount()).toInt();
     });
   }
 

@@ -65,7 +65,10 @@ impl DeploymentHint {
 
 pub type ImeSession = Arc<keytao_core::ImeRuntimeSession>;
 
-pub(crate) struct WordMenu(keytao_core::lua_action::LuaActionRequest);
+pub(crate) enum WordMenu {
+    Dictionary(keytao_core::lua_action::LuaActionRequest),
+    HabitForget { session: ImeSession, word: String },
+}
 pub(crate) type WordMenuSlot = Arc<Mutex<Option<WordMenu>>>;
 
 impl WordMenu {
@@ -75,25 +78,51 @@ impl WordMenu {
         ("置顶", "pin_candidate"),
         ("隐藏", "hide_candidate"),
     ];
+    const HABIT_ACTIONS: [(&'static str, &'static str); 1] = [("忘记", "forget_habit")];
 
     pub fn capture(session: &ImeSession, index: usize, word: &str) -> Option<Self> {
+        let state = session.peek_state();
+        if state.prediction
+            && matches!(
+                state.prediction_source,
+                Some(keytao_core::PredictionSource::Habit | keytao_core::PredictionSource::Mixed)
+            )
+            && state
+                .candidates
+                .get(index)
+                .is_some_and(|candidate| candidate.text == word)
+        {
+            session.mark_prediction_in_use();
+            return Some(Self::HabitForget {
+                session: session.clone(),
+                word: word.to_owned(),
+            });
+        }
         session
             .candidate_word_action(index)
             .filter(|action| action.word.as_deref() == Some(word))
-            .map(Self)
+            .map(Self::Dictionary)
     }
 
     fn actions(&self) -> &[(&'static str, &'static str)] {
-        if self.0.package_key.as_deref().is_some_and(|key| !key.is_empty()) {
-            &Self::ACTIONS
-        } else {
-            &Self::ACTIONS[..2]
+        match self {
+            Self::Dictionary(req) => {
+                if req.package_key.as_deref().is_some_and(|key| !key.is_empty()) {
+                    &Self::ACTIONS
+                } else {
+                    &Self::ACTIONS[..2]
+                }
+            }
+            Self::HabitForget { .. } => &Self::HABIT_ACTIONS,
         }
     }
 
     pub fn display(&self) -> ImeState {
         let mut display = ImeState::empty();
-        display.preedit = self.0.word.clone().unwrap_or_default();
+        display.preedit = match self {
+            Self::Dictionary(req) => req.word.clone().unwrap_or_default(),
+            Self::HabitForget { word, .. } => word.clone(),
+        };
         display.page_size = self.actions().len();
         display.candidates = self
             .actions()
@@ -107,13 +136,31 @@ impl WordMenu {
         display
     }
 
-    pub fn choose(mut self, index: usize) {
-        let Some(&(_, action)) = self.actions().get(index) else {
-            return;
-        };
-        self.0.action = action.into();
-        if let Some(root) = keytao_core::default_user_data_dir() {
-            crate::open_word_window(&root, &self.0);
+    pub fn choose(self, index: usize) {
+        match self {
+            Self::Dictionary(mut req) => {
+                let Some(&(_, action)) = (if req
+                    .package_key
+                    .as_deref()
+                    .is_some_and(|key| !key.is_empty())
+                {
+                    &Self::ACTIONS[..]
+                } else {
+                    &Self::ACTIONS[..2]
+                })
+                .get(index) else {
+                    return;
+                };
+                req.action = action.into();
+                if let Some(root) = keytao_core::default_user_data_dir() {
+                    crate::open_word_window(&root, &req);
+                }
+            }
+            Self::HabitForget { session, word } => {
+                if index == 0 {
+                    let _ = session.forget_habit_suggestion(&word);
+                }
+            }
         }
     }
 
