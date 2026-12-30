@@ -2297,6 +2297,7 @@ class AppController extends ChangeNotifier {
         description: '简体大语料模型，整句与长句准确率高，适合万象、雾凇、白霜及各类双拼主力使用。',
         repoUrl: 'https://github.com/amzxyz/rime-wanxiang-data',
         installed: wx?.installed == true,
+        damaged: wx?.damaged,
         version: wx?.version ?? '',
         size: wx != null && wx.size > BigInt.zero
             ? wx.size
@@ -2358,7 +2359,7 @@ class AppController extends ChangeNotifier {
           (_deploymentInProgress &&
               (!model.installed || !_modelInUse(model.id)))) &&
       supportsGrammarModel(model.id) &&
-      (!prefersLibjd || model.installed);
+      (!prefersLibjd || model.installed || model.damaged == true);
   bool _modelInUse(String id) =>
       effectivePackageGrammarModels.containsValue(id) ||
       (grammarModels?.schemaModels?.values.any((models) =>
@@ -8508,6 +8509,7 @@ class AppController extends ChangeNotifier {
     return core.WanxiangGrammarStatusDto(
       available: overview.available,
       installed: item?.installed ?? false,
+      damaged: item?.damaged,
       version: item?.version ?? '',
       size: item?.size ?? BigInt.zero,
       enabledPackages: enabledPackages,

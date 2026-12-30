@@ -2798,6 +2798,7 @@ pub fn wanxiang_status() -> Result<AddonStatusDto, String> {
 pub struct WanxiangGrammarStatusDto {
     pub available: bool,
     pub installed: bool,
+    pub damaged: Option<bool>,
     pub version: String,
     pub size: u64,
     #[serde(default)]
@@ -2871,6 +2872,7 @@ pub struct GrammarModelItemDto {
     pub description: String,
     pub repo_url: String,
     pub installed: bool,
+    pub damaged: Option<bool>,
     pub version: String,
     pub size: u64,
     pub parameters: Option<Vec<GrammarModelParameterDto>>,
