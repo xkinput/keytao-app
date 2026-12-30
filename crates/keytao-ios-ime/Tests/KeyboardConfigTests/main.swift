@@ -434,7 +434,7 @@ do {
         let key: KeyTaoKeySpec
         let language: String
         let layer: String
-        let expectedFirst: KeyTaoKeyCommand
+        let expectedFirst: KeyTaoKeyCommand?
         let expectedCount: Int
     }
     struct SharedKeyActionsFixture: Decodable {
@@ -626,6 +626,111 @@ do {
     expect(keyTaoResolveExplicitAlternates(bsHintOnly, english: false, isSymbolLayer: false).isEmpty, true, "C backspace hint produces no alternates")
     let bsWithLp = KeyTaoKeySpec(label: "\u{232B}", hint: "行", action: bsAct, swipeUp: .edit("clearAll"), longPress: .edit("clearAll"))
     expect(keyTaoHasConfiguredBackspaceLongPress(bsWithLp, english: false), true, "C backspace explicit longPress activates even if == swipeUp")
+
+    // M1, M2, M4, M5, M8, Small 1, 2, 3, 5, 7 regression checks on iOS:
+    expect(
+        keyTaoNormalizeDispatchedCommand(.edit("clearAll"), isBackspaceKey: true),
+        KeyTaoKeyCommand(type: KeyTaoCommandType.backspaceGesture, value: "deleteAll", fallbackValue: "1"),
+        "M1: Backspace edit:clearAll normalizes to backspaceGesture deleteAll"
+    )
+    expect(
+        keyTaoNormalizeDispatchedCommand(.edit("clearAll"), isBackspaceKey: false),
+        .edit("clearAll"),
+        "M1: non-Backspace edit:clearAll keeps edit:clearAll"
+    )
+    expect(
+        keyTaoDisplayLabel(
+            KeyTaoKeySpec(label: "发送", action: enterAct),
+            command: enterAct,
+            english: false,
+            shiftState: .off,
+            schemaName: "键道6",
+            returnKeyLabel: "搜索",
+            categorizedSymbolKeyboard: false,
+            emojiSearchEnglish: false,
+            modeHintEnglishText: "En",
+            modeHintChineseText: "中"
+        ),
+        "搜索",
+        "M2: Enter 发送 adopts field returnKeyLabel 搜索"
+    )
+    let enterSendForced = KeyTaoKeySpec(label: "发送", icon: "label", action: enterAct)
+    expect(
+        keyTaoDisplayLabel(
+            enterSendForced,
+            command: enterAct,
+            english: false,
+            shiftState: .off,
+            schemaName: "键道6",
+            returnKeyLabel: "搜索",
+            categorizedSymbolKeyboard: false,
+            emojiSearchEnglish: false,
+            modeHintEnglishText: "En",
+            modeHintChineseText: "中"
+        ),
+        "发送",
+        "M2: Enter with icon=label keeps literal 发送"
+    )
+    expect(
+        keyTaoAccessibilityLabel(
+            enterSendForced,
+            command: enterAct,
+            displayLabel: "发送",
+            english: false,
+            shiftState: .off,
+            temporaryEnglishActive: false,
+            returnKeyLabel: "搜索"
+        ),
+        "发送",
+        "M2/Small 5: Enter with icon=label uses text for VoiceOver"
+    )
+    let pickerCustom = KeyTaoKeySpec(label: "切", icon: "label", action: KeyTaoKeyCommand(type: KeyTaoCommandType.keyboardPicker, value: nil, fallbackValue: nil))
+    expect(keyTaoShowsCustomFunctionKeyText(pickerCustom, actionType: KeyTaoCommandType.keyboardPicker, rawLabel: "切"), true, "Small 2: keyboardPicker custom text")
+    expect(
+        keyTaoAccessibilityLabel(pickerCustom, command: pickerCustom.action!, displayLabel: "切", english: false, shiftState: .off, temporaryEnglishActive: false, returnKeyLabel: nil),
+        "切",
+        "Small 5: keyboardPicker custom accessibility label"
+    )
+    let dismissCustom = KeyTaoKeySpec(label: "藏", icon: "label", action: KeyTaoKeyCommand(type: KeyTaoCommandType.dismissKeyboard, value: nil, fallbackValue: nil))
+    expect(keyTaoShowsCustomFunctionKeyText(dismissCustom, actionType: KeyTaoCommandType.dismissKeyboard, rawLabel: "藏"), true, "Small 2: dismissKeyboard custom text")
+    let spaceCustom = KeyTaoKeySpec(label: "我的空格", weight: 4.0, action: spaceAct)
+    expect(
+        keyTaoAccessibilityLabel(spaceCustom, command: spaceAct, displayLabel: "我的空格", english: false, shiftState: .off, temporaryEnglishActive: false, returnKeyLabel: nil),
+        "我的空格",
+        "Small 5: custom Space label used for VoiceOver"
+    )
+    expect(
+        keyTaoResolveExplicitAlternates(KeyTaoKeySpec(label: "a", value: "a", hint: "   "), english: false, isSymbolLayer: false).isEmpty,
+        true,
+        "M4: space-only hint counts as none"
+    )
+    let m5Sym = KeyTaoKeySpec(label: "，", value: "，", action: .directInput("！"), asciiValue: ",")
+    expect(
+        keyTaoResolveTapCommand(m5Sym, english: true, isSymbolLayer: true),
+        .directInput(","),
+        "M5: English symbol key prefers asciiValue over Chinese action"
+    )
+    let enOnlyLp = KeyTaoKeySpec(label: "a", value: "a", asciiLongPress: .input("@"))
+    expect(keyTaoHasConfiguredLongPress(enOnlyLp, english: false), false, "M8: asciiLongPress ignored in Chinese")
+    expect(keyTaoHasConfiguredLongPress(enOnlyLp, english: true), true, "M8: asciiLongPress active in English")
+    let editedToPaste = KeyTaoKeySpec(label: "paste", value: "a", action: .edit("paste"))
+    expect(
+        keyTaoDisplayLabel(editedToPaste, command: .edit("paste"), english: false, shiftState: .once, schemaName: "键道6", returnKeyLabel: nil, categorizedSymbolKeyboard: false, emojiSearchEnglish: false, modeHintEnglishText: "En", modeHintChineseText: "中"),
+        "paste",
+        "Small 3: key edited to edit:paste does not uppercase under Shift"
+    )
+    let punctToA = KeyTaoKeySpec(label: "a", value: "，", action: .input("a"))
+    expect(
+        keyTaoDisplayLabel(punctToA, command: .input("a"), english: false, shiftState: .once, schemaName: "键道6", returnKeyLabel: nil, categorizedSymbolKeyboard: false, emojiSearchEnglish: false, modeHintEnglishText: "En", modeHintChineseText: "中"),
+        "A",
+        "Small 3: key edited to input(a) uppercases under Shift"
+    )
+    let bsSwipeKey = KeyTaoSwipeKey<KeyTaoKeyCommand>(swipeUp: nil, swipeDown: nil, swipeLeft: nil, swipeRight: nil, asciiLongPress: nil, longPress: .edit("paste"), hint: nil)
+    expect(
+        keyTaoSwipeCommand(.down, key: bsSwipeKey, english: false, flickKeysEnabled: true, tap: bsAct, isBackspace: true, input: KeyTaoKeyCommand.input),
+        bsAct,
+        "Small 7: Backspace swipeDown without swipeDown does not run longPress paste"
+    )
 }
 
 if failures.isEmpty {

@@ -2112,6 +2112,18 @@ struct KeyTaoSwipeKey<Command> {
     var hint: String?
 }
 
+private func keyTaoSwipeHintIsSingleScalar(_ hint: String) -> Bool {
+    guard !hint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+    var count = 0
+    for scalar in hint.unicodeScalars {
+        if scalar.value != 0xFE0E && scalar.value != 0xFE0F {
+            count += 1
+            if count > 1 { return false }
+        }
+    }
+    return count == 1
+}
+
 /// Up: swipeUp → [en]asciiLongPress → longPress → 1-char hint → tap.
 /// Down: swipeDown → tap when flick keys are off → the same fallback as up.
 /// Left/right: their own command only; nil means the swipe does nothing.
@@ -2121,6 +2133,7 @@ func keyTaoSwipeCommand<Command>(
     english: Bool,
     flickKeysEnabled: Bool,
     tap: Command,
+    isBackspace: Bool = false,
     input: (String) -> Command
 ) -> Command? {
     switch direction {
@@ -2132,13 +2145,14 @@ func keyTaoSwipeCommand<Command>(
         return key.swipeRight
     case .up:
         if let command = key.swipeUp { return command }
+        if isBackspace { return tap }
     case .down:
         if let command = key.swipeDown { return command }
-        if !flickKeysEnabled { return tap }
+        if isBackspace || !flickKeysEnabled { return tap }
     }
     if english, let command = key.asciiLongPress { return command }
     if let command = key.longPress { return command }
-    if let hint = key.hint, hint.count == 1 { return input(hint) }
+    if !isBackspace, let hint = key.hint, keyTaoSwipeHintIsSingleScalar(hint) { return input(hint) }
     return tap
 }
 
