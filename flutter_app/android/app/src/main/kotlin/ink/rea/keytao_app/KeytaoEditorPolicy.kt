@@ -146,6 +146,59 @@ internal object KeytaoEditorPolicy {
     fun isDirectInputEditor(inputType: Int): Boolean = resolveInitialLayer(inputType) != null
 
     /**
+     * Password, URL, e-mail, number, and TYPE_NULL (no-composing) editors stay on
+     * floating-label presentation even when embedded mode is turned on.
+     */
+    fun allowsEmbeddedComposition(inputType: Int): Boolean {
+        if (isPasswordEditor(inputType) || isDirectInputEditor(inputType)) return false
+        if (inputType and InputType.TYPE_MASK_CLASS != InputType.TYPE_CLASS_TEXT) return false
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        return variation != InputType.TYPE_TEXT_VARIATION_URI &&
+            variation != InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS &&
+            variation != InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS
+    }
+
+    fun defaultPreeditPresentation(
+        inputViewShown: Boolean,
+        candidateStripOnly: Boolean,
+        embeddedComposition: Boolean,
+        editorAllowsEmbedded: Boolean = true,
+    ): PreeditPresentation =
+        if (inputViewShown && !candidateStripOnly && (!embeddedComposition || !editorAllowsEmbedded)) {
+            PreeditPresentation.FLOATING_LABEL
+        } else {
+            PreeditPresentation.EDITOR_COMPOSING
+        }
+
+    fun shouldShowFloatingCode(
+        inputViewShown: Boolean,
+        editorUpdatePending: Boolean,
+        emojiSearchActive: Boolean,
+        quickAddShowing: Boolean,
+        voiceActive: Boolean,
+        aiPanelBlocking: Boolean,
+        isPackageSwitcher: Boolean,
+        preedit: String,
+    ): Boolean =
+        inputViewShown &&
+            !editorUpdatePending &&
+            !emojiSearchActive &&
+            !quickAddShowing &&
+            !voiceActive &&
+            !aiPanelBlocking &&
+            !isPackageSwitcher &&
+            preedit.isNotEmpty()
+
+    fun adjustOffsetAfterRemovingSpan(pos: Int, spanStart: Int, spanEnd: Int): Int {
+        if (pos < 0 || spanStart < 0 || spanEnd <= spanStart) return pos
+        return when {
+            pos <= spanStart -> pos
+            pos >= spanEnd -> pos - (spanEnd - spanStart)
+            else -> spanStart
+        }
+    }
+
+    /**
      * What the Enter key should read, following `EditorInfo.actionLabel` first and
      * the `IME_ACTION_*` code second.
      *

@@ -577,6 +577,117 @@ class KeytaoEditorPolicyTest {
     }
 
     @Test
+    fun `embedded mode on writes composing text into field and still shows floating top-left code`() {
+        // Off: soft keyboard stays in floating label only; hardware strip uses editor composing.
+        assertEquals(
+            PreeditPresentation.FLOATING_LABEL,
+            KeytaoEditorPolicy.defaultPreeditPresentation(
+                inputViewShown = true,
+                candidateStripOnly = false,
+                embeddedComposition = false,
+                editorAllowsEmbedded = true,
+            ),
+        )
+        assertEquals(
+            PreeditPresentation.EDITOR_COMPOSING,
+            KeytaoEditorPolicy.defaultPreeditPresentation(
+                inputViewShown = true,
+                candidateStripOnly = true,
+                embeddedComposition = false,
+                editorAllowsEmbedded = true,
+            ),
+        )
+        // On: soft keyboard uses editor composing AND floating top-left code still shows.
+        val presentation = KeytaoEditorPolicy.defaultPreeditPresentation(
+            inputViewShown = true,
+            candidateStripOnly = false,
+            embeddedComposition = true,
+            editorAllowsEmbedded = true,
+        )
+        assertEquals(PreeditPresentation.EDITOR_COMPOSING, presentation)
+        val action = KeytaoEditorPolicy.resolveEditorComposingAction(
+            presentation = presentation,
+            hostComposing = false,
+            committed = "",
+            preedit = "ni",
+            isPackageSwitcher = false,
+        )
+        assertEquals("ni", action.setComposingText)
+        assertTrue(action.nextHostComposing)
+        assertTrue(
+            KeytaoEditorPolicy.shouldShowFloatingCode(
+                inputViewShown = true,
+                editorUpdatePending = false,
+                emojiSearchActive = false,
+                quickAddShowing = false,
+                voiceActive = false,
+                aiPanelBlocking = false,
+                isPackageSwitcher = false,
+                preedit = "ni",
+            ),
+        )
+        // Last letter deleted clears host composing with no leftover.
+        val lastDeleted = KeytaoEditorPolicy.resolveEditorComposingAction(
+            presentation = presentation,
+            hostComposing = true,
+            committed = "",
+            preedit = "",
+            isPackageSwitcher = false,
+        )
+        assertNull(lastDeleted.commitText)
+        assertTrue(lastDeleted.clearHostComposing)
+        assertNull(lastDeleted.setComposingText)
+        assertFalse(lastDeleted.nextHostComposing)
+    }
+
+    @Test
+    fun `password, url, email, number, and TYPE_NULL fields never enable embedded composing`() {
+        val disallowed = listOf(
+            InputType.TYPE_NULL,
+            InputType.TYPE_CLASS_NUMBER,
+            InputType.TYPE_CLASS_PHONE,
+            InputType.TYPE_CLASS_DATETIME,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
+            InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS,
+        )
+        for (inputType in disallowed) {
+            assertFalse("Expected embedded off for 0x${inputType.toString(16)}", KeytaoEditorPolicy.allowsEmbeddedComposition(inputType))
+            assertEquals(
+                PreeditPresentation.FLOATING_LABEL,
+                KeytaoEditorPolicy.defaultPreeditPresentation(
+                    inputViewShown = true,
+                    candidateStripOnly = false,
+                    embeddedComposition = true,
+                    editorAllowsEmbedded = KeytaoEditorPolicy.allowsEmbeddedComposition(inputType),
+                ),
+            )
+        }
+        for (allowed in listOf(
+            InputType.TYPE_CLASS_TEXT,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT,
+        )) {
+            assertTrue("Expected embedded allowed for 0x${allowed.toString(16)}", KeytaoEditorPolicy.allowsEmbeddedComposition(allowed))
+        }
+    }
+
+    @Test
+    fun `adjustOffsetAfterRemovingSpan keeps tapped caret at the right character`() {
+        // Text "hello[ni]world", composing span [5, 7)
+        assertEquals(2, KeytaoEditorPolicy.adjustOffsetAfterRemovingSpan(2, 5, 7))
+        assertEquals(5, KeytaoEditorPolicy.adjustOffsetAfterRemovingSpan(5, 5, 7))
+        assertEquals(5, KeytaoEditorPolicy.adjustOffsetAfterRemovingSpan(6, 5, 7))
+        assertEquals(5, KeytaoEditorPolicy.adjustOffsetAfterRemovingSpan(7, 5, 7))
+        assertEquals(8, KeytaoEditorPolicy.adjustOffsetAfterRemovingSpan(10, 5, 7))
+        assertEquals(-1, KeytaoEditorPolicy.adjustOffsetAfterRemovingSpan(-1, 5, 7))
+    }
+
+    @Test
     fun `cursor report in label mode never drops code while field mode drops outside composing region`() {
         // Label mode (hostComposing == false): any cursor move keeps the floating code.
         assertFalse(

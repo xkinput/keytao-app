@@ -440,6 +440,48 @@ class KeytaoAndroidImeConfigTest {
     }
 
     @Test
+    fun `embedded composition defaults off, rejects unreadable values, ignores theme yaml, and preserves unknown keys`() {
+        val bundled = JSONObject("""{ "rows": [[{ "label": "q", "value": "q" }]] }""")
+        assertEquals(false, KeytaoAndroidImeConfig.parse(bundled.toString()).embeddedComposition)
+        val directory = Files.createTempDirectory("keytao-embedded-settings").toFile()
+        try {
+            // Theme trap: theme.yaml carrying embeddedComposition: true must not affect phone config.
+            directory.resolve("theme.yaml").writeText("version: 2\nui:\n  embeddedComposition: true\n")
+            val file = directory.resolve("android_ime.json")
+            for (raw in listOf(
+                """{}""",
+                """{"embeddedComposition": null}""",
+                """{"embeddedComposition": "true"}""",
+                """{"embeddedComposition": 1}""",
+                """{"embeddedComposition": []}""",
+                """{"embeddedComposition": {}}""",
+            )) {
+                val parsed = KeytaoAndroidImeConfig.parseSources(
+                    userKeyboard = bundled,
+                    userJson = raw,
+                    defaultRoot = bundled,
+                )
+                assertEquals("Expected false for $raw", false, parsed.embeddedComposition)
+            }
+            file.writeText("""{"unknownKeep": {"flag": 7}}""")
+            for (enabled in listOf(true, false)) {
+                assertTrue(KeytaoAndroidImeConfig.persistSettings(file, mapOf("embeddedComposition" to enabled)))
+                val saved = JSONObject(file.readText())
+                assertEquals(enabled, saved.getBoolean("embeddedComposition"))
+                assertEquals(7, saved.getJSONObject("unknownKeep").getInt("flag"))
+                val config = KeytaoAndroidImeConfig.parseSources(
+                    userKeyboard = JSONObject(bundled.toString()).put("embeddedComposition", !enabled),
+                    userJson = file.readText(),
+                    defaultRoot = bundled,
+                )
+                assertEquals(enabled, config.embeddedComposition)
+            }
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `keyboard and runtime files retain bundled row fallback`() {
         val bundled = JSONObject(
             """

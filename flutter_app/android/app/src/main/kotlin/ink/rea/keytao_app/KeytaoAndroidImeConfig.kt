@@ -231,6 +231,7 @@ data class KeytaoAndroidImeConfig(
     val numberRowEnabled: Boolean,
     val candidateFontScale: Float,
     val doubleSpacePeriodEnabled: Boolean,
+    val embeddedComposition: Boolean = false,
     val swipeThresholdDp: Float,
     val rows: List<List<KeySpec>>,
     val asciiRows: List<List<KeySpec>>,
@@ -683,6 +684,7 @@ data class KeytaoAndroidImeConfig(
                     .toFloat()
                     .coerceIn(0.8f, 1.4f),
                 doubleSpacePeriodEnabled = mergedBoolean(root, fallbackRoot, "doubleSpacePeriodEnabled", true),
+                embeddedComposition = strictBoolean(root, fallbackRoot, "embeddedComposition", false),
                 symbolAutoReturn = mergedBoolean(root, fallbackRoot, "symbolAutoReturn", false),
                 phrases = phraseList(root.opt("phrases"))
                     ?: phraseList(fallbackRoot?.opt("phrases"))
@@ -980,6 +982,11 @@ data class KeytaoAndroidImeConfig(
                 } else {
                     config.doubleSpacePeriodEnabled
                 },
+                embeddedComposition = if (runtimeRoot.has("embeddedComposition")) {
+                    runtimeRoot.opt("embeddedComposition") as? Boolean ?: false
+                } else {
+                    config.embeddedComposition
+                },
                 symbolAutoReturn = runtimeRoot.optBoolean("symbolAutoReturn", config.symbolAutoReturn),
                 phrases = phraseList(runtimeRoot.opt("phrases")) ?: config.phrases,
                 toolbarButtons = if (runtimeRoot.has("toolbarButtons")) {
@@ -1059,8 +1066,17 @@ data class KeytaoAndroidImeConfig(
         }
 
         private fun clipboardBoolean(root: JSONObject, fallbackRoot: JSONObject?, name: String): Boolean {
+            return strictBoolean(root, fallbackRoot, name, true)
+        }
+
+        private fun strictBoolean(
+            root: JSONObject,
+            fallbackRoot: JSONObject?,
+            name: String,
+            defaultValue: Boolean,
+        ): Boolean {
             val source = if (root.has(name)) root else fallbackRoot
-            return source?.opt(name) as? Boolean ?: true
+            return source?.opt(name) as? Boolean ?: defaultValue
         }
 
         private fun clipboardInteger(
