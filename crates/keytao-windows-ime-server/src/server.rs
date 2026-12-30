@@ -65,7 +65,7 @@ use windows::{
             },
             Threading::{
                 CreateEventW, GetCurrentProcess, OpenProcess, SetEvent, WaitForMultipleObjects,
-                INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_QUERY_LIMITED_INFORMATION,
             },
         },
     },
@@ -505,89 +505,33 @@ fn wakes_claims(request: &Request) -> bool {
     )
 }
 
-struct ReloadNotification {
-    root: HANDLE,
-    runtime_dir: PathBuf,
-    runtime: Option<HANDLE>,
-}
+struct ReloadNotification(HANDLE);
 
 impl ReloadNotification {
-    fn watch_dir(dir: &Path, watch_subtree: bool) -> Option<HANDLE> {
+    fn new(dir: &Path) -> Option<Self> {
         let path: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
         unsafe {
             FindFirstChangeNotificationW(
                 PCWSTR(path.as_ptr()),
-                watch_subtree,
+                false,
                 FILE_NOTIFY_CHANGE_LAST_WRITE
                     | FILE_NOTIFY_CHANGE_FILE_NAME
                     | FILE_NOTIFY_CHANGE_SIZE,
             )
         }
         .ok()
+        .map(Self)
     }
 
-    fn new(dir: &Path) -> Option<Self> {
-        let root = Self::watch_dir(dir, false)?;
-        let runtime_dir = dir.join("runtime");
-        let runtime = Self::watch_dir(&runtime_dir, true);
-        Some(Self {
-            root,
-            runtime_dir,
-            runtime,
-        })
-    }
-
-    fn covers_runtime_subtree(&self) -> bool {
-        self.runtime.is_some()
-    }
-
-    fn maybe_attach_runtime(&mut self) {
-        if self.runtime.is_none() && self.runtime_dir.is_dir() {
-            self.runtime = Self::watch_dir(&self.runtime_dir, true);
-        }
-    }
-
-    fn wait(&mut self, timeout_ms: u32) -> bool {
-        self.maybe_attach_runtime();
+    fn wait(&self, timeout_ms: u32) -> bool {
         let wake = CLAIM_WAKE.get().map(|event| event.0);
-        let mut handles = [HANDLE::default(); 3];
-        let mut count = 0usize;
-        handles[count] = self.root;
-        count += 1;
-        let runtime_idx = if let Some(rt) = self.runtime {
-            let idx = count;
-            handles[count] = rt;
-            count += 1;
-            Some(idx)
-        } else {
-            None
-        };
-        let wake_idx = if let Some(event) = wake {
-            let idx = count;
-            handles[count] = event;
-            count += 1;
-            Some(idx)
-        } else {
-            None
-        };
-        match unsafe { WaitForMultipleObjects(&handles[..count], false, timeout_ms) } {
+        let handles = [self.0, wake.unwrap_or(self.0)];
+        let handles = &handles[..1 + usize::from(wake.is_some())];
+        match unsafe { WaitForMultipleObjects(handles, false, timeout_ms) } {
             // Rearm before refreshing so a stamp written during reload is still observed.
-            WAIT_OBJECT_0 => {
-                let ok = unsafe { FindNextChangeNotification(self.root) }.is_ok();
-                self.maybe_attach_runtime();
-                ok
-            }
-            ev if runtime_idx.is_some_and(|idx| ev == WAIT_EVENT(idx as u32)) => {
-                if let Some(rt) = self.runtime {
-                    if unsafe { FindNextChangeNotification(rt) }.is_err() {
-                        let _ = unsafe { FindCloseChangeNotification(rt) };
-                        self.runtime = None;
-                    }
-                }
-                true
-            }
-            ev if wake_idx.is_some_and(|idx| ev == WAIT_EVENT(idx as u32)) => true,
-            WAIT_TIMEOUT => true,
+            WAIT_OBJECT_0 => unsafe { FindNextChangeNotification(self.0) }.is_ok(),
+            // A key request or the idle safety net.
+            WAIT_EVENT(1) | WAIT_TIMEOUT => true,
             _ => false,
         }
     }
@@ -595,10 +539,7 @@ impl ReloadNotification {
 
 impl Drop for ReloadNotification {
     fn drop(&mut self) {
-        let _ = unsafe { FindCloseChangeNotification(self.root) };
-        if let Some(rt) = self.runtime.take() {
-            let _ = unsafe { FindCloseChangeNotification(rt) };
-        }
+        let _ = unsafe { FindCloseChangeNotification(self.0) };
     }
 }
 
@@ -656,15 +597,10 @@ pub fn run() -> Result<(), String> {
                 loop {
                     let timeout = if std::mem::take(&mut retry_soon) {
                         RETRY_WAIT_MS
-                    } else if notification
-                        .as_ref()
-                        .is_some_and(ReloadNotification::covers_runtime_subtree)
-                    {
-                        INFINITE
                     } else {
                         IDLE_WAIT_MS
                     };
-                    if !notification.as_mut().is_some_and(|n| n.wait(timeout)) {
+                    if !notification.as_ref().is_some_and(|n| n.wait(timeout)) {
                         drop(notification.take());
                         std::thread::sleep(Duration::from_secs(1));
                         notification = ReloadNotification::new(&watched_dir);
@@ -1172,11 +1108,11 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir(&dir).unwrap();
-        let mut notification = ReloadNotification::new(&dir).unwrap();
+        let notification = ReloadNotification::new(&dir).unwrap();
         for contents in ["first", "second"] {
             std::fs::write(keytao_core::ReloadStamp::path(&dir), contents).unwrap();
             assert_eq!(
-                unsafe { WaitForSingleObject(notification.root, 5_000) },
+                unsafe { WaitForSingleObject(notification.0, 5_000) },
                 WAIT_OBJECT_0
             );
             assert!(notification.wait(IDLE_WAIT_MS));
