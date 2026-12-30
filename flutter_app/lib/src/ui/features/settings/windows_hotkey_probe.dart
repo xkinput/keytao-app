@@ -18,9 +18,9 @@ const _windowChannel = MethodChannel('ink.rea.keytao/window');
 bool isHotkeyTakenWin32Error(int errorCode) =>
     errorCode == win32ErrorHotkeyAlreadyRegistered;
 
-/// Parse a desktop shortcut string (e.g. `Control+Alt+r`, `Control+Shift+F9`)
-/// into Win32 `RegisterHotKey` `(modifiers, vk)`. Returns `null` for disabled,
-/// schema-default, or modifier-less specs.
+/// Parse a desktop shortcut string (e.g. `Control+Alt+r`, `Control+Shift+F9`,
+/// or bare `F8`) into Win32 `RegisterHotKey` `(modifiers, vk)`. Returns `null`
+/// for disabled, schema-default, or bare non-function keys.
 WindowsHotkeySpec? parseWindowsHotkey(String spec) {
   final trimmed = spec.trim();
   if (trimmed.isEmpty) return null;
@@ -28,7 +28,7 @@ WindowsHotkeySpec? parseWindowsHotkey(String spec) {
   if (lower == 'disabled' || lower == 'schema') return null;
 
   final parts = trimmed.split('+').where((p) => p.isNotEmpty).toList();
-  if (parts.length < 2) return null;
+  if (parts.isEmpty) return null;
 
   var modifiers = 0;
   for (var i = 0; i < parts.length - 1; i++) {
@@ -48,10 +48,12 @@ WindowsHotkeySpec? parseWindowsHotkey(String spec) {
         return null;
     }
   }
-  if (modifiers == 0) return null;
 
   final vk = _parseWindowsVirtualKey(parts.last);
   if (vk == null) return null;
+  // Bare F1-F24 are valid shortcuts; bare letters, digits, and symbols are not.
+  final isFunctionKey = vk >= 0x70 && vk <= 0x87;
+  if (modifiers == 0 && !isFunctionKey) return null;
   return (modifiers: modifiers, vk: vk);
 }
 

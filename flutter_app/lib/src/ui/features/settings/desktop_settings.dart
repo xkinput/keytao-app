@@ -37,6 +37,7 @@ class _DesktopSettingsState extends State<DesktopSettings> {
   final Map<String, bool> _takenHotkeys = {};
   Map<String, String> _lastProbedSpecs = const {};
   int _probeGeneration = 0;
+  bool _recording = false;
 
   @override
   void initState() {
@@ -78,6 +79,7 @@ class _DesktopSettingsState extends State<DesktopSettings> {
   }
 
   Future<void> _probeWindowsShortcuts({required bool force}) async {
+    if (_recording) return;
     if (!controller.isWindows) {
       if (_takenHotkeys.isNotEmpty) {
         setState(() {
@@ -106,6 +108,19 @@ class _DesktopSettingsState extends State<DesktopSettings> {
         ..clear()
         ..addAll(next);
     });
+  }
+
+  Future<String?> _recordShortcut(Future<String?> Function() openDialog) async {
+    _recording = true;
+    _probeGeneration++;
+    try {
+      return await openDialog();
+    } finally {
+      _recording = false;
+      if (mounted) {
+        unawaited(_probeWindowsShortcuts(force: true));
+      }
+    }
   }
 
   Future<void> _saveAiShortcut(String action, String next) async {
@@ -194,12 +209,14 @@ class _DesktopSettingsState extends State<DesktopSettings> {
             nameOf: (key) => englishSwitchKeyLabel(key, isMacOs: isMacOs),
             recordKey: const ValueKey('english-switch-key-record-button'),
             onChanged: editable ? c.saveDesktopEnglishSwitchKey : null,
-            onRecord: (current) => showEnglishSwitchKeyDialog(
-              context,
-              currentKey: current,
-              isMacOs: isMacOs,
-              schemaKeys: englishKeys,
-              takenKeys: _conflictsFor(AppStrings.englishSwitchKey),
+            onRecord: (current) => _recordShortcut(
+              () => showEnglishSwitchKeyDialog(
+                context,
+                currentKey: current,
+                isMacOs: isMacOs,
+                schemaKeys: englishKeys,
+                takenKeys: _conflictsFor(AppStrings.englishSwitchKey),
+              ),
             ),
           ),
           _KeyRow(
@@ -214,12 +231,14 @@ class _DesktopSettingsState extends State<DesktopSettings> {
             nameOf: (key) => switcherHotkeyLabel(key, isMacOs: isMacOs),
             recordKey: const ValueKey('switcher-hotkey-record-button'),
             onChanged: editable ? c.saveDesktopSwitcherHotkey : null,
-            onRecord: (current) => showSwitcherHotkeyDialog(
-              context,
-              currentKey: current,
-              isMacOs: isMacOs,
-              schemaKeys: menuKeys,
-              takenKeys: _conflictsFor(AppStrings.switcherHotkey),
+            onRecord: (current) => _recordShortcut(
+              () => showSwitcherHotkeyDialog(
+                context,
+                currentKey: current,
+                isMacOs: isMacOs,
+                schemaKeys: menuKeys,
+                takenKeys: _conflictsFor(AppStrings.switcherHotkey),
+              ),
             ),
           ),
           for (final (action, label, value, recordKey) in [
@@ -259,13 +278,15 @@ class _DesktopSettingsState extends State<DesktopSettings> {
               onChanged: editable
                   ? (next) => _saveAiShortcut(action, next)
                   : null,
-              onRecord: (current) => showAiShortcutDialog(
-                context,
-                title: '录制$label快捷键',
-                currentKey: current,
-                defaultKey: aiShortcutDefault(action, isLinux: isLinux),
-                isMacOs: isMacOs,
-                takenKeys: _conflictsFor(label),
+              onRecord: (current) => _recordShortcut(
+                () => showAiShortcutDialog(
+                  context,
+                  title: '录制$label快捷键',
+                  currentKey: current,
+                  defaultKey: aiShortcutDefault(action, isLinux: isLinux),
+                  isMacOs: isMacOs,
+                  takenKeys: _conflictsFor(label),
+                ),
               ),
             ),
         ],
@@ -326,13 +347,15 @@ class _DesktopSettingsState extends State<DesktopSettings> {
                 nameOf: (key) => aiShortcutLabel(key, isMacOs: isMacOs),
                 recordKey: const ValueKey('voice-hotkey-record-button'),
                 onChanged: editable ? _saveVoiceHotkey : null,
-                onRecord: (current) => showAiShortcutDialog(
-                  context,
-                  title: '录制${AppStrings.voiceHotkey}',
-                  currentKey: current,
-                  defaultKey: voiceHotkeyDefault,
-                  isMacOs: isMacOs,
-                  takenKeys: _conflictsFor(AppStrings.voiceInput),
+                onRecord: (current) => _recordShortcut(
+                  () => showAiShortcutDialog(
+                    context,
+                    title: '录制${AppStrings.voiceHotkey}',
+                    currentKey: current,
+                    defaultKey: voiceHotkeyDefault,
+                    isMacOs: isMacOs,
+                    takenKeys: _conflictsFor(AppStrings.voiceInput),
+                  ),
                 ),
               ),
               SettingTile(

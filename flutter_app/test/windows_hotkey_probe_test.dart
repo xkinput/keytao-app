@@ -1,7 +1,3 @@
-import 'dart:io';
-import 'dart:ui' as ui;
-
-import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/rust/api/types.dart';
@@ -12,7 +8,6 @@ import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'controller_parity_test.dart' show FakeAndroid, FakeCore, deployedLocal;
-import 'screenshots/shots.dart' show loadShotFonts;
 import 'view_fixture.dart' show linuxStatus, windowsStatus;
 
 (AppController, FakeCore) _makeController(BridgePlatform platform) {
@@ -64,7 +59,7 @@ import 'view_fixture.dart' show linuxStatus, windowsStatus;
 }
 
 void main() {
-  test('parses Windows AI and voice shortcuts into RegisterHotKey modifiers and VK', () {
+  test('parses Windows AI and voice shortcuts including bare F1-F24 only', () {
     expect(
       parseWindowsHotkey('Control+Alt+r'),
       (modifiers: winModControl | winModAlt, vk: 0x52),
@@ -81,11 +76,21 @@ void main() {
       parseWindowsHotkey('Alt+grave'),
       (modifiers: winModAlt, vk: 0xC0),
     );
+    // Bare F1-F24 are valid shortcuts and must be probed with modifiers == 0.
+    expect(parseWindowsHotkey('F1'), (modifiers: 0, vk: 0x70));
+    expect(parseWindowsHotkey('F8'), (modifiers: 0, vk: 0x77));
+    expect(parseWindowsHotkey('f12'), (modifiers: 0, vk: 0x7B));
+    expect(parseWindowsHotkey('F24'), (modifiers: 0, vk: 0x87));
+
     expect(parseWindowsHotkey('disabled'), isNull);
     expect(parseWindowsHotkey(''), isNull);
     expect(parseWindowsHotkey('schema'), isNull);
-    // Bare key without modifiers is not a valid hotkey combination.
+    // Bare letters, digits, punctuation, and out-of-range F-keys must not be probed.
     expect(parseWindowsHotkey('r'), isNull);
+    expect(parseWindowsHotkey('1'), isNull);
+    expect(parseWindowsHotkey('space'), isNull);
+    expect(parseWindowsHotkey('F0'), isNull);
+    expect(parseWindowsHotkey('F25'), isNull);
   });
 
   test('recognizes only Win32 error 1409 as hotkey taken by another program', () {
@@ -143,54 +148,56 @@ void main() {
     await tester.pumpAndSettle();
     expect(probed, contains('Control+Shift+v'));
     expect(find.text(windowsHotkeyTakenNote), findsOneWidget);
+  });
 
-    // Optional screenshot export when KEYTAO_WINDOWS_VOICE_SHOTS is set.
-    final shotsDir = Platform.environment['KEYTAO_WINDOWS_VOICE_SHOTS'];
-    if (shotsDir != null && shotsDir.isNotEmpty) {
-      await tester.runAsync(() async {
-        await loadShotFonts();
-        Directory(shotsDir).createSync(recursive: true);
-      });
-      tester.view.physicalSize = const Size(760 * 2, 920 * 2);
-      tester.view.devicePixelRatio = 2.0;
-      for (final (name, scheme) in [
-        ('settings-row-light.png', UiColorSchemeDto.light),
-        ('settings-row-dark.png', UiColorSchemeDto.dark),
-      ]) {
-        final boundaryKey = GlobalKey();
-        await tester.pumpWidget(
-          RepaintBoundary(
-            key: boundaryKey,
-            child: KeyTaoTheme(
-              platform: BridgePlatform.windows,
-              scheme: scheme,
-              home: Scaffold(
-                body: SingleChildScrollView(
-                  padding: const EdgeInsets.all(24),
-                  child: DesktopSettings(
-                    controller: c,
-                    probeWindowsHotkey: (spec) async =>
-                        spec == 'Control+Alt+a' || spec == 'Control+Shift+v',
-                  ),
-                ),
-              ),
+  testWidgets('Windows settings skip hotkey probing while recorder dialog is open and re-probe on close', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 1200);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final (c, _) = _makeController(BridgePlatform.windows);
+    final probed = <String>[];
+
+    await tester.pumpWidget(
+      KeyTaoTheme(
+        platform: BridgePlatform.windows,
+        scheme: UiColorSchemeDto.light,
+        home: Scaffold(
+          body: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: DesktopSettings(
+              controller: c,
+              probeWindowsHotkey: (spec) async {
+                probed.add(spec);
+                return false;
+              },
             ),
           ),
-        );
-        await tester.pumpAndSettle();
-        final boundary =
-            boundaryKey.currentContext!.findRenderObject()! as RenderRepaintBoundary;
-        final bytes = await tester.runAsync(() async {
-          final image = await boundary.toImage(pixelRatio: 2.0);
-          try {
-            return await image.toByteData(format: ui.ImageByteFormat.png);
-          } finally {
-            image.dispose();
-          }
-        });
-        File('$shotsDir/$name').writeAsBytesSync(bytes!.buffer.asUint8List());
-      }
-    }
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    probed.clear();
+
+    // Open the voice hotkey recorder dialog.
+    await tester.tap(find.byKey(const ValueKey('voice-hotkey-record-button')));
+    await tester.pumpAndSettle();
+
+    // Changing a shortcut while the recorder dialog is open must NOT trigger probing.
+    expect(await c.saveDesktopAiShortcut('assistant', 'F8'), isTrue);
+    await tester.pumpAndSettle();
+    expect(probed, isEmpty, reason: 'must not probe while recorder dialog is open');
+
+    // Closing the recorder dialog triggers a fresh probe.
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(
+      probed,
+      containsAll(['F8', 'Control+Alt+t', 'Control+Alt+p', 'Control+Alt+r']),
+      reason: 'must re-probe once recorder dialog closes',
+    );
   });
 
   for (final platform in [BridgePlatform.macOs, BridgePlatform.linux]) {
