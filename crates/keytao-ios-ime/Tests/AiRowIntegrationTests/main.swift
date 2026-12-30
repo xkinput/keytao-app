@@ -18,6 +18,9 @@ final class StubRuntime {
     var processKeyCalls: [UInt32] = []
     var clearCompositionCalls = 0
     var clearPredictionContextCalls = 0
+    var syncInputHabitsCalls = 0
+    var markPredictionInUseCalls = 0
+    var forgetHabitCalls: [String] = []
     var candidateWordRequest: KeyTaoCandidateWordRequest?
     var predictionCallback: (@convention(c) (UnsafeMutableRawPointer?) -> Void)?
     var predictionCallbackCtx: UnsafeMutableRawPointer?
@@ -37,6 +40,9 @@ final class StubRuntime {
         processKeyCalls = []
         clearCompositionCalls = 0
         clearPredictionContextCalls = 0
+        syncInputHabitsCalls = 0
+        markPredictionInUseCalls = 0
+        forgetHabitCalls = []
         candidateWordRequest = nil
         quickAddCallCount = 0
         quickAddDelayMs = 0
@@ -223,12 +229,38 @@ func stub_clear_pred_ctx() {
     rt.clearPredictionContextCalls += 1
     if rt.currentState.prediction {
         rt.currentState.prediction = false
+        rt.currentState.predictionSource = nil
         rt.currentState.candidates = []
     }
     if let start = rt.currentState.cloudStart {
         rt.currentState.candidates = Array(rt.currentState.candidates.prefix(start))
         rt.currentState.cloudStart = nil
     }
+}
+
+@_cdecl("keytao_sync_input_habits")
+func stub_sync_input_habits() {
+    StubRuntime.shared.syncInputHabitsCalls += 1
+}
+
+@_cdecl("keytao_session_mark_prediction_in_use")
+func stub_mark_prediction_in_use(_: UnsafeMutableRawPointer?) {
+    StubRuntime.shared.markPredictionInUseCalls += 1
+}
+
+@_cdecl("keytao_session_forget_habit_suggestion_json")
+func stub_forget_habit_suggestion(_: UnsafeMutableRawPointer?, _ text: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    let rt = StubRuntime.shared
+    let word = text.map { String(cString: $0) } ?? ""
+    rt.forgetHabitCalls.append(word)
+    var next = rt.currentState
+    next.candidates.removeAll { $0.text == word }
+    if next.candidates.isEmpty {
+        next.prediction = false
+        next.predictionSource = nil
+    }
+    rt.currentState = next
+    return rt.encode(next)
 }
 
 @_cdecl("keytao_set_prediction_callback")
@@ -366,7 +398,7 @@ func makeTypingState(
     return st
 }
 
-func makePostCommitState(texts: [String], firstReplace: String? = nil) -> KeyTaoImeState {
+func makePostCommitState(texts: [String], firstReplace: String? = nil, predictionSource: String? = nil) -> KeyTaoImeState {
     let cands = texts.enumerated().map { idx, t in
         KeyTaoCandidate(
             text: t,
@@ -378,6 +410,7 @@ func makePostCommitState(texts: [String], firstReplace: String? = nil) -> KeyTao
     }
     var st = KeyTaoImeState.empty
     st.prediction = true
+    st.predictionSource = predictionSource
     st.candidates = cands
     st.pageSize = cands.count
     st.schemaId = "keytao"
@@ -1222,6 +1255,152 @@ func test13_WordCardFinishesEmbeddedHostText() {
     expect(vc2.isWordCardOpenForTesting && vc2.wordCardWordForTesting.isEmpty, "T13: card opens empty afterwards")
 }
 
+func test14_InputHabitsFullFlowAndMemory() {
+    // 1. Backup exclusion on App Group userRoot and .keytao-input-habits file.
+    do {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("keytao-habits-backup-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let habitsFile = tmpDir.appendingPathComponent(".keytao-input-habits")
+        try? Data("v1\n".utf8).write(to: habitsFile)
+        KeyTaoIOSAppGroup.excludeInputHabitsFromBackup(at: tmpDir)
+        let dirExcluded = (try? tmpDir.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup) ?? false
+        let fileExcluded = (try? habitsFile.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup) ?? false
+        expect(dirExcluded, "T14: userRoot must have isExcludedFromBackup = true")
+        expect(fileExcluded, "T14: .keytao-input-habits file must have isExcludedFromBackup = true")
+    }
+
+    // 2. Works identically without Full Access / without AI login (set before viewWillAppear).
+    do {
+        StubRuntime.shared.reset()
+        let noAccessVc = TestKeyboardController()
+        noAccessVc.mockHasFullAccess = false
+        _ = noAccessVc.view
+        noAccessVc.view.frame = CGRect(x: 0, y: 0, width: 411, height: 300)
+        noAccessVc.view.layoutIfNeeded()
+        noAccessVc.viewWillAppear(false)
+        drainMainQueue()
+        noAccessVc.setInputAvailableForTesting(true)
+        let noAccessKb = noAccessVc.keyboardViewForTesting()!
+        let noAccessBar = noAccessKb.candidateAiBarForTesting
+        let habitNoAccess = makePostCommitState(texts: ["下午", "开会"], predictionSource: "habit")
+        StubRuntime.shared.currentState = habitNoAccess
+        noAccessVc.applyStateForTesting(habitNoAccess)
+        noAccessKb.layoutIfNeeded()
+        expect(!noAccessBar.isHidden, "T14: habit row must show even when hasFullAccess is false (no AI login)")
+        expect(noAccessBar.showsHistoryIconForTesting, "T14: habit row without Full Access shows Tabler history icon")
+        expect(noAccessKb.visibleCloudSuggestionTextsForTesting == ["下午", "开会"], "T14: habit items visible without Full Access")
+    }
+
+    // 3. Keyboard show syncs habits off key path; key press never calls sync.
+    let vc = makeController()
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.08))
+    let syncAfterShow = StubRuntime.shared.syncInputHabitsCalls
+    expect(syncAfterShow >= 1, "T14: viewWillAppear must call keytao_sync_input_habits, got \(syncAfterShow)")
+
+    let kbView = vc.keyboardViewForTesting()!
+    let aiBar = kbView.candidateAiBarForTesting
+
+    let habitPost = makePostCommitState(
+        texts: ["下午", "开会", "见", "明天再说", "大概三点"],
+        predictionSource: "habit"
+    )
+    StubRuntime.shared.currentState = habitPost
+    vc.applyStateForTesting(habitPost)
+    kbView.layoutIfNeeded()
+    expect(!aiBar.isHidden, "T14: habit row visible after commit")
+    expect(aiBar.showsHistoryIconForTesting, "T14: prediction_source == habit must show Tabler history icon")
+    expect(kbView.visibleCloudSuggestionTextsForTesting == ["下午", "开会", "见", "明天再说", "大概三点"], "T14: habit suggestions visible")
+    expect(StubRuntime.shared.syncInputHabitsCalls == syncAfterShow, "T14: committing/typing must not call keytao_sync_input_habits")
+
+    // 4. Async AI arrival: exactly ONE update on cloud bar, ZERO full keyboard redraws, scroll resets to start.
+    aiBar.setScrollOffsetForTesting(48)
+    expect(aiBar.scrollContentOffsetXForTesting > 0, "T14: pre-condition scroll offset > 0")
+    kbView.recordInvalidationsForTesting = true
+    let updatesBeforeAi = aiBar.fullUpdateCountForTesting
+    let mixedPost = makePostCommitState(
+        texts: ["下午三点", "开会", "都可以", "明天再说"],
+        predictionSource: "mixed"
+    )
+    StubRuntime.shared.currentState = mixedPost
+    StubRuntime.shared.triggerPredictionCallback()
+    drainMainQueue()
+    expect(aiBar.fullUpdateCountForTesting == updatesBeforeAi + 1, "T14: AI arrival must redraw row exactly once, got delta \(aiBar.fullUpdateCountForTesting - updatesBeforeAi)")
+    expect(kbView.keyboardFullRedrawCountForTesting == 0, "T14: AI arrival must not trigger extra full keyboard redraws, got \(kbView.keyboardFullRedrawCountForTesting)")
+    expect(aiBar.scrollContentOffsetXForTesting == 0, "T14: AI arrival resets scroll position to start, got \(aiBar.scrollContentOffsetXForTesting)")
+    expect(!aiBar.showsHistoryIconForTesting, "T14: mixed source switches icon to sparkle")
+    kbView.recordInvalidationsForTesting = false
+
+    // 5. Touch down calls markPredictionInUse and stops later async AI swap.
+    StubRuntime.shared.currentState = habitPost
+    vc.applyStateForTesting(habitPost)
+    kbView.layoutIfNeeded()
+    let updatesBeforeTouch = aiBar.fullUpdateCountForTesting
+    kbView.markCloudRowTouchedForTesting()
+    expect(StubRuntime.shared.markPredictionInUseCalls == 1, "T14: first touch down calls keytao_session_mark_prediction_in_use")
+    StubRuntime.shared.currentState = mixedPost
+    StubRuntime.shared.triggerPredictionCallback()
+    drainMainQueue()
+    expect(aiBar.fullUpdateCountForTesting == updatesBeforeTouch, "T14: touched row must not be swapped or redrawn on AI arrival")
+    expect(aiBar.showsHistoryIconForTesting, "T14: touched habit row keeps history icon")
+    expect(kbView.visibleCloudSuggestionTextsForTesting == ["下午", "开会", "见", "明天再说", "大概三点"], "T14: touched habit row keeps original items")
+
+    // 6. Tap commits suggestion and immediately shows next habit suggestions.
+    var nextCommitState = makePostCommitState(texts: ["三点", "见"], predictionSource: "habit")
+    nextCommitState.committed = "下午"
+    nextCommitState.accepted = true
+    StubRuntime.shared.currentState = habitPost
+    StubRuntime.shared.onSelectCandidate = { _ in nextCommitState }
+    vc.mockProxy.resetCounters()
+    kbView.onSelectCloudCandidate?(habitPost.candidates[0])
+    kbView.layoutIfNeeded()
+    expect(vc.mockProxy.insertedTexts == ["下午"], "T14: tap commits suggestion text")
+    expect(kbView.visibleCloudSuggestionTextsForTesting == ["三点", "见"], "T14: tap shows next habit suggestions at once")
+    expect(aiBar.showsHistoryIconForTesting, "T14: next habit suggestions keep history icon")
+    StubRuntime.shared.onSelectCandidate = nil
+
+    // 7. Long press opens forget menu (hiding row & releasing hidden memory), forgetting updates state.
+    kbView.presentHabitSuggestionMenuForTesting("三点")
+    kbView.layoutIfNeeded()
+    expect(aiBar.isHidden, "T14: habit forget menu hides cloud bar")
+    expect(aiBar.retainedChipCountForTesting == 0 && !aiBar.hasRetainedPanelPathForTesting,
+           "T14: hidden cloud bar retains zero chips and zero CGPath")
+    kbView.onForgetHabitSuggestion?("三点")
+    kbView.layoutIfNeeded()
+    expect(StubRuntime.shared.forgetHabitCalls == ["三点"], "T14: forget calls keytao_session_forget_habit_suggestion_json")
+    expect(kbView.visibleCloudSuggestionTextsForTesting == ["见"], "T14: returned state after forget is shown")
+    expect(!aiBar.isHidden, "T14: remaining suggestions show again after forget")
+
+    // 8. Dismissal with × removes row, releases hidden memory, and does NOT call keytao_clear_prediction_context.
+    StubRuntime.shared.clearPredictionContextCalls = 0
+    StubRuntime.shared.clearCompositionCalls = 0
+    kbView.onDismissCloudPrediction?()
+    kbView.layoutIfNeeded()
+    expect(StubRuntime.shared.clearPredictionContextCalls == 0, "T14: dismiss must not break habit chain via keytao_clear_prediction_context")
+    expect(StubRuntime.shared.clearCompositionCalls == 1, "T14: dismiss removes overlay via clearComposition")
+    expect(aiBar.isHidden, "T14: row is hidden after dismiss")
+    expect(aiBar.retainedChipCountForTesting == 0 && !aiBar.hasRetainedPanelPathForTesting,
+           "T14: dismissed row keeps zero layout or picture resources in memory")
+
+    // 9. Private field and English mode suppress the row.
+    StubRuntime.shared.currentState = habitPost
+    vc.mockProxy.mockSecure = true
+    vc.applyHostTraitsForTesting()
+    vc.applyStateForTesting(habitPost)
+    kbView.layoutIfNeeded()
+    expect(aiBar.isHidden, "T14: private/secure field hides habit row")
+    vc.mockProxy.mockSecure = false
+    vc.applyHostTraitsForTesting()
+
+    var englishHabit = habitPost
+    englishHabit.asciiMode = true
+    StubRuntime.shared.currentState = englishHabit
+    vc.applyStateForTesting(englishHabit)
+    kbView.layoutIfNeeded()
+    expect(aiBar.isHidden, "T14: English mode hides habit row")
+}
+
 let benchOnly = CommandLine.arguments.contains("--bench")
 if benchOnly {
     runPerfBenchmark()
@@ -1238,6 +1417,7 @@ if benchOnly {
     test11_GateRecoveryAndAsyncQuickAdd()
     test12_Small1To5Regressions()
     test13_WordCardFinishesEmbeddedHostText()
+    test14_InputHabitsFullFlowAndMemory()
     testStartupOrderAndPasswordToggle()
     testDigitNeverCommitsUnlabeledAi()
     runPerfBenchmark()
