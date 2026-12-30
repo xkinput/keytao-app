@@ -757,10 +757,21 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
     }
 
+    private struct InlineCandidateMetricsCache {
+        var signature: String = ""
+        var items: [CandidateDrawItem] = []
+        var widths: [CGFloat] = []
+        var naturalWidth: CGFloat = 0
+        var preeditWidth: CGFloat = 0
+    }
     private let dismissKeyboardButton = UIButton(type: .system)
     private let candidateAiBar = KeyTaoIOSCloudBar()
     private var aiRowModel = KeyTaoCandidateAiRowModel(delayMs: 0)
+    private var inlineCandidateMetricsCache = InlineCandidateMetricsCache()
+    private var lastInteractiveRectsBounds: CGRect = .zero
     private var animateNextAiBarTransition = false
+    private(set) var keyboardLayoutRebuildCountForTesting = 0
+    private(set) var candidateMeasureCountForTesting = 0
     var onSelectCloudCandidate: ((KeyTaoCandidate) -> Void)?
     var onDismissCloudPrediction: (() -> Void)?
     private let feedbackOverlayView = FeedbackOverlayView()
@@ -1010,13 +1021,13 @@ final class KeyTaoIOSKeyboardView: UIView {
     var candidateViewportWidthForTesting: CGFloat { candidateViewportWidth }
 
     func scrollInlineCandidatesForTesting(to offset: CGFloat) {
-        _ = aiRowModel.onCandidateScrollStarted()
+        let collapsed = aiRowModel.onCandidateScrollStarted()
         candidateScrollX = KeyTaoInlineCandidateBarLayout.offset(
             offset,
             contentWidth: candidateContentWidth,
             viewportWidth: candidateViewportWidth
         )
-        invalidateLayoutAndDisplay()
+        refreshInlineCandidateBarForScrollOrDrag(aiStateChanged: collapsed)
     }
 
     func beginAiHandleDragForTesting(atX x: CGFloat) {
@@ -1026,13 +1037,18 @@ final class KeyTaoIOSKeyboardView: UIView {
     func dragAiHandleForTesting(toX x: CGFloat) {
         aiRowModel.updateHandleDrag(toX: x)
         animateNextAiBarTransition = false
-        invalidateLayoutAndDisplay()
+        refreshInlineCandidateBarForScrollOrDrag(aiStateChanged: false)
     }
 
     func endAiHandleDragForTesting(velocityX: CGFloat) {
         _ = aiRowModel.endHandleDrag(velocityX: velocityX)
         animateNextAiBarTransition = false
-        invalidateLayoutAndDisplay()
+        refreshInlineCandidateBarForScrollOrDrag(aiStateChanged: true)
+    }
+
+    func resetPerfCountersForTesting() {
+        keyboardLayoutRebuildCountForTesting = 0
+        candidateMeasureCountForTesting = 0
     }
 
     func simulateAiBarInteractionForTesting(_ interacting: Bool) {
@@ -2146,6 +2162,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             pressFxBounds = bounds
             cancelPressEffects()
         }
+        guard lastInteractiveRectsBounds != bounds else { return }
         rebuildInteractiveRects()
         layoutCandidateBackdrop()
         syncVoiceBarWaveView()
@@ -2965,19 +2982,19 @@ final class KeyTaoIOSKeyboardView: UIView {
             guard let self else { return }
             self.aiRowModel.updateHandleDrag(toX: x)
             self.animateNextAiBarTransition = false
-            self.invalidateLayoutAndDisplay()
+            self.refreshInlineCandidateBarForScrollOrDrag(aiStateChanged: false)
         }
         candidateAiBar.onHandleDragEnded = { [weak self] velocityX in
             guard let self else { return }
             _ = self.aiRowModel.endHandleDrag(velocityX: velocityX)
             self.animateNextAiBarTransition = true
-            self.invalidateLayoutAndDisplay()
+            self.refreshInlineCandidateBarForScrollOrDrag(aiStateChanged: true)
         }
         candidateAiBar.onHandleDragCancelled = { [weak self] in
             guard let self else { return }
             self.aiRowModel.cancelHandleDrag()
             self.animateNextAiBarTransition = true
-            self.invalidateLayoutAndDisplay()
+            self.refreshInlineCandidateBarForScrollOrDrag(aiStateChanged: true)
         }
         addSubview(candidateAiBar)
         feedbackOverlayView.owner = self
@@ -3406,6 +3423,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             let deltaX = point.x - gestureTouchStart.x
             let deltaY = point.y - gestureTouchStart.y
             let dragSlop = KeyTaoIMEInteractionTuning.candidateDragSlop
+            var aiCollapsedNow = false
             if !candidateDragging, abs(deltaX) > dragSlop || abs(deltaY) > dragSlop {
                 candidateDragging = true
                 pressedCandidate = nil
@@ -3413,12 +3431,13 @@ final class KeyTaoIOSKeyboardView: UIView {
                 candidateLongPressWorkItem = nil
                 if aiRowModel.onCandidateScrollStarted() {
                     animateNextAiBarTransition = true
+                    aiCollapsedNow = true
                 }
             }
             if candidateDragging {
                 candidateScrollX = KeyTaoInlineCandidateBarLayout.offset(candidateTouchStartScrollX - deltaX,
                     contentWidth: candidateContentWidth, viewportWidth: candidateViewportWidth)
-                invalidateLayoutAndDisplay()
+                refreshInlineCandidateBarForScrollOrDrag(aiStateChanged: aiCollapsedNow)
             }
             return
         }
@@ -4594,6 +4613,8 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private func rebuildInteractiveRects() {
+        lastInteractiveRectsBounds = bounds
+        keyboardLayoutRebuildCountForTesting += 1
         let snapshots = pressFxLayer?.hasSnapshotSession == true
         let previousKeys = pressFxSlots == nil && !snapshots ? [] : keyRects
         (keyRects, keyRectsCategorized) = keyboardLayout()
@@ -9471,22 +9492,51 @@ final class KeyTaoIOSKeyboardView: UIView {
         return (next, categorized)
     }
 
-    private func inlineCandidateLayout(trailingSpace: CGFloat) -> [CandidateRect] {
+    private func cachedInlineCandidateMetrics(twoLine: KeyTaoCandidateBarTwoLineLayout?) -> InlineCandidateMetricsCache {
+        let preedit = displayedBarPreedit
+        let style = theme.mobile.candidateBar
+        let sig = "\(candidateSignature(state))|\(preedit)|\(theme.font.effectiveFamily ?? "")|\(theme.font.effectiveFile ?? "")|\(theme.font.weight.rawValue)|\(config.candidateFontScale)|\(config.candidateBarHeightDp)|\(style.fontScale)|\(style.labelFontSize ?? 0)|\(style.commentFontSize ?? 0)|\(panelGap)|\(twoLine?.preeditFontSize ?? 0)"
+        if inlineCandidateMetricsCache.signature == sig {
+            return inlineCandidateMetricsCache
+        }
+        candidateMeasureCountForTesting += 1
+        let items = candidateDrawItems(inlineOnly: true)
+        let stacked = items.contains { belowComment($0) != nil }
+        let widths = items.map { candidateWidth($0, stacked: stacked) }
+        let naturalWidth = widths.reduce(0, +) + panelGap * CGFloat(max(0, widths.count - 1))
+        let preeditWidth: CGFloat
+        if let twoLine, !preedit.isEmpty {
+            let weight: KeyTaoThemeFontWeight = theme.font.weight == .regular ? .regular : .medium
+            let preeditFont = themedFont(size: twoLine.preeditFontSize, weight: weight)
+            preeditWidth = ceil(KeyTaoIOSTextMetrics.measureWidth(preedit, font: preeditFont)) + 8
+        } else {
+            preeditWidth = 0
+        }
+        let cache = InlineCandidateMetricsCache(
+            signature: sig,
+            items: items,
+            widths: widths,
+            naturalWidth: naturalWidth,
+            preeditWidth: preeditWidth
+        )
+        inlineCandidateMetricsCache = cache
+        return cache
+    }
+
+    private func inlineCandidateLayout(trailingSpace: CGFloat, metrics: InlineCandidateMetricsCache) -> [CandidateRect] {
         let gap = panelGap
         let viewport = inlineCandidateViewport
         candidateViewportWidth = viewport.width
-        let items = candidateDrawItems(inlineOnly: true)
-        let stacked = items.contains { belowComment($0) != nil }
         let twoLine = hasInlineBarPreedit ? twoLineCandidateBarLayout() : nil
         let bar = candidateBarItemMetrics()
         let candidateHeight = twoLine?.candidateHeight ?? bar.itemHeight
         let top = twoLine?.candidateTop ?? bar.itemTop
-        let itemWidths = items.map { candidateWidth($0, stacked: stacked) }
-        candidateContentWidth = itemWidths.reduce(0, +) + gap * CGFloat(max(0, itemWidths.count - 1)) + trailingSpace
+        candidateContentWidth = metrics.naturalWidth + trailingSpace
         coerceCandidateScroll()
         var x = viewport.minX - candidateScrollX
         var rects: [CandidateRect] = []
-        for (item, width) in zip(items, itemWidths) {
+        rects.reserveCapacity(metrics.items.count)
+        for (item, width) in zip(metrics.items, metrics.widths) {
             let drawingRect = CGRect(x: x, y: top, width: width, height: candidateHeight)
             let touchRect = twoLine != nil
                 ? CGRect(x: x, y: 0, width: width, height: config.candidateBarHeightDp)
@@ -9513,7 +9563,24 @@ final class KeyTaoIOSKeyboardView: UIView {
         return rects
     }
 
-    private func layoutInlineCandidateBar() {
+    private func refreshInlineCandidateBarForScrollOrDrag(aiStateChanged: Bool) {
+        guard candidateBarContent() == .candidates else {
+            invalidateLayoutAndDisplay()
+            return
+        }
+        let prevScrollX = candidateScrollX
+        let prevPreeditRect = inlinePreeditRect
+        toolbarRects.removeAll { isCandidatePageCommand($0.action.command) }
+        layoutInlineCandidateBar(frameOnlyAiBar: !aiStateChanged)
+        let preeditNeedsRedraw = inlinePreeditRect != prevPreeditRect
+            && (inlinePreeditRect.width < inlineCandidateMetricsCache.preeditWidth
+                || prevPreeditRect.width < inlineCandidateMetricsCache.preeditWidth)
+        if abs(candidateScrollX - prevScrollX) > 0.01 || preeditNeedsRedraw || aiStateChanged {
+            setNeedsDisplay(CGRect(x: 0, y: 0, width: bounds.width, height: config.candidateBarHeightDp))
+        }
+    }
+
+    private func layoutInlineCandidateBar(frameOnlyAiBar: Bool = false) {
         let leftPadding = panelGap * 1.5
         let aiBadgeReserve: CGFloat = aiPanelLoading ? 28 : 0
         let twoLine = hasInlineBarPreedit ? twoLineCandidateBarLayout() : nil
@@ -9544,16 +9611,10 @@ final class KeyTaoIOSKeyboardView: UIView {
             nextAvailable: capabilities.nativePaging && navigation.canGoNext)
         inlineCandidateViewport = layout.viewport
 
-        let items = candidateDrawItems(inlineOnly: true)
-        let stacked = items.contains { belowComment($0) != nil }
-        let itemWidths = items.map { candidateWidth($0, stacked: stacked) }
-        let candidatesNaturalWidth = itemWidths.reduce(0, +) + panelGap * CGFloat(max(0, itemWidths.count - 1))
-        var occupiedWidth = candidatesNaturalWidth + layout.trailingSpace
-        if let twoLine, !displayedBarPreedit.isEmpty {
-            let weight: KeyTaoThemeFontWeight = theme.font.weight == .regular ? .regular : .medium
-            let preeditFont = themedFont(size: twoLine.preeditFontSize, weight: weight)
-            let preeditWidth = ceil(KeyTaoIOSTextMetrics.measureWidth(displayedBarPreedit, font: preeditFont)) + 8
-            occupiedWidth = max(occupiedWidth, min(layout.viewport.width * 0.65, preeditWidth))
+        let metrics = cachedInlineCandidateMetrics(twoLine: twoLine)
+        var occupiedWidth = metrics.naturalWidth + layout.trailingSpace
+        if twoLine != nil, metrics.preeditWidth > 0 {
+            occupiedWidth = max(occupiedWidth, min(layout.viewport.width * 0.65, metrics.preeditWidth))
         }
         aiRowModel.setGeometry(
             rowWidth: layout.viewport.width,
@@ -9577,7 +9638,10 @@ final class KeyTaoIOSKeyboardView: UIView {
         } else {
             inlinePreeditRect = .zero
         }
-        inlineCandidateRects = inlineCandidateLayout(trailingSpace: layout.trailingSpace + aiLayout.extraCandidateTrailingPadding)
+        inlineCandidateRects = inlineCandidateLayout(
+            trailingSpace: layout.trailingSpace + aiLayout.extraCandidateTrailingPadding,
+            metrics: metrics
+        )
         if let rect = layout.previous {
             let command = KeyTaoKeyCommand(type: KeyTaoCommandType.previousCandidatePage, value: nil, fallbackValue: nil)
             toolbarRects.append(ToolbarRect(action: ToolbarAction(label: "上一页", command: command, icon: .previousPage), rect: rect))
@@ -9587,13 +9651,12 @@ final class KeyTaoIOSKeyboardView: UIView {
             toolbarRects.append(ToolbarRect(action: ToolbarAction(label: "下一页", command: command, icon: .nextPage),
                 rect: rect.intersection(layout.viewport), drawingRect: rect))
         }
-        layoutCandidateAiBar()
+        layoutCandidateAiBar(frameOnly: frameOnlyAiBar)
     }
 
-    private func layoutCandidateAiBar() {
+    private func layoutCandidateAiBar(frameOnly: Bool = false) {
         let aiLayout = aiRowModel.currentLayout()
-        let suggestions = visibleCloudCandidates
-        guard aiLayout.isVisible, !suggestions.isEmpty, bounds.width > 0 else {
+        guard aiLayout.isVisible, !aiRowModel.visibleSuggestions.isEmpty, bounds.width > 0 else {
             candidateAiBar.layer.removeAllAnimations()
             candidateAiBar.isHidden = true
             candidateAiBar.isUserInteractionEnabled = false
@@ -9621,6 +9684,13 @@ final class KeyTaoIOSKeyboardView: UIView {
         let wasHidden = candidateAiBar.isHidden
         candidateAiBar.isHidden = false
         candidateAiBar.isUserInteractionEnabled = true
+        if frameOnly && !wasHidden {
+            candidateAiBar.updateLayoutFrameOnly(aiLayout)
+            if candidateAiBar.frame != targetFrame {
+                candidateAiBar.frame = targetFrame
+            }
+            return
+        }
         let freeRoomOffset: CGFloat = if aiLayout.placement == .freeRoom, hasInlineBarPreedit {
             (twoLineCandidateBarLayout().candidateTop + twoLineCandidateBarLayout().candidateHeight * 0.5) - barHeight * 0.5
         } else {
@@ -9628,7 +9698,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         let hasBackdrop = candidateBackdrop?.isHidden == false || keyGlassBackdrop?.isHidden == false
         candidateAiBar.update(
-            candidates: suggestions,
+            candidates: visibleCloudCandidates,
             layout: aiLayout,
             theme: theme,
             barHeight: barHeight,

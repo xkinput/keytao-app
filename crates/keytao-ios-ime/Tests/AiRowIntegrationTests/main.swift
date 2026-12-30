@@ -22,6 +22,8 @@ final class StubRuntime {
     var predictionCallback: (@convention(c) (UnsafeMutableRawPointer?) -> Void)?
     var predictionCallbackCtx: UnsafeMutableRawPointer?
     var customProviderInstalled = false
+    var quickAddCalledOnMainThread: Bool?
+    var quickAddCallCount = 0
     var onProcessKey: ((UInt32) -> KeyTaoImeState?)?
     var onSelectCandidate: ((Int) -> KeyTaoImeState?)?
 
@@ -189,6 +191,19 @@ func stub_candidate_word_req(_: UnsafeMutableRawPointer?, _: UInt) -> UnsafeMuta
           let data = try? JSONEncoder().encode(req),
           let str = String(data: data, encoding: .utf8) else { return nil }
     return strdup(str)
+}
+
+@_cdecl("keytao_quick_add_user_word_json")
+func stub_quick_add(
+    _: UnsafePointer<CChar>?, _: UnsafePointer<CChar>?, _: UnsafePointer<CChar>?,
+    _ word: UnsafePointer<CChar>?, _ code: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>? {
+    let rt = StubRuntime.shared
+    rt.quickAddCalledOnMainThread = Thread.isMainThread
+    rt.quickAddCallCount += 1
+    let w = word.map { String(cString: $0) } ?? ""
+    let c = code.map { String(cString: $0) } ?? ""
+    return strdup("{\"ok\":true,\"word\":\"\(w)\",\"code\":\"\(c)\",\"alreadyExists\":false,\"message\":\"已添加\",\"needsDeploy\":true}")
 }
 
 @_cdecl("keytao_clear_prediction_context")
@@ -651,11 +666,25 @@ func test7_CandidateMenuEditVsInsert() {
     StubRuntime.shared.currentState = st
     vc.setCurrentStateForTesting(st)
     // Remove any leftover pending action file before staging.
-    let pendingFile = userRoot.appendingPathComponent("pending_word_action.json")
+    let pendingFile = userRoot.appendingPathComponent(".keytao-pending-action.json")
     try? FileManager.default.removeItem(at: pendingFile)
 
     vc.performCandidateWordAction(globalIndex: 0, request: req, action: "edit_code_order")
     expect(!vc.isWordCardOpenForTesting, "T7: edit_code_order must NOT open inline word card (keeps App editor path)")
+    expect(FileManager.default.fileExists(atPath: pendingFile.path), "T7: edit_code_order must stage .keytao-pending-action.json for App")
+    try? FileManager.default.removeItem(at: pendingFile)
+
+    // Small 5 (Swift): word card quick-add runs off the main thread.
+    vc.openWordCardForTesting(word: "高铁站", code: "gtz")
+    StubRuntime.shared.quickAddCalledOnMainThread = nil
+    StubRuntime.shared.quickAddCallCount = 0
+    vc.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.enter, value: nil, fallbackValue: nil))
+    for _ in 0..<20 where StubRuntime.shared.quickAddCallCount == 0 || vc.isWordCardOpenForTesting {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+    }
+    expect(StubRuntime.shared.quickAddCallCount == 1, "Small5: quickAdd called once")
+    expect(StubRuntime.shared.quickAddCalledOnMainThread == false, "Small5: quickAdd must run OFF main thread")
+    expect(!vc.isWordCardOpenForTesting, "Small5: word card closes after async quickAdd succeeds")
 }
 
 // MARK: - Startup Order & Password Field Toggle
@@ -745,13 +774,18 @@ func runPerfBenchmark() {
     view.layoutIfNeeded()
 
     let renderer = UIGraphicsImageRenderer(size: CGSize(width: 411, height: config.candidateBarHeightDp))
-    // Warm up caches
+    // Warm up caches and settle initial collapsed state for pure scroll frames.
     _ = renderer.image { ctx in
         view.layer.render(in: ctx.cgContext)
     }
 
     let frames = 120
-    // 1. Candidate scroll benchmark
+    // Trigger initial collapse on first scroll frame, then measure 120 steady-state scroll frames.
+    view.scrollInlineCandidatesForTesting(to: 1.0)
+    view.layoutIfNeeded()
+    view.resetPerfCountersForTesting()
+    let scrollFullUpdatesBefore = view.candidateAiBarForTesting.fullUpdateCountForTesting
+    let scrollChipAppliesBefore = view.candidateAiBarForTesting.chipApplyCountForTesting
     kt_alloc_start()
     let scrollStart = CFAbsoluteTimeGetCurrent()
     for i in 0..<frames {
@@ -766,13 +800,22 @@ func runPerfBenchmark() {
     kt_alloc_stop()
     let scrollAllocs = kt_alloc_count()
     let scrollBytes = kt_alloc_bytes()
+    expect(view.keyboardLayoutRebuildCountForTesting == 0, "T6: scroll must not rebuild keyboard layout (\(view.keyboardLayoutRebuildCountForTesting))")
+    expect(view.candidateMeasureCountForTesting == 0, "T6: scroll must not re-measure candidate texts (\(view.candidateMeasureCountForTesting))")
+    expect(view.candidateAiBarForTesting.fullUpdateCountForTesting == scrollFullUpdatesBefore, "T6: scroll must not run full AI bar update")
+    expect(view.candidateAiBarForTesting.chipApplyCountForTesting == scrollChipAppliesBefore, "T6: scroll must not update unchanged chips")
 
-    // 2. Handle drag benchmark
+    // 2. Handle drag benchmark (120 steady-state drag frames)
     view.beginAiHandleDragForTesting(atX: 370)
+    view.dragAiHandleForTesting(toX: 360)
+    view.layoutIfNeeded()
+    view.resetPerfCountersForTesting()
+    let dragFullUpdatesBefore = view.candidateAiBarForTesting.fullUpdateCountForTesting
+    let dragChipAppliesBefore = view.candidateAiBarForTesting.chipApplyCountForTesting
     kt_alloc_start()
     let dragStart = CFAbsoluteTimeGetCurrent()
     for i in 0..<frames {
-        let x = 370.0 - CGFloat(i % 40) * 3.5
+        let x = 360.0 - CGFloat(i % 40) * 3.5
         view.dragAiHandleForTesting(toX: x)
         view.layoutIfNeeded()
         _ = renderer.image { ctx in
@@ -783,12 +826,35 @@ func runPerfBenchmark() {
     kt_alloc_stop()
     let dragAllocs = kt_alloc_count()
     let dragBytes = kt_alloc_bytes()
+    expect(view.keyboardLayoutRebuildCountForTesting == 0, "T6: drag must not rebuild keyboard layout (\(view.keyboardLayoutRebuildCountForTesting))")
+    expect(view.candidateMeasureCountForTesting == 0, "T6: drag must not re-measure candidate texts (\(view.candidateMeasureCountForTesting))")
+    expect(view.candidateAiBarForTesting.fullUpdateCountForTesting == dragFullUpdatesBefore, "T6: drag must not run full AI bar update")
+    expect(view.candidateAiBarForTesting.chipApplyCountForTesting == dragChipAppliesBefore, "T6: drag must not update unchanged chips")
     view.endAiHandleDragForTesting(velocityX: 0)
 
-    print(String(format: "PERF scroll: %.3f ms/frame, %llu allocs/frame, %llu bytes/frame (%d frames)",
+    // Also measure layout-only (without UIGraphicsImageRenderer bitmap copy) so frame-move overhead is visible separately.
+    view.beginAiHandleDragForTesting(atX: 370)
+    view.dragAiHandleForTesting(toX: 360)
+    view.layoutIfNeeded()
+    kt_alloc_start()
+    let dragLayoutStart = CFAbsoluteTimeGetCurrent()
+    for i in 0..<frames {
+        let x = 360.0 - CGFloat(i % 40) * 3.5
+        view.dragAiHandleForTesting(toX: x)
+        view.layoutIfNeeded()
+    }
+    let dragLayoutMs = (CFAbsoluteTimeGetCurrent() - dragLayoutStart) * 1000.0
+    kt_alloc_stop()
+    let dragLayoutAllocs = kt_alloc_count()
+    let dragLayoutBytes = kt_alloc_bytes()
+    view.endAiHandleDragForTesting(velocityX: 0)
+
+    print(String(format: "PERF scroll (with render): %.3f ms/frame, %llu allocs/frame, %llu bytes/frame (%d frames)",
                  scrollElapsedMs / Double(frames), scrollAllocs / UInt64(frames), scrollBytes / UInt64(frames), frames))
-    print(String(format: "PERF drag:   %.3f ms/frame, %llu allocs/frame, %llu bytes/frame (%d frames)",
+    print(String(format: "PERF drag   (with render): %.3f ms/frame, %llu allocs/frame, %llu bytes/frame (%d frames)",
                  dragElapsedMs / Double(frames), dragAllocs / UInt64(frames), dragBytes / UInt64(frames), frames))
+    print(String(format: "PERF drag   (layout only): %.3f ms/frame, %llu allocs/frame, %llu bytes/frame (%d frames)",
+                 dragLayoutMs / Double(frames), dragLayoutAllocs / UInt64(frames), dragLayoutBytes / UInt64(frames), frames))
 }
 
 let benchOnly = CommandLine.arguments.contains("--bench")

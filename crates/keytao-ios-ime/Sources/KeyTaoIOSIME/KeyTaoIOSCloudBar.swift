@@ -23,8 +23,9 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
 
     private let handleControl = KeyTaoIOSAiHandleControl()
     private let scroll = UIScrollView()
-    private let chips = UIStackView()
     private let dismissButton = KeyTaoIOSCloseButton()
+    private let softEdgeLayer = CAGradientLayer()
+    private let panelLayer = CAShapeLayer()
     private let trailingFadeLayer = CAGradientLayer()
 
     private var chipPool: [KeyTaoIOSCloudChipButton] = []
@@ -33,6 +34,38 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
     private var currentTheme: KeyTaoImeTheme = .fallback
     private var currentFontScale: CGFloat = 1.0
     private var contentCenterYOffset: CGFloat = 0
+    private var lastStyleKey: StyleKey?
+    private var lastPanelBounds: CGRect = .zero
+    private var lastPanelPlacement: KeyTaoCandidateAiPlacement = .hidden
+    private var lastPanelCornerRadius: CGFloat = 0
+    private var lastTargetChipHeight: CGFloat = 0
+    private var lastChipsScrollHeight: CGFloat = 0
+    private(set) var fullUpdateCountForTesting = 0
+    private(set) var chipApplyCountForTesting = 0
+
+    private struct StyleKey: Equatable {
+        let themeSig: String
+        let barHeight: CGFloat
+        let fontScale: CGFloat
+        let freeRoomCenterYOffset: CGFloat
+        let hasBackdrop: Bool
+        let placement: KeyTaoCandidateAiPlacement
+        let isCollapsed: Bool
+        let showsSoftEdge: Bool
+        let showsCloseButton: Bool
+        let showsChips: Bool
+    }
+
+    private static func themeSignature(_ theme: KeyTaoImeTheme) -> String {
+        let kb = theme.mobile.keyboard
+        let tb = kb.toolbar
+        let cb = theme.mobile.candidateBar
+        func hex(_ c: KeyTaoRgba?) -> String {
+            guard let c else { return "-" }
+            return "\(c.red),\(c.green),\(c.blue),\(c.alpha)"
+        }
+        return "\(theme.mobile.isDark)|\(kb.backgroundImage ?? "")|\(hex(kb.background.rgba))|\(hex(kb.key.background.rgba))|\(hex(kb.key.foreground.rgba))|\(hex(tb.background.rgba))|\(hex(tb.foreground.rgba))|\(hex(tb.selectedBackground.rgba))|\(hex(tb.selectedForeground.rgba))|\(hex(tb.activeBackground.rgba))|\(hex(tb.activeBorderColor.rgba))|\(hex(tb.buttonBackground.rgba))|\(hex(tb.buttonBorderColor.rgba))|\(tb.buttonBorderWidth)|\(hex(cb.background.rgba))|\(hex(cb.foreground.rgba))|\(hex(cb.selectedBackground.rgba))|\(hex(cb.selectedForeground.rgba))|\(hex(cb.selectedLabelColor.rgba))|\(hex(cb.selectedBorderColor.rgba))|\(cb.selectedBorderWidth)|\(hex(cb.itemBackground.rgba))|\(hex(cb.borderColor.rgba))|\(cb.borderWidth)|\(cb.cornerRadius)|\(cb.fontScale)|\(hex(theme.ui.accentColor?.rgba))|\(theme.font.effectiveFamily ?? "")|\(theme.font.effectiveFile ?? "")|\(theme.font.effectiveIndex ?? -1)|\(theme.font.weight.rawValue)"
+    }
 
     private var areaFillColor: UIColor = .clear
     private var areaFillIsOpaque = true
@@ -64,20 +97,6 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
         scroll.clipsToBounds = true
         scroll.delegate = self
         scroll.hideEdgeEffects()
-
-        chips.axis = .horizontal
-        chips.spacing = 6
-        chips.alignment = .center
-        chips.translatesAutoresizingMaskIntoConstraints = false
-        scroll.addSubview(chips)
-        NSLayoutConstraint.activate([
-            chips.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
-            chips.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -8),
-            chips.centerYAnchor.constraint(equalTo: scroll.frameLayoutGuide.centerYAnchor),
-            chips.topAnchor.constraint(greaterThanOrEqualTo: scroll.contentLayoutGuide.topAnchor),
-            chips.bottomAnchor.constraint(lessThanOrEqualTo: scroll.contentLayoutGuide.bottomAnchor),
-            scroll.contentLayoutGuide.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor),
-        ])
 
         dismissButton.accessibilityLabel = "关闭 AI 联想"
         dismissButton.accessibilityIdentifier = "keytao-cloud-dismiss"
@@ -113,10 +132,19 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
             self?.onHandleDragCancelled?()
         }
 
+        softEdgeLayer.startPoint = CGPoint(x: 0, y: 0.5)
+        softEdgeLayer.endPoint = CGPoint(x: 1, y: 0.5)
+        softEdgeLayer.locations = [0.0, 0.35, 0.72, 1.0]
+        softEdgeLayer.isHidden = true
+
+        panelLayer.isHidden = true
+
         trailingFadeLayer.startPoint = CGPoint(x: 0, y: 0.5)
         trailingFadeLayer.endPoint = CGPoint(x: 1, y: 0.5)
         trailingFadeLayer.isHidden = true
 
+        layer.addSublayer(softEdgeLayer)
+        layer.addSublayer(panelLayer)
         addSubview(scroll)
         layer.addSublayer(trailingFadeLayer)
         addSubview(handleControl)
@@ -187,6 +215,8 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
         let panelWidth = max(0, bounds.width - leftInset)
         let h = bounds.height
 
+        updateBackgroundLayers()
+
         let handleWidth: CGFloat
         if currentLayout.placement == .afterCommit {
             handleWidth = min(32, panelWidth)
@@ -197,56 +227,119 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
         }
         let yOffset = currentLayout.placement == .freeRoom ? contentCenterYOffset : 0
         handleControl.verticalIconOffset = yOffset
-        handleControl.frame = CGRect(x: panelX, y: 0, width: handleWidth, height: h)
+        let handleFrame = CGRect(x: panelX, y: 0, width: handleWidth, height: h)
+        if handleControl.frame != handleFrame {
+            handleControl.frame = handleFrame
+        }
 
         let dismissWidth: CGFloat = currentLayout.showsCloseButton ? min(40, max(0, panelWidth - handleWidth)) : 0
-        dismissButton.isHidden = !currentLayout.showsCloseButton || dismissWidth <= 0
-        dismissButton.frame = CGRect(x: bounds.width - dismissWidth, y: 0, width: dismissWidth, height: h)
+        let dismissHidden = !currentLayout.showsCloseButton || dismissWidth <= 0
+        if dismissButton.isHidden != dismissHidden {
+            dismissButton.isHidden = dismissHidden
+        }
+        let dismissFrame = CGRect(x: bounds.width - dismissWidth, y: 0, width: dismissWidth, height: h)
+        if dismissButton.frame != dismissFrame {
+            dismissButton.frame = dismissFrame
+        }
 
-        let scrollX = handleControl.frame.maxX
-        let scrollRight = currentLayout.showsCloseButton ? dismissButton.frame.minX : bounds.width
+        let scrollX = handleFrame.maxX
+        let scrollRight = currentLayout.showsCloseButton ? dismissFrame.minX : bounds.width
         let scrollWidth = max(0, scrollRight - scrollX)
-        scroll.isHidden = !currentLayout.showsChips || scrollWidth <= 1
+        let scrollHidden = !currentLayout.showsChips || scrollWidth <= 1
+        if scroll.isHidden != scrollHidden {
+            scroll.isHidden = scrollHidden
+        }
         let scrollTop = max(0, yOffset * 2)
-        scroll.frame = CGRect(x: scrollX, y: scrollTop, width: scrollWidth, height: max(0, h - scrollTop))
+        let scrollFrame = CGRect(x: scrollX, y: scrollTop, width: scrollWidth, height: max(0, h - scrollTop))
+        if scroll.frame != scrollFrame {
+            scroll.frame = scrollFrame
+        }
 
-        let showFade = !scroll.isHidden
+        let showFade = !scrollHidden
             && (currentLayout.placement == .overlay || (currentLayout.placement == .afterCommit && areaFillIsOpaque))
             && scrollWidth > Self.trailingFadeWidth * 2
-        trailingFadeLayer.isHidden = !showFade
-        if showFade {
+        if trailingFadeLayer.isHidden != !showFade {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            trailingFadeLayer.frame = CGRect(
-                x: scroll.frame.maxX - Self.trailingFadeWidth,
+            trailingFadeLayer.isHidden = !showFade
+            CATransaction.commit()
+        }
+        if showFade {
+            let fadeFrame = CGRect(
+                x: scrollFrame.maxX - Self.trailingFadeWidth,
                 y: 0,
                 width: Self.trailingFadeWidth,
                 height: h
             )
-            trailingFadeLayer.colors = [
-                trailingFadeColor.withAlphaComponent(0).cgColor,
-                trailingFadeColor.cgColor,
-            ]
-            CATransaction.commit()
+            if trailingFadeLayer.frame != fadeFrame {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                trailingFadeLayer.frame = fadeFrame
+                CATransaction.commit()
+            }
         }
 
         let targetChipHeight = Self.chipHeight(forBarHeight: h)
-        for chip in chipPool where !chip.isHidden {
-            chip.updateFixedHeight(targetChipHeight)
+        if abs(targetChipHeight - lastTargetChipHeight) > 0.5 || abs(scrollFrame.height - lastChipsScrollHeight) > 0.5 {
+            lastTargetChipHeight = targetChipHeight
+            lastChipsScrollHeight = scrollFrame.height
+            for chip in chipPool where !chip.isHidden {
+                chip.updateFixedHeight(targetChipHeight)
+            }
+            layoutChipsInScroll(scrollHeight: scrollFrame.height, chipHeight: targetChipHeight)
         }
     }
 
-    override func draw(_ rect: CGRect) {
-        guard bounds.width > 0, bounds.height > 0,
-              currentLayout.isVisible,
-              let context = UIGraphicsGetCurrentContext() else { return }
+    private func layoutChipsInScroll(scrollHeight: CGFloat, chipHeight: CGFloat) {
+        let spacing: CGFloat = 6
+        let trailingPad: CGFloat = 8
+        let y = max(0, (scrollHeight - chipHeight) * 0.5)
+        var x: CGFloat = 0
+        for index in candidates.indices where index < chipPool.count {
+            let chip = chipPool[index]
+            guard !chip.isHidden else { continue }
+            let w = chip.intrinsicContentSize.width
+            let frame = CGRect(x: x, y: y, width: w, height: chipHeight)
+            if chip.frame != frame {
+                chip.frame = frame
+            }
+            x += w + spacing
+        }
+        let contentW = x > 0 ? (x - spacing + trailingPad) : 0
+        let targetSize = CGSize(width: contentW, height: max(scrollHeight, chipHeight))
+        if scroll.contentSize != targetSize {
+            scroll.contentSize = targetSize
+        }
+    }
 
+    private func updateBackgroundLayers() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        guard bounds.width > 0, bounds.height > 0, currentLayout.isVisible else {
+            panelLayer.isHidden = true
+            softEdgeLayer.isHidden = true
+            return
+        }
         switch currentLayout.placement {
         case .hidden, .freeRoom:
-            return
+            panelLayer.isHidden = true
+            softEdgeLayer.isHidden = true
         case .afterCommit:
-            areaFillColor.setFill()
-            UIRectFill(bounds)
+            softEdgeLayer.isHidden = true
+            let clearFill = areaFillColor == .clear || areaFillColor.cgColor.alpha < 0.005
+            panelLayer.isHidden = clearFill
+            if !clearFill {
+                panelLayer.frame = bounds
+                if lastPanelBounds != bounds || lastPanelPlacement != .afterCommit {
+                    panelLayer.path = CGPath(rect: bounds, transform: nil)
+                    lastPanelBounds = bounds
+                    lastPanelPlacement = .afterCommit
+                    lastPanelCornerRadius = 0
+                }
+                panelLayer.fillColor = areaFillColor.cgColor
+            }
         case .overlay:
             let edge = Self.softEdgeWidth
             let panelRect = CGRect(
@@ -255,37 +348,47 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
                 width: max(0, bounds.width - edge),
                 height: bounds.height
             )
-            guard panelRect.width > 0 else { return }
+            guard panelRect.width > 0 else {
+                panelLayer.isHidden = true
+                softEdgeLayer.isHidden = true
+                return
+            }
             let radius = min(panelCornerRadius, panelRect.height * 0.34, panelRect.width * 0.5)
+            panelLayer.isHidden = false
+            panelLayer.frame = bounds
+            panelLayer.fillColor = areaFillColor.cgColor
+            if lastPanelBounds != bounds || lastPanelPlacement != .overlay || abs(lastPanelCornerRadius - radius) > 0.25 {
+                let panelPath = UIBezierPath(
+                    roundedRect: panelRect,
+                    byRoundingCorners: [.topLeft, .bottomLeft],
+                    cornerRadii: CGSize(width: radius, height: radius)
+                )
+                panelLayer.path = panelPath.cgPath
+                lastPanelBounds = bounds
+                lastPanelPlacement = .overlay
+                lastPanelCornerRadius = radius
+            }
 
-            let panelPath = UIBezierPath(
-                roundedRect: panelRect,
-                byRoundingCorners: [.topLeft, .bottomLeft],
-                cornerRadii: CGSize(width: radius, height: radius)
+            // Soft left shadow via GPU gradient layer inset vertically so no square edge protrudes behind the rounded corner.
+            let vInset = min(4.5, max(2, radius * 0.35))
+            let edgeFrame = CGRect(
+                x: 0,
+                y: vInset,
+                width: edge + min(radius * 0.4, 4),
+                height: max(1, bounds.height - vInset * 2)
             )
-            // Soft shadow following the rounded left corner (inset slightly at top/bottom so no square edge shows).
-            let shadowRect = CGRect(
-                x: panelRect.minX,
-                y: min(4, panelRect.height * 0.10),
-                width: panelRect.width,
-                height: max(1, panelRect.height - min(8, panelRect.height * 0.20))
-            )
-            let shadowRadius = min(radius, shadowRect.height * 0.45, shadowRect.width * 0.5)
-            let shadowPath = UIBezierPath(
-                roundedRect: shadowRect,
-                byRoundingCorners: [.topLeft, .bottomLeft],
-                cornerRadii: CGSize(width: shadowRadius, height: shadowRadius)
-            )
-            context.saveGState()
-            context.clip(to: bounds)
-            context.setShadow(offset: CGSize(width: -3.5, height: 0), blur: 6.5, color: softEdgeColor.cgColor)
-            areaFillColor.setFill()
-            shadowPath.fill()
-            context.restoreGState()
-
-            areaFillColor.setFill()
-            panelPath.fill()
+            softEdgeLayer.isHidden = false
+            if softEdgeLayer.frame != edgeFrame {
+                softEdgeLayer.frame = edgeFrame
+                softEdgeLayer.cornerRadius = min(radius * 0.5, edgeFrame.height * 0.4)
+                softEdgeLayer.maskedCorners = [.layerMinXMinYCorner, .layerMinXMaxYCorner]
+            }
         }
+    }
+
+    func updateLayoutFrameOnly(_ layout: KeyTaoCandidateAiRowLayout) {
+        currentLayout = layout
+        setNeedsLayout()
     }
 
     func setSparkleLoadingPhase(_ phase: CGFloat?) {
@@ -301,6 +404,29 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
         freeRoomCenterYOffset: CGFloat = 0,
         hasBackdrop: Bool = false
     ) {
+        let styleKey = StyleKey(
+            themeSig: Self.themeSignature(theme),
+            barHeight: barHeight,
+            fontScale: fontScale,
+            freeRoomCenterYOffset: freeRoomCenterYOffset,
+            hasBackdrop: hasBackdrop,
+            placement: layout.placement,
+            isCollapsed: layout.isCollapsed,
+            showsSoftEdge: layout.showsSoftEdge,
+            showsCloseButton: layout.showsCloseButton,
+            showsChips: layout.showsChips
+        )
+        let styleChanged = styleKey != lastStyleKey
+        let candidatesChanged = candidates != self.candidates
+        if !styleChanged && !candidatesChanged {
+            if layout != currentLayout {
+                currentLayout = layout
+                setNeedsLayout()
+            }
+            return
+        }
+        fullUpdateCountForTesting += 1
+        lastStyleKey = styleKey
         let layoutChanged = layout != currentLayout || abs(freeRoomCenterYOffset - contentCenterYOffset) > 0.5
         currentLayout = layout
         currentTheme = theme
@@ -380,6 +506,20 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
             ? UIColor.black.withAlphaComponent(0.32)
             : Self.mix(accentRgba, KeyTaoRgba(red: 51, green: 80, blue: 138, alpha: 255), amount: 0.55)
                 .uiColor.withAlphaComponent(0.11)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        trailingFadeLayer.colors = [
+            trailingFadeColor.withAlphaComponent(0).cgColor,
+            trailingFadeColor.cgColor,
+        ]
+        softEdgeLayer.colors = [
+            softEdgeColor.withAlphaComponent(0).cgColor,
+            softEdgeColor.withAlphaComponent(softEdgeColor.cgColor.alpha * 0.14).cgColor,
+            softEdgeColor.withAlphaComponent(softEdgeColor.cgColor.alpha * 0.55).cgColor,
+            softEdgeColor.cgColor,
+        ]
+        panelLayer.fillColor = areaFillColor.cgColor
+        CATransaction.commit()
 
         handleControl.tintColor = accentRgba.uiColor
         handleControl.isDraggable = (layout.placement == .overlay || layout.placement == .freeRoom)
@@ -452,7 +592,6 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
             ? 0
             : max(pixel, style.borderWidth > 0 ? style.borderWidth : toolbar.buttonBorderWidth)
 
-        let candidatesChanged = candidates != self.candidates
         if candidatesChanged {
             self.candidates = candidates
             ensureChipPool(count: candidates.count, height: chipHeight)
@@ -466,7 +605,7 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
                 let highlighted = index == 0
                 chip.isHidden = false
                 chip.updateFixedHeight(chipHeight)
-                chip.apply(
+                if chip.apply(
                     text: candidate.text,
                     replaceText: candidate.replace,
                     font: chipFont,
@@ -475,16 +614,20 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
                     borderColor: highlighted ? selectedBorder : itemBorder,
                     borderWidth: highlighted ? selectedBorderWidth : itemBorderWidth,
                     cornerRadius: cornerRadius
-                )
+                ) {
+                    chipApplyCountForTesting += 1
+                }
             } else {
                 chip.isHidden = true
             }
         }
 
-        if layoutChanged {
+        let scrollTop = max(0, (layout.placement == .freeRoom ? freeRoomCenterYOffset : 0) * 2)
+        layoutChipsInScroll(scrollHeight: max(0, barHeight - scrollTop), chipHeight: chipHeight)
+        if layoutChanged || styleChanged {
             setNeedsLayout()
         }
-        setNeedsDisplay()
+        updateBackgroundLayers()
     }
 
     func accessibleChildren() -> [Any] {
@@ -546,7 +689,7 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
                 ))
             }
             chipPool.append(chip)
-            chips.addArrangedSubview(chip)
+            scroll.addSubview(chip)
         }
     }
 
@@ -760,7 +903,6 @@ private final class KeyTaoIOSCloudChipButton: UIButton {
     var onTap: ((CGPoint, Int64) -> Void)?
 
     private var fixedHeight: CGFloat
-    private var heightConstraint: NSLayoutConstraint?
     private var text: String = ""
     private var replaceText: String?
     private var baseFont: UIFont = .systemFont(ofSize: 14.5)
@@ -771,6 +913,11 @@ private final class KeyTaoIOSCloudChipButton: UIButton {
     private var pillCornerRadius: CGFloat = 6
     private var touchDownTimeMs: Int64 = 0
     private var touchDownPointInKeyboard: CGPoint = .zero
+    private var cachedPlaced: KeyTaoFittedTextPlacement?
+    private var cachedIntrinsicWidth: CGFloat = 0
+    private var cachedWrongWidth: CGFloat = 0
+    private var cachedSuffixText: String = ""
+    private var cachedSuffixWidth: CGFloat = 0
 
     init(height: CGFloat) {
         self.fixedHeight = height
@@ -778,11 +925,6 @@ private final class KeyTaoIOSCloudChipButton: UIButton {
         isOpaque = false
         backgroundColor = .clear
         contentMode = .redraw
-        let hc = heightAnchor.constraint(equalToConstant: height)
-        hc.isActive = true
-        self.heightConstraint = hc
-        setContentCompressionResistancePriority(.required, for: .horizontal)
-        setContentHuggingPriority(.required, for: .horizontal)
         accessibilityTraits = .button
         addTarget(self, action: #selector(handleTouchDown(_:event:)), for: .touchDown)
         addTarget(self, action: #selector(handleTouchUpInside), for: .touchUpInside)
@@ -802,11 +944,11 @@ private final class KeyTaoIOSCloudChipButton: UIButton {
     func updateFixedHeight(_ height: CGFloat) {
         guard abs(height - fixedHeight) > 0.5 else { return }
         fixedHeight = height
-        heightConstraint?.constant = height
-        invalidateIntrinsicContentSize()
+        recomputeTextMetrics()
         setNeedsDisplay()
     }
 
+    @discardableResult
     func apply(
         text: String,
         replaceText: String?,
@@ -816,7 +958,19 @@ private final class KeyTaoIOSCloudChipButton: UIButton {
         borderColor: UIColor,
         borderWidth: CGFloat,
         cornerRadius: CGFloat
-    ) {
+    ) -> Bool {
+        let textOrFontChanged = self.text != text
+            || self.replaceText != replaceText
+            || self.baseFont != font
+            || abs(self.strokeWidth - borderWidth) > 0.01
+            || cachedPlaced == nil
+        let visualsChanged = textOrFontChanged
+            || self.foregroundColor != foreground
+            || self.pillBackgroundColor != background
+            || self.strokeColor != borderColor
+            || abs(self.pillCornerRadius - cornerRadius) > 0.01
+        guard visualsChanged else { return false }
+
         self.text = text
         self.replaceText = replaceText
         self.baseFont = font
@@ -825,9 +979,30 @@ private final class KeyTaoIOSCloudChipButton: UIButton {
         self.strokeColor = borderColor
         self.strokeWidth = borderWidth
         self.pillCornerRadius = cornerRadius
-        self.accessibilityLabel = replaceText.map { "\($0) 替换为 \(text)" } ?? text
-        invalidateIntrinsicContentSize()
+        if textOrFontChanged {
+            self.accessibilityLabel = replaceText.map { "\($0) 替换为 \(text)" } ?? text
+            recomputeTextMetrics()
+        }
         setNeedsDisplay()
+        return true
+    }
+
+    private func recomputeTextMetrics() {
+        let placed = fittedPlacement(for: fixedHeight)
+        cachedPlaced = placed
+        if let wrong = replaceText, !wrong.isEmpty {
+            let suffix = " " + text
+            cachedWrongWidth = KeyTaoIOSTextMetrics.measureWidth(wrong, font: placed.font)
+            cachedSuffixText = suffix
+            cachedSuffixWidth = KeyTaoIOSTextMetrics.measureWidth(suffix, font: placed.font)
+            cachedIntrinsicWidth = ceil(cachedWrongWidth + cachedSuffixWidth) + Self.horizontalPadding * 2
+        } else {
+            cachedWrongWidth = 0
+            cachedSuffixText = ""
+            cachedSuffixWidth = 0
+            let textWidth = ceil(KeyTaoIOSTextMetrics.measureWidth(text, font: placed.font))
+            cachedIntrinsicWidth = textWidth + Self.horizontalPadding * 2
+        }
     }
 
     @objc private func handleTouchDown(_ sender: UIButton, event: UIEvent) {
@@ -881,10 +1056,8 @@ private final class KeyTaoIOSCloudChipButton: UIButton {
     }
 
     override var intrinsicContentSize: CGSize {
-        let placed = fittedPlacement(for: fixedHeight)
-        let fullText = replaceText.map { "\($0) \(text)" } ?? text
-        let textWidth = ceil(KeyTaoIOSTextMetrics.measureWidth(fullText, font: placed.font))
-        return CGSize(width: textWidth + Self.horizontalPadding * 2, height: fixedHeight)
+        if cachedPlaced == nil { recomputeTextMetrics() }
+        return CGSize(width: cachedIntrinsicWidth, height: fixedHeight)
     }
 
     override func draw(_ rect: CGRect) {
@@ -908,16 +1081,16 @@ private final class KeyTaoIOSCloudChipButton: UIButton {
             borderPath.stroke()
         }
 
-        let placed = fittedPlacement(for: rect.height)
+        let placed = cachedPlaced ?? fittedPlacement(for: rect.height)
         let baselineY = rect.minY + placed.baselineOffsetFromTop
         let textRect = rect.insetBy(dx: Self.horizontalPadding, dy: 0)
         guard textRect.width > 0 else { return }
 
         if let wrong = replaceText, !wrong.isEmpty {
             let strikeColor = foregroundColor.withAlphaComponent(0.58)
-            let wrongWidth = KeyTaoIOSTextMetrics.measureWidth(wrong, font: placed.font)
-            let suffix = " " + text
-            let suffixWidth = KeyTaoIOSTextMetrics.measureWidth(suffix, font: placed.font)
+            let wrongWidth = cachedWrongWidth
+            let suffix = cachedSuffixText
+            let suffixWidth = cachedSuffixWidth
             let totalWidth = wrongWidth + suffixWidth
             let startX = textRect.midX - totalWidth * 0.5
             let wrongRect = CGRect(x: startX, y: rect.minY, width: wrongWidth, height: rect.height)

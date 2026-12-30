@@ -334,6 +334,13 @@ private final class WordCardFieldControl: UIControl {
     private var cornerRadius: CGFloat = 7
     private var pixel: CGFloat = 0.5
     private var trailingReserve: CGFloat = 0
+    private var cachedBoundsSize: CGSize = .zero
+    private var cachedLabelPlaced: KeyTaoFittedTextPlacement?
+    private var cachedLabelWidth: CGFloat = 0
+    private var cachedValuePlaced: KeyTaoFittedTextPlacement?
+    private var cachedDisplayText: String = ""
+    private var cachedDisplayWidth: CGFloat = 0
+    private var metricsDirty = true
 
     init(placeholder: String) {
         self.placeholder = placeholder
@@ -375,11 +382,79 @@ private final class WordCardFieldControl: UIControl {
         self.cornerRadius = cornerRadius
         self.pixel = pixel
         self.trailingReserve = trailingReserve
+        metricsDirty = true
+        recomputeMetricsIfNeeded()
         setNeedsDisplay()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if cachedBoundsSize != bounds.size {
+            metricsDirty = true
+            recomputeMetricsIfNeeded()
+        }
+    }
+
+    private func recomputeMetricsIfNeeded() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        guard metricsDirty || cachedBoundsSize != bounds.size else { return }
+        metricsDirty = false
+        cachedBoundsSize = bounds.size
+
+        let padX: CGFloat = 7
+        let innerH = max(1, bounds.height - 4)
+        let labelPlaced = KeyTaoIOSTextMetrics.placement(for: labelFont, boxHeight: innerH)
+        let labelW = ceil(KeyTaoIOSTextMetrics.measureWidth(placeholder, font: labelPlaced.font))
+        cachedLabelPlaced = labelPlaced
+        cachedLabelWidth = labelW
+
+        let valueX = padX + labelW + 5
+        let valueRight = max(valueX, bounds.width - padX - trailingReserve)
+        let valueAvail = max(0, valueRight - valueX)
+        let caretW: CGFloat = 1.6
+        let caretGap: CGFloat = 2
+        let textMaxW = max(0, valueAvail - (isFieldFocused ? (caretW + caretGap) : 0))
+
+        let valuePlaced = KeyTaoIOSTextMetrics.placement(for: textFont, boxHeight: innerH)
+        cachedValuePlaced = valuePlaced
+
+        if text.isEmpty {
+            cachedDisplayText = ""
+            cachedDisplayWidth = 0
+            return
+        }
+        let fullW = KeyTaoIOSTextMetrics.measureWidth(text, font: valuePlaced.font)
+        if fullW <= textMaxW {
+            cachedDisplayText = text
+            cachedDisplayWidth = fullW
+            return
+        }
+        let chars = Array(text)
+        var lo = 1
+        var hi = chars.count
+        var bestText = "…" + String(chars.suffix(1))
+        var bestW = KeyTaoIOSTextMetrics.measureWidth(bestText, font: valuePlaced.font)
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            let candidate = "…" + String(chars.suffix(mid))
+            let w = KeyTaoIOSTextMetrics.measureWidth(candidate, font: valuePlaced.font)
+            if w <= textMaxW {
+                bestText = candidate
+                bestW = w
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        cachedDisplayText = bestText
+        cachedDisplayWidth = bestW
     }
 
     override func draw(_ rect: CGRect) {
         guard rect.width > 0, rect.height > 0, let ctx = UIGraphicsGetCurrentContext() else { return }
+        if metricsDirty || cachedBoundsSize != bounds.size {
+            recomputeMetricsIfNeeded()
+        }
         let radius = min(cornerRadius, rect.height * 0.5)
         let borderW: CGFloat = isFieldFocused ? 1.6 : max(pixel, 1.0)
         let inset = borderW * 0.5
@@ -394,9 +469,8 @@ private final class WordCardFieldControl: UIControl {
         let padX: CGFloat = 7
         let innerTop = rect.minY + 2
         let innerH = max(1, rect.height - 4)
-        let labelPlaced = KeyTaoIOSTextMetrics.placement(for: labelFont, boxHeight: innerH)
-        let labelW = ceil(KeyTaoIOSTextMetrics.measureWidth(placeholder, font: labelPlaced.font))
-        let labelRect = CGRect(x: rect.minX + padX, y: innerTop, width: labelW, height: innerH)
+        guard let labelPlaced = cachedLabelPlaced, let valuePlaced = cachedValuePlaced else { return }
+        let labelRect = CGRect(x: rect.minX + padX, y: innerTop, width: cachedLabelWidth, height: innerH)
         KeyTaoIOSTextMetrics.drawTextAtBaseline(
             placeholder,
             rect: labelRect,
@@ -411,40 +485,21 @@ private final class WordCardFieldControl: UIControl {
         let valueAvail = max(0, valueRight - valueX)
         let caretW: CGFloat = 1.6
         let caretGap: CGFloat = 2
-
-        let valuePlaced = KeyTaoIOSTextMetrics.placement(for: textFont, boxHeight: innerH)
-        let displayText: String
         let textMaxW = max(0, valueAvail - (isFieldFocused ? (caretW + caretGap) : 0))
-        if text.isEmpty {
-            displayText = ""
-        } else {
-            let fullW = KeyTaoIOSTextMetrics.measureWidth(text, font: valuePlaced.font)
-            if fullW <= textMaxW {
-                displayText = text
-            } else {
-                // Keep the tail near the caret visible when text overflows a narrow field.
-                var tail = text
-                while tail.count > 1 && KeyTaoIOSTextMetrics.measureWidth("…" + tail, font: valuePlaced.font) > textMaxW {
-                    tail.removeFirst()
-                }
-                displayText = "…" + tail
-            }
-        }
 
         ctx.saveGState()
         ctx.clip(to: CGRect(x: valueX, y: rect.minY, width: valueAvail, height: rect.height))
         var caretX = valueX
-        if !displayText.isEmpty {
-            let drawnW = KeyTaoIOSTextMetrics.measureWidth(displayText, font: valuePlaced.font)
+        if !cachedDisplayText.isEmpty {
             KeyTaoIOSTextMetrics.drawTextAtBaseline(
-                displayText,
-                rect: CGRect(x: valueX, y: innerTop, width: max(drawnW, textMaxW), height: innerH),
+                cachedDisplayText,
+                rect: CGRect(x: valueX, y: innerTop, width: max(cachedDisplayWidth, textMaxW), height: innerH),
                 baselineY: innerTop + valuePlaced.baselineOffsetFromTop,
                 color: textColor,
                 font: valuePlaced.font,
                 alignment: .left
             )
-            caretX = min(valueRight - caretW, valueX + drawnW + caretGap)
+            caretX = min(valueRight - caretW, valueX + cachedDisplayWidth + caretGap)
         }
         if isFieldFocused && valueAvail >= caretW {
             let caretH = min(innerH - 6, max(12, valuePlaced.font.pointSize * 1.15))

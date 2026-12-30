@@ -55,6 +55,7 @@ skip = {
     'keytao_session_set_input_policy_json',
     'keytao_session_raw_input',
     'keytao_session_candidate_word_action_global_json',
+    'keytao_quick_add_user_word_json',
     'keytao_engine_enabled_at',
     'keytao_clear_prediction_context',
     'keytao_set_prediction_callback',
