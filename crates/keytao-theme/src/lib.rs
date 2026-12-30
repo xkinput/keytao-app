@@ -1136,7 +1136,14 @@ pub fn resolve_theme_from_paths_with_system_scheme(
 /// Scale candidate spacing and secondary fonts from the default candidate size.
 pub fn scaled_candidate_panel(theme: &ResolvedImeTheme) -> ResolvedImeTheme {
     static DEFAULT_FONT_SIZE: OnceLock<f32> = OnceLock::new();
-    let default_size = DEFAULT_FONT_SIZE.get_or_init(|| ResolvedImeTheme::default().font.size);
+    let default_size = DEFAULT_FONT_SIZE.get_or_init(|| {
+        default_partial_theme()
+            .font
+            .as_ref()
+            .and_then(|font| font.size)
+            .map(|size| clamp(size, MIN_CANDIDATE_FONT_SIZE, MAX_CANDIDATE_FONT_SIZE))
+            .unwrap_or(17.0)
+    });
     let scale = theme.font.size / *default_size;
     let mut theme = theme.clone();
     theme.font.label_size *= scale;
@@ -1240,6 +1247,57 @@ pub fn resolve_candidate_panel_preview_from_paths(
     Ok(scaled_candidate_panel(&theme))
 }
 
+fn default_theme_yaml_value() -> &'static serde_yaml::Value {
+    static BASE: OnceLock<serde_yaml::Value> = OnceLock::new();
+    BASE.get_or_init(|| {
+        serde_yaml::from_str::<serde_yaml::Value>(DEFAULT_THEME_YAML)
+            .expect("bundled default-theme.yaml must be valid YAML")
+    })
+}
+
+fn default_partial_theme() -> &'static PartialTheme {
+    static PARTIAL: OnceLock<PartialTheme> = OnceLock::new();
+    PARTIAL.get_or_init(|| {
+        serde_yaml::from_str::<PartialTheme>(DEFAULT_THEME_YAML)
+            .expect("bundled default-theme.yaml must parse as PartialTheme")
+    })
+}
+
+pub(crate) fn default_legacy_theme(scheme: EffectiveColorScheme) -> &'static ResolvedImeTheme {
+    static LIGHT: OnceLock<ResolvedImeTheme> = OnceLock::new();
+    static DARK: OnceLock<ResolvedImeTheme> = OnceLock::new();
+    let slot = match scheme {
+        EffectiveColorScheme::Light => &LIGHT,
+        EffectiveColorScheme::Dark => &DARK,
+    };
+    slot.get_or_init(|| {
+        resolve_legacy_partials_in(vec![default_partial_theme().clone()], scheme, None)
+    })
+}
+
+pub(crate) fn resolve_local_ui_from_json(
+    base: &serde_json::Value,
+    system_scheme: EffectiveColorScheme,
+) -> UiTheme {
+    let mut ui = UiTheme::default();
+    if let Some(partial_ui) = default_partial_theme().ui.clone() {
+        ui.apply(partial_ui);
+    }
+    if base.as_object().is_some_and(|obj| !obj.is_empty()) {
+        if let Ok(partial) = serde_json::from_value::<PartialTheme>(base.clone()) {
+            if let Some(partial_ui) = partial.ui {
+                ui.apply(partial_ui);
+            }
+        }
+    }
+    ui.effective_color_scheme = match ui.color_scheme {
+        UiColorScheme::Auto => system_scheme,
+        UiColorScheme::Light => EffectiveColorScheme::Light,
+        UiColorScheme::Dark => EffectiveColorScheme::Dark,
+    };
+    ui
+}
+
 fn resolve_theme_with_pending_settings(
     default_theme_path: Option<&Path>,
     user_theme_path: Option<&Path>,
@@ -1251,8 +1309,11 @@ fn resolve_theme_with_pending_settings(
         source::parse_compilation_base_yaml(&content).ok().map(|(value, _)| value)
     });
     // Only a bundled file that somebody changed is a choice.
-    let base = serde_yaml::from_str::<serde_yaml::Value>(DEFAULT_THEME_YAML).ok();
-    if pending_settings.is_none() && (bundled.is_none() || bundled == base) {
+    if pending_settings.is_none()
+        && bundled
+            .as_ref()
+            .is_none_or(|value| value == default_theme_yaml_value())
+    {
         let user = user.as_ref().map_or(Ok(serde_json::json!({})), serde_json::to_value);
         let unchosen = user
             .ok()
@@ -1284,11 +1345,8 @@ fn resolve_runtime_theme_in(
     pending_settings: Option<PartialTheme>,
     user_fonts_dir: Option<&Path>,
 ) -> ResolvedImeTheme {
-    let mut partials = Vec::new();
+    let mut partials = vec![default_partial_theme().clone()];
     let mut compiled = None;
-    if let Ok(partial) = serde_yaml::from_str::<PartialTheme>(DEFAULT_THEME_YAML) {
-        partials.push(partial);
-    }
     for mut value in overlays {
         let partial = match PartialTheme::deserialize(&value) {
             Ok(partial) => partial,
@@ -1422,7 +1480,10 @@ pub(crate) fn resolve_legacy_theme_yaml(
     yaml: &str,
     scheme: EffectiveColorScheme,
 ) -> ResolvedImeTheme {
-    let mut partials = vec![serde_yaml::from_str(DEFAULT_THEME_YAML).expect("bundled theme")];
+    if yaml.trim().is_empty() {
+        return default_legacy_theme(scheme).clone();
+    }
+    let mut partials = vec![default_partial_theme().clone()];
     if let Ok(partial) = serde_yaml::from_str(yaml) {
         partials.push(partial);
     }
@@ -1897,7 +1958,7 @@ impl ResolvedImeTheme {
 /// The base below every theme file, not the look of a KeyTao without one.
 impl Default for ResolvedImeTheme {
     fn default() -> Self {
-        resolve_runtime_theme([], EffectiveColorScheme::Light, None)
+        default_legacy_theme(EffectiveColorScheme::Light).clone()
     }
 }
 

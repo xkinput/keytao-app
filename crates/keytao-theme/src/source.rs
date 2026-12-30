@@ -59,11 +59,24 @@ pub fn parse_theme_source_json(text: &str) -> Result<ThemeSource, String> {
     parse_value(
         serde_json::from_str(text).map_err(|e| e.to_string())?,
         false,
+        true,
     )
 }
 
 pub(crate) fn parse_local_theme_source(value: Value) -> Result<ThemeSource, String> {
-    parse_value(value, true)
+    parse_value(value, true, true)
+}
+
+pub(crate) fn parse_built_in_theme_source(text: &str) -> Result<ThemeSource, String> {
+    if text.len() > MAX_THEME_SOURCE_BYTES {
+        return Err("theme source exceeds 64 KiB".into());
+    }
+    let value: Value = if text.trim_start().starts_with('{') {
+        serde_json::from_str(text).map_err(|e| e.to_string())?
+    } else {
+        serde_yaml::from_str(text).map_err(|e| e.to_string())?
+    };
+    parse_value(value, true, false)
 }
 
 /// Validate an id before using it as a filename on any supported platform.
@@ -97,14 +110,20 @@ fn depth(value: &Value) -> usize {
     }
 }
 
-fn parse_value(mut value: Value, preserve_local_text: bool) -> Result<ThemeSource, String> {
+fn parse_value(
+    mut value: Value,
+    preserve_local_text: bool,
+    check_contrast_warnings: bool,
+) -> Result<ThemeSource, String> {
     if !value.is_object() {
         return Err("theme source must be an object".into());
     }
     if depth(&value) > MAX_THEME_SOURCE_DEPTH {
         return Err("theme source nesting exceeds 8".into());
     }
-    if crate::share::canonical_json(&value)?.len() > MAX_THEME_SOURCE_BYTES {
+    if check_contrast_warnings
+        && crate::share::canonical_json(&value)?.len() > MAX_THEME_SOURCE_BYTES
+    {
         return Err("theme source exceeds 64 KiB".into());
     }
     match value.get("version").and_then(Value::as_u64) {
@@ -122,7 +141,7 @@ fn parse_value(mut value: Value, preserve_local_text: bool) -> Result<ThemeSourc
     normalize_aliases(&mut value);
     let mut report = ImportReport::default();
     let schema = source_schema(preserve_local_text);
-    let valid = validate_object(&mut value, &schema, "", &mut report);
+    let valid = validate_object(&mut value, schema, "", &mut report);
     if valid["meta"]["name"].as_str().is_none_or(str::is_empty) {
         return Err("theme name is empty".into());
     }
@@ -131,6 +150,9 @@ fn parse_value(mut value: Value, preserve_local_text: bool) -> Result<ThemeSourc
         valid,
         report,
     };
+    if !check_contrast_warnings {
+        return Ok(source);
+    }
     for scheme in [EffectiveColorScheme::Light, EffectiveColorScheme::Dark] {
         let t = resolve_theme_source(&source, scheme);
         if contrast_ratio(t.panel.background, t.candidate.foreground) < 3.0 {
@@ -207,7 +229,14 @@ fn normalize_aliases(v: &mut Value) {
     }
 }
 
-fn source_schema(preserve_local_text: bool) -> Value {
+fn source_schema(preserve_local_text: bool) -> &'static Value {
+    static LOCAL: OnceLock<Value> = OnceLock::new();
+    static SHARED: OnceLock<Value> = OnceLock::new();
+    let slot = if preserve_local_text { &LOCAL } else { &SHARED };
+    slot.get_or_init(|| build_source_schema(preserve_local_text))
+}
+
+fn build_source_schema(preserve_local_text: bool) -> Value {
     let pc = resolved_to_flat(&ResolvedImeTheme::schema_base(UiTheme::default()));
     let common = json!({"accentColor":"color", "backgroundColor":"color", "cornerRadius":0, "font":{"family":if preserve_local_text { "localFamily" } else { "family" }, "weight":"weight"}});
     let mut pc_schema = pc;
@@ -535,19 +564,48 @@ fn validate_leaf(
 }
 
 fn sanitize_pc_number(path: &str, number: f64) -> Option<f64> {
-    let (section, field) = path.split_once('.')?;
+    let (_, field) = path.split_once('.')?;
     // An angle without its stops does not survive the resolver.
     if field.ends_with("Angle") {
         return crate::mobile_theme::sanitize_mobile_number(field, number);
     }
-    let number = number.clamp(-f64::from(f32::MAX), f64::from(f32::MAX));
-    let partial: PartialTheme = serde_json::from_value(json!({section:{field:number}})).ok()?;
-    let mut theme = ResolvedImeTheme::schema_base(UiTheme::default());
-    theme.apply(partial);
-    resolved_to_flat(&theme.sanitized())
-        .get(section)?
-        .get(field)?
-        .as_f64()
+    let (min, max) = match path {
+        "font.size" => (MIN_CANDIDATE_FONT_SIZE, MAX_CANDIDATE_FONT_SIZE),
+        "font.labelSize" | "font.commentSize" | "font.preeditSize" => (9.0, 28.0),
+        "panel.borderWidth" | "modeHint.borderWidth" => (0.0, 4.0),
+        "panel.cornerRadius"
+        | "panel.paddingY"
+        | "panel.paddingTop"
+        | "panel.paddingBottom"
+        | "panel.preeditPaddingX"
+        | "candidate.paddingX" => (0.0, 28.0),
+        "panel.paddingX" | "panel.paddingRight" | "panel.paddingLeft" | "modeHint.cornerRadius" => {
+            (0.0, 32.0)
+        }
+        "panel.gap" | "candidate.cornerRadius" | "candidate.paddingY" => (0.0, 24.0),
+        "panel.preeditGap" | "panel.preeditMinHeight" => (0.0, 48.0),
+        "panel.minWidth" => (0.0, 480.0),
+        "panel.maxWidth" => (160.0, 2400.0),
+        "panel.maxHeight" => (80.0, 1600.0),
+        "panel.screenMargin" => (0.0, 40.0),
+        "candidate.borderWidth" => (0.0, 3.0),
+        "candidate.inlineGap" => (0.0, 18.0),
+        "candidate.minHeight" => (20.0, 72.0),
+        "candidate.maxWidth" => (72.0, 640.0),
+        "navigation.buttonSize" => (18.0, 56.0),
+        "navigation.cornerRadius" => (0.0, 20.0),
+        "modeHint.fontSize" => (10.0, 42.0),
+        "modeHint.width" => (28.0, 180.0),
+        "modeHint.height" => (22.0, 140.0),
+        "modeHint.duration" => (0.15, 4.0),
+        _ => return None,
+    };
+    let clamped = crate::clamp(
+        number.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32,
+        min,
+        max,
+    );
+    Some(f64::from(clamped))
 }
 
 pub(crate) fn color_hex(c: RgbaColor) -> String {
@@ -655,7 +713,7 @@ pub fn resolve_theme_source(
                     .and_then(Value::as_str)
                     .and_then(parse_color)
                     .unwrap_or_else(|| {
-                        resolve_legacy_theme_yaml("", EffectiveColorScheme::Light)
+                        default_legacy_theme(EffectiveColorScheme::Light)
                             .panel
                             .background
                     });
@@ -672,7 +730,7 @@ pub fn resolve_theme_source(
         _ => scheme,
     };
     let v = variant(source, effective);
-    let mut theme = resolve_legacy_theme_yaml("", effective);
+    let mut theme = default_legacy_theme(effective).clone();
     theme.ui.effective_color_scheme = effective;
     let common = &v["common"];
     theme.ui.accent_color = common["accentColor"].as_str().and_then(parse_color);
@@ -696,7 +754,7 @@ pub fn resolve_theme_source(
             } else {
                 EffectiveColorScheme::Light
             };
-            let alternate = resolve_legacy_theme_yaml("", alternate_scheme);
+            let alternate = default_legacy_theme(alternate_scheme);
             if contrast_ratio(bg, alternate.candidate.foreground)
                 > contrast_ratio(bg, theme.candidate.foreground)
             {
@@ -1454,5 +1512,62 @@ mod tests {
             "expected warning for unreadable stop, got {:?}",
             low.report.warnings
         );
+    }
+
+    #[test]
+    fn fast_sanitize_pc_number_matches_full_resolver_for_all_fields() {
+        let fields = [
+            "font.size",
+            "font.labelSize",
+            "font.commentSize",
+            "font.preeditSize",
+            "panel.borderWidth",
+            "panel.cornerRadius",
+            "panel.paddingX",
+            "panel.paddingY",
+            "panel.paddingTop",
+            "panel.paddingRight",
+            "panel.paddingBottom",
+            "panel.paddingLeft",
+            "panel.gap",
+            "panel.preeditGap",
+            "panel.preeditPaddingX",
+            "panel.preeditMinHeight",
+            "panel.minWidth",
+            "panel.maxWidth",
+            "panel.maxHeight",
+            "panel.screenMargin",
+            "candidate.borderWidth",
+            "candidate.cornerRadius",
+            "candidate.paddingX",
+            "candidate.paddingY",
+            "candidate.inlineGap",
+            "candidate.minHeight",
+            "candidate.maxWidth",
+            "navigation.buttonSize",
+            "navigation.cornerRadius",
+            "modeHint.borderWidth",
+            "modeHint.fontSize",
+            "modeHint.width",
+            "modeHint.height",
+            "modeHint.cornerRadius",
+            "modeHint.duration",
+        ];
+        for path in fields {
+            let (section, field) = path.split_once('.').unwrap();
+            for value in [-100.0_f64, 0.0, 0.1, 12.5, 17.0, 50.0, 5000.0] {
+                let clamped_input = value.clamp(-f64::from(f32::MAX), f64::from(f32::MAX));
+                let partial: PartialTheme =
+                    serde_json::from_value(json!({section: {field: clamped_input}})).unwrap();
+                let mut theme = ResolvedImeTheme::schema_base(UiTheme::default());
+                theme.apply(partial);
+                let expected = resolved_to_flat(&theme.sanitized())
+                    .get(section)
+                    .and_then(|s| s.get(field))
+                    .and_then(Value::as_f64);
+                let actual = sanitize_pc_number(path, value);
+                assert_eq!(actual, expected, "mismatch for {path} at {value}");
+            }
+        }
     }
 }
