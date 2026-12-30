@@ -1737,7 +1737,7 @@ mod tests {
         fs::write(&dict, text.replace("甲\taa", "格试文本\taa")).unwrap();
         fs::write(
             dir.join(keytao_core::english_mode::SETTINGS_FILE),
-            r#"{"cloudPrediction":{"enabled":true,"delayMs":0,"contextChars":8,"composing":false}}"#,
+            r#"{"cloudPrediction":{"enabled":true,"delayMs":0,"contextChars":8,"composing":false},"inputHabits":{"enabled":false}}"#,
         )
         .unwrap();
         let engine = CoreEngine::with_dirs(&dir, dir.to_string_lossy());
