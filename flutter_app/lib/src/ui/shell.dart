@@ -735,7 +735,7 @@ class _PageDeckState extends State<_PageDeck>
                     child: IgnorePointer(
                       ignoring: !active,
                       child: TickerMode(
-                        enabled: slot.settled,
+                        enabled: visible,
                         child: SlideTransition(
                           key: ValueKey('page-slide-${page.id}'),
                           position: moving
