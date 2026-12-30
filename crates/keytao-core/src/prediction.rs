@@ -262,10 +262,13 @@ mod runtime {
         lock_ignore_poison, Candidate, ImeState, PendingRuntimeInput, PredictionSource,
     };
     use std::{
-        collections::VecDeque,
+        collections::{HashSet, VecDeque},
         panic::{catch_unwind, AssertUnwindSafe},
         path::{Path, PathBuf},
-        sync::{Arc, Condvar, Mutex, PoisonError, Weak},
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            Arc, Condvar, Mutex, PoisonError, Weak,
+        },
         thread,
         time::{Duration, Instant},
     };
@@ -426,6 +429,8 @@ mod runtime {
         pub(crate) habit_chain: HabitChain,
         pub(crate) habit_context: Option<LookupContext>,
         pub(crate) active_habits: Vec<String>,
+        pub(crate) ai_candidate_texts: HashSet<String>,
+        pub(crate) forgotten_texts: Vec<String>,
         pub(crate) overlay_in_use: bool,
         pub(crate) selection_explicit: bool,
         pub(crate) ai_swapped: bool,
@@ -449,6 +454,8 @@ mod runtime {
                 habit_chain: HabitChain::default(),
                 habit_context: None,
                 active_habits: Vec::new(),
+                ai_candidate_texts: HashSet::new(),
+                forgotten_texts: Vec::new(),
                 overlay_in_use: false,
                 selection_explicit: false,
                 ai_swapped: false,
@@ -501,6 +508,7 @@ mod runtime {
             self.selection_explicit = false;
             self.ai_swapped = false;
             self.active_habits.clear();
+            self.forgotten_texts.clear();
             self.habit_context = None;
             self.generation = self.generation.wrapping_add(1);
             self.generation
@@ -508,6 +516,7 @@ mod runtime {
 
         pub(crate) fn clear(&mut self) {
             self.advance();
+            self.ai_candidate_texts.clear();
             self.history.clear();
             self.recent_input.clear();
             self.navigated_native_candidates = false;
@@ -612,6 +621,24 @@ mod runtime {
         }
     }
 
+    /// Normalize candidate text for AI + habit merge deduplication and
+    /// forgotten-item matching (M12): strip trailing punctuation and all whitespace.
+    pub(crate) fn normalize_for_merge_dedup(text: &str) -> String {
+        let trimmed = text.trim_end_matches(|ch: char| {
+            ch.is_whitespace() || input_habits::is_punctuation_char(ch)
+        });
+        trimmed.chars().filter(|ch| !ch.is_whitespace()).collect()
+    }
+
+    fn merge_texts_equivalent(a: &str, b: &str) -> bool {
+        if a == b {
+            return true;
+        }
+        let na = normalize_for_merge_dedup(a);
+        let nb = normalize_for_merge_dedup(b);
+        !na.is_empty() && na == nb
+    }
+
     pub(crate) fn build_habit_overlay(mut state: ImeState, habits: &[String]) -> ImeState {
         state.candidates = habits
             .iter()
@@ -644,14 +671,29 @@ mod runtime {
         }
 
         pub(crate) fn set_habits_root(&self, root: PathBuf) {
-            let mut input = lock_ignore_poison(&self.worker.input);
-            if input.root.as_ref() == Some(&root) {
-                return;
+            let changed = {
+                let mut input = lock_ignore_poison(&self.worker.input);
+                if input.root.as_ref() == Some(&root) {
+                    return;
+                }
+                input.root = Some(root);
+                input.needs_load = true;
+                Self::ensure_worker_started(&self.worker, &mut input);
+                true
+            };
+            if changed {
+                let old = lock_ignore_poison(&self.worker.habits).reset_for_new_root();
+                drop(old);
+                self.worker.ready.notify_one();
             }
-            input.root = Some(root);
-            input.needs_load = true;
-            Self::ensure_worker_started(&self.worker, &mut input);
-            self.worker.ready.notify_one();
+        }
+
+        pub(crate) fn habits_root(&self) -> Option<PathBuf> {
+            lock_ignore_poison(&self.worker.input).root.clone()
+        }
+
+        pub(crate) fn clear_seq(&self) -> u64 {
+            self.worker.clear_seq.load(Ordering::Acquire)
         }
 
         fn ensure_worker_started(worker: &Arc<Worker>, input: &mut WorkerInput) -> bool {
@@ -700,6 +742,11 @@ mod runtime {
         }
 
         pub(crate) fn learn_pending_habit(&self, pending: PendingHabitLearn) {
+            if pending.clear_seq != 0
+                && pending.clear_seq != self.worker.clear_seq.load(Ordering::Acquire)
+            {
+                return;
+            }
             let learned = {
                 let mut store = lock_ignore_poison(&self.worker.habits);
                 store.learn_pending(pending)
@@ -728,31 +775,53 @@ mod runtime {
         }
 
         pub(crate) fn clear_habits(&self) -> Result<(), String> {
+            self.worker.clear_seq.fetch_add(1, Ordering::AcqRel);
             let root = lock_ignore_poison(&self.worker.input).root.clone();
             if let Some(root) = &root {
+                let _io = lock_ignore_poison(&self.worker.habits_io);
                 HabitStore::clear_on_disk(root)?;
                 let cursor = lock_ignore_poison(&self.worker.habits).cursor();
-                let sync = HabitStore::read_disk_sync(root, cursor);
-                let mut store = lock_ignore_poison(&self.worker.habits);
-                store.clear_in_memory();
-                store.apply_disk_sync(sync, input_habits::unix_now_secs());
+                let now = input_habits::unix_now_secs();
+                let sync = HabitStore::read_disk_sync(root, cursor, now);
+                let old = {
+                    let mut store = lock_ignore_poison(&self.worker.habits);
+                    store.clear_in_memory();
+                    let (old, _) = store.apply_disk_sync(sync, now);
+                    old
+                };
+                drop(old);
             } else {
                 lock_ignore_poison(&self.worker.habits).clear_in_memory();
             }
             Ok(())
         }
 
-        /// Request a background disk sync (e.g. on commit or reload) without
-        /// touching the filesystem on the key path.
-        pub(crate) fn request_habit_sync(&self) {
-            let mut input = lock_ignore_poison(&self.worker.input);
-            if input.root.is_none() || input.shutdown {
-                return;
+        /// Clear in-memory habits after another in-process caller already cleared disk.
+        pub(crate) fn apply_external_clear_in_process(&self) {
+            self.worker.clear_seq.fetch_add(1, Ordering::AcqRel);
+            let root = lock_ignore_poison(&self.worker.input).root.clone();
+            if let Some(root) = &root {
+                let _io = lock_ignore_poison(&self.worker.habits_io);
+                let cursor = lock_ignore_poison(&self.worker.habits).cursor();
+                let now = input_habits::unix_now_secs();
+                let sync = HabitStore::read_disk_sync(&root, cursor, now);
+                let old = {
+                    let mut store = lock_ignore_poison(&self.worker.habits);
+                    store.clear_in_memory();
+                    let (old, _) = store.apply_disk_sync(sync, now);
+                    old
+                };
+                drop(old);
+            } else {
+                lock_ignore_poison(&self.worker.habits).clear_in_memory();
             }
-            input.needs_sync = true;
-            if Self::ensure_worker_started(&self.worker, &mut input) {
-                self.worker.ready.notify_one();
-            }
+        }
+
+        /// Synchronously compare the in-memory store with the file on disk
+        /// (called off the key path on field focus / keyboard show).
+        /// Returns `true` if an external clear or file deletion was observed.
+        pub(crate) fn sync_habits_now(&self) -> bool {
+            self.worker.sync_habits_from_disk()
         }
 
         pub(crate) fn schedule_habit_flush(&self, immediate: bool) {
@@ -1002,12 +1071,24 @@ mod runtime {
         shutdown: bool,
     }
 
-    #[derive(Default)]
     struct Worker {
         input: Mutex<WorkerInput>,
         ready: Condvar,
         habits: Mutex<HabitStore>,
         habits_io: Mutex<()>,
+        clear_seq: AtomicU64,
+    }
+
+    impl Default for Worker {
+        fn default() -> Self {
+            Self {
+                input: Mutex::default(),
+                ready: Condvar::new(),
+                habits: Mutex::default(),
+                habits_io: Mutex::new(()),
+                clear_seq: AtomicU64::new(1),
+            }
+        }
     }
 
     enum WorkerTask {
@@ -1119,15 +1200,21 @@ mod runtime {
             None
         }
 
-        fn sync_habits_from_disk(&self) {
+        fn sync_habits_from_disk(&self) -> bool {
             let Some(root) = lock_ignore_poison(&self.input).root.clone() else {
-                return;
+                return false;
             };
             let _io = lock_ignore_poison(&self.habits_io);
             let cursor = lock_ignore_poison(&self.habits).cursor();
-            let sync = HabitStore::read_disk_sync(&root, cursor);
             let now = input_habits::unix_now_secs();
-            lock_ignore_poison(&self.habits).apply_disk_sync(sync, now);
+            // M11: Parse outside the habits mutex, swap inside, drop old outside.
+            let sync = HabitStore::read_disk_sync(&root, cursor, now);
+            let (old, cleared) = lock_ignore_poison(&self.habits).apply_disk_sync(sync, now);
+            drop(old);
+            if cleared {
+                self.clear_seq.fetch_add(1, Ordering::AcqRel);
+            }
+            cleared
         }
 
         fn flush_habits_blocking(&self) {
@@ -1139,11 +1226,20 @@ mod runtime {
             let now = input_habits::unix_now_secs();
             if let Some(batch) = batch {
                 let outcome = HabitStore::execute_flush_batch(&root, batch, now);
-                lock_ignore_poison(&self.habits).apply_flush_outcome(outcome, now);
+                let (old, cleared) =
+                    lock_ignore_poison(&self.habits).apply_flush_outcome(outcome, now);
+                drop(old);
+                if cleared {
+                    self.clear_seq.fetch_add(1, Ordering::AcqRel);
+                }
             } else {
                 let cursor = lock_ignore_poison(&self.habits).cursor();
-                let sync = HabitStore::read_disk_sync(&root, cursor);
-                lock_ignore_poison(&self.habits).apply_disk_sync(sync, now);
+                let sync = HabitStore::read_disk_sync(&root, cursor, now);
+                let (old, cleared) = lock_ignore_poison(&self.habits).apply_disk_sync(sync, now);
+                drop(old);
+                if cleared {
+                    self.clear_seq.fetch_add(1, Ordering::AcqRel);
+                }
             }
         }
 
@@ -1167,6 +1263,7 @@ mod runtime {
                     return;
                 }
                 let overlay = build_habit_overlay(job.base_state, &habits);
+                pending.prediction.ai_candidate_texts.clear();
                 pending.prediction.active_habits = habits;
                 pending.prediction.habit_context = Some(job.lookup);
                 pending.prediction.overlay = Some(overlay);
@@ -1346,10 +1443,7 @@ mod runtime {
                         clear_loading();
                         return;
                     }
-                    let has_correction = ai_candidates
-                        .iter()
-                        .any(|candidate| candidate.replace.is_some());
-                    let (published, callback) = {
+                    let (published, has_correction, callback) = {
                         let mut pending = lock_ignore_poison(&pending);
                         if pending.prediction.generation != request.generation
                             || !self.current_provider(request.provider_generation)
@@ -1362,13 +1456,35 @@ mod runtime {
                         if pending.prediction.overlay_in_use || pending.prediction.ai_swapped {
                             return;
                         }
+                        // M12: A forgotten entry must not come back with a running AI answer.
+                        let is_forgotten = |candidate_text: &str| {
+                            pending
+                                .prediction
+                                .forgotten_texts
+                                .iter()
+                                .any(|f| merge_texts_equivalent(f, candidate_text))
+                        };
+                        ai_candidates.retain(|c| !is_forgotten(&c.text));
+                        let has_correction = ai_candidates
+                            .iter()
+                            .any(|candidate| candidate.replace.is_some());
+                        let ai_texts: HashSet<String> =
+                            ai_candidates.iter().map(|c| c.text.clone()).collect();
                         let mut merged = ai_candidates;
                         let mut appended_habit = false;
                         for habit in &pending.prediction.active_habits {
                             if merged.len() >= MAX_ITEMS {
                                 break;
                             }
-                            if !merged.iter().any(|c| &c.text == habit) {
+                            if is_forgotten(habit) {
+                                continue;
+                            }
+                            // M12: Texts differing only in trailing punctuation or spaces
+                            // are the same: AI stays, habit is dropped.
+                            if !merged
+                                .iter()
+                                .any(|c| merge_texts_equivalent(&c.text, habit))
+                            {
                                 merged.push(Candidate {
                                     text: habit.clone(),
                                     comment: None,
@@ -1377,37 +1493,52 @@ mod runtime {
                                 appended_habit = true;
                             }
                         }
-                        let source = if appended_habit {
-                            PredictionSource::Mixed
+                        if merged.is_empty() {
+                            let cb = pending.state_callback.clone();
+                            pending.prediction.overlay = None;
+                            (false, false, cb)
                         } else {
-                            PredictionSource::Ai
-                        };
-                        // Keep selection on the explicitly highlighted item if it is still there.
-                        let preserved_index = pending
-                            .prediction
-                            .overlay
-                            .as_ref()
-                            .filter(|ov| {
-                                pending.prediction.selection_explicit
-                                    || ov.highlighted_candidate_index > 0
-                            })
-                            .and_then(|ov| ov.candidates.get(ov.highlighted_candidate_index))
-                            .and_then(|selected| {
-                                merged.iter().position(|c| c.text == selected.text)
-                            });
-                        state.candidates = merged;
-                        state.page_size = state.candidates.len();
-                        state.page = 0;
-                        state.is_last_page = true;
-                        state.prediction = true;
-                        state.prediction_source = Some(source);
-                        state.prediction_loading = false;
-                        state.cloud_focused = true;
-                        state.highlighted_candidate_index = preserved_index.unwrap_or(0);
-                        state.select_keys = Some("123456789"[..state.page_size].into());
-                        pending.prediction.ai_swapped = true;
-                        pending.prediction.overlay = Some(state);
-                        (true, pending.state_callback.clone())
+                            let source = if ai_texts.is_empty() {
+                                PredictionSource::Habit
+                            } else if appended_habit {
+                                PredictionSource::Mixed
+                            } else {
+                                PredictionSource::Ai
+                            };
+                            // Keep selection on the explicitly highlighted item if it is still there.
+                            let preserved_index = pending
+                                .prediction
+                                .overlay
+                                .as_ref()
+                                .filter(|ov| {
+                                    pending.prediction.selection_explicit
+                                        || ov.highlighted_candidate_index > 0
+                                })
+                                .and_then(|ov| ov.candidates.get(ov.highlighted_candidate_index))
+                                .and_then(|selected| {
+                                    merged
+                                        .iter()
+                                        .position(|c| merge_texts_equivalent(&c.text, &selected.text))
+                                });
+                            state.candidates = merged;
+                            state.page_size = state.candidates.len();
+                            state.page = 0;
+                            state.is_last_page = true;
+                            state.prediction = true;
+                            state.prediction_source = Some(source);
+                            state.prediction_loading = false;
+                            state.cloud_focused = source != PredictionSource::Habit;
+                            state.highlighted_candidate_index = preserved_index.unwrap_or(0);
+                            state.select_keys = if state.cloud_focused {
+                                Some("123456789"[..state.page_size].into())
+                            } else {
+                                None
+                            };
+                            pending.prediction.ai_candidate_texts = ai_texts;
+                            pending.prediction.ai_swapped = true;
+                            pending.prediction.overlay = Some(state);
+                            (true, has_correction, pending.state_callback.clone())
+                        }
                     };
                     (published, has_correction, callback)
                 }

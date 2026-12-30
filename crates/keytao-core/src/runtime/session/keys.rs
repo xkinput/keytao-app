@@ -21,13 +21,16 @@ impl ImeRuntimeSession {
                 .as_ref()
                 .is_some_and(ImeState::is_unfocused_habit_prediction);
             if (context.overlay.is_some() && !unfocused_habit)
-                || (sym == key_policy::XK_SPACE && mods == 0 && context.armed.is_some())
+                || (sym == key_policy::XK_SPACE
+                    && rime_modifier_mask(mods) == 0
+                    && context.armed.is_some())
             {
                 return false;
             }
-            if unfocused_habit
-                && mods & !RIME_RELEASE_MASK == 0
-                && matches!(sym, key_policy::XK_TAB | key_policy::XK_ESCAPE | key_policy::XK_DOWN)
+            if context
+                .overlay
+                .as_ref()
+                .is_some_and(|ov| key_policy::unfocused_habit_list_owns_key(sym, mods, ov))
             {
                 return false;
             }
@@ -58,6 +61,11 @@ impl ImeRuntimeSession {
                     context.advance();
                 }
             } else if pressed {
+                // Small 2: Match `key_left_to_application` — bypassed non-modifier
+                // keys (including Space) finalize and break the habit chain.
+                if !key_policy::is_modifier_keysym(sym) {
+                    finalized_pair = context.habit_chain.finalize_and_break();
+                }
                 context.armed = None;
                 context.advance();
             }
@@ -227,14 +235,24 @@ impl ImeRuntimeSession {
                 engine.switcher_hotkeys(),
                 voice_available,
             )?;
+            let mut finalized_pair = None;
             {
                 let mut pending = lock_ignore_poison(&self.pending);
                 pending.armed_modifier_tap = None;
-                if !is_repeat && matched == ai_shortcuts::DesktopShortcutMatch::Voice {
-                    pending.package_menu = None;
+                if !is_repeat {
+                    self.prediction.cancel_queued(&self.pending);
                     pending.prediction.overlay = None;
                     pending.prediction.armed = None;
+                    if matched == ai_shortcuts::DesktopShortcutMatch::Voice {
+                        pending.package_menu = None;
+                        finalized_pair = pending.prediction.habit_chain.finalize_and_break();
+                        pending.prediction.clear();
+                    }
                 }
+            }
+            if let Some(pair) = finalized_pair {
+                self.prediction.learn_pending_habit(pair);
+                self.prediction.schedule_habit_flush(true);
             }
             // Disarm any armed solo-Shift/modifier tap in librime / libjd /
             // inline_ascii without mutating composition or committing text.
@@ -988,10 +1006,18 @@ impl ImeRuntimeSession {
     /// context that turned sensitive while librime was down would come back as
     /// a composing one.
     pub fn set_input_policy(&self, policy: InputContextPolicy) -> Option<ImeState> {
+        // M3/M4: Compare store with file when an input field gets focus or the
+        // keyboard is shown (off the key path). If another process cleared the
+        // file, discard any held-back pair and clear any active overlay.
+        let externally_cleared = self.prediction.sync_habits_now();
         let mut finalized_pair = None;
         {
             let mut pending = lock_ignore_poison(&self.pending);
-            if self.input_policy() != policy {
+            if externally_cleared {
+                self.prediction.cancel_queued(&self.pending);
+                pending.prediction.habit_chain.discard_and_break();
+                pending.prediction.clear();
+            } else if self.input_policy() != policy {
                 self.prediction.cancel_queued(&self.pending);
                 finalized_pair = pending.prediction.habit_chain.finalize_and_break();
                 pending.prediction.clear();

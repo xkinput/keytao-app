@@ -124,11 +124,18 @@ impl ProcessRimeState {
         let habits_settings = InputHabitsSettings::read(root);
         for session in lock_ignore_poison(&self.sessions).iter() {
             if session.dirs.user == root {
+                let prediction = session.prediction.upgrade();
+                let externally_cleared = prediction
+                    .as_ref()
+                    .is_some_and(|prediction| prediction.sync_habits_now());
                 if let Some(pending_arc) = session.pending.upgrade() {
                     let mut pending = lock_ignore_poison(&pending_arc);
-                    let prediction = session.prediction.upgrade();
-                    if let Some(prediction) = &prediction {
-                        prediction.request_habit_sync();
+                    if externally_cleared {
+                        if let Some(prediction) = &prediction {
+                            prediction.cancel_queued(&pending_arc);
+                        }
+                        pending.prediction.habit_chain.discard_and_break();
+                        pending.prediction.clear();
                     }
                     if pending.prediction.settings != settings
                         || pending.prediction.habits_settings != habits_settings
@@ -136,10 +143,12 @@ impl ProcessRimeState {
                         if let Some(prediction) = &prediction {
                             prediction.cancel_queued(&pending_arc);
                         }
-                        if let Some(pair) = pending.prediction.habit_chain.finalize_and_break() {
-                            if let Some(prediction) = &prediction {
-                                prediction.learn_pending_habit(pair);
-                                prediction.schedule_habit_flush(true);
+                        if !externally_cleared {
+                            if let Some(pair) = pending.prediction.habit_chain.finalize_and_break() {
+                                if let Some(prediction) = &prediction {
+                                    prediction.learn_pending_habit(pair);
+                                    prediction.schedule_habit_flush(true);
+                                }
                             }
                         }
                         pending.prediction.clear();
@@ -148,6 +157,40 @@ impl ProcessRimeState {
                     }
                 }
             }
+        }
+    }
+
+    pub(crate) fn notify_input_habits_cleared(&self, habits_dir: &Path) {
+        let mut seen = Vec::new();
+        let mut callbacks = Vec::new();
+        for session in lock_ignore_poison(&self.sessions).iter() {
+            let Some(prediction) = session.prediction.upgrade() else {
+                continue;
+            };
+            if prediction.habits_root().as_deref() != Some(habits_dir) {
+                continue;
+            }
+            let ptr = Arc::as_ptr(&prediction) as usize;
+            if !seen.contains(&ptr) {
+                seen.push(ptr);
+                prediction.cancel_all();
+                prediction.apply_external_clear_in_process();
+            }
+            if let Some(pending) = session.pending.upgrade() {
+                let mut pending = lock_ignore_poison(&pending);
+                let had_ui =
+                    pending.prediction.loading.is_some() || pending.prediction.overlay.is_some();
+                pending.prediction.habit_chain.discard_and_break();
+                pending.prediction.clear();
+                if had_ui {
+                    if let Some(cb) = pending.state_callback.clone() {
+                        callbacks.push(cb);
+                    }
+                }
+            }
+        }
+        for cb in callbacks {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb()));
         }
     }
 

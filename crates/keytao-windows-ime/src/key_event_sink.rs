@@ -4175,6 +4175,14 @@ pub(crate) fn has_visible_state(state: &ImeState) -> bool {
     !state.preedit.is_empty() || !state.candidates.is_empty()
 }
 
+pub(crate) fn has_active_list_for_key(vk: u16, mods: u32, state: &ImeState) -> bool {
+    if state.is_unfocused_habit_prediction() {
+        crate::key_map::unfocused_habit_list_owns_vk(vk, mods, state)
+    } else {
+        has_visible_state(state)
+    }
+}
+
 pub(crate) fn has_visible_panel_state(state: &ImeState) -> bool {
     has_visible_state(state) || state.prediction_loading
 }
@@ -4899,8 +4907,8 @@ impl KeyEventSink_Impl {
         let (composing, schema_shortcut, ai_shortcut, voice_shortcut, voice_esc, voice_error) = {
             let st = state.borrow();
             let ime_state = st.ime_state.as_ref();
-            let composing =
-                ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic);
+            let composing = ime_state.is_some_and(|ime| has_active_list_for_key(vk, mods, ime))
+                || deferred_input_pending(&state, pic);
             let voice_shortcut = st
                 .supports_voice()
                 .then(|| ime_state.and_then(|ime| voice_shortcut_key(vk, lparam.0, mods, ime)))
@@ -4944,7 +4952,8 @@ impl KeyEventSink_Impl {
             let st = state.borrow();
             let ime_state = st.ime_state.as_ref();
             (
-                ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic),
+                ime_state.is_some_and(|ime| has_active_list_for_key(vk, mods, ime))
+                    || deferred_input_pending(&state, pic),
                 ime_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
                 ime_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
                 st.supports_voice()
@@ -5100,8 +5109,8 @@ impl KeyEventSink_Impl {
         let (composing, schema_shortcut, ai_shortcut, voice_shortcut, voice_esc, voice_error) = {
             let st = state.borrow();
             let ime_state = st.ime_state.as_ref();
-            let composing =
-                ime_state.is_some_and(has_visible_state) || deferred_input_pending(&state, pic);
+            let composing = ime_state.is_some_and(|ime| has_active_list_for_key(vk, mods, ime))
+                || deferred_input_pending(&state, pic);
             let voice_shortcut = st
                 .supports_voice()
                 .then(|| ime_state.and_then(|ime| voice_shortcut_key(vk, lparam.0, mods, ime)))

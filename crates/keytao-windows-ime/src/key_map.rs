@@ -457,7 +457,22 @@ pub fn is_enter_vk(vk: u16) -> bool {
     matches!(VIRTUAL_KEY(vk), VK_RETURN)
 }
 
+pub fn unfocused_habit_list_owns_vk(vk: u16, mods: u32, state: &keytao_core::ImeState) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+    let sym = match VIRTUAL_KEY(vk) {
+        VK_TAB => key_policy::XK_TAB,
+        VK_DOWN => key_policy::XK_DOWN,
+        VK_ESCAPE => key_policy::XK_ESCAPE,
+        _ => return false,
+    };
+    key_policy::unfocused_habit_list_owns_key(sym, mods, state)
+}
+
 pub fn should_bypass_empty_composition(vk: u16, mods: u32, state: &keytao_core::ImeState) -> bool {
+    if unfocused_habit_list_owns_vk(vk, mods, state) {
+        return false;
+    }
     key_policy::should_bypass_empty_composition_key(is_nonstarter_vk(vk), mods, state)
 }
 
