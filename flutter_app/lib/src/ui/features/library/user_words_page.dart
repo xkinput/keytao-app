@@ -484,9 +484,6 @@ class _UserWordsPageState extends _UserWordsLogic {
           return _cachedSliverCard!;
         }
         _cachedSliverCardKey = sliverCardKey;
-        final dividerDecoration = BoxDecoration(
-          border: Border(top: BorderSide(color: palette.line)),
-        );
         final wordTextStyle = density.labelStyle.copyWith(
           fontWeight: FontWeight.w600,
         );
@@ -503,6 +500,23 @@ class _UserWordsPageState extends _UserWordsLogic {
             row.entry.code,
             row.entry.remove,
           );
+          final pendingDelete = _isPendingDelete(row);
+          if (!first && !last && !pendingDelete) {
+            return _row(
+              row,
+              view,
+              columns,
+              ticks,
+              key: rowKey,
+              palette: palette,
+              density: density,
+              wordTextStyle: wordTextStyle,
+              codeTextStyle: codeTextStyle,
+              codeWidth: codeWidth,
+              topDividerColor: palette.line,
+              widgetKey: ValueKey(rowKey),
+            );
+          }
           final child = _row(
             row,
             view,
@@ -515,14 +529,6 @@ class _UserWordsPageState extends _UserWordsLogic {
             codeTextStyle: codeTextStyle,
             codeWidth: codeWidth,
           );
-          if (!first && !last) {
-            return DecoratedBox(
-              key: ValueKey((row.status == 'stock', row.entry.id, rowKey)),
-              position: DecorationPosition.foreground,
-              decoration: dividerDecoration,
-              child: child,
-            );
-          }
           return SliverCardLine(
             key: ValueKey((row.status == 'stock', row.entry.id, rowKey)),
             first: first,
@@ -588,10 +594,13 @@ class _UserWordsPageState extends _UserWordsLogic {
     required TextStyle wordTextStyle,
     required TextStyle codeTextStyle,
     required double codeWidth,
+    Color? topDividerColor,
+    Key? widgetKey,
   }) {
     final entry = row.entry;
     if (_isPendingDelete(row)) {
       return DeletedWordRow(
+        key: widgetKey,
         word: entry.word,
         columns: columns,
         onUndo: _isUndoableRow(row) ? _undoDelete : null,
@@ -616,6 +625,7 @@ class _UserWordsPageState extends _UserWordsLogic {
             if (hasConflictBadge) const StatusBadge('冲突', tone: Tone.warning),
           ];
     return UserWordRow(
+      key: widgetKey,
       entry: entry,
       columns: columns,
       ticks: ticks,
@@ -633,6 +643,7 @@ class _UserWordsPageState extends _UserWordsLogic {
       codeWidth: codeWidth,
       palette: palette,
       density: density,
+      topDividerColor: topDividerColor,
       action: entry.remove || stock
           ? AppButton(
               entry.remove ? '恢复' : '移除',
@@ -835,11 +846,15 @@ class _WordRowMetrics {
       scaler.scale(density.labelStyle.fontSize ?? 14.0) * 1.15,
     );
     final buttonPad = (density.isTouch ? AppSpace.s16 : AppSpace.s12) * 2;
-    final restoreW = _measureText('恢复', _buttonStyle).width + buttonPad;
+    final restoreSize = _measureText('恢复', _buttonStyle);
+    final removeSize = _measureText('移除', _buttonStyle);
+    final undoSize = _measureText('撤销', _buttonStyle);
+    final restoreW = math.max(restoreSize.width, removeSize.width) + buttonPad;
     final actionMinW = density.isTouch ? 72.0 : 56.0;
     _iconActionW = columns ? math.max(actionMinW, density.control) : density.control;
     _buttonActionW = columns ? math.max(actionMinW, restoreW) : restoreW;
-    _undoActionW = _measureText('撤销', _buttonStyle).width + buttonPad;
+    _undoActionW = undoSize.width + buttonPad;
+    _undoActionH = math.max(density.control, undoSize.height);
     _leftInset = ticks ? AppSpace.s4 + density.control + AppSpace.s4 : AppSpace.s16;
     _codeWidth = scaler.scale(120);
   }
@@ -868,6 +883,7 @@ class _WordRowMetrics {
   late final double _iconActionW;
   late final double _buttonActionW;
   late final double _undoActionW;
+  late final double _undoActionH;
   late final double _leftInset;
   late final double _codeWidth;
   final Map<String, double> _badgeWidths = {};
@@ -943,7 +959,7 @@ class _WordRowMetrics {
     var totalH = 0.0;
     for (final badge in badges) {
       final bw = math.min(_badgeWidth(badge), maxW);
-      if (runW + AppSpace.s8 + bw > maxW + 0.01) {
+      if (runW + AppSpace.s8 + bw > maxW) {
         totalH += runH + AppSpace.s2;
         runW = bw;
         runH = _badgeHeight;
@@ -966,7 +982,7 @@ class _WordRowMetrics {
       innerWidth - AppSpace.s16 - AppSpace.s4 - AppSpace.s8 - _undoActionW,
     );
     final textH = _measureText('已删除 $word', _deletedStyle, maxWidth: maxW).height;
-    return math.max(baseMinHeight, textH);
+    return math.max(baseMinHeight, math.max(textH, _undoActionH));
   }
 }
 
