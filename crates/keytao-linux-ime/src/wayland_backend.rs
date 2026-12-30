@@ -338,7 +338,8 @@ impl App {
                     let Some(im) = &self.app.input_method else {
                         return false;
                     };
-                    // Never log recognized voice text.
+                    // Never log recognized voice text; break habit chain on voice commit.
+                    self.app.session.invalidate_prediction_context();
                     im.commit_string(text.to_owned());
                     im.commit(serial);
                     self.app.surrounding_text.apply_commit("", text);
@@ -1260,6 +1261,7 @@ impl App {
                         let Some(im) = &self.app.input_method else {
                             return false;
                         };
+                        self.app.session.invalidate_prediction_context();
                         im.commit_string(text.to_owned());
                         im.commit(serial);
                         self.app.surrounding_text.apply_commit("", text);
