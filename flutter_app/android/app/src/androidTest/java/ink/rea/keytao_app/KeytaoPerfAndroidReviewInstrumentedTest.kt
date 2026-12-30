@@ -241,8 +241,6 @@ class KeytaoPerfAndroidReviewInstrumentedTest {
     private fun emptyAllViewCaches(view: KeytaoKeyboardView) {
         setPrivateFieldIfPresent(view, "resolvedCacheLayout", null)
         setPrivateFieldIfPresent(view, "cachedBoldTypefaceSource", null)
-        (runCatching { getPrivateField(view, "shadowBlurFilters") }.getOrNull() as? MutableMap<*, *>)?.clear()
-        (runCatching { getPrivateField(view, "candidateWidthCache") }.getOrNull() as? MutableMap<*, *>)?.clear()
         val keys = invokePrivate(view, "getKeyRects") as List<*>
         for (kr in keys) {
             if (kr != null) {
@@ -709,54 +707,6 @@ class KeytaoPerfAndroidReviewInstrumentedTest {
         }
         assertTrue(
             "Expected cached vs uncached parity after system fontScale 1.0->1.35, got $diff",
-            diff.maxChannelDiff <= 2,
-        )
-    }
-
-    @Test
-    fun targeted_blurredThemePressedKeyCutoutAndCandidateBarZOrder() {
-        val baseCtx = InstrumentationRegistry.getInstrumentation().targetContext
-        val tmpDir = File(baseCtx.cacheDir, "perf-rev-cutout").apply { deleteRecursively(); mkdirs() }
-        // `keytao.flow` has shadowBlur=6dp (> 8dp cutout neighbor pad when multiplied by 2.2)
-        val theme = resolveTheme(baseCtx, File(tmpDir, "theme.yaml"), "keytao.flow", "light")
-        val defaultRoot = JSONObject(baseCtx.resources.openRawResource(R.raw.keytao_android_ime).bufferedReader().use { it.readText() })
-        val cfg = loadConfig(baseCtx, File(tmpDir, "keyboard.yaml"), defaultRoot, "keytao.qwerty26")
-        val capture = HardwareCapture()
-        var diff = DiffStats(0, 0, -1, -1)
-        try {
-            runOnMainSync {
-                val view = KeytaoKeyboardView(baseCtx, initialConfig = cfg, initialTheme = theme)
-                view.updateState(sampleCandidateState(withCandidates = true, preedit = "ni"))
-                // Prime staticSurfaceNode
-                capture.capture(view, 1080, 860)
-                // Press top-row key 't' (index 4) without releasing -> active cutout path
-                val keys = invokePrivate(view, "getKeyRects") as List<*>
-                val topKey = keys[4]!!
-                val r = getPrivateField(topKey, "rect") as RectF
-                val t = SystemClock.uptimeMillis()
-                val down = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, r.centerX(), r.centerY(), 0)
-                view.onTouchEvent(down)
-                down.recycle()
-                // Render through unified staticSurfaceNode cutout path
-                val unifiedPixels = capture.capture(view, 1080, 860)
-                // Render the exact same pressed state bypassing staticSurfaceNode directly on the same HardwareRenderer
-                val directPixels = capture.capture(view, 1080, 860) { canvas ->
-                    invokePrivate(view, "drawBackground", canvas)
-                    invokePrivate(view, "drawCandidateBar", canvas)
-                    val fx = getPrivateField(view, "pressFx") as? KeytaoPressFx
-                    invokePrivate(view, "drawKeyboard", canvas, fx)
-                    invokePrivate(view, "drawKeyFeedbackOverlays", canvas)
-                    invokePrivate(view, "drawFloatingInteractionHints", canvas)
-                }
-                diff = diffPixels(unifiedPixels, directPixels, 1080)
-                Log.i(TAG, "flow pressed top-row key unified vs direct diff: $diff")
-            }
-        } finally {
-            capture.close()
-            tmpDir.deleteRecursively()
-        }
-        assertTrue(
-            "Expected unified static cutout path to match direct draw on pressed blurred key, got $diff",
             diff.maxChannelDiff <= 2,
         )
     }

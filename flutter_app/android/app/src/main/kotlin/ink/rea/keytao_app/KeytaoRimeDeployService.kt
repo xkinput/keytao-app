@@ -9,7 +9,6 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
-import android.os.Process
 import android.os.ResultReceiver
 import android.os.SystemClock
 import android.util.Log
@@ -25,12 +24,10 @@ class KeytaoRimeDeployService : Service() {
     private val deployments = KeytaoRimeDeploymentQueue<Request>()
     private var lastStartId = 0
     private var deadlineMs = 0L
-    private var shouldExitProcessOnDestroy = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        shouldExitProcessOnDestroy = false
         lastStartId = startId
         val receiver = intent?.resultReceiver()
         if (receiver == null) {
@@ -82,16 +79,7 @@ class KeytaoRimeDeployService : Service() {
             startBatch()
         } else {
             stopDeploymentForeground()
-            if (stopSelfResult(lastStartId)) {
-                shouldExitProcessOnDestroy = true
-            }
-        }
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        if (shouldExitProcessOnDestroy && !deployments.running) {
-            Process.killProcess(Process.myPid())
+            stopSelfResult(lastStartId)
         }
     }
 

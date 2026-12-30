@@ -183,25 +183,17 @@ class KeytaoPerfAndroidReviewProofTest {
     @Test
     fun proof4_deployCoordinatorMustNotKillProcessWhileBlockingMainThreadOrIgnoringStopSelfResult() {
         val deploy = readMain("KeytaoRimeDeployService.kt")
-        val completeBatch = deploy
-            .substringAfter("private fun completeBatch(")
-            .substringBefore("override fun onDestroy()")
 
-        // 1. Must check the boolean return of stopSelfResult(lastStartId) before scheduling process exit,
-        //    otherwise a newer startId already dispatched by AMS is ignored and killed.
-        assertTrue(
-            "completeBatch ignores boolean return of stopSelfResult(lastStartId) before exiting",
-            completeBatch.contains("if (stopSelfResult(lastStartId))") || completeBatch.contains("= stopSelfResult(lastStartId)"),
+        // Process.killProcess in :rime_deploy_coordinator races AMS CREATE_SERVICE even from onDestroy(),
+        // causing "Application dead when creating service" and 4s crash-restart backoffs.
+        // Removing Process.killProcess lets Android reclaim the stopped empty process safely.
+        assertFalse(
+            "KeytaoRimeDeployService must not call Process.killProcess (races AMS startService)",
+            deploy.contains("Process.killProcess"),
         )
-        // 2. Must NOT block the main thread in KeytaoRuntimeLog.flush(200) before Process.killProcess.
         assertFalse(
             "KeytaoRimeDeployService must not block main thread in KeytaoRuntimeLog.flush(200)",
             deploy.contains("KeytaoRuntimeLog.flush(200)"),
-        )
-        // 3. Process exit happens only from onDestroy().
-        assertTrue(
-            "KeytaoRimeDeployService must override onDestroy()",
-            deploy.contains("override fun onDestroy()"),
         )
     }
 
