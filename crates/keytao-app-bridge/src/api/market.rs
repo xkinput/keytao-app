@@ -129,6 +129,7 @@ pub struct MarketShareCandidateDto {
     pub default_source: Option<String>,
 }
 
+#[flutter_rust_bridge::frb]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarketSchemeSharePreviewDto {
     pub scheme_key: String,
@@ -138,6 +139,10 @@ pub struct MarketSchemeSharePreviewDto {
     pub archive_bytes: u64,
     pub max_archive_bytes: u64,
     pub sha256: String,
+    #[frb(default = "const []")]
+    pub excluded_files: Vec<String>,
+    #[frb(default = 0)]
+    pub excluded_count: u32,
 }
 
 #[flutter_rust_bridge::frb]
@@ -444,6 +449,8 @@ impl From<MarketSchemeSharePreview> for MarketSchemeSharePreviewDto {
             archive_bytes: value.archive_bytes,
             max_archive_bytes: value.max_archive_bytes,
             sha256: value.sha256,
+            excluded_files: value.excluded_files,
+            excluded_count: value.excluded_count,
         }
     }
 }
@@ -935,5 +942,32 @@ mod tests {
             assert_eq!(err_dto.message, "测试中文提示");
             assert_eq!(err_dto.retry_after_secs, Some(12));
         }
+
+        let preview = MarketSchemeSharePreview {
+            scheme_key: "local-demo".into(),
+            default_name: "Demo".into(),
+            default_source: Some("https://github.com/org/demo".into()),
+            info: SchemeInfo {
+                version: 1,
+                schemas: vec![],
+                entry_count: 10,
+                has_scripts: false,
+                files: vec![SchemeFileInfo {
+                    name: "demo.schema.yaml".into(),
+                    size: 128,
+                }],
+                file_count: 1,
+                total_bytes: 128,
+            },
+            archive_bytes: 100,
+            max_archive_bytes: 30 * 1024 * 1024,
+            sha256: "b".repeat(64),
+            excluded_files: vec!["notes.txt".into(), "user.yaml".into()],
+            excluded_count: 2,
+        };
+        let preview_dto: MarketSchemeSharePreviewDto = preview.into();
+        assert_eq!(preview_dto.excluded_files, vec!["notes.txt", "user.yaml"]);
+        assert_eq!(preview_dto.excluded_count, 2);
+        assert_eq!(preview_dto.info.file_count, 1);
     }
 }

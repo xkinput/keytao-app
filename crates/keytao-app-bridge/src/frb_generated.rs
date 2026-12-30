@@ -12065,6 +12065,8 @@ impl SseDecode for crate::api::market::MarketSchemeSharePreviewDto {
         let mut var_archiveBytes = <u64>::sse_decode(deserializer);
         let mut var_maxArchiveBytes = <u64>::sse_decode(deserializer);
         let mut var_sha256 = <String>::sse_decode(deserializer);
+        let mut var_excludedFiles = <Vec<String>>::sse_decode(deserializer);
+        let mut var_excludedCount = <u32>::sse_decode(deserializer);
         return crate::api::market::MarketSchemeSharePreviewDto {
             scheme_key: var_schemeKey,
             default_name: var_defaultName,
@@ -12073,6 +12075,8 @@ impl SseDecode for crate::api::market::MarketSchemeSharePreviewDto {
             archive_bytes: var_archiveBytes,
             max_archive_bytes: var_maxArchiveBytes,
             sha256: var_sha256,
+            excluded_files: var_excludedFiles,
+            excluded_count: var_excludedCount,
         };
     }
 }
@@ -15935,6 +15939,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::market::MarketSchemeSharePrev
             self.archive_bytes.into_into_dart().into_dart(),
             self.max_archive_bytes.into_into_dart().into_dart(),
             self.sha256.into_into_dart().into_dart(),
+            self.excluded_files.into_into_dart().into_dart(),
+            self.excluded_count.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -18565,6 +18571,8 @@ impl SseEncode for crate::api::market::MarketSchemeSharePreviewDto {
         <u64>::sse_encode(self.archive_bytes, serializer);
         <u64>::sse_encode(self.max_archive_bytes, serializer);
         <String>::sse_encode(self.sha256, serializer);
+        <Vec<String>>::sse_encode(self.excluded_files, serializer);
+        <u32>::sse_encode(self.excluded_count, serializer);
     }
 }
 

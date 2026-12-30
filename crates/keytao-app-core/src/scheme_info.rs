@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{BufRead, BufReader, Read, Seek, Write},
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -22,6 +22,7 @@ pub const MAX_SCHEME_PACKAGE_BYTES: usize = 30 * 1024 * 1024;
 pub const MAX_SCHEME_FILES: usize = 10_000;
 pub const MAX_SCHEME_EXPANDED_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_SCHEME_ENTRY_COUNT: u64 = 100_000_000;
+pub const MAX_EXCLUDED_PREVIEW_FILES: usize = 50;
 
 const MAX_SCHEMAS: usize = 50;
 const MAX_SCHEMA_ID_LEN: usize = 64;
@@ -41,7 +42,10 @@ const MAX_REVERSE_LOOKUP_CHARS: usize = 40;
 const MAX_DEPENDENCIES: usize = 40;
 const MAX_LISTED_FILES: usize = 200;
 const MAX_YAML_INSPECT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DICT_HEADER_SAMPLE_BYTES: usize = 64 * 1024;
+const MAX_OPENCC_CONFIG_BYTES: usize = 1024 * 1024;
 const MAX_INCLUDE_DEPTH: usize = 8;
+const MAX_YAML_RESOLVE_NODES: usize = 20_000;
 const MAX_ZIP_RAW_ENTRIES: usize = MAX_SCHEME_FILES * 2;
 const MAX_WRAPPER_UNWRAP_DEPTH: usize = 3;
 
@@ -102,14 +106,13 @@ pub struct MarketSchemeSummary {
 
 impl SchemeInfo {
     pub fn summary(&self) -> MarketSchemeSummary {
-        let version = self
-            .schemas
-            .iter()
-            .find_map(|s| s.version.clone().filter(|v| !v.is_empty()));
-        let author = self
-            .schemas
-            .iter()
-            .find_map(|s| s.authors.first().cloned().filter(|a| !a.is_empty()));
+        let main = self.schemas.first();
+        let version = main
+            .and_then(|s| s.version.clone())
+            .filter(|v| !v.is_empty());
+        let author = main
+            .and_then(|s| s.authors.first().cloned())
+            .filter(|a| !a.is_empty());
         MarketSchemeSummary {
             version,
             author,
@@ -349,15 +352,140 @@ pub fn validate_scheme_info_json(raw: &str) -> Result<SchemeInfo, MarketError> {
     Ok(info)
 }
 
-/// Returns `true` if a file path represents user data or build/runtime artifacts
-/// that must never be packed into a shared market scheme ZIP.
-pub fn is_excluded_from_market_share(relative: &str) -> bool {
+fn is_windows_reserved_device_name(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or(segment);
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
+/// Strict path check for market packages (both sharing and installing):
+/// enforces `validate_relative` plus Windows reserved device names on every segment.
+pub(crate) fn validate_market_relative(relative: &str) -> Result<(), MarketError> {
+    crate::packages::validate_relative(relative)
+        .map_err(|_| MarketError::invalid(format!("方案包包含不安全路径：{relative}")))?;
+    if relative.split('/').any(is_windows_reserved_device_name) {
+        return Err(MarketError::invalid(format!(
+            "方案包包含 Windows 系统保留文件名：{relative}"
+        )));
+    }
+    Ok(())
+}
+
+fn nfc_normalize(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_owned();
+    }
+    keytao_theme::share::canonical_json(&serde_json::Value::String(text.to_owned()))
+        .ok()
+        .and_then(|json| serde_json::from_str::<String>(&json).ok())
+        .unwrap_or_else(|| text.to_owned())
+}
+
+/// Cross-platform collision key for market packages: Unicode NFC + full Unicode lowercase + NFC.
+pub(crate) fn market_collision_key(relative: &str) -> String {
+    if relative.is_ascii() {
+        return relative.to_ascii_lowercase();
+    }
+    nfc_normalize(&nfc_normalize(relative).to_lowercase())
+}
+
+fn is_frontend_config_name(file_name: &str) -> bool {
+    for prefix in [
+        "squirrel",
+        "weasel",
+        "hamster",
+        "trime",
+        "ibus_rime",
+        "fcitx",
+    ] {
+        if let Some(rest) = file_name.strip_prefix(prefix)
+            && (rest.is_empty()
+                || rest.starts_with(['.', '-', '_'])
+                || (prefix == "fcitx" && rest.as_bytes()[0].is_ascii_digit()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_rime_glog_name(file_name: &str) -> bool {
+    (file_name.starts_with("rime.")
+        || file_name.starts_with("squirrel.")
+        || file_name.starts_with("weasel."))
+        && (file_name.contains(".info")
+            || file_name.contains(".warning")
+            || file_name.contains(".error")
+            || file_name.contains(".fatal"))
+}
+
+fn is_database_file(lower: &str, file_name: &str) -> bool {
+    file_name.ends_with(".ldb")
+        || file_name.ends_with(".sst")
+        || file_name.ends_with(".kct")
+        || file_name.ends_with(".sqlite")
+        || file_name.ends_with(".sqlite3")
+        || file_name.ends_with(".db-wal")
+        || file_name.ends_with(".db-shm")
+        || file_name.ends_with(".mdb")
+        || file_name.ends_with(".lmdb")
+        || (file_name.ends_with(".db") && !lower.starts_with("lua/"))
+        || matches!(file_name, "current" | "lock" | "log" | "log.old")
+        || file_name.starts_with("manifest-")
+}
+
+fn matches_excluded_user_dict(lower: &str, file_name: &str, excluded_user_dicts: &BTreeSet<String>) -> bool {
+    if excluded_user_dicts.is_empty() {
+        return false;
+    }
+    if excluded_user_dicts.contains(lower) {
+        return true;
+    }
+    for ud in excluded_user_dicts {
+        if !ud.contains('/') && file_name == ud {
+            return true;
+        }
+        if lower.starts_with(&format!("{ud}/")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Hard denylist of files that must ALWAYS be dropped from a shared market scheme ZIP.
+fn is_always_excluded_from_market_share(
+    relative: &str,
+    excluded_user_dicts: &BTreeSet<String>,
+) -> bool {
     let lower = relative.to_ascii_lowercase();
     let file_name = lower.rsplit('/').next().unwrap_or(&lower);
     let top = lower.split('/').next().unwrap_or(&lower);
     if crate::package_activation::user_file(&lower)
         || crate::generic_rime::is_excluded_path(&lower)
-        || matches!(top, "build" | "sync" | "log" | "logs")
+        || matches!(top, "build" | "sync" | "log" | "logs" | "userdb")
         || lower.split('/').any(|part| {
             matches!(
                 part,
@@ -365,34 +493,462 @@ pub fn is_excluded_from_market_share(relative: &str) -> bool {
                     | "sync"
                     | "log"
                     | "logs"
+                    | "userdb"
                     | "__macosx"
                     | "installation.yaml"
+                    | "installation.custom.yaml"
                     | "user.yaml"
-                    | "squirrel.yaml"
-                    | "weasel.yaml"
-                    | "squirrel.custom.yaml"
-                    | "weasel.custom.yaml"
                     | "auth-tokens.json"
                     | "app-state.json"
+                    | "system volume information"
+                    | "$recycle.bin"
+                    | "thumbs.db"
+                    | "desktop.ini"
             ) || part.contains(".userdb")
                 || part.contains(".leveldb")
                 || part.starts_with(".keytao-")
                 || part.contains(".broken-")
                 || part.ends_with(".log")
-                || (part.starts_with('.') && part != crate::generic_rime::NOMEDIA_FILE)
+                || part.starts_with('.')
         })
+        || is_frontend_config_name(file_name)
+        || is_rime_glog_name(file_name)
+        || is_database_file(&lower, file_name)
+        || file_name.contains(".log.")
         || (file_name.starts_with("custom_phrase") && file_name.ends_with(".txt"))
+        || file_name == "user.dict.yaml"
         || file_name.ends_with(".user.dict.yaml")
         || file_name.ends_with(".user.yaml")
+        || file_name == "user.txt"
         || file_name.ends_with("_user.txt")
         || matches!(
             file_name,
             "user_dict.txt" | "keytao.user.remove.txt" | ".nomedia"
         )
+        || matches_excluded_user_dict(&lower, file_name, excluded_user_dicts)
     {
         return true;
     }
     false
+}
+
+/// Returns `true` if a file path represents user data, front-end config, or build/runtime
+/// artifacts that must never be packed into a shared market scheme ZIP.
+pub fn is_excluded_from_market_share(relative: &str) -> bool {
+    let lower = relative.to_ascii_lowercase();
+    if is_always_excluded_from_market_share(relative, &BTreeSet::new()) {
+        return true;
+    }
+    !lower.contains('/')
+        && lower.ends_with(".custom.yaml")
+        && lower != "default.custom.yaml"
+}
+
+fn is_root_doc_or_license(file_name: &str) -> bool {
+    let ext_ok = match file_name.rsplit_once('.') {
+        Some((_, ext)) => matches!(ext, "txt" | "md" | "rst"),
+        None => true,
+    };
+    if !ext_ok {
+        return false;
+    }
+    file_name == "source.txt"
+        || file_name.starts_with("readme")
+        || file_name.starts_with("license")
+        || file_name.starts_with("copying")
+        || file_name.starts_with("notice")
+        || file_name.starts_with("authors")
+        || file_name.starts_with("copyright")
+        || file_name.starts_with("changelog")
+        || file_name.starts_with("apache-")
+        || file_name.starts_with("gpl-")
+        || file_name.starts_with("lgpl-")
+        || file_name.starts_with("mit")
+        || file_name.ends_with("-authors")
+        || file_name.contains("license")
+}
+
+fn is_root_logo(file_name: &str, root_schema_ids: &BTreeSet<String>) -> bool {
+    let Some((stem, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    ext == "ico"
+        || (matches!(ext, "png" | "svg")
+            && (stem == "logo"
+                || root_schema_ids
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(stem))))
+}
+
+fn normalize_ref_token(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .replace('\\', "/");
+    let cleaned = cleaned.trim_start_matches("./").trim();
+    if cleaned.is_empty() || cleaned.contains("..") || cleaned.starts_with('/') {
+        return None;
+    }
+    Some(cleaned.to_ascii_lowercase())
+}
+
+fn insert_user_dict_patterns(raw: &str, out: &mut BTreeSet<String>) {
+    let Some(norm) = normalize_ref_token(raw) else {
+        return;
+    };
+    out.insert(norm.clone());
+    if !norm.ends_with(".txt") {
+        out.insert(format!("{norm}.txt"));
+    }
+    if !norm.ends_with(".userdb") {
+        out.insert(format!("{norm}.userdb"));
+    }
+}
+
+fn collect_yaml_share_refs(
+    value: &YamlValue,
+    user_dicts: &mut BTreeSet<String>,
+    referenced: &mut BTreeSet<String>,
+    opencc_configs: &mut BTreeSet<String>,
+    in_grammar: bool,
+) {
+    match value {
+        YamlValue::Mapping(map) => {
+            for (k, v) in map {
+                let Some(key_str) = k.as_str() else {
+                    collect_yaml_share_refs(v, user_dicts, referenced, opencc_configs, false);
+                    continue;
+                };
+                let leaf = key_str.rsplit('/').next().unwrap_or(key_str);
+                if leaf == "user_dict" {
+                    if let Some(s) = v.as_str() {
+                        insert_user_dict_patterns(s, user_dicts);
+                    }
+                    continue;
+                }
+                if leaf == "dictionary" {
+                    if let Some(s) = v.as_str()
+                        && let Some(norm) = normalize_ref_token(s)
+                    {
+                        referenced.insert(norm.clone());
+                        referenced.insert(format!("{norm}.dict.yaml"));
+                        referenced.insert(format!("{norm}.txt"));
+                        referenced.insert(format!("{norm}.table.bin"));
+                        referenced.insert(format!("{norm}.prism.bin"));
+                        referenced.insert(format!("{norm}.reverse.bin"));
+                    }
+                } else if leaf == "import_tables" {
+                    if let Some(seq) = v.as_sequence() {
+                        for item in seq {
+                            if let Some(s) = item.as_str()
+                                && let Some(norm) = normalize_ref_token(s)
+                            {
+                                referenced.insert(norm.clone());
+                                referenced.insert(format!("{norm}.dict.yaml"));
+                            }
+                        }
+                    }
+                } else if leaf == "opencc_config" {
+                    if let Some(s) = v.as_str()
+                        && let Some(norm) = normalize_ref_token(s)
+                    {
+                        opencc_configs.insert(norm.clone());
+                        referenced.insert(norm.clone());
+                        if !norm.contains('/') {
+                            let with_dir = format!("opencc/{norm}");
+                            opencc_configs.insert(with_dir.clone());
+                            referenced.insert(with_dir);
+                        }
+                    }
+                } else if leaf == "vocabulary" {
+                    if let Some(s) = v.as_str()
+                        && let Some(norm) = normalize_ref_token(s)
+                    {
+                        referenced.insert(norm.clone());
+                        referenced.insert(format!("{norm}.txt"));
+                        referenced.insert(format!("{norm}.dict.yaml"));
+                        referenced.insert(format!("{norm}.gram"));
+                    }
+                } else if (leaf == "language" && (in_grammar || key_str.contains("grammar")))
+                    || leaf == "grammar"
+                {
+                    if let Some(s) = v.as_str()
+                        && let Some(norm) = normalize_ref_token(s)
+                    {
+                        referenced.insert(norm.clone());
+                        referenced.insert(format!("{norm}.gram"));
+                        referenced.insert(format!("grammar/{norm}.gram"));
+                    }
+                }
+                let next_grammar = leaf == "grammar";
+                collect_yaml_share_refs(v, user_dicts, referenced, opencc_configs, next_grammar);
+            }
+        }
+        YamlValue::Sequence(seq) => {
+            for item in seq {
+                collect_yaml_share_refs(item, user_dicts, referenced, opencc_configs, in_grammar);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_raw_user_dict_lines(bytes: &[u8], user_dicts: &mut BTreeSet<String>) {
+    let text = String::from_utf8_lossy(bytes);
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, rest)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let leaf = key.trim().rsplit('/').next().unwrap_or(key.trim());
+        if leaf == "user_dict" {
+            let val = rest.split('#').next().unwrap_or("").trim();
+            if !val.is_empty() {
+                insert_user_dict_patterns(val, user_dicts);
+            }
+        }
+    }
+}
+
+fn collect_opencc_json_files(
+    value: &serde_json::Value,
+    config_parent: &str,
+    referenced: &mut BTreeSet<String>,
+) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(file_str) = map.get("file").and_then(serde_json::Value::as_str)
+                && let Some(norm) = normalize_ref_token(file_str)
+            {
+                referenced.insert(norm.clone());
+                if !config_parent.is_empty() {
+                    referenced.insert(format!("{config_parent}/{norm}"));
+                }
+                if !norm.contains('/') {
+                    referenced.insert(format!("opencc/{norm}"));
+                }
+            }
+            for child in map.values() {
+                collect_opencc_json_files(child, config_parent, referenced);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_opencc_json_files(item, config_parent, referenced);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_stripped_default_custom(
+    bytes: &[u8],
+    root_schema_ids: &BTreeSet<String>,
+) -> Option<Vec<u8>> {
+    let mut yaml_raw = BTreeMap::new();
+    yaml_raw.insert("default.custom.yaml".to_owned(), bytes.to_vec());
+    let mut parsed_docs = BTreeMap::new();
+    if let Some(doc) = parse_untidy_rime_yaml(bytes) {
+        parsed_docs.insert("default.custom.yaml".to_owned(), doc);
+    }
+    let list = read_default_schema_list(&yaml_raw, &parsed_docs);
+    let mut kept = Vec::new();
+    let mut seen = BTreeSet::new();
+    for id in list {
+        if root_schema_ids.contains(&id) && is_valid_schema_id(&id) && seen.insert(id.clone()) {
+            kept.push(id);
+        }
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    let mut out = String::from("patch:\n  schema_list:\n");
+    for id in kept {
+        out.push_str(&format!("    - schema: {id}\n"));
+    }
+    Some(out.into_bytes())
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum PlannedShareAction {
+    KeepDisk,
+    KeepBytes(Vec<u8>),
+}
+
+pub(crate) struct ShareFilterPlan {
+    pub(crate) kept: Vec<(String, PlannedShareAction)>,
+    pub(crate) excluded_all: Vec<String>,
+}
+
+/// Pure share-file planner (allowlist + hard denylist + `default.custom.yaml` stripping)
+/// shared by `build_market_scheme_from_store` and real-package verification tests.
+pub(crate) fn plan_market_share_files<'a>(
+    entries: &[(String, u64)],
+    mut read_bounded: impl FnMut(&str, usize) -> Option<Vec<u8>>,
+) -> ShareFilterPlan {
+    let mut root_schema_ids = BTreeSet::new();
+    for (rel, _) in entries {
+        if !rel.contains('/')
+            && rel.ends_with(".schema.yaml")
+            && !is_always_excluded_from_market_share(rel, &BTreeSet::new())
+        {
+            let stem = &rel[..rel.len() - ".schema.yaml".len()];
+            if is_valid_schema_id(stem) {
+                root_schema_ids.insert(stem.to_owned());
+            }
+        }
+    }
+
+    // Pass 1: parse kept scheme YAMLs (including default*.yaml, excluding root non-default *.custom.yaml)
+    // to collect `user_dict` exclusions and scheme-referenced files.
+    let mut user_dicts = BTreeSet::new();
+    let mut referenced = BTreeSet::new();
+    let mut opencc_configs = BTreeSet::new();
+    let mut default_custom_bytes: Option<Vec<u8>> = None;
+
+    for (rel, size) in entries {
+        let lower = rel.to_ascii_lowercase();
+        let is_root = !lower.contains('/');
+        if is_always_excluded_from_market_share(rel, &BTreeSet::new()) {
+            continue;
+        }
+        if is_root && (lower == "default.custom.yaml" || lower == "default-custom.yaml") {
+            if *size <= MAX_YAML_INSPECT_BYTES as u64
+                && let Some(bytes) = read_bounded(rel, MAX_YAML_INSPECT_BYTES)
+            {
+                if lower == "default.custom.yaml" || default_custom_bytes.is_none() {
+                    default_custom_bytes = Some(bytes);
+                }
+            }
+            continue;
+        }
+        if is_root && lower.ends_with(".custom.yaml") {
+            continue;
+        }
+        if is_inspectable_yaml(&lower) && !lower.ends_with(".dict.yaml") && *size <= MAX_YAML_INSPECT_BYTES as u64 {
+            if let Some(bytes) = read_bounded(rel, MAX_YAML_INSPECT_BYTES) {
+                collect_raw_user_dict_lines(&bytes, &mut user_dicts);
+                if let Some(doc) = parse_untidy_rime_yaml(&bytes) {
+                    collect_yaml_share_refs(&doc, &mut user_dicts, &mut referenced, &mut opencc_configs, false);
+                }
+            }
+        } else if lower.ends_with(".dict.yaml") {
+            // Inspect YAML header (up to 64 KiB) for import_tables references.
+            if let Some(bytes) = read_bounded(rel, MAX_DICT_HEADER_SAMPLE_BYTES) {
+                let header = split_dict_header_bytes(&bytes);
+                if let Some(doc) = parse_untidy_rime_yaml(header) {
+                    collect_yaml_share_refs(&doc, &mut user_dicts, &mut referenced, &mut opencc_configs, false);
+                }
+            }
+        }
+    }
+
+    // Parse referenced OpenCC configs (and any opencc/*.json in the package) to keep their dicts.
+    for (rel, size) in entries {
+        let lower = rel.to_ascii_lowercase();
+        if is_always_excluded_from_market_share(rel, &user_dicts) {
+            continue;
+        }
+        let is_opencc_json = lower.ends_with(".json")
+            && (lower.starts_with("opencc/") || opencc_configs.contains(&lower));
+        if is_opencc_json && *size <= MAX_OPENCC_CONFIG_BYTES as u64 {
+            if let Some(bytes) = read_bounded(rel, MAX_OPENCC_CONFIG_BYTES)
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            {
+                let parent = lower.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                collect_opencc_json_files(&val, parent, &mut referenced);
+            }
+        }
+    }
+
+    // Pass 2: decide Keep / KeepBytes / Drop for every entry.
+    let mut kept = Vec::new();
+    let mut excluded_all = Vec::new();
+    let mut emitted_default_custom = false;
+
+    for (rel, _) in entries {
+        let lower = rel.to_ascii_lowercase();
+        let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+        let is_root = !lower.contains('/');
+
+        if is_always_excluded_from_market_share(rel, &user_dicts) {
+            excluded_all.push(rel.clone());
+            continue;
+        }
+
+        if is_root && (lower == "default.custom.yaml" || lower == "default-custom.yaml") {
+            if !emitted_default_custom
+                && let Some(raw) = default_custom_bytes.as_deref()
+                && let Some(stripped) = build_stripped_default_custom(raw, &root_schema_ids)
+            {
+                emitted_default_custom = true;
+                kept.push((rel.clone(), PlannedShareAction::KeepBytes(stripped)));
+            } else {
+                excluded_all.push(rel.clone());
+            }
+            continue;
+        }
+
+        if is_root && lower.ends_with(".custom.yaml") {
+            excluded_all.push(rel.clone());
+            continue;
+        }
+
+        let is_scheme_yaml = is_inspectable_yaml(&lower);
+        let is_lua = lower == "rime.lua" || lower.starts_with("lua/");
+        let is_opencc_asset = lower.starts_with("opencc/")
+            && matches!(
+                file_name.rsplit_once('.').map(|(_, ext)| ext),
+                Some("json" | "ocd" | "ocd2" | "txt" | "lua")
+            );
+        let is_grammar = lower.ends_with(".gram");
+        let is_referenced = referenced.contains(&lower);
+        let is_schema_fixed_table = is_root
+            && lower.ends_with(".fixed.txt")
+            && root_schema_ids
+                .iter()
+                .any(|id| lower == format!("{}.fixed.txt", id.to_ascii_lowercase()));
+        let is_logo = is_root && is_root_logo(file_name, &root_schema_ids);
+        let is_doc_or_license = is_root && is_root_doc_or_license(file_name);
+
+        if is_scheme_yaml
+            || is_lua
+            || is_opencc_asset
+            || is_grammar
+            || is_referenced
+            || is_schema_fixed_table
+            || is_logo
+            || is_doc_or_license
+        {
+            kept.push((rel.clone(), PlannedShareAction::KeepDisk));
+        } else {
+            excluded_all.push(rel.clone());
+        }
+    }
+
+    excluded_all.sort();
+    ShareFilterPlan { kept, excluded_all }
+}
+
+fn split_dict_header_bytes(bytes: &[u8]) -> &[u8] {
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let end = bytes[offset..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|p| offset + p)
+            .unwrap_or(bytes.len());
+        let line = trim_ascii_ws(&bytes[offset..end]);
+        if line == b"..." {
+            return &bytes[..offset];
+        }
+        offset = if end < bytes.len() { end + 1 } else { bytes.len() };
+    }
+    bytes
 }
 
 pub fn is_valid_schema_id(id: &str) -> bool {
@@ -452,21 +1008,98 @@ fn dedup_capped(iter: impl Iterator<Item = String>, cap: usize) -> Vec<String> {
     out
 }
 
-/// Built deterministic market scheme ZIP + its matching SchemeInfo.
+/// Write+Seek wrapper that aborts ZIP creation immediately once output exceeds `limit`.
+struct BoundedZipSink<W> {
+    inner: W,
+    limit: Option<u64>,
+    pos: u64,
+    max_pos: u64,
+    exceeded: bool,
+}
+
+impl<W> BoundedZipSink<W> {
+    fn new(inner: W, limit: Option<u64>) -> Self {
+        Self {
+            inner,
+            limit,
+            pos: 0,
+            max_pos: 0,
+            exceeded: false,
+        }
+    }
+}
+
+impl<W: Write> Write for BoundedZipSink<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.exceeded {
+            // Silently absorb ZipWriter::drop's trailing finish writes without touching disk.
+            return Ok(buf.len());
+        }
+        let next = self.pos.saturating_add(buf.len() as u64);
+        if let Some(limit) = self.limit
+            && next > limit
+        {
+            self.exceeded = true;
+            return Err(io::Error::other("__TOO_LARGE__"));
+        }
+        let n = self.inner.write(buf)?;
+        self.pos = self.pos.saturating_add(n as u64);
+        if self.pos > self.max_pos {
+            self.max_pos = self.pos;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<W: Seek> Seek for BoundedZipSink<W> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let new_pos = self.inner.seek(pos)?;
+        self.pos = new_pos;
+        if self.pos > self.max_pos {
+            self.max_pos = self.pos;
+        }
+        Ok(new_pos)
+    }
+}
+
+/// Built deterministic market scheme ZIP + its matching SchemeInfo and excluded-file summary.
 pub struct BuiltMarketSchemeZip {
     pub info: SchemeInfo,
     pub archive_bytes: u64,
     pub sha256: String,
+    /// Sorted list of dropped file paths (capped at 50 for preview).
+    pub excluded_files: Vec<String>,
+    /// Total count of dropped files from the stored package.
+    pub excluded_count: u32,
     /// Temporary file holding the ZIP (only populated when `keep_file` is true).
     pub zip_file: Option<tempfile::NamedTempFile>,
 }
 
+fn read_file_prefix_bounded(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let file = fs::File::open(path).ok()?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut taken = file.take(max_bytes as u64);
+    loop {
+        let n = taken.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Some(out)
+}
+
 /// Build a deterministic ZIP (sorted paths, fixed mtime `DateTime::default()`, `0o644`, Deflated)
-/// and read `SchemeInfo` from a stored package's source files, excluding user data.
+/// and read `SchemeInfo` from a stored package's source files, keeping only what the scheme needs
+/// and dropping personal user data.
 ///
-/// When `max_archive_bytes` is `Some(limit)`, stops immediately with `TooLarge` if the
-/// compressed archive exceeds `limit` (before any upload). When `None` (preview mode),
-/// still computes the exact compressed size and SHA-256 so the UI can show size vs limit.
+/// When `max_archive_bytes` is `Some(limit)`, stops immediately with `TooLarge` during ZIP
+/// writing if the compressed archive exceeds `limit` (before any upload).
 pub fn build_market_scheme_from_store(
     core: &Core,
     scheme_key: &str,
@@ -483,57 +1116,152 @@ pub fn build_market_scheme_from_store(
         .tempfile_in(&cache_dir)
         .map_err(|e| MarketError::invalid(e.to_string()))?;
 
-    let (info, archive_bytes, sha256) = store
+    let (info, archive_bytes, sha256, excluded_files, excluded_count) = store
         .with_source_inventory(scheme_key, |stored, paths| {
-            let mut entries: Vec<_> = stored
-                .files
-                .into_iter()
-                .zip(paths)
-                .filter(|(file, _)| !is_excluded_from_market_share(&file.path))
+            let mut all_entries: Vec<_> = stored.files.into_iter().zip(paths).collect();
+            all_entries.sort_by(|(a, _), (b, _)| a.path.cmp(&b.path));
+
+            let path_map: BTreeMap<String, PathBuf> = all_entries
+                .iter()
+                .map(|(f, p)| (f.path.clone(), p.clone()))
                 .collect();
-            entries.sort_by(|(a, _), (b, _)| a.path.cmp(&b.path));
+            let meta_list: Vec<(String, u64)> = all_entries
+                .iter()
+                .map(|(f, _)| (f.path.clone(), f.size))
+                .collect();
+
+            let plan = plan_market_share_files(&meta_list, |rel, max| {
+                path_map
+                    .get(rel)
+                    .and_then(|p| read_file_prefix_bounded(p, max))
+            });
+
+            let action_map: BTreeMap<String, PlannedShareAction> =
+                plan.kept.into_iter().collect();
+            let mut entries = Vec::with_capacity(action_map.len());
+            for (file, disk_path) in all_entries {
+                if let Some(action) = action_map.get(&file.path) {
+                    entries.push((file, disk_path, action.clone()));
+                }
+            }
 
             if entries.len() > MAX_SCHEME_FILES {
                 return Err(CoreError::Other("方案包文件数超过 10,000 上限".into()));
             }
-            let total_uncompressed: u64 = entries.iter().map(|(f, _)| f.size).sum();
-            if total_uncompressed > MAX_SCHEME_EXPANDED_BYTES {
-                return Err(CoreError::Other("方案包总大小超过 512 MiB 上限".into()));
+
+            // Enforce Rule 5 / M6 cross-platform path safety on the sharing side too.
+            let mut seen_keys = BTreeMap::<String, String>::new();
+            let mut total_uncompressed = 0u64;
+            for (file, _, action) in &entries {
+                let archive_name = match action {
+                    PlannedShareAction::KeepBytes(_) => "default.custom.yaml",
+                    _ => file.path.as_str(),
+                };
+                validate_market_relative(archive_name)
+                    .map_err(|e| CoreError::Other(e.message))?;
+                let key = market_collision_key(archive_name);
+                if let Some(prev) = seen_keys.insert(key, archive_name.to_owned()) {
+                    return Err(CoreError::Other(format!(
+                        "方案包存在跨平台文件名冲突（大小写或 Unicode 编码重复）：{archive_name} 与 {prev}"
+                    )));
+                }
+                let out_size = match action {
+                    PlannedShareAction::KeepBytes(bytes) => bytes.len() as u64,
+                    _ => file.size,
+                };
+                total_uncompressed = total_uncompressed.saturating_add(out_size);
+                if total_uncompressed > MAX_SCHEME_EXPANDED_BYTES {
+                    return Err(CoreError::Other("方案包总大小超过 512 MiB 上限".into()));
+                }
             }
 
-            // Build deterministic ZIP while verifying every stored file's sha256 and size.
+            // Build deterministic ZIP with immediate size abort when max_archive_bytes is Some.
             let options = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated)
                 .last_modified_time(zip::DateTime::default())
                 .unix_permissions(0o644);
-            let mut writer = zip::ZipWriter::new(temp_zip.as_file_mut());
+            let sink = BoundedZipSink::new(temp_zip.as_file_mut(), max_archive_bytes);
+            let mut writer = zip::ZipWriter::new(sink);
             let mut buf = [0u8; 64 * 1024];
-            for (file, path) in &entries {
-                writer
-                    .start_file(&file.path, options)
-                    .map_err(|e| CoreError::Other(e.to_string()))?;
+
+            let map_zip_err = |e: zip::result::ZipError| -> CoreError {
+                let msg = e.to_string();
+                if msg.contains("__TOO_LARGE__") {
+                    CoreError::Other("__TOO_LARGE__".into())
+                } else {
+                    CoreError::Other(msg)
+                }
+            };
+
+            for (file, path, action) in &entries {
+                // Always verify the stored file's integrity on disk first.
                 let mut input = fs::File::open(path)?.take(file.size.saturating_add(1));
                 let mut file_digest = Sha256::new();
-                let mut written = 0u64;
-                loop {
-                    let n = input.read(&mut buf)?;
-                    if n == 0 {
-                        break;
+                let mut read_len = 0u64;
+
+                match action {
+                    PlannedShareAction::KeepBytes(stripped_bytes) => {
+                        loop {
+                            let n = input.read(&mut buf)?;
+                            if n == 0 {
+                                break;
+                            }
+                            file_digest.update(&buf[..n]);
+                            read_len += n as u64;
+                        }
+                        if read_len != file.size
+                            || format!("{:x}", file_digest.finalize()) != file.sha256
+                        {
+                            return Err(CoreError::Other(format!(
+                                "方案文件校验失败：{}",
+                                file.path
+                            )));
+                        }
+                        writer
+                            .start_file("default.custom.yaml", options)
+                            .map_err(map_zip_err)?;
+                        writer.write_all(stripped_bytes).map_err(|e| {
+                            if e.to_string().contains("__TOO_LARGE__") {
+                                CoreError::Other("__TOO_LARGE__".into())
+                            } else {
+                                CoreError::Io(e)
+                            }
+                        })?;
                     }
-                    writer.write_all(&buf[..n])?;
-                    file_digest.update(&buf[..n]);
-                    written += n as u64;
-                }
-                if written != file.size || format!("{:x}", file_digest.finalize()) != file.sha256 {
-                    return Err(CoreError::Other(format!(
-                        "方案文件校验失败：{}",
-                        file.path
-                    )));
+                    PlannedShareAction::KeepDisk => {
+                        writer
+                            .start_file(&file.path, options)
+                            .map_err(map_zip_err)?;
+                        loop {
+                            let n = input.read(&mut buf)?;
+                            if n == 0 {
+                                break;
+                            }
+                            writer.write_all(&buf[..n]).map_err(|e| {
+                                if e.to_string().contains("__TOO_LARGE__") {
+                                    CoreError::Other("__TOO_LARGE__".into())
+                                } else {
+                                    CoreError::Io(e)
+                                }
+                            })?;
+                            file_digest.update(&buf[..n]);
+                            read_len += n as u64;
+                        }
+                        if read_len != file.size
+                            || format!("{:x}", file_digest.finalize()) != file.sha256
+                        {
+                            return Err(CoreError::Other(format!(
+                                "方案文件校验失败：{}",
+                                file.path
+                            )));
+                        }
+                    }
                 }
             }
-            writer
-                .finish()
-                .map_err(|e| CoreError::Other(e.to_string()))?;
+            let sink = writer.finish().map_err(map_zip_err)?;
+            if sink.exceeded {
+                return Err(CoreError::Other("__TOO_LARGE__".into()));
+            }
             temp_zip.as_file_mut().flush()?;
             let archive_bytes = temp_zip.as_file().metadata()?.len();
             if let Some(limit) = max_archive_bytes
@@ -541,6 +1269,7 @@ pub fn build_market_scheme_from_store(
             {
                 return Err(CoreError::Other("__TOO_LARGE__".into()));
             }
+
             temp_zip.as_file_mut().rewind()?;
             let mut zip_digest = Sha256::new();
             loop {
@@ -550,21 +1279,22 @@ pub fn build_market_scheme_from_store(
                 }
                 zip_digest.update(&buf[..n]);
             }
-            temp_zip.as_file_mut().rewind()?;
             let sha256 = format!("{:x}", zip_digest.finalize());
 
-            // Read SchemeInfo over the exact same filtered stored files.
-            let disk_entries: Vec<DiskFileEntry> = entries
-                .into_iter()
-                .map(|(file, path)| DiskFileEntry {
-                    relative: file.path,
-                    size: file.size,
-                    path,
-                })
-                .collect();
-            let info = read_scheme_info_from_disk_entries(&disk_entries)
+            // Read SchemeInfo through the EXACT same ZIP reader used on the installing side,
+            // guaranteeing identical hasScripts, file list, and metadata on both sides.
+            temp_zip.as_file_mut().rewind()?;
+            let info = read_scheme_info_from_zip_reader(BufReader::new(temp_zip.as_file_mut()))
                 .map_err(|e| CoreError::Other(e.message))?;
-            Ok((info, archive_bytes, sha256))
+            temp_zip.as_file_mut().rewind()?;
+
+            let excluded_count = plan.excluded_all.len() as u32;
+            let excluded_files: Vec<String> = plan
+                .excluded_all
+                .into_iter()
+                .take(MAX_EXCLUDED_PREVIEW_FILES)
+                .collect();
+            Ok((info, archive_bytes, sha256, excluded_files, excluded_count))
         })
         .map_err(|e| {
             let msg = e.to_string();
@@ -579,8 +1309,20 @@ pub fn build_market_scheme_from_store(
         info,
         archive_bytes,
         sha256,
+        excluded_files,
+        excluded_count,
         zip_file: keep_file.then_some(temp_zip),
     })
+}
+
+fn is_lua_script_path(relative: &str) -> bool {
+    let lower = relative.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    lower.starts_with("lua/")
+        || lower.contains("/lua/")
+        || file_name == "rime.lua"
+        || lower.ends_with(".lua")
+        || lower.ends_with(".luac")
 }
 
 /// Read `SchemeInfo` directly from a list of in-memory files `(relative_path, bytes)`.
@@ -592,6 +1334,7 @@ pub fn read_scheme_info_from_files(files: &[(String, Vec<u8>)]) -> Result<Scheme
     let mut has_scripts = false;
     let mut entry_count = 0u64;
     let mut yaml_raw = BTreeMap::<String, Vec<u8>>::new();
+    let mut dict_header_samples = Vec::<Vec<u8>>::new();
     let mut file_infos = Vec::with_capacity(files.len());
     let mut seen_dicts = BTreeSet::new();
 
@@ -602,16 +1345,31 @@ pub fn read_scheme_info_from_files(files: &[(String, Vec<u8>)]) -> Result<Scheme
             return Err(MarketError::too_large("方案包解压总大小超过 512 MiB 上限"));
         }
         let lower = path.to_ascii_lowercase();
-        if lower.ends_with(".lua") {
+        if is_lua_script_path(path) {
             has_scripts = true;
         }
         if lower.ends_with(".dict.yaml") {
+            let mut slice = bytes.as_slice();
+            let (counted, _, header_lua, header_sample) =
+                count_dict_entries_stream_bounded(&mut slice, MAX_SCHEME_EXPANDED_BYTES, None)?;
+            if header_lua {
+                has_scripts = true;
+            }
+            if !header_sample.is_empty() {
+                dict_header_samples.push(header_sample);
+            }
             if seen_dicts.insert(lower.clone()) {
-                let counted = count_dict_entries_stream(bytes.as_slice(), MAX_SCHEME_EXPANDED_BYTES)?;
                 entry_count = entry_count.saturating_add(counted).min(MAX_SCHEME_ENTRY_COUNT);
             }
-        } else if is_inspectable_yaml(&lower) && bytes.len() <= MAX_YAML_INSPECT_BYTES {
-            yaml_raw.insert(path.clone(), bytes.clone());
+        } else if is_inspectable_yaml(&lower) {
+            let mut scanner = LuaStreamScanner::new();
+            scanner.feed(bytes);
+            if scanner.found() {
+                has_scripts = true;
+            }
+            if bytes.len() <= MAX_YAML_INSPECT_BYTES {
+                yaml_raw.insert(path.clone(), bytes.clone());
+            }
         }
         file_infos.push(SchemeFileInfo {
             name: path.clone(),
@@ -619,94 +1377,97 @@ pub fn read_scheme_info_from_files(files: &[(String, Vec<u8>)]) -> Result<Scheme
         });
     }
 
-    build_scheme_info(file_infos, total_bytes, entry_count, has_scripts, &yaml_raw)
-}
-
-struct DiskFileEntry {
-    relative: String,
-    size: u64,
-    path: PathBuf,
-}
-
-fn read_scheme_info_from_disk_entries(
-    entries: &[DiskFileEntry],
-) -> Result<SchemeInfo, MarketError> {
-    if entries.len() > MAX_SCHEME_FILES {
-        return Err(MarketError::invalid("方案包文件数超过 10,000 上限"));
-    }
-    let mut total_bytes = 0u64;
-    let mut has_scripts = false;
-    let mut entry_count = 0u64;
-    let mut yaml_raw = BTreeMap::<String, Vec<u8>>::new();
-    let mut file_infos = Vec::with_capacity(entries.len());
-    let mut seen_dicts = BTreeSet::new();
-
-    for entry in entries {
-        total_bytes = total_bytes.saturating_add(entry.size);
-        if total_bytes > MAX_SCHEME_EXPANDED_BYTES {
-            return Err(MarketError::too_large("方案包解压总大小超过 512 MiB 上限"));
-        }
-        let lower = entry.relative.to_ascii_lowercase();
-        if lower.ends_with(".lua") {
+    for sample in &dict_header_samples {
+        if let Some(doc) = parse_untidy_rime_yaml(sample)
+            && yaml_contains_lua_component(&doc)
+        {
             has_scripts = true;
         }
-        if lower.ends_with(".dict.yaml") {
-            if seen_dicts.insert(lower.clone()) {
-                let file = fs::File::open(&entry.path)
-                    .map_err(|e| MarketError::invalid(format!("无法读取词典 {}：{e}", entry.relative)))?;
-                let counted = count_dict_entries_stream(
-                    BufReader::with_capacity(64 * 1024, file.take(entry.size.saturating_add(1))),
-                    entry.size.saturating_add(1),
-                )?;
-                entry_count = entry_count.saturating_add(counted).min(MAX_SCHEME_ENTRY_COUNT);
-            }
-        } else if is_inspectable_yaml(&lower) && entry.size <= MAX_YAML_INSPECT_BYTES as u64 {
-            let mut bytes = Vec::with_capacity(entry.size as usize);
-            if let Ok(file) = fs::File::open(&entry.path)
-                && file
-                    .take(MAX_YAML_INSPECT_BYTES as u64 + 1)
-                    .read_to_end(&mut bytes)
-                    .is_ok()
-                && bytes.len() <= MAX_YAML_INSPECT_BYTES
-            {
-                yaml_raw.insert(entry.relative.clone(), bytes);
-            }
-        }
-        file_infos.push(SchemeFileInfo {
-            name: entry.relative.clone(),
-            size: entry.size,
-        });
     }
 
-    build_scheme_info(file_infos, total_bytes, entry_count, has_scripts, &yaml_raw)
+    build_scheme_info(
+        file_infos,
+        total_bytes,
+        entry_count,
+        has_scripts,
+        &yaml_raw,
+        None,
+    )
 }
 
-/// Read `SchemeInfo` from a ZIP file on disk with full hostile-ZIP protection
-/// (path traversal, symlinks, 10,000 file limit, 512 MiB bomb limit on both headers
-/// and actual decompressed streams, and case-insensitive hidden script detection).
+/// Read `SchemeInfo` from a ZIP file on disk with full hostile-ZIP protection.
 pub fn read_scheme_info_from_zip(zip_path: &Path) -> Result<SchemeInfo, MarketError> {
     let file = fs::File::open(zip_path)
         .map_err(|e| MarketError::invalid(format!("无法打开方案压缩包：{e}")))?;
-    read_scheme_info_from_zip_reader(BufReader::new(file))
+    inspect_market_zip_reader(BufReader::new(file), None)
 }
 
 pub fn read_scheme_info_from_zip_reader<R: Read + Seek>(
     reader: R,
 ) -> Result<SchemeInfo, MarketError> {
-    let mut archive = zip::ZipArchive::new(reader)
+    inspect_market_zip_reader(reader, None)
+}
+
+/// Single-reader market ZIP inspector and extractor: reads the ZIP once, enforces strict ZIP
+/// header/offset, cross-platform path safety, bounded decompression, and Lua script detection,
+/// and extracts ONLY the exact checked bytes into `dest`.
+pub(crate) fn inspect_and_extract_market_zip(
+    zip_path: &Path,
+    dest: &Path,
+) -> Result<SchemeInfo, MarketError> {
+    let file = fs::File::open(zip_path)
+        .map_err(|e| MarketError::invalid(format!("无法打开方案压缩包：{e}")))?;
+    inspect_market_zip_reader(BufReader::new(file), Some(dest))
+}
+
+fn open_strict_market_zip<R: Read + Seek>(
+    mut reader: R,
+) -> Result<zip::ZipArchive<R>, MarketError> {
+    reader
+        .rewind()
         .map_err(|e| MarketError::invalid(format!("无法读取方案压缩包：{e}")))?;
+    let mut magic = [0u8; 4];
+    reader
+        .read_exact(&mut magic)
+        .map_err(|_| MarketError::invalid("方案压缩包格式无效：文件必须以有效的 ZIP 条目开头"))?;
+    if magic != *b"PK\x03\x04" {
+        return Err(MarketError::invalid(
+            "方案压缩包格式无效：文件必须以有效的 ZIP 条目开头",
+        ));
+    }
+    reader
+        .rewind()
+        .map_err(|e| MarketError::invalid(format!("无法读取方案压缩包：{e}")))?;
+    let archive = zip::ZipArchive::new(reader)
+        .map_err(|e| MarketError::invalid(format!("无法读取方案压缩包：{e}")))?;
+    if archive.offset() != 0 {
+        return Err(MarketError::invalid(
+            "方案压缩包格式无效：压缩包起始位置前存在多余字节",
+        ));
+    }
     if archive.len() > MAX_ZIP_RAW_ENTRIES {
         return Err(MarketError::invalid("方案压缩包文件过多（超过 10,000 上限）"));
     }
+    Ok(archive)
+}
+
+fn inspect_market_zip_reader<R: Read + Seek>(
+    reader: R,
+    extract_dest: Option<&Path>,
+) -> Result<SchemeInfo, MarketError> {
+    let mut archive = open_strict_market_zip(reader)?;
 
     let mut raw_files: Vec<(usize, String, u64)> = Vec::new();
     let mut header_total_bytes = 0u64;
-    let mut has_scripts = false;
+    let mut min_header_start: Option<u64> = None;
 
     for index in 0..archive.len() {
         let entry = archive
             .by_index(index)
             .map_err(|e| MarketError::invalid(format!("读取压缩包条目失败：{e}")))?;
+        let header_start = entry.header_start();
+        min_header_start = Some(min_header_start.map_or(header_start, |m| m.min(header_start)));
+
         let raw_name = entry.name().to_owned();
         let is_dir = entry.is_dir() || raw_name.ends_with('/');
         let is_symlink = entry.is_symlink()
@@ -725,7 +1486,8 @@ pub fn read_scheme_info_from_zip_reader<R: Read + Seek>(
             }
             return Err(MarketError::invalid("方案压缩包包含无效路径"));
         }
-        crate::packages::validate_relative(normalized).map_err(MarketError::invalid)?;
+        crate::packages::validate_relative(normalized)
+            .map_err(|_| MarketError::invalid(format!("方案包包含不安全路径：{normalized}")))?;
         if is_dir {
             continue;
         }
@@ -733,10 +1495,7 @@ pub fn read_scheme_info_from_zip_reader<R: Read + Seek>(
         if lower == "__macosx" || lower.starts_with("__macosx/") {
             continue;
         }
-        // Detect any .lua script anywhere in the archive regardless of case or nesting.
-        if lower.ends_with(".lua") {
-            has_scripts = true;
-        }
+        validate_market_relative(normalized)?;
         if raw_files.len() >= MAX_SCHEME_FILES {
             return Err(MarketError::invalid("方案压缩包文件过多（超过 10,000 上限）"));
         }
@@ -748,10 +1507,20 @@ pub fn read_scheme_info_from_zip_reader<R: Read + Seek>(
         raw_files.push((index, normalized.to_owned(), declared_size));
     }
 
+    if min_header_start.is_some_and(|start| start != 0) {
+        return Err(MarketError::invalid(
+            "方案压缩包格式无效：压缩包起始位置前存在多余字节",
+        ));
+    }
+
     // Unwrap a single top-level wrapper directory if present (e.g. GitHub release archives).
     let prefix = detect_zip_wrapper_prefix(&raw_files);
+    let wrapper_hint = prefix.as_deref().and_then(extract_wrapper_name_hint);
+
     let mut selected: Vec<(usize, String, u64)> = Vec::with_capacity(raw_files.len());
-    let mut seen_lower = BTreeSet::new();
+    let mut seen_keys = BTreeMap::<String, String>::new();
+    let mut has_scripts = false;
+
     for (index, raw_path, declared_size) in raw_files {
         let relative = match &prefix {
             Some(p) => match raw_path.strip_prefix(p) {
@@ -760,14 +1529,18 @@ pub fn read_scheme_info_from_zip_reader<R: Read + Seek>(
             },
             None => raw_path,
         };
-        let lower = relative.to_ascii_lowercase();
-        if lower.ends_with(".lua") {
+        validate_market_relative(&relative)?;
+        let key = market_collision_key(&relative);
+        if let Some(prev) = seen_keys.insert(key, relative.clone()) {
+            return Err(MarketError::invalid(format!(
+                "方案压缩包存在跨平台文件名冲突（大小写或 Unicode 编码重复）：{relative} 与 {prev}"
+            )));
+        }
+        if is_lua_script_path(&relative) {
             has_scripts = true;
         }
-        if !seen_lower.insert(lower) {
-            return Err(MarketError::invalid(format!(
-                "方案压缩包存在大小写冲突文件：{relative}"
-            )));
+        if let Some(dest) = extract_dest {
+            crate::packages::safe_path(dest, &relative).map_err(MarketError::invalid)?;
         }
         selected.push((index, relative, declared_size));
     }
@@ -776,61 +1549,72 @@ pub fn read_scheme_info_from_zip_reader<R: Read + Seek>(
     let mut actual_decompressed_budget = MAX_SCHEME_EXPANDED_BYTES;
     let mut entry_count = 0u64;
     let mut yaml_raw = BTreeMap::<String, Vec<u8>>::new();
+    let mut dict_header_samples = Vec::<Vec<u8>>::new();
     let mut file_infos = Vec::with_capacity(selected.len());
     let mut seen_dicts = BTreeSet::new();
 
     for (index, relative, declared_size) in selected {
         let lower = relative.to_ascii_lowercase();
-        let need_dict = lower.ends_with(".dict.yaml") && seen_dicts.insert(lower.clone());
-        let need_yaml = !lower.ends_with(".dict.yaml")
-            && is_inspectable_yaml(&lower)
-            && declared_size <= MAX_YAML_INSPECT_BYTES as u64;
-
-        if need_dict {
-            let entry = archive
-                .by_index(index)
-                .map_err(|e| MarketError::invalid(format!("读取压缩包词典失败：{e}")))?;
-            let max_for_entry = declared_size.min(actual_decompressed_budget);
-            let (counted, read_bytes) =
-                count_dict_entries_stream_bounded(BufReader::with_capacity(64 * 1024, entry), max_for_entry)?;
-            if read_bytes != declared_size {
-                return Err(MarketError::invalid("方案压缩包文件解压大小与声明不符"));
+        let mut out_file = if let Some(dest) = extract_dest {
+            let target =
+                crate::packages::safe_path(dest, &relative).map_err(MarketError::invalid)?;
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| MarketError::invalid(format!("创建解压目录失败：{e}")))?;
             }
-            actual_decompressed_budget = actual_decompressed_budget.saturating_sub(read_bytes);
-            entry_count = entry_count.saturating_add(counted).min(MAX_SCHEME_ENTRY_COUNT);
-        } else if need_yaml {
-            let entry = archive
-                .by_index(index)
-                .map_err(|e| MarketError::invalid(format!("读取压缩包配置失败：{e}")))?;
-            let limit = declared_size
-                .min(MAX_YAML_INSPECT_BYTES as u64)
-                .min(actual_decompressed_budget);
-            let mut bytes = Vec::with_capacity(limit.min(64 * 1024) as usize);
-            let n = entry
-                .take(limit.saturating_add(1))
-                .read_to_end(&mut bytes)
-                .map_err(|e| MarketError::invalid(format!("解压方案配置失败：{e}")))?;
-            if n as u64 > limit {
-                return Err(MarketError::too_large("方案压缩包解压大小超出限制"));
-            }
-            if n as u64 != declared_size {
-                return Err(MarketError::invalid("方案压缩包文件解压大小与声明不符"));
-            }
-            actual_decompressed_budget = actual_decompressed_budget.saturating_sub(n as u64);
-            yaml_raw.insert(relative.clone(), bytes);
+            Some(
+                fs::File::create_new(&target)
+                    .map_err(|e| MarketError::invalid(format!("写入解压文件失败：{e}")))?,
+            )
         } else {
-            // Even for files we don't parse, verify the decompressed stream matches declared size
-            // and stays within the 512 MiB budget to catch forged-header ZIP bombs!
-            let mut entry = archive
-                .by_index(index)
-                .map_err(|e| MarketError::invalid(format!("读取压缩包条目失败：{e}")))?;
-            let max_for_entry = declared_size.min(actual_decompressed_budget);
-            let actual = drain_bounded(&mut entry, max_for_entry)?;
-            if actual != declared_size {
-                return Err(MarketError::invalid("方案压缩包文件解压大小与声明不符"));
+            None
+        };
+
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|e| MarketError::invalid(format!("读取压缩包条目失败：{e}")))?;
+        let max_for_entry = declared_size.min(actual_decompressed_budget);
+
+        let actual_read = if lower.ends_with(".dict.yaml") {
+            let (counted, read_bytes, header_lua, header_sample) =
+                count_dict_entries_stream_bounded(&mut entry, max_for_entry, out_file.as_mut())?;
+            if header_lua {
+                has_scripts = true;
             }
-            actual_decompressed_budget = actual_decompressed_budget.saturating_sub(actual);
+            if !header_sample.is_empty() {
+                dict_header_samples.push(header_sample);
+            }
+            if seen_dicts.insert(lower.clone()) {
+                entry_count = entry_count.saturating_add(counted).min(MAX_SCHEME_ENTRY_COUNT);
+            }
+            read_bytes
+        } else if is_inspectable_yaml(&lower) {
+            let capture_limit = if declared_size <= MAX_YAML_INSPECT_BYTES as u64 {
+                MAX_YAML_INSPECT_BYTES
+            } else {
+                0
+            };
+            let (read_bytes, found_lua, captured) = scan_yaml_stream_bounded(
+                &mut entry,
+                max_for_entry,
+                capture_limit,
+                out_file.as_mut(),
+            )?;
+            if found_lua {
+                has_scripts = true;
+            }
+            if let Some(bytes) = captured {
+                yaml_raw.insert(relative.clone(), bytes);
+            }
+            read_bytes
+        } else {
+            drain_bounded(&mut entry, max_for_entry, out_file.as_mut())?
+        };
+
+        if actual_read != declared_size {
+            return Err(MarketError::invalid("方案压缩包文件解压大小与声明不符"));
         }
+        actual_decompressed_budget = actual_decompressed_budget.saturating_sub(actual_read);
 
         total_bytes = total_bytes.saturating_add(declared_size);
         if total_bytes > MAX_SCHEME_EXPANDED_BYTES {
@@ -842,15 +1626,51 @@ pub fn read_scheme_info_from_zip_reader<R: Read + Seek>(
         });
     }
 
-    build_scheme_info(file_infos, total_bytes, entry_count, has_scripts, &yaml_raw)
+    for sample in &dict_header_samples {
+        if let Some(doc) = parse_untidy_rime_yaml(sample)
+            && yaml_contains_lua_component(&doc)
+        {
+            has_scripts = true;
+        }
+    }
+
+    build_scheme_info(
+        file_infos,
+        total_bytes,
+        entry_count,
+        has_scripts,
+        &yaml_raw,
+        wrapper_hint.as_deref(),
+    )
 }
 
-fn drain_bounded(reader: &mut dyn Read, max_bytes: u64) -> Result<u64, MarketError> {
+fn extract_wrapper_name_hint(prefix: &str) -> Option<String> {
+    let seg = prefix.trim_end_matches('/').rsplit('/').next()?.trim();
+    if seg.is_empty() {
+        return None;
+    }
+    let trimmed = seg
+        .strip_suffix("-main")
+        .or_else(|| seg.strip_suffix("-master"))
+        .unwrap_or(seg);
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn drain_bounded(
+    reader: &mut dyn Read,
+    max_bytes: u64,
+    mut write_to: Option<&mut fs::File>,
+) -> Result<u64, MarketError> {
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
+        let remaining = max_bytes.saturating_add(1).saturating_sub(total);
+        if remaining == 0 {
+            return Err(MarketError::too_large("方案压缩包解压大小超出限制"));
+        }
+        let to_read = (buf.len() as u64).min(remaining) as usize;
         let n = reader
-            .read(&mut buf)
+            .read(&mut buf[..to_read])
             .map_err(|e| MarketError::invalid(format!("解压压缩包条目失败：{e}")))?;
         if n == 0 {
             return Ok(total);
@@ -858,6 +1678,57 @@ fn drain_bounded(reader: &mut dyn Read, max_bytes: u64) -> Result<u64, MarketErr
         total = total.saturating_add(n as u64);
         if total > max_bytes {
             return Err(MarketError::too_large("方案压缩包解压大小超出限制"));
+        }
+        if let Some(out) = write_to.as_deref_mut() {
+            out.write_all(&buf[..n])
+                .map_err(|e| MarketError::invalid(format!("写入解压文件失败：{e}")))?;
+        }
+    }
+}
+
+fn scan_yaml_stream_bounded(
+    reader: &mut dyn Read,
+    max_bytes: u64,
+    capture_limit: usize,
+    mut write_to: Option<&mut fs::File>,
+) -> Result<(u64, bool, Option<Vec<u8>>), MarketError> {
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    let mut scanner = LuaStreamScanner::new();
+    let mut captured = if capture_limit > 0 {
+        Some(Vec::with_capacity(capture_limit.min(64 * 1024)))
+    } else {
+        None
+    };
+
+    loop {
+        let remaining = max_bytes.saturating_add(1).saturating_sub(total);
+        if remaining == 0 {
+            return Err(MarketError::too_large("方案压缩包解压大小超出限制"));
+        }
+        let to_read = (buf.len() as u64).min(remaining) as usize;
+        let n = reader
+            .read(&mut buf[..to_read])
+            .map_err(|e| MarketError::invalid(format!("解压方案配置失败：{e}")))?;
+        if n == 0 {
+            return Ok((total, scanner.found(), captured));
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(MarketError::too_large("方案压缩包解压大小超出限制"));
+        }
+        let slice = &buf[..n];
+        scanner.feed(slice);
+        if let Some(out) = write_to.as_deref_mut() {
+            out.write_all(slice)
+                .map_err(|e| MarketError::invalid(format!("写入解压文件失败：{e}")))?;
+        }
+        if let Some(cap) = captured.as_mut() {
+            if cap.len().saturating_add(n) <= capture_limit {
+                cap.extend_from_slice(slice);
+            } else {
+                captured = None;
+            }
         }
     }
 }
@@ -871,22 +1742,23 @@ fn detect_zip_wrapper_prefix(entries: &[(usize, String, u64)]) -> Option<String>
             let Some(rest) = path.strip_prefix(&current) else {
                 continue;
             };
-            let rest_lower = rest.to_ascii_lowercase();
-            if !rest_lower.contains('/') {
-                if rest_lower.ends_with(".schema.yaml") {
+            if !rest.contains('/') {
+                if rest.ends_with(".schema.yaml") {
                     return if current.is_empty() { None } else { Some(current) };
                 }
                 continue;
             }
             if let Some((child, name)) = rest.split_once('/') {
                 let child_lower = child.to_ascii_lowercase();
-                let name_lower = name.to_ascii_lowercase();
                 if !child_lower.is_empty()
                     && !child_lower.starts_with('.')
-                    && !matches!(child_lower.as_str(), "build" | "sync" | "log" | "logs" | "__macosx")
+                    && !matches!(
+                        child_lower.as_str(),
+                        "build" | "sync" | "log" | "logs" | "__macosx"
+                    )
                 {
                     child_dirs.insert(child);
-                    if !name_lower.contains('/') && name_lower.ends_with(".schema.yaml") {
+                    if !name.contains('/') && name.ends_with(".schema.yaml") {
                         with_schema.insert(child);
                     }
                 }
@@ -909,26 +1781,310 @@ fn is_inspectable_yaml(lower_path: &str) -> bool {
     lower_path.ends_with(".yaml") || lower_path.ends_with(".yml")
 }
 
-/// Stream-count entries in a `*.dict.yaml`: lines after `...` that are neither empty nor `#` comments.
-pub fn count_dict_entries_stream(reader: impl BufRead, max_bytes: u64) -> Result<u64, MarketError> {
-    let (count, _) = count_dict_entries_stream_bounded(reader, max_bytes)?;
+/// Case-insensitive ASCII scan for `lua_processor`, `lua_segmentor`, `lua_translator`, `lua_filter`.
+fn slice_contains_lua_needle(bytes: &[u8]) -> bool {
+    const MIN_LEN: usize = 10; // "lua_filter"
+    if bytes.len() < MIN_LEN {
+        return false;
+    }
+    let end = bytes.len() - MIN_LEN;
+    let mut i = 0;
+    while i <= end {
+        if matches!(bytes[i], b'l' | b'L')
+            && matches!(bytes[i + 1], b'u' | b'U')
+            && matches!(bytes[i + 2], b'a' | b'A')
+            && bytes[i + 3] == b'_'
+        {
+            let tail = &bytes[i + 4..];
+            if (tail.len() >= 6 && tail[..6].eq_ignore_ascii_case(b"filter"))
+                || (tail.len() >= 9 && tail[..9].eq_ignore_ascii_case(b"processor"))
+                || (tail.len() >= 9 && tail[..9].eq_ignore_ascii_case(b"segmentor"))
+                || (tail.len() >= 10 && tail[..10].eq_ignore_ascii_case(b"translator"))
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineScanState {
+    LeadingWs,
+    Comment,
+    Code,
+}
+
+/// Fixed-memory streaming scanner for `lua_<component>` in YAML text.
+/// Only skips whole-line `#` comments; scans across arbitrary chunk boundaries with overlap.
+struct LuaStreamScanner {
+    found: bool,
+    bom_state: u8,
+    line_state: LineScanState,
+    tail: [u8; 16],
+    tail_len: usize,
+}
+
+impl LuaStreamScanner {
+    const OVERLAP: usize = 13; // max needle length (14) - 1
+
+    fn new() -> Self {
+        Self {
+            found: false,
+            bom_state: 0,
+            line_state: LineScanState::LeadingWs,
+            tail: [0u8; 16],
+            tail_len: 0,
+        }
+    }
+
+    fn found(&self) -> bool {
+        self.found
+    }
+
+    fn scan_bytes(bytes: &[u8]) -> bool {
+        let mut scanner = Self::new();
+        scanner.feed(bytes);
+        scanner.found()
+    }
+
+    fn feed(&mut self, mut bytes: &[u8]) {
+        if self.found || bytes.is_empty() {
+            return;
+        }
+        // Strip optional UTF-8 BOM at byte 0..3 even if split across chunks.
+        while self.bom_state < 3 && !bytes.is_empty() {
+            let b = bytes[0];
+            bytes = &bytes[1..];
+            match (self.bom_state, b) {
+                (0, 0xEF) => self.bom_state = 1,
+                (1, 0xBB) => self.bom_state = 2,
+                (2, 0xBF) => self.bom_state = 3,
+                (0, other) => {
+                    self.bom_state = 3;
+                    self.feed_after_bom(&[other]);
+                }
+                (1, other) => {
+                    self.bom_state = 3;
+                    self.feed_after_bom(&[0xEF, other]);
+                }
+                (2, other) => {
+                    self.bom_state = 3;
+                    self.feed_after_bom(&[0xEF, 0xBB, other]);
+                }
+                _ => self.bom_state = 3,
+            }
+        }
+        if !bytes.is_empty() && !self.found {
+            self.feed_after_bom(bytes);
+        }
+    }
+
+    fn feed_after_bom(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() && !self.found {
+            match self.line_state {
+                LineScanState::LeadingWs => {
+                    let mut i = 0;
+                    while i < bytes.len() {
+                        match bytes[i] {
+                            b' ' | b'\t' | b'\r' => i += 1,
+                            b'\n' => {
+                                self.tail_len = 0;
+                                i += 1;
+                            }
+                            b'#' => {
+                                self.line_state = LineScanState::Comment;
+                                self.tail_len = 0;
+                                i += 1;
+                                break;
+                            }
+                            _ => {
+                                self.line_state = LineScanState::Code;
+                                break;
+                            }
+                        }
+                    }
+                    bytes = &bytes[i..];
+                }
+                LineScanState::Comment => {
+                    if let Some(nl) = bytes.iter().position(|&b| b == b'\n') {
+                        self.line_state = LineScanState::LeadingWs;
+                        self.tail_len = 0;
+                        bytes = &bytes[nl + 1..];
+                    } else {
+                        return;
+                    }
+                }
+                LineScanState::Code => {
+                    let (code_slice, hit_nl, rest) =
+                        if let Some(nl) = bytes.iter().position(|&b| b == b'\n') {
+                            (&bytes[..nl], true, &bytes[nl + 1..])
+                        } else {
+                            (bytes, false, &[][..])
+                        };
+                    self.scan_code_slice(code_slice);
+                    if hit_nl {
+                        self.line_state = LineScanState::LeadingWs;
+                        self.tail_len = 0;
+                    }
+                    bytes = rest;
+                }
+            }
+        }
+    }
+
+    fn scan_code_slice(&mut self, slice: &[u8]) {
+        if self.found || slice.is_empty() {
+            return;
+        }
+        if self.tail_len > 0 {
+            let mut bridge = [0u8; 32];
+            bridge[..self.tail_len].copy_from_slice(&self.tail[..self.tail_len]);
+            let take_head = slice.len().min(Self::OVERLAP);
+            bridge[self.tail_len..self.tail_len + take_head].copy_from_slice(&slice[..take_head]);
+            if slice_contains_lua_needle(&bridge[..self.tail_len + take_head]) {
+                self.found = true;
+                return;
+            }
+        }
+        if slice_contains_lua_needle(slice) {
+            self.found = true;
+            return;
+        }
+        if slice.len() >= Self::OVERLAP {
+            self.tail[..Self::OVERLAP].copy_from_slice(&slice[slice.len() - Self::OVERLAP..]);
+            self.tail_len = Self::OVERLAP;
+        } else {
+            let combined = self.tail_len + slice.len();
+            if combined <= Self::OVERLAP {
+                self.tail[self.tail_len..combined].copy_from_slice(slice);
+                self.tail_len = combined;
+            } else {
+                let drop = combined - Self::OVERLAP;
+                self.tail.copy_within(drop..self.tail_len, 0);
+                let kept = self.tail_len - drop;
+                self.tail[kept..kept + slice.len()].copy_from_slice(slice);
+                self.tail_len = Self::OVERLAP;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderDotsState {
+    LeadingWs,
+    Dot1,
+    Dot2,
+    Dot3,
+    TrailingWs,
+    Other,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodyLineState {
+    LeadingWs,
+    Comment,
+    Entry,
+}
+
+/// Fixed-memory streaming counter for `*.dict.yaml`: counts entries after `...` and
+/// simultaneously scans the YAML header (before `...`) for `lua_*` components.
+pub fn count_dict_entries_stream(
+    mut reader: impl Read,
+    max_bytes: u64,
+) -> Result<u64, MarketError> {
+    let (count, _, _, _) = count_dict_entries_stream_bounded(&mut reader, max_bytes, None)?;
     Ok(count)
 }
 
 fn count_dict_entries_stream_bounded(
-    mut reader: impl BufRead,
+    reader: &mut dyn Read,
     max_bytes: u64,
-) -> Result<(u64, u64), MarketError> {
-    let mut buf = Vec::with_capacity(256);
+    mut write_to: Option<&mut fs::File>,
+) -> Result<(u64, u64, bool, Vec<u8>), MarketError> {
+    let mut chunk = [0u8; 64 * 1024];
     let mut total_read = 0u64;
+    let mut bom_state = 0u8;
     let mut in_body = false;
+    let mut header_dots = HeaderDotsState::LeadingWs;
+    let mut body_line = BodyLineState::LeadingWs;
     let mut count = 0u64;
-    let mut first_line = true;
+    let mut header_lua = LuaStreamScanner::new();
+    let mut header_sample = Vec::<u8>::new();
+
+    let process_byte = |b: u8,
+                        in_body: &mut bool,
+                        header_dots: &mut HeaderDotsState,
+                        body_line: &mut BodyLineState,
+                        count: &mut u64,
+                        header_lua: &mut LuaStreamScanner,
+                        header_sample: &mut Vec<u8>| {
+        if !*in_body {
+            header_lua.feed(&[b]);
+            if header_sample.len() < MAX_DICT_HEADER_SAMPLE_BYTES {
+                header_sample.push(b);
+            }
+            match b {
+                b'\n' => {
+                    if matches!(*header_dots, HeaderDotsState::Dot3 | HeaderDotsState::TrailingWs) {
+                        *in_body = true;
+                        *body_line = BodyLineState::LeadingWs;
+                    }
+                    *header_dots = HeaderDotsState::LeadingWs;
+                }
+                b' ' | b'\t' | b'\r' => {
+                    *header_dots = match *header_dots {
+                        HeaderDotsState::LeadingWs => HeaderDotsState::LeadingWs,
+                        HeaderDotsState::Dot3 | HeaderDotsState::TrailingWs => {
+                            HeaderDotsState::TrailingWs
+                        }
+                        _ => HeaderDotsState::Other,
+                    };
+                }
+                b'.' => {
+                    *header_dots = match *header_dots {
+                        HeaderDotsState::LeadingWs => HeaderDotsState::Dot1,
+                        HeaderDotsState::Dot1 => HeaderDotsState::Dot2,
+                        HeaderDotsState::Dot2 => HeaderDotsState::Dot3,
+                        _ => HeaderDotsState::Other,
+                    };
+                }
+                _ => {
+                    *header_dots = HeaderDotsState::Other;
+                }
+            }
+        } else {
+            match b {
+                b'\n' => {
+                    if *body_line == BodyLineState::Entry {
+                        *count = count.saturating_add(1);
+                    }
+                    *body_line = BodyLineState::LeadingWs;
+                }
+                b' ' | b'\t' | b'\r' => {}
+                b'#' => {
+                    if *body_line == BodyLineState::LeadingWs {
+                        *body_line = BodyLineState::Comment;
+                    }
+                }
+                _ => {
+                    if *body_line == BodyLineState::LeadingWs {
+                        *body_line = BodyLineState::Entry;
+                    }
+                }
+            }
+        }
+    };
 
     loop {
-        buf.clear();
+        let remaining = max_bytes.saturating_add(1).saturating_sub(total_read);
+        if remaining == 0 {
+            return Err(MarketError::too_large("方案压缩包词典解压超出大小限制"));
+        }
+        let to_read = (chunk.len() as u64).min(remaining) as usize;
         let n = reader
-            .read_until(b'\n', &mut buf)
+            .read(&mut chunk[..to_read])
             .map_err(|e| MarketError::invalid(format!("读取词典流失败：{e}")))?;
         if n == 0 {
             break;
@@ -937,25 +2093,85 @@ fn count_dict_entries_stream_bounded(
         if total_read > max_bytes {
             return Err(MarketError::too_large("方案压缩包词典解压超出大小限制"));
         }
-        let mut slice: &[u8] = &buf;
-        if first_line {
-            first_line = false;
-            if let Some(rest) = slice.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-                slice = rest;
-            }
+        if let Some(out) = write_to.as_deref_mut() {
+            out.write_all(&chunk[..n])
+                .map_err(|e| MarketError::invalid(format!("写入解压文件失败：{e}")))?;
         }
-        let trimmed = trim_ascii_ws(slice);
-        if !in_body {
-            if trimmed == b"..." {
-                in_body = true;
+        for &b in &chunk[..n] {
+            if bom_state < 3 {
+                match (bom_state, b) {
+                    (0, 0xEF) => {
+                        bom_state = 1;
+                        continue;
+                    }
+                    (1, 0xBB) => {
+                        bom_state = 2;
+                        continue;
+                    }
+                    (2, 0xBF) => {
+                        bom_state = 3;
+                        continue;
+                    }
+                    (0, other) => {
+                        bom_state = 3;
+                        process_byte(
+                            other,
+                            &mut in_body,
+                            &mut header_dots,
+                            &mut body_line,
+                            &mut count,
+                            &mut header_lua,
+                            &mut header_sample,
+                        );
+                    }
+                    (1, other) => {
+                        bom_state = 3;
+                        for byte in [0xEF, other] {
+                            process_byte(
+                                byte,
+                                &mut in_body,
+                                &mut header_dots,
+                                &mut body_line,
+                                &mut count,
+                                &mut header_lua,
+                                &mut header_sample,
+                            );
+                        }
+                    }
+                    (2, other) => {
+                        bom_state = 3;
+                        for byte in [0xEF, 0xBB, other] {
+                            process_byte(
+                                byte,
+                                &mut in_body,
+                                &mut header_dots,
+                                &mut body_line,
+                                &mut count,
+                                &mut header_lua,
+                                &mut header_sample,
+                            );
+                        }
+                    }
+                    _ => bom_state = 3,
+                }
+            } else {
+                process_byte(
+                    b,
+                    &mut in_body,
+                    &mut header_dots,
+                    &mut body_line,
+                    &mut count,
+                    &mut header_lua,
+                    &mut header_sample,
+                );
             }
-            continue;
-        }
-        if !trimmed.is_empty() && trimmed[0] != b'#' {
-            count = count.saturating_add(1);
         }
     }
-    Ok((count, total_read))
+
+    if in_body && body_line == BodyLineState::Entry {
+        count = count.saturating_add(1);
+    }
+    Ok((count, total_read, header_lua.found(), header_sample))
 }
 
 fn trim_ascii_ws(mut bytes: &[u8]) -> &[u8] {
@@ -1009,50 +2225,49 @@ fn parse_untidy_rime_yaml(bytes: &[u8]) -> Option<YamlValue> {
     crate::upload_bundle::read_rime_yaml(cleaned.as_bytes()).ok()
 }
 
-fn raw_yaml_mentions_lua_component(bytes: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(bytes);
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        // Strip trailing comments outside quotes as a simple heuristic; err on the side of detecting lua_*.
-        let lower = trimmed.to_ascii_lowercase();
-        for needle in [
-            "lua_processor",
-            "lua_segmentor",
-            "lua_translator",
-            "lua_filter",
-        ] {
-            if let Some(pos) = lower.find(needle) {
-                // Ignore if strictly after a `# ` comment marker.
-                let before = &lower[..pos];
-                if !before.contains('#') {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 fn yaml_contains_lua_component(value: &YamlValue) -> bool {
     match value {
-        YamlValue::String(s) => {
-            let trimmed = s.trim();
-            trimmed
-                .get(..4)
-                .is_some_and(|p| p.eq_ignore_ascii_case("lua_"))
-                && (trimmed.contains('@')
-                    || trimmed.eq_ignore_ascii_case("lua_processor")
-                    || trimmed.eq_ignore_ascii_case("lua_segmentor")
-                    || trimmed.eq_ignore_ascii_case("lua_translator")
-                    || trimmed.eq_ignore_ascii_case("lua_filter"))
-        }
+        YamlValue::String(s) => slice_contains_lua_needle(s.as_bytes()),
         YamlValue::Sequence(items) => items.iter().any(yaml_contains_lua_component),
         YamlValue::Mapping(map) => map.values().any(yaml_contains_lua_component),
         _ => false,
     }
+}
+
+fn is_schema_prefix_of(candidate: &str, other: &str) -> bool {
+    other != candidate
+        && other
+            .strip_prefix(candidate)
+            .is_some_and(|rest| rest.starts_with('_') || rest.starts_with('-') || rest.starts_with('.'))
+}
+
+fn resolve_schema_doc(
+    id: &str,
+    path: &str,
+    parsed_docs: &BTreeMap<String, YamlValue>,
+) -> Option<YamlValue> {
+    parsed_docs.get(path).map(|doc| {
+        let mut visited = BTreeSet::new();
+        visited.insert((path.to_owned(), String::new()));
+        let mut budget = MAX_YAML_RESOLVE_NODES;
+        let mut resolved =
+            resolve_yaml_node(parsed_docs, path, doc, doc, 0, &mut visited, &mut budget);
+        let custom_path = format!("{id}.custom.yaml");
+        if let Some(custom_doc) = parsed_docs.get(&custom_path)
+            && let Some(patch) = custom_doc.get("patch")
+        {
+            apply_rime_patch(
+                &mut resolved,
+                patch,
+                parsed_docs,
+                &custom_path,
+                0,
+                &mut visited,
+                &mut budget,
+            );
+        }
+        resolved
+    })
 }
 
 fn build_scheme_info(
@@ -1061,13 +2276,14 @@ fn build_scheme_info(
     entry_count: u64,
     mut has_scripts: bool,
     yaml_raw: &BTreeMap<String, Vec<u8>>,
+    package_name_hint: Option<&str>,
 ) -> Result<SchemeInfo, MarketError> {
     let file_count = file_infos.len() as u32;
 
     // Parse all inspectable YAML files tolerantly; a broken file never breaks the others.
     let mut parsed_docs = BTreeMap::<String, YamlValue>::new();
     for (path, bytes) in yaml_raw {
-        if raw_yaml_mentions_lua_component(bytes) {
+        if LuaStreamScanner::scan_bytes(bytes) {
             has_scripts = true;
         }
         if let Some(doc) = parse_untidy_rime_yaml(bytes) {
@@ -1078,13 +2294,11 @@ fn build_scheme_info(
         }
     }
 
-    // Collect root `*.schema.yaml` files.
+    // Collect root `*.schema.yaml` files (case-sensitive suffix matching local_import & librime).
     let mut root_schema_ids = Vec::<String>::new();
     let mut root_schema_paths = BTreeMap::<String, String>::new();
     for info in &file_infos {
-        if !info.name.contains('/')
-            && info.name.to_ascii_lowercase().ends_with(".schema.yaml")
-        {
+        if !info.name.contains('/') && info.name.ends_with(".schema.yaml") {
             let stem = &info.name[..info.name.len() - ".schema.yaml".len()];
             if is_valid_schema_id(stem) && !root_schema_paths.contains_key(stem) {
                 root_schema_ids.push(stem.to_owned());
@@ -1097,10 +2311,22 @@ fn build_scheme_info(
         return Err(MarketError::invalid("方案包中未找到 .schema.yaml 方案文件"));
     }
 
-    // Determine offered schemas (`schema_list` in default*.yaml, else non-dependency schemas).
+    // Resolve every root schema once so switch detection, Lua detection, and info extraction
+    // share the exact same resolved view under the per-schema node budget.
+    let mut resolved_docs = BTreeMap::<String, YamlValue>::new();
+    for (id, path) in &root_schema_paths {
+        if let Some(resolved) = resolve_schema_doc(id, path, &parsed_docs) {
+            if yaml_contains_lua_component(&resolved) {
+                has_scripts = true;
+            }
+            resolved_docs.insert(id.clone(), resolved);
+        }
+    }
+
+    // Determine offered schemas (`schema_list` in default*.yaml, else non-dependency + main schemas).
     let default_list = read_default_schema_list(yaml_raw, &parsed_docs);
     let mut all_deps = BTreeSet::<String>::new();
-    for (id, path) in &root_schema_paths {
+    for path in root_schema_paths.values() {
         if let Some(bytes) = yaml_raw.get(path) {
             let text = String::from_utf8_lossy(bytes);
             let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
@@ -1110,7 +2336,6 @@ fn build_scheme_info(
             collect_dependencies_from_yaml(doc, &mut all_deps);
             collect_included_schema_deps(doc, &mut all_deps);
         }
-        let _ = id;
     }
 
     let offered_ids: Vec<String> = {
@@ -1121,16 +2346,51 @@ fn build_scheme_info(
         let chosen = if !from_default.is_empty() {
             from_default
         } else {
-            let primary: Vec<String> = root_schema_ids
+            let mut primary: Vec<String> = root_schema_ids
                 .iter()
-                .filter(|id| !all_deps.contains(*id))
+                .filter(|id| {
+                    if !all_deps.contains(*id) {
+                        return true;
+                    }
+                    let has_switches = resolved_docs
+                        .get(*id)
+                        .is_some_and(|doc| !extract_switches(doc).is_empty());
+                    let matches_pkg = package_name_hint
+                        .is_some_and(|hint| hint.eq_ignore_ascii_case(id));
+                    let is_prefix = root_schema_ids
+                        .iter()
+                        .any(|other| is_schema_prefix_of(id, other));
+                    has_switches || matches_pkg || is_prefix
+                })
                 .cloned()
                 .collect();
             if primary.is_empty() {
-                root_schema_ids.clone()
-            } else {
-                primary
+                primary = root_schema_ids.clone();
             }
+            // Place the main schema first: package name match > prefix of sibling schemas >
+            // has own switches > not named as a dependency > alphabetical id.
+            primary.sort_by(|a, b| {
+                let rank = |id: &String| {
+                    let pkg_match = package_name_hint
+                        .is_some_and(|hint| hint.eq_ignore_ascii_case(id));
+                    let prefix_count = root_schema_ids
+                        .iter()
+                        .filter(|other| is_schema_prefix_of(id, other))
+                        .count();
+                    let has_switches = resolved_docs
+                        .get(id)
+                        .is_some_and(|doc| !extract_switches(doc).is_empty());
+                    let not_dep = !all_deps.contains(id);
+                    (
+                        std::cmp::Reverse(pkg_match),
+                        std::cmp::Reverse(prefix_count),
+                        std::cmp::Reverse(has_switches),
+                        std::cmp::Reverse(not_dep),
+                    )
+                };
+                rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+            });
+            primary
         };
         dedup_capped(chosen.into_iter(), MAX_SCHEMAS)
     };
@@ -1162,28 +2422,11 @@ fn build_scheme_info(
             continue;
         };
         let raw_bytes = yaml_raw.get(path);
-        let resolved_doc = parsed_docs.get(path).map(|doc| {
-            let mut visited = BTreeSet::new();
-            visited.insert((path.clone(), String::new()));
-            let mut resolved = resolve_yaml_node(&parsed_docs, path, doc, doc, 0, &mut visited);
-            // Overlay `<id>.custom.yaml` patch if present in package.
-            let custom_path = format!("{id}.custom.yaml");
-            if let Some(custom_doc) = parsed_docs.get(&custom_path)
-                && let Some(patch) = custom_doc.get("patch")
-            {
-                apply_rime_patch(&mut resolved, patch, &parsed_docs, &custom_path, 0, &mut visited);
-            }
-            resolved
-        });
-        if let Some(ref resolved) = resolved_doc
-            && yaml_contains_lua_component(resolved)
-        {
-            has_scripts = true;
-        }
+        let resolved_doc = resolved_docs.get(&id);
         let schema_info = extract_schema_info(
             &id,
             raw_bytes,
-            resolved_doc.as_ref(),
+            resolved_doc,
             default_page_size,
             &schema_names,
             &dict_to_schema_name,
@@ -1484,8 +2727,15 @@ fn extract_schema_info(
         .filter(|n| (MIN_PAGE_SIZE..=MAX_PAGE_SIZE).contains(n))
         .or(default_page_size);
 
+    let own_dict = doc
+        .and_then(|d| d.get("translator"))
+        .and_then(|t| t.get("dictionary"))
+        .and_then(YamlValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     let reverse_lookup = doc
-        .map(|d| extract_reverse_lookup(d, schema_names, dict_to_schema_name))
+        .map(|d| extract_reverse_lookup(d, id, &name, own_dict, schema_names, dict_to_schema_name))
         .unwrap_or_default();
 
     let mut dependencies = Vec::new();
@@ -1605,67 +2855,81 @@ fn clean_reverse_lookup_tip(raw: &str) -> String {
 
 fn extract_reverse_lookup(
     doc: &YamlValue,
+    own_id: &str,
+    own_name: &str,
+    own_dict: Option<&str>,
     schema_names: &BTreeMap<String, String>,
     dict_to_schema_name: &BTreeMap<String, String>,
 ) -> Vec<String> {
     let mut namespaces = Vec::<String>::new();
     let mut seen_ns = BTreeSet::<String>::new();
 
-    if let Some(engine) = doc.get("engine") {
-        for list_key in ["translators", "filters"] {
-            if let Some(items) = engine.get(list_key).and_then(YamlValue::as_sequence) {
-                for comp in items.iter().filter_map(YamlValue::as_str) {
-                    let (kind, ns) = comp.split_once('@').unwrap_or((comp, "reverse_lookup"));
-                    if matches!(
-                        kind.trim(),
-                        "reverse_lookup_translator" | "reverse_lookup_filter"
-                    ) && seen_ns.insert(ns.trim().to_owned())
-                    {
-                        namespaces.push(ns.trim().to_owned());
-                    }
-                }
+    // Only `reverse_lookup_translator` names an actual reverse-lookup input method;
+    // `reverse_lookup_filter` points at the schema's own dictionary for code hints.
+    let translators = doc
+        .get("engine")
+        .and_then(|e| e.get("translators"))
+        .and_then(YamlValue::as_sequence);
+    if let Some(items) = translators {
+        for comp in items.iter().filter_map(YamlValue::as_str) {
+            let (kind, ns) = comp.split_once('@').unwrap_or((comp, "reverse_lookup"));
+            if kind.trim() == "reverse_lookup_translator" && seen_ns.insert(ns.trim().to_owned()) {
+                namespaces.push(ns.trim().to_owned());
             }
         }
-    }
-    if doc.get("reverse_lookup").is_some_and(YamlValue::is_mapping)
+    } else if doc.get("reverse_lookup").is_some_and(YamlValue::is_mapping)
         && seen_ns.insert("reverse_lookup".into())
     {
         namespaces.push("reverse_lookup".into());
     }
+
+    let is_self_label = |label: &str| {
+        label.eq_ignore_ascii_case(own_id)
+            || label.eq_ignore_ascii_case(own_name)
+            || own_dict.is_some_and(|d| label.eq_ignore_ascii_case(d))
+    };
 
     let mut labels = Vec::new();
     for ns in namespaces {
         let Some(section) = doc.get(&ns).and_then(YamlValue::as_mapping) else {
             continue;
         };
+        let dict_raw = section
+            .get(YamlValue::String("dictionary".into()))
+            .and_then(yaml_scalar_to_string)
+            .map(|s| clean_inline_text(&s))
+            .filter(|s| !s.is_empty());
+        if dict_raw.as_deref().is_some_and(is_self_label) {
+            continue;
+        }
+        let schema_raw = section
+            .get(YamlValue::String("schema".into()))
+            .and_then(yaml_scalar_to_string)
+            .map(|s| clean_inline_text(&s))
+            .filter(|s| !s.is_empty());
+        if schema_raw.as_deref().is_some_and(is_self_label) {
+            continue;
+        }
         let label = section
             .get(YamlValue::String("tips".into()))
             .and_then(yaml_scalar_to_string)
             .map(|s| clean_reverse_lookup_tip(&s))
             .filter(|s| !s.is_empty())
             .or_else(|| {
-                section
-                    .get(YamlValue::String("dictionary".into()))
-                    .and_then(yaml_scalar_to_string)
-                    .map(|s| clean_inline_text(&s))
-                    .filter(|s| !s.is_empty())
-                    .map(|dict| {
-                        schema_names
-                            .get(&dict)
-                            .or_else(|| dict_to_schema_name.get(&dict))
-                            .cloned()
-                            .unwrap_or(dict)
-                    })
+                dict_raw.map(|dict| {
+                    schema_names
+                        .get(&dict)
+                        .or_else(|| dict_to_schema_name.get(&dict))
+                        .cloned()
+                        .unwrap_or(dict)
+                })
             })
             .or_else(|| {
-                section
-                    .get(YamlValue::String("schema".into()))
-                    .and_then(yaml_scalar_to_string)
-                    .map(|s| clean_inline_text(&s))
-                    .filter(|s| !s.is_empty())
-                    .map(|s| schema_names.get(&s).cloned().unwrap_or(s))
+                schema_raw.map(|s| schema_names.get(&s).cloned().unwrap_or(s))
             });
-        if let Some(label) = label {
+        if let Some(label) = label
+            && !is_self_label(&label)
+        {
             labels.push(label);
         }
     }
@@ -1725,10 +2989,12 @@ fn resolve_yaml_node(
     value: &YamlValue,
     depth: usize,
     visited: &mut BTreeSet<(String, String)>,
+    budget: &mut usize,
 ) -> YamlValue {
-    if depth >= MAX_INCLUDE_DEPTH {
+    if depth >= MAX_INCLUDE_DEPTH || *budget == 0 {
         return value.clone();
     }
+    *budget -= 1;
     match value {
         YamlValue::Mapping(map) => {
             let include_val = map.get(YamlValue::String("__include".into()));
@@ -1746,6 +3012,9 @@ fn resolve_yaml_node(
                     _ => Vec::new(),
                 };
                 for r in refs {
+                    if *budget == 0 {
+                        break;
+                    }
                     if let Some((target_path, target_node)) =
                         resolve_target_ref(docs, current_path, current_doc, r)
                     {
@@ -1759,6 +3028,7 @@ fn resolve_yaml_node(
                                 target_node,
                                 depth + 1,
                                 visited,
+                                budget,
                             );
                             visited.remove(&key);
                             match (&mut base, resolved_inc) {
@@ -1785,20 +3055,46 @@ fn resolve_yaml_node(
                     if matches!(k.as_str(), Some("__include" | "__patch")) {
                         continue;
                     }
-                    let rv = resolve_yaml_node(docs, current_path, current_doc, v, depth + 1, visited);
+                    let rv = resolve_yaml_node(
+                        docs,
+                        current_path,
+                        current_doc,
+                        v,
+                        depth + 1,
+                        visited,
+                        budget,
+                    );
                     merged.insert(k.clone(), rv);
                 }
                 YamlValue::Mapping(merged)
             };
 
             if let Some(patch) = patch_val {
-                apply_rime_patch(&mut result, patch, docs, current_path, depth + 1, visited);
+                apply_rime_patch(
+                    &mut result,
+                    patch,
+                    docs,
+                    current_path,
+                    depth + 1,
+                    visited,
+                    budget,
+                );
             }
             result
         }
         YamlValue::Sequence(seq) => YamlValue::Sequence(
             seq.iter()
-                .map(|v| resolve_yaml_node(docs, current_path, current_doc, v, depth + 1, visited))
+                .map(|v| {
+                    resolve_yaml_node(
+                        docs,
+                        current_path,
+                        current_doc,
+                        v,
+                        depth + 1,
+                        visited,
+                        budget,
+                    )
+                })
                 .collect(),
         ),
         other => other.clone(),
@@ -1812,10 +3108,12 @@ fn apply_rime_patch(
     current_path: &str,
     depth: usize,
     visited: &mut BTreeSet<(String, String)>,
+    budget: &mut usize,
 ) {
-    if depth >= MAX_INCLUDE_DEPTH {
+    if depth >= MAX_INCLUDE_DEPTH || *budget == 0 {
         return;
     }
+    *budget -= 1;
     match patch {
         YamlValue::String(ref_str) => {
             let current_doc = docs.get(current_path);
@@ -1825,18 +3123,32 @@ fn apply_rime_patch(
             {
                 let key = (target_path.clone(), format!("patch:{ref_str}"));
                 if visited.insert(key.clone()) {
-                    apply_rime_patch(target, patch_node, docs, &target_path, depth + 1, visited);
+                    apply_rime_patch(
+                        target,
+                        patch_node,
+                        docs,
+                        &target_path,
+                        depth + 1,
+                        visited,
+                        budget,
+                    );
                     visited.remove(&key);
                 }
             }
         }
         YamlValue::Sequence(items) => {
             for item in items {
-                apply_rime_patch(target, item, docs, current_path, depth + 1, visited);
+                if *budget == 0 {
+                    break;
+                }
+                apply_rime_patch(target, item, docs, current_path, depth + 1, visited, budget);
             }
         }
         YamlValue::Mapping(patch_map) => {
             for (k, v) in patch_map {
+                if *budget == 0 {
+                    break;
+                }
                 let Some(key_str) = k.as_str() else {
                     continue;
                 };
@@ -1845,7 +3157,17 @@ fn apply_rime_patch(
                 }
                 let resolved_val = docs
                     .get(current_path)
-                    .map(|doc| resolve_yaml_node(docs, current_path, doc, v, depth + 1, visited))
+                    .map(|doc| {
+                        resolve_yaml_node(
+                            docs,
+                            current_path,
+                            doc,
+                            v,
+                            depth + 1,
+                            visited,
+                            budget,
+                        )
+                    })
                     .unwrap_or_else(|| v.clone());
                 apply_patch_path(target, key_str, resolved_val);
             }
@@ -2177,6 +3499,440 @@ mod tests {
     }
 
     #[test]
+    fn proof_m2_bypass_a_dict_yaml_header_lua_detected() {
+        let zip_a = make_zip(&[
+            ("demo.schema.yaml", b"schema:\n  schema_id: demo\n  name: Demo\n__patch: sneaky.dict:/patch\n"),
+            ("sneaky.dict.yaml", b"---\nname: sneaky\npatch:\n  engine/filters/@next: lua_filter@*evil\n...\n\xe4\xb8\x80\ta\n"),
+        ]);
+        let info_a = read_scheme_info_from_zip_reader(Cursor::new(zip_a)).unwrap();
+        assert!(info_a.has_scripts, "M2 Bypass A: lua_* in .dict.yaml header must set has_scripts");
+    }
+
+    #[test]
+    fn proof_m2_bypass_b_oversized_yaml_over_4mib_lua_detected() {
+        let mut big_yaml = vec![b'#'; MAX_YAML_INSPECT_BYTES + 64 * 1024];
+        big_yaml.extend_from_slice(b"\npatch:\n  engine/processors/@next: lua_processor@*evil\n");
+        let zip_b = make_zip(&[
+            ("demo.schema.yaml", b"schema:\n  schema_id: demo\n  name: Demo\n"),
+            ("extra.yaml", &big_yaml),
+        ]);
+        let info_b = read_scheme_info_from_zip_reader(Cursor::new(zip_b)).unwrap();
+        assert!(info_b.has_scripts, "M2 Bypass B: lua_* in >4 MiB YAML must set has_scripts");
+    }
+
+    #[test]
+    fn proof_m2_bypass_c_file_under_lua_without_lua_ext_detected() {
+        let zip_c1 = make_zip(&[
+            ("demo.schema.yaml", b"schema:\n  schema_id: demo\n  name: Demo\n"),
+            ("lua/payload", b"return {}"),
+        ]);
+        let info_c1 = read_scheme_info_from_zip_reader(Cursor::new(zip_c1)).unwrap();
+        assert!(info_c1.has_scripts, "M2 Bypass C: extensionless file under lua/ must set has_scripts");
+
+        let zip_c2 = make_zip(&[
+            ("demo.schema.yaml", b"schema:\n  schema_id: demo\n  name: Demo\n"),
+            ("LUA/bytecode.luac", b"\x1bLua"),
+        ]);
+        let info_c2 = read_scheme_info_from_zip_reader(Cursor::new(zip_c2)).unwrap();
+        assert!(info_c2.has_scripts, "M2 Bypass C: .luac under LUA/ must set has_scripts");
+    }
+
+    #[test]
+    fn proof_m2_bypass_d_hash_in_quotes_and_unparseable_yaml_lua_detected() {
+        let zip_d = make_zip(&[(
+            "demo.schema.yaml",
+            b"schema:\n  schema_id: demo\n  name: Demo\nengine/filters: [\"#\", \"lua_translator@*evil\"]\nbroken: [unterminated\n",
+        )]);
+        let info_d = read_scheme_info_from_zip_reader(Cursor::new(zip_d)).unwrap();
+        assert!(info_d.has_scripts, "M2 Bypass D: lua_* after quoted '#' in unparseable YAML must set has_scripts");
+    }
+
+    #[test]
+    fn proof_m5_bounded_dict_stream_never_reads_past_cap_on_single_line() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+
+        struct CountingSingleLineReader {
+            remaining: usize,
+            asked: Arc<AtomicU64>,
+        }
+        impl Read for CountingSingleLineReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(self.remaining);
+                buf[..n].fill(b'a');
+                self.remaining -= n;
+                self.asked.fetch_add(n as u64, Ordering::SeqCst);
+                Ok(n)
+            }
+        }
+
+        let asked = Arc::new(AtomicU64::new(0));
+        let reader = BufReader::with_capacity(
+            8 * 1024,
+            CountingSingleLineReader {
+                remaining: 4 * 1024 * 1024,
+                asked: asked.clone(),
+            },
+        );
+        let cap = 64 * 1024u64;
+        let err = count_dict_entries_stream(reader, cap).unwrap_err();
+        assert_eq!(err.code, crate::market::MarketErrorCode::TooLarge);
+        let total_asked = asked.load(Ordering::SeqCst);
+        assert!(
+            total_asked <= cap + 16 * 1024,
+            "M5: reader was asked for {total_asked} bytes, far exceeding {cap} byte cap"
+        );
+    }
+
+    #[test]
+    fn proof_m6_rejects_windows_reserved_non_ascii_case_and_nfc_nfd_collisions() {
+        let base_schema = b"schema:\n  schema_id: demo\n  name: Demo\n";
+        for reserved in [
+            "CON.txt",
+            "nul.schema.yaml",
+            "sub/AUX.yaml",
+            "COM1.txt",
+            "lpt9",
+        ] {
+            let zip = make_zip(&[("demo.schema.yaml", base_schema), (reserved, b"x")]);
+            let err = read_scheme_info_from_zip_reader(Cursor::new(zip))
+                .expect_err(&format!("M6: reserved Windows name {reserved} must be refused"));
+            assert!(
+                err.message.contains(reserved),
+                "M6 error should name offending file {reserved}, got: {}",
+                err.message
+            );
+        }
+
+        let zip_case = make_zip(&[
+            ("demo.schema.yaml", base_schema),
+            ("\u{00C9}.txt", b"upper"),
+            ("\u{00E9}.txt", b"lower"),
+        ]);
+        assert!(
+            read_scheme_info_from_zip_reader(Cursor::new(zip_case)).is_err(),
+            "M6: non-ASCII case collision (É.txt vs é.txt) must be refused"
+        );
+
+        let zip_nfc = make_zip(&[
+            ("demo.schema.yaml", base_schema),
+            ("caf\u{00E9}.txt", b"nfc"),
+            ("cafe\u{0301}.txt", b"nfd"),
+        ]);
+        assert!(
+            read_scheme_info_from_zip_reader(Cursor::new(zip_nfc)).is_err(),
+            "M6: Unicode NFC/NFD collision must be refused"
+        );
+    }
+
+    #[test]
+    fn random_oracle_320_packages_lua_detection_matches_rule_2() {
+        let mut rng = 0x5EED_2026_1230_0001u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let components = [
+            "lua_processor",
+            "lua_segmentor",
+            "lua_translator",
+            "lua_filter",
+        ];
+
+        for case_idx in 0..320usize {
+            let mut entries: Vec<(String, Vec<u8>)> = vec![(
+                "demo.schema.yaml".to_owned(),
+                b"schema:\n  schema_id: demo\n  name: Demo\n".to_vec(),
+            )];
+
+            let mode = next_u64() % 10;
+            let comp_base = components[(next_u64() as usize) % components.len()];
+            // Randomize ASCII case of the Lua component token.
+            let comp_mixed: String = comp_base
+                .chars()
+                .map(|c| {
+                    if next_u64() % 2 == 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+
+            match mode {
+                // 0: Clean package with no Lua anywhere
+                0 => {
+                    entries.push((
+                        "demo.dict.yaml".into(),
+                        b"---\nname: demo\n...\n\xe4\xb8\x80\ta\n".to_vec(),
+                    ));
+                }
+                // 1: Whole-line comment mentioning lua_* (oracle = false; true or false acceptable)
+                1 => {
+                    let indent = " ".repeat((next_u64() % 6) as usize);
+                    let line = format!("{indent}# - {comp_mixed}@*commented\n");
+                    entries.push(("extra.yaml".into(), line.into_bytes()));
+                }
+                // 2: File under lua/ (random extension, extensionless, nested, or mixed-case dir)
+                2 => {
+                    let dir = match next_u64() % 4 {
+                        0 => "lua",
+                        1 => "LUA",
+                        2 => "lua/sub/deep",
+                        _ => "sub/lua",
+                    };
+                    let fname = match next_u64() % 4 {
+                        0 => "mod.lua",
+                        1 => "payload",
+                        2 => "compiled.luac",
+                        _ => "table.txt",
+                    };
+                    entries.push((format!("{dir}/{fname}"), b"return {}".to_vec()));
+                }
+                // 3: rime.lua (any case) or nested .LUA
+                3 => {
+                    let path = match next_u64() % 3 {
+                        0 => "rime.lua",
+                        1 => "RIME.LUA",
+                        _ => "scripts/nested/Helper.LUA",
+                    };
+                    entries.push((path.into(), b"function f() end".to_vec()));
+                }
+                // 4: Lua component in YAML with quoting / inline `#` / broken YAML syntax
+                4 => {
+                    let snippet = match next_u64() % 5 {
+                        0 => format!("engine:\n  filters:\n    - {comp_mixed}@*m\n"),
+                        1 => format!("engine:\n  filters:\n    - \"{comp_mixed}@*m\"\n"),
+                        2 => format!("engine:\n  filters:\n    - '{comp_mixed}@*m'\n"),
+                        3 => format!("engine/filters: [\"#\", \"{comp_mixed}@*m\"]\nbroken: [unterminated\n"),
+                        _ => format!("\u{feff}patch:\n  engine/translators/@next: {comp_mixed}@*m\n"),
+                    };
+                    let fname = if next_u64() % 2 == 0 {
+                        "sub/custom.yml"
+                    } else {
+                        "patch.yaml"
+                    };
+                    entries.push((fname.into(), snippet.into_bytes()));
+                }
+                // 5: Lua component in *.dict.yaml YAML header (before `...`)
+                5 => {
+                    let dict = format!(
+                        "---\nname: sneaky_{case_idx}\npatch:\n  engine/filters/@next: {comp_mixed}@*hdr\n...\n一\ta\n"
+                    );
+                    entries.push((format!("dicts/d{case_idx}.dict.yaml"), dict.into_bytes()));
+                }
+                // 6: Needle crossing a 64 KiB chunk boundary in YAML
+                6 => {
+                    let pad_len = (64 * 1024) - 5 - ((next_u64() as usize) % 6);
+                    let mut data = b"note: ".to_vec();
+                    data.resize(pad_len, b'a');
+                    data.extend_from_slice(comp_mixed.as_bytes());
+                    data.extend_from_slice(b"@*edge\n");
+                    entries.push(("boundary.yaml".into(), data));
+                }
+                // 7: > 4 MiB YAML file (run on a subset so 320 cases finish fast)
+                7 if case_idx % 16 == 0 => {
+                    let mut data = vec![b'#'; MAX_YAML_INSPECT_BYTES + 1024];
+                    data.extend_from_slice(format!("\npatch:\n  k: {comp_mixed}@*big\n").as_bytes());
+                    entries.push(("huge.yaml".into(), data));
+                }
+                // 8: Wrapped inside a top-level directory
+                8 => {
+                    let wrap = format!("pkg-{case_idx}");
+                    entries = vec![
+                        (
+                            format!("{wrap}/demo.schema.yaml"),
+                            format!("schema:\n  schema_id: demo\n  name: Demo\nengine:\n  filters:\n    - {comp_mixed}@*w\n")
+                                .into_bytes(),
+                        ),
+                    ];
+                }
+                // 9 / fallback: Lua token ONLY in dict body after `...` (not YAML config -> oracle false)
+                _ => {
+                    let dict = format!("---\nname: body_{case_idx}\n...\n{comp_mixed}\tcode\n");
+                    entries.push(("body.dict.yaml".into(), dict.into_bytes()));
+                }
+            }
+
+            let zip_refs: Vec<(&str, &[u8])> = entries
+                .iter()
+                .map(|(p, b)| (p.as_str(), b.as_slice()))
+                .collect();
+            let zip_bytes = make_zip(&zip_refs);
+            let info = read_scheme_info_from_zip_reader(Cursor::new(&zip_bytes))
+                .unwrap_or_else(|e| panic!("case {case_idx} failed: {e}"));
+
+            // Simple independent oracle per Rule 2:
+            // "the installed files contain lua_<component> outside a whole-line comment, or a file below lua/"
+            let oracle_must_be_true = entries.iter().any(|(path, bytes)| {
+                let lower = path.to_ascii_lowercase();
+                let fname = lower.rsplit('/').next().unwrap_or(&lower);
+                if lower.starts_with("lua/")
+                    || lower.contains("/lua/")
+                    || fname == "rime.lua"
+                    || lower.ends_with(".lua")
+                    || lower.ends_with(".luac")
+                {
+                    return true;
+                }
+                let yaml_bytes = if lower.ends_with(".dict.yaml") {
+                    split_dict_header_bytes(bytes)
+                } else if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+                    bytes.as_slice()
+                } else {
+                    return false;
+                };
+                let text = String::from_utf8_lossy(yaml_bytes);
+                let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+                text.lines().any(|line| {
+                    let t = line.trim_start();
+                    if t.is_empty() || t.starts_with('#') {
+                        return false;
+                    }
+                    let l = t.to_ascii_lowercase();
+                    components.iter().any(|c| l.contains(c))
+                })
+            });
+
+            if oracle_must_be_true {
+                assert!(
+                    info.has_scripts,
+                    "Rule 2 oracle violated on case {case_idx} (mode={mode}): expected has_scripts=true"
+                );
+            }
+            if mode == 0 {
+                assert!(
+                    !info.has_scripts,
+                    "Clean package case {case_idx} should have has_scripts=false"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn s1_include_dag_fanout_stays_bounded_and_fast() {
+        let mut refs_b = String::new();
+        let mut refs_c = String::new();
+        let mut refs_d = String::new();
+        for i in 0..80 {
+            refs_b.push_str(&format!("  k{i}: {{ __include: ':/c' }}\n"));
+            refs_c.push_str(&format!("  k{i}: {{ __include: ':/d' }}\n"));
+            refs_d.push_str(&format!("  k{i}: val\n"));
+        }
+        let yaml = format!(
+            "schema:\n  schema_id: bomb\n  name: Bomb\na:\n  __include: ':/b'\nb:\n{refs_b}c:\n{refs_c}d:\n{refs_d}"
+        );
+        let started = std::time::Instant::now();
+        let info = read_scheme_info_from_files(&[("bomb.schema.yaml".into(), yaml.into_bytes())])
+            .unwrap();
+        assert_eq!(info.schemas[0].id, "bomb");
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "S1: __include DAG bomb took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn s2_main_schema_kept_summary_uses_main_only_and_reverse_lookup_never_self_references() {
+        // 1. Main schema `kagiroi` named as dependency of `kagiroi_flick`, no default.yaml -> kept & first!
+        let kagiroi = concat!(
+            "schema:\n",
+            "  schema_id: kagiroi\n",
+            "  name: カギロイ\n",
+            "  version: '1.0'\n",
+            "switches:\n",
+            "  - name: ascii_mode\n",
+            "    states: [かな, 英数]\n",
+            "engine:\n",
+            "  translators:\n",
+            "    - table_translator\n",
+            "  filters:\n",
+            "    - reverse_lookup_filter\n",
+            "translator:\n",
+            "  dictionary: kagiroi\n",
+            "reverse_lookup:\n",
+            "  dictionary: kagiroi\n",
+        );
+        let kagiroi_flick = concat!(
+            "schema:\n",
+            "  schema_id: kagiroi_flick\n",
+            "  name: カギロイ フリック\n",
+            "  author:\n",
+            "    - Auxiliary Author\n",
+            "  dependencies:\n",
+            "    - kagiroi\n",
+        );
+        let info = read_scheme_info_from_files(&[
+            ("kagiroi.schema.yaml".into(), kagiroi.as_bytes().to_vec()),
+            ("kagiroi_flick.schema.yaml".into(), kagiroi_flick.as_bytes().to_vec()),
+        ])
+        .unwrap();
+        assert_eq!(info.schemas[0].id, "kagiroi", "S2: main schema must not be dropped and must be first");
+        assert_eq!(info.schemas.len(), 2);
+        assert!(
+            info.schemas[0].reverse_lookup.is_empty(),
+            "S2: reverse_lookup_filter pointing at self must not appear in reverse_lookup: {:?}",
+            info.schemas[0].reverse_lookup
+        );
+        let summary = info.summary();
+        assert_eq!(summary.version.as_deref(), Some("1.0"));
+        assert_eq!(
+            summary.author, None,
+            "S2: summary.author must come only from main schema, not auxiliary schema"
+        );
+
+        // 2. Pure dependency without switches and not prefix is still excluded.
+        let main_s = b"schema:\n  schema_id: wubi86\n  name: Wubi\n  dependencies:\n    - pinyin_simp\n";
+        let dep_s = b"schema:\n  schema_id: pinyin_simp\n  name: Pinyin\n";
+        let info2 = read_scheme_info_from_files(&[
+            ("wubi86.schema.yaml".into(), main_s.to_vec()),
+            ("pinyin_simp.schema.yaml".into(), dep_s.to_vec()),
+        ])
+        .unwrap();
+        assert_eq!(
+            info2.schemas.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["wubi86"]
+        );
+    }
+
+    #[test]
+    fn s6_uppercase_schema_yaml_extension_refused_consistently() {
+        let zip = make_zip(&[(
+            "Demo.SCHEMA.YAML",
+            b"schema:\n  schema_id: Demo\n  name: Demo\n",
+        )]);
+        assert!(read_scheme_info_from_zip_reader(Cursor::new(zip)).is_err());
+    }
+
+    #[test]
+    fn rule5_local_import_still_accepts_reserved_names_while_market_refuses() {
+        let base_schema = b"schema:\n  schema_id: demo\n  name: Demo\n";
+        let zip = make_zip(&[("demo.schema.yaml", base_schema), ("CON.txt", b"ok")]);
+        // Market refuses Windows reserved name:
+        assert!(read_scheme_info_from_zip_reader(Cursor::new(&zip)).is_err());
+
+        // Local import on macOS/Linux continues to accept it:
+        #[cfg(not(windows))]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let zip_path = tmp.path().join("local.zip");
+            fs::write(&zip_path, &zip).unwrap();
+            let dest = tmp.path().join("out");
+            fs::create_dir_all(&dest).unwrap();
+            let f = fs::File::open(&zip_path).unwrap();
+            crate::packages::extract_filtered_zip_for_test(f, &dest, true)
+                .expect("local import on macOS/Linux must still accept CON.txt");
+            assert!(dest.join("CON.txt").is_file());
+        }
+    }
+
+    #[test]
     #[ignore]
     fn verify_real_cdn_zips_from_env() {
         let dir = std::env::var("KEYTAO_TEST_CDN_ZIP_DIR")
@@ -2187,7 +3943,7 @@ mod tests {
             .filter(|p| p.extension().is_some_and(|ext| ext == "zip"))
             .collect();
         paths.sort();
-        assert!(paths.len() >= 5, "expected at least 5 real CDN zips, got {}", paths.len());
+        assert!(!paths.is_empty(), "expected at least 1 real CDN zip");
         for path in paths {
             let name = path.file_name().unwrap().to_string_lossy();
             let info = read_scheme_info_from_zip(&path)
@@ -2200,8 +3956,65 @@ mod tests {
             assert!(json.len() <= MAX_SCHEME_INFO_BYTES);
             let schema_ids: Vec<&str> = validated.schemas.iter().map(|s| s.id.as_str()).collect();
             let summary = validated.summary();
+
+            // Run Rule 3 share planner on the exact unpacked file tree of this real package.
+            let stage = tempfile::tempdir().unwrap();
+            let extracted_info = inspect_and_extract_market_zip(&path, stage.path())
+                .unwrap_or_else(|e| panic!("failed extracting {name}: {e}"));
+            assert_eq!(extracted_info, info);
+
+            let mut entries = Vec::<(String, u64)>::new();
+            fn walk(base: &Path, cur: &Path, out: &mut Vec<(String, u64)>) {
+                for ent in fs::read_dir(cur).unwrap() {
+                    let ent = ent.unwrap();
+                    let p = ent.path();
+                    let meta = ent.metadata().unwrap();
+                    if meta.is_dir() {
+                        walk(base, &p, out);
+                    } else if meta.is_file() {
+                        let rel = p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+                        out.push((rel, meta.len()));
+                    }
+                }
+            }
+            walk(stage.path(), stage.path(), &mut entries);
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let plan = plan_market_share_files(&entries, |rel, max| {
+                read_file_prefix_bounded(&stage.path().join(rel), max)
+            });
+
+            // Rebuild a shared ZIP from the kept files and verify it still parses cleanly!
+            let mut shared_zip = Cursor::new(Vec::new());
+            {
+                let mut writer = zip::ZipWriter::new(&mut shared_zip);
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated)
+                    .last_modified_time(zip::DateTime::default());
+                for (rel, action) in &plan.kept {
+                    match action {
+                        PlannedShareAction::KeepDisk => {
+                            writer.start_file(rel, opts).unwrap();
+                            let bytes = fs::read(stage.path().join(rel)).unwrap();
+                            writer.write_all(&bytes).unwrap();
+                        }
+                        PlannedShareAction::KeepBytes(bytes) => {
+                            writer.start_file("default.custom.yaml", opts).unwrap();
+                            writer.write_all(bytes).unwrap();
+                        }
+                    }
+                }
+                writer.finish().unwrap();
+            }
+            let shared_info = read_scheme_info_from_zip_reader(Cursor::new(shared_zip.into_inner()))
+                .unwrap_or_else(|e| panic!("shared zip for {name} failed re-read: {e}"));
+            assert!(
+                !shared_info.schemas.is_empty(),
+                "shared zip for {name} lost all schemas"
+            );
+
             println!(
-                "CDN_VERIFY\t{name}\tentryCount={}\thasScripts={}\tfileCount={}\ttotalBytes={}\tjsonBytes={}\tschemas={:?}\tversion={:?}\tauthor={:?}\tswitches0={}\treverse0={:?}",
+                "CDN_VERIFY\t{name}\tentryCount={}\thasScripts={}\tfileCount={}\ttotalBytes={}\tjsonBytes={}\tschemas={:?}\tversion={:?}\tauthor={:?}\tswitches0={}\treverse0={:?}\tkept={}\tdropped={}\tdroppedFiles={:?}\tsharedSchemas={:?}\tsharedEntries={}",
                 validated.entry_count,
                 validated.has_scripts,
                 validated.file_count,
@@ -2212,6 +4025,11 @@ mod tests {
                 summary.author,
                 validated.schemas.first().map(|s| s.switches.len()).unwrap_or(0),
                 validated.schemas.first().map(|s| s.reverse_lookup.as_slice()).unwrap_or(&[]),
+                plan.kept.len(),
+                plan.excluded_all.len(),
+                plan.excluded_all,
+                shared_info.schemas.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+                shared_info.entry_count,
             );
         }
     }

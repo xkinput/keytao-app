@@ -233,13 +233,37 @@ where
     })
 }
 
+fn deserialize_string_or_null<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_optional_status<'de, D>(
+    deserializer: D,
+) -> Result<Option<MarketItemStatus>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::String(s)) => match s.as_str() {
+            "PUBLISHED" => Some(MarketItemStatus::Published),
+            "HIDDEN" => Some(MarketItemStatus::Hidden),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketItem {
     pub id: String,
     pub kind: MarketKind,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_null")]
     pub description: String,
     pub author: MarketAuthor,
     pub format_version: u32,
@@ -250,7 +274,11 @@ pub struct MarketItem {
     pub download_count: u32,
     #[serde(default, deserialize_with = "deserialize_market_count")]
     pub like_count: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_status",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub status: Option<MarketItemStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -370,6 +398,10 @@ pub struct MarketSchemeSharePreview {
     pub archive_bytes: u64,
     pub max_archive_bytes: u64,
     pub sha256: String,
+    #[serde(default)]
+    pub excluded_files: Vec<String>,
+    #[serde(default)]
+    pub excluded_count: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -414,12 +446,6 @@ impl StorePaths {
             keyboard_path: keyboard_library::keyboard_path(host).map_err(MarketError::invalid)?,
         })
     }
-}
-
-#[derive(Deserialize)]
-struct MarksEnvelope {
-    #[serde(default)]
-    items: Vec<MarketMark>,
 }
 
 // --- Shared text cleaning (Contract Change 2) ---
@@ -613,11 +639,11 @@ fn ensure_market_account(core: &Core, expected: Option<i64>) -> Result<(), Marke
 }
 
 /// Sanitize a Git repository URL for use as the default `source` field on share:
-/// removes username, password, query parameters (tokens), and fragment.
+/// requires HTTPS and removes username, password, query parameters (tokens), and fragment.
 pub fn sanitize_git_source_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let mut url = reqwest::Url::parse(trimmed).ok()?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+    if url.scheme() != "https" || url.host_str().is_none() {
         return None;
     }
     let _ = url.set_username("");
@@ -1035,13 +1061,20 @@ pub async fn marks(core: &Core) -> Result<Vec<MarketMark>, MarketError> {
 async fn marks_at(core: &Core, api_base: &str) -> Result<Vec<MarketMark>, MarketError> {
     let response = send_authenticated(core, api_base, Method::GET, "/api/market/marks", None).await?;
     let value = read_json_value(response).await?;
-    let envelope: MarksEnvelope =
-        serde_json::from_value(value).map_err(|_| MarketError::invalid("解析市场标记列表失败"))?;
-    Ok(envelope
-        .items
-        .into_iter()
-        .filter(|m| !m.id.trim().is_empty())
-        .collect())
+    let raw_items = value
+        .as_object()
+        .and_then(|obj| obj.get("items"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| MarketError::invalid("解析市场标记列表失败"))?;
+    let mut marks = Vec::with_capacity(raw_items.len());
+    for raw in raw_items {
+        if let Ok(mark) = serde_json::from_value::<MarketMark>(raw.clone())
+            && !mark.id.trim().is_empty()
+        {
+            marks.push(mark);
+        }
+    }
+    Ok(marks)
 }
 
 pub async fn get_item(core: &Core, id: &str) -> Result<MarketItem, MarketError> {
@@ -1191,54 +1224,68 @@ async fn withdraw_at(core: &Core, api_base: &str, id: &str) -> Result<(), Market
 
 // --- Local state (installed items + blocked authors) ---
 
-fn load_state_lossy(data_dir: &Path) -> MarketLocalState {
+fn read_state_object_lossy(data_dir: &Path) -> serde_json::Map<String, Value> {
     let path = data_dir.join(MARKET_STATE_FILE);
     match fs::read(&path) {
         Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-            Ok(Value::Object(obj)) => {
-                let mut state = MarketLocalState::default();
-                if let Some(Value::Object(map)) = obj.get("installed") {
-                    for (id, raw) in map {
-                        if let Ok(entry) = serde_json::from_value::<InstalledMarketItem>(raw.clone())
-                        {
-                            state.installed.insert(id.clone(), entry);
-                        }
-                    }
-                }
-                if let Some(Value::Array(authors)) = obj.get("blockedAuthors") {
-                    for author in authors {
-                        if let Some(id) = author.as_str() {
-                            state.blocked_authors.insert(id.to_owned());
-                        }
-                    }
-                }
-                state
-            }
+            Ok(Value::Object(obj)) => obj,
             Ok(_) => {
                 tracing::warn!(path = %path.display(), "Damaged market state file treated as empty");
-                MarketLocalState::default()
+                serde_json::Map::new()
             }
             Err(error) => {
                 tracing::warn!(%error, path = %path.display(), "Damaged market state file treated as empty");
-                MarketLocalState::default()
+                serde_json::Map::new()
             }
         },
-        Err(err) if err.kind() == ErrorKind::NotFound => MarketLocalState::default(),
+        Err(err) if err.kind() == ErrorKind::NotFound => serde_json::Map::new(),
         Err(error) => {
             tracing::warn!(%error, path = %path.display(), "Unreadable market state file treated as empty");
-            MarketLocalState::default()
+            serde_json::Map::new()
         }
     }
 }
 
-fn save_state_atomic(data_dir: &Path, state: &MarketLocalState) -> Result<(), MarketError> {
+fn parse_state_from_object(
+    obj: &serde_json::Map<String, Value>,
+) -> (MarketLocalState, serde_json::Map<String, Value>) {
+    let mut state = MarketLocalState::default();
+    let mut preserved_unknown_installed = serde_json::Map::new();
+    if let Some(Value::Object(map)) = obj.get("installed") {
+        for (id, raw) in map {
+            match serde_json::from_value::<InstalledMarketItem>(raw.clone()) {
+                Ok(entry) => {
+                    state.installed.insert(id.clone(), entry);
+                }
+                Err(_) => {
+                    preserved_unknown_installed.insert(id.clone(), raw.clone());
+                }
+            }
+        }
+    }
+    if let Some(Value::Array(authors)) = obj.get("blockedAuthors") {
+        for author in authors {
+            if let Some(id) = author.as_str() {
+                state.blocked_authors.insert(id.to_owned());
+            }
+        }
+    }
+    (state, preserved_unknown_installed)
+}
+
+fn load_state_lossy(data_dir: &Path) -> MarketLocalState {
+    let obj = read_state_object_lossy(data_dir);
+    parse_state_from_object(&obj).0
+}
+
+fn save_state_value_atomic(data_dir: &Path, value: &Value) -> Result<(), MarketError> {
     fs::create_dir_all(data_dir).map_err(|e| MarketError::invalid(e.to_string()))?;
     let mut temp = tempfile::Builder::new()
         .prefix(".market-state-")
         .suffix(".tmp")
         .tempfile_in(data_dir)
         .map_err(|e| MarketError::invalid(e.to_string()))?;
-    serde_json::to_writer_pretty(temp.as_file_mut(), state)
+    serde_json::to_writer_pretty(temp.as_file_mut(), value)
         .map_err(|e| MarketError::invalid(e.to_string()))?;
     temp.as_file()
         .sync_all()
@@ -1253,9 +1300,22 @@ fn update_local_state(
     mutate: impl FnOnce(&mut MarketLocalState),
 ) -> Result<(), MarketError> {
     let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut state = load_state_lossy(&core.env().data_dir);
+    let data_dir = &core.env().data_dir;
+    let mut root = read_state_object_lossy(data_dir);
+    let (mut state, mut installed_map) = parse_state_from_object(&root);
     mutate(&mut state);
-    save_state_atomic(&core.env().data_dir, &state)
+    for (id, entry) in state.installed {
+        let serialized =
+            serde_json::to_value(entry).map_err(|e| MarketError::invalid(e.to_string()))?;
+        installed_map.insert(id, serialized);
+    }
+    root.insert("installed".into(), Value::Object(installed_map));
+    root.insert(
+        "blockedAuthors".into(),
+        serde_json::to_value(&state.blocked_authors)
+            .map_err(|e| MarketError::invalid(e.to_string()))?,
+    );
+    save_state_value_atomic(data_dir, &Value::Object(root))
 }
 
 pub fn blocked_authors(core: &Core) -> Vec<String> {
@@ -2092,10 +2152,12 @@ fn write_cached_scheme_info(cache_dir: &Path, item_id: &str, hash: &str, bytes: 
 
 async fn fetch_verified_content(
     core: &Core,
+    api_base: &str,
     cdn_base: &str,
     item: &MarketItem,
+    allow_hidden_owner_content: bool,
 ) -> Result<(String, String, bool), MarketError> {
-    validate_item_id(&item.id)?;
+    let encoded_id = validate_item_id(&item.id)?;
     if item.kind == MarketKind::Scheme {
         return Err(MarketError::invalid("方案条目请通过方案接口读取"));
     }
@@ -2107,6 +2169,25 @@ async fn fetch_verified_content(
     if item.content_bytes > max_bytes as u64 {
         return Err(MarketError::too_large("内容体积超出限制"));
     }
+
+    // Owner's own HIDDEN theme/keyboard preview: authenticated `/content`, verified by
+    // size and hash, never cached (`private, no-store`). Published items are strictly CDN-only.
+    if allow_hidden_owner_content
+        && item.status == Some(MarketItemStatus::Hidden)
+        && item.file_url.is_none()
+    {
+        let path = format!("/api/market/items/{encoded_id}/content");
+        let response = send_authenticated(core, api_base, Method::GET, &path, None).await?;
+        let (bytes, actual_hash) = read_bounded_bytes(response, max_bytes).await?;
+        if bytes.len() as u64 != item.content_bytes || actual_hash != expected_hash {
+            return Err(MarketError::invalid("内容校验失败，哈希或大小不匹配"));
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|_| MarketError::invalid("内容不是有效的 UTF-8 文本"))?;
+        parse_and_validate_content(item.kind, &text)?;
+        return Ok((text, expected_hash, false));
+    }
+
     let file_url = validate_market_file_url(item.file_url.as_deref(), cdn_base)?;
 
     let cache_dir = cache_dir_for(core);
@@ -2160,8 +2241,11 @@ async fn load_scheme_info_at(
         return Err(MarketError::needs_app_update());
     }
     let expected_hash = normalize_sha256_hex(&item.content_hash)?;
+    let is_hidden = item.status == Some(MarketItemStatus::Hidden);
     let cache_dir = cache_dir_for(core);
-    if let Some(cached) = read_cached_scheme_info(&cache_dir, &item.id, &expected_hash) {
+    if !is_hidden
+        && let Some(cached) = read_cached_scheme_info(&cache_dir, &item.id, &expected_hash)
+    {
         return Ok((cached, true));
     }
 
@@ -2169,8 +2253,8 @@ async fn load_scheme_info_at(
     let response = if core.state().authenticated_account_id().is_some() {
         match send_authenticated(core, api_base, Method::GET, &path, None).await {
             Ok(resp) if resp.status() != StatusCode::UNAUTHORIZED => resp,
-            Ok(resp) if item.status == Some(MarketItemStatus::Hidden) => resp,
-            Err(err) if item.status == Some(MarketItemStatus::Hidden) => return Err(err),
+            Ok(resp) if is_hidden => resp,
+            Err(err) if is_hidden => return Err(err),
             Err(err) if err.code == MarketErrorCode::Offline => return Err(err),
             _ => send_public(core, api_base, Method::GET, &path, None).await?,
         }
@@ -2182,7 +2266,9 @@ async fn load_scheme_info_at(
     let text = String::from_utf8(bytes)
         .map_err(|_| MarketError::invalid("方案信息不是有效的 UTF-8 文本"))?;
     let info = validate_scheme_info_json(&text)?;
-    write_cached_scheme_info(&cache_dir, &item.id, &expected_hash, text.as_bytes());
+    if !is_hidden {
+        write_cached_scheme_info(&cache_dir, &item.id, &expected_hash, text.as_bytes());
+    }
     Ok((info, false))
 }
 
@@ -2267,6 +2353,8 @@ pub fn share_scheme_preview(
         archive_bytes: built.archive_bytes,
         max_archive_bytes: MAX_SCHEME_PACKAGE_BYTES as u64,
         sha256: built.sha256,
+        excluded_files: built.excluded_files,
+        excluded_count: built.excluded_count,
     })
 }
 
@@ -2332,13 +2420,27 @@ async fn share_scheme_at(
         ));
     }
 
-    // Re-read the stored package and rebuild the deterministic ZIP before any upload.
-    let built = scheme_info::build_market_scheme_from_store(
-        core,
-        scheme_key,
-        true,
-        Some(MAX_SCHEME_PACKAGE_BYTES as u64),
-    )?;
+    // Re-read the stored package and rebuild the deterministic ZIP off the async runtime.
+    let build_key = scheme_key.to_owned();
+    let built = if let Some(build_core) = core.self_ref.upgrade() {
+        tokio::task::spawn_blocking(move || {
+            scheme_info::build_market_scheme_from_store(
+                &build_core,
+                &build_key,
+                true,
+                Some(MAX_SCHEME_PACKAGE_BYTES as u64),
+            )
+        })
+        .await
+        .map_err(|e| MarketError::invalid(format!("打包方案失败：{e}")))??
+    } else {
+        scheme_info::build_market_scheme_from_store(
+            core,
+            &build_key,
+            true,
+            Some(MAX_SCHEME_PACKAGE_BYTES as u64),
+        )?
+    };
     if built.archive_bytes > MAX_SCHEME_PACKAGE_BYTES as u64 {
         return Err(MarketError::too_large("方案包超过 30 MB 上限"));
     }
@@ -2642,7 +2744,8 @@ async fn load_at_with_cdn(
             from_cache,
         }));
     }
-    let (content, content_hash, from_cache) = fetch_verified_content(core, cdn_base, item).await?;
+    let (content, content_hash, from_cache) =
+        fetch_verified_content(core, api_base, cdn_base, item, true).await?;
     match item.kind {
         MarketKind::Theme => {
             let (sanitized, _) = prepare_incoming_theme_json(&content, Some(&item.name))?;
@@ -2707,11 +2810,19 @@ async fn download_verified_scheme_zip(
     if !response.status().is_success() {
         return Err(parse_error_response(response).await);
     }
+    let declared_bytes = item.content_bytes;
     if response
         .content_length()
-        .is_some_and(|len| len > MAX_SCHEME_PACKAGE_BYTES as u64)
+        .is_some_and(|len| len > declared_bytes)
     {
-        return Err(MarketError::too_large("方案包超过 30 MB 上限"));
+        return Err(if response
+            .content_length()
+            .is_some_and(|len| len > MAX_SCHEME_PACKAGE_BYTES as u64)
+        {
+            MarketError::too_large("方案包超过 30 MB 上限")
+        } else {
+            MarketError::invalid("方案包校验失败，哈希或大小不匹配")
+        });
     }
 
     let cache_dir = core.env().cache_dir.clone();
@@ -2730,8 +2841,12 @@ async fn download_verified_scheme_zip(
     {
         let chunk = next_chunk.map_err(|_| MarketError::offline("网络连接中断，请重试"))?;
         let next_total = progress.bytes_transferred.saturating_add(chunk.len() as u64);
-        if next_total > MAX_SCHEME_PACKAGE_BYTES as u64 {
-            return Err(MarketError::too_large("方案包超过 30 MB 上限"));
+        if next_total > declared_bytes {
+            return Err(if next_total > MAX_SCHEME_PACKAGE_BYTES as u64 {
+                MarketError::too_large("方案包超过 30 MB 上限")
+            } else {
+                MarketError::invalid("方案包校验失败，哈希或大小不匹配")
+            });
         }
         temp_zip
             .as_file_mut()
@@ -2808,48 +2923,62 @@ async fn install_at_with_cdn(
 
     if item.kind == MarketKind::Scheme {
         let temp_zip = download_verified_scheme_zip(core, cdn_base, item, &expected_hash).await?;
-        let zip_path = temp_zip.path().to_path_buf();
-        let zip_info = tokio::task::spawn_blocking(move || {
-            scheme_info::read_scheme_info_from_zip(&zip_path)
-        })
-        .await
-        .map_err(|e| MarketError::invalid(format!("检查方案压缩包失败：{e}")))??;
-
         let item_declares_scripts = item.scheme.as_ref().is_some_and(|s| s.has_scripts);
-        if !item_declares_scripts && zip_info.has_scripts {
-            return Err(MarketError::invalid(
-                "方案包包含未声明的 Lua 脚本，已拒绝安装",
-            ));
-        }
+        let item_id = item.id.clone();
+        let item_name = item.name.clone();
+        let item_version = item.scheme.as_ref().and_then(|s| s.version.clone());
+        // Single-reader inspection + extraction + library import off the async executor:
+        // whatever `inspect_and_extract_market_zip` did not see cannot reach the library.
+        let run_import = move |import_core: &Core| -> Result<(String, String), MarketError> {
+            let cache_dir = import_core.env().cache_dir.clone();
+            fs::create_dir_all(&cache_dir).map_err(|e| MarketError::invalid(e.to_string()))?;
+            let stage = tempfile::Builder::new()
+                .prefix(".market-extract-")
+                .tempdir_in(&cache_dir)
+                .map_err(|e| MarketError::invalid(format!("创建临时解压目录失败：{e}")))?;
 
-        let display_name = {
-            let cleaned = clean_market_text(&item.name);
-            if cleaned.is_empty() {
-                zip_info
-                    .schemas
-                    .first()
-                    .map(|s| s.name.clone())
-                    .unwrap_or_else(|| item.id.clone())
-            } else {
-                cleaned
+            let zip_info =
+                scheme_info::inspect_and_extract_market_zip(temp_zip.path(), stage.path())?;
+            if !item_declares_scripts && zip_info.has_scripts {
+                return Err(MarketError::invalid(
+                    "方案包包含未声明的 Lua 脚本，已拒绝安装",
+                ));
             }
+
+            let display_name = {
+                let cleaned = clean_market_text(&item_name);
+                if cleaned.is_empty() {
+                    zip_info
+                        .schemas
+                        .first()
+                        .map(|s| s.name.clone())
+                        .unwrap_or_else(|| item_id.clone())
+                } else {
+                    cleaned
+                }
+            };
+            let version = item_version
+                .or_else(|| zip_info.schemas.first().and_then(|s| s.version.clone()));
+            let slug_hint = zip_info.schemas.first().map(|s| s.id.clone());
+            let origin = format!("market:{item_id}");
+            let local_id = crate::packages::import_market_scheme_from_stage(
+                import_core,
+                stage.path(),
+                &display_name,
+                version.as_deref(),
+                &origin,
+                slug_hint.as_deref(),
+            )
+            .map_err(map_core_error)?;
+            Ok((local_id, display_name))
         };
-        let version = item
-            .scheme
-            .as_ref()
-            .and_then(|s| s.version.clone())
-            .or_else(|| zip_info.schemas.first().and_then(|s| s.version.clone()));
-        let slug_hint = zip_info.schemas.first().map(|s| s.id.clone());
-        let origin = format!("market:{}", item.id);
-        let local_id = crate::packages::import_market_scheme_zip(
-            core,
-            temp_zip.path(),
-            &display_name,
-            version.as_deref(),
-            &origin,
-            slug_hint.as_deref(),
-        )
-        .map_err(map_core_error)?;
+        let (local_id, display_name) = if let Some(import_core) = core.self_ref.upgrade() {
+            tokio::task::spawn_blocking(move || run_import(&import_core))
+                .await
+                .map_err(|e| MarketError::invalid(format!("安装方案压缩包失败：{e}")))??
+        } else {
+            run_import(core)?
+        };
 
         let state_write = update_local_state(core, |state| {
             state.installed.insert(
@@ -2876,7 +3005,8 @@ async fn install_at_with_cdn(
         });
     }
 
-    let (content, content_hash, _) = fetch_verified_content(core, cdn_base, item).await?;
+    let (content, content_hash, _) =
+        fetch_verified_content(core, API_BASE, cdn_base, item, false).await?;
     let (local_id, local_name, disposition, warnings) = match item.kind {
         MarketKind::Theme => {
             let (sanitized, has_bundled) =
