@@ -3,8 +3,9 @@
 use flate2::read::GzDecoder;
 use keytao_theme::{
     keyboard_store::{
-        apply_keyboard, get_keyboard_document, list_keyboards, repair_and_complete_keyboards,
-        resolve_active_keyboard, save_keyboard_document, LAST_GOOD_KEYBOARD_FILE,
+        apply_keyboard, delete_keyboard, get_keyboard_document, import_keyboard, list_keyboards,
+        repair_and_complete_keyboards, resolve_active_keyboard, save_keyboard_document,
+        LAST_GOOD_KEYBOARD_FILE,
     },
     mobile_layout::{
         mobile_layout_json, resolve_mobile_layout_from_paths, DEFAULT_KEYBOARD_ID,
@@ -533,6 +534,366 @@ fn fallback_chain_library_then_last_good_then_default_and_auto_recovery() {
     let list = list_keyboards(&path).unwrap();
     let current_ids: Vec<_> = list.iter().filter(|k| k.current).map(|k| k.id.as_str()).collect();
     assert_eq!(current_ids, vec![DEFAULT_KEYBOARD_ID]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn create_own_kb(kb_path: &std::path::Path, id: &str, name: &str, first_label: &str) {
+    let doc = get_keyboard_document(kb_path, DEFAULT_KEYBOARD_ID).unwrap();
+    let mut v: Value = serde_json::from_str(&doc.layout_json).unwrap();
+    v["name"] = json!(name);
+    v["height"] = json!(270.0);
+    v["rows"][0][0]["label"] = json!(first_label);
+    v["rows"][0][0]["value"] = json!(first_label);
+    save_keyboard_document(kb_path, id, &v.to_string(), true).unwrap();
+}
+
+#[test]
+fn m1_completion_completes_active_keyboard_yaml_including_symbol_auto_return_and_phrases() {
+    let dir = temp_dir("m1-second-update");
+    let kb_path = dir.join("keyboard.yaml");
+    let keyboards_dir = dir.join("keyboards");
+    fs::create_dir_all(&keyboards_dir).unwrap();
+
+    let old_src = r#"version: 2
+meta:
+  id: my.old
+  name: 老版本键盘
+rows:
+  - - { label: "老", value: "a" }
+"#;
+    fs::write(keyboards_dir.join("my.old.yaml"), old_src).unwrap();
+    fs::write(&kb_path, format!("keyboardId: my.old\n{old_src}")).unwrap();
+
+    assert!(repair_and_complete_keyboards(&kb_path).unwrap());
+    assert!(!repair_and_complete_keyboards(&kb_path).unwrap());
+    assert!(dir.join(LAST_GOOD_KEYBOARD_FILE).is_file());
+
+    let completed_src: Value =
+        serde_yaml::from_str(&fs::read_to_string(keyboards_dir.join("my.old.yaml")).unwrap())
+            .unwrap();
+    let completed_active: Value =
+        serde_yaml::from_str(&fs::read_to_string(&kb_path).unwrap()).unwrap();
+    for field in [
+        "height",
+        "numberRows",
+        "symbolRows",
+        "symbolAutoReturn",
+        "phrases",
+    ] {
+        assert!(completed_src.get(field).is_some(), "lib missing {field}");
+        assert!(completed_active.get(field).is_some(), "active missing {field}");
+    }
+
+    let new_default = dir.join("new-default.yaml");
+    fs::write(
+        &new_default,
+        r#"version: 2
+height: 310
+symbolAutoReturn: true
+phrases: ["新默认"]
+numberRows:
+  - - { label: "NEW1", value: "NEW1" }
+symbolRows:
+  - - { label: "NEWSYM", value: "NEWSYM" }
+"#,
+    )
+    .unwrap();
+    let after_active =
+        resolve_mobile_layout_from_paths(Some(&new_default), Some(&kb_path)).unwrap();
+    let after_lib = resolve_mobile_layout_from_paths(
+        Some(&new_default),
+        Some(&keyboards_dir.join("my.old.yaml")),
+    )
+    .unwrap();
+    assert_eq!(after_active.height, after_lib.height);
+    assert_ne!(after_active.height, 310.0);
+    assert_eq!(after_active.number_rows[0][0].label, after_lib.number_rows[0][0].label);
+    assert_ne!(after_active.number_rows[0][0].label, "NEW1");
+    assert_eq!(after_active.symbol_rows[0][0].label, after_lib.symbol_rows[0][0].label);
+    assert_ne!(after_active.symbol_rows[0][0].label, "NEWSYM");
+    assert_eq!(after_active.symbol_auto_return, after_lib.symbol_auto_return);
+    assert!(!after_active.symbol_auto_return);
+    assert_eq!(after_active.phrases, after_lib.phrases);
+    assert_ne!(after_active.phrases, vec!["新默认".to_string()]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m2_half_written_keyboard_yaml_before_rows_recovers_without_poisoning_last_good() {
+    let dir = temp_dir("m2-half-written");
+    let kb_path = dir.join("keyboard.yaml");
+    create_own_kb(&kb_path, "my.own", "自用键盘", "稳");
+
+    let compiled = fs::read_to_string(&kb_path).unwrap();
+    let cut = compiled.find("\nrows:").expect("compiled yaml has rows:");
+    fs::write(&kb_path, &compiled[..cut]).unwrap();
+
+    let resolved = resolve_active_keyboard(&kb_path);
+    assert_eq!(resolved.id, "my.own");
+    assert_eq!(resolved.layout.rows[0][0].label, "稳");
+    assert_eq!(
+        resolved.problem.as_ref().map(|p| p.code.as_str()),
+        Some("library_fallback")
+    );
+    let ime = resolve_mobile_layout_from_paths(None, Some(&kb_path)).unwrap();
+    assert_eq!(ime.rows[0][0].label, "稳");
+
+    assert!(repair_and_complete_keyboards(&kb_path).unwrap());
+    let last_good: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join(LAST_GOOD_KEYBOARD_FILE)).unwrap())
+            .unwrap();
+    assert_eq!(last_good["rows"][0][0]["label"], "稳");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m3_non_utf8_keyboard_yaml_agrees_across_app_and_ime() {
+    let dir = temp_dir("m3-non-utf8");
+    let kb_path = dir.join("keyboard.yaml");
+    create_own_kb(&kb_path, "my.own", "自用键盘", "稳");
+
+    fs::write(&kb_path, [0xffu8, 0xfe, 0x00, 0x80]).unwrap();
+    let app_active = resolve_active_keyboard(&kb_path);
+    let app_list = list_keyboards(&kb_path).unwrap();
+    let app_cur = app_list.iter().find(|k| k.current).map(|k| k.id.as_str());
+    let ime = resolve_mobile_layout_from_paths(None, Some(&kb_path)).unwrap();
+    assert_eq!(app_active.id, "my.own");
+    assert_eq!(app_cur, Some("my.own"));
+    assert_eq!(ime.id, "my.own");
+    assert_eq!(ime.rows[0][0].label, "稳");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m5_tolerant_reading_rejects_no_text_keys_and_accepts_digits_only() {
+    let dir = temp_dir("m5-text-keys");
+    let kb_path = dir.join("keyboard.yaml");
+    create_own_kb(&kb_path, "my.own", "自用键盘", "稳");
+
+    // Only Backspace survives -> must recover from library.
+    fs::write(
+        &kb_path,
+        r#"keyboardId: my.own
+meta:
+  id: my.own
+  name: 自用键盘
+rows:
+  - - { value: "q" }
+    - { label: 123, value: "w" }
+    - { label: "⌫", action: { type: backspace } }
+"#,
+    )
+    .unwrap();
+    let resolved = resolve_active_keyboard(&kb_path);
+    assert_eq!(resolved.layout.rows[0][0].label, "稳");
+    assert_eq!(
+        resolved.problem.as_ref().map(|p| p.code.as_str()),
+        Some("library_fallback")
+    );
+
+    // Single blank-label key -> must recover from library.
+    fs::write(
+        &kb_path,
+        "keyboardId: my.own\nmeta:\n  id: my.own\n  name: 自用键盘\nrows:\n  - - { label: \"\" }\n",
+    )
+    .unwrap();
+    let resolved_blank = resolve_active_keyboard(&kb_path);
+    assert_eq!(resolved_blank.layout.rows[0][0].label, "稳");
+
+    // Numbers-only keyboard (digits) counts as putting out text -> usable!
+    fs::write(
+        &kb_path,
+        "keyboardId: my.digits\nmeta:\n  id: my.digits\n  name: 数字键盘\nrows:\n  - - { label: \"1\", value: \"1\" }\n    - { label: \"2\", value: \"2\" }\n",
+    )
+    .unwrap();
+    let digits = resolve_active_keyboard(&kb_path);
+    assert_eq!(digits.id, "my.digits");
+    assert!(digits.problem.is_none());
+    assert_eq!(digits.layout.rows[0][0].label, "1");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m6_delete_and_import_overwrite_update_last_good_and_complete_source() {
+    // Delete active own keyboard -> stale last-good cannot resurrect it.
+    let dir = temp_dir("m6-delete");
+    let kb_path = dir.join("keyboard.yaml");
+    create_own_kb(&kb_path, "my.temp", "临时键盘", "临");
+    delete_keyboard(&kb_path, "my.temp").unwrap();
+    fs::write(&kb_path, "").unwrap();
+    let resolved = resolve_active_keyboard(&kb_path);
+    assert_eq!(resolved.id, DEFAULT_KEYBOARD_ID);
+    let _ = fs::remove_dir_all(&dir);
+
+    // Import with overwrite on active own keyboard updates last-good and completes fields.
+    let dir = temp_dir("m6-import");
+    let kb_path = dir.join("keyboard.yaml");
+    create_own_kb(&kb_path, "my.imp", "旧导入", "旧");
+    let replacement = json!({
+        "version": 2,
+        "meta": {"id": "my.imp", "name": "新导入"},
+        "rows": [[{"label": "新", "value": "a"}]]
+    })
+    .to_string();
+    let res = import_keyboard(&kb_path, &replacement, true).unwrap();
+    assert_eq!(res.disposition, "overwritten");
+
+    let lib_val: Value =
+        serde_yaml::from_str(&fs::read_to_string(dir.join("keyboards/my.imp.yaml")).unwrap())
+            .unwrap();
+    assert!(lib_val.get("numberRows").is_some());
+    assert!(lib_val.get("symbolAutoReturn").is_some());
+    assert!(lib_val.get("phrases").is_some());
+
+    fs::write(&kb_path, ":::bad").unwrap();
+    let fallback = resolve_active_keyboard(&kb_path);
+    assert_eq!(fallback.id, "my.imp");
+    assert_eq!(fallback.layout.rows[0][0].label, "新");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m7_header_mismatch_removed_variant_and_mtime_sync_rules() {
+    // Case 1: header and content disagree -> fallback chain, App & IME agree.
+    let dir = temp_dir("m7-case1");
+    let kb_path = dir.join("keyboard.yaml");
+    create_own_kb(&kb_path, "my.a", "键盘甲", "甲");
+    create_own_kb(&kb_path, "my.b", "键盘乙", "乙");
+    let my_b_yaml = fs::read_to_string(&kb_path).unwrap();
+
+    for (mismatched, expected_id) in [
+        (my_b_yaml.replace("keyboardId: my.b", "keyboardId: keytao.keytao26"), "keytao.keytao26"),
+        (my_b_yaml.replace("keyboardId: my.b", "keyboardId: my.a"), "my.a"),
+    ] {
+        fs::write(&kb_path, &mismatched).unwrap();
+        let app_list = list_keyboards(&kb_path).unwrap();
+        let app_cur = app_list.iter().find(|k| k.current).unwrap();
+        let app_preview: Value = serde_json::from_str(&app_cur.preview_layout_json).unwrap();
+        let ime = resolve_mobile_layout_from_paths(None, Some(&kb_path)).unwrap();
+        assert_eq!(app_cur.id, expected_id);
+        assert_eq!(ime.id, expected_id);
+        assert_eq!(
+            app_preview["rows"][0][0]["label"].as_str(),
+            Some(ime.rows[0][0].label.as_str())
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+
+    // Case 2: active variant removed from library file -> IME keeps typing keyboard.yaml,
+    // list shows that exact layout as current (and does NOT mark `main` current).
+    let dir = temp_dir("m7-case2");
+    let kb_path = dir.join("keyboard.yaml");
+    let keyboards_dir = dir.join("keyboards");
+    fs::create_dir_all(&keyboards_dir).unwrap();
+    fs::write(
+        keyboards_dir.join("my.multi.yaml"),
+        r#"version: 2
+meta:
+  id: my.multi
+  name: 多变体键盘
+  variantName: 主版
+rows:
+  - - { label: "主", value: "a" }
+variants:
+  - id: extra
+    name: 副版
+    rows:
+      - - { label: "副", value: "b" }
+"#,
+    )
+    .unwrap();
+    apply_keyboard(&kb_path, "my.multi#extra").unwrap();
+    // Wait briefly so library mtime is strictly newer, then remove `extra` variant.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(
+        keyboards_dir.join("my.multi.yaml"),
+        r#"version: 2
+meta:
+  id: my.multi
+  name: 多变体键盘
+  variantName: 主版
+rows:
+  - - { label: "主", value: "a" }
+variants:
+  - id: other
+    name: 另版
+    rows:
+      - - { label: "另", value: "c" }
+"#,
+    )
+    .unwrap();
+    // Startup repair must NOT overwrite removed active variant.
+    let _ = repair_and_complete_keyboards(&kb_path).unwrap();
+    let app_list = list_keyboards(&kb_path).unwrap();
+    let own = app_list.iter().find(|k| k.id == "my.multi").unwrap();
+    let ime = resolve_mobile_layout_from_paths(None, Some(&kb_path)).unwrap();
+    assert_eq!(ime.rows[0][0].label, "副");
+    assert_eq!(ime.variant_id.as_deref(), Some("extra"));
+    assert!(
+        !own.variants.iter().any(|v| v.id == "my.multi#main" && v.current),
+        "must not mark main as current while extra types"
+    );
+    let cur_var = own.variants.iter().find(|v| v.current).unwrap();
+    assert_eq!(cur_var.id, "my.multi#extra");
+    let cur_var_preview: Value = serde_json::from_str(&cur_var.preview_layout_json).unwrap();
+    assert_eq!(cur_var_preview["rows"][0][0]["label"], "副");
+    let card_preview: Value = serde_json::from_str(&own.preview_layout_json).unwrap();
+    assert_eq!(card_preview["rows"][0][0]["label"], "副");
+    let _ = fs::remove_dir_all(&dir);
+
+    // Case 3: library file newer than keyboard.yaml -> list agrees before recompile,
+    // repair_and_complete_keyboards recompiles; newer hand-edited keyboard.yaml is kept.
+    let dir = temp_dir("m7-case3");
+    let kb_path = dir.join("keyboard.yaml");
+    create_own_kb(&kb_path, "my.synced", "同步键盘", "原");
+    let lib_path = dir.join("keyboards/my.synced.yaml");
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let raw_lib = fs::read_to_string(&lib_path).unwrap();
+    fs::write(
+        &lib_path,
+        raw_lib.replace("label: 原", "label: 改").replace("\"原\"", "\"改\""),
+    )
+    .unwrap();
+
+    // Even before recompile runs, list preview agrees with IME (`原`).
+    let before_list = list_keyboards(&kb_path).unwrap();
+    let before_cur = before_list.iter().find(|k| k.current).unwrap();
+    let before_preview: Value = serde_json::from_str(&before_cur.preview_layout_json).unwrap();
+    let before_ime = resolve_mobile_layout_from_paths(None, Some(&kb_path)).unwrap();
+    assert_eq!(before_preview["rows"][0][0]["label"], "原");
+    assert_eq!(before_ime.rows[0][0].label, "原");
+
+    // Next start / library read recompiles active keyboard.yaml because library is newer.
+    assert!(repair_and_complete_keyboards(&kb_path).unwrap());
+    let after_list = list_keyboards(&kb_path).unwrap();
+    let after_cur = after_list.iter().find(|k| k.current).unwrap();
+    let after_preview: Value = serde_json::from_str(&after_cur.preview_layout_json).unwrap();
+    let after_ime = resolve_mobile_layout_from_paths(None, Some(&kb_path)).unwrap();
+    assert_eq!(after_preview["rows"][0][0]["label"], "改");
+    assert_eq!(after_ime.rows[0][0].label, "改");
+
+    // Hand-editing keyboard.yaml makes keyboard.yaml newer: must NOT be overwritten,
+    // and list shows what is really typed (`手`).
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let raw_active = fs::read_to_string(&kb_path).unwrap();
+    fs::write(
+        &kb_path,
+        raw_active.replace("label: 改", "label: 手").replace("\"改\"", "\"手\""),
+    )
+    .unwrap();
+    assert!(!repair_and_complete_keyboards(&kb_path).unwrap());
+    let manual_list = list_keyboards(&kb_path).unwrap();
+    let manual_cur = manual_list.iter().find(|k| k.current).unwrap();
+    let manual_preview: Value = serde_json::from_str(&manual_cur.preview_layout_json).unwrap();
+    let manual_ime = resolve_mobile_layout_from_paths(None, Some(&kb_path)).unwrap();
+    assert_eq!(manual_preview["rows"][0][0]["label"], "手");
+    assert_eq!(manual_ime.rows[0][0].label, "手");
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -2423,6 +2423,66 @@ where
     }))
 }
 
+fn command_produces_text(cmd: &MobileCommand) -> bool {
+    matches!(
+        cmd.command_type.as_str(),
+        "input" | "directInput" | "rimeInput"
+    ) && cmd.value.as_deref().is_some_and(|v| !v.is_empty())
+}
+
+fn stack_item_produces_text(item: &MobileKeyStackItem) -> bool {
+    if let Some(action) = item.action.as_ref() {
+        if command_produces_text(action) {
+            return true;
+        }
+        return item
+            .ascii_action
+            .as_ref()
+            .is_some_and(command_produces_text);
+    }
+    if item
+        .ascii_action
+        .as_ref()
+        .is_some_and(command_produces_text)
+    {
+        return true;
+    }
+    item.value.as_deref().is_some_and(|v| !v.is_empty())
+        || item.rime_value.as_deref().is_some_and(|v| !v.is_empty())
+        || item.ascii_value.as_deref().is_some_and(|v| !v.is_empty())
+        || !item.label.trim().is_empty()
+}
+
+pub(crate) fn key_produces_text(key: &MobileKey) -> bool {
+    if key.stack.iter().any(stack_item_produces_text) {
+        return true;
+    }
+    if let Some(action) = key.action.as_deref() {
+        if command_produces_text(action) {
+            return true;
+        }
+        return key
+            .ascii_action
+            .as_deref()
+            .is_some_and(command_produces_text);
+    }
+    if key
+        .ascii_action
+        .as_deref()
+        .is_some_and(command_produces_text)
+    {
+        return true;
+    }
+    key.value.as_deref().is_some_and(|v| !v.is_empty())
+        || key.rime_value.as_deref().is_some_and(|v| !v.is_empty())
+        || key.ascii_value.as_deref().is_some_and(|v| !v.is_empty())
+        || !key.label.trim().is_empty()
+}
+
+pub(crate) fn rows_have_text_key(rows: &[Vec<MobileKey>]) -> bool {
+    rows.iter().any(|row| row.iter().any(key_produces_text))
+}
+
 impl PartialMobileLayout {
     fn into_layout(mut self) -> Option<PartialMobileLayout> {
         let mut out = if let Some(keyboard) = self.keyboard.take() {
@@ -2436,6 +2496,28 @@ impl PartialMobileLayout {
         Some(out)
     }
 
+    pub(crate) fn has_rows(&self) -> bool {
+        self.rows.is_some()
+    }
+
+    pub(crate) fn has_version(&self) -> bool {
+        self.version.is_some()
+    }
+
+    pub(crate) fn header_and_meta_ids(&self) -> (Option<&str>, Option<&str>) {
+        (
+            self.keyboard_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            self.meta
+                .as_ref()
+                .and_then(|m| m.id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        )
+    }
+
     pub(crate) fn has_valid_rows(&self) -> bool {
         match self.rows.as_ref() {
             Some(rows) => !rows.is_empty() && rows.iter().all(|row| !row.is_empty()),
@@ -2443,21 +2525,12 @@ impl PartialMobileLayout {
         }
     }
 
-    /// Whether an active `keyboard.yaml` carries an actual layout (either valid
-    /// `rows`, `inheritsDefaultLayers: true` with metadata/settings, or partial
-    /// overlay settings rather than a header-only stub or an own keyboard whose
-    /// rows were wiped out).
+    /// Whether an active `keyboard.yaml` carries an actual layout (either `rows`
+    /// with at least one text-producing key, `inheritsDefaultLayers: true` with
+    /// metadata/settings on a non-truncated file, or anonymous partial overlay
+    /// settings rather than a header-only stub or an own keyboard whose rows
+    /// were truncated or wiped out).
     pub(crate) fn has_usable_active_layout(&self) -> bool {
-        if self
-            .rows
-            .as_ref()
-            .is_some_and(|rows| rows.iter().any(|row| !row.is_empty()))
-        {
-            return true;
-        }
-        if self.inherits_default_layers == Some(true) && self.has_layout_or_meta_value() {
-            return true;
-        }
         let has_explicit_id = self
             .keyboard_id
             .as_deref()
@@ -2467,8 +2540,24 @@ impl PartialMobileLayout {
                 .as_ref()
                 .and_then(|m| m.id.as_deref())
                 .is_some_and(|s| !s.trim().is_empty());
-        if !has_explicit_id && (self.rows.is_some() || self.number_rows.is_some() || self.symbol_rows.is_some()) {
-            return true;
+        if let Some(rows) = self.rows.as_ref() {
+            if rows.iter().any(|row| !row.is_empty()) {
+                return rows_have_text_key(rows);
+            }
+            // Explicit empty rows on a named keyboard is unusable; on an anonymous
+            // partial overlay (`rows: []`) it inherits default rows.
+            return !has_explicit_id;
+        }
+        // Files saved with `keyRules` always carry explicit `rows`; missing `rows`
+        // indicates truncation before `rows:`.
+        if self.key_rules.is_some() {
+            return false;
+        }
+        if has_explicit_id {
+            return self.inherits_default_layers == Some(true) && self.has_layout_or_meta_value();
+        }
+        if self.inherits_default_layers == Some(true) {
+            return self.has_layout_or_meta_value();
         }
         self.number_row.is_some()
             || self
@@ -2492,14 +2581,8 @@ impl PartialMobileLayout {
                 .ascii_rows
                 .as_ref()
                 .is_some_and(|rows| rows.iter().any(|row| !row.is_empty()))
-            || self
-                .number_rows
-                .as_ref()
-                .is_some_and(|rows| rows.iter().any(|row| !row.is_empty()))
-            || self
-                .symbol_rows
-                .as_ref()
-                .is_some_and(|rows| rows.iter().any(|row| !row.is_empty()))
+            || self.number_rows.is_some()
+            || self.symbol_rows.is_some()
             || self
                 .layers
                 .as_ref()

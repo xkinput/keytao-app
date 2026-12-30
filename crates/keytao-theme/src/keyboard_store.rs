@@ -2078,6 +2078,18 @@ fn last_good_keyboard_path(keyboard_path: &Path) -> PathBuf {
     keyboard_path.with_file_name(LAST_GOOD_KEYBOARD_FILE)
 }
 
+fn last_good_keyboard_matches(keyboard_path: &Path, layout: &MobileLayout) -> bool {
+    let mut snapshot = layout.clone();
+    snapshot.problem = None;
+    let Ok(json) = mobile_layout_json(&snapshot) else {
+        return false;
+    };
+    fs::read(last_good_keyboard_path(keyboard_path))
+        .ok()
+        .as_deref()
+        == Some(json.as_bytes())
+}
+
 fn save_last_good_keyboard(keyboard_path: &Path, layout: &MobileLayout) {
     let mut snapshot = layout.clone();
     snapshot.problem = None;
@@ -2286,6 +2298,50 @@ fn resolve_fallback_chain(
     }
 }
 
+fn compiled_hash_mismatch(content: &str) -> bool {
+    if !content.contains("keyboardHash") {
+        return false;
+    }
+    let Ok(mut value) = serde_yaml::from_str::<Value>(content) else {
+        return false;
+    };
+    let Some(obj) = value.as_object_mut() else {
+        return false;
+    };
+    let Some(stored_hash) = obj
+        .remove("keyboardHash")
+        .and_then(|v| v.as_str().map(str::to_string))
+    else {
+        return false;
+    };
+    obj.remove("keyboardId");
+    obj.remove("keyboardVariant");
+    obj.remove(KEYBOARD_LAST_VARIANTS_FIELD);
+    keyboard_source_hash(&value)
+        .ok()
+        .is_some_and(|actual| actual != stored_hash)
+}
+
+fn header_and_content_disagree(partial: &crate::mobile_layout::PartialMobileLayout) -> bool {
+    match partial.header_and_meta_ids() {
+        (Some(kid), Some(mid)) => migrate_keyboard_ref(kid).0 != migrate_keyboard_ref(mid).0,
+        _ => false,
+    }
+}
+
+fn keyboard_yaml_content_hash(content: &str) -> Option<String> {
+    let mut value = serde_yaml::from_str::<Value>(content).ok()?;
+    let obj = value.as_object_mut()?;
+    strip_compile_metadata(obj);
+    obj.remove("variants");
+    if let Some(meta) = obj.get_mut("meta").and_then(Value::as_object_mut) {
+        meta.remove("variantName");
+    }
+    obj.entry("version")
+        .or_insert_with(|| Value::Number(KEYBOARD_SOURCE_VERSION.into()));
+    keyboard_source_hash(&value).ok()
+}
+
 fn resolve_active_keyboard_from_content(
     keyboard_path: &Path,
     content: &str,
@@ -2328,21 +2384,39 @@ fn resolve_active_keyboard_from_content(
     let (hint_id, hint_variant) = extract_header_hints(content);
     let parsed = parse_mobile_layout_yaml_tolerant(content);
 
+    let truncated_before_rows = parsed
+        .partial
+        .as_ref()
+        .is_some_and(|p| !p.has_rows() && !p.has_version())
+        && compiled_hash_mismatch(content);
+    let id_mismatch = parsed
+        .partial
+        .as_ref()
+        .is_some_and(header_and_content_disagree);
+
     // An active file is unusable if YAML syntax failed, if its `rows` field was
-    // damaged to zero usable rows, or if it has neither valid rows nor any
-    // layout fields (e.g. truncated to only header metadata).
+    // damaged to zero text-producing keys, if it was truncated before `rows:`,
+    // if `keyboardId` and `meta.id` disagree, or if it has no usable layout.
     let usable = parsed.syntax_error.is_none()
         && !parsed.rows_damaged
+        && !truncated_before_rows
+        && !id_mismatch
         && parsed
             .partial
             .as_ref()
             .is_some_and(|p| p.has_usable_active_layout());
 
     if !usable {
-        let reason = parsed
-            .syntax_error
-            .or_else(|| (!parsed.warnings.is_empty()).then(|| parsed.warnings.join("; ")))
-            .unwrap_or_else(|| "active keyboard file has no usable layout".into());
+        let reason = if id_mismatch {
+            "keyboardId and meta.id disagree".into()
+        } else if truncated_before_rows {
+            "active keyboard file truncated before rows".into()
+        } else {
+            parsed
+                .syntax_error
+                .or_else(|| (!parsed.warnings.is_empty()).then(|| parsed.warnings.join("; ")))
+                .unwrap_or_else(|| "active keyboard file has no usable layout".into())
+        };
         return resolve_fallback_chain(
             keyboard_path,
             hint_id,
@@ -2410,18 +2484,28 @@ pub fn resolve_active_keyboard(keyboard_path: &Path) -> ResolvedActiveKeyboard {
 pub(crate) fn resolve_active_keyboard_io(
     keyboard_path: &Path,
 ) -> std::io::Result<ResolvedActiveKeyboard> {
-    let content = match fs::read_to_string(keyboard_path) {
-        Ok(content) => content,
+    let bytes = match fs::read(keyboard_path) {
+        Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Ok(resolve_default_active_keyboard());
         }
         Err(err) => return Err(err),
     };
-    Ok(resolve_active_keyboard_from_content(
-        keyboard_path,
-        &content,
-        None,
-    ))
+    match String::from_utf8(bytes) {
+        Ok(content) => Ok(resolve_active_keyboard_from_content(
+            keyboard_path,
+            &content,
+            None,
+        )),
+        Err(err) => Ok(resolve_fallback_chain(
+            keyboard_path,
+            None,
+            None,
+            BTreeMap::new(),
+            &format!("invalid utf-8: {err}"),
+            None,
+        )),
+    }
 }
 
 fn resolve_active_keyboard_with_items(
@@ -2495,6 +2579,14 @@ fn try_read_active_state_without_folder(keyboard_path: &Path) -> Option<ActiveKe
     let parsed = parse_mobile_layout_yaml_tolerant(&active_content);
     if parsed.syntax_error.is_some()
         || parsed.rows_damaged
+        || parsed
+            .partial
+            .as_ref()
+            .is_some_and(|p| !p.has_rows() && !p.has_version() && compiled_hash_mismatch(&active_content))
+        || parsed
+            .partial
+            .as_ref()
+            .is_some_and(header_and_content_disagree)
         || !parsed
             .partial
             .as_ref()
@@ -2514,17 +2606,35 @@ fn try_read_active_state_without_folder(keyboard_path: &Path) -> Option<ActiveKe
     })
 }
 
-fn load_store_state(keyboard_path: &Path) -> (ActiveKeyboardState, Vec<StoredKeyboard>) {
+fn load_store_state(
+    keyboard_path: &Path,
+) -> (ActiveKeyboardState, ResolvedActiveKeyboard, Vec<StoredKeyboard>) {
     let items = load_all_keyboards(keyboard_path);
-    let active = read_active_state_for_items(keyboard_path, &items);
-    (active, items)
+    let resolved = resolve_active_keyboard_with_items(keyboard_path, Some(&items));
+    let active = ActiveKeyboardState {
+        id: resolved.id.clone(),
+        variant: resolved.variant.clone(),
+        last_variants: resolved.last_variants.clone(),
+    };
+    (active, resolved, items)
 }
 
 fn to_summary(
     item: &StoredKeyboard,
     active: &ActiveKeyboardState,
+    active_layout: Option<&MobileLayout>,
 ) -> Result<KeyboardSummary, String> {
     let is_current_kb = item.id == active.id;
+    let active_preview_json = if is_current_kb {
+        active_layout.and_then(|layout| crate::mobile_layout::mobile_layout_preview_json(layout).ok())
+    } else {
+        None
+    };
+    let active_has_mnemonics = if is_current_kb {
+        active_layout.map(|layout| layout.has_mnemonics)
+    } else {
+        None
+    };
     if !item.has_variants() {
         return Ok(KeyboardSummary {
             id: item.id.clone(),
@@ -2532,24 +2642,25 @@ fn to_summary(
             description: item.description.clone(),
             built_in: item.built_in,
             current: is_current_kb,
-            has_mnemonics: item.has_mnemonics,
+            has_mnemonics: active_has_mnemonics.unwrap_or(item.has_mnemonics),
             recommended_schemas: item.recommended_schemas.clone(),
-            preview_layout_json: item.preview_layout_json.clone(),
+            preview_layout_json: active_preview_json
+                .unwrap_or_else(|| item.preview_layout_json.clone()),
             variants: Vec::new(),
         });
     }
 
-    let active_variant_id = if is_current_kb {
-        active
-            .variant
-            .as_deref()
-            .filter(|v| item.variant(v).is_some())
-            .unwrap_or(MAIN_VARIANT_ID)
+    let matched_variant_id: Option<&str> = if is_current_kb {
+        match active.variant.as_deref() {
+            Some(v) => item.variant(v).map(|_| v),
+            None => Some(MAIN_VARIANT_ID).filter(|v| item.variant(v).is_some()),
+        }
     } else {
-        ""
+        None
     };
     let preview_variant = if is_current_kb {
-        item.variant(active_variant_id)
+        matched_variant_id
+            .and_then(|v| item.variant(v))
             .unwrap_or(&item.variants[0])
     } else {
         active
@@ -2559,16 +2670,45 @@ fn to_summary(
             .unwrap_or(&item.variants[0])
     };
 
-    let mut variant_summaries = Vec::with_capacity(item.variants.len());
+    let mut variant_summaries = Vec::with_capacity(item.variants.len() + 1);
     for variant in &item.variants {
+        let is_cur_variant = is_current_kb && matched_variant_id == Some(variant.id.as_str());
         variant_summaries.push(KeyboardVariantSummary {
             id: format!("{}#{}", item.id, variant.id),
             name: variant.name.clone(),
-            current: is_current_kb && variant.id == active_variant_id,
-            has_mnemonics: variant.has_mnemonics,
+            current: is_cur_variant,
+            has_mnemonics: if is_cur_variant {
+                active_has_mnemonics.unwrap_or(variant.has_mnemonics)
+            } else {
+                variant.has_mnemonics
+            },
             recommended_schemas: variant.recommended_schemas.clone(),
-            preview_layout_json: variant.preview_layout_json.clone(),
+            preview_layout_json: if is_cur_variant {
+                active_preview_json
+                    .clone()
+                    .unwrap_or_else(|| variant.preview_layout_json.clone())
+            } else {
+                variant.preview_layout_json.clone()
+            },
         });
+    }
+    // If keyboard.yaml holds a variant that no longer exists in the library file,
+    // never mark `main` as current; expose the exact active layout as current.
+    if is_current_kb && matched_variant_id.is_none() {
+        if let Some(av) = active.variant.as_deref().filter(|s| !s.is_empty()) {
+            variant_summaries.push(KeyboardVariantSummary {
+                id: format!("{}#{}", item.id, av),
+                name: av.to_string(),
+                current: true,
+                has_mnemonics: active_has_mnemonics.unwrap_or(preview_variant.has_mnemonics),
+                recommended_schemas: active_layout
+                    .map(|layout| layout.recommended_schemas.clone())
+                    .unwrap_or_default(),
+                preview_layout_json: active_preview_json
+                    .clone()
+                    .unwrap_or_else(|| preview_variant.preview_layout_json.clone()),
+            });
+        }
     }
 
     Ok(KeyboardSummary {
@@ -2577,9 +2717,10 @@ fn to_summary(
         description: item.description.clone(),
         built_in: item.built_in,
         current: is_current_kb,
-        has_mnemonics: preview_variant.has_mnemonics,
+        has_mnemonics: active_has_mnemonics.unwrap_or(preview_variant.has_mnemonics),
         recommended_schemas: item.summary_union_recommended_schemas(),
-        preview_layout_json: preview_variant.preview_layout_json.clone(),
+        preview_layout_json: active_preview_json
+            .unwrap_or_else(|| preview_variant.preview_layout_json.clone()),
         variants: variant_summaries,
     })
 }
@@ -2827,8 +2968,11 @@ fn compile_keyboard_yaml(id: &str, raw_yaml: &str) -> Result<String, String> {
 }
 
 pub fn list_keyboards(keyboard_path: &Path) -> Result<Vec<KeyboardSummary>, String> {
-    let (active, items) = load_store_state(keyboard_path);
-    items.iter().map(|item| to_summary(item, &active)).collect()
+    let (active, resolved, items) = load_store_state(keyboard_path);
+    items
+        .iter()
+        .map(|item| to_summary(item, &active, Some(&resolved.layout)))
+        .collect()
 }
 
 fn apply_target_keyboard(
@@ -2909,7 +3053,7 @@ pub fn apply_keyboard(keyboard_path: &Path, id: &str) -> Result<KeyboardSummary,
         let active =
             apply_target_keyboard(keyboard_path, &target, requested_variant.as_deref(), active)?;
         drop(guard);
-        return to_summary(&target, &active);
+        return to_summary(&target, &active, None);
     }
     let guard = lock_store_write(keyboard_path)?;
     let user_items = load_user_keyboards(keyboard_path);
@@ -2921,7 +3065,7 @@ pub fn apply_keyboard(keyboard_path: &Path, id: &str) -> Result<KeyboardSummary,
     let active =
         apply_target_keyboard(keyboard_path, target, requested_variant.as_deref(), active)?;
     drop(guard);
-    to_summary(target, &active)
+    to_summary(target, &active, None)
 }
 
 pub fn delete_keyboard(keyboard_path: &Path, id: &str) -> Result<(), String> {
@@ -2973,6 +3117,16 @@ pub fn delete_keyboard(keyboard_path: &Path, id: &str) -> Result<(), String> {
             removed = true;
         }
     }
+    if active.id == target.id {
+        save_last_good_keyboard(keyboard_path, &default_builtin_layout());
+    } else if load_last_good_keyboard(keyboard_path).is_some_and(|lg| lg.id == target.id) {
+        let current = resolve_active_keyboard(keyboard_path);
+        if current.problem.is_none() {
+            save_last_good_keyboard(keyboard_path, &current.layout);
+        } else {
+            let _ = fs::remove_file(last_good_keyboard_path(keyboard_path));
+        }
+    }
     Ok(())
 }
 
@@ -3022,7 +3176,7 @@ pub fn recommended_keyboard_for_schema(
     if normalized.is_empty() {
         return Ok(None);
     }
-    let (active, items) = load_store_state(keyboard_path);
+    let (active, resolved, items) = load_store_state(keyboard_path);
 
     let ordered_items = items
         .iter()
@@ -3041,14 +3195,13 @@ pub fn recommended_keyboard_for_schema(
     for item in ordered_items {
         let preferred = active.preferred_variant_for(&item.id);
         if let Some(matched_variant) = find_matching_variant(item, normalized, preferred) {
-            let mut summary = to_summary(item, &active)?;
+            let mut summary = to_summary(item, &active, Some(&resolved.layout))?;
             if let Some(variant) = matched_variant {
                 let active_variant_id = if item.id == active.id {
-                    active
-                        .variant
-                        .as_deref()
-                        .filter(|v| item.variant(v).is_some())
-                        .unwrap_or(MAIN_VARIANT_ID)
+                    match active.variant.as_deref() {
+                        Some(v) => item.variant(v).map(|_| v).unwrap_or(""),
+                        None => MAIN_VARIANT_ID,
+                    }
                 } else {
                     ""
                 };
@@ -3079,6 +3232,8 @@ const OWN_KEYBOARD_REQUIRED_FIELDS: &[&str] = &[
     "verticalGap",
     "outerInset",
     "maxKeyHeight",
+    "symbolAutoReturn",
+    "phrases",
     "floating",
 ];
 
@@ -3129,21 +3284,31 @@ fn complete_own_keyboard_value(value: &mut Value) -> Result<bool, String> {
     put_missing!("verticalGap", &resolved.vertical_gap);
     put_missing!("outerInset", &resolved.outer_inset);
     put_missing!("maxKeyHeight", &resolved.max_key_height);
+    put_missing!("symbolAutoReturn", &resolved.symbol_auto_return);
+    put_missing!("phrases", &resolved.phrases);
     put_missing!("floating", &resolved.floating);
     Ok(changed)
 }
 
 /// One-time startup maintenance:
-/// 1. Completes existing own keyboards in `keyboards/` that omit rows, number
-///    row mode, number/symbol layers, or sizes from the present default without
-///    changing anything visible.
+/// 1. Completes existing own keyboards in `keyboards/` and active `keyboard.yaml`
+///    that omit rows, number row mode, number/symbol layers, sizes,
+///    `symbolAutoReturn`, or `phrases` from the present default without changing
+///    anything visible.
 /// 2. Recovers `keyboard.yaml` automatically if it was damaged/unusable while
 ///    its header names a keyboard that still exists in the library.
-/// 3. Refreshes `.keyboard.last-good.json` when the active keyboard is clean.
+/// 3. Recompiles active `keyboard.yaml` when its own library file is strictly
+///    newer (mtime) and produces a different compiled layout (while leaving
+///    hand-edited newer `keyboard.yaml` or removed-variant layouts untouched).
+/// 4. Refreshes `.keyboard.last-good.json` under the store write lock when the
+///    active keyboard is clean.
 pub fn repair_and_complete_keyboards(keyboard_path: &Path) -> Result<bool, String> {
     let mut changed = false;
 
     // Step 1: check if any own keyboard needs completion (read-only scan first).
+    let active_mtime = fs::metadata(keyboard_path)
+        .ok()
+        .and_then(|m| m.modified().ok());
     let mut needs_completion: Vec<PathBuf> = Vec::new();
     let kb_dir = keyboards_dir(keyboard_path);
     if let Ok(entries) = fs::read_dir(&kb_dir) {
@@ -3170,14 +3335,47 @@ pub fn repair_and_complete_keyboards(keyboard_path: &Path) -> Result<bool, Strin
         }
     }
 
-    // Step 2: check active keyboard state (read-only first).
+    // Step 2: inspect active keyboard state (read-only first), including pre-completion
+    // library mtime so Step 1 writes never falsely trigger a newer-library recompile.
     let resolved_before = resolve_active_keyboard(keyboard_path);
     let needs_active_recovery = resolved_before
         .problem
         .as_ref()
         .is_some_and(|p| p.code == "library_fallback");
+    let active_is_clean_own = resolved_before.problem.is_none()
+        && !is_built_in_id(&resolved_before.id)
+        && keyboard_path.is_file();
+    let needs_active_completion = active_is_clean_own
+        && fs::read_to_string(keyboard_path)
+            .ok()
+            .and_then(|raw| serde_yaml::from_str::<Value>(&raw).ok())
+            .is_some_and(|val| own_keyboard_missing_explicit_fields(&val));
+    let mut lib_is_newer_before_completion = false;
+    if active_is_clean_own {
+        if let Some(kb_mtime) = active_mtime {
+            let user_items = load_user_keyboards(keyboard_path);
+            if let Some(target) = user_items.iter().find(|k| !k.built_in && k.id == resolved_before.id) {
+                let lib_mtime = target
+                    .source_paths
+                    .first()
+                    .and_then(|p| fs::metadata(p).ok())
+                    .and_then(|m| m.modified().ok());
+                if lib_mtime.is_some_and(|lm| lm > kb_mtime) {
+                    lib_is_newer_before_completion = true;
+                }
+            }
+        }
+    }
+    let needs_last_good_refresh = resolved_before.problem.is_none()
+        && keyboard_path.is_file()
+        && !last_good_keyboard_matches(keyboard_path, &resolved_before.layout);
 
-    if !needs_completion.is_empty() || needs_active_recovery {
+    if !needs_completion.is_empty()
+        || needs_active_recovery
+        || needs_active_completion
+        || lib_is_newer_before_completion
+        || needs_last_good_refresh
+    {
         let _guard = lock_store_write(keyboard_path)?;
 
         for path in needs_completion {
@@ -3199,6 +3397,7 @@ pub fn repair_and_complete_keyboards(keyboard_path: &Path) -> Result<bool, Strin
 
         // Re-evaluate active keyboard after own-keyboard completion.
         let resolved = resolve_active_keyboard(keyboard_path);
+        let mut active_recompiled = false;
         if resolved
             .problem
             .as_ref()
@@ -3233,17 +3432,96 @@ pub fn repair_and_complete_keyboards(keyboard_path: &Path) -> Result<bool, Strin
                             active.remember_active_variant();
                             save_last_good_keyboard(keyboard_path, &resolved.layout);
                             changed = true;
+                            active_recompiled = true;
+                        }
+                    }
+                }
+            }
+        } else if resolved.problem.is_none()
+            && !is_built_in_id(&resolved.id)
+            && lib_is_newer_before_completion
+        {
+            let user_items = load_user_keyboards(keyboard_path);
+            if let Some(target) = user_items.iter().find(|k| !k.built_in && k.id == resolved.id) {
+                let chosen_variant: Option<Option<&str>> = if target.has_variants() {
+                    match resolved.variant.as_deref() {
+                        Some(v) if target.variant(v).is_some() => Some(Some(v)),
+                        Some(_) => None, // Removed variant: keep keyboard.yaml untouched.
+                        None => Some(Some(MAIN_VARIANT_ID)),
+                    }
+                } else {
+                    match resolved.variant.as_deref() {
+                        None | Some(MAIN_VARIANT_ID) => Some(None),
+                        Some(_) => None, // Removed variant: keep keyboard.yaml untouched.
+                    }
+                };
+                if let Some(variant_opt) = chosen_variant {
+                    if let Ok(merged_value) = target.merged_value_for_variant(variant_opt) {
+                        let current_hash = fs::read_to_string(keyboard_path)
+                            .ok()
+                            .and_then(|raw| keyboard_yaml_content_hash(&raw));
+                        let next_hash = compiled_value_hash(&merged_value);
+                        if next_hash.is_some() && next_hash != current_hash {
+                            if let Ok(compiled) = compile_merged_keyboard_yaml(
+                                &target.id,
+                                variant_opt,
+                                &merged_value,
+                                &resolved.last_variants,
+                            ) {
+                                if write_atomic(keyboard_path, compiled.as_bytes()).is_ok() {
+                                    if let Ok(next_layout) =
+                                        target.resolve_layout_for_variant(variant_opt)
+                                    {
+                                        save_last_good_keyboard(keyboard_path, &next_layout);
+                                    }
+                                    changed = true;
+                                    active_recompiled = true;
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-    }
 
-    // Step 3: refresh last-good snapshot when active keyboard resolved cleanly.
-    let final_resolved = resolve_active_keyboard(keyboard_path);
-    if final_resolved.problem.is_none() && keyboard_path.is_file() {
-        save_last_good_keyboard(keyboard_path, &final_resolved.layout);
+        // Complete active own keyboard.yaml itself if it still omits required fields.
+        if !active_recompiled
+            && resolved.problem.is_none()
+            && !is_built_in_id(&resolved.id)
+            && keyboard_path.is_file()
+        {
+            if let Ok(raw) = fs::read_to_string(keyboard_path) {
+                if let Ok(mut val) = serde_yaml::from_str::<Value>(&raw) {
+                    if own_keyboard_missing_explicit_fields(&val) {
+                        if let Some(obj) = val.as_object_mut() {
+                            strip_compile_metadata(obj);
+                        }
+                        sanitize_json_key_gaps(&mut val);
+                        if matches!(complete_own_keyboard_value(&mut val), Ok(true)) {
+                            if let Ok(compiled) = compile_merged_keyboard_yaml(
+                                &resolved.id,
+                                resolved.variant.as_deref(),
+                                &val,
+                                &resolved.last_variants,
+                            ) {
+                                if write_atomic(keyboard_path, compiled.as_bytes()).is_ok() {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 3: refresh last-good snapshot under the store write lock.
+        let final_resolved = resolve_active_keyboard(keyboard_path);
+        if final_resolved.problem.is_none()
+            && keyboard_path.is_file()
+            && !last_good_keyboard_matches(keyboard_path, &final_resolved.layout)
+        {
+            save_last_good_keyboard(keyboard_path, &final_resolved.layout);
+        }
     }
 
     Ok(changed)
@@ -3613,6 +3891,8 @@ pub fn import_keyboard(
         Value::Number(KEYBOARD_SOURCE_VERSION.into()),
     );
     set_meta_fields(&mut value, Some(&final_id), Some(&final_name));
+    sanitize_json_key_gaps(&mut value);
+    complete_own_keyboard_value(&mut value)?;
     canonical_keyboard_json(&value)?;
     let owned_kb = (disposition == "overwritten")
         .then(|| user_items.iter().find(|k| !k.built_in && k.id == final_id))
@@ -3655,6 +3935,9 @@ pub fn import_keyboard(
                 &compiled,
                 (!target_existed).then_some(target_path.as_path()),
             )?;
+            if let Ok(resolved_layout) = stored.resolve_layout_for_variant(variant_id) {
+                save_last_good_keyboard(keyboard_path, &resolved_layout);
+            }
         }
     }
     if let Some(old_kb) = owned_kb {
@@ -4359,16 +4642,35 @@ pub fn get_keyboard_document(
             .ok_or_else(|| format!("未找到键盘方案：{id}"))?;
         (target, active)
     };
+    if let Some(req_var) = requested_variant.as_deref() {
+        if target.id == active.id
+            && active.variant.as_deref() == Some(req_var)
+            && target.variant(req_var).is_none()
+        {
+            let resolved = resolve_active_keyboard(keyboard_path);
+            let layout_json = mobile_layout_json(&resolved.layout)
+                .map_err(|e| format!("序列化键盘文档失败: {e}"))?;
+            return Ok(KeyboardDocument {
+                id: format!("{}#{req_var}", target.id),
+                name: resolved.layout.name,
+                description: resolved.layout.description,
+                built_in: target.built_in,
+                current: true,
+                has_mnemonics: resolved.layout.has_mnemonics,
+                recommended_schemas: resolved.layout.recommended_schemas,
+                layout_json,
+            });
+        }
+    }
     let last_for_target = active.preferred_variant_for(&target.id);
     let chosen_variant = target.resolve_variant(requested_variant.as_deref(), last_for_target)?;
     let (doc_id, variant_id, current) = match chosen_variant {
         Some(v) => {
             let active_variant_id = if target.id == active.id {
-                active
-                    .variant
-                    .as_deref()
-                    .filter(|av| target.variant(av).is_some())
-                    .unwrap_or(MAIN_VARIANT_ID)
+                match active.variant.as_deref() {
+                    Some(av) => target.variant(av).map(|_| av).unwrap_or(""),
+                    None => MAIN_VARIANT_ID,
+                }
             } else {
                 ""
             };
@@ -4697,7 +4999,7 @@ pub fn save_keyboard_document(
     }
     drop(guard);
 
-    to_summary(&stored, &active)
+    to_summary(&stored, &active, None)
 }
 
 fn load_variant_edit_source(
@@ -4923,7 +5225,7 @@ fn commit_variant_edit(
     }
     drop(guard);
 
-    let summary = to_summary(&stored, &active)?;
+    let summary = to_summary(&stored, &active, None)?;
     let open_id = match mode {
         VariantCommitMode::Add { new_vid, .. } => format!("{final_id}#{new_vid}"),
         VariantCommitMode::Rename { target_vid } => format!("{final_id}#{target_vid}"),
@@ -5237,7 +5539,7 @@ pub fn duplicate_keyboard(
     drop(guard);
 
     let (stored, _) = parse_stored_keyboard(&serialized, &final_id, false)?;
-    to_summary(&stored, &active)
+    to_summary(&stored, &active, None)
 }
 
 pub fn rename_keyboard(
@@ -5317,7 +5619,7 @@ pub fn rename_keyboard(
     remove_other_source_paths(&source.source_paths, &target_path);
     drop(guard);
 
-    to_summary(&stored, &active)
+    to_summary(&stored, &active, None)
 }
 
 #[cfg(test)]
@@ -5759,7 +6061,7 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_keyboard_yaml_is_an_error_not_the_default_layout() {
+    fn unreadable_keyboard_yaml_agrees_across_app_and_ime() {
         use crate::mobile_layout::resolve_mobile_layout_from_paths as resolve;
         let (dir, path) = temp_keyboard_path("unreadable");
         assert_eq!(resolve(None, Some(&path)).unwrap().id, DEFAULT_KEYBOARD_ID);
@@ -5772,20 +6074,35 @@ mod tests {
         assert_eq!(current.map(|k| k.id), Some(custom.id.clone()));
         assert_eq!(resolve(None, Some(&path)).unwrap().id, custom.id);
         fs::write(&path, [0xff, 0xfe]).unwrap();
-        assert!(resolve(None, Some(&path)).is_err());
-        // With last-good snapshot present, single source of truth keeps the last good keyboard.
+        // With last-good snapshot present, both App and IME recover the last good keyboard.
+        let ime_recovered = resolve(None, Some(&path)).unwrap();
+        assert_eq!(ime_recovered.id, custom.id);
+        assert_eq!(
+            ime_recovered.problem.as_ref().map(|p| p.code.as_str()),
+            Some("last_good_fallback")
+        );
         let recovered = list_keyboards(&path)
             .unwrap()
             .into_iter()
             .find(|k| k.current);
         assert_eq!(recovered.map(|k| k.id), Some(custom.id.clone()));
-        // Without last-good snapshot, falls back to default and marks default (not custom) as current.
+        // Without last-good snapshot, both App and IME fall back to default with problem notice.
         let _ = fs::remove_file(last_good_keyboard_path(&path));
+        let ime_fallback = resolve(None, Some(&path)).unwrap();
+        assert_eq!(ime_fallback.id, DEFAULT_KEYBOARD_ID);
+        assert!(ime_fallback
+            .problem
+            .as_ref()
+            .is_some_and(|p| p.fell_back_to_default));
         let fallback_list = list_keyboards(&path).unwrap();
         let fallback_cur = fallback_list.into_iter().find(|k| k.current);
         assert_eq!(fallback_cur.map(|k| k.id), Some(DEFAULT_KEYBOARD_ID.to_string()));
         let active_status = resolve_active_keyboard(&path);
         assert!(active_status.problem.as_ref().is_some_and(|p| p.fell_back_to_default));
+        // Real OS I/O error (e.g. keyboard.yaml replaced by a directory) still propagates Err.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(resolve(None, Some(&path)).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 
