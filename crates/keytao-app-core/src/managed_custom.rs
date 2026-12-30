@@ -304,11 +304,12 @@ pub(crate) fn strip_file(root: &Path, relative: &str) -> Result<bool, String> {
 
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn regenerate(root: &Path, schemas: &BTreeSet<String>) -> Result<bool, String> {
-    regenerate_with_options(root, schemas, None, false, &Default::default())
+    regenerate_with_options(root, "", schemas, None, false, &Default::default())
 }
 
 pub(crate) fn regenerate_with_options(
     root: &Path,
+    package_key: &str,
     schemas: &BTreeSet<String>,
     addon_defaults: Option<&BTreeMap<String, String>>,
     imported_package: bool,
@@ -352,7 +353,14 @@ pub(crate) fn regenerate_with_options(
             }
         }
     }
-    let regenerated = regenerate_patches(root, schemas, addon_defaults, imported_package, choices);
+    let regenerated = regenerate_patches(
+        root,
+        package_key,
+        schemas,
+        addon_defaults,
+        imported_package,
+        choices,
+    );
     for (relative, seeded) in seeds {
         if let Some(content) = read_optional_custom(root, &relative)? {
             let content = String::from_utf8(content).map_err(|error| error.to_string())?;
@@ -366,6 +374,7 @@ pub(crate) fn regenerate_with_options(
 
 fn regenerate_patches(
     root: &Path,
+    package_key: &str,
     schemas: &BTreeSet<String>,
     addon_defaults: Option<&BTreeMap<String, String>>,
     imported_package: bool,
@@ -375,6 +384,7 @@ fn regenerate_patches(
     changed |= crate::remove_filter::ensure_for_schemas(root, schemas)?;
     changed |= crate::grammar_hint::ensure_grammar_model_for_schemas(
         root,
+        package_key,
         schemas,
         addon_defaults,
         imported_package,

@@ -12,7 +12,8 @@ pub(crate) const SCRIPT_PATH: &str = "lua/keytao_grammar_hint.lua";
 const MAX_INCLUDE_DEPTH: usize = 4;
 
 fn valid_language(language: &str) -> bool {
-    crate::packages::validate_relative(language).is_ok()
+    keytao_core::managed_models_relative_target(language).is_some()
+        || crate::packages::validate_relative(language).is_ok()
 }
 
 fn read_yaml(path: &Path) -> Result<Option<Value>, String> {
@@ -176,6 +177,7 @@ pub(crate) fn shipped_grammar_languages(
 
 pub(crate) fn ensure_grammar_model_for_schemas(
     root: &Path,
+    package_key: &str,
     schemas: &BTreeSet<String>,
     addon_defaults: Option<&BTreeMap<String, String>>,
     imported_package: bool,
@@ -208,8 +210,12 @@ pub(crate) fn ensure_grammar_model_for_schemas(
                 .map_err(|error| error.to_string())?;
             let managed_patch = if supports_grammar {
                 choices.models.get(id).and_then(|model| {
-                    let language = imported_package.then(|| crate::grammar_models::imported_override_language(model));
-                    crate::grammar_models::managed_patch_for_schema(model, language.as_deref().unwrap_or(model), choices.parameters_for(id, model), |class| {
+                    let language = if package_key.is_empty() {
+                        model.clone()
+                    } else {
+                        crate::grammar_models::managed_grammar_language(package_key, model)
+                    };
+                    crate::grammar_models::managed_patch_for_schema(model, &language, choices.parameters_for(id, model), |class| {
                         crate::runtime_materialize::translator_namespaces(root, &schema, &custom, class)
                     })
                 })
@@ -350,6 +356,7 @@ mod tests {
         assert!(
             ensure_grammar_model_for_schemas(
                 dir.path(),
+                "lssp",
                 &schemas,
                 Some(&defaults),
                 false,
@@ -362,7 +369,7 @@ mod tests {
         );
         assert!(ensure_for_schemas(dir.path(), &schemas).unwrap());
         let custom = fs::read_to_string(dir.path().join(format!("{id}.custom.yaml"))).unwrap();
-        assert!(custom.contains("grammar/language: wanxiang-lts-zh-hans"));
+        assert!(custom.contains("grammar/language: ../../models/wanxiang-lts-zh-hans"));
         assert!(custom.contains("engine/filters/@before 0: lua_filter@*keytao_grammar_hint"));
         assert_eq!(fs::read_to_string(path).unwrap(), schema);
     }

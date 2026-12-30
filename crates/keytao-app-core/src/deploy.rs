@@ -244,6 +244,7 @@ async fn deploy_isolated_android_once<F: std::future::Future<Output = String>>(
 
     let mut active_step = None;
     let mut completed = 0;
+    let mut succeeded_packages = Vec::new();
     let mut failed_packages = Vec::new();
     let mut line = Vec::new();
     let mut drain_progress = || -> Result<(), String> {
@@ -263,6 +264,8 @@ async fn deploy_isolated_android_once<F: std::future::Future<Output = String>>(
                 completed += 1;
                 if progress.step == DeployStep::Failed {
                     push_unique_failed(&mut failed_packages, progress.package_key.clone());
+                } else {
+                    succeeded_packages.push(progress.package_key.clone());
                 }
                 if progress.index == 1 {
                     active_step = Some(progress.step);
@@ -312,6 +315,9 @@ async fn deploy_isolated_android_once<F: std::future::Future<Output = String>>(
             error: "Android package deployment did not report all results".into(),
             failed_packages: fallback_failed(failed_packages),
         });
+    }
+    for pkg in &succeeded_packages {
+        crate::grammar_models::cleanup_legacy_runtime_models_after_deploy(core, root, pkg);
     }
     let first = targets[0].package_key.clone();
     finish_isolated_target(core, root, &shared, mode, &first)
@@ -1579,6 +1585,7 @@ async fn finish_isolated_deploy(
     let mut active_step = None;
     let mut completed = 0;
     let mut reload_warning = None;
+    let mut succeeded_packages = Vec::new();
     let mut failed_packages = Vec::new();
     while let Some(progress) = events.recv().await {
         if progress.legacy_message.is_none()
@@ -1590,6 +1597,8 @@ async fn finish_isolated_deploy(
             completed += 1;
             if progress.step == DeployStep::Failed {
                 push_unique_failed(&mut failed_packages, progress.package_key.clone());
+            } else {
+                succeeded_packages.push(progress.package_key.clone());
             }
             if progress.index == 1 {
                 active_step = Some(progress.step);
@@ -1644,6 +1653,9 @@ async fn finish_isolated_deploy(
             error: "方案包部署未返回完整结果".into(),
             failed_packages: enrich_failed(failed_packages),
         });
+    }
+    for pkg in &succeeded_packages {
+        crate::grammar_models::cleanup_legacy_runtime_models_after_deploy(core, root, pkg);
     }
     Ok((
         DeployResult {

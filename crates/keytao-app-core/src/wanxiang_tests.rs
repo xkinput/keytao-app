@@ -1259,11 +1259,12 @@ async fn standalone_grammar_model_and_per_package_toggle_work_without_wanxiang_i
     let (sha256, size) = fingerprint(&legacy_model).unwrap();
     write_shared_grammar_manifest(
         &root.path,
-        Some(&GrammarModel {
-            version: "LTS@test".into(),
+        Some(&GrammarModel::from_file(
+            "LTS@test".into(),
             size,
             sha256,
-        }),
+            &legacy_model,
+        )),
     )
     .unwrap();
 

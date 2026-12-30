@@ -44,6 +44,298 @@ pub(crate) fn store_relative_path(file_name: &str) -> String {
     format!("{MODELS_DIR}/{file_name}")
 }
 
+/// Relative prefix from an isolated package runtime directory (`runtime/<key>` or
+/// `runtime/builtin/<key>`) to `<control_root>/models/`.
+pub(crate) fn models_relative_prefix(package_key: &str) -> &'static str {
+    if package_key.starts_with("builtin/") {
+        "../../../models/"
+    } else {
+        "../../models/"
+    }
+}
+
+/// Relative `grammar/language` value for a KeyTao-managed `.gram` model in `models/`.
+pub(crate) fn managed_grammar_language(package_key: &str, model_id: &str) -> String {
+    format!("{}{model_id}", models_relative_prefix(package_key))
+}
+
+/// Relative `ime_lm_filter/model` value for a KeyTao-managed `.safetensors` reranker in `models/`.
+pub(crate) fn managed_reranker_model_path(package_key: &str, model_id: &str) -> Option<String> {
+    let spec = reranker_spec(model_id)?;
+    Some(format!(
+        "{}{}",
+        models_relative_prefix(package_key),
+        spec.file_name
+    ))
+}
+
+fn runtime_dirs_under(root: &Path) -> Vec<PathBuf> {
+    let runtime_root = root.join("runtime");
+    let Ok(meta) = fs::symlink_metadata(&runtime_root) else {
+        return Vec::new();
+    };
+    if crate::package_fs::is_link(&meta) || !meta.is_dir() {
+        return Vec::new();
+    }
+    let mut dirs = Vec::new();
+    let Ok(entries) = fs::read_dir(&runtime_root) else {
+        return dirs;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if crate::package_fs::is_link(&meta) || !meta.is_dir() {
+            continue;
+        }
+        if entry.file_name() == "builtin" {
+            if let Ok(sub) = fs::read_dir(&path) {
+                for sub_entry in sub.flatten() {
+                    let sub_path = sub_entry.path();
+                    if fs::symlink_metadata(&sub_path)
+                        .is_ok_and(|m| m.is_dir() && !crate::package_fs::is_link(&m))
+                    {
+                        dirs.push(sub_path);
+                    }
+                }
+            }
+        } else {
+            dirs.push(path);
+        }
+    }
+    dirs
+}
+
+/// If `models/<file>` is missing and an older installation left the sole copy at
+/// depth 0 of a runtime directory, copy or link it into `models/` first without
+/// deleting the runtime copy. Never deletes the last copy.
+pub(crate) fn ensure_model_in_store(
+    root: &Path,
+    spec: &GrammarModelSpec,
+    runtime_hint: Option<&Path>,
+) -> Option<PathBuf> {
+    let stored = wanxiang::safe_target(root, &store_relative_path(spec.file_name)).ok()?;
+    if fs::symlink_metadata(&stored)
+        .is_ok_and(|m| m.is_file() && !crate::package_fs::is_link(&m) && m.len() > 0)
+    {
+        return Some(stored);
+    }
+    let is_reranker = reranker_spec(spec.id).is_some();
+    if !is_reranker {
+        migrate_legacy_root_model(root, spec.file_name, spec.manifest_file);
+        if fs::symlink_metadata(&stored)
+            .is_ok_and(|m| m.is_file() && !crate::package_fs::is_link(&m) && m.len() > 0)
+        {
+            return Some(stored);
+        }
+    }
+    let manifest = read_model_manifest(root, spec).ok().flatten();
+    let candidate_names: Vec<String> = if let Some(release) = reranker_release(spec.id) {
+        vec![
+            release.runtime_file.to_owned(),
+            release.spec.file_name.to_owned(),
+        ]
+    } else {
+        vec![
+            spec.file_name.to_owned(),
+            format!("{}.gram", imported_override_language(spec.id)),
+        ]
+    };
+    let mut search_dirs = Vec::new();
+    if let Some(hint) = runtime_hint {
+        search_dirs.push(hint.to_path_buf());
+    }
+    for dir in runtime_dirs_under(root) {
+        if !search_dirs.contains(&dir) {
+            search_dirs.push(dir);
+        }
+    }
+    for dir in search_dirs {
+        for name in &candidate_names {
+            let candidate = dir.join(name);
+            let Ok(meta) = fs::symlink_metadata(&candidate) else {
+                continue;
+            };
+            if crate::package_fs::is_link(&meta) || !meta.is_file() || meta.len() == 0 {
+                continue;
+            }
+            let verified = if is_reranker {
+                verified_reranker_for(spec.id, &candidate)
+            } else if let Some(model) = manifest.as_ref() {
+                meta.len() == model.size
+                    && wanxiang::fingerprint(&candidate)
+                        .is_ok_and(|(sha, _)| sha == model.sha256)
+            } else {
+                false
+            };
+            if !verified {
+                continue;
+            }
+            if wanxiang::link_or_copy_grammar(&candidate, &stored).is_ok()
+                && fs::symlink_metadata(&stored)
+                    .is_ok_and(|m| m.is_file() && !crate::package_fs::is_link(&m) && m.len() > 0)
+            {
+                return Some(stored);
+            }
+        }
+    }
+    None
+}
+
+fn compiled_bare_model_references(staging_dir: &Path) -> std::collections::BTreeSet<String> {
+    let mut used = std::collections::BTreeSet::new();
+    let Ok(entries) = fs::read_dir(staging_dir) else {
+        return used;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        if !name.to_string_lossy().ends_with(".schema.yaml") {
+            continue;
+        }
+        let Ok(bytes) = fs::read(entry.path()) else {
+            continue;
+        };
+        let Ok(doc) = serde_yaml::from_slice::<serde_yaml::Value>(&bytes) else {
+            continue;
+        };
+        if let Some(lang) = doc["grammar"]["language"].as_str()
+            && !lang.is_empty()
+            && keytao_core::managed_models_relative_target(lang).is_none()
+        {
+            used.insert(format!("{lang}.gram"));
+        }
+        if let Some(filters) = doc["engine"]["filters"].as_sequence() {
+            for filter in filters.iter().filter_map(|v| v.as_str()) {
+                let (class, namespace) = filter.split_once('@').unwrap_or((filter, "filter"));
+                if class != "ime_lm_filter" {
+                    continue;
+                }
+                let configured = namespace
+                    .split('/')
+                    .try_fold(&doc, |node, k| node.get(k))
+                    .and_then(|node| node["model"].as_str())
+                    .unwrap_or(RERANKER.file_name);
+                if keytao_core::managed_models_relative_target(configured).is_none() {
+                    used.insert(configured.to_owned());
+                }
+            }
+        }
+    }
+    used
+}
+
+fn package_owns_top_level_file(core: &Core, key: &str, file_name: &str) -> bool {
+    if key.starts_with("builtin/") {
+        return false;
+    }
+    let store = crate::package_store::PackageStore::new(core);
+    let path = if crate::addon_store::IDS.contains(&key) {
+        store.checked_addon_path(key)
+    } else {
+        store.checked_package_path(key)
+    };
+    let Ok(pkg_dir) = path else {
+        return false;
+    };
+    pkg_dir
+        .join("files")
+        .join(file_name)
+        .try_exists()
+        .unwrap_or(false)
+}
+
+/// Remove legacy depth-0 KeyTao-placed model links/copies inside `runtime/<key>/`
+/// strictly AFTER a deployment has been published. Never removes user-owned files,
+/// files still referenced by the published build, or the sole copy of a model.
+pub(crate) fn cleanup_legacy_runtime_models_after_deploy(core: &Core, root: &Path, key: &str) {
+    let Some(runtime) = keytao_core::RuntimeDirs::isolated_user_data_dir(root, key) else {
+        return;
+    };
+    if !fs::symlink_metadata(&runtime)
+        .is_ok_and(|m| m.is_dir() && !crate::package_fs::is_link(&m))
+    {
+        return;
+    }
+    let shared = crate::deploy::deploy_shared_data_dir(core, root);
+    let staging_dir = keytao_core::RuntimeDirs::for_package(root, &shared, key)
+        .map(|dirs| dirs.staging_dir)
+        .unwrap_or_else(|| runtime.join("build"));
+    let still_referenced = compiled_bare_model_references(&staging_dir);
+    let imported = crate::scheme::is_local_scheme_key(key);
+
+    for spec in CATALOG
+        .iter()
+        .chain(RERANKERS.iter().map(|release| &release.spec))
+    {
+        let is_reranker = reranker_spec(spec.id).is_some();
+        let private_name = if let Some(release) = reranker_release(spec.id) {
+            release.runtime_file.to_owned()
+        } else {
+            format!("{}.gram", imported_override_language(spec.id))
+        };
+        let candidates = [(spec.file_name, false), (private_name.as_str(), true)];
+        let manifest = read_model_manifest(root, spec).ok().flatten();
+
+        for (name, is_private_alias) in candidates {
+            if still_referenced.contains(name) {
+                continue;
+            }
+            if !is_private_alias && package_owns_top_level_file(core, key, name) {
+                continue;
+            }
+            let target = runtime.join(name);
+            let Ok(meta) = fs::symlink_metadata(&target) else {
+                continue;
+            };
+            if crate::package_fs::is_link(&meta) || !meta.is_file() {
+                continue;
+            }
+            // Ensure `models/<file>` holds a copy before removing any runtime file.
+            let Some(stored) = ensure_model_in_store(root, spec, Some(&runtime)) else {
+                continue;
+            };
+            let same_identity = wanxiang::same_file_identity(&target, &stored);
+            let removable = if same_identity {
+                true
+            } else if is_private_alias {
+                if is_reranker {
+                    verified_reranker_for(spec.id, &target)
+                } else {
+                    manifest.as_ref().is_some_and(|m| {
+                        meta.len() == m.size
+                            && (m.matches_stat(&target)
+                                || wanxiang::fingerprint(&target)
+                                    .is_ok_and(|(sha, _)| sha == m.sha256))
+                    })
+                }
+            } else if !imported {
+                if is_reranker {
+                    verified_reranker_for(spec.id, &target)
+                } else {
+                    manifest.as_ref().is_some_and(|m| {
+                        meta.len() == m.size
+                            && (m.matches_stat(&target)
+                                || wanxiang::fingerprint(&target)
+                                    .is_ok_and(|(sha, _)| sha == m.sha256))
+                    })
+                }
+            } else {
+                false
+            };
+            if removable {
+                let _ = fs::remove_file(&target);
+            }
+        }
+    }
+}
+
 /// Migrates a legacy managed `.gram` placed directly under `root/` into `root/models/`
 /// so Rime never sees unrequested `.gram` files at the control root.
 pub(crate) fn migrate_legacy_root_model(root: &Path, file_name: &str, manifest_file: &str) {
@@ -444,7 +736,8 @@ async fn download_spec_model_inner(
     if !package.file.sha256.is_some_and(|digest| digest.eq_ignore_ascii_case(&sha256)) {
         return Err(crate::cdn::DIGEST_MISMATCH.into());
     }
-    Ok((path, GrammarModel { version: package.version, size, sha256 }))
+    let model = GrammarModel::from_file(package.version, size, sha256, path.as_ref());
+    Ok((path, model))
 }
 
 pub async fn manage_model(
@@ -497,13 +790,16 @@ pub async fn manage_model(
                     return Err("已有水杉模型与发行文件不符，已保留原文件".into());
                 }
                 wanxiang::verify_download_with_limit(size, Some(size), wanxiang::MAX_GRAMMAR_BYTES)?;
-                read_model_manifest(&root, spec)?.unwrap_or(GrammarModel {
-                    version: "local".into(),
-                    size,
-                    sha256,
-                })
+                let mut existing = read_model_manifest(&root, spec)?.unwrap_or_else(|| {
+                    GrammarModel::from_file("local".into(), size, sha256, &target_path)
+                });
+                if let Some((secs, nanos)) = wanxiang::file_mtime(&target_path) {
+                    existing.mtime_secs = Some(secs);
+                    existing.mtime_nanos = Some(nanos);
+                }
+                existing
             } else {
-                let (path, model) =
+                let (path, mut model) =
                     match download_spec_model(core, &receipt.work, spec, &mut cancel).await {
                         Ok(done) => done,
                         Err(error) => {
@@ -520,6 +816,10 @@ pub async fn manage_model(
                     return Err("水杉候选重排模型校验失败".into());
                 }
                 receipt.replace(&relative_path, path.as_ref(), model.sha256.clone())?;
+                if let Some((secs, nanos)) = wanxiang::file_mtime(&target_path) {
+                    model.mtime_secs = Some(secs);
+                    model.mtime_nanos = Some(nanos);
+                }
                 model
             };
             write_model_manifest(&root, spec, Some(&model))?;
@@ -766,13 +1066,14 @@ fn verify_explicit_patches(
         let linked = compiled["__build_info"]["timestamps"].get(format!("{id}.custom")).is_some();
         let grammar = compiled["grammar"]["language"].as_str().unwrap_or_default();
         let wrong_reranker = next.rerankers.get(id).is_some_and(|model| {
-            !reranker_runtime_file(model).is_some_and(|file| compiled_uses_reranker(&compiled, file))
+            !managed_reranker_model_path(key, model)
+                .is_some_and(|file| compiled_uses_reranker(&compiled, &file))
         });
         if !linked || wrong_reranker || next.models.get(id).is_some_and(|model| {
             if model == IMPORTED_MODEL_OFF {
                 !grammar.is_empty()
             } else {
-                if crate::scheme::is_local_scheme_key(key) { grammar != imported_override_language(model) } else { grammar != model }
+                grammar != managed_grammar_language(key, model)
             }
         }) {
             return Err(format!("「{id}」的方案补丁未应用模型设置。请在方案根节点的 __patch 末尾加入 {id}.custom:/patch? 后重新部署。"));
@@ -845,8 +1146,9 @@ mod tests {
         let migrated = refresh_schema_model_status(&host.core, root, &host).await.unwrap();
         assert!(migrated.migration_errors.is_empty());
         assert_eq!(migrated.schema_models[key], BTreeMap::from([(b.to_owned(), grammar.into())]));
+        let expected_grammar = managed_grammar_language(key, grammar);
         assert_eq!(compiled(a)["grammar"]["language"].as_str(), Some(""));
-        assert_eq!(compiled(b)["grammar"]["language"].as_str(), Some(grammar));
+        assert_eq!(compiled(b)["grammar"]["language"].as_str(), Some(expected_grammar.as_str()));
         fs::write(runtime.join(".keytao-current-schema"), a).unwrap();
         assert_eq!(status(&host.core, root).unwrap().schema_models, migrated.schema_models);
         assert!(set_schema_model(&host.core, key, "foreign", Some(grammar), &host).await.is_err());
@@ -886,22 +1188,24 @@ mod tests {
         after.models.remove(b);
         crate::runtime_materialize::set_choices(root, key, &before, &after).unwrap();
         assert!(crate::runtime_materialize::pending_model_deployments(root).unwrap().contains(key));
-        assert_eq!(compiled(b)["grammar"]["language"].as_str(), Some(grammar));
+        assert_eq!(compiled(b)["grammar"]["language"].as_str(), Some(expected_grammar.as_str()));
         let recovered = refresh_schema_model_status(&host.core, root, &host).await.unwrap();
         assert!(recovered.migration_errors.is_empty());
         assert!(!crate::runtime_materialize::pending_model_deployments(root).unwrap().contains(key));
-        assert!(runtime.join(spec.file_name).is_file());
-        assert_eq!(compiled(a)["grammar"]["language"].as_str(), Some(grammar));
+        assert!(!runtime.join(spec.file_name).exists());
+        assert_eq!(compiled(a)["grammar"]["language"].as_str(), Some(expected_grammar.as_str()));
         assert_eq!(compiled(b)["grammar"]["language"].as_str(), Some(""));
         let other = find_spec(WANXIANG_HANS_ID).unwrap();
+        let expected_other = managed_grammar_language(key, other.id);
         fs::write(root.join(store_relative_path(other.file_name)), b"other weights").unwrap();
         manage_model(&host.core, other.id, true, &host).await.unwrap();
         set_schema_model(&host.core, key, b, Some(other.id), &host).await.unwrap();
         manage_model(&host.core, grammar, false, &host).await.unwrap();
         assert_eq!(compiled(a)["grammar"]["language"].as_str(), Some(""));
-        assert_eq!(compiled(b)["grammar"]["language"].as_str(), Some(other.id));
+        assert_eq!(compiled(b)["grammar"]["language"].as_str(), Some(expected_other.as_str()));
         assert!(!runtime.join(spec.file_name).exists());
-        assert!(runtime.join(other.file_name).is_file());
+        assert!(!runtime.join(other.file_name).exists());
+        assert!(root.join(store_relative_path(other.file_name)).is_file());
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(root.join(RuntimeDirs::SETTINGS_FILE)).unwrap()).unwrap()["unrelated"], "keep");
 
         if let Some(weights) = std::env::var_os("KEYTAO_TEST_RERANKER_WEIGHTS") {
@@ -937,14 +1241,15 @@ mod tests {
             set_schema_model_parameters(&host.core, key, a, RERANKER_ID, parameters, &host).await.unwrap();
             assert_eq!(compiled(a)["sentences"]["max_sentences"].as_i64(), Some(3));
             assert_eq!(score(&compiled(a)["sentences"]["sentence_cutoff_threshold"]), Some(0.44));
-            assert_eq!(compiled(a)["ime_lm_filter"]["model"].as_str(), Some(RERANKER_RUNTIME_FILE));
+            let expected_rr = managed_reranker_model_path(key, RERANKER_ID).unwrap();
+            assert_eq!(compiled(a)["ime_lm_filter"]["model"].as_str(), Some(expected_rr.as_str()));
             assert_eq!(count_filter(a, "ime_lm_filter@ime_lm_filter"), 1);
             assert_eq!(count_filter(a, "ime_lm_filter"), 0);
             assert_eq!(count_filter(a, "uniquifier"), 1, "{}", fs::read_to_string(runtime.join(format!("{a}.custom.yaml"))).unwrap());
             assert!(compiled(b)["ime_lm_filter"]["model"].is_null());
             assert!(compiled(b)["engine"]["filters"].as_sequence().unwrap().iter().any(|f| f.as_str() == Some("ime_lm_filter")));
             assert!(!runtime.join(RERANKER.file_name).exists());
-            assert!(runtime.join(RERANKER_RUNTIME_FILE).exists());
+            assert!(!runtime.join(RERANKER_RUNTIME_FILE).exists());
             set_reranker_model(&host.core, key, Some(b), RERANKER_ID, true, &host).await.unwrap();
             assert_eq!(count_filter(b, "ime_lm_filter@ime_lm_filter"), 1);
             assert_eq!(count_filter(b, "ime_lm_filter"), 0);
@@ -960,15 +1265,16 @@ mod tests {
             assert_eq!(count_filter(b, "uniquifier"), 1);
             assert_eq!(count_filter(a, "ime_lm_filter"), 0);
             assert_eq!(crate::managed_custom::strip(&fs::read_to_string(runtime.join(format!("{a}.custom.yaml"))).unwrap()).unwrap(), replace);
-            assert_eq!(compiled(b)["ime_lm_filter"]["model"].as_str(), Some(RERANKER_RUNTIME_FILE));
-            assert!(runtime.join(RERANKER_RUNTIME_FILE).exists());
+            assert_eq!(compiled(b)["ime_lm_filter"]["model"].as_str(), Some(expected_rr.as_str()));
+            assert!(!runtime.join(RERANKER_RUNTIME_FILE).exists());
             let alias = "patch:\n  engine/filters: [ime_lm_filter@private_model, uniquifier]\n";
             fs::write(runtime.join(format!("{b}.custom.yaml")), alias).unwrap();
             host.deploy_package(key).await.unwrap();
             assert_eq!(count_filter(b, "ime_lm_filter@private_model"), 1);
             assert_eq!(count_filter(b, "ime_lm_filter@ime_lm_filter"), 0);
-            assert_eq!(compiled(b)["private_model"]["model"].as_str(), Some(RERANKER_RUNTIME_FILE));
+            assert_eq!(compiled(b)["private_model"]["model"].as_str(), Some(expected_rr.as_str()));
             let large_file = reranker_runtime_file(RERANKER_25M_ID).unwrap();
+            let expected_large_rr = managed_reranker_model_path(key, RERANKER_25M_ID).unwrap();
             let large_weights = std::env::var_os("KEYTAO_TEST_RERANKER_25M_WEIGHTS");
             if let Some(weights) = &large_weights {
                 let large = reranker_spec(RERANKER_25M_ID).unwrap();
@@ -977,32 +1283,32 @@ mod tests {
                 assert!(installed.models.iter().any(|model| model.id == large.id && model.installed));
                 let source = shared.join(format!("{b}.schema.yaml"));
                 let original = fs::read_to_string(&source).unwrap();
-                fs::write(&source, format!("{original}\n__patch: ['{b}.custom:/patch?', {{private_model/model: {RERANKER_RUNTIME_FILE}}}]\n")).unwrap();
+                fs::write(&source, format!("{original}\n__patch: ['{b}.custom:/patch?', {{private_model/model: {expected_rr}}}]\n")).unwrap();
                 let error = set_reranker_model(&host.core, key, Some(b), large.id, true, &host).await.unwrap_err();
                 assert!(error.to_string().contains(&format!("{b}.custom:/patch?")), "{error}");
                 assert_eq!(status(&host.core, root).unwrap().reranker_models[key][b], RERANKER_ID);
-                assert_eq!(compiled(b)["private_model"]["model"].as_str(), Some(RERANKER_RUNTIME_FILE));
+                assert_eq!(compiled(b)["private_model"]["model"].as_str(), Some(expected_rr.as_str()));
                 fs::write(&source, format!("{original}\n__patch: ['{b}.custom:/patch?']\n")).unwrap();
                 set_reranker_model(&host.core, key, Some(b), large.id, true, &host).await.unwrap();
-                assert_eq!(compiled(b)["private_model"]["model"].as_str(), Some(large_file));
-                assert_eq!(compiled(b)["grammar"]["language"].as_str(), Some(other.id));
+                assert_eq!(compiled(b)["private_model"]["model"].as_str(), Some(expected_large_rr.as_str()));
+                assert_eq!(compiled(b)["grammar"]["language"].as_str(), Some(expected_other.as_str()));
                 set_reranker_model(&host.core, key, Some(b), RERANKER_ID, true, &host).await.unwrap();
                 set_reranker_model(&host.core, key, Some(a), large.id, true, &host).await.unwrap();
                 let mixed = set_reranker_model(&host.core, key, Some(a), RERANKER_ID, false, &host).await.unwrap();
                 assert_eq!(mixed.reranker_models[key][a], large.id);
                 assert_eq!(mixed.reranker_models[key][b], RERANKER_ID);
                 assert_eq!(mixed.reranker_schemas[key], [b.to_owned()].into());
-                assert_eq!(compiled(a)["ime_lm_filter"]["model"].as_str(), Some(large_file));
-                assert_eq!(compiled(b)["private_model"]["model"].as_str(), Some(RERANKER_RUNTIME_FILE));
+                assert_eq!(compiled(a)["ime_lm_filter"]["model"].as_str(), Some(expected_large_rr.as_str()));
+                assert_eq!(compiled(b)["private_model"]["model"].as_str(), Some(expected_rr.as_str()));
             }
             manage_model(&host.core, RERANKER_ID, false, &host).await.unwrap();
             assert!(!runtime.join(RERANKER_RUNTIME_FILE).exists());
-            assert_eq!(compiled(b)["grammar"]["language"].as_str(), Some(other.id));
+            assert_eq!(compiled(b)["grammar"]["language"].as_str(), Some(expected_other.as_str()));
             if let Some(weights) = large_weights {
                 let remaining = status(&host.core, root).unwrap();
                 assert_eq!(remaining.reranker_models[key], BTreeMap::from([(a.into(), RERANKER_25M_ID.into())]));
-                assert!(verified_reranker_for(RERANKER_25M_ID, &runtime.join(large_file)));
-                assert_eq!(compiled(a)["ime_lm_filter"]["model"].as_str(), Some(large_file));
+                assert!(!runtime.join(large_file).exists());
+                assert_eq!(compiled(a)["ime_lm_filter"]["model"].as_str(), Some(expected_large_rr.as_str()));
                 manage_model(&host.core, RERANKER_25M_ID, false, &host).await.unwrap();
                 assert!(!runtime.join(large_file).exists());
                 fs::copy(weights, runtime.join(large_file)).unwrap();
@@ -1042,7 +1348,7 @@ mod tests {
             let private = root.join(release.runtime_file);
             fs::write(&private, b"personal weights").unwrap();
             let (sha256, size) = wanxiang::fingerprint(&private).unwrap();
-            write_model_manifest(root, spec, Some(&GrammarModel { version: "old".into(), sha256, size })).unwrap();
+            write_model_manifest(root, spec, Some(&GrammarModel::from_file("old".into(), size, sha256, &private))).unwrap();
             prune_runtime_link(root, root, spec, release.runtime_file);
             assert_eq!(fs::read(&private).unwrap(), b"personal weights");
         }
@@ -1073,22 +1379,24 @@ mod tests {
         let gram = find_spec(OCTAGRAM_HANS_ID).unwrap();
         fs::write(root.join(store_relative_path(gram.file_name)), b"fixture").unwrap();
         crate::runtime_materialize::update_package_grammar_model(root, key, Some(gram.id)).unwrap();
+        let expected_gram = managed_grammar_language(key, gram.id);
+        let expected_rr = managed_reranker_model_path(key, RERANKER_ID).unwrap();
         set_reranker_model(&host.core, key, None, RERANKER_ID, true, &host).await.unwrap();
-        assert!(verified_reranker_for(RERANKER_ID, &runtime.join(RERANKER_RUNTIME_FILE)));
+        assert!(!runtime.join(RERANKER_RUNTIME_FILE).exists());
         assert!(contains_filter());
         let compiled = || -> serde_yaml::Value {
             serde_yaml::from_slice(&fs::read(runtime.join("build/keytao.schema.yaml")).unwrap()).unwrap()
         };
         let enabled = compiled();
-        assert_eq!(enabled["grammar"]["language"].as_str(), Some(gram.id));
-        assert_eq!(enabled["ime_lm_filter"]["model"].as_str(), Some(RERANKER_RUNTIME_FILE));
+        assert_eq!(enabled["grammar"]["language"].as_str(), Some(expected_gram.as_str()));
+        assert_eq!(enabled["ime_lm_filter"]["model"].as_str(), Some(expected_rr.as_str()));
         assert!(enabled["engine"]["filters"].as_sequence().unwrap()
             .iter().any(|filter| filter.as_str() == Some("ime_lm_filter@ime_lm_filter")));
         set_reranker_model(&host.core, key, None, RERANKER_ID, false, &host).await.unwrap();
         assert!(!runtime.join(RERANKER_RUNTIME_FILE).exists());
         assert!(!contains_filter());
         let disabled = compiled();
-        assert_eq!(disabled["grammar"]["language"].as_str(), Some(gram.id));
+        assert_eq!(disabled["grammar"]["language"].as_str(), Some(expected_gram.as_str()));
         assert!(!disabled["engine"]["filters"].as_sequence().unwrap()
             .iter().any(|filter| filter.as_str().is_some_and(|name| name.starts_with("ime_lm_filter"))));
         assert!(model_path(root, RERANKER_ID).is_some());
@@ -1152,11 +1460,12 @@ mod tests {
             write_model_manifest(
                 root,
                 spec,
-                Some(&GrammarModel {
-                    version: "LTS".into(),
+                Some(&GrammarModel::from_file(
+                    "LTS".into(),
                     size,
                     sha256,
-                }),
+                    &path,
+                )),
             )
             .unwrap();
         }
@@ -1167,6 +1476,14 @@ mod tests {
         assert!(!runtime.join("wanxiang-lts-zh-hans.gram").exists());
         assert!(!runtime.join("zh-hans-t-essay-bgw.gram").exists());
 
+        let compiled_lang = || -> Option<String> {
+            let doc: serde_yaml::Value = serde_yaml::from_slice(
+                &fs::read(runtime.join("build/keytao.schema.yaml")).unwrap(),
+            )
+            .unwrap();
+            doc["grammar"]["language"].as_str().map(str::to_owned)
+        };
+
         let overview = set_package_model(&host.core, "builtin/keytao", Some(OCTAGRAM_HANS_ID), &host)
             .await
             .unwrap();
@@ -1174,10 +1491,14 @@ mod tests {
             overview.package_models.get("builtin/keytao").map(String::as_str),
             Some(OCTAGRAM_HANS_ID)
         );
-        assert!(runtime.join("zh-hans-t-essay-bgw.gram").is_file());
+        assert_eq!(
+            compiled_lang().as_deref(),
+            Some("../../../models/zh-hans-t-essay-bgw")
+        );
+        assert!(!runtime.join("zh-hans-t-essay-bgw.gram").exists());
         assert!(!runtime.join("wanxiang-lts-zh-hans.gram").exists());
 
-        // Switching to Wanxiang Hans removes the old linked .gram and links the new one.
+        // Switching to Wanxiang Hans updates the compiled relative path without copying into runtime/.
         let overview = set_package_model(&host.core, "builtin/keytao", Some(WANXIANG_HANS_ID), &host)
             .await
             .unwrap();
@@ -1185,14 +1506,19 @@ mod tests {
             overview.package_models.get("builtin/keytao").map(String::as_str),
             Some(WANXIANG_HANS_ID)
         );
-        assert!(runtime.join("wanxiang-lts-zh-hans.gram").is_file());
+        assert_eq!(
+            compiled_lang().as_deref(),
+            Some("../../../models/wanxiang-lts-zh-hans")
+        );
+        assert!(!runtime.join("wanxiang-lts-zh-hans.gram").exists());
         assert!(!runtime.join("zh-hans-t-essay-bgw.gram").exists());
 
-        // Disabling removes the linked .gram cleanly.
+        // Disabling clears grammar/language cleanly.
         let overview = set_package_model(&host.core, "builtin/keytao", None, &host)
             .await
             .unwrap();
         assert!(!overview.package_models.contains_key("builtin/keytao"));
+        assert!(compiled_lang().as_deref().unwrap_or_default().is_empty());
         assert!(!runtime.join("wanxiang-lts-zh-hans.gram").exists());
         // Model remains stored under models/ and is never placed at root/.
         assert!(root.join(store_relative_path("wanxiang-lts-zh-hans.gram")).is_file());
@@ -1208,7 +1534,7 @@ mod tests {
         let legacy = root.join(spec.file_name);
         fs::write(&legacy, b"old managed model").unwrap();
         let (sha256, size) = wanxiang::fingerprint(&legacy).unwrap();
-        write_model_manifest(root, spec, Some(&GrammarModel { version: "fixture".into(), sha256, size })).unwrap();
+        write_model_manifest(root, spec, Some(&GrammarModel::from_file("fixture".into(), size, sha256, &legacy))).unwrap();
         fs::write(&legacy, b"personal model").unwrap();
         migrate_legacy_root_model(root, spec.file_name, spec.manifest_file);
         assert_eq!(fs::read(legacy).unwrap(), b"personal model");
@@ -1238,7 +1564,7 @@ mod tests {
         assert!(manage_model(&host.core, spec.id, false, &host).await.is_err());
         assert!(!crate::runtime_materialize::pending_model_deployments(root).unwrap().contains(key));
         assert!(read_model_manifest(root, spec).unwrap().is_some());
-        assert!(shared.is_file() && runtime.join(spec.file_name).is_file());
+        assert!(shared.is_file() && !runtime.join(spec.file_name).exists());
         assert_eq!(crate::runtime_materialize::package_grammar_model(root, key).unwrap().as_deref(), Some(spec.id));
         let overview = manage_model(&host.core, spec.id, false, &host).await.unwrap();
         assert!(!overview.package_models.contains_key(key));

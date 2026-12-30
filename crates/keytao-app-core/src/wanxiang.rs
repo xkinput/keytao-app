@@ -54,6 +54,9 @@ static OPERATION: Mutex<()> = Mutex::const_new(());
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 pub(crate) static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(test)]
+pub(crate) static FORCE_NO_HARDLINK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 const REQUIRED: &[&str] = &[
     "wanxiang.schema.yaml",
@@ -120,6 +123,53 @@ pub(crate) struct GrammarModel {
     pub(crate) version: String,
     pub(crate) size: u64,
     pub(crate) sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mtime_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mtime_nanos: Option<u32>,
+}
+
+impl GrammarModel {
+    pub(crate) fn from_file(version: String, size: u64, sha256: String, path: &Path) -> Self {
+        let (mtime_secs, mtime_nanos) = file_mtime(path)
+            .map(|(secs, nanos)| (Some(secs), Some(nanos)))
+            .unwrap_or((None, None));
+        Self {
+            version,
+            size,
+            sha256,
+            mtime_secs,
+            mtime_nanos,
+        }
+    }
+
+    pub(crate) fn matches_stat(&self, path: &Path) -> bool {
+        let (Some(secs), Some(nanos)) = (self.mtime_secs, self.mtime_nanos) else {
+            return false;
+        };
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        meta.is_file()
+            && meta.len() == self.size
+            && metadata_mtime(&meta) == Some((secs, nanos))
+    }
+}
+
+pub(crate) fn metadata_mtime(meta: &fs::Metadata) -> Option<(i64, u32)> {
+    let modified = meta.modified().ok()?;
+    match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(dur) => Some((dur.as_secs() as i64, dur.subsec_nanos())),
+        Err(err) => {
+            let dur = err.duration();
+            Some((-(dur.as_secs() as i64), dur.subsec_nanos()))
+        }
+    }
+}
+
+pub(crate) fn file_mtime(path: &Path) -> Option<(i64, u32)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    meta.is_file().then(|| metadata_mtime(&meta)).flatten()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -374,40 +424,99 @@ pub(crate) fn link_or_copy_grammar(source: &Path, destination: &Path) -> Result<
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    match fs::hard_link(source, destination) {
+    #[cfg(test)]
+    let allow_hardlink = !FORCE_NO_HARDLINK.load(Ordering::SeqCst);
+    #[cfg(not(test))]
+    let allow_hardlink = true;
+    if allow_hardlink {
+        match fs::hard_link(source, destination) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(_) => {}
+        }
+    }
+    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let mut temp = tempfile::Builder::new()
+        .prefix(".keytao-wanxiang-gram-")
+        .tempfile_in(parent)
+        .map_err(|error| error.to_string())?;
+    let input = fs::File::open(source).map_err(|error| error.to_string())?;
+    io::copy(&mut io::BufReader::new(input), &mut temp).map_err(|error| error.to_string())?;
+    temp.as_file().sync_all().map_err(|error| error.to_string())?;
+    match crate::package_fs::persist_new_file(temp, destination) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(_) => {
-            let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-            let mut temp = tempfile::Builder::new()
-                .prefix(".keytao-wanxiang-gram-")
-                .tempfile_in(parent)
-                .map_err(|error| error.to_string())?;
-            let input = fs::File::open(source).map_err(|error| error.to_string())?;
-            io::copy(&mut io::BufReader::new(input), &mut temp).map_err(|error| error.to_string())?;
-            temp.as_file().sync_all().map_err(|error| error.to_string())?;
-            match crate::package_fs::persist_new_file(temp, destination) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-                Err(error) => Err(crate::package_fs::context("发布模型", destination, error).to_string()),
-            }
-        }
+        Err(error) => Err(crate::package_fs::context("发布模型", destination, error).to_string()),
     }
 }
 
-pub(crate) fn same_file_identity(a: &Path, b: &Path) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FileIdentity {
+    pub(crate) volume: u64,
+    pub(crate) index: u64,
+}
+
+/// Returns `(identity, nlink, size)` for a regular non-symlink file on Unix and Windows.
+pub(crate) fn file_identity_with_links(path: &Path) -> Option<(FileIdentity, u64, u64)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if crate::package_fs::is_link(&meta) || !meta.is_file() {
+        return None;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        match (fs::metadata(a), fs::metadata(b)) {
-            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
-            _ => false,
-        }
+        Some((
+            FileIdentity {
+                volume: meta.dev(),
+                index: meta.ino(),
+            },
+            meta.nlink(),
+            meta.len(),
+        ))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = (a, b);
-        false
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{
+                BY_HANDLE_FILE_INFORMATION, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+                FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+            },
+        };
+        let file = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+            .open(path)
+            .ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+        Some((
+            FileIdentity {
+                volume: u64::from(info.dwVolumeSerialNumber),
+                index,
+            },
+            u64::from(info.nNumberOfLinks),
+            size,
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+pub(crate) fn file_identity(path: &Path) -> Option<FileIdentity> {
+    file_identity_with_links(path).map(|(id, _, _)| id)
+}
+
+pub(crate) fn same_file_identity(a: &Path, b: &Path) -> bool {
+    match (file_identity(a), file_identity(b)) {
+        (Some(ia), Some(ib)) => ia == ib,
+        _ => false,
     }
 }
 
@@ -606,11 +715,12 @@ fn commit_grammar(
         let (sha256, size) = fingerprint(path)?;
         verify_download_with_limit(size, package.file.size, MAX_GRAMMAR_BYTES)?;
         receipt.replace(grammar_file, path, sha256.clone())?;
-        manifest.grammar = Some(GrammarModel {
-            version: package.version.clone(),
+        manifest.grammar = Some(GrammarModel::from_file(
+            package.version.clone(),
             size,
             sha256,
-        });
+            &safe_target(&receipt.root, grammar_file)?,
+        ));
     } else if !installed {
         if safe_target(&receipt.root, grammar_file)?.is_file() {
             let model = manifest
@@ -626,13 +736,15 @@ fn commit_grammar(
         }
         manifest.grammar = None;
     } else if manifest.grammar.is_none() {
-        let (sha256, size) = fingerprint(&safe_target(&receipt.root, grammar_file)?)?;
+        let target = safe_target(&receipt.root, grammar_file)?;
+        let (sha256, size) = fingerprint(&target)?;
         verify_download_with_limit(size, Some(size), MAX_GRAMMAR_BYTES)?;
-        manifest.grammar = Some(GrammarModel {
-            version: "local".into(),
+        manifest.grammar = Some(GrammarModel::from_file(
+            "local".into(),
             size,
             sha256,
-        });
+            &target,
+        ));
     }
     manifest.includes_grammar = installed;
     fs::copy(private_schema, schema_path).map_err(|error| error.to_string())?;

@@ -85,11 +85,18 @@ pub const LUA_RUNTIME_STATE: &[&str] = &[
     "white_replace/whitkey_pinned.txt",
 ];
 
-fn is_grammar_model_file(relative: &Path) -> bool {
+fn is_runtime_model_file(relative: &Path) -> bool {
     relative
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".gram"))
+        .is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with(".gram")
+                || matches!(
+                    name,
+                    crate::MANAGED_SENTENCE_MODEL_FILE | crate::MANAGED_SENTENCE_25M_MODEL_FILE
+                )
+        })
 }
 
 /// User-writable runtime inputs that package materialization should preserve.
@@ -599,7 +606,7 @@ fn deploy_package(
         fs::create_dir_all(copy.parent().unwrap())?;
         // A compiler or Lua script can write its copy while the live IME is typing.
         // Grammar models (.gram) are large read-only files mapped by librime-octagram.
-        if (!is_grammar_model_file(relative) && preserves_runtime_data(relative))
+        if (!is_runtime_model_file(relative) && preserves_runtime_data(relative))
             || fs::hard_link(path, &copy).is_err()
         {
             fs::copy(path, copy)?;
@@ -728,7 +735,7 @@ impl InputEdit {
         let path = edit_path(root, &self.relative)?;
         let result = if let Some(source) = &self.staged_source {
             if compiling
-                && !is_grammar_model_file(&self.relative)
+                && !is_runtime_model_file(&self.relative)
                 && preserves_runtime_data(&self.relative)
             {
                 fs::create_dir_all(path.parent().unwrap())
@@ -2034,6 +2041,9 @@ fn walk_files(
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if excluded_input(&name, shared, root == directory) {
+                continue;
+            }
+            if !shared && is_runtime_model_file(relative) {
                 continue;
             }
             let kind = entry.file_type()?;
