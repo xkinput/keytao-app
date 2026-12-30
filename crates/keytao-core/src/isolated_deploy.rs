@@ -559,7 +559,7 @@ fn deploy_package(
         .map(|name| read_input_edits(user, name))
         .transpose()?
         .unwrap_or_default();
-    let live_stats = input_stat_signature(control_root, dirs).ok();
+    let live_runtime_stats = input_stat_signature_runtime(control_root, dirs).ok();
     let cutoff = input_stat_cutoff().ok();
     let mut file_hashes = HashMap::<PathBuf, (InputStat, [u8; 32])>::new();
     let mut hash_file = |path: &Path| {
@@ -576,8 +576,9 @@ fn deploy_package(
         }
         Ok(hash)
     };
-    let live_inputs = if edits.is_empty() && !cfg!(target_os = "ios") {
-        let (inputs, matches) =
+    if edits.is_empty() && !cfg!(target_os = "ios") {
+        let live_stats = input_stat_signature(control_root, dirs).ok();
+        let (_, matches) =
             check_package_receipt_with(control_root, dirs, &build, live_stats, || {
                 input_signature(control_root, dirs, &mut hash_file)
             })?;
@@ -587,10 +588,10 @@ fn deploy_package(
             }
             return Ok(DeployStep::Skip);
         }
-        inputs
-    } else {
-        input_signature(control_root, dirs, &mut hash_file)?
-    };
+    } else if edits.is_empty() {
+        let _ = input_signature(control_root, dirs, &mut hash_file)?;
+    }
+    let live_runtime_inputs = input_signature_runtime(control_root, dirs, &mut hash_file)?;
 
     let stage = Stage::create(user.join(STAGE))?;
     walk_files(user, false, &mut |relative, path| {
@@ -615,19 +616,34 @@ fn deploy_package(
         edit.apply_staged(&stage.0, true)?;
     }
     let inputs = if edits.is_empty() {
-        live_inputs
+        live_runtime_inputs
     } else {
-        input_signature(control_root, &staged_dirs, &mut hash_file)?
+        input_signature_runtime(control_root, &staged_dirs, &mut hash_file)?
     };
-    let skip = !edits.is_empty() && !cfg!(target_os = "ios") && receipt_matches(&build, &inputs);
+    let user_words_current_before =
+        staged_user_words_matches_control(control_root, dirs, &staged_dirs)?;
+    let skip = !edits.is_empty()
+        && !cfg!(target_os = "ios")
+        && user_words_current_before
+        && receipt_matches(&build, &inputs);
+    let mut publish_receipt = true;
     if !skip {
         compile(&staged_dirs)?;
-        write_receipt(&staged_dirs.staging_dir, inputs)?;
+        // Verify that the user dictionary compiled into this build is still the
+        // current one before publishing a ready receipt.
+        if staged_user_words_matches_control(control_root, dirs, &staged_dirs)? {
+            write_receipt(&staged_dirs.staging_dir, inputs)?;
+        } else {
+            publish_receipt = false;
+            let _ = fs::remove_file(staged_dirs.staging_dir.join(RECEIPT));
+        }
     }
-    let unchanged = live_stats.is_some_and(|before| {
-        input_stat_signature(control_root, dirs).is_ok_and(|after| after == before)
+    let unchanged = live_runtime_stats.is_some_and(|before| {
+        input_stat_signature_runtime(control_root, dirs).is_ok_and(|after| after == before)
     });
-    if !unchanged && input_signature(control_root, dirs, &mut hash_file)? != live_inputs {
+    if !unchanged
+        && input_signature_runtime(control_root, dirs, &mut hash_file)? != live_runtime_inputs
+    {
         return Err("package inputs changed during deployment".into());
     }
     for edit in &edits {
@@ -649,6 +665,9 @@ fn deploy_package(
                 promote_versioned_build(&staged_dirs.staging_dir, user)?;
             } else {
                 promote_build(&staged_dirs.staging_dir, &build)?;
+            }
+            if !publish_receipt {
+                let _ = fs::remove_file(user.join(INPUT_CACHE));
             }
         }
         Ok(if skip {
@@ -684,7 +703,7 @@ fn deploy_package(
             );
         }
     }
-    if publish.is_ok() && !skip {
+    if publish.is_ok() && !skip && publish_receipt {
         let final_build = if versioned_build {
             runtime_build_dir(user).ok()
         } else {
@@ -1150,6 +1169,18 @@ fn read_regular_bytes(path: &Path) -> io::Result<Vec<u8>> {
     fs::read(path)
 }
 
+/// Mark the active isolated package as having undeployed source edits while keeping
+/// `build/.keytao-deployed` intact so the IME keeps using the last committed build
+/// until the containing app deploys on its next open.
+pub fn invalidate_package_receipt(control_root: &Path) {
+    if let Ok(dirs) = RuntimeDirs::resolve(control_root, control_root) {
+        if dirs.active_package_key.is_some() {
+            let _ = fs::remove_file(dirs.staging_dir.join(RECEIPT));
+            let _ = fs::remove_file(dirs.user_data_dir.join(INPUT_CACHE));
+        }
+    }
+}
+
 fn check_package_receipt(
     control_root: &Path,
     dirs: &RuntimeDirs,
@@ -1294,6 +1325,10 @@ fn persist_deploy_input_cache(
             }
         }
     }
+    // A file edited since the build started must not be paired with the old content digest.
+    let unchanged =
+        compute_signature_from_walked(control_root, &walked, Some(&files), &mut BTreeMap::new())
+            .is_ok_and(|current| current == inputs);
     if !files.is_empty() {
         if let Ok(bytes) = serde_json::to_vec(&InputFilesCache {
             version: INPUT_CACHE_VERSION,
@@ -1304,6 +1339,7 @@ fn persist_deploy_input_cache(
     }
     if let Some(stats) = walked
         .aggregate_stats
+        .filter(|_| unchanged)
         .filter(|s| input_stat_signature(control_root, dirs).is_ok_and(|c| c == *s))
     {
         let (schema_receipt_stat, schema_receipt_sha256) =
@@ -1425,6 +1461,23 @@ fn walk_input_stats(
         && dirs.prebuilt_data_dir.is_dir())
     .then(|| collect(&dirs.prebuilt_data_dir, true))
     .transpose()?;
+    if let Some(path) = control_user_words(
+        control_root,
+        dirs,
+        user.contains_key(Path::new(crate::user_words::USER_DICTIONARY)),
+    ) {
+        let stat = input_stat(&path).map_err(|error| format!("read deployment inputs: {error}"))?;
+        let cacheable = is_stat_cacheable(&stat, cutoff);
+        all_cacheable &= cacheable;
+        user.insert(
+            PathBuf::from(crate::user_words::USER_DICTIONARY),
+            WalkedFile {
+                path,
+                stat,
+                cacheable,
+            },
+        );
+    }
 
     let aggregate_stats = if all_cacheable {
         let mut hash = Sha256::new();
@@ -1656,7 +1709,27 @@ fn input_signature(
     hash_file: impl FnMut(&Path) -> io::Result<[u8; 32]>,
 ) -> Result<[u8; 32], String> {
     record_full_input_check();
-    input_signature_with(control_root, dirs, b"keytao-package-inputs/v1\0", hash_file)
+    input_signature_with(
+        control_root,
+        dirs,
+        b"keytao-package-inputs/v1\0",
+        true,
+        hash_file,
+    )
+}
+
+fn input_signature_runtime(
+    control_root: &Path,
+    dirs: &RuntimeDirs,
+    hash_file: impl FnMut(&Path) -> io::Result<[u8; 32]>,
+) -> Result<[u8; 32], String> {
+    input_signature_with(
+        control_root,
+        dirs,
+        b"keytao-package-inputs/v1\0",
+        false,
+        hash_file,
+    )
 }
 
 #[cfg(test)]
@@ -1679,8 +1752,87 @@ fn input_stat_signature(control_root: &Path, dirs: &RuntimeDirs) -> Result<[u8; 
         control_root,
         dirs,
         b"keytao-package-input-stats/v1\0",
+        true,
         |path| cacheable_input_stat(path, cutoff),
     )
+}
+
+fn input_stat_signature_runtime(
+    control_root: &Path,
+    dirs: &RuntimeDirs,
+) -> Result<[u8; 32], String> {
+    let cutoff = input_stat_cutoff()?;
+    input_signature_with(
+        control_root,
+        dirs,
+        b"keytao-package-input-stats/v1\0",
+        false,
+        |path| cacheable_input_stat(path, cutoff),
+    )
+}
+
+/// Phones keep the package's own-word file equal to the control root, so a difference means
+/// a word was added while the build ran. On desktops the user may edit the package's copy,
+/// and that difference is permanent: requiring equality there would never be ready.
+fn is_keytao_user_dictionary_package(dirs: &RuntimeDirs, has_local_user_dict: bool) -> bool {
+    if !cfg!(any(target_os = "ios", target_os = "android", test)) {
+        return false;
+    }
+    if has_local_user_dict {
+        return true;
+    }
+    let Some(key) = dirs.active_package_key.as_deref() else {
+        return false;
+    };
+    let pkg = key.strip_prefix("builtin/").unwrap_or(key);
+    matches!(pkg, "keytao" | "keytao-dz" | "keytao-bj" | "keytao-yjl")
+}
+
+/// The control root's own-word file, where it stands in for the package's copy.
+fn control_user_words(
+    control_root: &Path,
+    dirs: &RuntimeDirs,
+    has_local_user_dict: bool,
+) -> Option<PathBuf> {
+    if dirs.user_data_dir == control_root
+        || !is_keytao_user_dictionary_package(dirs, has_local_user_dict)
+    {
+        return None;
+    }
+    let path = control_root.join(crate::user_words::USER_DICTIONARY);
+    fs::symlink_metadata(&path)
+        .is_ok_and(|meta| meta.is_file())
+        .then_some(path)
+}
+
+fn staged_user_words_matches_control(
+    control_root: &Path,
+    dirs: &RuntimeDirs,
+    staged_dirs: &RuntimeDirs,
+) -> Result<bool, String> {
+    if dirs.user_data_dir == control_root {
+        return Ok(true);
+    }
+    let staged_dict = staged_dirs
+        .user_data_dir
+        .join(crate::user_words::USER_DICTIONARY);
+    let staged_exists = fs::symlink_metadata(&staged_dict).is_ok_and(|meta| meta.is_file());
+    if !is_keytao_user_dictionary_package(dirs, staged_exists) {
+        return Ok(true);
+    }
+    let control_dict = control_root.join(crate::user_words::USER_DICTIONARY);
+    let control_exists = fs::symlink_metadata(&control_dict).is_ok_and(|meta| meta.is_file());
+    if !control_exists {
+        return Ok(true);
+    }
+    if !staged_exists {
+        return Ok(false);
+    }
+    let control_hash =
+        file_hash(&control_dict).map_err(|error| format!("read user dictionary: {error}"))?;
+    let staged_hash =
+        file_hash(&staged_dict).map_err(|error| format!("read staged user dictionary: {error}"))?;
+    Ok(control_hash == staged_hash)
 }
 
 fn cacheable_input_stat(path: &Path, cutoff: i64) -> io::Result<InputStat> {
@@ -1783,6 +1935,7 @@ fn input_signature_with<T: Clone + Serialize>(
     control_root: &Path,
     dirs: &RuntimeDirs,
     domain: &[u8],
+    include_control_user_words: bool,
     mut file_value: impl FnMut(&Path) -> io::Result<T>,
 ) -> Result<[u8; 32], String> {
     let mut hash = Sha256::new();
@@ -1813,6 +1966,15 @@ fn input_signature_with<T: Clone + Serialize>(
         && dirs.prebuilt_data_dir.is_dir())
     .then(|| collect(&dirs.prebuilt_data_dir, true))
     .transpose()?;
+    let has_local_user_dict = user.contains_key(Path::new(crate::user_words::USER_DICTIONARY));
+    if let Some(control_dict) = include_control_user_words
+        .then(|| control_user_words(control_root, dirs, has_local_user_dict))
+        .flatten()
+    {
+        let value = file_value(&control_dict)
+            .map_err(|error| format!("read deployment inputs: {error}"))?;
+        user.insert(PathBuf::from(crate::user_words::USER_DICTIONARY), value);
+    }
     for (index, files) in [user, shared].into_iter().chain(prebuilt).enumerate() {
         hash.update([index as u8]);
         hash.update(serde_json::to_vec(&files).map_err(|error| error.to_string())?);
@@ -2655,8 +2817,15 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_secs(3));
         assert!(package_receipt_matches(root, &dirs));
 
-        // 6. Mismatched InputCache version must not hit fast path.
+        // An input edited while the build ran must not be stored as the build's own.
         let cache_path = dirs.user_data_dir.join(INPUT_CACHE);
+        fs::remove_file(&cache_path).unwrap();
+        persist_deploy_input_cache(root, &dirs, &build, [7; 32], &HashMap::new());
+        assert!(!cache_path.exists());
+        persist_deploy_input_cache(root, &dirs, &build, inputs, &HashMap::new());
+        assert!(cache_path.is_file());
+
+        // 6. Mismatched InputCache version must not hit fast path.
         let mut cache: serde_json::Value =
             serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
         cache["version"] = serde_json::json!(INPUT_CACHE_VERSION + 1);
@@ -2667,6 +2836,176 @@ mod tests {
         assert_eq!(
             c.full_checks, 1,
             "mismatched InputCache version must bypass fast path: {c:?}"
+        );
+    }
+
+    #[test]
+    fn concurrent_quick_add_during_deploy_leaves_build_not_ready_and_next_deploy_picks_it_up() {
+        let fixture = crate::preview::PreviewDirectory::create().unwrap();
+        let root = fixture.path();
+        let shared = root.join("rime-data");
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(shared.join("default.yaml"), "schema_list:\n  - schema: keytao\n").unwrap();
+        fs::write(
+            shared.join("keytao.schema.yaml"),
+            "schema:\n  schema_id: keytao\n",
+        )
+        .unwrap();
+
+        let marker = root.join(RuntimeDirs::MIGRATION_MARKER);
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(
+            &marker,
+            serde_json::json!({
+                "version": RuntimeDirs::MIGRATION_VERSION,
+                "runtime_package": "builtin/keytao",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let initial_dict = "---\nname: keytao.user\nversion: \"1.0\"\nsort: original\ncolumns:\n  - text\n  - code\n  - weight\n...\n旧词\tjc\n";
+        fs::write(root.join(crate::user_words::USER_DICTIONARY), initial_dict).unwrap();
+
+        let rt = RuntimeDirs::isolated_user_data_dir(root, "builtin/keytao").unwrap();
+        fs::create_dir_all(&rt).unwrap();
+        fs::write(
+            rt.join("default.custom.yaml"),
+            "patch:\n  schema_list:\n    - schema: keytao\n",
+        )
+        .unwrap();
+        fs::write(rt.join("keytao.schema.yaml"), "schema:\n  schema_id: keytao\n").unwrap();
+        fs::write(rt.join(crate::user_words::USER_DICTIONARY), initial_dict).unwrap();
+
+        let fake_compile = |stage: &RuntimeDirs, emit: &mut dyn FnMut(DeployStep)| -> Result<(), String> {
+            emit(DeployStep::Compile);
+            fs::create_dir_all(&stage.staging_dir).map_err(|e| e.to_string())?;
+            let (default_yaml, schema_file, schema_body) =
+                if stage.user_data_dir.join("rime_ice.schema.yaml").is_file() {
+                    (
+                        "schema_list:\n  - schema: rime_ice\n",
+                        "rime_ice.schema.yaml",
+                        "schema:\n  schema_id: rime_ice\n",
+                    )
+                } else {
+                    (
+                        "schema_list:\n  - schema: keytao\n",
+                        "keytao.schema.yaml",
+                        "schema:\n  schema_id: keytao\n",
+                    )
+                };
+            fs::write(stage.staging_dir.join("default.yaml"), default_yaml)
+                .map_err(|e| e.to_string())?;
+            fs::write(stage.staging_dir.join(schema_file), schema_body)
+                .map_err(|e| e.to_string())?;
+            crate::complete_resolved_deployment(
+                &stage.user_data_dir,
+                stage.package_shared(),
+                || Ok(()),
+            )
+        };
+
+        let targets = vec![PackageDeployTarget {
+            package_key: "builtin/keytao".into(),
+            package_name: "键道".into(),
+            staged_inputs: None,
+            materialize_error: None,
+        }];
+
+        // 1. Initial V1 deploy succeeds and is ready.
+        deploy_packages_with(root, &shared, None, &targets, |_| {}, fake_compile).unwrap();
+        let dirs = RuntimeDirs::resolve(root, &shared).unwrap();
+        assert!(rime_package_build_ready(root, &dirs), "V1 build should be ready");
+
+        // 2. Concurrent quick-add during Compile prevents marking the stale V1 build ready.
+        fs::write(
+            rt.join("default.custom.yaml"),
+            "patch:\n  schema_list:\n    - schema: keytao\n  menu/page_size: 5\n",
+        )
+        .unwrap();
+        let mut fired = false;
+        deploy_packages_with(
+            root,
+            &shared,
+            None,
+            &targets,
+            |progress| {
+                if !fired && progress.step == DeployStep::Compile {
+                    fired = true;
+                    let qa = crate::user_words::quick_add_ime_user_word(
+                        root,
+                        Some("builtin/keytao"),
+                        Some("keytao"),
+                        "并发新词",
+                        "bfxc",
+                    )
+                    .expect("concurrent quick_add should succeed");
+                    assert!(!qa.already_exists && qa.needs_deploy);
+                }
+            },
+            fake_compile,
+        )
+        .unwrap();
+        assert!(fired, "Compile step must have fired");
+        let dirs_after = RuntimeDirs::resolve(root, &shared).unwrap();
+        assert!(
+            !rime_package_build_ready(root, &dirs_after),
+            "build must NOT be marked ready when control_root/keytao.user.dict.yaml changed during deploy"
+        );
+
+        // 3. Even if a stale V1 receipt were present, input_signature compares control_root user words.
+        let v2_dict = fs::read_to_string(root.join(crate::user_words::USER_DICTIONARY)).unwrap();
+        assert!(v2_dict.contains("并发新词\tbfxc"));
+        assert!(!fs::read_to_string(rt.join(crate::user_words::USER_DICTIONARY))
+            .unwrap()
+            .contains("并发新词\tbfxc"));
+        // Next deploy after materializing V2 into runtime compiles V2 and marks build ready.
+        fs::write(rt.join(crate::user_words::USER_DICTIONARY), &v2_dict).unwrap();
+        deploy_packages_with(root, &shared, None, &targets, |_| {}, fake_compile).unwrap();
+        let dirs_v2 = RuntimeDirs::resolve(root, &shared).unwrap();
+        assert!(
+            rime_package_build_ready(root, &dirs_v2),
+            "next deploy with updated user dictionary must mark build ready"
+        );
+
+        // 4. Modifying control_root/keytao.user.dict.yaml directly invalidates receipt match even without deleting RECEIPT.
+        let v3_dict = format!("{v2_dict}后续词\thxc\n");
+        fs::write(root.join(crate::user_words::USER_DICTIONARY), &v3_dict).unwrap();
+        assert!(
+            !rime_package_build_ready(root, &dirs_v2),
+            "stale receipt must not match when control_root/keytao.user.dict.yaml has a newer word"
+        );
+
+        // 5. A non-KeyTao package (e.g. builtin/rime-ice) is unaffected by control_root/keytao.user.dict.yaml changes.
+        let ice_rt = RuntimeDirs::isolated_user_data_dir(root, "builtin/rime-ice").unwrap();
+        fs::create_dir_all(&ice_rt).unwrap();
+        fs::write(
+            ice_rt.join("default.custom.yaml"),
+            "patch:\n  schema_list:\n    - schema: rime_ice\n",
+        )
+        .unwrap();
+        fs::write(
+            ice_rt.join("rime_ice.schema.yaml"),
+            "schema:\n  schema_id: rime_ice\n",
+        )
+        .unwrap();
+        let ice_targets = vec![PackageDeployTarget {
+            package_key: "builtin/rime-ice".into(),
+            package_name: "雾凇".into(),
+            staged_inputs: None,
+            materialize_error: None,
+        }];
+        deploy_packages_with(root, &shared, None, &ice_targets, |_| {}, fake_compile).unwrap();
+        let ice_dirs = RuntimeDirs::for_package(root, &shared, "builtin/rime-ice").unwrap();
+        assert!(rime_package_build_ready(root, &ice_dirs));
+        fs::write(
+            root.join(crate::user_words::USER_DICTIONARY),
+            format!("{v3_dict}仅键道词\tjjd\n"),
+        )
+        .unwrap();
+        assert!(
+            rime_package_build_ready(root, &ice_dirs),
+            "non-KeyTao package must not be invalidated by keytao.user.dict.yaml edits"
         );
     }
 }

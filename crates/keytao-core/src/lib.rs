@@ -88,6 +88,7 @@ mod rime_lua;
 ))]
 mod runtime_access_tests;
 pub mod runtime_log;
+pub mod user_words;
 pub use reload_stamp_cache::ReloadStampCache;
 mod schema_switch_request;
 pub use schema_switch_request::{

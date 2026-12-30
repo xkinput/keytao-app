@@ -437,6 +437,12 @@ do {
     expect(!malformedRuntime.hapticsEnabled, "malformed new preferences preserve valid existing runtime settings")
     expect(malformedRuntime.symbolAutoReturn && malformedRuntime.phrases == ["保留"], "malformed runtime preferences retain resolved values")
     expect(malformedRuntime.keyboardHeightDp == 310 && malformedRuntime.rows[0][0].label == "custom", "malformed runtime preferences preserve layout rows")
+    for (stored, height) in [(238, 320), (239, 239)] {
+        try Data("{\"keyboardHeightDp\":\(stored)}".utf8).write(to: configURL, options: .atomic)
+        let own = KeyTaoIOSImeConfig.load(resolvedKeyboardJson: #"{"id":"my.layout","height":320}"#, userConfigURL: configURL)
+        expect(own.keyboardHeightDp == CGFloat(height) && own.hasCustomKeyboardHeight == (stored == 239),
+               "an own keyboard keeps its height next to the stored standard one, not next to a set one (\(stored))")
+    }
     try Data("""
     {"symbolAutoReturn":true,"phrases":[42]}
     """.utf8).write(to: configURL, options: .atomic)

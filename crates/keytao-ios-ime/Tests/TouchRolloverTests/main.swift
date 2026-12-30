@@ -229,6 +229,7 @@ final class KeyTaoIOSKeyboardView: NSObject {
     var state = KeyTaoImeState.empty
     var shiftState = KeyTaoShiftState.off
     var hostTraits = ChordGateHostTraits()
+    var wordCardModel = KeyTaoWordCardModel()
     var englishSchemaID: String?
     var currentRimeSchemaID: String?
     var isEmojiSearching = false
@@ -349,11 +350,16 @@ final class ContextResetHarness {
     var inputContextGeneration: UInt64 = 0
     var inputDocumentIdentifier: UUID?
     var queuedCommands: [Int] = []
+    var pendingHostActions: [() -> Void] = []
+    var hostClearPending = false
+    var hostInsertSettling = false
+    var pendingHostInsert: (text: String, document: UUID)? = nil
     var backspaceGestureComposing = false
     var backspaceRestoreStack: [Int] = []
     var editUndoStack: [Int] = []
     var editRedoStack: [Int] = []
     func closeAiPanel() {}
+    func closeWordCard(clearComposition: Bool = true) {}
     var doubleSpacePeriodTracker = ContextResetTracker()
     var lastCommittedText: String?
     var textDocumentProxy = 0
@@ -365,6 +371,8 @@ final class ContextResetHarness {
     func currentDocumentIdentifier() -> UUID? { nil }
     func cancelBackspaceSelection() { cancelBackspaceSelectionCount += 1 }
     func resetClipboardState() {}
+    func scheduleHostMarkedText(in context: (generation: UInt64, document: UUID?)? = nil) {}
+    func flushPendingHostInsert(allowDuringSearch: Bool = false) {}
     func clearHostMarkedText() {}
     func invalidateCloudPredictionContext() { invalidateCloudCount += 1 }
     func updateKeyboardState() { keyboardView?.update(state: currentState) }
@@ -422,7 +430,7 @@ do {
     expect(view.delegate?.events == [chordEvent(100)], "same-field callback keeps held chord keys pressed")
     expect(reset.editUndoStack.isEmpty && reset.editRedoStack.isEmpty, "same-field callback clears undo and redo stacks")
     expect(reset.backspaceRestoreStack.isEmpty, "same-field callback clears backspace restore stack")
-    expect(reset.lastCommittedText == nil, "same-field callback clears last committed text")
+    expect(reset.lastCommittedText == "你好", "same-field callback keeps the text to repeat")
     expect(reset.doubleSpacePeriodTracker.resetCount == 1, "same-field callback resets double-space tracker")
     expect(reset.invalidateCloudCount == 1, "same-field callback clears cloud prediction context")
     expect(reset.cancelBackspaceSelectionCount == 1, "same-field callback cancels open backspace selection")
@@ -490,6 +498,7 @@ final class ChordGateHarness {
     var runtimeStarting = false
     var currentState = KeyTaoImeState.empty
     var hostTraits = ChordGateHostTraits()
+    var wordCardModel = KeyTaoWordCardModel()
     var englishSchemaID: String?
     var currentRimeSchemaID: String?
     var onRefresh: () -> Void = {}

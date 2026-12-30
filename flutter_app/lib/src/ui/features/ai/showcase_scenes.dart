@@ -1130,6 +1130,7 @@ class ShowcaseDemoScene extends StatelessWidget {
             numberRowEnabled: false,
             candidateFontScale: rawSettings.candidateFontScale,
             doubleSpacePeriodEnabled: rawSettings.doubleSpacePeriodEnabled,
+            embeddedComposition: rawSettings.embeddedComposition,
             symbolAutoReturn: rawSettings.symbolAutoReturn,
             phrases: rawSettings.phrases,
             clipboardHistoryEnabled: rawSettings.clipboardHistoryEnabled,

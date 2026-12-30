@@ -306,17 +306,33 @@ internal class KeytaoHostInputGate(
     private val isSearchActive: () -> Boolean,
     private val onSearchAppend: (String) -> Unit,
     private val onSearchDeleteBefore: (deleteCodePoints: Int, replaceOriginal: String?) -> Unit = { _, _ -> },
+    private val isWordCardActive: () -> Boolean = { false },
+    private val onWordCardAppend: (String) -> Unit = {},
+    private val onWordCardDeleteBefore: (deleteCodePoints: Int, replaceOriginal: String?) -> Unit = { _, _ -> },
 ) {
+    private fun isModalOwnerActive(): Boolean = isWordCardActive() || isSearchActive()
+
+    fun allowsHostKeyEvent(): Boolean = !isModalOwnerActive()
+
     fun hostConnection(connection: InputConnection?): InputConnection? =
-        if (isSearchActive()) null else connection
+        if (isModalOwnerActive()) null else connection
 
     fun commitSearchResult(connection: InputConnection?, text: String): Boolean {
-        if (text.isEmpty() || connection == null) return false
+        if (text.isEmpty()) return false
+        if (isWordCardActive()) {
+            onWordCardAppend(text)
+            return true
+        }
+        if (connection == null) return false
         return connection.commitText(text, 1)
     }
 
     fun commitText(connection: InputConnection?, text: String, routeToSearch: Boolean = true): Boolean {
         if (text.isEmpty()) return false
+        if (isWordCardActive()) {
+            if (routeToSearch) onWordCardAppend(text)
+            return true
+        }
         if (isSearchActive()) {
             if (routeToSearch) onSearchAppend(text)
             return true
@@ -325,12 +341,12 @@ internal class KeytaoHostInputGate(
     }
 
     fun setVoiceComposingText(connection: InputConnection?, text: String): Boolean {
-        if (isSearchActive()) return false
+        if (isModalOwnerActive()) return false
         return connection?.setComposingText(text, 1) == true
     }
 
     fun commitVoiceText(connection: InputConnection?, text: String): Boolean {
-        if (text.isEmpty() || isSearchActive()) return false
+        if (text.isEmpty() || isModalOwnerActive()) return false
         return connection?.commitText(text, 1) == true
     }
 
@@ -341,6 +357,15 @@ internal class KeytaoHostInputGate(
         committed: String,
         onHost: (InputConnection) -> Unit,
     ): Boolean {
+        if (isWordCardActive()) {
+            if (deleteBefore > 0) {
+                onWordCardDeleteBefore(deleteBefore, replaceOriginal)
+            }
+            if (committed.isNotEmpty()) {
+                onWordCardAppend(committed)
+            }
+            return true
+        }
         if (isSearchActive()) {
             if (deleteBefore > 0) {
                 onSearchDeleteBefore(deleteBefore, replaceOriginal)
@@ -355,47 +380,47 @@ internal class KeytaoHostInputGate(
     }
 
     fun commitLineBreak(connection: InputConnection?): Boolean {
-        if (isSearchActive()) return false
+        if (isModalOwnerActive()) return false
         return connection?.commitText("\n", 1) == true
     }
 
     fun finishComposingText(connection: InputConnection?): Boolean {
-        if (isSearchActive()) return false
+        if (isModalOwnerActive()) return false
         return connection?.finishComposingText() == true
     }
 
     fun deleteSurroundingText(connection: InputConnection?, beforeLength: Int, afterLength: Int): Boolean {
-        if (isSearchActive()) return false
+        if (isModalOwnerActive()) return false
         return connection?.deleteSurroundingText(beforeLength, afterLength) == true
     }
 
     fun deleteSurroundingTextInCodePoints(connection: InputConnection?, beforeLength: Int, afterLength: Int): Boolean {
-        if (isSearchActive()) return false
+        if (isModalOwnerActive()) return false
         return connection?.deleteSurroundingTextInCodePoints(beforeLength, afterLength) == true
     }
 
     fun setSelection(connection: InputConnection?, start: Int, end: Int): Boolean {
-        if (isSearchActive()) return false
+        if (isModalOwnerActive()) return false
         return connection?.setSelection(start, end) == true
     }
 
     fun sendKeyEvent(connection: InputConnection?, event: KeyEvent): Boolean {
-        if (isSearchActive()) return false
+        if (isModalOwnerActive()) return false
         return connection?.sendKeyEvent(event) == true
     }
 
     fun performEditorAction(connection: InputConnection?, actionId: Int): Boolean {
-        if (isSearchActive()) return false
+        if (isModalOwnerActive()) return false
         return connection?.performEditorAction(actionId) == true
     }
 
     fun performContextMenuAction(connection: InputConnection?, actionId: Int): Boolean {
-        if (isSearchActive()) return false
+        if (isModalOwnerActive()) return false
         return connection?.performContextMenuAction(actionId) == true
     }
 
     fun clearMetaKeyStates(connection: InputConnection?, states: Int): Boolean {
-        if (isSearchActive()) return false
+        if (isModalOwnerActive()) return false
         return connection?.clearMetaKeyStates(states) == true
     }
 

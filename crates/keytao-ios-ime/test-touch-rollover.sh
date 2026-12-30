@@ -65,6 +65,7 @@ $SWIFTC \
     "$BUILD_DIR/ChordGate.swift" \
     "$BUILD_DIR/TouchEntry.swift" \
     "$IOS_IME_DIR/Sources/KeyTaoIOSIME/KeyTaoIMEInteractionPolicy.swift" \
+    "$IOS_IME_DIR/Sources/KeyTaoIOSIME/KeyTaoWordCardModel.swift" \
     "$IOS_IME_DIR/Sources/KeyTaoIOSIME/KeyTaoTouchRolloverStore.swift" \
     "$IOS_IME_DIR/Tests/TouchRolloverTests/main.swift"
 

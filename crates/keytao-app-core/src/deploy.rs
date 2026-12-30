@@ -2048,6 +2048,22 @@ mod tests {
         assert_eq!(cache_sizes(&core, root, key).unwrap().ime_jd_bytes, 0);
         assert!(keytao_core::libjd::imported_dictionary(&core.env().data_dir, key).is_none());
         assert!(keytao_core::isolated_deploy::rime_package_build_ready(root, &resolved));
+
+        // On a desktop the user may edit the package's own-word file; the build stays ready.
+        fs::write(
+            root.join(crate::account::USER_DICTIONARY),
+            "---\nname: keytao.user\n...\n总词\tzc\n",
+        )
+        .unwrap();
+        fs::write(
+            resolved.user_data_dir.join(crate::account::USER_DICTIONARY),
+            "---\nname: keytao.user\n...\n手改\tsg\n",
+        )
+        .unwrap();
+        switch_package(&core, root, key).await.unwrap();
+        assert!(keytao_core::isolated_deploy::rime_package_build_ready(
+            root, &resolved
+        ));
     }
 
     #[cfg(target_os = "macos")]

@@ -35,6 +35,8 @@ class PreviewStage extends StatelessWidget {
     this.controls = const [],
     this.controlSpacing = AppSpace.s4,
     this.loading = false,
+    this.height = keyboardHeight,
+    this.tallest,
     required this.child,
   }) : _keyboard = true,
        centerWaiting = true;
@@ -48,7 +50,9 @@ class PreviewStage extends StatelessWidget {
     this.loading = false,
     this.centerWaiting = true,
     required this.child,
-  }) : _keyboard = false;
+  }) : _keyboard = false,
+       height = candidateHeight,
+       tallest = null;
 
   final String label;
 
@@ -63,6 +67,13 @@ class PreviewStage extends StatelessWidget {
   /// Centres the top loading block (`input.css:19`, `skin.css:14`). Set false
   /// only for the base gallery (`base.css:195`).
   final bool centerWaiting;
+
+  final double height;
+
+  /// The height of the tallest [child] there can be. Every child is then drawn
+  /// at the scale of that one and stands on the ground, so that a taller one
+  /// looks taller and not just narrower.
+  final double? tallest;
 
   /// Null only while [loading].
   final Widget? child;
@@ -81,7 +92,7 @@ class PreviewStage extends StatelessWidget {
       explicitChildNodes: true,
       label: label,
       child: SizedBox(
-        height: _keyboard ? keyboardHeight : candidateHeight,
+        height: height,
         child: slot == null
             ? Container(
                 decoration: AppDecoration(
@@ -192,7 +203,16 @@ class PreviewStage extends StatelessWidget {
                   maxWidth: math.max(constraints.maxWidth, 480),
                 )
               : const BoxConstraints(),
-          child: child,
+          child: tallest == null
+              ? child
+              : SizedBox(
+                  height: tallest,
+                  child: Align(
+                    alignment: Alignment.bottomCenter,
+                    widthFactor: 1,
+                    child: child,
+                  ),
+                ),
         ),
       ),
     ),

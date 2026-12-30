@@ -247,27 +247,28 @@ fn load_builtin_keyboards(
     default_rows_cache: &mut Option<Vec<Vec<MobileKey>>>,
 ) -> Vec<StoredKeyboard> {
     static CACHE: std::sync::OnceLock<Vec<StoredKeyboard>> = std::sync::OnceLock::new();
-    let _ = default_rows_cache;
-    CACHE
-        .get_or_init(|| {
-            let mut rows_cache = None;
-            BUILT_IN_KEYBOARDS
-                .iter()
-                .filter_map(|&(id, yaml)| {
-                    parse_stored_keyboard_inner(
-                        Cow::Borrowed(yaml),
-                        id,
-                        None,
-                        true,
-                        false,
-                        &mut rows_cache,
-                    )
-                    .ok()
-                    .map(|(kb, _, _)| kb)
-                })
-                .collect()
-        })
-        .clone()
+    let mut parse = || {
+        BUILT_IN_KEYBOARDS
+            .iter()
+            .filter_map(|&(id, yaml)| {
+                parse_stored_keyboard_inner(
+                    Cow::Borrowed(yaml),
+                    id,
+                    None,
+                    true,
+                    false,
+                    default_rows_cache,
+                )
+                .ok()
+                .map(|(kb, _, _)| kb)
+            })
+            .collect()
+    };
+    // The iPhone keyboard shares this code and must not keep every layout in its 60 MB.
+    if cfg!(target_os = "ios") {
+        return parse();
+    }
+    CACHE.get_or_init(parse).clone()
 }
 
 impl StoredKeyboard {

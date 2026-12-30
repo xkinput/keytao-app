@@ -10204,8 +10204,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 36)
-      throw Exception('unexpected arr length: expect 36 but see ${arr.length}');
+    if (arr.length != 37)
+      throw Exception('unexpected arr length: expect 37 but see ${arr.length}');
     return AndroidImeInputSettingsDto(
       hapticsEnabled: dco_decode_bool(arr[0]),
       hapticIntensity: dco_decode_u_8(arr[1]),
@@ -10227,22 +10227,23 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       numberRowEnabled: dco_decode_bool(arr[17]),
       candidateFontScale: dco_decode_f_32(arr[18]),
       doubleSpacePeriodEnabled: dco_decode_bool(arr[19]),
-      symbolAutoReturn: dco_decode_bool(arr[20]),
-      phrases: dco_decode_list_String(arr[21]),
-      clipboardHistoryEnabled: dco_decode_bool(arr[22]),
-      clipboardHistoryLimit: dco_decode_u_16(arr[23]),
-      clipboardSuggestionEnabled: dco_decode_bool(arr[24]),
-      clipboardSuggestionTimeoutSec: dco_decode_u_16(arr[25]),
-      clipboardReturnAfterPaste: dco_decode_bool(arr[26]),
-      clipboardHideSensitive: dco_decode_bool(arr[27]),
-      floatingPortraitEnabled: dco_decode_bool(arr[28]),
-      floatingPortraitScale: dco_decode_u_8(arr[29]),
-      floatingLandscapeEnabled: dco_decode_bool(arr[30]),
-      floatingLandscapeScale: dco_decode_u_8(arr[31]),
-      keyboardLayoutJson: dco_decode_opt_String(arr[32]),
-      configPath: dco_decode_opt_String(arr[33]),
-      reloadStampPath: dco_decode_opt_String(arr[34]),
-      message: dco_decode_String(arr[35]),
+      embeddedComposition: dco_decode_bool(arr[20]),
+      symbolAutoReturn: dco_decode_bool(arr[21]),
+      phrases: dco_decode_list_String(arr[22]),
+      clipboardHistoryEnabled: dco_decode_bool(arr[23]),
+      clipboardHistoryLimit: dco_decode_u_16(arr[24]),
+      clipboardSuggestionEnabled: dco_decode_bool(arr[25]),
+      clipboardSuggestionTimeoutSec: dco_decode_u_16(arr[26]),
+      clipboardReturnAfterPaste: dco_decode_bool(arr[27]),
+      clipboardHideSensitive: dco_decode_bool(arr[28]),
+      floatingPortraitEnabled: dco_decode_bool(arr[29]),
+      floatingPortraitScale: dco_decode_u_8(arr[30]),
+      floatingLandscapeEnabled: dco_decode_bool(arr[31]),
+      floatingLandscapeScale: dco_decode_u_8(arr[32]),
+      keyboardLayoutJson: dco_decode_opt_String(arr[33]),
+      configPath: dco_decode_opt_String(arr[34]),
+      reloadStampPath: dco_decode_opt_String(arr[35]),
+      message: dco_decode_String(arr[36]),
     );
   }
 
@@ -13070,6 +13071,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_numberRowEnabled = sse_decode_bool(deserializer);
     var var_candidateFontScale = sse_decode_f_32(deserializer);
     var var_doubleSpacePeriodEnabled = sse_decode_bool(deserializer);
+    var var_embeddedComposition = sse_decode_bool(deserializer);
     var var_symbolAutoReturn = sse_decode_bool(deserializer);
     var var_phrases = sse_decode_list_String(deserializer);
     var var_clipboardHistoryEnabled = sse_decode_bool(deserializer);
@@ -13107,6 +13109,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       numberRowEnabled: var_numberRowEnabled,
       candidateFontScale: var_candidateFontScale,
       doubleSpacePeriodEnabled: var_doubleSpacePeriodEnabled,
+      embeddedComposition: var_embeddedComposition,
       symbolAutoReturn: var_symbolAutoReturn,
       phrases: var_phrases,
       clipboardHistoryEnabled: var_clipboardHistoryEnabled,
@@ -16758,6 +16761,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self.numberRowEnabled, serializer);
     sse_encode_f_32(self.candidateFontScale, serializer);
     sse_encode_bool(self.doubleSpacePeriodEnabled, serializer);
+    sse_encode_bool(self.embeddedComposition, serializer);
     sse_encode_bool(self.symbolAutoReturn, serializer);
     sse_encode_list_String(self.phrases, serializer);
     sse_encode_bool(self.clipboardHistoryEnabled, serializer);

@@ -44,15 +44,6 @@
             </intent-filter>
         </activity>
         <activity
-            android:name=".QuickAddActivity"
-            android:exported="false"
-            android:launchMode="singleTask"
-            android:taskAffinity="${applicationId}.quickadd"
-            android:excludeFromRecents="true"
-            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
-            android:windowSoftInputMode="adjustResize"
-            android:theme="@style/QuickAddHostTheme" />
-        <activity
             android:name=".KeytaoVoicePermissionActivity"
             android:taskAffinity=""
             android:exported="false"

@@ -236,6 +236,7 @@ data class KeytaoAndroidImeConfig(
     val numberRowEnabled: Boolean,
     val candidateFontScale: Float,
     val doubleSpacePeriodEnabled: Boolean,
+    val embeddedComposition: Boolean = false,
     val swipeThresholdDp: Float,
     val rows: List<List<KeySpec>>,
     val asciiRows: List<List<KeySpec>>,
@@ -535,8 +536,9 @@ data class KeytaoAndroidImeConfig(
                 val fallbackRoot = if (root === defaultRoot) null else defaultRoot
                 parseRoot(root, fallbackRoot, onEmptyRows)
             }.getOrElse { parseRoot(defaultRoot, null, onEmptyRows) }
+            val base = if (userKeyboard != null) parsed.copy(embeddedComposition = false) else parsed
             return applyRuntimeSettings(
-                parsed,
+                base,
                 userJson?.let { runCatching { JSONObject(it) }.getOrNull() },
             )
         }
@@ -689,6 +691,7 @@ data class KeytaoAndroidImeConfig(
                     .toFloat()
                     .coerceIn(0.8f, 1.4f),
                 doubleSpacePeriodEnabled = mergedBoolean(root, fallbackRoot, "doubleSpacePeriodEnabled", true),
+                embeddedComposition = strictBoolean(root, fallbackRoot, "embeddedComposition", false),
                 symbolAutoReturn = mergedBoolean(root, fallbackRoot, "symbolAutoReturn", false),
                 phrases = phraseList(root.opt("phrases"))
                     ?: phraseList(fallbackRoot?.opt("phrases"))
@@ -830,7 +833,10 @@ data class KeytaoAndroidImeConfig(
             if (runtimeRoot == null) return config
             val haptics = runtimeRoot.optJSONObject("haptics")
             val floating = runtimeRoot.optJSONObject("floating")
-            val keyboardHeight = runtimeRoot.optInt("keyboardHeightDp", config.keyboardHeightDp).coerceIn(160, 420)
+            // Older versions stored the standard height with every other setting: it is no wish of the user.
+            val storedHeight = runtimeRoot.optInt("keyboardHeightDp", defaultKeyAreaHeightDp).coerceIn(160, 420)
+            val keyboardHeight =
+                if (storedHeight == defaultKeyAreaHeightDp) config.keyboardHeightDp else storedHeight
             return config.copy(
                 hapticsEnabled = when {
                     haptics?.has("enabled") == true -> haptics.optBoolean("enabled", config.hapticsEnabled)
@@ -901,8 +907,7 @@ data class KeytaoAndroidImeConfig(
                     config.toolbarSymbolPinnedCount
                 },
                 keyboardHeightDp = keyboardHeight,
-                hasCustomKeyboardHeight = keyboardHeight != config.keyboardHeightDp &&
-                    keyboardHeight != defaultKeyAreaHeightDp,
+                hasCustomKeyboardHeight = keyboardHeight != config.keyboardHeightDp,
                 candidateBarHeightDp = if (runtimeRoot.has("candidateBarHeightDp")) {
                     runtimeRoot.optInt("candidateBarHeightDp", config.candidateBarHeightDp).coerceIn(36, 96)
                 } else {
@@ -981,6 +986,11 @@ data class KeytaoAndroidImeConfig(
                     runtimeRoot.optBoolean("doubleSpacePeriodEnabled", config.doubleSpacePeriodEnabled)
                 } else {
                     config.doubleSpacePeriodEnabled
+                },
+                embeddedComposition = if (runtimeRoot.has("embeddedComposition")) {
+                    runtimeRoot.opt("embeddedComposition") as? Boolean ?: false
+                } else {
+                    config.embeddedComposition
                 },
                 symbolAutoReturn = runtimeRoot.optBoolean("symbolAutoReturn", config.symbolAutoReturn),
                 phrases = phraseList(runtimeRoot.opt("phrases")) ?: config.phrases,
@@ -1061,8 +1071,17 @@ data class KeytaoAndroidImeConfig(
         }
 
         private fun clipboardBoolean(root: JSONObject, fallbackRoot: JSONObject?, name: String): Boolean {
+            return strictBoolean(root, fallbackRoot, name, true)
+        }
+
+        private fun strictBoolean(
+            root: JSONObject,
+            fallbackRoot: JSONObject?,
+            name: String,
+            defaultValue: Boolean,
+        ): Boolean {
             val source = if (root.has(name)) root else fallbackRoot
-            return source?.opt(name) as? Boolean ?: true
+            return source?.opt(name) as? Boolean ?: defaultValue
         }
 
         private fun clipboardInteger(

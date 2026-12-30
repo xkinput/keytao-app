@@ -120,11 +120,14 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private var inputModeSwitchButton: UIButton?
     private var heightConstraint: NSLayoutConstraint?
     private static weak var predictionOwner: KeyTaoKeyboardViewController?
-    private let cloudBar = KeyTaoIOSCloudBar()
-    private var cloudBarHeight: NSLayoutConstraint?
-    private var cloudBarVisible = false
     private var keyboardCloudInset: NSLayoutConstraint?
     private var predictionAccess = false
+    private var wordCardModel = KeyTaoWordCardModel()
+    private let wordCardView = KeyTaoIOSWordCardView()
+    private var wordCardHeightConstraint: NSLayoutConstraint?
+    private var wordCardPackageKey: String?
+    private var wordCardSubmitting = false
+    private var wordCardSubmitGeneration: UInt64 = 0
     private var keyboardWidthConstraint: NSLayoutConstraint?
     private var keyboardHeightConstraint: NSLayoutConstraint?
     private var keyboardLeadingConstraint: NSLayoutConstraint?
@@ -201,6 +204,13 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private var inputDocumentIdentifier: UUID?
     private var inputContextGeneration: UInt64 = 0
     private var markedTextOwnership = KeyTaoMarkedTextOwnership()
+    private var hostMarkedTextDeferred = false
+    private var hostInsertGeneration: UInt64 = 0
+    private var pendingHostInsert: (text: String, document: UUID)?
+    private var hostClearPending = false
+    private var hostInsertSettling = false
+    private var pendingHostActions: [() -> Void] = []
+    private var replayingPendingHostAction = false
     private var hostTextMutationDepth = 0
     private var runtimeStarting = false
     private var runtimeReleased = false
@@ -332,8 +342,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         self.view.addSubview(sideButton)
         self.view.addSubview(switchButton)
         container.addSubview(view)
-        cloudBar.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(cloudBar)
+        wordCardView.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(wordCardView)
         view.attachFeedbackOverlay(to: container)
         container.hitTestOverride = { [weak view, weak container] point in
             guard let view, let container else { return nil }
@@ -341,21 +351,25 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return view.openAlternatePanelContains(local) ? view : nil
         }
         let keyboardCloudInset = view.topAnchor.constraint(equalTo: container.topAnchor)
-        let cloudBarHeight = cloudBar.heightAnchor.constraint(equalToConstant: KeyTaoIOSCloudBar.height)
+        let wordCardHeight = wordCardView.heightAnchor.constraint(equalToConstant: 0)
         self.keyboardCloudInset = keyboardCloudInset
-        self.cloudBarHeight = cloudBarHeight
+        self.wordCardHeightConstraint = wordCardHeight
         NSLayoutConstraint.activate([
             view.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             view.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             keyboardCloudInset,
             view.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            cloudBar.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            cloudBar.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            cloudBar.topAnchor.constraint(equalTo: container.topAnchor),
-            cloudBarHeight,
+            wordCardView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            wordCardView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            wordCardView.topAnchor.constraint(equalTo: container.topAnchor),
+            wordCardHeight,
         ])
-        cloudBar.onSelect = { [weak self] candidate in self?.selectCloudCandidate(candidate) }
-        cloudBar.onDismiss = { [weak self] in self?.dismissCloudPrediction() }
+        wordCardView.onSelectField = { [weak self] field in self?.selectWordCardField(field) }
+        wordCardView.onPaste = { [weak self] in self?.pasteIntoWordCard() }
+        wordCardView.onSubmit = { [weak self] in self?.submitWordCardFromButton() }
+        wordCardView.onClose = { [weak self] in self?.closeWordCard() }
+        view.onSelectCloudCandidate = { [weak self] candidate in self?.selectCloudCandidate(candidate) }
+        view.onDismissCloudPrediction = { [weak self] in self?.dismissCloudPrediction() }
         currentTheme = theme
         currentThemeCacheKey = resolvedTheme.cacheKey
         keyboardContainer = container
@@ -519,6 +533,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     public override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
+        closeWordCard()
         KeyTaoLog.event("memory", "mem_warning")
         KeyTaoLog.memorySnapshot("memory_warning")
         autoreleasepool {
@@ -535,7 +550,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private func releaseMemoryIfNeeded() {
         guard let reason = memoryReclamation.releaseReason(
             now: KeyTaoLog.now(), composing: currentState.hasComposition,
-            busy: runtimeStarting || !queuedCommands.isEmpty
+            busy: runtimeStarting || !queuedCommands.isEmpty || hasPendingHostCommit || !pendingHostActions.isEmpty
         ) else { return }
         let before = KeyTaoLog.memoryFootprint()
         // Candidate enumeration holds the same native handle off the main queue.
@@ -571,6 +586,10 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         applyKeyboardPresentationIfOrientationChanged(
             force: previousTraitCollection?.verticalSizeClass != traitCollection.verticalSizeClass
         )
+        if previousTraitCollection?.preferredContentSizeCategory != traitCollection.preferredContentSizeCategory,
+           wordCardModel.isOpen {
+            updateCloudBar()
+        }
     }
 
     public override func viewWillTransition(
@@ -607,7 +626,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         let documentChanged = currentDocumentIdentifier() != inputDocumentIdentifier
         resetInputContextCaches(
             resetNavigation: documentChanged,
-            preserveComposition: !documentChanged,
+            preserveComposition: !documentChanged && !hasTypingHostMarkedText,
             preserveClipboard: !documentChanged
         )
     }
@@ -620,7 +639,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         let documentChanged = currentDocumentIdentifier() != inputDocumentIdentifier
         resetInputContextCaches(
             resetNavigation: documentChanged,
-            preserveComposition: !documentChanged,
+            preserveComposition: !documentChanged && !hasTypingHostMarkedText,
             preserveClipboard: !documentChanged
         )
     }
@@ -657,6 +676,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         preserveClipboard: Bool = false
     ) {
         let keepComposition = preserveComposition && !resetNavigation && currentState.hasComposition
+        if resetNavigation || !preserveComposition {
+            closeWordCard(clearComposition: false)
+        }
         resettingInputContext = true
         closeAiPanel()
         defer {
@@ -669,7 +691,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         editUndoStack.removeAll()
         editRedoStack.removeAll()
         doubleSpacePeriodTracker.reset()
-        lastCommittedText = nil
+        // The text to repeat is not bound to the caret: only another field forgets it.
+        if resetNavigation { lastCommittedText = nil }
         if keepComposition {
             return
         }
@@ -679,9 +702,19 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         // Cold-start keystrokes belong to the context where they were queued.
         // Runtime initialization may finish after a field change or dismissal.
         queuedCommands.removeAll()
+        pendingHostActions.removeAll()
+        hostClearPending = false
+        hostInsertSettling = false
         backspaceGestureComposing = false
         if !preserveClipboard {
             resetClipboardState()
+        }
+        if let pending = pendingHostInsert {
+            if currentDocumentIdentifier() != pending.document {
+                pendingHostInsert = nil
+            } else {
+                scheduleHostMarkedText()
+            }
         }
         clearHostMarkedText()
         if resetNavigation {
@@ -738,10 +771,23 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         _ = refreshInputDocumentIfNeeded()
         return inputAvailable && engine.nativeReady && !runtimeStarting
             && currentState.chordComposer && !isEnglishMode
+            && (!wordCardModel.isOpen || wordCardModel.usesNormalScheme)
     }
 
     func keyboardView(_ view: KeyTaoIOSKeyboardView, didTriggerChordKey event: KeyTaoChordKeyEvent) {
         handleVoiceUserInteraction()
+        if wordCardModel.isOpen && !wordCardModel.usesNormalScheme {
+            if !event.released {
+                if event.key == rimeKeyBackspace {
+                    backspaceWordCard()
+                } else if event.key == 0xff0d || event.key == 0xff8d {
+                    handleWordCardEnter()
+                } else if event.key >= 0x20 && event.key <= 0x7e, let scalar = UnicodeScalar(event.key) {
+                    appendWordCardText(String(scalar))
+                }
+            }
+            return
+        }
         refreshCloudPredictionAccess()
         // Release before a context reset: the ending touch has already left the view's held-key store.
         let result = engine.processKey(event.key, modifiers: event.modifiers)
@@ -759,11 +805,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         refreshInputDocumentIfNeeded()
         refreshCloudPredictionAccess()
         defer { releaseMemoryIfNeeded() }
-        if predictionAccess && !hostTraits.bypassesRime && keyboardView?.allowsCloudBar == true {
-            let acceptsCorrection = (command.type == KeyTaoCommandType.edit && command.value == "tab")
-                || (currentState.prediction
-                    && [KeyTaoCommandType.input, KeyTaoCommandType.directInput, KeyTaoCommandType.rimeInput].contains(command.type)
-                    && command.value == "1")
+        if !wordCardModel.isOpen && isCloudPredictionAllowedNow() {
+            let acceptsCorrection = command.type == KeyTaoCommandType.edit && command.value == "tab"
             if acceptsCorrection, let first = currentState.cloudCandidates.first, first.replace != nil {
                 selectCloudCandidate(first)
                 return
@@ -819,7 +862,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         case KeyTaoCommandType.shift:
             keyboardView?.toggleShift()
         case KeyTaoCommandType.mode:
-            if isHostTextProxyLockedBySearch {
+            if keyboardView?.isEmojiSearching == true {
                 keyboardView?.toggleSearchLanguage()
             } else {
                 handleMode(command.value)
@@ -877,20 +920,28 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 setRimeOption(command.value, action: command.fallbackValue)
             }
         case KeyTaoCommandType.openPage:
-            openContainingApp(page: command.value)
+            if command.value == "add-word" {
+                openWordCard(word: "", code: "", packageKey: nil, fromCandidateMenu: false)
+            } else {
+                openContainingApp(page: command.value)
+            }
         case KeyTaoCommandType.edit:
             handleEditAction(command.value.orEmpty, value: command.fallbackValue)
         case KeyTaoCommandType.floating, KeyTaoCommandType.oneHanded:
             toggleKeyboardLayout()
         case KeyTaoCommandType.panel:
-            if command.value == "ai" { openAiPanel() }
+            if command.value == "ai" {
+                openAiPanel()
+            } else if command.value == "addWord" {
+                openWordCard(word: "", code: "", packageKey: nil, fromCandidateMenu: false)
+            }
         default:
             break
         }
     }
 
     func keyboardViewNeedsFullAccessForHaptics(_ view: KeyTaoIOSKeyboardView) {
-        showMessage("请在系统设置中允许 KeyTao 完全访问后使用按键振动")
+        showNotice("请在系统设置中允许 KeyTao 完全访问后使用按键振动")
     }
 
     func keyboardViewDidDismissClipboardSuggestion(_ view: KeyTaoIOSKeyboardView) {
@@ -922,6 +973,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             apply(engine.reset())
         }
         invalidatePredictionBeforeHostEdit()
+        if deferHostActionIfPending({ [weak self] in
+            _ = self?.insertHostText(text, intoSearch: false)
+        }) {
+            return
+        }
         _ = insertHostText(text, intoSearch: false)
     }
 
@@ -945,6 +1001,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     func keyboardViewEmojiSearchModeDidChange(_ view: KeyTaoIOSKeyboardView) {
         if view.isEmojiSearching {
+            closeWordCard()
             handleVoiceUserInteraction()
         }
         keyboardView?.updateVoiceInput(
@@ -977,6 +1034,13 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 phase: .idle
             )
             return false
+        }
+        closeWordCard()
+        if deferHostActionIfPending({ [weak self, weak view] in
+            guard let self, let view else { return }
+            _ = self.keyboardViewDidRequestVoiceInput(view)
+        }) {
+            return true
         }
         closeAiPanel()
         invalidatePredictionBeforeHostEdit()
@@ -1030,6 +1094,56 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         checkClipboardChangeCount(automatic: true)
     }
 
+    var isWordCardOpenForTesting: Bool { wordCardModel.isOpen }
+    var wordCardWordForTesting: String { wordCardModel.word }
+    var wordCardCodeForTesting: String { wordCardModel.code }
+    var wordCardActiveFieldForTesting: KeyTaoWordCardField { wordCardModel.activeField }
+    var wordCardUpdateCountForTesting: Int { wordCardView.updateCountForTesting }
+
+    func selectWordCardFieldForTesting(_ field: KeyTaoWordCardField) {
+        selectWordCardField(field)
+    }
+
+    func openWordCardForTesting(word: String = "", code: String = "") {
+        openWordCard(word: word, code: code, packageKey: nil, fromCandidateMenu: false)
+    }
+
+    func setEmbeddedCompositionForTesting(_ embedded: Bool, config: KeyTaoIOSImeConfig) {
+        var next = config
+        next.embeddedComposition = embedded
+        baseKeyboardConfig = next
+    }
+
+    func insertHostTextForTesting(_ text: String) {
+        _ = insertHostText(text)
+    }
+
+    func setKeyboardVisibleForTesting(_ visible: Bool) {
+        keyboardVisible = visible
+    }
+
+    func setInputAvailableForTesting(_ available: Bool) {
+        inputAvailable = available
+    }
+
+    func updateCloudBarForTesting() {
+        updateCloudBar()
+    }
+
+    func refreshCloudPredictionForTesting() {
+        refreshCloudPrediction()
+    }
+
+    func voiceInsertTextForTesting(_ text: String) {
+        voiceInsertText(text)
+    }
+
+    func voiceSetMarkedTextForTesting(_ text: String) {
+        voiceSetMarkedText(text, selectedRange: NSRange(location: 0, length: text.utf16.count))
+    }
+
+    func keyboardViewForTesting() -> KeyTaoIOSKeyboardView? { keyboardView }
+
     /// The layout drops paging keys when the runtime cannot turn a page
     /// natively, but swipes, long presses and key stacks can carry the same
     /// command, so the capability is checked here as well: without
@@ -1037,7 +1151,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     /// without the default paging bindings types into the composition (D4).
     private func changeCandidatePage(backward: Bool) {
         guard engineCapabilities.nativePaging else {
-            showMessage("当前 RIME 运行库不支持候选翻页")
+            showNotice("当前 RIME 运行库不支持候选翻页")
             return
         }
         apply(engine.changePage(backward: backward))
@@ -1072,7 +1186,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             ? engineCapabilities.globalCandidateSelection
             : engineCapabilities.candidateSelection
         guard supported else {
-            showMessage("当前 RIME 运行库不支持点击选词")
+            showNotice("当前 RIME 运行库不支持点击选词")
             return
         }
         let firstIndex = global ? (currentState.candidates.first?.index ?? currentState.page * currentState.pageSize) : 0
@@ -1094,15 +1208,25 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     func performCandidateWordAction(globalIndex: Int, request: KeyTaoCandidateWordRequest, action: String) {
         guard candidateWordRequest(globalIndex: globalIndex, word: request.word, schema: request.schema) == request else {
-            showMessage("候选词已变化，请重新选择")
+            showNotice("候选词已变化，请重新选择")
             return
         }
         guard hasFullAccess else {
-            showMessage("请开启键盘「允许完全访问」以编辑词库")
+            showNotice("请开启键盘「允许完全访问」以编辑词库")
             return
         }
         guard KeyTaoIOSAppGroup.resolve() != nil else {
-            showMessage("签名缺少 App Group，请重新签名 KeyTao")
+            showNotice("签名缺少 App Group，请重新签名 KeyTao")
+            return
+        }
+        if action == "insert_code_word" {
+            apply(engine.clearComposition())
+            openWordCard(
+                word: "",
+                code: request.code,
+                packageKey: request.packageKey,
+                fromCandidateMenu: true
+            )
             return
         }
         do {
@@ -1113,12 +1237,12 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 apply(engine.clearComposition())
                 openContainingApp(page: "ime/open")
             case .occupied:
-                showMessage("已有词条请求，请先在 KeyTao App 中处理")
+                showNotice("已有词条请求，请先在 KeyTao App 中处理")
             case .tooLarge:
-                showMessage("词条请求过长，请在 KeyTao App 中编辑")
+                showNotice("词条请求过长，请在 KeyTao App 中编辑")
             }
         } catch {
-            showMessage("无法写入词库编辑请求")
+            showNotice("无法写入词库编辑请求")
         }
     }
 
@@ -1131,7 +1255,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
         let result = engine.deleteCandidate(index)
         apply(result.state)
-        showMessage(result.deleted ? "已删除用户词" : "未能删除用户词")
+        showNotice(result.deleted ? "已删除用户词" : "未能删除用户词")
         return result.deleted
     }
 
@@ -1262,7 +1386,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 self.loadClipboardChangeMonitorIfNeeded()
                 self.clipboardChangeMonitor.suppress(changeCount: changeCount)
                 self.saveClipboardChangeMonitor()
-                self.showMessage("已复制到剪贴板，请在输入框长按粘贴")
+                self.showNotice("已复制到剪贴板，请在输入框长按粘贴")
             }
         }
     }
@@ -1310,6 +1434,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 keyboardView?.showSwitchHint("切换键盘方案失败", duration: 2.5)
                 return
             }
+            if currentState.hasComposition || hasTypingHostMarkedText {
+                apply(engine.reset())
+            }
             engine.releaseCaches()
             let reloaded = engine.loadConfig()
             baseKeyboardConfig = reloaded
@@ -1343,7 +1470,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         let scheme = key == "colorScheme" ? value : currentScheme
         let accent: String? = key == "accentColor" ? value : nil
         guard engine.persistThemeUi(colorScheme: scheme, accentHex: accent) else {
-            showMessage("主题设置保存失败")
+            showNotice("主题设置保存失败")
             return
         }
         engine.releaseCaches()
@@ -1352,7 +1479,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func settingPatch(key: String, value: String) -> Any? {
         switch key {
-        case "keyboardHeightDp", "candidateBarHeightDp", "haptics.intensity", "keySoundVolume":
+        case "keyboardHeightDp":
+            // The standard height means "not set" in this file, so the slider stores its neighbour.
+            return Double(value).map { Int($0.rounded()) }
+                .map { $0 == Int(KeyTaoIOSImeConfig.fallback.keyboardHeightDp) ? $0 + 1 : $0 }
+        case "candidateBarHeightDp", "haptics.intensity", "keySoundVolume":
             return Double(value).map { Int($0.rounded()) }
         case "candidateFontScale":
             return Double(value)
@@ -1420,7 +1551,6 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         let presented = presentedKeyboardConfig(settingsConfig, state: normalized, presentation: presentation)
         keyboardView.update(settingsConfig: settingsConfig)
         keyboardView.update(config: presented)
-        if currentState.prediction { cloudBarHeight?.constant = max(KeyTaoIOSCloudBar.height, presented.candidateBarHeightDp) }
         let extraSearch = searchExtraHeight(for: presented, presentation: presentation)
         let keyboardHeight = presented.effectiveKeyboardHeightDp + presented.candidateBarHeightDp
             + extraSearch + (keyboardCloudInset?.constant ?? 0)
@@ -1468,11 +1598,36 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     /// option, not a keyboard-side shortcut: with `ascii_mode` on the schema's
     /// punctuation, `ascii_composer` and `key_binder` rules still apply, and
     /// librime rejects whatever it does not want so the host path below runs.
+    private static func digitTargetsUnlabeledAiEntry(_ text: String, state: KeyTaoImeState) -> Bool {
+        guard let first = text.first, first.isASCII, let ascii = first.asciiValue,
+              ascii >= 0x30, ascii <= 0x39 else {
+            return false
+        }
+        let digitIndex: Int
+        if let keyPos = state.selectKeys.firstIndex(of: first) {
+            digitIndex = state.selectKeys.distance(from: state.selectKeys.startIndex, to: keyPos)
+        } else {
+            digitIndex = ascii == 0x30 ? 9 : Int(ascii - 0x31)
+        }
+        if state.prediction {
+            return digitIndex < state.candidates.count
+        }
+        guard let cloudStart = state.cloudStart else {
+            return false
+        }
+        let targetIndex = state.cloudFocused ? (cloudStart + digitIndex) : digitIndex
+        return targetIndex >= cloudStart && targetIndex < state.candidates.count
+    }
+
     private func handleTextInput(_ text: String, fallbackValue: String?) {
         guard !text.isEmpty else {
             return
         }
         let fallbackText = fallbackValue ?? text
+        if wordCardModel.isOpen && !wordCardModel.usesNormalScheme {
+            appendWordCardText(text)
+            return
+        }
         if keyboardView?.isSearchEnglish == true {
             _ = keyboardView?.appendEmojiSearchText(fallbackText)
             return
@@ -1482,6 +1637,14 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         if hostTraits.bypassesRime {
             commitDirect(fallbackText)
             return
+        }
+        if Self.digitTargetsUnlabeledAiEntry(text, state: currentState) {
+            if currentState.prediction {
+                invalidatePredictionBeforeHostEdit()
+                commitDirect(fallbackText)
+                return
+            }
+            invalidateCloudPredictionContext()
         }
         guard let key = KeyTaoIOSEngine.keysym(for: text) else {
             commitDirect(fallbackText)
@@ -1503,6 +1666,10 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         let fallbackText = fallbackValue ?? sequence
+        if wordCardModel.isOpen && !wordCardModel.usesNormalScheme {
+            appendWordCardText(sequence)
+            return
+        }
         if keyboardView?.isSearchEnglish == true {
             _ = keyboardView?.appendEmojiSearchText(fallbackText)
             return
@@ -1512,6 +1679,17 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         if hostTraits.bypassesRime {
             commitDirect(fallbackText)
             return
+        }
+        if Self.digitTargetsUnlabeledAiEntry(sequence, state: currentState) {
+            if currentState.prediction {
+                invalidatePredictionBeforeHostEdit()
+                if sequence.count == 1 {
+                    commitDirect(fallbackText)
+                    return
+                }
+            } else {
+                invalidateCloudPredictionContext()
+            }
         }
 
         // The key falls back as a whole only while nothing has been sent yet:
@@ -1563,7 +1741,20 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     private func handleBackspace() {
-        if currentState.hasComposition {
+        if wordCardModel.isOpen {
+            if wordCardModel.usesNormalScheme && currentState.hasComposition {
+                let result = engine.processKey(rimeKeyBackspace)
+                if result.accepted || result.hasComposition {
+                    apply(result)
+                } else {
+                    apply(engine.reset())
+                }
+            } else {
+                backspaceWordCard()
+            }
+            return
+        }
+        if !replayingPendingHostAction && currentState.hasComposition {
             let result = engine.processKey(rimeKeyBackspace)
             if result.accepted || result.hasComposition {
                 apply(result)
@@ -1573,26 +1764,48 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         if keyboardView?.deleteEmojiSearchText() == true { return }
+        if deferHostActionIfPending({ [weak self] in
+            self?.handleBackspace()
+        }) {
+            return
+        }
+        if !replayingPendingHostAction,
+           markedTextOwnership.belongs(to: currentDocumentIdentifier()),
+           !markedTextOwnership.text.isEmpty {
+            clearHostMarkedText()
+            return
+        }
         backspaceGestureComposing = false
         invalidatePredictionBeforeHostEdit()
         _ = deleteOneBeforeCursorForRestore()
     }
 
     private func handleBackspaceGesture(_ action: String, count: Int) {
+        if wordCardModel.isOpen {
+            if ["delete", "deleteSegment", "deleteAll"].contains(action) { handleBackspace() }
+            return
+        }
         if keyboardView?.isEmojiSearching == true {
             if ["delete", "deleteSegment", "deleteAll"].contains(action) { handleBackspace() }
             return
+        }
+        if !replayingPendingHostAction && !currentState.hasComposition && !backspaceGestureComposing {
+            if deferHostActionIfPending({ [weak self] in
+                self?.handleBackspaceGesture(action, count: count)
+            }) {
+                return
+            }
         }
         if action == "end" {
             backspaceGestureComposing = false
             return
         }
         if action == "begin" {
-            backspaceGestureComposing = currentState.hasComposition
+            backspaceGestureComposing = !replayingPendingHostAction && currentState.hasComposition
             if backspaceGestureComposing { return }
             backspaceGestureRestoreStart = backspaceRestoreStack.count
         }
-        if currentState.hasComposition || backspaceGestureComposing {
+        if !replayingPendingHostAction && (currentState.hasComposition || backspaceGestureComposing) {
             switch action {
             case "delete":
                 if currentState.hasComposition { handleBackspace() }
@@ -1765,6 +1978,10 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             guard let before = textDocumentProxy.documentContextBeforeInput,
                   let deleted = before.last else {
                 textDocumentProxy.deleteBackward()
+                if embeddedCompositionEnabled {
+                    hostInsertSettling = true
+                    scheduleHostMarkedText()
+                }
                 return false
             }
             textDocumentProxy.deleteBackward()
@@ -1772,6 +1989,10 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             let deletedText = String(deleted)
             backspaceRestoreStack.append(deletedText)
             recordEditForUndo(.deleteBackward, text: deletedText)
+            if embeddedCompositionEnabled {
+                hostInsertSettling = true
+                scheduleHostMarkedText()
+            }
             return true
         } ?? false
     }
@@ -1843,7 +2064,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     private func resetCompositionBeforeBackspaceGesture() {
-        guard currentState.hasComposition else {
+        guard !replayingPendingHostAction, currentState.hasComposition else {
             return
         }
         let generation = inputContextGeneration
@@ -1856,7 +2077,16 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     private func handleEnter() {
-        if currentState.hasComposition {
+        if wordCardModel.isOpen {
+            if wordCardModel.usesNormalScheme && currentState.hasComposition {
+                if confirmQuickAdd(enter: true) { return }
+                apply(engine.processEnter())
+            } else {
+                handleWordCardEnter()
+            }
+            return
+        }
+        if !replayingPendingHostAction && currentState.hasComposition {
             if confirmQuickAdd(enter: true) { return }
             // Single cross-platform Enter semantics: hand XK_Return to Rime and
             // let the common layer decide, never commit the preedit literally.
@@ -1864,6 +2094,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         if isHostTextProxyLockedBySearch {
+            return
+        }
+        if deferHostActionIfPending({ [weak self] in
+            self?.handleEnter()
+        }) {
             return
         }
         let behavior = keyboardView?.currentConfig().enterKeyBehavior ?? KeyTaoEnterKeyBehavior.system
@@ -1888,11 +2123,30 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     /// and `full_shape` turns it into U+3000, so Rime decides even when there is
     /// no composition to select from.
     private func handleSpace() {
+        if wordCardModel.isOpen {
+            if wordCardModel.usesNormalScheme && currentState.hasComposition {
+                if confirmQuickAdd() { return }
+                let result = engine.processKey(rimeKeySpace)
+                if result.accepted {
+                    apply(result)
+                } else {
+                    applyRejectedKeyFallback(result, text: " ")
+                }
+            } else if wordCardModel.activeField == .word {
+                appendWordCardText(" ")
+            }
+            return
+        }
         if keyboardView?.isSearchEnglish == true {
             _ = keyboardView?.appendEmojiSearchText(" ")
             return
         }
         if confirmQuickAdd() { return }
+        if !replayingPendingHostAction && !currentState.hasComposition && deferHostActionIfPending({ [weak self] in
+            self?.handleSpace()
+        }) {
+            return
+        }
         let config = keyboardView?.currentConfig() ?? .fallback
         let contextBefore = textDocumentProxy.documentContextBeforeInput ?? ""
         let replace = doubleSpacePeriodTracker.shouldReplaceSpace(
@@ -1919,23 +2173,15 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     private func confirmQuickAdd(enter: Bool = false) -> Bool {
+        _ = enter
         guard !hostTraits.bypassesRime, !hostTraits.isSensitive, currentState.hasComposition,
               currentState.highlightedCandidateIndex == 0,
               currentState.candidates.first?.text == "添加自造词", engine.rawInput() == "ozz" else { return false }
-        guard hasFullAccess else {
-            showMessage("请开启键盘「允许完全访问」，或在 KeyTao 中添加自造词")
+        if wordCardModel.isOpen {
+            apply(engine.clearComposition())
             return true
         }
-        guard KeyTaoIOSAppGroup.resolve() != nil else {
-            showMessage("签名缺少 App Group，请重新签名 KeyTao")
-            return true
-        }
-        // Let the schema publish its own request before handing off to the containing app.
-        let result = enter ? engine.processEnter() : engine.processKey(rimeKeySpace)
-        apply(result)
-        if result.accepted && result.committed.isEmpty && !result.hasComposition {
-            openContainingApp(page: "ime/open")
-        }
+        openWordCard(word: "", code: "", packageKey: nil, fromCandidateMenu: false)
         return true
     }
 
@@ -1971,7 +2217,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             targetSchemaID = schemas.first(where: { $0.id != englishSchemaID })?.id
         }
         guard let targetSchemaID else {
-            showMessage("没有可用的中文输入方案")
+            showNotice("没有可用的中文输入方案")
             refreshRimeOptions()
             return
         }
@@ -1993,7 +2239,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
 
         guard var state = engine.selectSchema(targetSchemaID) else {
-            showMessage("无法切换输入方案")
+            showNotice("无法切换输入方案")
             refreshRimeOptions()
             return
         }
@@ -2010,12 +2256,13 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
         apply(state)
         if !failedOptions.isEmpty {
-            showMessage("无法恢复 Rime 选项：\(failedOptions.joined(separator: "、"))")
+            showNotice("无法恢复 Rime 选项：\(failedOptions.joined(separator: "、"))")
         }
         refreshRimeOptions()
     }
 
     private func selectRimeSchema(_ schemaID: String?, packageKey: String?) {
+        closeWordCard()
         guard let schemaID, !schemaID.isEmpty else {
             return
         }
@@ -2029,7 +2276,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 }
                 apply(state)
             }
-            if state?.accepted != true { showMessage("无法切换输入方案") }
+            if state?.accepted != true { showNotice("无法切换输入方案") }
             refreshRimeOptions()
             return
         }
@@ -2043,7 +2290,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         guard let state = engine.selectSchema(schemaID) else {
-            showMessage("无法切换输入方案")
+            showNotice("无法切换输入方案")
             refreshRimeOptions()
             return
         }
@@ -2070,7 +2317,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         guard let state else {
-            showMessage("无法更新 Rime 选项")
+            showNotice("无法更新 Rime 选项")
             return
         }
         apply(state)
@@ -2140,7 +2387,12 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private func handleEditAction(_ action: String, value: String?) {
         if isHostTextProxyLockedBySearch,
            !["paste", "pasteText"].contains(action) { return }
-        if currentState.hasComposition, handleComposingEditAction(action) {
+        if !replayingPendingHostAction && currentState.hasComposition, handleComposingEditAction(action) {
+            return
+        }
+        if !currentState.hasComposition && deferHostActionIfPending({ [weak self] in
+            self?.handleEditAction(action, value: value)
+        }) {
             return
         }
         switch action {
@@ -2227,11 +2479,13 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         case "deleteWord", "undo", "clearAll":
             apply(engine.reset())
             return true
+        case "redo":
+            return true
         case "copy", "cut":
             let code = currentState.candidatePanel.preedit ?? currentState.preedit
             if !code.isEmpty, clipboardAccessPolicy.canShowHistory {
                 guard hasFullAccess else {
-                    showMessage("请在系统设置中允许 KeyTao 完全访问后使用剪贴板")
+                    showNotice("请在系统设置中允许 KeyTao 完全访问后使用剪贴板")
                     return true
                 }
                 UIPasteboard.general.string = code
@@ -2252,7 +2506,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         guard hasFullAccess else {
-            showMessage("请在系统设置中允许 KeyTao 完全访问后使用剪贴板")
+            showNotice("请在系统设置中允许 KeyTao 完全访问后使用剪贴板")
             return
         }
         guard let selectedText = textDocumentProxy.selectedText, !selectedText.isEmpty else {
@@ -2269,17 +2523,22 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func pasteClipboard() {
         guard hasFullAccess else {
-            showMessage("请在系统设置中允许 KeyTao 完全访问后使用剪贴板")
+            showNotice("请在系统设置中允许 KeyTao 完全访问后使用剪贴板")
             return
         }
         guard let text = currentClipboardText() else {
-            showMessage("剪贴板为空")
+            showNotice("剪贴板为空")
             return
         }
         commitDirect(text)
     }
 
     private func moveToLineBoundary(start: Bool) {
+        if deferHostActionIfPending({ [weak self] in
+            self?.moveToLineBoundary(start: start)
+        }) {
+            return
+        }
         clearCompositionBeforeEdit()
         withHostTextMutation {
             if start {
@@ -2299,6 +2558,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     private func moveCursor(byCharacterOffset offset: Int) {
+        if deferHostActionIfPending({ [weak self] in
+            self?.moveCursor(byCharacterOffset: offset)
+        }) {
+            return
+        }
         clearCompositionBeforeEdit()
         withHostTextMutation {
             textDocumentProxy.adjustTextPosition(byCharacterOffset: offset)
@@ -2309,6 +2573,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     /// lines, so vertical movement is best-effort within the host-provided slice.
     private func moveCursor(lineOffset: Int) {
         guard lineOffset == -1 || lineOffset == 1 else {
+            return
+        }
+        if deferHostActionIfPending({ [weak self] in
+            self?.moveCursor(lineOffset: lineOffset)
+        }) {
             return
         }
         clearCompositionBeforeEdit()
@@ -2402,10 +2671,17 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 if editRedoStack.count > 100 {
                     editRedoStack.removeFirst(editRedoStack.count - 100)
                 }
+                if embeddedCompositionEnabled {
+                    hostInsertSettling = true
+                    scheduleHostMarkedText()
+                }
                 return
             }
         }
-        _ = restoreOneBackspaceText()
+        if restoreOneBackspaceText(), embeddedCompositionEnabled {
+            hostInsertSettling = true
+            scheduleHostMarkedText()
+        }
     }
 
     private func performRedo() {
@@ -2446,10 +2722,15 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             if editUndoStack.count > 100 {
                 editUndoStack.removeFirst(editUndoStack.count - 100)
             }
+            if embeddedCompositionEnabled {
+                hostInsertSettling = true
+                scheduleHostMarkedText()
+            }
         }
     }
 
     private func clearCompositionBeforeEdit() {
+        guard !replayingPendingHostAction else { return }
         invalidatePredictionBeforeHostEdit()
         if !currentState.hasComposition {
             return
@@ -2669,7 +2950,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             clipboardHistoryNeedsSave = false
         } catch {
-            showMessage("剪贴板历史保存失败")
+            showNotice("剪贴板历史保存失败")
         }
     }
 
@@ -2878,6 +3159,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 persistClipboardHistory()
                 if keyboardView?.isClipboardPanelOpen == true {
                     keyboardView?.refreshClipboardItems(clipboardEntries())
+                }
+                if automatic {
+                    dismissCloudPrediction()
                 }
                 if automatic && suggestionEnabled {
                     refreshClipboardSuggestionBar(now: baseTimestamp)
@@ -3101,7 +3385,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                     ?? currentState.page * currentState.pageSize
                 apply(engine.selectCandidateGlobal(index))
             } else {
-                showMessage("当前 RIME 运行库不支持提交首选")
+                showNotice("当前 RIME 运行库不支持提交首选")
                 return false
             }
             guard inputContextIsCurrent(generation, documentIdentifier: documentIdentifier) else { return false }
@@ -3119,14 +3403,24 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     private func commitDirect(_ text: String) {
-        guard !text.isEmpty, commitPendingComposition() else { return }
+        guard !text.isEmpty else { return }
+        if !replayingPendingHostAction && !currentState.hasComposition && deferHostActionIfPending({ [weak self] in
+            self?.commitDirect(text)
+        }) {
+            return
+        }
+        if !replayingPendingHostAction {
+            guard commitPendingComposition() else { return }
+        }
+        if keyboardView?.isPastingClipboardSuggestion != true {
+            keyboardView?.clearClipboardSuggestion(consume: true)
+        }
         invalidatePredictionBeforeHostEdit()
         guard insertHostText(text) else { return }
-        if keyboardView?.isEmojiSearching != true {
-            lastCommittedText = hostTraits.isSensitive ? nil : text
+        if !replayingPendingHostAction {
+            currentState = engine.nativeReady ? engine.state().withoutTransientCommit() : currentState.withoutTransientCommit()
+            updateKeyboardState()
         }
-        currentState = engine.nativeReady ? engine.state().withoutTransientCommit() : currentState.withoutTransientCommit()
-        updateKeyboardState()
         keyboardView?.didCommitDirectInput()
     }
 
@@ -3142,15 +3436,29 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
         let generation = inputContextGeneration
         let documentIdentifier = currentDocumentIdentifier()
+        if state.hasComposition || !state.committed.isEmpty {
+            keyboardView?.clearClipboardSuggestion(consume: true)
+        }
         if state.deleteBefore > 0 {
-            if isHostTextProxyLockedBySearch {
+            if wordCardModel.isOpen {
+                if !state.committed.isEmpty {
+                    appendWordCardText(state.committed)
+                }
+            } else if keyboardView?.isEmojiSearching == true {
                 _ = keyboardView?.applyEmojiSearchReplacement(
                     deleteBefore: state.deleteBefore,
                     replaceOriginal: state.replaceOriginal,
                     committed: state.committed
                 )
             } else if !state.committed.isEmpty {
-                if !applyInlineCorrection(state) {
+                if deferHostActionIfPending({ [weak self] in
+                    guard let self else { return }
+                    if !self.applyInlineCorrection(state) {
+                        self.invalidateCloudPredictionContext()
+                    }
+                }) {
+                    // Pending host commit will settle first, then apply inline correction in order.
+                } else if !applyInlineCorrection(state) {
                     invalidateCloudPredictionContext()
                 }
             }
@@ -3159,6 +3467,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
         guard inputContextIsCurrent(generation, documentIdentifier: documentIdentifier) else { return }
         currentState = state.withoutTransientCommit()
+        updateHostMarkedText()
+        guard inputContextIsCurrent(generation, documentIdentifier: documentIdentifier) else { return }
         updateKeyboardState()
         if let hint = state.switchHint, !hint.isEmpty {
             keyboardView?.showSwitchHint(hint)
@@ -3167,7 +3477,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func applyInlineCorrection(_ state: KeyTaoImeState) -> Bool {
         let proxy = textDocumentProxy
-        guard backspaceSelectionSession == nil,
+        guard pendingHostInsert == nil, markedTextOwnership.text.isEmpty,
+              backspaceSelectionSession == nil,
               proxy.selectedText?.isEmpty != false,
               let original = state.replaceOriginal else { return false }
         if let context = proxy.documentContextBeforeInput {
@@ -3187,6 +3498,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         let deleteCount = original[origIdx...].count
         let insertSuffix = String(state.committed[commIdx...])
         backspaceRestoreStack.removeAll()
+        rememberTextToRepeat(state.committed)
         withHostTextMutation {
             for _ in 0..<deleteCount { proxy.deleteBackward() }
             if !insertSuffix.isEmpty {
@@ -3264,9 +3576,15 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func openAiPanel() {
         handleVoiceUserInteraction()
+        closeWordCard()
+        if deferHostActionIfPending({ [weak self] in
+            self?.openAiPanel()
+        }) {
+            return
+        }
         guard let keyboardView, let container = keyboardView.superview else { return }
         guard !hostTraits.isSensitive, !hostTraits.bypassesRime else {
-            showMessage("当前输入框不支持 AI")
+            showNotice("当前输入框不支持 AI")
             return
         }
         let anchor = keyboardView.aiToolbarAnchorCenter().map { keyboardView.convert($0, to: container) }
@@ -3340,6 +3658,17 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         updateCloudBar()
     }
 
+    private func isCloudPredictionAllowedNow() -> Bool {
+        keyboardVisible
+            && hasFullAccess
+            && inputAvailable
+            && !hostTraits.bypassesRime
+            && !hostTraits.isSensitive
+            && !wordCardModel.isOpen
+            && aiPanel == nil
+            && keyboardView?.allowsCloudBar == true
+    }
+
     private func refreshCloudPredictionAccess(force: Bool = false) {
         guard keyboardVisible, Self.predictionOwner === self else { return }
         let allowed = hasFullAccess
@@ -3355,10 +3684,16 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func refreshCloudPrediction() {
         refreshCloudPredictionAccess()
-        guard keyboardVisible, predictionAccess, inputAvailable, engine.nativeReady,
-              !resettingInputContext, !hostTraits.bypassesRime,
+        guard isCloudPredictionAllowedNow(), engine.nativeReady,
+              !resettingInputContext,
               refreshInputDocumentIfNeeded() else { return }
         let state = engine.state().withoutTransientCommit()
+        if keyboardView?.hasVisibleClipboardSuggestions == true, !state.hasComposition {
+            if state.prediction || state.predictionLoading {
+                invalidateCloudPredictionContext()
+            }
+            return
+        }
         guard state != currentState,
               state.prediction || state.predictionLoading || state.cloudStart != nil
                 || currentState.prediction || currentState.predictionLoading || currentState.cloudStart != nil
@@ -3370,16 +3705,55 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private func selectCloudCandidate(_ candidate: KeyTaoCandidate) {
         handleVoiceUserInteraction()
         refreshCloudPredictionAccess()
-        guard predictionAccess, keyboardVisible, inputAvailable, refreshInputDocumentIfNeeded(),
-              let index = candidate.index,
-              engine.state().cloudCandidates.contains(candidate) else { return }
-        apply(engine.selectCandidate(index))
+        guard isCloudPredictionAllowedNow(), refreshInputDocumentIfNeeded() else { return }
+        let liveCloud = engine.state().cloudCandidates
+        if let live = liveCloud.first(where: { $0.text == candidate.text && $0.replace == candidate.replace }),
+           let index = live.index {
+            apply(engine.selectCandidate(index))
+            return
+        }
+        // Finger-locked suggestion whose live list refreshed or cleared mid-touch:
+        // commit exactly what the finger touched.
+        if let replace = candidate.replace, !replace.isEmpty {
+            invalidateCloudPredictionContext()
+            var synthetic = (engine.nativeReady ? engine.clearComposition() : engine.state()).withoutTransientCommit()
+            synthetic.prediction = false
+            synthetic.predictionLoading = false
+            synthetic.cloudStart = nil
+            synthetic.cloudFocused = false
+            synthetic.candidates = []
+            synthetic.committed = candidate.text
+            synthetic.deleteBefore = candidate.deleteChars ?? replace.unicodeScalars.count
+            synthetic.replaceOriginal = replace
+            apply(synthetic)
+            return
+        }
+        if currentState.hasComposition {
+            currentState = engine.clearComposition().withoutTransientCommit()
+            keyboardView?.update(state: currentState)
+        }
+        commitDirect(candidate.text)
     }
 
     private func dismissCloudPrediction() {
-        guard currentState.prediction, !resettingInputContext, engine.nativeReady else { return }
-        currentState = engine.clearComposition().withoutTransientCommit()
-        updateKeyboardState()
+        guard !resettingInputContext else { return }
+        invalidateCloudPredictionContext()
+        if currentState.prediction {
+            if engine.nativeReady {
+                currentState = engine.clearComposition().withoutTransientCommit()
+            } else {
+                currentState.prediction = false
+                currentState.candidates = []
+            }
+            updateKeyboardState()
+        } else if currentState.cloudStart != nil || currentState.predictionLoading {
+            if let start = currentState.cloudStart {
+                currentState.candidates = Array(currentState.candidates.prefix(start))
+                currentState.cloudStart = nil
+            }
+            currentState.predictionLoading = false
+            updateKeyboardState()
+        }
     }
 
     private func invalidatePredictionBeforeHostEdit() {
@@ -3397,55 +3771,228 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func updateCloudBar() {
         guard let keyboardView, let keyboardCloudInset else { return }
-        let canShowCloud = keyboardVisible && predictionAccess && inputAvailable
-            && !hostTraits.bypassesRime && keyboardView.allowsCloudBar
+        let wordCardVisible = wordCardModel.isOpen
+        let wordCardHeight = wordCardModel.cardHeight
+        wordCardView.isHidden = !wordCardVisible
+        wordCardView.isUserInteractionEnabled = wordCardVisible
+        wordCardHeightConstraint?.constant = wordCardHeight
+        if wordCardVisible {
+            wordCardView.update(
+                model: wordCardModel,
+                theme: currentTheme,
+                fontScale: keyboardView.currentConfig().candidateFontScale,
+                traitCollection: traitCollection
+            )
+        }
+        let canShowCloud = isCloudPredictionAllowedNow() && !keyboardView.hasVisibleClipboardSuggestions
         let candidates = canShowCloud ? currentState.cloudCandidates : []
-        let postCommit = aiPanel == nil && currentState.prediction && !candidates.isEmpty
-        let fused = aiPanel == nil && !postCommit && !candidates.isEmpty
-        let inset = aiLiveHeight > 0 ? aiLiveHeight : (fused ? KeyTaoIOSCloudBar.height : 0)
+        let postCommit = canShowCloud && currentState.prediction && !candidates.isEmpty
+        let loading = canShowCloud && currentState.predictionLoading
+        keyboardView.updateCloudPredictions(
+            candidates: candidates,
+            postCommit: postCommit,
+            loading: loading
+        )
+        let inset = KeyTaoKeyboardTopBarInset.topInset(
+            aiLiveHeight: aiLiveHeight,
+            hasTypingAiSuggestions: !postCommit && !candidates.isEmpty,
+            hasAfterCommitAiSuggestions: postCommit,
+            wordCardHeight: wordCardHeight
+        )
         let delta = inset - keyboardCloudInset.constant
-        let visible = postCommit || fused
-        let animate = delta != 0 && keyboardVisible && !UIAccessibility.isReduceMotionEnabled
-        cloudBarVisible = visible
-        keyboardView.replacesToolbarWithCloudBar = postCommit
-        cloudBar.layer.removeAllAnimations()
-        if visible {
-            cloudBar.update(candidates: candidates, postCommit: postCommit, theme: currentTheme)
-            if cloudBar.isHidden { cloudBar.alpha = animate ? 0 : 1 }
-            cloudBar.isHidden = false
-        } else if !animate {
-            cloudBar.update(candidates: [], postCommit: false, theme: currentTheme)
-            cloudBar.isHidden = true
-        }
-        cloudBar.isUserInteractionEnabled = visible && !candidates.isEmpty
-        cloudBarHeight?.constant = postCommit
-            ? max(KeyTaoIOSCloudBar.height, keyboardView.currentConfig().candidateBarHeightDp)
-            : KeyTaoIOSCloudBar.height
-        guard delta != 0 else {
-            if visible { cloudBar.alpha = 1 }
-            return
-        }
+        guard delta != 0 else { return }
         keyboardCloudInset.constant = inset
         if let keyboardHeightConstraint { keyboardHeightConstraint.constant += delta }
         if let heightConstraint { heightConstraint.constant += delta }
-        if animate {
-            UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseOut, .beginFromCurrentState], animations: {
-                self.cloudBar.alpha = visible ? 1 : 0
+        if keyboardVisible && !UIAccessibility.isReduceMotionEnabled {
+            UIView.animate(withDuration: 0.16, delay: 0, options: [.curveEaseOut, .beginFromCurrentState]) {
                 self.view.layoutIfNeeded()
-            }, completion: { [weak self] _ in
-                guard let self, !self.cloudBarVisible else { return }
-                self.cloudBar.update(candidates: [], postCommit: false, theme: self.currentTheme)
-                self.cloudBar.isHidden = true
-            })
+            }
         } else {
             view.layoutIfNeeded()
+        }
+    }
+
+    // MARK: - Word card
+
+    private func openWordCard(word: String, code: String, packageKey: String?, fromCandidateMenu: Bool) {
+        handleVoiceUserInteraction()
+        guard !hostTraits.bypassesRime, !hostTraits.isSensitive else {
+            showNotice("当前输入框不支持快捷加词")
+            return
+        }
+        if wordCardModel.isOpen && word.isEmpty && code.isEmpty {
+            return
+        }
+        // The open card locks the host document: finish what is still on its way there first.
+        clearHostMarkedText()
+        if deferHostActionIfPending({ [weak self] in
+            self?.openWordCard(word: word, code: code, packageKey: packageKey, fromCandidateMenu: fromCandidateMenu)
+        }) {
+            return
+        }
+        let outcome = wordCardModel.open(
+            word: word,
+            code: code,
+            hasFullAccess: hasFullAccess,
+            hasAppGroup: KeyTaoIOSAppGroup.resolve() != nil,
+            fromCandidateMenu: fromCandidateMenu
+        )
+        switch outcome {
+        case .denied(let message):
+            showNotice(message)
+        case .opened:
+            wordCardSubmitGeneration &+= 1
+            wordCardSubmitting = false
+            if keyboardView?.isEmojiSearching == true {
+                keyboardView?.endSearch()
+            }
+            closeAiPanel(animated: false)
+            wordCardPackageKey = packageKey
+            invalidateCloudPredictionContext()
+            if currentState.hasComposition || currentState.prediction {
+                apply(engine.clearComposition())
+            }
+            updateCloudBar()
+        }
+    }
+
+    private func closeWordCard(clearComposition: Bool = true) {
+        guard wordCardModel.isOpen else { return }
+        wordCardSubmitGeneration &+= 1
+        wordCardSubmitting = false
+        wordCardModel.close()
+        wordCardPackageKey = nil
+        if clearComposition, currentState.hasComposition, engine.nativeReady {
+            currentState = engine.clearComposition().withoutTransientCommit()
+            keyboardView?.update(state: currentState)
+        }
+        updateCloudBar()
+    }
+
+    private func selectWordCardField(_ field: KeyTaoWordCardField) {
+        guard wordCardModel.isOpen else { return }
+        if currentState.hasComposition, engine.nativeReady {
+            currentState = engine.clearComposition().withoutTransientCommit()
+            keyboardView?.update(state: currentState)
+        }
+        wordCardModel.selectField(field)
+        updateCloudBar()
+    }
+
+    private func appendWordCardText(_ text: String) {
+        guard wordCardModel.isOpen else { return }
+        wordCardModel.insertText(text)
+        updateCloudBar()
+    }
+
+    private func backspaceWordCard() {
+        guard wordCardModel.isOpen else { return }
+        _ = wordCardModel.backspace()
+        updateCloudBar()
+    }
+
+    private func pasteIntoWordCard() {
+        guard wordCardModel.isOpen else { return }
+        guard let text = currentClipboardText() else {
+            showNotice("剪贴板为空")
+            return
+        }
+        if wordCardModel.pasteIntoWord(text) {
+            updateCloudBar()
+        }
+    }
+
+    private func handleWordCardEnter() {
+        guard wordCardModel.isOpen else { return }
+        applyWordCardSubmitAction(wordCardModel.handleEnter())
+    }
+
+    private func submitWordCardFromButton() {
+        guard wordCardModel.isOpen else { return }
+        if currentState.hasComposition, engine.nativeReady {
+            let committed = engine.commitComposition()
+            if !committed.committed.isEmpty {
+                wordCardModel.insertText(committed.committed)
+            }
+            currentState = committed.withoutTransientCommit()
+            keyboardView?.update(state: currentState)
+        }
+        applyWordCardSubmitAction(wordCardModel.handleSubmitButton())
+    }
+
+    private func applyWordCardSubmitAction(_ action: KeyTaoWordCardSubmitAction) {
+        switch action {
+        case .moveToCode:
+            updateCloudBar()
+        case .error:
+            updateCloudBar()
+        case .submit(let word, let code):
+            guard !wordCardSubmitting else { return }
+            wordCardSubmitting = true
+            let generation = wordCardSubmitGeneration
+            let packageKey = wordCardPackageKey
+            let schemaID = currentState.schemaId.isEmpty ? currentRimeSchemaID : currentState.schemaId
+            let engine = self.engine
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let result = engine.quickAddUserWord(
+                    packageKey: packageKey,
+                    schemaId: schemaID,
+                    word: word,
+                    code: code
+                )
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.wordCardSubmitGeneration == generation, self.wordCardModel.isOpen else {
+                        return
+                    }
+                    self.wordCardSubmitting = false
+                    if result.ok {
+                        let message = KeyTaoWordCardModel.successMessage(
+                            word: result.word ?? word,
+                            alreadyExists: result.alreadyExists == true,
+                            coreMessage: result.message
+                        )
+                        self.closeWordCard()
+                        self.showNotice(message)
+                    } else {
+                        self.wordCardModel.showError(result.error ?? "保存词条失败")
+                        self.updateCloudBar()
+                    }
+                }
+            }
         }
     }
 
     // MARK: - Host text
 
     private var isHostTextProxyLockedBySearch: Bool {
-        keyboardView?.isEmojiSearching == true
+        keyboardView?.isEmojiSearching == true || wordCardModel.blocksHostDocument
+    }
+
+    private var embeddedCompositionEnabled: Bool {
+        (baseKeyboardConfig?.embeddedComposition ?? false) && hostTraits.allowsEmbeddedComposition
+    }
+
+    private var hasTypingHostMarkedText: Bool {
+        pendingHostInsert != nil
+            || hostClearPending
+            || (markedTextOwnership.belongs(to: currentDocumentIdentifier()) && !markedTextOwnership.text.isEmpty)
+    }
+
+    private var hasPendingHostCommit: Bool {
+        pendingHostInsert != nil || hostClearPending || hostInsertSettling
+    }
+
+    @discardableResult
+    private func deferHostActionIfPending(_ action: @escaping () -> Void) -> Bool {
+        guard hasPendingHostCommit || !pendingHostActions.isEmpty else {
+            return false
+        }
+        if pendingHostActions.count < 64 {
+            pendingHostActions.append(action)
+        }
+        scheduleHostMarkedText()
+        return true
     }
 
     /// Single gate for every mutation of `textDocumentProxy`.
@@ -3457,7 +4004,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     /// the user moving to a different field.
     @discardableResult
     private func withHostTextMutation<Result>(allowDuringSearch: Bool = false, _ body: () -> Result) -> Result? {
-        guard allowDuringSearch || !isHostTextProxyLockedBySearch else {
+        guard !wordCardModel.blocksHostDocument,
+              allowDuringSearch || !isHostTextProxyLockedBySearch else {
             return nil
         }
         hostTextMutationDepth += 1
@@ -3471,41 +4019,164 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         return result
     }
 
+    /// What `repeatCommit` types again, whichever way the text was committed.
+    private func rememberTextToRepeat(_ text: String) {
+        guard !text.isEmpty else { return }
+        lastCommittedText = hostTraits.isSensitive ? nil : text
+    }
+
     @discardableResult
     private func insertHostText(_ text: String, intoSearch: Bool = true) -> Bool {
         guard !text.isEmpty else {
             return true
         }
+        if wordCardModel.isOpen {
+            appendWordCardText(text)
+            return true
+        }
         if intoSearch, keyboardView?.appendEmojiSearchText(text) == true { return true }
         let allowDuringSearch = !intoSearch
         guard allowDuringSearch || !isHostTextProxyLockedBySearch else { return true }
+        if !allowDuringSearch && (hostClearPending || hostInsertSettling || !pendingHostActions.isEmpty) {
+            _ = deferHostActionIfPending { [weak self] in
+                _ = self?.insertHostText(text, intoSearch: intoSearch)
+            }
+            return true
+        }
         let generation = inputContextGeneration
         let documentIdentifier = currentDocumentIdentifier()
         backspaceRestoreStack.removeAll()
         recordEditForUndo(.insert, text: text)
-        if !allowDuringSearch {
-            clearHostMarkedText()
+        if text != "\n" { rememberTextToRepeat(text) }
+        let code = markedTextOwnership.text
+        if !allowDuringSearch, let pending = pendingHostInsert, pending.document == documentIdentifier {
+            pendingHostInsert = (pending.text + text, pending.document)
+        } else if !allowDuringSearch, !code.isEmpty, let documentIdentifier, markedTextOwnership.release(for: documentIdentifier) {
+            withHostTextMutation {
+                textDocumentProxy.setMarkedText(code, selectedRange: NSRange(location: 0, length: code.utf16.count))
+            }
             guard inputContextIsCurrent(generation, documentIdentifier: documentIdentifier) else { return false }
+            pendingHostInsert = (text, documentIdentifier)
+        } else {
+            if !allowDuringSearch {
+                clearHostMarkedText()
+                guard inputContextIsCurrent(generation, documentIdentifier: documentIdentifier) else { return false }
+            }
+            withHostTextMutation(allowDuringSearch: allowDuringSearch) {
+                textDocumentProxy.insertText(text)
+            }
+            hostInsertGeneration &+= 1
+            if !allowDuringSearch && embeddedCompositionEnabled {
+                hostInsertSettling = true
+            }
         }
-        withHostTextMutation(allowDuringSearch: allowDuringSearch) {
-            textDocumentProxy.insertText(text)
+        if !isHostTextProxyLockedBySearch && (pendingHostInsert != nil || embeddedCompositionEnabled) {
+            scheduleHostMarkedText()
         }
         return inputContextIsCurrent(generation, documentIdentifier: documentIdentifier)
     }
 
-    /// Clears marked text owned by the backspace select-then-delete session.
-    /// Typing compositions are rendered in the candidate bar and never mark the host field.
+    private func flushPendingHostInsert(allowDuringSearch: Bool = false) {
+        guard allowDuringSearch || !isHostTextProxyLockedBySearch else { return }
+        guard let pending = pendingHostInsert else { return }
+        pendingHostInsert = nil
+        guard currentDocumentIdentifier() == pending.document else { return }
+        withHostTextMutation(allowDuringSearch: allowDuringSearch) {
+            textDocumentProxy.insertText(pending.text)
+        }
+        hostInsertGeneration &+= 1
+        hostInsertSettling = true
+    }
+
+    private func scheduleHostMarkedText(in context: (generation: UInt64, document: UUID?)? = nil) {
+        guard !hostMarkedTextDeferred else { return }
+        hostMarkedTextDeferred = true
+        let insertGeneration = hostInsertGeneration
+        let (generation, documentIdentifier) = context ?? (inputContextGeneration, currentDocumentIdentifier())
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.hostMarkedTextDeferred = false
+            if self.pendingHostInsert != nil {
+                self.flushPendingHostInsert(allowDuringSearch: true)
+                self.scheduleHostMarkedText(in: (generation, documentIdentifier))
+                return
+            }
+            if self.hostClearPending {
+                self.hostClearPending = false
+                if self.inputContextIsCurrent(generation, documentIdentifier: documentIdentifier),
+                   !self.markedTextOwnership.belongs(to: documentIdentifier) {
+                    self.withHostTextMutation {
+                        self.textDocumentProxy.unmarkText()
+                    }
+                }
+            }
+            if self.hostInsertSettling {
+                self.hostInsertSettling = false
+            }
+            guard insertGeneration == self.hostInsertGeneration else {
+                self.scheduleHostMarkedText(in: (generation, documentIdentifier))
+                return
+            }
+            if !self.pendingHostActions.isEmpty {
+                let actions = self.pendingHostActions
+                self.pendingHostActions.removeAll()
+                self.replayingPendingHostAction = true
+                defer { self.replayingPendingHostAction = false }
+                keyTaoReplayPendingCommands(
+                    actions,
+                    isCurrent: { self.inputContextIsCurrent(generation, documentIdentifier: documentIdentifier) },
+                    perform: { $0() }
+                )
+                if self.hasPendingHostCommit || !self.pendingHostActions.isEmpty
+                    || insertGeneration != self.hostInsertGeneration {
+                    self.scheduleHostMarkedText(in: (generation, documentIdentifier))
+                    return
+                }
+            }
+            guard self.inputContextIsCurrent(generation, documentIdentifier: documentIdentifier) else { return }
+            self.updateHostMarkedText()
+        }
+    }
+
+    private func updateHostMarkedText() {
+        guard !isVoiceDictationActive, backspaceSelectionSession == nil,
+              !currentState.isPackageSwitcher, !hostMarkedTextDeferred else { return }
+        let preedit = currentState.candidatePanel.preedit ?? currentState.preedit
+        guard !isHostTextProxyLockedBySearch, embeddedCompositionEnabled, !preedit.isEmpty,
+              let documentIdentifier = currentDocumentIdentifier() else {
+            if !markedTextOwnership.text.isEmpty {
+                clearHostMarkedText()
+            }
+            return
+        }
+        let selected = keyTaoMarkedTextSelectedRange(preedit: preedit, cursor: currentState.cursor)
+        markedTextOwnership.claim(documentIdentifier, text: preedit)
+        withHostTextMutation {
+            textDocumentProxy.setMarkedText(preedit, selectedRange: selected)
+        }
+    }
+
+    /// Clears marked text owned by typing embedded mode or backspace select-then-delete.
     private func clearHostMarkedText() {
         let generation = inputContextGeneration
         let documentIdentifier = currentDocumentIdentifier()
+        let clearedCode = markedTextOwnership.text
         guard markedTextOwnership.release(for: documentIdentifier) else {
+            return
+        }
+        if clearedCode.isEmpty {
+            withHostTextMutation {
+                textDocumentProxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
+                guard inputContextIsCurrent(generation, documentIdentifier: documentIdentifier) else { return }
+                textDocumentProxy.unmarkText()
+            }
             return
         }
         withHostTextMutation {
             textDocumentProxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
-            guard inputContextIsCurrent(generation, documentIdentifier: documentIdentifier) else { return }
-            textDocumentProxy.unmarkText()
         }
+        hostClearPending = true
+        scheduleHostMarkedText(in: (generation, documentIdentifier))
     }
 
     /// `keytao_init` plus the librime session handshake are the only slow part
@@ -3641,6 +4312,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         let systemColorScheme = currentSystemColorScheme()
         updateThemeForCurrentAppearance(systemColorScheme: systemColorScheme)
         applyKeyboardPresentation(config: engine.loadConfig())
+        updateKeyboardState()
         if keyboardView?.isRimeMenuOpen == true { refreshRimeOptions() }
     }
 
@@ -3657,6 +4329,10 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             guard let self else { return }
             if self.keyboardVisible, self.keyboardView?.isRimeMenuOpen == true {
                 self.reloadIfNeeded()
+                let nextConfig = self.engine.loadConfig()
+                if nextConfig != self.baseKeyboardConfig {
+                    self.applyKeyboardPresentation(config: nextConfig)
+                }
                 let progress = self.engine.schemeOperationProgress()
                 let schemeWorkFinished = self.keyboardView?.updateSchemeOperationProgress(progress) == true
                 if schemeWorkFinished, self.inputAvailable {
@@ -3667,6 +4343,12 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 }
             } else {
                 self.refreshAlgorithmControl()
+                if self.keyboardVisible {
+                    let nextConfig = self.engine.loadConfig()
+                    if nextConfig != self.baseKeyboardConfig {
+                        self.applyKeyboardPresentation(config: nextConfig)
+                    }
+                }
             }
         }
         source.setCancelHandler { close(descriptor) }
@@ -3717,6 +4399,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 traits.bypassesRime ? 1 : 0
             )
         }
+        if traits.isSensitive || traits.bypassesRime {
+            closeWordCard()
+        }
         guard traits != hostTraits else {
             keyboardView?.learningEnabled = !traits.bypassesRime && !traits.isSensitive
             keyboardView?.updateVoiceInput(
@@ -3749,8 +4434,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 proxy: voiceProxyAdapter
             )
         }
-        applyInputPolicyForHost()
         keyboardView?.update(hostTraits: traits)
+        applyInputPolicyForHost()
+        updateCloudBar()
         keyboardView?.updateVoiceInput(
             featureAvailable: voiceFeatureAvailable,
             fieldAllowed: voiceFieldAllowed,
@@ -3828,6 +4514,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         baseKeyboardConfig = config
+        updateHostMarkedText()
         if clipboardHistory.setLimit(clipboardConfigLoaded ? config.clipboardHistoryLimit : nil) {
             reconcileClipboardMedia()
             persistClipboardHistory()
@@ -4271,14 +4958,23 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         refreshInputAvailability()
-        showMessage(unavailableMessage)
+        if !inputAvailable {
+            showMessage(unavailableMessage)
+        }
     }
 
     private func showMessage(_ message: String) {
         keyboardView?.updateAvailability(message: message)
     }
 
+    private func showNotice(_ message: String, duration: TimeInterval = 2.5) {
+        keyboardView?.showSwitchHint(message, duration: duration)
+    }
+
     private func openContainingApp(page: String?, aiReason: String? = nil) {
+        if currentState.hasComposition || hasTypingHostMarkedText {
+            resetInputContextCaches(resetNavigation: false)
+        }
         let page = page ?? "home"
         let destination = page == "ai-subscribe" ? "ime/ai-subscribe" : page
         var components = URLComponents(string: "keytao://\(destination)")
@@ -4286,12 +4982,12 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             components?.queryItems = [URLQueryItem(name: "reason", value: aiReason)]
         }
         guard let url = components?.url else {
-            showMessage("请打开 KeyTao App")
+            showNotice("请打开 KeyTao App")
             return
         }
         extensionContext?.open(url) { [weak self] success in
             if !success {
-                self?.showMessage("请打开 KeyTao App")
+                self?.showNotice("请打开 KeyTao App")
             }
         }
     }
@@ -4299,6 +4995,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     // MARK: - Voice Input (iOS SenseVoice IPC)
 
     fileprivate func voiceSetMarkedText(_ markedText: String, selectedRange: NSRange) {
+        keyboardView?.clearClipboardSuggestion(consume: true)
         withHostTextMutation {
             textDocumentProxy.setMarkedText(markedText, selectedRange: selectedRange)
         }
@@ -4311,6 +5008,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     fileprivate func voiceInsertText(_ text: String) {
+        keyboardView?.clearClipboardSuggestion(consume: true)
         withHostTextMutation {
             textDocumentProxy.insertText(text)
         }
@@ -4359,6 +5057,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         guard isOwnExtensionHost(notification) else { return }
         performVoiceLeave(event: event, flushLog: true)
         keyboardView?.setVoiceAnimationVisible(false)
+        if event == .hostDidEnterBackground, hasTypingHostMarkedText {
+            resetInputContextCaches(resetNavigation: false, preserveClipboard: true)
+        }
     }
 
     private func performVoiceLeave(event: KeyTaoVoiceLeaveEvent, flushLog: Bool) {
@@ -4587,32 +5288,38 @@ struct KeyTaoHostTraits: Equatable {
     var keyboardType: UIKeyboardType
     var autocapitalizationType: UITextAutocapitalizationType
     var isSecureTextEntry: Bool
+    var textContentType: UITextContentType?
 
     static let `default` = KeyTaoHostTraits(
         returnKeyType: .default,
         keyboardType: .default,
         autocapitalizationType: .sentences,
-        isSecureTextEntry: false
+        isSecureTextEntry: false,
+        textContentType: nil
     )
 
     init(
         returnKeyType: UIReturnKeyType,
         keyboardType: UIKeyboardType,
         autocapitalizationType: UITextAutocapitalizationType,
-        isSecureTextEntry: Bool
+        isSecureTextEntry: Bool,
+        textContentType: UITextContentType? = nil
     ) {
         self.returnKeyType = returnKeyType
         self.keyboardType = keyboardType
         self.autocapitalizationType = autocapitalizationType
         self.isSecureTextEntry = isSecureTextEntry
+        self.textContentType = textContentType
     }
 
     init(proxy: UITextDocumentProxy) {
+        let contentType: UITextContentType? = proxy.textContentType ?? nil
         self.init(
             returnKeyType: proxy.returnKeyType ?? .default,
             keyboardType: proxy.keyboardType ?? .default,
             autocapitalizationType: proxy.autocapitalizationType ?? .sentences,
-            isSecureTextEntry: proxy.isSecureTextEntry ?? false
+            isSecureTextEntry: proxy.isSecureTextEntry ?? false,
+            textContentType: contentType
         )
     }
 
@@ -4647,6 +5354,27 @@ struct KeyTaoHostTraits: Equatable {
         default:
             return false
         }
+    }
+
+    var allowsEmbeddedComposition: Bool {
+        if bypassesRime {
+            return false
+        }
+        switch keyboardType {
+        case .URL, .emailAddress, .webSearch, .numbersAndPunctuation:
+            return false
+        default:
+            break
+        }
+        if let textContentType {
+            switch textContentType {
+            case .URL, .emailAddress, .password, .newPassword, .oneTimeCode, .telephoneNumber, .creditCardNumber:
+                return false
+            default:
+                break
+            }
+        }
+        return true
     }
 
     /// Layer the host effectively requires, or nil when the user stays in

@@ -7698,6 +7698,7 @@ class AppController extends ChangeNotifier {
       final input = settings['android'] as Map;
       final patch = <String, Object>{};
       for (final key in androidDefaults.keys) {
+        if (key == 'embeddedComposition') continue;
         final snakeKey = key.replaceAllMapped(
           RegExp('[A-Z]'),
           (match) => '_${match[0]!.toLowerCase()}',
@@ -7718,7 +7719,7 @@ class AppController extends ChangeNotifier {
           final currentAndroid =
               androidSettings ?? await core.getAndroidImeInputSettings();
           _mobileKeySoundsRevision++;
-      mobileKeySounds = await core.setMobileKeySoundSettings(
+          mobileKeySounds = await core.setMobileKeySoundSettings(
             enabled: currentAndroid.keySoundEnabled,
             volume: currentAndroid.keySoundVolume,
             profile: profile,
