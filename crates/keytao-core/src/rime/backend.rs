@@ -19,7 +19,17 @@ pub(super) struct SchemaKeyPolicy {
     pub(super) shift_space_option_binding: Option<(OptionAction, String)>,
     pub(super) speller_alphabet: String,
     pub(super) modifier_taps: Vec<u32>,
-    pub(super) switch_names: Option<Vec<String>>,
+    pub(super) switch_names: Option<Vec<(String, CString)>>,
+    pub(super) schema_switches: Option<Vec<SchemaSwitch>>,
+    pub(super) user_dictionaries: Option<Vec<String>>,
+}
+
+static VALIDATED_COMPILED_SCHEMAS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+pub(super) fn clear_validated_compiled_schemas() {
+    lock_ignore_poison(&VALIDATED_COMPILED_SCHEMAS).clear();
 }
 
 pub(super) enum OptionAction {
@@ -163,10 +173,16 @@ impl RimeBackend {
         };
         let preferred = resolved_deployed_schema_id(&dirs);
         if let Some(schema_id) = &preferred {
-            require_compiled_schema(
-                &dirs.staging_dir.join(format!("{schema_id}.schema.yaml")),
-                schema_id,
-            )?;
+            let key = (dirs.staging_dir.clone(), schema_id.clone());
+            let already_validated =
+                lock_ignore_poison(&VALIDATED_COMPILED_SCHEMAS).contains(&key);
+            if !already_validated {
+                require_compiled_schema(
+                    &dirs.staging_dir.join(format!("{schema_id}.schema.yaml")),
+                    schema_id,
+                )?;
+                lock_ignore_poison(&VALIDATED_COMPILED_SCHEMAS).insert(key);
+            }
         }
         let user_dictionary_source_available =
             user_dictionary_cache_available_for(Some(&dirs.user_data_dir));
@@ -234,10 +250,21 @@ impl RimeBackend {
         let Some(committed) = state.committed.as_ref().filter(|text| !text.is_empty()) else {
             return;
         };
-        let Ok(status) = self.session.status() else {
+        let schema_id = if !state.schema_id.is_empty() {
+            state.schema_id.as_str()
+        } else {
             return;
         };
-        let dictionaries = schema_user_dictionary_names_locked(status.schema_id());
+        let dictionaries = {
+            let mut policy = self.schema_key_policy(schema_id);
+            policy
+                .user_dictionaries
+                .get_or_insert_with(|| schema_user_dictionary_names_locked(schema_id))
+                .clone()
+        };
+        if dictionaries.is_empty() {
+            return;
+        }
         let mut cache = lock_ignore_poison(&USER_DICTIONARY_CACHE);
         if !cache.source_available
             || cache.user_data_dir.as_deref() != self.user_data_dir.as_deref()
@@ -376,6 +403,33 @@ impl RimeBackend {
         true
     }
 
+    fn input_state_locked(&self, schema_id: &str, ascii_mode: bool) -> global_input::InputState {
+        let mut cached = self.schema_key_policy(schema_id);
+        if cached.switch_names.is_none() {
+            let switches = cached
+                .schema_switches
+                .get_or_insert_with(|| read_schema_switches_locked(schema_id))
+                .clone();
+            if !switches.is_empty() || schema_id != ".default" {
+                cached.switch_names = Some(
+                    english_mode::schema_option_names(switches)
+                        .filter_map(|name| CString::new(name.as_str()).ok().map(|c| (name, c)))
+                        .collect(),
+                );
+            }
+        }
+        global_input::InputState {
+            schema_id: schema_id.into(),
+            ascii_mode,
+            options: cached
+                .switch_names
+                .iter()
+                .flatten()
+                .map(|(name, cname)| (name.clone(), get_session_option_cstr(&self.session, cname)))
+                .collect(),
+        }
+    }
+
     fn switches_before_shortcut(&self, keycode: u32, mask: u32) -> Vec<SchemaSwitchSetting> {
         if mask & RIME_RELEASE_MASK != 0 {
             return Vec::new();
@@ -412,22 +466,23 @@ impl ImeBackend for RimeBackend {
         let Ok(status) = self.session.status() else {
             return global_input::InputState::default();
         };
-        let schema_id = status.schema_id();
-        let mut cached = self.schema_key_policy(schema_id);
-        if cached.switch_names.is_none() {
-            cached.switch_names = try_read_schema_switches_locked(schema_id)
-                .map(|switches| english_mode::schema_option_names(switches).collect());
+        self.input_state_locked(status.schema_id(), status.is_ascii_mode)
+    }
+
+    fn reset_for_pool(&self) {
+        let _rime = rime_api_lock();
+        save_commit_of_other_session(self.session.session_id);
+        let _ = self.session.commit();
+        unsafe {
+            let api = rime_get_api();
+            if let Some(clear) = rime_api_member!(api, clear_composition) {
+                clear(self.session.session_id);
+            } else {
+                self.session
+                    .process_key(key_event(key_policy::XK_ESCAPE, 0));
+            }
         }
-        global_input::InputState {
-            schema_id: schema_id.into(),
-            ascii_mode: status.is_ascii_mode,
-            options: cached
-                .switch_names
-                .iter()
-                .flatten()
-                .map(|name| (name.clone(), get_session_option(&self.session, name)))
-                .collect(),
-        }
+        let _ = self.session.commit();
     }
 
     fn switcher_hotkeys(&self) -> &[SchemaShortcut] {
@@ -912,7 +967,14 @@ impl ImeBackend for RimeBackend {
             .session
             .status()
             .map_err(|error| format!("read switch schema: {error:?}"))?;
-        for switch in read_schema_switches_locked(status.schema_id()) {
+        let switches = {
+            let mut cached = self.schema_key_policy(status.schema_id());
+            cached
+                .schema_switches
+                .get_or_insert_with(|| read_schema_switches_locked(status.schema_id()))
+                .clone()
+        };
+        for switch in switches {
             if reset_only && !switch.reset.is_some_and(|value| value >= 0) {
                 continue;
             }
@@ -1072,6 +1134,10 @@ fn get_session_option(session: &rime_api::Session, option_name: &str) -> bool {
     let Ok(option) = CString::new(option_name) else {
         return false;
     };
+    get_session_option_cstr(session, &option)
+}
+
+fn get_session_option_cstr(session: &rime_api::Session, option: &std::ffi::CStr) -> bool {
     unsafe {
         let api = rime_get_api();
         rime_api_member!(api, get_option)

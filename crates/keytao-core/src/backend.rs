@@ -14,6 +14,9 @@ use std::path::Path;
 /// batching across policy changes, and the backend's lifecycle.
 pub(crate) trait ImeBackend: Send + Sync + english_mode::EnglishBackend {
     fn input_state(&self) -> global_input::InputState;
+    /// Clear transient composition/commit state before returning a backend to
+    /// the warm session pool so the next field starts clean.
+    fn reset_for_pool(&self) {}
     fn process_key_result(&self, keycode: u32, mask: u32) -> KeyProcessResult;
     fn process_key_result_with_raw(
         &self,

@@ -345,6 +345,49 @@ pub(crate) struct ImeRuntimeSessionInner {
     pub(crate) last_input_state: Option<global_input::InputState>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+impl Drop for ImeRuntimeSessionInner {
+    fn drop(&mut self) {
+        if !self.ime_host || PROCESS_RIME.using_libjd() {
+            return;
+        }
+        if rime::user_config_needs_flush() {
+            PROCESS_RIME.clear_backend_pool();
+            return;
+        }
+        let Some(engine) = self.engine.take() else {
+            return;
+        };
+        let current_gen = PROCESS_RIME.generation.load(Ordering::SeqCst);
+        if self.generation != current_gen {
+            return;
+        }
+        let Some(initialized) = try_lock_ignore_poison(&PROCESS_RIME.initialized) else {
+            return;
+        };
+        if initialized
+            .as_ref()
+            .is_none_or(|dirs| dirs.user != self.user_data_dir)
+        {
+            return;
+        }
+        let Some(_barrier) = try_read_ignore_poison(&PROCESS_RIME.reload_barrier) else {
+            return;
+        };
+        drop(initialized);
+        if PROCESS_RIME.generation.load(Ordering::SeqCst) != self.generation
+            || PROCESS_RIME.using_libjd()
+        {
+            return;
+        }
+        let Some(_rime) = rime::try_rime_api_lock() else {
+            return;
+        };
+        engine.reset_for_pool();
+        PROCESS_RIME.return_pooled_backend(self.user_data_dir.clone(), self.generation, engine);
+    }
+}
+
 #[cfg(any(
     target_os = "linux",
     target_os = "windows",
@@ -589,7 +632,15 @@ impl ImeRuntime {
                 dirs.shared.clone(),
             )?;
             deployed = true;
-            *initialized = Some(dirs);
+            *initialized = Some(dirs.clone());
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+            let warm_dirs = self.0.ime_host.then_some(dirs);
+            drop(_barrier);
+            drop(initialized);
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+            if let Some(warm_dirs) = warm_dirs {
+                PROCESS_RIME.schedule_background_warm(warm_dirs);
+            }
             Ok(())
         })();
         if let Some(started) = started {
@@ -656,7 +707,15 @@ impl ImeRuntime {
             let _barrier = write_ignore_poison(&PROCESS_RIME.reload_barrier);
             PROCESS_RIME.shutdown_for_dir_change(&mut initialized, &dirs, changed)?;
             rime::setup_resolved_runtime(&dirs.user, &runtime, DeployProcess::InProcess)?;
-            *initialized = Some(dirs);
+            *initialized = Some(dirs.clone());
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+            let warm_dirs = self.0.ime_host.then_some(dirs);
+            drop(_barrier);
+            drop(initialized);
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+            if let Some(warm_dirs) = warm_dirs {
+                PROCESS_RIME.schedule_background_warm(warm_dirs);
+            }
             Ok(())
         })();
         if let Some(started) = started {
@@ -1122,6 +1181,7 @@ impl ImeRuntime {
                 None
             };
             let mut english_mode = english_mode::EnglishModeController::default();
+            let mut cached_prediction_settings = None;
             let engine = if has_backend {
                 let schema_root = PROCESS_RIME.schema_root(&dirs.user);
                 let request = if self.0.ime_host && !libjd {
@@ -1138,18 +1198,27 @@ impl ImeRuntime {
                 } else {
                     None
                 };
-                let engine = PROCESS_RIME.create_backend(&dirs.user)?;
-                let mode = english_mode::read_english_mode(&dirs.user);
-                let switch_key = english_mode::read_english_switch_key(&dirs.user);
-                let switcher_hotkey = switcher_model::read_switcher_hotkey(&dirs.user);
-                let ai_shortcuts = ai_shortcuts::read_ai_shortcuts_for_platform(
+                #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+                let (engine, recycled) = if self.0.ime_host && !libjd {
+                    if let Some(pooled) = PROCESS_RIME.take_pooled_backend(&dirs.user, generation) {
+                        (pooled, true)
+                    } else {
+                        (PROCESS_RIME.create_backend(&dirs.user)?, false)
+                    }
+                } else {
+                    (PROCESS_RIME.create_backend(&dirs.user)?, false)
+                };
+                #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+                let (engine, recycled) = (PROCESS_RIME.create_backend(&dirs.user)?, false);
+                let config = PROCESS_RIME.session_config(
                     &dirs.user,
+                    &schema_root,
+                    generation,
                     self.0.ai_shortcut_platform,
+                    engine.as_ref(),
                 );
-                let schema_english =
-                    ai_shortcuts::read_schema_english_switch_shortcuts(&schema_root);
-                let schemas = engine.list_schemas();
-                if self.0.ime_host {
+                cached_prediction_settings = Some(config.prediction_settings.clone());
+                if self.0.ime_host && !recycled {
                     engine.apply_reset_switch_request(&schema_root)?;
                 }
                 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -1168,22 +1237,22 @@ impl ImeRuntime {
                         &schema_root,
                     );
                     global.english_mode.configure_with_keys(
-                        mode,
-                        switch_key.clone(),
-                        switcher_hotkey.clone(),
-                        ai_shortcuts.clone(),
-                        schema_english.clone(),
-                        schemas.clone(),
+                        config.mode,
+                        config.switch_key.clone(),
+                        config.switcher_hotkey.clone(),
+                        config.ai_shortcuts.clone(),
+                        config.schema_english.clone(),
+                        config.schemas.clone(),
                     );
                     global.apply(engine.as_ref(), &schema_root)?;
                 }
                 english_mode.configure_with_keys(
-                    mode,
-                    switch_key,
-                    switcher_hotkey,
-                    ai_shortcuts,
-                    schema_english,
-                    schemas,
+                    config.mode,
+                    config.switch_key,
+                    config.switcher_hotkey,
+                    config.ai_shortcuts,
+                    config.schema_english,
+                    config.schemas,
                 );
                 if request.is_some() {
                     PROCESS_RIME.apply_switch_request(
@@ -1217,7 +1286,8 @@ impl ImeRuntime {
                 last_input_state: None,
             }));
             let mut pending = PendingRuntimeInput::default();
-            pending.prediction.settings = PredictionSettings::read(&dirs.user);
+            pending.prediction.settings =
+                cached_prediction_settings.unwrap_or_else(|| PredictionSettings::read(&dirs.user));
             let session = ImeRuntimeSession {
                 dirs,
                 inner,
@@ -1242,6 +1312,42 @@ impl ImeRuntime {
             );
         }
         result
+    }
+
+    #[doc(hidden)]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    pub fn set_warm_pool_enabled_for_test(enabled: bool) {
+        PROCESS_RIME.pool_enabled.store(enabled, Ordering::Release);
+        if !enabled {
+            PROCESS_RIME.clear_backend_pool();
+        }
+    }
+
+    #[doc(hidden)]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    pub fn clear_warm_caches_for_test() {
+        PROCESS_RIME.clear_backend_pool();
+        PROCESS_RIME.pool_hits.store(0, Ordering::Relaxed);
+        PROCESS_RIME.session_config_loads.store(0, Ordering::Relaxed);
+    }
+
+    #[doc(hidden)]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    pub fn warm_pool_stats_for_test(&self) -> (usize, u64, u64) {
+        let len = self
+            .data_dirs()
+            .map(|dirs| {
+                PROCESS_RIME.pooled_backend_count(
+                    &dirs.user,
+                    PROCESS_RIME.generation.load(Ordering::SeqCst),
+                )
+            })
+            .unwrap_or(0);
+        (
+            len,
+            PROCESS_RIME.pool_hits.load(Ordering::Relaxed),
+            PROCESS_RIME.session_config_loads.load(Ordering::Relaxed),
+        )
     }
 }
 

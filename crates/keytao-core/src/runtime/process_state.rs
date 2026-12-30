@@ -2,7 +2,75 @@ use super::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
+
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+const MAX_POOLED_BACKENDS: usize = 2;
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "android",
+    target_os = "ios"
+))]
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SettingsFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "android",
+    target_os = "ios"
+))]
+impl SettingsFileStamp {
+    fn read(path: &Path) -> Option<Self> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            identity,
+        })
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "android",
+    target_os = "ios"
+))]
+#[derive(Clone)]
+pub(crate) struct CachedSessionConfig {
+    pub(crate) root: PathBuf,
+    pub(crate) schema_root: PathBuf,
+    pub(crate) generation: u64,
+    pub(crate) platform: ai_shortcuts::AiShortcutPlatform,
+    pub(crate) settings_stamp: Option<SettingsFileStamp>,
+    pub(crate) mode: english_mode::EnglishMode,
+    pub(crate) switch_key: english_mode::EnglishSwitchKey,
+    pub(crate) switcher_hotkey: switcher_model::SwitcherHotkey,
+    pub(crate) ai_shortcuts: ai_shortcuts::AiShortcuts,
+    pub(crate) schema_english: Vec<SchemaShortcut>,
+    pub(crate) prediction_settings: PredictionSettings,
+    pub(crate) schemas: Vec<SchemaInfo>,
+}
 
 /// State of the single librime instance the process has.
 ///
@@ -42,6 +110,16 @@ pub(crate) struct ProcessRimeState {
     pub(super) package_reload: Mutex<Option<(PathBuf, String, u64)>>,
     pub(crate) prewarm_scheduled: AtomicBool,
     pub(crate) lua_retry_after: Mutex<Option<(PathBuf, Instant)>>,
+    pub(crate) session_config_cache: Mutex<Option<CachedSessionConfig>>,
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    pub(super) backend_pool: Mutex<Vec<(PathBuf, u64, Box<dyn ImeBackend>)>>,
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    pub(crate) warmed_generation: AtomicU64,
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    pub(crate) pool_enabled: AtomicBool,
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    pub(crate) pool_hits: AtomicU64,
+    pub(crate) session_config_loads: AtomicU64,
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     pub(super) global_input: Mutex<Option<global_input::GlobalInput>>,
 }
@@ -64,6 +142,16 @@ pub(crate) static PROCESS_RIME: ProcessRimeState = ProcessRimeState {
     package_reload: Mutex::new(None),
     prewarm_scheduled: AtomicBool::new(false),
     lua_retry_after: Mutex::new(None),
+    session_config_cache: Mutex::new(None),
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    backend_pool: Mutex::new(Vec::new()),
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    warmed_generation: AtomicU64::new(u64::MAX),
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    pool_enabled: AtomicBool::new(true),
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    pool_hits: AtomicU64::new(0),
+    session_config_loads: AtomicU64::new(0),
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     global_input: Mutex::new(None),
 };
@@ -76,11 +164,132 @@ pub(crate) static PROCESS_RIME: ProcessRimeState = ProcessRimeState {
     target_os = "ios"
 ))]
 impl ProcessRimeState {
+    pub(crate) fn clear_backend_pool(&self) {
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        {
+            let drained = std::mem::take(&mut *lock_ignore_poison(&self.backend_pool));
+            drop(drained);
+        }
+        *lock_ignore_poison(&self.session_config_cache) = None;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    pub(crate) fn take_pooled_backend(
+        &self,
+        root: &Path,
+        generation: u64,
+    ) -> Option<Box<dyn ImeBackend>> {
+        if !self.pool_enabled.load(Ordering::Acquire) || rime::user_config_needs_flush() {
+            return None;
+        }
+        let mut pool = lock_ignore_poison(&self.backend_pool);
+        while let Some((pooled_root, pooled_gen, backend)) = pool.pop() {
+            if pooled_root == root && pooled_gen == generation {
+                self.pool_hits.fetch_add(1, Ordering::Relaxed);
+                return Some(backend);
+            }
+        }
+        None
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    pub(crate) fn return_pooled_backend(
+        &self,
+        root: PathBuf,
+        generation: u64,
+        backend: Box<dyn ImeBackend>,
+    ) {
+        if !self.pool_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let mut pool = lock_ignore_poison(&self.backend_pool);
+        pool.retain(|(pooled_root, pooled_gen, _)| *pooled_root == root && *pooled_gen == generation);
+        if pool.len() < MAX_POOLED_BACKENDS {
+            pool.push((root, generation, backend));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    pub(crate) fn pooled_backend_count(&self, root: &Path, generation: u64) -> usize {
+        lock_ignore_poison(&self.backend_pool)
+            .iter()
+            .filter(|(pooled_root, pooled_gen, _)| pooled_root == root && *pooled_gen == generation)
+            .count()
+    }
+
+    pub(crate) fn session_config(
+        &self,
+        root: &Path,
+        schema_root: &Path,
+        generation: u64,
+        platform: ai_shortcuts::AiShortcutPlatform,
+        engine: &dyn ImeBackend,
+    ) -> CachedSessionConfig {
+        let settings_stamp = SettingsFileStamp::read(&root.join(english_mode::SETTINGS_FILE));
+        {
+            let cache = lock_ignore_poison(&self.session_config_cache);
+            if let Some(cached) = cache.as_ref() {
+                if cached.root == root
+                    && cached.schema_root == schema_root
+                    && cached.generation == generation
+                    && cached.platform == platform
+                    && cached.settings_stamp == settings_stamp
+                {
+                    return cached.clone();
+                }
+            }
+        }
+        let config = CachedSessionConfig {
+            root: root.to_path_buf(),
+            schema_root: schema_root.to_path_buf(),
+            generation,
+            platform,
+            settings_stamp,
+            mode: english_mode::read_english_mode(root),
+            switch_key: english_mode::read_english_switch_key(root),
+            switcher_hotkey: switcher_model::read_switcher_hotkey(root),
+            ai_shortcuts: ai_shortcuts::read_ai_shortcuts_for_platform(root, platform),
+            schema_english: ai_shortcuts::read_schema_english_switch_shortcuts(schema_root),
+            prediction_settings: PredictionSettings::read(root),
+            schemas: engine.list_schemas(),
+        };
+        self.session_config_loads.fetch_add(1, Ordering::Relaxed);
+        *lock_ignore_poison(&self.session_config_cache) = Some(config.clone());
+        config
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    pub(crate) fn schedule_background_warm(&self, _dirs: RimeDataDirs) {
+        if self.using_libjd() || !self.pool_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let generation = self.generation.load(Ordering::SeqCst);
+        if self.warmed_generation.swap(generation, Ordering::AcqRel) == generation {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("keytao-warm".into())
+            .spawn(move || {
+                #[cfg(target_os = "macos")]
+                {
+                    extern "C" {
+                        fn pthread_set_qos_class_self_np(class: u32, priority: i32) -> i32;
+                    }
+                    const QOS_CLASS_UTILITY: u32 = 0x11;
+                    unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
+                }
+                // Pure read-only mmap + MADV_WILLNEED page-cache warming: holds
+                // zero locks so UI/key threads never contend with warming.
+                warm_dictionary_pages_in_staging();
+            });
+    }
+
     /// Drop the engine of every live session so that librime is left without a
     /// single strong reference to its cached config, tables and prisms.
     /// The ascii_mode of each engine is carried over to its replacement.
     /// Callers hold the reload barrier for writing.
     pub(super) fn drop_live_engines(&self) {
+        self.clear_backend_pool();
         let mut sessions = lock_ignore_poison(&self.sessions);
         sessions.retain(|session| {
             if let Some(pending) = session.pending.upgrade() {
@@ -300,5 +509,76 @@ impl ProcessRimeState {
         *initialized = None;
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.finalize_backend()
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+fn warm_dictionary_pages_in_staging() {
+    let Some(dirs) = rime::loaded_runtime() else {
+        return;
+    };
+    const MAX_WARM_FILE_BYTES: u64 = 32 * 1024 * 1024;
+    const MAX_WARM_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+    let Ok(entries) = std::fs::read_dir(&dirs.staging_dir) else {
+        return;
+    };
+    let mut warmed: u64 = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !(name.ends_with(".table.bin")
+            || name.ends_with(".prism.bin")
+            || name.ends_with(".reverse.bin"))
+        {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_WARM_FILE_BYTES {
+            continue;
+        }
+        if warmed.saturating_add(meta.len()) > MAX_WARM_TOTAL_BYTES {
+            break;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            if let Ok(file) = std::fs::File::open(&path) {
+                let len = meta.len() as usize;
+                let ptr = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        len,
+                        libc::PROT_READ,
+                        libc::MAP_SHARED,
+                        file.as_raw_fd(),
+                        0,
+                    )
+                };
+                if ptr != libc::MAP_FAILED {
+                    unsafe {
+                        libc::madvise(ptr, len, libc::MADV_WILLNEED);
+                        libc::munmap(ptr, len);
+                    }
+                    warmed = warmed.saturating_add(meta.len());
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::Read;
+            if let Ok(mut file) = std::fs::File::open(&path) {
+                let mut buf = [0u8; 64 * 1024];
+                while let Ok(n) = file.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+                warmed = warmed.saturating_add(meta.len());
+            }
+        }
     }
 }

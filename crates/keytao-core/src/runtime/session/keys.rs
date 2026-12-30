@@ -653,7 +653,9 @@ impl ImeRuntimeSession {
                     accepted: true,
                 };
             }
-            let before = engine.is_ascii_mode();
+            let before = input
+                .map(|state| state.ascii_mode)
+                .unwrap_or_else(|| engine.is_ascii_mode());
             let mut result = if mask & !RIME_MOD_LOCK == 0 {
                 key_policy::CandidateArrowAction::from_keycode(keycode)
                     .map(|action| {
