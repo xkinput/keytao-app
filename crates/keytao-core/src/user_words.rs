@@ -662,4 +662,71 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn quick_add_serializes_concurrent_threads_and_preserves_file_on_write_error() {
+        use std::sync::Arc;
+
+        let dir = scratch_dir("concurrent");
+        let root_arc = Arc::new(dir.clone());
+        let mut handles = Vec::new();
+        for t in 0..4usize {
+            let r = Arc::clone(&root_arc);
+            handles.push(std::thread::spawn(move || {
+                let add_with_retry = |word: &str, code: &str| {
+                    for _ in 0..20 {
+                        match quick_add_ime_user_word(&r, Some("keytao"), Some("keytao"), word, code)
+                        {
+                            Ok(res) => return res,
+                            Err(err) if err == USER_WORDS_LOCK_BUSY_MESSAGE => continue,
+                            Err(err) => panic!("concurrent quick-add failed: {err}"),
+                        }
+                    }
+                    panic!("concurrent quick-add stayed busy after retries for {word}");
+                };
+                for i in 0..3usize {
+                    let unique_word = format!("并发词{t}_{i}");
+                    let unique_code = format!("bfc{t}{i}");
+                    add_with_retry(&unique_word, &unique_code);
+                    add_with_retry("重复词", "cfc");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let content = fs::read_to_string(dir.join(USER_DICTIONARY)).unwrap();
+        for t in 0..4usize {
+            for i in 0..3usize {
+                let row = format!("并发词{t}_{i}\tbfc{t}{i}");
+                let count = content.lines().filter(|l| *l == row).count();
+                assert_eq!(count, 1, "word {row} expected once, found {count}");
+            }
+        }
+        let dup_count = content.lines().filter(|l| *l == "重复词\tcfc").count();
+        assert_eq!(dup_count, 1, "duplicate word expected once, found {dup_count}");
+        let _ = fs::remove_dir_all(&dir);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_dir = scratch_dir("readonly");
+            let dict_path = ro_dir.join(USER_DICTIONARY);
+            let orig = "---\nname: keytao.user\nversion: \"1.0\"\nsort: original\ncolumns:\n  - text\n  - code\n  - weight\n...\n原词\tyc\n";
+            fs::write(&dict_path, orig).unwrap();
+            fs::write(ro_dir.join(USER_WORDS_LOCK_FILE), b"").unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let err = quick_add_ime_user_word(&ro_dir, Some("keytao"), Some("keytao"), "失败词", "sbc");
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(err.is_err(), "unwritable dir must fail cleanly");
+            assert_eq!(fs::read_to_string(&dict_path).unwrap(), orig);
+            let leftover_tmps: Vec<_> = fs::read_dir(&ro_dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                .collect();
+            assert!(leftover_tmps.is_empty(), "no leftover temp files");
+            let _ = fs::remove_dir_all(&ro_dir);
+        }
+    }
 }
