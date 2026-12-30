@@ -1,6 +1,13 @@
 import Cocoa
 import CKeytaoCore
 
+private final class TransparentPassThroughView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        return hit === self ? nil : hit
+    }
+}
+
 /// A lightweight floating panel that displays Rime candidates.
 /// Positioned just below the cursor of the active text field.
 class CandidatePanel: NSPanel {
@@ -9,7 +16,7 @@ class CandidatePanel: NSPanel {
     var onPageChange: ((Bool) -> Void)?
     var wordActionContext: ((Int) -> CandidateWordContext?)?
 
-    private let rootView = NSView()
+    private let rootView = TransparentPassThroughView()
     private let containerView = NSView()
     private let panelContent = NSView()
     private let backdrop = PanelBackdrop()
@@ -46,8 +53,25 @@ class CandidatePanel: NSPanel {
     }
     private var cachedScreens: [ScreenGeometry] = []
     private var screenParamsObserver: NSObjectProtocol?
+    private var isSoftHidden = false
+    private var softHideWorkItem: DispatchWorkItem?
+    private var shrinkWorkItem: DispatchWorkItem?
+    private var pendingLogicalWindowFrame: NSRect?
+    private var pendingLogicalChromeFrame: NSRect = .zero
+    private var pendingLogicalCloudFrame: NSRect = .zero
+    private var pendingShadowScale: CGFloat = 1
+    private var pendingShowNative = false
+    private var pendingShowsCloud = false
+    private var pendingNativeCornerRadius: CGFloat = 0
+    private var pendingCloudCornerRadius: CGFloat = 0
+
+    var isShowingCandidates: Bool {
+        isVisible && !isSoftHidden
+    }
 
     deinit {
+        softHideWorkItem?.cancel()
+        shrinkWorkItem?.cancel()
         if let observer = screenParamsObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -259,7 +283,7 @@ class CandidatePanel: NSPanel {
             option.target = self
             option.action = #selector(candidateClicked(_:))
             option.makeWordMenu = { [weak self] index in
-                guard let self, isVisible, let context = wordActionContext?(index) else { return nil }
+                guard let self, isShowingCandidates, let context = wordActionContext?(index) else { return nil }
                 return context.menu(target: self, action: #selector(openWordAction(_:)))
             }
             candidateContent.addSubview(option)
@@ -356,7 +380,7 @@ class CandidatePanel: NSPanel {
             width: min(max(max(headerMinWidth, candidateSize.width) + horizontalPadding, theme.panel.minWidth), maxWidth),
             height: min(naturalHeight, maxHeight)
         )
-        let wantsCloudEntrance = showsCloud && showNative && (cloudCard.isHidden || !isVisible)
+        let wantsCloudEntrance = showsCloud && showNative && (cloudCard.isHidden || !isShowingCandidates)
         let reduceMotion = wantsCloudEntrance ? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion : false
         let animateCloud = wantsCloudEntrance && !reduceMotion
         let nativeHeight = showNative ? panelSize.height : 0
@@ -379,18 +403,49 @@ class CandidatePanel: NSPanel {
             : origin.y < visibleFrame.minY + margin {
             origin.y = aboveY
         }
-        origin.x = min(max(origin.x, visibleFrame.minX + margin), visibleFrame.maxX - windowSize.width - margin)
-        origin.y = min(max(origin.y, visibleFrame.minY + margin), visibleFrame.maxY - windowSize.height - margin)
-        let windowFrame = NSRect(origin: origin, size: windowSize)
-        if frame != windowFrame {
-            setFrame(windowFrame, display: false, animate: false)
-        }
+        origin.x = min(max(origin.x, visibleFrame.minX + margin), visibleFrame.maxX - windowSize.width - margin).rounded()
+        origin.y = min(max(origin.y, visibleFrame.minY + margin), visibleFrame.maxY - windowSize.height - margin).rounded()
+        let logicalWindowFrame = NSRect(
+            origin: origin,
+            size: NSSize(width: windowSize.width.rounded(.up), height: windowSize.height.rounded(.up))
+        )
+        softHideWorkItem?.cancel()
+        softHideWorkItem = nil
+        shrinkWorkItem?.cancel()
+        shrinkWorkItem = nil
 
-        let chromeFrame = NSRect(x: chromeInset + contentWidth - nativeWidth, y: chromeInset,
-                                 width: panelSize.width, height: panelSize.height)
-        let cloudFrame = NSRect(x: chromeInset + contentWidth - cloudSize.width,
-                                y: chromeInset + nativeHeight + cloudGap,
-                                width: cloudSize.width, height: cloudSize.height)
+        let targetWindowFrame: NSRect
+        if isVisible, frame.contains(logicalWindowFrame),
+           frame.width <= visibleFrame.width, frame.height <= visibleFrame.height {
+            targetWindowFrame = frame
+        } else {
+            let maxAvailWidth = max(windowSize.width, visibleFrame.maxX - margin - origin.x)
+            let bucketWidth = min(maxAvailWidth, max(windowSize.width, (windowSize.width / 128.0).rounded(.up) * 128.0))
+            var sized = NSRect(
+                origin: origin,
+                size: NSSize(width: bucketWidth, height: windowSize.height)
+            )
+            if isVisible, abs(frame.minX - origin.x) < 0.5, abs(frame.minY - origin.y) < 0.5 {
+                let keepW = min(maxAvailWidth, max(sized.width, frame.width))
+                let maxAvailHeight = max(windowSize.height, visibleFrame.maxY - margin - origin.y)
+                let keepH = min(maxAvailHeight, max(sized.height, frame.height))
+                sized.size = NSSize(width: keepW, height: keepH)
+            }
+            targetWindowFrame = sized
+        }
+        if frame != targetWindowFrame {
+            setFrame(targetWindowFrame, display: false, animate: false)
+        }
+        let dx = logicalWindowFrame.minX - frame.minX
+        let dy = logicalWindowFrame.minY - frame.minY
+
+        let logicalChromeFrame = NSRect(x: chromeInset + contentWidth - nativeWidth, y: chromeInset,
+                                        width: panelSize.width, height: panelSize.height)
+        let logicalCloudFrame = NSRect(x: chromeInset + contentWidth - cloudSize.width,
+                                       y: chromeInset + nativeHeight + cloudGap,
+                                       width: cloudSize.width, height: cloudSize.height)
+        let chromeFrame = logicalChromeFrame.offsetBy(dx: dx, dy: dy)
+        let cloudFrame = logicalCloudFrame.offsetBy(dx: dx, dy: dy)
         if containerView.frame != chromeFrame {
             containerView.frame = chromeFrame
         }
@@ -402,7 +457,23 @@ class CandidatePanel: NSPanel {
             shadowRects.append((cloudFrame, cloudCard.layer?.cornerRadius ?? 0))
         }
         let scale = screen?.backingScaleFactor ?? backingScaleFactor
-        shadowBackdrop.updateGeometry(in: windowSize, rects: shadowRects, scale: scale)
+        shadowBackdrop.updateGeometry(in: frame.size, rects: shadowRects, scale: scale)
+
+        pendingLogicalWindowFrame = logicalWindowFrame
+        pendingLogicalChromeFrame = logicalChromeFrame
+        pendingLogicalCloudFrame = logicalCloudFrame
+        pendingShadowScale = scale
+        pendingShowNative = showNative
+        pendingShowsCloud = showsCloud
+        pendingNativeCornerRadius = theme.panel.cornerRadius
+        pendingCloudCornerRadius = cloudCard.layer?.cornerRadius ?? 0
+        if frame != logicalWindowFrame {
+            let work = DispatchWorkItem { [weak self] in
+                self?.shrinkToLogicalFrameIfNeeded()
+            }
+            shrinkWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(450), execute: work)
+        }
         let top = panelSize.height - theme.panel.paddingTop
         let panelInnerWidth = max(1, panelSize.width - horizontalPadding)
         let preeditWidthLimit = max(0, (navInHeader ? max(0, panelInnerWidth - navigationTotalWidth - gap) : panelInnerWidth) - 2 * preeditPadding)
@@ -504,10 +575,62 @@ class CandidatePanel: NSPanel {
         // If the input method was launched hidden (e.g. `open -j`), AppKit/WindowServer
         // suppresses ordering nonactivating panels until the accessory app is unhidden.
         if NSApp.isHidden { NSApp.unhideWithoutActivation() }
+        if isSoftHidden {
+            isSoftHidden = false
+            ignoresMouseEvents = false
+            alphaValue = 1
+        }
         orderFrontRegardless()
     }
 
+    /// Hide visually between rapid words without tearing down the WindowServer
+    /// backing store immediately; actually closes the window after a short pause.
+    func hideBetweenWords() {
+        cloudSparkle.stopAnimating()
+        shrinkWorkItem?.cancel()
+        shrinkWorkItem = nil
+        guard isVisible else { return }
+        if !isSoftHidden {
+            isSoftHidden = true
+            ignoresMouseEvents = true
+            alphaValue = 0
+        }
+        softHideWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.orderOut(nil)
+        }
+        softHideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(450), execute: work)
+    }
+
+    private func shrinkToLogicalFrameIfNeeded() {
+        shrinkWorkItem = nil
+        guard isShowingCandidates, let logical = pendingLogicalWindowFrame, frame != logical else { return }
+        setFrame(logical, display: false, animate: false)
+        if containerView.frame != pendingLogicalChromeFrame {
+            containerView.frame = pendingLogicalChromeFrame
+        }
+        if cloudCard.frame != pendingLogicalCloudFrame {
+            cloudCard.frame = pendingLogicalCloudFrame
+        }
+        var shadowRects: [(NSRect, CGFloat)] = []
+        if pendingShowNative {
+            shadowRects.append((pendingLogicalChromeFrame, pendingNativeCornerRadius))
+        }
+        if pendingShowsCloud {
+            shadowRects.append((pendingLogicalCloudFrame, pendingCloudCornerRadius))
+        }
+        shadowBackdrop.updateGeometry(in: logical.size, rects: shadowRects, scale: pendingShadowScale)
+    }
+
     override func orderOut(_ sender: Any?) {
+        softHideWorkItem?.cancel()
+        softHideWorkItem = nil
+        shrinkWorkItem?.cancel()
+        shrinkWorkItem = nil
+        isSoftHidden = false
+        ignoresMouseEvents = false
+        alphaValue = 1
         cloudSparkle.stopAnimating()
         super.orderOut(sender)
     }
@@ -670,18 +793,18 @@ class CandidatePanel: NSPanel {
     }
 
     @objc private func candidateClicked(_ sender: NSControl) {
-        guard isVisible, !sender.isHidden, sender.window === self,
+        guard isShowingCandidates, !sender.isHidden, sender.window === self,
               sender.isDescendant(of: candidateContent)
                 || (!cloudCard.isHidden && sender.isDescendant(of: cloudContent)) else { return }
         onSelect?(sender.tag)
     }
 
     @objc private func prevPage(_ sender: NSControl) {
-        guard isVisible, !sender.isHidden, sender.window === self, sender.isDescendant(of: candidateContent) else { return }
+        guard isShowingCandidates, !sender.isHidden, sender.window === self, sender.isDescendant(of: candidateContent) else { return }
         onPageChange?(true)
     }
     @objc private func nextPage(_ sender: NSControl) {
-        guard isVisible, !sender.isHidden, sender.window === self, sender.isDescendant(of: candidateContent) else { return }
+        guard isShowingCandidates, !sender.isHidden, sender.window === self, sender.isDescendant(of: candidateContent) else { return }
         onPageChange?(false)
     }
 }

@@ -537,6 +537,122 @@ do {
     }
 }
 
+// Visual identity, click-through transparency, delayed shrink, and soft-hide checks for CandidatePanel.
+do {
+    let theme = ImeTheme.defaultTheme(for: .light)
+    let anchor = NSRect(x: 240, y: 420, width: 2, height: 18)
+    let wideModel = KeyTaoPanelModel(
+        preedit: "zhongguo",
+        orientation: .horizontal,
+        candidates: [
+            KeyTaoPanelCandidate(index: 0, label: "1", text: "中国输入法性能测试", comment: "zhōng guó", selected: true),
+            KeyTaoPanelCandidate(index: 1, label: "2", text: "候选面板延迟缩窗", comment: "hòu xuǎn", selected: false),
+            KeyTaoPanelCandidate(index: 2, label: "3", text: "透明阴影点击穿透", comment: "tòu míng", selected: false),
+        ],
+        navigation: KeyTaoPanelNavigation(canGoPrevious: true, canGoNext: true)
+    )
+    let shortModel = KeyTaoPanelModel(
+        preedit: "a",
+        orientation: .horizontal,
+        candidates: [
+            KeyTaoPanelCandidate(index: 0, label: "1", text: "甲", comment: nil, selected: true),
+        ],
+        navigation: KeyTaoPanelNavigation(canGoPrevious: false, canGoNext: false)
+    )
+
+    let panel = CandidatePanel()
+    panel.update(model: wideModel, theme: theme, windowLevel: .popUpMenu, near: anchor)
+    let wideWidth = panel.frame.width
+
+    // Shrink to a short word: backing window must not shrink immediately.
+    panel.update(model: shortModel, theme: theme, windowLevel: .popUpMenu, near: anchor)
+    let keptWidth = panel.frame.width
+    if keptWidth < wideWidth {
+        fputs("FAIL: CandidatePanel shrank immediately (\(keptWidth) < \(wideWidth))\n", stderr)
+        failures += 1
+    }
+    let unshrunkFrame = panel.frame
+    let unshrunkRep = captureWindow(panel, scale: 1.0)
+
+    // Verify extra right-hand transparent margin is alpha == 0 and hitTest == nil (click-through).
+    let probeX = Int(keptWidth - 6)
+    let probeY = Int(panel.frame.height / 2)
+    if let bitmap = unshrunkRep.colorAt(x: probeX, y: probeY) {
+        if bitmap.alphaComponent > 0.01 {
+            fputs("FAIL: extra unshrunk margin is not transparent (alpha=\(bitmap.alphaComponent))\n", stderr)
+            failures += 1
+        }
+    }
+    if panel.contentView?.hitTest(NSPoint(x: keptWidth - 6, y: panel.frame.height / 2)) != nil {
+        fputs("FAIL: extra unshrunk margin intercepted hitTest instead of passing clicks through\n", stderr)
+        failures += 1
+    }
+
+    // Pump main run loop past the 450ms shrink pause -> window must shrink back to exact logical frame.
+    RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+    let shrunkFrame = panel.frame
+    let shrunkWidth = shrunkFrame.width
+    if shrunkWidth >= wideWidth {
+        fputs("FAIL: CandidatePanel did not shrink after idle pause (\(shrunkWidth) vs \(wideWidth))\n", stderr)
+        failures += 1
+    }
+    let shrunkRep = captureWindow(panel, scale: 1.0)
+
+    // Pixel-for-pixel check on the exact logical screen region (shadow + rounded corners + content).
+    let dxPx = Int((shrunkFrame.minX - unshrunkFrame.minX).rounded())
+    let dyTopPx = Int((unshrunkFrame.maxY - shrunkFrame.maxY).rounded())
+    let cmpW = shrunkRep.pixelsWide
+    let cmpH = shrunkRep.pixelsHigh
+    var diffPixels = 0
+    var maxChannelDiff: CGFloat = 0
+    for y in 0..<cmpH {
+        for x in 0..<cmpW {
+            let ux = x + dxPx
+            let uy = y + dyTopPx
+            guard ux >= 0, ux < unshrunkRep.pixelsWide, uy >= 0, uy < unshrunkRep.pixelsHigh else {
+                diffPixels += 1
+                continue
+            }
+            if let a = shrunkRep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+               let b = unshrunkRep.colorAt(x: ux, y: uy)?.usingColorSpace(.sRGB) {
+                let d = max(
+                    abs(a.redComponent - b.redComponent),
+                    abs(a.greenComponent - b.greenComponent),
+                    abs(a.blueComponent - b.blueComponent),
+                    abs(a.alphaComponent - b.alphaComponent)
+                )
+                if d > 0.01 {
+                    diffPixels += 1
+                    maxChannelDiff = max(maxChannelDiff, d)
+                }
+            }
+        }
+    }
+    if diffPixels > 0 {
+        fputs("FAIL: unshrunk CandidatePanel visual output differed by \(diffPixels) pixels (maxDiff=\(maxChannelDiff)) from shrunk panel\n", stderr)
+        failures += 1
+    }
+
+    // hideBetweenWords keeps window ordered-in briefly with alpha=0 and ignoresMouseEvents=true,
+    // restores immediately on next update, and closes completely after the pause.
+    panel.hideBetweenWords()
+    if panel.isShowingCandidates || !panel.ignoresMouseEvents || panel.alphaValue != 0 || !panel.isVisible {
+        fputs("FAIL: hideBetweenWords state mismatch\n", stderr)
+        failures += 1
+    }
+    panel.update(model: shortModel, theme: theme, windowLevel: .popUpMenu, near: anchor)
+    if !panel.isShowingCandidates || panel.ignoresMouseEvents || panel.alphaValue != 1 {
+        fputs("FAIL: CandidatePanel did not restore cleanly after hideBetweenWords\n", stderr)
+        failures += 1
+    }
+    panel.hideBetweenWords()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+    if panel.isVisible || panel.isShowingCandidates {
+        fputs("FAIL: CandidatePanel did not orderOut after hideBetweenWords pause\n", stderr)
+        failures += 1
+    }
+}
+
 if failures > 0 {
     fputs("NativeThemeTests FAILED with \(failures) failure(s)\n", stderr)
     exit(1)
