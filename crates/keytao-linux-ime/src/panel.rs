@@ -42,7 +42,7 @@ use x11rb::{
         randr::ConnectionExt as _,
         xproto::{
             AtomEnum, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux,
-            EventMask, ImageFormat, PropMode, Screen, VisualClass, WindowClass,
+            EventMask, ImageFormat, PropMode, Screen, StackMode, VisualClass, WindowClass,
         },
     },
     rust_connection::RustConnection,
@@ -1751,7 +1751,12 @@ impl X11OverlayPanel {
         self.conn
             .configure_window(
                 self.panel_win,
-                &ConfigureWindowAux::new().x(x).y(y).width(w).height(h),
+                &ConfigureWindowAux::new()
+                    .x(x)
+                    .y(y)
+                    .width(w)
+                    .height(h)
+                    .stack_mode(StackMode::ABOVE),
             )
             .ok();
         apply_x11_panel_shape(
@@ -1845,7 +1850,12 @@ impl X11OverlayPanel {
         self.conn
             .configure_window(
                 self.panel_win,
-                &ConfigureWindowAux::new().x(x).y(y).width(w).height(h),
+                &ConfigureWindowAux::new()
+                    .x(x)
+                    .y(y)
+                    .width(w)
+                    .height(h)
+                    .stack_mode(StackMode::ABOVE),
             )
             .ok();
         apply_x11_panel_shape(
@@ -2011,7 +2021,8 @@ impl X11OverlayPanel {
                     .x(x)
                     .y(y)
                     .width(rendered.width)
-                    .height(rendered.height),
+                    .height(rendered.height)
+                    .stack_mode(StackMode::ABOVE),
             )
             .ok();
         apply_x11_voice_shape(
