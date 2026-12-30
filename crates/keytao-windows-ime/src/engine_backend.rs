@@ -104,6 +104,12 @@ pub trait ImeEngineBackend: Send + Sync {
     /// Notify the session that a key press was left to the application rather
     /// than consumed by the IME.
     fn key_left_to_application(&self, _keysym: u32, _mask: u32) {}
+    /// Tell the overlay that the user is interacting with the list.
+    fn mark_prediction_in_use(&self) {}
+    /// Forget one habit suggestion for the current context and return updated state.
+    fn forget_habit_suggestion(&self, _text: &str) -> Option<ImeState> {
+        None
+    }
     fn state(&self) -> ImeState;
     fn candidate_word_action(
         &self,
@@ -803,6 +809,16 @@ impl ImeEngineBackend for InProcEngine {
         if let Some(session) = self.session() {
             session.key_left_to_application(keysym, mask);
         }
+    }
+
+    fn mark_prediction_in_use(&self) {
+        if let Some(session) = self.session() {
+            session.mark_prediction_in_use();
+        }
+    }
+
+    fn forget_habit_suggestion(&self, text: &str) -> Option<ImeState> {
+        self.session()?.forget_habit_suggestion(text)
     }
 
     fn state(&self) -> ImeState {

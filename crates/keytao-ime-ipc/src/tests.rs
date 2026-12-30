@@ -185,11 +185,15 @@ fn every_request_variant_round_trips() {
             keysym: 0xff08,
             mask: 0x04,
         },
+        Request::MarkPredictionInUse,
+        Request::ForgetHabitSuggestion {
+            text: "下午".into(),
+        },
         Request::VoiceToggle,
         Request::VoiceCancel,
         Request::VoicePoll { ack: 9 },
     ];
-    assert_eq!(requests.len(), 21);
+    assert_eq!(requests.len(), 23);
     for (seq, message) in requests.into_iter().enumerate() {
         assert_round_trip(&Envelope {
             seq: seq as u64,

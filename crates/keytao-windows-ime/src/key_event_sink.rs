@@ -3815,7 +3815,9 @@ fn apply_ime_state(
             let _ = crate::state::with_detached_windows(&state_arc, false, |win, _| {
                 win.arm_prediction_poll(&weak);
             });
-        } else if ime_state.prediction || ime_state.cloud_start.is_some() {
+        } else if (ime_state.prediction && !ime_state.is_unfocused_habit_prediction())
+            || ime_state.cloud_start.is_some()
+        {
             {
                 let mut st = state_arc.borrow_mut();
                 st.prediction_gate.mark_possible();
@@ -3835,6 +3837,10 @@ fn apply_ime_state(
 const PREDICTION_POLL_INITIAL_TICKS: u16 = 140;
 /// Floor of 4.0s remaining ticks whenever the backend reports active loading.
 const PREDICTION_POLL_LOADING_MIN_TICKS: u16 = 80;
+
+/// Bounded remaining ticks while an unfocused habit list is up so an in-flight
+/// AI reply can still merge `Habit` -> `Mixed`/`Ai`, stopping cleanly afterwards.
+const PREDICTION_POLL_HABIT_AI_TICKS: u16 = 40;
 
 /// Bounded poll called by `PREDICTION_POLL_TIMER_ID` after a key or commit so
 /// asynchronously arriving cloud predictions from `keytao-windows-ime-server`
@@ -3875,6 +3881,8 @@ pub(crate) fn poll_cloud_prediction(shared_state: &SharedState) -> bool {
         let sig = st.ime_state.as_ref().map(|ime| {
             (
                 ime.prediction,
+                ime.prediction_source,
+                ime.cloud_focused,
                 ime.prediction_loading,
                 ime.cloud_start,
                 ime.candidates.len(),
@@ -3893,10 +3901,12 @@ pub(crate) fn poll_cloud_prediction(shared_state: &SharedState) -> bool {
     }
     let has_cloud_update =
         latest.prediction || latest.cloud_start.is_some() || latest.prediction_loading;
-    let was_loading = prev_sig.as_ref().is_some_and(|sig| sig.1);
+    let was_loading = prev_sig.as_ref().is_some_and(|sig| sig.3);
     if has_cloud_update || was_loading {
         let next_sig = Some((
             latest.prediction,
+            latest.prediction_source,
+            latest.cloud_focused,
             latest.prediction_loading,
             latest.cloud_start,
             latest.candidates.len(),
@@ -3904,11 +3914,15 @@ pub(crate) fn poll_cloud_prediction(shared_state: &SharedState) -> bool {
             latest.candidates.last().map(|c| c.text.clone()),
         ));
         if next_sig != prev_sig {
-            let keep_polling = latest.prediction_loading;
+            let keep_polling =
+                latest.prediction_loading || latest.is_unfocused_habit_prediction();
             if let Ok(mut st) = shared_state.try_borrow_mut() {
-                if keep_polling {
+                if latest.prediction_loading {
                     st.prediction_poll_ticks =
                         st.prediction_poll_ticks.max(PREDICTION_POLL_LOADING_MIN_TICKS);
+                } else if latest.is_unfocused_habit_prediction() {
+                    st.prediction_poll_ticks =
+                        st.prediction_poll_ticks.min(PREDICTION_POLL_HABIT_AI_TICKS);
                 } else {
                     st.prediction_poll_ticks = 0;
                     st.prediction_context = None;
@@ -4740,6 +4754,36 @@ pub(crate) fn handle_panel_click(shared_state: &SharedState, click: PanelClick) 
         PanelClick::NextPage => session.change_page(false),
     };
     if let Some(ime_state) = ime_state {
+        let _ = apply_ime_state(
+            &context,
+            client_id,
+            shared_state,
+            ime_state,
+            false,
+            true,
+            None,
+        );
+    }
+}
+
+pub(crate) fn handle_forget_habit_click(shared_state: &SharedState, word: &str) {
+    let (context, client_id) = {
+        let st = shared_state.borrow();
+        (
+            st.panel_context.clone().or_else(|| st.key_context.clone()),
+            st.client_id,
+        )
+    };
+    let Some(context) = context else {
+        return;
+    };
+    if client_id == 0 || input_is_blocked(shared_state, Some(&context)) {
+        return;
+    }
+    let Some(session) = runtime_session(shared_state) else {
+        return;
+    };
+    if let Some(ime_state) = session.forget_habit_suggestion(word) {
         let _ = apply_ime_state(
             &context,
             client_id,

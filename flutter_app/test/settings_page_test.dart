@@ -48,6 +48,22 @@ class _Controller extends ViewController {
     calls.add('requestPermission');
     return true;
   }
+
+  @override
+  Future<bool> saveInputHabitsEnabled(bool enabled) async {
+    calls.add('inputHabits:$enabled');
+    inputHabitsSettings = InputHabitsSettingsDto(enabled: enabled);
+    notifyListeners();
+    return true;
+  }
+
+  @override
+  Future<bool> clearInputHabits() async {
+    calls.add('clearInputHabits');
+    inputHabitsCount = 0;
+    notifyListeners();
+    return true;
+  }
 }
 
 class _MotionApi implements RustLibApi {
@@ -752,6 +768,58 @@ void _voiceCases() {
     }
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  for (final (platform, target, size, openInputPage) in [
+    (BridgePlatform.ios, TargetPlatform.iOS, const Size(390, 844), true),
+    (BridgePlatform.macOs, TargetPlatform.macOS, const Size(1200, 860), false),
+  ]) {
+    testWidgets(
+      '${platform.name} input habits toggle and clear with confirmation work without AI',
+      (tester) async {
+        final c = _Controller(platform)
+          ..accountUser = null
+          ..cloudPredictionSettings = null
+          ..inputHabitsSettings = const InputHabitsSettingsDto(enabled: true)
+          ..inputHabitsCount = 42;
+        await _pump(tester, c, size: size);
+        if (openInputPage) {
+          await _open(tester, '输入与候选');
+        }
+
+        // No explanatory sentences on either row.
+        expect(tester.widget<SettingTile>(_tile('记住输入习惯')).description, isNull);
+        expect(tester.widget<SettingTile>(_tile('已记住的习惯')).description, isNull);
+        expect(tester.widget<SettingTile>(_tile('已记住的习惯')).value, '42');
+        expect(tester.widget<AppSwitch>(_switch('记住输入习惯')).value, isTrue);
+
+        // Toggle switch off and back on.
+        await _tap(tester, _switch('记住输入习惯'));
+        expect(c.inputHabitsEnabled, isFalse);
+        expect(c.calls, contains('inputHabits:false'));
+        await _tap(tester, _switch('记住输入习惯'));
+        expect(c.inputHabitsEnabled, isTrue);
+
+        // Tap 清空 -> confirmation dialog -> cancel keeps count.
+        final clearBtn = find.byKey(const ValueKey('input-habits-clear-button'));
+        await _tap(tester, clearBtn);
+        expect(find.text('清空已记住的习惯'), findsOneWidget);
+        await _tap(tester, find.text('取消'));
+        expect(c.inputHabitsCount, 42);
+        expect(c.calls, isNot(contains('clearInputHabits')));
+
+        // Tap 清空 -> confirm clears count to 0 and disables button.
+        await _tap(tester, clearBtn);
+        await _tap(tester, find.widgetWithText(AppButton, '清空').last);
+        expect(c.inputHabitsCount, 0);
+        expect(c.calls, contains('clearInputHabits'));
+        expect(tester.widget<SettingTile>(_tile('已记住的习惯')).value, '0');
+        expect(tester.widget<AppButton>(clearBtn).onPress, isNull);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+      variant: TargetPlatformVariant.only(target),
+    );
+  }
 }
 
 /// Every page in every width, with the text of the system at 1 and 1.5.

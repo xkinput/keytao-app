@@ -151,7 +151,7 @@ impl ImeRuntimeSession {
                     enabled.map_or(0, |enabled| 1 + u8::from(enabled)),
                     Ordering::Release,
                 );
-                self.with_engine(|engine| {
+                self.with_engine_state(|engine| {
                     enabled.map_or_else(|| engine.state(), |enabled| engine.set_ascii_mode(enabled))
                 })
             },

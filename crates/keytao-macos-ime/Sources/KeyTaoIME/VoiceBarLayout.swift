@@ -576,6 +576,19 @@ enum VoiceBarLayoutEngine {
         return ThemeColor(red: foreground.red, green: foreground.green, blue: foreground.blue, alpha: 255)
     }
 
+    /// Soft accent-tinted background and readable foreground for the first
+    /// suggestion of an unfocused habit card (mirrors `keytao_theme::ai_card::habit_first_option_colors`).
+    static func habitFirstOptionColors(theme: ImeTheme) -> (background: ThemeColor, foreground: ThemeColor) {
+        let effectiveBg = effectiveBackground(theme: theme)
+        let accent = panelAccentColor(theme: theme)
+        let isDark = relativeLuminance(effectiveBg) < 0.35
+        let tintAlpha = isDark ? 62 : 42
+        let softBg = ThemeColor(red: accent.red, green: accent.green, blue: accent.blue, alpha: tintAlpha)
+        let renderedBg = mixColor(effectiveBg, softBg, Double(tintAlpha) / 255.0)
+        let text = readableInk(preferred: accent, background: renderedBg)
+        return (softBg, text)
+    }
+
     private static func buttonColors(accent: ThemeColor) -> (ThemeColor, ThemeColor) {
         let white = ThemeColor(red: 255, green: 255, blue: 255, alpha: 255)
         let black = ThemeColor(red: 0, green: 0, blue: 0, alpha: 255)
