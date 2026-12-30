@@ -6,6 +6,7 @@ import 'dart:math' as math;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:keytao/src/app/app.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/app/keyboard_variants.dart';
 import 'package:keytao/src/app/options.dart';
@@ -34,10 +35,13 @@ const _logoPath = String.fromEnvironment(
   'PERF_LOGO_PATH',
   defaultValue: 'assets/logo.png',
 );
-const _outPath = String.fromEnvironment(
+const _outPathDefault = String.fromEnvironment(
   'PERF_OUT_PATH',
   defaultValue: '',
 );
+
+String _outPath = _outPathDefault;
+String _userRoot = '/tmp/keytao-perf-nonexistent';
 
 void _log(String line) {
   stderr.writeln(line);
@@ -119,24 +123,34 @@ class _ProfileCore implements RustLibApi {
         ),
       );
     }
-    userWords = List.generate(
-      20000,
-      (i) => UserWordDto(
-        id: i + 1,
-        word: '自造词条$i',
-        code: 'zz${(i % 9000 + 1000).toString()}',
-      ),
-    );
-    userWordComparisons = [
-      for (final w in userWords)
-        UserWordComparisonDto(
-          entry: w,
-          status: 'new',
-          words: const [],
-          codes: const [],
-        ),
-    ];
+    // Lazy so memory probes that do not open UserWordsPage do not pay for
+    // 40,000 synthetic mock DTOs in the test harness itself.
+    userWords = const [];
+    userWordComparisons = const [];
   }
+
+  List<UserWordDto>? _lazyUserWords;
+  List<UserWordComparisonDto>? _lazyUserWordComparisons;
+
+  List<UserWordDto> _getUserWords() => _lazyUserWords ??= List.generate(
+    20000,
+    (i) => UserWordDto(
+      id: i + 1,
+      word: '自造词条$i',
+      code: 'zz${(i % 9000 + 1000).toString()}',
+    ),
+  );
+
+  List<UserWordComparisonDto> _getUserWordComparisons() =>
+      _lazyUserWordComparisons ??= [
+        for (final w in _getUserWords())
+          UserWordComparisonDto(
+            entry: w,
+            status: 'new',
+            words: const [],
+            codes: const [],
+          ),
+      ];
 
   final _FixtureData fixtures;
   final Map<String, Map<String, dynamic>> themesById = {};
@@ -214,9 +228,9 @@ class _ProfileCore implements RustLibApi {
           }),
         );
       case #crateApiCoreListUserWords:
-        return Future.value(userWords);
+        return Future.value(_getUserWords());
       case #crateApiCoreCompareUserWords:
-        return Future.value(userWordComparisons);
+        return Future.value(_getUserWordComparisons());
       case #crateApiCoreListSystemFontFamilies:
         return Future.value(const [
           SystemFontFamilyDto(
@@ -311,12 +325,12 @@ class _ProfileCore implements RustLibApi {
 }
 
 class _ProfileController extends AppController {
-  _ProfileController(this.profileCore)
+  _ProfileController(this.profileCore, {required String userRoot})
     : super(
-        info: const BridgeInfo(
+        info: BridgeInfo(
           platform: BridgePlatform.linux,
           appVersion: '4.0.0-perf',
-          userRoot: '/tmp/keytao-perf-nonexistent',
+          userRoot: userRoot,
         ),
       ) {
     final keyboardsRaw = (profileCore.fixtures.library['keyboards'] as List)
@@ -470,6 +484,11 @@ class _ProfileController extends AppController {
   }
 
   final _ProfileCore profileCore;
+
+  @override
+  void onResume() {
+    // Keep profile harness free of unmocked bridge calls on resume.
+  }
 
   @override
   Map<String, dynamic> resolveCandidatePanelPreview({
@@ -662,17 +681,236 @@ Map<String, dynamic> _buildEmojiLayout(Map<String, dynamic> baseLayout) {
   return copy;
 }
 
-Future<void> main() async {
+Future<void> main(List<String> args) async {
+  for (final arg in args) {
+    if (arg.startsWith('--out=')) {
+      _outPath = arg.substring('--out='.length);
+    } else if (arg.startsWith('--user-root=')) {
+      _userRoot = arg.substring('--user-root='.length);
+    }
+  }
   if (_outPath.isNotEmpty) {
-    File(_outPath).writeAsStringSync('[perf] main entered\n', flush: true);
+    File(_outPath).writeAsStringSync('[perf] main entered (pid=$pid, args=$args)\n', flush: true);
   }
   try {
-    await _runProfile();
+    if (args.contains('--empty-reference')) {
+      await _runEmptyReference();
+    } else if (args.contains('--memory-probe')) {
+      await _runMemoryProbe();
+    } else {
+      await _runProfile();
+    }
   } catch (e, st) {
     _log('PROFILE BENCHMARK ERROR: $e\n$st');
     await stderr.flush();
     exit(1);
   }
+}
+
+int _countRenderObjects() {
+  var count = 0;
+  void visit(RenderObject ro) {
+    count++;
+    ro.visitChildren(visit);
+  }
+  for (final view in WidgetsBinding.instance.renderViews) {
+    visit(view);
+  }
+  return count;
+}
+
+void _logFootprintSummary(String label) {
+  final res = Process.runSync('/usr/bin/footprint', ['-p', '$pid']);
+  final lines = '${res.stdout}'.split('\n');
+  final fp = lines.where((l) => l.contains('phys_footprint:')).firstOrNull?.trim() ?? '?';
+  final top = lines
+      .where((l) => l.contains(' MB ') && !l.contains('TOTAL') && !l.contains('Footprint:'))
+      .take(6)
+      .map((l) => l.trim().replaceAll(RegExp(r'\s+'), ' '))
+      .join(' | ');
+  _log('[mem] $label: $fp, renderObjects=${_countRenderObjects()} || $top');
+}
+
+void _logFootprint(String label) {
+  final res = Process.runSync('/usr/bin/footprint', ['-p', '$pid']);
+  final text = '${res.stdout}\n${res.stderr}';
+  final cache = PaintingBinding.instance.imageCache;
+  final summary = StringBuffer('\n--- FOOTPRINT [$label] (pid=$pid) ---\n');
+  summary.writeln(
+    'renderObjects=${_countRenderObjects()}, '
+    'imageCache: count=${cache.currentSize}/${cache.maximumSize}, '
+    'bytes=${(cache.currentSizeBytes / (1024 * 1024)).toStringAsFixed(2)}/'
+    '${(cache.maximumSizeBytes / (1024 * 1024)).toStringAsFixed(2)} MB, '
+    'live=${cache.liveImageCount}',
+  );
+  summary.write(text);
+  _log(summary.toString());
+}
+
+Future<void> _runEmptyReference() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  final firstFrameDone = Completer<void>();
+  SchedulerBinding.instance.addPostFrameCallback((_) {
+    if (!firstFrameDone.isCompleted) firstFrameDone.complete();
+  });
+  runApp(const ColoredBox(color: Color(0xFFFFFFFF)));
+  await firstFrameDone.future.timeout(const Duration(seconds: 15));
+  await Future<void>.delayed(const Duration(seconds: 2));
+  _logFootprint('empty_flutter_window_2s');
+  await Future<void>.delayed(const Duration(seconds: 3));
+  _logFootprint('empty_flutter_window_5s');
+  await stdout.flush();
+  exit(0);
+}
+
+bool _setOwnProcessVisible(bool visible) {
+  final res = Process.runSync('/usr/bin/osascript', [
+    '-e',
+    'tell application "System Events" to set visible of '
+        '(first process whose unix id is $pid) to ${visible ? 'true' : 'false'}',
+  ]);
+  if (res.exitCode != 0) {
+    _log('[mem] osascript visible=$visible failed (${res.exitCode}): ${res.stderr}');
+    return false;
+  }
+  return true;
+}
+
+Future<void> _runMemoryProbe() async {
+  WidgetsFlutterBinding.ensureInitialized();
+
+  final fixtures = _FixtureData();
+  final core = _ProfileCore(fixtures);
+  RustLib.initMock(api: core);
+
+  final controller = _ProfileController(core, userRoot: _userRoot);
+  _logFootprint('0_after_fixtures_before_runApp');
+
+  final firstFrameDone = Completer<void>();
+  SchedulerBinding.instance.addPostFrameCallback((_) {
+    if (!firstFrameDone.isCompleted) firstFrameDone.complete();
+  });
+
+  runApp(
+    KeyTaoApp(
+      controller: controller,
+      initialOnboarding: const OnboardingDto(completed: true),
+    ),
+  );
+  _setOwnProcessVisible(true);
+  WidgetsBinding.instance.handleAppLifecycleStateChanged(
+    AppLifecycleState.resumed,
+  );
+
+  await firstFrameDone.future.timeout(const Duration(seconds: 15));
+  await Future<void>.delayed(const Duration(seconds: 2));
+  _logFootprint('1a_after_first_frame_2s');
+  await _pumpFrames(12);
+  await Future<void>.delayed(const Duration(seconds: 2));
+  _logFootprint('1b_after_warmup_12f_2s');
+
+  Future<void> scrollCurrent(int steps) async {
+    final pos = _findTopScrollPosition();
+    if (pos == null) return;
+    final max = pos.maxScrollExtent;
+    if (max <= 0) return;
+    final half = steps ~/ 2;
+    for (var i = 1; i <= half; i++) {
+      pos.jumpTo((max * i / half).clamp(0.0, pos.maxScrollExtent));
+      await _waitFrame();
+    }
+    for (var i = half - 1; i >= 0; i--) {
+      pos.jumpTo((max * i / half).clamp(0.0, pos.maxScrollExtent));
+      await _waitFrame();
+    }
+  }
+
+  // 2. Visit all pages once
+  const allPages = [
+    AppPage.input,
+    AppPage.skin,
+    AppPage.market,
+    AppPage.library,
+    AppPage.ai,
+    AppPage.settings,
+    AppPage.about,
+  ];
+  for (final page in allPages) {
+    controller.selectPage(page);
+    await _pumpFrames(15);
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    _logFootprintSummary('2_page_${page.id}');
+  }
+  await Future<void>.delayed(const Duration(seconds: 2));
+  _logFootprint('2_after_all_pages');
+
+  // 3. Scroll theme, keyboard, and market lists once
+  controller.selectPage(AppPage.skin);
+  await _pumpFrames(15);
+  final showAllBtn = _findElementWhere(
+    (w) => w is AppButton && w.label.startsWith('显示全部'),
+  );
+  if (showAllBtn != null) {
+    (showAllBtn.widget as AppButton).onPress?.call();
+    await _pumpFrames(15);
+  }
+  await scrollCurrent(30);
+
+  final shellEl = _findElementWhere((w) => w is AppShell);
+  if (shellEl != null) {
+    unawaited(openKeyboardLibrary(shellEl, controller));
+    await _pumpFrames(15);
+    await scrollCurrent(30);
+    Navigator.of(shellEl).pop();
+    await _pumpFrames(10);
+  }
+
+  controller.selectPage(AppPage.market);
+  await _pumpFrames(15);
+  final marketState = MarketState.of(controller);
+  for (var p = 0; p < 4 && marketState.hasMore; p++) {
+    await marketState.loadMore();
+    await _pumpFrames(6);
+  }
+  await scrollCurrent(40);
+  await Future<void>.delayed(const Duration(seconds: 2));
+  _logFootprint('3_after_scrolling_lists');
+
+  // 4. Hide window and wait 30s
+  final osHid = _setOwnProcessVisible(false);
+  WidgetsBinding.instance.handleAppLifecycleStateChanged(
+    AppLifecycleState.inactive,
+  );
+  WidgetsBinding.instance.handleAppLifecycleStateChanged(
+    AppLifecycleState.hidden,
+  );
+  await _pumpFrames(4);
+  _log('[mem] hidden (osascript=$osHid), waiting 30s...');
+  await Future<void>.delayed(const Duration(seconds: 30));
+  _logFootprint('4_hidden_30s');
+
+  // 5. Unhide and visit all pages for 10 full rounds
+  if (osHid) _setOwnProcessVisible(true);
+  WidgetsBinding.instance.handleAppLifecycleStateChanged(
+    AppLifecycleState.inactive,
+  );
+  WidgetsBinding.instance.handleAppLifecycleStateChanged(
+    AppLifecycleState.resumed,
+  );
+  await _pumpFrames(10);
+  for (var round = 1; round <= 10; round++) {
+    for (final page in allPages) {
+      controller.selectPage(page);
+      await _pumpFrames(6);
+    }
+    if (round == 1 || round == 5 || round == 10) {
+      await Future<void>.delayed(const Duration(seconds: 2));
+      _logFootprint('5_after_round_$round');
+    }
+  }
+
+  await stdout.flush();
+  exit(0);
 }
 
 Future<void> _runProfile() async {
@@ -683,7 +921,7 @@ Future<void> _runProfile() async {
   final core = _ProfileCore(fixtures);
   RustLib.initMock(api: core);
 
-  final controller = _ProfileController(core);
+  final controller = _ProfileController(core, userRoot: _userRoot);
   final firstFrameDone = Completer<FrameTiming>();
   _TimingBucket? activeBucket;
 
