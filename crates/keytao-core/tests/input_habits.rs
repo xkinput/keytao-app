@@ -170,13 +170,13 @@ fn works_without_ai_provider_and_enforces_desktop_key_rules() {
     assert_eq!(overlay.select_keys, None);
     assert_eq!(overlay.candidates.len(), 3);
 
-    // Before Down: overlay routes through session so core dismisses it cleanly and passes
-    // Left/Right/Up/Space/Enter/digits through to the app/scheme as if there were no list.
+    // Before Down (M1/M2 single rule): only plain Tab, Esc, and Down belong to the list;
+    // Left/Right/Up/Space/Enter bypass empty composition as if there were no list.
     assert!(!should_bypass_empty_composition(XK_TAB, 0, &overlay));
     assert!(!should_bypass_empty_composition(XK_ESCAPE, 0, &overlay));
     assert!(!should_bypass_empty_composition(XK_DOWN, 0, &overlay));
-    assert!(!should_bypass_empty_composition(XK_LEFT, 0, &overlay));
-    assert_eq!(enter_action(&overlay), EnterAction::ForwardToRime);
+    assert!(should_bypass_empty_composition(XK_LEFT, 0, &overlay));
+    assert_eq!(enter_action(&overlay), EnterAction::Bypass);
 
     // Before Down: digit '1' after 第 goes to app/scheme as if there were no list (第 + 1 -> 第1).
     let digit1 = f.session.process_key_result(b'1'.into(), 0).unwrap();
