@@ -1227,6 +1227,10 @@ pub async fn manage_model(
     result.map_err(CoreError::Other)
 }
 
+pub fn has_pending_model_deployments(root: &Path) -> Result<bool, CoreError> {
+    Ok(!crate::runtime_materialize::pending_model_deployments(root)?.is_empty())
+}
+
 pub async fn refresh_schema_model_status(
     core: &Core, root: &Path, host: &impl SchemeHost,
 ) -> Result<GrammarModelsOverview, CoreError> {

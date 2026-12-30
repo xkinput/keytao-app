@@ -2894,10 +2894,25 @@ pub async fn grammar_models_status(
     android_deploy: impl Fn() -> DartFnFuture<String> + Send + Sync,
 ) -> Result<GrammarModelsOverviewDto, String> {
     let state = runtime::state()?;
+    let root = state.host.user_root()?;
+    let core = state.core.clone();
+    let read_root = root.clone();
+    let (overview, has_pending) = tokio::task::spawn_blocking(move || {
+        let overview = keytao_app_core::grammar_models::status(&core, &read_root)?;
+        let pending =
+            keytao_app_core::grammar_models::has_pending_model_deployments(&read_root)?;
+        Ok::<_, keytao_app_core::CoreError>((overview, pending))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+    if !has_pending {
+        return runtime::dto(overview);
+    }
     let _guard = state.install_lock.lock().await;
     let host = InstallHost::new(state.host.clone(), android_deploy);
     runtime::dto(
-        keytao_app_core::grammar_models::refresh_schema_model_status(&state.core, &state.host.user_root()?, &host)
+        keytao_app_core::grammar_models::refresh_schema_model_status(&state.core, &root, &host)
             .await
             .map_err(|error| error.to_string())?,
     )

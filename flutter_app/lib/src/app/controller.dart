@@ -8456,20 +8456,51 @@ class AppController extends ChangeNotifier {
     }
   });
 
+  core.WanxiangGrammarStatusDto _wanxiangGrammarFromOverview(
+    core.GrammarModelsOverviewDto overview,
+  ) {
+    core.GrammarModelItemDto? item;
+    for (final candidate in overview.models) {
+      if (candidate.id == wanxiangHansModelId) {
+        item = candidate;
+        break;
+      }
+    }
+    final enabled = <String>{
+      for (final entry in overview.packageModels.entries)
+        if (entry.value == wanxiangHansModelId) entry.key,
+    };
+    final schemas = overview.schemaModels;
+    if (schemas != null) {
+      for (final entry in schemas.entries) {
+        if (entry.value.values.contains(wanxiangHansModelId)) {
+          enabled.add(entry.key);
+        }
+      }
+    }
+    final enabledPackages = enabled.toList()..sort();
+    return core.WanxiangGrammarStatusDto(
+      available: overview.available,
+      installed: item?.installed ?? false,
+      version: item?.version ?? '',
+      size: item?.size ?? BigInt.zero,
+      enabledPackages: enabledPackages,
+    );
+  }
+
   Future<void> _readWanxiangGrammar() async {
     try {
-      wanxiangGrammar = await core.wanxiangGrammarStatus();
-    } catch (failure) {
-      wanxiangGrammar = null;
-      wanxiangGrammarError ??= errorText(failure);
-    }
-    try {
-      grammarModels = await core.grammarModelsStatus(androidDeploy: _androidDeploy);
-      final errors = grammarModels?.migrationErrors;
+      final overview = await core.grammarModelsStatus(
+        androidDeploy: _androidDeploy,
+      );
+      grammarModels = overview;
+      wanxiangGrammar = _wanxiangGrammarFromOverview(overview);
+      final errors = overview.migrationErrors;
       if (errors != null && errors.isNotEmpty) {
         wanxiangGrammarError = '模型设置等待重新部署\n${errors.join('\n')}';
       }
     } catch (failure) {
+      wanxiangGrammar = null;
       wanxiangGrammarError ??= errorText(failure);
     }
   }
@@ -8626,10 +8657,9 @@ class AppController extends ChangeNotifier {
       );
       try {
         if (isAndroid) await _requireStorage();
-        grammarModels = await save();
-        try {
-          wanxiangGrammar = await core.wanxiangGrammarStatus();
-        } catch (_) {}
+        final overview = await save();
+        grammarModels = overview;
+        wanxiangGrammar = _wanxiangGrammarFromOverview(overview);
         await _readLocal();
       } catch (failure) {
         try {
