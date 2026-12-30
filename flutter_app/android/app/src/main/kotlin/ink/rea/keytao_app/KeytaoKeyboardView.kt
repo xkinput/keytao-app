@@ -18,6 +18,7 @@ import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Region
@@ -87,6 +88,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         fun onIsClipboardEntryPinned(key: String, media: Boolean): Boolean
         fun onClearClipboardHistory()
         fun onCommitClipboardMedia(key: String)
+        fun onConsumeClipboardSuggestion(key: String, timestamp: Long) {}
+        fun onDismissClipboardSuggestions(offers: List<Pair<String, Long>>) {}
         fun onEmojiSearchRequested(active: Boolean)
         fun onUnifiedSearchClearQuery()
         fun onUnifiedSearchToggleLanguage()
@@ -237,6 +240,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val drawingRect: RectF = rect,
         val accessibilityLabel: String? = null,
         val accessibilityHint: String? = null,
+        val suggestionChip: ClipboardSuggestionChip? = null,
+        val fixedButton: Boolean = false,
     ) {
         val isPageButton: Boolean
             get() = command.type == KeyCommandTypes.PREVIOUS_PAGE || command.type == KeyCommandTypes.NEXT_PAGE
@@ -258,7 +263,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private enum class ToolbarIcon(val glyph: String) {
         FUNCTION("\uedba"), SELECTION("\uee6d"), CLIPBOARD("\uea6f"), EMOJI("\ueaf7"),
         GLOBE("\ueb54"), ONE_HANDED("\ueada"), FLOATING("\ued35"), BACK("\uea19"),
-        FORWARD("\uea1f"), EDIT("\ueb04"), SETTINGS("\ueb20"), AI(""),
+        FORWARD("\uea1f"), CLOSE(""), EDIT("\ueb04"), SETTINGS("\ueb20"), AI(""),
         CHINESE("\uf8c5"), ENGLISH("\uf1e1"),
         SELECT_ALL(KeytaoEditIcons.GLYPH_SELECT_ALL),
         COPY(KeytaoEditIcons.GLYPH_COPY),
@@ -489,8 +494,24 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private var clipboardItems: List<ClipboardEntry> = emptyList()
     private var clipboardClearConfirmationPending = false
     private var clipboardOrigin: KeyboardNavigationState? = null
-    private var recentClipboardSuggestion: String? = null
-    private val hideClipboardSuggestionRunnable = Runnable { clearRecentClipboardSuggestion() }
+    private var recentClipboardSuggestions: List<ClipboardSuggestionChip> = emptyList()
+    private var clipboardSuggestionTimeoutMs: Long = 30_000L
+    private var clipboardSuggestionScrollX = 0f
+    private var clipboardSuggestionContentWidth = 0f
+    private var clipboardSuggestionViewport = RectF()
+    private var clipboardSuggestionDownScrollX = 0f
+    private val clipboardSuggestionTouchGuard = ClipboardSuggestionTouchGuard()
+    private var clipboardSuggestionPrunePending = false
+    private val hideClipboardSuggestionRunnable = Runnable { pruneExpiredClipboardSuggestions() }
+    private val clipboardSuggestionFadePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+    }
+    private var clipboardSuggestionFadeStart = Float.NaN
+    private var clipboardSuggestionFadeEnd = Float.NaN
+    private var cachedBoldTypefaceSource: Typeface? = null
+    private var cachedBoldTypefaceValue: Typeface = Typeface.DEFAULT_BOLD
+    private var relativeTimeCacheMinute: Long = Long.MIN_VALUE
+    private val relativeTimeCache = HashMap<Long, String>()
     private var expandedCandidateScrollY = 0f
     private var expandedCandidateOverscrollY = 0f
     private var expandedCandidateContentHeight = 0f
@@ -1192,7 +1213,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             statusMessage = null
         }
         if (next.hasComposition || next.candidatePanel.candidates.isNotEmpty()) {
-            recentClipboardSuggestion = null
+            clearRecentClipboardSuggestion()
         }
         rebuildInteractiveRects()
         if (wasExpanded != candidatePanelExpanded) {
@@ -1258,23 +1279,125 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     fun showRecentClipboardSuggestion(text: String, remainingMs: Long) {
         if (!config.clipboardSuggestionEnabled || text.isBlank() || remainingMs <= 0L) return
-        if (functionPanelActive || candidatePanelExpanded) {
-            closeCandidatePanel()
+        val now = System.currentTimeMillis()
+        val timeoutMs = config.clipboardSuggestionTimeoutSec.coerceIn(5, 120) * 1_000L
+        val copiedAt = (now - (timeoutMs - remainingMs)).coerceAtMost(now)
+        showRecentClipboardSuggestions(
+            listOf(ClipboardSuggestionChip(id = "$text@$copiedAt", key = text, text = text, timestamp = copiedAt)),
+            timeoutMs,
+        )
+    }
+
+    fun showRecentClipboardSuggestions(chips: List<ClipboardSuggestionChip>, timeoutMs: Long = config.clipboardSuggestionTimeoutSec.coerceIn(5, 120) * 1_000L) {
+        if (!config.clipboardSuggestionEnabled || timeoutMs <= 0L) return
+        val now = System.currentTimeMillis()
+        val valid = chips.filter { chip ->
+            (now - chip.timestamp) in 0L..timeoutMs && (chip.isMedia || chip.preview.isNotEmpty())
+        }.take(5)
+        if (valid.isEmpty()) {
+            clearRecentClipboardSuggestion()
+            return
         }
-        recentClipboardSuggestion = text
-        longPressHandler.removeCallbacks(hideClipboardSuggestionRunnable)
-        longPressHandler.postDelayed(hideClipboardSuggestionRunnable, remainingMs)
+        val idsChanged = valid.map { it.id } != recentClipboardSuggestions.map { it.id }
+        val thumbsChanged = !idsChanged && valid.zip(recentClipboardSuggestions).any { (a, b) -> a.thumb !== b.thumb }
+        val timeoutChanged = clipboardSuggestionTimeoutMs != timeoutMs
+        clipboardSuggestionTimeoutMs = timeoutMs
+        if (!idsChanged && !thumbsChanged) {
+            recentClipboardSuggestions = valid
+            if (timeoutChanged) scheduleClipboardSuggestionExpiry()
+            return
+        }
+        if (idsChanged) {
+            if (recentClipboardSuggestions.isNotEmpty()) {
+                clipboardSuggestionTouchGuard.recordShift(SystemClock.uptimeMillis())
+            } else {
+                clipboardSuggestionTouchGuard.invalidatePress()
+            }
+            if (pressedToolbar?.suggestionChip != null) {
+                pressedToolbar = null
+            }
+            recentClipboardSuggestions = valid
+            clipboardSuggestionScrollX = 0f
+        } else {
+            recentClipboardSuggestions = valid
+        }
+        scheduleClipboardSuggestionExpiry()
         rebuildInteractiveRects()
         invalidate()
     }
 
-    fun clearRecentClipboardSuggestion() {
+    fun clearRecentClipboardSuggestion(consume: Boolean = false) {
         longPressHandler.removeCallbacks(hideClipboardSuggestionRunnable)
-        if (recentClipboardSuggestion == null) return
-        recentClipboardSuggestion = null
+        clipboardSuggestionPrunePending = false
+        val previous = recentClipboardSuggestions
+        if (previous.isEmpty()) return
+        if (consume) {
+            listener?.onDismissClipboardSuggestions(previous.map { it.key to it.timestamp })
+        }
+        recentClipboardSuggestions = emptyList()
+        clipboardSuggestionScrollX = 0f
+        clipboardSuggestionContentWidth = 0f
+        clipboardSuggestionTouchGuard.recordShift(SystemClock.uptimeMillis())
+        if (pressedToolbar?.suggestionChip != null) {
+            pressedToolbar = null
+        }
         rebuildInteractiveRects()
         invalidate()
     }
+
+    private fun removeClipboardSuggestionChip(chip: ClipboardSuggestionChip) {
+        val next = recentClipboardSuggestions.filterNot { it.id == chip.id }
+        clipboardSuggestionTouchGuard.recordShift(SystemClock.uptimeMillis())
+        if (next.isEmpty()) {
+            recentClipboardSuggestions = emptyList()
+            clipboardSuggestionScrollX = 0f
+            clipboardSuggestionContentWidth = 0f
+            longPressHandler.removeCallbacks(hideClipboardSuggestionRunnable)
+        } else {
+            recentClipboardSuggestions = next
+            scheduleClipboardSuggestionExpiry()
+        }
+        rebuildInteractiveRects()
+        invalidate()
+    }
+
+    private fun pruneExpiredClipboardSuggestions() {
+        if (toolbarTouchActive && candidateBarContent() == CandidateBarContent.CLIPBOARD_SUGGESTION) {
+            clipboardSuggestionPrunePending = true
+            return
+        }
+        clipboardSuggestionPrunePending = false
+        if (recentClipboardSuggestions.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val remaining = recentClipboardSuggestions.filter { (now - it.timestamp) in 0L..clipboardSuggestionTimeoutMs }
+        if (remaining.size != recentClipboardSuggestions.size) {
+            clipboardSuggestionTouchGuard.recordShift(SystemClock.uptimeMillis())
+            if (pressedToolbar?.suggestionChip != null) {
+                pressedToolbar = null
+            }
+            recentClipboardSuggestions = remaining
+            if (remaining.isEmpty()) {
+                clipboardSuggestionScrollX = 0f
+                clipboardSuggestionContentWidth = 0f
+            }
+            rebuildInteractiveRects()
+            invalidate()
+        }
+        scheduleClipboardSuggestionExpiry()
+    }
+
+    private fun scheduleClipboardSuggestionExpiry() {
+        longPressHandler.removeCallbacks(hideClipboardSuggestionRunnable)
+        if (recentClipboardSuggestions.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val nextExpiryDelay = recentClipboardSuggestions.minOfOrNull { chip ->
+            (chip.timestamp + clipboardSuggestionTimeoutMs - now).coerceAtLeast(1L)
+        } ?: return
+        longPressHandler.postDelayed(hideClipboardSuggestionRunnable, nextExpiryDelay)
+    }
+
+    private fun maxClipboardSuggestionScroll(): Float =
+        (clipboardSuggestionContentWidth - clipboardSuggestionViewport.width()).coerceAtLeast(0f)
 
     fun resetClipboardClearConfirmation() {
         if (!clipboardClearConfirmationPending) return
@@ -1921,7 +2044,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             !state.isPackageSwitcher && usesFullHeightSymbolKeyboard() -> CandidateBarContent.FULL_HEIGHT_SYMBOL_KEYBOARD
             panelModel.candidates.isNotEmpty() -> CandidateBarContent.CANDIDATES
             !backspacePreviewText.isNullOrEmpty() -> CandidateBarContent.BACKSPACE_HINT
-            recentClipboardSuggestion != null -> CandidateBarContent.CLIPBOARD_SUGGESTION
+            shouldShowClipboardSuggestionBar(
+                hasCandidates = false,
+                hasComposition = hasActiveComposition(),
+                hasBackspacePreview = false,
+                expanded = candidatePanelExpanded,
+                hasSuggestions = recentClipboardSuggestions.isNotEmpty(),
+            ) -> CandidateBarContent.CLIPBOARD_SUGGESTION
             else -> CandidateBarContent.TOOLBAR
         }
     }
@@ -2209,6 +2338,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 append(searchStripScrollX.roundToInt()).append('|')
             }
             append(candidateScrollX.roundToInt()).append('|')
+            append(clipboardSuggestionScrollX.roundToInt()).append('|')
+            recentClipboardSuggestions.forEach { append(it.id).append(',') }
+            append('|')
             append(
                 KeytaoRimeSwitchPanel.expandedPanelAccessibilitySignature(
                     expandedScrollY = expandedCandidateScrollY.roundToInt(),
@@ -2306,6 +2438,21 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             )
         }
         toolbarRects.forEachIndexed { index, toolbar ->
+            val targetRect = if (toolbar.suggestionChip != null) {
+                val clipped = clipRectToViewport(
+                    left = toolbar.rect.left,
+                    top = toolbar.rect.top,
+                    right = toolbar.rect.right,
+                    bottom = toolbar.rect.bottom,
+                    viewportLeft = clipboardSuggestionViewport.left,
+                    viewportTop = clipboardSuggestionViewport.top,
+                    viewportRight = clipboardSuggestionViewport.right,
+                    viewportBottom = clipboardSuggestionViewport.bottom,
+                ) ?: return@forEachIndexed
+                RectF(clipped.left, clipped.top, clipped.right, clipped.bottom)
+            } else {
+                toolbar.rect
+            }
             val nodeId = if (candidateBarContent() == CandidateBarContent.CANDIDATES && toolbar.isPageButton) {
                 if (toolbar.command.type == KeyCommandTypes.NEXT_PAGE) accessibilityNextPageNodeId else accessibilityPreviousPageNodeId
             } else {
@@ -2316,7 +2463,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     nodeId,
                     toolbar.accessibilityLabel?.takeIf(String::isNotBlank)
                         ?: toolbar.label.ifBlank { toolbar.secondaryLabel.orEmpty() }.ifBlank { "工具栏按钮" },
-                    toolbar.rect,
+                    targetRect,
                     selected = toolbar.selected,
                     hint = toolbar.accessibilityHint,
                 ) { handleToolbarCommand(toolbar.command) }
@@ -2336,7 +2483,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 AccessibilityTarget(
                     accessibilityClipboardDeleteNodeBase + index,
                     if (delete.pin) clipboardPinLabel(delete.clipboardKey, delete.media)
-                    else if (delete.media) "删除剪贴板项目 ${index + 1}" else "删除剪贴板历史：${delete.clipboardKey}",
+                    else if (delete.media) "删除剪贴板项目 ${index + 1}" else "删除剪贴板历史：${buildClipboardPreview(delete.clipboardKey)}",
                     delete.rect,
                 ) { activateClipboardAction(delete) }
             )
@@ -2468,10 +2615,23 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private inner class KeyboardAccessibilityHelper : ExploreByTouchHelper(this@KeytaoKeyboardView) {
         override fun onPopulateNodeForHost(node: AccessibilityNodeInfoCompat) {
             super.onPopulateNodeForHost(node)
-            if (candidateBarContent() != CandidateBarContent.CANDIDATES || maxCandidateScroll() <= 0f) return
-            node.isScrollable = true
-            if (candidateScrollX > 0f) node.addAction(AccessibilityNodeInfoCompat.ACTION_SCROLL_BACKWARD)
-            if (candidateScrollX < maxCandidateScroll()) node.addAction(AccessibilityNodeInfoCompat.ACTION_SCROLL_FORWARD)
+            when (candidateBarContent()) {
+                CandidateBarContent.CANDIDATES -> {
+                    val maxScroll = maxCandidateScroll()
+                    if (maxScroll <= 0f) return
+                    node.isScrollable = true
+                    if (candidateScrollX > 0f) node.addAction(AccessibilityNodeInfoCompat.ACTION_SCROLL_BACKWARD)
+                    if (candidateScrollX < maxScroll) node.addAction(AccessibilityNodeInfoCompat.ACTION_SCROLL_FORWARD)
+                }
+                CandidateBarContent.CLIPBOARD_SUGGESTION -> {
+                    val maxScroll = maxClipboardSuggestionScroll()
+                    if (maxScroll <= 0f) return
+                    node.isScrollable = true
+                    if (clipboardSuggestionScrollX > 0f) node.addAction(AccessibilityNodeInfoCompat.ACTION_SCROLL_BACKWARD)
+                    if (clipboardSuggestionScrollX < maxScroll) node.addAction(AccessibilityNodeInfoCompat.ACTION_SCROLL_FORWARD)
+                }
+                else -> Unit
+            }
         }
 
         override fun performAccessibilityAction(host: View, action: Int, args: Bundle?): Boolean {
@@ -2484,6 +2644,24 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 val offset = (candidateScrollX + distance).coerceIn(0f, maxCandidateScroll())
                 if (offset != candidateScrollX) {
                     candidateScrollX = offset
+                    rebuildInteractiveRects()
+                    invalidate()
+                    return true
+                }
+            }
+            if (candidateBarContent() == CandidateBarContent.CLIPBOARD_SUGGESTION && maxClipboardSuggestionScroll() > 0f &&
+                (action == AccessibilityNodeInfoCompat.ACTION_SCROLL_FORWARD ||
+                    action == AccessibilityNodeInfoCompat.ACTION_SCROLL_BACKWARD)
+            ) {
+                val offset = nextClipboardSuggestionScrollOffset(
+                    currentScrollX = clipboardSuggestionScrollX,
+                    maxScrollX = maxClipboardSuggestionScroll(),
+                    viewportWidth = clipboardSuggestionViewport.width(),
+                    minStepPx = dp(44f),
+                    forward = action == AccessibilityNodeInfoCompat.ACTION_SCROLL_FORWARD,
+                )
+                if (offset != clipboardSuggestionScrollX) {
+                    clipboardSuggestionScrollX = offset
                     rebuildInteractiveRects()
                     invalidate()
                     return true
@@ -2779,6 +2957,20 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 } else {
                     null
                 }
+                val acceptedToolbar = if (toolbar?.suggestionChip != null) {
+                    if (clipboardSuggestionTouchGuard.beginPress(
+                            chipId = toolbar.suggestionChip.id,
+                            chipLeftPx = toolbar.rect.left,
+                            nowMs = SystemClock.uptimeMillis(),
+                        )
+                    ) {
+                        toolbar
+                    } else {
+                        null
+                    }
+                } else {
+                    toolbar
+                }
                 val inlineCandidate = if (isInCandidateBar(event.y) && hasCandidates) {
                     findCandidate(event.x, event.y)
                 } else {
@@ -2789,13 +2981,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     emojiSearchQuery == null &&
                     !usesFullHeightSymbolKeyboard() &&
                     isInCandidateBar(event.y) &&
-                    toolbar == null &&
+                    acceptedToolbar == null &&
                     inlineCandidate == null &&
                     !candidateExpandPressed
                 keyboardDismissConsumed = false
                 keyboardDismissDownTimeMs = SystemClock.uptimeMillis()
-                pressedToolbar = toolbar
-                toolbarTouchActive = toolbar != null || (
+                pressedToolbar = acceptedToolbar
+                toolbarTouchActive = acceptedToolbar != null || (
                     !functionPanelActive &&
                         !hasCandidates &&
                         emojiSearchQuery == null &&
@@ -2804,6 +2996,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     )
                 toolbarDragging = false
                 toolbarDownScrollX = toolbarScrollX
+                clipboardSuggestionDownScrollX = clipboardSuggestionScrollX
                 candidateTouchActive = !functionPanelActive && !candidateExpandPressed && !toolbarTouchActive &&
                     hasCandidates && candidateViewport.contains(event.x, event.y)
                 pressedInlineCandidate = inlineCandidate.takeIf { candidateTouchActive }
@@ -3011,6 +3204,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 toolbarTouchActive = false
                 toolbarDragging = false
                 toolbarLongPressConsumed = false
+                if (clipboardSuggestionTouchGuard.onTouchCancelled(clipboardSuggestionPrunePending)) {
+                    pruneExpiredClipboardSuggestions()
+                }
                 candidateExpandPressed = false
                 verticalScrollBrakeSurfaceAtDown = null
                 settleVerticalScrollAfterCancellation()
@@ -4256,13 +4452,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         return clipboardItems.mapIndexed { index, entry ->
             val text = entry.text
             if (text != null) {
-                val previewEnd = text.offsetByCodePoints(0, minOf(120, text.codePointCount(0, text.length)))
                 CandidateDrawItem(
                     index = -1000 - index,
                     label = if (listener?.onIsClipboardEntryPinned(entry.key, false) == true) "置顶" else "剪贴 ${index + 1}",
-                    text = text.substring(0, previewEnd),
+                    text = entry.preview,
                     command = KeyCommand.directInput(text),
                     clipboardKey = entry.key,
+                    clipboardEntry = entry,
                 )
             } else {
                 val sizeLabel = if (entry.size >= 1024 * 1024) {
@@ -5398,9 +5594,22 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             canvas.drawText(item.label, textX, centerY + textBaselineOffset(textPaint), textPaint)
             textX += textPaint.measureText(item.label) + inlineGap
         }
+        val relativeTime = item.clipboardEntry?.timestamp?.let(::cachedClipboardRelativeTime).orEmpty()
+        var rightLimit = deleteLeft - padding
+        if (relativeTime.isNotEmpty()) {
+            fitTextSize(sp(panelSecondaryTextSizeSp()), rect.height())
+            val timeWidth = textPaint.measureText(relativeTime)
+            if (rightLimit - textX > timeWidth + dp(36f)) {
+                textPaint.textAlign = Paint.Align.RIGHT
+                textPaint.color = if (item.selected) theme.selectedCommentColor.toArgb() else theme.commentColor.toArgb()
+                canvas.drawText(relativeTime, rightLimit, centerY + textBaselineOffset(textPaint), textPaint)
+                rightLimit -= timeWidth + dp(8f)
+            }
+        }
+        textPaint.textAlign = Paint.Align.LEFT
         fitTextSize(sp(panelPrimaryTextSizeSp()), rect.height())
         textPaint.color = if (item.selected) theme.candidateSelectedForeground.toArgb() else theme.candidateForeground.toArgb()
-        val maxWidth = (deleteLeft - padding - textX).coerceAtLeast(0f)
+        val maxWidth = (rightLimit - textX).coerceAtLeast(0f)
         val preview = TextUtils.ellipsize(item.text, textPaint, maxWidth, TextUtils.TruncateAt.END).toString()
         canvas.drawText(preview, textX, centerY + textBaselineOffset(textPaint), textPaint)
 
@@ -5437,11 +5646,23 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             }
             canvas.drawText(kind, thumbnailRect.centerX(), thumbnailRect.centerY() + textBaselineOffset(textPaint), textPaint)
         }
+        val textX = thumbnailRect.right + inset
+        var rightLimit = rect.right - dp(config.clipboardDeleteHitWidthDp + 64f) - inset
+        val relativeTime = cachedClipboardRelativeTime(entry.timestamp)
+        if (relativeTime.isNotEmpty()) {
+            fitTextSize(sp(panelSecondaryTextSizeSp()), rect.height())
+            val timeWidth = textPaint.measureText(relativeTime)
+            if (rightLimit - textX > timeWidth + dp(36f)) {
+                textPaint.textAlign = Paint.Align.RIGHT
+                textPaint.color = if (item.selected) theme.selectedCommentColor.toArgb() else theme.commentColor.toArgb()
+                canvas.drawText(relativeTime, rightLimit, rect.centerY() + textBaselineOffset(textPaint), textPaint)
+                rightLimit -= timeWidth + dp(8f)
+            }
+        }
         textPaint.textAlign = Paint.Align.LEFT
         fitTextSize(sp(panelPrimaryTextSizeSp()), rect.height())
         textPaint.color = if (item.selected) theme.candidateSelectedForeground.toArgb() else theme.candidateForeground.toArgb()
-        val textX = thumbnailRect.right + inset
-        val maxWidth = (rect.right - dp(config.clipboardDeleteHitWidthDp + 64f) - inset - textX).coerceAtLeast(0f)
+        val maxWidth = (rightLimit - textX).coerceAtLeast(0f)
         val preview = TextUtils.ellipsize(item.text, textPaint, maxWidth, TextUtils.TruncateAt.END).toString()
         canvas.drawText(preview, textX, rect.centerY() + textBaselineOffset(textPaint), textPaint)
         drawClipboardDelete(canvas, item, rect)
@@ -5898,61 +6119,275 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         return rects
     }
 
+    private fun cachedClipboardRelativeTime(timestampMs: Long): String {
+        if (timestampMs <= 0L) return ""
+        val nowMs = System.currentTimeMillis()
+        val minuteBucket = nowMs / 60_000L
+        if (minuteBucket != relativeTimeCacheMinute) {
+            relativeTimeCacheMinute = minuteBucket
+            relativeTimeCache.clear()
+        }
+        return relativeTimeCache.getOrPut(timestampMs) {
+            formatClipboardRelativeTime(timestampMs, nowMs)
+        }
+    }
+
+    private fun boldThemeTypeface(): Typeface {
+        val base = theme.typeface
+        if (base !== cachedBoldTypefaceSource) {
+            cachedBoldTypefaceSource = base
+            cachedBoldTypefaceValue = Typeface.create(base, Typeface.BOLD)
+        }
+        return cachedBoldTypefaceValue
+    }
+
     private fun drawClipboardSuggestionBar(canvas: Canvas, barHeight: Float, leftPadding: Float) {
-        val text = recentClipboardSuggestion ?: return
-        toolbarRects.getOrNull(0)?.let { drawClipboardPasteChip(canvas, it, it.secondaryLabel ?: text) }
-        toolbarRects.getOrNull(1)?.let { drawBannerBackButton(canvas, it.rect, isToolbarPressed(it)) }
+        if (recentClipboardSuggestions.isEmpty()) return
+        val chips = toolbarRects.filter { it.suggestionChip != null }
+        val fixedButtons = toolbarRects.filter { it.fixedButton }
+        val viewport = clipboardSuggestionViewport
+        if (chips.isNotEmpty() && viewport.width() > 1f) {
+            val hasRightOverflow = maxClipboardSuggestionScroll() - clipboardSuggestionScrollX > dp(1f)
+            if (hasRightOverflow) {
+                val saveId = canvas.saveLayer(viewport, null)
+                canvas.clipRect(viewport)
+                chips.forEachIndexed { index, item ->
+                    if (item.rect.right > viewport.left && item.rect.left < viewport.right) {
+                        drawClipboardPasteChip(canvas, item, isFirst = index == 0)
+                    }
+                }
+                val fadeWidth = dp(24f).coerceAtMost(viewport.width() * 0.25f)
+                val fadeStart = viewport.right - fadeWidth
+                val fadeEnd = viewport.right
+                if (fadeStart != clipboardSuggestionFadeStart || fadeEnd != clipboardSuggestionFadeEnd) {
+                    clipboardSuggestionFadeStart = fadeStart
+                    clipboardSuggestionFadeEnd = fadeEnd
+                    clipboardSuggestionFadePaint.shader = LinearGradient(
+                        fadeStart,
+                        0f,
+                        fadeEnd,
+                        0f,
+                        Color.BLACK,
+                        Color.TRANSPARENT,
+                        Shader.TileMode.CLAMP,
+                    )
+                }
+                canvas.drawRect(fadeStart, viewport.top, fadeEnd, viewport.bottom, clipboardSuggestionFadePaint)
+                canvas.restoreToCount(saveId)
+            } else {
+                canvas.save()
+                canvas.clipRect(viewport)
+                chips.forEachIndexed { index, item ->
+                    if (item.rect.right > viewport.left && item.rect.left < viewport.right) {
+                        drawClipboardPasteChip(canvas, item, isFirst = index == 0)
+                    }
+                }
+                canvas.restore()
+            }
+        }
+        fixedButtons.forEach { button ->
+            drawClipboardSuggestionFixedButton(canvas, button)
+        }
+    }
+
+    private fun drawClipboardSuggestionFixedButton(canvas: Canvas, item: ToolbarRect) {
+        val pressed = isToolbarPressed(item)
+        if (pressed) {
+            drawToolbarSurface(canvas, item.rect, pressed = true, active = false)
+        }
+        val color = toolbarForegroundColor(pressed = pressed, active = false)
+        item.icon?.let { icon ->
+            drawToolbarIcon(canvas, icon, item.rect, color, fallbackLabel = item.label)
+        }
     }
 
     private fun clipboardSuggestionToolbarLayout(barHeight: Float, leftPadding: Float): List<ToolbarRect> {
-        val text = recentClipboardSuggestion ?: return emptyList()
+        val offers = recentClipboardSuggestions
+        if (offers.isEmpty()) {
+            clipboardSuggestionContentWidth = 0f
+            clipboardSuggestionViewport = RectF()
+            return emptyList()
+        }
         val inset = barVerticalInset(barHeight)
         val chipHeight = (barHeight - 2f * inset).coerceAtLeast(0f)
         val top = inset
         val gap = dp(6f)
-        val backWidth = dp(40f).coerceAtMost((width - leftPadding * 2f).coerceAtLeast(0f))
-        val backLeft = (width - leftPadding - backWidth).coerceAtLeast(leftPadding)
-        val pasteRight = (backLeft - gap).coerceAtLeast(leftPadding)
-        val paste = ToolbarRect(
-            "粘贴",
-            KeyCommand.edit("pasteText", text),
-            RectF(leftPadding, top, pasteRight, top + chipHeight),
-            secondaryLabel = text.replace(whitespaceRegex, " ").trim(),
+        val buttonWidth = dp(36f).coerceAtMost(((width - leftPadding * 2f) / 3f).coerceAtLeast(0f))
+        val closeLeft = (width - leftPadding - buttonWidth).coerceAtLeast(leftPadding)
+        val clipboardLeft = (closeLeft - gap - buttonWidth).coerceAtLeast(leftPadding)
+        val viewportRight = (clipboardLeft - gap).coerceAtLeast(leftPadding)
+        clipboardSuggestionViewport = RectF(leftPadding, top, viewportRight, top + chipHeight)
+
+        val single = offers.size == 1
+        val maxChipWidth = if (single) {
+            clipboardSuggestionViewport.width().coerceAtLeast(0f)
+        } else {
+            (width * 0.40f).coerceAtLeast(dp(96f)).coerceAtMost(clipboardSuggestionViewport.width().coerceAtLeast(dp(96f)))
+        }
+        val minChipWidth = dp(56f).coerceAtMost(maxChipWidth)
+        val paddingX = dp(11f)
+        val inlineGap = dp(6f)
+
+        val chipWidths = offers.mapIndexed { index, chip ->
+            if (single) {
+                clipboardSuggestionViewport.width().coerceAtLeast(0f)
+            } else {
+                var contentW = 0f
+                if (index == 0) {
+                    val prevTypeface = textPaint.typeface
+                    textPaint.typeface = boldThemeTypeface()
+                    fitTextSize(sp(labelSizeSp), chipHeight)
+                    contentW += textPaint.measureText("粘贴") + inlineGap
+                    textPaint.typeface = prevTypeface
+                }
+                if (chip.isMedia) {
+                    val thumbSide = (chipHeight - dp(8f)).coerceAtLeast(dp(18f))
+                    contentW += thumbSide
+                } else {
+                    fitTextSize(sp(commentSizeSp), chipHeight)
+                    contentW += textPaint.measureText(chip.preview)
+                }
+                (contentW + paddingX * 2f).coerceIn(minChipWidth, maxChipWidth)
+            }
+        }
+        clipboardSuggestionContentWidth = if (chipWidths.isEmpty()) 0f else {
+            chipWidths.sum() + gap * (chipWidths.size - 1)
+        }
+        clipboardSuggestionScrollX = clipboardSuggestionScrollX.coerceIn(0f, maxClipboardSuggestionScroll())
+
+        val rects = mutableListOf<ToolbarRect>()
+        var x = leftPadding - clipboardSuggestionScrollX
+        offers.forEachIndexed { index, chip ->
+            val w = chipWidths[index]
+            val preview = chip.preview
+            val command = if (chip.isMedia) {
+                KeyCommand.panel("pasteSuggestionMedia:${chip.id}")
+            } else {
+                KeyCommand.panel("pasteSuggestion:${chip.id}")
+            }
+            rects.add(
+                ToolbarRect(
+                    label = if (index == 0) "粘贴" else preview.ifEmpty { "图片" },
+                    command = command,
+                    rect = RectF(x, top, x + w, top + chipHeight),
+                    secondaryLabel = preview,
+                    accessibilityLabel = if (chip.isMedia) "粘贴图片" else "粘贴 $preview",
+                    suggestionChip = chip,
+                ),
+            )
+            x += w + gap
+        }
+        rects.add(
+            ToolbarRect(
+                label = "剪贴板",
+                command = KeyCommand.panel("clipboard"),
+                rect = RectF(clipboardLeft, top, clipboardLeft + buttonWidth, top + chipHeight),
+                icon = ToolbarIcon.CLIPBOARD,
+                accessibilityLabel = "打开剪贴板",
+                fixedButton = true,
+            ),
         )
-        val back = ToolbarRect(
-            "返回",
-            KeyCommand.panel("dismissClipboard"),
-            RectF(backLeft, top, backLeft + backWidth, top + chipHeight),
-            icon = ToolbarIcon.BACK,
+        rects.add(
+            ToolbarRect(
+                label = "关闭",
+                command = KeyCommand.panel("dismissClipboard"),
+                rect = RectF(closeLeft, top, closeLeft + buttonWidth, top + chipHeight),
+                icon = ToolbarIcon.CLOSE,
+                accessibilityLabel = "关闭粘贴提示",
+                fixedButton = true,
+            ),
         )
-        return listOf(paste, back)
+        return rects
     }
 
-    private fun drawClipboardPasteChip(canvas: Canvas, item: ToolbarRect, preview: String) {
+    private fun drawClipboardPasteChip(canvas: Canvas, item: ToolbarRect, isFirst: Boolean) {
+        val chip = item.suggestionChip ?: return
         val pressed = isToolbarPressed(item)
-        drawToolbarSurface(canvas, item.rect, pressed, active = true)
+        val spaceKey = theme.keyStyle("space", accent = false, selected = false, shiftOn = false)
+        val chipSurface = resolveClipboardChipSurface(
+            toolbarButtonBg = theme.toolbar.themeColor("buttonBackground").toRgba(),
+            toolbarButtonBorder = theme.toolbar.themeColor("buttonBorderColor").toRgba(),
+            toolbarButtonBorderWidthDp = theme.toolbar.getDouble("buttonBorderWidth").toFloat(),
+            toolbarPressedBg = theme.toolbar.themeColor("pressedBackground").toRgba(),
+            toolbarActiveBorder = theme.toolbar.themeColor("activeBorderColor").toRgba(),
+            toolbarCornerRadiusDp = theme.toolbar.getDouble("buttonCornerRadius").toFloat(),
+            toolbarForeground = theme.toolbar.themeColor("foreground").toRgba(),
+            toolbarSelectedForeground = theme.toolbar.themeColor("selectedForeground").toRgba(),
+            keyBg = theme.key.background.toRgba(),
+            keyPressedBg = theme.key.pressedBackground.toRgba(),
+            keyBorder = theme.key.borderColor.toRgba(),
+            keyBorderWidthDp = theme.key.borderWidth,
+            keyCornerRadiusDp = theme.key.cornerRadius,
+            keyForeground = theme.keyForeground.toRgba(),
+            spaceKeyBg = spaceKey.background.toRgba(),
+            spaceKeyPressedBg = spaceKey.pressedBackground.toRgba(),
+            spaceKeyBorder = spaceKey.borderColor.toRgba(),
+            spaceKeyBorderWidthDp = spaceKey.borderWidth,
+            barBackground = effectiveCandidateBarBackgroundRgba(),
+            pressed = pressed,
+        )
+        drawSurfaceShadow(canvas, item.rect, pressed, chipSurface.cornerRadiusDp)
+        val radius = clampedCornerRadius(dp(chipSurface.cornerRadiusDp), item.rect.width(), item.rect.height())
+        paint.style = Paint.Style.FILL
+        paint.color = chipSurface.fill.toArgb()
+        canvas.drawRoundRect(item.rect, radius, radius, paint)
+        val borderWidth = dp(chipSurface.borderWidthDp)
+        if (borderWidth > 0f && chipSurface.borderColor.alpha > 0) {
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = borderWidth
+            paint.color = chipSurface.borderColor.toArgb()
+            val borderRect = RectF(item.rect).apply { inset(borderWidth / 2f, borderWidth / 2f) }
+            canvas.drawRoundRect(borderRect, radius, radius, paint)
+        }
 
-        val padding = dp(13f)
-        val inlineGap = dp(8f)
-        textPaint.textAlign = Paint.Align.LEFT
-        val fittedLabel = fitTextSize(sp(labelSizeSp), item.rect.height())
-        val labelWidth = textPaint.measureText(item.label)
-        val labelX = item.rect.left + padding
-        val textY = item.rect.centerY() + fittedLabel.baselineOffsetPx
+        val padding = dp(11f)
+        val inlineGap = dp(6f)
+        var cursorX = item.rect.left + padding
+        val maxRight = (item.rect.right - padding).coerceAtLeast(cursorX)
 
         canvas.save()
-        canvas.clipRect(item.rect.left + padding, item.rect.top, item.rect.right - padding, item.rect.bottom)
-        textPaint.color = toolbarForegroundColor(pressed = pressed, active = true)
-        canvas.drawText(item.label, labelX, textY, textPaint)
+        canvas.clipRect(item.rect.left + dp(4f), item.rect.top, item.rect.right - dp(4f), item.rect.bottom)
 
-        val fittedPreview = fitTextSize(sp(commentSizeSp), item.rect.height())
-        textPaint.color = theme.toolbar.themeColor(if (pressed) "selectedForeground" else "foreground").toArgb()
-        canvas.drawText(
-            preview,
-            labelX + labelWidth + inlineGap,
-            item.rect.centerY() + fittedPreview.baselineOffsetPx,
-            textPaint,
-        )
+        if (isFirst) {
+            val previousTypeface = textPaint.typeface
+            textPaint.typeface = boldThemeTypeface()
+            textPaint.textAlign = Paint.Align.LEFT
+            val fittedLabel = fitTextSize(sp(labelSizeSp), item.rect.height())
+            val labelWidth = textPaint.measureText("粘贴")
+            textPaint.color = readableAccentArgb(chipSurface.compositedFill)
+            canvas.drawText("粘贴", cursorX, item.rect.centerY() + fittedLabel.baselineOffsetPx, textPaint)
+            textPaint.typeface = previousTypeface
+            cursorX += labelWidth + inlineGap
+        }
+
+        if (chip.isMedia) {
+            val side = (item.rect.height() - dp(8f)).coerceAtLeast(dp(16f)).coerceAtMost((maxRight - cursorX).coerceAtLeast(0f))
+            if (side > dp(8f)) {
+                val top = item.rect.centerY() - side / 2f
+                val target = RectF(cursorX, top, cursorX + side, top + side)
+                val thumb = chip.thumb
+                if (thumb != null) {
+                    paint.style = Paint.Style.FILL
+                    paint.alpha = 255
+                    canvas.drawBitmap(thumb, null, target, paint)
+                } else {
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = max(1f, dp(0.8f))
+                    paint.color = theme.candidateBorderColor.toArgb()
+                    canvas.drawRoundRect(target, dp(4f), dp(4f), paint)
+                }
+            }
+        } else {
+            val preview = item.secondaryLabel ?: chip.preview
+            val available = (maxRight - cursorX).coerceAtLeast(0f)
+            if (available > dp(4f) && preview.isNotEmpty()) {
+                textPaint.textAlign = Paint.Align.LEFT
+                val fittedPreview = fitTextSize(sp(commentSizeSp), item.rect.height())
+                textPaint.color = chipSurface.foreground.toArgb()
+                val ellipsized = TextUtils.ellipsize(preview, textPaint, available, TextUtils.TruncateAt.END).toString()
+                canvas.drawText(ellipsized, cursorX, item.rect.centerY() + fittedPreview.baselineOffsetPx, textPaint)
+            }
+        }
         canvas.restore()
     }
 
@@ -6281,6 +6716,16 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             val activeColor = if (aiWorkingActive) aiSparkleAccentColor() else color
             val phase = if (aiWorkingActive) aiSparklePhase else null
             drawAiSparkle(canvas, rect.centerX(), rect.centerY(), size, activeColor, phase)
+        } else if (icon == ToolbarIcon.CLOSE) {
+            val half = (size * 0.34f).coerceAtLeast(dp(5f))
+            val prevCap = paint.strokeCap
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = max(dp(1.8f), 2f)
+            paint.strokeCap = Paint.Cap.ROUND
+            paint.color = color
+            canvas.drawLine(rect.centerX() - half, rect.centerY() - half, rect.centerX() + half, rect.centerY() + half, paint)
+            canvas.drawLine(rect.centerX() + half, rect.centerY() - half, rect.centerX() - half, rect.centerY() + half, paint)
+            paint.strokeCap = prevCap
         } else {
             drawIcon(canvas, icon.glyph, rect.centerX(), rect.centerY(), size, color, fallback = fallbackLabel)
         }
@@ -8809,7 +9254,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         ViewCompat.setStateDescription(this, visibleDeploymentHint)
         clipboardClearConfirmationPending = false
         clipboardOrigin = null
-        recentClipboardSuggestion = null
+        clearRecentClipboardSuggestion()
         expandedCandidates = emptyList()
         cancelExpandedCandidateRequest()
         clipboardItemsLoading = false
@@ -8918,6 +9363,28 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             return true
         }
         if (command.type == KeyCommandTypes.PANEL) {
+            if (command.value?.startsWith("pasteSuggestion:") == true) {
+                val id = command.value.removePrefix("pasteSuggestion:")
+                val chip = recentClipboardSuggestions.firstOrNull { it.id == id }
+                if (chip != null && !chip.text.isNullOrEmpty()) {
+                    listener?.onConsumeClipboardSuggestion(chip.key, chip.timestamp)
+                    removeClipboardSuggestionChip(chip)
+                    listener?.onKeyCommand(KeyCommand.edit("pasteSuggestionText", chip.text))
+                    performConfiguredSelectionFeedback()
+                }
+                return true
+            }
+            if (command.value?.startsWith("pasteSuggestionMedia:") == true) {
+                val id = command.value.removePrefix("pasteSuggestionMedia:")
+                val chip = recentClipboardSuggestions.firstOrNull { it.id == id }
+                if (chip != null) {
+                    listener?.onConsumeClipboardSuggestion(chip.key, chip.timestamp)
+                    removeClipboardSuggestionChip(chip)
+                    listener?.onCommitClipboardMedia(chip.key)
+                    performConfiguredSelectionFeedback()
+                }
+                return true
+            }
             if (command.value?.startsWith("pasteMedia:") == true) {
                 listener?.onCommitClipboardMedia(command.value.removePrefix("pasteMedia:"))
                 performConfiguredSelectionFeedback()
@@ -8926,7 +9393,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             }
             when (command.value) {
                 "close" -> closeCandidatePanel()
-                "dismissClipboard" -> clearRecentClipboardSuggestion()
+                "dismissClipboard" -> clearRecentClipboardSuggestion(consume = true)
                 "rime" -> {
                     openFunctionPanel(FunctionPanelMode.RIME)
                     listener?.onKeyCommand(KeyCommand(KeyCommandTypes.RIME_MENU))
@@ -9762,6 +10229,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 ) {
                     toolbarTouchActive = false
                     pressedToolbar = null
+                    if (clipboardSuggestionTouchGuard.onTouchCancelled(clipboardSuggestionPrunePending)) {
+                        pruneExpiredClipboardSuggestions()
+                    }
                     updateKeyboardDismissGesture(x, y)
                 } else if (!toolbarDragging && abs(deltaX) > touchSlop && abs(deltaX) > abs(deltaY)) {
                     toolbarDragging = true
@@ -9770,12 +10240,22 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     pressedToolbar = null
                 }
                 if (toolbarDragging) {
-                    if (candidateBarContent() == CandidateBarContent.TOOLBAR) {
-                        toolbarScrollX = (toolbarDownScrollX - deltaX).coerceIn(0f, maxToolbarScroll())
-                        rebuildInteractiveRects()
+                    when (candidateBarContent()) {
+                        CandidateBarContent.TOOLBAR -> {
+                            toolbarScrollX = (toolbarDownScrollX - deltaX).coerceIn(0f, maxToolbarScroll())
+                            rebuildInteractiveRects()
+                        }
+                        CandidateBarContent.CLIPBOARD_SUGGESTION -> {
+                            clipboardSuggestionTouchGuard.invalidatePress()
+                            clipboardSuggestionScrollX = (clipboardSuggestionDownScrollX - deltaX)
+                                .coerceIn(0f, maxClipboardSuggestionScroll())
+                            rebuildInteractiveRects()
+                        }
+                        else -> Unit
                     }
                 } else if (toolbar != null && !toolbar.rect.contains(x, y)) {
                     longPressHandler.removeCallbacks(toolbarLongPressRunnable)
+                    if (toolbar.suggestionChip != null) clipboardSuggestionTouchGuard.invalidatePress()
                     pressedToolbar = null
                 }
                 invalidate()
@@ -9966,10 +10446,22 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             toolbarTouchActive = false
             toolbarDragging = false
             toolbarLongPressConsumed = false
+            val allowSuggestionTap = if (toolbar?.suggestionChip != null) {
+                val live = toolbarRects.firstOrNull { it.suggestionChip?.id == toolbar.suggestionChip.id }
+                live != null && live.rect.contains(x, y) &&
+                    clipboardSuggestionViewport.contains(x, y) &&
+                    clipboardSuggestionTouchGuard.canActivate(toolbar.suggestionChip.id, live.rect.left, dp(2f))
+            } else {
+                true
+            }
             if (!wasDragging && !longPressConsumed &&
+                allowSuggestionTap &&
                 toolbar != null && toolbar.rect.contains(x, y) &&
                 (!toolbar.isPageButton || (abs(x - downX) <= touchSlop && abs(y - downY) <= touchSlop))) {
                 handleToolbarCommand(toolbar.command)
+            }
+            if (clipboardSuggestionPrunePending) {
+                pruneExpiredClipboardSuggestions()
             }
             return true
         }
@@ -10863,6 +11355,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun findToolbar(x: Float, y: Float): ToolbarRect? {
+        if (candidateBarContent() == CandidateBarContent.CLIPBOARD_SUGGESTION) {
+            toolbarRects.firstOrNull { it.fixedButton && it.rect.contains(x, y) }?.let { return it }
+            if (!clipboardSuggestionViewport.contains(x, y)) return null
+            return toolbarRects.firstOrNull { it.suggestionChip != null && it.rect.contains(x, y) }
+        }
         return toolbarRects.firstOrNull { it.rect.contains(x, y) }
     }
 
@@ -11035,6 +11532,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun clearRecentClipboardSuggestionForCommand(command: KeyCommand) {
         if (command.type == KeyCommandTypes.SHIFT) return
+        if (command.type == KeyCommandTypes.PANEL &&
+            (command.value?.startsWith("pasteSuggestion:") == true ||
+                command.value?.startsWith("pasteSuggestionMedia:") == true)
+        ) {
+            return
+        }
         clearRecentClipboardSuggestion()
     }
 
