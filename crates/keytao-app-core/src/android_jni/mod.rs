@@ -293,6 +293,8 @@ struct AndroidImeStateJson {
     schema_name: String,
     accepted: bool,
     prediction: bool,
+    #[serde(rename = "prediction_source", skip_serializing_if = "Option::is_none")]
+    prediction_source: Option<keytao_core::PredictionSource>,
     #[serde(rename = "prediction_loading")]
     prediction_loading: bool,
     #[serde(rename = "cloud_start")]
@@ -350,6 +352,7 @@ fn android_state_json(state: keytao_core::ImeState, accepted: bool) -> String {
         schema_name: state.schema_name,
         accepted,
         prediction: state.prediction,
+        prediction_source: state.prediction_source,
         prediction_loading: state.prediction_loading,
         cloud_start: state.cloud_start,
         cloud_focused: state.cloud_focused,
@@ -1460,6 +1463,42 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeInvalid
         if let Some(session) = android_session(session) {
             session.invalidate_prediction_context();
         }
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeMarkPredictionInUse(
+    _env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    session: jlong,
+) {
+    android_jni_guard("nativeMarkPredictionInUse", (), || {
+        if let Some(session) = android_session(session) {
+            session.mark_prediction_in_use();
+        }
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeForgetHabitSuggestion(
+    mut env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    session: jlong,
+    text: JString<'_>,
+) -> jstring {
+    android_jni_guard("nativeForgetHabitSuggestion", std::ptr::null_mut(), || {
+        let Some(session) = android_session(session) else {
+            return std::ptr::null_mut();
+        };
+        let Some(text) = optional_jni_raw_text(&mut env, text) else {
+            return std::ptr::null_mut();
+        };
+        let Some(state) = session.forget_habit_suggestion(&text) else {
+            return std::ptr::null_mut();
+        };
+        jni_string(&mut env, &android_state_json(state, true))
     })
 }
 

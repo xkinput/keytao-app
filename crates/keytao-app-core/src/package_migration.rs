@@ -736,6 +736,8 @@ fn preserved_during_migration(name: &str) -> bool {
             | keytao_core::RELOAD_STAMP_FILE_NAME
             | keytao_core::english_mode::SETTINGS_FILE
             | keytao_core::english_mode::SETTINGS_LOCK_FILE
+            | keytao_core::input_habits::HABITS_FILE
+            | keytao_core::input_habits::HABITS_LOCK_FILE
             | crate::account::USER_DICTIONARY
             | "keytao.user.remove.txt"
             | crate::user_words::USER_WORDS_LOCK_FILE

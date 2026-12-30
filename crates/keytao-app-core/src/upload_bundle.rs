@@ -156,6 +156,8 @@ fn allowed(name: &str) -> Result<(), CoreError> {
             let lower = part.to_ascii_lowercase();
             matches!(lower.as_str(), "sync" | "logs" | "installation.yaml" | "user.yaml")
                 || lower == "auth-tokens.json"
+                || lower == keytao_core::input_habits::HABITS_FILE
+                || lower == keytao_core::input_habits::HABITS_LOCK_FILE
                 || lower.ends_with(".log")
                 || lower.contains(".broken-")
         })
