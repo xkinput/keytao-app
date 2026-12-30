@@ -43,6 +43,26 @@ fn notify_mobile(host: &impl ImeHost, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Lets the height in keyboard.yaml show where the phone settings hide it. With [stored], only
+/// if they hold just that height.
+fn show_own_height(path: &Path, stored: Option<f64>) -> Result<(), String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    crate::ime_settings::forget_stored_keyboard_height(
+        &crate::addon::android_ime_config_path(path.parent().ok_or("Missing keyboard directory")?),
+        stored,
+    )?;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let _ = (path, stored);
+    Ok(())
+}
+
+fn height_of(layout_json: &str) -> Option<f64> {
+    serde_json::from_str::<serde_json::Value>(layout_json)
+        .ok()?
+        .get("height")?
+        .as_f64()
+}
+
 pub fn get_keyboard_library(host: impl ImeHost) -> Result<Vec<KeyboardSummary>, String> {
     let path = keyboard_path(&host)?;
     if let Ok(true) = keyboard_store::repair_and_complete_keyboards(&path) {
@@ -64,7 +84,14 @@ pub fn get_active_keyboard_status(host: impl ImeHost) -> Result<ActiveKeyboardSt
 
 pub fn apply_keyboard(host: impl ImeHost, id: &str) -> Result<KeyboardSummary, String> {
     let path = keyboard_path(&host)?;
+    let before = keytao_theme::resolve_keyboard_from_paths(None, Some(&path))
+        .ok()
+        .map(|keyboard| keyboard.height.into());
     let summary = keyboard_store::apply_keyboard(&path, id)?;
+    // Older versions stored the height of the keyboard before for all keyboards.
+    if before.is_some() {
+        show_own_height(&path, before)?;
+    }
     notify_mobile(&host, &path)?;
     Ok(summary)
 }
@@ -117,7 +144,14 @@ pub fn save_keyboard_document(
     apply: bool,
 ) -> Result<KeyboardSummary, String> {
     let path = keyboard_path(&host)?;
+    let before = keyboard_store::get_keyboard_document(&path, id)
+        .ok()
+        .and_then(|document| height_of(&document.layout_json));
     let summary = keyboard_store::save_keyboard_document(&path, id, layout_json, apply)?;
+    let edited = height_of(layout_json);
+    if edited.is_some() && edited != before {
+        show_own_height(&path, None)?;
+    }
     if summary.current {
         notify_mobile(&host, &path)?;
     }

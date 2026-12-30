@@ -689,4 +689,96 @@ do {
     expect(baselines.allSatisfy { $0 > 5 && $0 < boxHeight - 15 }, "text must stay in its box: \(baselines)")
 }
 
+// Work-counting checks for key-path caches (non-flaky, zero wall-clock assertions).
+do {
+    let font = NSFont.systemFont(ofSize: 16, weight: .regular)
+    let color = ThemeColor(red: 24, green: 28, blue: 36, alpha: 255).nsColor
+    let view = ThemeInkTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 30))
+
+    // Warm one entry, then repeat 50 times across alternating strings to prove CTLine reuse.
+    view.setPlainText("键道", font: font, color: color)
+    view.setPlainText("输入法", font: font, color: color)
+    let hitsBefore = ThemeInkTextView.plainLineCacheHits
+    let missesBefore = ThemeInkTextView.plainLineCacheMisses
+    for i in 0..<50 {
+        view.setPlainText(i % 2 == 0 ? "键道" : "输入法", font: font, color: color)
+    }
+    expect(
+        ThemeInkTextView.plainLineCacheMisses == missesBefore,
+        "Repeated plain text must not reshape CTLine (misses \(ThemeInkTextView.plainLineCacheMisses - missesBefore))"
+    )
+    expect(
+        ThemeInkTextView.plainLineCacheHits == hitsBefore + 50,
+        "Repeated plain text must hit plainLineCache 50 times, got \(ThemeInkTextView.plainLineCacheHits - hitsBefore)"
+    )
+
+    // Bounded cache: inserting 600 distinct strings must evict/reset without unbounded growth.
+    for i in 0..<600 {
+        view.setPlainText("cand-\(i)", font: font, color: color)
+    }
+    // Re-warming after eviction works cleanly.
+    let missesAfterBurst = ThemeInkTextView.plainLineCacheMisses
+    view.setPlainText("cand-599", font: font, color: color)
+    view.setPlainText("cand-598", font: font, color: color)
+    expect(
+        ThemeInkTextView.plainLineCacheMisses == missesAfterBurst,
+        "Recent entries after bounded eviction must remain cached"
+    )
+
+    // Proof 6.2 (Small 1): attributedText must stay in sync with text on plainLineCache hit.
+    view.setPlainText("甲", font: font, color: color)
+    view.setPlainText("乙", font: font, color: color)
+    view.setPlainText("甲", font: font, color: color)
+    expect(
+        view.attributedText.string == "甲",
+        "ThemeInkTextView.attributedText must match text on plainLineCache hit (got \(view.attributedText.string))"
+    )
+}
+
+// Proof 6.1 (M5): ThemeFontInkMetrics fastFontCache must not return stale metrics on NSFont address reuse.
+do {
+    var seenAddresses = Set<ObjectIdentifier>()
+    var staleMetricsReturned = false
+    var expectedSize: CGFloat = 0
+    var actualSize: CGFloat = 0
+
+    let fontPath = ProcessInfo.processInfo.environment["KEYTAO_TEST_FONT_PATH"] ?? ""
+    if !fontPath.isEmpty,
+       let descs = CTFontManagerCreateFontDescriptorsFromURL(URL(fileURLWithPath: fontPath) as CFURL) as? [CTFontDescriptor],
+       let baseDesc = descs.first {
+        for i in 0..<250 {
+            autoreleasepool {
+                var identity = CGAffineTransform.identity
+                let attrs: [CFString: Any] = [
+                    kCTFontSizeAttribute: CGFloat(12.0),
+                    kCTFontMatrixAttribute: NSValue(bytes: &identity, objCType: "{CGAffineTransform=dddddd}"),
+                ]
+                let desc = CTFontDescriptorCreateCopyWithAttributes(baseDesc, attrs as CFDictionary)
+                let ct = CTFontCreateWithFontDescriptor(desc, 12.0 + CGFloat(i % 3) * 0.001, nil)
+                let ns = ct as NSFont
+                seenAddresses.insert(ObjectIdentifier(ns))
+                _ = ThemeFontInkMetrics.metrics(for: ns)
+            }
+        }
+        for i in 0..<500 {
+            autoreleasepool {
+                let targetSize: CGFloat = 36.0 + CGFloat(i % 7) * 0.001
+                let ct = CTFontCreateWithFontDescriptor(baseDesc, targetSize, nil)
+                let ns = ct as NSFont
+                let m = ThemeFontInkMetrics.metrics(for: ns)
+                if abs(m.pointSize - targetSize) > 1.0 {
+                    staleMetricsReturned = true
+                    expectedSize = targetSize
+                    actualSize = m.pointSize
+                }
+            }
+            if staleMetricsReturned { break }
+        }
+    }
+    expect(
+        !staleMetricsReturned,
+        "ThemeFontInkMetrics fast cache returned stale pointSize=\(actualSize) for \(expectedSize)pt NSFont"
+    )
+}
+
 print("ThemeFontTests passed")

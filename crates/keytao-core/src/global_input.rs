@@ -56,6 +56,14 @@ pub(crate) struct GlobalInput {
 
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 impl GlobalInput {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn schema_id(&self) -> &str {
+        &self.state.schema_id
+    }
+
     pub fn get<'a>(
         slot: &'a mut Option<Self>,
         engine: &dyn ImeBackend,

@@ -659,7 +659,10 @@ fn prepare_targets_inner(
                     overlay_for(&key)?,
                     stage,
                     core.env().platform == crate::Platform::Windows,
-                    core.env().platform == crate::Platform::Android,
+                    matches!(
+                        core.env().platform,
+                        crate::Platform::Android | crate::Platform::Ios
+                    ),
                 )?;
                 Ok(prepared.map(|prepared| {
                     let name = prepared
@@ -1026,7 +1029,7 @@ fn sync_backup_dir(root: &Path, backup: Option<PathBuf>) -> Result<(), CoreError
     Ok(())
 }
 
-/// On Android, the two account files (`keytao.user.dict.yaml` and `keytao.user.remove.txt`)
+/// On phones, the two account files (`keytao.user.dict.yaml` and `keytao.user.remove.txt`)
 /// always follow the control root. For devices already in a detached v3.0.4 state where the
 /// runtime copy diverged or was recorded as a runtime override, merge runtime-only entries
 /// into the control root under `UserWordsLock`, back up the old runtime file, and mark it for

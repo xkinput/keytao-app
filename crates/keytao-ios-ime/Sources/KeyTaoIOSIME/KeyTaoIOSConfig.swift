@@ -606,6 +606,7 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
     public var numberRowEnabled: Bool
     public var candidateFontScale: CGFloat
     public var doubleSpacePeriodEnabled: Bool
+    public var embeddedComposition: Bool
     public var symbolAutoReturn: Bool
     public var phrases: [String]
     public var toolbarButtons: [KeyTaoToolbarButtonSpec]
@@ -700,6 +701,7 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         case numberRowEnabled
         case candidateFontScale
         case doubleSpacePeriodEnabled
+        case embeddedComposition
         case symbolAutoReturn
         case phrases
         case toolbarButtons
@@ -769,6 +771,7 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         numberRowEnabled: Bool = false,
         candidateFontScale: CGFloat = 1,
         doubleSpacePeriodEnabled: Bool = true,
+        embeddedComposition: Bool = false,
         symbolAutoReturn: Bool = false,
         phrases: [String] = ["谢谢", "好的", "收到", "稍等", "我在路上"],
         toolbarButtons: [KeyTaoToolbarButtonSpec] = [],
@@ -833,6 +836,7 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         self.numberRowEnabled = numberRowEnabled
         self.candidateFontScale = Self.clamp(candidateFontScale, min: 0.8, max: 1.4)
         self.doubleSpacePeriodEnabled = doubleSpacePeriodEnabled
+        self.embeddedComposition = embeddedComposition
         self.symbolAutoReturn = symbolAutoReturn
         self.phrases = phrases
         self.toolbarButtons = Self.normalizeToolbarButtons(toolbarButtons)
@@ -989,6 +993,7 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         )
         self.doubleSpacePeriodEnabled = (try? container.decode(Bool.self, forKey: .doubleSpacePeriodEnabled))
             ?? Self.fallback.doubleSpacePeriodEnabled
+        self.embeddedComposition = preferences?.embeddedComposition ?? Self.fallback.embeddedComposition
         self.symbolAutoReturn = (try? container.decode(Bool.self, forKey: .symbolAutoReturn))
             ?? Self.fallback.symbolAutoReturn
         self.phrases = (try? container.decode(KeyTaoLossyArray<String>.self, forKey: .phrases))?.nonAllInvalidElements
@@ -1147,6 +1152,7 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         try container.encode(numberRowEnabled, forKey: .numberRowEnabled)
         try container.encode(candidateFontScale, forKey: .candidateFontScale)
         try container.encode(doubleSpacePeriodEnabled, forKey: .doubleSpacePeriodEnabled)
+        try container.encode(embeddedComposition, forKey: .embeddedComposition)
         try container.encode(symbolAutoReturn, forKey: .symbolAutoReturn)
         try container.encode(phrases, forKey: .phrases)
         if !toolbarButtons.isEmpty {
@@ -1230,6 +1236,7 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
             numberRowEnabled: Self.fallback.numberRowEnabled,
             candidateFontScale: Self.fallback.candidateFontScale,
             doubleSpacePeriodEnabled: Self.fallback.doubleSpacePeriodEnabled,
+            embeddedComposition: Self.fallback.embeddedComposition,
             symbolAutoReturn: preferences?.symbolAutoReturn ?? Self.fallback.symbolAutoReturn,
             phrases: preferences?.phrases ?? Self.fallback.phrases,
             toolbarButtons: keyboard.toolbarButtons ?? [],
@@ -1379,11 +1386,10 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         if let toolbarPinnedCount = runtime.toolbarPinnedCount {
             next.toolbarPinnedCount = Self.clampInt(toolbarPinnedCount, min: 1, max: 12)
         }
-        if let keyboardHeightDp = runtime.keyboardHeightDp {
+        // Older versions stored the standard height with every other setting: it is no wish of the user.
+        if let keyboardHeightDp = runtime.keyboardHeightDp, keyboardHeightDp != Self.fallback.keyboardHeightDp {
             next.keyboardHeightDp = Self.clamp(keyboardHeightDp, min: 160, max: 420)
-            // Older settings saved the stock height even when the user never adjusted it.
             next.hasCustomKeyboardHeight = next.keyboardHeightDp != config.keyboardHeightDp
-                && next.keyboardHeightDp != Self.fallback.keyboardHeightDp
         }
         if let candidateBarHeightDp = runtime.candidateBarHeightDp {
             next.candidateBarHeightDp = Self.clamp(candidateBarHeightDp, min: 36, max: 96)
@@ -1429,6 +1435,9 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         }
         if let doubleSpacePeriodEnabled = runtime.doubleSpacePeriodEnabled {
             next.doubleSpacePeriodEnabled = doubleSpacePeriodEnabled
+        }
+        if let embeddedComposition = preferences?.embeddedComposition {
+            next.embeddedComposition = embeddedComposition
         }
         if let symbolAutoReturn = preferences?.symbolAutoReturn {
             next.symbolAutoReturn = symbolAutoReturn
@@ -1631,6 +1640,7 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         numberRowEnabled: false,
         candidateFontScale: 1,
         doubleSpacePeriodEnabled: true,
+        embeddedComposition: false,
         swipeThresholdDp: 34,
         rows: [
             "qwertyuiop".map { KeyTaoKeySpec(label: String($0), value: String($0), rimeValue: nil, hint: nil, weight: nil, style: nil, action: nil, swipeUp: nil, swipeDown: nil, longPress: nil, asciiLongPress: nil, asciiLabel: nil, asciiValue: nil, asciiAction: nil) },
@@ -1799,6 +1809,7 @@ private struct KeyTaoIOSRuntimeHaptics: Decodable {
 }
 
 private struct KeyTaoKeyboardPreferences: Decodable {
+    var embeddedComposition: Bool?
     var symbolAutoReturn: Bool?
     var phrases: [String]?
     var clipboardHistoryEnabled: Bool?
@@ -1809,6 +1820,7 @@ private struct KeyTaoKeyboardPreferences: Decodable {
     var clipboardHideSensitive: Bool?
 
     private enum CodingKeys: String, CodingKey {
+        case embeddedComposition
         case symbolAutoReturn
         case phrases
         case toolbarButtons
@@ -1822,6 +1834,9 @@ private struct KeyTaoKeyboardPreferences: Decodable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        embeddedComposition = container.contains(.embeddedComposition)
+            ? ((try? container.decode(Bool.self, forKey: .embeddedComposition)) ?? false)
+            : nil
         symbolAutoReturn = try? container.decode(Bool.self, forKey: .symbolAutoReturn)
         phrases = (try? container.decodeIfPresent(KeyTaoLossyArray<String>.self, forKey: .phrases))?.nonAllInvalidElements
         func boolean(_ key: CodingKeys) -> Bool? {

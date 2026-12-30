@@ -446,9 +446,74 @@ pub fn render_user_schema_logos(user_dir: &std::path::Path) {
     );
 }
 
+fn active_schema_header_fields(text: &str) -> (Option<String>, Option<String>) {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(text) else {
+        return (None, None);
+    };
+    let schema = yaml.get("schema");
+    let name = schema
+        .and_then(|s| s.get("name"))
+        .and_then(serde_yaml::Value::as_str)
+        .map(str::to_owned);
+    let icon = schema
+        .and_then(|s| s.get("icon"))
+        .and_then(serde_yaml::Value::as_str)
+        .map(str::to_owned);
+    (name, icon)
+}
+
+fn active_schema_search_dirs(user_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = if let Ok(resolved) = keytao_core::RuntimeDirs::resolve(user_dir, user_dir) {
+        vec![
+            resolved.staging_dir,
+            resolved.user_data_dir,
+            resolved.shared_data_dir,
+        ]
+    } else {
+        vec![user_dir.join("build"), user_dir.to_path_buf()]
+    };
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|dir| seen.insert(dir.clone()) && dir.is_dir());
+    dirs
+}
+
 pub fn active_schema_logo_path(user_dir: &std::path::Path) -> Option<std::path::PathBuf> {
     let schema_id = keytao_core::current_schema_id_from_dir(user_dir)?;
-    render_user_schema_logos(user_dir);
+    let search_dirs = active_schema_search_dirs(user_dir);
+    let schema_file = format!("{schema_id}.schema.yaml");
+    let mut schema_name = String::new();
+    let mut icon_hint = None;
+    for dir in &search_dirs {
+        let candidate = dir.join(&schema_file);
+        if let Ok(text) = std::fs::read_to_string(&candidate) {
+            let (name, icon) = active_schema_header_fields(&text);
+            if let Some(name) = name {
+                schema_name = name;
+            }
+            icon_hint = icon;
+            break;
+        }
+    }
+    let candidates = keytao_schema_logo::schema_logo_candidates(
+        &schema_id,
+        &schema_name,
+        icon_hint.as_deref(),
+    );
+    let has_source_logo = search_dirs.iter().any(|dir| {
+        candidates
+            .iter()
+            .any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.is_file()))
+    });
+    if !has_source_logo {
+        return None;
+    }
+    let source = keytao_schema_logo::SchemaLogoSource {
+        schema_id: schema_id.clone(),
+        schema_name,
+        search_dirs,
+    };
+    keytao_schema_logo::render_single_schema_logo(user_dir, &source, 192);
     let output = user_dir.canonicalize().ok()?.join(".keytao-logo");
     let path = output.join(format!("{schema_id}.png")).canonicalize().ok()?;
     (path.starts_with(&output) && path.is_file()).then_some(path)
@@ -1983,6 +2048,22 @@ mod tests {
         assert_eq!(cache_sizes(&core, root, key).unwrap().ime_jd_bytes, 0);
         assert!(keytao_core::libjd::imported_dictionary(&core.env().data_dir, key).is_none());
         assert!(keytao_core::isolated_deploy::rime_package_build_ready(root, &resolved));
+
+        // On a desktop the user may edit the package's own-word file; the build stays ready.
+        fs::write(
+            root.join(crate::account::USER_DICTIONARY),
+            "---\nname: keytao.user\n...\n总词\tzc\n",
+        )
+        .unwrap();
+        fs::write(
+            resolved.user_data_dir.join(crate::account::USER_DICTIONARY),
+            "---\nname: keytao.user\n...\n手改\tsg\n",
+        )
+        .unwrap();
+        switch_package(&core, root, key).await.unwrap();
+        assert!(keytao_core::isolated_deploy::rime_package_build_ready(
+            root, &resolved
+        ));
     }
 
     #[cfg(target_os = "macos")]

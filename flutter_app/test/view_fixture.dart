@@ -133,6 +133,7 @@ class ViewController extends AppController {
       numberRowEnabled: false,
       candidateFontScale: 1,
       doubleSpacePeriodEnabled: true,
+      embeddedComposition: false,
       symbolAutoReturn: false,
       phrases: const ['谢谢', '好的', '收到', '稍等', '我在路上'],
       clipboardHistoryEnabled: true,

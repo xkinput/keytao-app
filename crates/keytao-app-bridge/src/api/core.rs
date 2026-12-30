@@ -1892,6 +1892,7 @@ pub async fn set_android_ime_input_settings(
             settings.number_row_enabled,
             settings.candidate_font_scale,
             settings.double_space_period_enabled,
+            settings.embedded_composition,
             settings.symbol_auto_return,
             settings.phrases,
             settings.clipboard_history_enabled,

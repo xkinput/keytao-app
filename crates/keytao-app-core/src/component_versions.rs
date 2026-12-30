@@ -217,6 +217,68 @@ fn runtime_librime_version() -> Option<String> {
     }
 }
 
+#[derive(Default)]
+struct ExternalProbeCache {
+    librime: Option<Option<String>>,
+    opencc: Option<Option<String>>,
+}
+
+fn external_probe_cache() -> &'static std::sync::Mutex<ExternalProbeCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ExternalProbeCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(ExternalProbeCache::default()))
+}
+
+/// Forgets cached slow external version probes (`pkg-config`, `opencc --version`,
+/// `/nix/store`) after a component or runtime is installed, updated, or removed.
+pub fn invalidate_external_version_cache() {
+    let mut cache = external_probe_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.librime = None;
+    cache.opencc = None;
+}
+
+fn cached_external_librime_version() -> Option<String> {
+    if let Some(cached) = external_probe_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .librime
+        .clone()
+    {
+        return cached;
+    }
+    let probed = command_version("pkg-config", &["--modversion", "rime"])
+        .or_else(|| command_version("pkg-config", &["--modversion", "librime"]))
+        .or_else(|| nix_store_package_version("librime"));
+    external_probe_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .librime = Some(probed.clone());
+    probed
+}
+
+fn cached_external_opencc_version() -> Option<String> {
+    if let Some(cached) = external_probe_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .opencc
+        .clone()
+    {
+        return cached;
+    }
+    let probed = ["opencc", "libopencc", "OpenCC"]
+        .iter()
+        .find_map(|name| command_version("pkg-config", &["--modversion", name]))
+        .or_else(|| command_version("opencc", &["--version"]))
+        .or_else(|| nix_store_package_version("opencc"));
+    external_probe_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .opencc = Some(probed.clone());
+    probed
+}
+
 fn librime_version(core: &Core, embedded_version: Option<&str>) -> Option<String> {
     runtime_librime_version()
         .or_else(|| embedded_version.and_then(non_empty_version))
@@ -225,9 +287,7 @@ fn librime_version(core: &Core, embedded_version: Option<&str>) -> Option<String
             env_version("RIME_LIB_DIR").and_then(|path| rime_lib_dir_version(Path::new(&path)))
         })
         .or_else(|| bundled_librime_version(core))
-        .or_else(|| command_version("pkg-config", &["--modversion", "rime"]))
-        .or_else(|| command_version("pkg-config", &["--modversion", "librime"]))
-        .or_else(|| nix_store_package_version("librime"))
+        .or_else(cached_external_librime_version)
 }
 
 fn opencc_version(core: &Core, embedded_version: Option<&str>) -> Option<String> {
@@ -242,13 +302,7 @@ fn opencc_version(core: &Core, embedded_version: Option<&str>) -> Option<String>
                 .into_iter()
                 .find_map(|dir| opencc_dir_version(&dir))
         })
-        .or_else(|| {
-            ["opencc", "libopencc", "OpenCC"]
-                .iter()
-                .find_map(|name| command_version("pkg-config", &["--modversion", name]))
-        })
-        .or_else(|| command_version("opencc", &["--version"]))
-        .or_else(|| nix_store_package_version("opencc"))
+        .or_else(cached_external_opencc_version)
 }
 
 #[cfg_attr(
@@ -270,10 +324,10 @@ pub fn get_component_versions(
 
     ComponentVersions {
         app_version: core.env().app_version.clone(),
-        librime_version: librime_version(&core, rime_version),
+        librime_version: librime_version(core, rime_version),
         librime_lua_version: keytao_core::librime_lua_available()
             .then(|| env!("KEYTAO_LIBRIME_LUA_VERSION").to_owned()),
-        opencc_version: opencc_version(&core, opencc_version_hint),
+        opencc_version: opencc_version(core, opencc_version_hint),
         data_dir,
     }
 }
@@ -347,5 +401,83 @@ mod tests {
         std::fs::remove_file(dir.join("opencc-release.txt")).ok();
         assert_eq!(opencc_dir_version(&dir), Some("7.6.5".to_owned()));
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn test_local_version_files_read_fresh_and_external_cache_invalidates() {
+        struct Sink;
+        impl crate::EventSink for Sink {
+            fn emit(&self, _: crate::CoreEvent) {}
+        }
+        struct Host(PathBuf);
+        impl ImeHost for Host {
+            fn user_root(&self) -> Result<PathBuf, String> {
+                Ok(self.0.clone())
+            }
+            fn write_reload_stamp(&self, _: &Path) -> Result<Option<PathBuf>, String> {
+                Ok(None)
+            }
+            #[cfg(target_os = "windows")]
+            fn publish_english_settings(&self, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+            #[cfg(target_os = "windows")]
+            fn publish_schema_switches(&self) -> Result<(), String> {
+                Ok(())
+            }
+            #[cfg(target_os = "android")]
+            fn deploy_ime_data(&self) -> Result<serde_json::Value, String> {
+                Ok(serde_json::Value::Null)
+            }
+            #[cfg(target_os = "linux")]
+            fn managed_helper(&self) -> &crate::ime_status::linux::ManagedImeHelper {
+                unreachable!()
+            }
+            #[cfg(target_os = "linux")]
+            fn suspend_for_deploy(&self, _: String, _: String) -> keytao_core::ImeRuntime {
+                unreachable!()
+            }
+            #[cfg(target_os = "linux")]
+            fn resume_after_deploy(&self) -> Result<(), String> {
+                unreachable!()
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let runtime_dir = temp.path().join("resources/runtime");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::write(runtime_dir.join("opencc-release.txt"), "version=1.1.0\n").unwrap();
+        let core = Core::new(
+            crate::AppEnv {
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                resource_dir: temp.path().join("resources"),
+                app_version: "4.0.0".into(),
+                platform: crate::Platform::Linux,
+            },
+            std::sync::Arc::new(Sink),
+        )
+        .unwrap();
+        let host = Host(temp.path().join("user"));
+        assert_eq!(
+            get_component_versions(&core, &host, None, None).opencc_version.as_deref(),
+            Some("1.1.0")
+        );
+        std::fs::write(runtime_dir.join("opencc-release.txt"), "version=1.2.9\n").unwrap();
+        assert_eq!(
+            get_component_versions(&core, &host, None, None).opencc_version.as_deref(),
+            Some("1.2.9")
+        );
+
+        // External probe cache stores and clears on invalidation.
+        {
+            let mut cache = external_probe_cache().lock().unwrap();
+            cache.opencc = Some(Some("9.9.9-cached".into()));
+        }
+        assert_eq!(
+            cached_external_opencc_version().as_deref(),
+            Some("9.9.9-cached")
+        );
+        invalidate_external_version_cache();
+        assert!(external_probe_cache().lock().unwrap().opencc.is_none());
     }
 }

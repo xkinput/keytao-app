@@ -1179,6 +1179,7 @@ void main() {
             numberRowEnabled: true,
             candidateFontScale: 1.2,
             doubleSpacePeriodEnabled: false,
+            embeddedComposition: false,
             symbolAutoReturn: true,
             phrases: ['自定义'],
             clipboardHistoryEnabled: false,

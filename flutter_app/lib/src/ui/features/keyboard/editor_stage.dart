@@ -8,6 +8,7 @@ import '../../components/components.dart';
 import '../../components/controls.dart' show focusRing;
 import '../../mobile_keyboard_preview.dart';
 import '../skin/candidate_panel_preview.dart';
+import 'board_panel.dart' show BoardSizes;
 import 'keyboard_actions.dart';
 import 'keyboard_draft.dart';
 import 'keyboard_pictures.dart';
@@ -80,6 +81,14 @@ class _EditorStageState extends State<EditorStage> {
                   menuWidth: scaler.scale(room >= 420 ? 160 : 112),
                 ),
           loading: draft == null,
+          // The sizes are edited here: room to see them grow and shrink.
+          height: widget.picking
+              ? PreviewStage.keyboardHeight
+              : (MediaQuery.sizeOf(context).height * 0.45).clamp(
+                  PreviewStage.keyboardHeight,
+                  480,
+                ),
+          tallest: widget.picking ? null : BoardSizes.maxHeight,
           child: draft == null ? null : _keys(context, draft),
         ),
       );
@@ -239,7 +248,6 @@ class _EditorStageState extends State<EditorStage> {
   Widget _keys(BuildContext context, KeyboardDraft draft) {
     final palette = AppPalette.of(context);
     final keyboard = PhoneFrame(
-      deviceHeight: true,
       child: MobileKeyboardPreview(
         key: ValueKey('live-preview-${draft.id}-${draft.layer}'),
         userRoot: widget.controller.info.userRoot,
@@ -253,6 +261,10 @@ class _EditorStageState extends State<EditorStage> {
         mnemonicHintsOverride: _mnemonics,
         selectedKey: widget.picking ? draft.selected : null,
         selectedKeyColor: palette.accentUi,
+        // The gaps show even where the theme draws no key faces.
+        keyOutline: widget.picking
+            ? null
+            : palette.accentUi.withValues(alpha: 0.45),
         showToolbar: false,
         fullHeight: true,
         onKeyTap: widget.picking

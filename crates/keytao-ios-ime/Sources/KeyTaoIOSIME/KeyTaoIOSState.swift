@@ -41,6 +41,16 @@ struct ClipboardEntry {
     }
 }
 
+struct KeyTaoQuickAddWordResult: Decodable, Equatable {
+    let ok: Bool
+    let word: String?
+    let code: String?
+    let alreadyExists: Bool?
+    let message: String?
+    let needsDeploy: Bool?
+    let error: String?
+}
+
 struct KeyTaoCandidateWordRequest: Codable, Equatable {
     var action: String
     let packageKey: String?

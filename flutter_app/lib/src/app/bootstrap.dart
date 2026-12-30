@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import '../platform/android_host.dart';
@@ -65,12 +66,24 @@ BridgePlatform hostPlatform() => switch (Platform.operatingSystem) {
   ),
 };
 
+/// Removes any legacy `startup-snapshot.json` left by an earlier build.
+Future<void> deleteLegacyStartupSnapshot(String dataDir) async {
+  if (dataDir.isEmpty) return;
+  final sep = Platform.pathSeparator;
+  for (final name in const ['startup-snapshot.json', 'startup-snapshot.json.tmp']) {
+    try {
+      await File('$dataDir$sep$name').delete();
+    } catch (_) {}
+  }
+}
+
 Future<BridgeInfo> initializeBridge(BridgePlatform platform) async {
   final stopwatch = Stopwatch()..start();
   if (!RustLib.instance.initialized) await RustLib.init();
   final rustLibInitUs = stopwatch.elapsedMicroseconds;
   stopwatch.reset();
   final config = await bridgeConfig(platform);
+  unawaited(deleteLegacyStartupSnapshot(config.dataDir));
   final bridgeConfigUs = stopwatch.elapsedMicroseconds;
   stopwatch.reset();
   final info = await core.initCore(config: config);

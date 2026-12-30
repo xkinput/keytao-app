@@ -251,6 +251,8 @@ impl ImeRuntimeSession {
 
     /// Process one client batch under a single runtime/session access.
     pub fn process_keys_result(&self, keys: &[(u32, u32)]) -> Option<KeyProcessResult> {
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        PROCESS_RIME.record_input_activity();
         if keys.is_empty() {
             return None;
         }
@@ -653,7 +655,9 @@ impl ImeRuntimeSession {
                     accepted: true,
                 };
             }
-            let before = engine.is_ascii_mode();
+            let before = input
+                .map(|state| state.ascii_mode)
+                .unwrap_or_else(|| engine.is_ascii_mode());
             let mut result = if mask & !RIME_MOD_LOCK == 0 {
                 key_policy::CandidateArrowAction::from_keycode(keycode)
                     .map(|action| {
@@ -878,6 +882,8 @@ impl ImeRuntimeSession {
 
     /// `Return` handling shared by every frontend, see [`RimeBackend::process_enter`].
     pub fn process_enter(&self) -> Option<KeyProcessResult> {
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        PROCESS_RIME.record_input_activity();
         self.observe(
             |commits| {
                 self.dismiss_prediction();

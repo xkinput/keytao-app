@@ -32,7 +32,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -901,14 +901,16 @@ pub struct ThemeResolver {
 #[derive(Clone, Debug)]
 struct ThemeCache {
     signature: String,
-    theme: ResolvedImeTheme,
+    theme: Arc<ResolvedImeTheme>,
+    checked_at: Option<Instant>,
 }
 
 impl Default for ThemeCache {
     fn default() -> Self {
         Self {
             signature: String::new(),
-            theme: ResolvedImeTheme::default(),
+            theme: Arc::new(ResolvedImeTheme::default()),
+            checked_at: None,
         }
     }
 }
@@ -935,17 +937,40 @@ impl ThemeResolver {
         Self::new(default_bundled_theme_path(), default_user_theme_path())
     }
 
+    pub fn invalidate(&self) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.checked_at = None;
+            cache.signature.clear();
+        }
+    }
+
     pub fn current(&self) -> ResolvedImeTheme {
-        self.current_with_system_probe(resolver_system_effective_color_scheme)
+        (*self.current_arc()).clone()
+    }
+
+    pub fn current_arc(&self) -> Arc<ResolvedImeTheme> {
+        self.current_with_system_probe(resolver_system_effective_color_scheme, None)
+    }
+
+    /// Key-path fast lookup: reuses the cached `Arc<ResolvedImeTheme>` without
+    /// hitting the filesystem when checked within `max_age`.
+    pub fn current_cached_within(&self, max_age: Duration) -> Arc<ResolvedImeTheme> {
+        self.current_with_system_probe(resolver_system_effective_color_scheme, Some(max_age))
+    }
+
+    /// Hot-path theme lookup for desktop IME keystrokes (500 ms stat cooldown).
+    pub fn current_for_key_path(&self) -> Arc<ResolvedImeTheme> {
+        self.current_cached_within(Duration::from_millis(500))
     }
 
     fn current_with_system_probe(
         &self,
         probe: impl FnOnce() -> EffectiveColorScheme,
-    ) -> ResolvedImeTheme {
-        self.current_with_known_system_scheme(self.system_scheme)
+        max_age: Option<Duration>,
+    ) -> Arc<ResolvedImeTheme> {
+        self.current_with_known_system_scheme(self.system_scheme, max_age)
             .unwrap_or_else(|| {
-                self.current_with_known_system_scheme(Some(probe()))
+                self.current_with_known_system_scheme(Some(probe()), max_age)
                     .expect("system color scheme is known")
             })
     }
@@ -953,10 +978,16 @@ impl ThemeResolver {
     fn current_with_known_system_scheme(
         &self,
         system_scheme: Option<EffectiveColorScheme>,
-    ) -> Option<ResolvedImeTheme> {
+        max_age: Option<Duration>,
+    ) -> Option<Arc<ResolvedImeTheme>> {
         let Ok(mut cache) = self.cache.lock() else {
-            return Some(self.resolve(system_scheme?));
+            return Some(Arc::new(self.resolve(system_scheme?)));
         };
+        if let (Some(max_age), Some(checked_at)) = (max_age, cache.checked_at) {
+            if !cache.signature.is_empty() && checked_at.elapsed() < max_age {
+                return Some(Arc::clone(&cache.theme));
+            }
+        }
         let mut scheme = match cache.theme.ui.color_scheme {
             UiColorScheme::Auto => system_scheme?,
             UiColorScheme::Light => EffectiveColorScheme::Light,
@@ -964,7 +995,8 @@ impl ThemeResolver {
         };
         let mut signature = self.signature(scheme);
         if cache.signature == signature {
-            return Some(cache.theme.clone());
+            cache.checked_at = Some(Instant::now());
+            return Some(Arc::clone(&cache.theme));
         }
         let mut theme = self.resolve(scheme);
         if theme.ui.color_scheme == UiColorScheme::Auto
@@ -977,8 +1009,10 @@ impl ThemeResolver {
                 theme = self.resolve(scheme);
             }
         }
+        let theme = Arc::new(theme);
         cache.signature = signature;
-        cache.theme = theme.clone();
+        cache.theme = Arc::clone(&theme);
+        cache.checked_at = Some(Instant::now());
         Some(theme)
     }
 
@@ -2420,7 +2454,17 @@ fn clamp(value: f32, min: f32, max: f32) -> f32 {
     }
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 fn path_signature(path: &Path) -> String {
+    const MAX_HASHED_BYTES: u64 = 64 * 1024;
     let Ok(meta) = fs::metadata(path) else {
         return format!("{}:missing", path.display());
     };
@@ -2428,9 +2472,42 @@ fn path_signature(path: &Path) -> String {
         .modified()
         .ok()
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_millis())
+        .map(|duration| duration.as_nanos())
         .unwrap_or_default();
-    format!("{}:{mtime}:{}", path.display(), meta.len())
+    let extra = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            format!(
+                ":{}:{}:{}:{}",
+                meta.dev(),
+                meta.ino(),
+                meta.ctime(),
+                meta.ctime_nsec()
+            )
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            format!(":{}:{}", meta.creation_time(), meta.last_write_time())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            String::new()
+        }
+    };
+    let content_hash = if meta.is_file() && meta.len() <= MAX_HASHED_BYTES {
+        fs::read(path)
+            .map(|bytes| format!(":{:016x}", fnv1a_64(&bytes)))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    format!(
+        "{}:{mtime}:{}{extra}{content_hash}",
+        path.display(),
+        meta.len()
+    )
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3414,14 +3491,17 @@ mod tests {
         let (scheme_tx, scheme_rx) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
             let resolver = ThemeResolver::new(None, None);
-            let theme = resolver.current_with_system_probe(|| {
-                assert!(resolver.cache.try_lock().is_ok());
-                background_system_effective_color_scheme(cache, move || {
-                    started_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
-                    EffectiveColorScheme::Dark
-                })
-            });
+            let theme = resolver.current_with_system_probe(
+                || {
+                    assert!(resolver.cache.try_lock().is_ok());
+                    background_system_effective_color_scheme(cache, move || {
+                        started_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        EffectiveColorScheme::Dark
+                    })
+                },
+                None,
+            );
             scheme_tx.send(theme.ui.effective_color_scheme).unwrap();
         });
 
@@ -3952,5 +4032,86 @@ mod tests {
         assert_eq!(remove_attempts, 2);
         assert_eq!(remove_sleeps, vec![Duration::from_millis(10)]);
         assert!(fs::read_dir(&dir).unwrap().count() == 1); // only target remains, no leftover .tmp
+    }
+
+    #[test]
+    fn theme_resolver_cached_within_reuses_arc_and_invalidates() {
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-theme-resolver-cache-ttl-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let theme_path = dir.join("theme.yaml");
+        theme_store::apply_theme(&theme_path, "keytao.ridge").unwrap();
+
+        let resolver = ThemeResolver::with_system_scheme(
+            None,
+            Some(theme_path.clone()),
+            Some(EffectiveColorScheme::Light),
+        );
+        let first = resolver.current_cached_within(Duration::from_secs(60));
+        // Overwrite file within TTL: cached_within must reuse the exact Arc without disk I/O.
+        theme_store::apply_theme(&theme_path, "keytao.sky").unwrap();
+        for _ in 0..100 {
+            let next = resolver.current_cached_within(Duration::from_secs(60));
+            assert!(
+                Arc::ptr_eq(&first, &next),
+                "current_cached_within must reuse cached Arc during cooldown"
+            );
+        }
+
+        // Invalidation immediately reloads the updated theme on the next call.
+        resolver.invalidate();
+        let reloaded = resolver.current_cached_within(Duration::from_secs(60));
+        assert!(!Arc::ptr_eq(&first, &reloaded));
+        assert_ne!(first.panel.background, reloaded.panel.background);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof_3_3_theme_resolver_notices_same_mtime_same_size_change_after_ttl() {
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-theme-stale-proof-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let theme_path = dir.join("theme.yaml");
+        let yaml1 = "version: 2\nui:\n  colorScheme: light\n  accentColor: '#1E6BFC'\n";
+        let yaml2 = "version: 2\nui:\n  colorScheme: light\n  accentColor: '#FF3B30'\n";
+        assert_eq!(yaml1.len(), yaml2.len());
+        fs::write(&theme_path, yaml1).unwrap();
+        let orig_mtime = fs::metadata(&theme_path).unwrap().modified().unwrap();
+
+        let resolver = ThemeResolver::with_system_scheme(
+            None,
+            Some(theme_path.clone()),
+            Some(EffectiveColorScheme::Light),
+        );
+        let t1 = resolver.current_cached_within(Duration::from_millis(10));
+        assert_eq!(
+            t1.ui.accent_color,
+            Some(RgbaColor {
+                red: 0x1E,
+                green: 0x6B,
+                blue: 0xFC,
+                alpha: 255,
+            })
+        );
+
+        fs::write(&theme_path, yaml2).unwrap();
+        let f = fs::OpenOptions::new().write(true).open(&theme_path).unwrap();
+        f.set_modified(orig_mtime).unwrap();
+        drop(f);
+
+        std::thread::sleep(Duration::from_millis(20));
+        let t2 = resolver.current_cached_within(Duration::from_millis(10));
+        let _ = fs::remove_dir_all(&dir);
+        assert_ne!(
+            t1.ui.accent_color, t2.ui.accent_color,
+            "ThemeResolver missed same-mtime same-size theme.yaml change after TTL (accent stayed {:?})",
+            t2.ui.accent_color
+        );
     }
 }

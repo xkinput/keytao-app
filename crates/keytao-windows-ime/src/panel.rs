@@ -2748,28 +2748,34 @@ impl PanelRenderer {
                 };
                 let gx = (x + metrics.xmin as f32) as i32;
                 let gy = (baseline - metrics.height as f32 - metrics.ymin as f32) as i32;
-                for row in 0..metrics.height {
-                    for col in 0..metrics.width {
-                        let alpha = bitmap[row * metrics.width + col];
-                        if alpha == 0 {
-                            continue;
+                let pm_w = pm.width() as i32;
+                let pm_h = pm.height() as i32;
+                let row_start = (-gy).max(0) as usize;
+                let row_end = ((pm_h - gy).max(0) as usize).min(metrics.height);
+                let col_start = (-gx).max(0) as usize;
+                let col_end = ((pm_w - gx).max(0) as usize).min(metrics.width);
+                if row_start < row_end && col_start < col_end {
+                    let stride = pm_w as usize;
+                    let draw_r = draw_color[2];
+                    let draw_g = draw_color[1];
+                    let draw_b = draw_color[0];
+                    let draw_a = draw_color[3] as f32 / 255.0;
+                    let d = pm.data_mut();
+                    for row in row_start..row_end {
+                        let bm_row = row * metrics.width;
+                        let py_row = (gy + row as i32) as usize * stride;
+                        for col in col_start..col_end {
+                            let alpha = bitmap[bm_row + col];
+                            if alpha == 0 {
+                                continue;
+                            }
+                            let a = (alpha as f32 / 255.0) * draw_a;
+                            let off = (py_row + (gx + col as i32) as usize) * 4;
+                            d[off] = lerp(d[off], draw_r, a); // R
+                            d[off + 1] = lerp(d[off + 1], draw_g, a); // G
+                            d[off + 2] = lerp(d[off + 2], draw_b, a); // B
+                            d[off + 3] = (255.0 * a + d[off + 3] as f32 * (1.0 - a)).round() as u8;
                         }
-                        let px = gx + col as i32;
-                        let py = gy + row as i32;
-                        if px < 0
-                            || py < 0
-                            || px >= pm.width() as i32
-                            || py >= pm.height() as i32
-                        {
-                            continue;
-                        }
-                        let a = alpha as f32 / 255.0 * draw_color[3] as f32 / 255.0;
-                        let off = (py as usize * pm.width() as usize + px as usize) * 4;
-                        let d = pm.data_mut();
-                        d[off] = lerp(d[off], draw_color[2], a); // R
-                        d[off + 1] = lerp(d[off + 1], draw_color[1], a); // G
-                        d[off + 2] = lerp(d[off + 2], draw_color[0], a); // B
-                        d[off + 3] = (255.0 * a + d[off + 3] as f32 * (1.0 - a)).round() as u8;
                     }
                 }
                 x += metrics.advance_width;
