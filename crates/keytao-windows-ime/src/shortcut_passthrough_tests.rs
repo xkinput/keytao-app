@@ -323,6 +323,8 @@ fn combo_bindings_override_pass_through_but_system_shortcuts_stay_native() {
         let _altgr_guard = crate::key_map::set_test_layout_has_altgr(Some(true));
         let keyboard = KeyboardStateGuard::save();
         let mut ime = ImeState::empty();
+        // Shortcuts of a state without a schema are not trusted.
+        ime.schema_id = "keytao".into();
         ime.ascii_mode = true;
         ime.schema_shortcuts = serde_yaml::from_str(
             "- { key: 32, modifiers: 1, condition: Always }\n\
@@ -611,6 +613,8 @@ fn ai_shortcuts_let_altgr_through_and_claim_only_configured_left_alt_chords() {
     std::thread::spawn(|| {
         let keyboard = KeyboardStateGuard::save();
         let mut ime = ImeState::empty();
+        // Shortcuts of a state without a schema are not trusted.
+        ime.schema_id = "keytao".into();
         AiShortcuts::for_platform(AiShortcutPlatform::Windows).apply_to_state(&mut ime, &[]);
 
         let make_right_alt_table = |vk: VIRTUAL_KEY| {
