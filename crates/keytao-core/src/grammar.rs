@@ -23,6 +23,7 @@ pub(crate) fn rime_log_dir(user_data_dir: &Path) -> PathBuf {
 const MAX_RIME_LOG_FILES: usize = 20;
 const MAX_RIME_LOG_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_RIME_LOG_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+const ACTIVE_RIME_LOG_GRACE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 pub fn prune_rime_logs_for_root(user_data_dir: &Path) {
     prune_rime_logs(&rime_log_dir(user_data_dir));
@@ -63,6 +64,7 @@ fn shorten_log_file_in_place(path: &Path, keep_tail: u64) -> Option<u64> {
 }
 
 pub(crate) fn prune_rime_logs(log_dir: &Path) {
+    let now = std::time::SystemTime::now();
     let Ok(entries) = std::fs::read_dir(log_dir) else {
         return;
     };
@@ -90,15 +92,25 @@ pub(crate) fn prune_rime_logs(log_dir: &Path) {
     logs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
     let mut kept = 0usize;
     let mut total_bytes = 0u64;
-    for (index, (_, size, path)) in logs.into_iter().enumerate() {
+    for (index, (modified, size, path)) in logs.into_iter().enumerate() {
+        // Leave any file modified within the last hour (or with a future clock)
+        // untouched so an open non-O_APPEND glog writer is never truncated mid-write.
+        let recently_modified = now
+            .duration_since(modified)
+            .map_or(true, |age| age < ACTIVE_RIME_LOG_GRACE);
+        if recently_modified {
+            kept += 1;
+            total_bytes = total_bytes.saturating_add(size);
+            continue;
+        }
         if index == 0 {
-            // Never delete the newest log file; shorten it in place if it grew past the limit.
+            // Never delete the newest log file; shorten it in place once inactive.
             let final_size = if size > MAX_RIME_LOG_FILE_BYTES {
                 shorten_log_file_in_place(&path, MAX_RIME_LOG_FILE_BYTES / 2).unwrap_or(size)
             } else {
                 size
             };
-            kept = 1;
+            kept += 1;
             total_bytes = total_bytes.saturating_add(final_size);
             continue;
         }
@@ -354,11 +366,16 @@ pub(crate) fn deployed_grammar_model_files_for_dirs(
     let Ok(entries) = std::fs::read_dir(&staging_dir) else {
         return Vec::new();
     };
-    let search_dirs = [
+    let mut search_dirs = vec![
         dirs.user_data_dir.as_path(),
         grammar_user_dir,
         dirs.shared_data_dir.as_path(),
     ];
+    if dirs.user_data_dir.file_name().and_then(|n| n.to_str()) == Some(".keytao-deploy-stage") {
+        if let Some(runtime_parent) = dirs.user_data_dir.parent() {
+            search_dirs.insert(1, runtime_parent);
+        }
+    }
     let mut models = std::collections::BTreeSet::new();
     for entry in entries.flatten() {
         let Ok(file_type) = entry.file_type() else {
@@ -383,7 +400,7 @@ pub(crate) fn deployed_grammar_model_files_for_dirs(
             continue;
         };
         let file_name = format!("{language}.gram");
-        for dir in search_dirs {
+        for &dir in &search_dirs {
             match grammar_model_at(dir, &file_name) {
                 Ok(candidate) => {
                     models.insert(candidate);
@@ -634,5 +651,165 @@ mod tests {
     fn rime_logs_are_written_under_dedicated_keytao_dir() {
         let root = Path::new("/tmp/keytao");
         assert_eq!(rime_log_dir(root), Path::new("/tmp/keytao/log"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn staged_deploy_detects_user_own_gram_and_patches_sibling_neutral_grammar() {
+        const CHILD_ENV: &str = "KEYTAO_OWN_GRAM_STAGE_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let suffix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let base = std::env::temp_dir().join(format!("keytao-own-gram-stage-{suffix}"));
+            let root = base.join("user");
+            let runtime_dir = root.join("runtime/local-own");
+            let store_files = root.join("scheme-packages/local/local-own/files");
+            std::fs::create_dir_all(&runtime_dir).unwrap();
+            std::fs::create_dir_all(&store_files).unwrap();
+            std::fs::write(
+                root.join("runtime/.keytao-migration.json"),
+                br#"{"version":1,"runtime_package":"local-own"}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("scheme-packages/active-manifest.json"),
+                br#"{"active_package":"local-own","runtime_migration_version":1}"#,
+            )
+            .unwrap();
+            std::fs::write(runtime_dir.join("my-own.gram"), b"USER-OWN-GRAM-BYTES").unwrap();
+            let write_common = |dir: &Path| {
+                std::fs::write(
+                    dir.join("default.yaml"),
+                    "config_version: '1'\nschema_list:\n  - schema: demo\n  - schema: sibling\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    dir.join("default.custom.yaml"),
+                    "patch:\n  schema_list:\n    - schema: demo\n    - schema: sibling\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    dir.join("demo.schema.yaml"),
+                    "schema:\n  schema_id: demo\n  name: Demo\n  version: '1'\n\
+engine:\n  processors: [speller, selector, express_editor]\n  \
+segmentors: [abc_segmentor, fallback_segmentor]\n  translators: [script_translator]\n\
+speller:\n  alphabet: ab\n\
+translator:\n  dictionary: demo\n  prism: demo\n  enable_user_dict: false\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    dir.join("sibling.schema.yaml"),
+                    "schema:\n  schema_id: sibling\n  name: Sibling\n  version: '1'\n\
+engine:\n  processors: [speller, selector, express_editor]\n  \
+segmentors: [abc_segmentor, fallback_segmentor]\n  translators: [table_translator]\n\
+speller:\n  alphabet: ab\n\
+translator:\n  dictionary: demo\n  enable_user_dict: false\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    dir.join("demo.dict.yaml"),
+                    "---\nname: demo\nversion: '1'\nsort: by_weight\nuse_preset_vocabulary: false\n...\n甲\ta\t100\n乙\tb\t100\n",
+                )
+                .unwrap();
+            };
+            write_common(&store_files);
+            write_common(&runtime_dir);
+            std::fs::write(
+                runtime_dir.join("demo.custom.yaml"),
+                "patch:\n  grammar/language: my-own\n",
+            )
+            .unwrap();
+
+            let target = crate::isolated_deploy::PackageDeployTarget {
+                package_key: "local-own".into(),
+                package_name: "LocalOwn".into(),
+                materialize_error: None,
+                staged_inputs: None,
+            };
+            crate::isolated_deploy::deploy_packages(&root, &root, None, &[target], |_| {})
+                .expect("staged deploy_packages");
+
+            assert!(crate::grammar::wanxiang_grammar_enabled(&root));
+            let sibling_compiled: serde_yaml::Value = serde_yaml::from_slice(
+                &std::fs::read(runtime_dir.join("build/sibling.schema.yaml")).unwrap(),
+            )
+            .unwrap();
+            let penalty = sibling_compiled["grammar"]["non_collocation_penalty"].as_f64();
+            let _ = std::fs::remove_dir_all(&base);
+            assert_eq!(
+                penalty,
+                Some(crate::grammar::NEUTRAL_GRAMMAR_PENALTY),
+                "staged deploy must see runtime/local-own/my-own.gram and patch neutral grammar on sibling"
+            );
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "grammar::tests::staged_deploy_detects_user_own_gram_and_patches_sibling_neutral_grammar",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn prune_rime_logs_leaves_recently_modified_open_writer_log_untouched() {
+        use std::io::Write;
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("keytao-rime-log-active-{suffix}"));
+        let log_dir = dir.join("log");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let newest = log_dir.join("rime.keytao.20261230.active.INFO.log");
+
+        let mut active_writer = std::fs::File::create(&newest).unwrap();
+        let line = b"I20261230 12:00:00.000000 keytao log entry 0123456789abcdef\n";
+        let mut written = 0usize;
+        while written < 4 * 1024 * 1024 + 64 * 1024 {
+            active_writer.write_all(line).unwrap();
+            written += line.len();
+        }
+        active_writer.flush().unwrap();
+
+        // Modified just now (within the 1-hour grace period): must be left untouched.
+        crate::prune_rime_logs_for_root(&dir);
+
+        let after_line = b"I20261230 12:00:01.000000 after prune\n";
+        active_writer.write_all(after_line).unwrap();
+        active_writer.flush().unwrap();
+        drop(active_writer);
+
+        let bytes = std::fs::read(&newest).unwrap();
+        assert!(!bytes.contains(&0u8), "open writer log must never contain a NUL hole");
+        assert!(bytes.starts_with(line));
+        assert!(bytes.ends_with(after_line));
+        assert_eq!(bytes.len(), written + after_line.len());
+
+        // Once the file has been inactive for > 1 hour, pruning shortens it cleanly.
+        std::fs::File::options()
+            .write(true)
+            .open(&newest)
+            .unwrap()
+            .set_modified(SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60))
+            .unwrap();
+        crate::prune_rime_logs_for_root(&dir);
+        let shortened = std::fs::read(&newest).unwrap();
+        assert!(!shortened.contains(&0u8));
+        assert!((shortened.len() as u64) <= MAX_RIME_LOG_FILE_BYTES / 2);
+        assert!(shortened.ends_with(after_line));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

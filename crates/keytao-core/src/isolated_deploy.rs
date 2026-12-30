@@ -1074,8 +1074,19 @@ pub fn prune_stale_deploy_artifacts_at(
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return;
     }
-    let Ok(_deploy_lock) = deploy_lock(control_root, false) else {
-        return;
+    let deploy_lock_path = control_root.join(DEPLOY_LOCK);
+    let _deploy_lock = match fs::symlink_metadata(&deploy_lock_path) {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() => {
+            match fs::File::options()
+                .read(true)
+                .write(true)
+                .open(&deploy_lock_path)
+            {
+                Ok(file) if crate::lock_file(&file, false).is_ok() => file,
+                _ => return,
+            }
+        }
+        _ => return,
     };
     let runtime_root = control_root.join("runtime");
     let Ok(meta) = fs::symlink_metadata(&runtime_root) else {
@@ -1112,19 +1123,20 @@ pub fn prune_stale_deploy_artifacts_at(
     }
     for dir in dirs {
         let mat_lock_path = dir.join(MATERIALIZE_LOCK);
-        let _mat_lock = if fs::symlink_metadata(&mat_lock_path)
-            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
-        {
-            match fs::File::options()
-                .read(true)
-                .write(true)
-                .open(&mat_lock_path)
-            {
-                Ok(file) if crate::lock_file(&file, false).is_ok() => Some(file),
-                _ => continue,
+        let mat_lock = match fs::symlink_metadata(&mat_lock_path) {
+            Ok(m) if m.is_file() && !m.file_type().is_symlink() => {
+                match fs::File::options()
+                    .read(true)
+                    .write(true)
+                    .open(&mat_lock_path)
+                {
+                    Ok(file) if crate::lock_file(&file, false).is_ok() => Some(file),
+                    _ => continue,
+                }
             }
-        } else {
-            None
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => continue,
         };
         prune_versioned_builds(&dir);
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -1148,15 +1160,12 @@ pub fn prune_stale_deploy_artifacts_at(
             if !old_enough {
                 continue;
             }
-            let is_stale_dir = meta.is_dir()
-                && (name == STAGE
-                    || name.starts_with(STAGED_INPUTS_PREFIX)
+            let is_materialize_dir = meta.is_dir()
+                && (name.starts_with(STAGED_INPUTS_PREFIX)
                     || name.starts_with(".keytao-materialize-"));
-            let is_stale_temp_file = meta.is_file()
-                && (name.starts_with(".keytao-wanxiang-gram-")
-                    || name.starts_with(".keytao-gram-")
-                    || name.starts_with(".keytao-link-"));
-            if is_stale_dir {
+            let is_deploy_stage_dir = meta.is_dir() && name == STAGE;
+            let is_stale_temp_file = meta.is_file() && name.starts_with(".keytao-link-");
+            if is_deploy_stage_dir || (is_materialize_dir && mat_lock.is_some()) {
                 let _ = fs::remove_dir_all(&path);
             } else if is_stale_temp_file {
                 let _ = fs::remove_file(&path);
