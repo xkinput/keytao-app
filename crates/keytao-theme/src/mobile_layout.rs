@@ -866,17 +866,37 @@ fn sanitize_key(key: &mut MobileKey) {
     key.gap_right = sanitize_key_gap(key.gap_right);
 }
 
+fn is_default_shift_or_backspace_label(action: &str, label: &str) -> bool {
+    let cleaned: String = label
+        .trim()
+        .chars()
+        .filter(|&c| c != '\u{FE0E}' && c != '\u{FE0F}')
+        .collect();
+    match action {
+        "shift" => cleaned.is_empty() || matches!(cleaned.as_str(), "⇧" | "⇪"),
+        "backspace" => cleaned.is_empty() || cleaned == "⌫",
+        _ => false,
+    }
+}
+
 fn propagate_ascii_function_key_icons(
     rows: &[Vec<MobileKey>],
     ascii_rows: &mut [Vec<MobileKey>],
 ) {
-    // The English layout has its own letters, but keeps the chosen function-key icons.
+    // The English layout has its own letters; inherit Chinese Shift/Backspace
+    // icons only while resolving and only when the English key has none of its own.
     for key in ascii_rows.iter_mut().flatten() {
+        if key.icon.is_some() {
+            continue;
+        }
         let Some(action @ ("shift" | "backspace")) =
             key.action.as_deref().map(|action| action.command_type.as_str())
         else {
             continue;
         };
+        if !is_default_shift_or_backspace_label(action, &key.label) {
+            continue;
+        }
         if let Some(source) = rows.iter().flatten().find(|source| {
             source.icon.is_some()
                 && source
@@ -904,9 +924,43 @@ fn is_backspace_key(key: &MobileKey) -> bool {
             .is_some_and(|action| action.command_type == "backspace")
 }
 
-/// Strip the legacy `longPress == swipeUp` leftover from backspace keys on
+pub(crate) fn is_legacy_backspace_clear_all(cmd: &MobileCommand) -> bool {
+    cmd.command_type == "edit" && cmd.value.as_deref() == Some("clearAll")
+}
+
+fn strip_legacy_backspace_long_press_on_keys<'a>(keys: impl Iterator<Item = &'a mut MobileKey>) {
+    for key in keys {
+        if !is_backspace_key(key) {
+            continue;
+        }
+        if !key
+            .swipe_up
+            .as_deref()
+            .is_some_and(is_legacy_backspace_clear_all)
+        {
+            continue;
+        }
+        if key
+            .long_press
+            .as_deref()
+            .is_some_and(is_legacy_backspace_clear_all)
+        {
+            key.long_press = None;
+        }
+        if key
+            .ascii_long_press
+            .as_deref()
+            .is_some_and(is_legacy_backspace_clear_all)
+        {
+            key.ascii_long_press = None;
+        }
+    }
+}
+
+/// Strip the historical `edit: clearAll` longPress leftover from backspace keys on
 /// documents saved before `keyRules` was introduced, so holding ⌫ keeps
-/// repeating on old copies while newly saved documents may choose it on purpose.
+/// repeating on old copies while newly saved documents may choose it on purpose
+/// and non-clearAll longPress commands are never discarded.
 pub(crate) fn strip_legacy_backspace_long_press_on_layout(layout: &mut MobileLayout) {
     if layout
         .key_rules
@@ -915,25 +969,58 @@ pub(crate) fn strip_legacy_backspace_long_press_on_layout(layout: &mut MobileLay
     {
         return;
     }
-    for key in layout
+    strip_legacy_backspace_long_press_on_keys(
+        layout
+            .rows
+            .iter_mut()
+            .chain(&mut layout.ascii_rows)
+            .chain(&mut layout.number_rows)
+            .chain(&mut layout.symbol_rows)
+            .chain(layout.layers.values_mut().flatten())
+            .flatten(),
+    );
+}
+
+fn strip_legacy_backspace_long_press_on_partial(partial: &mut PartialMobileLayout) {
+    if partial
+        .key_rules
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return;
+    }
+    let layer_keys = partial
+        .layers
+        .iter_mut()
+        .flat_map(|map| map.values_mut())
+        .flatten()
+        .flatten()
+        .flatten();
+    let matrix_keys = partial
         .rows
         .iter_mut()
-        .chain(&mut layout.ascii_rows)
-        .chain(&mut layout.number_rows)
-        .chain(&mut layout.symbol_rows)
-        .chain(layout.layers.values_mut().flatten())
+        .chain(partial.ascii_rows.iter_mut())
+        .chain(partial.number_rows.iter_mut())
+        .chain(partial.symbol_rows.iter_mut())
         .flatten()
-    {
-        if !is_backspace_key(key) {
-            continue;
-        }
-        if key.long_press.is_some() && key.long_press == key.swipe_up {
-            key.long_press = None;
-        }
-        if key.ascii_long_press.is_some() && key.ascii_long_press == key.swipe_up {
-            key.ascii_long_press = None;
+        .flatten();
+    strip_legacy_backspace_long_press_on_keys(matrix_keys.chain(layer_keys));
+}
+
+fn is_single_hint_scalar(hint: &str) -> bool {
+    if hint.trim().is_empty() {
+        return false;
+    }
+    let mut count = 0usize;
+    for ch in hint.chars() {
+        if ch != '\u{FE0E}' && ch != '\u{FE0F}' {
+            count += 1;
+            if count > 1 {
+                return false;
+            }
         }
     }
+    count == 1
 }
 
 pub(crate) fn is_text_command_type(command_type: &str) -> bool {
@@ -1030,40 +1117,28 @@ pub fn resolve_tap_command(
     is_symbol_layer: bool,
 ) -> MobileCommand {
     let key_value = key.value.as_deref().unwrap_or(&key.label);
-    let active_action = if ascii_mode {
-        key.ascii_action.as_deref().or(key.action.as_deref())
-    } else {
-        key.action.as_deref()
-    };
-    let is_text_key = active_action.is_none_or(|action| is_text_command_type(&action.command_type));
-    if is_symbol_layer && is_text_key {
-        let value = if ascii_mode {
-            key.ascii_value
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(key_value)
-        } else {
-            key_value
-        };
-        if let Some(action) = active_action {
-            if is_explicit_action(action, value) {
-                return action.clone();
-            }
-        }
-        return MobileCommand {
-            command_type: "directInput".into(),
-            value: Some(value.to_string()),
-            fallback_value: None,
-        };
-    }
     if ascii_mode {
         if let Some(action) = key.ascii_action.as_deref() {
             return action.clone();
         }
         if let Some(value) = key.ascii_value.as_deref().filter(|s| !s.is_empty()) {
             return MobileCommand {
-                command_type: "input".into(),
+                command_type: if is_symbol_layer { "directInput" } else { "input" }.into(),
                 value: Some(value.to_string()),
+                fallback_value: None,
+            };
+        }
+        if is_symbol_layer {
+            if let Some(action) = key.action.as_deref() {
+                if !is_text_command_type(&action.command_type)
+                    || is_explicit_action(action, key_value)
+                {
+                    return action.clone();
+                }
+            }
+            return MobileCommand {
+                command_type: "directInput".into(),
+                value: Some(key_value.to_string()),
                 fallback_value: None,
             };
         }
@@ -1072,6 +1147,22 @@ pub fn resolve_tap_command(
         }
         return MobileCommand {
             command_type: "input".into(),
+            value: Some(key_value.to_string()),
+            fallback_value: None,
+        };
+    }
+    let is_text_key = key
+        .action
+        .as_deref()
+        .is_none_or(|action| is_text_command_type(&action.command_type));
+    if is_symbol_layer && is_text_key {
+        if let Some(action) = key.action.as_deref() {
+            if is_explicit_action(action, key_value) {
+                return action.clone();
+            }
+        }
+        return MobileCommand {
+            command_type: "directInput".into(),
             value: Some(key_value.to_string()),
             fallback_value: None,
         };
@@ -1117,40 +1208,28 @@ pub fn resolve_stack_item_command(
     is_symbol_layer: bool,
 ) -> MobileCommand {
     let item_value = item.value.as_deref().unwrap_or(&item.label);
-    let active_action = if ascii_mode {
-        item.ascii_action.as_ref().or(item.action.as_ref())
-    } else {
-        item.action.as_ref()
-    };
-    let is_text_item = active_action.is_none_or(|action| is_text_command_type(&action.command_type));
-    if is_symbol_layer && is_text_item {
-        let value = if ascii_mode {
-            item.ascii_value
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(item_value)
-        } else {
-            item_value
-        };
-        if let Some(action) = active_action {
-            if is_explicit_action(action, value) {
-                return action.clone();
-            }
-        }
-        return MobileCommand {
-            command_type: "directInput".into(),
-            value: Some(value.to_string()),
-            fallback_value: None,
-        };
-    }
     if ascii_mode {
         if let Some(action) = item.ascii_action.as_ref() {
             return action.clone();
         }
         if let Some(value) = item.ascii_value.as_deref().filter(|s| !s.is_empty()) {
             return MobileCommand {
-                command_type: "input".into(),
+                command_type: if is_symbol_layer { "directInput" } else { "input" }.into(),
                 value: Some(value.to_string()),
+                fallback_value: None,
+            };
+        }
+        if is_symbol_layer {
+            if let Some(action) = item.action.as_ref() {
+                if !is_text_command_type(&action.command_type)
+                    || is_explicit_action(action, item_value)
+                {
+                    return action.clone();
+                }
+            }
+            return MobileCommand {
+                command_type: "directInput".into(),
+                value: Some(item_value.to_string()),
                 fallback_value: None,
             };
         }
@@ -1159,6 +1238,22 @@ pub fn resolve_stack_item_command(
         }
         return MobileCommand {
             command_type: "input".into(),
+            value: Some(item_value.to_string()),
+            fallback_value: None,
+        };
+    }
+    let is_text_item = item
+        .action
+        .as_ref()
+        .is_none_or(|action| is_text_command_type(&action.command_type));
+    if is_symbol_layer && is_text_item {
+        if let Some(action) = item.action.as_ref() {
+            if is_explicit_action(action, item_value) {
+                return action.clone();
+            }
+        }
+        return MobileCommand {
+            command_type: "directInput".into(),
             value: Some(item_value.to_string()),
             fallback_value: None,
         };
@@ -1222,21 +1317,23 @@ pub fn resolve_explicit_alternates(
     } else {
         key.long_press.as_deref()
     };
+    let mode_action = resolve_tap_command(key, ascii_mode, is_symbol_layer);
     if source.is_empty() {
+        let is_backspace = mode_action.command_type == "backspace";
         let has_legacy_lp = configured_lp.is_some()
-            || key.hint.as_deref().is_some_and(|h| !h.trim().is_empty());
+            || (!is_backspace && key.hint.as_deref().is_some_and(|h| !h.trim().is_empty()));
         if !has_legacy_lp {
             return Vec::new();
         }
         let command = configured_lp.cloned().unwrap_or_else(|| {
-            if let Some(h) = key.hint.as_deref().filter(|h| h.chars().count() == 1) {
+            if let Some(h) = key.hint.as_deref().filter(|h| is_single_hint_scalar(h)) {
                 MobileCommand {
                     command_type: "input".into(),
                     value: Some(h.to_string()),
                     fallback_value: None,
                 }
             } else {
-                resolve_tap_command(key, ascii_mode, is_symbol_layer)
+                mode_action
             }
         });
         let label = command
@@ -1311,7 +1408,7 @@ pub fn resolve_explicit_alternates(
     options
 }
 
-pub(crate) fn sanitize(mut layout: MobileLayout) -> MobileLayout {
+pub(crate) fn sanitize_fields(mut layout: MobileLayout) -> MobileLayout {
     if layout.id.trim().is_empty() {
         layout.id = DEFAULT_KEYBOARD_ID.into();
     }
@@ -1359,8 +1456,13 @@ pub(crate) fn sanitize(mut layout: MobileLayout) -> MobileLayout {
             .as_deref()
             .is_some_and(MobileKeyMnemonic::is_non_empty)
     });
-    propagate_ascii_function_key_icons(&layout.rows, &mut layout.ascii_rows);
     strip_legacy_backspace_long_press_on_layout(&mut layout);
+    layout
+}
+
+pub(crate) fn sanitize(layout: MobileLayout) -> MobileLayout {
+    let mut layout = sanitize_fields(layout);
+    propagate_ascii_function_key_icons(&layout.rows, &mut layout.ascii_rows);
     layout
 }
 
@@ -1562,11 +1664,15 @@ where
 
 impl PartialMobileLayout {
     fn into_layout(mut self) -> Option<PartialMobileLayout> {
-        if let Some(keyboard) = self.keyboard.take() {
-            Some(*keyboard)
+        let mut out = if let Some(keyboard) = self.keyboard.take() {
+            *keyboard
+        } else if self.has_any_value() {
+            self
         } else {
-            self.has_any_value().then_some(self)
-        }
+            return None;
+        };
+        strip_legacy_backspace_long_press_on_partial(&mut out);
+        Some(out)
     }
 
     pub(crate) fn has_valid_rows(&self) -> bool {
@@ -2448,7 +2554,7 @@ layers:
             key: MobileKey,
             language: String,
             layer: String,
-            expected_first: MobileCommand,
+            expected_first: Option<MobileCommand>,
             expected_count: usize,
         }
 
@@ -2489,7 +2595,8 @@ layers:
                 case.name
             );
             assert_eq!(
-                actual[0].1, case.expected_first,
+                actual.first().map(|(_, cmd)| cmd),
+                case.expected_first.as_ref(),
                 "alternateCase first {}",
                 case.name
             );
@@ -2705,6 +2812,146 @@ rows:
             marked.rows[0][0].long_press.as_deref().and_then(|c| c.value.as_deref()),
             Some("clearAll"),
             "newly saved document with keyRules marker keeps intentional longPress == swipeUp"
+        );
+    }
+
+    #[test]
+    fn repair_m4_m5_m6_m9_regression_tests() {
+        // M4: Backspace hint only -> no alternates; space-only hint -> none;
+        // single scalar after stripping U+FE0E/U+FE0F -> input(hint).
+        let bs_hint: MobileKey = serde_json::from_value(serde_json::json!({
+            "label": "⌫",
+            "hint": "行",
+            "action": { "type": "backspace" },
+            "swipeUp": { "type": "edit", "value": "clearAll" }
+        }))
+        .unwrap();
+        assert!(
+            resolve_explicit_alternates(&bs_hint, false, false).is_empty(),
+            "M4: Backspace must never get long-press from hint"
+        );
+        let space_hint: MobileKey = serde_json::from_value(serde_json::json!({
+            "label": "a",
+            "value": "a",
+            "hint": "   "
+        }))
+        .unwrap();
+        assert!(
+            resolve_explicit_alternates(&space_hint, false, false).is_empty(),
+            "M4: space-only hint counts as none"
+        );
+        let vs16_hint: MobileKey = serde_json::from_value(serde_json::json!({
+            "label": "a",
+            "value": "a",
+            "hint": "❤️"
+        }))
+        .unwrap();
+        let vs16_alts = resolve_explicit_alternates(&vs16_hint, false, false);
+        assert_eq!(vs16_alts.len(), 1);
+        assert_eq!(
+            vs16_alts[0].1.value.as_deref(),
+            Some("❤️"),
+            "M4: single scalar + U+FE0F counts as one character"
+        );
+
+        // M5: English on symbol layer: asciiAction -> non-empty asciiValue -> Chinese fields.
+        let sym_key: MobileKey = serde_json::from_value(serde_json::json!({
+            "label": "，",
+            "value": "，",
+            "asciiValue": ",",
+            "action": { "type": "directInput", "value": "！" }
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_tap_command(&sym_key, true, true),
+            MobileCommand {
+                command_type: "directInput".into(),
+                value: Some(",".into()),
+                fallback_value: None,
+            },
+            "M5: English symbol key must prefer asciiValue over Chinese action"
+        );
+        let sym_stack: MobileKeyStackItem = serde_json::from_value(serde_json::json!({
+            "label": "，",
+            "value": "，",
+            "asciiValue": ",",
+            "action": { "type": "directInput", "value": "！" }
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_stack_item_command(&sym_stack, true, true),
+            MobileCommand {
+                command_type: "directInput".into(),
+                value: Some(",".into()),
+                fallback_value: None,
+            },
+            "M5: English symbol stack item must prefer asciiValue over Chinese action"
+        );
+
+        // M6: English Shift/Backspace keep their own icon & label when Chinese icon is set.
+        let m6_yaml = r#"
+version: 2
+meta: { id: my.m6, name: M6 }
+rows:
+  - - { label: "⇧", action: { type: shift }, icon: filled }
+    - { label: "删", action: { type: backspace }, icon: label }
+asciiRows:
+  - - { label: "⇧", action: { type: shift } }
+    - { label: "Del", action: { type: backspace }, icon: outline }
+"#;
+        let m6 = resolve_mobile_layout_from_yaml(m6_yaml);
+        assert_eq!(
+            m6.ascii_rows[0][0].icon,
+            Some(MobileKeyIcon::Filled),
+            "M6: English shift without own icon inherits Chinese icon on resolve"
+        );
+        assert_eq!(
+            m6.ascii_rows[0][1].icon,
+            Some(MobileKeyIcon::Outline),
+            "M6: English backspace with own icon must not be overwritten"
+        );
+        assert_eq!(
+            m6.ascii_rows[0][1].label, "Del",
+            "M6: English backspace label must not be overwritten"
+        );
+
+        // M9: Non-clearAll Backspace longPress == swipeUp without keyRules must NOT be stripped.
+        let paste_yaml = r#"
+version: 2
+meta: { id: my.m9_paste, name: M9 Paste }
+rows:
+  - - { label: "⌫", action: { type: backspace }, swipeUp: { type: edit, value: paste }, longPress: { type: edit, value: paste } }
+"#;
+        let paste_layout = resolve_mobile_layout_from_yaml(paste_yaml);
+        assert_eq!(
+            paste_layout.rows[0][0]
+                .long_press
+                .as_deref()
+                .and_then(|c| c.value.as_deref()),
+            Some("paste"),
+            "M9: non-clearAll Backspace longPress must never be stripped"
+        );
+
+        // M9: default file with keyRules: v2 must NOT disable stripping on unmarked user file.
+        let dir = std::env::temp_dir().join(format!("keytao-m9-paths-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let def_path = dir.join("default.yaml");
+        let usr_path = dir.join("user.yaml");
+        fs::write(
+            &def_path,
+            "version: 2\nkeyRules: v2\nrows:\n  - - { label: \"a\", value: \"a\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            &usr_path,
+            "version: 2\nrows:\n  - - { label: \"⌫\", action: { type: backspace }, swipeUp: { type: edit, value: clearAll }, longPress: { type: edit, value: clearAll } }\n",
+        )
+        .unwrap();
+        let merged = resolve_mobile_layout_from_paths(Some(&def_path), Some(&usr_path)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            merged.rows[0][0].long_press, None,
+            "M9: unmarked user file must still strip legacy clearAll even if default has keyRules: v2"
         );
     }
 }
