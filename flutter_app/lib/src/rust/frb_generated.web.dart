@@ -364,6 +364,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   KeyboardSummaryDto dco_decode_keyboard_summary_dto(dynamic raw);
 
   @protected
+  KeyboardVariantEditResultDto dco_decode_keyboard_variant_edit_result_dto(
+    dynamic raw,
+  );
+
+  @protected
   KeyboardVariantSummaryDto dco_decode_keyboard_variant_summary_dto(
     dynamic raw,
   );
@@ -1276,6 +1281,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   KeyboardSummaryDto sse_decode_keyboard_summary_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  KeyboardVariantEditResultDto sse_decode_keyboard_variant_edit_result_dto(
     SseDeserializer deserializer,
   );
 
@@ -2446,6 +2456,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_keyboard_summary_dto(
     KeyboardSummaryDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_keyboard_variant_edit_result_dto(
+    KeyboardVariantEditResultDto self,
     SseSerializer serializer,
   );
 

@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 import 'types.dart';
 
-// These functions are ignored because they are not marked as `pub`: `downloaded_archive_path`, `format_libjd_error`, `install_result_dto`, `lua_action_dto`, `package_engine`, `resolve_candidate_panel_preview_in`, `speech_model_status_dto`, `theme_library_host`, `tiny_asr_status_dto`, `user_fonts_dir`
+// These functions are ignored because they are not marked as `pub`: `addon_status_by_id`, `downloaded_archive_path`, `format_libjd_error`, `install_result_dto`, `lua_action_dto`, `package_engine`, `resolve_candidate_panel_preview_in`, `speech_model_status_dto`, `theme_library_host`, `tiny_asr_status_dto`, `user_fonts_dir`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `fmt`
 
 /// Creates the process-wide Core, or returns its existing info when the resolved
@@ -955,6 +955,30 @@ Future<KeyboardSummaryDto> renameKeyboard({
   required String id,
   required String newName,
 }) => RustLib.instance.api.crateApiCoreRenameKeyboard(id: id, newName: newName);
+
+Future<KeyboardVariantEditResultDto> addKeyboardVariant({
+  required String sourceId,
+  required String name,
+  String? mainVariantName,
+  required bool apply,
+}) => RustLib.instance.api.crateApiCoreAddKeyboardVariant(
+  sourceId: sourceId,
+  name: name,
+  mainVariantName: mainVariantName,
+  apply: apply,
+);
+
+Future<KeyboardVariantEditResultDto> renameKeyboardVariant({
+  required String id,
+  required String newName,
+}) => RustLib.instance.api.crateApiCoreRenameKeyboardVariant(
+  id: id,
+  newName: newName,
+);
+
+Future<KeyboardVariantEditResultDto> deleteKeyboardVariant({
+  required String id,
+}) => RustLib.instance.api.crateApiCoreDeleteKeyboardVariant(id: id);
 
 Future<ImeUiSettingsDto> getImeUiSettings() =>
     RustLib.instance.api.crateApiCoreGetImeUiSettings();

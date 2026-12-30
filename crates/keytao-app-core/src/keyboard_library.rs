@@ -3,7 +3,7 @@
 use crate::ime_host::ImeHost;
 use keytao_theme::keyboard_store::{
     self, KeyboardDocument, KeyboardExport, KeyboardImportPreview, KeyboardImportResult,
-    KeyboardSummary,
+    KeyboardSummary, KeyboardVariantEditResult,
 };
 use std::path::{Path, PathBuf};
 
@@ -115,4 +115,43 @@ pub fn rename_keyboard(
         notify_mobile(&host, &path)?;
     }
     Ok(summary)
+}
+
+pub fn add_keyboard_variant(
+    host: impl ImeHost,
+    source_id: &str,
+    name: &str,
+    main_variant_name: Option<&str>,
+    apply: bool,
+) -> Result<KeyboardVariantEditResult, String> {
+    let path = keyboard_path(&host)?;
+    let result =
+        keyboard_store::add_keyboard_variant(&path, source_id, name, main_variant_name, apply)?;
+    if result.summary.current {
+        notify_mobile(&host, &path)?;
+    }
+    Ok(result)
+}
+
+pub fn rename_keyboard_variant(
+    host: impl ImeHost,
+    id: &str,
+    new_name: &str,
+) -> Result<KeyboardVariantEditResult, String> {
+    let path = keyboard_path(&host)?;
+    let result = keyboard_store::rename_keyboard_variant(&path, id, new_name)?;
+    if result.summary.current {
+        notify_mobile(&host, &path)?;
+    }
+    Ok(result)
+}
+
+pub fn delete_keyboard_variant(
+    host: impl ImeHost,
+    id: &str,
+) -> Result<KeyboardVariantEditResult, String> {
+    let path = keyboard_path(&host)?;
+    let result = keyboard_store::delete_keyboard_variant(&path, id)?;
+    notify_mobile(&host, &path)?;
+    Ok(result)
 }
