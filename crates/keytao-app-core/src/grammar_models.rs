@@ -34,6 +34,229 @@ pub const WANXIANG_HANT_ID: &str = "wanxiang-lts-zh-hant";
 pub const OCTAGRAM_HANS_ID: &str = "zh-hans-t-essay-bgw";
 pub const OCTAGRAM_HANT_ID: &str = "zh-hant-t-essay-bgw";
 pub const MODELS_DIR: &str = "models";
+const PENDING_DELETES_FILE: &str = "models/.keytao-pending-deletes.json";
+#[cfg(test)]
+pub(crate) static SIMULATE_MODEL_IN_USE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PendingDeleteEntry {
+    path: String,
+    volume: u64,
+    index: u64,
+}
+
+fn read_pending_deletes(root: &Path) -> Vec<PendingDeleteEntry> {
+    let Ok(path) = wanxiang::safe_target(root, PENDING_DELETES_FILE) else {
+        return Vec::new();
+    };
+    let Ok(bytes) = fs::read(&path) else {
+        return Vec::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn write_pending_deletes(root: &Path, entries: &[PendingDeleteEntry]) {
+    let Ok(path) = wanxiang::safe_target(root, PENDING_DELETES_FILE) else {
+        return;
+    };
+    if entries.is_empty() {
+        let _ = fs::remove_file(&path);
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(entries) {
+        let _ = crate::scheme_files::write_file_atomic(&path, &bytes);
+    }
+}
+
+pub(crate) fn is_pending_delete(root: &Path, path: &Path) -> bool {
+    let entries = read_pending_deletes(root);
+    if entries.is_empty() {
+        return false;
+    }
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    let Some(id) = wanxiang::file_identity(path) else {
+        return false;
+    };
+    entries
+        .iter()
+        .any(|e| e.path == rel && e.volume == id.volume && e.index == id.index)
+}
+
+fn clear_pending_delete(root: &Path, rel_path: &str) {
+    let mut entries = read_pending_deletes(root);
+    let before = entries.len();
+    entries.retain(|e| e.path != rel_path);
+    if entries.len() != before {
+        write_pending_deletes(root, &entries);
+    }
+}
+
+fn record_pending_delete(root: &Path, path: &Path, id: wanxiang::FileIdentity) {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return;
+    };
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    let entry = PendingDeleteEntry {
+        path: rel,
+        volume: id.volume,
+        index: id.index,
+    };
+    let mut entries = read_pending_deletes(root);
+    if !entries.contains(&entry) {
+        entries.push(entry);
+        write_pending_deletes(root, &entries);
+    }
+}
+
+fn remove_file_or_defer_in_use(
+    root: &Path,
+    path: &Path,
+    expected_id: wanxiang::FileIdentity,
+) -> Result<(), String> {
+    if wanxiang::file_identity(path) != Some(expected_id) {
+        return Ok(());
+    }
+    #[cfg(test)]
+    let simulated_lock = SIMULATE_MODEL_IN_USE.load(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(test))]
+    let simulated_lock = false;
+    let remove_res = if simulated_lock {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "simulated model file in use",
+        ))
+    } else {
+        fs::remove_file(path)
+    };
+    match remove_res {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) if simulated_lock || crate::package_fs::windows_access_error(&err) => {
+            record_pending_delete(root, path, expected_id);
+            Ok(())
+        }
+        Err(err) => Err(format!("删除语法模型失败：{err}")),
+    }
+}
+
+/// Retries deferred model deletions (e.g. Windows files previously held open by the IME).
+/// Strictly verifies `(volume, index)` file identity before unlinking so a newer file
+/// created at the same path is never deleted.
+pub(crate) fn retry_pending_model_deletes(root: &Path) {
+    let entries = read_pending_deletes(root);
+    if entries.is_empty() {
+        return;
+    }
+    #[cfg(test)]
+    let simulated_lock = SIMULATE_MODEL_IN_USE.load(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(test))]
+    let simulated_lock = false;
+
+    let mut remaining = Vec::new();
+    for entry in entries {
+        let Ok(full) = wanxiang::safe_target(root, &entry.path) else {
+            continue;
+        };
+        let expected = wanxiang::FileIdentity {
+            volume: entry.volume,
+            index: entry.index,
+        };
+        if wanxiang::file_identity(&full) != Some(expected) {
+            continue;
+        }
+        if simulated_lock {
+            remaining.push(entry);
+            continue;
+        }
+        match fs::remove_file(&full) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => remaining.push(entry),
+        }
+    }
+    write_pending_deletes(root, &remaining);
+}
+
+/// Collect exact KeyTao-managed locations where a hard link of `models/<file>` could exist:
+/// depth 0 of `runtime/<key>/` and `runtime/builtin/<key>/`, plus KeyTao-created backup
+/// locations (`migrations/uninstalled/<key>/...` and `migrations/repair-*/runtime/...`).
+/// Never walks arbitrary user directories or matches by content hash.
+fn exact_managed_model_alias_paths(root: &Path, spec: &GrammarModelSpec) -> Vec<PathBuf> {
+    let mut names = vec![spec.file_name.to_owned()];
+    if let Some(release) = reranker_release(spec.id) {
+        names.push(release.runtime_file.to_owned());
+    } else {
+        names.push(format!("{}.gram", imported_override_language(spec.id)));
+    }
+    let mut paths = Vec::new();
+    for dir in runtime_dirs_under(root) {
+        for name in &names {
+            paths.push(dir.join(name));
+        }
+    }
+    let migrations = root.join("migrations");
+    if fs::symlink_metadata(&migrations)
+        .is_ok_and(|m| m.is_dir() && !crate::package_fs::is_link(&m))
+    {
+        // 1. migrations/uninstalled/<key>/<name> and migrations/uninstalled/<key>/<origin>/<name>
+        let uninstalled = migrations.join("uninstalled");
+        if fs::symlink_metadata(&uninstalled)
+            .is_ok_and(|m| m.is_dir() && !crate::package_fs::is_link(&m))
+            && let Ok(pkgs) = fs::read_dir(&uninstalled)
+        {
+            for pkg in pkgs.flatten() {
+                let pkg_dir = pkg.path();
+                if !fs::symlink_metadata(&pkg_dir)
+                    .is_ok_and(|m| m.is_dir() && !crate::package_fs::is_link(&m))
+                {
+                    continue;
+                }
+                for name in &names {
+                    paths.push(pkg_dir.join(name));
+                }
+                if let Ok(sub) = fs::read_dir(&pkg_dir) {
+                    for origin in sub.flatten() {
+                        let origin_dir = origin.path();
+                        if fs::symlink_metadata(&origin_dir)
+                            .is_ok_and(|m| m.is_dir() && !crate::package_fs::is_link(&m))
+                        {
+                            for name in &names {
+                                paths.push(origin_dir.join(name));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 2. migrations/repair-*/runtime/<key>/<name> and runtime/builtin/<key>/<name>
+        if let Ok(entries) = fs::read_dir(&migrations) {
+            for entry in entries.flatten() {
+                if !entry.file_name().to_string_lossy().starts_with("repair-") {
+                    continue;
+                }
+                let repair_dir = entry.path();
+                if !fs::symlink_metadata(&repair_dir)
+                    .is_ok_and(|m| m.is_dir() && !crate::package_fs::is_link(&m))
+                {
+                    continue;
+                }
+                for rt_dir in runtime_dirs_under(&repair_dir) {
+                    for name in &names {
+                        paths.push(rt_dir.join(name));
+                    }
+                }
+            }
+        }
+    }
+    paths
+}
 pub use keytao_core::library_usage::{RERANKER_25M_ID, RERANKER_ID};
 // Native ime_lm filters default to sentence-model.safetensors. Only schemas
 // selected in KeyTao should resolve the downloaded weights.
@@ -329,8 +552,8 @@ pub(crate) fn cleanup_legacy_runtime_models_after_deploy(core: &Core, root: &Pat
             } else {
                 false
             };
-            if removable {
-                let _ = fs::remove_file(&target);
+            if removable && let Some(target_id) = wanxiang::file_identity(&target) {
+                let _ = remove_file_or_defer_in_use(root, &target, target_id);
             }
         }
     }
@@ -478,6 +701,7 @@ pub(crate) fn reranker_spec(id: &str) -> Option<&'static GrammarModelSpec> {
     reranker_release(id).map(|release| &release.spec)
 }
 
+#[cfg(test)]
 pub(crate) fn reranker_runtime_file(id: &str) -> Option<&'static str> {
     reranker_release(id).map(|release| release.runtime_file)
 }
@@ -520,14 +744,22 @@ pub(crate) fn model_path(root: &Path, id: &str) -> Option<PathBuf> {
     let spec = downloadable_spec(id)?;
     if reranker_spec(id).is_some() {
         let path = wanxiang::safe_target(root, &store_relative_path(spec.file_name)).ok()?;
-        return verified_reranker_for(id, &path).then_some(path);
+        if is_pending_delete(root, &path) {
+            return None;
+        }
+        return verified_reranker_for_root(root, id, &path).then_some(path);
     }
     if spec.id == WANXIANG_HANS_ID {
         return wanxiang::shared_grammar_model_path(root);
     }
     migrate_legacy_root_model(root, spec.file_name, spec.manifest_file);
     let stored = wanxiang::safe_target(root, &store_relative_path(spec.file_name)).ok()?;
-    if fs::metadata(&stored).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
+    if is_pending_delete(root, &stored) {
+        return None;
+    }
+    if fs::symlink_metadata(&stored)
+        .is_ok_and(|meta| meta.is_file() && !crate::package_fs::is_link(&meta) && meta.len() > 0)
+    {
         return Some(stored);
     }
     None
@@ -535,8 +767,38 @@ pub(crate) fn model_path(root: &Path, id: &str) -> Option<PathBuf> {
 
 pub(crate) fn verified_reranker_for(id: &str, path: &Path) -> bool {
     let Some(release) = reranker_release(id) else { return false };
-    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == release.spec.default_size)
+    fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_file() && !crate::package_fs::is_link(&m) && m.len() == release.spec.default_size)
         && wanxiang::fingerprint(path).is_ok_and(|(hash, _)| hash == release.sha256)
+}
+
+/// Fast path for status/refresh/switch: trusts `(size, mtime)` recorded in the manifest
+/// after download/verification without re-hashing large `.safetensors` files.
+pub(crate) fn verified_reranker_for_root(root: &Path, id: &str, path: &Path) -> bool {
+    let Some(release) = reranker_release(id) else { return false };
+    let Ok(meta) = fs::symlink_metadata(path) else { return false };
+    if crate::package_fs::is_link(&meta) || !meta.is_file() || meta.len() != release.spec.default_size {
+        return false;
+    }
+    if let Ok(Some(manifest)) = read_model_manifest(root, &release.spec)
+        && manifest.sha256 == release.sha256
+        && manifest.matches_stat(path)
+    {
+        return true;
+    }
+    // One-time SHA-256 verification for legacy manifests without mtime, then stamp mtime.
+    if wanxiang::fingerprint(path).is_ok_and(|(hash, _)| hash == release.sha256) {
+        if let Ok(Some(mut manifest)) = read_model_manifest(root, &release.spec)
+            && manifest.sha256 == release.sha256
+            && let Some((secs, nanos)) = wanxiang::file_mtime(path)
+        {
+            manifest.mtime_secs = Some(secs);
+            manifest.mtime_nanos = Some(nanos);
+            let _ = write_model_manifest(root, &release.spec, Some(&manifest));
+        }
+        return true;
+    }
+    false
 }
 
 pub(crate) fn read_model_manifest(root: &Path, spec: &GrammarModelSpec) -> Result<Option<GrammarModel>, String> {
@@ -574,34 +836,37 @@ fn write_model_manifest(
     Ok(())
 }
 
-pub(crate) fn matches_shared_model(target: &Path, shared_path: Option<&Path>, shared_model: Option<&GrammarModel>) -> bool {
-    if !fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file()) {
-        return false;
-    }
-    shared_path.is_some_and(|shared| wanxiang::same_file_identity(shared, &target))
-        || shared_model.is_some_and(|model| {
-            wanxiang::fingerprint(&target)
-                .ok()
-                .is_some_and(|(sha, size)| sha == model.sha256 && size == model.size)
-        })
-}
-
-fn remove_owned_model_file(target: &Path, shared_path: Option<&Path>, shared_model: Option<&GrammarModel>) {
-    if matches_shared_model(target, shared_path, shared_model) {
-        let _ = fs::remove_file(&target);
-    }
-}
-
+#[cfg(test)]
 pub(crate) fn prune_runtime_link(root: &Path, runtime: &Path, spec: &GrammarModelSpec, file_name: &str) {
     let target = runtime.join(file_name);
+    let Ok(meta) = fs::symlink_metadata(&target) else {
+        return;
+    };
+    if crate::package_fs::is_link(&meta) || !meta.is_file() {
+        return;
+    }
     if reranker_runtime_file(spec.id) == Some(file_name) {
         // Restored package backups can outlive the shared weights and their receipt.
         if verified_reranker_for(spec.id, &target) {
             let _ = fs::remove_file(&target);
         }
-    } else if target.is_file() {
-        remove_owned_model_file(&target, model_path(root, spec.id).as_deref(),
-            read_model_manifest(root, spec).ok().flatten().as_ref());
+        return;
+    }
+    // Never delete the sole copy: ensure models/<file> exists first.
+    let Some(stored) = ensure_model_in_store(root, spec, Some(runtime)) else {
+        return;
+    };
+    let manifest = read_model_manifest(root, spec).ok().flatten();
+    let matches = wanxiang::same_file_identity(&stored, &target)
+        || manifest.as_ref().is_some_and(|model| {
+            meta.len() == model.size
+                && (model.matches_stat(&target)
+                    || wanxiang::fingerprint(&target)
+                        .ok()
+                        .is_some_and(|(sha, size)| sha == model.sha256 && size == model.size))
+        });
+    if matches {
+        let _ = fs::remove_file(&target);
     }
 }
 
@@ -646,14 +911,19 @@ pub fn status(core: &Core, root: &Path) -> Result<GrammarModelsOverview, CoreErr
                 migrate_legacy_root_model(root, spec.file_name, spec.manifest_file);
             }
             let path = wanxiang::safe_target(root, &store_relative_path(spec.file_name))?;
-            let size = match fs::metadata(&path) {
-                Ok(meta) if meta.is_file() => meta.len(),
-                Ok(_) => return Err(format!("语法模型路径不是文件：{}", spec.file_name)),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-                Err(error) => return Err(format!("读取语法模型失败：{error}")),
+            let pending_del = is_pending_delete(root, &path);
+            let size = if pending_del {
+                0
+            } else {
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.is_file() && !crate::package_fs::is_link(&meta) => meta.len(),
+                    Ok(_) => return Err(format!("语法模型路径不是文件：{}", spec.file_name)),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+                    Err(error) => return Err(format!("读取语法模型失败：{error}")),
+                }
             };
             let manifest = read_model_manifest(root, spec)?;
-            let installed = size > 0 && (!reranker || verified_reranker_for(spec.id, &path));
+            let installed = size > 0 && (!reranker || verified_reranker_for_root(root, spec.id, &path));
             models.push(GrammarModelItem {
                 id: spec.id.into(),
                 name: spec.name.into(),
@@ -784,7 +1054,9 @@ pub async fn manage_model(
         let target_path = wanxiang::safe_target(&root, &relative_path)?;
         if installed {
             let mut receipt = InstallReceipt::new(&root)?;
-            let model = if target_path.is_file() {
+            let target_is_regular = fs::symlink_metadata(&target_path)
+                .is_ok_and(|m| m.is_file() && !crate::package_fs::is_link(&m));
+            let model = if target_is_regular && !is_pending_delete(&root, &target_path) {
                 let (sha256, size) = wanxiang::fingerprint(&target_path)?;
                 if reranker.is_some_and(|release| sha256 != release.sha256 || size != spec.default_size) {
                     return Err("已有水杉模型与发行文件不符，已保留原文件".into());
@@ -816,6 +1088,7 @@ pub async fn manage_model(
                     return Err("水杉候选重排模型校验失败".into());
                 }
                 receipt.replace(&relative_path, path.as_ref(), model.sha256.clone())?;
+                clear_pending_delete(&root, &relative_path);
                 if let Some((secs, nanos)) = wanxiang::file_mtime(&target_path) {
                     model.mtime_secs = Some(secs);
                     model.mtime_nanos = Some(nanos);
@@ -842,10 +1115,18 @@ pub async fn manage_model(
                 core, &root, spec.id,
             )
             .map_err(|error| error.to_string())?;
-            if target_path.is_file() && !known_model.as_ref().is_some_and(|model| {
-                wanxiang::fingerprint(&target_path)
-                    .is_ok_and(|(sha, size)| sha == model.sha256 && size == model.size)
-            }) {
+            let target_is_regular = fs::symlink_metadata(&target_path)
+                .is_ok_and(|m| m.is_file() && !crate::package_fs::is_link(&m));
+            if target_is_regular
+                && !is_pending_delete(&root, &target_path)
+                && !known_model.as_ref().is_some_and(|model| {
+                    model.matches_stat(&target_path)
+                        || (fs::symlink_metadata(&target_path)
+                            .is_ok_and(|m| m.len() == model.size)
+                            && wanxiang::fingerprint(&target_path)
+                                .is_ok_and(|(sha, size)| sha == model.sha256 && size == model.size))
+                })
+            {
                 return Err("语法模型已修改或没有所有权记录，已保留原文件".into());
             }
             if spec.id == WANXIANG_HANS_ID && wanxiang::legacy_grammar_needs_redeploy(core, &root)? {
@@ -868,9 +1149,13 @@ pub async fn manage_model(
                 deploy_choices(&root, &pkg, &previous, &next, host).await.map_err(|e| e.to_string())?;
             }
             crate::runtime_materialize::forget_uninstalled_model(&root, spec.id).map_err(|e| e.to_string())?;
-            if target_path.is_file() {
-                fs::remove_file(&target_path)
-                    .map_err(|error| format!("删除语法模型失败：{error}"))?;
+            if target_is_regular && let Some(stored_id) = wanxiang::file_identity(&target_path) {
+                for alias in exact_managed_model_alias_paths(&root, spec) {
+                    if wanxiang::file_identity(&alias) == Some(stored_id) {
+                        let _ = remove_file_or_defer_in_use(&root, &alias, stored_id);
+                    }
+                }
+                remove_file_or_defer_in_use(&root, &target_path, stored_id)?;
             }
             write_model_manifest(&root, spec, None)?;
         }

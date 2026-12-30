@@ -344,8 +344,11 @@ fn write_shared_grammar_manifest(root: &Path, model: Option<&GrammarModel>) -> R
 pub(crate) fn shared_grammar_model_path(root: &Path) -> Option<PathBuf> {
     crate::grammar_models::migrate_legacy_root_model(root, GRAMMAR_FILE, SHARED_GRAMMAR_MANIFEST);
     let path = safe_target(root, SHARED_GRAMMAR_FILE).ok()?;
-    fs::metadata(&path)
-        .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    if crate::grammar_models::is_pending_delete(root, &path) {
+        return None;
+    }
+    fs::symlink_metadata(&path)
+        .is_ok_and(|meta| meta.is_file() && !crate::package_fs::is_link(&meta) && meta.len() > 0)
         .then_some(path)
 }
 
@@ -528,8 +531,13 @@ pub fn grammar_status_for(core: &Core, root: &Path) -> Result<GrammarStatus, Cor
             .collect();
         let file_size = |relative: &str| -> Result<u64, String> {
             let path = safe_target(root, relative)?;
-            match fs::metadata(path) {
-                Ok(metadata) if metadata.is_file() => Ok(metadata.len()),
+            if crate::grammar_models::is_pending_delete(root, &path) {
+                return Ok(0);
+            }
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_file() && !crate::package_fs::is_link(&metadata) => {
+                    Ok(metadata.len())
+                }
                 Ok(_) => Err("万象语法模型路径不是文件".into()),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
                 Err(error) => Err(format!("读取万象语法模型失败：{error}")),
@@ -547,7 +555,8 @@ pub fn grammar_status_for(core: &Core, root: &Path) -> Result<GrammarStatus, Cor
         let owner = shared_model.or(wanxiang_model);
         let installed = match owner.as_ref() {
             Some(model) if isolated_size > 0 && model.size == isolated_size => {
-                fingerprint(&safe_target(root, ISOLATED_GRAMMAR_FILE)?)?.0 == model.sha256
+                let iso_path = safe_target(root, ISOLATED_GRAMMAR_FILE)?;
+                model.matches_stat(&iso_path) || fingerprint(&iso_path)?.0 == model.sha256
             }
             _ => shared_size > 0,
         };
