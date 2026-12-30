@@ -178,30 +178,88 @@ pub fn ime_lm_available() -> bool {
 // librime 1.17.0 grammar.h: Grammar::Evaluate's no-grammar log(1e-6).
 pub(crate) const NEUTRAL_GRAMMAR_PENALTY: f64 = -13.815510557964274;
 
+fn is_safe_model_component(part: &str) -> bool {
+    !part.is_empty()
+        && !part.contains(['/', '\\', ':'])
+        && !part.ends_with(['.', ' '])
+        && !part.chars().any(char::is_control)
+}
+
+/// KeyTao's managed shared models live under `<control_root>/models/<file>`.
+/// Isolated runtimes sit at `<control_root>/runtime/<key>` (depth 2) or
+/// `<control_root>/runtime/builtin/<key>` (depth 3), so they address shared
+/// models with `../../models/<name>` or `../../../models/<name>`.
+pub fn managed_models_relative_target(value: &str) -> Option<(usize, &str)> {
+    let (depth, name) = if let Some(name) = value.strip_prefix("../../models/") {
+        (2, name)
+    } else if let Some(name) = value.strip_prefix("../../../models/") {
+        (3, name)
+    } else {
+        return None;
+    };
+    is_safe_model_component(name).then_some((depth, name))
+}
+
 pub(crate) fn valid_grammar_language(language: &str) -> bool {
+    if managed_models_relative_target(language).is_some() {
+        return true;
+    }
     !language.contains(['\\', ':'])
         && language.split('/').all(|part| {
             !part.is_empty() && !part.ends_with(['.', ' ']) && !part.chars().any(char::is_control)
         })
 }
 
+fn check_no_link(metadata: &std::fs::Metadata) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+    }
+    if metadata.is_symlink() {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
 // Stop at an unsafe candidate before trying a lower-priority resolver root.
 fn grammar_model_at(root: &Path, file_name: &str) -> std::io::Result<PathBuf> {
+    if let Some((depth, name)) = managed_models_relative_target(file_name) {
+        // Staged deployment compiles inside `runtime/<key>/.keytao-deploy-stage`,
+        // one directory deeper than the runtime directory that will load the model.
+        let mut base = if root.file_name().and_then(|n| n.to_str()) == Some(".keytao-deploy-stage")
+        {
+            root.parent().ok_or(std::io::ErrorKind::NotFound)?
+        } else {
+            root
+        };
+        for _ in 0..depth {
+            base = base.parent().ok_or(std::io::ErrorKind::NotFound)?;
+        }
+        let models_dir = base.join("models");
+        let dir_meta = std::fs::symlink_metadata(&models_dir)?;
+        check_no_link(&dir_meta)?;
+        if !dir_meta.is_dir() {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        let path = models_dir.join(name);
+        let file_meta = std::fs::symlink_metadata(&path)?;
+        check_no_link(&file_meta)?;
+        if !file_meta.is_file() {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        return Ok(path);
+    }
     let mut path = root.to_path_buf();
     let mut parts = file_name.split('/').peekable();
     while let Some(part) = parts.next() {
         path.push(part);
         let metadata = std::fs::symlink_metadata(&path)?;
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-                return Err(std::io::ErrorKind::InvalidData.into());
-            }
-        }
-        if metadata.is_symlink()
-            || (parts.peek().is_some() && !metadata.is_dir())
+        check_no_link(&metadata)?;
+        if (parts.peek().is_some() && !metadata.is_dir())
             || (parts.peek().is_none() && !metadata.is_file())
         {
             return Err(std::io::ErrorKind::InvalidData.into());
@@ -217,12 +275,24 @@ pub(crate) fn deployed_grammar_model_files(user_dir: &Path) -> Vec<PathBuf> {
     let Ok(dirs) = RuntimeDirs::resolve(user_dir, user_dir) else {
         return Vec::new();
     };
-    let Ok(entries) = std::fs::read_dir(&dirs.staging_dir) else {
+    deployed_grammar_model_files_for_dirs(&dirs, user_dir)
+}
+
+pub(crate) fn deployed_grammar_model_files_for_dirs(
+    dirs: &RuntimeDirs,
+    grammar_user_dir: &Path,
+) -> Vec<PathBuf> {
+    if cfg!(all(target_os = "ios", not(keytao_ios_octagram))) {
+        return Vec::new();
+    }
+    let staging_dir = crate::runtime_dirs::runtime_build_dir(&dirs.user_data_dir)
+        .unwrap_or_else(|_| dirs.staging_dir.clone());
+    let Ok(entries) = std::fs::read_dir(&staging_dir) else {
         return Vec::new();
     };
     let search_dirs = [
         dirs.user_data_dir.as_path(),
-        user_dir,
+        grammar_user_dir,
         dirs.shared_data_dir.as_path(),
     ];
     let mut models = std::collections::BTreeSet::new();
@@ -265,6 +335,14 @@ pub(crate) fn deployed_grammar_model_files(user_dir: &Path) -> Vec<PathBuf> {
 
 pub(crate) fn wanxiang_grammar_enabled(user_dir: &Path) -> bool {
     !deployed_grammar_model_files(user_dir).is_empty()
+}
+
+pub(crate) fn wanxiang_grammar_enabled_for_dirs(
+    dirs: &RuntimeDirs,
+    grammar_user_dir: &Path,
+) -> bool {
+    !deployed_grammar_model_files_for_dirs(dirs, grammar_user_dir).is_empty()
+        || !deployed_grammar_model_files(grammar_user_dir).is_empty()
 }
 
 /// Patch generated configs only; package sources and user overrides stay intact.
