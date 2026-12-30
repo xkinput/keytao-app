@@ -157,47 +157,24 @@ class _SearchSurfaceState extends State<_SearchSurface> {
     text: widget.initialQuery,
   );
   final FocusNode _inputFocus = FocusNode(debugLabel: 'app search input');
-  final ScrollController _scroll = ScrollController();
   final Map<int, GlobalKey> _rowKeys = {};
   late SearchCatalogData _data =
       widget.initialData ?? const SearchCatalogData();
-  List<SearchEntry>? _cachedIndex;
-  List<({bool isGroup, bool firstGroup, int flatIdx})> _lastRows = const [];
-  int _lastFlatCount = 0;
   int _selected = 0;
 
   @override
   void initState() {
     super.initState();
     _query.addListener(_onQueryChanged);
-    widget.controller.addListener(_onControllerChanged);
     if (widget.initialData == null) {
       unawaited(_loadCatalog());
     }
   }
 
-  @override
-  void didUpdateWidget(covariant _SearchSurface oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.controller != widget.controller) {
-      oldWidget.controller.removeListener(_onControllerChanged);
-      widget.controller.addListener(_onControllerChanged);
-      _cachedIndex = null;
-    }
-  }
-
-  void _onControllerChanged() {
-    if (!mounted) return;
-    setState(() => _cachedIndex = null);
-  }
-
   Future<void> _loadCatalog() async {
     final loaded = await loadSearchCatalogData(widget.controller);
     if (!mounted) return;
-    setState(() {
-      _data = loaded;
-      _cachedIndex = null;
-    });
+    setState(() => _data = loaded);
   }
 
   void _onQueryChanged() {
@@ -206,19 +183,14 @@ class _SearchSurfaceState extends State<_SearchSurface> {
 
   @override
   void dispose() {
-    widget.controller.removeListener(_onControllerChanged);
     _query.removeListener(_onQueryChanged);
     _query.dispose();
     _inputFocus.dispose();
-    _scroll.dispose();
     super.dispose();
   }
 
   List<({SearchGroup? group, List<SearchEntry> entries})> _sections() {
-    final all = _cachedIndex ??= buildSearchIndex(
-      widget.controller,
-      data: _data,
-    );
+    final all = buildSearchIndex(widget.controller, data: _data);
     return filterSearchEntries(
       all,
       _query.text,
@@ -227,25 +199,10 @@ class _SearchSurfaceState extends State<_SearchSurface> {
     );
   }
 
-  double _estimateOffsetForFlatIndex(int targetIndex) {
-    if (targetIndex <= 0) return 0.0;
-    if (targetIndex >= _lastFlatCount - 1) {
-      return _scroll.position.maxScrollExtent;
-    }
-    final rowH = widget.phone ? 52.0 : 48.0;
-    var offset = 0.0;
-    for (final row in _lastRows) {
-      if (row.flatIdx == targetIndex) break;
-      offset += row.isGroup ? (row.firstGroup ? 28.0 : 36.0) : rowH;
-    }
-    return offset.clamp(0.0, _scroll.position.maxScrollExtent);
-  }
-
-  void _ensureVisible(int index, {int remainingAttempts = 2}) {
+  void _ensureVisible(int index) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
       final ctx = _rowKeys[index]?.currentContext;
-      if (ctx != null) {
+      if (ctx != null && mounted) {
         Scrollable.ensureVisible(
           ctx,
           alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
@@ -256,14 +213,7 @@ class _SearchSurfaceState extends State<_SearchSurface> {
           alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtStart,
           duration: Duration.zero,
         );
-        return;
       }
-      if (!_scroll.hasClients || remainingAttempts <= 0) return;
-      final target = _estimateOffsetForFlatIndex(index);
-      if ((_scroll.position.pixels - target).abs() > 0.5) {
-        _scroll.jumpTo(target);
-      }
-      _ensureVisible(index, remainingAttempts: remainingAttempts - 1);
     });
   }
 
@@ -326,37 +276,47 @@ class _SearchSurfaceState extends State<_SearchSurface> {
         );
       }
       var flatIndex = 0;
-      final rows = <({SearchGroup? group, bool firstGroup, SearchEntry? entry, int flatIdx})>[];
+      final children = <Widget>[];
       for (final (sectionIndex, section) in sections.indexed) {
         if (section.group case final group?) {
-          rows.add((
-            group: group,
-            firstGroup: sectionIndex == 0,
-            entry: null,
-            flatIdx: -1,
-          ));
+          children.add(
+            Padding(
+              padding: EdgeInsets.fromLTRB(
+                AppSpace.s12,
+                sectionIndex == 0 ? AppSpace.s8 : AppSpace.s16,
+                AppSpace.s12,
+                AppSpace.s4,
+              ),
+              child: Text(
+                group.label,
+                style: AppType.label.copyWith(color: palette.muted),
+              ),
+            ),
+          );
         }
         for (final entry in section.entries) {
-          rows.add((
-            group: null,
-            firstGroup: false,
-            entry: entry,
-            flatIdx: flatIndex++,
-          ));
+          final index = flatIndex++;
+          final key = _rowKeys[index] ??= GlobalKey();
+          final isSelected = !widget.phone && index == selected;
+          children.add(
+            _SearchRow(
+              key: key,
+              entry: entry,
+              query: query,
+              phone: widget.phone,
+              selected: isSelected,
+              onHover: widget.phone
+                  ? null
+                  : () {
+                      if (_selected != index) setState(() => _selected = index);
+                    },
+              onPress: () => Navigator.pop(context, entry),
+            ),
+          );
         }
       }
-      _lastFlatCount = flatIndex;
-      _lastRows = [
-        for (final row in rows)
-          (
-            isGroup: row.group != null,
-            firstGroup: row.firstGroup,
-            flatIdx: row.flatIdx,
-          ),
-      ];
-      return ListView.builder(
-        controller: _scroll,
-        shrinkWrap: !widget.phone && rows.length <= 14,
+      return ListView(
+        shrinkWrap: !widget.phone,
         padding: widget.phone
             ? const EdgeInsets.fromLTRB(
                 AppSpace.s4,
@@ -365,40 +325,7 @@ class _SearchSurfaceState extends State<_SearchSurface> {
                 AppSpace.s16,
               )
             : const EdgeInsets.all(AppSpace.s8),
-        itemCount: rows.length,
-        itemBuilder: (context, idx) {
-          final item = rows[idx];
-          if (item.group case final group?) {
-            return Padding(
-              padding: EdgeInsets.fromLTRB(
-                AppSpace.s12,
-                item.firstGroup ? AppSpace.s8 : AppSpace.s16,
-                AppSpace.s12,
-                AppSpace.s4,
-              ),
-              child: Text(
-                group.label,
-                style: AppType.label.copyWith(color: palette.muted),
-              ),
-            );
-          }
-          final index = item.flatIdx;
-          final key = _rowKeys[index] ??= GlobalKey();
-          final isSelected = !widget.phone && index == selected;
-          return _SearchRow(
-            key: key,
-            entry: item.entry!,
-            query: query,
-            phone: widget.phone,
-            selected: isSelected,
-            onHover: widget.phone
-                ? null
-                : () {
-                    if (_selected != index) setState(() => _selected = index);
-                  },
-            onPress: () => Navigator.pop(context, item.entry!),
-          );
-        },
+        children: children,
       );
     }
 

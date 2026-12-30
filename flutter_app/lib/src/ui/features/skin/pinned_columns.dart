@@ -38,9 +38,6 @@ class PinnedColumns extends StatefulWidget {
 
 class _PinnedColumnsState extends State<PinnedColumns> {
   final _render = GlobalKey();
-  final _scrolled = ValueNotifier<bool>(false);
-  ScrollPosition? _position;
-  bool _pinned = false;
 
   @override
   void initState() {
@@ -48,31 +45,8 @@ class _PinnedColumnsState extends State<PinnedColumns> {
     FocusManager.instance.addListener(_showFocus);
   }
 
-  void _syncScrolled() {
-    final pos = _position;
-    final next = _pinned && pos != null && pos.hasPixels && pos.pixels > 4;
-    if (_scrolled.value != next) _scrolled.value = next;
-  }
-
-  void _attachPosition(ScrollPosition position, bool pinned) {
-    _pinned = pinned;
-    if (!identical(_position, position)) {
-      _position?.removeListener(_syncScrolled);
-      _position = position;
-      _position!.addListener(_syncScrolled);
-    }
-    final next = _pinned && position.hasPixels && position.pixels > 4;
-    if (_scrolled.value != next) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _syncScrolled();
-      });
-    }
-  }
-
   @override
   void dispose() {
-    _position?.removeListener(_syncScrolled);
-    _scrolled.dispose();
     FocusManager.instance.removeListener(_showFocus);
     super.dispose();
   }
@@ -98,16 +72,15 @@ class _PinnedColumnsState extends State<PinnedColumns> {
     // As in PageScaffold: a low window needs the room for the page.
     final pinned = height >= 600;
     final position = Scrollable.of(context).position;
-    _attachPosition(position, pinned);
     final children = [
       for (final column in widget.columns) ...[
         column.pinned == null
             ? null
             : widget.glass
-            ? ValueListenableBuilder<bool>(
-                valueListenable: _scrolled,
-                builder: (context, scrolled, child) => StickySlot(
-                  scrolled: scrolled,
+            ? ListenableBuilder(
+                listenable: position,
+                builder: (context, child) => StickySlot(
+                  scrolled: pinned && position.pixels > 4,
                   child: child!,
                 ),
                 child: column.pinned,
@@ -182,17 +155,8 @@ class _RenderPinnedColumns extends RenderSliver
 
   _PinnedColumns _widget;
   set widget(_PinnedColumns value) {
-    final sameLayout =
-        _widget.gutter == value.gutter &&
-        _widget.grid == value.grid &&
-        _widget.header == value.header &&
-        _widget.flex.length == value.flex.length &&
-        [
-          for (var i = 0; i < value.flex.length; i++)
-            _widget.flex[i] == value.flex[i],
-        ].every((e) => e);
     _widget = value;
-    if (!sameLayout) markNeedsLayout();
+    markNeedsLayout();
   }
 
   /// Between a preview and what follows it, and between header and preview.

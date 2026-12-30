@@ -501,25 +501,6 @@ class _UserWordsPageState extends _UserWordsLogic {
             row.entry.code,
             row.entry.remove,
           );
-          final pendingDelete = _isPendingDelete(row);
-          if (!first && !last && !pendingDelete) {
-            return _row(
-              row,
-              view,
-              columns,
-              ticks,
-              key: rowKey,
-              palette: palette,
-              density: density,
-              wordTextStyle: wordTextStyle,
-              codeTextStyle: codeTextStyle,
-              codeWidth: codeWidth,
-              topDividerColor: palette.line,
-              widgetKey: row.status == 'stock'
-                  ? ValueKey(rowKey)
-                  : ValueKey(row.entry.id),
-            );
-          }
           final child = _row(
             row,
             view,
@@ -533,7 +514,9 @@ class _UserWordsPageState extends _UserWordsLogic {
             codeWidth: codeWidth,
           );
           return SliverCardLine(
-            key: ValueKey((row.status == 'stock', row.entry.id, rowKey)),
+            key: row.status == 'stock'
+                ? ValueKey(rowKey)
+                : ValueKey(row.entry.id),
             first: first,
             last: last,
             divider: true,
@@ -597,13 +580,10 @@ class _UserWordsPageState extends _UserWordsLogic {
     required TextStyle wordTextStyle,
     required TextStyle codeTextStyle,
     required double codeWidth,
-    Color? topDividerColor,
-    Key? widgetKey,
   }) {
     final entry = row.entry;
     if (_isPendingDelete(row)) {
       return DeletedWordRow(
-        key: widgetKey,
         word: entry.word,
         columns: columns,
         onUndo: _isUndoableRow(row) ? _undoDelete : null,
@@ -628,7 +608,6 @@ class _UserWordsPageState extends _UserWordsLogic {
             if (hasConflictBadge) const StatusBadge('冲突', tone: Tone.warning),
           ];
     return UserWordRow(
-      key: widgetKey,
       entry: entry,
       columns: columns,
       ticks: ticks,
@@ -646,7 +625,6 @@ class _UserWordsPageState extends _UserWordsLogic {
       codeWidth: codeWidth,
       palette: palette,
       density: density,
-      topDividerColor: topDividerColor,
       action: entry.remove || stock
           ? AppButton(
               entry.remove ? '恢复' : '移除',
@@ -654,11 +632,9 @@ class _UserWordsPageState extends _UserWordsLogic {
               semanticsLabel: '${entry.remove ? '恢复' : '移除'} ${entry.word}',
               onPress: view.blocked ? null : () => _setRemoved(entry, stock),
             )
-          : RowActionIconButton(
+          : AppIconButton(
               AppIcons.trash,
               label: '删除 ${entry.word}',
-              palette: palette,
-              density: density,
               onPress: view.blocked ? null : () => _delete(entry),
             ),
     );

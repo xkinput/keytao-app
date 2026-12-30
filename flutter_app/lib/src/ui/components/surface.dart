@@ -522,17 +522,13 @@ class FloatingSurface extends StatelessWidget {
                   borderRadius: fullPage ? BorderRadius.zero : radius,
                   child: AnimatedBuilder(
                     animation: animation,
-                    builder: (context, _) {
-                      final sigma = blur * animation.value;
-                      if (sigma <= 0.1) return const SizedBox.shrink();
-                      return BackdropFilter(
-                        filter: ui.ImageFilter.blur(
-                          sigmaX: sigma,
-                          sigmaY: sigma,
-                        ),
-                        child: const SizedBox.expand(),
-                      );
-                    },
+                    builder: (context, _) => BackdropFilter(
+                      filter: ui.ImageFilter.blur(
+                        sigmaX: blur * animation.value,
+                        sigmaY: blur * animation.value,
+                      ),
+                      child: const SizedBox.expand(),
+                    ),
                   ),
                 ),
               ),
