@@ -941,6 +941,73 @@ do {
     }
 }
 
+// M8 + Small 1: omitted asciiRows uses config.rows across every layer function,
+// and damaged sub-fields inside slots/mnemonic/action/keyGroups/phrases do not drop siblings.
+do {
+    let noAsciiJson = """
+    {
+      "id": "my.no_ascii",
+      "name": "纯自定义",
+      "rows": [[{"label": "自", "value": "z"}]],
+      "numberRows": [[{"label": "壹", "value": "1"}]],
+      "symbolRows": [[{"label": "※", "value": "※"}]]
+    }
+    """
+    let cfg = KeyTaoIOSImeConfig.load(resolvedKeyboardJson: noAsciiJson, userConfigURL: nil)
+    expect(cfg.rows(for: .letters, english: true).first?.first?.label, "自", "omitted asciiRows English mode uses config.rows")
+    expect(cfg.asciiRows.first?.first?.label, "自", "omitted asciiRows populates config.asciiRows from rows")
+    var direct = cfg
+    direct.asciiRows = []
+    expect(direct.rows(for: .letters, english: true).first?.first?.label, "自", "rows(for:english:) with empty asciiRows uses rows")
+
+    let subfieldJson = """
+    {
+      "id": "my.subfields",
+      "name": "子字段容错",
+      "phrases": ["保留", 123],
+      "keyGroups": {
+        "g1": {
+          "light": {"background": "#112233", "foreground": 999},
+          "dark": {"background": "#445566"}
+        },
+        "bad": 42
+      },
+      "rows": [[{
+        "label": "甲",
+        "value": "a",
+        "slots": {"topLeft": "左", "bottomCenter": 123},
+        "mnemonic": {"top": "助", "bottomLines": 456},
+        "action": {"type": "input", "value": "甲", "fallbackValue": 789}
+      }]]
+    }
+    """
+    let sub = KeyTaoIOSImeConfig.load(resolvedKeyboardJson: subfieldJson, userConfigURL: nil)
+    let key = sub.rows[0][0]
+    expect(key.slots?.topLeft, "左", "slots.topLeft survives damaged bottomCenter")
+    expect(key.mnemonic?.top, "助", "mnemonic.top survives damaged bottomLines")
+    expect(key.action?.type, "input", "action.type survives damaged fallbackValue")
+    expect(key.action?.value, "甲", "action.value survives damaged fallbackValue")
+    expect(sub.keyGroups["g1"]?.light?.background, "#112233", "keyGroups light.background survives damaged foreground")
+    expect(sub.keyGroups["g1"]?.dark?.background, "#445566", "keyGroups dark survives damaged light.foreground")
+    expect(sub.phrases, ["保留"], "phrases keeps valid item despite damaged sibling")
+
+    let allBadPhrases = KeyTaoIOSImeConfig.load(
+        resolvedKeyboardJson: """
+        {"id":"my.badp","phrases":[42],"rows":[[{"label":"甲","value":"a"}]]}
+        """,
+        userConfigURL: nil
+    )
+    expect(allBadPhrases.phrases, KeyTaoIOSImeConfig.fallback.phrases, "all-invalid phrases falls back to default")
+
+    let emptyPhrases = KeyTaoIOSImeConfig.load(
+        resolvedKeyboardJson: """
+        {"id":"my.emptyp","phrases":[],"rows":[[{"label":"甲","value":"a"}]]}
+        """,
+        userConfigURL: nil
+    )
+    expect(emptyPhrases.phrases, [], "explicit empty phrases stays empty")
+}
+
 if failures.isEmpty {
     print("keyboard config tests passed (\(checks) checks)")
 } else {

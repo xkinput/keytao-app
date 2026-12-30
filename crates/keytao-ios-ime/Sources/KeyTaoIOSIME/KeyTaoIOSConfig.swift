@@ -34,6 +34,32 @@ public struct KeyTaoKeyCommand: Codable, Equatable {
     public var value: String?
     public var fallbackValue: String?
 
+    public init(type: String, value: String? = nil, fallbackValue: String? = nil) {
+        self.type = type
+        self.value = value
+        self.fallbackValue = fallbackValue
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case type, value, fallbackValue
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawType = try container.decode(String.self, forKey: .type)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawType.isEmpty else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .type,
+                in: container,
+                debugDescription: "Command type must not be empty"
+            )
+        }
+        self.type = rawType
+        self.value = try? container.decodeIfPresent(String.self, forKey: .value)
+        self.fallbackValue = try? container.decodeIfPresent(String.self, forKey: .fallbackValue)
+    }
+
     public static func input(_ value: String) -> KeyTaoKeyCommand {
         KeyTaoKeyCommand(type: KeyTaoCommandType.input, value: value, fallbackValue: nil)
     }
@@ -176,11 +202,50 @@ public struct KeyTaoKeyGroupStyle: Codable, Equatable {
     public var foreground: String?
     public var hintForeground: String?
     public var borderColor: String?
+
+    public init(
+        background: String? = nil,
+        foreground: String? = nil,
+        hintForeground: String? = nil,
+        borderColor: String? = nil
+    ) {
+        self.background = background
+        self.foreground = foreground
+        self.hintForeground = hintForeground
+        self.borderColor = borderColor
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case background, foreground, hintForeground, borderColor
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.background = try? container.decodeIfPresent(String.self, forKey: .background)
+        self.foreground = try? container.decodeIfPresent(String.self, forKey: .foreground)
+        self.hintForeground = try? container.decodeIfPresent(String.self, forKey: .hintForeground)
+        self.borderColor = try? container.decodeIfPresent(String.self, forKey: .borderColor)
+    }
 }
 
 public struct KeyTaoKeyGroup: Codable, Equatable {
     public var light: KeyTaoKeyGroupStyle?
     public var dark: KeyTaoKeyGroupStyle?
+
+    public init(light: KeyTaoKeyGroupStyle? = nil, dark: KeyTaoKeyGroupStyle? = nil) {
+        self.light = light
+        self.dark = dark
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case light, dark
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.light = try? container.decodeIfPresent(KeyTaoKeyGroupStyle.self, forKey: .light)
+        self.dark = try? container.decodeIfPresent(KeyTaoKeyGroupStyle.self, forKey: .dark)
+    }
 
     public func resolve(isDark: Bool) -> KeyTaoKeyGroupStyle? {
         isDark ? (dark ?? light) : (light ?? dark)
@@ -223,6 +288,25 @@ public struct KeyTaoKeySlots: Codable, Equatable {
         self.bottomLines = bottomLines
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case topLeft, topCenter, topRight, centerLeft, centerRight, labelSub,
+             bottomLeft, bottomCenter, bottomRight, bottomLines
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.topLeft = try? container.decodeIfPresent(String.self, forKey: .topLeft)
+        self.topCenter = try? container.decodeIfPresent(String.self, forKey: .topCenter)
+        self.topRight = try? container.decodeIfPresent(String.self, forKey: .topRight)
+        self.centerLeft = try? container.decodeIfPresent(String.self, forKey: .centerLeft)
+        self.centerRight = try? container.decodeIfPresent(String.self, forKey: .centerRight)
+        self.labelSub = try? container.decodeIfPresent(String.self, forKey: .labelSub)
+        self.bottomLeft = try? container.decodeIfPresent(String.self, forKey: .bottomLeft)
+        self.bottomCenter = try? container.decodeIfPresent(String.self, forKey: .bottomCenter)
+        self.bottomRight = try? container.decodeIfPresent(String.self, forKey: .bottomRight)
+        self.bottomLines = (try? container.decodeIfPresent(KeyTaoLossyArray<String>.self, forKey: .bottomLines))?.nonAllInvalidElements
+    }
+
     public var resolvedBottomLines: [String] {
         if let lines = bottomLines, !lines.isEmpty {
             return lines
@@ -254,6 +338,36 @@ public struct KeyTaoKeyMnemonic: Codable, Equatable {
     public var tone: String?
     public var group: String?
     public var hideRegularSlots: Bool?
+
+    public init(
+        top: String? = nil,
+        topBadge: String? = nil,
+        bottomLines: [String]? = nil,
+        tone: String? = nil,
+        group: String? = nil,
+        hideRegularSlots: Bool? = nil
+    ) {
+        self.top = top
+        self.topBadge = topBadge
+        self.bottomLines = bottomLines
+        self.tone = tone
+        self.group = group
+        self.hideRegularSlots = hideRegularSlots
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case top, topBadge, bottomLines, tone, group, hideRegularSlots
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.top = try? container.decodeIfPresent(String.self, forKey: .top)
+        self.topBadge = try? container.decodeIfPresent(String.self, forKey: .topBadge)
+        self.bottomLines = (try? container.decodeIfPresent(KeyTaoLossyArray<String>.self, forKey: .bottomLines))?.nonAllInvalidElements
+        self.tone = try? container.decodeIfPresent(String.self, forKey: .tone)
+        self.group = try? container.decodeIfPresent(String.self, forKey: .group)
+        self.hideRegularSlots = try? container.decodeIfPresent(Bool.self, forKey: .hideRegularSlots)
+    }
 
     public var topText: String? {
         let parts = [top, topBadge].compactMap { $0?.isEmpty == false ? $0 : nil }
@@ -877,7 +991,8 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
             ?? Self.fallback.doubleSpacePeriodEnabled
         self.symbolAutoReturn = (try? container.decode(Bool.self, forKey: .symbolAutoReturn))
             ?? Self.fallback.symbolAutoReturn
-        self.phrases = (try? container.decode([String].self, forKey: .phrases)) ?? Self.fallback.phrases
+        self.phrases = (try? container.decode(KeyTaoLossyArray<String>.self, forKey: .phrases))?.nonAllInvalidElements
+            ?? Self.fallback.phrases
         self.toolbarButtons = Self.normalizeToolbarButtons(
             (try? container.decode([KeyTaoToolbarButtonSpec].self, forKey: .toolbarButtons)) ?? []
         )
@@ -895,9 +1010,10 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
         self.rows = Self.normalizeRows(
             (try? container.decode(KeyTaoLossyKeyMatrix.self, forKey: .rows))?.rows ?? Self.fallback.rows
         )
-        self.asciiRows = Self.normalizeRows(
+        let decodedAsciiRows = Self.normalizeRows(
             (try? container.decode(KeyTaoLossyKeyMatrix.self, forKey: .asciiRows))?.rows ?? []
         )
+        self.asciiRows = decodedAsciiRows.isEmpty ? self.rows : decodedAsciiRows
         self.numberRows = Self.normalizeNumberRows(
             (try? container.decode(KeyTaoLossyKeyMatrix.self, forKey: .numberRows))?.rows ?? Self.fallback.numberRows
         )
@@ -925,7 +1041,7 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
             || self.rows.contains { row in row.contains { $0.mnemonic?.isNonEmpty == true } }
         let decodedNumberRow = (try? container.decode(String.self, forKey: .numberRow)) ?? "auto"
         self.numberRow = ["auto", "embedded", "hidden"].contains(decodedNumberRow) ? decodedNumberRow : "auto"
-        self.keyGroups = (try? container.decode([String: KeyTaoKeyGroup].self, forKey: .keyGroups)) ?? [:]
+        self.keyGroups = (try? container.decode(KeyTaoLossyKeyGroups.self, forKey: .keyGroups))?.groups ?? [:]
         self.hintAlign = Self.normalizeHintAlign(try? container.decode(String.self, forKey: .hintAlign), fallback: "left")
         self.bottomHintAlign = Self.normalizeHintAlign(
             try? container.decode(String.self, forKey: .bottomHintAlign),
@@ -967,7 +1083,7 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
 
     public func rows(for layer: KeyTaoKeyboardLayer, english: Bool = false) -> [[KeyTaoKeySpec]] {
         if layer == .letters {
-            if english { return asciiRows.isEmpty ? Self.fallback.rows : asciiRows }
+            if english { return asciiRows.isEmpty ? rows : asciiRows }
             return rows
         }
         if layer == .numbers {
@@ -1125,7 +1241,7 @@ public struct KeyTaoIOSImeConfig: Codable, Equatable {
             clipboardHideSensitive: preferences?.clipboardHideSensitive ?? Self.fallback.clipboardHideSensitive,
             swipeThresholdDp: Self.fallback.swipeThresholdDp,
             rows: decodedRows,
-            asciiRows: keyboard.asciiRows ?? [],
+            asciiRows: (keyboard.asciiRows?.isEmpty == false) ? keyboard.asciiRows! : decodedRows,
             numberRows: keyboard.numberRows ?? [],
             symbolRows: keyboard.symbolRows ?? [],
             customRows: keyboard.layerRows ?? [:],
@@ -1707,7 +1823,7 @@ private struct KeyTaoKeyboardPreferences: Decodable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         symbolAutoReturn = try? container.decode(Bool.self, forKey: .symbolAutoReturn)
-        phrases = try? container.decode([String].self, forKey: .phrases)
+        phrases = (try? container.decodeIfPresent(KeyTaoLossyArray<String>.self, forKey: .phrases))?.nonAllInvalidElements
         func boolean(_ key: CodingKeys) -> Bool? {
             container.contains(key) ? ((try? container.decode(Bool.self, forKey: key)) ?? true) : nil
         }
@@ -1807,11 +1923,14 @@ private struct KeyTaoIOSRuntimeSettings: Decodable {
 /// so one bad key, alternate, stack item, or button never drops its siblings.
 private struct KeyTaoLossyArray<Element: Decodable>: Decodable {
     let elements: [Element]
+    let rawCount: Int
 
     init(from decoder: Decoder) throws {
         var container = try decoder.unkeyedContainer()
         var out: [Element] = []
+        var count = 0
         while !container.isAtEnd {
+            count += 1
             if let item = try? container.decode(Element.self) {
                 out.append(item)
             } else {
@@ -1819,6 +1938,11 @@ private struct KeyTaoLossyArray<Element: Decodable>: Decodable {
             }
         }
         self.elements = out
+        self.rawCount = count
+    }
+
+    var nonAllInvalidElements: [Element]? {
+        (rawCount > 0 && elements.isEmpty) ? nil : elements
     }
 }
 

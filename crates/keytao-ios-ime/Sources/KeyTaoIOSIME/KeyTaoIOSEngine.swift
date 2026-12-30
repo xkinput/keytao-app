@@ -723,6 +723,7 @@ final class KeyTaoIOSEngine {
     /// half-written YAML) keeps the last good result instead of snapping the UI
     /// back to the built-in defaults.
     func resolveTheme(systemColorScheme: KeyTaoEffectiveColorScheme?) -> (theme: KeyTaoImeTheme, cacheKey: String?) {
+        _ = refreshSharedUserRootIfReady()
         let userTheme = KeyTaoIOSPaths.themeFile(userRoot: userRoot)
         let themeSignature = fileSignature(userTheme)
         let fontsStamp = KeyTaoIOSImportedFontRegistry.directoryMtimeSignature(
