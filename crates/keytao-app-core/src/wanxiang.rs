@@ -1245,9 +1245,9 @@ pub(crate) fn prune_stale_download_leftovers_at(
     {
         return;
     }
-    if let Ok(_operation) = OPERATION.try_lock()
-        && let Some(_lease) = try_existing_lease(&root.join(".keytao-wanxiang-stage.lock"))
-    {
+    // Not OPERATION: an installation that starts at this moment would be refused
+    // instead of waiting. The stage lease and the age protect a running download.
+    if let Some(_lease) = try_existing_lease(&root.join(".keytao-wanxiang-stage.lock")) {
         prune_stale_prefixed_files(root, ".keytao-wanxiang-grammar-", now, max_age);
     }
     let models_dir = root.join("models");
