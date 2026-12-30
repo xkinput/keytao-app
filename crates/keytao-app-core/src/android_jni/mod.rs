@@ -644,6 +644,52 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeLogFlus
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeConfigureSystemFontCache(
+    mut env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    cache_path: JString<'_>,
+    build_fingerprint: JString<'_>,
+    non_blocking: jboolean,
+) {
+    android_jni_guard("nativeConfigureSystemFontCache", (), || {
+        let Some(cache_path) =
+            optional_jni_path(&mut env, cache_path).filter(|path| path.is_absolute())
+        else {
+            return;
+        };
+        let fingerprint = optional_jni_text(&mut env, build_fingerprint);
+        keytao_theme::font_resolution::configure_system_font_cache(
+            cache_path,
+            fingerprint,
+            non_blocking != 0,
+        );
+    });
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeWarmSystemFontCache(
+    _env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+) -> jboolean {
+    android_jni_guard("nativeWarmSystemFontCache", 0, || {
+        keytao_theme::font_resolution::warm_system_font_cache() as jboolean
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeTakeSystemFontCacheNeedsWarm(
+    _env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+) -> jboolean {
+    android_jni_guard("nativeTakeSystemFontCacheNeedsWarm", 0, || {
+        keytao_theme::font_resolution::take_system_font_cache_needs_warm() as jboolean
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeResolveThemeJson(
     mut env: JNIEnv<'_>,
     _receiver: JObject<'_>,

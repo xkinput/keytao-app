@@ -170,7 +170,9 @@ fn resolved_json_omits_effective_file_and_index_without_imported_fonts() {
     assert!(decoded["font"].get("effectiveIndex").is_none());
 
     // System font without imported fonts: on non-Android JSON stays identical (no effectiveFile/effectiveIndex).
-    if let Some(system_family) = font_resolution::system_font_database()
+    let mut system_db = fontdb::Database::new();
+    system_db.load_system_fonts();
+    if let Some(system_family) = system_db
         .faces()
         .flat_map(|face| face.families.iter())
         .map(|(name, _)| name.as_str())

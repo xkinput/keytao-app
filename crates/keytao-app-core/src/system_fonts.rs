@@ -7,7 +7,7 @@ use std::{
 
 use fontdb::{Database, ID, Language, Source, Style};
 use keytao_core::runtime_log::AppOperation;
-use keytao_theme::font_resolution::{system_font_database, user_fonts_dir};
+use keytao_theme::font_resolution::user_fonts_dir;
 use ttf_parser::{Face, name_id};
 #[cfg(test)]
 use ttf_parser::{RawFace, Tag};
@@ -85,6 +85,28 @@ pub(crate) fn chinese_family_name(face: &Face<'_>) -> Option<String> {
         })
         .min_by_key(|(rank, _)| *rank)
         .map(|(_, value)| value)
+}
+
+fn system_font_database() -> &'static Database {
+    static DATABASE: OnceLock<Database> = OnceLock::new();
+    DATABASE.get_or_init(|| {
+        let mut database = Database::new();
+        database.load_system_fonts();
+        #[cfg(target_os = "windows")]
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            database.load_fonts_dir(
+                std::path::PathBuf::from(local_app_data).join("Microsoft/Windows/Fonts"),
+            );
+        }
+        #[cfg(target_os = "android")]
+        {
+            database.load_fonts_dir("/system/fonts");
+            database.load_fonts_dir("/product/fonts");
+        }
+        #[cfg(target_os = "ios")]
+        database.load_fonts_dir("/System/Library/Fonts");
+        database
+    })
 }
 
 fn catalog() -> &'static FontCatalog {
