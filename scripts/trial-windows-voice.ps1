@@ -3,7 +3,8 @@
     [string]$InstallerPath = "",
     [string]$InstallerUrl = "",
     [string]$Repository = "keytao-org/keytao-app",
-    [string]$OutputDir = (Join-Path $env:TEMP "windows-voice-trial")
+    [string]$OutputDir = (Join-Path $env:TEMP "windows-voice-trial"),
+    [switch]$ExpectBroken
 )
 
 $ErrorActionPreference = "Stop"
@@ -441,7 +442,57 @@ public static class KeyTaoVoiceTrialHost {
     private static readonly Dictionary<IntPtr, IntPtr> OrigWndProcs = new Dictionary<IntPtr, IntPtr>();
     private static readonly WndProcDelegate SubclassDelegate = EditSubclassProc;
     private static readonly List<string> CapturedEvents = new List<string>();
+    private static readonly List<PassResult> PassResults = new List<PassResult>();
     private static long ReloadCounter = 0;
+
+    private struct PassResult {
+        public string Name;
+        public string Expected;
+        public string Actual;
+        public bool Passed;
+    }
+
+    private struct ObserveResult {
+        public int VoiceBarTicks;
+        public long FirstVoiceBarMs;
+        public long LastVoiceBarMs;
+        public int HelperTicks;
+        public List<string> Events;
+    }
+
+    private static void RecordPass(string name, string expected, string actual, bool passed, StreamWriter summary) {
+        PassResults.Add(new PassResult {
+            Name = name,
+            Expected = expected,
+            Actual = actual,
+            Passed = passed
+        });
+        string line = string.Format("EXPECT [{0}] {1} | expected={2} | actual={3}",
+            passed ? "PASS" : "FAIL", name, expected, actual);
+        Console.WriteLine(line);
+        summary.WriteLine(line);
+        summary.Flush();
+    }
+
+    private static bool EventsContainRawEditVk(List<string> evs, ushort vk) {
+        string needle = string.Format("WM_KEYDOWN(vk=0x{0:X2},", vk);
+        string sysNeedle = string.Format("WM_SYSKEYDOWN(vk=0x{0:X2},", vk);
+        foreach (string e in evs) {
+            if (e.Contains(needle) || e.Contains(sysNeedle)) return true;
+        }
+        return false;
+    }
+
+    private static bool EventsContainRawWpfKey(List<string> evs, string keyName) {
+        string needle = "PreviewKeyDown(Key=" + keyName + ",";
+        foreach (string e in evs) {
+            if (e.Contains(needle)) return true;
+        }
+        return false;
+    }
+
+    [DllImport("msctf.dll")]
+    private static extern int TF_GetThreadMgr([MarshalAs(UnmanagedType.Interface)] out ITfThreadMgr pptim);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr GetModuleHandleW(string moduleName);
@@ -1015,7 +1066,7 @@ public static class KeyTaoVoiceTrialHost {
         Console.WriteLine("Installed synthetic SenseVoice model: {0} (logical size={1} bytes)", ggufPath, totalSize);
     }
 
-    private static int ObservePass(
+    private static ObserveResult ObservePass(
         string name,
         string passDir,
         int durationMs,
@@ -1082,13 +1133,51 @@ public static class KeyTaoVoiceTrialHost {
         Console.WriteLine(recap);
         summary.WriteLine(recap);
         summary.Flush();
-        return voiceBarCount;
+        return new ObserveResult {
+            VoiceBarTicks = voiceBarCount,
+            FirstVoiceBarMs = firstVoiceBarMs,
+            LastVoiceBarMs = lastVoiceBarMs,
+            HelperTicks = helperSeenCount,
+            Events = evs
+        };
     }
 
-    public static void Run(string outputDir) {
+    private static void RecordVoiceBarPass(string name, bool expectedVisible, ObserveResult res, StreamWriter summary) {
+        bool actualVisible = res.VoiceBarTicks > 0;
+        string actual = string.Format("voiceBar={0} (ticks={1}, first={2}ms, last={3}ms)",
+            actualVisible ? "yes" : "no", res.VoiceBarTicks, res.FirstVoiceBarMs, res.LastVoiceBarMs);
+        RecordPass(name, expectedVisible ? "voiceBar=yes" : "voiceBar=no", actual, actualVisible == expectedVisible, summary);
+    }
+
+    public static void Run(string outputDir, bool expectBroken) {
+        PassResults.Clear();
         using (StreamWriter summary = new StreamWriter(Path.Combine(outputDir, "observations.txt"), false, new UTF8Encoding(false))) {
             RunSta("Classic EDIT host", () => RunClassicEditHost(outputDir, summary));
             RunSta("WPF TSF-aware host", () => RunWpfHost(outputDir, summary));
+
+            summary.WriteLine("");
+            summary.WriteLine("================ PASS SUMMARY TABLE ================");
+            Console.WriteLine("");
+            Console.WriteLine("================ PASS SUMMARY TABLE ================");
+            int failed = 0;
+            foreach (PassResult r in PassResults) {
+                if (!r.Passed) failed++;
+                string row = string.Format("{0,-4} | {1,-44} | exp={2,-18} | {3}",
+                    r.Passed ? "PASS" : "FAIL", r.Name, r.Expected, r.Actual);
+                Console.WriteLine(row);
+                summary.WriteLine(row);
+            }
+            string totals = string.Format("TOTAL: {0} passes, {1} passed, {2} failed (expectBroken={3})",
+                PassResults.Count, PassResults.Count - failed, failed, expectBroken);
+            Console.WriteLine(totals);
+            summary.WriteLine(totals);
+            summary.Flush();
+
+            if (failed > 0 && !expectBroken) {
+                throw new InvalidOperationException(string.Format(
+                    "Trial failed: {0} of {1} expected pass(es) did not match (pass -ExpectBroken for baseline alpha.4 runs).",
+                    failed, PassResults.Count));
+            }
         }
     }
 
@@ -1189,14 +1278,18 @@ public static class KeyTaoVoiceTrialHost {
             PumpFor(1500);
             DrainEvents();
             SendCtrlShiftF9(PumpFor);
-            ObservePass("edit-pass0a-ctrl-shift-f9-first-key", Path.Combine(outputDir, "edit-pass0a-ctrl-shift-f9-first-key"), 6000, 250, PumpFor, summary);
+            RecordVoiceBarPass("edit-pass0a-ctrl-shift-f9-first-key", true,
+                ObservePass("edit-pass0a-ctrl-shift-f9-first-key", Path.Combine(outputDir, "edit-pass0a-ctrl-shift-f9-first-key"), 5500, 250, PumpFor, summary),
+                summary);
 
             Console.WriteLine("=== Pass 0b: Non-Alt Control+Shift+F9 (no model, AFTER typing) ===");
             summary.WriteLine("=== Pass 0b: Non-Alt Control+Shift+F9 (no model, AFTER typing) ===");
             SendKeyTap((ushort)'F'); PumpFor(100); SendKeyTap(VK_ESCAPE); PumpFor(250);
             DrainEvents();
             SendCtrlShiftF9(PumpFor);
-            ObservePass("edit-pass0b-ctrl-shift-f9-after-typing", Path.Combine(outputDir, "edit-pass0b-ctrl-shift-f9-after-typing"), 6000, 250, PumpFor, summary);
+            RecordVoiceBarPass("edit-pass0b-ctrl-shift-f9-after-typing", true,
+                ObservePass("edit-pass0b-ctrl-shift-f9-after-typing", Path.Combine(outputDir, "edit-pass0b-ctrl-shift-f9-after-typing"), 5500, 250, PumpFor, summary),
+                summary);
 
             // Restore default Control+Alt+r + reload stamp.
             WriteImeSettingsAndReloadStamp(null);
@@ -1209,14 +1302,18 @@ public static class KeyTaoVoiceTrialHost {
             PumpFor(1500);
             DrainEvents();
             SendCtrlAltKey((ushort)'R', false, PumpFor);
-            ObservePass("edit-pass1a-no-model-first-key", Path.Combine(outputDir, "edit-pass1a-no-model-first-key"), 6000, 250, PumpFor, summary);
+            RecordVoiceBarPass("edit-pass1a-no-model-first-key", true,
+                ObservePass("edit-pass1a-no-model-first-key", Path.Combine(outputDir, "edit-pass1a-no-model-first-key"), 5500, 250, PumpFor, summary),
+                summary);
 
             Console.WriteLine("=== Pass 1b: No model, Left Ctrl+Alt+R (AFTER typing) ===");
             summary.WriteLine("=== Pass 1b: No model, Left Ctrl+Alt+R (AFTER typing) ===");
             SendKeyTap((ushort)'F'); PumpFor(100); SendKeyTap(VK_ESCAPE); PumpFor(250);
             DrainEvents();
             SendCtrlAltKey((ushort)'R', false, PumpFor);
-            ObservePass("edit-pass1b-no-model-after-typing", Path.Combine(outputDir, "edit-pass1b-no-model-after-typing"), 6000, 250, PumpFor, summary);
+            RecordVoiceBarPass("edit-pass1b-no-model-after-typing", true,
+                ObservePass("edit-pass1b-no-model-after-typing", Path.Combine(outputDir, "edit-pass1b-no-model-after-typing"), 5500, 250, PumpFor, summary),
+                summary);
 
             // Pass 2a / 2b: Synthetic model, Left Ctrl+Alt+R (first key after focus, then after typing).
             InstallSyntheticSenseVoiceModel();
@@ -1226,14 +1323,18 @@ public static class KeyTaoVoiceTrialHost {
             FocusEdit(edit2, PumpFor);
             DrainEvents();
             SendCtrlAltKey((ushort)'R', false, PumpFor);
-            ObservePass("edit-pass2a-model-first-key", Path.Combine(outputDir, "edit-pass2a-model-first-key"), 6000, 250, PumpFor, summary);
+            RecordVoiceBarPass("edit-pass2a-model-first-key", true,
+                ObservePass("edit-pass2a-model-first-key", Path.Combine(outputDir, "edit-pass2a-model-first-key"), 5500, 250, PumpFor, summary),
+                summary);
 
             Console.WriteLine("=== Pass 2b: Synthetic model, Left Ctrl+Alt+R (AFTER typing) ===");
             summary.WriteLine("=== Pass 2b: Synthetic model, Left Ctrl+Alt+R (AFTER typing) ===");
             SendKeyTap((ushort)'F'); PumpFor(100); SendKeyTap(VK_ESCAPE); PumpFor(250);
             DrainEvents();
             SendCtrlAltKey((ushort)'R', false, PumpFor);
-            ObservePass("edit-pass2b-model-after-typing", Path.Combine(outputDir, "edit-pass2b-model-after-typing"), 6000, 250, PumpFor, summary);
+            RecordVoiceBarPass("edit-pass2b-model-after-typing", true,
+                ObservePass("edit-pass2b-model-after-typing", Path.Combine(outputDir, "edit-pass2b-model-after-typing"), 5500, 250, PumpFor, summary),
+                summary);
 
             // Pass 4a / 4b: English mode (first key after focus, then after typing 'a').
             Console.WriteLine("=== Pass 4a: English mode, Left Ctrl+Alt+R (FIRST key after focus) ===");
@@ -1242,7 +1343,9 @@ public static class KeyTaoVoiceTrialHost {
             FocusEdit(edit1, PumpFor);
             DrainEvents();
             SendCtrlAltKey((ushort)'R', false, PumpFor);
-            ObservePass("edit-pass4a-english-first-key", Path.Combine(outputDir, "edit-pass4a-english-first-key"), 5500, 250, PumpFor, summary);
+            RecordVoiceBarPass("edit-pass4a-english-first-key", true,
+                ObservePass("edit-pass4a-english-first-key", Path.Combine(outputDir, "edit-pass4a-english-first-key"), 5000, 250, PumpFor, summary),
+                summary);
 
             Console.WriteLine("=== Pass 4b: English mode, Left Ctrl+Alt+R (AFTER typing 'a') ===");
             summary.WriteLine("=== Pass 4b: English mode, Left Ctrl+Alt+R (AFTER typing 'a') ===");
@@ -1253,7 +1356,9 @@ public static class KeyTaoVoiceTrialHost {
             summary.WriteLine("English mode='{0}', edit1 text='{1}'", enMode, editText.ToString());
             DrainEvents();
             SendCtrlAltKey((ushort)'R', false, PumpFor);
-            ObservePass("edit-pass4b-english-after-typing", Path.Combine(outputDir, "edit-pass4b-english-after-typing"), 5500, 250, PumpFor, summary);
+            RecordVoiceBarPass("edit-pass4b-english-after-typing", true,
+                ObservePass("edit-pass4b-english-after-typing", Path.Combine(outputDir, "edit-pass4b-english-after-typing"), 5000, 250, PumpFor, summary),
+                summary);
 
             // Pass 5a / 5b: Right Alt (first key after focus, then after typing).
             string zhMode = SetInputMode(threadMgr, false, PumpFor);
@@ -1262,21 +1367,27 @@ public static class KeyTaoVoiceTrialHost {
             FocusEdit(edit2, PumpFor);
             DrainEvents();
             SendCtrlAltKey((ushort)'R', true, PumpFor);
-            ObservePass("edit-pass5a-right-alt-first-key", Path.Combine(outputDir, "edit-pass5a-right-alt-first-key"), 5500, 250, PumpFor, summary);
+            RecordVoiceBarPass("edit-pass5a-right-alt-first-key", true,
+                ObservePass("edit-pass5a-right-alt-first-key", Path.Combine(outputDir, "edit-pass5a-right-alt-first-key"), 5000, 250, PumpFor, summary),
+                summary);
 
             Console.WriteLine("=== Pass 5b: Right Alt, Left Ctrl + Right Alt + R (AFTER typing) ===");
             summary.WriteLine("=== Pass 5b: Right Alt, Left Ctrl + Right Alt + R (AFTER typing) ===");
             SendKeyTap((ushort)'F'); PumpFor(100); SendKeyTap(VK_ESCAPE); PumpFor(250);
             DrainEvents();
             SendCtrlAltKey((ushort)'R', true, PumpFor);
-            ObservePass("edit-pass5b-right-alt-after-typing", Path.Combine(outputDir, "edit-pass5b-right-alt-after-typing"), 5500, 250, PumpFor, summary);
+            RecordVoiceBarPass("edit-pass5b-right-alt-after-typing", true,
+                ObservePass("edit-pass5b-right-alt-after-typing", Path.Combine(outputDir, "edit-pass5b-right-alt-after-typing"), 5000, 250, PumpFor, summary),
+                summary);
 
-            // Pass 6: Held Left Ctrl+Alt+R for 1.5 s.
+            // Pass 6: Held Left Ctrl+Alt+R for 1.5 s (must toggle once, not cancel itself).
             Console.WriteLine("=== Pass 6: Held Left Ctrl+Alt+R for 1.5 s ===");
             summary.WriteLine("=== Pass 6: Held Left Ctrl+Alt+R for 1.5 s ===");
             DrainEvents();
             SendCtrlAltKeyHeld((ushort)'R', 1500, PumpFor);
-            ObservePass("edit-pass6-held-repeat", Path.Combine(outputDir, "edit-pass6-held-repeat"), 5500, 250, PumpFor, summary);
+            RecordVoiceBarPass("edit-pass6-held-repeat", true,
+                ObservePass("edit-pass6-held-repeat", Path.Combine(outputDir, "edit-pass6-held-repeat"), 5000, 250, PumpFor, summary),
+                summary);
 
             // Pass 7: AI shortcuts Ctrl+Alt+A / T / P — kill app & return focus cleanly between each, testing first key after focus came back.
             Console.WriteLine("=== Pass 7: AI shortcuts Ctrl+Alt+A / T / P (first key after focus returns) ===");
@@ -1290,9 +1401,12 @@ public static class KeyTaoVoiceTrialHost {
                 SendCtrlAltKey((ushort)ch, false, PumpFor);
                 PumpFor(600);
                 List<string> evsFirst = DrainEvents();
+                bool eatenFirst = !EventsContainRawEditVk(evsFirst, (ushort)ch);
                 string lineFirst = string.Format("AI Ctrl+Alt+{0} (first-key-after-focus): events=[{1}]", ch, string.Join(", ", evsFirst));
                 Console.WriteLine(lineFirst);
                 summary.WriteLine(lineFirst);
+                RecordPass("edit-pass7-ai-" + ch + "-first-key", "eaten=yes",
+                    "eaten=" + (eatenFirst ? "yes" : "no"), eatenFirst, summary);
 
                 KillSpawnedApp();
                 PumpFor(250);
@@ -1302,9 +1416,12 @@ public static class KeyTaoVoiceTrialHost {
                 SendCtrlAltKey((ushort)ch, false, PumpFor);
                 PumpFor(600);
                 List<string> evsTyped = DrainEvents();
+                bool eatenTyped = !EventsContainRawEditVk(evsTyped, (ushort)ch);
                 string lineTyped = string.Format("AI Ctrl+Alt+{0} (after-typing): events=[{1}]", ch, string.Join(", ", evsTyped));
                 Console.WriteLine(lineTyped);
                 summary.WriteLine(lineTyped);
+                RecordPass("edit-pass7-ai-" + ch + "-after-typing", "eaten=yes",
+                    "eaten=" + (eatenTyped ? "yes" : "no"), eatenTyped, summary);
             }
             KillSpawnedApp();
             PumpFor(250);
@@ -1325,9 +1442,12 @@ public static class KeyTaoVoiceTrialHost {
             SendCtrlAltKey((ushort)'R', false, PumpFor);
             PumpFor(300);
             List<string> afterSwitch = DrainEvents();
+            bool rawAfterSwitch = EventsContainRawEditVk(afterSwitch, (ushort)'R');
             string switchLine = string.Format("EDIT_AFTER_PROFILE_SWITCH hr=0x{0:X8} events=[{1}]", hrSwitch, string.Join(", ", afterSwitch));
             Console.WriteLine(switchLine);
             summary.WriteLine(switchLine);
+            RecordPass("edit-pass8-after-profile-switch", "eaten=no",
+                "eaten=" + (rawAfterSwitch ? "no" : "yes"), rawAfterSwitch, summary);
             summary.Flush();
         } finally {
             if (edit2 != IntPtr.Zero) DestroyWindow(edit2);
@@ -1344,47 +1464,51 @@ public static class KeyTaoVoiceTrialHost {
         Console.WriteLine("================ HOST 2: WPF TextBox (TSF-Aware) ================");
         summary.WriteLine("================ HOST 2: WPF TextBox (TSF-Aware) ================");
         object profilesObj = null;
+        ITfThreadMgr wpfThreadMgr = null;
         Window win = null;
         HwndSource hwndSource = null;
 
         try {
             TextBox box1 = new TextBox { Height = 44, Margin = new Thickness(12), FontSize = 16 };
             TextBox box2 = new TextBox { Height = 44, Margin = new Thickness(12), FontSize = 16 };
+            PasswordBox pwBox = new PasswordBox { Height = 44, Margin = new Thickness(12), FontSize = 16 };
             InputMethod.SetIsInputMethodEnabled(box1, true);
             InputMethod.SetIsInputMethodEnabled(box2, true);
             InputMethod.SetPreferredImeState(box1, InputMethodState.On);
             InputMethod.SetPreferredImeState(box2, InputMethodState.On);
 
-            Action<string, TextBox> wireBox = (tag, box) => {
-                box.PreviewKeyDown += (s, e) => {
+            Action<string, UIElement> wireElem = (tag, elem) => {
+                elem.PreviewKeyDown += (s, e) => {
                     CapturedEvents.Add(string.Format("WPF:{0}:PreviewKeyDown(Key={1},Sys={2},Mods={3},Rep={4},H={5})",
                         tag, e.Key, e.SystemKey, Keyboard.Modifiers, e.IsRepeat, e.Handled));
                 };
-                box.KeyDown += (s, e) => {
+                elem.KeyDown += (s, e) => {
                     CapturedEvents.Add(string.Format("WPF:{0}:KeyDown(Key={1},Sys={2},Mods={3},H={4})",
                         tag, e.Key, e.SystemKey, Keyboard.Modifiers, e.Handled));
                 };
-                box.PreviewKeyUp += (s, e) => {
+                elem.PreviewKeyUp += (s, e) => {
                     CapturedEvents.Add(string.Format("WPF:{0}:PreviewKeyUp(Key={1},Sys={2})",
                         tag, e.Key, e.SystemKey));
                 };
-                box.PreviewTextInput += (s, e) => {
+                elem.PreviewTextInput += (s, e) => {
                     CapturedEvents.Add(string.Format("WPF:{0}:PreviewTextInput({1})", tag, e.Text));
                 };
             };
-            wireBox("box1", box1);
-            wireBox("box2", box2);
+            wireElem("box1", box1);
+            wireElem("box2", box2);
+            wireElem("pwBox", pwBox);
 
             StackPanel panel = new StackPanel();
             panel.Children.Add(box1);
             panel.Children.Add(box2);
+            panel.Children.Add(pwBox);
 
             win = new Window {
                 Title = "KeyTao WPF TSF-Aware Trial Host",
                 Left = 100,
                 Top = 100,
                 Width = 700,
-                Height = 220,
+                Height = 290,
                 Content = panel
             };
             win.Show();
@@ -1404,10 +1528,13 @@ public static class KeyTaoVoiceTrialHost {
                 });
             }
 
-            SetForegroundWindow(hwnd);
-            BringWindowToTop(hwnd);
-            Keyboard.Focus(box1);
-            PumpWpfFor(300);
+            Action<IInputElement> focusWpf = (target) => {
+                SetForegroundWindow(hwnd);
+                BringWindowToTop(hwnd);
+                Keyboard.Focus(target);
+                PumpWpfFor(350);
+            };
+            focusWpf(box1);
 
             // Activate KeyTao TIP for this WPF thread's session.
             Type profilesType = Type.GetTypeFromCLSID(CLSID_TF_InputProcessorProfiles);
@@ -1422,25 +1549,59 @@ public static class KeyTaoVoiceTrialHost {
                 IntPtr.Zero, TF_IPPMF_FORSESSION | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE));
             Marshal.ThrowExceptionForHR(profiles.ActivateLanguageProfile(ref clsid, LANGID_ZH_CN, ref profile));
             PumpWpfFor(1200);
+            try { TF_GetThreadMgr(out wpfThreadMgr); } catch {}
+            if (wpfThreadMgr != null) { SetInputMode(wpfThreadMgr, false, PumpWpfFor); }
 
             // WPF Control check: typing 'fj' MUST show KeyTaoCandidate!
             VerifyCandidateControl("wpf-before", Path.Combine(outputDir, "wpf-00-candidate-before.png"), PumpWpfFor, summary);
 
-            // WPF Pass 1: Left Ctrl+Alt+R AFTER typing (ordinary keys just typed in box1).
+            // WPF Pass 0a / 0b: Non-Alt Control+Shift+F9 (first key after focus, then after typing).
+            Console.WriteLine("=== WPF Pass 0a: Non-Alt Control+Shift+F9 (FIRST key after focus) ===");
+            summary.WriteLine("=== WPF Pass 0a: Non-Alt Control+Shift+F9 (FIRST key after focus) ===");
+            WriteImeSettingsAndReloadStamp("{\"voiceHotkey\":\"Control+Shift+F9\"}");
+            PumpWpfFor(1100);
+            focusWpf(box2);
+            PumpWpfFor(1500);
+            DrainEvents();
+            SendCtrlShiftF9(PumpWpfFor);
+            RecordVoiceBarPass("wpf-pass0a-ctrl-shift-f9-first-key", true,
+                ObservePass("wpf-pass0a-ctrl-shift-f9-first-key", Path.Combine(outputDir, "wpf-pass0a-ctrl-shift-f9-first-key"), 5500, 250, PumpWpfFor, summary),
+                summary);
+
+            Console.WriteLine("=== WPF Pass 0b: Non-Alt Control+Shift+F9 (AFTER typing) ===");
+            summary.WriteLine("=== WPF Pass 0b: Non-Alt Control+Shift+F9 (AFTER typing) ===");
+            SendKeyTap((ushort)'F'); PumpWpfFor(120); SendKeyTap(VK_ESCAPE); PumpWpfFor(300);
+            DrainEvents();
+            SendCtrlShiftF9(PumpWpfFor);
+            RecordVoiceBarPass("wpf-pass0b-ctrl-shift-f9-after-typing", true,
+                ObservePass("wpf-pass0b-ctrl-shift-f9-after-typing", Path.Combine(outputDir, "wpf-pass0b-ctrl-shift-f9-after-typing"), 5500, 250, PumpWpfFor, summary),
+                summary);
+
+            // Restore default Control+Alt+r + reload stamp.
+            WriteImeSettingsAndReloadStamp(null);
+            PumpWpfFor(1100);
+            focusWpf(box1);
+            PumpWpfFor(1500);
+
+            // WPF Pass 1: Left Ctrl+Alt+R AFTER typing in box1.
             Console.WriteLine("=== WPF Pass 1: Left Ctrl+Alt+R AFTER typing ===");
             summary.WriteLine("=== WPF Pass 1: Left Ctrl+Alt+R AFTER typing ===");
+            SendKeyTap((ushort)'F'); PumpWpfFor(120); SendKeyTap(VK_ESCAPE); PumpWpfFor(300);
             DrainEvents();
             SendCtrlAltKey((ushort)'R', false, PumpWpfFor);
-            ObservePass("wpf-pass1-after-typing", Path.Combine(outputDir, "wpf-pass1-after-typing"), 6000, 250, PumpWpfFor, summary);
+            RecordVoiceBarPass("wpf-pass1-after-typing", true,
+                ObservePass("wpf-pass1-after-typing", Path.Combine(outputDir, "wpf-pass1-after-typing"), 5500, 250, PumpWpfFor, summary),
+                summary);
 
             // WPF Pass 2: Left Ctrl+Alt+R as FIRST KEY after focus change to box2 (nothing typed before).
             Console.WriteLine("=== WPF Pass 2: Left Ctrl+Alt+R FIRST key after focus change to box2 ===");
             summary.WriteLine("=== WPF Pass 2: Left Ctrl+Alt+R FIRST key after focus change to box2 ===");
-            Keyboard.Focus(box2);
-            PumpWpfFor(350);
+            focusWpf(box2);
             DrainEvents();
             SendCtrlAltKey((ushort)'R', false, PumpWpfFor);
-            ObservePass("wpf-pass2-first-key-after-focus", Path.Combine(outputDir, "wpf-pass2-first-key-after-focus"), 6000, 250, PumpWpfFor, summary);
+            RecordVoiceBarPass("wpf-pass2-first-key-after-focus", true,
+                ObservePass("wpf-pass2-first-key-after-focus", Path.Combine(outputDir, "wpf-pass2-first-key-after-focus"), 5500, 250, PumpWpfFor, summary),
+                summary);
 
             // WPF Pass 3: Left Ctrl+Alt+R in box2 AFTER typing 'f'+Esc.
             Console.WriteLine("=== WPF Pass 3: Left Ctrl+Alt+R in box2 AFTER typing ===");
@@ -1448,36 +1609,126 @@ public static class KeyTaoVoiceTrialHost {
             SendKeyTap((ushort)'F'); PumpWpfFor(120); SendKeyTap(VK_ESCAPE); PumpWpfFor(300);
             DrainEvents();
             SendCtrlAltKey((ushort)'R', false, PumpWpfFor);
-            ObservePass("wpf-pass3-box2-after-typing", Path.Combine(outputDir, "wpf-pass3-box2-after-typing"), 6000, 250, PumpWpfFor, summary);
+            RecordVoiceBarPass("wpf-pass3-box2-after-typing", true,
+                ObservePass("wpf-pass3-box2-after-typing", Path.Combine(outputDir, "wpf-pass3-box2-after-typing"), 5500, 250, PumpWpfFor, summary),
+                summary);
 
-            // WPF Pass 4: Left Ctrl+Right Alt+R in box2 AFTER typing.
-            Console.WriteLine("=== WPF Pass 4: Left Ctrl+Right Alt+R in box2 AFTER typing ===");
-            summary.WriteLine("=== WPF Pass 4: Left Ctrl+Right Alt+R in box2 AFTER typing ===");
-            SendKeyTap((ushort)'F'); PumpWpfFor(120); SendKeyTap(VK_ESCAPE); PumpWpfFor(300);
+            // WPF Pass 4a / 4b: English mode (first key after focus, then after typing 'a').
+            Console.WriteLine("=== WPF Pass 4a: English mode, Left Ctrl+Alt+R (FIRST key after focus) ===");
+            summary.WriteLine("=== WPF Pass 4a: English mode, Left Ctrl+Alt+R (FIRST key after focus) ===");
+            string wpfEnMode = SetInputMode(wpfThreadMgr, true, PumpWpfFor);
+            focusWpf(box1);
+            DrainEvents();
+            SendCtrlAltKey((ushort)'R', false, PumpWpfFor);
+            RecordVoiceBarPass("wpf-pass4a-english-first-key", true,
+                ObservePass("wpf-pass4a-english-first-key", Path.Combine(outputDir, "wpf-pass4a-english-first-key"), 5000, 250, PumpWpfFor, summary),
+                summary);
+
+            Console.WriteLine("=== WPF Pass 4b: English mode, Left Ctrl+Alt+R (AFTER typing 'a') ===");
+            summary.WriteLine("=== WPF Pass 4b: English mode, Left Ctrl+Alt+R (AFTER typing 'a') ===");
+            SendKeyTap((ushort)'A'); PumpWpfFor(200);
+            Console.WriteLine("WPF English mode='{0}', box1 text='{1}'", wpfEnMode, box1.Text);
+            summary.WriteLine("WPF English mode='{0}', box1 text='{1}'", wpfEnMode, box1.Text);
+            DrainEvents();
+            SendCtrlAltKey((ushort)'R', false, PumpWpfFor);
+            RecordVoiceBarPass("wpf-pass4b-english-after-typing", true,
+                ObservePass("wpf-pass4b-english-after-typing", Path.Combine(outputDir, "wpf-pass4b-english-after-typing"), 5000, 250, PumpWpfFor, summary),
+                summary);
+
+            // Switch back to Chinese mode.
+            SetInputMode(wpfThreadMgr, false, PumpWpfFor);
+
+            // WPF Pass 5: Left Ctrl+Right Alt+R in box2.
+            Console.WriteLine("=== WPF Pass 5: Left Ctrl+Right Alt+R in box2 ===");
+            summary.WriteLine("=== WPF Pass 5: Left Ctrl+Right Alt+R in box2 ===");
+            focusWpf(box2);
             DrainEvents();
             SendCtrlAltKey((ushort)'R', true, PumpWpfFor);
-            ObservePass("wpf-pass4-right-alt", Path.Combine(outputDir, "wpf-pass4-right-alt"), 5500, 250, PumpWpfFor, summary);
+            RecordVoiceBarPass("wpf-pass5-right-alt", true,
+                ObservePass("wpf-pass5-right-alt", Path.Combine(outputDir, "wpf-pass5-right-alt"), 5000, 250, PumpWpfFor, summary),
+                summary);
 
-            // WPF Pass 5: Non-Alt Control+Shift+F9 control in WPF!
-            Console.WriteLine("=== WPF Pass 5: Non-Alt Control+Shift+F9 in WPF ===");
-            summary.WriteLine("=== WPF Pass 5: Non-Alt Control+Shift+F9 in WPF ===");
-            WriteImeSettingsAndReloadStamp("{\"voiceHotkey\":\"Control+Shift+F9\"}");
-            PumpWpfFor(1100);
-            Keyboard.Focus(box1);
-            PumpWpfFor(1500);
+            // WPF Pass 6: Held Left Ctrl+Alt+R for 1.5 s (must toggle once, not cancel itself).
+            Console.WriteLine("=== WPF Pass 6: Held Left Ctrl+Alt+R for 1.5 s ===");
+            summary.WriteLine("=== WPF Pass 6: Held Left Ctrl+Alt+R for 1.5 s ===");
             DrainEvents();
-            SendCtrlShiftF9(PumpWpfFor);
-            ObservePass("wpf-pass5-ctrl-shift-f9", Path.Combine(outputDir, "wpf-pass5-ctrl-shift-f9"), 5500, 250, PumpWpfFor, summary);
-            WriteImeSettingsAndReloadStamp(null);
-            PumpWpfFor(1100);
-            Keyboard.Focus(box2);
-            PumpWpfFor(1500);
+            SendCtrlAltKeyHeld((ushort)'R', 1500, PumpWpfFor);
+            RecordVoiceBarPass("wpf-pass6-held-repeat", true,
+                ObservePass("wpf-pass6-held-repeat", Path.Combine(outputDir, "wpf-pass6-held-repeat"), 5000, 250, PumpWpfFor, summary),
+                summary);
+
+            // WPF Pass 7: AI shortcuts Ctrl+Alt+A / T / P (first key after focus returns, and after typing).
+            Console.WriteLine("=== WPF Pass 7: AI shortcuts Ctrl+Alt+A / T / P ===");
+            summary.WriteLine("=== WPF Pass 7: AI shortcuts Ctrl+Alt+A / T / P ===");
+            foreach (char ch in new[] { 'A', 'T', 'P' }) {
+                KillSpawnedApp();
+                PumpWpfFor(250);
+                TextBox targetBox = (ch == 'T') ? box1 : box2;
+                focusWpf(targetBox);
+                DrainEvents();
+                SendCtrlAltKey((ushort)ch, false, PumpWpfFor);
+                PumpWpfFor(600);
+                List<string> evsFirst = DrainEvents();
+                bool eatenFirst = !EventsContainRawWpfKey(evsFirst, ch.ToString()) && !EventsContainRawEditVk(evsFirst, (ushort)ch);
+                string lineFirst = string.Format("WPF AI Ctrl+Alt+{0} (first-key-after-focus): events=[{1}]", ch, string.Join(", ", evsFirst));
+                Console.WriteLine(lineFirst);
+                summary.WriteLine(lineFirst);
+                RecordPass("wpf-pass7-ai-" + ch + "-first-key", "eaten=yes",
+                    "eaten=" + (eatenFirst ? "yes" : "no"), eatenFirst, summary);
+
+                KillSpawnedApp();
+                PumpWpfFor(250);
+                focusWpf(targetBox);
+                SendKeyTap((ushort)'F'); PumpWpfFor(120); SendKeyTap(VK_ESCAPE); PumpWpfFor(250);
+                DrainEvents();
+                SendCtrlAltKey((ushort)ch, false, PumpWpfFor);
+                PumpWpfFor(600);
+                List<string> evsTyped = DrainEvents();
+                bool eatenTyped = !EventsContainRawWpfKey(evsTyped, ch.ToString()) && !EventsContainRawEditVk(evsTyped, (ushort)ch);
+                string lineTyped = string.Format("WPF AI Ctrl+Alt+{0} (after-typing): events=[{1}]", ch, string.Join(", ", evsTyped));
+                Console.WriteLine(lineTyped);
+                summary.WriteLine(lineTyped);
+                RecordPass("wpf-pass7-ai-" + ch + "-after-typing", "eaten=yes",
+                    "eaten=" + (eatenTyped ? "yes" : "no"), eatenTyped, summary);
+            }
+            KillSpawnedApp();
+            PumpWpfFor(250);
+
+            // WPF Pass 8: PasswordBox MUST NOT react (no voice bar, key goes to host).
+            Console.WriteLine("=== WPF Pass 8: PasswordBox, Left Ctrl+Alt+R (MUST NOT react) ===");
+            summary.WriteLine("=== WPF Pass 8: PasswordBox, Left Ctrl+Alt+R (MUST NOT react) ===");
+            focusWpf(pwBox);
+            DrainEvents();
+            SendCtrlAltKey((ushort)'R', false, PumpWpfFor);
+            RecordVoiceBarPass("wpf-pass8-password-box", false,
+                ObservePass("wpf-pass8-password-box", Path.Combine(outputDir, "wpf-pass8-password-box"), 2500, 250, PumpWpfFor, summary),
+                summary);
 
             // WPF Control check AFTER shortcuts.
-            Keyboard.Focus(box1);
-            PumpWpfFor(250);
+            focusWpf(box1);
             VerifyCandidateControl("wpf-after", Path.Combine(outputDir, "wpf-99-candidate-after.png"), PumpWpfFor, summary);
+
+            // WPF Pass 9: Switch profile away from KeyTao -> Ctrl+Alt+R must NOT show voice bar and MUST reach WPF.
+            Console.WriteLine("=== WPF Pass 9: Switch profile away from KeyTao in WPF ===");
+            summary.WriteLine("=== WPF Pass 9: Switch profile away from KeyTao in WPF ===");
+            Guid emptyGuid = Guid.Empty;
+            int hrSwitch = profileMgr.ActivateProfile(
+                TF_PROFILETYPE_KEYBOARDLAYOUT, LANGID_EN_US, ref emptyGuid, ref emptyGuid,
+                (IntPtr)0x04090409, TF_IPPMF_FORSESSION | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE);
+            PumpWpfFor(350);
+            DrainEvents();
+            SendCtrlAltKey((ushort)'R', false, PumpWpfFor);
+            ObserveResult swRes = ObservePass("wpf-pass9-after-profile-switch", Path.Combine(outputDir, "wpf-pass9-after-profile-switch"), 1500, 250, PumpWpfFor, summary);
+            bool rawReachedWpf = EventsContainRawWpfKey(swRes.Events, "R") || EventsContainRawEditVk(swRes.Events, (ushort)'R');
+            string swLine = string.Format("WPF_AFTER_PROFILE_SWITCH hr=0x{0:X8} voiceBarTicks={1} rawReached={2}",
+                hrSwitch, swRes.VoiceBarTicks, rawReachedWpf);
+            Console.WriteLine(swLine);
+            summary.WriteLine(swLine);
+            RecordPass("wpf-pass9-after-profile-switch", "voiceBar=no&eaten=no",
+                string.Format("voiceBar={0}&eaten={1}", swRes.VoiceBarTicks > 0 ? "yes" : "no", rawReachedWpf ? "no" : "yes"),
+                swRes.VoiceBarTicks == 0 && rawReachedWpf, summary);
         } finally {
+            if (wpfThreadMgr != null) Marshal.ReleaseComObject(wpfThreadMgr);
             if (profilesObj != null) Marshal.ReleaseComObject(profilesObj);
             if (win != null) {
                 try { win.Close(); } catch {}
@@ -1494,7 +1745,7 @@ public static class KeyTaoVoiceTrialHost {
         "WindowsBase",
         "System.Xaml"
     )
-    [KeyTaoVoiceTrialHost]::Run($OutputDir)
+    [KeyTaoVoiceTrialHost]::Run($OutputDir, [bool]$ExpectBroken)
 
     # Give runtime logger time to flush buffered records.
     Start-Sleep -Milliseconds 600
