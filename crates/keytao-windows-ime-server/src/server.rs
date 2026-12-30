@@ -456,7 +456,6 @@ fn refresh(runtime: &Mutex<Runtime>) -> Result<bool, String> {
         Runtime::write_status(result.as_ref().err().map(String::as_str), schema);
         result?;
     } else if runtime.lock().engine.is_none() {
-        let build_started = Instant::now();
         if let Some(provider) = keytao_app_core::prediction::HttpPredictionProvider::for_desktop() {
             keytao_windows_ime::engine_backend::set_global_prediction_provider(Some(Arc::new(
                 provider,
@@ -464,13 +463,6 @@ fn refresh(runtime: &Mutex<Runtime>) -> Result<bool, String> {
         }
         let engine = Arc::new(InProcEngine::default());
         let result = engine.build_server();
-        keytao_core::rt_log!(
-            Level::Info,
-            "lifecycle",
-            "server_build_end",
-            dur_ms = build_started.elapsed().as_secs_f64() * 1000.0,
-            ok = result.is_ok(),
-        );
         Runtime::write_status(
             result.as_ref().err().map(String::as_str),
             result.as_ref().ok().map(|handle| handle.schema_id.clone()),
@@ -563,26 +555,6 @@ pub fn run() -> Result<(), String> {
     // Without the event, in-process Lua requests fall back to the idle safety net.
     if let Ok(event) = unsafe { CreateEventW(None, false, false, PCWSTR::null()) } {
         let _ = CLAIM_WAKE.set(OwnedHandle(event));
-    }
-    // Pre-warm Rime/Lua in the background right after binding the pipe so the
-    // first host after login does not block on cold engine init on its first key.
-    {
-        let warmup_runtime = Arc::clone(&runtime);
-        let _ = std::thread::Builder::new()
-            .name("ime-runtime-warmup".into())
-            .spawn(move || {
-                let _maintenance = MAINTENANCE_LOCK.lock();
-                if warmup_runtime.lock().engine.is_none() {
-                    if let Err(error) = refresh(&warmup_runtime) {
-                        keytao_core::rt_log!(
-                            Level::Info,
-                            "ipc",
-                            "startup_warmup_failed",
-                            msg = error
-                        );
-                    }
-                }
-            });
     }
     loop {
         let watched_runtime = Arc::clone(&runtime);

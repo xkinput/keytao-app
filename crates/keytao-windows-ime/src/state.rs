@@ -1387,8 +1387,6 @@ pub(crate) fn start_engine_warmup(shared_state: &SharedState) {
         .name("keytao-ime-warmup".into())
         .spawn(move || {
             let result = TsfState::build_engine(private);
-            let engine_ms = started.elapsed().as_secs_f64() * 1000.0;
-            let font_started = Instant::now();
             with_current_theme(|theme| {
                 let _ = crate::panel::load_font_with_weight(
                     theme.font.effective_family.as_deref(),
@@ -1397,7 +1395,6 @@ pub(crate) fn start_engine_warmup(shared_state: &SharedState) {
                     theme.font.weight,
                 );
             });
-            let font_ms = font_started.elapsed().as_secs_f64() * 1000.0;
             match &result {
                 Ok(_) => {
                     tracing::info!("KeyTao Windows IME engine warmed up");
@@ -1406,8 +1403,6 @@ pub(crate) fn start_engine_warmup(shared_state: &SharedState) {
                         "lifecycle",
                         "engine_warmup_end",
                         dur_ms = started.elapsed().as_secs_f64() * 1000.0,
-                        engine_ms = engine_ms,
-                        font_ms = font_ms,
                         ok = true,
                     );
                 }
@@ -1418,8 +1413,6 @@ pub(crate) fn start_engine_warmup(shared_state: &SharedState) {
                         "error",
                         "engine_warmup_end",
                         dur_ms = started.elapsed().as_secs_f64() * 1000.0,
-                        engine_ms = engine_ms,
-                        font_ms = font_ms,
                         ok = false,
                         msg = error,
                     );

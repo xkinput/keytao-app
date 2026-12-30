@@ -1852,32 +1852,20 @@ impl CandidateWindow {
             return false;
         }
         let (theme, theme_signature) = current_theme();
-        let theme_ms = started
-            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
-            .unwrap_or(0.0);
         let was_visibly_shown =
             self.is_visible() && unsafe { IsWindowVisible(self.hwnd) }.as_bool();
         let prev_had_card = was_visibly_shown && self.last_had_card;
         let prev_loading_gate = was_visibly_shown.then_some(self.loading_gate);
-        let win_t0 = started.map(|_| Instant::now());
-        if !self.ensure_window(owner_hwnd, state) {
+        if !self.ensure_window(owner_hwnd, state)
+            || !self.ensure_renderer_with_weight(
+                theme.font.effective_family.as_deref(),
+                theme.font.effective_file.as_deref(),
+                theme.font.effective_index,
+                theme.font.weight,
+            )
+        {
             return false;
         }
-        let window_ms = win_t0
-            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
-            .unwrap_or(0.0);
-        let rend_t0 = started.map(|_| Instant::now());
-        if !self.ensure_renderer_with_weight(
-            theme.font.effective_family.as_deref(),
-            theme.font.effective_file.as_deref(),
-            theme.font.effective_index,
-            theme.font.weight,
-        ) {
-            return false;
-        }
-        let renderer_ms = rend_t0
-            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
-            .unwrap_or(0.0);
         let scale = dpi_scale(
             self.owner_hwnd,
             POINT {
@@ -2049,7 +2037,6 @@ impl CandidateWindow {
         let Some(renderer) = &self.renderer else {
             return false;
         };
-        let render_t0 = started.map(|_| Instant::now());
         let mut rendered = renderer.render_with_pointer_and_motion(
             &model,
             scale,
@@ -2063,9 +2050,6 @@ impl CandidateWindow {
             card_entrance,
             animations_enabled,
         );
-        let render_ms = render_t0
-            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
-            .unwrap_or(0.0);
         let (w, h) = (rendered.width, rendered.height);
         if w == 0 || h == 0 {
             self.stop_card_entrance();
@@ -2115,7 +2099,6 @@ impl CandidateWindow {
         }
 
         let mut active_frame = frame;
-        let upload_t0 = started.map(|_| Instant::now());
         if !unsafe { self.upload_pixels(&rendered.pixels, w, h, frame) } {
             // Self-heal if DWM invalidated the layered popup surface after a
             // display switch or monitor disconnect.
@@ -2138,9 +2121,6 @@ impl CandidateWindow {
             }
             active_frame = retry_frame;
         }
-        let upload_ms = upload_t0
-            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
-            .unwrap_or(0.0);
         offset_hit_areas(
             &mut rendered.hit_areas,
             active_frame.content_offset.0 as f32,
@@ -2200,11 +2180,6 @@ impl CandidateWindow {
                     "ui",
                     "candidate_show",
                     dur_ms = started.elapsed().as_secs_f64() * 1000.0,
-                    theme_ms = theme_ms,
-                    window_ms = window_ms,
-                    renderer_ms = renderer_ms,
-                    render_ms = render_ms,
-                    upload_ms = upload_ms,
                     candidates = ime_state.candidates.len(),
                     preedit_len = ime_state.preedit.chars().count(),
                 );

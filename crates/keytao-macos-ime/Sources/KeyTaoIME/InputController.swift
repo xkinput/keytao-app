@@ -278,12 +278,15 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         if hasComposition || hasMarkedText || normalCandidateModel?.isPrediction == true {
             endComposition(commit: true, client: client)
         }
-        guard inputContextGeneration.isCurrent(generation) else { return }
+        guard inputContextGeneration.isCurrent(generation) else {
+            // The host called back into us while taking the text.
+            if !isActive { retainInactiveSessionOrEvictOldest() }
+            return
+        }
         keytao_clear_prediction_context()
         hideCandidates()
         hideModeIndicator()
         retainInactiveSessionOrEvictOldest()
-        cachedInputMenu = nil
         lastModifierFlags = []
         modifierTap.clear()
         // Wait until IMKit's callback returns, including any reentrant key handling.
