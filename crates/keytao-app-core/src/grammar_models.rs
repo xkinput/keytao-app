@@ -474,6 +474,58 @@ fn package_owns_top_level_file(core: &Core, key: &str, file_name: &str) -> bool 
         .unwrap_or(false)
 }
 
+/// Strip KeyTao-owned managed model files at depth 0 of a committed backup directory
+/// (e.g. `migrations/uninstalled/<key>`, `migrations/repair-.../runtime/<key>`, or
+/// `migrations/<version>`). Must ONLY be called AFTER the operation has committed.
+/// Ensures `models/<file>` holds a copy first so the last copy is never deleted,
+/// and never removes symlinks or user-owned models.
+pub(crate) fn strip_managed_models_in_backup(root: &Path, backup_dir: &Path) {
+    if !fs::symlink_metadata(backup_dir)
+        .is_ok_and(|m| m.is_dir() && !crate::package_fs::is_link(&m))
+    {
+        return;
+    }
+    for spec in CATALOG
+        .iter()
+        .chain(RERANKERS.iter().map(|release| &release.spec))
+    {
+        let is_reranker = reranker_spec(spec.id).is_some();
+        let private_name = if let Some(release) = reranker_release(spec.id) {
+            release.runtime_file.to_owned()
+        } else {
+            format!("{}.gram", imported_override_language(spec.id))
+        };
+        let manifest = read_model_manifest(root, spec).ok().flatten();
+        for name in [spec.file_name, private_name.as_str()] {
+            let target = backup_dir.join(name);
+            let Ok(meta) = fs::symlink_metadata(&target) else {
+                continue;
+            };
+            if crate::package_fs::is_link(&meta) || !meta.is_file() {
+                continue;
+            }
+            // Rescue to models/ first if models/<file> is absent; never delete the last copy.
+            let Some(stored) = ensure_model_in_store(root, spec, Some(backup_dir)) else {
+                continue;
+            };
+            let removable = wanxiang::same_file_identity(&target, &stored)
+                || if is_reranker {
+                    verified_reranker_for(spec.id, &target)
+                } else {
+                    manifest.as_ref().is_some_and(|m| {
+                        meta.len() == m.size
+                            && (m.matches_stat(&target)
+                                || wanxiang::fingerprint(&target)
+                                    .is_ok_and(|(sha, _)| sha == m.sha256))
+                    })
+                };
+            if removable {
+                let _ = fs::remove_file(&target);
+            }
+        }
+    }
+}
+
 /// Remove legacy depth-0 KeyTao-placed model links/copies inside `runtime/<key>/`
 /// strictly AFTER a deployment has been published. Never removes user-owned files,
 /// files still referenced by the published build, or the sole copy of a model.

@@ -254,6 +254,16 @@ fn backup_and_reset_to_isolated(core: &Core, root: &Path) -> Result<u64, CoreErr
 
     marker.version = RuntimeDirs::MIGRATION_VERSION;
     crate::scheme_files::write_file_atomic(&marker_file, &serde_json::to_vec(&marker)?)?;
+
+    // Only strip compiled build/ and KeyTao-owned models from the migration backup
+    // AFTER the migration marker has committed, so any failure keeps build/ intact.
+    let backed_up_build = backup_dir.join("build");
+    if fs::symlink_metadata(&backed_up_build)
+        .is_ok_and(|meta| meta.is_dir() && !crate::package_fs::is_link(&meta))
+    {
+        let _ = crate::package_fs::remove_dir_all(&backed_up_build);
+    }
+    crate::grammar_models::strip_managed_models_in_backup(root, &backup_dir);
     Ok(revision_delta)
 }
 
@@ -1007,7 +1017,7 @@ mod tests {
         assert!(backup.join("xmjd6.schema.yaml").is_file());
         assert!(backup.join("default.custom.yaml").is_file());
         assert!(backup.join("rime.lua").is_file());
-        assert!(backup.join("build/xmjd6.table.bin").is_file());
+        assert!(!backup.join("build").exists());
         assert!(backup.join("scheme-packages/cloud/xmjd/files/xmjd6.schema.yaml").is_file());
 
         // Notice is returned until dismissed, and never prompts again after dismissal.
