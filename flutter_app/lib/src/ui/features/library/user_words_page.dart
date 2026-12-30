@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/controller.dart';
@@ -74,11 +75,13 @@ class _UserWordsPageState extends _UserWordsLogic {
   Object? _submissionCacheKey;
   List<UserWordDto> _cachedSubmission = const [];
 
-  // Memoized per-row extent measurement for SliverVariedExtentList so
-  // 20,000+ rows jump quickly while never overflowing at any width/textScale.
+  // Memoized per-row extent + prefix-sum table for _SliverPrefixSumExtentList
+  // so 20,000+ rows jump in O(log N) while keeping exact heights at any width
+  // and textScale.
   Object? _extentLayoutKey;
   _WordRowMetrics? _cachedMetrics;
   Float64List _cachedExtents = Float64List(0);
+  Float64List _cachedPrefixSums = Float64List(1);
   Object? _cachedSliverCardKey;
   Widget? _cachedSliverCard;
 
@@ -416,8 +419,7 @@ class _UserWordsPageState extends _UserWordsLogic {
         );
         if (_extentLayoutKey != layoutKey || _cachedMetrics == null) {
           _extentLayoutKey = layoutKey;
-          _cachedExtents = Float64List(rows.length);
-          _cachedMetrics = _WordRowMetrics(
+          final metrics = _cachedMetrics = _WordRowMetrics(
             innerWidth: innerWidth,
             columns: columns,
             ticks: ticks,
@@ -429,32 +431,39 @@ class _UserWordsPageState extends _UserWordsLogic {
             locale: locale,
             codeTextStyle: codeStyle(context),
           );
-        }
-        final metrics = _cachedMetrics!;
-        final extents = _cachedExtents;
-
-        double extentFor(int index) {
-          final cached = extents[index];
-          if (cached > 0) return cached;
-          final row = rows[index];
-          final entry = row.entry;
-          if (_isPendingDelete(row)) {
-            return extents[index] = metrics.measureDeleted(entry.word);
+          final extents = Float64List(rows.length);
+          final prefixSums = Float64List(rows.length + 1);
+          var sum = 0.0;
+          for (var i = 0; i < rows.length; i++) {
+            final row = rows[i];
+            final entry = row.entry;
+            final double extent;
+            if (_isPendingDelete(row)) {
+              extent = metrics.measureDeleted(entry.word);
+            } else {
+              final badgeLabels = _badgeLabels(row, view);
+              final isButtonAction = entry.remove || row.status == 'stock';
+              extent =
+                  metrics.fastSingleLineHeight(
+                    entry.word,
+                    badgeLabels,
+                    isButtonAction: isButtonAction,
+                  ) ??
+                  metrics.measureRow(
+                    entry.word,
+                    badgeLabels,
+                    isButtonAction: isButtonAction,
+                  );
+            }
+            extents[i] = extent;
+            sum += extent;
+            prefixSums[i + 1] = sum;
           }
-          final badgeLabels = _badgeLabels(row, view);
-          final isButtonAction = entry.remove || row.status == 'stock';
-          final fast = metrics.fastSingleLineHeight(
-            entry.word,
-            badgeLabels,
-            isButtonAction: isButtonAction,
-          );
-          if (fast != null) return extents[index] = fast;
-          return extents[index] = metrics.measureRow(
-            entry.word,
-            badgeLabels,
-            isButtonAction: isButtonAction,
-          );
+          _cachedExtents = extents;
+          _cachedPrefixSums = prefixSums;
         }
+        final extents = _cachedExtents;
+        final prefixSums = _cachedPrefixSums;
 
         Widget buildLine(int index) {
           final row = rows[index];
@@ -500,10 +509,13 @@ class _UserWordsPageState extends _UserWordsLogic {
                     child: UserWordsHead(ticks: ticks),
                   ),
                 ),
-              SliverVariedExtentList.builder(
-                itemCount: rows.length,
-                itemExtentBuilder: (index, _) => extentFor(index),
-                itemBuilder: (context, index) => buildLine(index),
+              _SliverPrefixSumExtentList(
+                extents: extents,
+                prefixSums: prefixSums,
+                delegate: SliverChildBuilderDelegate(
+                  (context, index) => buildLine(index),
+                  childCount: rows.length,
+                ),
               ),
             ],
           ),
@@ -761,7 +773,7 @@ class _WordRowMetrics {
       wordSample.width * 1.15,
       scaler.scale(density.labelStyle.fontSize ?? 14.0) * 1.15,
     );
-    final buttonPad = (density.isTouch ? AppSpace.s16 : AppSpace.s12) * 2 + 4.0;
+    final buttonPad = (density.isTouch ? AppSpace.s16 : AppSpace.s12) * 2;
     final restoreW = _measureText('恢复', _buttonStyle).width + buttonPad;
     final actionMinW = density.isTouch ? 72.0 : 56.0;
     _iconActionW = columns ? math.max(actionMinW, density.control) : density.control;
@@ -816,8 +828,7 @@ class _WordRowMetrics {
   }
 
   double _badgeWidth(String label) => _badgeWidths[label] ??=
-      (_measureText(label, _badgeStyle).width + AppSpace.s4 * 2 + 2.0)
-          .ceilToDouble();
+      _measureText(label, _badgeStyle).width + AppSpace.s4 * 2;
 
   double _wordMaxWidth({required bool isButtonAction}) {
     final actionW = isButtonAction ? _buttonActionW : _iconActionW;
@@ -835,7 +846,7 @@ class _WordRowMetrics {
     final contentH = columns
         ? math.max(wordH, _codeLineHeight)
         : wordH + _codeLineHeight;
-    return math.max(baseMinHeight, (contentH + AppSpace.s8).ceilToDouble());
+    return math.max(baseMinHeight, contentH + AppSpace.s8);
   }
 
   /// Returns the exact single-line height in O(1) when [word] + [badges]
@@ -884,7 +895,7 @@ class _WordRowMetrics {
     final contentH = columns
         ? math.max(wrapH, _codeLineHeight)
         : wrapH + _codeLineHeight;
-    return math.max(baseMinHeight, (contentH + AppSpace.s8).ceilToDouble());
+    return math.max(baseMinHeight, contentH + AppSpace.s8);
   }
 
   /// Measures the true height of a [DeletedWordRow].
@@ -894,6 +905,115 @@ class _WordRowMetrics {
       innerWidth - AppSpace.s16 - AppSpace.s4 - AppSpace.s8 - _undoActionW,
     );
     final textH = _measureText('已删除 $word', _deletedStyle, maxWidth: maxW).height;
-    return math.max(baseMinHeight, (textH + AppSpace.s8).ceilToDouble());
+    return math.max(baseMinHeight, textH);
   }
+}
+
+class _SliverPrefixSumExtentList extends SliverMultiBoxAdaptorWidget {
+  const _SliverPrefixSumExtentList({
+    required super.delegate,
+    required this.extents,
+    required this.prefixSums,
+  });
+
+  final Float64List extents;
+  final Float64List prefixSums;
+
+  @override
+  _RenderSliverPrefixSumExtentList createRenderObject(BuildContext context) {
+    final element = context as SliverMultiBoxAdaptorElement;
+    return _RenderSliverPrefixSumExtentList(
+      childManager: element,
+      extents: extents,
+      prefixSums: prefixSums,
+    );
+  }
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderSliverPrefixSumExtentList renderObject,
+  ) {
+    renderObject
+      ..extents = extents
+      ..prefixSums = prefixSums;
+  }
+}
+
+class _RenderSliverPrefixSumExtentList extends RenderSliverFixedExtentBoxAdaptor {
+  _RenderSliverPrefixSumExtentList({
+    required super.childManager,
+    required Float64List extents,
+    required Float64List prefixSums,
+  }) : _extents = extents,
+       _prefixSums = prefixSums;
+
+  Float64List _extents;
+  set extents(Float64List value) {
+    if (identical(_extents, value)) return;
+    _extents = value;
+    markNeedsLayout();
+  }
+
+  Float64List _prefixSums;
+  set prefixSums(Float64List value) {
+    if (identical(_prefixSums, value)) return;
+    _prefixSums = value;
+    markNeedsLayout();
+  }
+
+  @override
+  double? get itemExtent => null;
+
+  @override
+  ItemExtentBuilder get itemExtentBuilder => _extentAt;
+
+  double? _extentAt(int index, SliverLayoutDimensions _) =>
+      index >= 0 && index < _extents.length ? _extents[index] : null;
+
+  @override
+  double indexToLayoutOffset(double itemExtent, int index) {
+    if (index <= 0 || _prefixSums.isEmpty) return 0.0;
+    final maxIndex = _prefixSums.length - 1;
+    return _prefixSums[index >= maxIndex ? maxIndex : index];
+  }
+
+  int _indexForScrollOffset(double scrollOffset) {
+    final count = _prefixSums.length - 1;
+    if (scrollOffset <= 0.0 || count <= 0) return 0;
+    var low = 1;
+    var high = count;
+    while (low < high) {
+      final mid = (low + high) >> 1;
+      if (_prefixSums[mid] < scrollOffset) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    return low - 1;
+  }
+
+  @override
+  int getMinChildIndexForScrollOffset(double scrollOffset, double itemExtent) =>
+      _indexForScrollOffset(scrollOffset);
+
+  @override
+  int getMaxChildIndexForScrollOffset(double scrollOffset, double itemExtent) =>
+      _indexForScrollOffset(scrollOffset);
+
+  @override
+  double computeMaxScrollOffset(
+    SliverConstraints constraints,
+    double itemExtent,
+  ) => _prefixSums.isEmpty ? 0.0 : _prefixSums[_prefixSums.length - 1];
+
+  @override
+  double estimateMaxScrollOffset(
+    SliverConstraints constraints, {
+    int? firstIndex,
+    int? lastIndex,
+    double? leadingScrollOffset,
+    double? trailingScrollOffset,
+  }) => _prefixSums.isEmpty ? 0.0 : _prefixSums[_prefixSums.length - 1];
 }
