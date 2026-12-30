@@ -259,6 +259,20 @@ void keytao_string_free(char *ptr);
 void keytao_clear_prediction_context(void);
 
 /**
+ * Tell the prediction overlay that the user is actively interacting with the
+ * current list (e.g., touched on iOS), preventing an in-flight AI reply from
+ * swapping or reordering the visible items.
+ */
+void keytao_session_mark_prediction_in_use(void *session);
+
+/**
+ * Forget one habit suggestion (all stored entries that would produce it for
+ * the current context) and return the updated state JSON. Free with
+ * `keytao_free_string()`.
+ */
+char *keytao_session_forget_habit_suggestion_json(void *session, const char *text);
+
+/**
  * Rebuild sessions in focused-first order. Call on a background worker after reload.
  * Returns true only when at least one session was rebuilt.
  */

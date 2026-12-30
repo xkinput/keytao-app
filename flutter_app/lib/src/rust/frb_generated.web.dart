@@ -180,6 +180,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64 dco_decode_box_autoadd_i_64(dynamic raw);
 
   @protected
+  InputHabitsSettingsDto dco_decode_box_autoadd_input_habits_settings_dto(
+    dynamic raw,
+  );
+
+  @protected
   InstallProgressDto dco_decode_box_autoadd_install_progress_dto(dynamic raw);
 
   @protected
@@ -329,6 +334,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ImeUiSettingsDto dco_decode_ime_ui_settings_dto(dynamic raw);
+
+  @protected
+  InputHabitsSettingsDto dco_decode_input_habits_settings_dto(dynamic raw);
 
   @protected
   InstallProgressDto dco_decode_install_progress_dto(dynamic raw);
@@ -1057,6 +1065,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64 sse_decode_box_autoadd_i_64(SseDeserializer deserializer);
 
   @protected
+  InputHabitsSettingsDto sse_decode_box_autoadd_input_habits_settings_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   InstallProgressDto sse_decode_box_autoadd_install_progress_dto(
     SseDeserializer deserializer,
   );
@@ -1250,6 +1263,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ImeUiSettingsDto sse_decode_ime_ui_settings_dto(SseDeserializer deserializer);
+
+  @protected
+  InputHabitsSettingsDto sse_decode_input_habits_settings_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   InstallProgressDto sse_decode_install_progress_dto(
@@ -2198,6 +2216,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_input_habits_settings_dto(
+    InputHabitsSettingsDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_install_progress_dto(
     InstallProgressDto self,
     SseSerializer serializer,
@@ -2437,6 +2461,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_ime_ui_settings_dto(
     ImeUiSettingsDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_input_habits_settings_dto(
+    InputHabitsSettingsDto self,
     SseSerializer serializer,
   );
 

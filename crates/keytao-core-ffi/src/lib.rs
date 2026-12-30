@@ -96,6 +96,9 @@ impl keytao_core::PredictionProvider for CustomPredictionProvider {
             return Ok(Vec::new());
         }
         let mut payload = serde_json::json!({"context": request.context});
+        if !request.habits.is_empty() {
+            payload["habits"] = serde_json::json!(request.habits);
+        }
         if let Some(composing) = &request.composing {
             let mut obj = serde_json::json!({
                 "input": composing.input,
@@ -1219,6 +1222,44 @@ pub extern "C" fn keytao_clear_prediction_context() {
             runtime.clear_prediction_context();
         }
     });
+}
+
+/// Tell the prediction overlay that the user is actively interacting with the
+/// current list (e.g., touched on iOS), preventing an in-flight AI reply from
+/// swapping or reordering the visible items.
+#[no_mangle]
+pub extern "C" fn keytao_session_mark_prediction_in_use(session: *mut c_void) {
+    guard("keytao_session_mark_prediction_in_use", (), || {
+        if let Some(handle) = session_handle(session) {
+            handle.session.mark_prediction_in_use();
+        }
+    });
+}
+
+/// Forget one habit suggestion (all stored entries that would produce it for
+/// the current context) and return the updated state JSON. Free with
+/// `keytao_free_string()`.
+#[no_mangle]
+pub extern "C" fn keytao_session_forget_habit_suggestion_json(
+    session: *mut c_void,
+    text: *const c_char,
+) -> *mut c_char {
+    guard(
+        "keytao_session_forget_habit_suggestion_json",
+        std::ptr::null_mut(),
+        || {
+            let Some(handle) = session_handle(session) else {
+                return std::ptr::null_mut();
+            };
+            let Ok(text) = c_string_arg(text, "text") else {
+                return std::ptr::null_mut();
+            };
+            match handle.session.forget_habit_suggestion(&text) {
+                Some(state) => to_cstring(&state_json(state, true)),
+                None => std::ptr::null_mut(),
+            }
+        },
+    )
 }
 
 /// Rebuild sessions in focused-first order. Call on a background worker after reload.
@@ -2365,7 +2406,7 @@ fn state_json(state: ImeState, accepted: bool) -> String {
     {
         mode_hint.text = hint.into();
     }
-    let value = serde_json::json!({
+    let mut value = serde_json::json!({
         "preedit": state.preedit,
         "commitPreview": state.commit_preview,
         "cursor": state.cursor,
@@ -2394,6 +2435,11 @@ fn state_json(state: ImeState, accepted: bool) -> String {
         "candidatePanel": candidate_panel,
         "modeHint": mode_hint,
     });
+    if let Some(source) = state.prediction_source {
+        if let Ok(source_val) = serde_json::to_value(source) {
+            value["prediction_source"] = source_val;
+        }
+    }
     serde_json::to_string(&value).unwrap_or_else(|_| "{}".into())
 }
 
@@ -3815,5 +3861,131 @@ light:
         assert!(read_json(&user_root).is_none());
 
         let _ = std::fs::remove_dir_all(&container);
+    }
+
+    #[test]
+    fn state_json_serializes_prediction_source_and_custom_provider_sends_habits() {
+        let mut state = ImeState::empty();
+        let none_val: serde_json::Value =
+            serde_json::from_str(&state_json(state.clone(), false)).unwrap();
+        assert!(none_val.get("prediction_source").is_none());
+
+        for (src, expected) in [
+            (keytao_core::PredictionSource::Habit, "habit"),
+            (keytao_core::PredictionSource::Ai, "ai"),
+            (keytao_core::PredictionSource::Mixed, "mixed"),
+        ] {
+            state.prediction_source = Some(src);
+            let val: serde_json::Value =
+                serde_json::from_str(&state_json(state.clone(), false)).unwrap();
+            assert_eq!(val["prediction_source"], expected);
+        }
+
+        // Verify CustomPredictionProvider forwards habits only when non-empty.
+        static LAST_PAYLOAD: Mutex<Option<String>> = Mutex::new(None);
+        unsafe extern "C" fn capture_predict(
+            request_json: *const c_char,
+            _context: *mut c_void,
+        ) -> *mut c_char {
+            let s = unsafe { std::ffi::CStr::from_ptr(request_json) }
+                .to_string_lossy()
+                .into_owned();
+            *LAST_PAYLOAD.lock().unwrap() = Some(s);
+            to_cstring(r#"{"candidates":[{"text":"丙"}]}"#)
+        }
+        let provider = CustomPredictionProvider {
+            predict: capture_predict,
+            free: keytao_free_string,
+            context: 0,
+        };
+        let req_empty = keytao_core::PredictionRequest {
+            context: "甲".into(),
+            composing: None,
+            habits: vec![],
+        };
+        let _ = keytao_core::PredictionProvider::predict(&provider, &req_empty);
+        let payload_empty: serde_json::Value =
+            serde_json::from_str(LAST_PAYLOAD.lock().unwrap().as_ref().unwrap()).unwrap();
+        assert!(payload_empty.get("habits").is_none());
+
+        let req_with = keytao_core::PredictionRequest {
+            habits: vec!["乙".into()],
+            ..req_empty
+        };
+        let _ = keytao_core::PredictionProvider::predict(&provider, &req_with);
+        let payload_with: serde_json::Value =
+            serde_json::from_str(LAST_PAYLOAD.lock().unwrap().as_ref().unwrap()).unwrap();
+        assert_eq!(payload_with["habits"], serde_json::json!(["乙"]));
+    }
+
+    #[test]
+    fn ffi_mark_prediction_in_use_and_forget_habit_suggestion_round_trip() {
+        const CHILD: &str = "KEYTAO_FFI_HABITS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::ffi_mark_prediction_in_use_and_forget_habit_suggestion_round_trip",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = smoke_fixture::scratch_dir("ffi-habits");
+        smoke_fixture::write(&dir).unwrap();
+        let runtime =
+            ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned()).with_ime_host();
+        runtime.init().unwrap();
+        let session_obj = runtime.create_session().unwrap();
+        session_obj.set_instant_habits(true);
+        let session = Box::into_raw(Box::new(SessionHandle::new(
+            session_obj,
+            *read_ignore_poison(&SESSION_EPOCH),
+        )))
+        .cast::<c_void>();
+
+        let commit = |index: u32| -> serde_json::Value {
+            for ch in smoke_fixture::CODE.chars() {
+                let p = keytao_session_process_key_json(session, ch as u32, 0);
+                assert!(!p.is_null());
+                unsafe { keytao_free_string(p) };
+            }
+            let p = keytao_session_select_candidate_json(session, index);
+            assert!(!p.is_null());
+            let raw = c_string_arg(p, "select").unwrap();
+            unsafe { keytao_free_string(p) };
+            serde_json::from_str(&raw).unwrap()
+        };
+
+        // Learn 甲 -> 乙 and flush via context break.
+        commit(0);
+        commit(1);
+        runtime.clear_prediction_context();
+
+        // Next commit of 甲 immediately shows habit ["乙"].
+        let after = commit(0);
+        assert_eq!(after["prediction"], true);
+        assert_eq!(after["prediction_source"], "habit");
+        assert_eq!(after["candidates"][0]["text"], "乙");
+
+        // Mark in use handles null safely and marks active session overlay in use.
+        keytao_session_mark_prediction_in_use(std::ptr::null_mut());
+        keytao_session_mark_prediction_in_use(session);
+
+        // Forget "乙" via FFI returns updated state without "乙".
+        let target = CString::new("乙").unwrap();
+        let forgot_ptr = keytao_session_forget_habit_suggestion_json(session, target.as_ptr());
+        assert!(!forgot_ptr.is_null());
+        let forgot_raw = c_string_arg(forgot_ptr, "forgot").unwrap();
+        unsafe { keytao_free_string(forgot_ptr) };
+        let forgot: serde_json::Value = serde_json::from_str(&forgot_raw).unwrap();
+        assert_eq!(forgot["prediction"], false);
+        assert!(forgot.get("prediction_source").is_none());
+
+        keytao_destroy_session(session);
+        runtime.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

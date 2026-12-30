@@ -1090,6 +1090,20 @@ Future<CloudPredictionSettingsDto> setCloudPredictionSettings({
   settings: settings,
 );
 
+Future<InputHabitsSettingsDto> getInputHabitsSettings() =>
+    RustLib.instance.api.crateApiCoreGetInputHabitsSettings();
+
+Future<InputHabitsSettingsDto> setInputHabitsSettings({
+  required InputHabitsSettingsDto settings,
+}) =>
+    RustLib.instance.api.crateApiCoreSetInputHabitsSettings(settings: settings);
+
+Future<BigInt> getInputHabitsCount() =>
+    RustLib.instance.api.crateApiCoreGetInputHabitsCount();
+
+Future<void> clearInputHabits() =>
+    RustLib.instance.api.crateApiCoreClearInputHabits();
+
 Future<String> previewCandidates({int? size}) =>
     RustLib.instance.api.crateApiCorePreviewCandidates(size: size);
 

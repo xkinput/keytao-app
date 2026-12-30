@@ -854,6 +854,22 @@ class ImeUiSettingsDto {
           message == other.message;
 }
 
+class InputHabitsSettingsDto {
+  final bool enabled;
+
+  const InputHabitsSettingsDto({required this.enabled});
+
+  @override
+  int get hashCode => enabled.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is InputHabitsSettingsDto &&
+          runtimeType == other.runtimeType &&
+          enabled == other.enabled;
+}
+
 class InstallProgressDto {
   final String stage;
   final int percent;

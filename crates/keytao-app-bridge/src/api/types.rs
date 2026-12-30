@@ -496,6 +496,12 @@ pub struct CloudPredictionSettingsDto {
     pub context_chars: u32,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputHabitsSettingsDto {
+    pub enabled: bool,
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThemePreviewColorsDto {

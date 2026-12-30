@@ -420,6 +420,18 @@ object KeytaoNativeBridge {
         }.getOrElse { QuickAddWordResult(ok = false, error = "解析加词结果失败") }
     }
 
+    fun markPredictionInUse(session: Long) {
+        if (!loaded || session == 0L) return
+        runCatching { nativeMarkPredictionInUse(session) }
+    }
+
+    fun forgetHabitSuggestion(session: Long, text: String): KeytaoImeState? {
+        if (!loaded || session == 0L || text.isEmpty()) return null
+        return KeytaoImeState.fromJson(
+            runCatching { nativeForgetHabitSuggestion(session, text) }.getOrNull()
+        )
+    }
+
     fun setAsciiMode(session: Long, enabled: Boolean): KeytaoImeState? {
         if (!loaded || session == 0L) return null
         return KeytaoImeState.fromJson(
@@ -514,6 +526,10 @@ object KeytaoNativeBridge {
     external fun nativeTriggerArmedPrediction(session: Long): Boolean
 
     external fun nativeInvalidatePredictionContext(session: Long)
+
+    external fun nativeMarkPredictionInUse(session: Long)
+
+    external fun nativeForgetHabitSuggestion(session: Long, text: String): String?
 
     external fun nativeDestroySession(session: Long)
 
