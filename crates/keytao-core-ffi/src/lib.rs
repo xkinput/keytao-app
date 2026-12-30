@@ -1301,6 +1301,23 @@ pub extern "C" fn keytao_session_discard_prediction_after_delete(session: *mut c
     });
 }
 
+/// Record that a key press was left to the application rather than consumed by
+/// the IME (discards held-back habit pair on Backspace/Delete, breaks chain on
+/// Enter/Space/navigation, and clears any unfocused prediction overlay without
+/// disk I/O).
+#[no_mangle]
+pub extern "C" fn keytao_session_key_left_to_application(
+    session: *mut c_void,
+    keyval: u32,
+    modifiers: u32,
+) {
+    guard("keytao_session_key_left_to_application", (), || {
+        if let Some(handle) = session_handle(session) {
+            handle.session.key_left_to_application(keyval, modifiers);
+        }
+    });
+}
+
 /// Tell the prediction overlay that the user is actively interacting with the
 /// current list (e.g., touched on iOS), preventing an in-flight AI reply from
 /// swapping or reordering the visible items.
@@ -1626,6 +1643,23 @@ pub extern "C" fn keytao_text_to_keysym(text: *const c_char) -> u32 {
 pub extern "C" fn keytao_key_policy_is_enter(keyval: u32) -> bool {
     guard("keytao_key_policy_is_enter", false, || {
         key_policy::is_enter_key(keyval)
+    })
+}
+
+/// Whether an unfocused desktop habit-only prediction list owns this key event
+/// (only plain Tab, Down, and Esc with CapsLock ignored).
+#[no_mangle]
+pub extern "C" fn keytao_key_policy_unfocused_habit_owns_key(
+    session: *mut c_void,
+    keyval: u32,
+    modifiers: u32,
+) -> bool {
+    guard("keytao_key_policy_unfocused_habit_owns_key", false, || {
+        let Some(handle) = session_handle(session) else {
+            return false;
+        };
+        let state = handle.session.peek_state();
+        keytao_core::key_policy::unfocused_habit_list_owns_key(keyval, modifiers, &state)
     })
 }
 
@@ -4218,6 +4252,87 @@ light:
         runtime.clear_prediction_context();
 
         // Next commit of 甲 immediately shows habit ["乙"].
+        let after = commit(0);
+        assert_eq!(after["prediction"], true);
+        assert_eq!(after["prediction_source"], "habit");
+        assert_eq!(after["candidates"][0]["text"], "乙");
+
+        // Exhaustive unfocused habit key rule through FFI across all ASCII & special keys × modifiers:
+        // only plain Tab, Down, Esc (CapsLock ignored) are owned; 第 + 1 stays 第1; Enter is bypassed.
+        let owned_plain = [
+            key_policy::XK_TAB,
+            key_policy::XK_DOWN,
+            key_policy::XK_ESCAPE,
+        ];
+        let modifier_cases = [
+            (0u32, true),
+            (keytao_core::RIME_MOD_LOCK, true),
+            (keytao_core::RIME_MOD_SHIFT, false),
+            (keytao_core::RIME_MOD_CONTROL, false),
+            (keytao_core::RIME_MOD_ALT, false),
+            (keytao_core::RIME_MOD_SUPER, false),
+        ];
+        let mut all_keys: Vec<u32> = (0x20u32..=0x7eu32).collect();
+        all_keys.extend_from_slice(&[
+            key_policy::XK_BACK_SPACE,
+            key_policy::XK_TAB,
+            key_policy::XK_RETURN,
+            key_policy::XK_ESCAPE,
+            key_policy::XK_HOME,
+            key_policy::XK_LEFT,
+            key_policy::XK_UP,
+            key_policy::XK_RIGHT,
+            key_policy::XK_DOWN,
+            key_policy::XK_PAGE_UP,
+            key_policy::XK_PAGE_DOWN,
+            key_policy::XK_END,
+            key_policy::XK_KP_ENTER,
+            key_policy::XK_DELETE,
+            0xffbe, // F1
+            key_policy::XK_F4,
+        ]);
+        for &key in &all_keys {
+            for &(mods, is_plain) in &modifier_cases {
+                let expected = is_plain && owned_plain.contains(&key);
+                assert_eq!(
+                    keytao_key_policy_unfocused_habit_owns_key(session, key, mods),
+                    expected,
+                    "unfocused habit key rule mismatch for key={key:#x} mods={mods:#x}"
+                );
+            }
+        }
+        assert!(
+            keytao_key_policy_should_bypass(session, key_policy::XK_RETURN, 0),
+            "Enter must be bypassed so it sends in the app"
+        );
+        // Re-commit 甲 because should_bypass(Return) dismissed the unfocused habit list.
+        let after = commit(0);
+        assert_eq!(after["prediction_source"], "habit");
+        assert!(!keytao_key_policy_should_bypass(
+            session,
+            key_policy::XK_TAB,
+            0
+        ));
+        assert!(!keytao_key_policy_should_bypass(
+            session,
+            key_policy::XK_DOWN,
+            0
+        ));
+        assert!(!keytao_key_policy_should_bypass(
+            session,
+            key_policy::XK_ESCAPE,
+            0
+        ));
+        // Digit '1' must NOT commit the unfocused habit suggestion (第 + 1 stays 第1).
+        let after_one_ptr = keytao_session_process_key_json(session, b'1' as u32, 0);
+        let after_one: serde_json::Value =
+            serde_json::from_str(&c_string_arg(after_one_ptr, "one").unwrap()).unwrap();
+        unsafe { keytao_free_string(after_one_ptr) };
+        assert_eq!(after_one["prediction"], false);
+        assert!(after_one["committed"].as_str().unwrap_or("").is_empty());
+
+        // Re-trigger habit ["乙"] for the mark_in_use + forget_habit checks below.
+        runtime.clear_prediction_context();
         let after = commit(0);
         assert_eq!(after["prediction"], true);
         assert_eq!(after["prediction_source"], "habit");

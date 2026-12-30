@@ -947,7 +947,32 @@ impl ImeRuntimeSession {
             return None;
         }
 
-        let plain = rime_modifier_mask(mask) == 0;
+        let mods = rime_modifier_mask(mask);
+        let plain = mods == 0;
+        let is_delete_habit_chord = state.cloud_focused
+            && matches!(
+                state.prediction_source,
+                Some(PredictionSource::Habit | PredictionSource::Mixed)
+            )
+            && matches!(mods, RIME_MOD_SHIFT | RIME_MOD_CONTROL)
+            && matches!(key, XK_DELETE | XK_BACK_SPACE);
+        if is_delete_habit_chord {
+            let target = state
+                .candidates
+                .get(state.highlighted_candidate_index)
+                .map(|c| c.text.clone());
+            context.overlay = Some(state);
+            drop(pending);
+            if let Some(text) = target {
+                if let Some(updated) = self.forget_habit_suggestion(&text) {
+                    return Some(KeyProcessResult {
+                        state: updated,
+                        accepted: true,
+                    });
+                }
+            }
+            return None;
+        }
         let arrow = match (key, CandidateArrowAction::from_keycode(key)) {
             (XK_UP | XK_LEFT, _)
             | (

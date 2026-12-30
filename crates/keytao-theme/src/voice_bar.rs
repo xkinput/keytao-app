@@ -325,7 +325,7 @@ fn flatten_single_line(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-fn effective_background(theme: &ResolvedImeTheme) -> RgbaColor {
+pub(crate) fn effective_background(theme: &ResolvedImeTheme) -> RgbaColor {
     let backdrop = match theme.ui.effective_color_scheme {
         EffectiveColorScheme::Light => RgbaColor {
             red: 255,
@@ -350,7 +350,7 @@ fn effective_background(theme: &ResolvedImeTheme) -> RgbaColor {
 
 /// Move `preferred` toward black or white until it reaches at least 4.5:1 on
 /// `background`, matching the theme engine's readable-ink algorithm.
-fn readable_ink(preferred: RgbaColor, background: RgbaColor) -> RgbaColor {
+pub(crate) fn readable_ink(preferred: RgbaColor, background: RgbaColor) -> RgbaColor {
     if contrast_ratio(background, preferred) >= MIN_TEXT_CONTRAST {
         return preferred;
     }

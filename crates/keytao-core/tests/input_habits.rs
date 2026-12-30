@@ -812,3 +812,101 @@ fn replay_study_compares_scoring_formulas_for_jiandao_and_pinyin() {
         "expected strong Pinyin Top-3 hit rate, got {default_py_rate:.1}%"
     );
 }
+
+#[test]
+fn focused_habit_delete_chord_forgets_highlighted_suggestion_and_unfocused_does_not() {
+    use keytao_core::key_policy;
+    let f = HabitFixture::new(None, false, "明天\tmt\n下午\txw\n开会\tkh\n见\tjn\n");
+    f.session.set_instant_habits(true);
+
+    // Learn 明天 -> 下午 (x2), 明天 -> 开会 (x1), 明天 -> 见 (x1).
+    for (second, repeats) in [("xw", 2), ("kh", 1), ("jn", 1)] {
+        for _ in 0..repeats {
+            f.commit_code("mt", 0);
+            f.commit_code(second, 0);
+            f.session.invalidate_prediction_context();
+        }
+    }
+
+    // 1. Unfocused habit list: Shift+Delete / Ctrl+Delete must NOT forget and must NOT be owned.
+    let commit = f.commit_code("mt", 0);
+    assert!(commit.is_unfocused_habit_prediction());
+    assert_eq!(commit.candidates.len(), 3);
+    assert!(!key_policy::unfocused_habit_list_owns_key(
+        key_policy::XK_DELETE,
+        keytao_core::RIME_MOD_CONTROL,
+        &commit
+    ));
+    assert!(!key_policy::unfocused_habit_list_owns_key(
+        key_policy::XK_DELETE,
+        keytao_core::RIME_MOD_SHIFT,
+        &commit
+    ));
+    let unfocused_del = f
+        .session
+        .process_key_result(key_policy::XK_DELETE, keytao_core::RIME_MOD_CONTROL)
+        .unwrap();
+    assert!(!unfocused_del.accepted);
+    assert!(!unfocused_del.state.prediction);
+
+    // Re-trigger: all 3 habits are still present.
+    let commit = f.commit_code("mt", 0);
+    assert_eq!(
+        commit.candidates.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+        vec!["下午", "开会", "见"]
+    );
+
+    // 2. Focus with ↓, move to "开会" (index 1), press Ctrl+Delete -> forgets "开会".
+    let focused = f.session.process_key_result(key_policy::XK_DOWN, 0).unwrap();
+    assert!(focused.accepted && focused.state.cloud_focused);
+    let moved = f.session.process_key_result(key_policy::XK_DOWN, 0).unwrap();
+    assert_eq!(moved.state.highlighted_candidate_index, 1);
+    assert_eq!(moved.state.candidates[1].text, "开会");
+
+    let after_ctrl_del = f
+        .session
+        .process_key_result(key_policy::XK_DELETE, keytao_core::RIME_MOD_CONTROL)
+        .unwrap();
+    assert!(after_ctrl_del.accepted);
+    assert!(after_ctrl_del.state.prediction);
+    assert!(after_ctrl_del.state.cloud_focused);
+    assert_eq!(
+        after_ctrl_del
+            .state
+            .candidates
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["下午", "见"]
+    );
+
+    // 3. Shift+BackSpace (macOS Shift+Delete) forgets the highlighted "下午".
+    let after_shift_bs = f
+        .session
+        .process_key_result(key_policy::XK_BACK_SPACE, keytao_core::RIME_MOD_SHIFT)
+        .unwrap();
+    assert!(after_shift_bs.accepted);
+    assert_eq!(
+        after_shift_bs
+            .state
+            .candidates
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["见"]
+    );
+
+    // 4. Shift+Delete on the last remaining habit dismisses the overlay cleanly.
+    let after_last_del = f
+        .session
+        .process_key_result(key_policy::XK_DELETE, keytao_core::RIME_MOD_SHIFT)
+        .unwrap();
+    assert!(after_last_del.accepted);
+    assert!(!after_last_del.state.prediction);
+    assert!(after_last_del.state.candidates.is_empty());
+
+    // Re-committing 明天 offers no forgotten suggestions.
+    f.session.invalidate_prediction_context();
+    let fresh = f.commit_code("mt", 0);
+    assert!(!fresh.prediction);
+}
