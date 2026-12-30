@@ -77,24 +77,21 @@ use crate::{
     panel::{ai_focus_from_state, candidate_panel_model, PanelRenderer, RenderedPanel},
     panel_placement::{
         can_skip_panel_upload as placement_can_skip_upload, decide_raise_topmost,
-        dirty_rect_for_blit, offset_hit_areas, offset_interactive_rects, plan_surface_frame,
-        point_in_boxes, popup_placement, run_layered_upload, should_animate_loading_sparkle,
-        should_start_card_entrance_for_parts, ComposingLoadingGate, PanelUploadSignature,
-        PopupPlacement, ScreenPoint, ScreenRect, SurfaceFrame, SurfaceState, UploadGeometry,
-        VisibleWindowAbove,
+        dirty_rect_for_blit, managed_window_timers, offset_hit_areas, offset_interactive_rects,
+        plan_surface_frame, point_in_boxes, popup_placement, run_layered_upload,
+        should_animate_loading_sparkle, should_start_card_entrance_for_parts, ComposingLoadingGate,
+        LiveWindowTimers, PanelUploadSignature, PopupPlacement, ScreenPoint, ScreenRect,
+        SurfaceFrame, SurfaceState, UploadGeometry, VisibleWindowAbove, CARET_RETRY_TIMER_ID,
+        DEFERRED_KEY_TIMER_ID, DEPLOYMENT_HINT_TIMER_ID, PREDICTION_POLL_TIMER_ID,
+        VOICE_MENU_START_TIMER_ID,
     },
     state::{append_diagnostic, current_theme, diagnostics_enabled, with_current_theme, WeakState},
 };
 
 const CLASS_NAME: &str = "KeyTaoCandidate\0";
 const MODE_HINT_TIMER_ID: usize = 1;
-const CARET_RETRY_TIMER_ID: usize = 2;
 const LAYOUT_REPOSITION_TIMER_ID: usize = 3;
-const DEPLOYMENT_HINT_TIMER_ID: usize = 4;
-const DEFERRED_KEY_TIMER_ID: usize = 5;
-const PREDICTION_POLL_TIMER_ID: usize = 6;
 const CARD_ENTRANCE_TIMER_ID: usize = 7;
-const VOICE_MENU_START_TIMER_ID: usize = 8;
 const CARD_ENTRANCE_TICK_MS: u32 = 16;
 const PENDING_IME_UI_MESSAGE: u32 = WM_APP + 0x4B;
 const CLEAR_HOST_BACKDROP_MESSAGE: u32 = WM_APP + 0x4C;
@@ -1069,6 +1066,7 @@ impl CandidateWindow {
                 }
                 self.hwnd = hwnd;
                 self.owner_hwnd = effective_owner;
+                self.rearm_live_timers(state);
                 true
             }
             Err(e) => {
@@ -1282,42 +1280,104 @@ impl CandidateWindow {
         Ok(hwnd)
     }
 
-    pub fn arm_caret_reprobe(&mut self, state: &WeakState) -> bool {
+    fn live_window_timers(st: &crate::state::TsfState) -> [(usize, Option<u32>, bool); 5] {
+        managed_window_timers(LiveWindowTimers {
+            prediction_poll: st.prediction_poll_ticks > 0,
+            caret_retry_delay_ms: caret_retry_delay_ms(st.caret_retry_attempts),
+            caret_retry_active: st.caret_retry_active,
+            deployment_hint: st.deployment_hint.is_some(),
+            deferred_keys: st.deferred_keys.front().is_some()
+                || crate::key_event_sink::has_active_composition_ends(st)
+                || st.pending_ime_apply.is_some()
+                || st.pending_commit_retry.is_some(),
+            voice_menu_start: st.pending_voice_menu_start.is_some(),
+        })
+    }
+
+    fn arm_timer_on_current_hwnd(&self, timer_id: usize, interval_ms: u32) -> (bool, bool) {
+        if !self.has_live_window() {
+            return (false, false);
+        }
+        if timer_id == CARET_RETRY_TIMER_ID {
+            let Some(target) = click_target(self.hwnd) else {
+                return (false, false);
+            };
+            if target.caret_reprobe_pending.get() {
+                return (true, false);
+            }
+            if unsafe { SetTimer(self.hwnd, timer_id, interval_ms, None) } != 0 {
+                target.caret_reprobe_pending.set(true);
+                return (true, true);
+            }
+            return (false, false);
+        }
+        let ok = unsafe { SetTimer(self.hwnd, timer_id, interval_ms, None) != 0 };
+        (ok, ok)
+    }
+
+    fn rearm_live_timers(&self, state: &WeakState) {
+        if self.click_through || !self.has_live_window() {
+            return;
+        }
+        let Some(shared_state) = state.upgrade() else {
+            return;
+        };
+        let Ok(st) = shared_state.try_borrow() else {
+            return;
+        };
+        let timers = Self::live_window_timers(&st);
+        drop(st);
+        for (timer_id, interval_ms, is_live) in timers {
+            if is_live {
+                if let Some(delay_ms) = interval_ms {
+                    let _ = self.arm_timer_on_current_hwnd(timer_id, delay_ms);
+                }
+            }
+        }
+    }
+
+    fn arm_managed_timer(&mut self, timer_id: usize, state: &WeakState) -> bool {
         let Some(shared_state) = state.upgrade() else {
             return false;
         };
-        // The first caret query can fail before show() has created our HWND.
+        let (interval_ms, caret_attempts) = {
+            let Ok(st) = shared_state.try_borrow() else {
+                return false;
+            };
+            let interval = Self::live_window_timers(&st)
+                .into_iter()
+                .find(|(id, _, _)| *id == timer_id)
+                .and_then(|(_, delay_ms, _)| delay_ms);
+            (interval, st.caret_retry_attempts)
+        };
+        let Some(delay_ms) = interval_ms else {
+            if timer_id == CARET_RETRY_TIMER_ID {
+                keytao_core::rt_log!(
+                    Level::Info,
+                    "ui",
+                    "caret_retry_gave_up",
+                    attempts = caret_attempts,
+                );
+            }
+            return false;
+        };
+        // The first timer arming can run before show() has created our HWND.
         // Create a hidden popup to receive the timer; no position is invented.
         if !self.has_live_window()
             && !self.ensure_window(crate::state::fallback_focus_window(), state)
         {
             return false;
         }
-        let Some(target) = click_target(self.hwnd) else {
-            return false;
-        };
-        if target.caret_reprobe_pending.get() {
-            return true;
+        let (armed, newly_armed) = self.arm_timer_on_current_hwnd(timer_id, delay_ms);
+        if newly_armed && timer_id == CARET_RETRY_TIMER_ID && diagnostics_enabled() {
+            let attempt = caret_attempts + 1;
+            append_diagnostic(format!("caret retry attempt={attempt} armed"));
         }
-        let completed_attempts = shared_state.borrow().caret_retry_attempts;
-        let Some(delay_ms) = caret_retry_delay_ms(completed_attempts) else {
-            keytao_core::rt_log!(
-                Level::Info,
-                "ui",
-                "caret_retry_gave_up",
-                attempts = completed_attempts,
-            );
-            return false;
-        };
-        let attempt = completed_attempts + 1;
-        let timer_id = unsafe { SetTimer(self.hwnd, CARET_RETRY_TIMER_ID, delay_ms, None) };
-        if timer_id != 0 {
-            target.caret_reprobe_pending.set(true);
-            if diagnostics_enabled() {
-                append_diagnostic(format!("caret retry attempt={attempt} armed"));
-            }
-        }
-        timer_id != 0
+        armed
+    }
+
+    pub fn arm_caret_reprobe(&mut self, state: &WeakState) -> bool {
+        self.arm_managed_timer(CARET_RETRY_TIMER_ID, state)
     }
 
     pub fn post_pending_ime_ui(&self) -> bool {
@@ -1329,11 +1389,7 @@ impl CandidateWindow {
 
     pub(crate) fn set_deployment_hint_polling(&mut self, state: &WeakState, active: bool) {
         if active {
-            if self.has_live_window()
-                || self.ensure_window(crate::state::fallback_focus_window(), state)
-            {
-                unsafe { SetTimer(self.hwnd, DEPLOYMENT_HINT_TIMER_ID, 250, None) };
-            }
+            let _ = self.arm_managed_timer(DEPLOYMENT_HINT_TIMER_ID, state);
         } else if self.has_live_window() {
             unsafe {
                 let _ = KillTimer(self.hwnd, DEPLOYMENT_HINT_TIMER_ID);
@@ -1351,30 +1407,15 @@ impl CandidateWindow {
     }
 
     pub(crate) fn arm_deferred_keys(&mut self, state: &WeakState) -> bool {
-        if !self.has_live_window()
-            && !self.ensure_window(crate::state::fallback_focus_window(), state)
-        {
-            return false;
-        }
-        unsafe { SetTimer(self.hwnd, DEFERRED_KEY_TIMER_ID, 25, None) != 0 }
+        self.arm_managed_timer(DEFERRED_KEY_TIMER_ID, state)
     }
 
     pub(crate) fn arm_prediction_poll(&mut self, state: &WeakState) -> bool {
-        if !self.has_live_window()
-            && !self.ensure_window(crate::state::fallback_focus_window(), state)
-        {
-            return false;
-        }
-        unsafe { SetTimer(self.hwnd, PREDICTION_POLL_TIMER_ID, 50, None) != 0 }
+        self.arm_managed_timer(PREDICTION_POLL_TIMER_ID, state)
     }
 
     pub(crate) fn arm_voice_menu_start(&mut self, state: &WeakState) -> bool {
-        if !self.has_live_window()
-            && !self.ensure_window(crate::state::fallback_focus_window(), state)
-        {
-            return false;
-        }
-        unsafe { SetTimer(self.hwnd, VOICE_MENU_START_TIMER_ID, 25, None) != 0 }
+        self.arm_managed_timer(VOICE_MENU_START_TIMER_ID, state)
     }
 
     pub(crate) fn disarm_prediction_poll(&mut self) {
@@ -2873,5 +2914,120 @@ mod tests {
         assert!(window.surface.is_none());
         assert!(window.surface_state.is_none());
         assert!(!window.owner_changed_for_show);
+    }
+
+    #[test]
+    fn ensure_window_rearms_all_live_timers_after_handle_replacement() {
+        use std::time::Instant;
+        use windows::Win32::UI::WindowsAndMessaging::KillTimer;
+
+        let state = crate::state::new_shared_state();
+        let weak = std::rc::Rc::downgrade(&state);
+        {
+            let mut st = state.borrow_mut();
+            st.prediction_poll_ticks = 10;
+            st.caret_retry_active = true;
+            st.caret_retry_attempts = 1;
+            st.deployment_hint = Some("deploying".to_owned());
+            assert!(st.deferred_keys.defer_failed(
+                crate::deferred_keys::DeferredKey {
+                    keysym: 0x61,
+                    mods: 0,
+                    enter: false,
+                    modifier_tap: false,
+                    is_repeat: false,
+                },
+                false,
+                Instant::now(),
+            ));
+            st.pending_voice_menu_start = Some(crate::voice_state::PendingVoiceMenuStart::new(
+                1,
+                None,
+                Instant::now(),
+            ));
+        }
+
+        let mut owner1 = super::CandidateWindow::new();
+        let mut owner2 = super::CandidateWindow::new();
+        assert!(owner1.ensure_window(Default::default(), &weak));
+        assert!(owner2.ensure_window(Default::default(), &weak));
+
+        let mut popup = super::CandidateWindow::new();
+        assert!(popup.ensure_window(owner1.hwnd, &weak));
+        let hwnd_1 = popup.hwnd;
+
+        // Owner change destroys hwnd_1 and creates hwnd_2; every live timer must be re-armed.
+        assert!(popup.ensure_window(owner2.hwnd, &weak));
+        assert_ne!(popup.hwnd, hwnd_1);
+        assert!(super::click_target(popup.hwnd)
+            .unwrap()
+            .caret_reprobe_pending
+            .get());
+        for timer_id in [
+            super::PREDICTION_POLL_TIMER_ID,
+            super::CARET_RETRY_TIMER_ID,
+            super::DEPLOYMENT_HINT_TIMER_ID,
+            super::DEFERRED_KEY_TIMER_ID,
+            super::VOICE_MENU_START_TIMER_ID,
+        ] {
+            assert!(
+                unsafe { KillTimer(popup.hwnd, timer_id) }.is_ok(),
+                "live timer {timer_id} was lost on owner-change handle replacement"
+            );
+        }
+
+        // DPI/display change destroys hwnd_2 and creates hwnd_3; every live timer must be re-armed.
+        let hwnd_2 = popup.hwnd;
+        popup.display_changed.set(true);
+        assert!(popup.ensure_window(owner2.hwnd, &weak));
+        assert_ne!(popup.hwnd, hwnd_2);
+        for timer_id in [
+            super::PREDICTION_POLL_TIMER_ID,
+            super::CARET_RETRY_TIMER_ID,
+            super::DEPLOYMENT_HINT_TIMER_ID,
+            super::DEFERRED_KEY_TIMER_ID,
+            super::VOICE_MENU_START_TIMER_ID,
+        ] {
+            assert!(
+                unsafe { KillTimer(popup.hwnd, timer_id) }.is_ok(),
+                "live timer {timer_id} was lost on display-change handle replacement"
+            );
+        }
+
+        // Inactive timers must not be armed on the replacement handle.
+        {
+            let mut st = state.borrow_mut();
+            st.prediction_poll_ticks = 0;
+            st.deployment_hint = None;
+        }
+        assert!(popup.ensure_window(owner1.hwnd, &weak));
+        assert!(unsafe { KillTimer(popup.hwnd, super::PREDICTION_POLL_TIMER_ID) }.is_err());
+        assert!(unsafe { KillTimer(popup.hwnd, super::DEPLOYMENT_HINT_TIMER_ID) }.is_err());
+        for timer_id in [
+            super::CARET_RETRY_TIMER_ID,
+            super::DEFERRED_KEY_TIMER_ID,
+            super::VOICE_MENU_START_TIMER_ID,
+        ] {
+            assert!(
+                unsafe { KillTimer(popup.hwnd, timer_id) }.is_ok(),
+                "remaining live timer {timer_id} was lost on handle replacement"
+            );
+        }
+
+        // Mode-hint popup (click_through) must never steal candidate-window timers.
+        let mut mode_hint = super::CandidateWindow::new_mode_hint();
+        assert!(mode_hint.ensure_window(owner1.hwnd, &weak));
+        for timer_id in [
+            super::PREDICTION_POLL_TIMER_ID,
+            super::CARET_RETRY_TIMER_ID,
+            super::DEPLOYMENT_HINT_TIMER_ID,
+            super::DEFERRED_KEY_TIMER_ID,
+            super::VOICE_MENU_START_TIMER_ID,
+        ] {
+            assert!(
+                unsafe { KillTimer(mode_hint.hwnd, timer_id) }.is_err(),
+                "mode-hint window unexpectedly armed candidate timer {timer_id}"
+            );
+        }
     }
 }

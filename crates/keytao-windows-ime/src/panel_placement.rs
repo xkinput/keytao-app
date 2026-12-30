@@ -84,6 +84,38 @@ pub const SURFACE_HEIGHT_STEP_LOGICAL: f32 = 64.0;
 pub const SURFACE_MIN_HEIGHT_LOGICAL: f32 = 192.0;
 pub const COMPOSING_LOADING_HOLD_MS: u64 = 150;
 
+pub const CARET_RETRY_TIMER_ID: usize = 2;
+pub const DEPLOYMENT_HINT_TIMER_ID: usize = 4;
+pub const DEFERRED_KEY_TIMER_ID: usize = 5;
+pub const PREDICTION_POLL_TIMER_ID: usize = 6;
+pub const VOICE_MENU_START_TIMER_ID: usize = 8;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LiveWindowTimers {
+    pub prediction_poll: bool,
+    pub caret_retry_delay_ms: Option<u32>,
+    pub caret_retry_active: bool,
+    pub deployment_hint: bool,
+    pub deferred_keys: bool,
+    pub voice_menu_start: bool,
+}
+
+/// Ordered list of `(timer_id, interval_ms, is_live)` shared by initial arming
+/// and re-arming when `CandidateWindow::ensure_window()` replaces the HWND.
+pub fn managed_window_timers(live: LiveWindowTimers) -> [(usize, Option<u32>, bool); 5] {
+    [
+        (PREDICTION_POLL_TIMER_ID, Some(50), live.prediction_poll),
+        (
+            CARET_RETRY_TIMER_ID,
+            live.caret_retry_delay_ms,
+            live.caret_retry_active,
+        ),
+        (DEPLOYMENT_HINT_TIMER_ID, Some(250), live.deployment_hint),
+        (DEFERRED_KEY_TIMER_ID, Some(25), live.deferred_keys),
+        (VOICE_MENU_START_TIMER_ID, Some(25), live.voice_menu_start),
+    ]
+}
+
 fn round_up_step(value: u32, step: u32) -> u32 {
     if step <= 1 || value == 0 {
         return value;
@@ -1449,5 +1481,48 @@ mod tests {
         })
         .is_err());
         assert_eq!(calls, [false]);
+    }
+
+    #[test]
+    fn managed_window_timers_lists_every_live_timer_for_rearming() {
+        let all_live = LiveWindowTimers {
+            prediction_poll: true,
+            caret_retry_delay_ms: Some(32),
+            caret_retry_active: true,
+            deployment_hint: true,
+            deferred_keys: true,
+            voice_menu_start: true,
+        };
+        let armed: Vec<(usize, u32)> = managed_window_timers(all_live)
+            .into_iter()
+            .filter_map(|(id, interval, is_live)| is_live.then_some(interval.map(|ms| (id, ms)))?)
+            .collect();
+        assert_eq!(
+            armed,
+            vec![
+                (PREDICTION_POLL_TIMER_ID, 50),
+                (CARET_RETRY_TIMER_ID, 32),
+                (DEPLOYMENT_HINT_TIMER_ID, 250),
+                (DEFERRED_KEY_TIMER_ID, 25),
+                (VOICE_MENU_START_TIMER_ID, 25),
+            ]
+        );
+
+        let partial = LiveWindowTimers {
+            prediction_poll: true,
+            caret_retry_delay_ms: None,
+            caret_retry_active: true,
+            deployment_hint: false,
+            deferred_keys: true,
+            voice_menu_start: false,
+        };
+        let partial_armed: Vec<usize> = managed_window_timers(partial)
+            .into_iter()
+            .filter_map(|(id, interval, is_live)| (is_live && interval.is_some()).then_some(id))
+            .collect();
+        assert_eq!(
+            partial_armed,
+            vec![PREDICTION_POLL_TIMER_ID, DEFERRED_KEY_TIMER_ID]
+        );
     }
 }
