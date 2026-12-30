@@ -89,7 +89,6 @@ pub fn claim_voice_menu_request_in(base_dir: &Path, now_ms: Option<u64>) -> Opti
     clicked.filter(|&ts| ts <= now_ms && now_ms - ts <= ttl_ms)
 }
 
-/// Decision for whether a backend may claim a waiting tray-menu click now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuClaimDecision {
     Idle,
@@ -97,8 +96,8 @@ pub enum MenuClaimDecision {
     ClaimNow,
 }
 
-/// Per-backend local state tracking whether a tray click may be waiting and
-/// whether focus has settled for [`VOICE_MENU_FOCUS_SETTLE`] without a change.
+/// Per-backend local state: whether a tray click is waiting (<= 3 s) and
+/// whether focus has settled (>= 50 ms without change).
 #[derive(Debug, Default)]
 pub struct MenuVoiceGate {
     focused_since: Option<Instant>,
@@ -106,36 +105,28 @@ pub struct MenuVoiceGate {
 }
 
 impl MenuVoiceGate {
-    /// Record that a field gained focus. Returns `true` only when a tray click
-    /// is already waiting (so idle focus changes do zero work).
     pub fn on_focus_in(&mut self, now: Instant) -> bool {
         self.focused_since = Some(now);
         self.has_waiting_click(now)
     }
 
-    /// Record that the backend lost focus.
     pub fn on_focus_out(&mut self) {
         self.focused_since = None;
     }
 
-    /// Record that this backend's inotify descriptor saw a click.
     pub fn on_click_notified(&mut self, now: Instant) {
         self.click_waiting_until = Some(now + VOICE_MENU_REQUEST_TTL);
     }
 
-    /// Whether this backend still has an unexpired local waiting click.
     pub fn has_waiting_click(&mut self, now: Instant) -> bool {
-        match self.click_waiting_until {
-            Some(until) if now < until => true,
-            Some(_) => {
-                self.click_waiting_until = None;
-                false
-            }
-            None => false,
+        if self.click_waiting_until.is_some_and(|u| now < u) {
+            true
+        } else {
+            self.click_waiting_until = None;
+            false
         }
     }
 
-    /// Whether to claim now, wait for focus to settle, or stay idle.
     pub fn decision(&mut self, now: Instant, policy_composing: bool) -> MenuClaimDecision {
         if !self.has_waiting_click(now) {
             return MenuClaimDecision::Idle;
@@ -156,7 +147,6 @@ impl MenuVoiceGate {
         }
     }
 
-    /// Poll timeout in ms while a click waits and focus is settling, else `-1`.
     pub fn poll_timeout_ms(&self, now: Instant, focused_and_composing: bool) -> i32 {
         match self.check(now, focused_and_composing) {
             MenuClaimDecision::Wait(d) => d.as_millis().clamp(1, i32::MAX as u128) as i32,
@@ -165,12 +155,10 @@ impl MenuVoiceGate {
         }
     }
 
-    /// Clear the local waiting flag after a claim attempt.
     pub fn finish_claim_attempt(&mut self) {
         self.click_waiting_until = None;
     }
 
-    /// If focus is settled and ready, run `claim` once and clear the waiting flag.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn try_claim(
         &mut self,
@@ -185,59 +173,6 @@ impl MenuVoiceGate {
         self.finish_claim_attempt();
         clicked
     }
-}
-
-/// Classification of `pollfd.revents` for auxiliary descriptors.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PollFdStatus {
-    Idle,
-    Readable,
-    Error,
-}
-
-/// Classify `poll()` revents: read only on `POLLIN`; drop on error/hangup/invalid.
-pub const fn classify_poll_revents(revents: libc::c_short) -> PollFdStatus {
-    if revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-        PollFdStatus::Error
-    } else if revents & libc::POLLIN != 0 {
-        PollFdStatus::Readable
-    } else {
-        PollFdStatus::Idle
-    }
-}
-
-/// Linux `IN_MOVED_TO` and `IN_IGNORED` mask bits (fixed ABI values).
-pub const INOTIFY_MOVED_TO: u32 = 0x0000_0080;
-pub const INOTIFY_IGNORED: u32 = 0x0000_8000;
-
-/// Parsed events from a raw Linux `inotify` read buffer.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct InotifyVoiceEvents {
-    pub clicked: bool,
-    pub ignored: bool,
-}
-
-/// Parse Linux `struct inotify_event` records from `buf`.
-/// Only `IN_MOVED_TO` counts as a click; `IN_IGNORED` signals the watch died.
-pub fn parse_inotify_voice_events(buf: &[u8]) -> InotifyVoiceEvents {
-    const HEADER_LEN: usize = 16;
-    let mut out = InotifyVoiceEvents::default();
-    let mut offset = 0usize;
-    while offset + HEADER_LEN <= buf.len() {
-        let mask = u32::from_ne_bytes(buf[offset + 4..offset + 8].try_into().unwrap());
-        let name_len = u32::from_ne_bytes(buf[offset + 12..offset + 16].try_into().unwrap()) as usize;
-        if mask & INOTIFY_MOVED_TO != 0 {
-            out.clicked = true;
-        }
-        if mask & INOTIFY_IGNORED != 0 {
-            out.ignored = true;
-        }
-        let Some(next) = offset.checked_add(HEADER_LEN).and_then(|n| n.checked_add(name_len)) else {
-            break;
-        };
-        offset = next;
-    }
-    out
 }
 
 /// Existing wlroots deactivate debounce window (180 ms).
@@ -2655,84 +2590,4 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
-
-    #[test]
-    fn descriptor_error_drops_fd_and_poll_loop_does_not_spin() {
-        // Create a pipe and immediately close its read end to get a guaranteed POLLNVAL fd.
-        let mut fds = [0i32; 2];
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        let bad_fd = fds[0];
-        unsafe {
-            libc::close(fds[0]);
-            libc::close(fds[1]);
-        }
-
-        let mut aux_fd = Some(bad_fd);
-        let mut iterations = 0usize;
-        let mut dropped = false;
-        while let Some(fd) = aux_fd {
-            iterations += 1;
-            assert!(iterations <= 2, "poll loop must drop bad fd instead of spinning");
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
-            assert!(ready > 0);
-            match classify_poll_revents(pfd.revents) {
-                PollFdStatus::Error => {
-                    aux_fd = None;
-                    dropped = true;
-                }
-                PollFdStatus::Readable | PollFdStatus::Idle => {
-                    panic!("expected Error for closed fd, got revents={:#x}", pfd.revents);
-                }
-            }
-        }
-        assert!(dropped);
-        assert_eq!(iterations, 1);
-        assert_eq!(classify_poll_revents(0), PollFdStatus::Idle);
-        assert_eq!(classify_poll_revents(libc::POLLIN), PollFdStatus::Readable);
-        assert_eq!(
-            classify_poll_revents(libc::POLLIN | libc::POLLHUP),
-            PollFdStatus::Error
-        );
-        assert_eq!(classify_poll_revents(libc::POLLERR), PollFdStatus::Error);
-    }
-
-    #[test]
-    fn parse_inotify_voice_events_counts_only_moved_to_and_flags_ignored() {
-        fn encode_event(mask: u32, name: &[u8]) -> Vec<u8> {
-            let mut v = Vec::new();
-            v.extend_from_slice(&1i32.to_ne_bytes());
-            v.extend_from_slice(&mask.to_ne_bytes());
-            v.extend_from_slice(&0u32.to_ne_bytes());
-            v.extend_from_slice(&(name.len() as u32).to_ne_bytes());
-            v.extend_from_slice(name);
-            v
-        }
-
-        // IN_MOVED_FROM / IN_DELETE do not count as a click.
-        let mut buf = encode_event(0x0000_0040, b"request\0");
-        assert_eq!(
-            parse_inotify_voice_events(&buf),
-            InotifyVoiceEvents {
-                clicked: false,
-                ignored: false,
-            }
-        );
-
-        // IN_MOVED_TO counts as a click; IN_IGNORED flags re-subscribe.
-        buf.extend_from_slice(&encode_event(INOTIFY_MOVED_TO, b"request\0"));
-        buf.extend_from_slice(&encode_event(INOTIFY_IGNORED, b""));
-        assert_eq!(
-            parse_inotify_voice_events(&buf),
-            InotifyVoiceEvents {
-                clicked: true,
-                ignored: true,
-            }
-        );
-    }
-
 }

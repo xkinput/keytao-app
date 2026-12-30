@@ -225,25 +225,13 @@ impl IBusFactory {
             tokio::spawn(async move {
                 menu_voice
                     .run_watcher(|| async {
-                        let Ok(iface) = ctxt
-                            .connection()
-                            .object_server()
-                            .interface::<_, IBusEngine>(ctxt.path())
-                            .await
-                        else {
+                        let Ok(iface) = ctxt.connection().object_server().interface::<_, IBusEngine>(ctxt.path()).await else {
                             return std::ops::ControlFlow::Break(());
                         };
                         let guard = iface.get().await;
-                        let (clicked, wait) =
-                            menu_voice.try_claim(guard.session.input_policy().composing);
+                        let (clicked, wait) = menu_voice.try_claim(guard.session.input_policy().composing);
                         if let Some(clicked_at_ms) = clicked {
-                            guard
-                                .toggle_voice(
-                                    &ctxt,
-                                    voice_wiring::VoiceTrigger::Menu { clicked_at_ms },
-                                    None,
-                                )
-                                .await;
+                            guard.toggle_voice(&ctxt, voice_wiring::VoiceTrigger::Menu { clicked_at_ms }, None).await;
                         }
                         std::ops::ControlFlow::Continue(wait)
                     })
@@ -1182,8 +1170,8 @@ pub struct IBusEngineService {
     x11_panel_tx: Option<crate::panel::OverlaySender>,
 }
 
-impl Drop for IBusEngineService {
-    fn drop(&mut self) {
+impl IBusEngineService {
+    fn abort_voice_menu_task(&self) {
         if let Some(handle) = self
             .voice_menu_task
             .lock()
@@ -1192,6 +1180,12 @@ impl Drop for IBusEngineService {
         {
             handle.abort();
         }
+    }
+}
+
+impl Drop for IBusEngineService {
+    fn drop(&mut self) {
+        self.abort_voice_menu_task();
     }
 }
 
@@ -1206,14 +1200,7 @@ impl IBusEngineService {
         let _activity = crate::hot_update::activity();
         tracing::info!("IBus Engine: Destroy {}", ctxt.path());
         self.menu_voice.on_focus_out();
-        if let Some(handle) = self
-            .voice_menu_task
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            handle.abort();
-        }
+        self.abort_voice_menu_task();
         runtime_log::drain_key_stats();
         let _ = voice::global().end_field(
             FieldId::GnomeEngine(self.field_id.load(Ordering::Acquire)),

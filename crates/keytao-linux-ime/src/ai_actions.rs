@@ -31,15 +31,6 @@ pub(crate) fn ai_menu_labels_with_blocked(
     ]
 }
 
-#[cfg(test)]
-pub(crate) fn voice_menu_entry_label(
-    shortcuts: &AiShortcuts,
-    blocked: &[SchemaShortcut],
-    voice_available: bool,
-) -> Option<String> {
-    voice_available.then(|| shortcuts.voice_menu_label_with_blocked(blocked))
-}
-
 pub(crate) fn read_active_ai_menu_labels(root: Option<&Path>) -> [String; 3] {
     match root {
         Some(root) => read_active_menu_labels(root, AiShortcutPlatform::Linux),
@@ -80,6 +71,14 @@ mod tests {
         ai_shortcuts::{AiShortcut, AiShortcutPlatform},
         switcher_model::SwitcherHotkey,
     };
+
+    fn voice_menu_entry_label(
+        shortcuts: &AiShortcuts,
+        blocked: &[SchemaShortcut],
+        voice_available: bool,
+    ) -> Option<String> {
+        voice_available.then(|| shortcuts.voice_menu_label_with_blocked(blocked))
+    }
 
     #[test]
     fn linux_tray_menu_labels_show_defaults_custom_disabled_and_drop_blocked() {

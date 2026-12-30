@@ -1427,24 +1427,13 @@ pub async fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) {
                 return std::ops::ControlFlow::Continue(None);
             };
             let guard = iface.get().await;
-            let ready = !guard.closed
-                && guard.is_active_now().await
-                && guard.session.input_policy().composing;
+            let ready = !guard.closed && guard.is_active_now().await && guard.session.input_policy().composing;
             let (clicked, wait) = menu_voice.try_claim(ready);
             if let (Some(clicked_at_ms), Some(ctxt)) = (clicked, guard.signal_ctxt.clone()) {
-                guard
-                    .toggle_voice(
-                        &ctxt,
-                        true,
-                        voice_wiring::VoiceTrigger::Menu { clicked_at_ms },
-                        None,
-                    )
-                    .await;
+                guard.toggle_voice(&ctxt, true, voice_wiring::VoiceTrigger::Menu { clicked_at_ms }, None).await;
             }
             std::ops::ControlFlow::Continue(wait)
-        }) => {
-            tracing::warn!("IBus voice toggle watch closed");
-        }
+        }) => tracing::warn!("IBus voice toggle watch closed"),
         () = async {
             let mut messages = zbus::MessageStream::from(&conn);
             while let Some(message) = messages.next().await {

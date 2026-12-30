@@ -2320,15 +2320,7 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
                 revents: 0,
             });
         }
-        let voice_pfd_idx = voice_watcher.fd().map(|fd| {
-            let idx = pfds.len();
-            pfds.push(libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            });
-            idx
-        });
+        let voice_pfd_idx = voice_watcher.push_pollfd(&mut pfds);
         let ready =
             unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if ready < 0 {
