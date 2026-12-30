@@ -24,7 +24,11 @@ import 'builtin_schemes.dart'
         isBundledSchemePackage,
         t9BundledScheme;
 import 'keyboard_variants.dart'
-    show activeVariantOf, resolveRecommendedKeyboards;
+    show
+        activeVariantOf,
+        keyboardBaseId,
+        resolveRecommendedKeyboards,
+        variantOf;
 import 'operation_timing.dart';
 import 'options.dart'
     show
@@ -1302,6 +1306,7 @@ class AppController extends ChangeNotifier {
   LinuxImeStatusDto? linuxIme;
   AndroidImeInputSettingsDto? androidSettings;
   List<KeyboardSummaryDto> keyboards = [];
+  final Map<String, String> _previewKeyboardVariants = {};
   List<KeyboardSummaryDto> recommendedKeyboards = [];
   List<KeyboardSummaryDto> pendingRecommendedKeyboards = [];
   ImeUiSettingsDto? uiSettings;
@@ -8954,9 +8959,37 @@ class AppController extends ChangeNotifier {
     _changed();
   }
 
+  /// Variant currently shown on the card for [keyboard], shared between the
+  /// keyboard section and the library page.
+  KeyboardVariantSummaryDto? shownKeyboardVariant(KeyboardSummaryDto keyboard) {
+    if (keyboard.variants.isEmpty) return null;
+    if (keyboard.current) {
+      _previewKeyboardVariants.remove(keyboard.id);
+      return activeVariantOf(keyboard);
+    }
+    return variantOf(keyboard, _previewKeyboardVariants[keyboard.id]);
+  }
+
+  /// Sets the previewed variant for an inactive keyboard card.
+  void setPreviewKeyboardVariant(String keyboardId, String variantId) {
+    final base = keyboardBaseId(keyboardId);
+    if (_previewKeyboardVariants[base] == variantId) return;
+    _previewKeyboardVariants[base] = variantId;
+    _changed();
+  }
+
+  void clearPreviewKeyboardVariant([String? keyboardId]) {
+    if (keyboardId == null) {
+      _previewKeyboardVariants.clear();
+    } else {
+      _previewKeyboardVariants.remove(keyboardBaseId(keyboardId));
+    }
+  }
+
   Future<bool> applyKeyboardProfile(String id) => run(() async {
     if (isAndroid) await _requireStorage();
     await core.applyKeyboard(id: id);
+    clearPreviewKeyboardVariant(id);
     pendingRecommendedKeyboards = [];
     if (isIos || (isAndroid && storageReady)) {
       androidSettings = await core.getAndroidImeInputSettings();
@@ -8967,6 +9000,7 @@ class AppController extends ChangeNotifier {
   Future<bool> deleteKeyboardProfile(String id) => run(() async {
     if (isAndroid) await _requireStorage();
     await core.deleteKeyboard(id: id);
+    clearPreviewKeyboardVariant(id);
     if (isIos || (isAndroid && storageReady)) {
       androidSettings = await core.getAndroidImeInputSettings();
     }
@@ -9078,6 +9112,8 @@ class AppController extends ChangeNotifier {
   Future<KeyboardVariantEditResultDto> deleteKeyboardVariant(String id) async {
     if (isAndroid) await _requireStorage();
     final result = await core.deleteKeyboardVariant(id: id);
+    clearPreviewKeyboardVariant(id);
+    clearPreviewKeyboardVariant(result.summary.id);
     if (isIos || (isAndroid && storageReady)) {
       androidSettings = await core.getAndroidImeInputSettings();
     }

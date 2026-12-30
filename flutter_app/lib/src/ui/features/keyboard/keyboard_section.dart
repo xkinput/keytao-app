@@ -139,9 +139,6 @@ class _KeyboardsState extends State<_Keyboards> {
   /// The keyboard that is being switched to.
   String? _applying;
 
-  /// Previewed variant id per inactive keyboard.
-  final _previewVariants = <String, String>{};
-
   Future<void> _apply(
     KeyboardSummaryDto keyboard, {
     KeyboardVariantSummaryDto? variant,
@@ -193,11 +190,7 @@ class _KeyboardsState extends State<_Keyboards> {
             children: [
               for (final board in boards)
                 (width) {
-                  final shown = board.variants.isEmpty
-                      ? null
-                      : board.current
-                      ? activeVariantOf(board)
-                      : variantOf(board, _previewVariants[board.id]);
+                  final shown = c.shownKeyboardVariant(board);
                   return _PictureCard(
                     key: ValueKey('keyboard-card-${board.id}'),
                     width: width,
@@ -217,24 +210,13 @@ class _KeyboardsState extends State<_Keyboards> {
                             id: shown?.id ?? board.id,
                           )
                         : null,
-                    variantPill: shown == null
-                        ? null
-                        : KeyboardVariantPill(
-                            key: ValueKey('keyboard-variant-pill-${board.id}'),
-                            keyboardName: board.name,
-                            variants: board.variants,
-                            current: shown,
-                            enabled: free,
-                            onSelected: (next) {
-                              if (board.current) {
-                                _apply(board, variant: next);
-                              } else {
-                                setState(
-                                  () => _previewVariants[board.id] = next.id,
-                                );
-                              }
-                            },
-                          ),
+                    variantPill: KeyboardVariantPill.forKeyboard(
+                      controller: c,
+                      keyboard: board,
+                      current: shown,
+                      enabled: free,
+                      onApply: (next) => _apply(board, variant: next),
+                    ),
                     picture: ExcludeSemantics(
                       child: Container(
                         decoration: BoxDecoration(

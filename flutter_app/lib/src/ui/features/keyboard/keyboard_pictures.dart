@@ -215,81 +215,113 @@ class KeyboardVariantPill extends StatelessWidget {
   final bool enabled;
   final ValueChanged<KeyboardVariantSummaryDto> onSelected;
 
+  /// Variant pill for a keyboard card (section or library), switching
+  /// immediately when [keyboard] is active and updating the shared preview
+  /// variant otherwise.
+  static Widget? forKeyboard({
+    required AppController controller,
+    required KeyboardSummaryDto keyboard,
+    required KeyboardVariantSummaryDto? current,
+    required bool enabled,
+    required ValueChanged<KeyboardVariantSummaryDto> onApply,
+  }) {
+    if (current == null || keyboard.variants.length < 2) return null;
+    return KeyboardVariantPill(
+      key: ValueKey('keyboard-variant-pill-${keyboard.id}'),
+      keyboardName: keyboard.name,
+      variants: keyboard.variants,
+      current: current,
+      enabled: enabled,
+      onSelected: (next) {
+        if (keyboard.current) {
+          onApply(next);
+        } else {
+          controller.setPreviewKeyboardVariant(keyboard.id, next.id);
+        }
+      },
+    );
+  }
+
   Widget _buildPill(
     BuildContext context, {
     required String label,
     required VoidCallback? onPress,
     bool? expanded,
     FocusNode? focusNode,
-  }) => Pressable(
-    label: label,
-    radius: AppRadius.full,
-    expanded: expanded,
-    focusNode: focusNode,
-    onPress: onPress,
-    builder: (context, state) {
-      final palette = AppPalette.of(context);
-      final off = state == PressState.disabled;
-      final active =
-          (expanded ?? false) ||
-          state == PressState.hovered ||
-          state == PressState.pressed;
-      final baseFill = palette.opaque.surfaceFill;
-      final fill = off
-          ? baseFill
-          : state == PressState.pressed
-          ? Color.alphaBlend(palette.controlPress, baseFill)
-          : active
-          ? (palette.isDark
-                ? Color.alphaBlend(palette.controlHover, baseFill)
-                : palette.accentSoft)
-          : baseFill;
-      final ink = off ? palette.unselected : palette.onAccentSoft;
-      return ConstrainedBox(
-        constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
-        child: Padding(
-          padding: const EdgeInsetsDirectional.fromSTEB(
-            AppSpace.s8,
-            6,
-            0,
-            AppSpace.s8,
-          ),
-          child: Align(
-            alignment: AlignmentDirectional.bottomStart,
-            widthFactor: 1,
-            heightFactor: 1,
-            child: AnimatedContainer(
-              duration: AppMotion.of(context, AppMotion.fast),
-              curve: AppMotion.ease,
-              constraints: const BoxConstraints(minHeight: 26),
-              padding: const EdgeInsets.symmetric(horizontal: 9),
-              decoration: AppDecoration(
-                color: fill,
-                border: palette.line,
-                shadows: palette.shadowThumb,
-                radius: AppRadius.full,
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                spacing: 5,
-                children: [
-                  Flexible(
-                    child: Text(
-                      current.name,
-                      maxLines: 1,
-                      softWrap: false,
-                      overflow: TextOverflow.ellipsis,
-                      style: AppType.label.copyWith(color: ink),
+  }) => GestureDetector(
+    behavior: HitTestBehavior.opaque,
+    excludeFromSemantics: true,
+    onTap: onPress,
+    child: ConstrainedBox(
+      constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
+      child: Padding(
+        padding: const EdgeInsetsDirectional.fromSTEB(
+          AppSpace.s8,
+          6,
+          0,
+          AppSpace.s8,
+        ),
+        child: Align(
+          alignment: AlignmentDirectional.bottomStart,
+          widthFactor: 1,
+          heightFactor: 1,
+          child: Pressable(
+            label: label,
+            radius: AppRadius.full,
+            expanded: expanded,
+            focusNode: focusNode,
+            onPress: onPress,
+            builder: (context, state) {
+              final palette = AppPalette.of(context);
+              final off = state == PressState.disabled;
+              final active =
+                  (expanded ?? false) ||
+                  state == PressState.hovered ||
+                  state == PressState.pressed;
+              final baseFill = palette.opaque.surfaceFill;
+              final fill = off
+                  ? baseFill
+                  : state == PressState.pressed
+                  ? Color.alphaBlend(palette.controlPress, baseFill)
+                  : active
+                  ? (palette.isDark
+                        ? Color.alphaBlend(palette.controlHover, baseFill)
+                        : palette.accentSoft)
+                  : baseFill;
+              final ink = off ? palette.unselected : palette.onAccentSoft;
+              return AnimatedContainer(
+                duration: AppMotion.of(context, AppMotion.fast),
+                curve: AppMotion.ease,
+                constraints: const BoxConstraints(minHeight: 26),
+                padding: const EdgeInsets.symmetric(horizontal: 9),
+                decoration: AppDecoration(
+                  color: fill,
+                  border: palette.line,
+                  shadows: palette.shadowThumb,
+                  radius: AppRadius.full,
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  spacing: 5,
+                  children: [
+                    Flexible(
+                      child: Text(
+                        current.name,
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppType.label.copyWith(color: ink),
+                      ),
                     ),
-                  ),
-                  Icon(AppIcons.arrowsExchange, size: 13, color: ink),
-                ],
-              ),
-            ),
+                    Icon(AppIcons.arrowsExchange, size: 13, color: ink),
+                  ],
+                ),
+              );
+            },
           ),
         ),
-      );
-    },
+      ),
+    ),
   );
 
   @override

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -16,6 +17,7 @@ import 'package:keytao/src/ui/features/keyboard/keyboard_library_page.dart';
 import 'package:keytao/src/ui/features/keyboard/recommended_keyboard_dialog.dart';
 import 'package:keytao/src/ui/features/keyboard/recommended_schemes_dialog.dart';
 import 'package:keytao/src/ui/features/search/search_index.dart';
+import 'package:keytao/src/ui/shell_frame.dart' show mayCloseWindow;
 import 'package:keytao/src/ui/theme.dart';
 
 import 'controller_parity_test.dart' show FakeCore, deployedLocal;
@@ -60,6 +62,16 @@ class _VariantController extends KeyboardController {
   final switchedPackages = <(String packageKey, String schemaId)>[];
   final installedCalls = <String>[];
   Completer<void>? installGate;
+  String? nextGetDocumentFailure;
+
+  @override
+  Future<KeyboardDocumentDto> getKeyboardDocument(String id) async {
+    if (nextGetDocumentFailure case final err?) {
+      nextGetDocumentFailure = null;
+      throw StateError(err);
+    }
+    return super.getKeyboardDocument(id);
+  }
 
   @override
   Future<bool> selectPackageSchema(String packageKey, String schemaId) async {
@@ -1026,6 +1038,455 @@ void main() {
         await pressText(tester, '删除');
         expect(c.deletedVariants, ['my.keytao26#semicolon']);
         await tester.pump(const Duration(seconds: 5));
+      },
+    );
+  });
+
+  group('review finding regressions', () {
+    testWidgets(
+      'M1: inactive keyboard card honors last-used variant from previewLayoutJson and does not overwrite with #main',
+      (tester) async {
+        final c = _VariantController(BridgePlatform.macOs);
+        // Activate keytao.qwerty26 while keytao.keytao26 remembers semicolon in previewLayoutJson.
+        final baseList = _fullBuiltInKeyboards(currentId: 'keytao.qwerty26');
+        final kt = baseList[1];
+        final semiJson = jsonEncode({
+          ...jsonDecode(kt.variants[1].previewLayoutJson) as Map<String, dynamic>,
+          'variantId': 'semicolon',
+        });
+        final mainJson = jsonEncode({
+          ...jsonDecode(kt.variants[0].previewLayoutJson) as Map<String, dynamic>,
+          'variantId': 'main',
+        });
+        c.keyboards = [
+          for (final k in baseList)
+            if (k.id == 'keytao.keytao26')
+              KeyboardCalls.summary(
+                k,
+                layoutJson: semiJson,
+                variants: [
+                  KeyboardVariantSummaryDto(
+                    id: 'keytao.keytao26#main',
+                    name: '26 键',
+                    current: false,
+                    hasMnemonics: true,
+                    recommendedSchemas: k.variants[0].recommendedSchemas,
+                    previewLayoutJson: mainJson,
+                  ),
+                  KeyboardVariantSummaryDto(
+                    id: 'keytao.keytao26#semicolon',
+                    name: '分号键盘',
+                    current: false,
+                    hasMnemonics: true,
+                    recommendedSchemas: k.variants[1].recommendedSchemas,
+                    previewLayoutJson: semiJson,
+                  ),
+                ],
+              )
+            else
+              k,
+        ];
+
+        await openSections(tester, c, const Size(1200, 900));
+
+        final pill = byKey('keyboard-variant-pill-keytao.keytao26');
+        expect(
+          find.descendant(of: pill, matching: find.text('分号键盘')),
+          findsOneWidget,
+        );
+
+        // Pencil opens the remembered #semicolon variant.
+        await press(tester, button('键道6，详情与编辑'));
+        expect(
+          tester
+              .widget<Pressable>(
+                find.descendant(
+                  of: segment(
+                    'keyboard-editor-variants-keytao.keytao26',
+                    'keytao.keytao26#semicolon',
+                  ),
+                  matching: find.byType(Pressable),
+                ),
+              )
+              .checked,
+          isTrue,
+        );
+        await press(tester, button('返回'));
+
+        // Library page also shows 分号键盘 and 使用 applies #semicolon.
+        await press(tester, byKey('keyboard-library-more-button'));
+        expect(
+          find.descendant(
+            of: byKey('keyboard-variant-pill-keytao.keytao26'),
+            matching: find.text('分号键盘'),
+          ),
+          findsOneWidget,
+        );
+        await press(tester, button('返回'));
+
+        // Tapping the inactive 键道6 card applies #semicolon, not #main.
+        await press(
+          tester,
+          find
+              .descendant(
+                of: byKey('keyboard-card-keytao.keytao26'),
+                matching: find.text('键道6'),
+              )
+              .last,
+        );
+        expect(c.applied, ['keytao.keytao26#semicolon']);
+        await tester.pump(const Duration(seconds: 5));
+      },
+    );
+
+    testWidgets(
+      'M4: one guard prevents out-of-order variant switches, blocks edits during actions, and leaving waits',
+      (tester) async {
+        final c = _VariantController(BridgePlatform.macOs);
+        c.keyboards = [
+          for (final k in c.keyboards)
+            if (k.id == 'keytao.keytao26')
+              KeyboardCalls.summary(
+                k,
+                variants: [
+                  ...k.variants,
+                  KeyboardVariantSummaryDto(
+                    id: 'keytao.keytao26#v3',
+                    name: '紧凑',
+                    current: false,
+                    hasMnemonics: true,
+                    recommendedSchemas: const ['keytao'],
+                    previewLayoutJson: k.variants.first.previewLayoutJson,
+                  ),
+                ],
+              )
+            else
+              k,
+        ];
+        await openSections(tester, c, const Size(1200, 900));
+        await press(tester, button('键道6，详情与编辑'));
+
+        // 1. Two quick taps on the variant strip: second tap is ignored while first switch runs.
+        final switchGate = Completer<void>();
+        c.gate = switchGate.future;
+        final segSemi = segment(
+          'keyboard-editor-variants-keytao.keytao26',
+          'keytao.keytao26#semicolon',
+        );
+        final segV3 = segment(
+          'keyboard-editor-variants-keytao.keytao26',
+          'keytao.keytao26#v3',
+        );
+        // Trigger both taps within the same frame before rebuild.
+        tester.widget<Pressable>(
+          find.descendant(of: segSemi, matching: find.byType(Pressable)),
+        ).onPress!();
+        tester.widget<Pressable>(
+          find.descendant(of: segV3, matching: find.byType(Pressable)),
+        ).onPress?.call();
+        await tester.pump();
+        // While switching, variant strip is disabled.
+        expect(
+          tester
+              .widget<Pressable>(
+                find.descendant(of: segV3, matching: find.byType(Pressable)),
+              )
+              .onPress,
+          isNull,
+        );
+        switchGate.complete();
+        c.gate = null;
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<Pressable>(
+                find.descendant(of: segSemi, matching: find.byType(Pressable)),
+              )
+              .checked,
+          isTrue,
+        );
+
+        // 2. While addKeyboardVariant runs, nothing can be edited and leaving waits.
+        await press(tester, byKey('keyboard-variant-add-button'));
+        await tester.enterText(byKey('variant-name-input'), '新变体');
+        final addGate = Completer<void>();
+        c.gate = addGate.future;
+        await tester.tap(find.text('添加'));
+        await tester.pump();
+        await tester.pump();
+
+        // 原始 JSON must be disabled while the action is running.
+        await tester.tap(byKey('keyboard-more'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(tester.widget<Pressable>(entry('原始 JSON')).onPress, isNull);
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+
+        // Attempting to edit key label while action runs must not mark dirty.
+        await tester.enterText(byKey('key-label-input'), 'LOST');
+        await tester.pump();
+        expect(find.text('未保存'), findsNothing);
+
+        // Leaving (mayCloseWindow) must WAIT until the running action finishes.
+        var closed = false;
+        final closeFuture = mayCloseWindow(c).then((value) {
+          closed = true;
+          return value;
+        });
+        await tester.pump();
+        expect(closed, isFalse, reason: 'leaving must wait while action runs');
+
+        addGate.complete();
+        c.gate = null;
+        await tester.pumpAndSettle();
+        expect(await closeFuture, isTrue);
+        expect(closed, isTrue);
+        await tester.pump(const Duration(seconds: 5));
+      },
+    );
+
+    testWidgets(
+      'S1: renaming a built-in variant with an unchanged name does not fork or call backend',
+      (tester) async {
+        final c = _VariantController(BridgePlatform.macOs);
+        await openSections(tester, c, const Size(1200, 900));
+        await press(tester, button('键道6，详情与编辑'));
+
+        await press(tester, byKey('keyboard-more'));
+        await press(tester, entry('重命名变体'));
+        await pressText(tester, '确定');
+
+        expect(c.renamedVariants, isEmpty);
+        expect(find.text('键道6（自定义）'), findsNothing);
+        expect(c.keyboards.any((k) => !k.builtIn), isFalse);
+      },
+    );
+
+    testWidgets(
+      'S2: variant pill focus ring matches inner visual pill, 40x40 touch pad works without card tap, and library card does not clip pill',
+      (tester) async {
+        final c = _VariantController(BridgePlatform.macOs);
+        await openSections(tester, c, const Size(1200, 900));
+
+        final pillFinder = byKey('keyboard-variant-pill-keytao.japanese');
+        final outerRect = tester.getRect(pillFinder);
+        expect(outerRect.width, greaterThanOrEqualTo(40));
+        expect(outerRect.height, greaterThanOrEqualTo(40));
+
+        final pressableRect = tester.getRect(
+          find.descendant(of: pillFinder, matching: find.byType(Pressable)),
+        );
+        final visualRect = tester.getRect(
+          find.descendant(
+            of: pillFinder,
+            matching: find.byType(AnimatedContainer),
+          ),
+        );
+        expect(pressableRect, visualRect);
+
+        // Tapping the outer 40x40 padding area on an inactive 2-variant pill switches preview once without applying card.
+        await tester.tapAt(Offset(outerRect.left + 2, outerRect.bottom - 2));
+        await tester.pumpAndSettle();
+        expect(c.applied, isEmpty);
+        expect(
+          find.descendant(of: pillFinder, matching: find.text('26 键')),
+          findsOneWidget,
+        );
+
+        // Tapping the center of the visual pill switches back once (not twice).
+        await tester.tapAt(visualRect.center);
+        await tester.pumpAndSettle();
+        expect(c.applied, isEmpty);
+        expect(
+          find.descendant(of: pillFinder, matching: find.text('12 键')),
+          findsOneWidget,
+        );
+
+        // On KeyboardLibraryPage, the pill must NOT be clipped by a ClipRRect inside the card.
+        await press(tester, byKey('keyboard-library-more-button'));
+        final libPill = byKey('keyboard-variant-pill-keytao.keytao26');
+        final libCard = byKey('keyboard-library-card-keytao.keytao26');
+        final clipBetween = find.descendant(
+          of: libCard,
+          matching: find.ancestor(
+            of: libPill,
+            matching: find.byType(ClipRRect),
+          ),
+        );
+        expect(clipBetween, findsNothing);
+      },
+    );
+
+    testWidgets(
+      'S3: trailing _load failure after built-in save does not re-fork on second save',
+      (tester) async {
+        final c = _VariantController(BridgePlatform.macOs);
+        await openSections(tester, c, const Size(1200, 900));
+        await press(tester, button('键道6，详情与编辑'));
+
+        await press(tester, byKey('keyboard-editable-key-0-0'));
+        await tester.enterText(byKey('key-label-input'), 'X');
+        await tester.pumpAndSettle();
+
+        // Succeed on saveKeyboardDocument, then fail on the trailing getKeyboardDocument.
+        c.nextGetDocumentFailure = '读取失败';
+        await press(tester, byKey('keyboard-save'));
+        expect(c.saved, hasLength(1));
+        expect(c.saved.last.$1, 'keytao.keytao26#main');
+        expect(find.text('读取失败'), findsOneWidget);
+
+        // Second save must target the created custom copy (my.keytao26#main), not re-fork built-in.
+        await tester.enterText(byKey('key-label-input'), 'Y');
+        await tester.pumpAndSettle();
+        await press(tester, byKey('keyboard-save'));
+        expect(c.saved, hasLength(2));
+        expect(c.saved.last.$1, 'my.keytao26#main');
+        await tester.pump(const Duration(seconds: 5));
+      },
+    );
+
+    testWidgets(
+      'S5: section and library share preview variant, KeyboardCalls simulates last-used, and failed op keeps document',
+      (tester) async {
+        final c = _VariantController(BridgePlatform.macOs);
+        await openSections(tester, c, const Size(1200, 900));
+
+        // 1. Preview 日语 -> 26 键 on KeyboardSection, then open Library -> shared!
+        await press(tester, byKey('keyboard-variant-pill-keytao.japanese'));
+        expect(
+          find.descendant(
+            of: byKey('keyboard-variant-pill-keytao.japanese'),
+            matching: find.text('26 键'),
+          ),
+          findsOneWidget,
+        );
+        await press(tester, byKey('keyboard-library-more-button'));
+        expect(
+          find.descendant(
+            of: byKey('keyboard-variant-pill-keytao.japanese'),
+            matching: find.text('26 键'),
+          ),
+          findsOneWidget,
+        );
+        await press(tester, button('返回'));
+
+        // 2. KeyboardCalls simulates last-used: switch 键道6 to semicolon, then switch to qwerty26;
+        //    inactive 键道6 remembers 分号键盘.
+        await press(tester, byKey('keyboard-variant-pill-keytao.keytao26'));
+        expect(c.applied.last, 'keytao.keytao26#semicolon');
+        await press(
+          tester,
+          find
+              .descendant(
+                of: byKey('keyboard-card-keytao.qwerty26'),
+                matching: find.text('标准 26 键'),
+              )
+              .last,
+        );
+        expect(
+          find.descendant(
+            of: byKey('keyboard-variant-pill-keytao.keytao26'),
+            matching: find.text('分号键盘'),
+          ),
+          findsOneWidget,
+        );
+
+        // 3. Stale preview id is cleared on delete-then-add (does not bind to newly reused v2).
+        c.keyboards = [
+          ...c.keyboards,
+          KeyboardSummaryDto(
+            id: 'my.reuse',
+            name: '复用测试',
+            description: '',
+            builtIn: false,
+            current: false,
+            hasMnemonics: false,
+            recommendedSchemas: const [],
+            previewLayoutJson: sampleLayoutJson(
+              id: 'my.reuse',
+              name: '复用测试',
+              variantId: 'main',
+            ),
+            variants: [
+              KeyboardVariantSummaryDto(
+                id: 'my.reuse#main',
+                name: '主',
+                current: false,
+                hasMnemonics: false,
+                recommendedSchemas: const [],
+                previewLayoutJson: sampleLayoutJson(
+                  id: 'my.reuse',
+                  name: '复用测试',
+                  variantId: 'main',
+                ),
+              ),
+              KeyboardVariantSummaryDto(
+                id: 'my.reuse#v2',
+                name: '旧副',
+                current: false,
+                hasMnemonics: false,
+                recommendedSchemas: const [],
+                previewLayoutJson: sampleLayoutJson(
+                  id: 'my.reuse',
+                  name: '复用测试',
+                  variantId: 'v2',
+                ),
+              ),
+            ],
+          ),
+        ];
+        c.notifyListeners();
+        await tester.pumpAndSettle();
+        await press(tester, byKey('keyboard-variant-pill-my.reuse'));
+        expect(
+          find.descendant(
+            of: byKey('keyboard-variant-pill-my.reuse'),
+            matching: find.text('旧副'),
+          ),
+          findsOneWidget,
+        );
+        await c.deleteKeyboardVariant('my.reuse#v2');
+        await c.addKeyboardVariant('my.reuse', '新副', mainVariantName: '主');
+        await tester.pumpAndSettle();
+        expect(
+          find.descendant(
+            of: byKey('keyboard-variant-pill-my.reuse'),
+            matching: find.text('主'),
+          ),
+          findsOneWidget,
+        );
+
+        // 4. Failed variant operation shows banner without discarding open document.
+        await press(tester, button('键道6，详情与编辑'));
+        await press(tester, byKey('keyboard-variant-add-button'));
+        await tester.enterText(byKey('variant-name-input'), '失败变体');
+        c.failure = '写入失败';
+        await pressText(tester, '添加');
+        expect(find.text('写入失败'), findsOneWidget);
+        expect(byKey('keyboard-editable-key-0-0'), findsOneWidget);
+        c.failure = null;
+        await tester.pump(const Duration(seconds: 5));
+      },
+    );
+
+    testWidgets(
+      'overlays: disabled dangerous menu entry uses grey icon, not red',
+      (tester) async {
+        final c = _VariantController(BridgePlatform.macOs);
+        await openSections(tester, c, const Size(1200, 900));
+        await press(tester, button('键道6，详情与编辑'));
+
+        await press(tester, byKey('keyboard-more'));
+        final deleteEntry = entry('删除变体');
+        expect(tester.widget<Pressable>(deleteEntry).onPress, isNull);
+        final icon = tester.widget<Icon>(
+          find.descendant(of: deleteEntry, matching: find.byType(Icon)),
+        );
+        final palette = AppPalette.of(tester.element(deleteEntry));
+        expect(icon.color, palette.unselected);
+        expect(icon.color, isNot(palette.error));
       },
     );
   });
