@@ -16,6 +16,7 @@ if (Test-Path -LiteralPath $OutputDir) {
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 Start-Transcript -Path (Join-Path $OutputDir "trial.log") -Force | Out-Null
 $script:ServerProc = $null
+$script:ProcessTrace = $null
 
 function Write-Section([string]$Title) {
     Write-Host ""
@@ -1239,9 +1240,30 @@ public static class KeyTaoVoiceTrialHost {
     Add-Type -TypeDefinition $csharp -ReferencedAssemblies @(
         "System.Drawing", "PresentationFramework", "PresentationCore", "WindowsBase", "System.Xaml"
     )
+    # Who starts each KeyTao process, with which arguments, and how long it lives.
+    $script:ProcessTrace = Start-Job -ArgumentList (Join-Path $OutputDir "processes.txt") -ScriptBlock {
+        param($file)
+        $alive = @{}
+        while ($true) {
+            $now = (Get-Date).ToUniversalTime().ToString("HH:mm:ss.fff")
+            $seen = @{}
+            foreach ($p in (Get-CimInstance Win32_Process -Filter "Name LIKE 'keytao%'")) {
+                $seen[$p.ProcessId] = $true
+                if (-not $alive.ContainsKey($p.ProcessId)) {
+                    $alive[$p.ProcessId] = $true
+                    Add-Content -LiteralPath $file "$now start pid=$($p.ProcessId) parent=$($p.ParentProcessId) created=$($p.CreationDate.ToUniversalTime().ToString("HH:mm:ss.fff")) $($p.CommandLine)"
+                }
+            }
+            foreach ($id in @($alive.Keys)) {
+                if (-not $seen.ContainsKey($id)) { $alive.Remove($id); Add-Content -LiteralPath $file "$now end pid=$id" }
+            }
+            Start-Sleep -Milliseconds 150
+        }
+    }
     [KeyTaoVoiceTrialHost]::Run($OutputDir, [bool]$ExpectBroken, $script:ServerExe, $script:ExpectedPipe)
     Start-Sleep -Milliseconds 500
 } finally {
+    if ($script:ProcessTrace) { Stop-Job $script:ProcessTrace; Remove-Job $script:ProcessTrace -Force }
     Copy-KeyTaoLogs
     foreach ($name in @("keytao-app", "keytao-voice", "keytao-windows-ime-server")) {
         foreach ($p in (Get-Process -Name $name -ErrorAction SilentlyContinue)) { try { $p.Kill() } catch {} }
