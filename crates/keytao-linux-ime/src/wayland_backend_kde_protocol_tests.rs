@@ -815,7 +815,7 @@ while True:
 
     let cross = crate::reload_bus::subscribe_voice_toggle_cross_process().expect("voice inotify");
     let mut compositor = Compositor::new();
-    let context_id = 0xff00_0010;
+    let context_id = 0xff00_0000;
     compositor.activate(context_id);
     compositor.install_keymap();
     compositor
@@ -900,7 +900,7 @@ while True:
     }
 
     // Focus returns to a normal field -> claims the pending request and starts dictation.
-    let context_id_2 = 0xff00_0011;
+    let context_id_2 = 0xff00_0001;
     compositor.activate(context_id_2);
     {
         let qh = compositor.queue.handle();
@@ -913,7 +913,7 @@ while True:
     compositor.dispatch();
     crate::reload_bus::request_voice_toggle();
     assert!(cross.take());
-    let context_id_3 = 0xff00_0012;
+    let context_id_3 = 0xff00_0002;
     compositor.event(compositor.input_method.id().protocol_id(), 0, &[context_id_3]);
     // ContentType(hint=0, purpose=8 [password]) on the new context (opcode 2) in the same batch.
     compositor.event(context_id_3, 2, &[0, 8]);
