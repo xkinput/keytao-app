@@ -333,7 +333,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     override fun onCreate() {
         createdAtMs = SystemClock.elapsedRealtime()
         super.onCreate()
-        scheduleVoiceAvailabilityRefresh()
+        refreshVoiceRecognitionAvailability()
         configuredKeyboard = resources.configuration.keyboard
         configuredHardKeyboardHidden = resources.configuration.hardKeyboardHidden
         KeytaoRuntimeLog.event("lifecycle", "ime_create")
@@ -481,7 +481,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         view.updateInputMethodSwitching(canOfferNextInputMethod())
         applyAvailability()
         refreshVoiceInput()
-        scheduleVoiceAvailabilityRefresh()
+        refreshVoiceRecognitionAvailability()
         KeytaoRuntimeLog.event("lifecycle", "ime_create_input_view", KeytaoRuntimeLog.elapsedMs(started))
         return host
     }
@@ -571,7 +571,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         }
         resetDeploymentInput()
         val voiceFinishedConnection = leaveVoiceInput()
-        scheduleVoiceAvailabilityRefresh()
+        refreshVoiceRecognitionAvailability()
         val started = System.nanoTime()
         super.onStartInput(attribute, restarting)
         inputStarted = true
@@ -736,7 +736,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         keyboardView?.updateState(currentState)
         syncFloatingCodeView()
         refreshVoiceInput()
-        scheduleVoiceAvailabilityRefresh()
+        refreshVoiceRecognitionAvailability()
         if (!configurationChanging) scheduleAvailabilityRefresh()
         drainPendingWordCardPlan()
         logStartInput("input_view", info, restarting, started)
@@ -5278,7 +5278,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (voiceInput.state != KeytaoVoiceInput.State.IDLE) leaveVoiceInput()
     }
 
-    private fun scheduleVoiceAvailabilityRefresh() {
+    private fun refreshVoiceRecognitionAvailability() {
         if (serviceDestroyed) return
         if (voiceAvailabilityRefreshPending) {
             voiceAvailabilityRefreshQueued = true
@@ -5300,7 +5300,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                     }
                     if (!serviceDestroyed && voiceAvailabilityRefreshQueued) {
                         voiceAvailabilityRefreshQueued = false
-                        scheduleVoiceAvailabilityRefresh()
+                        refreshVoiceRecognitionAvailability()
                     }
                 }
             }
@@ -5460,7 +5460,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         dismissQuickAddPopup()
         if (emojiSearchQuery != null) return false
         if (voiceInput.state != KeytaoVoiceInput.State.IDLE || !inputViewShown || serviceDestroyed || currentInputConnection == null) return false
-        scheduleVoiceAvailabilityRefresh()
+        refreshVoiceRecognitionAvailability()
         val hasAudioPermission = KeytaoVoicePermissionActivity.hasRecordAudioPermissionOnly(this)
         if (hasAudioPermission && cachedVoicePermanentlyDenied) {
             cachedVoicePermanentlyDenied = false
@@ -5551,7 +5551,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                     }
                     leaveVoiceInput()
                     if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
-                        scheduleVoiceAvailabilityRefresh()
+                        refreshVoiceRecognitionAvailability()
                     }
                     if (!isSilenceOrNoMatch) {
                         Toast.makeText(this@KeytaoInputMethodService, "语音输入失败", Toast.LENGTH_SHORT).show()

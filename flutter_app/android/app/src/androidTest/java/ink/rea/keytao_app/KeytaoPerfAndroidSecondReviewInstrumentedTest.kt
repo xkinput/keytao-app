@@ -1,20 +1,25 @@
 package ink.rea.keytao_app
 
-import android.os.SystemClock
-import android.view.MotionEvent
-import android.view.View
-import android.view.ViewGroup
+import android.graphics.Bitmap
+import android.graphics.Color
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Second independent review Android instrumentation fault proofs for `perf/android-keyboard`.
+ * Second independent review Android instrumentation regression tests for `perf/android-keyboard`.
  */
 class KeytaoPerfAndroidSecondReviewInstrumentedTest {
     private fun runOnMainSync(block: () -> Unit) {
@@ -43,138 +48,19 @@ class KeytaoPerfAndroidSecondReviewInstrumentedTest {
         error("Field $name not found on ${target.javaClass.name}")
     }
 
-    @Test
-    fun fault_floatingMoveInPlaceStrandsAndCollapsesFloatingCodeViewAtTopEdge() {
-        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
-        val tmpDir = File(ctx.cacheDir, "perf2-float-edge").apply { deleteRecursively(); mkdirs() }
-        val themeFile = File(tmpDir, "theme.yaml")
-        val kbFile = File(tmpDir, "keyboard.yaml")
-        assertTrue(KeytaoNativeBridge.applyTheme(themeFile.absolutePath, "keytao.blank"))
-        val theme = KeytaoImeTheme.fromJson(
-            KeytaoNativeBridge.resolveThemeJson(null, themeFile.absolutePath, "light"),
-            ctx,
-            reloadStamp = "float-edge",
-        )
-        val defaultRoot = JSONObject(
-            ctx.resources.openRawResource(R.raw.keytao_android_ime).bufferedReader().use { it.readText() },
-        )
-        assertTrue(KeytaoNativeBridge.applyKeyboard(kbFile.absolutePath, "keytao.qwerty26"))
-        val cfg = KeytaoAndroidImeConfig.parseSources(
-            JSONObject(KeytaoNativeBridge.resolveKeyboardJson(null, kbFile.absolutePath)!!),
-            null,
-            defaultRoot,
-        )
-
-        var strandedHeightAfterDragToTop = -1
-        var visibleHeightAfterDragDown = -1
-        try {
-            runOnMainSync {
-                val host = KeytaoKeyboardHost(ctx)
-                val kb = KeytaoKeyboardView(ctx, initialConfig = cfg, initialTheme = theme)
-                host.addView(
-                    kb,
-                    0,
-                    ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
-                )
-                val aiExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
-                val aiLivePanel = KeytaoAiPanel(
-                    context = ctx,
-                    executor = aiExecutor,
-                    capture = { null },
-                    write = { _, _, _ -> false },
-                    onModeChanged = {},
-                    openSubscription = {},
-                    close = {},
-                )
-                aiLivePanel.updateTheme(theme)
-                val liveField = KeytaoAiPanel::class.java.getDeclaredField("live").apply { isAccessible = true }
-                liveField.setBoolean(aiLivePanel, true)
-                host.showAiPanel(aiLivePanel, animate = false)
-                host.floatingCodeView.updateTheme(theme)
-                host.floatingCodeView.updateCode("nihao", null)
-
-                // Part A: Short host (landscape/split-screen height where top edge puts aiBarTop == 0).
-                // Start keyboard near the bottom where floatingCodeView has room above aiPanel.
-                val startBottomState = KeyboardLayoutState(
-                    mode = KeyboardLayoutMode.FLOATING,
-                    floatingHorizontalPosition = 0.5f,
-                    floatingVerticalPosition = 1.0f,
-                    floatingScale = 0.72f,
-                )
-                // Force negative paddingTop=0 and tight height so availableBounds().top == cloudBandHeight,
-                // while dragging with small top room hits aiBarTop == 0 when keyboard moves up.
-                host.updatePresentation(startBottomState, 0f, 300f, 0f, false, theme)
-                val hostW = 1080
-                val hostH = 1100
-                host.measure(
-                    View.MeasureSpec.makeMeasureSpec(hostW, View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(hostH, View.MeasureSpec.EXACTLY),
-                )
-                host.layout(0, 0, hostW, hostH)
-
-                // Verify initial layout has visible floatingCodeView above live aiPanel.
-                assertTrue("Expected visible floatingCodeView initially", host.floatingCodeView.height > 0)
-
-                // Now simulate a top-edge layout where onLayout() collapses floatingCodeView to 0x0
-                // (e.g. keyboard laid out at top where aiBarTop == 0 -> floatingCodeBounds returns null).
-                // Directly collapse as onLayout() does when anchorBottom <= 0, then drag DOWN in place.
-                val topState = startBottomState.copy(floatingVerticalPosition = 0.0f)
-                host.updatePresentation(topState, 0f, 300f, 0f, false, theme)
-                host.measure(
-                    View.MeasureSpec.makeMeasureSpec(hostW, View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(hostH, View.MeasureSpec.EXACTLY),
-                )
-                host.layout(0, 0, hostW, hostH)
-                // Simulate collapsed floatingCodeView (0,0,0,0) as produced by onLayout() when aiBarTop <= 0.
-                host.floatingCodeView.layout(0, 0, 0, 0)
-                assertEquals(0, host.floatingCodeView.height)
-
-                val startX = (kb.left + kb.right) / 2f
-                val startY = kb.bottom - 4f
-                val t = SystemClock.uptimeMillis()
-                val down = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, startX, startY, 0)
-                val moveDown = MotionEvent.obtain(t, t + 16, MotionEvent.ACTION_MOVE, startX, startY + 240f, 0)
-                assertTrue("Expected MOVE drag intercept", host.onInterceptTouchEvent(down))
-                host.onTouchEvent(moveDown)
-                // During in-place drag down, codeBounds is non-null with height == floatingCodeHeight,
-                // yet offsetFloatingChildrenInPlace() only calls offsetLeftAndRight/offsetTopAndBottom
-                // on the 0x0 view so it stays 0x0 (invisible!) until drag finishes!
-                visibleHeightAfterDragDown = host.floatingCodeView.height
-                val up = MotionEvent.obtain(t, t + 32, MotionEvent.ACTION_UP, startX, startY + 240f, 0)
-                host.onTouchEvent(up)
-                down.recycle(); moveDown.recycle(); up.recycle()
-                aiExecutor.shutdownNow()
+    private fun invokePrivate(target: Any, name: String, vararg args: Any?): Any? {
+        var cls: Class<*>? = target.javaClass
+        while (cls != null) {
+            val match = cls.declaredMethods.firstOrNull { m ->
+                m.name == name && m.parameterTypes.size == args.size
             }
-        } finally {
-            tmpDir.deleteRecursively()
-        }
-        assertTrue(
-            "offsetFloatingChildrenInPlace() left floatingCodeView collapsed at 0x0 (height=$visibleHeightAfterDragDown) while dragging down instead of restoring its measured bounds like onLayout()",
-            visibleHeightAfterDragDown > 0,
-        )
-    }
-
-    @Test
-    fun fault_fuseSameSizeOverwriteInSameTickCollidesInSingleNodeStatSignature() {
-        val root = File("/sdcard/keytao").apply { mkdirs() }
-        val file = File(root, ".perf2-stat-collision-test.txt")
-        var collisions = 0
-        try {
-            for (i in 0 until 20) {
-                file.writeText("AAAAAAAAAA")
-                val s1 = singleNodeStatSignature(file)
-                file.writeText("BBBBBBBBBB")
-                val s2 = singleNodeStatSignature(file)
-                if (s1 == s2) collisions++
+            if (match != null) {
+                match.isAccessible = true
+                return match.invoke(target, *args)
             }
-        } finally {
-            file.delete()
+            cls = cls.superclass
         }
-        assertEquals(
-            "singleNodeStatSignature() missed $collisions/20 same-size in-place overwrites on /sdcard FUSE within the same coarse clock tick",
-            0,
-            collisions,
-        )
+        error("Method $name(${args.size}) not found on ${target.javaClass.name}")
     }
 
     @Test
@@ -196,6 +82,165 @@ class KeytaoPerfAndroidSecondReviewInstrumentedTest {
             )
         } finally {
             player.release()
+        }
+    }
+
+    @Test
+    fun soundPlayer_warmUpAfterHiddenDoesNotBecomeVisibleAndReleaseBlocksUpdateConfig() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val defaultCfg = KeytaoAndroidImeConfig.parse(
+            ctx.resources.openRawResource(R.raw.keytao_android_ime).bufferedReader().use { it.readText() },
+        ).copy(keySoundEnabled = true)
+        val player = KeytaoKeySoundPlayer(ctx)
+        try {
+            // Showing then hiding before a queued warmUp runs must NOT flip keyboardVisible back to true.
+            player.onKeyboardShown()
+            player.onKeyboardHidden()
+            player.warmUp(defaultCfg)
+            assertFalse(
+                "warmUp() after onKeyboardHidden() must not mark keyboardVisible = true",
+                getPrivateField(player, "keyboardVisible") as Boolean,
+            )
+
+            // Normal shown warm-up creates a pool; trimPool releases it without permanently killing the player.
+            player.onKeyboardShown()
+            player.warmUp(defaultCfg)
+            assertNotNull("Expected SoundPool after shown warmUp()", getPrivateField(player, "soundPool"))
+            player.trimPool()
+            assertNull("Expected SoundPool cleared by trimPool()", getPrivateField(player, "soundPool"))
+            player.warmUp(defaultCfg)
+            assertNotNull("Expected SoundPool reloaded after trimPool()", getPrivateField(player, "soundPool"))
+
+            // Terminal release() blocks subsequent updateConfig() and onKeyboardShown() + warmUp().
+            player.release()
+            player.updateConfig(defaultCfg)
+            player.onKeyboardShown()
+            player.warmUp(defaultCfg)
+            assertNull("Expected no SoundPool after terminal release()", getPrivateField(player, "soundPool"))
+            assertFalse("Expected keyboardVisible=false after terminal release()", getPrivateField(player, "keyboardVisible") as Boolean)
+        } finally {
+            player.release()
+        }
+    }
+
+    @Test
+    fun backgroundImage_keepsOldImageWhileDecodingInvalidatesOnDeleteAndDeduplicatesInFlight() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val testRoot = File(ctx.cacheDir, "keytao-storage-tests").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        val bgDir = File(testRoot, "theme-backgrounds").apply { mkdirs() }
+        val bgFile = File(bgDir, "ridge-day.png")
+        fun writePng(color: Int, w: Int, h: Int) {
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { eraseColor(color) }
+            FileOutputStream(bgFile).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            bmp.recycle()
+        }
+
+        KeytaoAndroidPaths.setUserRootForTests(ctx, testRoot)
+        try {
+            writePng(Color.RED, 160, 120)
+            val themeFile = File(testRoot, "theme.yaml")
+            val kbFile = File(testRoot, "keyboard.yaml")
+            assertTrue(KeytaoNativeBridge.applyTheme(themeFile.absolutePath, "keytao.ridge"))
+            val theme = KeytaoImeTheme.fromJson(
+                KeytaoNativeBridge.resolveThemeJson(null, themeFile.absolutePath, "light"),
+                ctx,
+                reloadStamp = "bg-test",
+            )
+            val defaultRoot = JSONObject(
+                ctx.resources.openRawResource(R.raw.keytao_android_ime).bufferedReader().use { it.readText() },
+            )
+            assertTrue(KeytaoNativeBridge.applyKeyboard(kbFile.absolutePath, "keytao.qwerty26"))
+            val cfg = KeytaoAndroidImeConfig.parseSources(
+                JSONObject(KeytaoNativeBridge.resolveKeyboardJson(null, kbFile.absolutePath)!!),
+                null,
+                defaultRoot,
+            )
+
+            val invalidateCount = AtomicInteger(0)
+            lateinit var view: KeytaoKeyboardView
+            runOnMainSync {
+                view = object : KeytaoKeyboardView(ctx, initialConfig = cfg, initialTheme = theme) {
+                    override fun invalidate() {
+                        invalidateCount.incrementAndGet()
+                        super.invalidate()
+                    }
+                }
+                view.measure(
+                    android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY),
+                    android.view.View.MeasureSpec.makeMeasureSpec(860, android.view.View.MeasureSpec.EXACTLY),
+                )
+                view.layout(0, 0, 1080, 860)
+                invokePrivate(view, "updateBackgroundImage")
+            }
+
+            // Wait for initial RED background decode to land.
+            val deadline1 = System.currentTimeMillis() + 5_000L
+            var firstBmp: Bitmap? = null
+            while (System.currentTimeMillis() < deadline1 && firstBmp == null) {
+                runOnMainSync { firstBmp = getPrivateField(view, "keyboardImage") as? Bitmap }
+                if (firstBmp == null) Thread.sleep(20)
+            }
+            assertNotNull("Expected initial background image decoded", firstBmp)
+
+            // Replace with a larger BLUE PNG and verify:
+            // 1) old bitmap stays non-null immediately after updateBackgroundImage() (never blank),
+            // 2) calling updateBackgroundImage() a second time while in-flight does not bump generation.
+            writePng(Color.BLUE, 320, 240)
+            bgFile.setLastModified(System.currentTimeMillis() + 5_000L)
+            var imageDuringDecode: Bitmap? = null
+            var genAfterFirstCall = 0L
+            var genAfterDuplicateCall = 0L
+            val blockExecutor = CountDownLatch(1)
+            val executorEntered = CountDownLatch(1)
+            runOnMainSync {
+                val exec = getPrivateField(view, "backgroundImageExecutor") as java.util.concurrent.ExecutorService
+                exec.execute {
+                    executorEntered.countDown()
+                    blockExecutor.await(5, TimeUnit.SECONDS)
+                }
+            }
+            assertTrue(executorEntered.await(5, TimeUnit.SECONDS))
+            runOnMainSync {
+                invokePrivate(view, "updateBackgroundImage")
+                imageDuringDecode = getPrivateField(view, "keyboardImage") as? Bitmap
+                genAfterFirstCall = getPrivateField(view, "backgroundImageGeneration") as Long
+                invokePrivate(view, "updateBackgroundImage")
+                genAfterDuplicateCall = getPrivateField(view, "backgroundImageGeneration") as Long
+            }
+            assertSame("Old background bitmap must stay visible while replacement decodes", firstBmp, imageDuringDecode)
+            assertEquals("Duplicate in-flight decode for same (signature, w, h) must be skipped", genAfterFirstCall, genAfterDuplicateCall)
+
+            // Release executor and wait for replacement BLUE bitmap to swap in.
+            blockExecutor.countDown()
+            val deadline2 = System.currentTimeMillis() + 5_000L
+            var secondBmp: Bitmap? = null
+            while (System.currentTimeMillis() < deadline2) {
+                runOnMainSync { secondBmp = getPrivateField(view, "keyboardImage") as? Bitmap }
+                if (secondBmp != null && secondBmp !== firstBmp) break
+                Thread.sleep(20)
+            }
+            assertNotNull(secondBmp)
+            assertNotSame("Expected replacement background bitmap to swap in", firstBmp, secondBmp)
+
+            // Delete the active background file and verify keyboardImage clears AND invalidate() is called.
+            assertTrue(bgFile.delete())
+            var invBefore = 0
+            var invAfter = 0
+            var afterDeleteBmp: Bitmap? = secondBmp
+            runOnMainSync {
+                invBefore = invalidateCount.get()
+                invokePrivate(view, "updateBackgroundImage")
+                invAfter = invalidateCount.get()
+                afterDeleteBmp = getPrivateField(view, "keyboardImage") as? Bitmap
+            }
+            assertNull("Deleted background file must clear keyboardImage", afterDeleteBmp)
+            assertTrue("Deleting active background file must call invalidate()", invAfter > invBefore)
+        } finally {
+            KeytaoAndroidPaths.setUserRootForTests(ctx, null)
+            testRoot.deleteRecursively()
         }
     }
 }

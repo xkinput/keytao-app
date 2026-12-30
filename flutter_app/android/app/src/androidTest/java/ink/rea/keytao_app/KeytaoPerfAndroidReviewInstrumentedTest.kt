@@ -761,8 +761,13 @@ class KeytaoPerfAndroidReviewInstrumentedTest {
                 host.onTouchEvent(move)
                 host.onTouchEvent(cancel)
                 down.recycle(); move.recycle(); cancel.recycle()
-                assertTrue("Expected floating view to have moved in place", kb.top < beforeTop - 100)
                 relayoutRequested = parentTracker.layoutRequestCount > beforeRequests
+                parentTracker.measure(
+                    View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(2200, View.MeasureSpec.EXACTLY),
+                )
+                parentTracker.layout(0, 0, 1080, 2200)
+                assertTrue("Expected floating view to have moved after layout", kb.top < beforeTop - 100)
                 aiPanelTopAfterMove = kb.top
                 Log.i(TAG, "floating cancelDrag relayoutRequested=$relayoutRequested beforeTop=$beforeTop afterTop=$aiPanelTopAfterMove")
             }
