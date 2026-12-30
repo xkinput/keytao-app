@@ -56,7 +56,7 @@ rows:
       { label: "v", hint: "~", value: "v", swipeUp: { type: input, value: "~" }, longPress: { type: input, value: "~" }, mnemonic: { top: "一", topBadge: "木", bottomLines: ["o土"], tone: special, group: stroke } },
       { label: "k", hint: "\"", value: "k", swipeUp: { type: input, value: "\"" }, longPress: { type: input, value: "\"" }, mnemonic: { bottomLines: ["i"], tone: outer, group: outer } },
       { label: "h", hint: "'", value: "h", swipeUp: { type: input, value: "'" }, longPress: { type: input, value: "'" }, mnemonic: { bottomLines: ["ai üe"], tone: outer, group: outer } },
-      { label: "⌫", hint: "行", weight: 1.3, action: { type: backspace }, swipeUp: { type: edit, value: clearAll }, longPress: { type: edit, value: clearAll } }
+      { label: "⌫", hint: "行", weight: 1.3, action: { type: backspace }, swipeUp: { type: edit, value: clearAll } }
     ]
   - [
       { label: "数", hint: "符", weight: 1.35, action: { type: keyboardMode, value: numbers }, swipeUp: { type: keyboardMode, value: "symbols:last" }, longPress: { type: keyboardMode, value: "symbols:last" }, alternates: [ { label: "符号", action: { type: keyboardMode, value: "symbols:last" } }, { label: "123", action: { type: keyboardMode, value: numbers } }, { label: "切换输入法", action: { type: nextInputMethod } } ] },

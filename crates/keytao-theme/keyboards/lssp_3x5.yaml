@@ -85,7 +85,7 @@ rows:
   - [
       { label: "中", weight: 1.05, action: { type: mode, value: toggle }, longPress: { type: nextInputMethod } },
       { label: "!?#", weight: 1.0, slots: { topCenter: "123" }, action: { type: keyboardMode, value: "symbols:last" }, swipeUp: { type: keyboardMode, value: numbers }, longPress: { type: keyboardMode, value: numbers } },
-      { label: "李氏三拼", weight: 3.0, group: spaceTint, action: { type: space }, swipeDown: { type: reset } },
+      { label: "空格", weight: 3.0, group: spaceTint, action: { type: space }, swipeDown: { type: reset } },
       { label: "，", value: "，", asciiLabel: ",", asciiValue: ",", weight: 1.0, slots: { topCenter: "。" }, swipeUp: { type: directInput, value: "。" }, longPress: { type: directInput, value: "。" } },
       { label: "↵", weight: 1.05, action: { type: enter } }
     ]
@@ -143,6 +143,6 @@ variants:
         ]
       - [
           { label: "中", weight: 1.0, action: { type: mode, value: toggle }, longPress: { type: nextInputMethod } },
-          { label: "李氏三拼", weight: 4.0, group: spaceTint, action: { type: space }, swipeDown: { type: reset } },
+          { label: "空格", weight: 4.0, group: spaceTint, action: { type: space }, swipeDown: { type: reset } },
           { label: "↵", weight: 1.0, action: { type: enter } }
         ]
