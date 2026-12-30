@@ -141,10 +141,7 @@ fn compiled(root: &Path) {
             if path.is_dir() {
                 times(&path, time);
             } else {
-                fs::File::open(path)
-                    .unwrap()
-                    .set_times(fs::FileTimes::new().set_modified(time))
-                    .unwrap();
+                crate::set_test_mtime(&path, time);
             }
         }
     }
@@ -437,13 +434,10 @@ fn missing_build_artifact_refuses_upload_with_schema_and_filename() {
 fn stale_build_artifact_refuses_upload_with_source_and_filename() {
     let dir = fixture();
     compiled(dir.path());
-    fs::File::open(dir.path().join("personal.dict.yaml"))
-        .unwrap()
-        .set_times(
-            fs::FileTimes::new()
-                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(3000)),
-        )
-        .unwrap();
+    crate::set_test_mtime(
+        &dir.path().join("personal.dict.yaml"),
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(3000),
+    );
     let error = verified(dir.path(), None, &["main".into()], |_, _, _| Ok(()))
         .unwrap_err()
         .to_string();
@@ -465,13 +459,10 @@ fn verified_archive_is_deterministic_and_smokes_every_schema() {
         Ok(())
     })
     .unwrap();
-    fs::File::open(dir.path().join("main.schema.yaml"))
-        .unwrap()
-        .set_times(
-            fs::FileTimes::new()
-                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(500)),
-        )
-        .unwrap();
+    crate::set_test_mtime(
+        &dir.path().join("main.schema.yaml"),
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(500),
+    );
     let second = verified(dir.path(), None, &["main".into()], |_, _, _| Ok(())).unwrap();
     assert_eq!(
         smoked,

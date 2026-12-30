@@ -1823,10 +1823,7 @@ fn stale_leftover_cleanup_requires_own_folder_own_prefix_and_lockable_lease() {
     fs::create_dir_all(&cache_no_lease).unwrap();
     let cache_no_lease_file = cache_no_lease.join("keep.txt");
     fs::write(&cache_no_lease_file, b"keep").unwrap();
-    fs::File::open(&cache_no_lease)
-        .unwrap()
-        .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH))
-        .unwrap();
+    crate::set_test_mtime(&cache_no_lease, UNIX_EPOCH);
 
     // Active locked download in models/ survives a +25h clock jump.
     let models = root.join("models");
@@ -2323,10 +2320,10 @@ fn cleanup_must_not_touch_table_for_pending_deletes_leftovers_and_backups() {
                 fs::write(d1.join("a"), b"keep").unwrap();
                 fs::write(d2.join("a"), b"keep").unwrap();
                 for p in [&f1, &f2] {
-                    fs::File::options().write(true).open(p).unwrap().set_modified(past).unwrap();
+                    crate::set_test_mtime(p, past);
                 }
-                fs::File::open(&d1).unwrap().set_times(fs::FileTimes::new().set_modified(past)).unwrap();
-                fs::File::open(&d2).unwrap().set_times(fs::FileTimes::new().set_modified(past)).unwrap();
+                crate::set_test_mtime(&d1, past);
+                crate::set_test_mtime(&d2, past);
                 // Even if deploy lock exists, missing materialize lock keeps .keytao-materialize-*!
                 fs::write(root.join(".keytao-package-deploy.lock"), b"").unwrap();
                 wanxiang::prune_stale_download_leftovers_at(&root, now, Duration::from_secs(24 * 60 * 60));
