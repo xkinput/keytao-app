@@ -425,7 +425,7 @@ export function collectManifestKeys(manifest) {
   }
   for (const entry of Object.values(manifest.models || {})) {
     if (entry?.key) keys.add(entry.key)
-    if (entry?.license?.key) keys.add(entry.license.key)
+    if (entry?.licenseFile?.key) keys.add(entry.licenseFile.key)
     if (entry?.licenseException?.key) keys.add(entry.licenseException.key)
   }
   for (const entry of Object.values(manifest.git || {})) {
@@ -435,6 +435,55 @@ export function collectManifestKeys(manifest) {
     if (entry?.key) keys.add(entry.key)
   }
   return keys
+}
+
+// App 4.0.0-alpha.4 reads `license` as text and refuses the whole manifest when it is an object.
+function moveModelLicenseFiles(models) {
+  return Object.fromEntries(
+    Object.entries(models).map(([id, entry]) => {
+      if (typeof entry?.license !== "object" || entry.license === null) return [id, entry]
+      const { license, ...rest } = entry
+      return [id, { ...rest, licenseFile: license }]
+    })
+  )
+}
+
+const APP_TEXT_FIELDS = [
+  "version", "name", "publishedAt", "body", "assetName", "fileName", "source", "format",
+  "license", "licenseNote", "unpackedSha256", "url", "sha256",
+]
+const APP_NUMBER_FIELDS = ["size", "unpackedSize"]
+
+/** Released Apps drop the whole manifest when one of these fields has another type. */
+export function assertAppCanReadManifest(manifest) {
+  const problems = []
+  const check = (where, entry) => {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      problems.push(where)
+      return
+    }
+    for (const field of APP_TEXT_FIELDS) {
+      // An unknown release date is null.
+      if (field === "publishedAt" && entry[field] === null) continue
+      if (entry[field] !== undefined && typeof entry[field] !== "string") problems.push(`${where}.${field}`)
+    }
+    for (const field of APP_NUMBER_FIELDS) {
+      if (entry[field] !== undefined && !(Number.isSafeInteger(entry[field]) && entry[field] >= 0)) {
+        problems.push(`${where}.${field}`)
+      }
+    }
+  }
+  for (const section of ["schemes", "addons", "models", "git", "mirrors"]) {
+    for (const [id, entry] of Object.entries(manifest[section] || {})) {
+      check(`${section}.${id}`, entry)
+      for (const [name, variant] of Object.entries(entry?.variants || {})) {
+        check(`${section}.${id}.variants.${name}`, variant)
+      }
+    }
+  }
+  if (problems.length > 0) {
+    throw new Error(`Released Apps cannot read this manifest: ${problems.join(", ")}`)
+  }
 }
 
 export async function syncSchemesCdn({
@@ -469,9 +518,10 @@ export async function syncSchemesCdn({
   const cdnBaseUrl = (storage.cdnBaseUrl || DEFAULT_CDN_BASE_URL).replace(/\/+$/, "")
   const ghHeaders = buildGithubHeaders(githubToken)
   const previous = (await storage.getJson(SCHEMES_MANIFEST_KEY)) || {}
+  previous.models = moveModelLicenseFiles(previous.models || {})
   const prevSchemes = previous.schemes || {}
   const prevAddons = previous.addons || {}
-  const prevModels = previous.models || {}
+  const prevModels = previous.models
   const prevGit = previous.git || {}
   const prevMirrors = previous.mirrors || {}
 
@@ -1365,7 +1415,7 @@ export async function syncSchemesCdn({
         cdnBaseUrl,
         key: licenseKey,
         upstreamUrl: licenseUpstreamUrl,
-        previousEntry: prevEntry?.license,
+        previousEntry: prevEntry?.licenseFile,
         tempDir,
         downloadImpl,
         expectedSize: licenseSize,
@@ -1382,7 +1432,7 @@ export async function syncSchemesCdn({
         size: blob.size,
         sha256: blob.sha256,
         format: blob.reused ? prevEntry.format : blob.format,
-        license: {
+        licenseFile: {
           key: licenseBlob.key,
           url: licenseBlob.url,
           size: licenseBlob.size,
@@ -1424,7 +1474,7 @@ export async function syncSchemesCdn({
       let tinyAsrLicenseException = null
       const prevTinyAsrEntry = tinyAsr.packs
         .map(pack => prevModels[pack.id])
-        .find(entry => entry?.license?.key && entry?.licenseException?.key)
+        .find(entry => entry?.licenseFile?.key && entry?.licenseException?.key)
 
       await runStep("model:tinyasr:licenses", async () => {
         const mirrorLicense = async (spec, previousLicense) => {
@@ -1451,7 +1501,7 @@ export async function syncSchemesCdn({
         }
         tinyAsrLicense = await mirrorLicense(
           tinyAsr.licenses.license,
-          prevTinyAsrEntry?.license
+          prevTinyAsrEntry?.licenseFile
         )
         tinyAsrLicenseException = await mirrorLicense(
           tinyAsr.licenses.licenseException,
@@ -1510,7 +1560,7 @@ export async function syncSchemesCdn({
               format: pack.format,
               unpackedSize: pack.unpackedSize,
               unpackedSha256: pack.unpackedSha256,
-              license: { ...tinyAsrLicense },
+              licenseFile: { ...tinyAsrLicense },
               licenseException: { ...tinyAsrLicenseException },
               credit,
             }
@@ -1621,6 +1671,8 @@ export async function syncSchemesCdn({
   for (const entry of Object.values(nextManifest.git)) {
     if (entry?.fallbackUrl) registerMirror(entry.fallbackUrl, entry)
   }
+
+  assertAppCanReadManifest(nextManifest)
 
   // Write updated manifest.json FIRST so clients switch to new immutable keys before old blobs are deleted
   await storage.putJson(SCHEMES_MANIFEST_KEY, nextManifest, {

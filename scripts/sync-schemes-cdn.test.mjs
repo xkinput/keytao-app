@@ -68,6 +68,7 @@ import {
   SENSEVOICE_LICENSE_REPO,
   SENSEVOICE_MODEL_ID,
   WANXIANG_VARIANTS,
+  assertAppCanReadManifest,
   collectManifestKeys,
   fetchJson,
   isValidRimeIceVersion,
@@ -1235,8 +1236,8 @@ test("sensevoice-small mirrors GGUF and license, rejects incompatible structures
   assert.equal(sv1.sha256, v1Sha)
   assert.equal(sv1.format, SENSEVOICE_SMALL_FORMAT)
   assert.equal(sv1.credit, SENSEVOICE_CREDIT)
-  assert.equal(sv1.license.url, `https://dl.keytao.rea.ink/${sv1.license.key}`)
-  assert.equal(storage.objects.get(sv1.license.key)?.contentType, "text/markdown; charset=utf-8")
+  assert.equal(sv1.licenseFile.url, `https://dl.keytao.rea.ink/${sv1.licenseFile.key}`)
+  assert.equal(storage.objects.get(sv1.licenseFile.key)?.contentType, "text/markdown; charset=utf-8")
   assert.equal(run1.mirrors[sv1.source]?.key, sv1.key)
   assert.equal(svDownloads, 1)
   assert.equal(licenseDownloads, 1)
@@ -1326,9 +1327,9 @@ test("sensevoice-small mirrors GGUF and license, rejects incompatible structures
   )
   // After update 1: v1 stays in storage because previous manifest still referenced it
   assert.ok(storage.objects.has(sv1.key))
-  assert.ok(storage.objects.has(sv1.license.key))
+  assert.ok(storage.objects.has(sv1.licenseFile.key))
   assert.ok(storage.objects.has(sv2.key))
-  assert.ok(storage.objects.has(sv2.license.key))
+  assert.ok(storage.objects.has(sv2.licenseFile.key))
 
   // Run 5: update 2 -> v3 (also test discovery failure changes nothing)
   currentModel = { fixture: v3Fix, sha: v3Sha, commit: v3Commit, date: "2026-08-01T10:00:00.000Z" }
@@ -1350,11 +1351,11 @@ test("sensevoice-small mirrors GGUF and license, rejects incompatible structures
   assert.ok(!run5Warnings.some(w => w.includes("SenseVoice")), "discovery failure changes nothing")
   // After two updates: v1 model AND v1 license copy are deleted; v2 and v3 stay
   assert.ok(!storage.objects.has(sv1.key), "first model file must be deleted after two updates")
-  assert.ok(!storage.objects.has(sv1.license.key), "first license copy must be deleted after two updates")
+  assert.ok(!storage.objects.has(sv1.licenseFile.key), "first license copy must be deleted after two updates")
   assert.ok(storage.objects.has(sv2.key), "previous manifest model stays for one run")
-  assert.ok(storage.objects.has(sv2.license.key), "previous manifest license stays for one run")
+  assert.ok(storage.objects.has(sv2.licenseFile.key), "previous manifest license stays for one run")
   assert.ok(storage.objects.has(sv3.key), "current model in use must stay")
-  assert.ok(storage.objects.has(sv3.license.key), "current license in use must stay")
+  assert.ok(storage.objects.has(sv3.licenseFile.key), "current license in use must stay")
 
   // Run 6: unchanged --skip-models run prunes v2, never deletes v3 (in use)
   const run6 = await syncSchemesCdn({
@@ -1368,9 +1369,9 @@ test("sensevoice-small mirrors GGUF and license, rejects incompatible structures
   })
   assert.deepEqual(run6.models[SENSEVOICE_MODEL_ID], sv3)
   assert.ok(!storage.objects.has(sv2.key))
-  assert.ok(!storage.objects.has(sv2.license.key))
+  assert.ok(!storage.objects.has(sv2.licenseFile.key))
   assert.ok(storage.objects.has(sv3.key), "active model must never be deleted")
-  assert.ok(storage.objects.has(sv3.license.key), "active license must never be deleted")
+  assert.ok(storage.objects.has(sv3.licenseFile.key), "active license must never be deleted")
 
   // Run 7: --skip-models when Hugging Face errors still preserves v3 and never deletes its files
   failHfTree = true
@@ -1385,7 +1386,7 @@ test("sensevoice-small mirrors GGUF and license, rejects incompatible structures
   })
   assert.deepEqual(run7.models[SENSEVOICE_MODEL_ID], sv3)
   assert.ok(storage.objects.has(sv3.key), "--skip-models error must never delete active model")
-  assert.ok(storage.objects.has(sv3.license.key), "--skip-models error must never delete active license")
+  assert.ok(storage.objects.has(sv3.licenseFile.key), "--skip-models error must never delete active license")
   assert.ok(storage.objects.has(grammarKey), "--skip-models must never delete other models")
 })
 
@@ -1792,7 +1793,10 @@ test("fetchJson and downloadUrlToFile enforce timeouts against a trickling/stall
     })
     assert.ok(performance.now() - t2 < 1000, "stuck HF fetchJson must finish well under 1s")
     assert.ok(warnings1.some(w => w.includes("model:sensevoice-small") && /time|abort/i.test(w)))
-    assert.deepEqual(m1.models[SENSEVOICE_MODEL_ID], prevSvEntry)
+    // A kept entry of an older manifest moves its license object out of the App's text field.
+    const { license: movedLicense, ...keptSvEntry } = prevSvEntry
+    assert.deepEqual(m1.models[SENSEVOICE_MODEL_ID], { ...keptSvEntry, licenseFile: movedLicense })
+    assert.ok(collectManifestKeys(m1).has(movedLicense.key))
     assert.equal(m1.git["https://github.com/rime/rime-wubi"]?.commit, wubiSha)
     const written1 = await storage.getJson(SCHEMES_MANIFEST_KEY)
     assert.equal(written1.generatedAt, "2026-12-29T02:00:00Z")
@@ -1866,7 +1870,7 @@ test("fetchJson and downloadUrlToFile enforce timeouts against a trickling/stall
     })
     assert.ok(performance.now() - t3 < 1000, "stuck HF download must finish well under 1s")
     assert.ok(warnings2.some(w => w.includes("model:sensevoice-small") && /time|abort/i.test(w)))
-    assert.deepEqual(m2.models[SENSEVOICE_MODEL_ID], prevSvEntry)
+    assert.deepEqual(m2.models[SENSEVOICE_MODEL_ID], m1.models[SENSEVOICE_MODEL_ID])
     assert.equal(m2.git["https://github.com/rime/rime-wubi"]?.commit, wubiSha2)
     const written2 = await storage.getJson(SCHEMES_MANIFEST_KEY)
     assert.equal(written2.generatedAt, "2026-12-29T03:00:00Z")
@@ -2167,10 +2171,10 @@ test("pinned tinyasr-packs table matches contract §3, produces v3.0.4 & v4.0.0-
     assert.equal(entry.unpackedSize, pack.unpackedSize)
     assert.equal(entry.unpackedSha256, pack.unpackedSha256)
     assert.equal(entry.credit, TINYASR_CREDIT)
-    assert.equal(entry.license.key, sharedLicKey)
-    assert.equal(entry.license.url, `https://dl.keytao.rea.ink/${sharedLicKey}`)
-    assert.equal(entry.license.size, TINYASR_LICENSES.license.size)
-    assert.equal(entry.license.sha256, TINYASR_LICENSES.license.sha256)
+    assert.equal(entry.licenseFile.key, sharedLicKey)
+    assert.equal(entry.licenseFile.url, `https://dl.keytao.rea.ink/${sharedLicKey}`)
+    assert.equal(entry.licenseFile.size, TINYASR_LICENSES.license.size)
+    assert.equal(entry.licenseFile.sha256, TINYASR_LICENSES.license.sha256)
     assert.equal(entry.licenseException.key, sharedExcKey)
     assert.equal(entry.licenseException.url, `https://dl.keytao.rea.ink/${sharedExcKey}`)
     assert.equal(entry.licenseException.size, TINYASR_LICENSES.licenseException.size)
@@ -2334,7 +2338,7 @@ test("TinyASR sync enforces application/gzip with no Content-Encoding, resumes c
   assertReleasedAppManifestCompatibility(run1b)
 
   // Verify Content-Type and no Content-Encoding on all 7 uploaded .gz blobs and both licenses
-  const licAKey = run1b.models["tinyasr-zh"].license.key
+  const licAKey = run1b.models["tinyasr-zh"].licenseFile.key
   const excAKey = run1b.models["tinyasr-zh"].licenseException.key
   assert.equal(storage.objects.get(licAKey)?.contentType, "text/plain; charset=utf-8")
   assert.equal(storage.objects.get(excAKey)?.contentType, "text/markdown; charset=utf-8")
@@ -2344,7 +2348,7 @@ test("TinyASR sync enforces application/gzip with no Content-Encoding, resumes c
     assert.ok(obj, `missing stored blob for ${pack.id}`)
     assert.equal(obj.contentType, "application/gzip", `${pack.id} must have application/gzip`)
     assert.equal(obj.contentEncoding, undefined, `${pack.id} must have no Content-Encoding`)
-    assert.equal(entry.license.key, licAKey, "all entries share the single LICENSE object")
+    assert.equal(entry.licenseFile.key, licAKey, "all entries share the single LICENSE object")
     assert.equal(entry.licenseException.key, excAKey, "all entries share the single LICENSE-EXCEPTION.md object")
   }
   const keysA = collectManifestKeys(run1b)
@@ -2406,7 +2410,7 @@ test("TinyASR sync enforces application/gzip with no Content-Encoding, resumes c
     logger: { warn() {} },
     now: () => "2026-12-29T13:00:00Z",
   })
-  const licBKey = runB2.models["tinyasr-zh"].license.key
+  const licBKey = runB2.models["tinyasr-zh"].licenseFile.key
   const excBKey = runB2.models["tinyasr-zh"].licenseException.key
   assert.notEqual(licBKey, licAKey)
   assert.notEqual(excBKey, excAKey)
@@ -3179,5 +3183,26 @@ test("the CDN workflow checks out every file the package builder needs", () => {
   const checkedOut = workflow.match(/sparse-checkout: \|\n((?: {12}\S+\n)+)/)[1].split("\n").map((line) => line.trim())
   for (const file of BUILD_SCRIPT_FILES) {
     assert.ok(checkedOut.includes(file), `${file} is missing in the sparse checkout of sync-cdn.yml`)
+  }
+})
+
+test("refuses to publish a manifest that released Apps cannot read", async () => {
+  const good = {
+    schemes: { keytao: { version: "v1", publishedAt: null, size: 1, url: "https://x/y" } },
+    addons: { wanxiang: { version: "1", source: "s", variants: { base: { url: "u", size: 2 } } } },
+    models: { m: { version: "1", license: "MIT", licenseFile: { key: "k" }, unpackedSize: 3 } },
+    git: {},
+    mirrors: { u: { url: "u", size: 1 } },
+  }
+  assertAppCanReadManifest(good)
+  for (const [section, id, change] of [
+    ["models", "m", { license: { key: "k" } }],
+    ["schemes", "keytao", { version: 1 }],
+    ["addons", "wanxiang", { variants: { base: { url: "u", size: "2" } } }],
+    ["mirrors", "u", { size: 1.5 }],
+  ]) {
+    const bad = structuredClone(good)
+    Object.assign(bad[section][id], change)
+    assert.throws(() => assertAppCanReadManifest(bad), /Released Apps cannot read/)
   }
 })
