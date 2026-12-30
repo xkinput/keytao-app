@@ -11,10 +11,13 @@ import org.junit.Before
 import org.junit.Test
 
 /**
- * Independent review proof tests for `perf/android-keyboard` (base 2613cd5c..2d2e4127).
+ * Regression tests for `perf/android-keyboard` review findings.
  *
- * Each test asserts the required invariant and FAILS against current product code (`2d2e4127`),
- * proving a real defect without modifying product code.
+ * Verifies recorded layers were removed, remaining caches and signatures cover all inputs,
+ * file freshness/Material You detection works, storage access is never cached across openings,
+ * deploy coordinator exits safely, voice availability never reads preferences on UI thread,
+ * floating drag cancel/clamping/rotation work, background decode covers display longest side,
+ * and memory/lifecycle cleanup is complete.
  */
 class KeytaoPerfAndroidReviewProofTest {
     private lateinit var tempDir: File
@@ -35,108 +38,45 @@ class KeytaoPerfAndroidReviewProofTest {
         File("src/main/kotlin/ink/rea/keytao_app/$fileName").readText()
 
     @Test
-    fun proof1a_restingKeysSignatureAndCachedMetricsCoverAllDrawKeyInputs() {
+    fun proof1a_recordedLayersRemovedAndResolvedStatesCoverAllDrawKeyInputs() {
         val view = readMain("KeytaoKeyboardView.kt")
-        val restingSig = view
-            .substringAfter("private fun currentRestingKeysSignature(")
-            .substringBefore("private fun computeKeyRestingCutout(")
+        assertFalse("staticSurfaceNode must be removed", view.contains("staticSurfaceNode"))
+        assertFalse("backgroundNode must be removed", view.contains("backgroundNode"))
+        assertFalse("BackgroundSignature must be removed", view.contains("BackgroundSignature"))
+        assertFalse("RestingKeysSignature must be removed", view.contains("RestingKeysSignature"))
+        assertFalse("KeytaoStaticLayerTracker must be removed", view.contains("KeytaoStaticLayerTracker"))
+        assertFalse(
+            "KeytaoRenderPerfTracker.kt must be deleted",
+            File("src/main/kotlin/ink/rea/keytao_app/KeytaoRenderPerfTracker.kt").exists(),
+        )
+
         val ensureResolved = view
             .substringAfter("private fun ensureResolvedKeyStates(")
             .substringBefore("private fun buildResolvedKeyDrawState(")
-        val drawKey = view
-            .substringAfter("private fun drawKey(")
-            .substringBefore("private fun drawCachedSimpleKeyContent(")
-
-        // 1. Editor layer's toggleSelection key highlights via isActiveKey -> selectionModeActive,
-        //    but selectionModeActive is missing from RestingKeysSignature, ensureResolvedKeyStates,
-        //    and CachedSimpleKeyMetrics validity checks.
-        assertTrue(
-            "RestingKeysSignature omits selectionModeActive (editor toggleSelection key stays stale)",
-            restingSig.contains("selectionModeActive"),
-        )
-        assertTrue(
-            "ensureResolvedKeyStates / CachedSimpleKeyMetrics omits selectionModeActive",
-            ensureResolved.contains("selectionModeActive") || drawKey.contains("cachedMetricsSelection"),
-        )
-
-        // 2. Spacebar voice mic icon reads isVoiceInputOfferedFor -> voicePermanentlyDenied,
-        //    but currentRestingKeysSignature omits voicePermanentlyDenied from voiceOffered.
-        assertTrue(
-            "RestingKeysSignature.voiceOffered omits voicePermanentlyDenied",
-            restingSig.contains("voicePermanentlyDenied"),
-        )
-
-        // 3. Shift key style depends on isTemporaryEnglishActive() via resolvedKeyStyle -> isActiveKey,
-        //    but ensureResolvedKeyStates never clears cachedMetrics when temporaryEnglish flips
-        //    (e.g. true -> false on Backspace while shiftState remains OFF).
-        assertTrue(
-            "ensureResolvedKeyStates / CachedSimpleKeyMetrics omits temporaryEnglish so Shift active style stays stale",
-            ensureResolved.contains("isTemporaryEnglishActive") || drawKey.contains("cachedMetricsTemporaryEnglish"),
-        )
-
-        // 4. System fontScale (scaledDensity) and density affect dp()/sp() in drawKey and CachedSimpleKeyMetrics,
-        //    yet neither RestingKeysSignature, CachedSimpleKeyMetrics, nor keyboardLayoutSignature tracks scaledDensity.
         val layoutSig = view
             .substringAfter("private fun keyboardLayoutSignature(): String {")
             .substringBefore("private fun invalidateKeyboardLayoutCache()")
+
         assertTrue(
-            "RestingKeysSignature omits scaledDensity (system font scale change leaves old key label sizes)",
-            restingSig.contains("scaledDensity") || restingSig.contains("fontScale"),
+            "ensureResolvedKeyStates must track selectionModeActive",
+            ensureResolved.contains("selectionModeActive"),
         )
         assertTrue(
-            "keyboardLayoutSignature omits scaledDensity so KeyRect.cachedMetrics survives fontScale changes",
-            layoutSig.contains("scaledDensity") || layoutSig.contains("fontScale"),
+            "ensureResolvedKeyStates must track isTemporaryEnglishActive",
+            ensureResolved.contains("isTemporaryEnglishActive"),
+        )
+        assertTrue(
+            "ensureResolvedKeyStates must track scaledDensity",
+            ensureResolved.contains("scaledDensity"),
+        )
+        assertTrue(
+            "keyboardLayoutSignature must track scaledDensity",
+            layoutSig.contains("scaledDensity"),
         )
     }
 
     @Test
-    fun proof1a_backgroundSignatureCoversDensityAndBottomInsetDependencies() {
-        val view = readMain("KeytaoKeyboardView.kt")
-        val bgSig = view
-            .substringAfter("private fun currentBackgroundSignature()")
-            .substringBefore("private fun drawBackgroundCached(")
-
-        assertTrue(
-            "BackgroundSignature omits display density (dp() border, radius, shadow, and bottom divider go stale)",
-            bgSig.contains("density"),
-        )
-        assertTrue(
-            "BackgroundSignature omits bottomReservedInset dependencies (showCandidateStrip / keyboardLayer / candidateBarHeightDp)",
-            bgSig.contains("bottomReservedInset") || bgSig.contains("candidateStrip") || bgSig.contains("keyboardLayer"),
-        )
-    }
-
-    @Test
-    fun proof1a_unifiedStaticCutoutNeighborPadMatchesBlurAndPreservesCandidateBarZOrder() {
-        val view = readMain("KeytaoKeyboardView.kt")
-        val unified = view
-            .substringAfter("private fun drawUnifiedStaticKeyboardAndActiveKeys(")
-            .substringBefore("private fun drawKeyboard(")
-        val onDraw = view
-            .substringAfter("override fun onDraw(canvas: Canvas) {")
-            .substringBefore("private fun emptyFrameRecovery(")
-
-        // Neighbor discovery hardcodes `val pad = dp(8f)`, which is smaller than blurred themes'
-        // shadow blur pad (`dp(6f) * 2.2f + offsetY = 13.2dp+`), leaving clipped notches in neighbor shadows.
-        assertFalse(
-            "drawUnifiedStaticKeyboardAndActiveKeys hardcodes dp(8f) neighbor pad, clipping blurred neighbor shadows",
-            unified.contains("val pad = dp(8f)"),
-        )
-
-        // Unified path draws keys BEFORE drawCandidateBar, inverting Z-order relative to the uncached
-        // path where drawCandidateBar runs before drawKeyboard (covering top-row key shadows / drawOnTop pop).
-        val unifiedBranch = onDraw.substringAfter("if (canUseUnifiedStaticSurface)").substringBefore("} else {")
-        val keysPos = unifiedBranch.indexOf("drawUnifiedStaticKeyboardAndActiveKeys(")
-        val barPos = unifiedBranch.indexOf("drawCandidateBar(")
-        assertTrue(
-            "Unified static path draws keys before drawCandidateBar, inverting Z-order vs uncached onDraw",
-            barPos in 0 until keysPos,
-        )
-    }
-
-    @Test
-    fun proof1a_symbolOpticalOffsetCacheAvoids32BitHashCollisionsAndLabelCacheIsWired() {
-        // Prove two distinct short strings collide under String.hashCode().
+    fun proof1a_symbolOpticalOffsetAvoidsHashCacheAndDeadLabelCacheRemoved() {
         assertEquals("Aa".hashCode(), "BB".hashCode())
         assertNotEquals("Aa", "BB")
 
@@ -145,41 +85,11 @@ class KeytaoPerfAndroidReviewProofTest {
             .substringAfter("private fun symbolOpticalOffsetX(")
             .substringBefore("private fun drawSearchMagnifier(")
         assertFalse(
-            "symbolOpticalOffsetX keys HashMap on text.hashCode() (32-bit collision returns wrong glyph offset)",
+            "symbolOpticalOffsetX must not key a cache on text.hashCode()",
             optical.contains("text.hashCode()"),
         )
-
-        // KeytaoKeyLabelMeasureCache and KeytaoStaticLayerTracker.computeCutout exist only in tests
-        // and are never used by KeytaoKeyboardView; moreover KeytaoKeyLabelMeasureCache.Key omits stepPx.
-        val cache = KeytaoKeyLabelMeasureCache()
-        val withCoarseStep = cache.getOrFit(
-            text = "ABCDEF",
-            widthPx = 100f,
-            heightPx = 100f,
-            initialSizePx = 50f,
-            minSizePx = 10f,
-            maxWidthPx = 40f,
-            stepPx = 10f,
-            typefaceIdentity = 1,
-        ) { t, sz -> t.length * sz * 0.5f } // fits at size <= 13.33 -> coarse step 10 lands on 10f
-        val withFineStep = cache.getOrFit(
-            text = "ABCDEF",
-            widthPx = 100f,
-            heightPx = 100f,
-            initialSizePx = 50f,
-            minSizePx = 10f,
-            maxWidthPx = 40f,
-            stepPx = 1f,
-            typefaceIdentity = 1,
-        ) { t, sz -> t.length * sz * 0.5f } // fine step 1 should land on 13f
-        assertEquals(
-            "KeytaoKeyLabelMeasureCache.Key ignores stepPx and returns coarse cached result for finer step",
-            13f,
-            withFineStep,
-            0.01f,
-        )
-        assertTrue(
-            "KeytaoKeyLabelMeasureCache is dead code never referenced by KeytaoKeyboardView",
+        assertFalse(
+            "Dead KeytaoKeyLabelMeasureCache must be deleted",
             view.contains("KeytaoKeyLabelMeasureCache"),
         )
     }
@@ -275,27 +185,22 @@ class KeytaoPerfAndroidReviewProofTest {
         val deploy = readMain("KeytaoRimeDeployService.kt")
         val completeBatch = deploy
             .substringAfter("private fun completeBatch(")
-            .substringBefore("private fun cancelPendingProcessExit()")
-        val scheduleExit = deploy
-            .substringAfter("private fun scheduleProcessExit()")
-            .substringBefore("private fun deliverResult(")
+            .substringBefore("override fun onDestroy()")
 
         // 1. Must check the boolean return of stopSelfResult(lastStartId) before scheduling process exit,
         //    otherwise a newer startId already dispatched by AMS is ignored and killed.
         assertTrue(
-            "completeBatch ignores boolean return of stopSelfResult(lastStartId) before calling scheduleProcessExit()",
+            "completeBatch ignores boolean return of stopSelfResult(lastStartId) before exiting",
             completeBatch.contains("if (stopSelfResult(lastStartId))") || completeBatch.contains("= stopSelfResult(lastStartId)"),
         )
-        // 2. Must NOT block the main thread for up to 200ms in KeytaoRuntimeLog.flush(200) right before
-        //    Process.killProcess(Process.myPid()), which widens the window where AMS queues a new startService
-        //    on the main looper and gets killed.
+        // 2. Must NOT block the main thread in KeytaoRuntimeLog.flush(200) before Process.killProcess.
         assertFalse(
-            "scheduleProcessExit blocks mainHandler in KeytaoRuntimeLog.flush(200) immediately before Process.killProcess",
-            scheduleExit.contains("KeytaoRuntimeLog.flush(200)") && scheduleExit.contains("Process.killProcess"),
+            "KeytaoRimeDeployService must not block main thread in KeytaoRuntimeLog.flush(200)",
+            deploy.contains("KeytaoRuntimeLog.flush(200)"),
         )
-        // 3. Service must override onDestroy to cancel pendingProcessExit.
+        // 3. Process exit happens only from onDestroy().
         assertTrue(
-            "KeytaoRimeDeployService does not cancel pendingProcessExit in onDestroy()",
+            "KeytaoRimeDeployService must override onDestroy()",
             deploy.contains("override fun onDestroy()"),
         )
     }

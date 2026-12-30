@@ -223,22 +223,31 @@ class KeytaoPerfAndroidReviewInstrumentedTest {
         error("Field $name not found on ${target.javaClass.name}")
     }
 
+    private fun setPrivateFieldIfPresent(target: Any, name: String, value: Any?) {
+        var cls: Class<*>? = target.javaClass
+        while (cls != null) {
+            try {
+                val f = cls.getDeclaredField(name)
+                f.isAccessible = true
+                f.set(target, value)
+                return
+            } catch (_: NoSuchFieldException) {
+                cls = cls.superclass
+            }
+        }
+    }
+
     /** Empties every rendering cache on KeytaoKeyboardView without changing logical view state. */
     private fun emptyAllViewCaches(view: KeytaoKeyboardView) {
-        invokePrivate(view, "discardStaticLayerNodes", false)
-        setPrivateField(view, "resolvedCacheLayout", null)
-        setPrivateField(view, "cachedCategorizedTheme", null)
-        setPrivateField(view, "symbolOpticalCacheTypeface", null)
-        setPrivateField(view, "symbolOpticalCacheTextSizePx", -1f)
-        @Suppress("UNCHECKED_CAST")
-        (getPrivateField(view, "symbolOpticalOffsetCache") as MutableMap<*, *>).clear()
-        setPrivateField(view, "cachedBoldKeyTypefaceSource", null)
-        setPrivateField(view, "cachedBoldTypefaceSource", null)
+        setPrivateFieldIfPresent(view, "resolvedCacheLayout", null)
+        setPrivateFieldIfPresent(view, "cachedBoldTypefaceSource", null)
+        (runCatching { getPrivateField(view, "shadowBlurFilters") }.getOrNull() as? MutableMap<*, *>)?.clear()
+        (runCatching { getPrivateField(view, "candidateWidthCache") }.getOrNull() as? MutableMap<*, *>)?.clear()
         val keys = invokePrivate(view, "getKeyRects") as List<*>
         for (kr in keys) {
             if (kr != null) {
-                setPrivateField(kr, "resolved", null)
-                setPrivateField(kr, "cachedMetrics", null)
+                setPrivateFieldIfPresent(kr, "resolved", null)
+                setPrivateFieldIfPresent(kr, "cachedMetrics", null)
             }
         }
     }
@@ -982,6 +991,80 @@ class KeytaoPerfAndroidReviewInstrumentedTest {
         } finally {
             capture.close()
             tmpDir.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Item 5: Deploy helper process stress test (200 quick jobs + 2 queued packages)
+    // -------------------------------------------------------------------------
+    @Test
+    fun deployService_200QuickJobsAndTwoPackagesInQueue_neverLosesAJob() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val testRoot = File(ctx.cacheDir, "keytao-storage-tests").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        KeytaoAndroidPaths.setUserRootForTests(ctx, testRoot)
+        try {
+            // 1. Two packages in the queue simultaneously (overlapping requests).
+            val pairLatch = java.util.concurrent.CountDownLatch(2)
+            val pairResults = java.util.Collections.synchronizedList(mutableListOf<KeytaoRimeDeployClient.Result>())
+            KeytaoRimeDeployClient.deploy(ctx, timeoutMs = 20_000L, hasPlan = true) { res ->
+                pairResults.add(res)
+                pairLatch.countDown()
+            }
+            Thread.sleep(10L)
+            KeytaoRimeDeployClient.deploy(ctx, timeoutMs = 20_000L, hasPlan = true) { res ->
+                pairResults.add(res)
+                pairLatch.countDown()
+            }
+            assertTrue(
+                "Two queued deploy packages timed out (received ${pairResults.size}/2)",
+                pairLatch.await(45, java.util.concurrent.TimeUnit.SECONDS),
+            )
+            assertEquals(2, pairResults.size)
+
+            // 2. 200 quick jobs in a row: next job starts immediately inside the previous callback
+            //    (with varied 0..6 ms jitter to stress stopSelfResult / onDestroy / process-exit windows).
+            val totalJobs = 200
+            val rng = Random(0xDE9107L)
+            val allDone = java.util.concurrent.CountDownLatch(1)
+            val completedCount = java.util.concurrent.atomic.AtomicInteger(0)
+            val failureRef = java.util.concurrent.atomic.AtomicReference<String?>(null)
+
+            fun runNext(jobIndex: Int) {
+                if (jobIndex >= totalJobs) {
+                    allDone.countDown()
+                    return
+                }
+                KeytaoRimeDeployClient.deploy(ctx, timeoutMs = 15_000L, hasPlan = false) { res ->
+                    if (res.error == "Android RIME deployment timed out") {
+                        failureRef.compareAndSet(null, "Job #$jobIndex timed out (lost job)")
+                        allDone.countDown()
+                        return@deploy
+                    }
+                    completedCount.incrementAndGet()
+                    val jitterMs = if (jobIndex % 2 == 0) 0L else rng.nextInt(7).toLong()
+                    if (jitterMs > 0L) {
+                        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+                            { runNext(jobIndex + 1) },
+                            jitterMs,
+                        )
+                    } else {
+                        runNext(jobIndex + 1)
+                    }
+                }
+            }
+
+            runNext(0)
+            val finished = allDone.await(240, java.util.concurrent.TimeUnit.SECONDS)
+            val err = failureRef.get()
+            Log.i(TAG, "Deploy stress test finished=$finished completed=${completedCount.get()}/$totalJobs err=$err")
+            assertTrue("Deploy stress test failed: err=$err completed=${completedCount.get()}/$totalJobs", finished && err == null)
+            assertEquals(totalJobs, completedCount.get())
+        } finally {
+            KeytaoAndroidPaths.setUserRootForTests(ctx, null)
+            testRoot.deleteRecursively()
         }
     }
 }
