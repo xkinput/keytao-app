@@ -530,12 +530,68 @@ pub fn is_application_shortcut(vk: u16, mods: u32, has_composition: bool) -> boo
     true
 }
 
+/// Probe whether a keyboard layout (`HKL`) defines any AltGr character (a key
+/// that produces a printable character or dead key when Ctrl+Alt is held),
+/// using `ToUnicodeEx` with bit 2 (`0x0004`) so dead-key state is untouched.
+/// Cached per `HKL`.
+pub fn layout_has_altgr(
+    hkl: windows::Win32::UI::Input::KeyboardAndMouse::HKL,
+) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        MapVirtualKeyExW, ToUnicodeEx, MAPVK_VK_TO_VSC_EX, VK_CONTROL, VK_LCONTROL, VK_MENU,
+        VK_RMENU,
+    };
+
+    static CACHE: OnceLock<Mutex<crate::preserved_keys::HklAltGrCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(crate::preserved_keys::HklAltGrCache::default()));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.get_or_probe(hkl.0 as isize, || {
+        let mut keyboard_state = [0u8; 256];
+        keyboard_state[VK_CONTROL.0 as usize] = 0x80;
+        keyboard_state[VK_LCONTROL.0 as usize] = 0x80;
+        keyboard_state[VK_MENU.0 as usize] = 0x80;
+        keyboard_state[VK_RMENU.0 as usize] = 0x80;
+        crate::preserved_keys::layout_has_altgr_with_probe(|vk| {
+            let scan = unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC_EX, hkl) } & 0xFF;
+            let mut buf = [0u16; 4];
+            let count = unsafe { ToUnicodeEx(u32::from(vk), scan, &keyboard_state, &mut buf, 4, hkl) };
+            crate::preserved_keys::is_altgr_output(count, &buf)
+        })
+    })
+}
+
+pub fn current_layout_has_altgr() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
+    layout_has_altgr(unsafe { GetKeyboardLayout(0) })
+}
+
+pub fn vk_for_char_in_layout(
+    ch: char,
+    hkl: windows::Win32::UI::Input::KeyboardAndMouse::HKL,
+) -> Option<u32> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VkKeyScanExW;
+    let code = u16::try_from(ch as u32).ok()?;
+    let result = unsafe { VkKeyScanExW(code, hkl) };
+    if result == -1 {
+        return None;
+    }
+    let shift_state = ((result as u16) >> 8) & 0xFF;
+    // Ignore characters that themselves require Ctrl or Alt on this layout.
+    if shift_state & (2 | 4) != 0 {
+        return None;
+    }
+    Some(u32::from((result as u16) & 0xFF))
+}
+
 /// On Windows, AltGr arrives as Left Control + Right Alt (`VK_LCONTROL` +
-/// `VK_RMENU`). Reject any Ctrl+Alt chord where Right Alt is held or Left Alt
-/// is not held so Polish and other AltGr layouts keep typing their letters.
+/// `VK_RMENU`). On layouts with AltGr, reject any Ctrl+Alt chord where Right
+/// Alt is held or Left Alt is not held so Polish and other AltGr layouts keep
+/// typing their letters.
 pub fn is_altgr_chord(mods: u32, lmenu_down: bool, rmenu_down: bool) -> bool {
-    mods & (RIME_MOD_CONTROL | RIME_MOD_ALT) == (RIME_MOD_CONTROL | RIME_MOD_ALT)
-        && (rmenu_down || !lmenu_down)
+    crate::preserved_keys::is_altgr_chord_for_layout(mods, lmenu_down, rmenu_down, true)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -557,7 +613,15 @@ pub fn ai_shortcut_binding(
 
     let lmenu_down = unsafe { GetKeyState(VK_LMENU.0 as i32) as u16 & 0x8000 != 0 };
     let rmenu_down = unsafe { GetKeyState(VK_RMENU.0 as i32) as u16 & 0x8000 != 0 };
-    ai_shortcut_binding_with_alt_state(vk, lparam, mods, lmenu_down, rmenu_down, state)
+    ai_shortcut_binding_with_alt_state_and_layout(
+        vk,
+        lparam,
+        mods,
+        lmenu_down,
+        rmenu_down,
+        current_layout_has_altgr(),
+        state,
+    )
 }
 
 #[cfg(test)]
@@ -581,13 +645,30 @@ pub fn ai_shortcut_binding_with_alt_state(
     rmenu_down: bool,
     state: &keytao_core::ImeState,
 ) -> Option<MatchedAiShortcut> {
+    ai_shortcut_binding_with_alt_state_and_layout(vk, lparam, mods, lmenu_down, rmenu_down, true, state)
+}
+
+pub fn ai_shortcut_binding_with_alt_state_and_layout(
+    vk: u16,
+    lparam: isize,
+    mods: u32,
+    lmenu_down: bool,
+    rmenu_down: bool,
+    layout_has_altgr: bool,
+    state: &keytao_core::ImeState,
+) -> Option<MatchedAiShortcut> {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
     if (state.ai_bindings.is_empty() && state.ai_shortcuts.is_empty())
         || key_policy::is_system_reserved_modifier(mods)
         || is_shift_vk(vk)
         || is_caps_lock_vk(vk)
-        || is_altgr_chord(mods, lmenu_down, rmenu_down)
+        || crate::preserved_keys::is_altgr_chord_for_layout(
+            mods,
+            lmenu_down,
+            rmenu_down,
+            layout_has_altgr,
+        )
     {
         return None;
     }
@@ -656,7 +737,15 @@ pub fn voice_shortcut_key(
 
     let lmenu_down = unsafe { GetKeyState(VK_LMENU.0 as i32) as u16 & 0x8000 != 0 };
     let rmenu_down = unsafe { GetKeyState(VK_RMENU.0 as i32) as u16 & 0x8000 != 0 };
-    voice_shortcut_key_with_alt_state(vk, lparam, mods, lmenu_down, rmenu_down, state)
+    voice_shortcut_key_with_alt_state_and_layout(
+        vk,
+        lparam,
+        mods,
+        lmenu_down,
+        rmenu_down,
+        current_layout_has_altgr(),
+        state,
+    )
 }
 
 pub fn voice_shortcut_key_with_alt_state(
@@ -667,13 +756,32 @@ pub fn voice_shortcut_key_with_alt_state(
     rmenu_down: bool,
     state: &keytao_core::ImeState,
 ) -> Option<(u32, u32)> {
+    voice_shortcut_key_with_alt_state_and_layout(
+        vk, lparam, mods, lmenu_down, rmenu_down, true, state,
+    )
+}
+
+pub fn voice_shortcut_key_with_alt_state_and_layout(
+    vk: u16,
+    lparam: isize,
+    mods: u32,
+    lmenu_down: bool,
+    rmenu_down: bool,
+    layout_has_altgr: bool,
+    state: &keytao_core::ImeState,
+) -> Option<(u32, u32)> {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
     let shortcut = state.voice_shortcut?;
     if key_policy::is_system_reserved_modifier(mods)
         || is_shift_vk(vk)
         || is_caps_lock_vk(vk)
-        || is_altgr_chord(mods, lmenu_down, rmenu_down)
+        || crate::preserved_keys::is_altgr_chord_for_layout(
+            mods,
+            lmenu_down,
+            rmenu_down,
+            layout_has_altgr,
+        )
     {
         return None;
     }

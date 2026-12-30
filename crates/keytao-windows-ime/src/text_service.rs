@@ -256,6 +256,7 @@ fn activate_service(
         "TSF activated client_id={client_id} activation_flags=0x{activation_flags:08x} thread_mgr_flags=0x{thread_mgr_flags:08x}"
     ));
     refresh_input_context(state, None);
+    crate::state::sync_preserved_keys(state);
     if unsafe { thread_mgr.GetFocus() }.is_ok() {
         start_engine_warmup(state);
     }
@@ -365,6 +366,7 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
 
             if let Some(thread_mgr) = thread_mgr {
                 if let Ok(km) = thread_mgr.cast::<ITfKeystrokeMgr>() {
+                    crate::state::unpreserve_all_keys(&self.state, &km);
                     unsafe {
                         let _ = km.UnadviseKeyEventSink(client_id);
                     }

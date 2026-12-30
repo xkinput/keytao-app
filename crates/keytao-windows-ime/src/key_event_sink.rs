@@ -31,8 +31,8 @@ use windows::{
         },
         System::Threading::{GetCurrentProcessId, GetCurrentThreadId},
         UI::Input::KeyboardAndMouse::{
-            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-            KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK, VK_CAPITAL, VK_LWIN, VK_RWIN,
+            GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+            KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK, VK_CAPITAL, VK_LWIN, VK_RWIN,
         },
         UI::TextServices::*,
         UI::WindowsAndMessaging::{
@@ -3700,16 +3700,29 @@ fn apply_ime_state(
             if mode_changed || effective_ime_state.switch_hint.is_some() {
                 st.clear_host_ascii_override_fields();
             }
-            if aborted_correction_for_session.get() {
+            let shortcuts_changed = if aborted_correction_for_session.get() {
+                let had = st.ime_state.is_some();
                 st.ime_state = None;
                 st.shown_correction_anchor = None;
                 st.prediction_poll_ticks = 0;
                 st.prediction_context = None;
+                had
             } else {
+                let changed = st.ime_state.as_ref().is_none_or(|prev| {
+                    prev.schema_shortcuts != effective_ime_state.schema_shortcuts
+                        || prev.ai_shortcuts != effective_ime_state.ai_shortcuts
+                        || prev.ai_bindings != effective_ime_state.ai_bindings
+                        || prev.voice_shortcut != effective_ime_state.voice_shortcut
+                });
                 st.ime_state = Some(effective_ime_state.clone());
-            }
-            mode_changed
+                changed
+            };
+            (mode_changed, shortcuts_changed)
         };
+        let (mode_changed, shortcuts_changed) = mode_changed;
+        if shortcuts_changed {
+            crate::state::sync_preserved_keys(&state_arc_for_session);
+        }
         let show_mode_hint = (show_mode_hint_on_change && mode_changed)
             || effective_ime_state.switch_hint.is_some();
         {
@@ -4181,6 +4194,12 @@ fn input_engine_paused(shared_state: &SharedState) -> bool {
 }
 
 fn poll_pending_key_state(shared_state: &SharedState, pic: Option<&ITfContext>, mods: u32) {
+    {
+        let mut st = shared_state.borrow_mut();
+        st.preserved_repeat
+            .poll_key_state(|vk| unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 });
+    }
+    crate::state::sync_preserved_keys_if_layout_changed(shared_state);
     let pending = {
         let st = shared_state.borrow();
         st.engine_building || st.reload_in_progress || (st.ime_state.is_none() && st.engine_ready())
@@ -4991,9 +5010,28 @@ impl KeyEventSink_Impl {
         let vk = (wparam.0 & 0xFFFF) as u16;
         let physical_key = PhysicalKey::from_raw(wparam.0, lparam.0);
         let mods = current_mod_mask();
+        let is_ctrl_or_alt =
+            (mods & (keytao_core::RIME_MOD_CONTROL | keytao_core::RIME_MOD_ALT)) != 0;
+        let modifier = modifier_tap_keysym(vk, lparam.0);
+        if modifier.is_none()
+            && (mods & keytao_core::RIME_MOD_ALT != 0)
+            && state
+                .borrow()
+                .preserved_repeat
+                .is_held_vk(input_generation, u32::from(vk), Instant::now())
+        {
+            keytao_core::rt_log!(
+                Level::Verbose,
+                "key",
+                "chord_event",
+                path = "test_key_down",
+                mods = mods,
+                matched = true,
+            );
+            return Ok(true);
+        }
         state.borrow_mut().claimed_key = None;
         // Intervening application shortcuts may never reach OnKeyDown.
-        let modifier = modifier_tap_keysym(vk, lparam.0);
         let swallowed_repeat = if modifier.is_none() {
             state.borrow_mut().modifier_tap_press = None;
             self.ai_tracker
@@ -5007,6 +5045,39 @@ impl KeyEventSink_Impl {
             record_modifier_press(&state, keysym, lparam.0, mods);
             return Ok(false);
         }
+        let eaten = self.test_key_down_non_modifier(
+            &state,
+            pic,
+            vk,
+            physical_key,
+            lparam,
+            mods,
+            swallowed_repeat,
+        )?;
+        if is_ctrl_or_alt {
+            keytao_core::rt_log!(
+                Level::Verbose,
+                "key",
+                "chord_event",
+                path = "test_key_down",
+                mods = mods,
+                matched = eaten,
+            );
+        }
+        Ok(eaten)
+    }
+
+    fn test_key_down_non_modifier(
+        &self,
+        state: &SharedState,
+        pic: Option<&ITfContext>,
+        vk: u16,
+        physical_key: PhysicalKey,
+        lparam: LPARAM,
+        mods: u32,
+        swallowed_repeat: bool,
+    ) -> Result<bool> {
+        let state = state.clone();
         let (composing, schema_shortcut, ai_shortcut, voice_shortcut, voice_esc, voice_error) = {
             let st = state.borrow();
             let ime_state = st.ime_state.as_ref();
@@ -5191,6 +5262,14 @@ impl KeyEventSink_Impl {
         let physical_key = PhysicalKey::from_raw(wparam.0, lparam.0);
         let is_repeat = PhysicalKey::is_repeat(lparam.0);
         let mods = current_mod_mask();
+        if (mods & keytao_core::RIME_MOD_ALT != 0)
+            && state
+                .borrow()
+                .preserved_repeat
+                .is_held_vk(gen, u32::from(vk), Instant::now())
+        {
+            return Ok(true);
+        }
         let claimed = state.borrow_mut().claimed_key.take() == Some((vk, lparam.0));
         let modifier = modifier_tap_keysym(vk, lparam.0);
         let claimed_ai = if modifier.is_none() {
@@ -5418,6 +5497,12 @@ impl KeyEventSink_Impl {
         if ai_hit {
             let gen = state.borrow().input_generation;
             self.ai_tracker.borrow_mut().record_swallowed(gen, physical_key);
+            if mods & keytao_core::RIME_MOD_ALT != 0 {
+                state
+                    .borrow_mut()
+                    .preserved_repeat
+                    .mark_handled(gen, u32::from(vk), Instant::now());
+            }
             if !is_repeat {
                 if let Some(action) = ai_action {
                     let _ = crate::app_actions::launch_action(action.into());
@@ -5444,6 +5529,12 @@ impl KeyEventSink_Impl {
             }
             let gen = state.borrow().input_generation;
             self.ai_tracker.borrow_mut().record_swallowed(gen, physical_key);
+            if mods & keytao_core::RIME_MOD_ALT != 0 {
+                state
+                    .borrow_mut()
+                    .preserved_repeat
+                    .mark_handled(gen, u32::from(vk), Instant::now());
+            }
             let mut clean_state = result.state;
             clean_state.voice_toggle = false;
             if has_commit(&clean_state) || !before_state.preedit.is_empty() {
@@ -5550,6 +5641,7 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
                 return Ok(BOOL::from(false));
             }
             let vk = (wparam.0 & 0xFFFF) as u16;
+            state.borrow_mut().preserved_repeat.on_key_up(vk);
             let physical_key = PhysicalKey::from_raw(wparam.0, lparam.0);
             if self
                 .ai_tracker
@@ -5631,6 +5723,7 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
                 return Ok(BOOL::from(false));
             }
             let vk = (wparam.0 & 0xFFFF) as u16;
+            state.borrow_mut().preserved_repeat.on_key_up(vk);
             let physical_key = PhysicalKey::from_raw(wparam.0, lparam.0);
             if self
                 .ai_tracker
@@ -5757,15 +5850,377 @@ impl ITfKeyEventSink_Impl for KeyEventSink_Impl {
         .or(Ok(BOOL::from(false)))
     }
 
-    fn OnPreservedKey(&self, _pic: Option<&ITfContext>, _rguid: *const GUID) -> Result<BOOL> {
+    fn OnPreservedKey(&self, pic: Option<&ITfContext>, rguid: *const GUID) -> Result<BOOL> {
         guard(|| {
-            if let Some(state) = upgrade_state(&self.state) {
-                state.borrow_mut().modifier_tap_press = None;
-                crate::voice_win::cancel_voice(&state);
-            }
-            Ok(BOOL::from(false))
+            let Some(state) = upgrade_state(&self.state) else {
+                return Ok(BOOL::from(false));
+            };
+            let eaten = self
+                .on_preserved_key_inner(&state, pic, rguid)
+                .unwrap_or(false);
+            Ok(BOOL::from(eaten))
         })
         .or(Ok(BOOL::from(false)))
+    }
+}
+
+impl KeyEventSink_Impl {
+    fn on_preserved_key_inner(
+        &self,
+        state: &SharedState,
+        pic: Option<&ITfContext>,
+        rguid: *const GUID,
+    ) -> Result<bool> {
+        use crate::preserved_keys::slot_from_guid_parts;
+
+        let slot_spec = if rguid.is_null() {
+            None
+        } else {
+            let g = unsafe { *rguid };
+            slot_from_guid_parts(g.data1, g.data2, g.data3, g.data4)
+                .and_then(|slot| state.borrow().preserved_keys.get(slot).map(|spec| (slot, spec)))
+        };
+
+        let Some((_slot, spec)) = slot_spec else {
+            state.borrow_mut().modifier_tap_press = None;
+            crate::voice_win::cancel_voice(state);
+            keytao_core::rt_log!(
+                Level::Verbose,
+                "key",
+                "chord_event",
+                path = "preserved",
+                mods = 0u32,
+                matched = false,
+            );
+            return Ok(false);
+        };
+
+        let now = Instant::now();
+        let eaten = self.dispatch_preserved_spec(state, pic, spec, now)?;
+        keytao_core::rt_log!(
+            Level::Verbose,
+            "key",
+            "chord_event",
+            path = "preserved",
+            mods = spec.tf_mods,
+            matched = eaten,
+        );
+        Ok(eaten)
+    }
+
+    fn dispatch_preserved_spec(
+        &self,
+        state: &SharedState,
+        pic: Option<&ITfContext>,
+        spec: crate::preserved_keys::PreservedKeySpec,
+        now: Instant,
+    ) -> Result<bool> {
+        use crate::app_actions::AppAction;
+        use crate::preserved_keys::{PreservedAiAction, PreservedShortcutKind};
+        use crate::state::FreshBlockStatus;
+
+        let gen = state.borrow().input_generation;
+        if input_engine_paused(state) {
+            self.ai_tracker.borrow_mut().clear(gen);
+            return Ok(false);
+        }
+
+        {
+            let mut st = state.borrow_mut();
+            st.modifier_tap_press = None;
+            if st.preserved_repeat.check_and_refresh_repeat(gen, spec.vk, now) {
+                return Ok(true);
+            }
+        }
+
+        let spec_rime_mods = match spec.kind {
+            PreservedShortcutKind::Schema { rime_mods, .. }
+            | PreservedShortcutKind::Ai { rime_mods, .. }
+            | PreservedShortcutKind::Voice { rime_mods, .. } => rime_mods,
+        };
+        poll_pending_key_state(state, pic, spec_rime_mods);
+
+        let context = match pic {
+            Some(ctx) => ctx.clone(),
+            None => {
+                let mgr = state.borrow().thread_mgr.clone();
+                let Some(ctx) = mgr
+                    .and_then(|m| unsafe { m.GetFocus() }.ok())
+                    .and_then(|d| unsafe { d.GetTop() }.ok())
+                else {
+                    return Ok(false);
+                };
+                ctx
+            }
+        };
+
+        if input_is_blocked(state, Some(&context)) {
+            self.ai_tracker.borrow_mut().clear(gen);
+            clear_input_for_blocked_context(state);
+            if matches!(spec.kind, PreservedShortcutKind::Voice { .. })
+                && crate::state::inspect_voice_fresh_block(state, &context)
+                    == FreshBlockStatus::BlockedField
+            {
+                keytao_core::rt_log!(
+                    Level::Info,
+                    "voice",
+                    "voice_start_refused",
+                    reason = "blocked_field"
+                );
+            }
+            return Ok(false);
+        }
+
+        if !crate::state::deployment_key_pressed(state, Some(&context)) {
+            return Ok(false);
+        }
+
+        let voice_error = state.borrow().voice.is_showing_error();
+        if voice_error && !matches!(spec.kind, PreservedShortcutKind::Voice { .. }) {
+            crate::voice_win::cancel_voice(state);
+        }
+
+        match spec.kind {
+            PreservedShortcutKind::Ai {
+                action: Some(action),
+                ..
+            } => {
+                let (engine_ready, reload_needed) = {
+                    let mut st = state.borrow_mut();
+                    (st.engine_ready(), st.reload_needed_cached())
+                };
+                if !engine_ready {
+                    start_engine_warmup(state);
+                }
+                if reload_needed {
+                    start_reload_if_needed(state);
+                }
+                let app_action = match action {
+                    PreservedAiAction::Assistant => AppAction::AiAssistant,
+                    PreservedAiAction::LiveTranslate => AppAction::AiLiveTranslate,
+                    PreservedAiAction::LivePolish => AppAction::AiLivePolish,
+                };
+                let _ = crate::app_actions::launch_action(app_action);
+                state
+                    .borrow_mut()
+                    .preserved_repeat
+                    .mark_handled(gen, spec.vk, now);
+                Ok(true)
+            }
+            PreservedShortcutKind::Voice { keysym, rime_mods } => {
+                match crate::state::inspect_voice_fresh_block(state, &context) {
+                    FreshBlockStatus::Password => return Ok(false),
+                    FreshBlockStatus::BlockedField => {
+                        keytao_core::rt_log!(
+                            Level::Info,
+                            "voice",
+                            "voice_start_refused",
+                            reason = "blocked_field"
+                        );
+                        return Ok(false);
+                    }
+                    FreshBlockStatus::Allowed => {}
+                }
+                let key = DeferredKey {
+                    keysym,
+                    mods: rime_mods,
+                    enter: false,
+                    modifier_tap: false,
+                    is_repeat: false,
+                };
+                if deferred_input_pending(state, Some(&context)) {
+                    let consumed = defer_key(state, &context, key, false);
+                    flush_deferred_keys(state);
+                    if consumed {
+                        state
+                            .borrow_mut()
+                            .preserved_repeat
+                            .mark_handled(gen, spec.vk, now);
+                    }
+                    return Ok(consumed);
+                }
+                let prepared_engine = {
+                    let mut st = state.borrow_mut();
+                    st.key_context = Some(context.clone());
+                    drop(st);
+                    prepare_engine_for_key(&context, state, KeyEventSource::OnKeyDown)?
+                };
+                let Some(client_id) = prepared_engine else {
+                    let consumed = defer_key(state, &context, key, false);
+                    if consumed {
+                        state
+                            .borrow_mut()
+                            .preserved_repeat
+                            .mark_handled(gen, spec.vk, now);
+                    }
+                    return Ok(consumed);
+                };
+                if !state.borrow().supports_voice() {
+                    let reason = crate::state::voice_client_refusal_reason(&state.borrow());
+                    crate::voice_win::refuse_voice_start(state, &context, reason);
+                    crate::state::sync_preserved_keys(state);
+                    state
+                        .borrow_mut()
+                        .preserved_repeat
+                        .mark_handled(gen, spec.vk, now);
+                    return Ok(true);
+                }
+                let before_state = cached_ime_state(state).unwrap_or_else(ImeState::empty);
+                let Some(result) = process_deferred_key(state, key, &before_state) else {
+                    let already_written =
+                        runtime_session(state).is_some_and(|session| session.consume_failed_key());
+                    let consumed = defer_key(state, &context, key, already_written);
+                    if consumed {
+                        state
+                            .borrow_mut()
+                            .preserved_repeat
+                            .mark_handled(gen, spec.vk, now);
+                    }
+                    return Ok(consumed);
+                };
+                state.borrow_mut().deferred_keys.reset();
+                state.borrow_mut().deployment_loaded_cached();
+                if result.state.voice_toggle {
+                    let mut clean_state = result.state;
+                    clean_state.voice_toggle = false;
+                    if has_commit(&clean_state) || !before_state.preedit.is_empty() {
+                        let _ = apply_ime_state(
+                            &context,
+                            client_id,
+                            state,
+                            clean_state,
+                            false,
+                            false,
+                            None,
+                        );
+                    } else {
+                        state.borrow_mut().ime_state = Some(clean_state);
+                    }
+                    crate::voice_win::toggle_voice(state, &context);
+                    state
+                        .borrow_mut()
+                        .preserved_repeat
+                        .mark_handled(gen, spec.vk, now);
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            PreservedShortcutKind::Schema { keysym, rime_mods }
+            | PreservedShortcutKind::Ai {
+                action: None,
+                keysym,
+                rime_mods,
+            } => {
+                let key = DeferredKey {
+                    keysym,
+                    mods: rime_mods,
+                    enter: false,
+                    modifier_tap: false,
+                    is_repeat: false,
+                };
+                if deferred_input_pending(state, Some(&context)) {
+                    let consumed = defer_key(state, &context, key, false);
+                    flush_deferred_keys(state);
+                    if consumed {
+                        state
+                            .borrow_mut()
+                            .preserved_repeat
+                            .mark_handled(gen, spec.vk, now);
+                    }
+                    return Ok(consumed);
+                }
+                let prepared_engine = {
+                    let mut st = state.borrow_mut();
+                    st.key_context = Some(context.clone());
+                    drop(st);
+                    prepare_engine_for_key(&context, state, KeyEventSource::OnKeyDown)?
+                };
+                let Some(client_id) = prepared_engine else {
+                    let consumed = defer_key(state, &context, key, false);
+                    if consumed {
+                        state
+                            .borrow_mut()
+                            .preserved_repeat
+                            .mark_handled(gen, spec.vk, now);
+                    }
+                    return Ok(consumed);
+                };
+                let before_state = cached_ime_state(state).unwrap_or_else(ImeState::empty);
+                let Some(mut result) = process_deferred_key(state, key, &before_state) else {
+                    let already_written =
+                        runtime_session(state).is_some_and(|session| session.consume_failed_key());
+                    let consumed = defer_key(state, &context, key, already_written);
+                    if consumed {
+                        state
+                            .borrow_mut()
+                            .preserved_repeat
+                            .mark_handled(gen, spec.vk, now);
+                    }
+                    return Ok(consumed);
+                };
+                state.borrow_mut().deferred_keys.reset();
+                state.borrow_mut().deployment_loaded_cached();
+                if let Some(action) = result.state.ai_action {
+                    let _ = crate::app_actions::launch_action(action.into());
+                    state
+                        .borrow_mut()
+                        .preserved_repeat
+                        .mark_handled(gen, spec.vk, now);
+                    return Ok(true);
+                }
+                if result.state.voice_toggle {
+                    if !state.borrow().supports_voice() {
+                        let reason = crate::state::voice_client_refusal_reason(&state.borrow());
+                        crate::voice_win::refuse_voice_start(state, &context, reason);
+                        crate::state::sync_preserved_keys(state);
+                        return Ok(true);
+                    }
+                    let mut clean_state = result.state;
+                    clean_state.voice_toggle = false;
+                    if has_commit(&clean_state) || !before_state.preedit.is_empty() {
+                        let _ = apply_ime_state(
+                            &context,
+                            client_id,
+                            state,
+                            clean_state,
+                            false,
+                            false,
+                            None,
+                        );
+                    } else {
+                        state.borrow_mut().ime_state = Some(clean_state);
+                    }
+                    crate::voice_win::toggle_voice(state, &context);
+                    state
+                        .borrow_mut()
+                        .preserved_repeat
+                        .mark_handled(gen, spec.vk, now);
+                    return Ok(true);
+                }
+                complete_unhandled_key(keysym, rime_mods, &mut result);
+                let ime_state = result.state;
+                let consumed =
+                    should_consume_processed_state(result.accepted, &before_state, &ime_state);
+                if consumed {
+                    if should_apply_processed_state(true, &before_state, &ime_state) {
+                        let _ = apply_ime_state(
+                            &context,
+                            client_id,
+                            state,
+                            ime_state,
+                            true,
+                            false,
+                            None,
+                        );
+                    }
+                    state
+                        .borrow_mut()
+                        .preserved_repeat
+                        .mark_handled(gen, spec.vk, now);
+                }
+                Ok(consumed)
+            }
+        }
     }
 }
 
