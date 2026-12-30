@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../app_icons.dart';
@@ -12,33 +14,44 @@ class BoardSizes extends StatelessWidget {
   final KeyboardDraft draft;
   final DraftEdit edit;
 
+  static const maxHeight = 420.0;
+
   @override
-  Widget build(BuildContext context) => SettingGroup(
-    title: '几何尺寸',
-    children: [
-      for (final (field, label, start, min, max) in const [
-        ('height', '键盘高度', 238, 160.0, 420.0),
-        ('verticalGap', '行间距', 6, 0.0, 20.0),
-        ('horizontalGap', '列间距', 4, 0.0, 20.0),
-        ('outerInset', '外边距', 6, 0.0, 24.0),
-      ])
-        SettingTile.stacked(
-          below: AppSlider(
-            key: ValueKey('board-$field'),
-            label: label,
-            value: ((draft.layout[field] as num?) ?? start).toDouble().clamp(
-              min,
-              max,
+  Widget build(BuildContext context) {
+    double size(String field, double standard) =>
+        (draft.layout[field] as num?)?.toDouble() ?? standard;
+    final rows = math.max(
+      (draft.layout['rows'] as List?)?.length ?? 0,
+      (draft.layout['asciiRows'] as List?)?.length ?? 0,
+    );
+    // The keyboards narrow the gap before a key gets lower than 36.
+    final gapRoom = (size('height', 238) / math.max(1, rows) - 36)
+        .floorToDouble()
+        .clamp(2.0, 20.0);
+    return SettingGroup(
+      title: '几何尺寸',
+      children: [
+        for (final (field, label, standard, min, max) in [
+          ('height', '键盘高度', 238.0, 160.0, maxHeight),
+          ('verticalGap', '行间距', 6.0, 0.0, gapRoom),
+          ('horizontalGap', '列间距', 4.0, 0.0, 20.0),
+          ('outerInset', '外边距', 6.0, 0.0, 24.0),
+        ])
+          SettingTile.stacked(
+            below: AppSlider(
+              key: ValueKey('board-$field'),
+              label: label,
+              value: size(field, standard).clamp(min, max),
+              min: min,
+              max: max,
+              format: (value) => '${value.round()} dp',
+              onChanged: (value) =>
+                  edit(() => draft.setBoard(field, value.round())),
             ),
-            min: min,
-            max: max,
-            format: (value) => '${value.round()} dp',
-            onChanged: (value) =>
-                edit(() => draft.setBoard(field, value.round())),
           ),
-        ),
-    ],
-  );
+      ],
+    );
+  }
 }
 
 /// The rest of 整体布局: names, hints and colour groups.

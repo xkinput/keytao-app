@@ -205,7 +205,9 @@ pub async fn import_package(
     key: &str,
     schema_id: Option<&str>,
 ) -> Result<usize, CoreError> {
-    build_package(core, root, key, schema_id, true).await
+    let result = build_package(core, root, key, schema_id, true).await;
+    crate::component_versions::invalidate_external_version_cache();
+    result
 }
 
 /// Refresh only the dictionary already converted for this package.
@@ -221,9 +223,11 @@ pub async fn refresh_package(
     if schema_id.is_some_and(|id| id != schema.id) {
         return Ok(None);
     }
-    build_package(core, root, key, Some(&schema.id), false)
+    let result = build_package(core, root, key, Some(&schema.id), false)
         .await
-        .map(Some)
+        .map(Some);
+    crate::component_versions::invalidate_external_version_cache();
+    result
 }
 
 async fn build_package(

@@ -66,6 +66,8 @@ pub(crate) fn setup_resolved_runtime(
 pub(crate) fn finalize_rime() -> Result<(), String> {
     {
         let _rime = rime_api_lock();
+        PROCESS_RIME.clear_backend_pool();
+        backend::clear_validated_compiled_schemas();
         learning_rime::on_before_finalize_rime();
         let mut initialized = lock_ignore_poison(&RIME_INITIALIZED);
         if !*initialized {
@@ -324,8 +326,11 @@ pub(crate) fn loaded_deployment_is_current(dirs: &RuntimeDirs) -> bool {
 }
 
 pub(crate) fn loaded_lua_is_current(user_dir: &Path) -> bool {
-    let signature = match loaded_runtime().filter(|dirs| dirs.active_package_key.is_some()) {
-        Some(dirs) => rime_lua::signature_for_runtime(user_dir, &dirs),
+    let signature = match loaded_runtime() {
+        Some(dirs) if dirs.active_package_key.is_some() => {
+            rime_lua::signature_for_runtime(user_dir, &dirs)
+        }
+        Some(_) => rime_lua::flat_signature_cached(user_dir),
         None => rime_lua::signature(user_dir),
     };
     signature.is_ok_and(|signature| *lock_ignore_poison(&RIME_LUA_SIGNATURE) == signature)

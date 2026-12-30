@@ -356,6 +356,15 @@ impl<'a> PackageStore<'a> {
         Ok((entries, stored.meta))
     }
 
+    pub(crate) fn read_stored_at(path: &Path, key: &str) -> Result<StoredPackage, CoreError> {
+        let metadata_path = safe_path(path, "package.json").map_err(CoreError::Other)?;
+        let stored: StoredPackage = serde_json::from_slice(
+            &fs::read(&metadata_path).map_err(|error| context("读取", &metadata_path, error))?,
+        )?;
+        validate_metadata(key, &stored)?;
+        Ok(stored)
+    }
+
     pub(crate) fn file_inventory_at(
         path: &Path,
         key: &str,
@@ -770,6 +779,8 @@ impl<'a> PackageStore<'a> {
             return Err(error);
         }
         // The removal is committed. Drop and the startup sweep retry private staging cleanup.
+        crate::package_schemas::remove_word_support_cache(self.core, key);
+        crate::component_versions::invalidate_external_version_cache();
         if let Err(error) = delete(&tombstone.0)
             .and_then(|()| sync_directory(tombstone.0.parent().unwrap()))
         {

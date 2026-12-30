@@ -16,6 +16,10 @@ use std::sync::{Mutex, MutexGuard};
 /// across engine rebuilding and shared input-state restoration as well.
 static RIME_API_LOCK: Mutex<()> = Mutex::new(());
 pub(super) static USER_CONFIG_NEEDS_FLUSH: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn user_config_needs_flush() -> bool {
+    USER_CONFIG_NEEDS_FLUSH.load(std::sync::atomic::Ordering::Relaxed)
+}
 thread_local! {
     static RIME_API_LOCK_DEPTH: Cell<u32> = const { Cell::new(0) };
 }

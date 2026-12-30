@@ -1047,6 +1047,25 @@ pub extern "C" fn keytao_deployment_blocks_input() -> bool {
     })
 }
 
+/// Whether the process currently holds a live usable input session for the active root.
+#[no_mangle]
+pub extern "C" fn keytao_has_usable_input_session() -> bool {
+    guard("keytao_has_usable_input_session", false, || {
+        deployment_root().is_some_and(|root| keytao_core::has_usable_input_session(&root))
+    })
+}
+
+/// Release any idle background spare session (for example before system sleep).
+#[no_mangle]
+pub extern "C" fn keytao_release_spare_session() {
+    guard("keytao_release_spare_session", (), || {
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        if let Some(runtime) = lock_ignore_poison(&GLOBAL).runtime.clone() {
+            runtime.release_spare_session();
+        }
+    });
+}
+
 /// Whether the deployment sentinel belongs to a live deployer. This reads the filesystem.
 #[no_mangle]
 pub extern "C" fn keytao_deployment_in_progress_at(user_dir: *const c_char) -> bool {
@@ -1869,14 +1888,18 @@ fn write_theme_appearance(
     ) else {
         return false;
     };
-    keytao_theme::write_theme_appearance_to_path(
+    let ok = keytao_theme::write_theme_appearance_to_path(
         &path,
         color_scheme,
         accent_hex,
         corner_radius,
         background_hex,
     )
-    .is_ok()
+    .is_ok();
+    if ok {
+        invalidate_cached_theme();
+    }
+    ok
 }
 
 /// Fit measured candidate widths into a horizontal row.
@@ -2015,7 +2038,10 @@ pub extern "C" fn keytao_apply_theme(theme_path: *const c_char, theme_id: *const
         };
         // ponytail: App and IME theme writes are last-writer-wins across processes.
         match keytao_theme::theme_store::apply_theme(&path, &id) {
-            Ok(()) => true,
+            Ok(()) => {
+                invalidate_cached_theme();
+                true
+            }
             Err(e) => {
                 log_error(format_args!("keytao_apply_theme failed: {e}"));
                 false
@@ -2037,7 +2063,12 @@ pub extern "C" fn keytao_refresh_current_theme(theme_path: *const c_char) -> boo
             return false;
         }
         match keytao_theme::theme_store::refresh_current_theme(&path) {
-            Ok(changed) => changed,
+            Ok(changed) => {
+                if changed {
+                    invalidate_cached_theme();
+                }
+                changed
+            }
             Err(e) => {
                 log_error(format_args!("keytao_refresh_current_theme failed: {e}"));
                 false
@@ -2396,6 +2427,111 @@ pub extern "C" fn keytao_session_set_ascii_mode_json(
     })
 }
 
+/// Add a user word directly from the mobile IME word card without launching the containing app.
+///
+/// Writes to the user dictionary under `.keytao-user-words.lock` using streaming O(1) memory,
+/// and invalidates the isolated deployment receipt when a new word is added so the containing
+/// app deploys it automatically on next launch.
+///
+/// Returns a newly allocated JSON string (`{ok, word, code, alreadyExists, message, needsDeploy}`
+/// or `{ok: false, error}`). Free with `keytao_free_string()`.
+#[no_mangle]
+pub extern "C" fn keytao_quick_add_user_word_json(
+    user_dir: *const c_char,
+    package_key: *const c_char,
+    schema_id: *const c_char,
+    word: *const c_char,
+    code: *const c_char,
+) -> *mut c_char {
+    guard("keytao_quick_add_user_word_json", std::ptr::null_mut(), || {
+        fn decode_required(
+            ptr: *const c_char,
+            missing: &str,
+            invalid_utf8: &str,
+            max_len: usize,
+            too_long: &str,
+        ) -> Result<String, String> {
+            if ptr.is_null() {
+                return Err(missing.into());
+            }
+            let cstr = unsafe { CStr::from_ptr(ptr) };
+            let bytes = cstr.to_bytes();
+            if bytes.len() > max_len {
+                return Err(too_long.into());
+            }
+            std::str::from_utf8(bytes)
+                .map(str::to_owned)
+                .map_err(|_| invalid_utf8.into())
+        }
+
+        fn decode_optional(
+            ptr: *const c_char,
+            invalid_utf8: &str,
+            max_len: usize,
+            too_long: &str,
+        ) -> Result<Option<String>, String> {
+            if ptr.is_null() {
+                return Ok(None);
+            }
+            let cstr = unsafe { CStr::from_ptr(ptr) };
+            let bytes = cstr.to_bytes();
+            if bytes.len() > max_len {
+                return Err(too_long.into());
+            }
+            let text = std::str::from_utf8(bytes).map_err(|_| invalid_utf8.to_string())?;
+            let trimmed = text.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+        }
+
+        let payload = (|| -> Result<serde_json::Value, String> {
+            let dir = decode_required(
+                user_dir,
+                "缺少输入法数据目录",
+                "输入法数据目录编码无效",
+                keytao_core::user_words::QUICK_ADD_MAX_PATH_BYTES,
+                "输入法数据目录路径过长",
+            )?;
+            if dir.trim().is_empty() {
+                return Err("缺少输入法数据目录".into());
+            }
+            let pkg = decode_optional(package_key, "方案包标识编码无效", 256, "方案包标识过长")?;
+            let schema = decode_optional(schema_id, "方案标识编码无效", 256, "方案标识过长")?;
+            let word_text = decode_required(
+                word,
+                "Word must be nonempty and contain no tabs or newlines",
+                "词条编码无效",
+                keytao_core::user_words::QUICK_ADD_MAX_WORD_BYTES,
+                "词条过长",
+            )?;
+            let code_text = decode_required(
+                code,
+                "Code must be nonempty and contain no whitespace",
+                "编码字符无效",
+                keytao_core::user_words::QUICK_ADD_MAX_CODE_BYTES,
+                "编码过长",
+            )?;
+            let result = keytao_core::user_words::quick_add_ime_user_word(
+                Path::new(dir.trim()),
+                pkg.as_deref(),
+                schema.as_deref(),
+                &word_text,
+                &code_text,
+            )?;
+            Ok(serde_json::json!({
+                "ok": true,
+                "word": result.word,
+                "code": result.code,
+                "alreadyExists": result.already_exists,
+                "message": result.message,
+                "needsDeploy": result.needs_deploy,
+            }))
+        })()
+        .unwrap_or_else(|error| serde_json::json!({ "ok": false, "error": error }));
+
+        to_cstring(&payload.to_string())
+    })
+}
+
 /// Free a UTF-8 string returned by keytao-core-ffi.
 ///
 /// # Safety
@@ -2464,51 +2600,104 @@ fn state_json(state: ImeState, accepted: bool) -> String {
     {
         mode_hint.text = hint.into();
     }
-    let mut value = serde_json::json!({
-        "preedit": state.preedit,
-        "commitPreview": state.commit_preview,
-        "cursor": state.cursor,
-        "selStart": state.sel_start,
-        "selEnd": state.sel_end,
-        "candidates": state.candidates,
-        "prediction": state.prediction,
-        "prediction_loading": state.prediction_loading,
-        "cloud_start": state.cloud_start,
-        "cloud_focused": state.cloud_focused,
-        "highlightedCandidateIndex": state.highlighted_candidate_index,
-        "pageSize": state.page_size,
-        "page": state.page,
-        "isLastPage": state.is_last_page,
-        "committed": state.committed.unwrap_or_default(),
-        "delete_before": state.delete_before,
-        "replace_original": state.replace_original,
-        "selectKeys": state.select_keys.unwrap_or_default(),
-        "asciiMode": state.ascii_mode,
-        "chordComposer": state.chord_composer,
-        "englishMode": english_mode,
-        "schemaId": state.schema_id,
-        "schemaName": state.schema_name,
-        "switchHint": state.switch_hint,
-        "accepted": accepted,
-        "candidatePanel": candidate_panel,
-        "modeHint": mode_hint,
-    });
-    if let Some(source) = state.prediction_source {
-        if let Ok(source_val) = serde_json::to_value(source) {
-            value["prediction_source"] = source_val;
-        }
+
+    #[derive(serde::Serialize)]
+    struct SerializedImeState<'a> {
+        preedit: &'a str,
+        #[serde(rename = "commitPreview")]
+        commit_preview: &'a str,
+        cursor: usize,
+        #[serde(rename = "selStart")]
+        sel_start: usize,
+        #[serde(rename = "selEnd")]
+        sel_end: usize,
+        candidates: &'a [keytao_core::Candidate],
+        prediction: bool,
+        prediction_loading: bool,
+        cloud_start: Option<usize>,
+        cloud_focused: bool,
+        #[serde(rename = "highlightedCandidateIndex")]
+        highlighted_candidate_index: usize,
+        #[serde(rename = "pageSize")]
+        page_size: usize,
+        page: usize,
+        #[serde(rename = "isLastPage")]
+        is_last_page: bool,
+        committed: &'a str,
+        delete_before: usize,
+        replace_original: Option<&'a str>,
+        #[serde(rename = "selectKeys")]
+        select_keys: &'a str,
+        #[serde(rename = "asciiMode")]
+        ascii_mode: bool,
+        #[serde(rename = "chordComposer")]
+        chord_composer: bool,
+        #[serde(rename = "englishMode")]
+        english_mode: bool,
+        #[serde(rename = "schemaId")]
+        schema_id: &'a str,
+        #[serde(rename = "schemaName")]
+        schema_name: &'a str,
+        #[serde(rename = "switchHint")]
+        switch_hint: Option<&'a str>,
+        accepted: bool,
+        #[serde(rename = "candidatePanel")]
+        candidate_panel: keytao_theme::CandidatePanelModel,
+        #[serde(rename = "modeHint")]
+        mode_hint: keytao_theme::ModeHintModel,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prediction_source: Option<keytao_core::PredictionSource>,
     }
-    serde_json::to_string(&value).unwrap_or_else(|_| "{}".into())
+
+    let payload = SerializedImeState {
+        preedit: &state.preedit,
+        commit_preview: &state.commit_preview,
+        cursor: state.cursor,
+        sel_start: state.sel_start,
+        sel_end: state.sel_end,
+        candidates: &state.candidates,
+        prediction: state.prediction,
+        prediction_loading: state.prediction_loading,
+        cloud_start: state.cloud_start,
+        cloud_focused: state.cloud_focused,
+        highlighted_candidate_index: state.highlighted_candidate_index,
+        page_size: state.page_size,
+        page: state.page,
+        is_last_page: state.is_last_page,
+        committed: state.committed.as_deref().unwrap_or(""),
+        delete_before: state.delete_before,
+        replace_original: state.replace_original.as_deref(),
+        select_keys: state.select_keys.as_deref().unwrap_or(""),
+        ascii_mode: state.ascii_mode,
+        chord_composer: state.chord_composer,
+        english_mode,
+        schema_id: &state.schema_id,
+        schema_name: &state.schema_name,
+        switch_hint: state.switch_hint.as_deref(),
+        accepted,
+        candidate_panel,
+        mode_hint,
+        prediction_source: state.prediction_source,
+    };
+    serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into())
 }
 
-fn current_theme() -> keytao_theme::ResolvedImeTheme {
+const FFI_THEME_STAT_TTL: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn invalidate_cached_theme() {
+    if let Some(sources) = lock_ignore_poison(&THEME_SOURCES).as_ref() {
+        sources.resolver.invalidate();
+    }
+}
+
+fn current_theme() -> Arc<keytao_theme::ResolvedImeTheme> {
     let mut sources = lock_ignore_poison(&THEME_SOURCES);
     // Without keytao_set_theme_paths() the bundled theme is the whole story, but
     // it still goes through a resolver so the key path never re-parses the YAML.
     sources
         .get_or_insert_with(|| ThemeSources::new(None, None, None))
         .resolver
-        .current()
+        .current_cached_within(FFI_THEME_STAT_TTL)
 }
 
 fn c_string_arg(ptr: *const c_char, name: &str) -> Result<String, String> {
@@ -4115,6 +4304,270 @@ light:
         keytao_set_input_habits_dir(std::ptr::null());
         assert!(lock_ignore_poison(&GLOBAL).input_habits_dir.is_none());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quick_add_user_word_ffi_handles_null_utf8_length_lock_and_receipt() {
+        let decode = |ptr: *mut c_char| -> serde_json::Value {
+            assert!(!ptr.is_null());
+            let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            unsafe { keytao_free_string(ptr) };
+            serde_json::from_str(&s).unwrap()
+        };
+        let dir = smoke_fixture::scratch_dir("ffi-quick-add");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_c = CString::new(dir.to_string_lossy().as_ref()).unwrap();
+        let pkg_c = CString::new("keytao").unwrap();
+        let schema_c = CString::new("keytao").unwrap();
+        let word_c = CString::new("高铁站").unwrap();
+        let code_c = CString::new("gtz").unwrap();
+
+        // 1. Null pointers rejected cleanly without crashing.
+        for (u, w, c) in [
+            (std::ptr::null(), word_c.as_ptr(), code_c.as_ptr()),
+            (dir_c.as_ptr(), std::ptr::null(), code_c.as_ptr()),
+            (dir_c.as_ptr(), word_c.as_ptr(), std::ptr::null()),
+        ] {
+            let res = decode(keytao_quick_add_user_word_json(u, pkg_c.as_ptr(), schema_c.as_ptr(), w, c));
+            assert_eq!(res["ok"], false, "null input must fail: {res}");
+            assert!(res["error"].as_str().is_some_and(|s| !s.is_empty()));
+        }
+
+        // 2. Non-UTF-8 bytes rejected cleanly.
+        let bad_utf8: [u8; 3] = [0xff, 0xfe, 0x00];
+        let bad_ptr = bad_utf8.as_ptr().cast::<c_char>();
+        let bad_word = decode(keytao_quick_add_user_word_json(
+            dir_c.as_ptr(),
+            pkg_c.as_ptr(),
+            schema_c.as_ptr(),
+            bad_ptr,
+            code_c.as_ptr(),
+        ));
+        assert_eq!(bad_word["ok"], false);
+        let bad_code = decode(keytao_quick_add_user_word_json(
+            dir_c.as_ptr(),
+            pkg_c.as_ptr(),
+            schema_c.as_ptr(),
+            word_c.as_ptr(),
+            bad_ptr,
+        ));
+        assert_eq!(bad_code["ok"], false);
+
+        // 3. Too long inputs rejected cleanly.
+        let long_word = CString::new("字".repeat(120)).unwrap(); // 360 UTF-8 bytes > 256
+        let long_word_res = decode(keytao_quick_add_user_word_json(
+            dir_c.as_ptr(),
+            pkg_c.as_ptr(),
+            schema_c.as_ptr(),
+            long_word.as_ptr(),
+            code_c.as_ptr(),
+        ));
+        assert_eq!(long_word_res["ok"], false);
+        let long_code = CString::new("a".repeat(200)).unwrap(); // 200 > 128
+        let long_code_res = decode(keytao_quick_add_user_word_json(
+            dir_c.as_ptr(),
+            pkg_c.as_ptr(),
+            schema_c.as_ptr(),
+            word_c.as_ptr(),
+            long_code.as_ptr(),
+        ));
+        assert_eq!(long_code_res["ok"], false);
+
+        // 4. Invalid whitespace code rejected with Android's exact rule.
+        let space_code = CString::new("gt z").unwrap();
+        let space_res = decode(keytao_quick_add_user_word_json(
+            dir_c.as_ptr(),
+            pkg_c.as_ptr(),
+            schema_c.as_ptr(),
+            word_c.as_ptr(),
+            space_code.as_ptr(),
+        ));
+        assert_eq!(space_res["ok"], false);
+
+        // 5. Locked file returns busy message without modifying dictionary.
+        let lock_file_path = dir.join(keytao_core::user_words::USER_WORDS_LOCK_FILE);
+        let held_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_file_path)
+            .unwrap();
+        keytao_core::lock_file(&held_lock, true).unwrap();
+        let locked_res = decode(keytao_quick_add_user_word_json(
+            dir_c.as_ptr(),
+            pkg_c.as_ptr(),
+            schema_c.as_ptr(),
+            word_c.as_ptr(),
+            code_c.as_ptr(),
+        ));
+        assert_eq!(locked_res["ok"], false);
+        assert_eq!(
+            locked_res["error"],
+            keytao_core::user_words::USER_WORDS_LOCK_BUSY_MESSAGE
+        );
+        assert!(!dir.join(keytao_core::user_words::USER_DICTIONARY).exists());
+        drop(held_lock);
+
+        // 6. Happy path writes dictionary, invalidates package receipt (keeping .keytao-deployed),
+        //    and detects duplicate on second call.
+        let runtime = dir.join("runtime/builtin/keytao");
+        let build = runtime.join("build");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(
+            dir.join(keytao_core::RuntimeDirs::MIGRATION_MARKER),
+            "{\"version\":1,\"runtime_package\":\"builtin/keytao\"}",
+        )
+        .unwrap();
+        std::fs::write(
+            build.join(".keytao-deployed"),
+            "{\"fingerprint\":\"keytao-core/0.1.0;bundled/\",\"schemas\":[\"keytao\"]}",
+        )
+        .unwrap();
+        std::fs::write(build.join("default.yaml"), "schema_list:\n  - schema: keytao\n").unwrap();
+        std::fs::write(build.join("keytao.schema.yaml"), "schema:\n  schema_id: keytao\n").unwrap();
+        std::fs::write(build.join(".keytao-desktop-inputs.json"), "{}").unwrap();
+        std::fs::write(runtime.join(".keytao-package-input-cache.json"), "{}").unwrap();
+
+        let added = decode(keytao_quick_add_user_word_json(
+            dir_c.as_ptr(),
+            pkg_c.as_ptr(),
+            schema_c.as_ptr(),
+            word_c.as_ptr(),
+            code_c.as_ptr(),
+        ));
+        assert_eq!(added["ok"], true, "expected add to succeed: {added}");
+        assert_eq!(added["alreadyExists"], false);
+        assert_eq!(added["needsDeploy"], true);
+        assert_eq!(added["word"], "高铁站");
+        assert_eq!(added["code"], "gtz");
+        let dict_content = std::fs::read_to_string(dir.join("keytao.user.dict.yaml")).unwrap();
+        assert!(dict_content.contains("高铁站\tgtz\n"));
+        assert!(build.join(".keytao-deployed").is_file(), "committed build marker must stay intact");
+        assert!(!build.join(".keytao-desktop-inputs.json").exists(), "receipt must be invalidated for auto-deploy");
+        assert!(!runtime.join(".keytao-package-input-cache.json").exists(), "input cache must be cleared");
+        assert!(
+            keytao_core::isolated_ime_schema_state(&dir, &dir)
+                .is_some_and(|s| s.deployed),
+            "IME keeps using committed build until app deploys"
+        );
+        assert!(
+            !keytao_core::schema_install_state(&dir).deployed,
+            "App sees deployed=false so _deployChangedScheme auto-deploys on next open"
+        );
+
+        let dup = decode(keytao_quick_add_user_word_json(
+            dir_c.as_ptr(),
+            pkg_c.as_ptr(),
+            schema_c.as_ptr(),
+            word_c.as_ptr(),
+            code_c.as_ptr(),
+        ));
+        assert_eq!(dup["ok"], true);
+        assert_eq!(dup["alreadyExists"], true);
+        assert_eq!(dup["needsDeploy"], false);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn has_usable_input_session_and_release_spare_ffi() {
+        const CHILD: &str = "KEYTAO_FFI_USABLE_SPARE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::has_usable_input_session_and_release_spare_ffi"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "keytao-ffi-usable-spare-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("default.yaml"),
+            "config_version: \"1\"\nschema_list:\n  - schema: keytao_ffi_probe\nmenu:\n  page_size: 4\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("default.custom.yaml"),
+            "patch:\n  schema_list:\n    - schema: keytao_ffi_probe\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("keytao_ffi_probe.schema.yaml"),
+            concat!(
+                "schema:\n",
+                "  schema_id: keytao_ffi_probe\n",
+                "  name: FFI Probe\n",
+                "  version: \"1\"\n",
+                "switches:\n",
+                "  - name: ascii_mode\n",
+                "    reset: 0\n",
+                "    states: [中文, 西文]\n",
+                "engine:\n",
+                "  processors: [ascii_composer, speller, selector, express_editor]\n",
+                "  segmentors: [ascii_segmentor, abc_segmentor, fallback_segmentor]\n",
+                "  translators: [table_translator]\n",
+                "speller:\n",
+                "  alphabet: 'abcdefghijklmnopqrstuvwxyz'\n",
+                "translator:\n",
+                "  dictionary: keytao_ffi_probe\n",
+                "  enable_user_dict: false\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("keytao_ffi_probe.dict.yaml"),
+            "---\nname: keytao_ffi_probe\nversion: \"1\"\nsort: by_weight\n...\n甲\ta\t500\n",
+        )
+        .unwrap();
+
+        let rt = ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned());
+        rt.init().unwrap();
+        rt.shutdown().unwrap();
+
+        let cdir = CString::new(dir.to_string_lossy().as_ref()).unwrap();
+        assert!(keytao_init(cdir.as_ptr(), cdir.as_ptr()));
+        let sess = keytao_create_session();
+        assert!(!sess.is_null());
+        assert!(keytao_has_usable_input_session());
+
+        // Reload drops live engines while keeping the FFI session pointer non-null:
+        // keytao_has_usable_input_session() must immediately report false.
+        assert!(keytao_reload());
+        assert!(!keytao_has_usable_input_session());
+
+        // Calling keytao_release_spare_session() is safe and drains any spare.
+        keytao_release_spare_session();
+
+        // State JSON parity: check all 27 keys exist and have exact types.
+        let json_ptr = keytao_session_process_key_json(sess, b'a' as u32, 0);
+        assert!(!json_ptr.is_null());
+        let text = unsafe { CStr::from_ptr(json_ptr) }.to_str().unwrap().to_owned();
+        unsafe { keytao_free_string(json_ptr) };
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let obj = parsed.as_object().unwrap();
+        for key in [
+            "preedit", "commitPreview", "cursor", "selStart", "selEnd", "candidates",
+            "prediction", "prediction_loading", "cloud_start", "cloud_focused",
+            "highlightedCandidateIndex", "pageSize", "page", "isLastPage", "committed",
+            "delete_before", "replace_original", "selectKeys", "asciiMode", "chordComposer",
+            "englishMode", "schemaId", "schemaName", "switchHint", "accepted",
+            "candidatePanel", "modeHint",
+        ] {
+            assert!(obj.contains_key(key), "missing key {key} in state_json");
+        }
+        assert_eq!(obj.len(), 27);
+
+        keytao_destroy_session(sess);
+        clear_global();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

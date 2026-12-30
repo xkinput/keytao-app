@@ -210,13 +210,16 @@ struct KeyTaoImeState: Decodable {
         ((try? container.decodeIfPresent(Value.self, forKey: key)) ?? nil) ?? fallback
     }
 
+    private static let decoder = JSONDecoder()
+
     /// Decodes a string keytao-core-ffi handed over and frees it.
     static func consuming(_ json: UnsafeMutablePointer<CChar>?) -> KeyTaoImeState? {
         guard let json else { return nil }
         defer { keytao_free_string(json) }
-        guard let data = String(cString: json).data(using: .utf8) else { return nil }
+        let length = strlen(json)
+        let data = Data(bytesNoCopy: json, count: length, deallocator: .none)
         do {
-            return try JSONDecoder().decode(KeyTaoImeState.self, from: data)
+            return try Self.decoder.decode(KeyTaoImeState.self, from: data)
         } catch {
             NSLog("KeyTao: failed to decode IME state JSON: %@", "\(error)")
             return nil
@@ -226,11 +229,17 @@ struct KeyTaoImeState: Decodable {
 
 extension String {
     /// Converts a Unicode scalar offset from `ImeState` into the UTF-16 offset
-    /// IMKit counts `NSRange` in. The conversion lives in keytao-core so that
-    /// every frontend agrees on the unit.
+    /// IMKit counts `NSRange` in, matching `keytao_core::utf16_offset_from_chars`
+    /// without crossing FFI on the key path.
     func keytaoUtf16Offset(fromCharacterOffset offset: Int) -> Int {
         guard offset > 0, !isEmpty else { return 0 }
-        let converted = withCString { keytao_utf16_offset_from_chars($0, UInt32(clamping: offset)) }
-        return Swift.min(Int(converted), utf16.count)
+        var remaining = offset
+        var units = 0
+        for scalar in unicodeScalars {
+            units += scalar.utf16.count
+            remaining -= 1
+            if remaining == 0 { break }
+        }
+        return Swift.min(units, utf16.count)
     }
 }

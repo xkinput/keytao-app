@@ -442,6 +442,47 @@ object KeytaoNativeBridge {
         runCatching { nativeDiscardPredictionAfterDelete(session) }
     }
 
+    fun candidateWordAction(
+        userDir: String,
+        packageKey: String,
+        schemaId: String,
+        action: String,
+        word: String,
+        code: String,
+        newWord: String? = null,
+        newCode: String? = null,
+        restoreChain: List<String>? = null,
+    ): CandidateWordActionResult {
+        if (!loaded) return CandidateWordActionResult(ok = false, error = "本地输入法核心未就绪")
+        val restoreJson = restoreChain?.let { JSONArray(it).toString() }
+        val raw = runCatching {
+            nativeCandidateWordAction(
+                userDir,
+                packageKey,
+                schemaId,
+                action,
+                word,
+                code,
+                newWord,
+                newCode,
+                restoreJson,
+            )
+        }.getOrNull() ?: return CandidateWordActionResult(ok = false, error = "更新词库失败")
+        return runCatching {
+            val json = JSONObject(raw)
+            val prevArray = json.optJSONArray("previousChain")
+            val prevList = prevArray?.let { arr -> List(arr.length()) { arr.optString(it) } }
+            CandidateWordActionResult(
+                ok = json.optBoolean("ok", false),
+                message = json.optString("message").ifBlank { null },
+                error = json.optString("error").ifBlank { null },
+                resolvedCode = json.optString("resolvedCode").ifBlank { null },
+                needsDeploy = json.optBoolean("needsDeploy", false),
+                previousChain = prevList,
+            )
+        }.getOrElse { CandidateWordActionResult(ok = false, error = "解析词库操作结果失败") }
+    }
+
     fun setAsciiMode(session: Long, enabled: Boolean): KeytaoImeState? {
         if (!loaded || session == 0L) return null
         return KeytaoImeState.fromJson(
@@ -616,6 +657,18 @@ object KeytaoNativeBridge {
         word: String,
         code: String,
     ): String?
+
+    external fun nativeCandidateWordAction(
+        userDir: String,
+        packageKey: String,
+        schemaId: String,
+        action: String,
+        word: String,
+        code: String,
+        newWord: String?,
+        newCode: String?,
+        restoreChainJson: String?,
+    ): String?
 }
 
 data class QuickAddWordResult(
@@ -624,6 +677,15 @@ data class QuickAddWordResult(
     val error: String? = null,
     val alreadyExists: Boolean = false,
     val needsDeploy: Boolean = false,
+)
+
+data class CandidateWordActionResult(
+    val ok: Boolean,
+    val message: String? = null,
+    val error: String? = null,
+    val resolvedCode: String? = null,
+    val needsDeploy: Boolean = false,
+    val previousChain: List<String>? = null,
 )
 
 data class KeytaoRimeSchema(

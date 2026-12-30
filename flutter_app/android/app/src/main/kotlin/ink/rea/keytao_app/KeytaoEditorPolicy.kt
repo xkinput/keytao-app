@@ -146,6 +146,59 @@ internal object KeytaoEditorPolicy {
     fun isDirectInputEditor(inputType: Int): Boolean = resolveInitialLayer(inputType) != null
 
     /**
+     * Password, URL, e-mail, number, and TYPE_NULL (no-composing) editors stay on
+     * floating-label presentation even when embedded mode is turned on.
+     */
+    fun allowsEmbeddedComposition(inputType: Int): Boolean {
+        if (isPasswordEditor(inputType) || isDirectInputEditor(inputType)) return false
+        if (inputType and InputType.TYPE_MASK_CLASS != InputType.TYPE_CLASS_TEXT) return false
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        return variation != InputType.TYPE_TEXT_VARIATION_URI &&
+            variation != InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS &&
+            variation != InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS
+    }
+
+    fun defaultPreeditPresentation(
+        inputViewShown: Boolean,
+        candidateStripOnly: Boolean,
+        embeddedComposition: Boolean,
+        editorAllowsEmbedded: Boolean = true,
+    ): PreeditPresentation =
+        if (inputViewShown && !candidateStripOnly && (!embeddedComposition || !editorAllowsEmbedded)) {
+            PreeditPresentation.FLOATING_LABEL
+        } else {
+            PreeditPresentation.EDITOR_COMPOSING
+        }
+
+    fun shouldShowFloatingCode(
+        inputViewShown: Boolean,
+        editorUpdatePending: Boolean,
+        emojiSearchActive: Boolean,
+        quickAddShowing: Boolean,
+        voiceActive: Boolean,
+        aiPanelBlocking: Boolean,
+        isPackageSwitcher: Boolean,
+        preedit: String,
+    ): Boolean =
+        inputViewShown &&
+            !editorUpdatePending &&
+            !emojiSearchActive &&
+            !quickAddShowing &&
+            !voiceActive &&
+            !aiPanelBlocking &&
+            !isPackageSwitcher &&
+            preedit.isNotEmpty()
+
+    fun adjustOffsetAfterRemovingSpan(pos: Int, spanStart: Int, spanEnd: Int): Int {
+        if (pos < 0 || spanStart < 0 || spanEnd <= spanStart) return pos
+        return when {
+            pos <= spanStart -> pos
+            pos >= spanEnd -> pos - (spanEnd - spanStart)
+            else -> spanStart
+        }
+    }
+
+    /**
      * What the Enter key should read, following `EditorInfo.actionLabel` first and
      * the `IME_ACTION_*` code second.
      *
@@ -433,5 +486,244 @@ internal object KeytaoEditorPolicy {
 
     private fun rangesOverlap(left: TextUnitRange, right: TextUnitRange): Boolean {
         return left.start < right.endExclusive && right.start < left.endExclusive
+    }
+}
+
+internal enum class HostSelectionUpdateOutcome {
+    OWN_CURRENT,
+    OWN_STALE,
+    EXTERNAL,
+}
+
+/**
+ * Tracks `InputConnection` commits and composing-span mutations we initiated so
+ * delayed Binder `onUpdateSelection` callbacks from our own edits are not
+ * mistaken for external taps, and editors that omit `candidatesStart/End`
+ * continue composing until the caret actually leaves our expected position.
+ */
+internal class KeytaoHostComposingTracker {
+    private data class ExpectedSelectionUpdate(
+        val selStart: Int,
+        val selEnd: Int,
+        val spanStart: Int,
+        val spanEnd: Int,
+        val delta: Int,
+        val spanLength: Int,
+        val composing: Boolean,
+    )
+
+    private var selStart: Int = -1
+    private var selEnd: Int = -1
+    var spanStart: Int = -1
+        private set
+    var spanEnd: Int = -1
+        private set
+    private val pending = ArrayDeque<ExpectedSelectionUpdate>()
+
+    fun reset(initialSelStart: Int = -1, initialSelEnd: Int = -1) {
+        selStart = initialSelStart
+        selEnd = initialSelEnd
+        spanStart = -1
+        spanEnd = -1
+        pending.clear()
+    }
+
+    fun onCommit(textLength: Int, deleteBefore: Int = 0) {
+        val hadSpan = spanStart >= 0 && spanEnd >= spanStart
+        val base = when {
+            hadSpan -> spanStart
+            selStart >= 0 && selEnd >= 0 -> minOf(selStart, selEnd)
+            else -> -1
+        }
+        val oldCaret = when {
+            selStart >= 0 -> selStart
+            hadSpan -> spanEnd
+            else -> -1
+        }
+        spanStart = -1
+        spanEnd = -1
+        if (base >= 0) {
+            val newCaret = (base - deleteBefore + textLength).coerceAtLeast(0)
+            val delta = if (oldCaret >= 0) newCaret - oldCaret else textLength - deleteBefore
+            selStart = newCaret
+            selEnd = newCaret
+            enqueue(
+                ExpectedSelectionUpdate(
+                    selStart = newCaret,
+                    selEnd = newCaret,
+                    spanStart = -1,
+                    spanEnd = -1,
+                    delta = delta,
+                    spanLength = 0,
+                    composing = false,
+                ),
+            )
+        } else {
+            enqueue(
+                ExpectedSelectionUpdate(
+                    selStart = -1,
+                    selEnd = -1,
+                    spanStart = -1,
+                    spanEnd = -1,
+                    delta = textLength - deleteBefore,
+                    spanLength = 0,
+                    composing = false,
+                ),
+            )
+        }
+    }
+
+    fun onClearComposing() = onCommit(textLength = 0)
+
+    fun onSetComposing(textLength: Int, caretUtf16: Int = textLength) {
+        val clampedCaret = caretUtf16.coerceIn(0, textLength)
+        val hadSpan = spanStart >= 0 && spanEnd >= spanStart
+        val base = when {
+            hadSpan -> spanStart
+            selStart >= 0 && selEnd >= 0 -> minOf(selStart, selEnd)
+            else -> -1
+        }
+        val oldCaret = when {
+            selStart >= 0 -> selStart
+            hadSpan -> spanEnd
+            else -> -1
+        }
+        if (base >= 0) {
+            val newSpanEnd = base + textLength
+            val newCaret = base + clampedCaret
+            val delta = if (oldCaret >= 0) newCaret - oldCaret else clampedCaret
+            spanStart = base
+            spanEnd = newSpanEnd
+            selStart = newCaret
+            selEnd = newCaret
+            enqueue(
+                ExpectedSelectionUpdate(
+                    selStart = newCaret,
+                    selEnd = newCaret,
+                    spanStart = base,
+                    spanEnd = newSpanEnd,
+                    delta = delta,
+                    spanLength = textLength,
+                    composing = true,
+                ),
+            )
+        } else {
+            enqueue(
+                ExpectedSelectionUpdate(
+                    selStart = -1,
+                    selEnd = -1,
+                    spanStart = -1,
+                    spanEnd = -1,
+                    delta = clampedCaret,
+                    spanLength = textLength,
+                    composing = true,
+                ),
+            )
+        }
+    }
+
+    fun onUpdateSelection(
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int,
+        hostComposing: Boolean,
+    ): HostSelectionUpdateOutcome {
+        val matchIndex = pending.indexOfFirst { expected ->
+            matches(expected, oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        }
+        if (matchIndex >= 0) {
+            val matched = pending[matchIndex]
+            repeat(matchIndex + 1) { pending.removeFirst() }
+            if (pending.isNotEmpty()) {
+                return HostSelectionUpdateOutcome.OWN_STALE
+            }
+            selStart = newSelStart
+            selEnd = newSelEnd
+            if (hostComposing) {
+                if (candidatesStart >= 0 && candidatesEnd >= candidatesStart) {
+                    spanStart = candidatesStart
+                    spanEnd = candidatesEnd
+                } else if (matched.composing && matched.spanStart >= 0 && newSelStart < matched.spanEnd) {
+                    // Editor (e.g. InputFilter) rejected or truncated composing text without moving caret out.
+                    spanStart = matched.spanStart
+                    spanEnd = newSelStart.coerceAtLeast(matched.spanStart)
+                }
+            } else {
+                spanStart = -1
+                spanEnd = -1
+            }
+            return HostSelectionUpdateOutcome.OWN_CURRENT
+        }
+        if (!hostComposing) {
+            pending.clear()
+            selStart = newSelStart
+            selEnd = newSelEnd
+            spanStart = -1
+            spanEnd = -1
+            return HostSelectionUpdateOutcome.EXTERNAL
+        }
+        if (!KeytaoEditorPolicy.shouldAbandonCompositionOnSelectionUpdate(
+                hostComposing = true,
+                newSelStart = newSelStart,
+                newSelEnd = newSelEnd,
+                candidatesStart = candidatesStart,
+                candidatesEnd = candidatesEnd,
+            )
+        ) {
+            pending.clear()
+            selStart = newSelStart
+            selEnd = newSelEnd
+            spanStart = candidatesStart
+            spanEnd = candidatesEnd
+            return HostSelectionUpdateOutcome.OWN_CURRENT
+        }
+        pending.clear()
+        return HostSelectionUpdateOutcome.EXTERNAL
+    }
+
+    private fun enqueue(update: ExpectedSelectionUpdate) {
+        if (pending.size >= 32) pending.removeFirst()
+        pending.addLast(update)
+    }
+
+    private fun matches(
+        expected: ExpectedSelectionUpdate,
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int,
+    ): Boolean {
+        if (newSelStart < 0 || newSelStart != newSelEnd) return false
+        if (!expected.composing) {
+            if (candidatesStart >= 0 && candidatesEnd > candidatesStart) return false
+            return if (expected.selStart >= 0) {
+                newSelStart == expected.selStart
+            } else {
+                oldSelStart >= 0 && oldSelStart == oldSelEnd && (newSelStart - oldSelStart) == expected.delta
+            }
+        }
+        if (candidatesStart >= 0 && candidatesEnd >= candidatesStart) {
+            if (newSelStart !in candidatesStart..candidatesEnd) return false
+            if (expected.spanStart >= 0 && candidatesStart != expected.spanStart) return false
+            return (candidatesEnd - candidatesStart) == expected.spanLength ||
+                (expected.selStart >= 0 && newSelStart == expected.selStart)
+        }
+        if (expected.selStart >= 0 && newSelStart == expected.selStart) return true
+        if (expected.selStart < 0 && oldSelStart >= 0 && oldSelStart == oldSelEnd &&
+            (newSelStart - oldSelStart) == expected.delta
+        ) {
+            return true
+        }
+        // InputFilter or custom editor that omits candidate spans and leaves the caret
+        // unchanged inside our composing span.
+        return expected.spanStart >= 0 &&
+            oldSelStart == newSelStart &&
+            oldSelEnd == newSelEnd &&
+            newSelStart in expected.spanStart..expected.spanEnd
     }
 }

@@ -551,6 +551,7 @@ where
             }
         }
         receipt.finish()?;
+        crate::component_versions::invalidate_external_version_cache();
         crate::runtime_materialize::set_pending_english_refresh(&root, false)
             .map_err(|error| error.to_string())?;
         addon_schema_status(core, || Ok(root), id.into()).map_err(|error| error.to_string())
@@ -598,6 +599,7 @@ pub async fn addon_schema_uninstall(
             receipt.finish()?;
             ensure_easy_english_deployed(core, host).await.map_err(|error| error.to_string())?;
         }
+        crate::component_versions::invalidate_external_version_cache();
         addon_schema_status(core, || Ok(root), id.into()).map_err(|error| error.to_string())
     }
     .await;

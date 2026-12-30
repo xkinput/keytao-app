@@ -12,10 +12,9 @@ enum Tone { neutral, accent, success, warning, error }
 
 /// Repeats while it is on screen. Under reduced motion it stays at the start.
 class _Loop extends StatefulWidget {
-  const _Loop({required this.period, required this.builder, this.child});
+  const _Loop({required this.period, required this.builder});
   final Duration period;
   final ValueWidgetBuilder<double> builder;
-  final Widget? child;
 
   @override
   State<_Loop> createState() => _LoopState();
@@ -47,38 +46,88 @@ class _LoopState extends State<_Loop> with SingleTickerProviderStateMixin {
   Widget build(BuildContext context) => ValueListenableBuilder(
     valueListenable: _controller,
     builder: widget.builder,
-    child: widget.child,
   );
 }
 
 /// A turning circle inside a control.
-class Spinner extends StatelessWidget {
+class Spinner extends StatefulWidget {
   const Spinner({super.key, required this.size, this.color});
   final double size;
   final Color? color;
 
   @override
-  Widget build(BuildContext context) => _Loop(
-    period: const Duration(seconds: 1),
-    builder: (_, turn, child) =>
-        Transform.rotate(angle: turn * 6.283185307179586, child: child),
-    child: Icon(AppIcons.loader2, size: size, color: color),
+  State<Spinner> createState() => _SpinnerState();
+}
+
+class _SpinnerState extends State<Spinner> with SingleTickerProviderStateMixin {
+  late final _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(seconds: 1),
+  );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (AppMotion.reduced(context)) {
+      _controller.value = 0;
+    } else if (!_controller.isAnimating) {
+      _controller.repeat();
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => RepaintBoundary(
+    child: RotationTransition(
+      turns: _controller,
+      child: Icon(AppIcons.loader2, size: widget.size, color: widget.color),
+    ),
   );
 }
 
 /// Fades its child to half and back, for content that is still loading.
-class LoadingPulse extends StatelessWidget {
+class LoadingPulse extends StatefulWidget {
   const LoadingPulse({super.key, required this.child});
   final Widget child;
 
   @override
-  Widget build(BuildContext context) => _Loop(
-    period: const Duration(milliseconds: 1600),
-    builder: (_, value, child) => Opacity(
-      opacity: 1 - .5 * Curves.easeInOut.transform(1 - (2 * value - 1).abs()),
-      child: child,
-    ),
-    child: child,
+  State<LoadingPulse> createState() => _LoadingPulseState();
+}
+
+class _LoadingPulseState extends State<LoadingPulse>
+    with SingleTickerProviderStateMixin {
+  late final _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 800),
+  );
+  late final _opacity = Tween<double>(begin: 1.0, end: 0.5).animate(
+    CurvedAnimation(parent: _controller, curve: Curves.easeInOut),
+  );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (AppMotion.reduced(context)) {
+      _controller.value = 0;
+    } else if (!_controller.isAnimating) {
+      _controller.repeat(reverse: true);
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => RepaintBoundary(
+    child: FadeTransition(opacity: _opacity, child: widget.child),
   );
 }
 

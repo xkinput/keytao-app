@@ -344,7 +344,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
                 if !event.isARepeat { Self.aiLiveBar?.applyCurrentResult() }
                 return true
             }
-            if event.keyCode == kVK_Escape, !hasComposition, candidatePanel?.isVisible != true {
+            if event.keyCode == kVK_Escape, !hasComposition, candidatePanel?.isShowingCandidates != true {
                 if !event.isARepeat { Self.aiLiveBar?.dismiss() }
                 return true
             }
@@ -427,13 +427,13 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
 
         let usesEnterPath = keytao_key_policy_is_enter(keyval)
             && modifiers & (rimeModifierControl | rimeModifierAlt) == 0
-        let theme = deploymentTheme ?? ImeThemeManager.shared.theme()
+        let theme = deploymentTheme ?? ImeThemeManager.shared.themeForKeyPath()
         let ffiStarted = recordsTiming ? DispatchTime.now().uptimeNanoseconds : 0
         let json = usesEnterPath
             ? keytao_session_process_enter_json(session)
             : keytao_session_process_key_with_panel_json(
                 session, keyval, modifiers,
-                candidatePanel?.isVisible == true
+                candidatePanel?.isShowingCandidates == true
                     && (!theme.ui.hideCandidatePanel || normalCandidateModel?.isPackageSwitcher == true
                         || normalCandidateModel?.isPrediction == true),
                 theme.panel.orientation == .vertical
@@ -657,7 +657,9 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
                 Self.aiLiveBar?.notifyTypingActivity(isComposing: state.hasComposition)
             }
         }
-        KeyTaoRuntime.shared.refreshDeploymentHint()
+        if KeyTaoRuntime.shared.deploymentHint != nil || showingDeploymentHint {
+            KeyTaoRuntime.shared.refreshDeploymentHint()
+        }
         guard inputContextGeneration.isCurrent(generation) else { return }
         showDeploymentIndicator(client: client, theme: theme)
         if let hint = state.switchHint, inputContextGeneration.isCurrent(generation) {
@@ -1198,11 +1200,15 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         }
     }
 
-    private func hideCandidates() {
+    private func hideCandidates(immediate: Bool = true) {
         candidatePanel?.onSelect = nil
         candidatePanel?.onPageChange = nil
         candidatePanel?.wordActionContext = nil
-        candidatePanel?.orderOut(nil)
+        if immediate {
+            candidatePanel?.orderOut(nil)
+        } else {
+            candidatePanel?.hideBetweenWords()
+        }
     }
 
     private func showModeIndicator(_ modeHint: KeyTaoModeHintModel, client: IMKTextInput?, theme: ImeTheme) {
@@ -1242,7 +1248,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
             if let model = normalCandidateModel {
                 showCandidates(model, client: client, theme: theme())
             } else {
-                hideCandidates()
+                hideCandidates(immediate: !isActive || Self.shuttingDown)
             }
         }
     }
@@ -1252,10 +1258,16 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
     }
 
     private func deploymentKeyPressed(client: IMKTextInput?) -> ImeTheme? {
+        if session != nil && keytao_has_usable_input_session()
+            && !keytao_deployment_blocks_input()
+            && KeyTaoRuntime.shared.deploymentHint == nil
+            && !showingDeploymentHint {
+            return nil
+        }
         keytao_deployment_key_pressed()
         KeyTaoRuntime.shared.refreshDeploymentHint()
         guard KeyTaoRuntime.shared.deploymentHint != nil else { return nil }
-        let theme = ImeThemeManager.shared.theme()
+        let theme = ImeThemeManager.shared.themeForKeyPath()
         showDeploymentIndicator(client: client, theme: theme)
         return theme
     }
@@ -1299,7 +1311,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
     }
 
     private func handleCandidateSelection(index: Int, client: IMKTextInput?) {
-        guard isActive, candidatePanel?.isVisible == true, index >= 0 else { return }
+        guard isActive, candidatePanel?.isShowingCandidates == true, index >= 0 else { return }
         guard let session = ensureSession() else { return }
         guard let state = KeyTaoImeState.consuming(
             keytao_session_select_candidate_json(session, UInt32(index))
@@ -1308,7 +1320,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
     }
 
     private func handlePageChange(backward: Bool, client: IMKTextInput?) {
-        guard isActive, candidatePanel?.isVisible == true else { return }
+        guard isActive, candidatePanel?.isShowingCandidates == true else { return }
         guard let session = ensureSession() else { return }
         guard let state = KeyTaoImeState.consuming(
             keytao_session_change_page_json(session, backward)
@@ -1437,6 +1449,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
     }
 
     private func runtimeDidReload() {
+        ImeThemeManager.shared.invalidateCache()
         updateCachedInputMenuTitles()
         clearPendingSyntheticKeys()
         pendingCorrectionToken &+= 1
@@ -1530,7 +1543,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         guard let state = KeyTaoImeState.consuming(
             keytao_session_process_modifier_tap_json(session, keyval)
         ) else { return false }
-        let theme = deploymentTheme ?? ImeThemeManager.shared.theme()
+        let theme = deploymentTheme ?? ImeThemeManager.shared.themeForKeyPath()
         apply(state, to: client, theme: theme)
         guard inputContextGeneration.isCurrent(generation) else { return state.accepted }
         let handled = state.accepted || englishMode != wasEnglishMode
@@ -1799,11 +1812,11 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
 
     private static func activeImePopupController() -> KeyTaoInputController? {
         if let focused = focusedController,
-           focused.hasComposition || focused.normalCandidateModel?.isPrediction == true || focused.candidatePanel?.isVisible == true {
+           focused.hasComposition || focused.normalCandidateModel?.isPrediction == true || focused.candidatePanel?.isShowingCandidates == true {
             return focused
         }
         return controllers.allObjects.first {
-            $0.hasComposition || $0.normalCandidateModel?.isPrediction == true || $0.candidatePanel?.isVisible == true
+            $0.hasComposition || $0.normalCandidateModel?.isPrediction == true || $0.candidatePanel?.isShowingCandidates == true
         }
     }
 
@@ -1812,7 +1825,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
             clearMarkedText(client: activeClient)
         }
         keytao_clear_prediction_context()
-        if normalCandidateModel?.isPrediction == true || candidatePanel?.isVisible == true {
+        if normalCandidateModel?.isPrediction == true || candidatePanel?.isShowingCandidates == true {
             normalCandidateModel = nil
             hideCandidates()
         }
@@ -1844,7 +1857,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
             }
             return (
                 hasComposition: active.hasComposition,
-                hasVisiblePopup: active.normalCandidateModel?.isPrediction == true || active.candidatePanel?.isVisible == true
+                hasVisiblePopup: active.normalCandidateModel?.isPrediction == true || active.candidatePanel?.isShowingCandidates == true
             )
         }
         panel.dismissImePopup = {
@@ -1999,7 +2012,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
             mode: mode,
             theme: ImeThemeManager.shared.theme(),
             near: anchor,
-            preferAbove: hasComposition || candidatePanel?.isVisible == true,
+            preferAbove: hasComposition || candidatePanel?.isShowingCandidates == true,
             capture: { [weak self, weak client] in
                 guard let self, let client, !IsSecureEventInputEnabled(),
                       self.isActive, self.activeClient === client, !self.hasComposition else {

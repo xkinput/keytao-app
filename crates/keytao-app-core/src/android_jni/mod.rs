@@ -2232,3 +2232,65 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeQuickAd
         jni_string(&mut env, &payload.to_string())
     })
 }
+
+/// Executes Android IME candidate word actions (`pin_candidate`, `hide_candidate`,
+/// `replace_candidate`, `restore_chain`) directly through `dictionary_editor`.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeCandidateWordAction(
+    mut env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    user_dir: JString<'_>,
+    package_key: JString<'_>,
+    schema_id: JString<'_>,
+    action: JString<'_>,
+    word: JString<'_>,
+    code: JString<'_>,
+    new_word: JString<'_>,
+    new_code: JString<'_>,
+    restore_chain_json: JString<'_>,
+) -> jstring {
+    android_jni_guard("nativeCandidateWordAction", std::ptr::null_mut(), || {
+        let Some(user_dir) = optional_jni_path(&mut env, user_dir) else {
+            return jni_string(
+                &mut env,
+                &serde_json::json!({ "ok": false, "error": "缺少输入法数据目录" }).to_string(),
+            );
+        };
+        let package_key = optional_jni_text(&mut env, package_key).unwrap_or_default();
+        let schema_id = optional_jni_text(&mut env, schema_id).unwrap_or_default();
+        let action = optional_jni_text(&mut env, action).unwrap_or_default();
+        let word = optional_jni_raw_text(&mut env, word).unwrap_or_default();
+        let code = optional_jni_raw_text(&mut env, code).unwrap_or_default();
+        let new_word = optional_jni_raw_text(&mut env, new_word);
+        let new_code = optional_jni_raw_text(&mut env, new_code);
+        let restore_words = optional_jni_raw_text(&mut env, restore_chain_json)
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok());
+        let data_dir = keytao_core::android_libjd_data_root();
+        let payload = match crate::dictionary_editor::ime_candidate_word_action(
+            &user_dir,
+            data_dir.as_deref(),
+            &package_key,
+            &schema_id,
+            &action,
+            &word,
+            &code,
+            new_word.as_deref(),
+            new_code.as_deref(),
+            restore_words.as_deref(),
+        ) {
+            Ok(result) => serde_json::json!({
+                "ok": true,
+                "message": result.message,
+                "resolvedCode": result.resolved_code,
+                "needsDeploy": result.needs_deploy,
+                "previousChain": result.previous_chain,
+            }),
+            Err(error) => serde_json::json!({
+                "ok": false,
+                "error": error.to_string(),
+            }),
+        };
+        jni_string(&mut env, &payload.to_string())
+    })
+}

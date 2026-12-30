@@ -114,7 +114,7 @@ impl ImeRuntimeSession {
         let result =
             self.with_engine_access_inner(publish, invalidate_peers, lua_ready, rebuild, action);
         // F4 and mobile selection publish while holding session locks.
-        if ime_host && rebuild {
+        if ime_host && rebuild && rime_lua::RELOAD_PENDING.load(Ordering::Acquire) {
             self.try_finish_lua_reload();
         }
         result
@@ -376,15 +376,23 @@ impl ImeRuntimeSession {
                     global.apply(engine, &schema_root).ok()?;
                     *applied_input_version = global.version;
                 }
-                let before = publish
-                    .then(|| global_input::InputState::read(engine))
-                    .and_then(|state| {
+                let before = if publish {
+                    if *applied_input_version == global.version {
+                        last_input_state.clone().or_else(|| {
+                            let state = global_input::InputState::read(engine);
+                            (!state.is_switcher()).then_some(state)
+                        })
+                    } else {
+                        let state = global_input::InputState::read(engine);
                         if state.is_switcher() {
                             last_input_state.clone()
                         } else {
                             Some(state)
                         }
-                    });
+                    }
+                } else {
+                    None
+                };
                 if let Some(before) = &before {
                     *last_input_state = Some(before.clone());
                 }
@@ -416,10 +424,14 @@ impl ImeRuntimeSession {
                     // Invalidate peers without turning it into a global language preference.
                     global.version += 1;
                     *applied_input_version = global.version;
+                    *last_input_state = None;
+                } else {
+                    *last_input_state = None;
                 }
                 return Some(result);
             }
             *applied_input_version = 0;
+            *last_input_state = None;
         }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         let _ = (publish, invalidate_peers, applied_input_version);
@@ -483,34 +495,31 @@ impl ImeRuntimeSession {
             }
             let engine = PROCESS_RIME.create_backend(root)?;
             let schema_root = PROCESS_RIME.schema_root(root);
-            let mode = english_mode::read_english_mode(root);
-            let switch_key = english_mode::read_english_switch_key(root);
-            let switcher_hotkey = switcher_model::read_switcher_hotkey(root);
-            let ai_shortcuts =
-                ai_shortcuts::read_ai_shortcuts_for_platform(root, inner.ai_shortcut_platform);
-            let settings = PredictionSettings::read(root);
-            let habits_settings = InputHabitsSettings::read(root);
-            prediction.set_habits_enabled(habits_settings.enabled);
+            let config = PROCESS_RIME.session_config(
+                root,
+                &schema_root,
+                current,
+                inner.ai_shortcut_platform,
+                engine.as_ref(),
+            );
+            prediction.set_habits_enabled(config.habits_settings.enabled);
             {
                 let mut pending = lock_ignore_poison(pending);
-                if pending.prediction.settings != settings
-                    || pending.prediction.habits_settings != habits_settings
+                if pending.prediction.settings != config.prediction_settings
+                    || pending.prediction.habits_settings != config.habits_settings
                 {
                     pending.prediction.clear();
-                    pending.prediction.settings = settings;
-                    pending.prediction.habits_settings = habits_settings;
+                    pending.prediction.settings = config.prediction_settings.clone();
+                    pending.prediction.habits_settings = config.habits_settings.clone();
                 }
             }
-            let schema_english =
-                ai_shortcuts::read_schema_english_switch_shortcuts(&schema_root);
-            let schemas = engine.list_schemas();
             inner.english_mode.configure_with_keys(
-                mode,
-                switch_key.clone(),
-                switcher_hotkey.clone(),
-                ai_shortcuts.clone(),
-                schema_english.clone(),
-                schemas.clone(),
+                config.mode,
+                config.switch_key.clone(),
+                config.switcher_hotkey.clone(),
+                config.ai_shortcuts.clone(),
+                config.schema_english.clone(),
+                config.schemas.clone(),
             );
             #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
             if inner.ime_host {
@@ -522,12 +531,12 @@ impl ImeRuntimeSession {
                     &schema_root,
                 );
                 global.english_mode.configure_with_keys(
-                    mode,
-                    switch_key,
-                    switcher_hotkey,
-                    ai_shortcuts,
-                    schema_english,
-                    schemas,
+                    config.mode,
+                    config.switch_key,
+                    config.switcher_hotkey,
+                    config.ai_shortcuts,
+                    config.schema_english,
+                    config.schemas,
                 );
                 global.apply(engine.as_ref(), &schema_root)?;
                 inner.carried_ascii_mode = None;

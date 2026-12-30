@@ -30,6 +30,8 @@ struct KeyTaoIOSAppGroup {
         UserDefaults(suiteName: identifier)
     }
 
+    static var testOverride: Self?
+
     static func resolve(
         bundle: Bundle = .main,
         signedGroups: [String]? = KeyTaoIOSAppGroup.mainSignedGroups,
@@ -37,6 +39,7 @@ struct KeyTaoIOSAppGroup {
         hasUserRoot: (URL) -> Bool = KeyTaoIOSAppGroup.containsUserRoot,
         containerURL: (String) -> URL? = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:)
     ) -> Self? {
+        if let testOverride { return testOverride }
         let configured = bundle.object(forInfoDictionaryKey: "KeyTaoAppGroupIdentifier") as? String
         var candidates = [defaultIdentifier]
         if let configured {

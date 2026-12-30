@@ -682,6 +682,17 @@ void main() {
             isEmpty,
             reason: '$platform must omit desktop AI shortcut entries',
           );
+          final embeddedHits = filterSearchEntries(
+            index,
+            '内嵌',
+            isPhone: true,
+            fromSkin: false,
+          ).expand((g) => g.entries).where((e) => e.name == AppStrings.embedded);
+          expect(
+            embeddedHits.map((e) => e.path),
+            ['输入设置 › 输入与候选'],
+            reason: '$platform must index 嵌入模式 under 输入与候选',
+          );
           await tester.pumpWidget(const SizedBox.shrink());
           RustLib.dispose();
         }

@@ -21,6 +21,7 @@ const androidDefaults = <String, Object>{
   'numberRowEnabled': false,
   'candidateFontScale': 1.0,
   'doubleSpacePeriodEnabled': true,
+  'embeddedComposition': false,
   'symbolAutoReturn': false,
   'phrases': ['谢谢', '好的', '收到', '稍等', '我在路上'],
   'clipboardHistoryEnabled': true,
@@ -139,6 +140,10 @@ AndroidImeInputSettingsDto patchAndroidSettings(
     doubleSpacePeriodEnabled: flag(
       'doubleSpacePeriodEnabled',
       original.doubleSpacePeriodEnabled,
+    ),
+    embeddedComposition: flag(
+      'embeddedComposition',
+      original.embeddedComposition,
     ),
     symbolAutoReturn: flag('symbolAutoReturn', original.symbolAutoReturn),
     phrases: patch.containsKey('phrases')

@@ -1069,6 +1069,46 @@ final class KeyTaoIOSEngine {
         return try? JSONDecoder().decode(KeyTaoCandidateWordRequest.self, from: Data(json.utf8))
     }
 
+    func quickAddUserWord(
+        packageKey: String?,
+        schemaId: String?,
+        word: String,
+        code: String
+    ) -> KeyTaoQuickAddWordResult {
+        let dir = userRoot.path
+        let pointer: UnsafeMutablePointer<CChar>? = dir.withCString { dirPtr in
+            word.withCString { wordPtr in
+                code.withCString { codePtr in
+                    let callWithPackage: (UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? = { pkgPtr in
+                        if let schemaId, !schemaId.isEmpty {
+                            return schemaId.withCString { schemaPtr in
+                                keytao_quick_add_user_word_json(dirPtr, pkgPtr, schemaPtr, wordPtr, codePtr)
+                            }
+                        }
+                        return keytao_quick_add_user_word_json(dirPtr, pkgPtr, nil, wordPtr, codePtr)
+                    }
+                    if let packageKey, !packageKey.isEmpty {
+                        return packageKey.withCString { callWithPackage($0) }
+                    }
+                    return callWithPackage(nil)
+                }
+            }
+        }
+        guard let json = ownedCString(pointer),
+              let decoded = try? JSONDecoder().decode(KeyTaoQuickAddWordResult.self, from: Data(json.utf8)) else {
+            return KeyTaoQuickAddWordResult(
+                ok: false,
+                word: nil,
+                code: nil,
+                alreadyExists: nil,
+                message: nil,
+                needsDeploy: nil,
+                error: "保存词条失败"
+            )
+        }
+        return decoded
+    }
+
     func allCandidates(limit: Int) -> [KeyTaoCandidate] {
         guard let session, let json = ownedCString(keytao_session_all_candidates_json(session, UInt32(max(limit, 0)))) else {
             return []

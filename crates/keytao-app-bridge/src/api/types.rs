@@ -411,6 +411,7 @@ pub struct AndroidImeInputSettingsDto {
     pub number_row_enabled: bool,
     pub candidate_font_scale: f32,
     pub double_space_period_enabled: bool,
+    pub embedded_composition: bool,
     pub symbol_auto_return: bool,
     pub phrases: Vec<String>,
     pub clipboard_history_enabled: bool,
@@ -688,6 +689,7 @@ mod tests {
             number_row_enabled: true,
             candidate_font_scale: 1.25,
             double_space_period_enabled: false,
+            embedded_composition: true,
             symbol_auto_return: true,
             phrases: vec!["Custom phrase".into()],
             clipboard_history_enabled: false,
@@ -713,7 +715,7 @@ mod tests {
             crate::runtime::dto(edited).unwrap();
         let actual: AndroidImeInputSettingsDto = crate::runtime::dto(saved).unwrap();
         assert_eq!(serde_json::to_value(actual).unwrap(), expected);
-        assert_eq!(expected.as_object().unwrap().len(), 36);
+        assert_eq!(expected.as_object().unwrap().len(), 37);
     }
 }
 

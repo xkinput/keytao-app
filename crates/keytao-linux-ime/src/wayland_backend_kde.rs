@@ -278,7 +278,7 @@ impl App {
 
     fn has_open_composition(&self) -> bool {
         let state = self.session.peek_state();
-        let theme = self.theme_resolver.current();
+        let theme = self.theme_resolver.current_for_key_path();
         panel_has_composition(&state, &theme.ui)
             || !state.preedit.is_empty()
             || !state.candidates.is_empty()
@@ -302,12 +302,12 @@ impl App {
             if self.panel_surface.is_none() {
                 self.create_panel_popup(qh);
             }
-            let theme = self.theme_resolver.current();
+            let theme = self.theme_resolver.current_for_key_path();
             self.redraw_panel_with_theme(&theme, qh);
         } else if had_bar {
             self.voice_buttons.clear();
             self.voice_pressed = None;
-            let theme = self.theme_resolver.current();
+            let theme = self.theme_resolver.current_for_key_path();
             self.redraw_panel_with_theme(&theme, qh);
         }
     }
@@ -343,7 +343,7 @@ impl App {
                     self.app.uses_kimpanel_only_for_voice()
                 }
                 fn commit_composition_alone(&mut self) {
-                    let theme = self.app.theme_resolver.current();
+                    let theme = self.app.theme_resolver.current_for_key_path();
                     if let Some(committed) = self.app.session.commit_composition() {
                         self.app.commit_state_to_context(&committed, &theme);
                     }
@@ -533,7 +533,7 @@ impl App {
             let theme = if let Some(theme) = theme {
                 theme
             } else {
-                resolved = self.theme_resolver.current();
+                resolved = self.theme_resolver.current_for_key_path();
                 &resolved
             };
             self.show_panel(
@@ -575,7 +575,7 @@ impl App {
             || self.panel_visible
             || pruned
         {
-            let theme = self.theme_resolver.current();
+            let theme = self.theme_resolver.current_for_key_path();
             self.update_kimpanel(&state, &theme);
             self.show_panel(state, &theme, qh);
         }
@@ -716,7 +716,7 @@ impl App {
     }
 
     fn redraw_panel(&mut self, qh: &QueueHandle<Self>) {
-        let theme = self.theme_resolver.current();
+        let theme = self.theme_resolver.current_for_key_path();
         self.redraw_panel_with_theme(&theme, qh);
     }
 
@@ -1148,7 +1148,7 @@ impl App {
             return;
         }
 
-        let theme = self.theme_resolver.current();
+        let theme = self.theme_resolver.current_for_key_path();
         self.deployment_text = self.deployment.key_pressed();
         if self.deployment_text.is_some() {
             self.show_panel(
@@ -1388,7 +1388,7 @@ impl App {
         }
         if self.prune_session_corrections() {
             let current = self.session.peek_state();
-            let theme = self.theme_resolver.current();
+            let theme = self.theme_resolver.current_for_key_path();
             self.update_kimpanel(&current, &theme);
             self.show_panel(current, &theme, qh);
             return;
@@ -1399,7 +1399,7 @@ impl App {
             PanelClick::NextPage => self.session.change_page(false),
         };
         let Some(state) = state else { return };
-        let theme = self.theme_resolver.current();
+        let theme = self.theme_resolver.current_for_key_path();
         self.update_ascii_mode(state.is_english_mode(), &theme, qh);
         self.commit_state_to_context(&state, &theme);
         self.update_kimpanel(&state, &theme);
@@ -1415,7 +1415,7 @@ impl App {
                 .session
                 .process_key_result(sym_raw, shift_key_modifiers(self.mods | RIME_RELEASE_MASK))
             {
-                let theme = self.theme_resolver.current();
+                let theme = self.theme_resolver.current_for_key_path();
                 self.update_ascii_mode(result.state.is_english_mode(), &theme, qh);
                 self.commit_state_to_context(&result.state, &theme);
                 self.update_kimpanel(&result.state, &theme);
@@ -1431,7 +1431,7 @@ impl App {
             }
             let tap_mods = ControlAltTap::xkb_modifiers(sym, self.mods, self.xkb_state.as_ref());
             if let Some(result) = self.control_alt_tap.release(sym, tap_mods, &self.session) {
-                let theme = self.theme_resolver.current();
+                let theme = self.theme_resolver.current_for_key_path();
                 self.update_ascii_mode(result.state.is_english_mode(), &theme, qh);
                 self.commit_state_to_context(&result.state, &theme);
                 self.update_kimpanel(&result.state, &theme);
@@ -1442,7 +1442,7 @@ impl App {
                     .session
                     .process_key_result(sym, self.mods | RIME_RELEASE_MASK)
                 {
-                    let theme = self.theme_resolver.current();
+                    let theme = self.theme_resolver.current_for_key_path();
                     self.update_ascii_mode(result.state.is_english_mode(), &theme, qh);
                     self.commit_state_to_context(&result.state, &theme);
                     self.update_kimpanel(&result.state, &theme);
@@ -1606,7 +1606,7 @@ impl Dispatch<ZwpInputMethodContextV1, ()> for App {
                     if strip_stale_corrections(&mut shown, &state.surrounding_text)
                         || session_pruned
                     {
-                        let theme = state.theme_resolver.current();
+                        let theme = state.theme_resolver.current_for_key_path();
                         state.update_kimpanel(&shown, &theme);
                         state.show_panel(shown, &theme, qh);
                     }
@@ -2096,7 +2096,7 @@ fn run_event_loop(
                 .filter(|state| state.switch_hint.is_some())
                 .unwrap_or_else(ImeState::empty);
             state.switch_hint = None;
-            let theme = app.theme_resolver.current();
+            let theme = app.theme_resolver.current_for_key_path();
             app.show_panel(state, &theme, &qh);
         }
 
@@ -2107,7 +2107,7 @@ fn run_event_loop(
         if (app.card_entrance.is_active() || app.is_prediction_loading())
             && app.panel_buffers.available_slot().is_some()
         {
-            let theme = app.theme_resolver.current();
+            let theme = app.theme_resolver.current_for_key_path();
             app.redraw_panel_with_theme(&theme, &qh);
         }
         app.tick_voice(&qh);
