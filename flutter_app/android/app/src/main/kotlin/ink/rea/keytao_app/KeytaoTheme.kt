@@ -308,7 +308,7 @@ class KeytaoImeTheme private constructor(
     } else {
         val file = effectiveFontFilePath
         val loaded = file?.let { path ->
-            val key = KeytaoFontLoadKey(path, font.optInt("effectiveIndex"), fontsDirSignature, reloadStamp)
+            val key = KeytaoFontLoadKey(path, font.optInt("effectiveIndex"), fontsDirSignature, reloadStamp, fileSignature(File(path)))
             fontLoadGate.load(key) { fontPath, index ->
                 val face = FontsContractCompat.FontInfo(Uri.fromFile(File(fontPath)), index, 400, false, 0)
                 TypefaceCompat.createFromFontInfo(context, null, arrayOf(face), Typeface.NORMAL)
@@ -663,6 +663,7 @@ object KeytaoSystemFontCache {
 
 object KeytaoThemeResolver {
     private val cache = KeytaoThemeCache<KeytaoImeTheme>()
+    private var cachedFontFileSignature: String? = null
     @Volatile
     private var imeNonBlocking = false
     @Volatile
@@ -696,7 +697,9 @@ object KeytaoThemeResolver {
         val fontsDir = userRoot?.let { File(it, "fonts") }
         val stamp = effectiveReloadStamp(userRoot, reloadStamp)
         val signature = themeCacheSignature(userTheme, fontsDir, stamp, systemColorScheme(context))
-        return cache.isStale(signature)
+        if (cache.isStale(signature)) return true
+        val cached = cache.lastValue() ?: return true
+        return fileSignature(cached.effectiveFontFilePath?.let(::File)) != cachedFontFileSignature
     }
 
     private fun resolveLocked(context: Context, userTheme: File?, reloadStamp: String): KeytaoImeTheme {
@@ -706,7 +709,9 @@ object KeytaoThemeResolver {
         val fontsDirSig = directoryMtimeSignature(fontsDir)
         val scheme = systemColorScheme(context)
         val signature = themeCacheSignature(userTheme, fontsDirSig, reloadStamp, scheme)
-        cache.getIfMatching(signature)?.let { return it }
+        cache.getIfMatching(signature)?.let { cached ->
+            if (fileSignature(cached.effectiveFontFilePath?.let(::File)) == cachedFontFileSignature) return cached
+        }
         KeytaoSystemFontCache.configure(context, nonBlocking = imeNonBlocking)
         val resolvedJson = KeytaoNativeBridge.resolveThemeJson(null, userTheme?.absolutePath, scheme)
         if (imeNonBlocking && KeytaoNativeBridge.takeSystemFontCacheNeedsWarm()) {
@@ -730,12 +735,14 @@ object KeytaoThemeResolver {
             reloadStamp = reloadStamp,
         )
         cache.put(signature, theme)
+        cachedFontFileSignature = fileSignature(theme.effectiveFontFilePath?.let(::File))
         return theme
     }
 
     @Synchronized
     fun invalidate() {
         cache.invalidate()
+        cachedFontFileSignature = null
     }
 
     private fun effectiveReloadStamp(userRoot: File?, reloadStamp: String?): String = when {
@@ -756,6 +763,7 @@ internal data class KeytaoFontLoadKey(
     val index: Int,
     val fontsDirSignature: String,
     val reloadStamp: String,
+    val fontFileSignature: String = "",
 )
 
 internal class KeytaoFontLoadGate {

@@ -929,6 +929,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private var backgroundImageTargetW: Int = 0
     private var backgroundImageTargetH: Int = 0
     private var backgroundImageGeneration: Long = 0L
+    private var pendingBackgroundSignature: String? = null
+    private var pendingBackgroundTargetW: Int = 0
+    private var pendingBackgroundTargetH: Int = 0
+    private var deferredKeySoundWarmUpRunnable: Runnable? = null
     private var keyboardImage: Bitmap? = null
     private val keyboardImagePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val keyboardImageMatrix = Matrix()
@@ -1208,6 +1212,20 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val file = id?.let { KeyboardBackgroundImage.file(KeytaoAndroidPaths.userRootOrNull(context), it) }
             ?.takeIf { it.isFile }
         val signature = file?.let(::fileSignature)
+        if (file == null || signature == null) {
+            val hadImage = keyboardImage != null || backgroundImageSignature != null || pendingBackgroundSignature != null
+            backgroundImageGeneration++
+            backgroundImageSignature = null
+            backgroundImageTargetW = 0
+            backgroundImageTargetH = 0
+            pendingBackgroundSignature = null
+            pendingBackgroundTargetW = 0
+            pendingBackgroundTargetH = 0
+            keyboardImage = null
+            keyboardImagePaint.shader = null
+            if (hadImage) invalidate()
+            return
+        }
         val dm = resources.displayMetrics
         val displayLong = max(dm.widthPixels, dm.heightPixels)
         val displayShort = min(dm.widthPixels, dm.heightPixels)
@@ -1215,34 +1233,47 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val targetW = max(width, displayLong)
         val targetH = max(height, maxKeyboardHeight)
         if (backgroundImageSignature == signature &&
-            (file == null || (keyboardImage != null && targetW <= backgroundImageTargetW && targetH <= backgroundImageTargetH))
+            keyboardImage != null &&
+            targetW <= backgroundImageTargetW &&
+            targetH <= backgroundImageTargetH
+        ) {
+            pendingBackgroundSignature = null
+            pendingBackgroundTargetW = 0
+            pendingBackgroundTargetH = 0
+            return
+        }
+        if (pendingBackgroundSignature == signature &&
+            pendingBackgroundTargetW == targetW &&
+            pendingBackgroundTargetH == targetH
         ) {
             return
         }
-        val fileChanged = backgroundImageSignature != signature
-        backgroundImageSignature = signature
         val generation = ++backgroundImageGeneration
-        if (file == null) {
-            keyboardImage = null
-            keyboardImagePaint.shader = null
-            backgroundImageTargetW = 0
-            backgroundImageTargetH = 0
-            return
-        }
-        if (fileChanged) {
-            keyboardImage = null
-            keyboardImagePaint.shader = null
-            backgroundImageTargetW = 0
-            backgroundImageTargetH = 0
-        }
+        pendingBackgroundSignature = signature
+        pendingBackgroundTargetW = targetW
+        pendingBackgroundTargetH = targetH
         backgroundImageExecutor.execute {
-            val image = runCatching { KeyboardBackgroundImage.decode(file, targetW, targetH) }.getOrNull() ?: return@execute
+            val image = runCatching { KeyboardBackgroundImage.decode(file, targetW, targetH) }.getOrNull()
             longPressHandler.post {
-                if (backgroundImageGeneration == generation && backgroundImageSignature == signature) {
+                if (backgroundImageGeneration != generation || pendingBackgroundSignature != signature) {
+                    return@post
+                }
+                pendingBackgroundSignature = null
+                pendingBackgroundTargetW = 0
+                pendingBackgroundTargetH = 0
+                if (image != null) {
                     keyboardImage = image
+                    backgroundImageSignature = signature
                     backgroundImageTargetW = targetW
                     backgroundImageTargetH = targetH
                     keyboardImagePaint.shader = BitmapShader(image, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                    invalidate()
+                } else if (keyboardImage != null) {
+                    keyboardImage = null
+                    keyboardImagePaint.shader = null
+                    backgroundImageSignature = null
+                    backgroundImageTargetW = 0
+                    backgroundImageTargetH = 0
                     invalidate()
                 }
             }
@@ -3709,6 +3740,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         aiPanelWorkingActive = false
         pressFx?.clear(keyRects.size)
         clearLegacyPressFeedback()
+        cancelDeferredKeySoundWarmUp()
         trimCachesWhileHidden()
         customKeySoundPlayer.release()
         super.onDetachedFromWindow()
@@ -13321,20 +13353,32 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
     }
 
+    private fun cancelDeferredKeySoundWarmUp() {
+        deferredKeySoundWarmUpRunnable?.let { removeCallbacks(it) }
+        deferredKeySoundWarmUpRunnable = null
+    }
+
     fun warmUpKeySoundPlayer() {
         refreshFeedbackSystemStateSync()
+        customKeySoundPlayer.onKeyboardShown()
         customKeySoundPlayer.warmUp(config)
     }
 
     /** Runs audio/haptics warm-up off the UI thread after the first frame so opening never stalls on IPC/FUSE. */
     fun warmUpKeySoundPlayerDeferred() {
-        val currentConfig = config
-        postOnAnimation {
+        customKeySoundPlayer.onKeyboardShown()
+        cancelDeferredKeySoundWarmUp()
+        val runnable = Runnable {
+            deferredKeySoundWarmUpRunnable = null
+            if (!isAttachedToWindow || visibility != VISIBLE) return@Runnable
+            val currentConfig = config
             backgroundImageExecutor.execute {
                 refreshFeedbackSystemStateSync()
                 customKeySoundPlayer.warmUp(currentConfig)
             }
         }
+        deferredKeySoundWarmUpRunnable = runnable
+        postOnAnimation(runnable)
     }
 
     fun onKeyboardHidden() {
@@ -13343,12 +13387,16 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         aiAnimatedWidthPx = null
         resetAiTouch(cancelled = true)
         syncAiSparkleAnimator()
+        cancelDeferredKeySoundWarmUp()
         customKeySoundPlayer.onKeyboardHidden()
     }
 
     /** Releases decoded background photo while hidden or detached. */
     fun trimCachesWhileHidden() {
         backgroundImageGeneration++
+        pendingBackgroundSignature = null
+        pendingBackgroundTargetW = 0
+        pendingBackgroundTargetH = 0
         if (keyboardImage != null) {
             keyboardImage = null
             keyboardImagePaint.shader = null
@@ -13365,7 +13413,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
     }
 
+    fun trimKeySoundPlayer() {
+        customKeySoundPlayer.trimPool()
+    }
+
     fun releaseKeySoundPlayer() {
+        cancelDeferredKeySoundWarmUp()
         customKeySoundPlayer.release()
     }
 

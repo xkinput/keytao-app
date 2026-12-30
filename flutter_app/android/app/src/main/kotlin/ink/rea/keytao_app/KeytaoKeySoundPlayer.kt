@@ -27,23 +27,31 @@ import java.util.concurrent.ConcurrentHashMap
 internal class KeytaoKeySoundPlayer(private val context: Context) {
     private data class PendingPlay(val volume: Float, val timestampMs: Long)
 
-    private var soundPool: SoundPool? = null
-    private var loadedSignature: String? = null
+    @Volatile private var soundPool: SoundPool? = null
+    @Volatile private var loadedSignature: String? = null
     private val slotSoundIds = ConcurrentHashMap<String, Int>()
     private val slotUsesSystem = ConcurrentHashMap.newKeySet<String>()
     private val readySoundIds = ConcurrentHashMap.newKeySet<Int>()
     private val pendingPlays = ConcurrentHashMap<Int, PendingPlay>()
     @Volatile private var keyboardVisible: Boolean = false
     @Volatile private var lastAudioPrimeMs: Long = 0L
+    @Volatile private var released: Boolean = false
+
+    @Synchronized
+    fun onKeyboardShown() {
+        if (released) return
+        keyboardVisible = true
+    }
 
     @Synchronized
     fun warmUp(config: KeytaoAndroidImeConfig) {
-        keyboardVisible = true
+        if (released || !keyboardVisible) return
         updateConfig(config)
         if (!config.keySoundEnabled) return
         primeAudioHardwareIfNeeded()
     }
 
+    @Synchronized
     fun onKeyboardHidden() {
         keyboardVisible = false
         lastAudioPrimeMs = 0L
@@ -51,7 +59,7 @@ internal class KeytaoKeySoundPlayer(private val context: Context) {
     }
 
     private fun primeAudioHardwareIfNeeded(explicitPool: SoundPool? = null, explicitSampleId: Int? = null) {
-        if (!keyboardVisible) return
+        if (released || !keyboardVisible) return
         val now = SystemClock.elapsedRealtime()
         if (now - lastAudioPrimeMs < AUDIO_PRIME_COOLDOWN_MS) return
         val pool = explicitPool ?: soundPool ?: return
@@ -67,14 +75,10 @@ internal class KeytaoKeySoundPlayer(private val context: Context) {
     }
 
     @Synchronized
-    fun invalidateFileCache() {
-        loadedSignature = null
-    }
-
-    @Synchronized
     fun updateConfig(config: KeytaoAndroidImeConfig) {
+        if (released) return
         if (!config.keySoundEnabled) {
-            if (soundPool != null) release()
+            if (soundPool != null) releasePoolLocked()
             return
         }
         val root = KeytaoAndroidPaths.userRootOrNull(context)
@@ -94,7 +98,7 @@ internal class KeytaoKeySoundPlayer(private val context: Context) {
         }
         val anyAudio = resolved.values.any { it is ResolvedSlot.AudioFile }
         if (!anyAudio) {
-            if (soundPool != null) release()
+            if (soundPool != null) releasePoolLocked()
             loadedSignature = signature
             slotUsesSystem.clear()
             slotUsesSystem.addAll(SLOTS)
@@ -103,7 +107,7 @@ internal class KeytaoKeySoundPlayer(private val context: Context) {
         if (signature == loadedSignature && soundPool != null) {
             return
         }
-        release()
+        releasePoolLocked()
         val attributes = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_GAME)
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
@@ -113,6 +117,7 @@ internal class KeytaoKeySoundPlayer(private val context: Context) {
             .setAudioAttributes(attributes)
             .build()
         pool.setOnLoadCompleteListener { sp, sampleId, status ->
+            if (released || sp !== soundPool) return@setOnLoadCompleteListener
             if (status == 0 && sampleId != 0) {
                 readySoundIds.add(sampleId)
                 val pending = pendingPlays.remove(sampleId)
@@ -154,9 +159,11 @@ internal class KeytaoKeySoundPlayer(private val context: Context) {
     }
 
     fun play(soundEffect: Int, volume: Float, config: KeytaoAndroidImeConfig? = null): Boolean {
+        if (released) return false
         if (config != null && loadedSignature == null && config.keySoundEnabled) {
             updateConfig(config)
         }
+        if (released) return false
         val slot = when (soundEffect) {
             AudioManager.FX_KEYPRESS_DELETE -> "delete"
             AudioManager.FX_KEYPRESS_SPACEBAR -> "space"
@@ -182,7 +189,19 @@ internal class KeytaoKeySoundPlayer(private val context: Context) {
     }
 
     @Synchronized
+    fun trimPool() {
+        if (released) return
+        releasePoolLocked()
+    }
+
+    @Synchronized
     fun release() {
+        released = true
+        keyboardVisible = false
+        releasePoolLocked()
+    }
+
+    private fun releasePoolLocked() {
         slotSoundIds.clear()
         slotUsesSystem.clear()
         readySoundIds.clear()

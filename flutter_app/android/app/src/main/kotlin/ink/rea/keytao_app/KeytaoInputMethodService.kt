@@ -881,7 +881,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
             level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
         ) {
-            keyboardView?.releaseKeySoundPlayer()
+            keyboardView?.trimKeySoundPlayer()
         }
         KeytaoRuntimeLog.event("memory", "mem_trim") { put("level", level) }
         logMemorySnapshot("trim_memory")
@@ -891,7 +891,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         super.onLowMemory()
         releaseClipboardMediaThumbnails()
         keyboardView?.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
-        keyboardView?.releaseKeySoundPlayer()
+        keyboardView?.trimKeySoundPlayer()
         // Snapshots belong only to start/finish input view and onTrimMemory.
         KeytaoRuntimeLog.event("memory", "mem_low")
     }
