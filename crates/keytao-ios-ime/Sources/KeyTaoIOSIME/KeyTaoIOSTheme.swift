@@ -19,12 +19,18 @@ enum KeyboardBackgroundImage {
         let custom = id.hasPrefix("custom-") && id.utf8.count == 71 &&
             id.utf8.dropFirst(7).allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
         guard bundled || custom else { return nil }
-        return root.appendingPathComponent("theme-backgrounds", isDirectory: true).appendingPathComponent(id + ".png")
+        let dir = root.appendingPathComponent("theme-backgrounds", isDirectory: true)
+        let jpg = dir.appendingPathComponent(id + ".jpg")
+        if FileManager.default.fileExists(atPath: jpg.path) {
+            return jpg
+        }
+        return dir.appendingPathComponent(id + ".png")
     }
 
     static func decode(_ file: URL) -> CGImage? {
         guard let source = CGImageSourceCreateWithURL(file as CFURL, nil),
-              CGImageSourceGetType(source) as String? == "public.png" else { return nil }
+              let imageType = CGImageSourceGetType(source) as String?,
+              (imageType == "public.png" || imageType == "public.jpeg") else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,

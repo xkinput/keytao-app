@@ -716,6 +716,12 @@ enum KeyTaoIOSBundledData {
     for directory in [data, cache, userRoot] {
       try manager.createDirectory(at: directory, withIntermediateDirectories: true)
     }
+    var noBackup = URLResourceValues()
+    noBackup.isExcludedFromBackup = true
+    var habitsFile = userRoot.appendingPathComponent(".keytao-input-habits", isDirectory: false)
+    if manager.fileExists(atPath: habitsFile.path) {
+      try? habitsFile.setResourceValues(noBackup)
+    }
 
     guard let resources = Bundle.main.resourceURL,
       let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,

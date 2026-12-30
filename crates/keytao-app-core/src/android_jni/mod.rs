@@ -293,6 +293,8 @@ struct AndroidImeStateJson {
     schema_name: String,
     accepted: bool,
     prediction: bool,
+    #[serde(rename = "prediction_source", skip_serializing_if = "Option::is_none")]
+    prediction_source: Option<keytao_core::PredictionSource>,
     #[serde(rename = "prediction_loading")]
     prediction_loading: bool,
     #[serde(rename = "cloud_start")]
@@ -350,6 +352,7 @@ fn android_state_json(state: keytao_core::ImeState, accepted: bool) -> String {
         schema_name: state.schema_name,
         accepted,
         prediction: state.prediction,
+        prediction_source: state.prediction_source,
         prediction_loading: state.prediction_loading,
         cloud_start: state.cloud_start,
         cloud_focused: state.cloud_focused,
@@ -480,8 +483,18 @@ fn android_switch_options_parser_is_all_or_nothing_and_bounded() {
 }
 
 #[cfg(target_os = "android")]
+static ANDROID_HABITS_DIR: LazyLock<Mutex<Option<PathBuf>>> = LazyLock::new(|| Mutex::new(None));
+
+#[cfg(target_os = "android")]
 fn android_new_runtime(user_dir: &Path, shared_dir: &str) -> keytao_core::ImeRuntime {
-    let runtime = keytao_core::ImeRuntime::with_dirs(user_dir, shared_dir);
+    let mut runtime = keytao_core::ImeRuntime::with_dirs(user_dir, shared_dir);
+    if let Some(habits_dir) = ANDROID_HABITS_DIR
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    {
+        runtime = runtime.with_habits_dir(habits_dir);
+    }
     // The app and deployment service load the same library as the :ime host.
     let command = std::fs::read("/proc/self/cmdline").unwrap_or_default();
     let name = command.split(|byte| *byte == 0).next().unwrap_or_default();
@@ -1463,6 +1476,95 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeInvalid
         if let Some(session) = android_session(session) {
             session.invalidate_prediction_context();
         }
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeDiscardPredictionAfterDelete(
+    _env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    session: jlong,
+) {
+    android_jni_guard("nativeDiscardPredictionAfterDelete", (), || {
+        if let Some(session) = android_session(session) {
+            session.discard_prediction_after_delete();
+        }
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeSetInputHabitsDir(
+    mut env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    dir: JString<'_>,
+) {
+    android_jni_guard("nativeSetInputHabitsDir", (), || {
+        let parsed = optional_jni_path(&mut env, dir).filter(|path| path.is_absolute());
+        *ANDROID_HABITS_DIR
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = parsed.clone();
+        let runtime = ANDROID_IME_RUNTIME
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(runtime) = runtime {
+            runtime.set_habits_dir(parsed);
+        }
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeSyncInputHabits(
+    _env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+) {
+    android_jni_guard("nativeSyncInputHabits", (), || {
+        let runtime = ANDROID_IME_RUNTIME
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(runtime) = runtime {
+            runtime.sync_input_habits();
+        }
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeMarkPredictionInUse(
+    _env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    session: jlong,
+) {
+    android_jni_guard("nativeMarkPredictionInUse", (), || {
+        if let Some(session) = android_session(session) {
+            session.mark_prediction_in_use();
+        }
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeForgetHabitSuggestion(
+    mut env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    session: jlong,
+    text: JString<'_>,
+) -> jstring {
+    android_jni_guard("nativeForgetHabitSuggestion", std::ptr::null_mut(), || {
+        let Some(session) = android_session(session) else {
+            return std::ptr::null_mut();
+        };
+        let Some(text) = optional_jni_raw_text(&mut env, text) else {
+            return std::ptr::null_mut();
+        };
+        let Some(state) = session.forget_habit_suggestion(&text) else {
+            return std::ptr::null_mut();
+        };
+        jni_string(&mut env, &android_state_json(state, true))
     })
 }
 

@@ -2664,6 +2664,33 @@ pub async fn set_cloud_prediction_settings(
     )?)
 }
 
+pub fn get_input_habits_settings() -> Result<InputHabitsSettingsDto, String> {
+    runtime::dto(keytao_app_core::ime_settings::get_input_habits_settings(
+        runtime::state()?.host.clone(),
+    )?)
+}
+
+pub async fn set_input_habits_settings(
+    settings: InputHabitsSettingsDto,
+) -> Result<InputHabitsSettingsDto, String> {
+    let state = runtime::state()?;
+    let _guard = state.install_lock.lock().await;
+    runtime::dto(keytao_app_core::ime_settings::set_input_habits_settings(
+        state.host.clone(),
+        runtime::dto(settings)?,
+    )?)
+}
+
+pub fn get_input_habits_count() -> Result<u64, String> {
+    keytao_app_core::ime_settings::get_input_habits_count(runtime::state()?.host.clone())
+}
+
+pub async fn clear_input_habits() -> Result<(), String> {
+    let state = runtime::state()?;
+    let _guard = state.install_lock.lock().await;
+    keytao_app_core::ime_settings::clear_input_habits(state.host.clone())
+}
+
 pub async fn preview_candidates(size: Option<u8>) -> Result<String, String> {
     let state = runtime::state()?;
     #[cfg(not(target_os = "macos"))]
@@ -3611,6 +3638,7 @@ mod tests {
                 BridgePlatform::Linux
             },
             user_root_override: Some(root.to_string_lossy().into_owned()),
+            input_habits_dir_override: None,
         }
     }
 

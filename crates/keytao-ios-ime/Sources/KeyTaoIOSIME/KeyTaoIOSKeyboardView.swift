@@ -601,11 +601,15 @@ final class KeyTaoIOSKeyboardView: UIView {
         var code: String
         var request: KeyTaoCandidateWordRequest?
         var deletionUnavailable: Bool = false
+        var habitSuggestionOnly: Bool = false
 
-        var label: String { "\(text) · 编码 \(code)" }
+        var label: String { habitSuggestionOnly ? text : "\(text) · 编码 \(code)" }
 
         var actions: [String] {
-            keyTaoCandidateWordActions(
+            if habitSuggestionOnly {
+                return ["forget_habit"]
+            }
+            return keyTaoCandidateWordActions(
                 hasTarget: request != nil,
                 hasPackage: request?.packageKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
                 canDelete: !deletionUnavailable
@@ -804,6 +808,8 @@ final class KeyTaoIOSKeyboardView: UIView {
     private(set) var candidateMeasureCountForTesting = 0
     var onSelectCloudCandidate: ((KeyTaoCandidate) -> Void)?
     var onDismissCloudPrediction: (() -> Void)?
+    var onPredictionInUse: (() -> Void)?
+    var onForgetHabitSuggestion: ((String) -> Void)?
     private let feedbackOverlayView = FeedbackOverlayView()
     private var feedbackOverlayState = KeyTaoFeedbackOverlayDirtyState()
     var recordInvalidationsForTesting = false {
@@ -839,6 +845,7 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     var allowsCloudBar: Bool {
         !hostTraits.bypassesRime && !hostTraits.isSensitive
+            && !rawKeyboardEnglishMode && !candidatePanelExpanded
             && voiceDisplayPhase == .idle && !functionPanelActive && !isEmojiSearching
             && !usesFullHeightSymbolKeyboard() && visibleClipboardSuggestions.isEmpty
     }
@@ -1017,14 +1024,20 @@ final class KeyTaoIOSKeyboardView: UIView {
         candidates: [KeyTaoCandidate],
         postCommit: Bool,
         loading: Bool,
-        nowMs: Int64? = nil
+        predictionSource: String? = nil,
+        nowMs: Int64? = nil,
+        isAsyncPredictionUpdate: Bool = false,
+        forceKeyboardDisplay: Bool = false
     ) {
         let timestampMs = nowMs ?? Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
         let previousLayout = aiRowModel.currentLayout()
+        let previousSuggestions = aiRowModel.visibleSuggestions
+        let previousSource = aiRowModel.predictionSource
         let clipboardBlocksAi = !visibleClipboardSuggestions.isEmpty
         let effectiveCandidates = clipboardBlocksAi ? [] : candidates
         let effectivePostCommit = clipboardBlocksAi ? false : postCommit
         let effectiveLoading = clipboardBlocksAi ? false : loading
+        let effectiveSource = clipboardBlocksAi ? nil : predictionSource
         let items = effectiveCandidates.enumerated().map { offset, candidate in
             KeyTaoCandidateAiItem(
                 index: candidate.index ?? offset,
@@ -1043,16 +1056,46 @@ final class KeyTaoIOSKeyboardView: UIView {
             postCommit: effectivePostCommit,
             suggestions: items,
             loading: effectiveLoading,
-            nowMs: timestampMs
+            predictionSource: effectiveSource,
+            nowMs: timestampMs,
+            isAsyncPredictionUpdate: isAsyncPredictionUpdate
         )
         let nextLayout = aiRowModel.currentLayout()
+        let rowChanged = nextLayout != previousLayout
+            || aiRowModel.visibleSuggestions != previousSuggestions
+            || aiRowModel.predictionSource != previousSource
+        if isAsyncPredictionUpdate && !rowChanged && !forceKeyboardDisplay {
+            syncAiSparkleAnimation()
+            return
+        }
         if previousLayout.isVisible != nextLayout.isVisible
             || previousLayout.isCollapsed != nextLayout.isCollapsed
             || previousLayout.placement != nextLayout.placement {
             animateNextAiBarTransition = true
         }
         syncAiSparkleAnimation()
+        if isAsyncPredictionUpdate
+            && !forceKeyboardDisplay
+            && previousLayout.placement == .afterCommit
+            && nextLayout.placement == .afterCommit
+            && previousLayout.isVisible
+            && nextLayout.isVisible
+            && candidateMenu == nil {
+            animateNextAiBarTransition = false
+            layoutCandidateAiBar(frameOnly: false)
+            return
+        }
         invalidateLayoutAndDisplay()
+    }
+
+    func presentHabitSuggestionMenuForTesting(_ text: String) {
+        presentHabitSuggestionMenu(text)
+    }
+
+    func markCloudRowTouchedForTesting() {
+        if aiRowModel.markPredictionInUse() {
+            onPredictionInUse?()
+        }
     }
 
     func collapseCloudAiRowForTesting() {
@@ -1431,8 +1474,9 @@ final class KeyTaoIOSKeyboardView: UIView {
         super.init(frame: .zero)
         schemaLogoImage = engine.schemaLogoImage
         engine.onSchemaLogoChanged = { [weak self] image in
-            self?.schemaLogoImage = image
-            self?.setNeedsDisplay()
+            guard let self, self.schemaLogoImage !== image else { return }
+            self.schemaLogoImage = image
+            self.setNeedsDisplay()
         }
         setup()
         refreshBackgroundImage()
@@ -1619,7 +1663,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         invalidateLayoutAndDisplay()
     }
 
-    func update(state: KeyTaoImeState) {
+    func update(state: KeyTaoImeState, deferDisplay: Bool = false) {
         switchHintHideWorkItem?.cancel()
         switchHintHideWorkItem = nil
         switchHintMessage = nil
@@ -1641,6 +1685,11 @@ final class KeyTaoIOSKeyboardView: UIView {
                 resetExpandedCandidateScroll()
             }
         }
+        if let activeMenu = candidateMenu, activeMenu.habitSuggestionOnly,
+           !state.prediction || !state.cloudCandidates.contains(where: { $0.text == activeMenu.text }) {
+            candidateMenu = nil
+            candidateMenuActionRects = []
+        }
         if state.candidatePanel.candidates.isEmpty && !functionPanelActive {
             navigate(to: .emptyCandidates)
         }
@@ -1654,7 +1703,9 @@ final class KeyTaoIOSKeyboardView: UIView {
             refreshSearchResults()
         }
         syncAiSparkleAnimation()
-        invalidateLayoutAndDisplay()
+        if !deferDisplay {
+            invalidateLayoutAndDisplay()
+        }
         prunePressFxSnapshots()
         if pressFxLayer?.markSnapshotsStale() == true { startPressFxDisplayLink() }
     }
@@ -3300,6 +3351,16 @@ final class KeyTaoIOSKeyboardView: UIView {
         candidateAiBar.onTap = { [weak self] event in
             self?.handleCandidateAiBarTap(event)
         }
+        candidateAiBar.onRowTouchDown = { [weak self] in
+            guard let self else { return }
+            if self.aiRowModel.markPredictionInUse() {
+                self.onPredictionInUse?()
+            }
+        }
+        candidateAiBar.onLongPressSuggestion = { [weak self] index in
+            guard let self, self.aiRowModel.visibleSuggestions.indices.contains(index) else { return }
+            self.presentHabitSuggestionMenu(self.aiRowModel.visibleSuggestions[index].text)
+        }
         candidateAiBar.onInteractionChanged = { [weak self] interacting in
             self?.handleCandidateAiBarInteraction(interacting)
         }
@@ -4240,6 +4301,21 @@ final class KeyTaoIOSKeyboardView: UIView {
         invalidateLayoutAndDisplay()
     }
 
+    private func presentHabitSuggestionMenu(_ text: String) {
+        guard !text.isEmpty, aiRowModel.currentLayout().canForgetSuggestion else { return }
+        candidateMenu = CandidateMenuState(
+            globalIndex: -1,
+            pageIndex: nil,
+            text: text,
+            code: "",
+            request: nil,
+            deletionUnavailable: true,
+            habitSuggestionOnly: true
+        )
+        performMediumFeedback(playSound: false)
+        invalidateLayoutAndDisplay()
+    }
+
     private func activateCandidateMenuAction(_ action: String) {
         guard var menu = candidateMenu else { return }
         candidateMenu = nil
@@ -4248,6 +4324,9 @@ final class KeyTaoIOSKeyboardView: UIView {
             if let request = menu.request {
                 delegate?.performCandidateWordAction(globalIndex: menu.globalIndex, request: request, action: action)
             }
+        case "forget_habit":
+            performSelectionFeedback(playSound: false)
+            onForgetHabitSuggestion?(menu.text)
         case "delete":
             if let index = menu.pageIndex, state.candidates.indices.contains(index),
                panelCandidateGlobalIndex(index) == menu.globalIndex,
@@ -5133,7 +5212,13 @@ final class KeyTaoIOSKeyboardView: UIView {
         let top = bar.itemTop
         let height = bar.itemHeight
         let buttons = menu.actions
-        let buttonWidth = min(48, max(0, (candidateBarContentWidth - 2 * leftPadding) / CGFloat(buttons.count + 2)))
+        let buttonWidth: CGFloat
+        if buttons == ["forget_habit"] {
+            let minLabelW = max(56, ceil(textWidth("忘记", size: candidateLabelSize())) + 24)
+            buttonWidth = min(minLabelW, max(0, (candidateBarContentWidth - 2 * leftPadding) * 0.45))
+        } else {
+            buttonWidth = min(48, max(0, (candidateBarContentWidth - 2 * leftPadding) / CGFloat(buttons.count + 2)))
+        }
         let maxCodeWidth = candidateBarContentWidth - 2 * leftPadding - CGFloat(buttons.count) * buttonWidth - gap / 2
         let codeWidth = max(0, min(maxCodeWidth, ceil(textWidth(menu.label, size: candidateLabelSize())) + 14))
         let codeRight = leftPadding + codeWidth + gap / 2
@@ -5918,6 +6003,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         case "edit_code_order": return "编辑词条"
         case "insert_code_word": return "插入词条"
         case "delete": return "删除用户词"
+        case "forget_habit": return "忘记"
         default: return "关闭候选操作"
         }
     }
@@ -5937,6 +6023,17 @@ final class KeyTaoIOSKeyboardView: UIView {
         for button in candidateMenuActionRects.dropFirst() {
             let pressed = pressedCandidateMenuAction?.action == button.action
             drawToolbarSurface(button.rect, pressed: pressed, active: false, selected: false)
+            if button.action == "forget_habit" {
+                drawText(
+                    "忘记",
+                    in: button.rect,
+                    color: pressed ? theme.mobile.candidateBar.selectedForeground.uiColor : theme.mobile.candidateBar.foreground.uiColor,
+                    size: candidateLabelSize(),
+                    weight: .regular,
+                    alignment: .center
+                )
+                continue
+            }
             let (glyph, fallback): (String, String)
             switch button.action {
             case "pin_candidate": (glyph, fallback) = ("\u{ec9c}", "↑")
@@ -10188,14 +10285,16 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func layoutCandidateAiBar(frameOnly: Bool = false) {
         let aiLayout = aiRowModel.currentLayout()
-        guard aiLayout.isVisible, !aiRowModel.visibleSuggestions.isEmpty, bounds.width > 0 else {
+        guard aiLayout.isVisible, !aiRowModel.visibleSuggestions.isEmpty, bounds.width > 0,
+              candidateMenu == nil, allowsCloudBar else {
             candidateAiBar.layer.removeAllAnimations()
             candidateAiBar.isHidden = true
             candidateAiBar.isUserInteractionEnabled = false
-            candidateAiBar.setSparkleLoadingPhase(nil)
+            candidateAiBar.releaseHiddenResources()
             animateNextAiBarTransition = false
             return
         }
+        candidateAiBar.longPressDelayMs = config.longPressDelayMs
         let barHeight = config.candidateBarHeightDp
         let targetFrame: CGRect
         switch aiLayout.placement {

@@ -43,6 +43,8 @@ fi
         'private func apply(_ state: KeyTaoImeState)' \
         'private func applyInlineCorrection(' \
         'private func updateKeyboardState(' \
+        'private func dismissCloudPrediction()' \
+        'private func forgetHabitSuggestion(' \
         'private func inputContextIsCurrent(' \
         'private func handleEditAction(' \
         'private func handleComposingEditAction(' \

@@ -26,6 +26,20 @@ struct KeyTaoIOSAppGroup {
         userRoot.appendingPathComponent("cloud-prediction-auth.json", isDirectory: false)
     }
 
+    var inputHabitsFile: URL {
+        userRoot.appendingPathComponent(".keytao-input-habits", isDirectory: false)
+    }
+
+    static func excludeInputHabitsFromBackup(at userRoot: URL) {
+        // Only this file: the folder also holds the user's words, keyboards and themes.
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        var fileURL = userRoot.appendingPathComponent(".keytao-input-habits", isDirectory: false)
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            try? fileURL.setResourceValues(values)
+        }
+    }
+
     var defaults: UserDefaults? {
         UserDefaults(suiteName: identifier)
     }

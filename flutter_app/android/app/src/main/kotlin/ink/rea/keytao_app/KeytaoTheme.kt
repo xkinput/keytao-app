@@ -59,8 +59,11 @@ internal object KeyboardBackgroundImage {
         "(?:ridge|sky|leaves)-(?:day|night)(?:-panel)?|ink-mist|tidal-blue|dune-light|custom-[0-9a-f]{64}"
     )
 
-    fun file(root: File?, id: String?): File? =
-        if (root != null && id != null && validId.matches(id)) File(root, "theme-backgrounds/$id.png") else null
+    fun file(root: File?, id: String?): File? {
+        if (root == null || id == null || !validId.matches(id)) return null
+        val jpg = File(root, "theme-backgrounds/$id.jpg")
+        return if (jpg.isFile) jpg else File(root, "theme-backgrounds/$id.png")
+    }
 
     internal fun computeSampleSize(outWidth: Int, outHeight: Int, targetWidth: Int, targetHeight: Int): Int {
         if (outWidth <= 0 || outHeight <= 0) return 1
@@ -82,7 +85,8 @@ internal object KeyboardBackgroundImage {
     fun decode(file: File, targetWidth: Int = 0, targetHeight: Int = 0): Bitmap? {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.path, options)
-        if (options.outMimeType != "image/png" || options.outWidth <= 0 || options.outHeight <= 0) return null
+        if ((options.outMimeType != "image/png" && options.outMimeType != "image/jpeg") ||
+            options.outWidth <= 0 || options.outHeight <= 0) return null
         options.inSampleSize = computeSampleSize(options.outWidth, options.outHeight, targetWidth, targetHeight)
         options.inJustDecodeBounds = false
         val decoded = BitmapFactory.decodeFile(file.path, options) ?: return null

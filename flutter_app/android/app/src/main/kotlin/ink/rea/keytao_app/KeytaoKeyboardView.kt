@@ -83,6 +83,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         fun onCandidate(index: Int, global: Boolean)
         fun onCloudCandidate(candidate: KeytaoCandidate) {}
         fun onDismissCloudPrediction() {}
+        fun onPredictionInUse() {}
+        fun onForgetHabitSuggestion(text: String) {}
         fun isCloudSuggestionsAllowed(): Boolean = true
         fun onKeyboardSizeChanged() {}
         fun onKeyboardPositionChanged() {}
@@ -224,11 +226,16 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val code: String,
         val target: CandidateWordTarget?,
         val deletionUnavailable: Boolean = false,
+        val habitSuggestionOnly: Boolean = false,
     ) {
-        val label: String get() = "$text · 编码 $code"
+        val label: String get() = if (habitSuggestionOnly) text else "$text · 编码 $code"
 
         val actions: List<String>
-            get() = candidateWordActions(target != null, !target?.packageKey.isNullOrBlank(), !deletionUnavailable)
+            get() = if (habitSuggestionOnly) {
+                listOf("forget_habit")
+            } else {
+                candidateWordActions(target != null, !target?.packageKey.isNullOrBlank(), !deletionUnavailable)
+            }
     }
     private data class CandidateMenuActionRect(val action: String, val rect: RectF)
     private data class ClipboardDeleteRect(
@@ -1399,9 +1406,34 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private var aiDownY = 0f
     private var aiDownScrollX = 0f
     private var aiDragging = false
+    private var aiLongPressConsumed = false
     private var pressedAiChip: AiChipRect? = null
     private var pressedAiHandle = false
     private var pressedAiClose = false
+    private val aiChipLongPressRunnable = Runnable {
+        val chip = pressedAiChip ?: return@Runnable
+        if (aiTouchOwner != AiTouchOwner.AI_CHIPS || aiDragging || !aiRowModel.canForgetSuggestion) return@Runnable
+        aiLongPressConsumed = true
+        aiTouchOwner = AiTouchOwner.NONE
+        pressedAiChip = null
+        aiRowModel.endAiTouch(
+            nowMs = SystemClock.uptimeMillis(),
+            rowWidth = candidateViewport.width(),
+            candidatesContentWidth = aiBaseCandidateContentWidth,
+        )
+        candidateMenu = CandidateMenuState(
+            globalIndex = -1,
+            pageIndex = -1,
+            text = chip.candidate.text,
+            code = "",
+            target = null,
+            deletionUnavailable = true,
+            habitSuggestionOnly = true,
+        )
+        performConfiguredHaptic(strong = true, playSound = false)
+        rebuildInteractiveRects()
+        invalidate()
+    }
     private var aiLastMoveX = 0f
     private var aiLastMoveTimeMs = 0L
     private var aiVelocityXPxPerSec = 0f
@@ -1546,7 +1578,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         invalidate()
     }
 
-    fun updateState(fullState: KeytaoImeState) {
+    fun updateState(fullState: KeytaoImeState, isAsyncPredictionUpdate: Boolean = false) {
         val next = if (fullState.prediction || fullState.cloudStart != null) {
             fullState.copy(
                 candidates = fullState.nativeCandidates,
@@ -1572,6 +1604,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 resetExpandedCandidateScroll()
             }
         }
+        val activeHabitMenu = candidateMenu
+        if (activeHabitMenu?.habitSuggestionOnly == true &&
+            (!fullState.prediction || fullState.cloudCandidates.none { it.text == activeHabitMenu.text })
+        ) {
+            candidateMenu = null
+            candidateMenuActionRects = emptyList()
+        }
         val wasExpanded = candidatePanelExpanded
         if (next.candidatePanel.candidates.isEmpty() && !functionPanelActive) {
             navigate(expanded = false)
@@ -1588,9 +1627,23 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
         val prevAiMode = aiGeometry.mode
         val prevAiWidth = aiGeometry.width
+        val prevSuggestions = aiRowModel.suggestions
+        val prevSource = aiRowModel.predictionSource
+        val prevPostCommit = aiRowModel.isPostCommit
+        val prevLoading = aiRowModel.loading
         listener?.let { aiRowModel.setAiAllowed(it.isCloudSuggestionsAllowed()) }
-        syncAiModelForCurrentLayout(fullState, SystemClock.uptimeMillis())
+        syncAiModelForCurrentLayout(fullState, SystemClock.uptimeMillis(), isAsyncPredictionUpdate)
         updatePredictionLoading(fullState.predictionLoading)
+        if (isAsyncPredictionUpdate &&
+            aiRowModel.suggestions == prevSuggestions &&
+            aiRowModel.predictionSource == prevSource &&
+            aiRowModel.isPostCommit == prevPostCommit &&
+            aiRowModel.loading == prevLoading &&
+            wasEnglish == isEnglishMode &&
+            wasExpanded == candidatePanelExpanded
+        ) {
+            return
+        }
         updateLanguageLayout(wasEnglish)
         interactiveRectsDirty = true
         ViewCompat.setStateDescription(this, rimeProgress ?: visibleDeploymentHint)
@@ -1609,13 +1662,18 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         invalidate()
     }
 
-    private fun syncAiModelForCurrentLayout(fullState: KeytaoImeState, nowMs: Long) {
+    private fun syncAiModelForCurrentLayout(
+        fullState: KeytaoImeState,
+        nowMs: Long,
+        isAsyncPredictionUpdate: Boolean = false,
+    ) {
         if (width <= 0 || height <= 0) {
             aiRowModel.syncFromEngineState(
                 nowMs = nowMs,
                 state = fullState,
                 rowWidth = 0f,
                 candidatesContentWidth = 0f,
+                isAsyncPredictionUpdate = isAsyncPredictionUpdate,
             )
             return
         }
@@ -1635,6 +1693,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 state = fullState,
                 rowWidth = viewportWidth,
                 candidatesContentWidth = baseContentWidth,
+                isAsyncPredictionUpdate = isAsyncPredictionUpdate,
             )
         } else {
             aiBaseCandidateContentWidth = 0f
@@ -1644,6 +1703,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 state = fullState,
                 rowWidth = rowWidth,
                 candidatesContentWidth = 0f,
+                isAsyncPredictionUpdate = isAsyncPredictionUpdate,
             )
         }
     }
@@ -2617,7 +2677,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 expanded = candidatePanelExpanded,
                 hasSuggestions = recentClipboardSuggestions.isNotEmpty(),
             ) -> CandidateBarContent.CLIPBOARD_SUGGESTION
-            aiRowModel.isPostCommitVisible() -> CandidateBarContent.POST_COMMIT_AI
+            !isEnglishMode && aiRowModel.isPostCommitVisible() -> CandidateBarContent.POST_COMMIT_AI
             else -> CandidateBarContent.TOOLBAR
         }
     }
@@ -3314,7 +3374,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             val handleLabel = when (aiGeometry.mode) {
                 AiRowMode.OVERLAY_EXPANDED, AiRowMode.OVERLAY_DRAGGING -> "AI 联想，已展开"
                 AiRowMode.OVERLAY_SHRUNK -> "AI 联想，已收起"
-                else -> "AI 联想"
+                else -> if (aiRowModel.usesHistoryIcon) "输入习惯" else "AI 联想"
             }
             val handleHint = when (aiGeometry.mode) {
                 AiRowMode.OVERLAY_EXPANDED, AiRowMode.OVERLAY_DRAGGING -> "收起"
@@ -3366,7 +3426,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     targets.add(
                         AccessibilityTarget(
                             accessibilityAiCloseNodeId,
-                            "关闭 AI 联想",
+                            if (aiRowModel.usesHistoryIcon) "关闭输入习惯推荐" else "关闭 AI 联想",
                             closeRect,
                             zOrder = 1,
                         ) {
@@ -3897,14 +3957,22 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     aiDownY = event.y
                     aiDownScrollX = aiRowModel.aiScrollX
                     aiDragging = false
+                    aiLongPressConsumed = false
                     aiLastMoveX = event.x
                     aiLastMoveTimeMs = nowMs
                     aiVelocityXPxPerSec = 0f
                     pressedAiClose = owner == AiTouchOwner.POST_COMMIT_CLOSE
                     pressedAiHandle = false
                     pressedAiChip = if (owner == AiTouchOwner.AI_CHIPS) findAiChip(event.x, event.y) else null
+                    if (owner != AiTouchOwner.POST_COMMIT_CLOSE && aiRowModel.markPredictionInUse()) {
+                        listener?.onPredictionInUse()
+                    }
                     if (owner != AiTouchOwner.NONE) {
                         aiRowModel.beginAiTouch()
+                    }
+                    longPressHandler.removeCallbacks(aiChipLongPressRunnable)
+                    if (owner == AiTouchOwner.AI_CHIPS && pressedAiChip != null && aiRowModel.canForgetSuggestion) {
+                        longPressHandler.postDelayed(aiChipLongPressRunnable, config.longPressDelayMs)
                     }
                     panelGesturePointerId = pointerId
                     invalidate()
@@ -4728,8 +4796,20 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 canvas.drawRoundRect(aiTempRect, dp(8f), dp(8f), paint)
             }
             val badgeSize = dp(18f).coerceAtMost(barHeight - dp(10f))
-            val phase = if (aiRowModel.shouldPulseSparkle(geometry.mode)) aiSparklePhase else null
-            drawAiSparkle(canvas, handleCenterX, centerY, badgeSize, colors.accent.toArgb(), phase)
+            if (aiRowModel.usesHistoryIcon) {
+                drawIcon(
+                    canvas = canvas,
+                    glyph = KeytaoTablerIcons.HISTORY,
+                    x = handleCenterX,
+                    y = centerY,
+                    size = badgeSize,
+                    color = colors.accent.toArgb(),
+                    fallback = KeytaoTablerIcons.FALLBACK_HISTORY,
+                )
+            } else {
+                val phase = if (aiRowModel.shouldPulseSparkle(geometry.mode)) aiSparklePhase else null
+                drawAiSparkle(canvas, handleCenterX, centerY, badgeSize, colors.accent.toArgb(), phase)
+            }
         }
 
         // Suggestion chips
@@ -4921,6 +5001,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun resetAiTouch(cancelled: Boolean) {
+        longPressHandler.removeCallbacks(aiChipLongPressRunnable)
+        aiLongPressConsumed = false
         if (aiTouchOwner == AiTouchOwner.NONE && !aiRowModel.pointerActive) return
         aiTouchOwner = AiTouchOwner.NONE
         aiDragging = false
@@ -4960,9 +5042,27 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         canvas.restore()
         for ((action, rect) in candidateMenuActionRects.drop(1)) {
             val pressed = pressedCandidateMenuAction?.action == action
+            paint.style = Paint.Style.FILL
             if (pressed) {
                 paint.color = theme.keySelectedBackground.toArgb()
                 canvas.drawRoundRect(rect, dp(candidateCornerRadiusDp()), dp(candidateCornerRadiusDp()), paint)
+            } else if (action == "forget_habit") {
+                paint.color = theme.keyBackground.toArgb()
+                canvas.drawRoundRect(rect, dp(candidateCornerRadiusDp()), dp(candidateCornerRadiusDp()), paint)
+            }
+            val color = if (pressed) theme.keySelectedForeground else theme.keyForeground
+            if (action == "forget_habit") {
+                textPaint.typeface = theme.typeface
+                textPaint.textAlign = Paint.Align.CENTER
+                fitTextSize(sp(candidateLabelSizeSp()), rect.height())
+                textPaint.color = color.toArgb()
+                canvas.drawText(
+                    "忘记",
+                    rect.centerX(),
+                    rect.centerY() + textBaselineOffset(textPaint),
+                    textPaint,
+                )
+                continue
             }
             val glyph = when (action) {
                 "pin_candidate" -> "\uec9c"
@@ -4972,7 +5072,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 "insert_code_word" -> "\ueed0"
                 else -> continue
             }
-            val color = if (pressed) theme.keySelectedForeground else theme.keyForeground
             drawIcon(
                 canvas, glyph, rect.centerX(), rect.centerY(),
                 minOf(dp(20f), rect.width(), rect.height()), color.toArgb(),
@@ -4987,6 +5086,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         "delete" -> "删除用户词"
         "edit_code_order" -> "编辑词条"
         "insert_code_word" -> "插入词条"
+        "forget_habit" -> "忘记"
         else -> "关闭候选操作"
     }
 
@@ -5000,10 +5100,15 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val top = inset
         val bottom = barHeight - inset
         val buttons = menu.actions
-        val buttonWidth = min(dp(48f), ((width - 2 * leftPadding) / (buttons.size + 2)).coerceAtLeast(0f))
-        val maxCodeWidth = width - 2 * leftPadding - buttons.size * buttonWidth - gap / 2f
         textPaint.typeface = theme.typeface
         fitTextSize(sp(candidateLabelSizeSp()), (bottom - top).coerceAtLeast(1f))
+        val buttonWidth = if (buttons == listOf("forget_habit")) {
+            val minLabelW = max(dp(56f), kotlin.math.ceil(textPaint.measureText("忘记")) + dp(24f))
+            min(minLabelW, ((width - 2 * leftPadding) * 0.45f).coerceAtLeast(0f))
+        } else {
+            min(dp(48f), ((width - 2 * leftPadding) / (buttons.size + 2)).coerceAtLeast(0f))
+        }
+        val maxCodeWidth = width - 2 * leftPadding - buttons.size * buttonWidth - gap / 2f
         val codeWidth = min(maxCodeWidth, kotlin.math.ceil(textPaint.measureText(menu.label)) + dp(14f)).coerceAtLeast(0f)
         val codeRight = leftPadding + codeWidth + gap / 2f
         val actions = mutableListOf(
@@ -5028,6 +5133,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         when (action) {
             "pin_candidate", "hide_candidate", "edit_code_order", "insert_code_word" -> menu.target?.let {
                 listener?.onCandidateWordAction(menu.globalIndex, it, action)
+            }
+            "forget_habit" -> {
+                performConfiguredSelectionFeedback(playSound = false)
+                listener?.onForgetHabitSuggestion(menu.text)
             }
             "delete" -> {
                 val sameRow = panelCandidateGlobalIndex(menu.pageIndex) == menu.globalIndex &&
@@ -12390,6 +12499,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                         val deltaX = x - aiDownX
                         if (!aiDragging && abs(deltaX) > touchSlop) {
                             aiDragging = true
+                            longPressHandler.removeCallbacks(aiChipLongPressRunnable)
                             pressedAiChip = null
                         }
                         if (aiDragging) {
@@ -12397,6 +12507,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                             refreshAiChipScrollFrame()
                             invalidate()
                         } else if (pressedAiChip != null && findAiChip(x, y)?.candidate != pressedAiChip?.candidate) {
+                            longPressHandler.removeCallbacks(aiChipLongPressRunnable)
                             pressedAiChip = null
                             invalidate()
                         }
@@ -12629,14 +12740,17 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             return true
         }
         if (aiTouchOwner != AiTouchOwner.NONE || aiRowModel.pointerActive) {
+            longPressHandler.removeCallbacks(aiChipLongPressRunnable)
             val owner = aiTouchOwner
             val wasDragging = aiDragging
+            val wasLongPress = aiLongPressConsumed
             val vel = aiVelocityXPxPerSec
             val nowMs = SystemClock.uptimeMillis()
             val handleW = dp(AiCandidateRowModel.MIN_HANDLE_WIDTH_DP)
             val tappedChip = if (
                 owner == AiTouchOwner.AI_CHIPS &&
                 !wasDragging &&
+                !wasLongPress &&
                 abs(x - aiDownX) <= touchSlop &&
                 abs(y - aiDownY) <= touchSlop
             ) {
@@ -12652,6 +12766,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
             aiTouchOwner = AiTouchOwner.NONE
             aiDragging = false
+            aiLongPressConsumed = false
             pressedAiChip = null
             pressedAiHandle = false
             pressedAiClose = false

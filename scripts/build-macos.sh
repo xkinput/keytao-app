@@ -181,6 +181,8 @@ if [ ! -f "$MAIN_FRAMEWORKS_DIR/rime-plugins/librime-lua.dylib" ]; then
 fi
 cp "$LIBJD_ENGINE_DIR/libjd-engine.dylib" "$MAIN_FRAMEWORKS_DIR/"
 cp "$LIBJD_ENGINE_DIR/libjd-engine-LICENSE.txt" "$LIBJD_ENGINE_DIR/libjd-engine-SOURCE.txt" "$MAIN_APP/Contents/Resources/"
+python3 "$PROJECT_DIR/scripts/prune-unused-flutter-fonts.py" \
+    "$MAIN_FRAMEWORKS_DIR/App.framework/Resources/flutter_assets"
 
 echo "==> Re-signing KeyTao macOS app bundle..."
 ENTITLEMENTS="$PKG_BUILD_DIR/app.entitlements.plist"

@@ -15,6 +15,9 @@ pub struct BridgeConfig {
     pub platform: BridgePlatform,
     /// An absolute path. When set, all bridge hosts use this root exclusively.
     pub user_root_override: Option<String>,
+    /// Optional absolute folder for `.keytao-input-habits` (Small 6, e.g.
+    /// Android `noBackupFilesDir`). Defaults to the user root when omitted.
+    pub input_habits_dir_override: Option<String>,
 }
 
 #[flutter_rust_bridge::frb]
@@ -495,6 +498,12 @@ pub struct CloudPredictionSettingsDto {
     pub delay_ms: u32,
     pub digit_select: bool,
     pub context_chars: u32,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputHabitsSettingsDto {
+    pub enabled: bool,
 }
 
 #[derive(serde::Deserialize)]

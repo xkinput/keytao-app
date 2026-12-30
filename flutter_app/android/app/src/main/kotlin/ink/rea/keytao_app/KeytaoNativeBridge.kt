@@ -420,6 +420,33 @@ object KeytaoNativeBridge {
         }.getOrElse { QuickAddWordResult(ok = false, error = "解析加词结果失败") }
     }
 
+    fun setInputHabitsDir(dir: String?) {
+        if (!loaded) return
+        runCatching { nativeSetInputHabitsDir(dir) }
+    }
+
+    fun syncInputHabits() {
+        if (!loaded) return
+        runCatching { nativeSyncInputHabits() }
+    }
+
+    fun markPredictionInUse(session: Long) {
+        if (!loaded || session == 0L) return
+        runCatching { nativeMarkPredictionInUse(session) }
+    }
+
+    fun forgetHabitSuggestion(session: Long, text: String): KeytaoImeState? {
+        if (!loaded || session == 0L || text.isEmpty()) return null
+        return KeytaoImeState.fromJson(
+            runCatching { nativeForgetHabitSuggestion(session, text) }.getOrNull()
+        )
+    }
+
+    fun discardPredictionAfterDelete(session: Long) {
+        if (!loaded || session == 0L) return
+        runCatching { nativeDiscardPredictionAfterDelete(session) }
+    }
+
     fun candidateWordAction(
         userDir: String,
         packageKey: String,
@@ -555,6 +582,16 @@ object KeytaoNativeBridge {
     external fun nativeTriggerArmedPrediction(session: Long): Boolean
 
     external fun nativeInvalidatePredictionContext(session: Long)
+
+    external fun nativeDiscardPredictionAfterDelete(session: Long)
+
+    external fun nativeSetInputHabitsDir(dir: String?)
+
+    external fun nativeSyncInputHabits()
+
+    external fun nativeMarkPredictionInUse(session: Long)
+
+    external fun nativeForgetHabitSuggestion(session: Long, text: String): String?
 
     external fun nativeDestroySession(session: Long)
 
