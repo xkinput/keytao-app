@@ -1,0 +1,598 @@
+import CoreGraphics
+import Foundation
+
+public enum KeyTaoCandidateAiPlacement: Equatable {
+    case hidden
+    case freeRoom
+    case overlay
+    case afterCommit
+}
+
+public struct KeyTaoCandidateAiItem: Equatable {
+    public let index: Int
+    public let text: String
+    public let replace: String?
+
+    public init(index: Int, text: String, replace: String? = nil) {
+        self.index = index
+        self.text = text
+        self.replace = replace
+    }
+}
+
+public struct KeyTaoCandidateSlot: Equatable {
+    public let index: Int
+    public let minX: CGFloat
+    public let maxX: CGFloat
+
+    public init(index: Int, minX: CGFloat, maxX: CGFloat) {
+        self.index = index
+        self.minX = minX
+        self.maxX = maxX
+    }
+
+    public func contains(_ x: CGFloat) -> Bool {
+        x >= minX && x < maxX
+    }
+}
+
+public struct KeyTaoCandidateAiRowLayout: Equatable {
+    public let placement: KeyTaoCandidateAiPlacement
+    public let isVisible: Bool
+    public let isCollapsed: Bool
+    public let isDraggingHandle: Bool
+    public let width: CGFloat
+    public let openWidth: CGFloat
+    public let collapsedWidth: CGFloat
+    public let showsSoftEdge: Bool
+    public let showsCloseButton: Bool
+    public let showsChips: Bool
+    public let extraCandidateTrailingPadding: CGFloat
+    public let heightDelta: CGFloat
+    public let shouldPulseSparkle: Bool
+
+    public static let hidden = KeyTaoCandidateAiRowLayout(
+        placement: .hidden,
+        isVisible: false,
+        isCollapsed: false,
+        isDraggingHandle: false,
+        width: 0,
+        openWidth: 0,
+        collapsedWidth: 0,
+        showsSoftEdge: false,
+        showsCloseButton: false,
+        showsChips: false,
+        extraCandidateTrailingPadding: 0,
+        heightDelta: 0,
+        shouldPulseSparkle: false
+    )
+}
+
+public enum KeyTaoCandidateAiTapResult: Equatable {
+    case none
+    case candidate(Int)
+    case suggestion(Int)
+    case toggleHandle
+    case dismiss
+}
+
+public enum KeyTaoKeyboardTopBarInset {
+    /// AI suggestions live inside the candidate row and never raise the keyboard
+    /// or alter its reported insets, whether typing or after a commit.
+    public static func topInset(
+        aiLiveHeight: CGFloat,
+        hasTypingAiSuggestions: Bool,
+        hasAfterCommitAiSuggestions: Bool,
+        wordCardHeight: CGFloat = 0
+    ) -> CGFloat {
+        _ = hasTypingAiSuggestions
+        _ = hasAfterCommitAiSuggestions
+        return max(0, max(aiLiveHeight, wordCardHeight))
+    }
+}
+
+public struct KeyTaoCandidateAiRowModel {
+    public static let freeRoomRatioThreshold: CGFloat = 0.30
+    public static let overlayWidthRatio: CGFloat = 0.50
+    public static let minHandleWidth: CGFloat = 40
+    public static let graceWindowMs: Int64 = 300
+    public static let flickVelocityThreshold: CGFloat = 280
+    public static let dragSlop: CGFloat = 6
+    public static let motionDurationSeconds: Double = 0.16
+
+    public enum Mode: Equatable {
+        case none
+        case typing
+        case afterCommit
+    }
+
+    private struct PendingArrival: Equatable {
+        let suggestions: [KeyTaoCandidateAiItem]
+        let code: String
+        let generation: UInt64
+        let revealAtMs: Int64
+    }
+
+    public var delayMs: Int64
+    public private(set) var compositionActive: Bool = false
+    public private(set) var currentCode: String = ""
+    public private(set) var codeGeneration: UInt64 = 0
+    public private(set) var lastKeyPressTimeMs: Int64 = 0
+    public private(set) var mode: Mode = .none
+    public private(set) var visibleSuggestions: [KeyTaoCandidateAiItem] = []
+    public private(set) var visibleSuggestionsCode: String = ""
+    public private(set) var visibleSuggestionsGeneration: UInt64 = 0
+    public private(set) var userCollapsed: Bool = false
+    public private(set) var isInteractingWithSuggestions: Bool = false
+    public private(set) var isDraggingHandle: Bool = false
+    public private(set) var isLoading: Bool = false
+    public private(set) var rowWidth: CGFloat = 0
+    public private(set) var candidatesNaturalWidth: CGFloat = 0
+    public private(set) var hasCandidateRow: Bool = true
+    public private(set) var appearedAtMs: Int64?
+    public private(set) var previousUncoveredRightX: CGFloat = 0
+
+    private var handleDragStartWidth: CGFloat = 0
+    private var handleDragCurrentWidth: CGFloat = 0
+    private var handleDragStartX: CGFloat = 0
+    private var handleDragMoved: Bool = false
+    private var pendingDelayed: PendingArrival?
+    private var deferredWhileInteracting: PendingArrival?
+
+    public init(delayMs: Int64 = 0) {
+        self.delayMs = max(0, delayMs)
+    }
+
+    public var hasPendingDelayedSuggestions: Bool {
+        pendingDelayed != nil
+    }
+
+    public var hasDeferredSuggestions: Bool {
+        deferredWhileInteracting != nil
+    }
+
+    public mutating func setGeometry(
+        rowWidth: CGFloat,
+        candidatesNaturalWidth: CGFloat,
+        hasCandidateRow: Bool = true
+    ) {
+        self.rowWidth = max(0, rowWidth)
+        self.candidatesNaturalWidth = max(0, candidatesNaturalWidth)
+        self.hasCandidateRow = hasCandidateRow
+    }
+
+    public mutating func setLoading(_ loading: Bool) {
+        isLoading = loading
+    }
+
+    /// Record a key press during composition: stale suggestions disappear immediately,
+    /// while `userCollapsed` is preserved until the composition ends.
+    public mutating func onKeyPressed(newCode: String, nowMs: Int64) {
+        compositionActive = true
+        currentCode = newCode
+        codeGeneration &+= 1
+        lastKeyPressTimeMs = nowMs
+        mode = .typing
+        visibleSuggestions = []
+        visibleSuggestionsCode = ""
+        visibleSuggestionsGeneration = codeGeneration
+        pendingDelayed = nil
+        deferredWhileInteracting = nil
+        isInteractingWithSuggestions = false
+        isDraggingHandle = false
+        handleDragMoved = false
+        appearedAtMs = nil
+    }
+
+    /// Deliver suggestions fetched for `(code, generation)`.
+    /// Stale deliveries are dropped; deliveries before `delayMs` wait until `tick(nowMs:)`;
+    /// deliveries while the user is pressing/scrolling suggestions wait until interaction ends.
+    public mutating func onSuggestionsArrived(
+        _ suggestions: [KeyTaoCandidateAiItem],
+        forCode code: String,
+        generation: UInt64? = nil,
+        nowMs: Int64
+    ) {
+        guard compositionActive, mode == .typing else { return }
+        if code != currentCode { return }
+        if let generation, generation != codeGeneration { return }
+        let targetGeneration = generation ?? codeGeneration
+        let revealAt = lastKeyPressTimeMs + delayMs
+        let arrival = PendingArrival(
+            suggestions: suggestions,
+            code: code,
+            generation: targetGeneration,
+            revealAtMs: revealAt
+        )
+        if isInteractingWithSuggestions {
+            deferredWhileInteracting = arrival
+            return
+        }
+        if nowMs < revealAt {
+            pendingDelayed = arrival
+            return
+        }
+        applyTypingArrival(arrival, nowMs: nowMs)
+    }
+
+    /// Advance time so delayed suggestions can appear once no newer key followed.
+    @discardableResult
+    public mutating func tick(nowMs: Int64) -> Bool {
+        guard let pending = pendingDelayed else { return false }
+        guard compositionActive, mode == .typing,
+              pending.code == currentCode, pending.generation == codeGeneration else {
+            pendingDelayed = nil
+            return false
+        }
+        guard nowMs >= pending.revealAtMs else { return false }
+        if isInteractingWithSuggestions {
+            deferredWhileInteracting = pending
+            pendingDelayed = nil
+            return false
+        }
+        pendingDelayed = nil
+        applyTypingArrival(pending, nowMs: nowMs)
+        return true
+    }
+
+    /// Enter post-commit suggestion mode (replaces the full toolbar row).
+    public mutating func showAfterCommit(
+        suggestions: [KeyTaoCandidateAiItem],
+        nowMs: Int64
+    ) {
+        _ = nowMs
+        compositionActive = false
+        currentCode = ""
+        codeGeneration &+= 1
+        userCollapsed = false
+        pendingDelayed = nil
+        deferredWhileInteracting = nil
+        isDraggingHandle = false
+        handleDragMoved = false
+        appearedAtMs = nil
+        if suggestions.isEmpty {
+            mode = .none
+            visibleSuggestions = []
+            visibleSuggestionsCode = ""
+            isInteractingWithSuggestions = false
+        } else {
+            mode = .afterCommit
+            if isInteractingWithSuggestions && !visibleSuggestions.isEmpty {
+                deferredWhileInteracting = PendingArrival(
+                    suggestions: suggestions,
+                    code: "",
+                    generation: codeGeneration,
+                    revealAtMs: 0
+                )
+            } else {
+                visibleSuggestions = suggestions
+                visibleSuggestionsCode = ""
+                visibleSuggestionsGeneration = codeGeneration
+            }
+        }
+    }
+
+    public mutating func dismissAfterCommit() {
+        guard mode == .afterCommit else { return }
+        mode = .none
+        visibleSuggestions = []
+        visibleSuggestionsCode = ""
+        deferredWhileInteracting = nil
+        isInteractingWithSuggestions = false
+        isDraggingHandle = false
+        appearedAtMs = nil
+    }
+
+    public mutating func endComposition() {
+        compositionActive = false
+        currentCode = ""
+        codeGeneration &+= 1
+        mode = .none
+        visibleSuggestions = []
+        visibleSuggestionsCode = ""
+        userCollapsed = false
+        pendingDelayed = nil
+        deferredWhileInteracting = nil
+        isInteractingWithSuggestions = false
+        isDraggingHandle = false
+        handleDragMoved = false
+        appearedAtMs = nil
+    }
+
+    /// Synchronize directly from engine state snapshots (where Rust handles delay/key staleness).
+    public mutating func syncEngineState(
+        composing: Bool,
+        code: String,
+        postCommit: Bool,
+        suggestions: [KeyTaoCandidateAiItem],
+        loading: Bool,
+        nowMs: Int64
+    ) {
+        isLoading = loading
+        if postCommit {
+            showAfterCommit(suggestions: suggestions, nowMs: nowMs)
+            return
+        }
+        if !composing {
+            if compositionActive || mode != .none {
+                endComposition()
+            }
+            return
+        }
+        if !compositionActive || code != currentCode {
+            onKeyPressed(newCode: code, nowMs: nowMs)
+        }
+        if suggestions.isEmpty {
+            if !isInteractingWithSuggestions {
+                visibleSuggestions = []
+                visibleSuggestionsCode = ""
+                appearedAtMs = nil
+            } else {
+                deferredWhileInteracting = PendingArrival(
+                    suggestions: [],
+                    code: code,
+                    generation: codeGeneration,
+                    revealAtMs: nowMs
+                )
+            }
+        } else if suggestions != visibleSuggestions || visibleSuggestionsCode != code {
+            onSuggestionsArrived(suggestions, forCode: code, generation: codeGeneration, nowMs: nowMs)
+        }
+    }
+
+    public mutating func beginSuggestionInteraction() {
+        guard !visibleSuggestions.isEmpty else { return }
+        isInteractingWithSuggestions = true
+    }
+
+    public mutating func endSuggestionInteraction(nowMs: Int64) {
+        guard isInteractingWithSuggestions else { return }
+        isInteractingWithSuggestions = false
+        guard let deferred = deferredWhileInteracting else { return }
+        deferredWhileInteracting = nil
+        if mode == .afterCommit && deferred.code.isEmpty {
+            visibleSuggestions = deferred.suggestions
+            if visibleSuggestions.isEmpty {
+                mode = .none
+            }
+            return
+        }
+        if compositionActive, mode == .typing,
+           deferred.code == currentCode, deferred.generation == codeGeneration {
+            if nowMs < deferred.revealAtMs {
+                pendingDelayed = deferred
+            } else {
+                applyTypingArrival(deferred, nowMs: nowMs)
+            }
+        }
+    }
+
+    /// Scrolling the candidate list immediately shrinks an expanded overlay AI area to `✦`.
+    @discardableResult
+    public mutating func onCandidateScrollStarted() -> Bool {
+        let layout = currentLayout()
+        guard layout.isVisible, layout.placement == .overlay, !layout.isCollapsed else {
+            return false
+        }
+        userCollapsed = true
+        isDraggingHandle = false
+        handleDragMoved = false
+        appearedAtMs = nil
+        return true
+    }
+
+    /// Tap on the `✦` handle toggles open/shrunk without triggering the arrival grace window.
+    @discardableResult
+    public mutating func toggleHandle() -> Bool {
+        let layout = currentLayout()
+        guard layout.isVisible, layout.placement == .overlay || layout.placement == .freeRoom else {
+            return false
+        }
+        userCollapsed.toggle()
+        isDraggingHandle = false
+        handleDragMoved = false
+        appearedAtMs = nil
+        return true
+    }
+
+    public mutating func beginHandleDrag(atX x: CGFloat) -> Bool {
+        let layout = currentLayout()
+        guard layout.isVisible, layout.placement == .overlay || layout.placement == .freeRoom else {
+            return false
+        }
+        isDraggingHandle = true
+        handleDragStartX = x
+        handleDragStartWidth = layout.width
+        handleDragCurrentWidth = layout.width
+        handleDragMoved = false
+        return true
+    }
+
+    public mutating func updateHandleDrag(toX x: CGFloat) {
+        guard isDraggingHandle else { return }
+        let deltaX = x - handleDragStartX
+        if !handleDragMoved && abs(deltaX) >= Self.dragSlop {
+            handleDragMoved = true
+        }
+        let bounds = typingWidthBounds()
+        let proposed = handleDragStartWidth - deltaX
+        handleDragCurrentWidth = max(bounds.collapsed, min(bounds.open, proposed))
+    }
+
+    /// Finishes handle drag; returns true if it ended open, false if collapsed.
+    /// `velocityX` is in pt/s: negative = leftward (opening), positive = rightward (closing).
+    @discardableResult
+    public mutating func endHandleDrag(velocityX: CGFloat) -> Bool {
+        guard isDraggingHandle else { return !userCollapsed }
+        let moved = handleDragMoved
+        let currentWidth = handleDragCurrentWidth
+        isDraggingHandle = false
+        handleDragMoved = false
+        appearedAtMs = nil
+        if !moved {
+            userCollapsed.toggle()
+            return !userCollapsed
+        }
+        let bounds = typingWidthBounds()
+        let shouldOpen: Bool
+        if abs(velocityX) >= Self.flickVelocityThreshold {
+            shouldOpen = velocityX < 0
+        } else {
+            let midpoint = (bounds.collapsed + bounds.open) * 0.5
+            shouldOpen = currentWidth >= midpoint
+        }
+        userCollapsed = !shouldOpen
+        return shouldOpen
+    }
+
+    public mutating func cancelHandleDrag() {
+        isDraggingHandle = false
+        handleDragMoved = false
+    }
+
+    public func currentLayout() -> KeyTaoCandidateAiRowLayout {
+        guard hasCandidateRow, rowWidth >= Self.minHandleWidth, !visibleSuggestions.isEmpty else {
+            return .hidden
+        }
+        switch mode {
+        case .none:
+            return .hidden
+        case .afterCommit:
+            return KeyTaoCandidateAiRowLayout(
+                placement: .afterCommit,
+                isVisible: true,
+                isCollapsed: false,
+                isDraggingHandle: false,
+                width: rowWidth,
+                openWidth: rowWidth,
+                collapsedWidth: min(rowWidth, Self.minHandleWidth),
+                showsSoftEdge: false,
+                showsCloseButton: true,
+                showsChips: true,
+                extraCandidateTrailingPadding: 0,
+                heightDelta: 0,
+                shouldPulseSparkle: isLoading
+            )
+        case .typing:
+            guard visibleSuggestionsCode == currentCode,
+                  visibleSuggestionsGeneration == codeGeneration else {
+                return .hidden
+            }
+            let bounds = typingWidthBounds()
+            let collapsed = userCollapsed && !isDraggingHandle
+            let width: CGFloat
+            if isDraggingHandle {
+                width = max(bounds.collapsed, min(bounds.open, handleDragCurrentWidth))
+            } else {
+                width = collapsed ? bounds.collapsed : bounds.open
+            }
+            let placement: KeyTaoCandidateAiPlacement = bounds.isFreeRoom ? .freeRoom : .overlay
+            let showsSoftEdge = placement == .overlay
+            let showsChips = !collapsed && (!isDraggingHandle || width > bounds.collapsed + 1)
+            let extraPadding: CGFloat = placement == .overlay ? width : 0
+            return KeyTaoCandidateAiRowLayout(
+                placement: placement,
+                isVisible: true,
+                isCollapsed: collapsed,
+                isDraggingHandle: isDraggingHandle,
+                width: width,
+                openWidth: bounds.open,
+                collapsedWidth: bounds.collapsed,
+                showsSoftEdge: showsSoftEdge,
+                showsCloseButton: false,
+                showsChips: showsChips,
+                extraCandidateTrailingPadding: extraPadding,
+                heightDelta: 0,
+                shouldPulseSparkle: isLoading
+            )
+        }
+    }
+
+    /// Resolve a tap at `tapX` (relative to the candidate viewport's left edge, in `[0, rowWidth]`),
+    /// honoring the 300 ms grace window after automatic appearance in overlay mode.
+    public func resolveTap(
+        atX tapX: CGFloat,
+        touchDownTimeMs: Int64,
+        candidates: [KeyTaoCandidateSlot],
+        tappedHandle: Bool = false,
+        tappedSuggestionIndex: Int? = nil,
+        tappedClose: Bool = false
+    ) -> KeyTaoCandidateAiTapResult {
+        let layout = currentLayout()
+        guard layout.isVisible else {
+            if let hit = candidates.first(where: { $0.contains(tapX) }) {
+                return .candidate(hit.index)
+            }
+            return .none
+        }
+        if layout.placement == .afterCommit {
+            if tappedClose { return .dismiss }
+            if let s = tappedSuggestionIndex, visibleSuggestions.indices.contains(s) {
+                return .suggestion(s)
+            }
+            return .none
+        }
+        let aiLeftX = rowWidth - layout.width
+        if tapX < aiLeftX {
+            if let hit = candidates.first(where: { $0.contains(tapX) }) {
+                return .candidate(hit.index)
+            }
+            return .none
+        }
+        if layout.placement == .overlay,
+           !layout.isCollapsed,
+           !layout.isDraggingHandle,
+           let appeared = appearedAtMs,
+           touchDownTimeMs >= appeared,
+           touchDownTimeMs - appeared < Self.graceWindowMs,
+           tapX < previousUncoveredRightX,
+           let underlying = candidates.first(where: { $0.contains(tapX) }) {
+            return .candidate(underlying.index)
+        }
+        if tappedHandle {
+            return .toggleHandle
+        }
+        if layout.showsChips,
+           let s = tappedSuggestionIndex,
+           visibleSuggestions.indices.contains(s) {
+            return .suggestion(s)
+        }
+        return .none
+    }
+
+    private func typingWidthBounds() -> (isFreeRoom: Bool, collapsed: CGFloat, open: CGFloat) {
+        let collapsed = min(rowWidth, Self.minHandleWidth)
+        let freeWidth = max(0, rowWidth - candidatesNaturalWidth)
+        let isFreeRoom = freeWidth > rowWidth * Self.freeRoomRatioThreshold
+        let open: CGFloat
+        if isFreeRoom {
+            open = max(collapsed, freeWidth)
+        } else {
+            open = max(collapsed, rowWidth * Self.overlayWidthRatio)
+        }
+        return (isFreeRoom, collapsed, open)
+    }
+
+    private mutating func applyTypingArrival(_ arrival: PendingArrival, nowMs: Int64) {
+        let priorLayout = currentLayout()
+        let priorCovering = priorLayout.isVisible && priorLayout.placement == .overlay
+        let priorUncoveredRight: CGFloat = priorCovering
+            ? max(0, rowWidth - priorLayout.width)
+            : rowWidth
+
+        visibleSuggestions = arrival.suggestions
+        visibleSuggestionsCode = arrival.code
+        visibleSuggestionsGeneration = arrival.generation
+
+        let nextLayout = currentLayout()
+        let nowCoveringOpen = nextLayout.isVisible
+            && nextLayout.placement == .overlay
+            && !nextLayout.isCollapsed
+        if nowCoveringOpen && (!priorCovering || priorLayout.isCollapsed) {
+            appearedAtMs = nowMs
+            previousUncoveredRightX = priorUncoveredRight
+        } else if !nowCoveringOpen {
+            appearedAtMs = nil
+        }
+    }
+}

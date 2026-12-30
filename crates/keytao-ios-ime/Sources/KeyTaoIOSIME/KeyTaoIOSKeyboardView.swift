@@ -758,6 +758,14 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     private let dismissKeyboardButton = UIButton(type: .system)
+    private let candidateAiBar = KeyTaoIOSCloudBar()
+    private var aiRowModel = KeyTaoCandidateAiRowModel(delayMs: 0)
+    private var activeCloudCandidates: [KeyTaoCandidate] = []
+    private var activeCloudPostCommit = false
+    private var activeCloudLoading = false
+    private var animateNextAiBarTransition = false
+    var onSelectCloudCandidate: ((KeyTaoCandidate) -> Void)?
+    var onDismissCloudPrediction: (() -> Void)?
     private let feedbackOverlayView = FeedbackOverlayView()
     private var feedbackOverlayState = KeyTaoFeedbackOverlayDirtyState()
     var recordInvalidationsForTesting = false {
@@ -906,13 +914,78 @@ final class KeyTaoIOSKeyboardView: UIView {
     private var aiSparkleDisplayLink: CADisplayLink?
     private var aiSparkleStartTime: CFTimeInterval = 0
     private var aiPanelLoading = false
-    private var isAiWorking: Bool { state.predictionLoading || aiPanelLoading }
+    private var isAiWorking: Bool { aiPanelLoading || aiRowModel.currentLayout().shouldPulseSparkle }
 
     func setAiPanelLoading(_ loading: Bool) {
         guard aiPanelLoading != loading else { return }
         aiPanelLoading = loading
         syncAiSparkleAnimation()
         setNeedsDisplay(CGRect(x: 0, y: 0, width: bounds.width, height: config.candidateBarHeightDp))
+    }
+
+    func updateCloudPredictions(
+        candidates: [KeyTaoCandidate],
+        postCommit: Bool,
+        loading: Bool,
+        nowMs: Int64? = nil
+    ) {
+        let timestampMs = nowMs ?? Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
+        let previousLayout = aiRowModel.currentLayout()
+        activeCloudCandidates = candidates
+        activeCloudPostCommit = postCommit
+        activeCloudLoading = loading
+        let items = candidates.enumerated().map { offset, candidate in
+            KeyTaoCandidateAiItem(
+                index: candidate.index ?? offset,
+                text: candidate.text,
+                replace: candidate.replace
+            )
+        }
+        let composing = !postCommit && !state.isPackageSwitcher
+            && (!state.candidatePanel.candidates.isEmpty || !displayedBarPreedit.isEmpty)
+        let code = !state.preedit.isEmpty ? state.preedit : candidateSignature(state)
+        aiRowModel.syncEngineState(
+            composing: composing,
+            code: code,
+            postCommit: postCommit,
+            suggestions: items,
+            loading: loading,
+            nowMs: timestampMs
+        )
+        let nextReplacesToolbar = postCommit && !candidates.isEmpty && allowsCloudBar
+        if replacesToolbarWithCloudBar != nextReplacesToolbar {
+            replacesToolbarWithCloudBar = nextReplacesToolbar
+        }
+        let nextLayout = aiRowModel.currentLayout()
+        if previousLayout.isVisible != nextLayout.isVisible
+            || previousLayout.isCollapsed != nextLayout.isCollapsed
+            || previousLayout.placement != nextLayout.placement {
+            animateNextAiBarTransition = true
+        }
+        syncAiSparkleAnimation()
+        invalidateLayoutAndDisplay()
+    }
+
+    func collapseCloudAiRowForTesting() {
+        _ = aiRowModel.onCandidateScrollStarted()
+        animateNextAiBarTransition = false
+        invalidateLayoutAndDisplay()
+    }
+
+    func setCloudAiRowDragRatioForTesting(_ ratio: CGFloat) {
+        let layout = aiRowModel.currentLayout()
+        guard layout.isVisible else { return }
+        let clamped = max(0, min(1, ratio))
+        let targetWidth = layout.collapsedWidth + (layout.openWidth - layout.collapsedWidth) * clamped
+        if aiRowModel.beginHandleDrag(atX: 0) {
+            aiRowModel.updateHandleDrag(toX: layout.width - targetWidth)
+        }
+        animateNextAiBarTransition = false
+        invalidateLayoutAndDisplay()
+    }
+
+    var cloudAiRowLayoutForTesting: KeyTaoCandidateAiRowLayout {
+        aiRowModel.currentLayout()
     }
 
     func aiToolbarAnchorCenter() -> CGPoint? {
@@ -2382,6 +2455,9 @@ final class KeyTaoIOSKeyboardView: UIView {
             let offset = KeyTaoInlineCandidateBarLayout.offset(candidateScrollX + delta,
                 contentWidth: candidateContentWidth, viewportWidth: candidateViewportWidth)
             if offset != candidateScrollX {
+                if aiRowModel.onCandidateScrollStarted() {
+                    animateNextAiBarTransition = true
+                }
                 candidateScrollX = offset
                 invalidateLayoutAndDisplay()
                 UIAccessibility.post(notification: .pageScrolled, argument: nil)
@@ -2442,7 +2518,15 @@ final class KeyTaoIOSKeyboardView: UIView {
     }
 
     @objc private func tickAiSparkleAnimation() {
-        setNeedsDisplay(CGRect(x: 0, y: 0, width: bounds.width, height: config.candidateBarHeightDp))
+        let phase = aiSparklePhase()
+        if aiRowModel.currentLayout().shouldPulseSparkle {
+            candidateAiBar.setSparkleLoadingPhase(phase)
+        } else {
+            candidateAiBar.setSparkleLoadingPhase(nil)
+        }
+        if aiPanelLoading {
+            setNeedsDisplay(CGRect(x: 0, y: 0, width: bounds.width, height: config.candidateBarHeightDp))
+        }
     }
 
     private func aiSparklePhase() -> CGFloat? {
@@ -2806,6 +2890,35 @@ final class KeyTaoIOSKeyboardView: UIView {
         dismissKeyboardButton.addTarget(self, action: #selector(dismissKeyboard), for: .touchUpInside)
         addSubview(dismissKeyboardButton)
         addSubview(voiceBarWaveView)
+        candidateAiBar.onTap = { [weak self] event in
+            self?.handleCandidateAiBarTap(event)
+        }
+        candidateAiBar.onInteractionChanged = { [weak self] interacting in
+            self?.handleCandidateAiBarInteraction(interacting)
+        }
+        candidateAiBar.onHandleDragBegan = { [weak self] x in
+            guard let self else { return }
+            _ = self.aiRowModel.beginHandleDrag(atX: x)
+        }
+        candidateAiBar.onHandleDragChanged = { [weak self] x in
+            guard let self else { return }
+            self.aiRowModel.updateHandleDrag(toX: x)
+            self.animateNextAiBarTransition = false
+            self.invalidateLayoutAndDisplay()
+        }
+        candidateAiBar.onHandleDragEnded = { [weak self] velocityX in
+            guard let self else { return }
+            _ = self.aiRowModel.endHandleDrag(velocityX: velocityX)
+            self.animateNextAiBarTransition = true
+            self.invalidateLayoutAndDisplay()
+        }
+        candidateAiBar.onHandleDragCancelled = { [weak self] in
+            guard let self else { return }
+            self.aiRowModel.cancelHandleDrag()
+            self.animateNextAiBarTransition = true
+            self.invalidateLayoutAndDisplay()
+        }
+        addSubview(candidateAiBar)
         feedbackOverlayView.owner = self
         feedbackOverlayView.isHidden = true
         addSubview(feedbackOverlayView)
@@ -3237,6 +3350,9 @@ final class KeyTaoIOSKeyboardView: UIView {
                 pressedCandidate = nil
                 candidateLongPressWorkItem?.cancel()
                 candidateLongPressWorkItem = nil
+                if aiRowModel.onCandidateScrollStarted() {
+                    animateNextAiBarTransition = true
+                }
             }
             if candidateDragging {
                 candidateScrollX = KeyTaoInlineCandidateBarLayout.offset(candidateTouchStartScrollX - deltaX,
@@ -4462,6 +4578,16 @@ final class KeyTaoIOSKeyboardView: UIView {
             inlineCandidateRects = []
             candidateContentWidth = 0
             candidateViewportWidth = 0
+            if replacesToolbarWithCloudBar {
+                aiRowModel.setGeometry(
+                    rowWidth: bounds.width,
+                    candidatesNaturalWidth: 0,
+                    hasCandidateRow: allowsCloudBar && barContent != .fullHeightSymbolKeyboard
+                )
+            } else {
+                aiRowModel.setGeometry(rowWidth: 0, candidatesNaturalWidth: 0, hasCandidateRow: false)
+            }
+            layoutCandidateAiBar()
         }
         if candidatePanelExpanded {
             expandedCandidateRects = expandedCandidateLayout()
@@ -4958,6 +5084,9 @@ final class KeyTaoIOSKeyboardView: UIView {
             }
             elements.append(element)
         }
+        if !candidateAiBar.isHidden {
+            elements.append(contentsOf: candidateAiBar.accessibleChildren())
+        }
         return elements
     }
 
@@ -5113,7 +5242,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         case .fullHeightSymbolKeyboard:
             return
         case .candidates:
-            let aiBadgeReserve: CGFloat = isAiWorking ? 28 : 0
+            let aiBadgeReserve: CGFloat = aiPanelLoading ? 28 : 0
             let twoLine = hasInlineBarPreedit ? twoLineCandidateBarLayout() : nil
             if twoLine != nil, !inlinePreeditRect.isEmpty {
                 drawInlineBarPreedit(in: inlinePreeditRect)
@@ -5155,7 +5284,7 @@ final class KeyTaoIOSKeyboardView: UIView {
                 }
                 context.restoreGState()
             }
-            if isAiWorking {
+            if aiPanelLoading {
                 let badgeSize = min(18, max(12, config.candidateBarHeightDp - 10))
                 let badgeRight = inlineCandidateViewport.isEmpty
                     ? candidateBarContentWidth - leftPadding
@@ -9324,7 +9453,7 @@ final class KeyTaoIOSKeyboardView: UIView {
 
     private func layoutInlineCandidateBar() {
         let leftPadding = panelGap * 1.5
-        let aiBadgeReserve: CGFloat = isAiWorking ? 28 : 0
+        let aiBadgeReserve: CGFloat = aiPanelLoading ? 28 : 0
         let twoLine = hasInlineBarPreedit ? twoLineCandidateBarLayout() : nil
         guard let expand = candidateExpandRect else {
             inlineCandidateViewport = .zero
@@ -9342,6 +9471,8 @@ final class KeyTaoIOSKeyboardView: UIView {
             } else {
                 inlinePreeditRect = .zero
             }
+            aiRowModel.setGeometry(rowWidth: 0, candidatesNaturalWidth: 0, hasCandidateRow: false)
+            layoutCandidateAiBar()
             return
         }
         let navigation = state.candidatePanel.navigation
@@ -9350,9 +9481,31 @@ final class KeyTaoIOSKeyboardView: UIView {
             previousAvailable: capabilities.nativePaging && navigation.canGoPrevious,
             nextAvailable: capabilities.nativePaging && navigation.canGoNext)
         inlineCandidateViewport = layout.viewport
+
+        let items = candidateDrawItems(inlineOnly: true)
+        let stacked = items.contains { belowComment($0) != nil }
+        let itemWidths = items.map { candidateWidth($0, stacked: stacked) }
+        let candidatesNaturalWidth = itemWidths.reduce(0, +) + panelGap * CGFloat(max(0, itemWidths.count - 1))
+        var occupiedWidth = candidatesNaturalWidth
+        if let twoLine, !displayedBarPreedit.isEmpty {
+            let weight: KeyTaoThemeFontWeight = theme.font.weight == .regular ? .regular : .medium
+            let preeditFont = themedFont(size: twoLine.preeditFontSize, weight: weight)
+            let preeditWidth = ceil(KeyTaoIOSTextMetrics.measureWidth(displayedBarPreedit, font: preeditFont)) + 8
+            occupiedWidth = max(occupiedWidth, min(layout.viewport.width * 0.65, preeditWidth))
+        }
+        aiRowModel.setGeometry(
+            rowWidth: layout.viewport.width,
+            candidatesNaturalWidth: occupiedWidth,
+            hasCandidateRow: allowsCloudBar && !replacesToolbarWithCloudBar
+        )
+        let aiLayout = aiRowModel.currentLayout()
+
         if let twoLine {
             let preeditLeft = layout.viewport.minX
-            let preeditRight = max(preeditLeft, layout.viewport.maxX - aiBadgeReserve)
+            let aiRightLimit = (aiLayout.isVisible && (aiLayout.placement == .overlay || aiLayout.placement == .freeRoom))
+                ? (layout.viewport.maxX - aiLayout.width - 4)
+                : (layout.viewport.maxX - aiBadgeReserve)
+            let preeditRight = max(preeditLeft, min(layout.viewport.maxX - aiBadgeReserve, aiRightLimit))
             inlinePreeditRect = CGRect(
                 x: preeditLeft,
                 y: twoLine.preeditTop,
@@ -9362,7 +9515,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         } else {
             inlinePreeditRect = .zero
         }
-        inlineCandidateRects = inlineCandidateLayout(trailingSpace: layout.trailingSpace)
+        inlineCandidateRects = inlineCandidateLayout(trailingSpace: layout.trailingSpace + aiLayout.extraCandidateTrailingPadding)
         if let rect = layout.previous {
             let command = KeyTaoKeyCommand(type: KeyTaoCommandType.previousCandidatePage, value: nil, fallbackValue: nil)
             toolbarRects.append(ToolbarRect(action: ToolbarAction(label: "上一页", command: command, icon: .previousPage), rect: rect))
@@ -9371,6 +9524,145 @@ final class KeyTaoIOSKeyboardView: UIView {
             let command = KeyTaoKeyCommand(type: KeyTaoCommandType.nextCandidatePage, value: nil, fallbackValue: nil)
             toolbarRects.append(ToolbarRect(action: ToolbarAction(label: "下一页", command: command, icon: .nextPage),
                 rect: rect.intersection(layout.viewport), drawingRect: rect))
+        }
+        layoutCandidateAiBar()
+    }
+
+    private func layoutCandidateAiBar() {
+        let aiLayout = aiRowModel.currentLayout()
+        guard aiLayout.isVisible, !activeCloudCandidates.isEmpty, bounds.width > 0 else {
+            candidateAiBar.layer.removeAllAnimations()
+            candidateAiBar.isHidden = true
+            candidateAiBar.isUserInteractionEnabled = false
+            candidateAiBar.setSparkleLoadingPhase(nil)
+            animateNextAiBarTransition = false
+            return
+        }
+        let barHeight = config.candidateBarHeightDp
+        let targetFrame: CGRect
+        switch aiLayout.placement {
+        case .afterCommit:
+            targetFrame = CGRect(x: 0, y: 0, width: bounds.width, height: barHeight)
+        case .freeRoom, .overlay:
+            let edge = aiLayout.showsSoftEdge ? KeyTaoIOSCloudBar.softEdgeWidth : 0
+            let panelX = inlineCandidateViewport.maxX - aiLayout.width
+            targetFrame = CGRect(
+                x: panelX - edge,
+                y: 0,
+                width: aiLayout.width + edge,
+                height: barHeight
+            )
+        case .hidden:
+            targetFrame = .zero
+        }
+        let wasHidden = candidateAiBar.isHidden
+        candidateAiBar.isHidden = false
+        candidateAiBar.isUserInteractionEnabled = true
+        let freeRoomOffset: CGFloat = if aiLayout.placement == .freeRoom, hasInlineBarPreedit {
+            (twoLineCandidateBarLayout().candidateTop + twoLineCandidateBarLayout().candidateHeight * 0.5) - barHeight * 0.5
+        } else {
+            0
+        }
+        candidateAiBar.update(
+            candidates: activeCloudCandidates,
+            layout: aiLayout,
+            theme: theme,
+            barHeight: barHeight,
+            fontScale: config.candidateFontScale,
+            freeRoomCenterYOffset: freeRoomOffset
+        )
+        candidateAiBar.setSparkleLoadingPhase(aiLayout.shouldPulseSparkle ? aiSparklePhase() : nil)
+        let shouldAnimate = animateNextAiBarTransition
+            && !aiLayout.isDraggingHandle
+            && !UIAccessibility.isReduceMotionEnabled
+            && window != nil
+        animateNextAiBarTransition = false
+        if shouldAnimate {
+            if wasHidden {
+                candidateAiBar.layer.removeAllAnimations()
+                candidateAiBar.frame = targetFrame
+                candidateAiBar.layoutIfNeeded()
+                candidateAiBar.alpha = 0
+                UIView.animate(
+                    withDuration: KeyTaoCandidateAiRowModel.motionDurationSeconds,
+                    delay: 0,
+                    options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState],
+                    animations: { self.candidateAiBar.alpha = 1 }
+                )
+            } else if candidateAiBar.frame != targetFrame {
+                UIView.animate(
+                    withDuration: KeyTaoCandidateAiRowModel.motionDurationSeconds,
+                    delay: 0,
+                    options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState],
+                    animations: {
+                        self.candidateAiBar.frame = targetFrame
+                        self.candidateAiBar.alpha = 1
+                        self.candidateAiBar.layoutIfNeeded()
+                    }
+                )
+            } else {
+                candidateAiBar.alpha = 1
+            }
+        } else {
+            candidateAiBar.layer.removeAllAnimations()
+            candidateAiBar.alpha = 1
+            candidateAiBar.frame = targetFrame
+            candidateAiBar.layoutIfNeeded()
+        }
+    }
+
+    private func handleCandidateAiBarInteraction(_ interacting: Bool) {
+        if interacting {
+            aiRowModel.beginSuggestionInteraction()
+        } else {
+            let nowMs = Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
+            aiRowModel.endSuggestionInteraction(nowMs: nowMs)
+            invalidateLayoutAndDisplay()
+        }
+    }
+
+    private func handleCandidateAiBarTap(_ event: KeyTaoIOSCloudBar.TapEvent) {
+        let layout = aiRowModel.currentLayout()
+        let originX: CGFloat = layout.placement == .afterCommit ? 0 : inlineCandidateViewport.minX
+        let slots: [KeyTaoCandidateSlot] = inlineCandidateRects.map { cand in
+            KeyTaoCandidateSlot(
+                index: cand.identifierIndex,
+                minX: cand.rect.minX - originX,
+                maxX: cand.rect.maxX - originX
+            )
+        }
+        let result = aiRowModel.resolveTap(
+            atX: event.pointInSuperview.x - originX,
+            touchDownTimeMs: event.touchDownTimeMs,
+            candidates: slots,
+            tappedHandle: event.isHandle,
+            tappedSuggestionIndex: event.suggestionIndex,
+            tappedClose: event.isClose
+        )
+        switch result {
+        case .none:
+            break
+        case .candidate(let identifierIndex):
+            if let cand = inlineCandidateRects.first(where: { $0.identifierIndex == identifierIndex }),
+               isSelectable(cand) {
+                closeCandidatePanelIfNeeded(afterCandidateSelection: cand.global)
+                performSelectionFeedback()
+                delegate?.keyboardView(self, didSelectCandidate: cand.selectIndex, global: cand.global)
+            }
+        case .suggestion(let suggestionIndex):
+            if activeCloudCandidates.indices.contains(suggestionIndex) {
+                performSelectionFeedback()
+                onSelectCloudCandidate?(activeCloudCandidates[suggestionIndex])
+            }
+        case .toggleHandle:
+            if aiRowModel.toggleHandle() {
+                performSelectionFeedback(playSound: false)
+                animateNextAiBarTransition = true
+                invalidateLayoutAndDisplay()
+            }
+        case .dismiss:
+            performSelectionFeedback(playSound: false)
+            onDismissCloudPrediction?()
         }
     }
 
