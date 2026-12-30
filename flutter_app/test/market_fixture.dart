@@ -19,12 +19,14 @@ class MarketSeedItem {
     required this.item,
     this.backingThemeId,
     this.backingKeyboardId,
+    this.schemeInfo,
     this.broken = false,
   });
 
   final MarketItemDto item;
   final String? backingThemeId;
   final String? backingKeyboardId;
+  final MarketSchemeInfoDto? schemeInfo;
   final bool broken;
 }
 
@@ -86,6 +88,45 @@ MarketItemDto makeMarketKeyboard({
   publishedAt: publishedAt,
   downloadCount: downloadCount,
   likeCount: likeCount,
+);
+
+MarketItemDto makeMarketScheme({
+  required String id,
+  required String name,
+  required String authorId,
+  required String authorName,
+  String description = '',
+  String? source,
+  String? version,
+  String? schemeAuthor,
+  int schemaCount = 1,
+  int entryCount = 0,
+  bool hasScripts = false,
+  int contentBytes = 3355443,
+  int formatVersion = 1,
+  String publishedAt = '2026-12-28',
+  int downloadCount = 0,
+  int likeCount = 0,
+}) => MarketItemDto(
+  id: id,
+  kind: MarketKindDto.scheme,
+  name: name,
+  description: description,
+  author: MarketAuthorDto(id: authorId, name: authorName),
+  formatVersion: formatVersion,
+  contentHash: marketHash('scheme:$id'),
+  contentBytes: BigInt.from(contentBytes),
+  publishedAt: publishedAt,
+  downloadCount: downloadCount,
+  likeCount: likeCount,
+  source: source,
+  scheme: MarketSchemeSummaryDto(
+    version: version,
+    author: schemeAuthor,
+    schemaCount: schemaCount,
+    entryCount: BigInt.from(entryCount),
+    hasScripts: hasScripts,
+  ),
 );
 
 /// Prototype catalog matching `.agent-runs/redesign/parity/market-states.md`
@@ -410,17 +451,316 @@ List<MarketSeedItem> prototypeKeyboardSeeds() => [
   ),
 ];
 
+/// Prototype scheme catalog matching `.agent-runs/redesign/market-schemes/make.py`.
+List<MarketSeedItem> prototypeSchemeSeeds() => [
+  MarketSeedItem(
+    item: makeMarketScheme(
+      id: 's-01',
+      name: '五笔 86 大词库',
+      authorId: 'a-lin',
+      authorName: '林间松',
+      description: '在 86 版五笔上补了常用词和地名，支持拼音反查。',
+      source: 'https://github.com/linjiansong/wubi86-plus',
+      version: '3.2',
+      schemeAuthor: '发明人 王永民',
+      schemaCount: 3,
+      entryCount: 124000,
+      hasScripts: false,
+      contentBytes: 3355443,
+      publishedAt: '2026-12-28',
+      downloadCount: 1286,
+      likeCount: 214,
+    ),
+    schemeInfo: MarketSchemeInfoDto(
+      version: 1,
+      schemas: const [
+        MarketSchemeSchemaInfoDto(
+          id: 'wubi86',
+          name: '五笔 86',
+          version: '3.2',
+          authors: ['发明人 王永民', '码表 林间松'],
+          description: '在 86 版五笔上补了常用词和地名，支持拼音反查。',
+          switches: [
+            ['中文', '西文'],
+            ['半角', '全角'],
+            ['简体', '繁体'],
+            ['常用字', '全部字'],
+          ],
+          pageSize: 5,
+          reverseLookup: ['拼音'],
+          dependencies: ['pinyin_simp'],
+        ),
+        MarketSchemeSchemaInfoDto(
+          id: 'wubi_pinyin',
+          name: '五笔拼音混输',
+          version: '3.2',
+          authors: [],
+          switches: [],
+          reverseLookup: [],
+          dependencies: [],
+        ),
+        MarketSchemeSchemaInfoDto(
+          id: 'pinyin_simp',
+          name: '拼音反查',
+          version: '3.2',
+          authors: [],
+          switches: [],
+          reverseLookup: [],
+          dependencies: [],
+        ),
+      ],
+      entryCount: BigInt.from(124000),
+      hasScripts: false,
+      files: [
+        MarketSchemeFileInfoDto(
+          name: 'wubi86.dict.yaml',
+          size: BigInt.from(2411724),
+        ),
+        MarketSchemeFileInfoDto(
+          name: 'pinyin_simp.dict.yaml',
+          size: BigInt.from(838860),
+        ),
+        MarketSchemeFileInfoDto(
+          name: 'wubi86.schema.yaml',
+          size: BigInt.from(5120),
+        ),
+        MarketSchemeFileInfoDto(
+          name: 'wubi_pinyin.schema.yaml',
+          size: BigInt.from(4096),
+        ),
+        MarketSchemeFileInfoDto(
+          name: 'pinyin_simp.schema.yaml',
+          size: BigInt.from(3072),
+        ),
+        MarketSchemeFileInfoDto(
+          name: 'default.custom.yaml',
+          size: BigInt.from(1024),
+        ),
+      ],
+      fileCount: 9,
+      totalBytes: BigInt.from(3355443),
+    ),
+  ),
+  MarketSeedItem(
+    item: makeMarketScheme(
+      id: 's-02',
+      name: '粤拼 · 香港字',
+      authorId: 'a-yan',
+      authorName: '砚台',
+      description: '香港常用粤语词库与异体字补全。',
+      source: 'https://github.com/rime/rime-cantonese',
+      version: '1.8',
+      schemaCount: 2,
+      entryCount: 96000,
+      hasScripts: false,
+      contentBytes: 2621440,
+      publishedAt: '2026-12-27',
+      downloadCount: 942,
+      likeCount: 187,
+    ),
+    schemeInfo: MarketSchemeInfoDto(
+      version: 1,
+      schemas: const [
+        MarketSchemeSchemaInfoDto(
+          id: 'jyut6ping3',
+          name: '粤拼',
+          version: '1.8',
+          authors: ['砚台'],
+          switches: [
+            ['中文', '西文'],
+          ],
+          pageSize: 6,
+          reverseLookup: [],
+          dependencies: [],
+        ),
+      ],
+      entryCount: BigInt.from(96000),
+      hasScripts: false,
+      files: [
+        MarketSchemeFileInfoDto(
+          name: 'jyut6ping3.dict.yaml',
+          size: BigInt.from(2400000),
+        ),
+        MarketSchemeFileInfoDto(
+          name: 'jyut6ping3.schema.yaml',
+          size: BigInt.from(4200),
+        ),
+      ],
+      fileCount: 5,
+      totalBytes: BigInt.from(2621440),
+    ),
+  ),
+  MarketSeedItem(
+    item: makeMarketScheme(
+      id: 's-03',
+      name: '虎码单字',
+      authorId: 'a-nan',
+      authorName: '南风知意',
+      description: '单字拆分精简版。',
+      source: '虎码官方公开码表',
+      version: '2.0',
+      schemaCount: 1,
+      entryCount: 21000,
+      hasScripts: false,
+      contentBytes: 1258291,
+      publishedAt: '2026-12-26',
+      downloadCount: 731,
+      likeCount: 120,
+    ),
+    schemeInfo: MarketSchemeInfoDto(
+      version: 1,
+      schemas: const [
+        MarketSchemeSchemaInfoDto(
+          id: 'tiger',
+          name: '虎码单字',
+          version: '2.0',
+          authors: ['南风知意'],
+          switches: [],
+          reverseLookup: [],
+          dependencies: [],
+        ),
+      ],
+      entryCount: BigInt.from(21000),
+      hasScripts: false,
+      files: [
+        MarketSchemeFileInfoDto(
+          name: 'tiger.dict.yaml',
+          size: BigInt.from(1200000),
+        ),
+      ],
+      fileCount: 3,
+      totalBytes: BigInt.from(1258291),
+    ),
+  ),
+  MarketSeedItem(
+    item: makeMarketScheme(
+      id: 's-04',
+      name: '自然码双拼增强',
+      authorId: 'a-bai',
+      authorName: '白露未晞',
+      description: '含日期时间 Lua 滤镜与常用长词。',
+      source: 'https://github.com/bailuweixi/zrm-plus',
+      version: '0.9',
+      schemaCount: 4,
+      entryCount: 380000,
+      hasScripts: true,
+      contentBytes: 8912896,
+      publishedAt: '2026-12-25',
+      downloadCount: 508,
+      likeCount: 96,
+    ),
+    schemeInfo: MarketSchemeInfoDto(
+      version: 1,
+      schemas: const [
+        MarketSchemeSchemaInfoDto(
+          id: 'double_pinyin',
+          name: '自然码双拼',
+          version: '0.9',
+          authors: ['白露未晞'],
+          switches: [
+            ['中文', '西文'],
+            ['简体', '繁体'],
+          ],
+          pageSize: 5,
+          reverseLookup: ['笔画'],
+          dependencies: [],
+        ),
+      ],
+      entryCount: BigInt.from(380000),
+      hasScripts: true,
+      files: [
+        MarketSchemeFileInfoDto(
+          name: 'rime.lua',
+          size: BigInt.from(4096),
+        ),
+        MarketSchemeFileInfoDto(
+          name: 'zrm.dict.yaml',
+          size: BigInt.from(8800000),
+        ),
+      ],
+      fileCount: 12,
+      totalBytes: BigInt.from(8912896),
+    ),
+  ),
+  MarketSeedItem(
+    item: makeMarketScheme(
+      id: 's-05',
+      name: '仓颉五代',
+      authorId: 'a-bei',
+      authorName: '北辰',
+      description: '标准五代仓颉字表。',
+      source: 'Rime 开源仓颉方案',
+      version: '5.1',
+      schemaCount: 2,
+      entryCount: 74000,
+      hasScripts: false,
+      contentBytes: 1887436,
+      publishedAt: '2026-12-24',
+      downloadCount: 344,
+      likeCount: 51,
+    ),
+  ),
+  MarketSeedItem(
+    item: makeMarketScheme(
+      id: 's-06',
+      name: '键道6 医学词库',
+      authorId: 'a-zhu',
+      authorName: '竹影清风',
+      description: '补充临床与药学专有名词，含 Lua 助记脚本。',
+      source: 'https://github.com/zhuying/keytao-med',
+      version: '2.2',
+      schemaCount: 1,
+      entryCount: 160000,
+      hasScripts: true,
+      contentBytes: 4718592,
+      publishedAt: '2026-12-23',
+      downloadCount: 219,
+      likeCount: 40,
+    ),
+    schemeInfo: MarketSchemeInfoDto(
+      version: 1,
+      schemas: const [
+        MarketSchemeSchemaInfoDto(
+          id: 'keytao',
+          name: '键道6 医学词库',
+          version: '2.2',
+          authors: ['竹影清风'],
+          switches: [
+            ['中文', '西文'],
+          ],
+          pageSize: 5,
+          reverseLookup: [],
+          dependencies: [],
+        ),
+      ],
+      entryCount: BigInt.from(160000),
+      hasScripts: true,
+      files: [
+        MarketSchemeFileInfoDto(
+          name: 'lua/med_filter.lua',
+          size: BigInt.from(2048),
+        ),
+      ],
+      fileCount: 6,
+      totalBytes: BigInt.from(4718592),
+    ),
+  ),
+];
+
 /// In-memory mock of the Rust core + online market bridge for widget and
 /// screenshot tests.
 class MarketCore extends SkinCore {
   MarketCore({
     List<MarketSeedItem>? themeSeeds,
+    List<MarketSeedItem>? schemeSeeds,
     List<MarketSeedItem>? keyboardSeeds,
     this.pageSize = 12,
   }) : themeSeeds = themeSeeds ?? prototypeThemeSeeds(),
+       schemeSeeds = schemeSeeds ?? prototypeSchemeSeeds(),
        keyboardSeeds = keyboardSeeds ?? prototypeKeyboardSeeds();
 
   final List<MarketSeedItem> themeSeeds;
+  final List<MarketSeedItem> schemeSeeds;
   final List<MarketSeedItem> keyboardSeeds;
   int pageSize;
 
@@ -433,13 +773,16 @@ class MarketCore extends SkinCore {
   >
   listCalls = [];
   final List<String> loadCalls = [];
+  final List<String> schemeInfoCalls = [];
   final List<String> downloadReportCalls = [];
   final List<({String id, bool liked, bool reportDownloadFirst})> likeCalls =
       [];
   int marksCalls = 0;
   int mineCalls = 0;
   final List<String> appliedKeyboards = [];
+  final List<String> activatedSchemes = [];
   final List<KeyboardSummaryDto> localKeyboards = [];
+  final List<InstalledPackageDto> localPackages = [];
   AccountUserDto? account;
   final Map<String, bool> marks = {};
   final List<MarketItemDto> mineItems = [];
@@ -463,7 +806,10 @@ class MarketCore extends SkinCore {
   Object? likeError;
   Object? marksError;
   Object? mineError;
+  Object? schemeInfoError;
+  Object? activateSchemeError;
   Completer<void>? keyboardLibraryHold;
+  Completer<void>? activateSchemeHold;
 
   /// Optional custom hooks for race-condition / concurrency / slow-load tests.
   Future<MarketListPageDto> Function(
@@ -487,8 +833,59 @@ class MarketCore extends SkinCore {
   )?
   onSetLike;
   Future<MarketLoadedItemDto> Function(MarketItemDto item)? onLoad;
+  Future<MarketSchemeInfoDto> Function(MarketItemDto item)? onSchemeInfo;
   Future<MarketInstallResultDto> Function(MarketItemDto item)? onInstall;
   Future<List<KeyboardSummaryDto>> Function()? onGetKeyboardLibrary;
+
+  /// Seeds a downloaded scheme into [localPackages] and [installed].
+  InstalledPackageDto seedInstalledScheme(
+    String marketId, {
+    bool active = false,
+  }) {
+    final seed = schemeSeeds.firstWhere((s) => s.item.id == marketId);
+    final localId = 'local-mkt-$marketId';
+    if (active) {
+      for (var i = 0; i < localPackages.length; i++) {
+        final p = localPackages[i];
+        localPackages[i] = InstalledPackageDto(
+          schemeKey: p.schemeKey,
+          version: p.version,
+          active: false,
+          inUse: false,
+          hasPackageZip: p.hasPackageZip,
+          supportsUserWords: p.supportsUserWords,
+          source: p.source,
+          displayName: p.displayName,
+          logoPath: p.logoPath,
+          engine: p.engine,
+          git: p.git,
+        );
+      }
+    }
+    final created = InstalledPackageDto(
+      schemeKey: localId,
+      version: seed.item.scheme?.version,
+      active: active,
+      inUse: active,
+      hasPackageZip: true,
+      source: 'market',
+      displayName: seed.item.name,
+    );
+    localPackages
+      ..removeWhere((p) => p.schemeKey == localId)
+      ..add(created);
+    installed[marketId] = InstalledMarketItemDto(
+      kind: MarketKindDto.scheme,
+      localId: localId,
+      contentHash: seed.item.contentHash,
+    );
+    return created;
+  }
+
+  /// Removes a scheme locally (simulating user uninstalling it from 方案库).
+  void deleteLocalScheme(String localId) {
+    localPackages.removeWhere((p) => p.schemeKey == localId);
+  }
 
   /// Seeds a downloaded theme directly into the local theme store and installed map.
   SkinTheme seedInstalledTheme(String marketId, {bool active = false}) {
@@ -556,6 +953,7 @@ class MarketCore extends SkinCore {
   /// Withdraws an item from the server catalog without touching local stores.
   void withdrawFromServer(String marketId) {
     themeSeeds.removeWhere((s) => s.item.id == marketId);
+    schemeSeeds.removeWhere((s) => s.item.id == marketId);
     keyboardSeeds.removeWhere((s) => s.item.id == marketId);
   }
 
@@ -573,6 +971,9 @@ class MarketCore extends SkinCore {
 
   MarketSeedItem? _findSeed(String id) {
     for (final s in themeSeeds) {
+      if (s.item.id == id) return s;
+    }
+    for (final s in schemeSeeds) {
       if (s.item.id == id) return s;
     }
     for (final s in keyboardSeeds) {
@@ -603,6 +1004,9 @@ class MarketCore extends SkinCore {
         likeCount: 0,
         status: item.status,
         note: item.note,
+        fileUrl: item.fileUrl,
+        source: item.source,
+        scheme: item.scheme,
       );
     }
     final c = _countsFor(item);
@@ -623,6 +1027,9 @@ class MarketCore extends SkinCore {
       likeCount: c.likeCount,
       status: item.status,
       note: item.note,
+      fileUrl: item.fileUrl,
+      source: item.source,
+      scheme: item.scheme,
     );
   }
 
@@ -645,7 +1052,11 @@ class MarketCore extends SkinCore {
         message: '加载下一页失败',
       );
     }
-    final source = kind == MarketKindDto.theme ? themeSeeds : keyboardSeeds;
+    final source = switch (kind) {
+      MarketKindDto.theme => themeSeeds,
+      MarketKindDto.scheme => schemeSeeds,
+      MarketKindDto.keyboard => keyboardSeeds,
+    };
     final q = (query ?? '').trim().toLowerCase();
     final filtered = [
       for (final seed in source)
@@ -786,6 +1197,49 @@ class MarketCore extends SkinCore {
     );
   }
 
+  Future<MarketSchemeInfoDto> _defaultSchemeInfo(MarketItemDto item) async {
+    final seed = _findSeed(item.id);
+    if (schemeInfoError != null) throw schemeInfoError!;
+    if (seed?.broken == true) {
+      throw const MarketErrorDto(
+        code: MarketErrorCodeDto.invalid,
+        message: '内容解析失败',
+      );
+    }
+    if (offline) {
+      throw const MarketErrorDto(
+        code: MarketErrorCodeDto.offline,
+        message: '网络不可用，请检查网络连接',
+      );
+    }
+    if (item.formatVersion > 1) {
+      throw const MarketErrorDto(
+        code: MarketErrorCodeDto.needsAppUpdate,
+        message: '需要更新 App',
+      );
+    }
+    return seed?.schemeInfo ??
+        MarketSchemeInfoDto(
+          version: 1,
+          schemas: [
+            MarketSchemeSchemaInfoDto(
+              id: item.id,
+              name: item.name,
+              version: item.scheme?.version,
+              authors: [if (item.scheme?.author != null) item.scheme!.author!],
+              switches: const [],
+              reverseLookup: const [],
+              dependencies: const [],
+            ),
+          ],
+          entryCount: item.scheme?.entryCount ?? BigInt.zero,
+          hasScripts: item.scheme?.hasScripts ?? false,
+          files: const [],
+          fileCount: 0,
+          totalBytes: item.contentBytes,
+        );
+  }
+
   Future<MarketLoadedItemDto> _defaultLoad(MarketItemDto item) async {
     final seed = _findSeed(item.id);
     if (seed?.broken == true) {
@@ -798,6 +1252,15 @@ class MarketCore extends SkinCore {
       throw const MarketErrorDto(
         code: MarketErrorCodeDto.offline,
         message: '网络不可用，请检查网络连接',
+      );
+    }
+    if (item.kind == MarketKindDto.scheme) {
+      final info = await _defaultSchemeInfo(item);
+      return MarketLoadedItemDto(
+        kind: MarketKindDto.scheme,
+        contentHash: item.contentHash,
+        fromCache: false,
+        schemeInfo: info,
       );
     }
     if (item.kind == MarketKindDto.theme) {
@@ -883,6 +1346,21 @@ class MarketCore extends SkinCore {
             warnings: const [],
           );
         }
+      } else if (item.kind == MarketKindDto.scheme) {
+        final local = localPackages
+            .where((p) => p.schemeKey == existing.localId)
+            .firstOrNull;
+        if (local != null) {
+          return MarketInstallResultDto(
+            itemId: item.id,
+            kind: MarketKindDto.scheme,
+            localId: local.schemeKey,
+            localName: local.displayName ?? item.name,
+            disposition: 'alreadyInstalled',
+            contentHash: item.contentHash,
+            warnings: const [],
+          );
+        }
       } else {
         final local = localKeyboards
             .where((k) => k.id == existing.localId)
@@ -914,6 +1392,34 @@ class MarketCore extends SkinCore {
         kind: MarketKindDto.theme,
         localId: copy.id,
         localName: copy.name,
+        disposition: 'imported',
+        contentHash: item.contentHash,
+        warnings: const [],
+      );
+    } else if (item.kind == MarketKindDto.scheme) {
+      final localId = 'local-mkt-${item.id}';
+      final created = InstalledPackageDto(
+        schemeKey: localId,
+        version: item.scheme?.version,
+        active: false,
+        inUse: false,
+        hasPackageZip: true,
+        source: 'market',
+        displayName: item.name,
+      );
+      localPackages
+        ..removeWhere((p) => p.schemeKey == localId)
+        ..add(created);
+      installed[item.id] = InstalledMarketItemDto(
+        kind: MarketKindDto.scheme,
+        localId: localId,
+        contentHash: item.contentHash,
+      );
+      return MarketInstallResultDto(
+        itemId: item.id,
+        kind: MarketKindDto.scheme,
+        localId: localId,
+        localName: item.name,
         disposition: 'imported',
         contentHash: item.contentHash,
         warnings: const [],
@@ -955,12 +1461,17 @@ class MarketCore extends SkinCore {
 
   Map<String, InstalledMarketItemDto> _liveInstalled() {
     final themeIds = {for (final t in themes) t.id};
+    final schemeIds = {for (final p in localPackages) p.schemeKey};
     final keyboardIds = {for (final k in localKeyboards) k.id};
     return {
       for (final entry in installed.entries)
-        if (entry.value.kind == MarketKindDto.theme
-            ? themeIds.contains(entry.value.localId)
-            : keyboardIds.isEmpty || keyboardIds.contains(entry.value.localId))
+        if (switch (entry.value.kind) {
+          MarketKindDto.theme => themeIds.contains(entry.value.localId),
+          MarketKindDto.scheme =>
+            schemeIds.isEmpty || schemeIds.contains(entry.value.localId),
+          MarketKindDto.keyboard =>
+            keyboardIds.isEmpty || keyboardIds.contains(entry.value.localId),
+        })
           entry.key: entry.value,
     };
   }
@@ -1046,6 +1557,16 @@ class MarketCore extends SkinCore {
         if (activeLoads > peakActiveLoads) peakActiveLoads = activeLoads;
         final future = onLoad != null ? onLoad!(item) : _defaultLoad(item);
         return future.whenComplete(() => activeLoads--);
+      case #crateApiMarketMarketSchemeInfo:
+        final item = args[#item] as MarketItemDto;
+        schemeInfoCalls.add(item.id);
+        return onSchemeInfo != null
+            ? onSchemeInfo!(item)
+            : _defaultSchemeInfo(item);
+      case #crateApiCoreListInstalledPackages:
+        return Future.value(List<InstalledPackageDto>.of(localPackages));
+      case #crateApiCoreLibjdStatus:
+        return Future<LibjdStatusDto>.error(UnimplementedError());
       case #crateApiMarketMarketInstall:
         final item = args[#item] as MarketItemDto;
         return onInstall != null ? onInstall!(item) : _defaultInstall(item);
@@ -1124,9 +1645,64 @@ class MarketController extends SkinController {
     } else {
       keyboards = List<KeyboardSummaryDto>.of(marketCore.localKeyboards);
     }
+    if (marketCore.localPackages.isEmpty) {
+      marketCore.localPackages.addAll(installedPackages);
+    } else {
+      installedPackages = List<InstalledPackageDto>.of(
+        marketCore.localPackages,
+      );
+    }
   }
 
   final MarketCore marketCore;
+  final List<String> openedUrls = [];
+
+  @override
+  Future<bool> open(String value) async {
+    openedUrls.add(value);
+    return true;
+  }
+
+  @override
+  Future<bool> activateSchemePackage(String key) async {
+    marketCore.activatedSchemes.add(key);
+    deployingSchemeKey = key;
+    packageError = null;
+    notifyListeners();
+    try {
+      if (marketCore.activateSchemeHold case final hold?) {
+        await hold.future;
+      }
+      if (marketCore.activateSchemeError case final err?) {
+        packageError = err.toString();
+        return false;
+      }
+      for (var i = 0; i < marketCore.localPackages.length; i++) {
+        final p = marketCore.localPackages[i];
+        final isTarget = p.schemeKey == key;
+        marketCore.localPackages[i] = InstalledPackageDto(
+          schemeKey: p.schemeKey,
+          version: p.version,
+          active: isTarget,
+          inUse: isTarget,
+          hasPackageZip: p.hasPackageZip,
+          supportsUserWords: p.supportsUserWords,
+          source: p.source,
+          displayName: p.displayName,
+          logoPath: p.logoPath,
+          engine: p.engine,
+          git: p.git,
+        );
+      }
+      installedPackages = List<InstalledPackageDto>.of(
+        marketCore.localPackages,
+      );
+      return true;
+    } finally {
+      deployingSchemeKey = null;
+      notifyListeners();
+    }
+  }
 
   @override
   Future<bool> login(String name, String password) async {
@@ -1169,19 +1745,23 @@ class MarketController extends SkinController {
   }
 }
 
-/// Recorded `marketShare` request.
+/// Recorded `marketShare` or `marketShareScheme` request.
 class ShareRequest {
   const ShareRequest({
     required this.kind,
     required this.localId,
     required this.name,
     required this.description,
+    this.source,
+    this.expectedSha256,
   });
 
   final MarketKindDto kind;
   final String localId;
   final String name;
   final String description;
+  final String? source;
+  final String? expectedSha256;
 }
 
 /// Recorded `marketUpdate` request.
@@ -1190,11 +1770,13 @@ class UpdateRequest {
     required this.id,
     this.name,
     this.description,
+    this.source,
   });
 
   final String id;
   final String? name;
   final String? description;
+  final String? source;
 }
 
 /// In-memory Rust core mock for market share and "我的分享" tests.
@@ -1210,6 +1792,7 @@ class MarketShareCore extends SkinCore {
     }
     if (withOwnItems) {
       _addPrototypeOwnThemes();
+      _addPrototypeOwnSchemes();
     }
   }
 
@@ -1217,6 +1800,10 @@ class MarketShareCore extends SkinCore {
   final ownPictureThemeIds = <String>{};
   final customKeyboardLayouts = <String, String>{};
   final customKeyboardNames = <String, String>{};
+  List<MarketShareCandidateDto> schemeCandidates = [];
+  final schemeSharePreviews = <String, MarketSchemeSharePreviewDto>{};
+  int? themeContentBytesOverride;
+  int? keyboardContentBytesOverride;
 
   final previewRequests = <(MarketKindDto, String)>[];
   final shareRequests = <ShareRequest>[];
@@ -1275,6 +1862,42 @@ class MarketShareCore extends SkinCore {
       );
       if (ownPic) ownPictureThemeIds.add(id);
     }
+  }
+
+  void _addPrototypeOwnSchemes() {
+    schemeCandidates = const [
+      MarketShareCandidateDto(
+        schemeKey: 'local-wubi86-plus',
+        displayName: '五笔 86 大词库',
+        version: '3.2',
+        packageSource: 'local',
+      ),
+      MarketShareCandidateDto(
+        schemeKey: 'local-zrm-git',
+        displayName: '自然码双拼增强',
+        version: '0.9',
+        packageSource: 'git',
+        defaultSource: 'https://github.com/bailuweixi/zrm-plus',
+      ),
+    ];
+    schemeSharePreviews['local-wubi86-plus'] = MarketSchemeSharePreviewDto(
+      schemeKey: 'local-wubi86-plus',
+      defaultName: '五笔 86 大词库',
+      defaultSource: null,
+      info: prototypeSchemeSeeds().first.schemeInfo!,
+      archiveBytes: BigInt.from(3355443),
+      maxArchiveBytes: BigInt.from(30 * 1024 * 1024),
+      sha256: marketHash('share:local-wubi86-plus'),
+    );
+    schemeSharePreviews['local-zrm-git'] = MarketSchemeSharePreviewDto(
+      schemeKey: 'local-zrm-git',
+      defaultName: '自然码双拼增强',
+      defaultSource: 'https://github.com/bailuweixi/zrm-plus',
+      info: prototypeSchemeSeeds()[3].schemeInfo!,
+      archiveBytes: BigInt.from(8912896),
+      maxArchiveBytes: BigInt.from(30 * 1024 * 1024),
+      sha256: marketHash('share:local-zrm-git'),
+    );
   }
 
   /// Populates the 3 prototype "我的分享" items matching `market-states.md`.
@@ -1370,6 +1993,18 @@ class MarketShareCore extends SkinCore {
         return Future<void>.value();
       case #crateApiCoreFetchAiEntitlement:
         return Future.value('{}');
+      case #crateApiMarketMarketShareSchemeCandidates:
+        return Future.value(List<MarketShareCandidateDto>.of(schemeCandidates));
+      case #crateApiMarketMarketShareSchemePreview:
+        return _handleShareSchemePreview(args[#schemeKey] as String);
+      case #crateApiMarketMarketShareScheme:
+        return _handleShareScheme(
+          args[#schemeKey] as String,
+          args[#name] as String,
+          args[#description] as String,
+          args[#source] as String,
+          args[#expectedSha256] as String,
+        );
       case #crateApiMarketMarketSharePreview:
         return _handleSharePreview(
           args[#kind] as MarketKindDto,
@@ -1389,6 +2024,7 @@ class MarketShareCore extends SkinCore {
           args[#id] as String,
           args[#name] as String?,
           args[#description] as String?,
+          args[#source] as String?,
         );
       case #crateApiMarketMarketWithdraw:
         return _handleWithdraw(args[#id] as String);
@@ -1420,7 +2056,8 @@ class MarketShareCore extends SkinCore {
         localId: localId,
         defaultName: theme.name,
         removedOwnPictures: ownPictureThemeIds.contains(localId),
-        contentBytes: BigInt.from(1800),
+        contentBytes: BigInt.from(themeContentBytesOverride ?? 1800),
+        maxBytes: BigInt.from(64 * 1024),
         lightPreviewJson: jsonEncode(light),
         darkPreviewJson: jsonEncode(dark),
       );
@@ -1432,7 +2069,8 @@ class MarketShareCore extends SkinCore {
       localId: localId,
       defaultName: name,
       removedOwnPictures: false,
-      contentBytes: BigInt.from(3200),
+      contentBytes: BigInt.from(keyboardContentBytesOverride ?? 3200),
+      maxBytes: BigInt.from(256 * 1024),
       keyboardPreview: KeyboardImportPreviewDto(
         id: localId,
         name: name,
@@ -1530,13 +2168,97 @@ class MarketShareCore extends SkinCore {
     return MarketMineResultDto(items: [...mineItems], limit: mineLimit);
   }
 
+  Future<MarketSchemeSharePreviewDto> _handleShareSchemePreview(
+    String schemeKey,
+  ) async {
+    previewRequests.add((MarketKindDto.scheme, schemeKey));
+    if (previewHold case final hold?) await hold.future;
+    if (previewError case final error?) throw error;
+    final seeded = schemeSharePreviews[schemeKey];
+    if (seeded != null) return seeded;
+    final candidate = schemeCandidates
+        .where((c) => c.schemeKey == schemeKey)
+        .firstOrNull;
+    if (candidate == null) {
+      throw const MarketErrorDto(
+        code: MarketErrorCodeDto.notFound,
+        message: '本地方案不存在',
+      );
+    }
+    return MarketSchemeSharePreviewDto(
+      schemeKey: schemeKey,
+      defaultName: candidate.displayName,
+      defaultSource: candidate.defaultSource,
+      info: prototypeSchemeSeeds().first.schemeInfo!,
+      archiveBytes: BigInt.from(3355443),
+      maxArchiveBytes: BigInt.from(30 * 1024 * 1024),
+      sha256: marketHash('share:$schemeKey'),
+    );
+  }
+
+  Future<MarketItemDto> _handleShareScheme(
+    String schemeKey,
+    String name,
+    String description,
+    String source,
+    String expectedSha256,
+  ) async {
+    shareRequests.add(
+      ShareRequest(
+        kind: MarketKindDto.scheme,
+        localId: schemeKey,
+        name: name,
+        description: description,
+        source: source,
+        expectedSha256: expectedSha256,
+      ),
+    );
+    if (shareHold case final hold?) await hold.future;
+    if (shareError case final error?) {
+      if (error is MarketErrorDto &&
+          error.code == MarketErrorCodeDto.unauthorized) {
+        account = null;
+      }
+      throw error;
+    }
+    final id = 'm-${_nextId++}';
+    final preview = schemeSharePreviews[schemeKey];
+    final created = MarketItemDto(
+      id: id,
+      kind: MarketKindDto.scheme,
+      name: name,
+      description: description,
+      author: MarketAuthorDto(id: 'a-me', name: account?.nickname ?? '键友'),
+      formatVersion: 1,
+      contentHash: expectedSha256,
+      contentBytes: preview?.archiveBytes ?? BigInt.from(3355443),
+      publishedAt: '2026-12-30T09:00:00Z',
+      status: MarketItemStatusDto.published,
+      source: source,
+      scheme: MarketSchemeSummaryDto(
+        version: preview?.info.schemas.firstOrNull?.version,
+        schemaCount: preview?.info.schemas.length ?? 1,
+        entryCount: preview?.info.entryCount ?? BigInt.zero,
+        hasScripts: preview?.info.hasScripts ?? false,
+      ),
+    );
+    mineItems = [created, ...mineItems];
+    return created;
+  }
+
   Future<MarketItemDto> _handleUpdate(
     String id,
     String? name,
     String? description,
+    String? source,
   ) async {
     updateRequests.add(
-      UpdateRequest(id: id, name: name, description: description),
+      UpdateRequest(
+        id: id,
+        name: name,
+        description: description,
+        source: source,
+      ),
     );
     if (updateHold case final hold?) await hold.future;
     if (updateError case final error?) {
@@ -1568,6 +2290,9 @@ class MarketShareCore extends SkinCore {
       publishedAt: old.publishedAt,
       status: old.status,
       note: old.note,
+      fileUrl: old.fileUrl,
+      source: source ?? old.source,
+      scheme: old.scheme,
     );
     mineItems = [
       for (var i = 0; i < mineItems.length; i++)
