@@ -10,17 +10,35 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'types.dart';
 
 // These functions are ignored because they are not marked as `pub`: `loaded_item_to_dto`, `runtime_err`, `share_preview_to_dto`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 Future<MarketListPageDto> marketList({
   required MarketKindDto kind,
   String? query,
   String? cursor,
+  MarketSortDto? sort,
 }) => RustLib.instance.api.crateApiMarketMarketList(
   kind: kind,
   query: query,
   cursor: cursor,
+  sort: sort,
 );
+
+Future<MarketItemStatsDto> marketRecordDownload({required String id}) =>
+    RustLib.instance.api.crateApiMarketMarketRecordDownload(id: id);
+
+Future<MarketItemStatsDto> marketSetLike({
+  required String id,
+  required bool liked,
+  required bool reportDownloadFirst,
+}) => RustLib.instance.api.crateApiMarketMarketSetLike(
+  id: id,
+  liked: liked,
+  reportDownloadFirst: reportDownloadFirst,
+);
+
+Future<List<MarketMarkDto>> marketMarks() =>
+    RustLib.instance.api.crateApiMarketMarketMarks();
 
 Future<MarketItemDto> marketGetItem({required String id}) =>
     RustLib.instance.api.crateApiMarketMarketGetItem(id: id);
@@ -143,6 +161,8 @@ enum MarketErrorCodeDto {
   unavailable,
   offline,
   needsAppUpdate,
+  notDownloaded,
+  ownItem,
 }
 
 class MarketErrorDto implements FrbException {
@@ -223,6 +243,8 @@ class MarketItemDto {
   final String contentHash;
   final BigInt contentBytes;
   final String publishedAt;
+  final int downloadCount;
+  final int likeCount;
   final MarketItemStatusDto? status;
   final String? note;
 
@@ -236,6 +258,8 @@ class MarketItemDto {
     required this.contentHash,
     required this.contentBytes,
     required this.publishedAt,
+    this.downloadCount = 0,
+    this.likeCount = 0,
     this.status,
     this.note,
   });
@@ -251,6 +275,8 @@ class MarketItemDto {
       contentHash.hashCode ^
       contentBytes.hashCode ^
       publishedAt.hashCode ^
+      downloadCount.hashCode ^
+      likeCount.hashCode ^
       status.hashCode ^
       note.hashCode;
 
@@ -268,8 +294,35 @@ class MarketItemDto {
           contentHash == other.contentHash &&
           contentBytes == other.contentBytes &&
           publishedAt == other.publishedAt &&
+          downloadCount == other.downloadCount &&
+          likeCount == other.likeCount &&
           status == other.status &&
           note == other.note;
+}
+
+class MarketItemStatsDto {
+  final int downloadCount;
+  final int likeCount;
+  final bool liked;
+
+  const MarketItemStatsDto({
+    required this.downloadCount,
+    required this.likeCount,
+    required this.liked,
+  });
+
+  @override
+  int get hashCode =>
+      downloadCount.hashCode ^ likeCount.hashCode ^ liked.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MarketItemStatsDto &&
+          runtimeType == other.runtimeType &&
+          downloadCount == other.downloadCount &&
+          likeCount == other.likeCount &&
+          liked == other.liked;
 }
 
 enum MarketItemStatusDto { published, hidden }
@@ -279,11 +332,17 @@ enum MarketKindDto { theme, keyboard }
 class MarketListPageDto {
   final List<MarketItemDto> items;
   final String? nextCursor;
+  final bool statsSupported;
 
-  const MarketListPageDto({required this.items, this.nextCursor});
+  const MarketListPageDto({
+    required this.items,
+    this.nextCursor,
+    this.statsSupported = true,
+  });
 
   @override
-  int get hashCode => items.hashCode ^ nextCursor.hashCode;
+  int get hashCode =>
+      items.hashCode ^ nextCursor.hashCode ^ statsSupported.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -291,7 +350,8 @@ class MarketListPageDto {
       other is MarketListPageDto &&
           runtimeType == other.runtimeType &&
           items == other.items &&
-          nextCursor == other.nextCursor;
+          nextCursor == other.nextCursor &&
+          statsSupported == other.statsSupported;
 }
 
 class MarketLoadedItemDto {
@@ -331,6 +391,24 @@ class MarketLoadedItemDto {
           lightPreviewJson == other.lightPreviewJson &&
           darkPreviewJson == other.darkPreviewJson &&
           keyboardPreview == other.keyboardPreview;
+}
+
+class MarketMarkDto {
+  final String id;
+  final bool liked;
+
+  const MarketMarkDto({required this.id, required this.liked});
+
+  @override
+  int get hashCode => id.hashCode ^ liked.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MarketMarkDto &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          liked == other.liked;
 }
 
 class MarketMineResultDto {
@@ -399,3 +477,5 @@ class MarketSharePreviewDto {
           darkPreviewJson == other.darkPreviewJson &&
           keyboardPreview == other.keyboardPreview;
 }
+
+enum MarketSortDto { downloads, newest, likes }

@@ -84,6 +84,25 @@ impl MarketKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MarketSort {
+    #[default]
+    Downloads,
+    Newest,
+    Likes,
+}
+
+impl MarketSort {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Downloads => "downloads",
+            Self::Newest => "newest",
+            Self::Likes => "likes",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum MarketItemStatus {
@@ -115,6 +134,8 @@ pub enum MarketErrorCode {
     Unavailable,
     Offline,
     NeedsAppUpdate,
+    NotDownloaded,
+    OwnItem,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +188,35 @@ pub struct MarketAuthor {
     pub name: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn deserialize_market_count<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::Number(n)) => {
+            if let Some(u) = n.as_u64() {
+                u.min(u64::from(u32::MAX)) as u32
+            } else if let Some(i) = n.as_i64() {
+                i.clamp(0, i64::from(u32::MAX)) as u32
+            } else if let Some(f) = n.as_f64() {
+                if f.is_finite() && f > 0.0 {
+                    f.min(f64::from(u32::MAX)) as u32
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketItem {
@@ -180,6 +230,10 @@ pub struct MarketItem {
     pub content_hash: String,
     pub content_bytes: u64,
     pub published_at: String,
+    #[serde(default, deserialize_with = "deserialize_market_count")]
+    pub download_count: u32,
+    #[serde(default, deserialize_with = "deserialize_market_count")]
+    pub like_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<MarketItemStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -191,6 +245,27 @@ pub struct MarketItem {
 pub struct MarketListPage {
     pub items: Vec<MarketItem>,
     pub next_cursor: Option<String>,
+    #[serde(default = "default_true")]
+    pub stats_supported: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketItemStats {
+    #[serde(default, deserialize_with = "deserialize_market_count")]
+    pub download_count: u32,
+    #[serde(default, deserialize_with = "deserialize_market_count")]
+    pub like_count: u32,
+    #[serde(default)]
+    pub liked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketMark {
+    pub id: String,
+    #[serde(default)]
+    pub liked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,6 +362,12 @@ impl StorePaths {
 #[derive(Deserialize)]
 struct ItemEnvelope {
     item: MarketItem,
+}
+
+#[derive(Deserialize)]
+struct MarksEnvelope {
+    #[serde(default)]
+    items: Vec<MarketMark>,
 }
 
 // --- Shared text cleaning (Contract Change 2) ---
@@ -489,6 +570,8 @@ async fn parse_error_response(mut response: Response) -> MarketError {
         Some("limit_reached") => MarketErrorCode::LimitReached,
         Some("rate_limited") => MarketErrorCode::RateLimited,
         Some("unavailable") => MarketErrorCode::Unavailable,
+        Some("not_downloaded") => MarketErrorCode::NotDownloaded,
+        Some("own_item") => MarketErrorCode::OwnItem,
         _ => match status {
             StatusCode::UNAUTHORIZED => MarketErrorCode::Unauthorized,
             StatusCode::FORBIDDEN => MarketErrorCode::Forbidden,
@@ -514,6 +597,8 @@ async fn parse_error_response(mut response: Response) -> MarketError {
         MarketErrorCode::Unavailable => "市场服务暂时不可用，请稍后再试".into(),
         MarketErrorCode::Offline => "网络不可用，请检查网络连接".into(),
         MarketErrorCode::NeedsAppUpdate => "需要更新 App".into(),
+        MarketErrorCode::NotDownloaded => "下载后才能喜欢".into(),
+        MarketErrorCode::OwnItem => "不能喜欢自己分享的内容".into(),
     });
     MarketError {
         code,
@@ -576,8 +661,9 @@ pub async fn list(
     kind: MarketKind,
     query: Option<&str>,
     cursor: Option<&str>,
+    sort: MarketSort,
 ) -> Result<MarketListPage, MarketError> {
-    list_at(core, API_BASE, kind, query, cursor).await
+    list_at(core, API_BASE, kind, query, cursor, sort).await
 }
 
 async fn list_at(
@@ -586,6 +672,7 @@ async fn list_at(
     kind: MarketKind,
     query: Option<&str>,
     cursor: Option<&str>,
+    sort: MarketSort,
 ) -> Result<MarketListPage, MarketError> {
     let q = query.map(str::trim).unwrap_or("");
     if q.chars().count() > 64 {
@@ -593,16 +680,27 @@ async fn list_at(
     }
     let c = cursor.map(str::trim).unwrap_or("");
     let path = format!(
-        "/api/market/items?kind={}&q={}&cursor={}&limit={}",
+        "/api/market/items?kind={}&q={}&cursor={}&limit={}&sort={}",
         kind.as_str(),
         percent_encode(q),
         percent_encode(c),
-        DEFAULT_LIST_LIMIT
+        DEFAULT_LIST_LIMIT,
+        sort.as_str(),
     );
     let response = send_public(core, api_base, Method::GET, &path, None).await?;
     let value = read_json_value(response).await?;
+    let stats_supported = value
+        .get("items")
+        .and_then(Value::as_array)
+        .is_none_or(|arr| {
+            arr.is_empty()
+                || arr
+                    .iter()
+                    .any(|it| it.get("downloadCount").is_some() || it.get("likeCount").is_some())
+        });
     let mut page: MarketListPage =
         serde_json::from_value(value).map_err(|_| MarketError::invalid("解析市场列表失败"))?;
+    page.stats_supported = stats_supported;
     page.items = page.items.into_iter().map(clean_market_item).collect();
     let blocked: HashSet<String> = blocked_authors(core).into_iter().collect();
     if !blocked.is_empty() {
@@ -610,6 +708,99 @@ async fn list_at(
             .retain(|item| !blocked.contains(&item.author.id));
     }
     Ok(page)
+}
+
+pub async fn record_download(core: &Core, id: &str) -> Result<MarketItemStats, MarketError> {
+    record_download_at(core, API_BASE, id).await
+}
+
+async fn record_download_at(
+    core: &Core,
+    api_base: &str,
+    id: &str,
+) -> Result<MarketItemStats, MarketError> {
+    let encoded_id = validate_item_id(id)?;
+    let path = format!("/api/market/items/{encoded_id}/download");
+    let response = if core.state().authenticated_account_id().is_some() {
+        send_authenticated(core, api_base, Method::POST, &path, None).await?
+    } else {
+        send_public(core, api_base, Method::POST, &path, None).await?
+    };
+    let value = read_json_value(response).await?;
+    serde_json::from_value(value).map_err(|_| MarketError::invalid("解析下载统计响应失败"))
+}
+
+pub async fn set_like(
+    core: &Core,
+    id: &str,
+    liked: bool,
+    report_download_first: bool,
+) -> Result<MarketItemStats, MarketError> {
+    set_like_at(core, API_BASE, id, liked, report_download_first).await
+}
+
+async fn set_like_at(
+    core: &Core,
+    api_base: &str,
+    id: &str,
+    liked: bool,
+    report_download_first: bool,
+) -> Result<MarketItemStats, MarketError> {
+    let encoded_id = validate_item_id(id)?;
+    if core.state().authenticated_account_id().is_none() {
+        return Err(MarketError::new(
+            MarketErrorCode::Unauthorized,
+            "请先登录 KeyTao 账号",
+        ));
+    }
+    let download_path = format!("/api/market/items/{encoded_id}/download");
+    let like_path = format!("/api/market/items/{encoded_id}/like");
+    let payload = json!({ "liked": liked });
+
+    if report_download_first {
+        let dl_resp =
+            send_authenticated(core, api_base, Method::POST, &download_path, None).await?;
+        let _ = read_json_value(dl_resp).await?;
+    }
+
+    let response =
+        send_authenticated(core, api_base, Method::PUT, &like_path, Some(&payload)).await?;
+    if !response.status().is_success() {
+        let err = parse_error_response(response).await;
+        if err.code == MarketErrorCode::NotDownloaded
+            && !report_download_first
+            && is_item_recorded_installed(core, id)
+        {
+            let dl_resp =
+                send_authenticated(core, api_base, Method::POST, &download_path, None).await?;
+            let _ = read_json_value(dl_resp).await?;
+            let retry_resp =
+                send_authenticated(core, api_base, Method::PUT, &like_path, Some(&payload))
+                    .await?;
+            let value = read_json_value(retry_resp).await?;
+            return serde_json::from_value(value)
+                .map_err(|_| MarketError::invalid("解析喜欢状态响应失败"));
+        }
+        return Err(err);
+    }
+    let value = read_json_value(response).await?;
+    serde_json::from_value(value).map_err(|_| MarketError::invalid("解析喜欢状态响应失败"))
+}
+
+pub async fn marks(core: &Core) -> Result<Vec<MarketMark>, MarketError> {
+    marks_at(core, API_BASE).await
+}
+
+async fn marks_at(core: &Core, api_base: &str) -> Result<Vec<MarketMark>, MarketError> {
+    let response = send_authenticated(core, api_base, Method::GET, "/api/market/marks", None).await?;
+    let value = read_json_value(response).await?;
+    let envelope: MarksEnvelope =
+        serde_json::from_value(value).map_err(|_| MarketError::invalid("解析市场标记列表失败"))?;
+    Ok(envelope
+        .items
+        .into_iter()
+        .filter(|m| !m.id.trim().is_empty())
+        .collect())
 }
 
 pub async fn get_item(core: &Core, id: &str) -> Result<MarketItem, MarketError> {
@@ -792,6 +983,13 @@ pub fn blocked_authors(core: &Core) -> Vec<String> {
         .blocked_authors
         .into_iter()
         .collect()
+}
+
+fn is_item_recorded_installed(core: &Core, id: &str) -> bool {
+    let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load_state_lossy(&core.env().data_dir)
+        .installed
+        .contains_key(id)
 }
 
 pub fn block_author(core: &Core, author_id: &str) -> Result<(), MarketError> {

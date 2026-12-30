@@ -4,9 +4,9 @@ use crate::{
 };
 use keytao_app_core::market::{
     self, InstalledMarketItem, MarketAuthor, MarketError, MarketErrorCode, MarketInstallResult,
-    MarketItem, MarketItemStatus, MarketKind, MarketListPage, MarketLoadedItem,
-    MarketLoadedKeyboard, MarketLoadedTheme, MarketMineResult, MarketReportReason,
-    MarketSharePreview,
+    MarketItem, MarketItemStats, MarketItemStatus, MarketKind, MarketListPage, MarketLoadedItem,
+    MarketLoadedKeyboard, MarketLoadedTheme, MarketMark, MarketMineResult, MarketReportReason,
+    MarketSharePreview, MarketSort,
 };
 use std::{collections::HashMap, fmt};
 
@@ -14,6 +14,13 @@ use std::{collections::HashMap, fmt};
 pub enum MarketKindDto {
     Theme,
     Keyboard,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarketSortDto {
+    Downloads,
+    Newest,
+    Likes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +51,8 @@ pub enum MarketErrorCodeDto {
     Unavailable,
     Offline,
     NeedsAppUpdate,
+    NotDownloaded,
+    OwnItem,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +76,7 @@ pub struct MarketAuthorDto {
     pub name: String,
 }
 
+#[flutter_rust_bridge::frb]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarketItemDto {
     pub id: String,
@@ -78,14 +88,34 @@ pub struct MarketItemDto {
     pub content_hash: String,
     pub content_bytes: u64,
     pub published_at: String,
+    #[frb(default = 0)]
+    pub download_count: u32,
+    #[frb(default = 0)]
+    pub like_count: u32,
     pub status: Option<MarketItemStatusDto>,
     pub note: Option<String>,
 }
 
+#[flutter_rust_bridge::frb]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarketListPageDto {
     pub items: Vec<MarketItemDto>,
     pub next_cursor: Option<String>,
+    #[frb(default = true)]
+    pub stats_supported: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarketItemStatsDto {
+    pub download_count: u32,
+    pub like_count: u32,
+    pub liked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarketMarkDto {
+    pub id: String,
+    pub liked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,6 +190,26 @@ impl From<MarketKind> for MarketKindDto {
     }
 }
 
+impl From<MarketSortDto> for MarketSort {
+    fn from(value: MarketSortDto) -> Self {
+        match value {
+            MarketSortDto::Downloads => Self::Downloads,
+            MarketSortDto::Newest => Self::Newest,
+            MarketSortDto::Likes => Self::Likes,
+        }
+    }
+}
+
+impl From<MarketSort> for MarketSortDto {
+    fn from(value: MarketSort) -> Self {
+        match value {
+            MarketSort::Downloads => Self::Downloads,
+            MarketSort::Newest => Self::Newest,
+            MarketSort::Likes => Self::Likes,
+        }
+    }
+}
+
 impl From<MarketItemStatusDto> for MarketItemStatus {
     fn from(value: MarketItemStatusDto) -> Self {
         match value {
@@ -204,6 +254,8 @@ impl From<MarketErrorCode> for MarketErrorCodeDto {
             MarketErrorCode::Unavailable => Self::Unavailable,
             MarketErrorCode::Offline => Self::Offline,
             MarketErrorCode::NeedsAppUpdate => Self::NeedsAppUpdate,
+            MarketErrorCode::NotDownloaded => Self::NotDownloaded,
+            MarketErrorCode::OwnItem => Self::OwnItem,
         }
     }
 }
@@ -248,6 +300,8 @@ impl From<MarketItem> for MarketItemDto {
             content_hash: value.content_hash,
             content_bytes: value.content_bytes,
             published_at: value.published_at,
+            download_count: value.download_count,
+            like_count: value.like_count,
             status: value.status.map(Into::into),
             note: value.note,
         }
@@ -266,6 +320,8 @@ impl From<MarketItemDto> for MarketItem {
             content_hash: value.content_hash,
             content_bytes: value.content_bytes,
             published_at: value.published_at,
+            download_count: value.download_count,
+            like_count: value.like_count,
             status: value.status.map(Into::into),
             note: value.note,
         }
@@ -277,6 +333,26 @@ impl From<MarketListPage> for MarketListPageDto {
         Self {
             items: value.items.into_iter().map(Into::into).collect(),
             next_cursor: value.next_cursor,
+            stats_supported: value.stats_supported,
+        }
+    }
+}
+
+impl From<MarketItemStats> for MarketItemStatsDto {
+    fn from(value: MarketItemStats) -> Self {
+        Self {
+            download_count: value.download_count,
+            like_count: value.like_count,
+            liked: value.liked,
+        }
+    }
+}
+
+impl From<MarketMark> for MarketMarkDto {
+    fn from(value: MarketMark) -> Self {
+        Self {
+            id: value.id,
+            liked: value.liked,
         }
     }
 }
@@ -367,11 +443,46 @@ pub async fn market_list(
     kind: MarketKindDto,
     query: Option<String>,
     cursor: Option<String>,
+    sort: Option<MarketSortDto>,
 ) -> Result<MarketListPageDto, MarketErrorDto> {
     let core = runtime::state().map_err(runtime_err)?.core.clone();
-    market::list(&core, kind.into(), query.as_deref(), cursor.as_deref())
+    market::list(
+        &core,
+        kind.into(),
+        query.as_deref(),
+        cursor.as_deref(),
+        sort.map(Into::into).unwrap_or_default(),
+    )
+    .await
+    .map(Into::into)
+    .map_err(Into::into)
+}
+
+pub async fn market_record_download(id: String) -> Result<MarketItemStatsDto, MarketErrorDto> {
+    let core = runtime::state().map_err(runtime_err)?.core.clone();
+    market::record_download(&core, &id)
         .await
         .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn market_set_like(
+    id: String,
+    liked: bool,
+    report_download_first: bool,
+) -> Result<MarketItemStatsDto, MarketErrorDto> {
+    let core = runtime::state().map_err(runtime_err)?.core.clone();
+    market::set_like(&core, &id, liked, report_download_first)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn market_marks() -> Result<Vec<MarketMarkDto>, MarketErrorDto> {
+    let core = runtime::state().map_err(runtime_err)?.core.clone();
+    market::marks(&core)
+        .await
+        .map(|items| items.into_iter().map(Into::into).collect())
         .map_err(Into::into)
 }
 
@@ -505,12 +616,42 @@ mod tests {
             content_hash: "a".repeat(64),
             content_bytes: 512,
             published_at: "2026-12-28T00:00:00Z".into(),
+            download_count: 1286,
+            like_count: 418,
             status: Some(MarketItemStatus::Hidden),
             note: Some("审核隐藏".into()),
         };
         let dto: MarketItemDto = item.clone().into();
         let back: MarketItem = dto.into();
         assert_eq!(back, item);
+
+        for (core_sort, dto_sort) in [
+            (MarketSort::Downloads, MarketSortDto::Downloads),
+            (MarketSort::Newest, MarketSortDto::Newest),
+            (MarketSort::Likes, MarketSortDto::Likes),
+        ] {
+            let converted: MarketSortDto = core_sort.into();
+            assert_eq!(converted, dto_sort);
+            assert_eq!(MarketSort::from(converted), core_sort);
+        }
+
+        let stats_dto: MarketItemStatsDto = MarketItemStats {
+            download_count: 12,
+            like_count: 3,
+            liked: true,
+        }
+        .into();
+        assert_eq!(stats_dto.download_count, 12);
+        assert_eq!(stats_dto.like_count, 3);
+        assert!(stats_dto.liked);
+
+        let mark_dto: MarketMarkDto = MarketMark {
+            id: "mk-42".into(),
+            liked: true,
+        }
+        .into();
+        assert_eq!(mark_dto.id, "mk-42");
+        assert!(mark_dto.liked);
 
         for (core_code, dto_code) in [
             (MarketErrorCode::Unauthorized, MarketErrorCodeDto::Unauthorized),
@@ -524,6 +665,8 @@ mod tests {
             (MarketErrorCode::Unavailable, MarketErrorCodeDto::Unavailable),
             (MarketErrorCode::Offline, MarketErrorCodeDto::Offline),
             (MarketErrorCode::NeedsAppUpdate, MarketErrorCodeDto::NeedsAppUpdate),
+            (MarketErrorCode::NotDownloaded, MarketErrorCodeDto::NotDownloaded),
+            (MarketErrorCode::OwnItem, MarketErrorCodeDto::OwnItem),
         ] {
             let err = MarketError {
                 code: core_code,

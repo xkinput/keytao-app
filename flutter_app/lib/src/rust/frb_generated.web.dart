@@ -202,6 +202,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  MarketSortDto dco_decode_box_autoadd_market_sort_dto(dynamic raw);
+
+  @protected
   TinyAsrDownloadDto dco_decode_box_autoadd_tiny_asr_download_dto(dynamic raw);
 
   @protected
@@ -422,6 +425,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<MarketItemDto> dco_decode_list_market_item_dto(dynamic raw);
 
   @protected
+  List<MarketMarkDto> dco_decode_list_market_mark_dto(dynamic raw);
+
+  @protected
   List<PackageKeptBackupDto> dco_decode_list_package_kept_backup_dto(
     dynamic raw,
   );
@@ -545,6 +551,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MarketItemDto dco_decode_market_item_dto(dynamic raw);
 
   @protected
+  MarketItemStatsDto dco_decode_market_item_stats_dto(dynamic raw);
+
+  @protected
   MarketItemStatusDto dco_decode_market_item_status_dto(dynamic raw);
 
   @protected
@@ -557,6 +566,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MarketLoadedItemDto dco_decode_market_loaded_item_dto(dynamic raw);
 
   @protected
+  MarketMarkDto dco_decode_market_mark_dto(dynamic raw);
+
+  @protected
   MarketMineResultDto dco_decode_market_mine_result_dto(dynamic raw);
 
   @protected
@@ -564,6 +576,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   MarketSharePreviewDto dco_decode_market_share_preview_dto(dynamic raw);
+
+  @protected
+  MarketSortDto dco_decode_market_sort_dto(dynamic raw);
 
   @protected
   MobileKeySoundSettingsDto dco_decode_mobile_key_sound_settings_dto(
@@ -653,6 +668,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MarketItemStatusDto? dco_decode_opt_box_autoadd_market_item_status_dto(
     dynamic raw,
   );
+
+  @protected
+  MarketSortDto? dco_decode_opt_box_autoadd_market_sort_dto(dynamic raw);
 
   @protected
   TinyAsrDownloadDto? dco_decode_opt_box_autoadd_tiny_asr_download_dto(
@@ -1064,6 +1082,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  MarketSortDto sse_decode_box_autoadd_market_sort_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   TinyAsrDownloadDto sse_decode_box_autoadd_tiny_asr_download_dto(
     SseDeserializer deserializer,
   );
@@ -1356,6 +1379,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<MarketMarkDto> sse_decode_list_market_mark_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<PackageKeptBackupDto> sse_decode_list_package_kept_backup_dto(
     SseDeserializer deserializer,
   );
@@ -1515,6 +1543,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MarketItemDto sse_decode_market_item_dto(SseDeserializer deserializer);
 
   @protected
+  MarketItemStatsDto sse_decode_market_item_stats_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   MarketItemStatusDto sse_decode_market_item_status_dto(
     SseDeserializer deserializer,
   );
@@ -1533,6 +1566,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  MarketMarkDto sse_decode_market_mark_dto(SseDeserializer deserializer);
+
+  @protected
   MarketMineResultDto sse_decode_market_mine_result_dto(
     SseDeserializer deserializer,
   );
@@ -1546,6 +1582,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MarketSharePreviewDto sse_decode_market_share_preview_dto(
     SseDeserializer deserializer,
   );
+
+  @protected
+  MarketSortDto sse_decode_market_sort_dto(SseDeserializer deserializer);
 
   @protected
   MobileKeySoundSettingsDto sse_decode_mobile_key_sound_settings_dto(
@@ -1649,6 +1688,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   MarketItemStatusDto? sse_decode_opt_box_autoadd_market_item_status_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MarketSortDto? sse_decode_opt_box_autoadd_market_sort_dto(
     SseDeserializer deserializer,
   );
 
@@ -2180,6 +2224,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_market_sort_dto(
+    MarketSortDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_tiny_asr_download_dto(
     TinyAsrDownloadDto self,
     SseSerializer serializer,
@@ -2543,6 +2593,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_market_mark_dto(
+    List<MarketMarkDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_package_kept_backup_dto(
     List<PackageKeptBackupDto> self,
     SseSerializer serializer,
@@ -2742,6 +2798,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_market_item_dto(MarketItemDto self, SseSerializer serializer);
 
   @protected
+  void sse_encode_market_item_stats_dto(
+    MarketItemStatsDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_market_item_status_dto(
     MarketItemStatusDto self,
     SseSerializer serializer,
@@ -2763,6 +2825,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_market_mark_dto(MarketMarkDto self, SseSerializer serializer);
+
+  @protected
   void sse_encode_market_mine_result_dto(
     MarketMineResultDto self,
     SseSerializer serializer,
@@ -2779,6 +2844,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     MarketSharePreviewDto self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_market_sort_dto(MarketSortDto self, SseSerializer serializer);
 
   @protected
   void sse_encode_mobile_key_sound_settings_dto(
@@ -2899,6 +2967,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_market_item_status_dto(
     MarketItemStatusDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_market_sort_dto(
+    MarketSortDto? self,
     SseSerializer serializer,
   );
 

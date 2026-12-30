@@ -77,6 +77,8 @@ fn sample_item(id: &str, kind: MarketKind, content: &str) -> MarketItem {
         content_hash: sha256_hex(content.as_bytes()),
         content_bytes: content.len() as u64,
         published_at: "2026-12-28T00:00:00Z".into(),
+        download_count: 0,
+        like_count: 0,
         status: Some(MarketItemStatus::Published),
         note: None,
     }
@@ -401,6 +403,8 @@ async fn share_strips_own_pictures_in_all_four_places_keeps_bundled_and_cleans_e
             content_hash: sha256_hex(content.as_bytes()),
             content_bytes: content.len() as u64,
             published_at: "2026-12-28T00:00:00Z".into(),
+            download_count: 0,
+            like_count: 0,
             status: Some(MarketItemStatus::Published),
             note: None,
         };
@@ -581,6 +585,8 @@ async fn retry_upload_returns_existing_item_on_200_without_duplicate() {
             content_hash: hash.clone(),
             content_bytes: content.len() as u64,
             published_at: "2026-12-28T00:00:00Z".into(),
+            download_count: 0,
+            like_count: 0,
             status: Some(MarketItemStatus::Published),
             note: None,
         };
@@ -692,13 +698,13 @@ async fn blocked_author_is_filtered_from_list() {
     })
     .await;
 
-    let page = list_at(&core, &url, MarketKind::Theme, Some("test"), None).await.unwrap();
+    let page = list_at(&core, &url, MarketKind::Theme, Some("test"), None, MarketSort::Downloads).await.unwrap();
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].id, "id-good");
     assert_eq!(page.next_cursor.as_deref(), Some("cursor-2"));
 
     unblock_author(&core, "author-bad").unwrap();
-    let page2 = list_at(&core, &url, MarketKind::Theme, Some("test"), None).await.unwrap();
+    let page2 = list_at(&core, &url, MarketKind::Theme, Some("test"), None, MarketSort::Downloads).await.unwrap();
     assert_eq!(page2.items.len(), 2);
     server.abort();
 }
@@ -1263,7 +1269,7 @@ async fn server_texts_and_installed_local_names_are_cleaned_of_control_and_bidi_
     })
     .await;
 
-    let page = list_at(&core, &url, MarketKind::Theme, None, None).await.unwrap();
+    let page = list_at(&core, &url, MarketKind::Theme, None, None, MarketSort::Newest).await.unwrap();
     assert_eq!(page.items[0].name, "CleanName");
     assert_eq!(page.items[0].description, "DescText");
     assert_eq!(page.items[0].author.name, "键友");
@@ -1883,4 +1889,339 @@ fn finding5_market_rejects_strict_parser_bypasses_in_main_and_variants() {
         "rows": [[{"label": "C"}]]
     });
     validate_market_document(MarketKind::Keyboard, &compat_doc).unwrap();
+}
+
+#[tokio::test]
+async fn list_parses_stats_with_and_without_fields_and_survives_broken_or_huge_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let content = sample_theme_json("my.stats", "Stats", "#224466");
+    let hash = sha256_hex(content.as_bytes());
+    let bytes = content.len() as u64;
+
+    let seen_paths = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let seen_ref = seen_paths.clone();
+    let h1 = hash.clone();
+    let (url, server) = start_fake_server(move |req| {
+        seen_ref.lock().unwrap().push(req.path.clone());
+        if req.path.contains("sort=newest") {
+            // Old server answer without downloadCount / likeCount
+            FakeAction::json(
+                "200 OK",
+                json!({
+                    "items": [{
+                        "id": "old-1",
+                        "kind": "theme",
+                        "name": "Old Theme",
+                        "description": "",
+                        "author": { "id": "a1", "name": "旧作者" },
+                        "formatVersion": 3,
+                        "contentHash": h1,
+                        "contentBytes": bytes,
+                        "publishedAt": "2026-12-28T00:00:00Z"
+                    }],
+                    "nextCursor": null
+                }),
+            )
+        } else if req.path.contains("sort=likes") {
+            // Broken and huge counts must never break the list
+            FakeAction::json(
+                "200 OK",
+                json!({
+                    "items": [
+                        {
+                            "id": "huge-1",
+                            "kind": "theme",
+                            "name": "Huge",
+                            "description": "",
+                            "author": { "id": "a1", "name": "作者1" },
+                            "formatVersion": 3,
+                            "contentHash": h1,
+                            "contentBytes": bytes,
+                            "publishedAt": "2026-12-28T00:00:00Z",
+                            "downloadCount": 999999999999999999999999.0,
+                            "likeCount": -42
+                        },
+                        {
+                            "id": "broken-2",
+                            "kind": "theme",
+                            "name": "Broken",
+                            "description": "",
+                            "author": { "id": "a2", "name": "作者2" },
+                            "formatVersion": 3,
+                            "contentHash": h1,
+                            "contentBytes": bytes,
+                            "publishedAt": "2026-12-28T00:00:00Z",
+                            "downloadCount": "not-a-number",
+                            "likeCount": null
+                        },
+                        {
+                            "id": "weird-3",
+                            "kind": "theme",
+                            "name": "Weird",
+                            "description": "",
+                            "author": { "id": "a3", "name": "作者3" },
+                            "formatVersion": 3,
+                            "contentHash": h1,
+                            "contentBytes": bytes,
+                            "publishedAt": "2026-12-28T00:00:00Z",
+                            "downloadCount": { "nested": 1 },
+                            "likeCount": [1, 2, 3]
+                        }
+                    ],
+                    "nextCursor": null
+                }),
+            )
+        } else {
+            // Standard new server response with counts
+            FakeAction::json(
+                "200 OK",
+                json!({
+                    "items": [{
+                        "id": "new-1",
+                        "kind": "theme",
+                        "name": "New Theme",
+                        "description": "",
+                        "author": { "id": "a1", "name": "新作者" },
+                        "formatVersion": 3,
+                        "contentHash": h1,
+                        "contentBytes": bytes,
+                        "publishedAt": "2026-12-28T00:00:00Z",
+                        "downloadCount": 1286,
+                        "likeCount": 418
+                    }],
+                    "nextCursor": "c-next"
+                }),
+            )
+        }
+    })
+    .await;
+
+    let dl_page = list_at(&core, &url, MarketKind::Theme, None, None, MarketSort::Downloads)
+        .await
+        .unwrap();
+    assert!(dl_page.stats_supported);
+    assert_eq!(dl_page.items[0].download_count, 1286);
+    assert_eq!(dl_page.items[0].like_count, 418);
+
+    let old_page = list_at(&core, &url, MarketKind::Theme, None, None, MarketSort::Newest)
+        .await
+        .unwrap();
+    assert!(!old_page.stats_supported);
+    assert_eq!(old_page.items[0].download_count, 0);
+    assert_eq!(old_page.items[0].like_count, 0);
+
+    let broken_page = list_at(&core, &url, MarketKind::Theme, None, None, MarketSort::Likes)
+        .await
+        .unwrap();
+    assert!(broken_page.stats_supported);
+    assert_eq!(broken_page.items.len(), 3);
+    assert_eq!(broken_page.items[0].download_count, u32::MAX);
+    assert_eq!(broken_page.items[0].like_count, 0);
+    assert_eq!(broken_page.items[1].download_count, 0);
+    assert_eq!(broken_page.items[1].like_count, 0);
+    assert_eq!(broken_page.items[2].download_count, 0);
+    assert_eq!(broken_page.items[2].like_count, 0);
+
+    let paths = seen_paths.lock().unwrap();
+    assert!(paths[0].contains("sort=downloads"));
+    assert!(paths[1].contains("sort=newest"));
+    assert!(paths[2].contains("sort=likes"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn like_without_mark_reports_download_first_and_handles_own_item_and_marks() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+    core.import_legacy_state(Some("tok-like".into()), Some(json!({"id": 7})), false)
+        .unwrap();
+
+    let theme = sample_theme_json("my.liketest", "Like Test", "#335577");
+    let item = sample_item("item-like", MarketKind::Theme, &theme);
+
+    let log = Arc::new(StdMutex::new(Vec::<(String, String)>::new()));
+    let log_ref = log.clone();
+    let downloaded_ids = Arc::new(StdMutex::new(HashSet::<String>::new()));
+    let dl_ref = downloaded_ids.clone();
+    let body = theme.clone();
+
+    let (url, server) = start_fake_server(move |req| {
+        log_ref
+            .lock()
+            .unwrap()
+            .push((req.method.clone(), req.path.clone()));
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/api/market/items/item-like/content") => {
+                FakeAction::text("200 OK", body.clone())
+            }
+            ("POST", "/api/market/items/item-like/download") => {
+                assert_eq!(
+                    req.headers.get("authorization").map(String::as_str),
+                    Some("Bearer tok-like")
+                );
+                dl_ref.lock().unwrap().insert("item-like".into());
+                FakeAction::json(
+                    "200 OK",
+                    json!({ "downloadCount": 11, "likeCount": 4, "liked": false }),
+                )
+            }
+            ("PUT", "/api/market/items/item-like/like") => {
+                let payload: Value = serde_json::from_slice(&req.body).unwrap();
+                let liked = payload["liked"].as_bool().unwrap();
+                if !dl_ref.lock().unwrap().contains("item-like") {
+                    return FakeAction::json(
+                        "409 Conflict",
+                        json!({ "error": "下载后才能喜欢", "code": "not_downloaded" }),
+                    );
+                }
+                FakeAction::json(
+                    "200 OK",
+                    json!({ "downloadCount": 11, "likeCount": if liked { 5 } else { 4 }, "liked": liked }),
+                )
+            }
+            ("PUT", "/api/market/items/own-1/like") => FakeAction::json(
+                "403 Forbidden",
+                json!({ "error": "不能喜欢自己分享的内容", "code": "own_item" }),
+            ),
+            ("GET", "/api/market/marks") => FakeAction::json(
+                "200 OK",
+                json!({
+                    "items": [
+                        { "id": "item-like", "liked": true },
+                        { "id": "item-other", "liked": false }
+                    ]
+                }),
+            ),
+            _ => FakeAction::json("404 Not Found", json!({ "error": "不存在", "code": "not_found" })),
+        }
+    })
+    .await;
+
+    // 1. Proactive: like without mark (report_download_first = true) sends POST /download BEFORE PUT /like.
+    let stats = set_like_at(&core, &url, "item-like", true, true).await.unwrap();
+    assert_eq!(stats.download_count, 11);
+    assert_eq!(stats.like_count, 5);
+    assert!(stats.liked);
+    {
+        let entries = log.lock().unwrap();
+        assert_eq!(entries[0], ("POST".into(), "/api/market/items/item-like/download".into()));
+        assert_eq!(entries[1], ("PUT".into(), "/api/market/items/item-like/like".into()));
+    }
+
+    // 2. Reactive: locally installed item where server returns 409 not_downloaded also reports download then retries like.
+    install_at(&core, &url, &paths, &item).await.unwrap();
+    downloaded_ids.lock().unwrap().clear();
+    log.lock().unwrap().clear();
+    let stats2 = set_like_at(&core, &url, "item-like", true, false).await.unwrap();
+    assert!(stats2.liked);
+    assert_eq!(stats2.like_count, 5);
+    {
+        let entries = log.lock().unwrap();
+        assert_eq!(entries[0], ("PUT".into(), "/api/market/items/item-like/like".into()));
+        assert_eq!(entries[1], ("POST".into(), "/api/market/items/item-like/download".into()));
+        assert_eq!(entries[2], ("PUT".into(), "/api/market/items/item-like/like".into()));
+    }
+
+    // 3. Own item returns OwnItem error code.
+    let own_err = set_like_at(&core, &url, "own-1", true, false).await.unwrap_err();
+    assert_eq!(own_err.code, MarketErrorCode::OwnItem);
+
+    // 4. Marks endpoint returns downloaded/liked entries.
+    let mark_list = marks_at(&core, &url).await.unwrap();
+    assert_eq!(
+        mark_list,
+        vec![
+            MarketMark { id: "item-like".into(), liked: true },
+            MarketMark { id: "item-other".into(), liked: false },
+        ]
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn failing_download_report_leaves_installation_untouched_and_old_server_marks_404() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(dir.path());
+    let paths = test_paths(dir.path());
+    core.import_legacy_state(Some("tok-dl".into()), Some(json!({"id": 7})), false)
+        .unwrap();
+
+    let theme = sample_theme_json("my.keepintact", "Keep Intact", "#446688");
+    let item = sample_item("item-intact", MarketKind::Theme, &theme);
+    let body = theme.clone();
+
+    let (url, server) = start_fake_server(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/market/items/item-intact/content") => {
+            FakeAction::text("200 OK", body.clone())
+        }
+        ("POST", "/api/market/items/item-intact/download") => FakeAction::json(
+            "503 Service Unavailable",
+            json!({ "error": "服务暂时不可用", "code": "unavailable" }),
+        ),
+        ("GET", "/api/market/marks") => FakeAction::json(
+            "404 Not Found",
+            json!({ "error": "Not Found" }),
+        ),
+        _ => FakeAction::json("404 Not Found", json!({ "error": "Not Found" })),
+    })
+    .await;
+
+    let installed = install_at(&core, &url, &paths, &item).await.unwrap();
+    assert_eq!(installed.local_id, "my.keepintact");
+
+    // Reporting download fails, but the local installation and market-state remain untouched.
+    let report_err = record_download_at(&core, &url, "item-intact").await.unwrap_err();
+    assert_eq!(report_err.code, MarketErrorCode::Unavailable);
+
+    let live = installed_items_in(&core, &paths).unwrap();
+    assert_eq!(live["item-intact"].local_id, "my.keepintact");
+    assert!(
+        theme_store::list_themes(&paths.theme_path)
+            .unwrap()
+            .iter()
+            .any(|t| t.id == "my.keepintact")
+    );
+
+    // Old server without /marks returns NotFound cleanly.
+    let marks_err = marks_at(&core, &url).await.unwrap_err();
+    assert_eq!(marks_err.code, MarketErrorCode::NotFound);
+
+    server.abort();
+
+    // Expired login on POST /download answers 401 and must NOT retry anonymously.
+    let dl_hits = Arc::new(StdMutex::new(0usize));
+    let dl_hits_ref = dl_hits.clone();
+    core.update_state(|state| {
+        state.auth_token = Some("expired-tok".into());
+        state.user = Some(json!({"id": 7}));
+    })
+    .unwrap();
+    let (url401, server401) = start_fake_server(move |req| {
+        if req.method == "POST" && req.path == "/api/market/items/item-intact/download" {
+            *dl_hits_ref.lock().unwrap() += 1;
+            assert!(
+                req.headers.contains_key("authorization"),
+                "must not fall back to unauthenticated download report on 401"
+            );
+            FakeAction::json(
+                "401 Unauthorized",
+                json!({ "error": "登录已失效，请重新登录", "code": "unauthorized" }),
+            )
+        } else {
+            FakeAction::json("404 Not Found", json!({ "error": "Not Found" }))
+        }
+    })
+    .await;
+
+    let unauth_err = record_download_at(&core, &url401, "item-intact")
+        .await
+        .unwrap_err();
+    assert_eq!(unauth_err.code, MarketErrorCode::Unauthorized);
+    assert_eq!(*dl_hits.lock().unwrap(), 1);
+    assert_eq!(installed_items_in(&core, &paths).unwrap()["item-intact"].local_id, "my.keepintact");
+
+    server401.abort();
 }

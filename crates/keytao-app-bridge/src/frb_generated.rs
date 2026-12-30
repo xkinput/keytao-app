@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 984577887;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1886613992;
 
 // Section: executor
 
@@ -5402,13 +5402,16 @@ fn wire__crate__api__market__market_list_impl(
             let api_kind = <crate::api::market::MarketKindDto>::sse_decode(&mut deserializer);
             let api_query = <Option<String>>::sse_decode(&mut deserializer);
             let api_cursor = <Option<String>>::sse_decode(&mut deserializer);
+            let api_sort =
+                <Option<crate::api::market::MarketSortDto>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::market::MarketErrorDto>(
                     (move || async move {
-                        let output_ok =
-                            crate::api::market::market_list(api_kind, api_query, api_cursor)
-                                .await?;
+                        let output_ok = crate::api::market::market_list(
+                            api_kind, api_query, api_cursor, api_sort,
+                        )
+                        .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -5453,6 +5456,41 @@ fn wire__crate__api__market__market_load_impl(
         },
     )
 }
+fn wire__crate__api__market__market_marks_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "market_marks",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::market::MarketErrorDto>(
+                    (move || async move {
+                        let output_ok = crate::api::market::market_marks().await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__market__market_mine_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -5480,6 +5518,42 @@ fn wire__crate__api__market__market_mine_impl(
                 transform_result_sse::<_, crate::api::market::MarketErrorDto>(
                     (move || async move {
                         let output_ok = crate::api::market::market_mine().await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__market__market_record_download_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "market_record_download",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::market::MarketErrorDto>(
+                    (move || async move {
+                        let output_ok = crate::api::market::market_record_download(api_id).await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -5521,6 +5595,49 @@ fn wire__crate__api__market__market_report_impl(
                         let output_ok =
                             crate::api::market::market_report(api_id, api_reason, api_detail)
                                 .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__market__market_set_like_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "market_set_like",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_id = <String>::sse_decode(&mut deserializer);
+            let api_liked = <bool>::sse_decode(&mut deserializer);
+            let api_report_download_first = <bool>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::market::MarketErrorDto>(
+                    (move || async move {
+                        let output_ok = crate::api::market::market_set_like(
+                            api_id,
+                            api_liked,
+                            api_report_download_first,
+                        )
+                        .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -11001,6 +11118,20 @@ impl SseDecode for Vec<crate::api::market::MarketItemDto> {
     }
 }
 
+impl SseDecode for Vec<crate::api::market::MarketMarkDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::market::MarketMarkDto>::sse_decode(
+                deserializer,
+            ));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Vec<crate::api::types::PackageKeptBackupDto> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -11450,6 +11581,8 @@ impl SseDecode for crate::api::market::MarketErrorCodeDto {
             8 => crate::api::market::MarketErrorCodeDto::Unavailable,
             9 => crate::api::market::MarketErrorCodeDto::Offline,
             10 => crate::api::market::MarketErrorCodeDto::NeedsAppUpdate,
+            11 => crate::api::market::MarketErrorCodeDto::NotDownloaded,
+            12 => crate::api::market::MarketErrorCodeDto::OwnItem,
             _ => unreachable!("Invalid variant for MarketErrorCodeDto: {}", inner),
         };
     }
@@ -11503,6 +11636,8 @@ impl SseDecode for crate::api::market::MarketItemDto {
         let mut var_contentHash = <String>::sse_decode(deserializer);
         let mut var_contentBytes = <u64>::sse_decode(deserializer);
         let mut var_publishedAt = <String>::sse_decode(deserializer);
+        let mut var_downloadCount = <u32>::sse_decode(deserializer);
+        let mut var_likeCount = <u32>::sse_decode(deserializer);
         let mut var_status =
             <Option<crate::api::market::MarketItemStatusDto>>::sse_decode(deserializer);
         let mut var_note = <Option<String>>::sse_decode(deserializer);
@@ -11516,8 +11651,24 @@ impl SseDecode for crate::api::market::MarketItemDto {
             content_hash: var_contentHash,
             content_bytes: var_contentBytes,
             published_at: var_publishedAt,
+            download_count: var_downloadCount,
+            like_count: var_likeCount,
             status: var_status,
             note: var_note,
+        };
+    }
+}
+
+impl SseDecode for crate::api::market::MarketItemStatsDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_downloadCount = <u32>::sse_decode(deserializer);
+        let mut var_likeCount = <u32>::sse_decode(deserializer);
+        let mut var_liked = <bool>::sse_decode(deserializer);
+        return crate::api::market::MarketItemStatsDto {
+            download_count: var_downloadCount,
+            like_count: var_likeCount,
+            liked: var_liked,
         };
     }
 }
@@ -11551,9 +11702,11 @@ impl SseDecode for crate::api::market::MarketListPageDto {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_items = <Vec<crate::api::market::MarketItemDto>>::sse_decode(deserializer);
         let mut var_nextCursor = <Option<String>>::sse_decode(deserializer);
+        let mut var_statsSupported = <bool>::sse_decode(deserializer);
         return crate::api::market::MarketListPageDto {
             items: var_items,
             next_cursor: var_nextCursor,
+            stats_supported: var_statsSupported,
         };
     }
 }
@@ -11575,6 +11728,18 @@ impl SseDecode for crate::api::market::MarketLoadedItemDto {
             light_preview_json: var_lightPreviewJson,
             dark_preview_json: var_darkPreviewJson,
             keyboard_preview: var_keyboardPreview,
+        };
+    }
+}
+
+impl SseDecode for crate::api::market::MarketMarkDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_id = <String>::sse_decode(deserializer);
+        let mut var_liked = <bool>::sse_decode(deserializer);
+        return crate::api::market::MarketMarkDto {
+            id: var_id,
+            liked: var_liked,
         };
     }
 }
@@ -11627,6 +11792,19 @@ impl SseDecode for crate::api::market::MarketSharePreviewDto {
             light_preview_json: var_lightPreviewJson,
             dark_preview_json: var_darkPreviewJson,
             keyboard_preview: var_keyboardPreview,
+        };
+    }
+}
+
+impl SseDecode for crate::api::market::MarketSortDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::market::MarketSortDto::Downloads,
+            1 => crate::api::market::MarketSortDto::Newest,
+            2 => crate::api::market::MarketSortDto::Likes,
+            _ => unreachable!("Invalid variant for MarketSortDto: {}", inner),
         };
     }
 }
@@ -11927,6 +12105,19 @@ impl SseDecode for Option<crate::api::market::MarketItemStatusDto> {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         if (<bool>::sse_decode(deserializer)) {
             return Some(<crate::api::market::MarketItemStatusDto>::sse_decode(
+                deserializer,
+            ));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<crate::api::market::MarketSortDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::market::MarketSortDto>::sse_decode(
                 deserializer,
             ));
         } else {
@@ -13173,320 +13364,325 @@ fn pde_ffi_dispatcher_primary_impl(
         }
         149 => wire__crate__api__market__market_list_impl(port, ptr, rust_vec_len, data_len),
         150 => wire__crate__api__market__market_load_impl(port, ptr, rust_vec_len, data_len),
-        151 => wire__crate__api__market__market_mine_impl(port, ptr, rust_vec_len, data_len),
-        152 => wire__crate__api__market__market_report_impl(port, ptr, rust_vec_len, data_len),
-        153 => wire__crate__api__market__market_share_impl(port, ptr, rust_vec_len, data_len),
-        154 => {
+        151 => wire__crate__api__market__market_marks_impl(port, ptr, rust_vec_len, data_len),
+        152 => wire__crate__api__market__market_mine_impl(port, ptr, rust_vec_len, data_len),
+        153 => {
+            wire__crate__api__market__market_record_download_impl(port, ptr, rust_vec_len, data_len)
+        }
+        154 => wire__crate__api__market__market_report_impl(port, ptr, rust_vec_len, data_len),
+        155 => wire__crate__api__market__market_set_like_impl(port, ptr, rust_vec_len, data_len),
+        156 => wire__crate__api__market__market_share_impl(port, ptr, rust_vec_len, data_len),
+        157 => {
             wire__crate__api__market__market_share_preview_impl(port, ptr, rust_vec_len, data_len)
         }
-        155 => {
+        158 => {
             wire__crate__api__market__market_unblock_author_impl(port, ptr, rust_vec_len, data_len)
         }
-        156 => wire__crate__api__market__market_update_impl(port, ptr, rust_vec_len, data_len),
-        157 => wire__crate__api__market__market_withdraw_impl(port, ptr, rust_vec_len, data_len),
-        158 => wire__crate__api__core__migrate_to_isolated_impl(port, ptr, rust_vec_len, data_len),
-        159 => {
+        159 => wire__crate__api__market__market_update_impl(port, ptr, rust_vec_len, data_len),
+        160 => wire__crate__api__market__market_withdraw_impl(port, ptr, rust_vec_len, data_len),
+        161 => wire__crate__api__core__migrate_to_isolated_impl(port, ptr, rust_vec_len, data_len),
+        162 => {
             wire__crate__api__core__new_rime_installation_id_impl(port, ptr, rust_vec_len, data_len)
         }
-        160 => wire__crate__api__core__onboarding_impl(port, ptr, rust_vec_len, data_len),
-        161 => {
+        163 => wire__crate__api__core__onboarding_impl(port, ptr, rust_vec_len, data_len),
+        164 => {
             wire__crate__api__core__open_app_update_package_impl(port, ptr, rust_vec_len, data_len)
         }
-        162 => wire__crate__api__core__package_migration_pending_impl(
-            port,
-            ptr,
-            rust_vec_len,
-            data_len,
-        ),
-        163 => {
-            wire__crate__api__core__package_orphan_report_impl(port, ptr, rust_vec_len, data_len)
-        }
-        164 => wire__crate__api__core__package_schemas_impl(port, ptr, rust_vec_len, data_len),
-        165 => wire__crate__api__core__pending_migration_backup_dir_impl(
+        165 => wire__crate__api__core__package_migration_pending_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
         166 => {
+            wire__crate__api__core__package_orphan_report_impl(port, ptr, rust_vec_len, data_len)
+        }
+        167 => wire__crate__api__core__package_schemas_impl(port, ptr, rust_vec_len, data_len),
+        168 => wire__crate__api__core__pending_migration_backup_dir_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        169 => {
             wire__crate__api__core__plan_learning_sentence_impl(port, ptr, rust_vec_len, data_len)
         }
-        167 => {
+        170 => {
             wire__crate__api__core__prepare_android_install_impl(port, ptr, rust_vec_len, data_len)
         }
-        168 => {
+        171 => {
             wire__crate__api__core__prepare_quick_add_deploy_impl(port, ptr, rust_vec_len, data_len)
         }
-        169 => wire__crate__api__core__preview_candidates_impl(port, ptr, rust_vec_len, data_len),
-        170 => {
+        172 => wire__crate__api__core__preview_candidates_impl(port, ptr, rust_vec_len, data_len),
+        173 => {
             wire__crate__api__core__preview_cloud_package_impl(port, ptr, rust_vec_len, data_len)
         }
-        171 => {
+        174 => {
             wire__crate__api__core__preview_keyboard_import_impl(port, ptr, rust_vec_len, data_len)
         }
-        172 => wire__crate__api__core__preview_theme_import_impl(port, ptr, rust_vec_len, data_len),
-        173 => wire__crate__api__core__query_billing_order_impl(port, ptr, rust_vec_len, data_len),
-        174 => wire__crate__api__core__read_debug_logs_impl(port, ptr, rust_vec_len, data_len),
-        175 => wire__crate__api__core__read_runtime_log_impl(port, ptr, rust_vec_len, data_len),
-        177 => wire__crate__api__core__redeem_billing_code_impl(port, ptr, rust_vec_len, data_len),
-        178 => {
+        175 => wire__crate__api__core__preview_theme_import_impl(port, ptr, rust_vec_len, data_len),
+        176 => wire__crate__api__core__query_billing_order_impl(port, ptr, rust_vec_len, data_len),
+        177 => wire__crate__api__core__read_debug_logs_impl(port, ptr, rust_vec_len, data_len),
+        178 => wire__crate__api__core__read_runtime_log_impl(port, ptr, rust_vec_len, data_len),
+        180 => wire__crate__api__core__redeem_billing_code_impl(port, ptr, rust_vec_len, data_len),
+        181 => {
             wire__crate__api__core__release_package_cache_impl(port, ptr, rust_vec_len, data_len)
         }
-        179 => wire__crate__api__core__release_user_words_stock_cache_impl(
+        182 => wire__crate__api__core__release_user_words_stock_cache_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        180 => wire__crate__api__core__remote_scheme_logo_impl(port, ptr, rust_vec_len, data_len),
-        181 => wire__crate__api__core__remove_downloaded_archive_impl(
+        183 => wire__crate__api__core__remote_scheme_logo_impl(port, ptr, rust_vec_len, data_len),
+        184 => wire__crate__api__core__remove_downloaded_archive_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        182 => {
+        185 => {
             wire__crate__api__core__remove_scheme_package_impl(port, ptr, rust_vec_len, data_len)
         }
-        183 => wire__crate__api__core__rename_keyboard_impl(port, ptr, rust_vec_len, data_len),
-        184 => wire__crate__api__core__rename_theme_impl(port, ptr, rust_vec_len, data_len),
-        185 => {
+        186 => wire__crate__api__core__rename_keyboard_impl(port, ptr, rust_vec_len, data_len),
+        187 => wire__crate__api__core__rename_theme_impl(port, ptr, rust_vec_len, data_len),
+        188 => {
             wire__crate__api__core__repair_scheme_package_impl(port, ptr, rust_vec_len, data_len)
         }
-        187 => wire__crate__api__core__resolve_mobile_key_sound_preview_path_impl(
+        190 => wire__crate__api__core__resolve_mobile_key_sound_preview_path_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        189 => wire__crate__api__core__rime_frost_status_impl(port, ptr, rust_vec_len, data_len),
-        190 => wire__crate__api__core__rime_ice_status_impl(port, ptr, rust_vec_len, data_len),
-        191 => wire__crate__api__core__rime_lssp_status_impl(port, ptr, rust_vec_len, data_len),
-        192 => wire__crate__api__core__rime_mint_status_impl(port, ptr, rust_vec_len, data_len),
-        193 => {
+        192 => wire__crate__api__core__rime_frost_status_impl(port, ptr, rust_vec_len, data_len),
+        193 => wire__crate__api__core__rime_ice_status_impl(port, ptr, rust_vec_len, data_len),
+        194 => wire__crate__api__core__rime_lssp_status_impl(port, ptr, rust_vec_len, data_len),
+        195 => wire__crate__api__core__rime_mint_status_impl(port, ptr, rust_vec_len, data_len),
+        196 => {
             wire__crate__api__core__save_keyboard_document_impl(port, ptr, rust_vec_len, data_len)
         }
-        194 => {
+        197 => {
             wire__crate__api__core__save_rime_sync_settings_impl(port, ptr, rust_vec_len, data_len)
         }
-        195 => {
+        198 => {
             wire__crate__api__core__scheme_download_sizes_impl(port, ptr, rust_vec_len, data_len)
         }
-        196 => wire__crate__api__core__search_stock_words_impl(port, ptr, rust_vec_len, data_len),
-        197 => wire__crate__api__core__select_schema_impl(port, ptr, rust_vec_len, data_len),
-        198 => wire__crate__api__core__set_android_ime_input_settings_impl(
+        199 => wire__crate__api__core__search_stock_words_impl(port, ptr, rust_vec_len, data_len),
+        200 => wire__crate__api__core__select_schema_impl(port, ptr, rust_vec_len, data_len),
+        201 => wire__crate__api__core__set_android_ime_input_settings_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        199 => wire__crate__api__core__set_app_update_prereleases_impl(
-            port,
-            ptr,
-            rust_vec_len,
-            data_len,
-        ),
-        200 => {
-            wire__crate__api__core__set_app_update_runtime_impl(port, ptr, rust_vec_len, data_len)
-        }
-        201 => {
-            wire__crate__api__core__set_candidate_page_size_impl(port, ptr, rust_vec_len, data_len)
-        }
-        202 => wire__crate__api__core__set_cloud_prediction_settings_impl(
+        202 => wire__crate__api__core__set_app_update_prereleases_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
         203 => {
-            wire__crate__api__core__set_contribution_enabled_impl(port, ptr, rust_vec_len, data_len)
+            wire__crate__api__core__set_app_update_runtime_impl(port, ptr, rust_vec_len, data_len)
         }
         204 => {
+            wire__crate__api__core__set_candidate_page_size_impl(port, ptr, rust_vec_len, data_len)
+        }
+        205 => wire__crate__api__core__set_cloud_prediction_settings_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        206 => {
+            wire__crate__api__core__set_contribution_enabled_impl(port, ptr, rust_vec_len, data_len)
+        }
+        207 => {
             wire__crate__api__core__set_desktop_ai_shortcut_impl(port, ptr, rust_vec_len, data_len)
         }
-        205 => {
+        208 => {
             wire__crate__api__core__set_desktop_english_mode_impl(port, ptr, rust_vec_len, data_len)
         }
-        206 => wire__crate__api__core__set_desktop_english_switch_key_impl(
+        209 => wire__crate__api__core__set_desktop_english_switch_key_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        207 => wire__crate__api__core__set_desktop_switcher_hotkey_impl(
+        210 => wire__crate__api__core__set_desktop_switcher_hotkey_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        208 => {
+        211 => {
             wire__crate__api__core__set_desktop_voice_engine_impl(port, ptr, rust_vec_len, data_len)
         }
-        209 => {
+        212 => {
             wire__crate__api__core__set_desktop_voice_hotkey_impl(port, ptr, rust_vec_len, data_len)
         }
-        210 => wire__crate__api__core__set_ime_candidate_panel_max_width_impl(
+        213 => wire__crate__api__core__set_ime_candidate_panel_max_width_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        211 => wire__crate__api__core__set_ime_embedded_composition_impl(
+        214 => wire__crate__api__core__set_ime_embedded_composition_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        212 => wire__crate__api__core__set_ime_hide_candidate_panel_impl(
+        215 => wire__crate__api__core__set_ime_hide_candidate_panel_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        213 => wire__crate__api__core__set_ime_show_tray_mode_indicator_impl(
+        216 => wire__crate__api__core__set_ime_show_tray_mode_indicator_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        214 => wire__crate__api__core__set_ime_ui_settings_impl(port, ptr, rust_vec_len, data_len),
-        215 => wire__crate__api__core__set_input_engine_impl(port, ptr, rust_vec_len, data_len),
-        216 => {
+        217 => wire__crate__api__core__set_ime_ui_settings_impl(port, ptr, rust_vec_len, data_len),
+        218 => wire__crate__api__core__set_input_engine_impl(port, ptr, rust_vec_len, data_len),
+        219 => {
             wire__crate__api__core__set_input_engine_enabled_impl(port, ptr, rust_vec_len, data_len)
         }
-        217 => wire__crate__api__core__set_mobile_key_sound_settings_impl(
+        220 => wire__crate__api__core__set_mobile_key_sound_settings_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        218 => wire__crate__api__core__set_mobile_key_sound_slot_impl(
+        221 => wire__crate__api__core__set_mobile_key_sound_slot_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        219 => wire__crate__api__core__set_mobile_toolbar_buttons_impl(
+        222 => wire__crate__api__core__set_mobile_toolbar_buttons_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        220 => wire__crate__api__core__set_package_grammar_model_impl(
+        223 => wire__crate__api__core__set_package_grammar_model_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        221 => wire__crate__api__core__set_package_reranker_impl(port, ptr, rust_vec_len, data_len),
-        222 => wire__crate__api__core__set_package_schemas_impl(port, ptr, rust_vec_len, data_len),
-        223 => wire__crate__api__core__set_package_wanxiang_grammar_impl(
+        224 => wire__crate__api__core__set_package_reranker_impl(port, ptr, rust_vec_len, data_len),
+        225 => wire__crate__api__core__set_package_schemas_impl(port, ptr, rust_vec_len, data_len),
+        226 => wire__crate__api__core__set_package_wanxiang_grammar_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        224 => wire__crate__api__core__set_reduce_motion_impl(port, ptr, rust_vec_len, data_len),
-        225 => {
+        227 => wire__crate__api__core__set_reduce_motion_impl(port, ptr, rust_vec_len, data_len),
+        228 => {
             wire__crate__api__core__set_runtime_log_settings_impl(port, ptr, rust_vec_len, data_len)
         }
-        226 => wire__crate__api__core__set_schema_model_parameters_impl(
+        229 => wire__crate__api__core__set_schema_model_parameters_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        227 => wire__crate__api__core__set_schema_switch_impl(port, ptr, rust_vec_len, data_len),
-        228 => wire__crate__api__core__set_scheme_sync_preferences_impl(
+        230 => wire__crate__api__core__set_schema_switch_impl(port, ptr, rust_vec_len, data_len),
+        231 => wire__crate__api__core__set_scheme_sync_preferences_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        229 => wire__crate__api__core__set_theme_adjustment_impl(port, ptr, rust_vec_len, data_len),
-        230 => wire__crate__api__core__set_theme_editor_color_scheme_impl(
+        232 => wire__crate__api__core__set_theme_adjustment_impl(port, ptr, rust_vec_len, data_len),
+        233 => wire__crate__api__core__set_theme_editor_color_scheme_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        231 => {
+        234 => {
             wire__crate__api__core__set_tiny_asr_language_impl(port, ptr, rust_vec_len, data_len)
         }
-        232 => {
+        235 => {
             wire__crate__api__core__set_tiny_asr_traditional_impl(port, ptr, rust_vec_len, data_len)
         }
-        233 => {
+        236 => {
             wire__crate__api__core__set_user_word_removed_impl(port, ptr, rust_vec_len, data_len)
         }
-        234 => wire__crate__api__core__set_voice_engine_impl(port, ptr, rust_vec_len, data_len),
-        235 => wire__crate__api__core__set_website_settings_impl(port, ptr, rust_vec_len, data_len),
-        236 => wire__crate__api__core__speech_model_status_impl(port, ptr, rust_vec_len, data_len),
-        238 => wire__crate__api__core__submit_billing_payer_note_impl(
+        237 => wire__crate__api__core__set_voice_engine_impl(port, ptr, rust_vec_len, data_len),
+        238 => wire__crate__api__core__set_website_settings_impl(port, ptr, rust_vec_len, data_len),
+        239 => wire__crate__api__core__speech_model_status_impl(port, ptr, rust_vec_len, data_len),
+        241 => wire__crate__api__core__submit_billing_payer_note_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        239 => wire__crate__api__core__switch_package_impl(port, ptr, rust_vec_len, data_len),
-        240 => wire__crate__api__core__sync_rime_user_data_impl(port, ptr, rust_vec_len, data_len),
-        241 => wire__crate__api__core__system_font_path_impl(port, ptr, rust_vec_len, data_len),
-        242 => {
+        242 => wire__crate__api__core__switch_package_impl(port, ptr, rust_vec_len, data_len),
+        243 => wire__crate__api__core__sync_rime_user_data_impl(port, ptr, rust_vec_len, data_len),
+        244 => wire__crate__api__core__system_font_path_impl(port, ptr, rust_vec_len, data_len),
+        245 => {
             wire__crate__api__core__take_user_words_report_impl(port, ptr, rust_vec_len, data_len)
         }
-        243 => wire__crate__api__types__theme_adjustments_dto_default_impl(
+        246 => wire__crate__api__types__theme_adjustments_dto_default_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        244 => wire__crate__api__core__tiny_asr_status_impl(port, ptr, rust_vec_len, data_len),
-        245 => {
+        247 => wire__crate__api__core__tiny_asr_status_impl(port, ptr, rust_vec_len, data_len),
+        248 => {
             wire__crate__api__core__trash_package_orphans_impl(port, ptr, rust_vec_len, data_len)
         }
-        246 => wire__crate__api__core__update_theme_editor_impl(port, ptr, rust_vec_len, data_len),
-        247 => wire__crate__api__core__update_user_word_impl(port, ptr, rust_vec_len, data_len),
-        248 => wire__crate__api__core__upload_cloud_package_impl(port, ptr, rust_vec_len, data_len),
-        249 => {
+        249 => wire__crate__api__core__update_theme_editor_impl(port, ptr, rust_vec_len, data_len),
+        250 => wire__crate__api__core__update_user_word_impl(port, ptr, rust_vec_len, data_len),
+        251 => wire__crate__api__core__upload_cloud_package_impl(port, ptr, rust_vec_len, data_len),
+        252 => {
             wire__crate__api__core__upload_scheme_profile_impl(port, ptr, rust_vec_len, data_len)
         }
-        250 => wire__crate__api__core__verify_apple_iap_impl(port, ptr, rust_vec_len, data_len),
-        251 => wire__crate__api__core__verify_google_play_purchase_impl(
+        253 => wire__crate__api__core__verify_apple_iap_impl(port, ptr, rust_vec_len, data_len),
+        254 => wire__crate__api__core__verify_google_play_purchase_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        252 => {
+        255 => {
             wire__crate__api__core__wanxiang_grammar_status_impl(port, ptr, rust_vec_len, data_len)
         }
-        253 => wire__crate__api__core__wanxiang_status_impl(port, ptr, rust_vec_len, data_len),
-        254 => wire__crate__api__core__windows_dismiss_ime_action_impl(
+        256 => wire__crate__api__core__wanxiang_status_impl(port, ptr, rust_vec_len, data_len),
+        257 => wire__crate__api__core__windows_dismiss_ime_action_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        255 => wire__crate__api__core__windows_ime_ensure_registered_impl(
+        258 => wire__crate__api__core__windows_ime_ensure_registered_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        256 => wire__crate__api__core__windows_ime_status_impl(port, ptr, rust_vec_len, data_len),
-        257 => wire__crate__api__core__windows_pending_ime_action_impl(
+        259 => wire__crate__api__core__windows_ime_status_impl(port, ptr, rust_vec_len, data_len),
+        260 => wire__crate__api__core__windows_pending_ime_action_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        258 => wire__crate__api__core__windows_prepare_search_schemas_impl(
+        261 => wire__crate__api__core__windows_prepare_search_schemas_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        259 => wire__crate__api__core__windows_redeploy_ime_action_impl(
+        262 => wire__crate__api__core__windows_redeploy_ime_action_impl(
             port,
             ptr,
             rust_vec_len,
@@ -13504,16 +13700,16 @@ fn pde_ffi_dispatcher_sync_impl(
 ) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
-        176 => wire__crate__api__timing__record_bootstrap_timings_impl(ptr, rust_vec_len, data_len),
-        186 => wire__crate__api__core__resolve_candidate_panel_preview_impl(
+        179 => wire__crate__api__timing__record_bootstrap_timings_impl(ptr, rust_vec_len, data_len),
+        189 => wire__crate__api__core__resolve_candidate_panel_preview_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        188 => {
+        191 => {
             wire__crate__api__core__resolve_theme_editor_preview_impl(ptr, rust_vec_len, data_len)
         }
-        237 => wire__crate__api__timing__start_app_operation_impl(ptr, rust_vec_len, data_len),
+        240 => wire__crate__api__timing__start_app_operation_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -14988,6 +15184,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::market::MarketErrorCodeDto {
             Self::Unavailable => 8.into_dart(),
             Self::Offline => 9.into_dart(),
             Self::NeedsAppUpdate => 10.into_dart(),
+            Self::NotDownloaded => 11.into_dart(),
+            Self::OwnItem => 12.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -15064,6 +15262,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::market::MarketItemDto {
             self.content_hash.into_into_dart().into_dart(),
             self.content_bytes.into_into_dart().into_dart(),
             self.published_at.into_into_dart().into_dart(),
+            self.download_count.into_into_dart().into_dart(),
+            self.like_count.into_into_dart().into_dart(),
             self.status.into_into_dart().into_dart(),
             self.note.into_into_dart().into_dart(),
         ]
@@ -15078,6 +15278,28 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::market::MarketItemDto>
     for crate::api::market::MarketItemDto
 {
     fn into_into_dart(self) -> crate::api::market::MarketItemDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::market::MarketItemStatsDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.download_count.into_into_dart().into_dart(),
+            self.like_count.into_into_dart().into_dart(),
+            self.liked.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::market::MarketItemStatsDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::market::MarketItemStatsDto>
+    for crate::api::market::MarketItemStatsDto
+{
+    fn into_into_dart(self) -> crate::api::market::MarketItemStatsDto {
         self
     }
 }
@@ -15129,6 +15351,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::market::MarketListPageDto {
         [
             self.items.into_into_dart().into_dart(),
             self.next_cursor.into_into_dart().into_dart(),
+            self.stats_supported.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -15166,6 +15389,27 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::market::MarketLoadedItemDto>
     for crate::api::market::MarketLoadedItemDto
 {
     fn into_into_dart(self) -> crate::api::market::MarketLoadedItemDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::market::MarketMarkDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.id.into_into_dart().into_dart(),
+            self.liked.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::market::MarketMarkDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::market::MarketMarkDto>
+    for crate::api::market::MarketMarkDto
+{
+    fn into_into_dart(self) -> crate::api::market::MarketMarkDto {
         self
     }
 }
@@ -15238,6 +15482,28 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::market::MarketSharePreviewDto
     for crate::api::market::MarketSharePreviewDto
 {
     fn into_into_dart(self) -> crate::api::market::MarketSharePreviewDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::market::MarketSortDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::Downloads => 0.into_dart(),
+            Self::Newest => 1.into_dart(),
+            Self::Likes => 2.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::market::MarketSortDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::market::MarketSortDto>
+    for crate::api::market::MarketSortDto
+{
+    fn into_into_dart(self) -> crate::api::market::MarketSortDto {
         self
     }
 }
@@ -17168,6 +17434,16 @@ impl SseEncode for Vec<crate::api::market::MarketItemDto> {
     }
 }
 
+impl SseEncode for Vec<crate::api::market::MarketMarkDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::market::MarketMarkDto>::sse_encode(item, serializer);
+        }
+    }
+}
+
 impl SseEncode for Vec<crate::api::types::PackageKeptBackupDto> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -17505,6 +17781,8 @@ impl SseEncode for crate::api::market::MarketErrorCodeDto {
                 crate::api::market::MarketErrorCodeDto::Unavailable => 8,
                 crate::api::market::MarketErrorCodeDto::Offline => 9,
                 crate::api::market::MarketErrorCodeDto::NeedsAppUpdate => 10,
+                crate::api::market::MarketErrorCodeDto::NotDownloaded => 11,
+                crate::api::market::MarketErrorCodeDto::OwnItem => 12,
                 _ => {
                     unimplemented!("");
                 }
@@ -17548,8 +17826,19 @@ impl SseEncode for crate::api::market::MarketItemDto {
         <String>::sse_encode(self.content_hash, serializer);
         <u64>::sse_encode(self.content_bytes, serializer);
         <String>::sse_encode(self.published_at, serializer);
+        <u32>::sse_encode(self.download_count, serializer);
+        <u32>::sse_encode(self.like_count, serializer);
         <Option<crate::api::market::MarketItemStatusDto>>::sse_encode(self.status, serializer);
         <Option<String>>::sse_encode(self.note, serializer);
+    }
+}
+
+impl SseEncode for crate::api::market::MarketItemStatsDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u32>::sse_encode(self.download_count, serializer);
+        <u32>::sse_encode(self.like_count, serializer);
+        <bool>::sse_encode(self.liked, serializer);
     }
 }
 
@@ -17590,6 +17879,7 @@ impl SseEncode for crate::api::market::MarketListPageDto {
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <Vec<crate::api::market::MarketItemDto>>::sse_encode(self.items, serializer);
         <Option<String>>::sse_encode(self.next_cursor, serializer);
+        <bool>::sse_encode(self.stats_supported, serializer);
     }
 }
 
@@ -17605,6 +17895,14 @@ impl SseEncode for crate::api::market::MarketLoadedItemDto {
             self.keyboard_preview,
             serializer,
         );
+    }
+}
+
+impl SseEncode for crate::api::market::MarketMarkDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.id, serializer);
+        <bool>::sse_encode(self.liked, serializer);
     }
 }
 
@@ -17647,6 +17945,23 @@ impl SseEncode for crate::api::market::MarketSharePreviewDto {
         <Option<String>>::sse_encode(self.dark_preview_json, serializer);
         <Option<crate::api::types::KeyboardImportPreviewDto>>::sse_encode(
             self.keyboard_preview,
+            serializer,
+        );
+    }
+}
+
+impl SseEncode for crate::api::market::MarketSortDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::market::MarketSortDto::Downloads => 0,
+                crate::api::market::MarketSortDto::Newest => 1,
+                crate::api::market::MarketSortDto::Likes => 2,
+                _ => {
+                    unimplemented!("");
+                }
+            },
             serializer,
         );
     }
@@ -17889,6 +18204,16 @@ impl SseEncode for Option<crate::api::market::MarketItemStatusDto> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <crate::api::market::MarketItemStatusDto>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<crate::api::market::MarketSortDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::market::MarketSortDto>::sse_encode(value, serializer);
         }
     }
 }
