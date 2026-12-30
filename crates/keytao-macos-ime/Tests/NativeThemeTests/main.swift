@@ -653,6 +653,98 @@ do {
     }
 }
 
+// MARK: - Input Habits Panel (unfocused/focused, light/dark, horizontal/vertical) & Key Rule
+
+do {
+    let habitCandidates = [
+        KeyTaoPanelCandidate(index: 0, label: "1.", text: "下午", comment: nil, selected: true),
+        KeyTaoPanelCandidate(index: 1, label: "2.", text: "开会", comment: nil, selected: false),
+        KeyTaoPanelCandidate(index: 2, label: "3.", text: "见", comment: nil, selected: false),
+    ]
+    let anchor = NSRect(x: 320, y: 420, width: 2, height: 20)
+    let shotsDir = ProcessInfo.processInfo.environment["KEYTAO_HABIT_PANEL_SHOTS"]
+    if let shotsDir, !shotsDir.isEmpty {
+        try? FileManager.default.createDirectory(atPath: shotsDir, withIntermediateDirectories: true)
+    }
+
+    for (sysPrefix, themeId) in [("macos", "keytao.macos"), ("linux-gnome", "keytao.gnome")] {
+        for schemeName in ["light", "dark"] {
+            let baseTheme = resolveTheme(id: themeId, scheme: schemeName)
+            let soft = VoiceBarLayoutEngine.habitFirstOptionColors(theme: baseTheme)
+            expect(soft.background.alpha > 0 && soft.background.alpha < 128, "\(sysPrefix) soft habit bg alpha in \(schemeName)")
+
+            for orientation in [CandidatePanelOrientation.horizontal, CandidatePanelOrientation.vertical] {
+                var theme = baseTheme
+                theme.panel.orientation = orientation
+                let orientName = orientation == .horizontal ? "horizontal" : "vertical"
+
+                var unfocusedModel = KeyTaoPanelModel(
+                    preedit: nil,
+                    orientation: orientation,
+                    candidates: habitCandidates,
+                    navigation: .empty
+                )
+                unfocusedModel.isPrediction = true
+                unfocusedModel.predictionSource = "habit"
+                unfocusedModel.cloudFocused = false
+                expect(unfocusedModel.isUnfocusedHabitPrediction, "unfocused habit model flag")
+
+                var focusedModel = unfocusedModel
+                focusedModel.cloudFocused = true
+                expect(!focusedModel.isUnfocusedHabitPrediction, "focused habit model flag")
+
+                let unfocusedPanel = CandidatePanel()
+                unfocusedPanel.update(model: unfocusedModel, theme: theme, windowLevel: .popUpMenu, near: anchor)
+                let unfocusedRep = captureWindow(unfocusedPanel, scale: 2.0)
+                unfocusedPanel.orderOut(nil)
+
+                let focusedPanel = CandidatePanel()
+                focusedPanel.update(model: focusedModel, theme: theme, windowLevel: .popUpMenu, near: anchor)
+                let focusedRep = captureWindow(focusedPanel, scale: 2.0)
+                focusedPanel.orderOut(nil)
+
+                expect(unfocusedRep.pixelsWide > 0 && unfocusedRep.pixelsHigh > 0, "unfocused habit render \(sysPrefix)-\(schemeName)-\(orientName)")
+                expect(focusedRep.pixelsWide > 0 && focusedRep.pixelsHigh > 0, "focused habit render \(sysPrefix)-\(schemeName)-\(orientName)")
+                expect(
+                    unfocusedRep.representation(using: .png, properties: [:]) != focusedRep.representation(using: .png, properties: [:]),
+                    "unfocused and focused habit panels must look distinct (\(sysPrefix)-\(schemeName)-\(orientName))"
+                )
+
+                if let shotsDir, !shotsDir.isEmpty {
+                    let uPath = (shotsDir as NSString).appendingPathComponent("\(sysPrefix)-habit-unfocused-\(orientName)-\(schemeName).png")
+                    let fPath = (shotsDir as NSString).appendingPathComponent("\(sysPrefix)-habit-focused-\(orientName)-\(schemeName).png")
+                    try? unfocusedRep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: uPath))
+                    try? focusedRep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: fPath))
+                }
+            }
+        }
+    }
+
+    // Verify FFI state JSON decoding of prediction_source and unfocused habit flag, plus null-safety of FFI key rule.
+    let decodedUnfocused = try! JSONDecoder().decode(
+        KeyTaoImeState.self,
+        from: Data("""
+            {"prediction":true,"prediction_source":"habit","cloud_focused":false}
+            """.utf8)
+    )
+    expect(decodedUnfocused.isUnfocusedHabitPrediction, "decoded unfocused habit state")
+    let decodedFocused = try! JSONDecoder().decode(
+        KeyTaoImeState.self,
+        from: Data("""
+            {"prediction":true,"prediction_source":"habit","cloud_focused":true}
+            """.utf8)
+    )
+    expect(!decodedFocused.isUnfocusedHabitPrediction, "decoded focused habit state")
+    let decodedMixed = try! JSONDecoder().decode(
+        KeyTaoImeState.self,
+        from: Data("""
+            {"prediction":true,"prediction_source":"mixed","cloud_focused":true}
+            """.utf8)
+    )
+    expect(!decodedMixed.isUnfocusedHabitPrediction && decodedMixed.predictionSource == "mixed", "decoded mixed state")
+    expect(!keytao_key_policy_unfocused_habit_owns_key(nil, 0xff09, 0), "null session returns false safely")
+}
+
 if failures > 0 {
     fputs("NativeThemeTests FAILED with \(failures) failure(s)\n", stderr)
     exit(1)
