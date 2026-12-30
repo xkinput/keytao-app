@@ -40,6 +40,94 @@ thread_local! {
     static BYTES_HASHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static DICT_FILES_HASHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FULL_CHECKS_LOCAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static FORCE_NO_CTIME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_LIBRIME_VERSION: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[doc(hidden)]
+pub fn set_force_no_ctime_for_test(force: bool) {
+    FORCE_NO_CTIME.with(|c| c.set(force));
+}
+
+#[doc(hidden)]
+pub fn set_librime_version_override_for_test(version: Option<String>) {
+    TEST_LIBRIME_VERSION.with(|v| *v.borrow_mut() = version);
+}
+
+pub fn current_librime_version() -> Option<String> {
+    if let Some(overridden) = TEST_LIBRIME_VERSION.with(|v| v.borrow().clone()) {
+        return Some(overridden);
+    }
+    crate::librime_runtime_version()
+}
+
+/// Probe whether the filesystem containing `dir` keeps `ctime` independently of `mtime`.
+/// Returns `false` on folders like Android `/sdcard` (FUSE/sdcardfs/FAT) where setting an
+/// older `mtime` or replacing a file with preserved `mtime` does not bump `ctime`.
+pub fn dir_keeps_ctime(dir: &Path) -> bool {
+    if FORCE_NO_CTIME.with(std::cell::Cell::get) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::{
+            os::unix::fs::MetadataExt,
+            sync::{Mutex, OnceLock},
+            time::Duration,
+        };
+        static CACHE: OnceLock<Mutex<HashMap<u64, bool>>> = OnceLock::new();
+        let Ok(meta) = fs::symlink_metadata(dir) else {
+            return false;
+        };
+        if !meta.is_dir() {
+            return false;
+        }
+        let dev = meta.dev();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(&cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&dev) {
+            return cached;
+        }
+        let probe_path = dir.join(format!(
+            ".keytao-ctime-probe-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let created = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe_path);
+        let file = match created {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                // Read-only app bundle directories cannot be probed or modified by users.
+                return true;
+            }
+            Err(err) if err.raw_os_error() == Some(libc::EROFS) => return true,
+            Err(_) => return false,
+        };
+        let keeps = (|| -> Option<bool> {
+            let past = SystemTime::now().checked_sub(Duration::from_secs(60))?;
+            file.set_modified(past).ok()?;
+            drop(file);
+            let m = fs::symlink_metadata(&probe_path).ok()?;
+            Some(m.ctime() > 0 && m.ctime() >= m.mtime().saturating_add(30))
+        })()
+        .unwrap_or(false);
+        let _ = fs::remove_file(&probe_path);
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(dev, keeps);
+        keeps
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        true
+    }
 }
 
 #[doc(hidden)]
@@ -1837,12 +1925,15 @@ fn walk_input_stats(
     cutoff: Option<i64>,
 ) -> Result<WalkedInputs, String> {
     let mut all_cacheable = cutoff.is_some();
-    let mut collect = |root: &Path, shared: bool| -> Result<BTreeMap<PathBuf, WalkedFile>, String> {
+    let user_keeps_ctime = dir_keeps_ctime(&dirs.user_data_dir);
+    let shared_keeps_ctime = dir_keeps_ctime(&dirs.shared_data_dir);
+    let mut collect = |root: &Path, shared: bool, keeps_ctime: bool| -> Result<BTreeMap<PathBuf, WalkedFile>, String> {
         let mut files = BTreeMap::new();
         walk_files(root, shared, &mut |relative, path| {
             if shared || !LUA_RUNTIME_STATE.iter().any(|name| relative == Path::new(name)) {
                 let stat = input_stat(path)?;
-                let cacheable = is_stat_cacheable(&stat, cutoff)
+                let cacheable = keeps_ctime
+                    && is_stat_cacheable(&stat, cutoff)
                     && !(stat.length == 0 && is_non_empty_expected_input(relative));
                 if !cacheable {
                     all_cacheable = false;
@@ -1861,8 +1952,8 @@ fn walk_input_stats(
         .map_err(|error| format!("read deployment inputs: {error}"))?;
         Ok(files)
     };
-    let shared = collect(&dirs.shared_data_dir, true)?;
-    let mut user = collect(&dirs.user_data_dir, false)?;
+    let shared = collect(&dirs.shared_data_dir, true, shared_keeps_ctime)?;
+    let mut user = collect(&dirs.user_data_dir, false, user_keeps_ctime)?;
     for name in LUA_RUNTIME_STATE {
         if let Some((path, template)) = shared.get_key_value(Path::new(name)) {
             user.insert(
@@ -1877,7 +1968,10 @@ fn walk_input_stats(
     }
     let prebuilt = (dirs.prebuilt_data_dir != dirs.shared_data_dir.join("build")
         && dirs.prebuilt_data_dir.is_dir())
-    .then(|| collect(&dirs.prebuilt_data_dir, true))
+    .then(|| {
+        let keeps = dir_keeps_ctime(&dirs.prebuilt_data_dir);
+        collect(&dirs.prebuilt_data_dir, true, keeps)
+    })
     .transpose()?;
     if let Some(path) = control_user_words(
         control_root,
@@ -1885,7 +1979,9 @@ fn walk_input_stats(
         user.contains_key(Path::new(crate::user_words::USER_DICTIONARY)),
     ) {
         let stat = input_stat(&path).map_err(|error| format!("read deployment inputs: {error}"))?;
-        let cacheable = is_stat_cacheable(&stat, cutoff);
+        let cacheable = dir_keeps_ctime(control_root)
+            && is_stat_cacheable(&stat, cutoff)
+            && stat.length > 0;
         all_cacheable &= cacheable;
         user.insert(
             PathBuf::from(crate::user_words::USER_DICTIONARY),
@@ -1902,7 +1998,7 @@ fn walk_input_stats(
         hash.update(b"keytao-package-input-stats/v1\0");
         hash.update(crate::deployment_fingerprint(control_root)?);
         hash.update([0]);
-        hash.update(crate::librime_runtime_version().ok_or("librime version is unavailable")?);
+        hash.update(current_librime_version().ok_or("librime version is unavailable")?);
         fn to_stat_map<'a>(m: &'a BTreeMap<PathBuf, WalkedFile>) -> BTreeMap<&'a PathBuf, &'a InputStat> {
             m.iter().map(|(k, v)| (k, &v.stat)).collect()
         }
@@ -1937,7 +2033,7 @@ fn compute_signature_from_walked(
     hash.update(b"keytao-package-inputs/v1\0");
     hash.update(crate::deployment_fingerprint(control_root)?);
     hash.update([0]);
-    hash.update(crate::librime_runtime_version().ok_or("librime version is unavailable")?);
+    hash.update(current_librime_version().ok_or("librime version is unavailable")?);
 
     let mut path_hashes = HashMap::<PathBuf, [u8; 32]>::new();
     let mut resolve_bucket = |bucket: &str,
@@ -2498,7 +2594,7 @@ fn input_signature_with_filter<T: Clone + Serialize>(
     hash.update(domain);
     hash.update(crate::deployment_fingerprint(control_root)?);
     hash.update([0]);
-    hash.update(crate::librime_runtime_version().ok_or("librime version is unavailable")?);
+    hash.update(current_librime_version().ok_or("librime version is unavailable")?);
     let mut collect = |root: &Path, shared| -> Result<BTreeMap<PathBuf, T>, String> {
         let mut files = BTreeMap::new();
         walk_files(root, shared, &mut |relative, path| {

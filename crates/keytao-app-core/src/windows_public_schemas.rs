@@ -383,6 +383,9 @@ fn compute_public_source_stats_digest(
     english_dir: Option<&Path>,
     shared_dir: &Path,
 ) -> Option<[u8; 32]> {
+    if !keytao_core::isolated_deploy::dir_keeps_ctime(package_dir) {
+        return None;
+    }
     let cutoff = keytao_core::isolated_deploy::input_stat_cutoff_secs()?;
     let pkg = collect_cacheable_dir_stats(package_dir, cutoff)?;
     let eng = match english_dir {
