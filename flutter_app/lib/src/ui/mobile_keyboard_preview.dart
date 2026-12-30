@@ -4316,14 +4316,18 @@ class _StaticKeyboardRowsPainter extends CustomPainter {
         ImageConfiguration(size: k.rect.size),
       );
       boxPainter.dispose();
+      // Match Container's decoration.padding (Border.dimensions) inset.
+      final contentRect = k.decoration.padding
+          .resolve(TextDirection.ltr)
+          .deflateRect(k.rect);
       if (k.icon case final icon?) {
-        _paintIcon(canvas, icon, k.iconSize, k.iconColor, k.rect.center);
+        _paintIcon(canvas, icon, k.iconSize, k.iconColor, contentRect.center);
       } else {
         _paintTextCentered(
           canvas,
           k.label,
           k.labelStyle,
-          k.rect,
+          contentRect,
           isIcon: k.labelIsIcon,
         );
       }
@@ -4333,14 +4337,14 @@ class _StaticKeyboardRowsPainter extends CustomPainter {
           AppIcons.microphone,
           14,
           k.spaceVoiceColor,
-          Offset(k.rect.right - 15, k.rect.center.dy),
+          Offset(contentRect.right - 15, contentRect.center.dy),
         );
       }
       if (k.hint case final hint?) {
-        _paintHint(canvas, hint, k.rect, k.hintX, k.hintY);
+        _paintHint(canvas, hint, contentRect, k.hintX, k.hintY);
       }
       if (k.bottomHint case final bottomHint?) {
-        _paintHint(canvas, bottomHint, k.rect, k.hintX, k.hintY);
+        _paintHint(canvas, bottomHint, contentRect, k.hintX, k.hintY);
       }
     }
   }

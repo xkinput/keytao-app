@@ -53,8 +53,10 @@ void _shots(Future<void> Function(_Market m) body) => shots((s) async {
     for (final id in themeBackgroundPresets.keys) {
       final image = themeBackgroundImage(_root, id)!;
       await precacheImage(image, context);
-      if (context.mounted) {
-        await precacheImage(ResizeImage(image, width: 320), context);
+      for (final width in const [320, 480, 640]) {
+        if (context.mounted) {
+          await precacheImage(ResizeImage(image, width: width), context);
+        }
       }
     }
   });
