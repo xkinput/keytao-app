@@ -42,6 +42,125 @@ pub fn can_skip_panel_upload(
     visible && !animating && previous == Some(next)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PopupPlacement {
+    pub position: ScreenPoint,
+    pub placed_above: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SurfaceState {
+    pub position: ScreenPoint,
+    pub width: u32,
+    pub height: u32,
+    pub placed_above: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SurfaceFrame {
+    pub window_pos: ScreenPoint,
+    pub surface_width: u32,
+    pub surface_height: u32,
+    pub content_offset: (u32, u32),
+    pub placed_above: bool,
+    pub moved: bool,
+    pub resized: bool,
+}
+
+impl SurfaceFrame {
+    pub fn state(&self) -> SurfaceState {
+        SurfaceState {
+            position: self.window_pos,
+            width: self.surface_width,
+            height: self.surface_height,
+            placed_above: self.placed_above,
+        }
+    }
+}
+
+pub const SURFACE_WIDTH_STEP_LOGICAL: f32 = 256.0;
+pub const SURFACE_MIN_WIDTH_LOGICAL: f32 = 768.0;
+pub const SURFACE_HEIGHT_STEP_LOGICAL: f32 = 64.0;
+pub const SURFACE_MIN_HEIGHT_LOGICAL: f32 = 192.0;
+pub const COMPOSING_LOADING_HOLD_MS: u64 = 150;
+
+pub const CARET_RETRY_TIMER_ID: usize = 2;
+pub const DEPLOYMENT_HINT_TIMER_ID: usize = 4;
+pub const DEFERRED_KEY_TIMER_ID: usize = 5;
+pub const PREDICTION_POLL_TIMER_ID: usize = 6;
+pub const VOICE_MENU_START_TIMER_ID: usize = 8;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LiveWindowTimers {
+    pub prediction_poll: bool,
+    pub caret_retry_delay_ms: Option<u32>,
+    pub caret_retry_active: bool,
+    pub deployment_hint: bool,
+    pub deferred_keys: bool,
+    pub voice_menu_start: bool,
+}
+
+/// Ordered list of `(timer_id, interval_ms, is_live)` shared by initial arming
+/// and re-arming when `CandidateWindow::ensure_window()` replaces the HWND.
+pub fn managed_window_timers(live: LiveWindowTimers) -> [(usize, Option<u32>, bool); 5] {
+    [
+        (PREDICTION_POLL_TIMER_ID, Some(50), live.prediction_poll),
+        (
+            CARET_RETRY_TIMER_ID,
+            live.caret_retry_delay_ms,
+            live.caret_retry_active,
+        ),
+        (DEPLOYMENT_HINT_TIMER_ID, Some(250), live.deployment_hint),
+        (DEFERRED_KEY_TIMER_ID, Some(25), live.deferred_keys),
+        (VOICE_MENU_START_TIMER_ID, Some(25), live.voice_menu_start),
+    ]
+}
+
+fn round_up_step(value: u32, step: u32) -> u32 {
+    if step <= 1 || value == 0 {
+        return value;
+    }
+    value.saturating_add(step - 1) / step * step
+}
+
+/// Place the layered popup window inside `work` and report whether the bar was
+/// placed above the caret (`placed_above`).
+#[allow(clippy::too_many_arguments)]
+pub fn popup_placement(
+    work: ScreenRect,
+    anchor_x: i32,
+    anchor_top: i32,
+    anchor_bottom: i32,
+    width: u32,
+    height: u32,
+    gap: i32,
+    shadow_inset: u32,
+    native_x: i32,
+    prefer_above: bool,
+) -> PopupPlacement {
+    let inset = shadow_inset as i32;
+    let max_x = (work.right - width as i32).max(work.left);
+    let x = (anchor_x - inset - native_x).clamp(work.left, max_x);
+    let below = anchor_bottom + gap - inset;
+    let above = anchor_top - height as i32 - gap + inset;
+    let (raw_y, placed_above) = if prefer_above {
+        if above >= work.top {
+            (above, true)
+        } else {
+            (below, false)
+        }
+    } else if below + height as i32 <= work.bottom {
+        (below, false)
+    } else {
+        (above, true)
+    };
+    let y = raw_y.clamp(work.top, (work.bottom - height as i32).max(work.top));
+    PopupPlacement {
+        position: ScreenPoint { x, y },
+        placed_above,
+    }
+}
+
 /// Place the layered popup window inside `work`:
 /// - keeps the native panel's left edge (or the card's left edge when no native
 ///   panel is shown) at `anchor_x`, shifted left by `native_x` when the card is
@@ -51,7 +170,7 @@ pub fn can_skip_panel_upload(
 ///   `prefer_above` is set (inline correction), places above `anchor_top - gap`
 ///   whenever there is room inside `work.top`,
 /// - clamps to `work` on all four edges (matching macOS `CandidatePanel`).
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn popup_position(
     work: ScreenRect,
     anchor_x: i32,
@@ -64,24 +183,333 @@ pub fn popup_position(
     native_x: i32,
     prefer_above: bool,
 ) -> ScreenPoint {
-    let inset = shadow_inset as i32;
-    let max_x = (work.right - width as i32).max(work.left);
-    let x = (anchor_x - inset - native_x).clamp(work.left, max_x);
-    let below = anchor_bottom + gap - inset;
-    let above = anchor_top - height as i32 - gap + inset;
-    let y = if prefer_above {
-        if above >= work.top {
-            above
-        } else {
-            below
-        }
-    } else if below + height as i32 <= work.bottom {
-        below
-    } else {
-        above
+    popup_placement(
+        work,
+        anchor_x,
+        anchor_top,
+        anchor_bottom,
+        width,
+        height,
+        gap,
+        shadow_inset,
+        native_x,
+        prefer_above,
+    )
+    .position
+}
+
+/// Plan a grow-only stepped layered surface frame around the desired content
+/// rectangle `(content_pos, content_w, content_h)`.
+///
+/// While visible (`prev.is_some()`), the surface never shrinks and keeps its
+/// window origin whenever the new content still fits inside the existing window
+/// rectangle. For bars placed above the caret, the lower edge is anchored so
+/// height changes grow upward inside the transparent buffer without moving or
+/// resizing the HWND.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_surface_frame(
+    prev: Option<SurfaceState>,
+    work: ScreenRect,
+    content_pos: ScreenPoint,
+    content_w: u32,
+    content_h: u32,
+    scale: f32,
+    placed_above: bool,
+    stepped: bool,
+) -> SurfaceFrame {
+    if !stepped {
+        let moved = prev.is_none_or(|p| p.position != content_pos);
+        let resized = prev.is_none_or(|p| p.width != content_w || p.height != content_h);
+        return SurfaceFrame {
+            window_pos: content_pos,
+            surface_width: content_w,
+            surface_height: content_h,
+            content_offset: (0, 0),
+            placed_above,
+            moved,
+            resized,
+        };
     }
-    .clamp(work.top, (work.bottom - height as i32).max(work.top));
-    ScreenPoint { x, y }
+
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let work_w = (work.right - work.left).max(1) as u32;
+    let work_h = (work.bottom - work.top).max(1) as u32;
+    let w_step = (SURFACE_WIDTH_STEP_LOGICAL * s).round().max(64.0) as u32;
+    let min_w = (SURFACE_MIN_WIDTH_LOGICAL * s).round().max(64.0) as u32;
+    let h_step = (SURFACE_HEIGHT_STEP_LOGICAL * s).round().max(32.0) as u32;
+    let min_h = (SURFACE_MIN_HEIGHT_LOGICAL * s).round().max(32.0) as u32;
+
+    let target_w = round_up_step(content_w.max(min_w), w_step)
+        .min(work_w)
+        .max(content_w);
+    let target_h = round_up_step(content_h.max(min_h), h_step)
+        .min(work_h)
+        .max(content_h);
+
+    let surf_w = prev
+        .map_or(target_w, |p| p.width.max(target_w))
+        .min(work_w)
+        .max(content_w);
+    let surf_h = prev
+        .map_or(target_h, |p| p.height.max(target_h))
+        .min(work_h)
+        .max(content_h);
+
+    let raw_min_x = work.left.max(content_pos.x + content_w as i32 - surf_w as i32);
+    let raw_max_x = content_pos.x.min((work.right - surf_w as i32).max(work.left));
+    let (min_x, max_x) = if raw_min_x <= raw_max_x {
+        (raw_min_x, raw_max_x)
+    } else {
+        (raw_max_x, raw_min_x)
+    };
+    let win_x = match prev {
+        Some(p) if p.position.x >= min_x && p.position.x <= max_x => p.position.x,
+        _ => content_pos.x.clamp(min_x, max_x),
+    };
+
+    let raw_min_y = work.top.max(content_pos.y + content_h as i32 - surf_h as i32);
+    let raw_max_y = content_pos.y.min((work.bottom - surf_h as i32).max(work.top));
+    let (min_y, max_y) = if raw_min_y <= raw_max_y {
+        (raw_min_y, raw_max_y)
+    } else {
+        (raw_max_y, raw_min_y)
+    };
+    let win_y = match prev {
+        Some(p)
+            if p.placed_above == placed_above
+                && p.position.y >= min_y
+                && p.position.y <= max_y =>
+        {
+            p.position.y
+        }
+        _ if placed_above => min_y,
+        _ => max_y,
+    };
+
+    let window_pos = ScreenPoint { x: win_x, y: win_y };
+    let content_ox = (content_pos.x - win_x)
+        .clamp(0, surf_w.saturating_sub(content_w) as i32) as u32;
+    let content_oy = (content_pos.y - win_y)
+        .clamp(0, surf_h.saturating_sub(content_h) as i32) as u32;
+    let moved = prev.is_none_or(|p| p.position != window_pos);
+    let resized = prev.is_none_or(|p| p.width != surf_w || p.height != surf_h);
+
+    SurfaceFrame {
+        window_pos,
+        surface_width: surf_w,
+        surface_height: surf_h,
+        content_offset: (content_ox, content_oy),
+        placed_above,
+        moved,
+        resized,
+    }
+}
+
+/// Shift candidate hit areas into window client coordinates when the rendered
+/// panel is blitted at `(ox, oy)` inside a larger transparent surface.
+pub fn offset_hit_areas(hit_areas: &mut keytao_theme::panel_hit::PanelHitAreas, ox: f32, oy: f32) {
+    if ox == 0.0 && oy == 0.0 {
+        return;
+    }
+    for rect in &mut hit_areas.candidates {
+        if rect.width > 0.0 && rect.height > 0.0 {
+            rect.x += ox;
+            rect.y += oy;
+        }
+    }
+    if let Some(rect) = &mut hit_areas.previous_page {
+        rect.x += ox;
+        rect.y += oy;
+    }
+    if let Some(rect) = &mut hit_areas.next_page {
+        rect.x += ox;
+        rect.y += oy;
+    }
+}
+
+/// Shift `WM_NCHITTEST` interactive hit boxes into window client coordinates.
+pub fn offset_interactive_rects(rects: &mut [(f32, f32, f32, f32)], ox: f32, oy: f32) {
+    if ox == 0.0 && oy == 0.0 {
+        return;
+    }
+    for (x, y, _, _) in rects.iter_mut() {
+        *x += ox;
+        *y += oy;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisibleWindowAbove {
+    None,
+    Window(usize),
+    /// Walk reached its window-count cap without confirming the top of Z-order.
+    LimitReached,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TopmostDecision {
+    pub call_set_window_pos: bool,
+    pub show_window: bool,
+    pub next_ceiling: Option<usize>,
+}
+
+/// Decide whether `SetWindowPos(HWND_TOPMOST)` is needed right now.
+///
+/// Only re-asserts topmost when the window was not yet visible, its owner
+/// changed, `WS_EX_TOPMOST` was stripped, a new visible window appeared above
+/// our recorded higher-band ceiling (e.g. an Electron/CEF topmost popover), or
+/// the Z-order walk hit its scan limit without reaching the top.
+pub fn decide_raise_topmost(
+    was_visible: bool,
+    owner_changed: bool,
+    has_topmost_style: bool,
+    first_visible_above: VisibleWindowAbove,
+    recorded_ceiling: Option<usize>,
+) -> TopmostDecision {
+    let observed = match first_visible_above {
+        VisibleWindowAbove::Window(above) => Some(above),
+        VisibleWindowAbove::None | VisibleWindowAbove::LimitReached => None,
+    };
+    if !was_visible || owner_changed || !has_topmost_style {
+        return TopmostDecision {
+            call_set_window_pos: true,
+            show_window: !was_visible,
+            next_ceiling: observed,
+        };
+    }
+    match first_visible_above {
+        VisibleWindowAbove::None => TopmostDecision {
+            call_set_window_pos: false,
+            show_window: false,
+            next_ceiling: None,
+        },
+        VisibleWindowAbove::Window(above) if Some(above) == recorded_ceiling => TopmostDecision {
+            call_set_window_pos: false,
+            show_window: false,
+            next_ceiling: recorded_ceiling,
+        },
+        VisibleWindowAbove::Window(above) => TopmostDecision {
+            call_set_window_pos: true,
+            show_window: false,
+            next_ceiling: Some(above),
+        },
+        VisibleWindowAbove::LimitReached => TopmostDecision {
+            call_set_window_pos: true,
+            show_window: false,
+            next_ceiling: None,
+        },
+    }
+}
+
+/// Compute the `(left, top, right, bottom)` dirty rectangle covering both the
+/// previously blitted content box (cleared to transparent) and the new box.
+pub fn dirty_rect_for_blit(
+    prev: Option<(u32, u32, u32, u32)>,
+    next: (u32, u32, u32, u32),
+) -> (u32, u32, u32, u32) {
+    let (nx, ny, nw, nh) = next;
+    let nr = nx.saturating_add(nw);
+    let nb = ny.saturating_add(nh);
+    match prev {
+        Some((ox, oy, ow, oh)) if ow > 0 && oh > 0 => (
+            ox.min(nx),
+            oy.min(ny),
+            ox.saturating_add(ow).max(nr),
+            oy.saturating_add(oh).max(nb),
+        ),
+        _ => (nx, ny, nr, nb),
+    }
+}
+
+/// Run a layered-window upload, falling back immediately to a full upload
+/// (`use_dirty = false`) when a dirty-rect upload fails. If that full retry
+/// succeeds, `force_full_upload` is latched for this window so later frames go
+/// straight to full uploads without destroying the popup on every key.
+pub fn run_layered_upload<E, F>(
+    force_full_upload: &mut bool,
+    can_use_dirty: bool,
+    mut try_upload: F,
+) -> Result<(), E>
+where
+    F: FnMut(bool) -> Result<(), E>,
+{
+    let use_dirty = !*force_full_upload && can_use_dirty;
+    match try_upload(use_dirty) {
+        Ok(()) => Ok(()),
+        Err(_) if use_dirty => {
+            let full = try_upload(false);
+            if full.is_ok() {
+                *force_full_upload = true;
+            }
+            full
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Holds back a transient composing-only AI loading pill briefly after key
+/// presses so rapid typing never makes the native bar jump up and down per key,
+/// while post-commit loading and real AI results appear immediately.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ComposingLoadingGate {
+    pending_since_ms: Option<u64>,
+}
+
+impl ComposingLoadingGate {
+    pub fn reset(&mut self) {
+        self.pending_since_ms = None;
+    }
+
+    pub fn resolve(
+        &mut self,
+        shows_native: bool,
+        raw_loading_only: bool,
+        had_visible_card: bool,
+        now_ms: u64,
+    ) -> bool {
+        if !raw_loading_only {
+            self.pending_since_ms = None;
+            return false;
+        }
+        if !shows_native || had_visible_card {
+            self.pending_since_ms = None;
+            return true;
+        }
+        let since = *self.pending_since_ms.get_or_insert(now_ms);
+        now_ms.saturating_sub(since) >= COMPOSING_LOADING_HOLD_MS
+    }
+}
+
+/// When the panel is already visible on screen and `resolve_caret` only found a
+/// real viewport/window corner fallback (never a clipped caret), keep the last
+/// shown caret only if the owner window is the same and the held position still
+/// lies inside the current viewport or client area.
+pub fn prefer_last_shown_over_corner_fallback(
+    panel_visible: bool,
+    resolved_is_corner_fallback: bool,
+    shown_owner: usize,
+    current_owner: usize,
+    shown_pos: ScreenPoint,
+    current_area: Option<ScreenRect>,
+) -> bool {
+    if !panel_visible
+        || !resolved_is_corner_fallback
+        || shown_owner == 0
+        || shown_owner != current_owner
+    {
+        return false;
+    }
+    let Some(area) = current_area else {
+        return false;
+    };
+    shown_pos.x >= area.left
+        && shown_pos.x <= area.right
+        && shown_pos.y >= area.top
+        && shown_pos.y <= area.bottom
 }
 
 /// True when `(x, y)` falls inside one of the visible panel/card boxes.
@@ -103,6 +531,19 @@ pub fn should_start_card_entrance(
     animations_enabled: bool,
 ) -> bool {
     shows_card && shows_native && !had_visible_card && animations_enabled
+}
+
+/// Do not run the multi-frame slide entrance animation for a transient loading
+/// pill; only animate when actual AI suggestions appear beside the native bar.
+pub fn should_start_card_entrance_for_parts(
+    shows_card: bool,
+    shows_native: bool,
+    loading_only: bool,
+    had_visible_card: bool,
+    animations_enabled: bool,
+) -> bool {
+    !loading_only
+        && should_start_card_entrance(shows_card, shows_native, had_visible_card, animations_enabled)
 }
 
 /// Rule 11 / reduced motion: loading sparkle only twinkles when animations are enabled.
@@ -572,5 +1013,516 @@ mod tests {
         assert!(correction_tail_matches(Some("格试\u{200B}文本"), "格试文本"));
         assert!(!correction_tail_matches(Some("格式文本"), "格试文本"));
         assert!(estimated_text_advance("才别字", 20.0) > 40.0);
+    }
+
+    #[test]
+    fn grow_only_surface_avoids_per_key_resizes_and_frees_on_hide() {
+        // Simulate 6 keys of typical horizontal candidate bar widths/heights at 1x and 2x.
+        for scale in [1.0_f32, 2.0_f32] {
+            let scaled_work = ScreenRect {
+                left: 8,
+                top: 8,
+                right: (1920.0 * scale) as i32 - 8,
+                bottom: (1080.0 * scale) as i32 - 8,
+            };
+            let mut prev: Option<SurfaceState> = None;
+            let sizes = [
+                (310, 108),
+                (400, 108),
+                (480, 108),
+                (450, 108),
+                (540, 112),
+                (620, 168), // AI card appears
+                (410, 108), // AI card disappears
+            ];
+            let mut resizes = 0usize;
+            let mut moves = 0usize;
+            for (i, &(cw, ch)) in sizes.iter().enumerate() {
+                let cw = (cw as f32 * scale) as u32;
+                let ch = (ch as f32 * scale) as u32;
+                let caret_x = (400.0 * scale) as i32 + (i as i32 * (12.0 * scale) as i32);
+                let caret_y = (300.0 * scale) as i32;
+                let placed = popup_placement(
+                    scaled_work,
+                    caret_x,
+                    caret_y - 20,
+                    caret_y,
+                    cw,
+                    ch,
+                    (4.0 * scale) as i32,
+                    (24.0 * scale) as u32,
+                    0,
+                    false,
+                );
+                let frame = plan_surface_frame(
+                    prev,
+                    scaled_work,
+                    placed.position,
+                    cw,
+                    ch,
+                    scale,
+                    placed.placed_above,
+                    true,
+                );
+                if prev.is_some() {
+                    if frame.resized {
+                        resizes += 1;
+                    }
+                    if frame.moved {
+                        moves += 1;
+                    }
+                }
+                // Exact screen placement of rendered pixels never drifts.
+                assert_eq!(
+                    frame.window_pos.x + frame.content_offset.0 as i32,
+                    placed.position.x
+                );
+                assert_eq!(
+                    frame.window_pos.y + frame.content_offset.1 as i32,
+                    placed.position.y
+                );
+                // Surface stays inside work area and well below 4K full-screen 33 MB.
+                assert!(frame.window_pos.x >= scaled_work.left);
+                assert!(frame.window_pos.x + frame.surface_width as i32 <= scaled_work.right);
+                assert!(frame.window_pos.y >= scaled_work.top);
+                assert!(frame.window_pos.y + frame.surface_height as i32 <= scaled_work.bottom);
+                let surface_bytes =
+                    frame.surface_width as usize * frame.surface_height as usize * 4;
+                assert!(
+                    surface_bytes <= 4 * 1024 * 1024,
+                    "surface at scale={scale} used {surface_bytes} bytes"
+                );
+                prev = Some(frame.state());
+            }
+            assert_eq!(resizes, 0, "standard typing must not resize after key 1");
+            assert_eq!(moves, 0, "small caret advance fits inside existing surface");
+        }
+        // After hide(), prev resets to None so a smaller subsequent show shrinks back.
+        let wide_work = ScreenRect {
+            left: 8,
+            top: 8,
+            right: 1912,
+            bottom: 1072,
+        };
+        let huge = plan_surface_frame(
+            None,
+            wide_work,
+            ScreenPoint { x: 100, y: 100 },
+            1100,
+            400,
+            1.0,
+            false,
+            true,
+        );
+        assert_eq!((huge.surface_width, huge.surface_height), (1280, 448));
+        // While visible, smaller content keeps the larger surface.
+        let kept = plan_surface_frame(
+            Some(huge.state()),
+            wide_work,
+            ScreenPoint { x: 100, y: 100 },
+            320,
+            108,
+            1.0,
+            false,
+            true,
+        );
+        assert_eq!((kept.surface_width, kept.surface_height), (1280, 448));
+        assert!(!kept.resized);
+        // After hide (prev = None), surface shrinks back to minimal step.
+        let after_hide = plan_surface_frame(
+            None,
+            wide_work,
+            ScreenPoint { x: 100, y: 100 },
+            320,
+            108,
+            1.0,
+            false,
+            true,
+        );
+        assert_eq!((after_hide.surface_width, after_hide.surface_height), (768, 192));
+    }
+
+    #[test]
+    fn bar_above_caret_keeps_lower_edge_fixed_across_height_changes() {
+        let w = work();
+        let anchor_top = 980;
+        let anchor_bottom = 1000;
+        let inset = 24u32;
+        let gap = 4i32;
+
+        let mut prev: Option<SurfaceState> = None;
+        let heights = [108u32, 168, 112, 180, 108];
+        let mut expected_bottom = None;
+        for (idx, &ch) in heights.iter().enumerate() {
+            let cw = 360 + (idx as u32 % 3) * 70;
+            let placed = popup_placement(
+                w,
+                500,
+                anchor_top,
+                anchor_bottom,
+                cw,
+                ch,
+                gap,
+                inset,
+                0,
+                false, // flips above because near bottom edge
+            );
+            assert!(placed.placed_above);
+            let frame = plan_surface_frame(
+                prev,
+                w,
+                placed.position,
+                cw,
+                ch,
+                1.0,
+                placed.placed_above,
+                true,
+            );
+            let win_bottom = frame.window_pos.y + frame.surface_height as i32;
+            let content_bottom = frame.window_pos.y + frame.content_offset.1 as i32 + ch as i32;
+            assert_eq!(content_bottom, anchor_top - gap + inset as i32);
+            if let Some(prev_bottom) = expected_bottom {
+                assert_eq!(win_bottom, prev_bottom, "lower edge must stay fixed");
+                assert!(!frame.moved, "window must not move vertically above caret");
+                assert!(!frame.resized, "window must not resize within step");
+            } else {
+                expected_bottom = Some(win_bottom);
+            }
+            prev = Some(frame.state());
+        }
+    }
+
+    #[test]
+    fn screen_edges_and_hit_areas_remain_exact_with_padded_surface() {
+        use keytao_theme::panel_hit::{PanelClick, PanelHitAreas, PanelRect};
+
+        let w = work();
+        // Caret near right edge: panel body is clamped flush to work.right.
+        let placed = popup_placement(w, 1880, 200, 220, 320, 108, 4, 24, 0, false);
+        assert_eq!(placed.position.x + 320, w.right);
+        let frame = plan_surface_frame(None, w, placed.position, 320, 108, 1.0, false, true);
+        assert_eq!(frame.window_pos.x + frame.surface_width as i32, w.right);
+        assert_eq!(
+            frame.window_pos.x + frame.content_offset.0 as i32,
+            placed.position.x
+        );
+        assert!(frame.content_offset.0 > 0);
+
+        let mut hits = PanelHitAreas {
+            candidates: vec![PanelRect {
+                x: 30.0,
+                y: 28.0,
+                width: 60.0,
+                height: 30.0,
+            }],
+            previous_page: Some(PanelRect {
+                x: 240.0,
+                y: 28.0,
+                width: 20.0,
+                height: 30.0,
+            }),
+            next_page: None,
+        };
+        let mut rects = vec![(30.0, 28.0, 60.0, 30.0), (240.0, 28.0, 20.0, 30.0)];
+        let (ox, oy) = (frame.content_offset.0 as f32, frame.content_offset.1 as f32);
+        offset_hit_areas(&mut hits, ox, oy);
+        offset_interactive_rects(&mut rects, ox, oy);
+
+        // Transparent padding to the left of content is click-through.
+        assert!(!point_in_boxes(&rects, 10.0, 40.0));
+        assert_eq!(hits.click_at(10.0, 40.0), None);
+        // Shifted candidate box hits accurately.
+        assert!(point_in_boxes(&rects, (ox + 45.0) as f64, (oy + 40.0) as f64));
+        assert_eq!(
+            hits.click_at((ox + 45.0) as f64, (oy + 40.0) as f64),
+            Some(PanelClick::Candidate(0))
+        );
+        assert_eq!(
+            hits.click_at((ox + 250.0) as f64, (oy + 40.0) as f64),
+            Some(PanelClick::PreviousPage)
+        );
+    }
+
+    #[test]
+    fn topmost_decision_avoids_per_key_setwindowpos_while_preserving_topmost_recovery() {
+        // Hidden -> must show and raise.
+        let d = decide_raise_topmost(false, false, true, VisibleWindowAbove::None, None);
+        assert!(d.call_set_window_pos && d.show_window);
+
+        // Visible and at absolute top -> skip SetWindowPos.
+        let d = decide_raise_topmost(true, false, true, VisibleWindowAbove::None, None);
+        assert!(!d.call_set_window_pos && !d.show_window);
+
+        // Visible under an unpassable higher Z-band ceiling -> skip SetWindowPos.
+        let d = decide_raise_topmost(
+            true,
+            false,
+            true,
+            VisibleWindowAbove::Window(0x9000),
+            Some(0x9000),
+        );
+        assert!(!d.call_set_window_pos && !d.show_window);
+
+        // A new topmost popover (e.g. Electron/CEF) appeared above us -> raise!
+        let d = decide_raise_topmost(
+            true,
+            false,
+            true,
+            VisibleWindowAbove::Window(0xCAFE),
+            Some(0x9000),
+        );
+        assert!(d.call_set_window_pos && !d.show_window);
+
+        // Z-order walk hit its 128-window limit -> raise instead of skipping.
+        let d = decide_raise_topmost(
+            true,
+            false,
+            true,
+            VisibleWindowAbove::LimitReached,
+            Some(0x9000),
+        );
+        assert!(d.call_set_window_pos && !d.show_window);
+
+        // Host stripped WS_EX_TOPMOST -> raise!
+        let d = decide_raise_topmost(true, false, false, VisibleWindowAbove::None, None);
+        assert!(d.call_set_window_pos && !d.show_window);
+
+        // Owner changed -> raise!
+        let d = decide_raise_topmost(true, true, true, VisibleWindowAbove::None, None);
+        assert!(d.call_set_window_pos && !d.show_window);
+    }
+
+    #[test]
+    fn composing_loading_gate_prevents_per_key_jumps_but_shows_after_pause_and_post_commit() {
+        let mut gate = ComposingLoadingGate::default();
+        // Rapid keys with loading_only turning on every 80ms: suppressed.
+        for t in [0u64, 80, 160, 240] {
+            gate.reset();
+            assert!(!gate.resolve(true, true, false, t));
+            assert!(!gate.resolve(true, true, false, t + 60));
+        }
+        // User pauses >= 150ms -> loading pill shows cleanly.
+        gate.reset();
+        assert!(!gate.resolve(true, true, false, 1000));
+        assert!(!gate.resolve(true, true, false, 1100));
+        assert!(gate.resolve(true, true, false, 1150));
+
+        // Standalone post-commit loading (shows_native = false) shows immediately.
+        gate.reset();
+        assert!(gate.resolve(false, true, false, 2000));
+
+        // Already had a visible card -> keeps showing loading immediately without drop.
+        gate.reset();
+        assert!(gate.resolve(true, true, true, 3000));
+
+        // Entrance animation does not start for a loading-only pill, only real AI results.
+        assert!(!should_start_card_entrance_for_parts(
+            true, true, true, false, true
+        ));
+        assert!(should_start_card_entrance_for_parts(
+            true, true, false, false, true
+        ));
+    }
+
+    #[test]
+    fn corner_fallback_and_dirty_rect_rules() {
+        let viewport = ScreenRect {
+            left: 100,
+            top: 200,
+            right: 900,
+            bottom: 700,
+        };
+        let inside = ScreenPoint { x: 320, y: 420 };
+        let outside = ScreenPoint { x: 950, y: 420 };
+
+        // Hold last shown caret only on real corner fallback + same non-null owner + inside area.
+        assert!(prefer_last_shown_over_corner_fallback(
+            true,
+            true,
+            0x100,
+            0x100,
+            inside,
+            Some(viewport),
+        ));
+        // Clipped caret (not a corner fallback) uses the new answer.
+        assert!(!prefer_last_shown_over_corner_fallback(
+            true,
+            false,
+            0x100,
+            0x100,
+            inside,
+            Some(viewport),
+        ));
+        // Different or unknown owner window uses the new answer.
+        assert!(!prefer_last_shown_over_corner_fallback(
+            true,
+            true,
+            0x100,
+            0x200,
+            inside,
+            Some(viewport),
+        ));
+        assert!(!prefer_last_shown_over_corner_fallback(
+            true,
+            true,
+            0,
+            0,
+            inside,
+            Some(viewport),
+        ));
+        // Held position outside current viewport/client area (or missing area) uses the new answer.
+        assert!(!prefer_last_shown_over_corner_fallback(
+            true,
+            true,
+            0x100,
+            0x100,
+            outside,
+            Some(viewport),
+        ));
+        assert!(!prefer_last_shown_over_corner_fallback(
+            true,
+            true,
+            0x100,
+            0x100,
+            inside,
+            None,
+        ));
+        assert!(!prefer_last_shown_over_corner_fallback(
+            false,
+            true,
+            0x100,
+            0x100,
+            inside,
+            Some(viewport),
+        ));
+
+        // Unchanged picture at an unchanged place skips uploading again even
+        // after a document preedit rewrite; moving or changing content uploads.
+        let placed = popup_placement(viewport, 320, 400, 420, 260, 72, 4, 16, 0, false);
+        let unchanged = PanelUploadSignature {
+            model: 42,
+            position: (placed.position.x, placed.position.y),
+            scale: 1.0_f32.to_bits(),
+            theme: 7,
+            focus: (false, None, false, false),
+        };
+        assert!(can_skip_panel_upload(true, false, Some(unchanged), unchanged));
+        let moved = popup_placement(viewport, 336, 400, 420, 260, 72, 4, 16, 0, false);
+        assert!(!can_skip_panel_upload(
+            true,
+            false,
+            Some(unchanged),
+            PanelUploadSignature {
+                position: (moved.position.x, moved.position.y),
+                ..unchanged
+            }
+        ));
+
+        // Dirty rect covers both cleared old content and newly blitted content.
+        assert_eq!(dirty_rect_for_blit(None, (12, 24, 300, 100)), (12, 24, 312, 124));
+        assert_eq!(
+            dirty_rect_for_blit(Some((12, 24, 300, 100)), (24, 16, 400, 108)),
+            (12, 16, 424, 124)
+        );
+    }
+
+    #[test]
+    fn dirty_upload_failure_retries_full_and_latches_for_the_window() {
+        let mut force_full = false;
+        let mut calls = Vec::new();
+        // Normal dirty upload succeeds once and leaves dirty uploads enabled.
+        assert!(run_layered_upload(&mut force_full, true, |use_dirty| {
+            calls.push(use_dirty);
+            Ok::<(), &'static str>(())
+        })
+        .is_ok());
+        assert_eq!(calls, [true]);
+        assert!(!force_full);
+
+        // When dirty fails, retry immediately with full upload and latch force_full.
+        calls.clear();
+        assert!(run_layered_upload(&mut force_full, true, |use_dirty| {
+            calls.push(use_dirty);
+            if use_dirty {
+                Err("dirty unsupported")
+            } else {
+                Ok(())
+            }
+        })
+        .is_ok());
+        assert_eq!(calls, [true, false]);
+        assert!(force_full);
+
+        // Subsequent frames on the same window skip dirty upload directly.
+        calls.clear();
+        assert!(run_layered_upload(&mut force_full, true, |use_dirty| {
+            calls.push(use_dirty);
+            Ok::<(), &'static str>(())
+        })
+        .is_ok());
+        assert_eq!(calls, [false]);
+
+        // When both dirty and full fail, return the error without latching.
+        let mut failed_full = false;
+        calls.clear();
+        assert!(run_layered_upload(&mut failed_full, true, |use_dirty| {
+            calls.push(use_dirty);
+            Err::<(), &'static str>("surface lost")
+        })
+        .is_err());
+        assert_eq!(calls, [true, false]);
+        assert!(!failed_full);
+
+        // When dirty was not allowed, a failing full upload does not retry twice.
+        calls.clear();
+        assert!(run_layered_upload(&mut failed_full, false, |use_dirty| {
+            calls.push(use_dirty);
+            Err::<(), &'static str>("surface lost")
+        })
+        .is_err());
+        assert_eq!(calls, [false]);
+    }
+
+    #[test]
+    fn managed_window_timers_lists_every_live_timer_for_rearming() {
+        let all_live = LiveWindowTimers {
+            prediction_poll: true,
+            caret_retry_delay_ms: Some(32),
+            caret_retry_active: true,
+            deployment_hint: true,
+            deferred_keys: true,
+            voice_menu_start: true,
+        };
+        let armed: Vec<(usize, u32)> = managed_window_timers(all_live)
+            .into_iter()
+            .filter_map(|(id, interval, is_live)| is_live.then_some(interval.map(|ms| (id, ms)))?)
+            .collect();
+        assert_eq!(
+            armed,
+            vec![
+                (PREDICTION_POLL_TIMER_ID, 50),
+                (CARET_RETRY_TIMER_ID, 32),
+                (DEPLOYMENT_HINT_TIMER_ID, 250),
+                (DEFERRED_KEY_TIMER_ID, 25),
+                (VOICE_MENU_START_TIMER_ID, 25),
+            ]
+        );
+
+        let partial = LiveWindowTimers {
+            prediction_poll: true,
+            caret_retry_delay_ms: None,
+            caret_retry_active: true,
+            deployment_hint: false,
+            deferred_keys: true,
+            voice_menu_start: false,
+        };
+        let partial_armed: Vec<usize> = managed_window_timers(partial)
+            .into_iter()
+            .filter_map(|(id, interval, is_live)| (is_live && interval.is_some()).then_some(id))
+            .collect();
+        assert_eq!(
+            partial_armed,
+            vec![PREDICTION_POLL_TIMER_ID, DEFERRED_KEY_TIMER_ID]
+        );
     }
 }
