@@ -312,7 +312,7 @@ final class MarkedTextHarness {
     func updateThemeForCurrentAppearance() {}
     func showMessage(_ msg: String) { lastMessage = msg }
     func currentClipboardText() -> String? { clipboardText }
-    func refreshCurrentClipboardText() {}
+    func checkClipboardChangeCount(automatic: Bool = false) {}
     func cancelBackspaceSelection() {
         if backspaceSelectionActive {
             backspaceSelectionActive = false

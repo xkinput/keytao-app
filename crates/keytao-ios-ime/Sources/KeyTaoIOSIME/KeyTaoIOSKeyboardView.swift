@@ -1748,6 +1748,22 @@ final class KeyTaoIOSKeyboardView: UIView {
         invalidateLayoutAndDisplay()
     }
 
+    var isClipboardPanelOpen: Bool {
+        candidatePanelExpanded && functionPanelMode == .clipboard
+    }
+
+    func refreshClipboardItems(_ items: [ClipboardEntry]) {
+        guard isClipboardPanelOpen else { return }
+        clipboardItems = items
+        clipboardItemsLoading = false
+        if items.isEmpty {
+            clipboardClearConfirmationPending = false
+        }
+        expandedCandidateItemsCacheSignature = ""
+        expandedCandidateItemsCache = []
+        invalidateLayoutAndDisplay()
+    }
+
     func clearClipboardItems() {
         if functionPanelMode == .clipboard {
             cancelExpandedCandidateRequest()

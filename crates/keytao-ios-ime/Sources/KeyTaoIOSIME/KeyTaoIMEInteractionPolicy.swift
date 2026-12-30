@@ -198,7 +198,7 @@ struct KeyTaoClipboardAccessPolicy {
 struct KeyTaoClipboardHistory {
     static let maxTextBytes = 64 * 1024
     static let maxHistoryBytes = 1024 * 1024
-    private static let maxMediaCount = 8
+    static let maxMediaCount = 8
     private(set) var records: [KeyTaoClipboardRecord]
     private(set) var limit: Int
 
@@ -3041,6 +3041,166 @@ struct KeyTaoClipboardSuggestionTracker: Equatable {
             defaults.set(offered.changeCount, forKey: "clipboardSuggestionOfferedChangeCount")
             defaults.set(offered.fingerprint, forKey: "clipboardSuggestionOfferedFp")
         }
+    }
+}
+
+/// Gates pasteboard content reads behind `UIPasteboard.general.changeCount`
+/// so periodic polling and text/selection callbacks never trigger the iOS paste
+/// prompt when the pasteboard has not changed.
+struct KeyTaoClipboardChangeMonitor: Equatable {
+    private(set) var lastObservedChangeCount: Int?
+    private(set) var suppressedChangeCount: Int?
+
+    func shouldPoll(
+        visible: Bool,
+        hasFullAccess: Bool,
+        configLoaded: Bool,
+        access: KeyTaoClipboardAccessPolicy
+    ) -> Bool {
+        visible && hasFullAccess && configLoaded && access.canRecord
+    }
+
+    mutating func beginReadIfChanged(
+        changeCount: Int,
+        visible: Bool,
+        hasFullAccess: Bool,
+        configLoaded: Bool,
+        access: KeyTaoClipboardAccessPolicy
+    ) -> Bool {
+        guard shouldPoll(
+            visible: visible,
+            hasFullAccess: hasFullAccess,
+            configLoaded: configLoaded,
+            access: access
+        ) else {
+            return false
+        }
+        if suppressedChangeCount == changeCount {
+            lastObservedChangeCount = changeCount
+            return false
+        }
+        if lastObservedChangeCount == changeCount {
+            return false
+        }
+        suppressedChangeCount = nil
+        lastObservedChangeCount = changeCount
+        return true
+    }
+
+    mutating func suppress(changeCount: Int) {
+        suppressedChangeCount = changeCount
+        lastObservedChangeCount = changeCount
+    }
+
+    mutating func markObserved(changeCount: Int) {
+        lastObservedChangeCount = changeCount
+    }
+
+    mutating func rewindIfMatching(changeCount: Int) {
+        if lastObservedChangeCount == changeCount && suppressedChangeCount != changeCount {
+            lastObservedChangeCount = nil
+        }
+    }
+}
+
+/// Plans per-item pasteboard extraction from UTI metadata alone (without loading
+/// any payload bytes) so multi-item copies can record all texts and pictures
+/// within limits while holding at most one picture in memory at a time.
+struct KeyTaoClipboardPasteboardPlan: Equatable {
+    enum ItemKind: Equatable {
+        case text(typeIdentifier: String)
+        case media(typeIdentifier: String, mime: String, fileExtension: String)
+    }
+
+    struct PlannedItem: Equatable {
+        let index: Int
+        let kind: ItemKind
+    }
+
+    let items: [PlannedItem]
+
+    static let maxItemsPerPaste = 50
+
+    /// Compressed image UTIs come before uncompressed TIFF/BMP so we stay well
+    /// inside the iOS keyboard extension's ~60 MB memory ceiling.
+    static let preferredImageTypes: [(uti: String, mime: String, ext: String)] = [
+        ("public.heic", "image/heic", "heic"),
+        ("public.jpeg", "image/jpeg", "jpg"),
+        ("public.png", "image/png", "png"),
+        ("org.webmproject.webp", "image/webp", "webp"),
+        ("com.compuserve.gif", "image/gif", "gif"),
+        ("public.tiff", "image/tiff", "tiff"),
+        ("com.microsoft.bmp", "image/bmp", "bmp"),
+    ]
+
+    static let preferredTextTypes: [String] = [
+        "public.utf8-plain-text",
+        "public.utf16-external-plain-text",
+        "public.utf16-plain-text",
+        "public.plain-text",
+        "public.text",
+    ]
+
+    static func build(
+        itemTypes: [[String]],
+        historyLimit: Int,
+        mediaLimit: Int = KeyTaoClipboardHistory.maxMediaCount,
+        fallbackMedia: ((String) -> (mime: String, ext: String)?)? = nil
+    ) -> KeyTaoClipboardPasteboardPlan {
+        let maxTotal = min(max(1, historyLimit), maxItemsPerPaste)
+        let maxMedia = max(0, min(mediaLimit, maxTotal))
+        var planned: [PlannedItem] = []
+        var mediaCount = 0
+
+        for (index, rawTypes) in itemTypes.prefix(maxTotal).enumerated() {
+            let typeSet = Set(rawTypes)
+            if let image = preferredImageTypes.first(where: { typeSet.contains($0.uti) }) {
+                if mediaCount < maxMedia {
+                    planned.append(PlannedItem(
+                        index: index,
+                        kind: .media(typeIdentifier: image.uti, mime: image.mime, fileExtension: image.ext)
+                    ))
+                    mediaCount += 1
+                }
+                continue
+            }
+            if let fallbackMedia,
+               let customImage = rawTypes.compactMap({ uti -> (String, String, String)? in
+                   guard let info = fallbackMedia(uti), info.mime.hasPrefix("image/") else { return nil }
+                   return (uti, info.mime, info.ext)
+               }).first {
+                if mediaCount < maxMedia {
+                    planned.append(PlannedItem(
+                        index: index,
+                        kind: .media(typeIdentifier: customImage.0, mime: customImage.1, fileExtension: customImage.2)
+                    ))
+                    mediaCount += 1
+                }
+                continue
+            }
+            if let textUTI = preferredTextTypes.first(where: { typeSet.contains($0) }) {
+                planned.append(PlannedItem(index: index, kind: .text(typeIdentifier: textUTI)))
+                continue
+            }
+            if let fallbackMedia,
+               let dataItem = rawTypes.compactMap({ uti -> (String, String, String)? in
+                   guard let info = fallbackMedia(uti) else { return nil }
+                   return (uti, info.mime, info.ext)
+               }).first {
+                if mediaCount < maxMedia {
+                    planned.append(PlannedItem(
+                        index: index,
+                        kind: .media(typeIdentifier: dataItem.0, mime: dataItem.1, fileExtension: dataItem.2)
+                    ))
+                    mediaCount += 1
+                }
+            }
+        }
+        return KeyTaoClipboardPasteboardPlan(items: planned)
+    }
+
+    static func itemTimestamp(baseTimestamp: TimeInterval, index: Int) -> TimeInterval {
+        baseTimestamp - Double(index) * 0.0001
     }
 }
 

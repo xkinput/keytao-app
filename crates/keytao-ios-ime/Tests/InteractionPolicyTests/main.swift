@@ -1649,6 +1649,110 @@ do {
     expect(state.sync(currentRect: nil), .init(isHidden: true, dirtyRect: nil), "reset clears pending painted rect")
 }
 
+// iOS pasteboard changeCount monitor and multi-item planner.
+do {
+    var monitor = KeyTaoClipboardChangeMonitor()
+    let allowed = KeyTaoClipboardAccessPolicy(historyEnabled: true, hideSensitive: true, isSensitive: false)
+    let sensitiveBlocked = KeyTaoClipboardAccessPolicy(historyEnabled: true, hideSensitive: true, isSensitive: true)
+    let sensitiveAllowed = KeyTaoClipboardAccessPolicy(historyEnabled: true, hideSensitive: false, isSensitive: true)
+    let historyOff = KeyTaoClipboardAccessPolicy(historyEnabled: false, hideSensitive: true, isSensitive: false)
+
+    expect(monitor.shouldPoll(visible: true, hasFullAccess: true, configLoaded: true, access: allowed), true,
+           "polling runs when visible, full access, config loaded, and allowed")
+    expect(monitor.shouldPoll(visible: false, hasFullAccess: true, configLoaded: true, access: allowed), false,
+           "polling stops while keyboard is hidden")
+    expect(monitor.shouldPoll(visible: true, hasFullAccess: false, configLoaded: true, access: allowed), false,
+           "polling stops without Full Access")
+    expect(monitor.shouldPoll(visible: true, hasFullAccess: true, configLoaded: false, access: allowed), false,
+           "polling waits until config loads")
+    expect(monitor.shouldPoll(visible: true, hasFullAccess: true, configLoaded: true, access: historyOff), false,
+           "polling stops when clipboard history is off")
+    expect(monitor.shouldPoll(visible: true, hasFullAccess: true, configLoaded: true, access: sensitiveBlocked), false,
+           "polling stops in sensitive fields when hideSensitive is on")
+    expect(monitor.shouldPoll(visible: true, hasFullAccess: true, configLoaded: true, access: sensitiveAllowed), true,
+           "polling stays on in sensitive fields when hideSensitive is off")
+
+    expect(monitor.beginReadIfChanged(changeCount: 10, visible: true, hasFullAccess: true, configLoaded: true, access: allowed), true,
+           "first observed changeCount triggers a read")
+    expect(monitor.beginReadIfChanged(changeCount: 10, visible: true, hasFullAccess: true, configLoaded: true, access: allowed), false,
+           "unchanged changeCount never re-reads pasteboard content")
+    expect(monitor.beginReadIfChanged(changeCount: 11, visible: true, hasFullAccess: true, configLoaded: true, access: allowed), true,
+           "incremented changeCount triggers a read for the new copy")
+    expect(monitor.beginReadIfChanged(changeCount: 12, visible: true, hasFullAccess: true, configLoaded: true, access: sensitiveBlocked), false,
+           "sensitive field refuses to read or advance observed changeCount")
+    expect(monitor.lastObservedChangeCount, 11, "blocked read leaves lastObservedChangeCount intact")
+
+    monitor.suppress(changeCount: 12)
+    expect(monitor.beginReadIfChanged(changeCount: 12, visible: true, hasFullAccess: true, configLoaded: true, access: allowed), false,
+           "suppressed changeCount is not re-read after clear/delete/sensitive field")
+    expect(monitor.beginReadIfChanged(changeCount: 13, visible: true, hasFullAccess: true, configLoaded: true, access: allowed), true,
+           "new copy increments changeCount and clears suppression")
+
+    monitor.rewindIfMatching(changeCount: 13)
+    expect(monitor.beginReadIfChanged(changeCount: 13, visible: true, hasFullAccess: true, configLoaded: true, access: allowed), true,
+           "aborted read rewinds so next check can retry")
+
+    // Multi-item pasteboard plan: texts, compressed image preference, mixed order, limits.
+    let multiText = KeyTaoClipboardPasteboardPlan.build(
+        itemTypes: [
+            ["public.utf8-plain-text"],
+            ["public.utf8-plain-text", "public.rtf"],
+            ["public.plain-text"],
+        ],
+        historyLimit: 50
+    )
+    expect(multiText.items, [
+        .init(index: 0, kind: .text(typeIdentifier: "public.utf8-plain-text")),
+        .init(index: 1, kind: .text(typeIdentifier: "public.utf8-plain-text")),
+        .init(index: 2, kind: .text(typeIdentifier: "public.plain-text")),
+    ], "multi-text pasteboard plans every text entry in order")
+
+    let multiImages = KeyTaoClipboardPasteboardPlan.build(
+        itemTypes: [
+            ["public.tiff", "public.heic", "public.jpeg"],
+            ["public.tiff", "public.png"],
+            ["public.file-url"],
+            ["public.utf8-plain-text"],
+            ["public.jpeg"],
+        ],
+        historyLimit: 50
+    )
+    expect(multiImages.items, [
+        .init(index: 0, kind: .media(typeIdentifier: "public.heic", mime: "image/heic", fileExtension: "heic")),
+        .init(index: 1, kind: .media(typeIdentifier: "public.png", mime: "image/png", fileExtension: "png")),
+        .init(index: 3, kind: .text(typeIdentifier: "public.utf8-plain-text")),
+        .init(index: 4, kind: .media(typeIdentifier: "public.jpeg", mime: "image/jpeg", fileExtension: "jpg")),
+    ], "mixed pasteboard prefers compressed image UTIs, skips file URLs, and preserves order")
+
+    let cappedImages = KeyTaoClipboardPasteboardPlan.build(
+        itemTypes: Array(repeating: ["public.png"], count: 12),
+        historyLimit: 50,
+        mediaLimit: KeyTaoClipboardHistory.maxMediaCount
+    )
+    expect(cappedImages.items.count, KeyTaoClipboardHistory.maxMediaCount,
+           "multi-image pasteboard stops at the media limit without reading excess items")
+
+    // Verify itemTimestamp preserves exact multi-item order through KeyTaoClipboardHistory JSON round-trip.
+    var history = KeyTaoClipboardHistory(limit: 50)
+    let base: TimeInterval = 1_700_000_000
+    for (idx, text) in ["Alpha", "Beta", "Gamma"].enumerated() {
+        history.upsert(KeyTaoClipboardRecord(
+            key: text,
+            text: text,
+            timestamp: KeyTaoClipboardPasteboardPlan.itemTimestamp(baseTimestamp: base, index: idx)
+        ))
+    }
+    expect(history.records.map(\.key), ["Alpha", "Beta", "Gamma"],
+           "multi-item timestamps preserve pasteboard order inside KeyTaoClipboardHistory")
+    if let encoded = try? history.encoded(),
+       let decoded = try? KeyTaoClipboardHistory(data: encoded, limit: 50) {
+        expect(decoded.records.map(\.key), ["Alpha", "Beta", "Gamma"],
+               "KeyTaoClipboardHistory file format and multi-item order survive JSON round-trip")
+    } else {
+        failures.append("KeyTaoClipboardHistory failed JSON round-trip")
+    }
+}
+
 if failures.isEmpty {
     print("interaction policy tests passed (\(checks) checks)")
 } else {
