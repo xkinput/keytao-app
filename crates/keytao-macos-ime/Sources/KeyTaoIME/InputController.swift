@@ -2049,10 +2049,14 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
     }
 
     @objc func toggleVoiceDictation(_ sender: Any? = nil) {
-        VoiceDictationCoordinator.shared.handleMenuToggle(
-            controller: self,
-            client: activeClient ?? liveVoiceClient()
-        )
+        guard let client = activeClient ?? liveVoiceClient(),
+              VoiceSessionPolicy.acceptsMenuClick(
+                  controllerHasFocus: isActive && Self.focusedController === self,
+                  ownsSession: VoiceDictationCoordinator.shared.ownsSession(self),
+                  clientBundle: client.bundleIdentifier(),
+                  hostBundle: NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+              ) else { return }
+        VoiceDictationCoordinator.shared.handleMenuToggle(controller: self, client: client)
     }
 
     private var cachedInputMenu: NSMenu?

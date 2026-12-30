@@ -248,6 +248,10 @@ final class VoiceDictationCoordinator {
         sessionActive || policy.localError != nil || policy.hasPendingCommit || isWritingPendingCommit
     }
 
+    func ownsSession(_ controller: VoiceTextClientController) -> Bool {
+        isHandlingSession && ownerController === controller
+    }
+
     var hasBarPanelAllocated: Bool {
         barPanel != nil
     }

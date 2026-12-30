@@ -3665,6 +3665,23 @@ func testTinyAsrMacEngineSelectionMissingModelAndTakeover() {
 
 // MARK: - Input Menu Toggle & Availability Tests
 
+func testMenuClickOnlyReachesTheFocusedField() {
+    func accepts(_ focus: Bool, owns: Bool, _ client: String?, _ host: String?) -> Bool {
+        VoiceSessionPolicy.acceptsMenuClick(
+            controllerHasFocus: focus,
+            ownsSession: owns,
+            clientBundle: client,
+            hostBundle: host
+        )
+    }
+    precondition(accepts(true, owns: false, "app.a", "app.a"))
+    precondition(accepts(true, owns: true, "app.a", "app.b"), "an own dictation can always be ended")
+    precondition(!accepts(true, owns: false, "app.a", "app.b"), "no start in a background program")
+    precondition(!accepts(true, owns: false, nil, nil))
+    precondition(!accepts(false, owns: false, "app.a", "app.a"), "no start without the focus")
+    precondition(!accepts(false, owns: true, "app.a", "app.a"))
+}
+
 func testMenuToggleAndAvailability() {
     var now: TimeInterval = 7000.0
     var secureInput = false
@@ -3944,6 +3961,7 @@ testRepair3_4_ReentrantNewDictationAfterWrite()
 testRepair3_5_ErrorBarPermissionAndEngineSwitch()
 testManualStopTail()
 testTinyAsrMacEngineSelectionMissingModelAndTakeover()
+testMenuClickOnlyReachesTheFocusedField()
 testMenuToggleAndAvailability()
 testLayoutPlacementAndRendering()
 print("macOS voice tests passed")

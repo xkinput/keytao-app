@@ -681,6 +681,19 @@ struct VoiceSessionPolicy {
         unknownFieldSince = nil
     }
 
+    /// The input menu can outlive its field, and IMKit does not always deactivate the
+    /// controller of a program that went to the background. A click counts only for the
+    /// controller with the focus, and a start only for a field of the program in front.
+    static func acceptsMenuClick(
+        controllerHasFocus: Bool,
+        ownsSession: Bool,
+        clientBundle: String?,
+        hostBundle: String?
+    ) -> Bool {
+        controllerHasFocus
+            && (ownsSession || (clientBundle != nil && clientBundle == hostBundle))
+    }
+
     /// Evaluates a voice trigger (shortcut or input menu click) without touching
     /// `swallowedKeyCodes`.
     func decideVoiceTrigger(
