@@ -313,10 +313,13 @@ public struct KeyTaoImeState: Codable, Equatable {
 }
 
 extension KeyTaoImeState {
+    public static var decodeCountForTesting: Int = 0
+
     static func decode(json: String?) -> KeyTaoImeState? {
         guard let json, let data = json.data(using: .utf8) else {
             return nil
         }
+        decodeCountForTesting += 1
         return try? JSONDecoder().decode(KeyTaoImeState.self, from: data)
     }
 }

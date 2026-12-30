@@ -491,6 +491,24 @@ final class KeyTaoIOSEngine {
         var generation: UInt64
     }
 
+    private struct ProcessCache {
+        var themeUserRoot: String?
+        var themeSignature: String?
+        var themeColorScheme: KeyTaoEffectiveColorScheme?
+        var theme: KeyTaoImeTheme?
+        var configUserRoot: String?
+        var configSignature: String?
+        var config: KeyTaoIOSImeConfig?
+    }
+    private static let processCacheLock = NSLock()
+    private static var processCache = ProcessCache()
+
+    static func releaseProcessCaches() {
+        processCacheLock.lock()
+        processCache = ProcessCache()
+        processCacheLock.unlock()
+    }
+
     var userRoot: URL
     private var schemaLogoGeneration: UInt64 = 0
     private var schemaLogoKey: SchemaLogoKey?
@@ -733,6 +751,23 @@ final class KeyTaoIOSEngine {
         if let lastTheme, lastThemeSignature == signature {
             return (lastTheme, signature)
         }
+        let rootPath = userRoot.path
+        Self.processCacheLock.lock()
+        let cachedTheme: KeyTaoImeTheme? = (Self.processCache.themeUserRoot == rootPath
+            && Self.processCache.themeSignature == signature) ? Self.processCache.theme : nil
+        Self.processCacheLock.unlock()
+        if let cachedTheme {
+            KeyTaoIOSImportedFontRegistry.shared.activate(
+                family: cachedTheme.font.effectiveFamily,
+                file: cachedTheme.font.effectiveFile,
+                index: cachedTheme.font.effectiveIndex,
+                directoryStamp: fontsStamp
+            )
+            lastTheme = cachedTheme
+            lastThemeSignature = signature
+            lastThemeColorScheme = systemColorScheme
+            return (cachedTheme, signature)
+        }
         let path = themeSignature == "missing" ? nil : userTheme.path
         guard let json = KeyTaoIOSThemeResolver.resolveJson(
             userThemePath: path,
@@ -741,10 +776,7 @@ final class KeyTaoIOSEngine {
             if let lastTheme, lastThemeColorScheme == systemColorScheme {
                 return (lastTheme, lastThemeSignature)
             }
-            let fallback = KeyTaoIOSThemeResolver.resolve(
-                userThemePath: path,
-                systemColorScheme: systemColorScheme
-            )
+            let fallback = KeyTaoImeTheme.fallback
             KeyTaoIOSImportedFontRegistry.shared.activate(
                 family: fallback.font.effectiveFamily,
                 file: fallback.font.effectiveFile,
@@ -762,6 +794,12 @@ final class KeyTaoIOSEngine {
         lastTheme = theme
         lastThemeSignature = signature
         lastThemeColorScheme = systemColorScheme
+        Self.processCacheLock.lock()
+        Self.processCache.themeUserRoot = rootPath
+        Self.processCache.themeSignature = signature
+        Self.processCache.themeColorScheme = systemColorScheme
+        Self.processCache.theme = theme
+        Self.processCacheLock.unlock()
         return (theme, signature)
     }
 
@@ -804,25 +842,35 @@ final class KeyTaoIOSEngine {
         if let lastConfig, lastConfigSignature == signature {
             return lastConfig
         }
+        let rootPath = userRoot.path
+        Self.processCacheLock.lock()
+        let cachedConfig: KeyTaoIOSImeConfig? = (Self.processCache.configUserRoot == rootPath
+            && Self.processCache.configSignature == signature) ? Self.processCache.config : nil
+        Self.processCacheLock.unlock()
+        if let cachedConfig {
+            configLoadedFromSharedStorage = true
+            clipboardConfigLoaded = true
+            lastConfig = cachedConfig
+            lastConfigSignature = signature
+            return cachedConfig
+        }
         let resolvedKeyboardJson = KeyTaoIOSKeyboardConfigResolver.resolveJson(
             userKeyboardPath: keyboardSignature == "missing" ? nil : userKeyboard.path
         )
-        if let resolvedKeyboardJson,
-           let data = resolvedKeyboardJson.data(using: .utf8),
-           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let problem = root["problem"] as? [String: Any] {
+        let decoded = KeyTaoIOSImeConfig.loadIfAvailableWithProblem(
+            resolvedKeyboardJson: resolvedKeyboardJson,
+            userConfigURL: configSignature == "missing" ? nil : userConfig
+        )
+        if let problem = decoded.problem {
             KeyTaoLog.event("warn", "keyboard_fallback") {
                 [
-                    "id": root["id"] as? String ?? "unknown",
-                    "code": problem["code"] as? String ?? "unknown",
-                    "reason": problem["message"] as? String ?? "unknown",
+                    "id": problem.id,
+                    "code": problem.code,
+                    "reason": problem.message,
                 ]
             }
         }
-        guard let config = KeyTaoIOSImeConfig.loadIfAvailable(
-            resolvedKeyboardJson: resolvedKeyboardJson,
-            userConfigURL: configSignature == "missing" ? nil : userConfig
-        ) else {
+        guard let config = decoded.config else {
             KeyTaoLog.event("error", "keyboard_resolve_failed") {
                 ["reason": "resolve_or_decode_failed", "kept_cached": lastConfig != nil]
             }
@@ -837,6 +885,11 @@ final class KeyTaoIOSEngine {
         clipboardConfigLoaded = true
         lastConfig = config
         lastConfigSignature = signature
+        Self.processCacheLock.lock()
+        Self.processCache.configUserRoot = rootPath
+        Self.processCache.configSignature = signature
+        Self.processCache.config = config
+        Self.processCacheLock.unlock()
         return config
     }
 
@@ -886,6 +939,10 @@ final class KeyTaoIOSEngine {
             try data.write(to: url, options: .atomic)
             lastConfig = nil
             lastConfigSignature = nil
+            Self.processCacheLock.lock()
+            Self.processCache.config = nil
+            Self.processCache.configSignature = nil
+            Self.processCacheLock.unlock()
             return true
         } catch {
             KeyTaoLog.configWriteFailed("settings")
@@ -966,6 +1023,10 @@ final class KeyTaoIOSEngine {
         if applied {
             lastConfig = nil
             lastConfigSignature = nil
+            Self.processCacheLock.lock()
+            Self.processCache.config = nil
+            Self.processCache.configSignature = nil
+            Self.processCacheLock.unlock()
         }
         return applied
     }
@@ -980,11 +1041,21 @@ final class KeyTaoIOSEngine {
 
     func applyTheme(id: String) -> Bool {
         let path = KeyTaoIOSPaths.themeFile(userRoot: userRoot).path
-        return path.withCString { pathPtr in
+        let applied = path.withCString { pathPtr in
             id.withCString { idPtr in
                 keytao_apply_theme(pathPtr, idPtr)
             }
         }
+        if applied {
+            lastTheme = nil
+            lastThemeSignature = nil
+            lastThemeColorScheme = nil
+            Self.processCacheLock.lock()
+            Self.processCache.theme = nil
+            Self.processCache.themeSignature = nil
+            Self.processCacheLock.unlock()
+        }
+        return applied
     }
 
     func persistThemeUi(colorScheme: String, accentHex: String?, resetAppearance: Bool = false) -> Bool {
@@ -1008,6 +1079,10 @@ final class KeyTaoIOSEngine {
             lastTheme = nil
             lastThemeSignature = nil
             lastThemeColorScheme = nil
+            Self.processCacheLock.lock()
+            Self.processCache.theme = nil
+            Self.processCache.themeSignature = nil
+            Self.processCacheLock.unlock()
         } else {
             KeyTaoLog.configWriteFailed("theme_ui")
         }
@@ -1020,8 +1095,10 @@ final class KeyTaoIOSEngine {
         lastTheme = nil
         lastThemeSignature = nil
         lastThemeColorScheme = nil
+        lastConfig?.releaseDecodedLazyLayers()
         lastConfig = nil
         lastConfigSignature = nil
+        Self.releaseProcessCaches()
     }
 
     @discardableResult

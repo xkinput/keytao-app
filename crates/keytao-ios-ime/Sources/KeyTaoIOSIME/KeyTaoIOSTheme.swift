@@ -438,11 +438,16 @@ public struct KeyTaoImeTheme: Codable {
             public var enterIcon: Bool?
             public var bubble: Bubble?
 
+            private static let defaultFunctionCommands: Set<String> = [
+                "mode", "keyboardMode", "space", "enter", "backspace",
+                "reset", "keyboardPicker", "nextInputMethod",
+            ]
+
             public func isFunctionCommand(_ command: String) -> Bool {
                 if let functionCommands {
                     return functionCommands.contains(command)
                 }
-                return KeyTaoImeTheme.fallback.mobile.keyboard.functionCommands?.contains(command) ?? false
+                return Self.defaultFunctionCommands.contains(command)
             }
 
             public var resolvedKeyPressDuration: TimeInterval {
@@ -564,6 +569,7 @@ enum KeyTaoIOSThemeResolver {
         guard let json, let data = json.data(using: .utf8) else {
             return nil
         }
+        KeyTaoDecodeCounters.themeDecodes += 1
         return try? JSONDecoder().decode(KeyTaoImeTheme.self, from: data)
     }
 
