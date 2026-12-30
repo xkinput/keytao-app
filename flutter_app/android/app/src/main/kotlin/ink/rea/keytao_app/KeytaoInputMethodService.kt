@@ -291,6 +291,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private var lastReloadStampSignature: String? = null
     private var lastHardwareStampCheckMs = -1_000L
     private var reloadStampObserver: FileObserver? = null
+    private var reloadStampObserverStopped: java.util.concurrent.atomic.AtomicBoolean? = null
     private var reloadStampObservedDirSignature: String? = null
     private var reloadStampRefreshPending = false
     @Volatile private var presentationFilesDirty = true
@@ -5032,7 +5033,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 readiness != Readiness.PERMISSION_MISSING
             val recovered = reloadPresentation && rootAvailable
             val currentRoot = KeytaoAndroidPaths.userRootOrNull(this)
-            val rootDirSig = currentRoot?.let(::singleNodeStatSignature)
+            val rootDirSig = currentRoot?.let(::directoryIdentitySignature)
             val rootDirChanged = rootDirSig != null && rootDirSig != reloadStampObservedDirSignature
             val configSignature = currentRoot?.let { fileSignature(File(it, "android_ime.json")) }
             val configChanged = configSignature != null && configSignature != lastImeConfigSignature
@@ -5177,24 +5178,27 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             stopReloadStampObserver()
             return
         }
-        val dirSig = singleNodeStatSignature(dir)
+        val dirSig = directoryIdentitySignature(dir)
         if (reloadStampObservedDirSignature == dirSig && reloadStampObserver != null) return
         stopReloadStampObserver()
+        val stopped = java.util.concurrent.atomic.AtomicBoolean(false)
         val mask = FileObserver.CLOSE_WRITE or FileObserver.MOVED_TO or FileObserver.MOVED_FROM or
             FileObserver.CREATE or FileObserver.DELETE or FileObserver.DELETE_SELF or FileObserver.MOVE_SELF
         val onEvent: (Int, String?) -> Unit = { event, path ->
-            val dirReplaced = (event and (FileObserver.DELETE_SELF or FileObserver.MOVE_SELF or 0x00008000)) != 0
-            if (dirReplaced || path == null || path == "keytao-ime.reload" || path == "android_ime.json" ||
-                path == "keyboard.yaml" || path == "theme.yaml" || path == "keyboards" ||
-                path == "themes" || path == "theme-backgrounds" || path == "fonts" || path == "key-sounds"
-            ) {
-                presentationFilesDirty = true
-                if (dirReplaced) reloadStampObservedDirSignature = null
-                mainHandler.post {
-                    keyboardView?.invalidateKeySoundFileCache()
-                    if (shouldObserveReloadStamp()) {
-                        if (availabilityRefreshPending) reloadStampRefreshPending = true
-                        else scheduleAvailabilityRefresh()
+            if (!stopped.get()) {
+                val dirReplaced = (event and (FileObserver.DELETE_SELF or FileObserver.MOVE_SELF or 0x00008000)) != 0
+                if (dirReplaced || path == "keytao-ime.reload" || path == "android_ime.json" ||
+                    path == "keyboard.yaml" || path == "theme.yaml" || path == "keyboards" ||
+                    path == "themes" || path == "theme-backgrounds" || path == "fonts" || path == "key-sounds"
+                ) {
+                    presentationFilesDirty = true
+                    if (dirReplaced) reloadStampObservedDirSignature = null
+                    mainHandler.post {
+                        keyboardView?.invalidateKeySoundFileCache()
+                        if (shouldObserveReloadStamp()) {
+                            if (availabilityRefreshPending) reloadStampRefreshPending = true
+                            else scheduleAvailabilityRefresh()
+                        }
                     }
                 }
             }
@@ -5212,11 +5216,14 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         runCatching {
             observer.startWatching()
             reloadStampObserver = observer
+            reloadStampObserverStopped = stopped
             reloadStampObservedDirSignature = dirSig
         }
     }
 
     private fun stopReloadStampObserver() {
+        reloadStampObserverStopped?.set(true)
+        reloadStampObserverStopped = null
         runCatching { reloadStampObserver?.stopWatching() }
         reloadStampObserver = null
         reloadStampObservedDirSignature = null

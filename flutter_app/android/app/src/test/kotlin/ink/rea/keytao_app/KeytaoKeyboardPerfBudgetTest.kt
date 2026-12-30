@@ -79,13 +79,19 @@ class KeytaoKeyboardPerfBudgetTest {
         assertEquals(2, readCount)
         assertTrue(statCount > initialStats)
 
-        // Directory replaced under the same path changes inode signature.
-        val sigBeforeReplace = singleNodeStatSignature(root)
+        // Child file creation/deletion must not churn directory identity (prevents FileObserver restart loops),
+        // while replacing the directory under the same path changes the inode identity.
+        val idBeforeWrite = directoryIdentitySignature(root)
+        val probe = File.createTempFile(".keytao-write-", ".tmp", root)
+        probe.writeText("ok")
+        assertTrue(probe.delete())
+        assertEquals(idBeforeWrite, directoryIdentitySignature(root))
+
         val movedAside = File(tempDir, "keytao-old")
         assertTrue(root.renameTo(movedAside))
         assertTrue(root.mkdirs())
-        val sigAfterReplace = singleNodeStatSignature(root)
-        assertNotEquals(sigBeforeReplace, sigAfterReplace)
+        val idAfterReplace = directoryIdentitySignature(root)
+        assertNotEquals(idBeforeWrite, idAfterReplace)
     }
 
     @Test

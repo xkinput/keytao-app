@@ -803,6 +803,25 @@ internal fun themeCacheSignature(
 @Volatile
 internal var keytaoFileStatObserver: ((String) -> Unit)? = null
 
+internal fun directoryIdentitySignature(file: File?): String {
+    if (file == null) return "-"
+    val path = file.absolutePath
+    keytaoFileStatObserver?.invoke(path)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+        return runCatching {
+            val st = Os.stat(path)
+            "$path:${st.st_dev}:${st.st_ino}"
+        }.getOrDefault("$path:-")
+    }
+    if (!file.exists()) return "$path:-"
+    return runCatching {
+        val attrs = java.nio.file.Files.readAttributes(file.toPath(), "unix:dev,ino")
+        "$path:${attrs["dev"]}:${attrs["ino"]}"
+    }.getOrElse {
+        "$path:exists"
+    }
+}
+
 internal fun singleNodeStatSignature(file: File?): String {
     if (file == null) return "-"
     val path = file.absolutePath
