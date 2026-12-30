@@ -29,6 +29,7 @@ internal class KeytaoKeySoundPlayer(private val context: Context) {
 
     private var soundPool: SoundPool? = null
     private var loadedSignature: String? = null
+    private var loadedConfigKey: String? = null
     private val slotSoundIds = ConcurrentHashMap<String, Int>()
     private val slotUsesSystem = ConcurrentHashMap.newKeySet<String>()
     private val readySoundIds = ConcurrentHashMap.newKeySet<Int>()
@@ -67,12 +68,29 @@ internal class KeytaoKeySoundPlayer(private val context: Context) {
     }
 
     @Synchronized
+    fun invalidateFileCache() {
+        loadedConfigKey = null
+    }
+
+    @Synchronized
     fun updateConfig(config: KeytaoAndroidImeConfig) {
         if (!config.keySoundEnabled) {
+            loadedConfigKey = null
             if (soundPool != null) release()
             return
         }
         val root = KeytaoAndroidPaths.userRootOrNull(context)
+        val configKey = buildString {
+            append(root?.absolutePath ?: "<cache>").append('|')
+            append(config.keySoundProfile).append('|')
+            append(config.keySoundCustomStandard.orEmpty()).append('|')
+            append(config.keySoundCustomDelete.orEmpty()).append('|')
+            append(config.keySoundCustomSpace.orEmpty()).append('|')
+            append(config.keySoundCustomReturn.orEmpty())
+        }
+        if (configKey == loadedConfigKey && (soundPool != null || loadedSignature != null)) {
+            return
+        }
         val soundsDir = root?.let { File(it, "key-sounds") }
         val resolved = resolveAllSlots(config, soundsDir)
 
@@ -97,11 +115,13 @@ internal class KeytaoKeySoundPlayer(private val context: Context) {
         if (!anyAudio) {
             if (soundPool != null) release()
             loadedSignature = signature
+            loadedConfigKey = configKey
             slotUsesSystem.clear()
             slotUsesSystem.addAll(SLOTS)
             return
         }
         if (signature == loadedSignature && soundPool != null) {
+            loadedConfigKey = configKey
             return
         }
         release()
@@ -131,6 +151,7 @@ internal class KeytaoKeySoundPlayer(private val context: Context) {
         }
         soundPool = pool
         loadedSignature = signature
+        loadedConfigKey = configKey
         val pathToId = HashMap<String, Int>()
         for (slot in SLOTS) {
             when (val entry = resolved[slot]) {
@@ -189,6 +210,7 @@ internal class KeytaoKeySoundPlayer(private val context: Context) {
         readySoundIds.clear()
         pendingPlays.clear()
         loadedSignature = null
+        loadedConfigKey = null
         lastAudioPrimeMs = 0L
         runCatching { soundPool?.release() }
         soundPool = null

@@ -291,6 +291,14 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private var reloadStampObserver: FileObserver? = null
     private var reloadStampObservedDir: String? = null
     private var reloadStampRefreshPending = false
+    @Volatile private var presentationFilesDirty = true
+    private var presentedTheme: KeytaoImeTheme? = null
+    private var lastNavBarTheme: KeytaoImeTheme? = null
+    private var lastVoiceAvailabilityCheckMs = 0L
+    private var voiceAvailabilityRefreshPending = false
+    private var cachedVoicePermanentlyDenied = false
+    private var lastVoiceDeniedCheckMs = 0L
+    private var hiddenTrimRunnable: Runnable? = null
     private val readinessRetry = Runnable {
         scheduleAvailabilityRefresh(pollReloadStamp = true)
     }
@@ -374,6 +382,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         dismissQuickAddPopup()
         stopCursorAnchorMonitoring()
         stopReloadStampObserver()
+        cancelHiddenTrim()
         mainHandler.removeCallbacks(readinessRetry)
         editorUpdateGeneration++
         rimeOptionsGeneration++
@@ -407,7 +416,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             }
         }
         markPresentationLoad()
-        val view = KeytaoKeyboardView(this)
+        val initialTheme = resolvePresentationTheme()
+        val initialConfig = loadPresentationConfig()
+        val view = KeytaoKeyboardView(this, initialConfig = initialConfig, initialTheme = initialTheme)
         view.candidateStripOnly = candidateStripOnly
         view.listener = this
         view.voiceBarView = host.voiceBarView
@@ -427,9 +438,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ),
         )
-        val theme = resolvePresentationTheme()
-        view.updateTheme(theme)
-        applyNavigationBarAppearance(theme)
+        presentedTheme = initialTheme
+        view.updateTheme(initialTheme)
+        applyNavigationBarAppearance(initialTheme)
         view.setCloudSuggestionsAllowed(canUseCloudBar())
         view.updateState(currentState)
         view.updateSelectionMode(selectionModeActive)
@@ -440,7 +451,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         applyFullHeightImeWindow(host)
         creatingInputView = true
         try {
-            applyKeyboardPresentation(loadPresentationConfig())
+            applyKeyboardPresentation(initialConfig, resolvedTheme = initialTheme)
         } finally {
             creatingInputView = false
         }
@@ -450,7 +461,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         )
         view.updateInputMethodSwitching(canOfferNextInputMethod())
         applyAvailability()
-        refreshVoiceRecognitionAvailability()
+        scheduleVoiceAvailabilityRefresh()
         refreshVoiceInput()
         KeytaoRuntimeLog.event("lifecycle", "ime_create_input_view", KeytaoRuntimeLog.elapsedMs(started))
         return host
@@ -541,7 +552,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         }
         resetDeploymentInput()
         val voiceFinishedConnection = leaveVoiceInput()
-        refreshVoiceRecognitionAvailability()
+        scheduleVoiceAvailabilityRefresh()
         val started = System.nanoTime()
         super.onStartInput(attribute, restarting)
         inputStarted = true
@@ -641,6 +652,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         if (voiceInput.state != KeytaoVoiceInput.State.IDLE) leaveVoiceInput()
         val started = System.nanoTime()
+        cancelHiddenTrim()
         super.onStartInputView(info, restarting)
         applyFullHeightImeWindow()
         onEvaluateInputViewShown()
@@ -689,10 +701,11 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         dismissQuickAddPopup()
         stopCursorAnchorMonitoring()
         val theme = resolvePresentationTheme()
+        presentedTheme = theme
         keyboardView?.updateTheme(theme)
         applyNavigationBarAppearance(theme)
-        applyKeyboardPresentation(loadPresentationConfig())
-        keyboardView?.warmUpKeySoundPlayer()
+        applyKeyboardPresentation(loadPresentationConfig(), resolvedTheme = theme)
+        keyboardView?.warmUpKeySoundPlayerDeferred()
         syncClipboardListener()
         rememberCurrentClipboard(suggest = false)
         if (resetNavigationForShow) offerCurrentClipboardSuggestionOnShow()
@@ -701,7 +714,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         keyboardView?.setCloudSuggestionsAllowed(canUseCloudBar())
         keyboardView?.updateState(currentState)
         syncFloatingCodeView()
-        refreshVoiceRecognitionAvailability()
+        scheduleVoiceAvailabilityRefresh()
         refreshVoiceInput()
         if (!configurationChanging) scheduleAvailabilityRefresh()
         drainPendingWordCardPlan()
@@ -754,10 +767,12 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     override fun onWindowShown() {
         val started = System.nanoTime()
+        cancelHiddenTrim()
         super.onWindowShown()
         windowHiddenDuringConfigChange = false
         applyFullHeightImeWindow()
-        applyNavigationBarAppearance(resolvePresentationTheme())
+        val theme = presentedTheme ?: resolvePresentationTheme().also { presentedTheme = it }
+        applyNavigationBarAppearance(theme)
         drainPendingWordCardPlan()
         if (pendingWordCardQueue.hasPending()) {
             keyboardView?.post { drainPendingWordCardPlan() }
@@ -810,12 +825,33 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         val started = System.nanoTime()
         discardPendingHostBackspace(resetOutstanding = true)
         super.onWindowHidden()
+        scheduleHiddenTrim()
         KeytaoRuntimeLog.event("lifecycle", "window_hidden", KeytaoRuntimeLog.elapsedMs(started))
+    }
+
+    private fun cancelHiddenTrim() {
+        hiddenTrimRunnable?.let { mainHandler.removeCallbacks(it) }
+        hiddenTrimRunnable = null
+    }
+
+    private fun scheduleHiddenTrim() {
+        cancelHiddenTrim()
+        if (serviceDestroyed) return
+        val task = Runnable {
+            hiddenTrimRunnable = null
+            if (!serviceDestroyed && !inputViewShown) {
+                keyboardView?.trimCachesWhileHidden()
+                releaseClipboardMediaThumbnails()
+            }
+        }
+        hiddenTrimRunnable = task
+        mainHandler.postDelayed(task, hiddenTrimDelayMs)
     }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         releaseClipboardMediaThumbnails()
+        keyboardView?.onTrimMemory(level)
         // Android dispatches TRIM_MEMORY_UI_HIDDEN (20) whenever the keyboard hides; releasing
         // SoundPool on every hide forces cold reload + 200-400ms first-key audio lag on reopen.
         // Only tear down the decoded SoundPool under real system memory pressure
@@ -832,6 +868,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     override fun onLowMemory() {
         super.onLowMemory()
         releaseClipboardMediaThumbnails()
+        keyboardView?.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
         keyboardView?.releaseKeySoundPlayer()
         // Snapshots belong only to start/finish input view and onTrimMemory.
         KeytaoRuntimeLog.event("memory", "mem_low")
@@ -865,25 +902,31 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     private fun logMemorySnapshot(moment: String) {
         // Defer only scalar metadata when the native logger has not initialized yet.
-        KeytaoRuntimeLog.refreshEnabled()
         if (!KeytaoRuntimeLog.collecting) return
-        val nativeBytes = Debug.getNativeHeapAllocatedSize()
-        val runtime = Runtime.getRuntime()
-        val javaBytes = runtime.totalMemory() - runtime.freeMemory()
-        val memory = ActivityManager.MemoryInfo()
-        val manager = getSystemService(ActivityManager::class.java)
-        val available = runCatching { manager?.getMemoryInfo(memory); manager != null }.getOrDefault(false)
-        val availableBytes = memory.availMem
-        val totalBytes = memory.totalMem
-        val lowMemory = memory.lowMemory
-        KeytaoRuntimeLog.event("memory", "snapshot") {
-            put("moment", moment)
-            put("native_heap_mb", nativeBytes / 1_048_576.0)
-            put("java_heap_mb", javaBytes / 1_048_576.0)
-            if (available) {
-                put("available_mb", availableBytes / 1_048_576.0)
-                put("total_mb", totalBytes / 1_048_576.0)
-                put("low_memory", lowMemory)
+        // ActivityManager.getMemoryInfo crosses Binder to system_server; never block the UI thread.
+        runCatching {
+            candidateExecutor.execute {
+                KeytaoRuntimeLog.refreshEnabled()
+                if (!KeytaoRuntimeLog.collecting) return@execute
+                val nativeBytes = Debug.getNativeHeapAllocatedSize()
+                val runtime = Runtime.getRuntime()
+                val javaBytes = runtime.totalMemory() - runtime.freeMemory()
+                val memory = ActivityManager.MemoryInfo()
+                val manager = getSystemService(ActivityManager::class.java)
+                val available = runCatching { manager?.getMemoryInfo(memory); manager != null }.getOrDefault(false)
+                val availableBytes = memory.availMem
+                val totalBytes = memory.totalMem
+                val lowMemory = memory.lowMemory
+                KeytaoRuntimeLog.event("memory", "snapshot") {
+                    put("moment", moment)
+                    put("native_heap_mb", nativeBytes / 1_048_576.0)
+                    put("java_heap_mb", javaBytes / 1_048_576.0)
+                    if (available) {
+                        put("available_mb", availableBytes / 1_048_576.0)
+                        put("total_mb", totalBytes / 1_048_576.0)
+                        put("low_memory", lowMemory)
+                    }
+                }
             }
         }
     }
@@ -1295,10 +1338,13 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         ) {
             KeytaoAndroidPaths.retryResolution()
         }
+        presentationFilesDirty = true
+        lastNavBarTheme = null
         val theme = resolvePresentationTheme()
+        presentedTheme = theme
         keyboardView?.updateTheme(theme)
         applyNavigationBarAppearance(theme)
-        applyKeyboardPresentation(loadPresentationConfig())
+        applyKeyboardPresentation(loadPresentationConfig(), resolvedTheme = theme)
         syncFloatingCodeView()
         if (!inputViewShown) scheduleReadinessRetry()
     }
@@ -1310,6 +1356,12 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     private fun loadPresentationConfig(): KeytaoAndroidImeConfig {
         markPresentationLoad()
+        if (!presentationFilesDirty && reloadStampObserver != null && KeytaoAndroidPaths.isUserRootResolved()) {
+            KeytaoAndroidImeConfig.cachedOrNull()?.let { cached ->
+                clipboardConfigLoaded = true
+                return cached
+            }
+        }
         val rootAvailable = KeytaoAndroidPaths.userRootOrNull(this) != null
         if (!rootAvailable) presentationLoadedWithoutRoot = true
         val config = KeytaoAndroidImeConfig.load(this)
@@ -1319,11 +1371,15 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     private fun resolvePresentationTheme(): KeytaoImeTheme {
         markPresentationLoad()
+        if (!presentationFilesDirty && reloadStampObserver != null && KeytaoAndroidPaths.isUserRootResolved()) {
+            KeytaoThemeResolver.cachedForCurrentSchemeOrNull(this)?.let { return it }
+        }
         if (KeytaoAndroidPaths.userRootOrNull(this) == null) presentationLoadedWithoutRoot = true
         return KeytaoThemeResolver.resolve(this)
     }
 
     private fun updatePresentedTheme(theme: KeytaoImeTheme) {
+        presentedTheme = theme
         keyboardView?.updateTheme(theme)
         keyboardHost?.updateTheme(theme)
         applyNavigationBarAppearance(theme)
@@ -1339,7 +1395,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     private fun applyNavigationBarAppearance(theme: KeytaoImeTheme) {
+        if (lastNavBarTheme === theme) return
         val imeWindow = window?.window ?: return
+        lastNavBarTheme = theme
         val bottomStop = theme.backgroundGradient?.takeIf { it.isNotEmpty() }?.let { stops ->
             val normalized = ((theme.backgroundGradientAngle % 360.0) + 360.0) % 360.0
             val argb = if (normalized < 90.0 || normalized > 270.0) stops.first() else stops.last()
@@ -1361,7 +1419,10 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         WindowCompat.getInsetsController(imeWindow, imeWindow.decorView).isAppearanceLightNavigationBars = lightBackground
     }
 
-    private fun applyKeyboardPresentation(config: KeytaoAndroidImeConfig) {
+    private fun applyKeyboardPresentation(
+        config: KeytaoAndroidImeConfig,
+        resolvedTheme: KeytaoImeTheme? = null,
+    ) {
         val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         val previousEmbedded = baseKeyboardConfig?.embeddedComposition == true
         baseKeyboardConfig = config
@@ -1371,7 +1432,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         suppressSensitiveClipboardCapture()
         presentationIsLandscape = isLandscape
         keyboardLayoutState = keyboardLayoutStateStore.load(isLandscape, config.floating.profile(isLandscape))
-        applyKeyboardPresentation(config, keyboardLayoutState)
+        applyKeyboardPresentation(config, keyboardLayoutState, resolvedTheme = resolvedTheme)
     }
 
     private fun presentedKeyboardLayoutMode(): KeyboardLayoutMode =
@@ -1380,6 +1441,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private fun applyKeyboardPresentation(
         config: KeytaoAndroidImeConfig,
         state: KeyboardLayoutState,
+        resolvedTheme: KeytaoImeTheme? = null,
     ) {
         val normalized = state.normalized(
             allowOneHanded = !presentationIsLandscape,
@@ -1401,7 +1463,8 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 isLandscape = presentationIsLandscape,
             )
         }
-        val theme = resolvePresentationTheme()
+        val theme = resolvedTheme ?: presentedTheme ?: resolvePresentationTheme()
+        presentedTheme = theme
         applyNavigationBarAppearance(theme)
         val flushBottom = layoutMode != KeyboardLayoutMode.FLOATING && keyboardLayoutStateStore.flushBottom
         val safeBottomInset = resolveKeyboardBottomInsetDp(
@@ -2521,6 +2584,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 mainHandler.post {
                     if (serviceDestroyed) return@post
                     if (applied) {
+                        presentationFilesDirty = true
                         KeytaoThemeResolver.invalidate()
                         updatePresentedTheme(resolvePresentationTheme())
                         keyboardView?.markCurrentTheme(value)
@@ -4932,6 +4996,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                     }
                 }
                 if (config != null && theme != null) presentationLoadedWithoutRoot = false
+                if (reloadStampObserver != null && !reloadStampRefreshPending && rootAvailable) {
+                    presentationFilesDirty = false
+                }
                 showDeploymentHint()
                 val schemeWorkFinished = optionsView != null && optionsView === keyboardView &&
                     optionsGeneration == rimeOptionsGeneration && inputViewShown &&
@@ -5025,8 +5092,12 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         stopReloadStampObserver()
         val mask = FileObserver.CLOSE_WRITE or FileObserver.MOVED_TO or FileObserver.CREATE or FileObserver.DELETE
         val onEvent: (Int, String?) -> Unit = { _, path ->
-            if (path == null || path == "keytao-ime.reload" || path == "android_ime.json") {
+            if (path == null || path == "keytao-ime.reload" || path == "android_ime.json" ||
+                path == "keyboard.yaml" || path == "theme.yaml" || path == "fonts" || path == "key-sounds"
+            ) {
+                presentationFilesDirty = true
                 mainHandler.post {
+                    keyboardView?.invalidateKeySoundFileCache()
                     if (shouldObserveReloadStamp()) {
                         if (availabilityRefreshPending) reloadStampRefreshPending = true
                         else scheduleAvailabilityRefresh()
@@ -5167,16 +5238,58 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (voiceInput.state != KeytaoVoiceInput.State.IDLE) leaveVoiceInput()
     }
 
+    private fun scheduleVoiceAvailabilityRefresh(force: Boolean = false) {
+        if (serviceDestroyed || voiceAvailabilityRefreshPending) return
+        val now = SystemClock.elapsedRealtime()
+        if (!force && lastVoiceAvailabilityCheckMs != 0L && now - lastVoiceAvailabilityCheckMs < voiceAvailabilityCacheTtlMs) {
+            return
+        }
+        voiceAvailabilityRefreshPending = true
+        runCatching {
+            candidateExecutor.execute {
+                val available = KeytaoVoiceSupport.isVoiceInputEnabled(this) &&
+                    KeytaoVoiceSupport.isRecognitionAvailable(this)
+                val denied = KeytaoVoicePermissionActivity.isPermanentlyDenied(this)
+                val checkedAt = SystemClock.elapsedRealtime()
+                mainHandler.post {
+                    voiceAvailabilityRefreshPending = false
+                    lastVoiceAvailabilityCheckMs = checkedAt
+                    lastVoiceDeniedCheckMs = checkedAt
+                    val changed = voiceRecognitionAvailable != available || cachedVoicePermanentlyDenied != denied
+                    voiceRecognitionAvailable = available
+                    cachedVoicePermanentlyDenied = denied
+                    if (!serviceDestroyed && changed) {
+                        refreshVoiceInput()
+                    }
+                }
+            }
+        }.onFailure {
+            voiceAvailabilityRefreshPending = false
+        }
+    }
+
     private fun refreshVoiceRecognitionAvailability() {
         voiceRecognitionAvailable = KeytaoVoiceSupport.isVoiceInputEnabled(this) &&
             KeytaoVoiceSupport.isRecognitionAvailable(this)
+        cachedVoicePermanentlyDenied = KeytaoVoicePermissionActivity.isPermanentlyDenied(this)
+        val now = SystemClock.elapsedRealtime()
+        lastVoiceAvailabilityCheckMs = now
+        lastVoiceDeniedCheckMs = now
     }
 
     private fun refreshVoiceInput() {
+        val permanentlyDenied = if (lastVoiceDeniedCheckMs != 0L) {
+            cachedVoicePermanentlyDenied
+        } else {
+            KeytaoVoicePermissionActivity.isPermanentlyDenied(this).also {
+                cachedVoicePermanentlyDenied = it
+                lastVoiceDeniedCheckMs = SystemClock.elapsedRealtime()
+            }
+        }
         keyboardView?.updateVoiceInput(
             available = voiceRecognitionAvailable && inputViewShown && !serviceDestroyed,
             privacyAllowed = emojiSearchQuery == null && !directInputEditor && privacyMode.allowsComposing && privacyMode.allowsVoiceInput,
-            permanentlyDenied = KeytaoVoicePermissionActivity.isPermanentlyDenied(this),
+            permanentlyDenied = permanentlyDenied,
             voiceState = voiceInput.state,
         )
         keyboardView?.setCloudSuggestionsAllowed(canUseCloudBar())
@@ -6249,6 +6362,8 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         private const val hostBackspaceTimeoutMs = 300L
         private const val maxBackspaceGestureBatchCount = 96
         private const val recentCommittedUnitLimit = 2048
+        private const val hiddenTrimDelayMs = 10_000L
+        private const val voiceAvailabilityCacheTtlMs = 10_000L
     }
 
     private fun KeyCommand.requiresInstalledSchema(): Boolean {

@@ -8,7 +8,10 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.Process
 import android.os.ResultReceiver
 import android.os.SystemClock
 import android.util.Log
@@ -22,12 +25,15 @@ class KeytaoRimeDeployService : Service() {
     )
 
     private val deployments = KeytaoRimeDeploymentQueue<Request>()
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var lastStartId = 0
     private var deadlineMs = 0L
+    private var pendingProcessExit: Runnable? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        cancelPendingProcessExit()
         lastStartId = startId
         val receiver = intent?.resultReceiver()
         if (receiver == null) {
@@ -80,7 +86,27 @@ class KeytaoRimeDeployService : Service() {
         } else {
             stopDeploymentForeground()
             stopSelfResult(lastStartId)
+            scheduleProcessExit()
         }
+    }
+
+    private fun cancelPendingProcessExit() {
+        pendingProcessExit?.let { mainHandler.removeCallbacks(it) }
+        pendingProcessExit = null
+    }
+
+    private fun scheduleProcessExit() {
+        cancelPendingProcessExit()
+        val exitTask = Runnable {
+            pendingProcessExit = null
+            if (!deployments.running) {
+                KeytaoRuntimeLog.flush(200)
+                Process.killProcess(Process.myPid())
+            }
+        }
+        pendingProcessExit = exitTask
+        // Brief grace window so ResultReceiver IPC finishes delivering before the coordinator exits.
+        mainHandler.postDelayed(exitTask, processExitDelayMs)
     }
 
     private fun deliverResult(requests: List<Request>, result: KeytaoRimeDeployClient.Result) {
@@ -125,6 +151,7 @@ class KeytaoRimeDeployService : Service() {
         internal const val busyDeployError = "应用正在部署，请稍后重试"
         private const val tag = "KeytaoRimeDeploy"
         private const val resultGraceMs = 1_000L
+        private const val processExitDelayMs = 250L
     }
 }
 

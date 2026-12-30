@@ -29,9 +29,12 @@ object KeytaoAndroidPaths {
     private const val deployingSentinelFileName = ".keytao-deploying"
     private const val deployedMarkerFileName = ".keytao-deployed"
     private const val failedRootRetryNs = 500_000_000L
+    private const val verifiedAccessTtlNs = 2_000_000_000L
 
     @Volatile
     private var cachedRoot: File? = null
+    @Volatile
+    private var lastVerifiedAccessNs: Long = 0L
     private var lastFailedRootAttemptNs: Long? = null
     private var storageNotReadyStartedNs: Long? = null
     private var storageNotReadyLogged = false
@@ -76,12 +79,20 @@ object KeytaoAndroidPaths {
         val appContext = context.applicationContext
         val override = testRootOverride
         cachedRoot?.let { cached ->
-            if (override != null || (hasStorageAccess(appContext) && isUnlockedAndMounted(appContext))) {
+            if (override != null) return cached
+            val nowNs = System.nanoTime()
+            val lastCheck = lastVerifiedAccessNs
+            if (lastCheck != 0L && nowNs - lastCheck < verifiedAccessTtlNs) {
+                return cached
+            }
+            if (hasStorageAccess(appContext) && isUnlockedAndMounted(appContext)) {
+                lastVerifiedAccessNs = nowNs
                 return cached
             }
             synchronized(this) {
                 if (cachedRoot === cached) {
                     cachedRoot = null
+                    lastVerifiedAccessNs = 0L
                     lastStatus = if (!isUnlockedAndMounted(appContext)) {
                         StorageStatus.NOT_UNLOCKED_OR_NOT_MOUNTED
                     } else {
@@ -122,7 +133,10 @@ object KeytaoAndroidPaths {
     fun appDataDir(context: Context): File = context.dataDir
 
     @Synchronized
-    internal fun retryResolution() { lastFailedRootAttemptNs = null }
+    internal fun retryResolution() {
+        lastFailedRootAttemptNs = null
+        lastVerifiedAccessNs = 0L
+    }
 
     internal fun resolveUserRoot(
         nowNs: () -> Long = System::nanoTime,
@@ -156,6 +170,7 @@ object KeytaoAndroidPaths {
                 return null
             }
             cachedRoot = root
+            lastVerifiedAccessNs = nowNs()
             lastStatus = StorageStatus.READY
             return root
         }
@@ -164,6 +179,7 @@ object KeytaoAndroidPaths {
     @Synchronized
     internal fun resetUserRootCacheForTests() {
         cachedRoot = null
+        lastVerifiedAccessNs = 0L
         lastFailedRootAttemptNs = null
         storageNotReadyStartedNs = null
         storageNotReadyLogged = false

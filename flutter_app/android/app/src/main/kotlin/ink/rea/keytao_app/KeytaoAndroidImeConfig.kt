@@ -490,6 +490,9 @@ data class KeytaoAndroidImeConfig(
          * Only the cache miss touches the disk; the steady state costs two stats.
          */
         @Synchronized
+        fun cachedOrNull(): KeytaoAndroidImeConfig? = cachedConfig
+
+        @Synchronized
         fun invalidateCache() {
             cachedSignature = null
             cachedConfig = null

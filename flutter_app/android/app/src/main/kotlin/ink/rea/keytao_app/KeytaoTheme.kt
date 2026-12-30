@@ -62,15 +62,46 @@ internal object KeyboardBackgroundImage {
     fun file(root: File?, id: String?): File? =
         if (root != null && id != null && validId.matches(id)) File(root, "theme-backgrounds/$id.png") else null
 
-    fun decode(file: File): Bitmap? {
+    internal fun computeSampleSize(outWidth: Int, outHeight: Int, targetWidth: Int, targetHeight: Int): Int {
+        if (outWidth <= 0 || outHeight <= 0) return 1
+        var sample = 1
+        if (targetWidth > 0 && targetHeight > 0) {
+            while (
+                outWidth / (sample * 2) >= targetWidth &&
+                outHeight / (sample * 2) >= targetHeight
+            ) {
+                sample *= 2
+            }
+        } else {
+            val longest = max(outWidth, outHeight)
+            while (longest / sample > 1600) sample *= 2
+        }
+        return sample
+    }
+
+    fun decode(file: File, targetWidth: Int = 0, targetHeight: Int = 0): Bitmap? {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.path, options)
         if (options.outMimeType != "image/png" || options.outWidth <= 0 || options.outHeight <= 0) return null
-        val longest = max(options.outWidth, options.outHeight)
-        options.inSampleSize = 1
-        while (longest / options.inSampleSize > 1600) options.inSampleSize *= 2
+        options.inSampleSize = computeSampleSize(options.outWidth, options.outHeight, targetWidth, targetHeight)
         options.inJustDecodeBounds = false
-        return BitmapFactory.decodeFile(file.path, options)
+        val decoded = BitmapFactory.decodeFile(file.path, options) ?: return null
+        if (targetWidth > 0 && targetHeight > 0) {
+            val coverScale = max(
+                targetWidth.toFloat() / decoded.width.toFloat(),
+                targetHeight.toFloat() / decoded.height.toFloat(),
+            )
+            // Only downscale when significantly larger than the keyboard surface (>1.25x in pixels)
+            // so built-in 1200x900 backgrounds stay pixel-identical while huge custom photos shrink.
+            if (coverScale < 0.8f) {
+                val scaledW = (decoded.width * coverScale).roundToInt().coerceAtLeast(targetWidth)
+                val scaledH = (decoded.height * coverScale).roundToInt().coerceAtLeast(targetHeight)
+                val scaled = Bitmap.createScaledBitmap(decoded, scaledW, scaledH, true)
+                if (scaled !== decoded) decoded.recycle()
+                return scaled
+            }
+        }
+        return decoded
     }
 }
 
@@ -552,6 +583,18 @@ object KeytaoSystemPalette {
 
 object KeytaoThemeResolver {
     private val cache = KeytaoThemeCache<KeytaoImeTheme>()
+    private var cachedSystemScheme: String? = null
+
+    /**
+     * Fast-path returning the already-resolved theme without touching FUSE when the
+     * caller knows no watched theme/reload files have changed and the day/night mode matches.
+     */
+    @Synchronized
+    fun cachedForCurrentSchemeOrNull(context: Context): KeytaoImeTheme? {
+        val scheme = systemColorScheme(context)
+        if (cachedSystemScheme != scheme) return null
+        return cache.lastValue()
+    }
 
     @Synchronized
     fun resolve(context: Context): KeytaoImeTheme {
@@ -600,12 +643,14 @@ object KeytaoThemeResolver {
             reloadStamp = reloadStamp,
         )
         cache.put(signature, theme)
+        cachedSystemScheme = scheme
         return theme
     }
 
     @Synchronized
     fun invalidate() {
         cache.invalidate()
+        cachedSystemScheme = null
     }
 
     private fun effectiveReloadStamp(userRoot: File?, reloadStamp: String?): String = when {
@@ -715,9 +760,13 @@ internal fun themeCacheSignature(
     scheme: String,
 ): String = themeCacheSignature(userTheme, directoryMtimeSignature(fontsDir), reloadStamp, scheme)
 
+@Volatile
+internal var keytaoFileStatObserver: ((String) -> Unit)? = null
+
 internal fun directoryMtimeSignature(dir: File?): String {
     if (dir == null) return "-"
     val path = dir.absolutePath
+    keytaoFileStatObserver?.invoke(path)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
         return runCatching {
             val st = Os.stat(path)
@@ -743,6 +792,7 @@ internal fun directoryMtimeSignature(dir: File?): String {
 
 internal fun fileSignature(file: java.io.File?): String {
     if (file == null) return "-"
+    keytaoFileStatObserver?.invoke(file.absolutePath)
     val metadata = if (file.isFile) "${file.length()}:${file.lastModified()}" else "-"
     return "${file.absolutePath}:$metadata"
 }
