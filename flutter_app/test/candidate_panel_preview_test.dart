@@ -416,11 +416,18 @@ void main() {
             ),
           ),
         );
+        FileImage? unwrapFileImage(ImageProvider provider) => switch (provider) {
+          final FileImage file => file,
+          final ResizeImage resized => unwrapFileImage(resized.imageProvider),
+          _ => null,
+        };
         final background = tester.widget<Image>(
-          find.byWidgetPredicate((w) => w is Image && w.image is FileImage),
+          find.byWidgetPredicate(
+            (w) => w is Image && unwrapFileImage(w.image) != null,
+          ),
         );
         expect(
-          (background.image as FileImage).file.path,
+          unwrapFileImage(background.image)!.file.path,
           '${root.path}/theme-backgrounds/$id.png',
         );
         expect(background.fit, BoxFit.cover);

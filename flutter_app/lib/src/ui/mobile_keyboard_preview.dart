@@ -2190,9 +2190,7 @@ class MobileKeyboardPreview extends StatelessWidget {
                 ),
                 ripple: frame?.ripple(_color(style, 'pressedBackground')),
               ),
-              foregroundDecoration: highlightBorder == null
-                  ? null
-                  : BoxDecoration(border: highlightBorder),
+              foregroundDecoration: BoxDecoration(border: highlightBorder),
               child: frame?.swapForeground == true || frame?.popsLabel == true
                   ? buildBody(
                       frame!.swapForeground
@@ -2263,35 +2261,22 @@ class MobileKeyboardPreview extends StatelessWidget {
         spacing: horizontalGap,
         children: [
           for (final (colIndex, spec) in row.indexed)
-            if (spec.gapLeft == 0 &&
-                spec.gapRight == 0 &&
-                insetX == 0 &&
-                insetY == 0)
-              key(
+            Padding(
+              padding: EdgeInsets.only(
+                left: unitWidth * spec.gapLeft + insetX,
+                right: unitWidth * spec.gapRight + insetX,
+                top: insetY,
+                bottom: insetY,
+              ),
+              child: key(
                 spec,
-                width: math.max(0.0, unitWidth * spec.weight),
-                heightOverride: math.max(0.0, keyHeight),
+                width: math.max(0.0, unitWidth * spec.weight - 2 * insetX),
+                heightOverride: math.max(0.0, keyHeight - 2 * insetY),
                 accentSample: sampleAccent && spec.label == '，',
                 layerRow: layerRow,
                 layerCol: layerRow == null ? null : colIndex,
-              )
-            else
-              Padding(
-                padding: EdgeInsets.only(
-                  left: unitWidth * spec.gapLeft + insetX,
-                  right: unitWidth * spec.gapRight + insetX,
-                  top: insetY,
-                  bottom: insetY,
-                ),
-                child: key(
-                  spec,
-                  width: math.max(0.0, unitWidth * spec.weight - 2 * insetX),
-                  heightOverride: math.max(0.0, keyHeight - 2 * insetY),
-                  accentSample: sampleAccent && spec.label == '，',
-                  layerRow: layerRow,
-                  layerCol: layerRow == null ? null : colIndex,
-                ),
               ),
+            ),
         ],
       );
     }
