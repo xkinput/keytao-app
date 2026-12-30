@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart' show immutable;
 
 import '../rust/api/types.dart';
@@ -18,12 +20,35 @@ String? keyboardVariantId(String id) {
   return id.substring(hash + 1);
 }
 
-/// Active variant of [keyboard], or its main (first) variant when none is
-/// marked current; null for keyboards without variants.
+String? _previewVariantId(String previewLayoutJson) {
+  if (previewLayoutJson.isEmpty) return null;
+  try {
+    final decoded = jsonDecode(previewLayoutJson);
+    if (decoded is Map && decoded['variantId'] is String) {
+      final id = (decoded['variantId'] as String).trim();
+      return id.isEmpty ? null : id;
+    }
+  } catch (_) {}
+  return null;
+}
+
+/// Active variant of [keyboard], or its remembered last-used variant (from
+/// `previewLayoutJson['variantId']`), or its main (first) variant; null for
+/// keyboards without variants.
 KeyboardVariantSummaryDto? activeVariantOf(KeyboardSummaryDto keyboard) {
   if (keyboard.variants.isEmpty) return null;
-  return keyboard.variants.where((v) => v.current).firstOrNull ??
-      keyboard.variants.first;
+  if (keyboard.variants.where((v) => v.current).firstOrNull case final active?) {
+    return active;
+  }
+  if (_previewVariantId(keyboard.previewLayoutJson) case final remembered?) {
+    for (final variant in keyboard.variants) {
+      if (variant.id == remembered ||
+          keyboardVariantId(variant.id) == remembered) {
+        return variant;
+      }
+    }
+  }
+  return keyboard.variants.first;
 }
 
 /// Variant matching [fullOrSuffixId] on [keyboard], falling back to

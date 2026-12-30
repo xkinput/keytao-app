@@ -327,7 +327,11 @@ class _MenuLine extends StatelessWidget {
             : entry.danger
             ? palette.error
             : palette.ink;
-        final iconInk = entry.danger ? palette.error : palette.muted;
+        final iconInk = state == PressState.disabled
+            ? palette.unselected
+            : entry.danger
+            ? palette.error
+            : palette.muted;
         return Container(
           constraints: BoxConstraints(minHeight: touch ? 48 : 32),
           padding: EdgeInsets.symmetric(

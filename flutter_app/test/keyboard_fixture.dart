@@ -20,10 +20,14 @@ import 'view_fixture.dart';
 mixin KeyboardCalls on AppController {
   final applied = <String>[];
   final saved = <(String id, Map<String, dynamic> layout)>[];
+  final addedVariants = <({String sourceId, String name, String? mainVariantName, bool apply})>[];
+  final renamedVariants = <(String id, String newName)>[];
+  final deletedVariants = <String>[];
   final toolbars = <List<Map<String, dynamic>>>[];
   final imports = <({String text, bool overwrite})>[];
   final shared = <String>[];
   final documents = <String, String>{};
+  final lastVariants = <String, String>{};
 
   /// Every call throws it, or fails with it.
   String? failure;
@@ -66,6 +70,49 @@ mixin KeyboardCalls on AppController {
     variants: variants ?? of.variants,
   );
 
+  static String _withVariantId(String rawJson, String? variantId) {
+    final map = Map<String, dynamic>.from(jsonDecode(rawJson) as Map);
+    if (variantId == null || variantId.isEmpty) {
+      map.remove('variantId');
+    } else {
+      map['variantId'] = variantId;
+    }
+    return jsonEncode(map);
+  }
+
+  void _rememberCurrentVariant() {
+    for (final k in keyboards) {
+      if (!k.current || k.variants.isEmpty) continue;
+      final active = k.variants.where((v) => v.current).firstOrNull;
+      if (active != null) {
+        lastVariants[k.id] = keyboardVariantId(active.id) ?? 'main';
+      }
+    }
+  }
+
+  KeyboardSummaryDto _asInactive(KeyboardSummaryDto k) {
+    if (k.variants.isEmpty) return summary(k, current: false);
+    final remembered = lastVariants[k.id];
+    final preview = variantOf(k, remembered) ?? k.variants.first;
+    final previewSuffix = keyboardVariantId(preview.id) ?? 'main';
+    return summary(
+      k,
+      current: false,
+      layoutJson: _withVariantId(preview.previewLayoutJson, previewSuffix),
+      variants: [
+        for (final v in k.variants)
+          KeyboardVariantSummaryDto(
+            id: v.id,
+            name: v.name,
+            current: false,
+            hasMnemonics: v.hasMnemonics,
+            recommendedSchemas: v.recommendedSchemas,
+            previewLayoutJson: v.previewLayoutJson,
+          ),
+      ],
+    );
+  }
+
   @override
   Future<bool> applyKeyboardProfile(String id) async {
     try {
@@ -76,36 +123,27 @@ mixin KeyboardCalls on AppController {
       return false;
     }
     applied.add(id);
+    clearPreviewKeyboardVariant(id);
+    _rememberCurrentVariant();
     final base = keyboardBaseId(id);
     final suffix = keyboardVariantId(id);
     keyboards = [
       for (final k in keyboards)
         if (k.id != base)
-          summary(
-            k,
-            current: false,
-            variants: [
-              for (final v in k.variants)
-                KeyboardVariantSummaryDto(
-                  id: v.id,
-                  name: v.name,
-                  current: false,
-                  hasMnemonics: v.hasMnemonics,
-                  recommendedSchemas: v.recommendedSchemas,
-                  previewLayoutJson: v.previewLayoutJson,
-                ),
-            ],
-          )
+          _asInactive(k)
         else if (k.variants.isEmpty)
           summary(k, current: true)
         else
           () {
             final chosen =
-                variantOf(k, suffix == null ? null : id) ?? k.variants.first;
+                variantOf(k, suffix == null ? lastVariants[base] : id) ??
+                k.variants.first;
+            final chosenSuffix = keyboardVariantId(chosen.id) ?? 'main';
+            lastVariants[base] = chosenSuffix;
             return summary(
               k,
               current: true,
-              layoutJson: chosen.previewLayoutJson,
+              layoutJson: _withVariantId(chosen.previewLayoutJson, chosenSuffix),
               variants: [
                 for (final v in k.variants)
                   KeyboardVariantSummaryDto(
@@ -198,26 +236,16 @@ mixin KeyboardCalls on AppController {
         ? '$nextId#$suffix'
         : result.id;
     documents[docKey] = jsonEncode({...layout, 'name': result.name});
+    if (apply) {
+      _rememberCurrentVariant();
+      if (nextVariants.isNotEmpty) {
+        final chosenSuffix = suffix ?? 'main';
+        lastVariants[nextId] = chosenSuffix;
+      }
+    }
     keyboards = [
       for (final k in keyboards)
-        if (k.id != result.id)
-          apply
-              ? summary(
-                  k,
-                  current: false,
-                  variants: [
-                    for (final v in k.variants)
-                      KeyboardVariantSummaryDto(
-                        id: v.id,
-                        name: v.name,
-                        current: false,
-                        hasMnemonics: v.hasMnemonics,
-                        recommendedSchemas: v.recommendedSchemas,
-                        previewLayoutJson: v.previewLayoutJson,
-                      ),
-                  ],
-                )
-              : k,
+        if (k.id != result.id) apply ? _asInactive(k) : k,
       result,
     ];
     notifyListeners();
@@ -272,12 +300,300 @@ mixin KeyboardCalls on AppController {
   Future<bool> deleteKeyboardProfile(String id) async {
     await _call();
     final base = keyboardBaseId(id);
+    clearPreviewKeyboardVariant(base);
+    lastVariants.remove(base);
     keyboards = [
       for (final k in keyboards)
         if (k.id != base) k,
     ];
     notifyListeners();
     return true;
+  }
+
+  @override
+  Future<KeyboardVariantEditResultDto> addKeyboardVariant(
+    String sourceId,
+    String name, {
+    String? mainVariantName,
+    bool apply = false,
+  }) async {
+    await _call();
+    final trimmed = name.trim();
+    addedVariants.add((
+      sourceId: sourceId,
+      name: trimmed,
+      mainVariantName: mainVariantName?.trim(),
+      apply: apply,
+    ));
+    final src = _keyboard(sourceId);
+    final forked = src.builtIn;
+    final finalId = forked ? 'my.${src.id.split('.').last}' : src.id;
+    final finalName = forked ? '${src.name}（自定义）' : src.name;
+    final usedIds = {
+      for (final v in src.variants) keyboardVariantId(v.id) ?? 'main',
+    };
+    var n = 2;
+    while (usedIds.contains('v$n')) {
+      n++;
+    }
+    final newVid = 'v$n';
+    final srcVariant = src.variants.isEmpty ? null : variantOf(src, sourceId);
+    final copiedLayout =
+        documents[srcVariant?.id ?? src.id] ??
+        srcVariant?.previewLayoutJson ??
+        src.previewLayoutJson;
+    final activeSuffix = src.current
+        ? (keyboardVariantId(activeVariantOf(src)?.id ?? '') ?? 'main')
+        : null;
+    final becomesActive = apply || src.current;
+    final nextActiveSuffix = apply ? newVid : (activeSuffix ?? 'main');
+
+    final existingVariants = src.variants.isEmpty
+        ? [
+            KeyboardVariantSummaryDto(
+              id: '$finalId#main',
+              name: (mainVariantName ?? '默认').trim(),
+              current: becomesActive && nextActiveSuffix == 'main',
+              hasMnemonics: src.hasMnemonics,
+              recommendedSchemas: src.recommendedSchemas,
+              previewLayoutJson: src.previewLayoutJson,
+            ),
+          ]
+        : [
+            for (final v in src.variants)
+              () {
+                final vs = keyboardVariantId(v.id) ?? 'main';
+                return KeyboardVariantSummaryDto(
+                  id: '$finalId#$vs',
+                  name: v.name,
+                  current: becomesActive && nextActiveSuffix == vs,
+                  hasMnemonics: v.hasMnemonics,
+                  recommendedSchemas: v.recommendedSchemas,
+                  previewLayoutJson: v.previewLayoutJson,
+                );
+              }(),
+          ];
+    final addedVariant = KeyboardVariantSummaryDto(
+      id: '$finalId#$newVid',
+      name: trimmed,
+      current: becomesActive && nextActiveSuffix == newVid,
+      hasMnemonics: srcVariant?.hasMnemonics ?? src.hasMnemonics,
+      recommendedSchemas:
+          srcVariant?.recommendedSchemas ?? src.recommendedSchemas,
+      previewLayoutJson: _withVariantId(copiedLayout, newVid),
+    );
+    final allVariants = [...existingVariants, addedVariant];
+    if (becomesActive) {
+      _rememberCurrentVariant();
+      lastVariants[finalId] = nextActiveSuffix;
+    }
+    final previewJson = allVariants
+        .firstWhere(
+          (v) =>
+              keyboardVariantId(v.id) ==
+              (becomesActive
+                  ? nextActiveSuffix
+                  : (lastVariants[finalId] ?? 'main')),
+          orElse: () => allVariants.first,
+        )
+        .previewLayoutJson;
+    final result = summary(
+      src,
+      id: finalId,
+      name: finalName,
+      builtIn: false,
+      current: becomesActive,
+      layoutJson: previewJson,
+      variants: allVariants,
+    );
+    documents['$finalId#$newVid'] = copiedLayout;
+    if (forked) {
+      for (final v in existingVariants) {
+        final vs = keyboardVariantId(v.id) ?? 'main';
+        documents[v.id] =
+            documents['${src.id}#$vs'] ??
+            documents[src.id] ??
+            v.previewLayoutJson;
+      }
+    }
+    keyboards = [
+      for (final k in keyboards)
+        if (k.id != result.id) becomesActive ? _asInactive(k) : k,
+      result,
+    ];
+    notifyListeners();
+    return KeyboardVariantEditResultDto(
+      summary: result,
+      openId: '$finalId#$newVid',
+    );
+  }
+
+  @override
+  Future<KeyboardVariantEditResultDto> renameKeyboardVariant(
+    String id,
+    String newName,
+  ) async {
+    await _call();
+    final trimmed = newName.trim();
+    renamedVariants.add((id, trimmed));
+    final src = _keyboard(id);
+    final suffix = keyboardVariantId(id) ?? 'main';
+    final forked = src.builtIn;
+    final finalId = forked ? 'my.${src.id.split('.').last}' : src.id;
+    final finalName = forked ? '${src.name}（自定义）' : src.name;
+    final becomesActive = src.current;
+    final nextVariants = [
+      for (final v in src.variants)
+        () {
+          final vs = keyboardVariantId(v.id) ?? 'main';
+          return KeyboardVariantSummaryDto(
+            id: '$finalId#$vs',
+            name: vs == suffix ? trimmed : v.name,
+            current: becomesActive && v.current,
+            hasMnemonics: v.hasMnemonics,
+            recommendedSchemas: v.recommendedSchemas,
+            previewLayoutJson: v.previewLayoutJson,
+          );
+        }(),
+    ];
+    final result = summary(
+      src,
+      id: finalId,
+      name: finalName,
+      builtIn: false,
+      current: becomesActive,
+      variants: nextVariants,
+    );
+    if (forked) {
+      for (final v in nextVariants) {
+        final vs = keyboardVariantId(v.id) ?? 'main';
+        documents[v.id] =
+            documents['${src.id}#$vs'] ??
+            documents[src.id] ??
+            v.previewLayoutJson;
+      }
+    }
+    if (becomesActive) {
+      _rememberCurrentVariant();
+      final activeSuffix = keyboardVariantId(
+        nextVariants.where((v) => v.current).firstOrNull?.id ?? '',
+      );
+      if (activeSuffix != null) lastVariants[finalId] = activeSuffix;
+    }
+    keyboards = [
+      for (final k in keyboards)
+        if (k.id != result.id) becomesActive ? _asInactive(k) : k,
+      result,
+    ];
+    notifyListeners();
+    return KeyboardVariantEditResultDto(
+      summary: result,
+      openId: '$finalId#$suffix',
+    );
+  }
+
+  @override
+  Future<KeyboardVariantEditResultDto> deleteKeyboardVariant(String id) async {
+    await _call();
+    deletedVariants.add(id);
+    final src = _keyboard(id);
+    final suffix = keyboardVariantId(id) ?? 'main';
+    if (suffix == 'main') throw StateError('主布局变体不可删除');
+    final forked = src.builtIn;
+    final finalId = forked ? 'my.${src.id.split('.').last}' : src.id;
+    final finalName = forked ? '${src.name}（自定义）' : src.name;
+    final becomesActive = src.current;
+    final remaining = [
+      for (final v in src.variants)
+        if ((keyboardVariantId(v.id) ?? 'main') != suffix) v,
+    ];
+    final hasVariants = remaining.length > 1;
+    final nextVariants = hasVariants
+        ? [
+            for (final v in remaining)
+              () {
+                final vs = keyboardVariantId(v.id) ?? 'main';
+                final deletedWasCurrent = src.variants.any(
+                  (old) =>
+                      (keyboardVariantId(old.id) ?? 'main') == suffix &&
+                      old.current,
+                );
+                return KeyboardVariantSummaryDto(
+                  id: '$finalId#$vs',
+                  name: v.name,
+                  current:
+                      becomesActive &&
+                      (deletedWasCurrent ? vs == 'main' : v.current),
+                  hasMnemonics: v.hasMnemonics,
+                  recommendedSchemas: v.recommendedSchemas,
+                  previewLayoutJson: v.previewLayoutJson,
+                );
+              }(),
+          ]
+        : const <KeyboardVariantSummaryDto>[];
+    clearPreviewKeyboardVariant(id);
+    clearPreviewKeyboardVariant(finalId);
+    if (becomesActive) {
+      _rememberCurrentVariant();
+      if (hasVariants) {
+        final activeSuffix =
+            keyboardVariantId(
+              nextVariants.where((v) => v.current).firstOrNull?.id ?? '',
+            ) ??
+            'main';
+        lastVariants[finalId] = activeSuffix;
+      } else {
+        lastVariants.remove(finalId);
+      }
+    } else if (!forked) {
+      if (!hasVariants) {
+        lastVariants.remove(finalId);
+      } else if (lastVariants[finalId] == suffix) {
+        lastVariants[finalId] = 'main';
+      }
+    }
+    final resultPreview = hasVariants
+        ? nextVariants
+              .firstWhere(
+                (v) =>
+                    keyboardVariantId(v.id) ==
+                    (lastVariants[finalId] ?? 'main'),
+                orElse: () => nextVariants.first,
+              )
+              .previewLayoutJson
+        : _withVariantId(src.previewLayoutJson, null);
+    final result = summary(
+      src,
+      id: finalId,
+      name: finalName,
+      builtIn: false,
+      current: becomesActive,
+      layoutJson: resultPreview,
+      variants: nextVariants,
+    );
+    if (forked) {
+      documents[finalId] =
+          documents['${src.id}#main'] ??
+          documents[src.id] ??
+          src.previewLayoutJson;
+      for (final v in nextVariants) {
+        final vs = keyboardVariantId(v.id) ?? 'main';
+        documents[v.id] =
+            documents['${src.id}#$vs'] ??
+            documents[src.id] ??
+            v.previewLayoutJson;
+      }
+    }
+    keyboards = [
+      for (final k in keyboards)
+        if (k.id != result.id) becomesActive ? _asInactive(k) : k,
+      result,
+    ];
+    notifyListeners();
+    return KeyboardVariantEditResultDto(
+      summary: result,
+      openId: hasVariants ? '$finalId#main' : finalId,
+    );
   }
 
   @override
@@ -362,10 +678,12 @@ mixin KeyboardCalls on AppController {
 String sampleLayoutJson({
   required String id,
   required String name,
+  String? variantId,
   bool hasMnemonics = false,
   bool withRowSpan = false,
 }) => jsonEncode({
   'id': id,
+  'variantId': ?variantId,
   'name': name,
   'hasMnemonics': hasMnemonics,
   'numberRow': withRowSpan ? 'embedded' : 'auto',
@@ -467,25 +785,37 @@ List<KeyboardSummaryDto> sixKeyboards({
   final keytao26MainJson = sampleLayoutJson(
     id: 'keytao.keytao26',
     name: '键道6',
+    variantId: 'main',
     hasMnemonics: true,
   );
   final keytao26SemiJson = sampleLayoutJson(
     id: 'keytao.keytao26',
     name: '键道6',
+    variantId: 'semicolon',
     hasMnemonics: true,
   );
   final lssp3x5Json = sampleLayoutJson(
     id: 'keytao.lssp_3x5',
     name: '李氏三拼',
+    variantId: 'main',
     withRowSpan: true,
   );
   final lssp4x4Json = sampleLayoutJson(
     id: 'keytao.lssp_3x5',
     name: '李氏三拼',
+    variantId: '4x4',
     withRowSpan: true,
   );
-  final jp12Json = sampleLayoutJson(id: 'keytao.japanese', name: '日语');
-  final jp26Json = sampleLayoutJson(id: 'keytao.japanese', name: '日语');
+  final jp12Json = sampleLayoutJson(
+    id: 'keytao.japanese',
+    name: '日语',
+    variantId: 'main',
+  );
+  final jp26Json = sampleLayoutJson(
+    id: 'keytao.japanese',
+    name: '日语',
+    variantId: 'romaji',
+  );
 
   bool isVariantCurrent(String base, String variantId, {bool isMain = false}) =>
       currentBase == base &&

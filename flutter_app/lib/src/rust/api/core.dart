@@ -956,6 +956,30 @@ Future<KeyboardSummaryDto> renameKeyboard({
   required String newName,
 }) => RustLib.instance.api.crateApiCoreRenameKeyboard(id: id, newName: newName);
 
+Future<KeyboardVariantEditResultDto> addKeyboardVariant({
+  required String sourceId,
+  required String name,
+  String? mainVariantName,
+  required bool apply,
+}) => RustLib.instance.api.crateApiCoreAddKeyboardVariant(
+  sourceId: sourceId,
+  name: name,
+  mainVariantName: mainVariantName,
+  apply: apply,
+);
+
+Future<KeyboardVariantEditResultDto> renameKeyboardVariant({
+  required String id,
+  required String newName,
+}) => RustLib.instance.api.crateApiCoreRenameKeyboardVariant(
+  id: id,
+  newName: newName,
+);
+
+Future<KeyboardVariantEditResultDto> deleteKeyboardVariant({
+  required String id,
+}) => RustLib.instance.api.crateApiCoreDeleteKeyboardVariant(id: id);
+
 Future<ImeUiSettingsDto> getImeUiSettings() =>
     RustLib.instance.api.crateApiCoreGetImeUiSettings();
 

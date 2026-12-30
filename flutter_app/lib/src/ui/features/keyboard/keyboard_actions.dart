@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -95,12 +97,18 @@ mixin KeyboardActions<T extends StatefulWidget> on State<T> {
 
   /// One of the actions runs.
   bool working = false;
+  Completer<void>? _workDone;
+
+  /// Waits until any running [perform] finishes.
+  Future<void> waitForWork() => _workDone?.future ?? Future.value();
 
   /// What went wrong, for a banner on the page.
   String? problem;
 
   Future<void> perform(Future<void> Function() action) async {
     if (working || controller.busy) return;
+    final done = Completer<void>();
+    _workDone = done;
     setState(() {
       working = true;
       problem = null;
@@ -110,6 +118,8 @@ mixin KeyboardActions<T extends StatefulWidget> on State<T> {
     } catch (failure) {
       if (mounted) setState(() => problem = errorText(failure));
     } finally {
+      _workDone = null;
+      if (!done.isCompleted) done.complete();
       if (mounted) setState(() => working = false);
     }
   }

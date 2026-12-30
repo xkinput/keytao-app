@@ -2293,6 +2293,40 @@ pub fn rename_keyboard(id: String, new_name: String) -> Result<KeyboardSummaryDt
     )?)
 }
 
+pub fn add_keyboard_variant(
+    source_id: String,
+    name: String,
+    main_variant_name: Option<String>,
+    apply: bool,
+) -> Result<KeyboardVariantEditResultDto, String> {
+    runtime::dto(keytao_app_core::keyboard_library::add_keyboard_variant(
+        theme_library_host()?,
+        &source_id,
+        &name,
+        main_variant_name.as_deref(),
+        apply,
+    )?)
+}
+
+pub fn rename_keyboard_variant(
+    id: String,
+    new_name: String,
+) -> Result<KeyboardVariantEditResultDto, String> {
+    runtime::dto(
+        keytao_app_core::keyboard_library::rename_keyboard_variant(
+            theme_library_host()?,
+            &id,
+            &new_name,
+        )?,
+    )
+}
+
+pub fn delete_keyboard_variant(id: String) -> Result<KeyboardVariantEditResultDto, String> {
+    runtime::dto(
+        keytao_app_core::keyboard_library::delete_keyboard_variant(theme_library_host()?, &id)?,
+    )
+}
+
 pub fn get_ime_ui_settings() -> Result<ImeUiSettingsDto, String> {
     let state = runtime::state()?;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
