@@ -1291,7 +1291,13 @@ fn input_stat_signature_runtime(
     )
 }
 
+/// Phones keep the package's own-word file equal to the control root, so a difference means
+/// a word was added while the build ran. On desktops the user may edit the package's copy,
+/// and that difference is permanent: requiring equality there would never be ready.
 fn is_keytao_user_dictionary_package(dirs: &RuntimeDirs, has_local_user_dict: bool) -> bool {
+    if !cfg!(any(target_os = "ios", target_os = "android", test)) {
+        return false;
+    }
     if has_local_user_dict {
         return true;
     }
