@@ -813,7 +813,8 @@ while True:
         Some(std::path::PathBuf::from("/fake/model.gguf")),
     );
 
-    let cross = crate::reload_bus::subscribe_voice_toggle_cross_process().expect("voice inotify");
+    let (mut watcher, existing) = crate::reload_bus::VoiceSignalWatcher::new();
+    assert!(!existing);
     let mut compositor = Compositor::new();
     let context_id = 0xff00_0000;
     compositor.activate(context_id);
@@ -826,7 +827,29 @@ while True:
     compositor.app.session.set_ascii_mode(false);
     compositor.requests();
 
-    // 1) Open composition, then click tray voice menu while context stays active.
+    let wait_listening = |compositor: &mut Compositor| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            {
+                let qh = compositor.queue.handle();
+                compositor.app.tick_voice(&qh);
+            }
+            if compositor.app.voice.voice_bar.is_some()
+                || compositor
+                    .app
+                    .voice
+                    .voice_aux_last
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("🎤"))
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("dictation did not reach Listening (READY) within 3s");
+    };
+
+    // 1) Open composition, then click tray voice menu while context already has settled focus.
     {
         let qh = compositor.queue.handle();
         compositor
@@ -837,12 +860,17 @@ while True:
     compositor.requests();
 
     crate::reload_bus::request_voice_toggle();
-    assert!(cross.take(), "KWin process must wake via inotify on tray click");
+    assert!(
+        watcher.handle_revents(libc::POLLIN),
+        "KWin process must wake via inotify on tray click"
+    );
+    let settled = std::time::Instant::now() + Duration::from_millis(60);
+    compositor.app.menu_voice_gate.on_click_notified(settled);
     {
         let qh = compositor.queue.handle();
-        assert!(compositor.app.maybe_claim_menu_voice_toggle(&qh));
+        assert!(compositor.app.maybe_claim_menu_voice_toggle_at(&qh, settled));
         // Second claim sees nothing left.
-        assert!(!compositor.app.maybe_claim_menu_voice_toggle(&qh));
+        assert!(!compositor.app.maybe_claim_menu_voice_toggle_at(&qh, settled));
     }
     let field_active = compositor.app.field_id();
     assert!(crate::voice::global().is_active_for(field_active));
@@ -861,12 +889,18 @@ while True:
         .swallowed_ai_keys
         .take_release(crate::ai_actions::LinuxPhysicalKey::new(19, b'r' as u32), None));
 
-    // Clicking the menu again while active ends dictation normally and commits recognized text.
+    // Wait until helper answers START with READY (Listening) before clicking again;
+    // toggling while still in Starting cancels instead of finishing (same as shortcut).
+    wait_listening(&mut compositor);
+
+    // Clicking the menu again while listening ends dictation normally and commits recognized text.
     crate::reload_bus::request_voice_toggle();
-    assert!(cross.take());
+    assert!(watcher.handle_revents(libc::POLLIN));
+    let settled2 = std::time::Instant::now() + Duration::from_millis(60);
+    compositor.app.menu_voice_gate.on_click_notified(settled2);
     {
         let qh = compositor.queue.handle();
-        assert!(compositor.app.maybe_claim_menu_voice_toggle(&qh));
+        assert!(compositor.app.maybe_claim_menu_voice_toggle_at(&qh, settled2));
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     let mut saw_voice_commit = false;
@@ -884,13 +918,17 @@ while True:
     }
     assert!(saw_voice_commit, "second tray click must finish dictation and commit text");
 
-    // 2) Tray menu took focus (Deactivate) -> click waits until Activate returns.
+    // 2) Tray menu took focus while idle (Deactivate) -> click waits until Activate settles (50 ms).
     compositor.event(compositor.input_method.id().protocol_id(), 1, &[context_id]);
     compositor.dispatch();
     assert!(!compositor.app.active);
 
     crate::reload_bus::request_voice_toggle();
-    assert!(cross.take());
+    assert!(watcher.handle_revents(libc::POLLIN));
+    compositor
+        .app
+        .menu_voice_gate
+        .on_click_notified(std::time::Instant::now());
     {
         let qh = compositor.queue.handle();
         assert!(
@@ -899,33 +937,90 @@ while True:
         );
     }
 
-    // Focus returns to a normal field -> claims the pending request and starts dictation.
+    // Focus returns to a normal field -> must wait 50 ms before claiming.
     let context_id_2 = 0xff00_0001;
+    let before_activate_2 = std::time::Instant::now();
     compositor.activate(context_id_2);
     {
         let qh = compositor.queue.handle();
-        assert!(compositor.app.maybe_claim_menu_voice_toggle(&qh));
+        assert!(
+            !compositor
+                .app
+                .maybe_claim_menu_voice_toggle_at(&qh, before_activate_2),
+            "must not claim immediately on Activate before 50 ms settle"
+        );
+        let timeout = compositor
+            .app
+            .menu_voice_gate
+            .poll_timeout_ms(before_activate_2, true);
+        assert_eq!(
+            timeout, 50,
+            "waiting click on unsettled focus must arm 50 ms settle timeout"
+        );
+        let after_settle = std::time::Instant::now() + Duration::from_millis(60);
+        assert!(compositor
+            .app
+            .maybe_claim_menu_voice_toggle_at(&qh, after_settle));
     }
     assert!(crate::voice::global().is_active_for(compositor.app.field_id()));
+    wait_listening(&mut compositor);
 
-    // 3) Deactivate, click tray, refocus into a PASSWORD field -> consumes request without starting.
+    // 3) L1: Deactivate cancels running dictation -> menu click within 5 s takes request and starts nothing.
     compositor.event(compositor.input_method.id().protocol_id(), 1, &[context_id_2]);
     compositor.dispatch();
     crate::reload_bus::request_voice_toggle();
-    assert!(cross.take());
+    assert!(watcher.handle_revents(libc::POLLIN));
+    compositor
+        .app
+        .menu_voice_gate
+        .on_click_notified(std::time::Instant::now());
     let context_id_3 = 0xff00_0002;
-    compositor.event(compositor.input_method.id().protocol_id(), 0, &[context_id_3]);
-    // ContentType(hint=0, purpose=8 [password]) on the new context (opcode 2) in the same batch.
-    compositor.event(context_id_3, 2, &[0, 8]);
+    compositor.activate(context_id_3);
+    {
+        let qh = compositor.queue.handle();
+        let after_settle = std::time::Instant::now() + Duration::from_millis(60);
+        assert!(compositor
+            .app
+            .maybe_claim_menu_voice_toggle_at(&qh, after_settle));
+    }
+    assert!(
+        !crate::voice::global().is_active_for(compositor.app.field_id()),
+        "L1: menu click within 5 s of focus-out cancel must not start a new dictation"
+    );
+    assert!(crate::reload_bus::claim_voice_toggle_request().is_none());
+
+    // 4) L2: Deactivate, click tray, Activate, delayed ContentType(PASSWORD) arrives before settle -> no claim/start.
+    compositor.event(compositor.input_method.id().protocol_id(), 1, &[context_id_3]);
+    compositor.dispatch();
+    crate::reload_bus::request_voice_toggle();
+    assert!(watcher.handle_revents(libc::POLLIN));
+    compositor
+        .app
+        .menu_voice_gate
+        .on_click_notified(std::time::Instant::now());
+    let context_id_4 = 0xff00_0003;
+    let before_activate_4 = std::time::Instant::now();
+    compositor.activate(context_id_4);
+    {
+        let qh = compositor.queue.handle();
+        assert!(!compositor
+            .app
+            .maybe_claim_menu_voice_toggle_at(&qh, before_activate_4));
+    }
+    // Delayed ContentType(hint=0, purpose=8 [password]) arrives in a separate packet before 50 ms.
+    compositor.event(context_id_4, 2, &[0, 8]);
     compositor.dispatch();
     assert!(!compositor.app.session.input_policy().composing);
     {
         let qh = compositor.queue.handle();
-        assert!(compositor.app.maybe_claim_menu_voice_toggle(&qh));
+        let after_settle = std::time::Instant::now() + Duration::from_millis(60);
+        assert!(!compositor
+            .app
+            .maybe_claim_menu_voice_toggle_at(&qh, after_settle));
     }
     assert!(
         !crate::voice::global().is_active_for(compositor.app.field_id()),
-        "password field must consume the click without starting dictation"
+        "L2: password field arriving before focus settle must not start dictation"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

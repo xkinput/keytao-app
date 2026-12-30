@@ -72,7 +72,7 @@ use crate::{
     reload_bus,
     surrounding::SurroundingText,
     voice::{self, BackendKind, FieldId, KeyIntercept},
-    voice_wiring::{BackendVoiceGuard, WlrootsVoiceHost, WlrootsVoiceState},
+    voice_wiring::{self, BackendVoiceGuard, WlrootsVoiceHost, WlrootsVoiceState},
     wayland_common::{
         deadline_active, key_repeats, key_sym, mode_hint_deadline, panel_poll_timeout_ms,
         poll_timeout_ms, preedit_cursor_bytes, strip_stale_corrections, take_expired_deadline,
@@ -175,6 +175,7 @@ struct App {
     ascii_mode: bool,
     mode_hint_until: Option<Instant>,
     voice: WlrootsVoiceState,
+    menu_voice_gate: voice_wiring::MenuVoiceGate,
     voice_buttons: Vec<(PanelRect, keytao_theme::voice_bar::VoiceBarButtonAction)>,
     voice_pressed: Option<keytao_theme::voice_bar::VoiceBarButtonAction>,
 }
@@ -231,6 +232,7 @@ impl App {
             mode_hint_until: None,
             wayland_unavailable: false,
             voice: WlrootsVoiceState::new(),
+            menu_voice_gate: voice_wiring::MenuVoiceGate::default(),
             voice_buttons: Vec::new(),
             voice_pressed: None,
         }
@@ -294,7 +296,10 @@ impl App {
         }
     }
 
-    fn apply_voice_tick(&mut self, tick: voice::VoiceTick, qh: &QueueHandle<Self>) {
+    fn with_voice_host<F>(&mut self, qh: &QueueHandle<Self>, action: F)
+    where
+        F: FnOnce(&mut WlrootsVoiceState, &mut dyn WlrootsVoiceHost),
+    {
         let mut voice_state = std::mem::take(&mut self.voice);
         let mut bar_sync = None;
         {
@@ -326,8 +331,8 @@ impl App {
                     self.app.ime_state = None;
                     sent
                 }
-                fn commit_toggle_composition(&mut self, _serial: u32) -> bool {
-                    false
+                fn commit_toggle_composition(&mut self, serial: u32) -> bool {
+                    self.commit_composition_alone(serial)
                 }
                 fn commit_voice_text(&mut self, text: &str, serial: u32) -> bool {
                     let Some(im) = &self.app.input_method else {
@@ -350,7 +355,7 @@ impl App {
                 app: self,
                 bar_sync: &mut bar_sync,
             };
-            voice_state.apply_tick(tick, voice::global(), &mut host);
+            action(&mut voice_state, &mut host);
         }
         self.voice = voice_state;
         if let Some((has_bar, had_bar)) = bar_sync {
@@ -358,6 +363,12 @@ impl App {
         } else if self.panel_visible && self.ime_state.is_none() && self.voice.voice_bar.is_none() {
             self.redraw_panel(qh);
         }
+    }
+
+    fn apply_voice_tick(&mut self, tick: voice::VoiceTick, qh: &QueueHandle<Self>) {
+        self.with_voice_host(qh, |voice_state, host| {
+            voice_state.apply_tick(tick, voice::global(), host);
+        });
     }
 
     fn tick_voice(&mut self, qh: &QueueHandle<Self>) {
@@ -372,84 +383,29 @@ impl App {
     }
 
     fn maybe_claim_menu_voice_toggle(&mut self, qh: &QueueHandle<Self>) -> bool {
-        if !self.voice.can_commit(self.input_method.is_some()) {
+        let ready = self.voice.can_commit(self.input_method.is_some())
+            && self.session.input_policy().composing;
+        if self.menu_voice_gate.decision(Instant::now(), ready)
+            != voice_wiring::MenuClaimDecision::ClaimNow
+        {
             return false;
         }
-        if !reload_bus::claim_voice_toggle_request() {
+        let clicked_at_ms = reload_bus::claim_voice_toggle_request();
+        self.menu_voice_gate.finish_claim_attempt();
+        let Some(clicked_at_ms) = clicked_at_ms else {
             return false;
-        }
-        self.handle_menu_voice_toggle(qh);
-        true
-    }
-
-    fn handle_menu_voice_toggle(&mut self, qh: &QueueHandle<Self>) {
+        };
         crate::engine::sync_voice_available(&self.session, voice::global().is_available());
         let has_open_comp = self.has_open_composition();
-        let theme = self.theme_resolver.current();
-        let mut voice_state = std::mem::take(&mut self.voice);
-        let mut bar_sync = None;
-        {
-            struct MenuToggleHost<'a> {
-                app: &'a mut App,
-                theme: &'a ResolvedImeTheme,
-                bar_sync: &'a mut Option<(bool, bool)>,
-            }
-            impl WlrootsVoiceHost for MenuToggleHost<'_> {
-                fn has_input_method(&self) -> bool {
-                    self.app.input_method.is_some()
-                }
-                fn policy_composing(&self) -> bool {
-                    self.app.session.input_policy().composing
-                }
-                fn engine_enabled(&self) -> bool {
-                    reload_bus::engine_enabled()
-                }
-                fn has_open_composition(&self) -> bool {
-                    self.app.has_open_composition()
-                }
-                fn commit_composition_alone(&mut self, serial: u32) -> bool {
-                    let sent = if let Some(committed) = self.app.session.commit_composition() {
-                        self.app.apply_state_to_input_method_with_serial(
-                            &committed,
-                            self.theme,
-                            serial,
-                        )
-                    } else {
-                        false
-                    };
-                    self.app.ime_state = None;
-                    sent
-                }
-                fn commit_toggle_composition(&mut self, serial: u32) -> bool {
-                    self.commit_composition_alone(serial)
-                }
-                fn commit_voice_text(&mut self, text: &str, serial: u32) -> bool {
-                    let Some(im) = &self.app.input_method else {
-                        return false;
-                    };
-                    im.commit_string(text.to_owned());
-                    im.commit(serial);
-                    self.app.surrounding_text.apply_commit("", text);
-                    true
-                }
-                fn sync_voice_bar(&mut self, has_bar: bool, had_bar: bool) {
-                    *self.bar_sync = Some((has_bar, had_bar));
-                }
-                fn record_swallowed(&mut self, _key: crate::ai_actions::LinuxPhysicalKey) {}
-            }
-            let mut host = MenuToggleHost {
-                app: self,
-                theme: &theme,
-                bar_sync: &mut bar_sync,
-            };
-            let _ = voice_state.handle_menu_toggle(has_open_comp, voice::global(), &mut host);
-        }
-        self.voice = voice_state;
-        if let Some((has_bar, had_bar)) = bar_sync {
-            self.sync_voice_bar_ui(has_bar, had_bar, qh);
-        } else if self.panel_visible && self.ime_state.is_none() && self.voice.voice_bar.is_none() {
-            self.redraw_panel(qh);
-        }
+        self.with_voice_host(qh, |voice_state, host| {
+            let _ = voice_state.handle_menu_toggle(
+                clicked_at_ms,
+                has_open_comp,
+                voice::global(),
+                host,
+            );
+        });
+        true
     }
 
     fn setup_ime(&mut self, qh: &QueueHandle<Self>) {
@@ -971,6 +927,14 @@ impl App {
             if timeout < 0 || effective_voice < timeout {
                 timeout = effective_voice;
             }
+        }
+        let menu_settle = self.menu_voice_gate.poll_timeout_ms(
+            Instant::now(),
+            self.voice.can_commit(self.input_method.is_some())
+                && self.session.input_policy().composing,
+        );
+        if menu_settle >= 0 && (timeout < 0 || menu_settle < timeout) {
+            timeout = menu_settle;
         }
         timeout
     }
@@ -1695,7 +1659,8 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
             zwp_input_method_v2::Event::Done => {
                 // `done` makes every double-buffered event since the last one
                 // current, in the order the protocol lists them.
-                let effect = state.voice.on_done(Instant::now(), voice::global());
+                let now = Instant::now();
+                let effect = state.voice.on_done(now, voice::global());
                 if state.surrounding_text.done() {
                     let session_pruned = state.prune_session_corrections();
                     if state.panel_visible {
@@ -1723,6 +1688,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                         }
                         if !effect.continued_field {
                             state.swallowed_ai_keys.clear();
+                            state.menu_voice_gate.on_focus_in(now);
                         }
                         tracing::debug!(
                             "IME activated (continued_field={})",
@@ -1730,6 +1696,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                         );
                     }
                     Some(false) => {
+                        state.menu_voice_gate.on_focus_out();
                         let had_deployment_hint = state.deployment_text.is_some();
                         state.deployment.reset();
                         state.deployment_text = None;
@@ -1778,6 +1745,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for App {
                 }
             }
             zwp_input_method_v2::Event::Unavailable => {
+                state.menu_voice_gate.on_focus_out();
                 state.end_voice_field(Some(qh));
                 runtime_log::drain_key_stats();
                 state.surrounding_text.invalidate();
@@ -2262,7 +2230,10 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
 
     let reload_signal = reload_bus::subscribe();
     let prediction_signal = reload_bus::subscribe_prediction();
-    let voice_signal = reload_bus::subscribe_voice_toggle();
+    let (mut voice_watcher, initial_voice_click) = reload_bus::VoiceSignalWatcher::new();
+    if initial_voice_click {
+        app.menu_voice_gate.on_click_notified(Instant::now());
+    }
 
     tracing::info!("Wayland IME running (popup-surface positioning)");
     let mut activity = Some(crate::hot_update::activity());
@@ -2353,13 +2324,15 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
                 revents: 0,
             });
         }
-        if let Some(signal) = &voice_signal {
+        let voice_pfd_idx = voice_watcher.fd().map(|fd| {
+            let idx = pfds.len();
             pfds.push(libc::pollfd {
-                fd: signal.as_raw_fd(),
+                fd,
                 events: libc::POLLIN,
                 revents: 0,
             });
-        }
+            idx
+        });
         let ready =
             unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if ready < 0 {
@@ -2381,9 +2354,10 @@ pub fn run(engine: CoreEngine, frontend: crate::frontend::Frontend) -> Result<()
                 app.handle_prediction(&qh);
             }
         }
-        if let Some(signal) = &voice_signal {
-            if signal.take() {
+        if let Some(idx) = voice_pfd_idx {
+            if voice_watcher.handle_revents(pfds[idx].revents) {
                 activity.get_or_insert_with(crate::hot_update::activity);
+                app.menu_voice_gate.on_click_notified(Instant::now());
             }
         }
         if pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {

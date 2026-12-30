@@ -218,14 +218,21 @@ impl IBusFactory {
             cursor.clone(),
         );
         let engine_field = Arc::new(AtomicU64::new(next_gnome_field_id()));
-        let focused = Arc::new(AtomicBool::new(false));
+        let menu_voice = Arc::new(ibus_shared::MenuVoiceSync::default());
         let voice_task = Arc::new(Mutex::new(voice_wiring::VoiceTickerSlot::default()));
+        let voice_menu_task = signal_ctxt.clone().map(|ctxt| {
+            let menu_voice = menu_voice.clone();
+            tokio::spawn(async move {
+                watch_gnome_voice_toggle_requests(ctxt, menu_voice).await;
+            })
+            .abort_handle()
+        });
         server
             .at(
                 path.clone(),
                 IBusEngine {
                     field_id: engine_field.clone(),
-                    focused: focused.clone(),
+                    menu_voice: menu_voice.clone(),
                     session: session.clone(),
                     control_alt_tap: ControlAltTap::default(),
                     swallowed_ai_keys: crate::ai_actions::SwallowedAiKeys::default(),
@@ -251,8 +258,9 @@ impl IBusFactory {
                 path.clone(),
                 IBusEngineService {
                     field_id: engine_field,
-                    focused,
+                    menu_voice,
                     voice_task,
+                    voice_menu_task: Mutex::new(voice_menu_task),
                     session,
                     deployment: deployment.clone(),
                     x11_panel_tx: self.x11_panel_tx.clone(),
@@ -284,16 +292,6 @@ impl IBusFactory {
                 }
             }
         });
-        deployment.watch_voice_toggle(|ctxt| async move {
-            let server = ctxt.connection().object_server();
-            if let Ok(engine) = server.interface::<_, IBusEngine>(ctxt.path()).await {
-                let _ = engine
-                    .get()
-                    .await
-                    .maybe_claim_menu_voice_toggle(&ctxt)
-                    .await;
-            }
-        });
         zvariant::OwnedObjectPath::try_from(path)
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
     }
@@ -321,7 +319,7 @@ fn next_gnome_field_id() -> u64 {
 
 pub struct IBusEngine {
     field_id: Arc<AtomicU64>,
-    focused: Arc<AtomicBool>,
+    menu_voice: Arc<ibus_shared::MenuVoiceSync>,
     session: ImeSession,
     control_alt_tap: ControlAltTap,
     swallowed_ai_keys: crate::ai_actions::SwallowedAiKeys,
@@ -400,8 +398,16 @@ impl IBusEngine {
 
     /// Single "this field has ended" entry point for GNOME IBus engine.
     async fn end_voice_field(&self) {
+        self.end_voice_field_inner(false).await;
+    }
+
+    async fn end_voice_field_inner(&self, focus_out: bool) {
         let field = self.current_field_id();
-        let ended = voice::global().end_field(field);
+        let ended = if focus_out {
+            voice::global().end_field_on_focus_out(field)
+        } else {
+            voice::global().end_field(field)
+        };
         let stopped = self.stop_voice_task();
         if ended || stopped {
             self.hide_voice_ui().await;
@@ -556,21 +562,11 @@ impl IBusEngine {
         }
     }
 
-    async fn maybe_claim_menu_voice_toggle(&self, ctxt: &SignalContext<'_>) -> bool {
-        if !self.focused.load(Ordering::Acquire) {
-            return false;
-        }
-        if !crate::reload_bus::claim_voice_toggle_request() {
-            return false;
-        }
-        self.trigger_menu_voice_toggle(ctxt).await;
-        true
-    }
-
-    async fn trigger_menu_voice_toggle(&self, ctxt: &SignalContext<'_>) {
+    async fn trigger_menu_voice_toggle(&self, ctxt: &SignalContext<'_>, clicked_at_ms: u64) {
         crate::engine::sync_voice_available(&self.session, voice::global().is_available());
         let Some(tick) = voice_wiring::handle_ibus_voice_toggle_without_key(
             self.current_field_id(),
+            clicked_at_ms,
             self.session.input_policy().composing,
             crate::reload_bus::engine_enabled(),
             voice::global(),
@@ -821,6 +817,8 @@ impl IBusEngine {
             if let Some(ctxt) = &self.signal_ctxt {
                 self.clear_ui(ctxt).await;
             }
+        } else if change.policy.composing {
+            self.menu_voice.notify_if_waiting();
         }
     }
 }
@@ -1005,7 +1003,11 @@ impl IBusEngine {
     }
 
     async fn focus_in(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
-        self.focused.store(true, Ordering::Release);
+        // L2: reset stored content type to default on focus_in; never claim
+        // inside focus_in so a follow-up SetContentType(PASSWORD) arrives first.
+        let change = self.content_type.set(0, 0);
+        self.session.set_input_policy(change.policy);
+        self.menu_voice.on_focus_in();
         self.stop_voice_task();
         let new_field = self.rotate_field_id();
         crate::engine::sync_voice_available(&self.session, voice::global().is_available());
@@ -1019,12 +1021,11 @@ impl IBusEngine {
         self.deployment.reset().await;
         let _ = Self::require_surrounding_text(&ctxt).await;
         self.register_mode_property(&ctxt).await;
-        let _ = self.maybe_claim_menu_voice_toggle(&ctxt).await;
     }
 
     async fn focus_out(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
-        self.focused.store(false, Ordering::Release);
-        self.end_voice_field().await;
+        self.menu_voice.on_focus_out();
+        self.end_voice_field_inner(true).await;
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
         self.surrounding_text.invalidate();
@@ -1047,6 +1048,9 @@ impl IBusEngine {
     }
 
     async fn enable(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
+        let change = self.content_type.set(0, 0);
+        self.session.set_input_policy(change.policy);
+        self.menu_voice.on_focus_in();
         self.stop_voice_task();
         let new_field = self.rotate_field_id();
         crate::engine::sync_voice_available(&self.session, voice::global().is_available());
@@ -1063,7 +1067,7 @@ impl IBusEngine {
     }
 
     async fn disable(&self, #[zbus(signal_context)] ctxt: SignalContext<'_>) {
-        self.focused.store(false, Ordering::Release);
+        self.menu_voice.on_focus_out();
         self.end_voice_field().await;
         self.control_alt_tap.clear();
         self.swallowed_ai_keys.clear();
@@ -1166,17 +1170,59 @@ impl IBusEngine {
     }
 }
 
+async fn watch_gnome_voice_toggle_requests(
+    ctxt: SignalContext<'static>,
+    menu_voice: Arc<ibus_shared::MenuVoiceSync>,
+) {
+    menu_voice
+        .run_watcher(|| async {
+            let server = ctxt.connection().object_server();
+            let Ok(iface) = server.interface::<_, IBusEngine>(ctxt.path()).await else {
+                return std::ops::ControlFlow::Break(());
+            };
+            let guard = iface.get().await;
+            let wait = match menu_voice.decision(guard.session.input_policy().composing) {
+                voice_wiring::MenuClaimDecision::ClaimNow => {
+                    let clicked = crate::reload_bus::claim_voice_toggle_request();
+                    menu_voice.finish_claim_attempt();
+                    if let Some(clicked_at_ms) = clicked {
+                        guard.trigger_menu_voice_toggle(&ctxt, clicked_at_ms).await;
+                    }
+                    None
+                }
+                voice_wiring::MenuClaimDecision::Wait(delay) => Some(delay),
+                voice_wiring::MenuClaimDecision::Idle => None,
+            };
+            std::ops::ControlFlow::Continue(wait)
+        })
+        .await;
+}
+
 /// `org.freedesktop.IBus.Service` for an engine object.
 ///
 /// `ibus_proxy_real_destroy()` calls this when the daemon drops an engine; not
 /// answering it would leak one object and one librime session per input context.
 pub struct IBusEngineService {
     field_id: Arc<AtomicU64>,
-    focused: Arc<AtomicBool>,
+    menu_voice: Arc<ibus_shared::MenuVoiceSync>,
     voice_task: Arc<Mutex<voice_wiring::VoiceTickerSlot<tokio::task::AbortHandle>>>,
+    voice_menu_task: Mutex<Option<tokio::task::AbortHandle>>,
     session: ImeSession,
     deployment: Arc<ibus_shared::IbusDeploymentHint>,
     x11_panel_tx: Option<crate::panel::OverlaySender>,
+}
+
+impl Drop for IBusEngineService {
+    fn drop(&mut self) {
+        if let Some(handle) = self
+            .voice_menu_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            handle.abort();
+        }
+    }
 }
 
 // Use the same serialized dispatch as IBusEngine, including Destroy.
@@ -1189,7 +1235,15 @@ impl IBusEngineService {
     ) -> zbus::fdo::Result<()> {
         let _activity = crate::hot_update::activity();
         tracing::info!("IBus Engine: Destroy {}", ctxt.path());
-        self.focused.store(false, Ordering::Release);
+        self.menu_voice.on_focus_out();
+        if let Some(handle) = self
+            .voice_menu_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            handle.abort();
+        }
         runtime_log::drain_key_stats();
         let _ = voice::global().end_field(FieldId::GnomeEngine(
             self.field_id.load(Ordering::Acquire),
@@ -1894,7 +1948,7 @@ mod tests {
         );
         let ibus_engine = IBusEngine {
             field_id: Arc::new(AtomicU64::new(next_gnome_field_id())),
-            focused: Arc::new(AtomicBool::new(false)),
+            menu_voice: Arc::new(ibus_shared::MenuVoiceSync::default()),
             session: session.clone(),
             control_alt_tap: ControlAltTap::default(),
             swallowed_ai_keys: crate::ai_actions::SwallowedAiKeys::default(),
