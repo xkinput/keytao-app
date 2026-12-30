@@ -1235,24 +1235,51 @@ fn prepare_runtime(
 
     let mut selected = selected_schemas(key, &sources, selection)?;
     let mut choices = choices_for(control_root, key, &selected)?;
+    let mut stored_models: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut held_back_models: BTreeMap<String, String> = BTreeMap::new();
     for id in &selected {
         if let Some(model) = choices.models.get(id)
             && model != crate::grammar_models::IMPORTED_MODEL_OFF
+            && !stored_models.contains_key(model)
+            && !held_back_models.contains_key(model)
             && let Some(spec) = crate::grammar_models::find_spec(model)
         {
-            let _ =
-                crate::grammar_models::ensure_model_in_store(control_root, spec, Some(&runtime));
+            match crate::grammar_models::ensure_model_in_store(control_root, spec, Some(&runtime)) {
+                crate::grammar_models::ModelStoreStatus::Stored(path) => {
+                    stored_models.insert(model.clone(), path);
+                }
+                crate::grammar_models::ModelStoreStatus::HeldBackInRuntime(file_name) => {
+                    held_back_models.insert(model.clone(), file_name);
+                }
+                crate::grammar_models::ModelStoreStatus::Unavailable => {}
+            }
         }
         if let Some(model) = choices.rerankers.get(id)
+            && !stored_models.contains_key(model)
+            && !held_back_models.contains_key(model)
             && let Some(spec) = crate::grammar_models::reranker_spec(model)
         {
-            let _ =
-                crate::grammar_models::ensure_model_in_store(control_root, spec, Some(&runtime));
+            match crate::grammar_models::ensure_model_in_store(control_root, spec, Some(&runtime)) {
+                crate::grammar_models::ModelStoreStatus::Stored(path) => {
+                    stored_models.insert(model.clone(), path);
+                }
+                crate::grammar_models::ModelStoreStatus::HeldBackInRuntime(file_name) => {
+                    held_back_models.insert(model.clone(), file_name);
+                }
+                crate::grammar_models::ModelStoreStatus::Unavailable => {}
+            }
         }
     }
-    choices.models.retain(|id, model| selected.contains(id)
-        && (model == crate::grammar_models::IMPORTED_MODEL_OFF || crate::grammar_models::model_path(control_root, model).is_some()));
-    choices.rerankers.retain(|id, model| selected.contains(id) && crate::grammar_models::reranker_spec(model).is_some());
+    choices.models.retain(|id, model| {
+        selected.contains(id)
+            && (model == crate::grammar_models::IMPORTED_MODEL_OFF
+                || stored_models.contains_key(model)
+                || held_back_models.contains_key(model))
+    });
+    choices.rerankers.retain(|id, model| {
+        selected.contains(id)
+            && (stored_models.contains_key(model) || held_back_models.contains_key(model))
+    });
     for (id, model) in choices.models.iter().chain(&choices.rerankers) {
         if let Some(parameters) = choices.parameters_for(id, model)
             && let Some(spec) = crate::grammar_models::downloadable_spec(model) {
@@ -1410,34 +1437,19 @@ fn prepare_runtime(
         }
     }
 
-    for id in [crate::grammar_models::RERANKER_ID, crate::grammar_models::RERANKER_25M_ID] {
-        let Some(spec) = crate::grammar_models::reranker_spec(id) else {
-            continue;
-        };
-        if choices.rerankers.values().any(|model| model == id) {
-            if crate::grammar_models::ensure_model_in_store(control_root, spec, Some(&runtime)).is_none()
-                || crate::grammar_models::model_path(control_root, id).is_none()
+    if crate::grammar_models::hold_back_relative_model_paths() {
+        let is_local_pkg = crate::scheme::is_local_scheme_key(key);
+        for model_id in choices.models.values().collect::<BTreeSet<_>>() {
+            if let Some(spec) = crate::grammar_models::find_spec(model_id)
+                && let Some(stored) = stored_models.get(model_id.as_str())
             {
-                choices.rerankers.retain(|_, model| model != id);
+                let link_name = if is_local_pkg {
+                    format!("{}.gram", crate::grammar_models::imported_override_language(spec.id))
+                } else {
+                    spec.file_name.to_owned()
+                };
+                let _ = crate::wanxiang::link_or_copy_into_runtime(stored, &runtime.join(link_name));
             }
-        } else {
-            choices.rerankers.retain(|_, model| model != id);
-        }
-    }
-    let hold_back_relative = crate::grammar_models::hold_back_relative_model_paths();
-    let is_local_pkg = crate::scheme::is_local_scheme_key(key);
-    for model_id in choices.models.values().collect::<BTreeSet<_>>() {
-        if let Some(spec) = crate::grammar_models::find_spec(model_id)
-            && let Some(stored) =
-                crate::grammar_models::ensure_model_in_store(control_root, spec, Some(&runtime))
-            && hold_back_relative
-        {
-            let link_name = if is_local_pkg {
-                format!("{}.gram", crate::grammar_models::imported_override_language(spec.id))
-            } else {
-                spec.file_name.to_owned()
-            };
-            let _ = crate::wanxiang::link_or_copy_grammar(&stored, &runtime.join(link_name));
         }
     }
     regenerate_custom(
@@ -1446,6 +1458,7 @@ fn prepare_runtime(
         &selected,
         crate::ime_settings::read_candidate_page_size(control_root),
         &choices,
+        &held_back_models,
         &mut owned,
         &mut generated,
         &user,
@@ -2180,12 +2193,14 @@ fn is_stageable_config_yaml(path: &str) -> bool {
             && !path.ends_with(".dict.yml"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn regenerate_custom(
     runtime: &Path,
     key: &str,
     schemas: &[String],
     page_size: Option<u8>,
     choices: &ModelChoices,
+    held_back_models: &BTreeMap<String, String>,
     owned: &mut RuntimeFiles,
     generated: &mut Files,
     user: &Files,
@@ -2286,6 +2301,7 @@ fn regenerate_custom(
         Some(&shipped),
         crate::scheme::is_local_scheme_key(key),
         choices,
+        held_back_models,
     )
     .map_err(CoreError::Other)?;
     {
@@ -2303,7 +2319,13 @@ fn regenerate_custom(
                 .map_err(|error| CoreError::Other(error.to_string()))?;
             let custom = crate::upload_bundle::read_rime_yaml(content.as_bytes())
                 .map_err(|error| CoreError::Other(error.to_string()))?;
-            let Some(model_file) = crate::grammar_models::managed_reranker_model_path(key, model) else { continue; };
+            let Some(model_file) = held_back_models
+                .get(model)
+                .cloned()
+                .or_else(|| crate::grammar_models::managed_reranker_model_path(key, model))
+            else {
+                continue;
+            };
             let parameters = choices.parameters_for(id, model);
             let max_sentences = parameters.and_then(|v| v.get("max_sentences")).copied().unwrap_or(crate::grammar_models::RERANKER_MAX_SENTENCES);
             let cutoff = parameters.and_then(|v| v.get("sentence_cutoff_percent")).copied();

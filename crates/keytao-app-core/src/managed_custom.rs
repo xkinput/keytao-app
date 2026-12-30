@@ -304,7 +304,15 @@ pub(crate) fn strip_file(root: &Path, relative: &str) -> Result<bool, String> {
 
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn regenerate(root: &Path, schemas: &BTreeSet<String>) -> Result<bool, String> {
-    regenerate_with_options(root, "", schemas, None, false, &Default::default())
+    regenerate_with_options(
+        root,
+        "",
+        schemas,
+        None,
+        false,
+        &Default::default(),
+        &BTreeMap::new(),
+    )
 }
 
 pub(crate) fn regenerate_with_options(
@@ -314,6 +322,7 @@ pub(crate) fn regenerate_with_options(
     addon_defaults: Option<&BTreeMap<String, String>>,
     imported_package: bool,
     choices: &crate::runtime_materialize::ModelChoices,
+    held_back_models: &BTreeMap<String, String>,
 ) -> Result<bool, String> {
     let mut changed = false;
     for path in generated_paths(root)? {
@@ -360,6 +369,7 @@ pub(crate) fn regenerate_with_options(
         addon_defaults,
         imported_package,
         choices,
+        held_back_models,
     );
     for (relative, seeded) in seeds {
         if let Some(content) = read_optional_custom(root, &relative)? {
@@ -379,6 +389,7 @@ fn regenerate_patches(
     addon_defaults: Option<&BTreeMap<String, String>>,
     imported_package: bool,
     choices: &crate::runtime_materialize::ModelChoices,
+    held_back_models: &BTreeMap<String, String>,
 ) -> Result<bool, String> {
     let mut changed = false;
     changed |= crate::remove_filter::ensure_for_schemas(root, schemas)?;
@@ -389,6 +400,7 @@ fn regenerate_patches(
         addon_defaults,
         imported_package,
         choices,
+        held_back_models,
     )?;
     changed |= crate::grammar_hint::ensure_for_schemas(root, schemas)?;
     changed |= crate::candidate_page_size::apply_for_schemas(

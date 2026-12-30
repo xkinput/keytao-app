@@ -57,6 +57,14 @@ pub(crate) static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 pub(crate) static FORCE_NO_HARDLINK: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) static SIMULATE_LOW_DISK_SPACE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) static SIMULATE_COPY_ENOSPC: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) static MODEL_BYTES_COPIED: AtomicU64 = AtomicU64::new(0);
 
 const REQUIRED: &[&str] = &[
     "wanxiang.schema.yaml",
@@ -387,7 +395,8 @@ pub(crate) fn migrate_isolated_grammar(core: &Core, root: &Path) -> Result<(), S
     }
     let destination = safe_target(root, SHARED_GRAMMAR_FILE)?;
     if !destination.exists() {
-        link_or_copy_grammar(&legacy, &destination)?;
+        move_or_copy_into_store(&legacy, &destination, false)
+            .map_err(StoreCopyError::into_message)?;
     }
     if !same_file_identity(&legacy, &destination) && !matches_owner(&destination)? {
         return Ok(());
@@ -422,77 +431,165 @@ pub(crate) fn legacy_grammar_needs_redeploy(core: &Core, root: &Path) -> Result<
 
 pub(crate) const MODELS_LOCK_FILE: &str = ".keytao-models.lock";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StorePlacement {
+    AlreadyPresent,
+    Linked,
+    Moved,
+    Copied,
+}
+
+#[derive(Debug)]
+pub(crate) enum StoreCopyError {
+    NoSpace(String),
+    Other(String),
+}
+
+impl StoreCopyError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::NoSpace(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
+fn is_enospc(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::StorageFull {
+        return true;
+    }
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ENOSPC) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(39 | 112)) {
+        return true;
+    }
+    false
+}
+
+fn map_copy_io_error(error: io::Error) -> StoreCopyError {
+    if is_enospc(&error) {
+        StoreCopyError::NoSpace(error.to_string())
+    } else {
+        StoreCopyError::Other(error.to_string())
+    }
+}
+
+/// Place a model file into `models/<file>` via hard link, optional atomic rename
+/// (strictly limited to backups and legacy root files, never a live runtime), or
+/// space-checked streamed copy under `models/.keytao-models.lock`.
 pub(crate) fn move_or_copy_into_store(
     source: &Path,
     destination: &Path,
     allow_rename: bool,
-) -> Result<(), String> {
+) -> Result<StorePlacement, StoreCopyError> {
     if destination.exists() {
-        return Ok(());
-    }
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    #[cfg(test)]
-    let allow_hardlink = !FORCE_NO_HARDLINK.load(Ordering::SeqCst);
-    #[cfg(not(test))]
-    let allow_hardlink = true;
-    if allow_hardlink {
-        match fs::hard_link(source, destination) {
-            Ok(()) => return Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
-            Err(_) => {}
-        }
-    }
-    if allow_rename {
-        let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-        let _models_lock = crate::package_fs::file_lease(&parent.join(MODELS_LOCK_FILE), true)
-            .map_err(|error| error.to_string())?;
-        if destination.exists() {
-            return Ok(());
-        }
-        match fs::rename(source, destination) {
-            Ok(()) => return Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
-            Err(_) => {}
-        }
-    }
-    link_or_copy_grammar(source, destination)
-}
-
-pub(crate) fn link_or_copy_grammar(source: &Path, destination: &Path) -> Result<(), String> {
-    if destination.exists() {
-        return Ok(());
-    }
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    #[cfg(test)]
-    let allow_hardlink = !FORCE_NO_HARDLINK.load(Ordering::SeqCst);
-    #[cfg(not(test))]
-    let allow_hardlink = true;
-    if allow_hardlink {
-        match fs::hard_link(source, destination) {
-            Ok(()) => return Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
-            Err(_) => {}
-        }
+        return Ok(StorePlacement::AlreadyPresent);
     }
     let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-    let _models_lock = crate::package_fs::file_lease(&parent.join(MODELS_LOCK_FILE), true)
-        .map_err(|error| error.to_string())?;
+    fs::create_dir_all(parent).map_err(map_copy_io_error)?;
+    #[cfg(test)]
+    let allow_hardlink = !FORCE_NO_HARDLINK.load(Ordering::SeqCst);
+    #[cfg(not(test))]
+    let allow_hardlink = true;
+    if allow_hardlink {
+        match fs::hard_link(source, destination) {
+            Ok(()) => return Ok(StorePlacement::Linked),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return Ok(StorePlacement::AlreadyPresent);
+            }
+            Err(_) => {}
+        }
+    }
+    let _models_lock =
+        crate::package_fs::file_lease(&parent.join(MODELS_LOCK_FILE), true).map_err(map_copy_io_error)?;
     if destination.exists() {
-        return Ok(());
+        return Ok(StorePlacement::AlreadyPresent);
+    }
+    if allow_rename {
+        match fs::rename(source, destination) {
+            Ok(()) => return Ok(StorePlacement::Moved),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return Ok(StorePlacement::AlreadyPresent);
+            }
+            Err(_) => {}
+        }
+    }
+    let source_len = fs::metadata(source)
+        .map_err(|error| StoreCopyError::Other(error.to_string()))?
+        .len();
+    #[cfg(test)]
+    if SIMULATE_LOW_DISK_SPACE.load(Ordering::SeqCst) {
+        return Err(StoreCopyError::NoSpace("simulated low disk space".into()));
+    }
+    let avail = available_disk_space(parent).map_err(StoreCopyError::Other)?;
+    if let Err(msg) = verify_disk_space(avail, source_len) {
+        return Err(StoreCopyError::NoSpace(msg));
+    }
+    #[cfg(test)]
+    if SIMULATE_COPY_ENOSPC.load(Ordering::SeqCst) {
+        return Err(StoreCopyError::NoSpace("simulated ENOSPC during copy".into()));
     }
     let mut temp = tempfile::Builder::new()
         .prefix(".keytao-wanxiang-gram-")
         .tempfile_in(parent)
+        .map_err(map_copy_io_error)?;
+    let input = fs::File::open(source).map_err(|error| StoreCopyError::Other(error.to_string()))?;
+    let copied = io::copy(&mut io::BufReader::new(input), &mut temp).map_err(map_copy_io_error)?;
+    temp.as_file().sync_all().map_err(map_copy_io_error)?;
+    match crate::package_fs::persist_new_file(temp, destination) {
+        Ok(()) => {
+            #[cfg(test)]
+            MODEL_BYTES_COPIED.fetch_add(copied, Ordering::Relaxed);
+            let _ = copied;
+            Ok(StorePlacement::Copied)
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            Ok(StorePlacement::AlreadyPresent)
+        }
+        Err(error) if is_enospc(&error) => Err(StoreCopyError::NoSpace(error.to_string())),
+        Err(error) => Err(StoreCopyError::Other(
+            crate::package_fs::context("发布模型", destination, error).to_string(),
+        )),
+    }
+}
+
+/// Link or copy a model from `models/` into `runtime/<key>/` (used only when
+/// Linux hold-back requires a bare runtime file). Uses `.keytao-link-*` temp
+/// files (cleaned by `isolated_deploy`) and never creates `.keytao-models.lock`
+/// inside a runtime directory (caller holds `.keytao-materialize.lock`).
+pub(crate) fn link_or_copy_into_runtime(source: &Path, destination: &Path) -> Result<(), String> {
+    if destination.exists() {
+        return Ok(());
+    }
+    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    #[cfg(test)]
+    let allow_hardlink = !FORCE_NO_HARDLINK.load(Ordering::SeqCst);
+    #[cfg(not(test))]
+    let allow_hardlink = true;
+    if allow_hardlink {
+        match fs::hard_link(source, destination) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(_) => {}
+        }
+    }
+    let mut temp = tempfile::Builder::new()
+        .prefix(".keytao-link-")
+        .tempfile_in(parent)
         .map_err(|error| error.to_string())?;
     let input = fs::File::open(source).map_err(|error| error.to_string())?;
-    io::copy(&mut io::BufReader::new(input), &mut temp).map_err(|error| error.to_string())?;
+    let copied = io::copy(&mut io::BufReader::new(input), &mut temp).map_err(|error| error.to_string())?;
     temp.as_file().sync_all().map_err(|error| error.to_string())?;
     match crate::package_fs::persist_new_file(temp, destination) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            #[cfg(test)]
+            MODEL_BYTES_COPIED.fetch_add(copied, Ordering::Relaxed);
+            let _ = copied;
+            Ok(())
+        }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(crate::package_fs::context("发布模型", destination, error).to_string()),
     }
@@ -1499,7 +1596,17 @@ impl InstallReceipt {
                 None
             };
         let source = retained_source.as_deref().unwrap_or(source);
-        fs::create_dir_all(destination.parent().unwrap()).map_err(|e| e.to_string())?;
+        let dest_parent = destination.parent().unwrap();
+        fs::create_dir_all(dest_parent).map_err(|e| e.to_string())?;
+        // Serialize model-store replacements against concurrent rescue/migration into models/.
+        let _models_lock = if relative.starts_with("models/") {
+            Some(
+                crate::package_fs::file_lease(&dest_parent.join(MODELS_LOCK_FILE), true)
+                    .map_err(|e| format!("锁定模型目录失败：{e}"))?,
+            )
+        } else {
+            None
+        };
         self.move_original(relative)?;
         fs::rename(source, &destination).map_err(|e| format!("安装 {relative} 失败：{e}"))?;
         self.changes.last_mut().unwrap().replacement_hash = Some(hash);
@@ -1557,6 +1664,14 @@ impl InstallReceipt {
         }
         while let Some(change) = self.changes.last() {
             let destination = safe_target(&self.root, &change.path)?;
+            let _models_lock = if change.path.starts_with("models/")
+                && let Some(parent) = destination.parent()
+                && parent.is_dir()
+            {
+                crate::package_fs::file_lease(&parent.join(MODELS_LOCK_FILE), true).ok()
+            } else {
+                None
+            };
             if let Some(expected) = &change.replacement_hash {
                 if destination.exists() {
                     if fingerprint(&destination)?.0 != *expected {

@@ -182,6 +182,7 @@ pub(crate) fn ensure_grammar_model_for_schemas(
     addon_defaults: Option<&BTreeMap<String, String>>,
     imported_package: bool,
     choices: &crate::runtime_materialize::ModelChoices,
+    held_back_models: &BTreeMap<String, String>,
 ) -> Result<bool, String> {
     let supports_grammar = !cfg!(target_os = "ios") || crate::wanxiang::grammar_supported();
     let mut changed = false;
@@ -210,11 +211,18 @@ pub(crate) fn ensure_grammar_model_for_schemas(
                 .map_err(|error| error.to_string())?;
             let managed_patch = if supports_grammar {
                 choices.models.get(id).and_then(|model| {
-                    let language = crate::grammar_models::deployed_grammar_language(
-                        package_key,
-                        model,
-                        imported_package,
-                    );
+                    let language = if let Some(bare_file) = held_back_models.get(model) {
+                        bare_file
+                            .strip_suffix(".gram")
+                            .unwrap_or(model)
+                            .to_owned()
+                    } else {
+                        crate::grammar_models::deployed_grammar_language(
+                            package_key,
+                            model,
+                            imported_package,
+                        )
+                    };
                     crate::grammar_models::managed_patch_for_schema(model, &language, choices.parameters_for(id, model), |class| {
                         crate::runtime_materialize::translator_namespaces(root, &schema, &custom, class)
                     })
@@ -362,6 +370,7 @@ mod tests {
                     models: BTreeMap::from([(id.to_owned(), crate::grammar_models::WANXIANG_HANS_ID.to_owned())]),
                     ..Default::default()
                 },
+                &BTreeMap::new(),
             )
             .unwrap()
         );

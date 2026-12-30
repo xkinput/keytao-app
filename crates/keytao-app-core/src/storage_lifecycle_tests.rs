@@ -393,18 +393,19 @@ async fn review_1c_reclaim_pending_uninstall_rescues_sole_model_copy() {
     assert_eq!(measure_tree(&root).gram_paths, 1);
 }
 
-/// Point 1d: If `models/` cannot accept the rescued model, `prune_runtime_link` NEVER
-/// deletes the sole copy in `runtime/<key>/`.
+/// Point 1d: If `models/` cannot accept the rescued model, post-deploy cleanup
+/// NEVER deletes the sole copy in `runtime/<key>/`.
 #[test]
-fn review_1d_prune_runtime_link_keeps_sole_model_when_store_unavailable() {
+fn review_1d_cleanup_keeps_sole_model_when_store_unavailable() {
     let _serial = wanxiang::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("user");
     let runtime = root.join("runtime/wanxiang");
     fs::create_dir_all(&runtime).unwrap();
+    let host = AddonHost::new(&root);
 
     let rt_model = runtime.join("wanxiang-lts-zh-hans.gram");
-    fs::write(&rt_model, b"SOLE-MODEL-COPY-1D").unwrap();
+    fs::write(&rt_model, grammar_models::valid_test_gram_bytes(b"SOLE-MODEL-COPY-1D")).unwrap();
     let (sha, size) = wanxiang::fingerprint(&rt_model).unwrap();
     let model = GrammarModel::from_file("2026.12".into(), size, sha, &rt_model);
     fs::write(
@@ -414,12 +415,11 @@ fn review_1d_prune_runtime_link_keeps_sole_model_when_store_unavailable() {
     .unwrap();
     fs::write(root.join("models"), b"blocker").unwrap();
 
-    let spec = grammar_models::find_spec(WANXIANG_HANS_ID).unwrap();
-    grammar_models::prune_runtime_link(&root, &runtime, spec, spec.file_name);
+    grammar_models::cleanup_legacy_runtime_models_after_deploy(&host.core, &root, "wanxiang");
 
     assert!(
         rt_model.is_file(),
-        "prune_runtime_link must never delete the sole model copy when models/ is unavailable"
+        "cleanup_legacy_runtime_models_after_deploy must never delete the sole model copy when models/ is unavailable"
     );
 }
 

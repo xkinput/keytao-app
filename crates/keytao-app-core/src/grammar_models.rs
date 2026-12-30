@@ -639,15 +639,26 @@ fn is_local_dir_path(dir: &Path) -> bool {
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ModelStoreStatus {
+    Stored(PathBuf),
+    /// Not enough space to copy `runtime/<key>/<file>` into `models/`; keep the
+    /// bare name and the runtime file for this deploy and retry next deploy.
+    HeldBackInRuntime(String),
+    Unavailable,
+}
+
 /// If `models/<file>` is missing and an older installation left the sole copy at
-/// depth 0 of a runtime directory, link, rename (on no-hardlink filesystems when
-/// safe so phones do not need 2x space), or copy it into `models/`. Never deletes
-/// the last copy and never steals a `local-*` scheme's own bundled `.gram`.
+/// depth 0 of a runtime directory, hard-link or copy it into `models/`. Never
+/// renames out of a live `runtime/<key>/` (neither own nor foreign); rename is
+/// allowed only for committed backups and legacy root files. On insufficient
+/// disk space (`verify_disk_space` or `ENOSPC`), returns `HeldBackInRuntime` so
+/// the deploy keeps the bare name and runtime file without failing.
 pub(crate) fn ensure_model_in_store(
     root: &Path,
     spec: &GrammarModelSpec,
     runtime_hint: Option<&Path>,
-) -> Option<PathBuf> {
+) -> ModelStoreStatus {
     ensure_model_in_store_inner(root, spec, runtime_hint, false)
 }
 
@@ -656,22 +667,28 @@ fn ensure_model_in_store_inner(
     spec: &GrammarModelSpec,
     runtime_hint: Option<&Path>,
     hint_is_backup: bool,
-) -> Option<PathBuf> {
-    let stored = wanxiang::safe_target(root, &store_relative_path(spec.file_name)).ok()?;
+) -> ModelStoreStatus {
+    let Ok(stored) = wanxiang::safe_target(root, &store_relative_path(spec.file_name)) else {
+        return ModelStoreStatus::Unavailable;
+    };
     if is_pending_delete(root, &stored) {
-        return None;
+        return ModelStoreStatus::Unavailable;
     }
     if let Ok(meta) = fs::symlink_metadata(&stored)
         && meta.is_file()
         && !crate::package_fs::is_link(&meta)
     {
-        return is_model_file_intact(&stored).then_some(stored);
+        return if is_model_file_intact(&stored) {
+            ModelStoreStatus::Stored(stored)
+        } else {
+            ModelStoreStatus::Unavailable
+        };
     }
     let is_reranker = reranker_spec(spec.id).is_some();
     if !is_reranker {
         migrate_legacy_root_model(root, spec.file_name, spec.manifest_file);
         if !is_pending_delete(root, &stored) && is_model_file_intact(&stored) {
-            return Some(stored);
+            return ModelStoreStatus::Stored(stored);
         }
     }
     let manifest = read_model_manifest(root, spec).ok().flatten();
@@ -720,17 +737,20 @@ fn ensure_model_in_store_inner(
             if !verified {
                 continue;
             }
-            let allow_rename = (is_hint && (hint_is_backup || !is_local))
-                || !compiled_bare_model_references(&dir.join("build")).contains(name);
-            if wanxiang::move_or_copy_into_store(&candidate, &stored, allow_rename).is_ok()
-                && fs::symlink_metadata(&stored)
-                    .is_ok_and(|m| m.is_file() && !crate::package_fs::is_link(&m) && m.len() > 0)
-            {
-                return Some(stored);
+            // Rename is allowed strictly for committed backups, never out of a live runtime.
+            let allow_rename = is_hint && hint_is_backup;
+            match wanxiang::move_or_copy_into_store(&candidate, &stored, allow_rename) {
+                Ok(_) if is_model_file_intact(&stored) => {
+                    return ModelStoreStatus::Stored(stored);
+                }
+                Err(wanxiang::StoreCopyError::NoSpace(_)) if is_hint && !hint_is_backup => {
+                    return ModelStoreStatus::HeldBackInRuntime(name.to_owned());
+                }
+                _ => {}
             }
         }
     }
-    None
+    ModelStoreStatus::Unavailable
 }
 
 fn compiled_bare_model_references(staging_dir: &Path) -> std::collections::BTreeSet<String> {
@@ -834,7 +854,8 @@ pub(crate) fn strip_managed_models_in_backup(root: &Path, backup_dir: &Path) {
                 continue;
             }
             // Rescue to models/ first if models/<file> is absent; never delete the last copy.
-            let Some(stored) = ensure_model_in_store_inner(root, spec, Some(backup_dir), true)
+            let ModelStoreStatus::Stored(stored) =
+                ensure_model_in_store_inner(root, spec, Some(backup_dir), true)
             else {
                 continue;
             };
@@ -911,7 +932,8 @@ pub(crate) fn cleanup_legacy_runtime_models_after_deploy(core: &Core, root: &Pat
                 continue;
             }
             // Ensure `models/<file>` holds a copy before removing any runtime file.
-            let Some(stored) = ensure_model_in_store(root, spec, Some(&runtime)) else {
+            let ModelStoreStatus::Stored(stored) = ensure_model_in_store(root, spec, Some(&runtime))
+            else {
                 continue;
             };
             let same_identity = wanxiang::same_file_identity(&target, &stored);
@@ -971,17 +993,26 @@ pub(crate) fn migrate_legacy_root_model(root: &Path, file_name: &str, manifest_f
     let Some(owner) = fs::read(manifest).ok()
         .and_then(|bytes| serde_json::from_slice::<GrammarModel>(&bytes).ok())
     else { return };
+    let Some(legacy_stat) = wanxiang::file_stat_identity(&legacy) else {
+        return;
+    };
     let matches_owner = |path: &Path| {
         fs::metadata(path).is_ok_and(|meta| meta.len() == owner.size)
             && wanxiang::fingerprint(path).is_ok_and(|(sha, _)| sha == owner.sha256)
     };
-    if matches_owner(&legacy)
-        && wanxiang::move_or_copy_into_store(&legacy, &stored, true).is_ok()
-        && (!legacy.exists()
-            || wanxiang::same_file_identity(&legacy, &stored)
-            || matches_owner(&stored))
-    {
-        let _ = fs::remove_file(&legacy);
+    if !matches_owner(&legacy) {
+        return;
+    }
+    match wanxiang::move_or_copy_into_store(&legacy, &stored, true) {
+        Ok(wanxiang::StorePlacement::Moved) => {}
+        Ok(_) => {
+            if wanxiang::file_stat_identity(&legacy) == Some(legacy_stat)
+                && (wanxiang::same_file_identity(&legacy, &stored) || matches_owner(&stored))
+            {
+                let _ = fs::remove_file(&legacy);
+            }
+        }
+        Err(_) => {}
     }
 }
 
@@ -1194,40 +1225,6 @@ fn write_model_manifest(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-pub(crate) fn prune_runtime_link(root: &Path, runtime: &Path, spec: &GrammarModelSpec, file_name: &str) {
-    let target = runtime.join(file_name);
-    let Ok(meta) = fs::symlink_metadata(&target) else {
-        return;
-    };
-    if crate::package_fs::is_link(&meta) || !meta.is_file() {
-        return;
-    }
-    if reranker_runtime_file(spec.id) == Some(file_name) {
-        // Restored package backups can outlive the shared weights and their receipt.
-        if verified_reranker_for(spec.id, &target) {
-            let _ = fs::remove_file(&target);
-        }
-        return;
-    }
-    // Never delete the sole copy: ensure models/<file> exists first.
-    let Some(stored) = ensure_model_in_store(root, spec, Some(runtime)) else {
-        return;
-    };
-    let manifest = read_model_manifest(root, spec).ok().flatten();
-    let matches = wanxiang::same_file_identity(&stored, &target)
-        || manifest.as_ref().is_some_and(|model| {
-            meta.len() == model.size
-                && (model.matches_stat(&target)
-                    || wanxiang::fingerprint(&target)
-                        .ok()
-                        .is_some_and(|(sha, size)| sha == model.sha256 && size == model.size))
-        });
-    if matches {
-        let _ = fs::remove_file(&target);
-    }
 }
 
 pub fn status(core: &Core, root: &Path) -> Result<GrammarModelsOverview, CoreError> {
@@ -1742,19 +1739,29 @@ fn verify_explicit_patches(
         let linked = compiled["__build_info"]["timestamps"].get(format!("{id}.custom")).is_some();
         let grammar = compiled["grammar"]["language"].as_str().unwrap_or_default();
         let wrong_reranker = next.rerankers.get(id).is_some_and(|model| {
-            !managed_reranker_model_path(key, model)
-                .is_some_and(|file| compiled_uses_reranker(&compiled, &file))
+            let managed_ok = managed_reranker_model_path(key, model)
+                .is_some_and(|file| compiled_uses_reranker(&compiled, &file));
+            let held_back_ok = model_path(root, model).is_none()
+                && reranker_release(model).is_some_and(|release| {
+                    [release.spec.file_name, release.runtime_file]
+                        .into_iter()
+                        .any(|name| runtime.join(name).is_file() && compiled_uses_reranker(&compiled, name))
+                });
+            !managed_ok && !held_back_ok
         });
         if !linked || wrong_reranker || next.models.get(id).is_some_and(|model| {
             if model == IMPORTED_MODEL_OFF {
                 !grammar.is_empty()
             } else {
-                grammar
-                    != deployed_grammar_language(
-                        key,
-                        model,
-                        crate::scheme::is_local_scheme_key(key),
-                    )
+                let expected = deployed_grammar_language(
+                    key,
+                    model,
+                    crate::scheme::is_local_scheme_key(key),
+                );
+                let held_back_ok = model_path(root, model).is_none()
+                    && (grammar == model || grammar == imported_override_language(model))
+                    && runtime.join(format!("{grammar}.gram")).is_file();
+                grammar != expected && !held_back_ok
             }
         }) {
             return Err(format!("「{id}」的方案补丁未应用模型设置。请在方案根节点的 __patch 末尾加入 {id}.custom:/patch? 后重新部署。"));
@@ -1990,15 +1997,12 @@ mod tests {
             manage_model(&host.core, RERANKER_ID, false, &host).await.unwrap();
             assert!(!runtime.join(RERANKER_RUNTIME_FILE).exists());
             assert_eq!(compiled(b)["grammar"]["language"].as_str(), Some(expected_other.as_str()));
-            if let Some(weights) = large_weights {
+            if large_weights.is_some() {
                 let remaining = status(&host.core, root).unwrap();
                 assert_eq!(remaining.reranker_models[key], BTreeMap::from([(a.into(), RERANKER_25M_ID.into())]));
                 assert!(!runtime.join(large_file).exists());
                 assert_eq!(compiled(a)["ime_lm_filter"]["model"].as_str(), Some(expected_large_rr.as_str()));
                 manage_model(&host.core, RERANKER_25M_ID, false, &host).await.unwrap();
-                assert!(!runtime.join(large_file).exists());
-                fs::copy(weights, runtime.join(large_file)).unwrap();
-                prune_runtime_link(root, &runtime, reranker_spec(RERANKER_25M_ID).unwrap(), large_file);
                 assert!(!runtime.join(large_file).exists());
             }
         }
@@ -2035,7 +2039,7 @@ mod tests {
             fs::write(&private, b"personal weights").unwrap();
             let (sha256, size) = wanxiang::fingerprint(&private).unwrap();
             write_model_manifest(root, spec, Some(&GrammarModel::from_file("old".into(), size, sha256, &private))).unwrap();
-            prune_runtime_link(root, root, spec, release.runtime_file);
+            strip_managed_models_in_backup(root, root);
             assert_eq!(fs::read(&private).unwrap(), b"personal weights");
         }
     }
