@@ -402,6 +402,7 @@ typedef _DeckSlotState = ({
   bool active,
   bool entering,
   bool leaving,
+  bool settled,
   double direction,
 });
 
@@ -435,6 +436,7 @@ class _PageDeckState extends State<_PageDeck>
         active: false,
         entering: false,
         leaving: false,
+        settled: false,
         direction: 1,
       )),
   };
@@ -538,17 +540,18 @@ class _PageDeckState extends State<_PageDeck>
       final isEntering = page == entering;
       final isLeaving = page == leaving;
       final visible = active || isEntering || isLeaving;
+      final isSettled = page == settledPage;
       final nextSlot = (
         active: active,
         entering: isEntering,
         leaving: isLeaving,
+        settled: isSettled,
         direction: isEntering || isLeaving ? _direction : 1.0,
       );
       final slot = _slotState[page]!;
       if (slot.value != nextSlot) slot.value = nextSlot;
       final notifier = _visibility[page]!;
       if (notifier.value != visible) notifier.value = visible;
-      final isSettled = page == settledPage;
       final settledNotifier = _settled[page]!;
       if (settledNotifier.value != isSettled) settledNotifier.value = isSettled;
     }
@@ -732,7 +735,7 @@ class _PageDeckState extends State<_PageDeck>
                     child: IgnorePointer(
                       ignoring: !active,
                       child: TickerMode(
-                        enabled: visible,
+                        enabled: slot.settled,
                         child: SlideTransition(
                           key: ValueKey('page-slide-${page.id}'),
                           position: moving
