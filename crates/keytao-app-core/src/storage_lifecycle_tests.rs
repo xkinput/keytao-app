@@ -149,7 +149,8 @@ fn install_sparse_model(root: &Path, size: u64) -> GrammarModel {
 }
 
 fn compiled_grammar_language(root: &Path, pkg: &str, schema: &str) -> Option<String> {
-    let path = root.join(format!("runtime/{pkg}/build/{schema}.schema.yaml"));
+    let build = RuntimeDirs::build_dir(&root.join(format!("runtime/{pkg}"))).ok()?;
+    let path = build.join(format!("{schema}.schema.yaml"));
     let doc: serde_yaml::Value = serde_yaml::from_slice(&fs::read(path).ok()?).ok()?;
     doc["grammar"]["language"].as_str().map(str::to_owned)
 }
@@ -844,7 +845,7 @@ async fn upgrade_304_and_alpha4_preserves_user_words_files_and_settings_byte_ide
 
         // Simulate alpha.4 already-deployed schema pointing to bare name `wanxiang-lts-zh-hans`.
         fs::write(
-            rt_wx.join("build/wanxiang.schema.yaml"),
+            RuntimeDirs::build_dir(&rt_wx).unwrap().join("wanxiang.schema.yaml"),
             "schema:\n  schema_id: wanxiang\ngrammar:\n  language: wanxiang-lts-zh-hans\n",
         )
         .unwrap();
@@ -1302,7 +1303,9 @@ async fn prepare_runtime_never_renames_live_runtime_and_survives_kill_and_enospc
         let rt_gram = root.join("runtime/xmjd/wanxiang-lts-zh-hans.gram");
         fs::rename(&stored, &rt_gram).unwrap();
         fs::write(
-            root.join("runtime/xmjd/build/xmjd.schema.yaml"),
+            RuntimeDirs::build_dir(&root.join("runtime/xmjd"))
+                .unwrap()
+                .join("xmjd.schema.yaml"),
             "schema:\n  schema_id: xmjd\ngrammar:\n  language: wanxiang-lts-zh-hans\n",
         )
         .unwrap();
@@ -1359,7 +1362,9 @@ async fn prepare_runtime_never_renames_live_runtime_and_survives_kill_and_enospc
         let oct_rt = root.join("runtime/builtin/keytao/zh-hans-t-essay-bgw.gram");
         fs::rename(&oct_stored, &oct_rt).unwrap();
         fs::write(
-            root.join("runtime/builtin/keytao/build/keytao.schema.yaml"),
+            RuntimeDirs::build_dir(&root.join("runtime/builtin/keytao"))
+                .unwrap()
+                .join("keytao.schema.yaml"),
             "schema:\n  schema_id: keytao\ngrammar:\n  language: zh-hans-t-essay-bgw\n",
         )
         .unwrap();
@@ -1416,7 +1421,9 @@ async fn prepare_runtime_never_renames_live_runtime_and_survives_kill_and_enospc
         let rt_gram = root.join("runtime/xmjd/wanxiang-lts-zh-hans.gram");
         fs::rename(&stored, &rt_gram).unwrap();
         fs::write(
-            root.join("runtime/xmjd/build/xmjd.schema.yaml"),
+            RuntimeDirs::build_dir(&root.join("runtime/xmjd"))
+                .unwrap()
+                .join("xmjd.schema.yaml"),
             "schema:\n  schema_id: xmjd\ngrammar:\n  language: wanxiang-lts-zh-hans\n",
         )
         .unwrap();
@@ -1480,7 +1487,7 @@ async fn deploying_other_package_never_steals_model_from_runtime_with_versioned_
     let xmjd_rt = root.join("runtime/xmjd");
     let xmjd_gram = xmjd_rt.join("wanxiang-lts-zh-hans.gram");
     fs::rename(&stored, &xmjd_gram).unwrap();
-    fs::remove_dir_all(xmjd_rt.join("build")).unwrap();
+    fs::remove_dir_all(RuntimeDirs::build_dir(&xmjd_rt).unwrap()).unwrap();
     let versioned_build = xmjd_rt.join(".keytao-build-1");
     fs::create_dir_all(&versioned_build).unwrap();
     fs::write(
@@ -2497,7 +2504,9 @@ async fn measure_first_deploy_after_alpha4_upgrade() {
             )
             .unwrap();
             fs::write(
-                root.join("runtime/xmjd/build/xmjd.schema.yaml"),
+                RuntimeDirs::build_dir(&root.join("runtime/xmjd"))
+                    .unwrap()
+                    .join("xmjd.schema.yaml"),
                 "schema:\n  schema_id: xmjd\ngrammar:\n  language: wanxiang-lts-zh-hans\n",
             )
             .unwrap();

@@ -135,7 +135,8 @@ mod tests {
         assert!(!defaults.files.contains_key(&missing_file));
         let runtime = keytao_core::RuntimeDirs::isolated_user_data_dir(root, &key).unwrap();
         let compiled = |id: &str| -> Option<String> {
-            let bytes = fs::read(runtime.join(format!("build/{id}.schema.yaml"))).unwrap();
+            let build = keytao_core::RuntimeDirs::build_dir(&runtime).unwrap();
+            let bytes = fs::read(build.join(format!("{id}.schema.yaml"))).unwrap();
             let doc = crate::upload_bundle::read_rime_yaml(&bytes).unwrap();
             doc["grammar"]["language"].as_str().map(str::to_owned)
         };

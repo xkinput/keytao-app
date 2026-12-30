@@ -613,9 +613,10 @@ async fn isolated_portable_upgrade_replaces_sources_and_preserves_userdb() {
             .map(|schema| schema.id)
             .collect::<BTreeSet<_>>();
         assert_eq!(selected, BTreeSet::from([source.into(), "wx_extra".into()]));
+        let build = RuntimeDirs::build_dir(&runtime).unwrap();
         for id in selected {
             assert!(
-                runtime.join(format!("build/{id}.schema.yaml")).is_file(),
+                build.join(format!("{id}.schema.yaml")).is_file(),
                 "{variant} {id}"
             );
         }
@@ -786,7 +787,8 @@ async fn standalone_wanxiang_installs_deploys_and_uninstalls_without_a_main_sche
     assert!(status.installed && status.deployed);
     assert_eq!(host.deploys.load(Ordering::SeqCst), 1);
     assert_eq!(RuntimeDirs::active_package_key(&root.path).as_deref(), Some(SCHEMA_ID));
-    assert!(root.path.join("runtime/wanxiang/build/wanxiang.schema.yaml").is_file());
+    let build = RuntimeDirs::build_dir(&root.path.join("runtime/wanxiang")).unwrap();
+    assert!(build.join("wanxiang.schema.yaml").is_file());
     let userdb = root.path.join("runtime/wanxiang/wanxiang.userdb");
     fs::create_dir_all(&userdb).unwrap();
     fs::write(userdb.join("00001.log"), b"learned").unwrap();
@@ -1312,8 +1314,9 @@ async fn standalone_grammar_model_and_per_package_toggle_work_without_wanxiang_i
     assert_eq!(updated.enabled_packages, vec!["builtin/keytao".to_owned()]);
     assert!(!runtime.join(GRAMMAR_FILE).exists());
     assert!(root.path.join(SHARED_GRAMMAR_FILE).is_file());
+    let build = RuntimeDirs::build_dir(&runtime).unwrap();
     let compiled: serde_yaml::Value = serde_yaml::from_slice(
-        &fs::read(runtime.join("build/keytao.schema.yaml")).unwrap(),
+        &fs::read(build.join("keytao.schema.yaml")).unwrap(),
     )
     .unwrap();
     assert_eq!(
@@ -1328,8 +1331,9 @@ async fn standalone_grammar_model_and_per_package_toggle_work_without_wanxiang_i
         .unwrap();
     assert!(disabled.enabled_packages.is_empty());
     assert!(!runtime.join(GRAMMAR_FILE).exists());
+    let build_off = RuntimeDirs::build_dir(&runtime).unwrap();
     let compiled_off: serde_yaml::Value = serde_yaml::from_slice(
-        &fs::read(runtime.join("build/keytao.schema.yaml")).unwrap(),
+        &fs::read(build_off.join("keytao.schema.yaml")).unwrap(),
     )
     .unwrap();
     assert!(

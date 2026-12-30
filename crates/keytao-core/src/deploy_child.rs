@@ -1206,8 +1206,8 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         );
-        let build = runtime.join("build");
-        let other_build = other.join("build");
+        let build = RuntimeDirs::build_dir(&runtime).unwrap();
+        let other_build = RuntimeDirs::build_dir(&other).unwrap();
         for (build, size) in [(&build, 7), (&other_build, 3)] {
             let compiled: serde_yaml::Value = serde_yaml::from_slice(
                 &fs::read(build.join(format!("{SCHEMA}.schema.yaml"))).unwrap(),
