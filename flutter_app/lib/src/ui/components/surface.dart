@@ -246,28 +246,11 @@ class AmbientGround extends StatelessWidget {
   const AmbientGround({super.key, required this.child});
   final Widget child;
 
-  static final _release = _AmbientReleaseSignal();
-  static bool _suspended = false;
-
-  /// Drops every cached full-window ambient background image so its GPU memory
-  /// is returned while hidden; the next visible paint recreates it
-  /// synchronously.
-  static void setSuspended(bool suspended) {
-    _suspended = suspended;
-    if (suspended) _release.trigger();
-  }
-
-  static void releaseCachedImages() => _release.trigger();
-
   @override
   Widget build(BuildContext context) => _AmbientPaint(
     palette: AppPalette.of(context),
     child: BackdropGroup(child: child),
   );
-}
-
-class _AmbientReleaseSignal extends ChangeNotifier {
-  void trigger() => notifyListeners();
 }
 
 class _AmbientPaint extends SingleChildRenderObjectWidget {
@@ -302,23 +285,6 @@ class _RenderAmbient extends RenderProxyBox {
     _image = null;
   }
 
-  void _onRelease() {
-    _drop();
-  }
-
-  @override
-  void attach(PipelineOwner owner) {
-    super.attach(owner);
-    AmbientGround._release.addListener(_onRelease);
-  }
-
-  @override
-  void detach() {
-    AmbientGround._release.removeListener(_onRelease);
-    _drop();
-    super.detach();
-  }
-
   /// One pixel per logical pixel: the glows are far wider than that.
   ui.Image _draw() {
     final recorder = ui.PictureRecorder();
@@ -334,20 +300,15 @@ class _RenderAmbient extends RenderProxyBox {
   @override
   void paint(PaintingContext context, Offset offset) {
     if (!size.isEmpty) {
-      if (AmbientGround._suspended) {
-        _drop();
-        context.canvas.drawRect(offset & size, Paint()..color = _palette.ground);
-      } else {
-        if (_imageSize != size) _drop();
-        _imageSize = size;
-        final image = _image ??= _draw();
-        context.canvas.drawImageRect(
-          image,
-          Offset.zero & size,
-          offset & size,
-          Paint()..filterQuality = FilterQuality.low,
-        );
-      }
+      if (_imageSize != size) _drop();
+      _imageSize = size;
+      final image = _image ??= _draw();
+      context.canvas.drawImageRect(
+        image,
+        Offset.zero & size,
+        offset & size,
+        Paint()..filterQuality = FilterQuality.low,
+      );
     }
     super.paint(context, offset);
   }

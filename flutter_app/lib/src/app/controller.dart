@@ -1287,13 +1287,6 @@ class AppController extends ChangeNotifier {
   ValueListenable<AppPage> get activePageChanges => _activePage;
   AppPage get activePage => _activePage.value;
   set activePage(AppPage value) => _activePage.value = value;
-  final _appHidden = ValueNotifier<bool>(false);
-  ValueListenable<bool> get appHiddenChanges => _appHidden;
-  bool get appHidden => _appHidden.value;
-  void setAppHidden(bool hidden) {
-    if (_disposed || _appHidden.value == hidden) return;
-    _appHidden.value = hidden;
-  }
   void clearFileExistsCache() => _fileExistsCache.clear();
   late final _reduceMotion = ValueNotifier(info.reduceMotion);
   ValueListenable<bool> get reduceMotionChanges => _reduceMotion;
@@ -11552,7 +11545,6 @@ class AppController extends ChangeNotifier {
     billingService.dispose();
     _disposed = true;
     _activePage.dispose();
-    _appHidden.dispose();
     _progressChanges.dispose();
     _cancelAiRefresh();
     _claimAiTrialCancel?.call();

@@ -40,16 +40,6 @@ class ThemeLibrarySection extends StatefulWidget {
   State<ThemeLibrarySection> createState() => _ThemeLibrarySectionState();
 }
 
-class _ThemeLibraryMemory {
-  List<ThemeSummaryDto> themes = const [];
-  List<ThemeSummaryDto> hiddenThemes = const [];
-  String? lastCurrentId;
-  final Map<String, String> forkedFrom = {};
-  bool loaded = false;
-}
-
-final _themeLibraryMemory = Expando<_ThemeLibraryMemory>();
-
 class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
   List<ThemeSummaryDto> _themes = [];
   List<ThemeSummaryDto> _hiddenThemes = [];
@@ -82,30 +72,6 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
 
   late final SearchReveal _reveal = SearchReveal.of(_controller);
 
-  void _restoreFromMemory() {
-    final memory = _themeLibraryMemory[_controller];
-    if (memory == null || !memory.loaded) return;
-    _themes = List<ThemeSummaryDto>.of(memory.themes);
-    _hiddenThemes = List<ThemeSummaryDto>.of(memory.hiddenThemes);
-    _lastCurrentId = memory.lastCurrentId;
-    _forkedFrom
-      ..clear()
-      ..addAll(memory.forkedFrom);
-    _loaded = true;
-  }
-
-  void _saveToMemory() {
-    final memory = _themeLibraryMemory[_controller] ??= _ThemeLibraryMemory();
-    memory
-      ..themes = List<ThemeSummaryDto>.of(_themes)
-      ..hiddenThemes = List<ThemeSummaryDto>.of(_hiddenThemes)
-      ..lastCurrentId = _lastCurrentId
-      ..loaded = _loaded;
-    memory.forkedFrom
-      ..clear()
-      ..addAll(_forkedFrom);
-  }
-
   @override
   void initState() {
     super.initState();
@@ -114,7 +80,6 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
     _storageReady = _ready;
     _savingTheme = _controller.savingTheme;
     _canSaveTheme = _controller.canSaveTheme;
-    _restoreFromMemory();
     _controller.addListener(_controllerChanged);
     _reveal.addListener(_revealChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -233,7 +198,6 @@ class _ThemeLibrarySectionState extends State<ThemeLibrarySection> {
         _lastCurrentId = current?.id;
         _loaded = true;
       });
-      _saveToMemory();
       if (isFreshFork && !_working && _imported == null) {
         _notice('已存为我的主题「${current.name}」');
       }

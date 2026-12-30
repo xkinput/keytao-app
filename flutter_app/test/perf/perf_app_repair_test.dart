@@ -779,7 +779,7 @@ void main() {
   // Part E: imageCache bounds and window-hide memory release preserving scroll,
   // typed text, and open sub-pages/editors.
   testWidgets(
-    'Part E: hiding window unmounts hidden pages, releases caches, and preserves scroll/text/editors',
+    'Part E: hiding window releases unused caches while keeping pages mounted and preserving scroll/text',
     (tester) async {
       _useMock(ShotCore());
       final c = ShotController(BridgePlatform.macOs);
@@ -839,24 +839,21 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 120));
 
-      // Hidden pages are unmounted; active page stays mounted.
-      expect(c.appHidden, isTrue);
+      // Pages stay mounted on hide while unused preview caches are released.
       expect(
         find.byKey(const ValueKey('page-slide-ime'), skipOffstage: false),
-        findsNothing,
+        findsOneWidget,
       );
       expect(
         find.byKey(const ValueKey('page-slide-settings'), skipOffstage: false),
         findsOneWidget,
       );
-      expect(ThemePictures.maybeOf(c)?.cachedLookCount ?? 0, 0);
       expect(MarketState.maybeOf(c)?.cachedPreviewCount ?? 0, 0);
 
       // Resume window and return to InputPage: typed text and scroll offset survive.
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpAndSettle();
-      expect(c.appHidden, isFalse);
 
       c.selectPage(AppPage.input);
       await tester.pumpAndSettle();
