@@ -44,11 +44,9 @@ import 'options.dart'
         schemes,
         xmjdVariantSchemes;
 import 'profile_diff.dart';
-import 'startup_snapshot.dart';
 import 'strings.dart';
 
 export '../billing/billing_service.dart' show BillingChannel;
-export 'startup_snapshot.dart' show StartupSnapshot;
 
 enum AiSubscriptionEntryReason {
   general,
@@ -455,47 +453,35 @@ class AppController extends ChangeNotifier {
     this.pickFontFiles = _pickFontFiles,
     this.runDesktopOpen = Process.run,
     this.relaunchMacOsApp,
-    StartupSnapshot? initialStartupSnapshot,
-    this.readStartupSnapshot,
-    this.writeStartupSnapshot,
-    this.readWorkspaceStampSignature,
-  }) {
-    if (initialStartupSnapshot != null) {
-      _hydrateFromStartupSnapshot(initialStartupSnapshot, notify: false);
-    }
-  }
+  });
   BridgeInfo _info;
   BridgeInfo get info => _info;
   Future<BridgeInfo> Function()? _initializeBridge;
   bool get bridgeReady => _initializeBridge == null && startupError == null;
   final List<String> launchArgs;
   final String? xdgCurrentDesktop;
-  final Future<String?> Function()? readStartupSnapshot;
-  final Future<void> Function(String content)? writeStartupSnapshot;
-  final Future<String?> Function(String userRoot, String? activeKey)?
-  readWorkspaceStampSignature;
   bool _startupInFlight = false;
-  bool _showingCachedStartup = false;
-  bool get showingCachedStartup => _showingCachedStartup;
-  Completer<void>? _startupVerification;
   Future<void>? _deferredStartupWork;
   bool _deferredStartupInFlight = false;
   Timer? _deferredStartupYieldTimer;
   Completer<void>? _deferredStartupYieldCompleter;
-  String? _lastSavedSnapshotJson;
-  String? _lastWorkspaceStampSignature;
-  final Map<String, Map<String, dynamic>> _prewarmedPreviewThemes = {};
   final Map<String, bool> _fileExistsCache = {};
   final Set<String> _fileExistsPending = {};
   bool _androidStartupMigrationPending = false;
+  bool _deferredStartupMigrationPending = false;
+  int _cloudPredictionRevision = 0;
+  int _mobileKeySoundsRevision = 0;
+  int _mobileToolbarButtonsRevision = 0;
+  int _activeThemeRevision = 0;
+  int _desktopEnglishModeRevision = 0;
+  int _desktopVoiceSettingsRevision = 0;
+  int _iosVoiceEngineRevision = 0;
+  int _addonsRevision = 0;
   bool? initialOnboardingCompleted;
   String? _startupStage;
-  String? get startupStatus => _showingCachedStartup
-      ? null
-      : (_startupStage ??
-            (_initializeBridge != null && startupError == null
-                ? '正在读取本机配置'
-                : null));
+  String? get startupStatus =>
+      _startupStage ??
+      (_initializeBridge != null && startupError == null ? '正在读取本机配置' : null);
   String? startupError;
 
   @visibleForTesting
@@ -528,270 +514,16 @@ class AppController extends ChangeNotifier {
     return false;
   }
 
-  Map<String, dynamic>? takePrewarmedCandidatePanelPreview(String key) =>
-      _prewarmedPreviewThemes[key];
-
-  Map<String, dynamic>? get fallbackPrewarmedCandidatePanelPreview =>
-      _prewarmedPreviewThemes.isEmpty
-      ? null
-      : _prewarmedPreviewThemes.values.last;
-
-  void clearPrewarmedCandidatePanelPreviews() {
-    _prewarmedPreviewThemes.clear();
-  }
-
-  void rememberResolvedCandidatePanelPreview(
-    String key,
-    Map<String, dynamic> theme,
-  ) {
-    if (_prewarmedPreviewThemes.length >= 4 &&
-        !_prewarmedPreviewThemes.containsKey(key)) {
-      _prewarmedPreviewThemes.remove(_prewarmedPreviewThemes.keys.first);
-    }
-    _prewarmedPreviewThemes[key] = theme;
-  }
-
-  void _hydrateFromStartupSnapshot(
-    StartupSnapshot snapshot, {
-    bool notify = true,
-  }) {
-    if (snapshot.userRoot != null &&
-        snapshot.userRoot!.isNotEmpty &&
-        _info.userRoot.isEmpty) {
-      _info = BridgeInfo(
-        platform: _info.platform,
-        appVersion: _info.appVersion,
-        userRoot: snapshot.userRoot!,
-        reduceMotion: _info.reduceMotion,
-        appUpdatePrereleases: _info.appUpdatePrereleases,
-        appUpdateRuntime: _info.appUpdateRuntime,
-        desktopVoiceSupported: _info.desktopVoiceSupported,
-      );
-    }
-    initialOnboardingCompleted = snapshot.onboardingCompleted;
-    inputEngine = snapshot.inputEngine;
-    inputEngineEnabled = snapshot.inputEngineEnabled;
-    scheme = snapshot.scheme;
-    local = snapshot.local;
-    deployWarning = snapshot.local?.deployWarning;
-    schemas = snapshot.schemas;
-    currentSchemaId = snapshot.currentSchemaId;
-    activeSchemaLogoPath = snapshot.activeSchemaLogoPath;
-    if (activeSchemaLogoPath != null && activeSchemaLogoPath!.isNotEmpty) {
-      _fileExistsCache[activeSchemaLogoPath!] = true;
-    }
-    isolatedPackages = snapshot.isolatedPackages;
-    installedPackages = snapshot.installedPackages;
-    for (final pkg in installedPackages) {
-      if (pkg.logoPath != null && pkg.logoPath!.isNotEmpty) {
-        _fileExistsCache[pkg.logoPath!] = true;
-      }
-    }
-    libjd = LibjdStatusDto(
-      available: snapshot.libjdAvailable,
-      installedVersion: snapshot.libjdInstalledVersion,
-    );
-    uiSettings = snapshot.uiSettings;
-    activeThemeId = snapshot.activeThemeId;
-    androidSettings = snapshot.androidSettings;
-    candidatePageSize = snapshot.candidatePageSize;
-    if (snapshot.candidatePreviewKey != null &&
-        snapshot.candidatePreviewTheme != null) {
-      rememberResolvedCandidatePanelPreview(
-        snapshot.candidatePreviewKey!,
-        snapshot.candidatePreviewTheme!,
-      );
-    }
-    if (isAndroid) {
-      if (snapshot.storageGranted != null) {
-        storage = {
-          'granted': snapshot.storageGranted,
-          'writable': snapshot.storageGranted,
-        };
-      }
-      if (snapshot.imeEnabled != null) {
-        ime = {'enabled': snapshot.imeEnabled};
-      }
-    } else if (isIos) {
-      if (snapshot.iosKeyboardEnabled != null) {
-        iosKeyboardEnabled = snapshot.iosKeyboardEnabled!;
-      }
-      iosKeyboardFullAccess = snapshot.iosKeyboardFullAccess;
-    }
-    _showingCachedStartup = true;
-    if (notify) _changed();
-  }
-
-  StartupSnapshot _buildStartupSnapshot() {
-    String? previewKey;
-    Map<String, dynamic>? previewTheme;
-    if (_prewarmedPreviewThemes.isNotEmpty) {
-      final last = _prewarmedPreviewThemes.entries.last;
-      previewKey = last.key;
-      previewTheme = last.value;
-    }
-    return StartupSnapshot(
-      onboardingCompleted: initialOnboardingCompleted,
-      inputEngine: inputEngine,
-      inputEngineEnabled: inputEngineEnabled,
-      scheme: scheme,
-      local: local,
-      currentSchemaId: currentSchemaId,
-      schemas: schemas,
-      activeSchemaLogoPath: activeSchemaLogoPath,
-      isolatedPackages: isolatedPackages,
-      installedPackages: installedPackages,
-      libjdAvailable: libjd?.available == true,
-      libjdInstalledVersion: libjd?.installedVersion,
-      uiSettings: uiSettings,
-      activeThemeId: activeThemeId,
-      androidSettings: androidSettings,
-      candidatePageSize: candidatePageSize,
-      candidatePreviewKey: previewKey,
-      candidatePreviewTheme: previewTheme,
-      storageGranted: isAndroid ? storageReady : null,
-      imeEnabled: isAndroid ? (ime?['enabled'] as bool?) : null,
-      iosKeyboardEnabled: isIos ? iosKeyboardEnabled : null,
-      iosKeyboardFullAccess: isIos ? iosKeyboardFullAccess : null,
-      userRoot: info.userRoot.isNotEmpty ? info.userRoot : null,
-    );
-  }
-
-  Future<StartupSnapshot?> _loadPersistedStartupSnapshot() async {
-    final reader = readStartupSnapshot;
-    if (reader == null) return null;
-    try {
-      return StartupSnapshot.tryDecode(await reader());
-    } catch (_) {
-      return null;
-    }
-  }
-
-  Future<void> _savePersistedStartupSnapshot() async {
-    final writer = writeStartupSnapshot;
-    if (writer == null || _disposed || quickAddWindow || local == null) return;
-    try {
-      final encoded = _buildStartupSnapshot().encode();
-      if (encoded == _lastSavedSnapshotJson) return;
-      _lastSavedSnapshotJson = encoded;
-      await writer(encoded);
-    } catch (_) {}
-  }
-
-  /// Ensures background startup verification has completed before any sensitive
-  /// mutation acts on state (so a stale cached snapshot never triggers a wrong
-  /// deploy, delete, sync, or switch).
-  Future<bool> ensureStartupVerified() async {
-    if (_startupVerification case final pending?) {
-      await pending.future;
-    }
-    if (_initializeBridge != null && !_startupInFlight && !_disposed) {
-      await retryStartup();
-    }
-    return !_disposed && startupError == null && _initializeBridge == null;
-  }
-
-  String _visibleStateDigest() => jsonEncode([
-    initialOnboardingCompleted,
-    inputEngine,
-    inputEngineEnabled,
-    scheme,
-    local?.installed,
-    local?.deployed,
-    local?.buildAvailable,
-    local?.version,
-    local?.installedScheme,
-    local?.installedSchemeVersion,
-    local?.deployWarning,
-    local?.schemas,
-    currentSchemaId,
-    [for (final s in schemas) [s.id, s.name]],
-    activeSchemaLogoPath,
-    [
-      for (final p in isolatedPackages)
-        [p.packageKey, p.displayName, p.active, p.ready, p.engine, p.schemas.length],
-    ],
-    [
-      for (final p in installedPackages)
-        [p.schemeKey, p.version, p.active, p.inUse, p.hasPackageZip, p.displayName, p.logoPath],
-    ],
-    libjd?.available,
-    uiSettings?.colorScheme.name,
-    uiSettings?.accentColor,
-    uiSettings?.fontSize,
-    uiSettings?.cornerRadius,
-    uiSettings?.backgroundColor,
-    uiSettings?.orientation.name,
-    uiSettings?.hideCandidatePanel,
-    uiSettings?.themePath,
-    activeThemeId,
-    candidatePageSize,
-    androidSettings?.keyboardHeightDp,
-    androidSettings?.keyboardHeightScale,
-    androidSettings?.keyboardLayoutJson?.hashCode,
-    storage?['granted'],
-    ime?['enabled'],
-    iosKeyboardEnabled,
-    iosKeyboardFullAccess,
-    macosIme?.installed,
-    linuxIme?.running,
-    windowsIme?.registered,
-  ]);
-
-  static List<String> _workspaceStampPaths(String root, String? activeKey) {
-    final sep = Platform.pathSeparator;
-    return <String>[
-      '$root${sep}keytao-ime.reload',
-      '$root$sep.keytao-current-schema',
-      '$root$sep.keytao-live-switches.json',
-      '$root${sep}scheme-packages${sep}active-manifest.json',
-      '$root${sep}theme.yaml',
-      '$root${sep}keyboard.yaml',
-      '$root${sep}keytao-ime.json',
-      '$root${sep}app-state.json',
-      '$root${sep}runtime$sep.keytao-migration.json',
-      if (activeKey != null && activeKey.isNotEmpty)
-        '$root${sep}runtime$sep$activeKey${sep}build$sep.keytao-deployed',
-    ];
-  }
-
-  static String _formatWorkspaceStats(List<FileStat> stats) {
-    final buf = StringBuffer();
-    for (final s in stats) {
-      buf
-        ..write(s.type)
-        ..write(':')
-        ..write(s.size)
-        ..write(':')
-        ..write(s.modified.microsecondsSinceEpoch)
-        ..write(';');
-    }
-    return buf.toString();
-  }
-
-  static Future<String?> readWorkspaceStampSignatureAsync(
-    String root,
-    String? activeKey,
-  ) async {
-    if (root.isEmpty) return null;
-    if (!await Directory(root).exists()) return null;
-    final paths = _workspaceStampPaths(root, activeKey);
-    final stats = await Future.wait(paths.map((p) => File(p).stat()));
-    return _formatWorkspaceStats(stats);
-  }
-
-  Future<String?> _computeWorkspaceStampSignature() async {
+  bool _hasInitializedIsolatedWorkspace() {
     final root = info.userRoot;
-    if (root.isEmpty) return null;
-    final activeKey = local?.installedScheme ??
-        isolatedPackages.where((p) => p.active).firstOrNull?.packageKey;
-    final custom = readWorkspaceStampSignature;
-    if (custom != null) {
-      return custom(root, activeKey);
+    if (root.isEmpty) return false;
+    final sep = Platform.pathSeparator;
+    try {
+      return File('$root${sep}runtime$sep.keytao-migration.json').existsSync() &&
+          File('$root${sep}installation.yaml').existsSync();
+    } catch (_) {
+      return false;
     }
-    if (!Directory(root).existsSync()) return null;
-    final paths = _workspaceStampPaths(root, activeKey);
-    return _formatWorkspaceStats([for (final p in paths) FileStat.statSync(p)]);
   }
   final bool quickAddWindow;
 
@@ -902,7 +634,7 @@ class AppController extends ChangeNotifier {
   bool get busyOutsideDeployment => busy && !_deploymentInProgress;
   bool get busyWithoutPendingUserWordDeletes =>
       _busy ||
-      (_initializeBridge != null && !_showingCachedStartup) ||
+      _initializeBridge != null ||
       startupError != null ||
       windowsRegistrationBusy ||
       _installingAppUpdate ||
@@ -3717,10 +3449,7 @@ class AppController extends ChangeNotifier {
     bool switchingInput = false,
     bool waitForDeployment = false,
   }) async {
-    if (!_disposed && _startupVerification != null) {
-      await _startupVerification!.future;
-      if (_disposed || startupError != null) return false;
-    }
+    _addonsRevision++;
     if (!_disposed &&
         waitForDeployment &&
         _deploymentInProgress &&
@@ -3837,10 +3566,7 @@ class AppController extends ChangeNotifier {
   Future<void> _readActiveSchemaLogo() async {
     final logoPath = await core.activeSchemaLogoPath();
     if (_disposed) return;
-    if (logoPath != null) {
-      _fileExistsCache[logoPath] = true;
-      await _readSchemaLogoVersion(logoPath);
-    }
+    if (logoPath != null) await _readSchemaLogoVersion(logoPath);
     if (_disposed) return;
     activeSchemaLogoPath = logoPath;
   }
@@ -4126,16 +3852,18 @@ class AppController extends ChangeNotifier {
       ]);
       if (runPendingAndroidMigration &&
           storageReady &&
-          _androidStartupMigrationPending) {
+          (_androidStartupMigrationPending || _deferredStartupMigrationPending)) {
         if (deferRoutineAndroidMigration) {
           bool pending;
+          final initialized = _hasInitializedIsolatedWorkspace();
           try {
             pending = await core.packageMigrationPending();
           } catch (_) {
             pending = true;
           }
-          if (!pending) {
+          if (!pending && initialized) {
             _androidStartupMigrationPending = false;
+            _deferredStartupMigrationPending = true;
             onDeferAndroidMigration?.call();
           } else if (_resumeRefreshInFlight) {
             await run(_migrateStartupWorkspace);
@@ -4192,6 +3920,16 @@ class AppController extends ChangeNotifier {
         }
       });
     }
+    if (!isAndroid &&
+        runPendingAndroidMigration &&
+        !deferRoutineAndroidMigration &&
+        _deferredStartupMigrationPending) {
+      if (_resumeRefreshInFlight) {
+        await run(_migrateStartupWorkspace);
+      } else {
+        await _migrateStartupWorkspace();
+      }
+    }
   }
 
   Future<void> _readState({
@@ -4226,6 +3964,7 @@ class AppController extends ChangeNotifier {
         errors.add(errorText(failure));
       }
     }
+    _fileExistsCache.clear();
 
     await _readPlatformStatus(
       read: read,
@@ -4263,9 +4002,10 @@ class AppController extends ChangeNotifier {
       if (isAndroid && !storageReady) {
         androidSettings = null;
         uiSettings = null;
+        candidatePageSize = null;
+        activeThemeId = null;
       }
       _stateRead = (!isAndroid || storageReady) && uiSettings != null;
-      _lastWorkspaceStampSignature = await _computeWorkspaceStampSignature();
       if (errors.isNotEmpty) {
         final message = errors.toSet().join('\n');
         if (quiet) {
@@ -4296,10 +4036,9 @@ class AppController extends ChangeNotifier {
       for (final slot in rimeAddons.values)
         if (slot.operation != OperationKind.rimeIce)
           read(() => _readRimeAddon(slot)),
-      if (versions == null || !quiet)
-        read(() async {
-          versions = await core.getComponentVersions();
-        }),
+      read(() async {
+        versions = await core.getComponentVersions();
+      }),
       if (!isAndroid || storageReady)
         read(() async {
           candidatePageSize = await core.getCandidatePageSize();
@@ -4366,9 +4105,10 @@ class AppController extends ChangeNotifier {
     if (isAndroid && !storageReady) {
       androidSettings = null;
       uiSettings = null;
+      candidatePageSize = null;
+      activeThemeId = null;
     }
     _stateRead = (!isAndroid || storageReady) && uiSettings != null;
-    _lastWorkspaceStampSignature = await _computeWorkspaceStampSignature();
     if (_localStateReadyForSchemeSync &&
         accountUser != null &&
         !_checkedSchemeSyncAccounts.contains(accountUser!.id) &&
@@ -4418,11 +4158,22 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> _runDeferredStartupSteps({required bool runDeferredMigration}) async {
-    if (_disposed) return;
+    if (_disposed || !_foreground) return;
+    final switchesRev = _schemaSwitchesRequest;
+    final cloudRev = _cloudPredictionRevision;
+    final keySoundsRev = _mobileKeySoundsRevision;
+    final toolbarRev = _mobileToolbarButtonsRevision;
+    final themeRev = _activeThemeRevision;
+    final keyboardRev = _keyboardLibraryRevision;
+    final englishModeRev = _desktopEnglishModeRevision;
+    final desktopVoiceRev = _desktopVoiceSettingsRevision;
+    final iosVoiceRev = _iosVoiceEngineRevision;
+    final addonsRev = _addonsRevision;
+
     Future<void> step(Future<void> Function() work) async {
-      if (_disposed) return;
+      if (_disposed || !_foreground) return;
       await _yieldLowPriority();
-      if (_disposed) return;
+      if (_disposed || !_foreground) return;
       try {
         await work();
       } catch (failure) {
@@ -4430,103 +4181,197 @@ class AppController extends ChangeNotifier {
       }
     }
 
-    if (runDeferredMigration && (!isAndroid || storageReady)) {
-      await step(() async {
-        final warning = await core.migrateToIsolated(
-          androidDeploy: _androidDeploy,
-        );
-        if (warning != null) {
-          addonError = warning;
-          addOperationLogs(['[DEPLOY ERROR] $warning']);
-        }
-        try {
-          migrationBackupDir = await core.pendingMigrationBackupDir();
-        } on UnimplementedError catch (_) {}
-      });
+    if (runDeferredMigration &&
+        _deferredStartupMigrationPending &&
+        (!isAndroid || storageReady)) {
+      await _yieldLowPriority();
+      if (_disposed || !_foreground) return;
+      _deferredStartupMigrationPending = false;
+      await startPackageMigration();
+      if (_disposed || !_foreground) return;
     }
 
-    await step(_readSchemaSwitches);
+    await step(() async {
+      if (_schemaSwitchesRequest != switchesRev) return;
+      await _readSchemaSwitches();
+    });
     if (!isAndroid || storageReady) {
       await step(() async {
+        if (_cloudPredictionRevision != cloudRev) return;
         final previous = cloudPredictionSettings;
         final settings = await core.getCloudPredictionSettings();
-        if (identical(previous, cloudPredictionSettings)) {
+        if (!_disposed &&
+            _foreground &&
+            _cloudPredictionRevision == cloudRev &&
+            identical(previous, cloudPredictionSettings)) {
           cloudPredictionSettings = settings;
         }
       });
       await step(() async {
-        mobileKeySounds = await core.getMobileKeySoundSettings();
+        if (_mobileKeySoundsRevision != keySoundsRev || mobileKeySoundBusy) {
+          return;
+        }
+        final settings = await core.getMobileKeySoundSettings();
+        if (!_disposed &&
+            _foreground &&
+            _mobileKeySoundsRevision == keySoundsRev &&
+            !mobileKeySoundBusy) {
+          mobileKeySounds = settings;
+        }
       });
       await step(() async {
+        if (_mobileToolbarButtonsRevision != toolbarRev || mobileToolbarBusy) {
+          return;
+        }
         final raw = await core.getMobileToolbarButtons();
-        mobileToolbarButtons = _parseToolbarButtonsJson(raw);
+        if (!_disposed &&
+            _foreground &&
+            _mobileToolbarButtonsRevision == toolbarRev &&
+            !mobileToolbarBusy) {
+          mobileToolbarButtons = _parseToolbarButtonsJson(raw);
+        }
       });
-      await step(_refreshActiveThemeId);
-      await step(_refreshKeyboardLibrary);
+      await step(() async {
+        if (_activeThemeRevision != themeRev || savingTheme) return;
+        await _refreshActiveThemeId(guardRevision: themeRev);
+      });
+      await step(() async {
+        if (_keyboardLibraryRevision != keyboardRev) return;
+        await _refreshKeyboardLibrary(guardRevision: keyboardRev);
+      });
     }
     if (isAndroid) {
       await step(() async {
         if (voiceInputBusy) return;
         final revision = _voiceInputRevision;
         final status = await android.voiceInputStatus();
-        if (revision == _voiceInputRevision) voiceInput = status;
+        if (!_disposed && _foreground && revision == _voiceInputRevision) {
+          voiceInput = status;
+        }
       });
     } else if (isIos) {
       await step(() async {
         if (voiceInputBusy) return;
         final revision = _voiceInputRevision;
         final status = await ios.voiceStatus();
-        if (revision == _voiceInputRevision) voiceInput = status;
+        if (!_disposed && _foreground && revision == _voiceInputRevision) {
+          voiceInput = status;
+        }
       });
-      await step(_readIosVoiceEngine);
+      await step(() async {
+        if (_iosVoiceEngineRevision != iosVoiceRev) return;
+        final engine = await core.getVoiceEngine();
+        if (!_disposed &&
+            _foreground &&
+            _iosVoiceEngineRevision == iosVoiceRev &&
+            (engine == 'sensevoice' || engine == 'tinyasr')) {
+          iosVoiceEngine = engine;
+        }
+      });
     } else {
       await step(() async {
-        desktopEnglishMode = await core.getDesktopEnglishMode();
+        if (_desktopEnglishModeRevision != englishModeRev) return;
+        final mode = await core.getDesktopEnglishMode();
+        if (!_disposed &&
+            _foreground &&
+            _desktopEnglishModeRevision == englishModeRev) {
+          desktopEnglishMode = mode;
+        }
       });
       await step(() async {
-        _applyDesktopVoiceSettings(await core.getDesktopVoiceSettings());
+        if (_desktopVoiceSettingsRevision != desktopVoiceRev) return;
+        final settings = await core.getDesktopVoiceSettings();
+        if (!_disposed &&
+            _foreground &&
+            _desktopVoiceSettingsRevision == desktopVoiceRev) {
+          _applyDesktopVoiceSettings(settings);
+        }
       });
     }
     if (supportsSpeechModel) {
-      if (speechModel == null) await step(_readLocalSpeechModel);
-      if (tinyAsr == null) await step(_readLocalTinyAsr);
+      if (speechModel == null) {
+        await step(() async {
+          if (speechModel != null) return;
+          await _readLocalSpeechModel();
+        });
+      }
+      if (tinyAsr == null) {
+        await step(() async {
+          if (tinyAsr != null) return;
+          await _readLocalTinyAsr();
+        });
+      }
     }
-    if (!_disposed) _changed();
+    if (_disposed || !_foreground) return;
+    _changed();
 
     // Add-on statuses, grammar models and component versions one by one.
     await step(() async {
+      if (_addonsRevision != addonsRev || _busy) return;
       try {
-        addon = await core.addonSchemaStatus(id: 'easy_en');
-        addonError = null;
+        final status = await core.addonSchemaStatus(id: 'easy_en');
+        if (!_disposed &&
+            _foreground &&
+            _addonsRevision == addonsRev &&
+            !_busy) {
+          addon = status;
+          addonError = null;
+        }
       } catch (failure) {
-        addonError = errorText(failure);
+        if (!_disposed &&
+            _foreground &&
+            _addonsRevision == addonsRev &&
+            !_busy) {
+          addonError = errorText(failure);
+        }
       }
     });
-    await step(() => _readRimeAddon(rimeAddons['rime_ice']!));
     await step(() async {
+      if (_addonsRevision != addonsRev || _busy) return;
+      await _readRimeAddon(rimeAddons['rime_ice']!);
+    });
+    await step(() async {
+      if (_addonsRevision != addonsRev || _busy) return;
       try {
-        wanxiang = await core.wanxiangStatus();
-        wanxiangError = null;
+        final status = await core.wanxiangStatus();
+        if (!_disposed &&
+            _foreground &&
+            _addonsRevision == addonsRev &&
+            !_busy) {
+          wanxiang = status;
+          wanxiangError = null;
+        }
       } catch (failure) {
-        wanxiangError = errorText(failure);
+        if (!_disposed &&
+            _foreground &&
+            _addonsRevision == addonsRev &&
+            !_busy) {
+          wanxiangError = errorText(failure);
+        }
       }
     });
     await step(() async {
+      if (_addonsRevision != addonsRev || _busy) return;
       wanxiangGrammarError = null;
       await _readWanxiangGrammar();
     });
     for (final slot in rimeAddons.values) {
       if (slot.operation != OperationKind.rimeIce) {
-        await step(() => _readRimeAddon(slot));
+        await step(() async {
+          if (_addonsRevision != addonsRev || _busy) return;
+          await _readRimeAddon(slot);
+        });
       }
     }
     await step(() async {
-      versions = await core.getComponentVersions();
+      final fetched = await core.getComponentVersions();
+      if (!_disposed && _foreground) {
+        versions = fetched;
+      }
     });
 
-    if (_disposed) return;
+    if (_disposed || !_foreground) return;
     _changed();
-    unawaited(_savePersistedStartupSnapshot());
     if (_localStateReadyForSchemeSync &&
         accountUser != null &&
         !_checkedSchemeSyncAccounts.contains(accountUser!.id) &&
@@ -4551,24 +4396,8 @@ class AppController extends ChangeNotifier {
     }
     _startupInFlight = true;
     startupError = null;
-    if (!_showingCachedStartup) {
-      final cached = await _loadPersistedStartupSnapshot();
-      if (_disposed) {
-        _startupInFlight = false;
-        return;
-      }
-      if (cached != null) {
-        _hydrateFromStartupSnapshot(cached);
-      }
-    }
-    final cachedMode = _showingCachedStartup;
-    final verification = cachedMode
-        ? (_startupVerification = Completer<void>())
-        : null;
-    if (!cachedMode) {
-      _startupStage = '正在读取本机配置';
-      _changed();
-    }
+    _startupStage = '正在读取本机配置';
+    _changed();
     try {
       if (_initializeBridge case final initialize?) {
         final configured = await initialize();
@@ -4581,18 +4410,12 @@ class AppController extends ChangeNotifier {
         _appUpdatePrereleases = configured.appUpdatePrereleases;
         _appUpdateRuntime = configured.appUpdateRuntime;
       }
-      await _refreshState(initializeWorkspace: true, cachedStartup: cachedMode);
+      await _refreshState(initializeWorkspace: true);
     } catch (failure) {
       startupError = errorText(failure);
-      _showingCachedStartup = false;
     } finally {
       _startupInFlight = false;
       _startupStage = null;
-      _showingCachedStartup = false;
-      if (verification != null && !verification.isCompleted) {
-        _startupVerification = null;
-        verification.complete();
-      }
       if (!_disposed) _changed();
     }
   }
@@ -4606,12 +4429,10 @@ class AppController extends ChangeNotifier {
   Future<bool> _refreshState({
     bool initializeWorkspace = false,
     bool waitForDeployment = false,
-    bool cachedStartup = false,
   }) async {
     var deferMigration = false;
-    final beforeDigest = cachedStartup ? _visibleStateDigest() : null;
 
-    Future<void> body() async {
+    final result = await run(() async {
       if (initializeWorkspace) {
         await measureAppOperation(
           AppOperationName.connectEvents,
@@ -4624,12 +4445,11 @@ class AppController extends ChangeNotifier {
           );
           initialOnboardingCompleted = onboarding.completed;
           _androidStartupMigrationPending = true;
-          if (!cachedStartup) {
-            _startupStage = '正在读取输入方案';
-            _changed();
-          }
+          _startupStage = '正在读取输入方案';
+          _changed();
         } else {
           late final bool migrationPending;
+          final initializedWorkspace = _hasInitializedIsolatedWorkspace();
           await Future.wait([
             measureAppOperation(AppOperationName.onboarding, core.onboarding)
                 .then((onboarding) {
@@ -4643,20 +4463,17 @@ class AppController extends ChangeNotifier {
               }
             }(),
           ]);
-          if (migrationPending) {
-            if (!cachedStartup) {
-              _startupStage = '正在检查方案部署';
-              _changed();
-            }
+          if (migrationPending || !initializedWorkspace) {
+            _startupStage = '正在检查方案部署';
+            _changed();
             await _migrateStartupWorkspace();
           } else {
-            // One small file confirmed nothing needs migration; run routine
-            // cleanup after the first complete picture.
+            // An already-initialized workspace with no pending migration can run
+            // routine maintenance after the first page renders.
             deferMigration = true;
-            if (!cachedStartup) {
-              _startupStage = '正在读取输入方案';
-              _changed();
-            }
+            _deferredStartupMigrationPending = true;
+            _startupStage = '正在读取输入方案';
+            _changed();
           }
         }
       }
@@ -4690,9 +4507,7 @@ class AppController extends ChangeNotifier {
         await measureAppOperation(
           AppOperationName.refreshState,
           () => _readState(
-            quiet: cachedStartup,
             stage1Only: true,
-            preserveExisting: cachedStartup,
             onDeferAndroidMigration: () => deferMigration = true,
           ),
         );
@@ -4704,39 +4519,8 @@ class AppController extends ChangeNotifier {
         if (isWindows) windowsImeError = startupImeError;
         if (isLinux) linuxImeError = startupImeError;
       }
-    }
-
-    bool result;
-    if (cachedStartup) {
-      // Cached startup runs background verification without blocking the UI
-      // with `busy = true`; mutating actions wait on `_startupVerification`.
-      try {
-        await body();
-        result = true;
-      } catch (failure) {
-        final message = errorText(failure);
-        final isMigErr =
-            message == AppStrings.retryPackageMigration ||
-            message.startsWith('方案目录迁移失败');
-        if (isMigErr) {
-          _recordMigrationFailure(message);
-        }
-        startupError = message;
-        result = false;
-      }
-    } else {
-      result = await run(body, waitForDeployment: waitForDeployment);
-    }
+    }, waitForDeployment: waitForDeployment);
     if (!result) return false;
-
-    if (initializeWorkspace && !_disposed) {
-      unawaited(_savePersistedStartupSnapshot());
-      if (cachedStartup) {
-        final afterDigest = _visibleStateDigest();
-        _showingCachedStartup = false;
-        if (afterDigest != beforeDigest) _changed();
-      }
-    }
 
     if (!_startupStarted && !_disposed) {
       _startupStarted = true;
@@ -5067,7 +4851,6 @@ class AppController extends ChangeNotifier {
     for (final package in packages) {
       final logoPath = package.logoPath;
       if (logoPath != null) {
-        _fileExistsCache[logoPath] = true;
         _remoteSchemeLogos.remove(package.schemeKey);
         _remoteSchemeLogoFetchedAt.remove(package.schemeKey);
         _remoteSchemeLogoFailedAt.remove(package.schemeKey);
@@ -5249,89 +5032,40 @@ class AppController extends ChangeNotifier {
     if (busy || setupInstalling || _resumeRefreshInFlight || _disposed) return;
     final span = beginAppOperation(AppOperationName.refreshOnResume);
     _resumeRefreshInFlight = true;
-    var changed = false;
     try {
-      final beforeDigest = _visibleStateDigest();
       final previousSize = candidatePageSize;
       final previousEngineEnabled = inputEngineEnabled;
-      final previousVoice = voiceInput;
-      final stamp = await _computeWorkspaceStampSignature();
-      final stampsUnchanged =
-          stamp != null &&
-          _lastWorkspaceStampSignature != null &&
-          stamp == _lastWorkspaceStampSignature &&
-          !_androidStartupMigrationPending;
-
-      if (stampsUnchanged) {
-        // Nothing in the workspace changed: only check lightweight platform
-        // permissions / IME status without setting busy or reading packages.
-        await _readPlatformStatus(
-          read: (action) async {
-            try {
-              await action();
-            } catch (failure) {
-              debugPrint('Resume platform check failed: ${errorText(failure)}');
-            }
-          },
-          preserveExisting: true,
-          includeVoice: true,
-          includeLocalSpeech: false,
-          runPendingAndroidMigration: false,
-        );
-        changed =
-            _visibleStateDigest() != beforeDigest ||
-            !mapEquals(previousVoice, voiceInput);
-      } else {
-        await _readState(
-          quiet: true,
-          refreshPreview: false,
-          stage1Only: true,
-          preserveExisting: true,
-        );
-        if (isAndroid) {
-          if (!voiceInputBusy) {
-            try {
-              final revision = _voiceInputRevision;
-              final status = await android.voiceInputStatus();
-              if (revision == _voiceInputRevision) voiceInput = status;
-            } catch (_) {}
-          }
-        } else if (isIos) {
-          if (!voiceInputBusy) {
-            try {
-              final revision = _voiceInputRevision;
-              final status = await ios.voiceStatus();
-              if (revision == _voiceInputRevision) voiceInput = status;
-            } catch (_) {}
-          }
-          try {
-            await _readIosVoiceEngine();
-          } catch (_) {}
-        }
-        changed =
-            _visibleStateDigest() != beforeDigest ||
-            !mapEquals(previousVoice, voiceInput);
-        if (isMobile && changed) themeLibraryRevision++;
-        if (_candidatePreviewTarget != _activePreviewTarget ||
-            candidatePreviewPageSize == null ||
-            previousSize != candidatePageSize ||
-            previousEngineEnabled != inputEngineEnabled) {
-          unawaited(refreshCandidatePreview());
-        }
-        if (changed) unawaited(_savePersistedStartupSnapshot());
+      await _readState(
+        quiet: true,
+        refreshPreview: false,
+        preserveExisting: true,
+      );
+      if (isMobile) themeLibraryRevision++;
+      if (_candidatePreviewTarget != _activePreviewTarget ||
+          candidatePreviewPageSize == null ||
+          previousSize != candidatePageSize ||
+          previousEngineEnabled != inputEngineEnabled) {
+        unawaited(refreshCandidatePreview());
       }
     } catch (failure) {
       debugPrint('Resume refresh failed: ${errorText(failure)}');
     } finally {
       span?.dispose();
       _resumeRefreshInFlight = false;
-      if (changed && !_disposed) _changed();
+      if (!_disposed) _changed();
       _deployChangedScheme();
     }
   }
 
   void onPause() {
     _foreground = false;
+    _deferredStartupYieldTimer?.cancel();
+    _deferredStartupYieldTimer = null;
+    final deferredYield = _deferredStartupYieldCompleter;
+    _deferredStartupYieldCompleter = null;
+    if (deferredYield != null && !deferredYield.isCompleted) {
+      deferredYield.complete();
+    }
     _dictionaryPullTimer?.cancel();
     _dictionarySyncDebounce?.cancel();
     _appUpdateTimer?.cancel();
@@ -6005,9 +5739,6 @@ class AppController extends ChangeNotifier {
   }
 
   Future<bool> activateSchemePackage(String key) async {
-    if (_startupVerification != null || _initializeBridge != null) {
-      if (!await ensureStartupVerified()) return false;
-    }
     var package = installedPackageFor(key);
     final addonStatus = switch (key) {
       'easy_en' => addon,
@@ -6162,6 +5893,7 @@ class AppController extends ChangeNotifier {
 
   Future<void> _migrateStartupWorkspace() async {
     _androidStartupMigrationPending = false;
+    _deferredStartupMigrationPending = false;
     await measureAppOperation(
       AppOperationName.startPackageMigration,
       () => startPackageMigration(onPending: () {
@@ -6261,15 +5993,9 @@ class AppController extends ChangeNotifier {
   }
 
   Future<bool> removeSchemePackage(String key) {
-    if (_startupVerification != null || _initializeBridge != null) {
-      return ensureStartupVerified().then(
-        (ok) => ok ? removeSchemePackage(key) : false,
-      );
-    }
     final package = installedPackageFor(key);
     if (package == null) return Future.value(false);
     return run(() async {
-      if (installedPackageFor(key) == null) return;
       packageError = null;
       removingSchemeKey = key;
       _changed();
@@ -6369,47 +6095,11 @@ class AppController extends ChangeNotifier {
     if (files.isNotEmpty) packageError = '已保留您修改过的文件：\n$files';
   }
 
-  Future<bool> deploy({int? imeActionId, String? schemeKey}) {
-    if (_startupVerification != null || _initializeBridge != null) {
-      return _deployAfterStartupVerification(
-        imeActionId: imeActionId,
-        schemeKey: schemeKey,
-      );
-    }
-    return run(() => _deploy(imeActionId: imeActionId, schemeKey: schemeKey));
-  }
+  Future<bool> deploy({int? imeActionId, String? schemeKey}) =>
+      run(() => _deploy(imeActionId: imeActionId, schemeKey: schemeKey));
 
-  Future<bool> _deployAfterStartupVerification({
-    int? imeActionId,
-    String? schemeKey,
-    bool activeOnly = false,
-    String? dictionaryPackage,
-    String? dictionarySchema,
-  }) async {
-    if (!await ensureStartupVerified()) return false;
-    if (!activeSchemeDownloaded || packageMigrationFailed) return false;
-    return run(
-      () => _deploy(
-        imeActionId: imeActionId,
-        schemeKey: schemeKey,
-        activeOnly: activeOnly,
-        dictionaryPackage: dictionaryPackage,
-        dictionarySchema: dictionarySchema,
-      ),
-    );
-  }
-
-  Future<bool> deployActivePackage({String? schemeKey, String? dictionaryPackage, String? dictionarySchema}) {
-    if (_startupVerification != null || _initializeBridge != null) {
-      return _deployAfterStartupVerification(
-        schemeKey: schemeKey,
-        activeOnly: true,
-        dictionaryPackage: dictionaryPackage,
-        dictionarySchema: dictionarySchema,
-      );
-    }
-    return run(() => _deploy(schemeKey: schemeKey, activeOnly: true, dictionaryPackage: dictionaryPackage, dictionarySchema: dictionarySchema));
-  }
+  Future<bool> deployActivePackage({String? schemeKey, String? dictionaryPackage, String? dictionarySchema}) =>
+      run(() => _deploy(schemeKey: schemeKey, activeOnly: true, dictionaryPackage: dictionaryPackage, dictionarySchema: dictionarySchema));
 
   Future<void> _readInputEngineEnabled() async {
     try {
@@ -7137,6 +6827,7 @@ class AppController extends ChangeNotifier {
         cloudPredictionSettings = current;
         return;
       }
+      _cloudPredictionRevision++;
       cloudPredictionSettings = await core.setCloudPredictionSettings(
         settings: CloudPredictionSettingsDto(
           enabled: true,
@@ -8026,7 +7717,8 @@ class AppController extends ChangeNotifier {
         try {
           final currentAndroid =
               androidSettings ?? await core.getAndroidImeInputSettings();
-          mobileKeySounds = await core.setMobileKeySoundSettings(
+          _mobileKeySoundsRevision++;
+      mobileKeySounds = await core.setMobileKeySoundSettings(
             enabled: currentAndroid.keySoundEnabled,
             volume: currentAndroid.keySoundVolume,
             profile: profile,
@@ -8954,6 +8646,7 @@ class AppController extends ChangeNotifier {
     List<Map<String, dynamic>> buttons,
   ) async {
     if (_disposed || mobileToolbarBusy) return false;
+    _mobileToolbarButtonsRevision++;
     mobileToolbarBusy = true;
     _changed();
     try {
@@ -8987,10 +8680,12 @@ class AppController extends ChangeNotifier {
     bool preview = false,
   }) async {
     if (!_canEditKeySounds) return false;
+    _mobileKeySoundsRevision++;
     mobileKeySoundBusy = true;
     _changed();
     try {
       if (isAndroid) await _requireStorage();
+      _mobileKeySoundsRevision++;
       mobileKeySounds = await core.setMobileKeySoundSettings(
         enabled: enabled,
         volume: volume.clamp(0, 100),
@@ -9024,6 +8719,7 @@ class AppController extends ChangeNotifier {
       ],
     );
     if (picked == null || picked.path.isEmpty || _disposed) return false;
+    _mobileKeySoundsRevision++;
     mobileKeySoundBusy = true;
     _changed();
     try {
@@ -9047,6 +8743,7 @@ class AppController extends ChangeNotifier {
 
   Future<bool> deleteCustomKeySoundFromLibrary(String filename) async {
     if (_disposed || mobileKeySoundBusy) return false;
+    _mobileKeySoundsRevision++;
     mobileKeySoundBusy = true;
     _changed();
     try {
@@ -9072,6 +8769,7 @@ class AppController extends ChangeNotifier {
 
   Future<bool> setMobileKeySoundSlot(String slot, String selection) async {
     if (!_canEditKeySounds) return false;
+    _mobileKeySoundsRevision++;
     mobileKeySoundBusy = true;
     _changed();
     try {
@@ -9185,6 +8883,7 @@ class AppController extends ChangeNotifier {
     if (picked == null || picked.path.isEmpty || !_canEditKeySounds) {
       return false;
     }
+    _mobileKeySoundsRevision++;
     mobileKeySoundBusy = true;
     _changed();
     try {
@@ -9212,6 +8911,7 @@ class AppController extends ChangeNotifier {
 
   Future<bool> clearCustomKeySound(String slot) async {
     if (!_canEditKeySounds) return false;
+    _mobileKeySoundsRevision++;
     mobileKeySoundBusy = true;
     _changed();
     try {
@@ -9308,6 +9008,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<bool> setIosVoiceEngine(String engine) {
+    _iosVoiceEngineRevision++;
     if (engine != 'sensevoice') {
       _selectSenseVoiceAfterDownload = false;
     }
@@ -9718,11 +9419,18 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<void> _readKeyboardLibrary(String schemaId) async {
+  Future<void> _readKeyboardLibrary(
+    String schemaId, {
+    int? guardRevision,
+  }) async {
     final library = await core.getKeyboardLibrary();
     final preferred = await core.getRecommendedKeyboardForSchema(
       schemaId: schemaId,
     );
+    if (_disposed ||
+        (guardRevision != null && guardRevision != _keyboardLibraryRevision)) {
+      return;
+    }
     keyboards = library;
     recommendedKeyboards = resolveRecommendedKeyboards(
       library,
@@ -9756,9 +9464,12 @@ class AppController extends ChangeNotifier {
     } catch (_) {}
   }
 
-  Future<void> _refreshKeyboardLibrary() async {
+  Future<void> _refreshKeyboardLibrary({int? guardRevision}) async {
     try {
-      await _readKeyboardLibrary(_recommendationSchemaKey);
+      await _readKeyboardLibrary(
+        _recommendationSchemaKey,
+        guardRevision: guardRevision,
+      );
     } catch (failure) {
       debugPrint('Keyboard library refresh failed: ${errorText(failure)}');
     }
@@ -9812,6 +9523,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<bool> applyKeyboardProfile(String id) => run(() async {
+    _keyboardLibraryRevision++;
     if (isAndroid) await _requireStorage();
     await core.applyKeyboard(id: id);
     clearPreviewKeyboardVariant(id);
@@ -9823,6 +9535,7 @@ class AppController extends ChangeNotifier {
   }, waitForDeployment: true);
 
   Future<bool> deleteKeyboardProfile(String id) => run(() async {
+    _keyboardLibraryRevision++;
     if (isAndroid) await _requireStorage();
     await core.deleteKeyboard(id: id);
     clearPreviewKeyboardVariant(id);
@@ -9843,6 +9556,7 @@ class AppController extends ChangeNotifier {
     bool overwrite = false,
   }) async {
     if (_applyingCloudProfile) throw StateError('正在应用云端配置');
+    _keyboardLibraryRevision++;
     final result = await core.importKeyboard(text: text, overwrite: overwrite);
     if (isIos || (isAndroid && storageReady)) {
       androidSettings = await core.getAndroidImeInputSettings();
@@ -9860,6 +9574,7 @@ class AppController extends ChangeNotifier {
     String layoutJson, {
     bool apply = true,
   }) async {
+    _keyboardLibraryRevision++;
     if (isAndroid) await _requireStorage();
     final saved = await core.saveKeyboardDocument(
       id: id,
@@ -9878,6 +9593,7 @@ class AppController extends ChangeNotifier {
     String id, {
     String? newName,
   }) async {
+    _keyboardLibraryRevision++;
     if (isAndroid) await _requireStorage();
     final dup = await core.duplicateKeyboard(id: id, newName: newName);
     await _refreshKeyboardLibrary();
@@ -9889,6 +9605,7 @@ class AppController extends ChangeNotifier {
     String id,
     String newName,
   ) async {
+    _keyboardLibraryRevision++;
     if (isAndroid) await _requireStorage();
     final renamed = await core.renameKeyboard(id: id, newName: newName);
     if (renamed.current && (isIos || (isAndroid && storageReady))) {
@@ -9905,6 +9622,7 @@ class AppController extends ChangeNotifier {
     String? mainVariantName,
     bool apply = false,
   }) async {
+    _keyboardLibraryRevision++;
     if (isAndroid) await _requireStorage();
     final result = await core.addKeyboardVariant(
       sourceId: sourceId,
@@ -9924,6 +9642,7 @@ class AppController extends ChangeNotifier {
     String id,
     String newName,
   ) async {
+    _keyboardLibraryRevision++;
     if (isAndroid) await _requireStorage();
     final result = await core.renameKeyboardVariant(id: id, newName: newName);
     if (result.summary.current && (isIos || (isAndroid && storageReady))) {
@@ -9935,6 +9654,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<KeyboardVariantEditResultDto> deleteKeyboardVariant(String id) async {
+    _keyboardLibraryRevision++;
     if (isAndroid) await _requireStorage();
     final result = await core.deleteKeyboardVariant(id: id);
     clearPreviewKeyboardVariant(id);
@@ -9990,6 +9710,7 @@ class AppController extends ChangeNotifier {
     final current = cloudPredictionSettings;
     if (accountUser == null || current == null) return false;
     return run(() async {
+      _cloudPredictionRevision++;
       cloudPredictionSettings = await core.setCloudPredictionSettings(
         settings: CloudPredictionSettingsDto(
           enabled: enabled ?? current.enabled,
@@ -10099,9 +9820,14 @@ class AppController extends ChangeNotifier {
     ),
   ) as Map<String, dynamic>;
 
-  Future<void> _refreshThemeAdjustments() async {
+  Future<void> _refreshThemeAdjustments({int? guardRevision}) async {
     try {
-      themeAdjustments = await core.getThemeAdjustments();
+      final fetched = await core.getThemeAdjustments();
+      if (_disposed ||
+          (guardRevision != null && guardRevision != _activeThemeRevision)) {
+        return;
+      }
+      themeAdjustments = fetched;
     } catch (_) {}
   }
 
@@ -10112,18 +9838,28 @@ class AppController extends ChangeNotifier {
     } catch (_) {}
   }
 
-  Future<void> _refreshActiveThemeId() async {
+  Future<void> _refreshActiveThemeId({int? guardRevision}) async {
     try {
       final themes = await core.getThemeLibrary();
+      if (_disposed ||
+          (guardRevision != null && guardRevision != _activeThemeRevision)) {
+        return;
+      }
       _knownThemeIds = {for (final theme in themes) theme.id};
+      String? current;
       for (final theme in themes) {
         if (theme.current) {
-          activeThemeId = theme.id;
+          current = theme.id;
           break;
         }
       }
+      activeThemeId = current;
     } catch (_) {}
-    await _refreshThemeAdjustments();
+    if (_disposed ||
+        (guardRevision != null && guardRevision != _activeThemeRevision)) {
+      return;
+    }
+    await _refreshThemeAdjustments(guardRevision: guardRevision);
   }
 
   /// Signals listeners that a theme was added or changed outside
@@ -10142,6 +9878,7 @@ class AppController extends ChangeNotifier {
     String? appliedThemeId,
   }) async {
     if (_disposed || !canSaveTheme) throw StateError('操作中');
+    _activeThemeRevision++;
     savingTheme = true;
     _changed();
     try {
@@ -10496,6 +10233,7 @@ class AppController extends ChangeNotifier {
     bool? hideCandidatePanel,
   }) {
     if (_disposed || !canSaveTheme) return Future.value(false);
+    _activeThemeRevision++;
     Object? normalized = value;
     switch (key) {
       case 'accentColor' || 'backgroundColor':
@@ -10679,6 +10417,7 @@ class AppController extends ChangeNotifier {
         uiSettings = await core.setImeCandidatePanelMaxWidth(maxWidth: value);
       });
   Future<bool> saveDesktopEnglish(EnglishModeDto value) => run(() async {
+    _desktopEnglishModeRevision++;
     await _readLocal();
     if (value == EnglishModeDto.schema && !englishReady) {
       throw StateError(AppStrings.englishNotReady);
@@ -10703,6 +10442,8 @@ class AppController extends ChangeNotifier {
   }
 
   Future<bool> saveDesktopEnglishSwitchKey(String value) => run(() async {
+    ++_schemaSwitchesRequest;
+    _desktopVoiceSettingsRevision++;
     final saved = await core.setDesktopEnglishSwitchKey(key: value);
     desktopEnglishSwitchKey = saved.key;
     desktopSchemaEnglishSwitchKeys = saved.schemaKeys;
@@ -10711,6 +10452,8 @@ class AppController extends ChangeNotifier {
     await _persistSchemeSettings();
   }, waitForDeployment: true);
   Future<bool> saveDesktopSwitcherHotkey(String value) => run(() async {
+    ++_schemaSwitchesRequest;
+    _desktopVoiceSettingsRevision++;
     final saved = await core.setDesktopSwitcherHotkey(key: value);
     desktopSwitcherHotkey = saved.key;
     desktopSchemaSwitcherHotkeys = saved.schemaKeys;
@@ -10720,16 +10463,20 @@ class AppController extends ChangeNotifier {
   }, waitForDeployment: true);
   Future<bool> saveDesktopAiShortcut(String action, String value) =>
       run(() async {
+        ++_schemaSwitchesRequest;
+        _desktopVoiceSettingsRevision++;
         _applyDesktopAiShortcuts(
           await core.setDesktopAiShortcut(action: action, key: value),
         );
         await _refreshDesktopVoiceSettings();
       }, waitForDeployment: true);
   Future<bool> saveDesktopVoiceHotkey(String value) => run(() async {
+    _desktopVoiceSettingsRevision++;
     _applyDesktopVoiceSettings(await core.setDesktopVoiceHotkey(key: value));
     await _refreshDesktopAiShortcuts();
   }, waitForDeployment: true);
   Future<bool> saveDesktopVoiceEngine(String engine) => run(() async {
+    _desktopVoiceSettingsRevision++;
     if (engine != 'sensevoice') _selectSenseVoiceAfterDownload = false;
     if (engine != 'tinyasr') _selectTinyAsrAfterReady = false;
     _applyDesktopVoiceSettings(
@@ -11054,27 +10801,20 @@ class AppController extends ChangeNotifier {
     waitForDeployment: true,
   );
 
-  Future<bool> syncRimeUserData() {
-    if (_startupVerification != null || _initializeBridge != null) {
-      return ensureStartupVerified().then(
-        (ok) => ok && activeSchemeDownloaded ? syncRimeUserData() : false,
-      );
-    }
-    return _rimeSyncAction(() async {
-      rimeSyncing = true;
-      _changed();
+  Future<bool> syncRimeUserData() => _rimeSyncAction(() async {
+    rimeSyncing = true;
+    _changed();
+    try {
+      await core.syncRimeUserData();
+    } finally {
       try {
-        await core.syncRimeUserData();
-      } finally {
-        try {
-          rimeSyncSettings = await core.getRimeSyncSettings();
-        } catch (failure) {
-          rimeSyncError = errorText(failure);
-        }
-        rimeSyncing = false;
+        rimeSyncSettings = await core.getRimeSyncSettings();
+      } catch (failure) {
+        rimeSyncError = errorText(failure);
       }
-    });
-  }
+      rimeSyncing = false;
+    }
+  });
 
   Future<void> _readLogs() async {
     logsLoading = true;
