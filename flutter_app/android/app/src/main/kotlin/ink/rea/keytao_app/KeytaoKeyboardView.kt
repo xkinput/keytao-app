@@ -23,7 +23,6 @@ import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Region
-import android.graphics.RenderNode
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.media.AudioManager
@@ -57,7 +56,6 @@ import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
-import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -129,7 +127,28 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val x: Float,
         val y: Float,
     )
+    private data class CachedSimpleKeyKey(
+        val theme: KeytaoImeTheme,
+        val keyW: Float,
+        val keyH: Float,
+        val density: Float,
+        val scaledDensity: Float,
+        val voiceHint: Boolean,
+        val isEnglishMode: Boolean,
+        val shiftState: KeyboardShiftState,
+        val temporaryEnglish: Boolean,
+        val selectionModeActive: Boolean,
+        val keyHintVisible: Boolean,
+        val hintAlign: HintAlign,
+        val bottomHintAlign: HintAlign,
+        val hasIconFont: Boolean,
+        val keyboardLayer: String,
+        val groupName: String?,
+        val groupStyle: KeyGroupStyle?,
+        val hasPressFx: Boolean,
+    )
     private data class CachedSimpleKeyMetrics(
+        val key: CachedSimpleKeyKey,
         val style: KeytaoKeyStyle,
         val fittedLabel: String,
         val labelSizePx: Float,
@@ -154,10 +173,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         ),
         var resolved: ResolvedKeyDrawState? = null,
         var cachedMetrics: CachedSimpleKeyMetrics? = null,
-        var cachedMetricsKeyW: Float = -1f,
-        var cachedMetricsKeyH: Float = -1f,
-        var cachedMetricsTheme: KeytaoImeTheme? = null,
-        var cachedMetricsVoiceHint: Boolean = false,
     )
     private data class SearchStripItem(
         val text: String,
@@ -442,6 +457,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private var resolvedCacheChordComposer: Boolean = false
     private var resolvedCacheKeyHintVisible: Boolean = true
     private var resolvedCacheIsSymbolLayer: Boolean = false
+    private var resolvedCacheSelectionMode: Boolean = false
+    private var resolvedCacheTemporaryEnglish: Boolean = false
+    private var resolvedCacheDensity: Float = -1f
+    private var resolvedCacheScaledDensity: Float = -1f
 
     private fun ensureResolvedKeyStates(layout: List<KeyRect>) {
         val english = isEnglishMode
@@ -457,6 +476,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val chordComposer = state.chordComposer
         val hintVisible = config.keyHintVisible
         val isSymLayer = keyboardLayer.isSymbolLayer()
+        val selectionMode = selectionModeActive
+        val temporaryEnglish = isTemporaryEnglishActive()
+        val dm = resources.displayMetrics
+        val density = dm.density
+        val scaledDensity = dm.scaledDensity
         if (resolvedCacheLayout === layout &&
             resolvedCacheEnglish == english &&
             resolvedCacheShift == shift &&
@@ -470,7 +494,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             resolvedCacheHasIconFont == hasIconFont &&
             resolvedCacheChordComposer == chordComposer &&
             resolvedCacheKeyHintVisible == hintVisible &&
-            resolvedCacheIsSymbolLayer == isSymLayer
+            resolvedCacheIsSymbolLayer == isSymLayer &&
+            resolvedCacheSelectionMode == selectionMode &&
+            resolvedCacheTemporaryEnglish == temporaryEnglish &&
+            resolvedCacheDensity == density &&
+            resolvedCacheScaledDensity == scaledDensity
         ) {
             return
         }
@@ -488,6 +516,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         resolvedCacheChordComposer = chordComposer
         resolvedCacheKeyHintVisible = hintVisible
         resolvedCacheIsSymbolLayer = isSymLayer
+        resolvedCacheSelectionMode = selectionMode
+        resolvedCacheTemporaryEnglish = temporaryEnglish
+        resolvedCacheDensity = density
+        resolvedCacheScaledDensity = scaledDensity
         val shiftActive = shift != KeyboardShiftState.OFF
         val shiftLocked = shift == KeyboardShiftState.LOCKED
         for (i in layout.indices) {
@@ -512,7 +544,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             )
             kr.cachedMetrics = null
         }
-        invalidateRestingKeysLayer()
     }
 
     private fun buildResolvedKeyDrawState(
@@ -708,30 +739,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private var clipboardSuggestionFadeEnd = Float.NaN
     private var cachedBoldTypefaceSource: Typeface? = null
     private var cachedBoldTypefaceValue: Typeface = Typeface.DEFAULT_BOLD
-    private var cachedBoldKeyTypefaceSource: Typeface? = null
-    private var cachedBoldKeyTypefaceValue: Typeface = Typeface.DEFAULT_BOLD
-    private val symbolOpticalOffsetCache = HashMap<Long, Float>(64)
-    private var symbolOpticalCacheTypeface: Typeface? = null
-    private var symbolOpticalCacheTextSizePx: Float = -1f
-    private var cachedCategorizedTheme: KeytaoImeTheme? = null
-    private var cachedCategorizedMutedColor: Int = 0
-    private var cachedCategorizedPrimaryFg: Int = 0
-    private var cachedCategorizedPressedFill: Int = 0
-    private var stackOffsetsVersion: Int = 0
 
-    // Hardware-composited static layer caches (API 29+):
-    // - staticSurfaceNode composites background + all resting keys in ONE opaque pass (zero
-    //   intermediate transparent FBO alpha rounding -> 0-pixel diff on resting frames, half the FBO RAM).
-    // - backgroundNode is used only when the standard static key surface is inactive (expanded panels,
-    //   categorized emoji/symbol pages, candidate-strip-only mode, or active content/shake transitions).
-    private val staticLayerTracker = KeytaoStaticLayerTracker()
-    private var backgroundNode: Any? = null
-    private var staticSurfaceNode: Any? = null
-
-    internal val staticBackgroundRecordCount: Int
-        get() = staticLayerTracker.backgroundRecordCount
-    internal val staticKeysRecordCount: Int
-        get() = staticLayerTracker.restingKeysRecordCount
     internal var keyDrawCount: Int = 0
         private set
     internal var keyTextMeasureCount: Int = 0
@@ -751,14 +759,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private val scratchShiftBarRect = RectF()
     private val scratchCellPressedRect = RectF()
     private val scratchSegmentShadowRect = RectF()
-    private val scratchActiveKeyIndices = IntArray(8)
-    private val scratchCutoutLeft = FloatArray(8)
-    private val scratchCutoutTop = FloatArray(8)
-    private val scratchCutoutRight = FloatArray(8)
-    private val scratchCutoutBottom = FloatArray(8)
-    private val scratchNeighborIndices = IntArray(32)
-    private val scratchNeighborCutoutIdx = IntArray(32)
-    private val scratchKeyClipRect = RectF()
     private var relativeTimeCacheMinute: Long = Long.MIN_VALUE
     private val relativeTimeCache = HashMap<Long, String>()
     private var expandedCandidateScrollY = 0f
@@ -988,6 +988,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     )
     private val keyHighlightMatrix = Matrix()
     private var backgroundImageSignature: String? = null
+    private var backgroundImageTargetW: Int = 0
+    private var backgroundImageTargetH: Int = 0
+    private var backgroundImageGeneration: Long = 0L
+    private var keywordAssetGeneration: Long = 0L
     private var keyboardImage: Bitmap? = null
     private val keyboardImagePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val keyboardImageMatrix = Matrix()
@@ -1045,7 +1049,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         toolbarScrollX = 0f
         resetKeyboardScroll()
         invalidateKeyboardLayoutCache()
-        invalidateStaticLayers()
         requestLayout()
         invalidate()
     }
@@ -1054,11 +1057,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     internal fun beginRenderSession() {
         if (BuildConfig.DEBUG) check(Looper.myLooper() == Looper.getMainLooper())
-        if (stackOffsets.isNotEmpty()) {
-            stackOffsets.clear()
-            stackOffsetsVersion++
-            invalidateRestingKeysLayer()
-        }
+        stackOffsets.clear()
         emptyFrameRecoveryAttempted = false
     }
 
@@ -1258,9 +1257,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
         theme = next
         textPaint.typeface = next.typeface
-        cachedCategorizedTheme = null
-        symbolOpticalOffsetCache.clear()
-        symbolOpticalCacheTypeface = null
         updateBackgroundGradient()
         updateKeyboardTexture()
         updateBackgroundImage()
@@ -1268,10 +1264,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         invalidateCandidateRowMeasureCaches()
         invalidateExpandedCandidateItemsCache()
         invalidateKeyboardLayoutCache()
-        invalidateStaticLayers()
         updateKeyboardOutline()
         invalidateOutline()
         invalidate()
+    }
+
+    fun refreshBackgroundImageIfChanged() {
+        updateBackgroundImage()
     }
 
     private fun updateBackgroundImage() {
@@ -1279,21 +1278,41 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val file = id?.let { KeyboardBackgroundImage.file(KeytaoAndroidPaths.userRootOrNull(context), it) }
             ?.takeIf { it.isFile }
         val signature = file?.let(::fileSignature)
-        if (backgroundImageSignature == signature && (file == null || keyboardImage != null)) return
+        val dm = resources.displayMetrics
+        val displayLong = max(dm.widthPixels, dm.heightPixels)
+        val displayShort = min(dm.widthPixels, dm.heightPixels)
+        val maxKeyboardHeight = min(displayLong, max(displayShort, (displayShort * 1.35f).roundToInt()))
+        val targetW = max(width, displayLong)
+        val targetH = max(height, maxKeyboardHeight)
+        if (backgroundImageSignature == signature &&
+            (file == null || (keyboardImage != null && targetW <= backgroundImageTargetW && targetH <= backgroundImageTargetH))
+        ) {
+            return
+        }
+        val fileChanged = backgroundImageSignature != signature
         backgroundImageSignature = signature
-        keyboardImage = null
-        keyboardImagePaint.shader = null
-        invalidateBackgroundLayer()
-        if (file == null) return
-        val targetW = width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
-        val targetH = height.takeIf { it > 0 } ?: dp(config.effectiveKeyboardHeightDp + config.candidateBarHeightDp).roundToInt()
+        val generation = ++backgroundImageGeneration
+        if (file == null) {
+            keyboardImage = null
+            keyboardImagePaint.shader = null
+            backgroundImageTargetW = 0
+            backgroundImageTargetH = 0
+            return
+        }
+        if (fileChanged) {
+            keyboardImage = null
+            keyboardImagePaint.shader = null
+            backgroundImageTargetW = 0
+            backgroundImageTargetH = 0
+        }
         backgroundImageExecutor.execute {
             val image = runCatching { KeyboardBackgroundImage.decode(file, targetW, targetH) }.getOrNull() ?: return@execute
             longPressHandler.post {
-                if (backgroundImageSignature == signature) {
+                if (backgroundImageGeneration == generation && backgroundImageSignature == signature) {
                     keyboardImage = image
+                    backgroundImageTargetW = targetW
+                    backgroundImageTargetH = targetH
                     keyboardImagePaint.shader = BitmapShader(image, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-                    invalidateBackgroundLayer()
                     invalidate()
                 }
             }
@@ -1378,6 +1397,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         clipToOutline = false
         elevation = 0f
         outlineProvider = if (compact) floatingOutlineProvider else ViewOutlineProvider.BACKGROUND
+        updateKeyboardOutline()
         invalidateOutline()
         rebuildInteractiveRects()
         invalidate()
@@ -2180,33 +2200,46 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun ensureKeywordAssetsLoadedAsync() {
         val appContext = context.applicationContext
         val configSnapshot = config
-        if (cachedEmojiSearchIndex != null && cachedSymbolKeywordMap != null && cachedSymbolSearchSignature == configSnapshot.keyboardId) {
+        val existingEmojiIndex = cachedEmojiSearchIndex
+        val existingSymbolMap = cachedSymbolKeywordMap
+        if (existingEmojiIndex != null && existingSymbolMap != null && cachedSymbolSearchSignature == configSnapshot.keyboardId) {
             return
         }
+        val generation = keywordAssetGeneration
         keywordExecutor.execute {
-            if (cachedEmojiSearchIndex == null) {
+            val loadedEmojiMap: Map<String, List<String>>?
+            val loadedEmojiIndex: KeytaoPreparedSearchIndex?
+            if (existingEmojiIndex == null) {
                 val emojiMap = runCatching {
                     appContext.assets.open("emoji-keywords-zh.json").bufferedReader().use {
                         KeytaoUnifiedSearch.parseKeywordJson(it.readText())
                     }
                 }.getOrDefault(LinkedHashMap())
-                cachedEmojiKeywordIndex = emojiMap
-                cachedEmojiSearchIndex = KeytaoPreparedSearchIndex.build(
+                loadedEmojiMap = emojiMap
+                loadedEmojiIndex = KeytaoPreparedSearchIndex.build(
                     emojiMap.entries.map { (k, v) -> KeytaoSearchIndexEntry(k, v) },
                 )
+            } else {
+                loadedEmojiMap = null
+                loadedEmojiIndex = null
             }
-            if (cachedSymbolKeywordMap == null) {
-                val symbolMap = runCatching {
-                    appContext.assets.open("symbol-keywords.json").bufferedReader().use {
-                        KeytaoUnifiedSearch.parseKeywordJson(it.readText())
-                    }
-                }.getOrDefault(LinkedHashMap())
-                cachedSymbolKeywordMap = symbolMap
-            }
+            val symbolMap = existingSymbolMap ?: runCatching {
+                appContext.assets.open("symbol-keywords.json").bufferedReader().use {
+                    KeytaoUnifiedSearch.parseKeywordJson(it.readText())
+                }
+            }.getOrDefault(LinkedHashMap())
             val builtSymbolIndex = KeytaoPreparedSearchIndex.build(
-                buildSymbolSearchEntriesForConfig(configSnapshot, cachedSymbolKeywordMap.orEmpty()),
+                buildSymbolSearchEntriesForConfig(configSnapshot, symbolMap),
             )
-            post {
+            longPressHandler.post {
+                if (keywordAssetGeneration != generation || !isAttachedToWindow) return@post
+                if (loadedEmojiMap != null && loadedEmojiIndex != null) {
+                    cachedEmojiKeywordIndex = loadedEmojiMap
+                    cachedEmojiSearchIndex = loadedEmojiIndex
+                }
+                if (existingSymbolMap == null) {
+                    cachedSymbolKeywordMap = symbolMap
+                }
                 cachedSymbolSearchSignature = configSnapshot.keyboardId
                 cachedSymbolSearchIndex = builtSymbolIndex
                 if (emojiSearchQuery != null) {
@@ -2367,9 +2400,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         aiAnimatedWidthPx = null
         updateBackgroundGradient()
         updateKeyboardTexture()
+        updateBackgroundImage()
         updateKeyboardOutline()
         invalidateKeyboardLayoutCache()
-        invalidateStaticLayers()
         coerceCandidateScroll()
         coerceToolbarScroll()
         coerceExpandedCandidateScroll()
@@ -2405,57 +2438,29 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         try {
             super.onDraw(canvas)
             textPaint.typeface = theme.typeface
+            drawBackground(canvas)
+            val contentClip = canvas.save()
+            if (keyboardLayoutMode != KeyboardLayoutMode.FULL) {
+                canvas.clipPath(keyboardOutline)
+            }
             val fx = pressFx?.takeUnless { candidatePanelExpanded || showCandidateStrip || functionPanelActive }
-            val shakeX = if (fx != null) {
+            if (fx != null) {
                 fx.onDraw()
-                fx.shakeX()
-            } else 0f
-            val canUseUnifiedStaticSurface = !candidatePanelExpanded &&
-                !showCandidateStrip &&
-                !usesCategorizedSymbolKeyboard() &&
-                shakeX == 0f &&
-                contentTransitionStartMs == 0L &&
-                width > 0 && height > 0 &&
-                keyRects.isNotEmpty() &&
-                (fx == null || !fx.hasKeyMotion)
-
-            if (canUseUnifiedStaticSurface) {
-                ensureResolvedKeyStates(keyRects)
-                drawUnifiedStaticKeyboardAndActiveKeys(canvas, keyRects, fx)
-                val contentClip = canvas.save()
-                if (keyboardLayoutMode != KeyboardLayoutMode.FULL) {
-                    canvas.clipPath(keyboardOutline)
-                }
-                drawCandidateBar(canvas)
-                if (emojiSearchQuery != null) {
-                    drawSearchResultStrip(canvas)
-                }
+                val shakeX = fx.shakeX()
+                if (shakeX != 0f) canvas.translate(shakeX, 0f)
+            }
+            drawCandidateBar(canvas)
+            if (candidatePanelExpanded) {
+                drawExpandedCandidatePanel(canvas)
+            } else if (!showCandidateStrip) {
+                drawKeyboard(canvas, fx)
                 textPaint.typeface = theme.typeface
                 drawKeyFeedbackOverlays(canvas)
-                textPaint.typeface = theme.typeface
-                drawFloatingInteractionHints(canvas)
-                fx?.drawPressFx(canvas, theme.typeface, iconPaint.typeface)
-                canvas.restoreToCount(contentClip)
-            } else {
-                drawBackgroundCached(canvas)
-                val contentClip = canvas.save()
-                if (keyboardLayoutMode != KeyboardLayoutMode.FULL) {
-                    canvas.clipPath(keyboardOutline)
-                }
-                if (shakeX != 0f) canvas.translate(shakeX, 0f)
-                drawCandidateBar(canvas)
-                if (candidatePanelExpanded) {
-                    drawExpandedCandidatePanel(canvas)
-                } else if (!showCandidateStrip) {
-                    drawKeyboard(canvas, fx)
-                    textPaint.typeface = theme.typeface
-                    drawKeyFeedbackOverlays(canvas)
-                }
-                textPaint.typeface = theme.typeface
-                drawFloatingInteractionHints(canvas)
-                fx?.drawPressFx(canvas, theme.typeface, iconPaint.typeface)
-                canvas.restoreToCount(contentClip)
             }
+            textPaint.typeface = theme.typeface
+            drawFloatingInteractionHints(canvas)
+            fx?.drawPressFx(canvas, theme.typeface, iconPaint.typeface)
+            canvas.restoreToCount(contentClip)
             refreshAccessibilityNodes()
             if (
                 !emptyFrameRecoveryAttempted && width > 0 && height > 0 &&
@@ -3476,8 +3481,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                             val delta = if (forward) key.rect.height() else -key.rect.height()
                             val offset = (stack.offset + delta).coerceIn(0f, stack.maxScroll)
                             stackOffsets[index] = offset
-                            stackOffsetsVersion++
-                            invalidateRestingKeysLayer()
                             refreshAccessibilityNodes()
                             invalidate()
                             offset != stack.offset
@@ -3749,11 +3752,23 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
     }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration?) {
+        super.onConfigurationChanged(newConfig)
+        resolvedCacheLayout = null
+        invalidateCandidateRowMeasureCaches()
+        invalidateExpandedCandidateItemsCache()
+        invalidateKeyboardLayoutCache()
+        updateBackgroundImage()
+        invalidate()
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        customKeySoundPlayer.updateConfig(config)
+        val currentConfig = config
+        backgroundImageExecutor.execute { customKeySoundPlayer.updateConfig(currentConfig) }
         refreshFeedbackSystemStateAsync(force = true)
         ensureKeywordAssetsLoadedAsync()
+        if (keyboardImage == null) updateBackgroundImage()
     }
 
     override fun onDetachedFromWindow() {
@@ -3763,7 +3778,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         stopVerticalScrollAnimations()
         verticalVelocityTracker?.recycle()
         verticalVelocityTracker = null
-        longPressHandler.removeCallbacks(hideScrollIndicatorRunnable)
+        backgroundImageGeneration++
+        keywordAssetGeneration++
+        longPressHandler.removeCallbacksAndMessages(null)
         removeCallbacks(hideStatusMessage)
         clearRecentClipboardSuggestion()
         scrollIndicatorFadeAnimator?.cancel()
@@ -3776,6 +3793,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         aiPanelWorkingActive = false
         pressFx?.clear(keyRects.size)
         clearLegacyPressFeedback()
+        trimCachesWhileHidden()
         customKeySoundPlayer.release()
         super.onDetachedFromWindow()
     }
@@ -4272,71 +4290,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             }
         }
         return true
-    }
-
-    private fun invalidateBackgroundLayer() {
-        staticLayerTracker.invalidateBackground()
-        staticLayerTracker.invalidateRestingKeys()
-    }
-
-    private fun invalidateRestingKeysLayer() {
-        staticLayerTracker.invalidateRestingKeys()
-    }
-
-    private fun invalidateStaticLayers() {
-        staticLayerTracker.invalidateAll()
-    }
-
-    private fun discardStaticLayerNodes(releaseCompositingOnly: Boolean = false) {
-        if (Build.VERSION.SDK_INT >= 29) {
-            (backgroundNode as? RenderNode)?.let { node ->
-                node.setUseCompositingLayer(false, null)
-                if (!releaseCompositingOnly) node.discardDisplayList()
-            }
-            (staticSurfaceNode as? RenderNode)?.let { node ->
-                node.setUseCompositingLayer(false, null)
-                if (!releaseCompositingOnly) node.discardDisplayList()
-            }
-        }
-        if (!releaseCompositingOnly) {
-            staticLayerTracker.invalidateAll()
-        }
-    }
-
-    private fun currentBackgroundSignature(): KeytaoStaticLayerTracker.BackgroundSignature =
-        KeytaoStaticLayerTracker.BackgroundSignature(
-            width = width,
-            height = height,
-            themeIdentity = System.identityHashCode(theme),
-            layoutMode = keyboardLayoutMode,
-            expanded = candidatePanelExpanded,
-            bottomInsetDp = bottomInsetDp,
-            imageIdentity = System.identityHashCode(keyboardImage),
-            textureShaderIdentity = System.identityHashCode(keyboardTexturePaint.shader),
-            gradientShaderIdentity = System.identityHashCode(keyboardGradientPaint.shader),
-        )
-
-    private fun drawBackgroundCached(canvas: Canvas) {
-        if (width <= 0 || height <= 0) return
-        val sig = currentBackgroundSignature()
-        if (Build.VERSION.SDK_INT >= 29 && canvas.isHardwareAccelerated) {
-            val node = (backgroundNode as? RenderNode)
-                ?: RenderNode("KeytaoKeyboardBackground").also { backgroundNode = it }
-            if (staticLayerTracker.needsBackgroundRecord(sig) || !node.hasDisplayList()) {
-                node.setPosition(0, 0, width, height)
-                node.setUseCompositingLayer(true, null)
-                val recording = node.beginRecording(width, height)
-                try {
-                    drawBackground(recording)
-                } finally {
-                    node.endRecording()
-                }
-            }
-            canvas.drawRenderNode(node)
-            return
-        }
-        staticLayerTracker.needsBackgroundRecord(sig)
-        drawBackground(canvas)
     }
 
     private fun drawBackground(canvas: Canvas) {
@@ -7704,18 +7657,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         cellWidth: Float,
     ): Float {
         if (isEmoji || isWide || text.isEmpty()) return 0f
-        val tf = textPaint.typeface
-        val sz = textPaint.textSize
-        if (symbolOpticalCacheTypeface !== tf || symbolOpticalCacheTextSizePx != sz) {
-            symbolOpticalOffsetCache.clear()
-            symbolOpticalCacheTypeface = tf
-            symbolOpticalCacheTextSizePx = sz
-        }
-        val cacheKey = (text.hashCode().toLong() shl 32) xor (cellWidth.roundToInt().toLong() and 0xFFFFFFFFL)
-        symbolOpticalOffsetCache[cacheKey]?.let { return it }
         val advance = textPaint.measureText(text)
         textPaint.getTextBounds(text, 0, text.length, symbolInkBounds)
-        val offset = KeytaoSymbolOpticalCenter.horizontalOffsetPx(
+        return KeytaoSymbolOpticalCenter.horizontalOffsetPx(
             text = text,
             isEmoji = isEmoji,
             isWide = isWide,
@@ -7724,10 +7668,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             inkRightPx = symbolInkBounds.right.toFloat(),
             cellWidthPx = cellWidth,
         )
-        if (symbolOpticalOffsetCache.size < 256) {
-            symbolOpticalOffsetCache[cacheKey] = offset
-        }
-        return offset
     }
 
     private fun drawSearchMagnifier(canvas: Canvas, rect: RectF, color: Int) {
@@ -7835,15 +7775,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             cachedBoldTypefaceValue = Typeface.create(base, Typeface.BOLD)
         }
         return cachedBoldTypefaceValue
-    }
-
-    private fun boldKeyTypeface(): Typeface {
-        val base = theme.key.typeface
-        if (base !== cachedBoldKeyTypefaceSource) {
-            cachedBoldKeyTypefaceSource = base
-            cachedBoldKeyTypefaceValue = Typeface.create(base, Typeface.BOLD)
-        }
-        return cachedBoldKeyTypefaceValue
     }
 
     private fun drawClipboardSuggestionBar(canvas: Canvas, barHeight: Float, leftPadding: Float) {
@@ -8469,268 +8400,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
     }
 
-    private fun currentRestingKeysSignature(layout: List<KeyRect>): KeytaoStaticLayerTracker.RestingKeysSignature {
-        val voiceOffered = voiceRecognitionAvailable && voicePrivacyAllowed && !hasActiveComposition() && emojiSearchQuery == null
-        // Combine background identity into theme/stack version or check both tracker signatures.
-        val bgMix = System.identityHashCode(keyboardImage) xor
-            (System.identityHashCode(keyboardTexturePaint.shader) * 31) xor
-            (System.identityHashCode(keyboardGradientPaint.shader) * 131) xor
-            (keyboardLayoutMode.ordinal shl 16) xor
-            (bottomInsetDp shl 20)
-        return KeytaoStaticLayerTracker.RestingKeysSignature(
-            layoutIdentity = System.identityHashCode(layout),
-            width = width,
-            height = height,
-            themeIdentity = System.identityHashCode(theme) xor bgMix,
-            isEnglishMode = isEnglishMode,
-            shiftState = shiftState,
-            temporaryEnglish = isTemporaryEnglishActive(),
-            schemaName = state.schemaName,
-            enterLabelOverride = enterLabelOverride,
-            chordComposer = state.chordComposer,
-            keyHintVisible = config.keyHintVisible,
-            mnemonicHintsEnabled = config.mnemonicHintsEnabled,
-            hintAlign = config.hintAlign,
-            bottomHintAlign = config.bottomHintAlign,
-            voiceOffered = voiceOffered,
-            iconTypefaceIdentity = System.identityHashCode(iconPaint.typeface),
-            stackOffsetsVersion = stackOffsetsVersion,
-            accentPreviewColor = accentPreviewColor,
-            searchActive = emojiSearchQuery != null,
-            searchEnglish = unifiedSearchEnglishMode,
-        )
-    }
-
-    private fun computeKeyRestingCutout(
-        keyRect: KeyRect,
-        outIdx: Int,
-    ) {
-        val rect = keyRect.rect
-        val insetX = dp(theme.keyInsetXDp)
-        val insetY = dp(theme.keyInsetYDp)
-        val key = keyRect.spec
-        val drawState = keyRect.resolved
-        val style = keyRect.cachedMetrics?.style ?: resolvedKeyStyle(key, drawState?.tapCommand ?: actionForMode(key))
-        val blurDp = if (Build.VERSION.SDK_INT >= 28) max(style.shadowBlur, style.highlightBlur) else 0f
-        val blurPad = if (blurDp > 0f) dp(blurDp) * 2.2f else 0f
-        val padL = blurPad + max(0f, -dp(style.shadowOffsetX)) + max(0f, -dp(style.highlightOffsetX)) + 1f
-        val padT = blurPad + max(0f, -dp(style.shadowOffsetY)) + max(0f, -dp(style.highlightOffsetY)) + 1f
-        val padR = blurPad + max(0f, dp(style.shadowOffsetX)) + max(0f, dp(style.highlightOffsetX)) + 1f
-        val padB = blurPad + max(0f, dp(style.shadowOffsetY)) + max(0f, dp(style.highlightOffsetY)) + 1f
-        scratchCutoutLeft[outIdx] = floor(rect.left + insetX - padL)
-        scratchCutoutTop[outIdx] = floor(rect.top + insetY - padT)
-        scratchCutoutRight[outIdx] = ceil(rect.right - insetX + padR)
-        scratchCutoutBottom[outIdx] = ceil(rect.bottom - insetY + padB)
-    }
-
-    /**
-     * Composites background + all resting keys in a single opaque RenderNode layer so resting
-     * frames render in 1 GPU quad with 0-pixel alpha-rounding difference, while active key presses
-     * clip out only the 1-2 pressed key rects, repaint the background + overlapping resting
-     * neighbor corners inside those tiny clips, and draw the active key(s) on top.
-     */
-    private fun drawUnifiedStaticKeyboardAndActiveKeys(canvas: Canvas, layout: List<KeyRect>, fx: KeytaoPressFx?) {
-        val sig = currentRestingKeysSignature(layout)
-        val canUseRenderNode = Build.VERSION.SDK_INT >= 29 && canvas.isHardwareAccelerated
-        val node = if (canUseRenderNode) {
-            (staticSurfaceNode as? RenderNode) ?: RenderNode("KeytaoStaticSurface").also { staticSurfaceNode = it }
-        } else null
-
-        if (node != null) {
-            if (staticLayerTracker.needsRestingKeysRecord(sig) || !node.hasDisplayList()) {
-                node.setPosition(0, 0, width, height)
-                node.setUseCompositingLayer(true, null)
-                val recording = node.beginRecording(width, height)
-                try {
-                    drawBackground(recording)
-                    val clipSave = recording.save()
-                    if (keyboardLayoutMode != KeyboardLayoutMode.FULL) {
-                        recording.clipPath(keyboardOutline)
-                    }
-                    for (index in layout.indices) {
-                        drawKey(recording, index, layout[index], 0f)
-                    }
-                    recording.restoreToCount(clipSave)
-                } finally {
-                    node.endRecording()
-                }
-            }
-        } else {
-            staticLayerTracker.needsRestingKeysRecord(sig)
-            drawBackground(canvas)
-            val clipSave = canvas.save()
-            if (keyboardLayoutMode != KeyboardLayoutMode.FULL) {
-                canvas.clipPath(keyboardOutline)
-            }
-            if (fx != null) {
-                drawPressFxKeys(canvas, layout, fx)
-            } else {
-                for (index in layout.indices) {
-                    val pressed = activeKeyTouches.values.any { it.keyIndex == index }
-                    drawKey(canvas, index, layout[index], keyPressProgress(index, pressed))
-                }
-            }
-            canvas.restoreToCount(clipSave)
-            return
-        }
-
-        // Collect active (non-resting) key indices without allocating.
-        var activeCount = 0
-        if (fx != null) {
-            for (index in layout.indices) {
-                val slot = fx.state.slotFor(index)
-                val held = slot == null && fx.state.isHeld(index)
-                val progress = if (slot == null) keyPressProgress(index, held) else 0f
-                if (slot != null || held || progress > 0f) {
-                    if (activeCount < scratchActiveKeyIndices.size) {
-                        scratchActiveKeyIndices[activeCount++] = index
-                    } else {
-                        activeCount = scratchActiveKeyIndices.size + 1
-                        break
-                    }
-                }
-            }
-        } else if (activeKeyTouches.values.isNotEmpty() || keyPressProgressByIndex.isNotEmpty()) {
-            for (index in layout.indices) {
-                val pressed = activeKeyTouches.values.any { it.keyIndex == index }
-                if (pressed || keyPressProgressByIndex.containsKey(index)) {
-                    if (activeCount < scratchActiveKeyIndices.size) {
-                        scratchActiveKeyIndices[activeCount++] = index
-                    } else {
-                        activeCount = scratchActiveKeyIndices.size + 1
-                        break
-                    }
-                }
-            }
-        }
-
-        if (activeCount == 0) {
-            canvas.drawRenderNode(node)
-            return
-        }
-        if (activeCount > scratchActiveKeyIndices.size) {
-            drawBackground(canvas)
-            val clipSave = canvas.save()
-            if (keyboardLayoutMode != KeyboardLayoutMode.FULL) canvas.clipPath(keyboardOutline)
-            if (fx != null) drawPressFxKeys(canvas, layout, fx)
-            else {
-                for (index in layout.indices) {
-                    val pressed = activeKeyTouches.values.any { it.keyIndex == index }
-                    drawKey(canvas, index, layout[index], keyPressProgress(index, pressed))
-                }
-            }
-            canvas.restoreToCount(clipSave)
-            return
-        }
-
-        var neighborCount = 0
-        for (a in 0 until activeCount) {
-            computeKeyRestingCutout(layout[scratchActiveKeyIndices[a]], a)
-        }
-        for (index in layout.indices) {
-            var isActive = false
-            for (a in 0 until activeCount) {
-                if (scratchActiveKeyIndices[a] == index) {
-                    isActive = true
-                    break
-                }
-            }
-            if (isActive) continue
-            val r = layout[index].rect
-            for (a in 0 until activeCount) {
-                val pad = dp(8f)
-                if (r.right + pad > scratchCutoutLeft[a] && r.left - pad < scratchCutoutRight[a] &&
-                    r.bottom + pad > scratchCutoutTop[a] && r.top - pad < scratchCutoutBottom[a]
-                ) {
-                    if (neighborCount < scratchNeighborIndices.size) {
-                        scratchNeighborIndices[neighborCount] = index
-                        scratchNeighborCutoutIdx[neighborCount] = a
-                        neighborCount++
-                    }
-                }
-            }
-        }
-
-        // 1. Draw the unified static surface everywhere OUTSIDE the pressed key cutout(s).
-        val outsideSave = canvas.save()
-        for (a in 0 until activeCount) {
-            canvas.clipOutRect(
-                scratchCutoutLeft[a],
-                scratchCutoutTop[a],
-                scratchCutoutRight[a],
-                scratchCutoutBottom[a],
-            )
-        }
-        canvas.drawRenderNode(node)
-        canvas.restoreToCount(outsideSave)
-
-        // 2. Inside each pressed key's tiny cutout rect, repaint the clean background and any
-        // resting neighbor fringes that fell inside that cutout.
-        for (a in 0 until activeCount) {
-            val bgSave = canvas.save()
-            canvas.clipRect(
-                scratchCutoutLeft[a],
-                scratchCutoutTop[a],
-                scratchCutoutRight[a],
-                scratchCutoutBottom[a],
-            )
-            drawBackground(canvas)
-            canvas.restoreToCount(bgSave)
-        }
-        val keyClipSave = canvas.save()
-        if (keyboardLayoutMode != KeyboardLayoutMode.FULL) {
-            canvas.clipPath(keyboardOutline)
-        }
-        for (n in 0 until neighborCount) {
-            val idx = scratchNeighborIndices[n]
-            val cIdx = scratchNeighborCutoutIdx[n]
-            val nSave = canvas.save()
-            canvas.clipRect(
-                scratchCutoutLeft[cIdx],
-                scratchCutoutTop[cIdx],
-                scratchCutoutRight[cIdx],
-                scratchCutoutBottom[cIdx],
-            )
-            drawKey(canvas, idx, layout[idx], 0f)
-            canvas.restoreToCount(nSave)
-        }
-
-        // 3. Draw the active key(s) unclipped in exact drawPressFxKeys Z-order.
-        if (fx != null) {
-            for (a in 0 until activeCount) {
-                val index = scratchActiveKeyIndices[a]
-                val slot = fx.state.slotFor(index)
-                if (slot?.drawOnTop == true) continue
-                val held = slot == null && fx.state.isHeld(index)
-                val progress = if (slot == null) keyPressProgress(index, held) else 0f
-                drawKey(canvas, index, layout[index], progress, fx, slot?.takeIf { it.visible })
-            }
-            for (a in 0 until activeCount) {
-                val index = scratchActiveKeyIndices[a]
-                val slot = fx.state.slotFor(index)
-                if (slot == null || !slot.drawOnTop) continue
-                val key = layout[index]
-                val rect = key.rect
-                val scaleX = slot.scale(horizontal = true).coerceAtMost(1f + dp(12f) / rect.width())
-                val scaleY = slot.scale(horizontal = false).coerceAtMost(1f + dp(12f) / rect.height())
-                val checkpoint = canvas.save()
-                try {
-                    if (scaleX != 1f || scaleY != 1f) canvas.scale(scaleX, scaleY, rect.centerX(), rect.centerY())
-                    drawKey(canvas, index, key, 0f, fx, slot)
-                } finally {
-                    canvas.restoreToCount(checkpoint)
-                }
-            }
-        } else {
-            for (a in 0 until activeCount) {
-                val index = scratchActiveKeyIndices[a]
-                val pressed = activeKeyTouches.values.any { it.keyIndex == index }
-                drawKey(canvas, index, layout[index], keyPressProgress(index, pressed))
-            }
-        }
-        canvas.restoreToCount(keyClipSave)
-    }
-
     private fun drawKeyboard(canvas: Canvas, fx: KeytaoPressFx?) {
         val layout = keyRects
         ensureResolvedKeyStates(layout)
@@ -8777,26 +8446,20 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun drawCategorizedBodyKeys(canvas: Canvas, layout: List<KeyRect>, fx: KeytaoPressFx?) {
         val bodyLayout = keyboardLayoutCache?.pageBodyLayout
         val scrollY = keyboardVisualScrollY()
-        if (cachedCategorizedTheme !== theme) {
-            cachedCategorizedTheme = theme
-            val effectiveBg = effectiveKeyboardBackgroundRgba()
-            cachedCategorizedMutedColor = KeytaoColorMath.readableForeground(
-                preferred = theme.commentColor.toRgba(),
-                over = effectiveBg,
-                fallbacks = listOf(theme.keyForeground.toRgba()),
-                minRatio = 3.0,
-            ).toArgb()
-            cachedCategorizedPrimaryFg = KeytaoColorMath.readableForeground(
-                preferred = theme.keyForeground.toRgba(),
-                over = effectiveBg,
-                fallbacks = listOf(theme.candidateForeground.toRgba()),
-                minRatio = 4.5,
-            ).toArgb()
-            cachedCategorizedPressedFill = theme.toolbar.themeColor("pressedBackground").toArgb()
-        }
-        val mutedColor = cachedCategorizedMutedColor
-        val primaryFg = cachedCategorizedPrimaryFg
-        val pressedFill = cachedCategorizedPressedFill
+        val effectiveBg = effectiveKeyboardBackgroundRgba()
+        val mutedColor = KeytaoColorMath.readableForeground(
+            preferred = theme.commentColor.toRgba(),
+            over = effectiveBg,
+            fallbacks = listOf(theme.keyForeground.toRgba()),
+            minRatio = 3.0,
+        ).toArgb()
+        val primaryFg = KeytaoColorMath.readableForeground(
+            preferred = theme.keyForeground.toRgba(),
+            over = effectiveBg,
+            fallbacks = listOf(theme.candidateForeground.toRgba()),
+            minRatio = 4.5,
+        ).toArgb()
+        val pressedFill = theme.toolbar.themeColor("pressedBackground").toArgb()
         val outer = keyboardOuterInset()
 
         if (bodyLayout != null) {
@@ -9029,7 +8692,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     canvas.drawRoundRect(rect, dp(9f), dp(9f), paint)
                 }
                 val label = displayLabel(keyRect.spec)
-                textPaint.typeface = if (active) boldKeyTypeface() else theme.key.typeface
+                textPaint.typeface = if (active) Typeface.create(theme.key.typeface, Typeface.BOLD) else theme.key.typeface
                 textPaint.textAlign = Paint.Align.CENTER
                 fitTextSize(sp(14f), rect.height())
                 textPaint.color = if (active) activeColor else mutedColor
@@ -9239,8 +8902,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         )
     }
 
-    private fun drawCachedHint(canvas: Canvas, hint: CachedHintDraw, keyRect: RectF) {
+    private fun drawCachedHint(canvas: Canvas, hint: CachedHintDraw, keyRect: RectF, textTypeface: Typeface) {
         val paint = if (hint.useIconFont) iconPaint else textPaint
+        if (!hint.useIconFont) textPaint.typeface = textTypeface
         val previousAlign = paint.textAlign
         paint.textAlign = hint.align
         paint.textSize = hint.textSizePx
@@ -9300,17 +8964,33 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         val keyH = keyRect.height()
 
         val cachedSimple = if (isSimpleKey && bounds.resolved != null) {
+            val groupName = activeMnemonic?.group ?: key.group
+            val groupStyle = groupName?.let { config.keyGroups[it]?.resolve(theme.isDark) }
+            val dm = resources.displayMetrics
+            val cacheKey = CachedSimpleKeyKey(
+                theme = theme,
+                keyW = keyW,
+                keyH = keyH,
+                density = dm.density,
+                scaledDensity = dm.scaledDensity,
+                voiceHint = voiceHint,
+                isEnglishMode = isEnglishMode,
+                shiftState = shiftState,
+                temporaryEnglish = isTemporaryEnglishActive(),
+                selectionModeActive = selectionModeActive,
+                keyHintVisible = config.keyHintVisible,
+                hintAlign = config.hintAlign,
+                bottomHintAlign = config.bottomHintAlign,
+                hasIconFont = iconPaint.typeface != null,
+                keyboardLayer = keyboardLayer,
+                groupName = groupName,
+                groupStyle = groupStyle,
+                hasPressFx = fx != null,
+            )
             val existing = bounds.cachedMetrics
-            if (existing != null &&
-                bounds.cachedMetricsTheme === theme &&
-                bounds.cachedMetricsKeyW == keyW &&
-                bounds.cachedMetricsKeyH == keyH &&
-                bounds.cachedMetricsVoiceHint == voiceHint
-            ) {
+            if (existing != null && existing.key == cacheKey) {
                 existing
             } else {
-                val groupName = activeMnemonic?.group ?: key.group
-                val groupStyle = groupName?.let { config.keyGroups[it]?.resolve(theme.isDark) }
                 val style = if (fx == null) {
                     resolvedKeyStyle(key, command, groupName = groupName).withGroupStyle(groupStyle, theme.backgroundOpacity)
                 } else {
@@ -9358,6 +9038,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     computeCachedHintDraw(key, key.bottomHint, config.bottomHintAlign, keyW, keyH, style, top = false)
                 }
                 CachedSimpleKeyMetrics(
+                    key = cacheKey,
                     style = style,
                     fittedLabel = fittedLabel,
                     labelSizePx = labelSizePx,
@@ -9368,10 +9049,6 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     bottomHint = bottomHint,
                 ).also {
                     bounds.cachedMetrics = it
-                    bounds.cachedMetricsTheme = theme
-                    bounds.cachedMetricsKeyW = keyW
-                    bounds.cachedMetricsKeyH = keyH
-                    bounds.cachedMetricsVoiceHint = voiceHint
                 }
             }
         } else null
@@ -9439,8 +9116,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             drawVoiceHintIcon(canvas, keyRect, style)
             return
         }
-        metrics.topHint?.let { drawCachedHint(canvas, it, keyRect) }
-        metrics.bottomHint?.let { drawCachedHint(canvas, it, keyRect) }
+        metrics.topHint?.let { drawCachedHint(canvas, it, keyRect, style.typeface) }
+        metrics.bottomHint?.let { drawCachedHint(canvas, it, keyRect, style.typeface) }
     }
 
     private fun drawKeyContent(
@@ -10867,7 +10544,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             append(emojiHistoryLearningAllowed).append(':')
             append(visibleRecentEmojis.size).append(',').append(visibleRecentSymbols.size).append(':')
             append(currentPageTabScrollX().roundToInt()).append(':')
-            append(resources.displayMetrics.density).append('|')
+            append(resources.displayMetrics.density).append(':')
+            append(resources.displayMetrics.scaledDensity).append('|')
             append(config.keyboardId)
             append('#')
             append(config.keyboardVariant.orEmpty())
@@ -13101,12 +12779,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         if (abs(distance) > touchSlop || abs(x - touch.downX) > touchSlop) touch.stackDragged = true
         if (touch.stackDragged) {
             val maxScroll = stackViewport(touch.keyIndex, touch.key).maxScroll
-            val nextOffset = (touch.stackStartOffset + distance).coerceIn(0f, maxScroll)
-            if (stackOffsets[touch.keyIndex] != nextOffset) {
-                stackOffsets[touch.keyIndex] = nextOffset
-                stackOffsetsVersion++
-                invalidateRestingKeysLayer()
-            }
+            stackOffsets[touch.keyIndex] = (touch.stackStartOffset + distance).coerceIn(0f, maxScroll)
         }
     }
 
@@ -13806,27 +13479,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         slot: KeytaoPressSlots.Slot,
     ): List<ShadowLayer> = fx.shadowLayers(keyShadowLayers(style, pressAmount, slot.sinkAmount), slot)
 
-    private fun drawShadowLayers(
-        canvas: Canvas,
-        rect: RectF,
-        radius: Float,
-        layers: List<ShadowLayer>,
-        skipCutoutWhenUnblurred: Boolean = false,
-    ) {
+    private fun drawShadowLayers(canvas: Canvas, rect: RectF, radius: Float, layers: List<ShadowLayer>) {
         if (layers.isEmpty()) return
-        val needsCutout = !skipCutoutWhenUnblurred || layers.any { it.blur > 0f || it.filter != null }
-        if (!needsCutout) {
-            paint.style = Paint.Style.FILL
-            paint.maskFilter = null
-            for (index in layers.indices) {
-                val layer = layers[index]
-                shadowRect.set(rect)
-                shadowRect.offset(layer.offsetX, layer.offsetY)
-                paint.color = layer.color
-                canvas.drawRoundRect(shadowRect, radius, radius, paint)
-            }
-            return
-        }
         shadowCutout.rewind()
         shadowCutout.addRoundRect(rect, radius, radius, Path.Direction.CW)
         val saveCount = canvas.save()
@@ -13860,10 +13514,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         pressAmount: Float,
         sinkAmount: Float = 0f,
         cornerRadiusDp: Float = style.cornerRadius,
-        skipCutoutWhenUnblurred: Boolean = false,
     ) {
         val radius = clampedCornerRadius(dp(cornerRadiusDp), rect.width(), rect.height())
-        drawShadowLayers(canvas, rect, radius, keyShadowLayers(style, pressAmount, sinkAmount), skipCutoutWhenUnblurred)
+        drawShadowLayers(canvas, rect, radius, keyShadowLayers(style, pressAmount, sinkAmount))
     }
 
     private fun drawSurfaceShadow(
@@ -14036,6 +13689,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         customKeySoundPlayer.invalidateFileCache()
     }
 
+    internal fun refreshKeySoundPlayerOffThread(nextConfig: KeytaoAndroidImeConfig) {
+        customKeySoundPlayer.updateConfig(nextConfig)
+    }
+
     fun onKeyboardHidden() {
         aiWidthAnimator?.cancel()
         aiWidthAnimator = null
@@ -14045,11 +13702,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         customKeySoundPlayer.onKeyboardHidden()
     }
 
-    /** Releases regenerable GPU layers, decoded background bitmaps and transient caches while hidden. */
+    /** Releases decoded background bitmaps and transient caches while hidden or detached. */
     fun trimCachesWhileHidden() {
-        discardStaticLayerNodes(releaseCompositingOnly = false)
+        backgroundImageGeneration++
         shadowBlurFilters.clear()
-        symbolOpticalOffsetCache.clear()
         relativeTimeCache.clear()
         candidateWidthCache.clear()
         if (!candidatePanelExpanded) {
@@ -14060,23 +13716,33 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             keyboardImage = null
             keyboardImagePaint.shader = null
             backgroundImageSignature = null
-            invalidateBackgroundLayer()
+            backgroundImageTargetW = 0
+            backgroundImageTargetH = 0
         }
     }
 
     fun onTrimMemory(level: Int) {
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
-            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
-        ) {
-            trimCachesWhileHidden()
-        } else {
-            discardStaticLayerNodes(releaseCompositingOnly = true)
-            shadowBlurFilters.clear()
+        val visible = isAttachedToWindow && visibility == VISIBLE && windowVisibility == VISIBLE
+        relativeTimeCache.clear()
+        candidateWidthCache.clear()
+        if (!candidatePanelExpanded) {
+            expandedCandidates = emptyList()
+            invalidateExpandedCandidateItemsCache()
         }
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
-            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
-            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        if (!visible) {
+            if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+                trimCachesWhileHidden()
+            } else {
+                shadowBlurFilters.clear()
+            }
+        }
+        if (emojiSearchQuery == null && (
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+            )
         ) {
+            keywordAssetGeneration++
             cachedEmojiKeywordIndex = null
             cachedEmojiSearchIndex = null
             cachedSymbolKeywordMap = null
