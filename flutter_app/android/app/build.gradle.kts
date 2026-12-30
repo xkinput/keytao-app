@@ -263,11 +263,12 @@ tasks.matching {
     it.name.startsWith("merge") && it.name.endsWith("Assets") && !it.name.contains("AndroidTest")
 }.configureEach {
     val pruneScript = repoRoot.resolve("scripts/prune-unused-flutter-fonts.py")
+    val python = if (System.getProperty("os.name").startsWith("Windows")) "python" else "python3"
     doLast {
         for (dir in outputs.files.files) {
             val flutterAssets = File(dir, "flutter_assets")
             if (flutterAssets.isDirectory) {
-                val proc = ProcessBuilder("python3", pruneScript.absolutePath, "--keep-regular", flutterAssets.absolutePath)
+                val proc = ProcessBuilder(python, pruneScript.absolutePath, "--keep-regular", flutterAssets.absolutePath)
                     .redirectErrorStream(true)
                     .start()
                 val output = proc.inputStream.bufferedReader().readText()

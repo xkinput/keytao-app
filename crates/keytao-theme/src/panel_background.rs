@@ -583,7 +583,8 @@ fn decode_baseline_jpeg(data: &[u8]) -> Option<Pixmap> {
                     }
                     let diff = reader.receive_extend(s)?;
                     dc_pred[c] = dc_pred[c].wrapping_add(diff);
-                    coeffs[0] = (dc_pred[c] * i32::from(qtable[0])) as f32;
+                    // Float: a damaged file can add the DC value up beyond i32.
+                    coeffs[0] = dc_pred[c] as f32 * f32::from(qtable[0]);
 
                     let mut k = 1usize;
                     while k < 64 {
@@ -1346,6 +1347,31 @@ mod tests {
         }
         assert!(decode_baseline_jpeg(b"\xff\xd8\xff\xd9").is_none());
         assert!(decode_baseline_jpeg(b"not a jpeg").is_none());
+    }
+
+    #[test]
+    fn jpeg_with_a_growing_dc_value_does_not_overflow() {
+        let mut counts = [0u8; 16];
+        counts[0] = 1;
+        let mut jpg = vec![0xff, 0xd8, 0xff, 0xdb, 0, 131, 0x10];
+        jpg.extend([0xff; 128]); // 16-bit quantization table, every entry 65535
+        for (table, symbol) in [(0x00, 11), (0x10, 0)] {
+            jpg.extend([0xff, 0xc4, 0, 20, table]);
+            jpg.extend(counts);
+            jpg.push(symbol);
+        }
+        jpg.extend([0xff, 0xc0, 0, 11, 8, 0x03, 0x20, 0x06, 0x40, 1, 1, 0x11, 0]);
+        jpg.extend([0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0]);
+        // 20,000 blocks, each "+2047, end of block": 0_11111111111_0.
+        let bits: Vec<u8> = "0111111111110".repeat(20_000).bytes().map(|bit| bit - b'0').collect();
+        for chunk in bits.chunks(8) {
+            let byte = chunk.iter().fold(0, |byte, bit| (byte << 1) | bit) << (8 - chunk.len());
+            jpg.push(byte);
+            if byte == 0xff {
+                jpg.push(0);
+            }
+        }
+        assert!(decode_baseline_jpeg(&jpg).is_some());
     }
 
     #[test]
