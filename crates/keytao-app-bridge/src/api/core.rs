@@ -15,6 +15,20 @@ pub fn init_core(config: BridgeConfig) -> Result<BridgeInfo, String> {
     let info = runtime::initialize(config)?;
     if let Ok(state) = runtime::state() {
         keytao_app_core::user_fonts::cleanup_trashed_fonts_for_host(&state.host);
+        #[cfg(target_os = "android")]
+        {
+            let cache_path = state
+                .core
+                .env()
+                .cache_dir
+                .join("keytao-system-fonts-v2.json");
+            keytao_theme::font_resolution::configure_system_font_cache(cache_path, None, false);
+            let _ = std::thread::Builder::new()
+                .name("keytao-font-cache".into())
+                .spawn(|| {
+                    let _ = keytao_theme::font_resolution::warm_system_font_cache();
+                });
+        }
     }
     Ok(info)
 }

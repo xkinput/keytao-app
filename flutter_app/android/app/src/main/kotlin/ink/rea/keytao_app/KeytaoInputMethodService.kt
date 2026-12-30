@@ -329,6 +329,16 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         configuredKeyboard = resources.configuration.keyboard
         configuredHardKeyboardHidden = resources.configuration.hardKeyboardHidden
         KeytaoRuntimeLog.event("lifecycle", "ime_create")
+        KeytaoThemeResolver.configureImeFontCache {
+            mainHandler.post {
+                if (serviceDestroyed) return@post
+                KeytaoThemeResolver.invalidate()
+                val refreshed = resolvePresentationTheme()
+                if (keyboardView?.hasTheme(refreshed) != true) {
+                    updatePresentedTheme(refreshed)
+                }
+            }
+        }
         engine = KeytaoImeEngine(applicationContext)
         engine.onPredictionChanged = {
             if (canUseCloudBar()) {
@@ -371,6 +381,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         ink.rea.keytao_app.speech.KeytaoSpeechConnection.unbindSharedIfCreated()
         discardPendingHostBackspace(resetOutstanding = true)
         serviceDestroyed = true
+        KeytaoThemeResolver.clearImeFontCacheCallback()
         inputViewShown = false
         inputStarted = false
         pendingWordCardQueue.clear()

@@ -15,6 +15,8 @@ import android.system.OsConstants
 import androidx.core.graphics.TypefaceCompat
 import androidx.core.provider.FontsContractCompat
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.roundToInt
 import org.json.JSONObject
@@ -554,8 +556,93 @@ object KeytaoSystemPalette {
     }
 }
 
+internal class KeytaoSystemFontWarmCoordinator(
+    private val submit: (() -> Unit) -> Unit,
+) {
+    private val inFlight = AtomicBoolean(false)
+
+    fun trigger(warm: () -> Boolean, onCompleted: (Boolean) -> Unit): Boolean {
+        if (!inFlight.compareAndSet(false, true)) return false
+        try {
+            submit {
+                var rebuilt = false
+                try {
+                    rebuilt = runCatching(warm).getOrDefault(false)
+                } finally {
+                    inFlight.set(false)
+                }
+                onCompleted(rebuilt)
+            }
+            return true
+        } catch (_: Throwable) {
+            inFlight.set(false)
+            return false
+        }
+    }
+}
+
+object KeytaoSystemFontCache {
+    private const val cacheFileName = "keytao-system-fonts-v2.json"
+    private val executor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "keytao-font-cache").apply { isDaemon = true }
+    }
+    private val coordinator = KeytaoSystemFontWarmCoordinator { task -> executor.execute(task) }
+    @Volatile
+    private var lastConfigured: Triple<String, String, Boolean>? = null
+
+    fun cacheFile(context: Context): File =
+        File(context.applicationContext.cacheDir, cacheFileName)
+
+    fun configure(context: Context, nonBlocking: Boolean) {
+        val path = cacheFile(context).absolutePath
+        val fingerprint = Build.FINGERPRINT.orEmpty()
+        val key = Triple(path, fingerprint, nonBlocking)
+        if (lastConfigured == key) return
+        if (!KeytaoNativeBridge.loaded) return
+        KeytaoNativeBridge.configureSystemFontCache(path, fingerprint, nonBlocking)
+        lastConfigured = key
+    }
+
+    /** Fill or refresh the shared system font cache off the UI thread at App start. */
+    fun warmAppAsync(context: Context) {
+        val appContext = context.applicationContext
+        coordinator.trigger(
+            warm = {
+                configure(appContext, nonBlocking = false)
+                KeytaoNativeBridge.warmSystemFontCache()
+            },
+            onCompleted = {},
+        )
+    }
+
+    /** Fill or refresh the shared system font cache off the IME UI thread after a miss. */
+    fun warmImeAsync(context: Context, onCompleted: () -> Unit) {
+        val appContext = context.applicationContext
+        coordinator.trigger(
+            warm = {
+                configure(appContext, nonBlocking = true)
+                KeytaoNativeBridge.warmSystemFontCache()
+            },
+            onCompleted = { onCompleted() },
+        )
+    }
+}
+
 object KeytaoThemeResolver {
     private val cache = KeytaoThemeCache<KeytaoImeTheme>()
+    @Volatile
+    private var imeNonBlocking = false
+    @Volatile
+    private var onSystemFontCacheWarmed: (() -> Unit)? = null
+
+    fun configureImeFontCache(onWarmed: () -> Unit) {
+        imeNonBlocking = true
+        onSystemFontCacheWarmed = onWarmed
+    }
+
+    fun clearImeFontCacheCallback() {
+        onSystemFontCacheWarmed = null
+    }
 
     @Synchronized
     fun resolve(context: Context): KeytaoImeTheme {
@@ -587,7 +674,13 @@ object KeytaoThemeResolver {
         val scheme = systemColorScheme(context)
         val signature = themeCacheSignature(userTheme, fontsDirSig, reloadStamp, scheme)
         cache.getIfMatching(signature)?.let { return it }
+        KeytaoSystemFontCache.configure(context, nonBlocking = imeNonBlocking)
         val resolvedJson = KeytaoNativeBridge.resolveThemeJson(null, userTheme?.absolutePath, scheme)
+        if (imeNonBlocking && KeytaoNativeBridge.takeSystemFontCacheNeedsWarm()) {
+            KeytaoSystemFontCache.warmImeAsync(context) {
+                onSystemFontCacheWarmed?.invoke()
+            }
+        }
         if (resolvedJson == null && (userTheme?.isFile == true || userTheme == null)) {
             cache.lastValue()?.let { return it }
             return KeytaoImeTheme.fromJson(
