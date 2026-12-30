@@ -658,16 +658,18 @@ void main() {
     expect(catalog.revision, greaterThan(revBefore));
     expect(find.byType(RawImage), findsNothing);
 
-    // themePreviewImage applies identical ResizeImage cacheWidth in tests and runtime
+    // themePreviewImage applies CoverResizeImage minWidth/minHeight in tests and runtime
     final imgWidget = themePreviewImage(
       tmpDir.path,
       'ridge-day',
       const Color(0xFFFFFFFF),
       cacheWidth: themeBackgroundCacheWidth(240, 3.0),
+      cacheHeight: themeBackgroundCacheHeight(180, 3.0),
     ) as Image?;
     expect(imgWidget, isNotNull);
-    expect(imgWidget!.image, isA<ResizeImage>());
-    expect((imgWidget.image as ResizeImage).width, 960);
+    expect(imgWidget!.image, isA<CoverResizeImage>());
+    expect((imgWidget.image as CoverResizeImage).minWidth, 960);
+    expect((imgWidget.image as CoverResizeImage).minHeight, 640);
   });
 
   // Proof 15 (Small 1): ThemeDraft.cancel() clears stale error and notifies ThemeEditorPage.

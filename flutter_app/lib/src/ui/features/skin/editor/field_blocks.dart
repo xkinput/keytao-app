@@ -180,10 +180,9 @@ class _ImageBlockState extends State<ImageBlock> {
           final tileWidth =
               ((box.maxWidth - (columns - 1) * AppSpace.s8) / columns)
                   .floorToDouble();
-          final cacheWidth = themeBackgroundCacheWidth(
-            tileWidth,
-            MediaQuery.devicePixelRatioOf(context),
-          );
+          final dpr = MediaQuery.devicePixelRatioOf(context);
+          final cacheWidth = themeBackgroundCacheWidth(tileWidth, dpr);
+          final cacheHeight = themeBackgroundCacheHeight(48.0, dpr);
           return Wrap(
             spacing: AppSpace.s8,
             runSpacing: AppSpace.s8,
@@ -198,6 +197,7 @@ class _ImageBlockState extends State<ImageBlock> {
                       id,
                     ),
                     cacheWidth: cacheWidth,
+                    cacheHeight: cacheHeight,
                     chosen: id == chosen,
                     onPress: on ? () => draft.set({path: id}) : null,
                   ),
@@ -215,12 +215,14 @@ class _Picture extends StatelessWidget {
     required this.name,
     required this.image,
     required this.cacheWidth,
+    required this.cacheHeight,
     required this.chosen,
     required this.onPress,
   });
   final String name;
   final ImageProvider? image;
   final int? cacheWidth;
+  final int? cacheHeight;
   final bool chosen;
   final VoidCallback? onPress;
 
@@ -273,7 +275,11 @@ class _Picture extends StatelessWidget {
                   ),
                   final image => Image(
                     // A tile does not need the whole picture in memory.
-                    image: ResizeImage.resizeIfNeeded(cacheWidth, null, image),
+                    image: themeBackgroundPreviewProvider(
+                      image,
+                      cacheWidth: cacheWidth,
+                      cacheHeight: cacheHeight,
+                    ),
                     fit: BoxFit.cover,
                     excludeFromSemantics: true,
                     errorBuilder: (_, _, _) => const SizedBox.shrink(),

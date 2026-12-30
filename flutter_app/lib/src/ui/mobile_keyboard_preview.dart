@@ -646,6 +646,7 @@ class MobileKeyboardPreview extends StatelessWidget {
     this.onFocusPreviewKey,
     this.pressedKey,
     this.backgroundCacheWidth,
+    this.backgroundCacheHeight,
     this.staticPaint = false,
   });
 
@@ -687,6 +688,7 @@ class MobileKeyboardPreview extends StatelessWidget {
   /// The value of a letter key that is shown pressed, with its bubble.
   final String? pressedKey;
   final int? backgroundCacheWidth;
+  final int? backgroundCacheHeight;
 
   /// When true (non-interactive thumbnails), paints simple key rows on one
   /// [CustomPaint] canvas instead of building hundreds of per-key render
@@ -3493,17 +3495,16 @@ class MobileKeyboardPreview extends StatelessWidget {
       );
     }
 
+    final dpr = MediaQuery.devicePixelRatioOf(context);
     final background = _color(keyboard, 'background');
     final image = themePreviewImage(
       userRoot,
       keyboard['backgroundImage'],
       background,
       cacheWidth:
-          backgroundCacheWidth ??
-          themeBackgroundCacheWidth(
-            width,
-            MediaQuery.devicePixelRatioOf(context),
-          ),
+          backgroundCacheWidth ?? themeBackgroundCacheWidth(width, dpr),
+      cacheHeight:
+          backgroundCacheHeight ?? themeBackgroundCacheHeight(height, dpr),
     );
     final gradient = image == null && candidateField != 'expandedBackground'
         ? themePreviewGradient(keyboard)

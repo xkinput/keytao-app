@@ -14,7 +14,8 @@ import '../../theme/palette.dart';
 import '../keyboard/keyboard_pictures.dart' show keyboardSchemeName;
 import 'candidate_panel_preview.dart';
 import 'system_font_picker.dart';
-import 'theme_background_preview.dart' show themeBackgroundCacheWidth;
+import 'theme_background_preview.dart'
+    show themeBackgroundCacheHeight, themeBackgroundCacheWidth;
 
 typedef ThemeLooks = ({Map<String, dynamic> light, Map<String, dynamic> dark});
 
@@ -314,9 +315,10 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
   String? _cachedUserRoot;
   String? _cachedSchemeName;
   int? _cachedBackgroundWidth;
+  int? _cachedBackgroundHeight;
   Widget? _cachedContent;
 
-  Widget _content(int? backgroundCacheWidth) {
+  Widget _content(int? backgroundCacheWidth, int? backgroundCacheHeight) {
     final looks = widget.looks;
     final fontCatalog = SystemFontCatalog.forController(widget.controller);
     final userRoot = widget.controller.info.userRoot;
@@ -328,7 +330,8 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
         identical(_cachedFontCatalog, fontCatalog) &&
         _cachedUserRoot == userRoot &&
         _cachedSchemeName == schemeName &&
-        _cachedBackgroundWidth == backgroundCacheWidth) {
+        _cachedBackgroundWidth == backgroundCacheWidth &&
+        _cachedBackgroundHeight == backgroundCacheHeight) {
       return _cachedContent!;
     }
     _cachedLooks = looks;
@@ -338,6 +341,7 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
     _cachedUserRoot = userRoot;
     _cachedSchemeName = schemeName;
     _cachedBackgroundWidth = backgroundCacheWidth;
+    _cachedBackgroundHeight = backgroundCacheHeight;
     return _cachedContent = ExcludeSemantics(
       child: IgnorePointer(
         child: Stack(
@@ -351,6 +355,7 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
               userRoot: userRoot,
               schemeName: schemeName,
               backgroundCacheWidth: backgroundCacheWidth,
+              backgroundCacheHeight: backgroundCacheHeight,
             ),
             ClipPath(
               key: const ValueKey('theme-thumb-night-clip'),
@@ -363,6 +368,7 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
                 userRoot: userRoot,
                 schemeName: schemeName,
                 backgroundCacheWidth: backgroundCacheWidth,
+                backgroundCacheHeight: backgroundCacheHeight,
               ),
             ),
             const CustomPaint(
@@ -382,9 +388,15 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
       aspectRatio: ThemeThumbnail.ratio,
       child: RepaintBoundary(
         child: LayoutBuilder(
-          builder: (context, box) => _content(
-            themeBackgroundCacheWidth(box.maxWidth, dpr),
-          ),
+          builder: (context, box) {
+            final logicalHeight = box.maxHeight.isFinite
+                ? box.maxHeight
+                : box.maxWidth / ThemeThumbnail.ratio;
+            return _content(
+              themeBackgroundCacheWidth(box.maxWidth, dpr),
+              themeBackgroundCacheHeight(logicalHeight, dpr),
+            );
+          },
         ),
       ),
     );
@@ -398,6 +410,7 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
     required String userRoot,
     required String schemeName,
     required int? backgroundCacheWidth,
+    required int? backgroundCacheHeight,
   }) {
     final sideKey = dark ? 'dark' : 'light';
     return Column(
@@ -414,6 +427,7 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
               fontCatalog: fontCatalog,
               userRoot: userRoot,
               backgroundCacheWidth: backgroundCacheWidth,
+              backgroundCacheHeight: backgroundCacheHeight,
             ),
           ),
         ),
@@ -428,6 +442,7 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
               userRoot: userRoot,
               schemeName: schemeName,
               backgroundCacheWidth: backgroundCacheWidth,
+              backgroundCacheHeight: backgroundCacheHeight,
             ),
           ),
         ),
@@ -442,6 +457,7 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
     required SystemFontCatalog fontCatalog,
     required String userRoot,
     required int? backgroundCacheWidth,
+    required int? backgroundCacheHeight,
   }) {
     final palette = AppPalette.resolve(
       dark ? Brightness.dark : Brightness.light,
@@ -476,6 +492,7 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
                         selectedIndex: 1,
                         candidates: _previewCandidates,
                         backgroundCacheWidth: backgroundCacheWidth,
+                        backgroundCacheHeight: backgroundCacheHeight,
                         repaintBoundary: false,
                       ),
               ),
@@ -493,6 +510,7 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
     required String userRoot,
     required String schemeName,
     required int? backgroundCacheWidth,
+    required int? backgroundCacheHeight,
   }) {
     if (look == null) {
       return CustomPaint(
@@ -513,6 +531,7 @@ class _ThemeThumbnailBodyState extends State<_ThemeThumbnailBody> {
             schemeName: schemeName,
             fontCatalog: fontCatalog,
             backgroundCacheWidth: backgroundCacheWidth,
+            backgroundCacheHeight: backgroundCacheHeight,
           ),
         ),
       ),
@@ -527,6 +546,7 @@ class _FontLoadedKeyboard extends StatelessWidget {
     required this.schemeName,
     required this.fontCatalog,
     required this.backgroundCacheWidth,
+    required this.backgroundCacheHeight,
   });
 
   final Map<String, dynamic> theme;
@@ -534,6 +554,7 @@ class _FontLoadedKeyboard extends StatelessWidget {
   final String schemeName;
   final SystemFontCatalog fontCatalog;
   final int? backgroundCacheWidth;
+  final int? backgroundCacheHeight;
 
   Widget _keyboard(String? family) => MobileKeyboardPreview(
     theme: theme,
@@ -545,6 +566,7 @@ class _FontLoadedKeyboard extends StatelessWidget {
     fullHeight: true,
     fontFamily: family,
     backgroundCacheWidth: backgroundCacheWidth,
+    backgroundCacheHeight: backgroundCacheHeight,
     staticPaint: true,
   );
 

@@ -11,6 +11,8 @@ import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/ui/app_icons.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/skin/candidate_panel_preview.dart';
+import 'package:keytao/src/ui/features/skin/theme_background_preview.dart'
+    show CoverResizeImage;
 import 'package:keytao/src/ui/mobile_keyboard_preview.dart';
 import 'package:keytao/src/ui/features/skin/color_picker.dart';
 import 'package:keytao/src/ui/features/skin/color_popover.dart';
@@ -419,6 +421,7 @@ void main() {
         FileImage? unwrapFileImage(ImageProvider provider) => switch (provider) {
           final FileImage file => file,
           final ResizeImage resized => unwrapFileImage(resized.imageProvider),
+          final CoverResizeImage covered => unwrapFileImage(covered.imageProvider),
           _ => null,
         };
         final background = tester.widget<Image>(
