@@ -1,8 +1,6 @@
 name: Windows voice trial
 
 'on':
-  push:
-    branches: ['check/windows-voice*']
   workflow_dispatch:
     inputs:
       release_tag:

@@ -14,8 +14,7 @@ if (Test-Path -LiteralPath $OutputDir) {
     Remove-Item -LiteralPath $OutputDir -Recurse -Force
 }
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
-$transcriptPath = Join-Path $OutputDir "trial.log"
-Start-Transcript -Path $transcriptPath -Force | Out-Null
+Start-Transcript -Path (Join-Path $OutputDir "trial.log") -Force | Out-Null
 $script:ServerProc = $null
 
 function Write-Section([string]$Title) {
@@ -34,9 +33,7 @@ function Resolve-Installer {
     $downloadDir = Join-Path $env:TEMP "keytao-voice-trial-download"
     New-Item -ItemType Directory -Force -Path $downloadDir | Out-Null
     $headers = @{ "User-Agent" = "keytao-windows-voice-trial" }
-    if ($env:GITHUB_TOKEN) {
-        $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)"
-    }
+    if ($env:GITHUB_TOKEN) { $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)" }
 
     $url = $InstallerUrl
     $fileName = "keytao-setup.exe"
@@ -74,10 +71,9 @@ function Deploy-TrialScheme([string]$RuntimeDir) {
     $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
     [System.IO.File]::WriteAllText((Join-Path $userRoot "runtime-log.json"), '{"enabled":true,"level":"verbose"}', $utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path $runtimeRoot ".keytao-migration.json"), '{"version":1,"runtime_package":"builtin/keytao"}', $utf8NoBom)
-
-    $settingsFile = Join-Path $userRoot "keytao-ime.json"
-    if (Test-Path -LiteralPath $settingsFile) {
-        Remove-Item -LiteralPath $settingsFile -Force
+    foreach ($stale in @("keytao-ime.json", ".keytao-engine-enabled")) {
+        $p = Join-Path $userRoot $stale
+        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
     }
 
     $defaultCustom = @"
@@ -143,52 +139,37 @@ use_preset_vocabulary: false
     if (-not (Test-Path -LiteralPath $serverExe -PathType Leaf)) {
         throw "IME server executable missing from installed runtime: $serverExe"
     }
-    Write-Host "Running scheme deployment: $serverExe --deploy"
     $stdoutFile = Join-Path $OutputDir "deploy-stdout.txt"
     $stderrFile = Join-Path $OutputDir "deploy-stderr.txt"
     $proc = Start-Process -FilePath $serverExe -ArgumentList "--deploy" -NoNewWindow -Wait -PassThru `
         -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
-    $stdout = if (Test-Path $stdoutFile) { Get-Content -LiteralPath $stdoutFile -Raw } else { "" }
-    $stderr = if (Test-Path $stderrFile) { Get-Content -LiteralPath $stderrFile -Raw } else { "" }
     Write-Host "Deploy exit code: $($proc.ExitCode)"
-    if ($stdout) { Write-Host "Deploy stdout: $($stdout.Trim())" }
-    if ($stderr) { Write-Host "Deploy stderr: $($stderr.Trim())" }
     if ($proc.ExitCode -ne 0) {
+        if (Test-Path $stderrFile) { Write-Host (Get-Content -LiteralPath $stderrFile -Raw) }
         throw "Scheme deployment failed with exit code $($proc.ExitCode)"
     }
-    Write-Host "Deployed build contents:"
-    Get-ChildItem -LiteralPath $pkgDir -Recurse -ErrorAction SilentlyContinue |
-        Select-Object FullName, Length | Format-Table -AutoSize | Out-String | Write-Host
 }
 
 function Start-ImeServerAndWait([string]$RuntimeDir) {
     $serverExe = Join-Path $RuntimeDir "current\keytao-windows-ime-server.exe"
-    if (-not (Test-Path -LiteralPath $serverExe -PathType Leaf)) {
-        throw "IME server executable missing: $serverExe"
-    }
     $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $sessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
     $expectedPipe = "\\.\pipe\KeyTao.Ime.$sid.$sessionId.v1"
-    Write-Host "Starting IME server: $serverExe (expecting pipe $expectedPipe)"
+    Write-Host "Starting IME server: $serverExe (pipe $expectedPipe)"
     $script:ServerProc = Start-Process -FilePath $serverExe -PassThru
 
     $deadline = [DateTime]::UtcNow.AddSeconds(20)
-    $pipeReady = $false
     while ([DateTime]::UtcNow -lt $deadline) {
         if ($script:ServerProc.HasExited) {
             throw "keytao-windows-ime-server.exe exited early with code $($script:ServerProc.ExitCode)"
         }
-        $pipes = [System.IO.Directory]::GetFiles("\\.\pipe\")
-        if ($pipes -contains $expectedPipe) {
-            $pipeReady = $true
-            break
+        if ([System.IO.Directory]::GetFiles("\\.\pipe\") -contains $expectedPipe) {
+            Write-Host "IME server ready (pid=$($script:ServerProc.Id))"
+            return
         }
         Start-Sleep -Milliseconds 150
     }
-    if (-not $pipeReady) {
-        throw "Timed out waiting 20 s for IME server pipe $expectedPipe (server pid=$($script:ServerProc.Id))"
-    }
-    Write-Host "IME server running (pid=$($script:ServerProc.Id)) and pipe ready: $expectedPipe"
+    throw "Timed out waiting 20 s for IME server pipe $expectedPipe"
 }
 
 function Copy-KeyTaoLogs {
@@ -199,70 +180,38 @@ function Copy-KeyTaoLogs {
     if (Test-Path -LiteralPath $logDir) {
         Copy-Item -Path (Join-Path $logDir "*") -Destination $logsOut -Recurse -Force -ErrorAction SilentlyContinue
     }
-    foreach ($extra in @("engine-status.json", "runtime-log.json", "keytao-ime.json", "keytao-ime.reload")) {
+    foreach ($extra in @("engine-status.json", "runtime-log.json", "keytao-ime.json", "keytao-ime.reload", ".keytao-engine-enabled")) {
         $src = Join-Path $userRoot $extra
         if (Test-Path -LiteralPath $src) {
             Copy-Item -LiteralPath $src -Destination (Join-Path $logsOut $extra) -Force
         }
     }
     Write-Section "KeyTao Logs"
-    $files = Get-ChildItem -LiteralPath $logsOut -File -Recurse -ErrorAction SilentlyContinue
-    if (-not $files) {
-        Write-Host "(no log files found under $logDir)"
-        return
-    }
-    foreach ($f in $files) {
+    foreach ($f in (Get-ChildItem -LiteralPath $logsOut -File -Recurse -ErrorAction SilentlyContinue)) {
         Write-Host "--- $($f.Name) ($($f.Length) bytes) ---"
-        Get-Content -LiteralPath $f.FullName -Tail 250 | ForEach-Object { Write-Host $_ }
+        Get-Content -LiteralPath $f.FullName -Tail 200 | ForEach-Object { Write-Host $_ }
     }
 }
 
 try {
-    Write-Section "Environment"
-    Write-Host "OS: $([Environment]::OSVersion.VersionString)"
-    Write-Host "64-bit OS: $([Environment]::Is64BitOperatingSystem), 64-bit Process: $([Environment]::Is64BitProcess)"
-    Write-Host "User: $env:USERDOMAIN\$env:USERNAME"
-    & whoami.exe /groups | Select-String -Pattern "Mandatory|AppContainer|High|Medium" | ForEach-Object { Write-Host $_.Line }
-
-    Write-Section "Acquire and Silent-Install Package"
+    Write-Section "Environment & Install"
+    Write-Host "OS: $([Environment]::OSVersion.VersionString) | 64-bit: $([Environment]::Is64BitProcess)"
     $exePath = Resolve-Installer
     $hash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash
-    $size = (Get-Item -LiteralPath $exePath).Length
-    Write-Host "Installer: $exePath ($size bytes, SHA256=$hash)"
+    Write-Host "Installer: $exePath (SHA256=$hash)"
     $installProc = Start-Process -FilePath $exePath -ArgumentList "/S" -Wait -PassThru
-    Write-Host "Silent install exit code: $($installProc.ExitCode)"
-    if ($installProc.ExitCode -ne 0) {
-        throw "Installer exited with code $($installProc.ExitCode)"
-    }
+    if ($installProc.ExitCode -ne 0) { throw "Installer exited with code $($installProc.ExitCode)" }
 
-    Write-Section "Registry HKLM\Software\KeyTao & Runtime Folder"
-    $regKey = "HKLM:\SOFTWARE\KeyTao"
-    if (-not (Test-Path -LiteralPath $regKey)) {
-        throw "Missing registry key $regKey after install"
-    }
-    $regProps = Get-ItemProperty -LiteralPath $regKey
-    $regProps | Format-List | Out-String | Write-Host
-    $uninstallKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\KeyTao"
-    if (Test-Path -LiteralPath $uninstallKey) {
-        Write-Host "Uninstall key:"
-        Get-ItemProperty -LiteralPath $uninstallKey |
-            Select-Object DisplayName, DisplayVersion, InstallLocation, ClientRuntime |
-            Format-List | Out-String | Write-Host
-    }
-
+    $regProps = Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\KeyTao"
     $runtimeDir = [string]$regProps.WindowsImeRuntimeDir
     if (-not $runtimeDir -or -not (Test-Path -LiteralPath $runtimeDir -PathType Container)) {
         throw "Installed runtime directory missing: '$runtimeDir'"
     }
-    Write-Host "Runtime directory tree ($runtimeDir):"
-    Get-ChildItem -LiteralPath $runtimeDir -Recurse |
-        Select-Object FullName, Length, LastWriteTime | Format-Table -AutoSize | Out-String | Write-Host
 
-    Write-Section "Deploy Scheme and Start IME Server"
     Deploy-TrialScheme -RuntimeDir $runtimeDir
     Start-ImeServerAndWait -RuntimeDir $runtimeDir
 
-    Write-Section "Compile and Run C# Classic EDIT + WPF TSF-Aware Hosts"
+    Write-Section "Compile and Run C# Classic EDIT + WPF Trial Hosts"
     $csharp = @'
 using System;
 using System.Collections.Generic;
@@ -317,88 +266,26 @@ public static class KeyTaoVoiceTrialHost {
 
     private const int SRCCOPY = 0x00CC0020;
     private const int CAPTUREBLT = 0x40000000;
-    private const int SM_CXSCREEN = 0;
-    private const int SM_CYSCREEN = 1;
     private const uint WS_OVERLAPPEDWINDOW = 0x00CF0000;
     private const uint WS_VISIBLE = 0x10000000;
     private const uint ES_LEFT = 0x0000;
+    private const uint ES_PASSWORD = 0x0020;
     private const uint ES_AUTOHSCROLL = 0x0080;
     private const uint WS_EX_CLIENTEDGE = 0x00000200;
     private const int SW_SHOW = 5;
     private const uint PM_REMOVE = 0x0001;
     private const uint FSCTL_SET_SPARSE = 0x000900C4;
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct POINT {
-        public int X;
-        public int Y;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct RECT {
-        public int Left;
-        public int Top;
-        public int Right;
-        public int Bottom;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MSG {
-        public IntPtr hwnd;
-        public uint message;
-        public UIntPtr wParam;
-        public IntPtr lParam;
-        public uint time;
-        public POINT pt;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct INPUT {
-        public uint type;
-        public INPUTUNION U;
-    }
-
-    [StructLayout(LayoutKind.Explicit)]
-    private struct INPUTUNION {
-        [FieldOffset(0)] public KEYBDINPUT ki;
-        [FieldOffset(0)] public MOUSEINPUT mi;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MOUSEINPUT {
-        public int dx;
-        public int dy;
-        public uint mouseData;
-        public uint dwFlags;
-        public uint time;
-        public UIntPtr dwExtraInfo;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct KEYBDINPUT {
-        public ushort wVk;
-        public ushort wScan;
-        public uint dwFlags;
-        public uint time;
-        public UIntPtr dwExtraInfo;
-    }
+    [StructLayout(LayoutKind.Sequential)] private struct POINT { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] private struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] private struct MSG { public IntPtr hwnd; public uint message; public UIntPtr wParam; public IntPtr lParam; public uint time; public POINT pt; }
+    [StructLayout(LayoutKind.Sequential)] private struct INPUT { public uint type; public INPUTUNION U; }
+    [StructLayout(LayoutKind.Explicit)] private struct INPUTUNION { [FieldOffset(0)] public KEYBDINPUT ki; [FieldOffset(0)] public MOUSEINPUT mi; }
+    [StructLayout(LayoutKind.Sequential)] private struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public UIntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Sequential)] private struct KEYBDINPUT { public ushort wVk, wScan; public uint dwFlags, time; public UIntPtr dwExtraInfo; }
 
     [ComImport, Guid("AA80E801-2021-11D2-93E0-0060B067B86E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface ITfThreadMgr {
-        [PreserveSig] int Activate(out uint clientId);
-        [PreserveSig] int Deactivate();
-    }
-
-    [ComImport, Guid("AA80E7F0-2021-11D2-93E0-0060B067B86E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface ITfKeystrokeMgr {
-        [PreserveSig] int AdviseKeyEventSink(uint tid, IntPtr pSink, int fForeground);
-        [PreserveSig] int UnadviseKeyEventSink(uint tid);
-        [PreserveSig] int GetForeground(out Guid pclsid);
-        [PreserveSig] int TestKeyDown(UIntPtr wParam, IntPtr lParam, out int pfEaten);
-        [PreserveSig] int TestKeyUp(UIntPtr wParam, IntPtr lParam, out int pfEaten);
-        [PreserveSig] int KeyDown(UIntPtr wParam, IntPtr lParam, out int pfEaten);
-        [PreserveSig] int KeyUp(UIntPtr wParam, IntPtr lParam, out int pfEaten);
-    }
+    private interface ITfThreadMgr { [PreserveSig] int Activate(out uint clientId); [PreserveSig] int Deactivate(); }
 
     [ComImport, Guid("71C6E74C-0F28-11D8-A82A-00065B84435C"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface ITfInputProcessorProfileMgr {
@@ -445,151 +332,64 @@ public static class KeyTaoVoiceTrialHost {
     private static readonly List<PassResult> PassResults = new List<PassResult>();
     private static long ReloadCounter = 0;
 
-    private struct PassResult {
-        public string Name;
-        public string Expected;
-        public string Actual;
-        public bool Passed;
-    }
-
-    private struct ObserveResult {
-        public int VoiceBarTicks;
-        public long FirstVoiceBarMs;
-        public long LastVoiceBarMs;
-        public int HelperTicks;
-        public List<string> Events;
-    }
-
-    private static void RecordPass(string name, string expected, string actual, bool passed, StreamWriter summary) {
-        PassResults.Add(new PassResult {
-            Name = name,
-            Expected = expected,
-            Actual = actual,
-            Passed = passed
-        });
-        string line = string.Format("EXPECT [{0}] {1} | expected={2} | actual={3}",
-            passed ? "PASS" : "FAIL", name, expected, actual);
-        Console.WriteLine(line);
-        summary.WriteLine(line);
-        summary.Flush();
-    }
-
-    private static bool EventsContainRawEditVk(List<string> evs, ushort vk) {
-        string needle = string.Format("WM_KEYDOWN(vk=0x{0:X2},", vk);
-        string sysNeedle = string.Format("WM_SYSKEYDOWN(vk=0x{0:X2},", vk);
-        foreach (string e in evs) {
-            if (e.Contains(needle) || e.Contains(sysNeedle)) return true;
+    private struct PassResult { public string Name, Expected, Actual; public bool Passed; }
+    private struct ObserveResult { public int VoiceBarTicks, HelperTicks; public long FirstVoiceBarMs, LastVoiceBarMs; public List<string> Events; }
+    private struct CleanSnap { public string TextBefore; public Dictionary<string, long> LogOffsets; }
+    private sealed class LogDelta {
+        public int VoiceStarted, VoiceRefused;
+        public List<string> Lines = new List<string>();
+        public int CountAppLaunch(string uri) {
+            int count = 0;
+            string needle = "\"action\":\"" + uri + "\"";
+            foreach (string line in Lines) {
+                if (line.Contains("\"ev\":\"app_action_launch\"") && line.Contains(needle)) count++;
+            }
+            return count;
         }
-        return false;
     }
 
-    private static bool EventsContainRawWpfKey(List<string> evs, string keyName) {
-        string needle = "PreviewKeyDown(Key=" + keyName + ",";
-        foreach (string e in evs) {
-            if (e.Contains(needle)) return true;
-        }
-        return false;
+    private sealed class HostAdapter {
+        public string Prefix;
+        public ITfThreadMgr ThreadMgr;
+        public ITfInputProcessorProfileMgr ProfileMgr;
+        public Action<int> Pump;
+        public Action<int> FocusBox;
+        public Func<int, string> ReadText;
+        public Func<List<string>, ushort, string, bool> RawKeyReached;
     }
 
-    [DllImport("msctf.dll")]
-    private static extern int TF_GetThreadMgr([MarshalAs(UnmanagedType.Interface)] out ITfThreadMgr pptim);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr GetModuleHandleW(string moduleName);
-
+    [DllImport("msctf.dll")] private static extern int TF_GetThreadMgr([MarshalAs(UnmanagedType.Interface)] out ITfThreadMgr pptim);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandleW(string moduleName);
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool DeviceIoControl(
-        Microsoft.Win32.SafeHandles.SafeFileHandle hDevice,
-        uint dwIoControlCode,
-        IntPtr lpInBuffer,
-        uint nInBufferSize,
-        IntPtr lpOutBuffer,
-        uint nOutBufferSize,
-        out uint lpBytesReturned,
-        IntPtr lpOverlapped);
-
+    private static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle hDevice, uint dwIoControlCode,
+        IntPtr lpInBuffer, uint nInBufferSize, IntPtr lpOutBuffer, uint nOutBufferSize, out uint lpBytesReturned, IntPtr lpOverlapped);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern IntPtr CreateWindowExW(
-        uint dwExStyle, string lpClassName, string lpWindowName, uint dwStyle,
-        int x, int y, int nWidth, int nHeight,
-        IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr lpParam);
-
-    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
-    private static extern IntPtr SetWindowLongPtrW(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr CallWindowProcW(IntPtr lpPrevWndFunc, IntPtr hWnd, uint msg, UIntPtr wParam, IntPtr lParam);
-
-    [DllImport("user32.dll")]
-    private static extern bool DestroyWindow(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-
-    [DllImport("user32.dll")]
-    private static extern bool UpdateWindow(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    private static extern bool SetForegroundWindow(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    private static extern bool BringWindowToTop(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr SetFocus(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetForegroundWindow();
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetKeyboardLayout(uint idThread);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern bool PeekMessageW(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
-
-    [DllImport("user32.dll")]
-    private static extern bool TranslateMessage(ref MSG lpMsg);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr DispatchMessageW(ref MSG lpMsg);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
-
-    [DllImport("user32.dll")]
-    private static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern int GetWindowTextW(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern int GetClassNameW(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
-
-    [DllImport("user32.dll")]
-    private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
-
-    [DllImport("user32.dll")]
-    private static extern bool IsWindowVisible(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
-
-    [DllImport("user32.dll")]
-    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
-
-    [DllImport("user32.dll")]
-    private static extern int GetSystemMetrics(int nIndex);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetDC(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
-
-    [DllImport("gdi32.dll", SetLastError = true)]
-    private static extern bool BitBlt(
-        IntPtr hdcDest, int xDest, int yDest, int width, int height,
-        IntPtr hdcSrc, int xSrc, int ySrc, int rop);
+    private static extern IntPtr CreateWindowExW(uint dwExStyle, string lpClassName, string lpWindowName, uint dwStyle,
+        int x, int y, int nWidth, int nHeight, IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr lpParam);
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)] private static extern IntPtr SetWindowLongPtrW(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr CallWindowProcW(IntPtr lpPrevWndFunc, IntPtr hWnd, uint msg, UIntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern bool DestroyWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] private static extern bool UpdateWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern IntPtr SetFocus(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern IntPtr GetKeyboardLayout(uint idThread);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool PeekMessageW(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+    [DllImport("user32.dll")] private static extern bool TranslateMessage(ref MSG lpMsg);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr DispatchMessageW(ref MSG lpMsg);
+    [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+    [DllImport("user32.dll")] private static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowTextW(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassNameW(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int nIndex);
+    [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+    [DllImport("gdi32.dll", SetLastError = true)] private static extern bool BitBlt(IntPtr hdcDest, int xDest, int yDest, int width, int height, IntPtr hdcSrc, int xSrc, int ySrc, int rop);
 
     private static string MsgName(uint msg) {
         if (msg == WM_KEYDOWN) return "WM_KEYDOWN";
@@ -608,18 +408,12 @@ public static class KeyTaoVoiceTrialHost {
                 label, wParam.ToUInt64() & 0xFFFF, (uint)lParam.ToInt64()));
         }
         IntPtr prev;
-        if (OrigWndProcs.TryGetValue(hWnd, out prev)) {
-            return CallWindowProcW(prev, hWnd, msg, wParam, lParam);
-        }
-        return IntPtr.Zero;
+        return OrigWndProcs.TryGetValue(hWnd, out prev) ? CallWindowProcW(prev, hWnd, msg, wParam, lParam) : IntPtr.Zero;
     }
 
     private static void SubclassEdit(IntPtr hwnd) {
-        IntPtr fnPtr = Marshal.GetFunctionPointerForDelegate(SubclassDelegate);
-        IntPtr prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, fnPtr);
-        if (prev != IntPtr.Zero) {
-            OrigWndProcs[hwnd] = prev;
-        }
+        IntPtr prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, Marshal.GetFunctionPointerForDelegate(SubclassDelegate));
+        if (prev != IntPtr.Zero) OrigWndProcs[hwnd] = prev;
     }
 
     private static List<string> DrainEvents() {
@@ -628,7 +422,21 @@ public static class KeyTaoVoiceTrialHost {
         return copy;
     }
 
-    private static void PumpFor(int ms) {
+    private static bool EventsContainRawEditVk(List<string> evs, ushort vk) {
+        string n1 = string.Format("WM_KEYDOWN(vk=0x{0:X2},", vk);
+        string n2 = string.Format("WM_SYSKEYDOWN(vk=0x{0:X2},", vk);
+        foreach (string e in evs) { if (e.Contains(n1) || e.Contains(n2)) return true; }
+        return false;
+    }
+
+    private static bool EventsContainRawWpfKey(List<string> evs, string keyName) {
+        string n1 = "PreviewKeyDown(Key=" + keyName + ",";
+        string n2 = "Sys=" + keyName + ",";
+        foreach (string e in evs) { if (e.Contains(n1) || e.Contains(n2)) return true; }
+        return false;
+    }
+
+    private static void PumpWin32(int ms) {
         Stopwatch sw = Stopwatch.StartNew();
         do {
             MSG msg;
@@ -640,7 +448,7 @@ public static class KeyTaoVoiceTrialHost {
         } while (sw.ElapsedMilliseconds < ms);
     }
 
-    private static void PumpWpfFor(int ms) {
+    private static void PumpWpf(int ms) {
         Stopwatch sw = Stopwatch.StartNew();
         do {
             DispatcherFrame frame = new DispatcherFrame();
@@ -654,499 +462,686 @@ public static class KeyTaoVoiceTrialHost {
     }
 
     private static INPUT MakeKeyInput(ushort vk, ushort scan, bool keyUp, bool extended) {
-        uint flags = 0;
-        if (extended) flags |= KEYEVENTF_EXTENDEDKEY;
-        if (keyUp) flags |= KEYEVENTF_KEYUP;
+        uint flags = (extended ? KEYEVENTF_EXTENDEDKEY : 0u) | (keyUp ? KEYEVENTF_KEYUP : 0u);
         INPUT inp = new INPUT();
         inp.type = INPUT_KEYBOARD;
-        inp.U.ki = new KEYBDINPUT {
-            wVk = vk,
-            wScan = scan,
-            dwFlags = flags,
-            time = 0,
-            dwExtraInfo = UIntPtr.Zero
-        };
+        inp.U.ki = new KEYBDINPUT { wVk = vk, wScan = scan, dwFlags = flags };
         return inp;
     }
 
     private static void SendSingle(INPUT inp) {
-        uint sent = SendInput(1, new[] { inp }, Marshal.SizeOf(typeof(INPUT)));
-        if (sent != 1) {
-            throw new Win32Exception(Marshal.GetLastWin32Error(), "SendInput single failed");
+        if (SendInput(1, new[] { inp }, Marshal.SizeOf(typeof(INPUT))) != 1) {
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "SendInput failed");
         }
     }
 
     private static void SendKeyTap(ushort vk) {
         ushort scan = (ushort)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
-        INPUT[] inputs = new[] {
-            MakeKeyInput(vk, scan, false, false),
-            MakeKeyInput(vk, scan, true, false)
-        };
-        uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
-        if (sent != inputs.Length) {
-            throw new Win32Exception(Marshal.GetLastWin32Error(), "SendInput tap failed");
+        SendSingle(MakeKeyInput(vk, scan, false, false));
+        SendSingle(MakeKeyInput(vk, scan, true, false));
+    }
+
+    private static void SendChord(ushort[] mods, bool[] extMods, ushort keyVk, int holdKeyMs, Action<int> pump) {
+        ushort[] modScans = new ushort[mods.Length];
+        for (int i = 0; i < mods.Length; i++) {
+            modScans[i] = mods[i] == VK_LCONTROL ? (ushort)0x1D
+                : ((mods[i] == VK_LMENU || mods[i] == VK_RMENU) ? (ushort)0x38
+                : (mods[i] == VK_LSHIFT ? (ushort)0x2A : (ushort)MapVirtualKeyW(mods[i], MAPVK_VK_TO_VSC)));
+            SendSingle(MakeKeyInput(mods[i], modScans[i], false, extMods[i]));
+            pump(20);
+        }
+        ushort keyScan = (ushort)MapVirtualKeyW(keyVk, MAPVK_VK_TO_VSC);
+        SendSingle(MakeKeyInput(keyVk, keyScan, false, false));
+        if (holdKeyMs <= 100) {
+            pump(holdKeyMs);
+        } else {
+            Stopwatch sw = Stopwatch.StartNew();
+            pump(420);
+            while (sw.ElapsedMilliseconds < holdKeyMs) {
+                SendSingle(MakeKeyInput(keyVk, keyScan, false, false));
+                pump(35);
+            }
+        }
+        SendSingle(MakeKeyInput(keyVk, keyScan, true, false));
+        pump(20);
+        for (int i = mods.Length - 1; i >= 0; i--) {
+            SendSingle(MakeKeyInput(mods[i], modScans[i], true, extMods[i]));
+            pump(20);
         }
     }
 
     private static void SendCtrlAltKey(ushort keyVk, bool rightAlt, Action<int> pump) {
-        ushort altVk = rightAlt ? VK_RMENU : VK_LMENU;
-        ushort altScan = 0x38;
-        ushort ctrlScan = 0x1D;
-        ushort keyScan = (ushort)MapVirtualKeyW(keyVk, MAPVK_VK_TO_VSC);
-
-        SendSingle(MakeKeyInput(VK_LCONTROL, ctrlScan, false, false));
-        pump(30);
-        SendSingle(MakeKeyInput(altVk, altScan, false, rightAlt));
-        pump(30);
-        SendSingle(MakeKeyInput(keyVk, keyScan, false, false));
-        pump(40);
-        SendSingle(MakeKeyInput(keyVk, keyScan, true, false));
-        pump(30);
-        SendSingle(MakeKeyInput(altVk, altScan, true, rightAlt));
-        pump(30);
-        SendSingle(MakeKeyInput(VK_LCONTROL, ctrlScan, true, false));
+        SendChord(new ushort[] { VK_LCONTROL, rightAlt ? VK_RMENU : VK_LMENU }, new[] { false, rightAlt }, keyVk, 35, pump);
     }
 
-    private static void SendCtrlAltKeyHeld(ushort keyVk, int holdMs, Action<int> pump) {
-        ushort altScan = 0x38;
+    private static void SendCtrlAltMultiTap(ushort keyVk, int taps, int tapGapMs, Action<int> pump) {
         ushort ctrlScan = 0x1D;
+        ushort altScan = 0x38;
         ushort keyScan = (ushort)MapVirtualKeyW(keyVk, MAPVK_VK_TO_VSC);
-
-        SendSingle(MakeKeyInput(VK_LCONTROL, ctrlScan, false, false));
-        pump(30);
-        SendSingle(MakeKeyInput(VK_LMENU, altScan, false, false));
-        pump(30);
-        SendSingle(MakeKeyInput(keyVk, keyScan, false, false));
-        Stopwatch sw = Stopwatch.StartNew();
-        pump(450);
-        while (sw.ElapsedMilliseconds < holdMs) {
-            SendSingle(MakeKeyInput(keyVk, keyScan, false, false));
-            pump(40);
+        SendSingle(MakeKeyInput(VK_LCONTROL, ctrlScan, false, false)); pump(25);
+        SendSingle(MakeKeyInput(VK_LMENU, altScan, false, false)); pump(25);
+        for (int i = 0; i < taps; i++) {
+            SendSingle(MakeKeyInput(keyVk, keyScan, false, false)); pump(35);
+            SendSingle(MakeKeyInput(keyVk, keyScan, true, false));
+            pump(i + 1 < taps ? tapGapMs : 30);
         }
-        SendSingle(MakeKeyInput(keyVk, keyScan, true, false));
-        pump(30);
-        SendSingle(MakeKeyInput(VK_LMENU, altScan, true, false));
-        pump(30);
-        SendSingle(MakeKeyInput(VK_LCONTROL, ctrlScan, true, false));
-    }
-
-    private static void SendCtrlShiftF9(Action<int> pump) {
-        ushort ctrlScan = 0x1D;
-        ushort shiftScan = 0x2A;
-        ushort f9Scan = (ushort)MapVirtualKeyW(VK_F9, MAPVK_VK_TO_VSC);
-
-        SendSingle(MakeKeyInput(VK_LCONTROL, ctrlScan, false, false));
-        pump(30);
-        SendSingle(MakeKeyInput(VK_LSHIFT, shiftScan, false, false));
-        pump(30);
-        SendSingle(MakeKeyInput(VK_F9, f9Scan, false, false));
-        pump(40);
-        SendSingle(MakeKeyInput(VK_F9, f9Scan, true, false));
-        pump(30);
-        SendSingle(MakeKeyInput(VK_LSHIFT, shiftScan, true, false));
-        pump(30);
+        SendSingle(MakeKeyInput(VK_LMENU, altScan, true, false)); pump(25);
         SendSingle(MakeKeyInput(VK_LCONTROL, ctrlScan, true, false));
     }
 
     private static void CaptureScreen(string path) {
-        int width = Math.Max(GetSystemMetrics(SM_CXSCREEN), 1);
-        int height = Math.Max(GetSystemMetrics(SM_CYSCREEN), 1);
-        IntPtr screenDc = GetDC(IntPtr.Zero);
-        if (screenDc == IntPtr.Zero) {
-            throw new InvalidOperationException("GetDC(NULL) failed");
-        }
+        int w = Math.Max(GetSystemMetrics(0), 1), h = Math.Max(GetSystemMetrics(1), 1);
+        IntPtr dc = GetDC(IntPtr.Zero);
+        if (dc == IntPtr.Zero) return;
         try {
-            using (Bitmap bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb)) {
+            using (Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb)) {
                 using (Graphics g = Graphics.FromImage(bmp)) {
-                    IntPtr destDc = g.GetHdc();
-                    try {
-                        BitBlt(destDc, 0, 0, width, height, screenDc, 0, 0, SRCCOPY | CAPTUREBLT);
-                    } finally {
-                        g.ReleaseHdc(destDc);
-                    }
+                    IntPtr dest = g.GetHdc();
+                    try { BitBlt(dest, 0, 0, w, h, dc, 0, 0, SRCCOPY | CAPTUREBLT); }
+                    finally { g.ReleaseHdc(dest); }
                 }
                 bmp.Save(path, ImageFormat.Png);
             }
-        } finally {
-            ReleaseDC(IntPtr.Zero, screenDc);
-        }
+        } finally { ReleaseDC(IntPtr.Zero, dc); }
     }
 
     private static List<string> FindVisibleKeyTaoWindows() {
         List<string> results = new List<string>();
-        EnumWindows((hwnd, lparam) => {
+        EnumWindows((hwnd, lp) => {
             if (!IsWindowVisible(hwnd)) return true;
             StringBuilder cls = new StringBuilder(128);
             GetClassNameW(hwnd, cls, cls.Capacity);
-            string className = cls.ToString();
-            if (className.StartsWith("KeyTao", StringComparison.OrdinalIgnoreCase)) {
-                RECT rc;
-                GetWindowRect(hwnd, out rc);
-                uint pid;
-                GetWindowThreadProcessId(hwnd, out pid);
+            string name = cls.ToString();
+            if (name.StartsWith("KeyTao", StringComparison.OrdinalIgnoreCase)) {
+                RECT rc; GetWindowRect(hwnd, out rc);
+                uint pid; GetWindowThreadProcessId(hwnd, out pid);
                 results.Add(string.Format("{0}(hwnd=0x{1:X},pid={2},rect={3},{4},{5}x{6})",
-                    className, hwnd.ToInt64(), pid, rc.Left, rc.Top, rc.Right - rc.Left, rc.Bottom - rc.Top));
+                    name, hwnd.ToInt64(), pid, rc.Left, rc.Top, rc.Right - rc.Left, rc.Bottom - rc.Top));
             }
             return true;
         }, IntPtr.Zero);
         return results;
     }
 
+    private static bool HasVisibleWindow(string classPrefix) {
+        foreach (string w in FindVisibleKeyTaoWindows()) {
+            if (w.StartsWith(classPrefix, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
+    }
+
     private static string DescribeProcesses(string name) {
         Process[] procs = Process.GetProcessesByName(name);
         if (procs.Length == 0) return "none";
-        List<string> parts = new List<string>();
-        foreach (Process p in procs) {
-            try {
-                parts.Add(p.Id.ToString());
-            } finally {
-                p.Dispose();
-            }
-        }
-        return string.Join(",", parts);
+        List<string> ids = new List<string>();
+        foreach (Process p in procs) { try { ids.Add(p.Id.ToString()); } finally { p.Dispose(); } }
+        return string.Join(",", ids);
     }
 
-    private static string GetInputModeChar(ITfThreadMgr threadMgr, Action<int> pump) {
-        ITfLangBarItemMgr itemMgr = threadMgr as ITfLangBarItemMgr;
-        if (itemMgr == null) return "";
+    private static void KillProcesses(string name) {
+        foreach (Process p in Process.GetProcessesByName(name)) {
+            try { p.Kill(); p.WaitForExit(1500); } catch {} finally { p.Dispose(); }
+        }
+    }
+
+    private static Dictionary<string, long> SnapshotLogOffsets() {
+        Dictionary<string, long> map = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        string logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "keytao", "log");
+        if (!Directory.Exists(logDir)) return map;
+        foreach (string path in Directory.GetFiles(logDir, "*.log")) {
+            try { map[path] = new FileInfo(path).Length; } catch {}
+        }
+        return map;
+    }
+
+    private static LogDelta ReadLogDelta(Dictionary<string, long> before, Action<int> pump) {
+        pump(350); // exceed runtime_log FLUSH_INTERVAL (250 ms)
+        LogDelta delta = new LogDelta();
+        string logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "keytao", "log");
+        if (!Directory.Exists(logDir)) return delta;
+        foreach (string path in Directory.GetFiles(logDir, "*.log")) {
+            long start = 0;
+            before.TryGetValue(path, out start);
+            try {
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+                    if (fs.Length < start) start = 0;
+                    if (fs.Length == start) continue;
+                    fs.Seek(start, SeekOrigin.Begin);
+                    using (StreamReader sr = new StreamReader(fs, Encoding.UTF8)) {
+                        string line;
+                        while ((line = sr.ReadLine()) != null) {
+                            delta.Lines.Add(line);
+                            if (line.Contains("\"ev\":\"voice_started\"")) delta.VoiceStarted++;
+                            if (line.Contains("\"ev\":\"voice_start_refused\"")) delta.VoiceRefused++;
+                        }
+                    }
+                }
+            } catch {}
+        }
+        return delta;
+    }
+
+    private static string GetInputModeChar(ITfThreadMgr tm, Action<int> pump) {
+        ITfLangBarItemMgr mgr = tm as ITfLangBarItemMgr;
+        if (mgr == null) return "";
         Guid guid = GUID_LBI_INPUTMODE;
-        object itemObj = null;
-        for (int attempt = 0; attempt < 40; attempt++) {
-            int hr = itemMgr.GetItem(ref guid, out itemObj);
-            if (hr == 0 && itemObj != null) break;
+        object obj = null;
+        for (int i = 0; i < 30; i++) {
+            if (mgr.GetItem(ref guid, out obj) == 0 && obj != null) break;
             pump(50);
         }
-        if (itemObj == null) return "";
+        if (obj == null) return "";
         try {
-            ITfLangBarItemButton button = itemObj as ITfLangBarItemButton;
-            if (button == null) return "";
+            ITfLangBarItemButton btn = obj as ITfLangBarItemButton;
             IntPtr bstr;
-            if (button.GetText(out bstr) == 0 && bstr != IntPtr.Zero) {
-                try {
-                    return Marshal.PtrToStringBSTR(bstr) ?? "";
-                } finally {
-                    Marshal.FreeBSTR(bstr);
-                }
+            if (btn != null && btn.GetText(out bstr) == 0 && bstr != IntPtr.Zero) {
+                try { return Marshal.PtrToStringBSTR(bstr) ?? ""; } finally { Marshal.FreeBSTR(bstr); }
             }
             return "";
-        } finally {
-            Marshal.ReleaseComObject(itemObj);
-        }
+        } finally { Marshal.ReleaseComObject(obj); }
     }
 
-    private static string SetInputMode(ITfThreadMgr threadMgr, bool english, Action<int> pump) {
+    private static string SetInputMode(ITfThreadMgr tm, bool english, Action<int> pump) {
         string target = english ? "\u82F1" : "\u4E2D";
-        string current = GetInputModeChar(threadMgr, pump);
-        if (current == target) return current;
-        ITfLangBarItemMgr itemMgr = threadMgr as ITfLangBarItemMgr;
-        if (itemMgr != null) {
+        if (GetInputModeChar(tm, pump) == target) return target;
+        ITfLangBarItemMgr mgr = tm as ITfLangBarItemMgr;
+        if (mgr != null) {
             Guid guid = GUID_LBI_INPUTMODE;
-            object itemObj;
-            if (itemMgr.GetItem(ref guid, out itemObj) == 0 && itemObj != null) {
+            object obj;
+            if (mgr.GetItem(ref guid, out obj) == 0 && obj != null) {
                 try {
-                    ITfLangBarItemButton button = itemObj as ITfLangBarItemButton;
-                    if (button != null) {
-                        POINT pt = new POINT();
-                        RECT rc = new RECT();
-                        button.OnClick(TF_LBI_CLK_LEFT, pt, ref rc);
-                        pump(200);
-                    }
-                } finally {
-                    Marshal.ReleaseComObject(itemObj);
-                }
+                    ITfLangBarItemButton btn = obj as ITfLangBarItemButton;
+                    if (btn != null) { POINT pt = new POINT(); RECT rc = new RECT(); btn.OnClick(TF_LBI_CLK_LEFT, pt, ref rc); pump(200); }
+                } finally { Marshal.ReleaseComObject(obj); }
             }
         }
-        current = GetInputModeChar(threadMgr, pump);
-        if (current != target) {
-            SendKeyTap(VK_LSHIFT);
-            pump(200);
-            current = GetInputModeChar(threadMgr, pump);
-        }
-        return current;
+        if (GetInputModeChar(tm, pump) != target) { SendKeyTap(VK_LSHIFT); pump(200); }
+        return GetInputModeChar(tm, pump);
     }
 
-    private static void WriteImeSettingsAndReloadStamp(string jsonOrNull) {
-        string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-        string root = Path.Combine(appData, "keytao");
-        string settingsPath = Path.Combine(root, "keytao-ime.json");
+    private static void WriteSettingsAndReload(HostAdapter h, string settingsJsonOrNull, bool? engineEnabled) {
+        string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "keytao");
         UTF8Encoding utf8 = new UTF8Encoding(false);
-        if (jsonOrNull == null) {
+        string settingsPath = Path.Combine(root, "keytao-ime.json");
+        if (settingsJsonOrNull == null) {
             if (File.Exists(settingsPath)) File.Delete(settingsPath);
         } else {
-            File.WriteAllText(settingsPath, jsonOrNull, utf8);
+            File.WriteAllText(settingsPath, settingsJsonOrNull, utf8);
         }
-        // Match ReloadStamp::write_package in crates/keytao-core/src/reload_stamp.rs.
-        long nanos = (DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).Ticks * 100L
-            + Interlocked.Increment(ref ReloadCounter);
-        string reloadPath = Path.Combine(root, "keytao-ime.reload");
-        File.WriteAllText(reloadPath, string.Format("package:builtin/keytao:{0}\n", nanos), utf8);
+        if (engineEnabled.HasValue) {
+            File.WriteAllText(Path.Combine(root, ".keytao-engine-enabled"), engineEnabled.Value ? "1\n" : "0\n", utf8);
+        }
+        long nanos = (DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).Ticks * 100L + Interlocked.Increment(ref ReloadCounter);
+        File.WriteAllText(Path.Combine(root, "keytao-ime.reload"), string.Format("package:builtin/keytao:{0}\n", nanos), utf8);
+        h.Pump(350);
+        // Trigger reload on focus change, let background build finish, then switch back to install & sync PreserveKey.
+        h.FocusBox(0);
+        h.Pump(1300);
+        h.FocusBox(1);
+        h.Pump(400);
     }
 
-    private static void KillSpawnedApp() {
-        foreach (Process appProc in Process.GetProcessesByName("keytao-app")) {
-            try { appProc.Kill(); } catch {} finally { appProc.Dispose(); }
+    private static CleanSnap PrepareCleanPass(HostAdapter h, int boxIdx, bool killVoiceHelper, bool killApp) {
+        if (killApp) KillProcesses("keytao-app");
+        if (killVoiceHelper) KillProcesses("keytao-voice");
+        Stopwatch sw = Stopwatch.StartNew();
+        while (HasVisibleWindow("KeyTaoVoiceBar") || HasVisibleWindow("KeyTaoCandidate")) {
+            SendKeyTap(VK_ESCAPE);
+            h.Pump(200);
+            if (sw.ElapsedMilliseconds > 4500) break;
         }
-    }
-
-    private static void VerifyCandidateControl(string label, string shotPath, Action<int> pump, StreamWriter summary) {
+        h.FocusBox(boxIdx);
         DrainEvents();
-        SendKeyTap((ushort)'F');
-        pump(120);
-        SendKeyTap((ushort)'J');
-        pump(450);
-        List<string> candWindows = FindVisibleKeyTaoWindows();
-        CaptureScreen(shotPath);
-        List<string> evs = DrainEvents();
-        bool hasCand = false;
-        foreach (string w in candWindows) {
-            if (w.StartsWith("KeyTaoCandidate", StringComparison.OrdinalIgnoreCase)) {
-                hasCand = true;
-                break;
-            }
-        }
-        string info = string.Format("CONTROL[{0}] candidate={1} windows=[{2}] events=[{3}] server=[{4}]",
-            label, hasCand, string.Join("; ", candWindows), string.Join(", ", evs),
-            DescribeProcesses("keytao-windows-ime-server"));
-        Console.WriteLine(info);
-        summary.WriteLine(info);
-        summary.Flush();
-        SendKeyTap(VK_ESCAPE);
-        pump(350);
-        if (!hasCand) {
-            throw new InvalidOperationException("Control check failed (" + label + "): typing 'fj' did not show KeyTaoCandidate! " + info);
-        }
+        return new CleanSnap { TextBefore = h.ReadText(boxIdx), LogOffsets = SnapshotLogOffsets() };
     }
 
-    private static void WriteGgufStr(BinaryWriter w, string s) {
-        byte[] bytes = Encoding.UTF8.GetBytes(s);
-        w.Write((ulong)bytes.Length);
-        w.Write(bytes);
-    }
-
-    private static ulong TensorNBytes(uint gtype, ulong[] dims) {
-        ulong ne0 = dims[0];
-        ulong rows = 1;
-        for (int i = 1; i < dims.Length; i++) rows *= dims[i];
-        if (gtype == 0) return rows * ne0 * 4UL;
-        if (gtype == 8) return rows * (ne0 / 32UL) * 34UL;
-        throw new InvalidOperationException("Unsupported gtype " + gtype);
-    }
-
-    private static void InstallSyntheticSenseVoiceModel() {
-        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        string modelRoot = Path.Combine(localAppData, "ink.rea.keytao-app", "speech-models", "sensevoice-small");
-        string verDir = Path.Combine(modelRoot, "2026-trial");
-        Directory.CreateDirectory(verDir);
-        string ggufPath = Path.Combine(verDir, "sensevoice-small-q8.gguf");
-
-        const uint F32 = 0;
-        const uint Q8_0 = 8;
-        const uint inputSize = 560;
-        const uint outputSize = 512;
-        const uint attentionHeads = 4;
-        const uint numBlocks = 50;
-        const uint tpBlocks = 20;
-        const uint kernelSize = 11;
-        const uint vocabSize = 25055;
-        const uint blankId = 0;
-        const ulong embedRows = 16;
-
-        List<Tuple<string, ulong[], uint>> tensors = new List<Tuple<string, ulong[], uint>> {
-            Tuple.Create("cmvn.shift", new ulong[] { 1 }, F32),
-            Tuple.Create("cmvn.scale", new ulong[] { inputSize }, F32),
-            Tuple.Create("encoder.after_norm.weight", new ulong[] { outputSize }, F32),
-            Tuple.Create("encoder.after_norm.bias", new ulong[] { outputSize }, F32),
-            Tuple.Create("encoder.tp_norm.weight", new ulong[] { outputSize }, F32),
-            Tuple.Create("encoder.tp_norm.bias", new ulong[] { outputSize }, F32),
-            Tuple.Create("ctc.ctc_lo.weight", new ulong[] { outputSize, vocabSize }, Q8_0),
-            Tuple.Create("ctc.ctc_lo.bias", new ulong[] { vocabSize }, F32),
-            Tuple.Create("embed.weight", new ulong[] { inputSize, embedRows }, F32)
-        };
-
-        Action<string, ulong, uint> addBlock = (prefix, inDim, qkvType) => {
-            ulong d = outputSize;
-            ulong k = kernelSize;
-            tensors.Add(Tuple.Create(prefix + ".self_attn.linear_out.weight", new ulong[] { d, d }, Q8_0));
-            tensors.Add(Tuple.Create(prefix + ".self_attn.linear_out.bias", new ulong[] { d }, F32));
-            tensors.Add(Tuple.Create(prefix + ".self_attn.linear_q_k_v.weight", new ulong[] { inDim, 3 * d }, qkvType));
-            tensors.Add(Tuple.Create(prefix + ".self_attn.linear_q_k_v.bias", new ulong[] { 3 * d }, F32));
-            tensors.Add(Tuple.Create(prefix + ".self_attn.fsmn_block.weight", new ulong[] { d, k }, F32));
-            tensors.Add(Tuple.Create(prefix + ".feed_forward.w_1.weight", new ulong[] { d, 4 * d }, Q8_0));
-            tensors.Add(Tuple.Create(prefix + ".feed_forward.w_1.bias", new ulong[] { 4 * d }, F32));
-            tensors.Add(Tuple.Create(prefix + ".feed_forward.w_2.weight", new ulong[] { 4 * d, d }, Q8_0));
-            tensors.Add(Tuple.Create(prefix + ".feed_forward.w_2.bias", new ulong[] { d }, F32));
-            tensors.Add(Tuple.Create(prefix + ".norm1.weight", new ulong[] { inDim }, F32));
-            tensors.Add(Tuple.Create(prefix + ".norm1.bias", new ulong[] { inDim }, F32));
-            tensors.Add(Tuple.Create(prefix + ".norm2.weight", new ulong[] { d }, F32));
-            tensors.Add(Tuple.Create(prefix + ".norm2.bias", new ulong[] { d }, F32));
-        };
-
-        addBlock("encoder.encoders0.0", inputSize, F32);
-        for (uint i = 0; i < numBlocks - 1; i++) addBlock("encoder.encoders." + i, outputSize, Q8_0);
-        for (uint i = 0; i < tpBlocks; i++) addBlock("encoder.tp_encoders." + i, outputSize, Q8_0);
-
-        byte[] headerBytes;
-        ulong totalSize;
-        using (MemoryStream ms = new MemoryStream(256 * 1024))
-        using (BinaryWriter w = new BinaryWriter(ms, Encoding.UTF8, true)) {
-            w.Write(Encoding.ASCII.GetBytes("GGUF"));
-            w.Write((uint)3);
-            w.Write((ulong)tensors.Count);
-            w.Write((ulong)11);
-
-            WriteGgufStr(w, "general.architecture");
-            w.Write((uint)8);
-            WriteGgufStr(w, "sensevoice-small");
-
-            Tuple<string, uint>[] u32Kvs = new[] {
-                Tuple.Create("sv.input_size", inputSize),
-                Tuple.Create("sv.output_size", outputSize),
-                Tuple.Create("sv.attention_heads", attentionHeads),
-                Tuple.Create("sv.num_blocks", numBlocks),
-                Tuple.Create("sv.tp_blocks", tpBlocks),
-                Tuple.Create("sv.kernel_size", kernelSize),
-                Tuple.Create("sv.vocab_size", vocabSize),
-                Tuple.Create("sv.blank_id", blankId)
-            };
-            foreach (var kv in u32Kvs) {
-                WriteGgufStr(w, kv.Item1);
-                w.Write((uint)4);
-                w.Write(kv.Item2);
-            }
-
-            WriteGgufStr(w, "sv.query_tokens");
-            w.Write((uint)9);
-            w.Write((uint)5);
-            w.Write((ulong)4);
-            foreach (int q in new[] { 0, 1, 2, 14 }) w.Write(q);
-
-            WriteGgufStr(w, "sv.vocab");
-            w.Write((uint)9);
-            w.Write((uint)8);
-            w.Write((ulong)vocabSize);
-            for (uint i = 0; i < vocabSize; i++) WriteGgufStr(w, "a");
-
-            const ulong align = 32;
-            ulong nextOff = 0;
-            ulong maxEnd = 0;
-            foreach (var t in tensors) {
-                WriteGgufStr(w, t.Item1);
-                w.Write((uint)t.Item2.Length);
-                foreach (ulong d in t.Item2) w.Write(d);
-                w.Write(t.Item3);
-                w.Write(nextOff);
-                ulong nb = TensorNBytes(t.Item3, t.Item2);
-                ulong end = nextOff + nb;
-                if (end > maxEnd) maxEnd = end;
-                ulong rem = end % align;
-                nextOff = rem == 0 ? end : end + (align - rem);
-            }
-
-            w.Flush();
-            headerBytes = ms.ToArray();
-            ulong headerEnd = (ulong)headerBytes.Length;
-            ulong remH = headerEnd % align;
-            ulong dataOff = remH == 0 ? headerEnd : headerEnd + (align - remH);
-            totalSize = dataOff + maxEnd;
-        }
-
-        using (FileStream fs = new FileStream(ggufPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None)) {
-            uint ignored;
-            DeviceIoControl(fs.SafeFileHandle, FSCTL_SET_SPARSE, IntPtr.Zero, 0, IntPtr.Zero, 0, out ignored, IntPtr.Zero);
-            fs.Write(headerBytes, 0, headerBytes.Length);
-            fs.SetLength((long)totalSize);
-        }
-
-        string manifestPath = Path.Combine(modelRoot, "installed.json");
-        string sha = new string('a', 64);
-        string manifest = string.Format(
-            "{{\"version\":\"2026-trial\",\"dir\":\"2026-trial\",\"fileName\":\"sensevoice-small-q8.gguf\",\"size\":{0},\"sha256\":\"{1}\",\"format\":\"sensevoice-small-1\"}}",
-            totalSize, sha);
-        File.WriteAllText(manifestPath, manifest, new UTF8Encoding(false));
-        Console.WriteLine("Installed synthetic SenseVoice model: {0} (logical size={1} bytes)", ggufPath, totalSize);
-    }
-
-    private static ObserveResult ObservePass(
-        string name,
-        string passDir,
-        int durationMs,
-        int intervalMs,
-        Action<int> pump,
-        StreamWriter summary
-    ) {
+    private static ObserveResult ObservePass(string name, string passDir, int durationMs, int intervalMs, Action<int> pump, StreamWriter summary) {
         Directory.CreateDirectory(passDir);
         Stopwatch sw = Stopwatch.StartNew();
-        int step = 0;
-        int voiceBarCount = 0;
-        long firstVoiceBarMs = -1;
-        long lastVoiceBarMs = -1;
-        int helperSeenCount = 0;
-        long firstHelperMs = -1;
-        string lastWindowSig = "";
-        string lastProcSig = "";
+        int step = 0, barTicks = 0, helperTicks = 0;
+        long firstBar = -1, lastBar = -1;
+        string lastSig = "";
 
         while (true) {
             long elapsed = sw.ElapsedMilliseconds;
-            string shotPath = Path.Combine(passDir, string.Format("t{0:D5}ms.png", step * intervalMs));
-            CaptureScreen(shotPath);
+            if (step == 0 || step == 2 || elapsed >= durationMs) {
+                CaptureScreen(Path.Combine(passDir, string.Format("t{0:D5}ms.png", step * intervalMs)));
+            }
             List<string> windows = FindVisibleKeyTaoWindows();
             string voiceProcs = DescribeProcesses("keytao-voice");
-            string serverProcs = DescribeProcesses("keytao-windows-ime-server");
-            string winSig = windows.Count == 0 ? "none" : string.Join("; ", windows);
-            string procSig = string.Format("voice=[{0}] server=[{1}]", voiceProcs, serverProcs);
-
+            string sig = (windows.Count == 0 ? "none" : string.Join("; ", windows)) + " | voice=[" + voiceProcs + "]";
             foreach (string w in windows) {
                 if (w.StartsWith("KeyTaoVoiceBar", StringComparison.OrdinalIgnoreCase)) {
-                    voiceBarCount++;
-                    if (firstVoiceBarMs < 0) firstVoiceBarMs = elapsed;
-                    lastVoiceBarMs = elapsed;
+                    barTicks++;
+                    if (firstBar < 0) firstBar = elapsed;
+                    lastBar = elapsed;
                 }
             }
-            if (voiceProcs != "none") {
-                helperSeenCount++;
-                if (firstHelperMs < 0) firstHelperMs = elapsed;
+            if (voiceProcs != "none") helperTicks++;
+            if (step == 0 || sig != lastSig) {
+                string line = string.Format("[{0} t={1}ms] {2}", name, elapsed, sig);
+                Console.WriteLine(line); summary.WriteLine(line);
+                lastSig = sig;
             }
-
-            if (step == 0 || winSig != lastWindowSig || procSig != lastProcSig) {
-                string line = string.Format("[{0} t={1}ms] windows: {2} | {3}", name, elapsed, winSig, procSig);
-                Console.WriteLine(line);
-                summary.WriteLine(line);
-                lastWindowSig = winSig;
-                lastProcSig = procSig;
-            }
-
             if (elapsed >= durationMs) break;
             step++;
-            int targetMs = step * intervalMs;
-            int waitMs = Math.Max(0, targetMs - (int)sw.ElapsedMilliseconds);
+            int waitMs = Math.Max(0, step * intervalMs - (int)sw.ElapsedMilliseconds);
             if (waitMs > 0) pump(waitMs);
         }
 
         List<string> evs = DrainEvents();
         string evLine = string.Format("EVENTS {0}: [{1}]", name, string.Join(", ", evs));
-        Console.WriteLine(evLine);
-        summary.WriteLine(evLine);
-
-        string recap = string.Format(
-            "SUMMARY {0}: voiceBarTicks={1} (first={2}ms, last={3}ms), helperTicks={4} (first={5}ms)",
-            name, voiceBarCount, firstVoiceBarMs, lastVoiceBarMs, helperSeenCount, firstHelperMs);
-        Console.WriteLine(recap);
-        summary.WriteLine(recap);
+        Console.WriteLine(evLine); summary.WriteLine(evLine);
         summary.Flush();
-        return new ObserveResult {
-            VoiceBarTicks = voiceBarCount,
-            FirstVoiceBarMs = firstVoiceBarMs,
-            LastVoiceBarMs = lastVoiceBarMs,
-            HelperTicks = helperSeenCount,
-            Events = evs
-        };
+        return new ObserveResult { VoiceBarTicks = barTicks, HelperTicks = helperTicks, FirstVoiceBarMs = firstBar, LastVoiceBarMs = lastBar, Events = evs };
     }
 
-    private static void RecordVoiceBarPass(string name, bool expectedVisible, ObserveResult res, StreamWriter summary) {
-        bool actualVisible = res.VoiceBarTicks > 0;
-        string actual = string.Format("voiceBar={0} (ticks={1}, first={2}ms, last={3}ms)",
-            actualVisible ? "yes" : "no", res.VoiceBarTicks, res.FirstVoiceBarMs, res.LastVoiceBarMs);
-        RecordPass(name, expectedVisible ? "voiceBar=yes" : "voiceBar=no", actual, actualVisible == expectedVisible, summary);
+    private static void RecordPass(string name, string expected, string actual, bool passed, StreamWriter summary) {
+        PassResults.Add(new PassResult { Name = name, Expected = expected, Actual = actual, Passed = passed });
+        string line = string.Format("EXPECT [{0}] {1} | expected={2} | actual={3}", passed ? "PASS" : "FAIL", name, expected, actual);
+        Console.WriteLine(line); summary.WriteLine(line); summary.Flush();
+    }
+
+    private static void VerifyCandidateControl(HostAdapter h, string label, string shotPath, StreamWriter summary) {
+        PrepareCleanPass(h, 0, false, false);
+        SendKeyTap((ushort)'F'); h.Pump(120); SendKeyTap((ushort)'J'); h.Pump(450);
+        bool hasCand = HasVisibleWindow("KeyTaoCandidate");
+        CaptureScreen(shotPath);
+        List<string> evs = DrainEvents();
+        string info = string.Format("CONTROL[{0}] candidate={1} events=[{2}]", label, hasCand, string.Join(", ", evs));
+        Console.WriteLine(info); summary.WriteLine(info); summary.Flush();
+        SendKeyTap(VK_ESCAPE); h.Pump(300);
+        if (!hasCand) throw new InvalidOperationException("Control check failed (" + label + "): " + info);
+    }
+
+    private static void RunVoicePass(HostAdapter h, string name, int boxIdx, bool hasModel, bool typeBefore, Action sendChord, string outDir, StreamWriter summary) {
+        CleanSnap snap = PrepareCleanPass(h, boxIdx, false, false);
+        if (typeBefore) {
+            SendKeyTap((ushort)'F'); h.Pump(100); SendKeyTap(VK_ESCAPE); h.Pump(250);
+            DrainEvents();
+            snap = new CleanSnap { TextBefore = h.ReadText(boxIdx), LogOffsets = SnapshotLogOffsets() };
+        }
+        sendChord();
+        ObserveResult res = ObservePass(name, Path.Combine(outDir, name), 3500, 250, h.Pump, summary);
+        LogDelta delta = ReadLogDelta(snap.LogOffsets, h.Pump);
+        string textAfter = h.ReadText(boxIdx);
+        bool textOk = textAfter == snap.TextBefore;
+        bool startedOrHelper = hasModel ? (delta.VoiceStarted == 1 || (delta.VoiceStarted == 0 && res.HelperTicks > 0)) : (res.HelperTicks == 0);
+        bool ok = res.VoiceBarTicks > 0 && delta.VoiceRefused == 0 && startedOrHelper && textOk;
+        string actual = string.Format("barTicks={0},started={1},refused={2},helperTicks={3},textUnchanged={4}",
+            res.VoiceBarTicks, delta.VoiceStarted, delta.VoiceRefused, res.HelperTicks, textOk);
+        RecordPass(name, hasModel ? "bar&started|helper&!refused&!leak" : "noModelBar&!refused&!leak", actual, ok, summary);
+    }
+
+    private static void RunAiPass(HostAdapter h, string name, int boxIdx, char ch, string uri, int expectedCount, bool typeBefore, Action sendAction, StreamWriter summary) {
+        CleanSnap snap = PrepareCleanPass(h, boxIdx, false, true);
+        if (typeBefore) {
+            SendKeyTap((ushort)'F'); h.Pump(100); SendKeyTap(VK_ESCAPE); h.Pump(250);
+            DrainEvents();
+            snap = new CleanSnap { TextBefore = h.ReadText(boxIdx), LogOffsets = SnapshotLogOffsets() };
+        }
+        sendAction();
+        h.Pump(600);
+        bool appRunning = DescribeProcesses("keytao-app") != "none";
+        List<string> evs = DrainEvents();
+        LogDelta delta = ReadLogDelta(snap.LogOffsets, h.Pump);
+        int launches = delta.CountAppLaunch(uri);
+        string textAfter = h.ReadText(boxIdx);
+        bool textOk = textAfter == snap.TextBefore;
+        bool rawLeaked = h.RawKeyReached(evs, (ushort)ch, ch.ToString());
+        bool ok = launches == expectedCount && evs.Count > 0 && !rawLeaked && textOk;
+        string actual = string.Format("launches={0},app={1},evs={2},rawLeaked={3},textUnchanged={4}",
+            launches, appRunning, evs.Count, rawLeaked, textOk);
+        RecordPass(name, "launches=" + expectedCount + "&!leak", actual, ok, summary);
+        KillProcesses("keytao-app");
+    }
+
+    private static void RunSilentPassthroughPass(HostAdapter h, string name, int boxIdx, ushort vk, string wpfKey, Action sendAction, string outDir, StreamWriter summary) {
+        CleanSnap snap = PrepareCleanPass(h, boxIdx, true, false);
+        sendAction();
+        ObserveResult res = ObservePass(name, Path.Combine(outDir, name), 1200, 250, h.Pump, summary);
+        LogDelta delta = ReadLogDelta(snap.LogOffsets, h.Pump);
+        bool rawReached = h.RawKeyReached(res.Events, vk, wpfKey);
+        bool ok = res.VoiceBarTicks == 0 && res.HelperTicks == 0 && delta.VoiceStarted == 0 && delta.VoiceRefused == 0 && rawReached;
+        string actual = string.Format("barTicks={0},helperTicks={1},started={2},refused={3},rawReached={4}",
+            res.VoiceBarTicks, res.HelperTicks, delta.VoiceStarted, delta.VoiceRefused, rawReached);
+        RecordPass(name, "silent&rawReached", actual, ok, summary);
+    }
+
+    private static void RunDoublePress180msVoicePass(HostAdapter h, string name, int boxIdx, string outDir, StreamWriter summary) {
+        CleanSnap snap = PrepareCleanPass(h, boxIdx, true, false);
+        Stopwatch sw = Stopwatch.StartNew();
+        SendChord(new ushort[] { VK_LCONTROL, VK_LMENU }, new[] { false, false }, (ushort)'R', 25, h.Pump);
+        bool sawBarAfterFirst = HasVisibleWindow("KeyTaoVoiceBar");
+        for (int i = 0; i < 4 && !sawBarAfterFirst; i++) { h.Pump(15); sawBarAfterFirst = HasVisibleWindow("KeyTaoVoiceBar"); }
+        int rem = 180 - (int)sw.ElapsedMilliseconds;
+        if (rem > 0) h.Pump(rem);
+        SendChord(new ushort[] { VK_LCONTROL, VK_LMENU }, new[] { false, false }, (ushort)'R', 25, h.Pump);
+        h.Pump(400);
+        bool barGoneAfterSecond = !HasVisibleWindow("KeyTaoVoiceBar");
+        ObserveResult res = ObservePass(name, Path.Combine(outDir, name), 1200, 250, h.Pump, summary);
+        LogDelta delta = ReadLogDelta(snap.LogOffsets, h.Pump);
+        string textAfter = h.ReadText(boxIdx);
+        bool textOk = textAfter == snap.TextBefore;
+        // On a host with a mic (or slow startup), second press ends dictation (bar gone).
+        // On a headless VM where keytao-voice reports NoMicrophone in <180 ms, helper still ran cleanly with zero StartFailed.
+        bool endedOrHeadlessNoMic = barGoneAfterSecond || (delta.VoiceStarted == 0 && res.HelperTicks > 0);
+        bool ok = sawBarAfterFirst && endedOrHeadlessNoMic && delta.VoiceRefused == 0 && textOk;
+        string actual = string.Format("bar1={0},barGone2={1},started={2},refused={3},helperTicks={4},textUnchanged={5}",
+            sawBarAfterFirst, barGoneAfterSecond, delta.VoiceStarted, delta.VoiceRefused, res.HelperTicks, textOk);
+        RecordPass(name, "startedThenEnded&!leak", actual, ok, summary);
+    }
+
+    private static void RunHeld2sVoicePass(HostAdapter h, string name, int boxIdx, string outDir, StreamWriter summary) {
+        CleanSnap snap = PrepareCleanPass(h, boxIdx, false, false);
+        SendChord(new ushort[] { VK_LCONTROL, VK_LMENU }, new[] { false, false }, (ushort)'R', 2000, h.Pump);
+        ObserveResult res = ObservePass(name, Path.Combine(outDir, name), 2000, 250, h.Pump, summary);
+        LogDelta delta = ReadLogDelta(snap.LogOffsets, h.Pump);
+        string textAfter = h.ReadText(boxIdx);
+        bool textOk = textAfter == snap.TextBefore;
+        bool ok = res.VoiceBarTicks > 0 && delta.VoiceRefused == 0 && delta.VoiceStarted <= 1
+            && (delta.VoiceStarted == 1 || res.HelperTicks > 0) && textOk;
+        string actual = string.Format("barTicks={0},started={1},refused={2},helperTicks={3},textUnchanged={4}",
+            res.VoiceBarTicks, delta.VoiceStarted, delta.VoiceRefused, res.HelperTicks, textOk);
+        RecordPass(name, "singleStart&!refused&!leak", actual, ok, summary);
+    }
+
+    private static void RunHostPasses(HostAdapter h, bool installModelDuringRun, string outDir, StreamWriter summary) {
+        string p = h.Prefix;
+        VerifyCandidateControl(h, p + "-before", Path.Combine(outDir, p + "-00-candidate-before.png"), summary);
+
+        // Non-Alt Control+Shift+F9 (first key & after typing).
+        WriteSettingsAndReload(h, "{\"voiceHotkey\":\"Control+Shift+F9\"}", null);
+        bool hasModelNow = !installModelDuringRun;
+        Action sendF9 = () => SendChord(new ushort[] { VK_LCONTROL, VK_LSHIFT }, new[] { false, false }, VK_F9, 35, h.Pump);
+        RunVoicePass(h, p + "-ctrl-shift-f9-first-key", 1, hasModelNow, false, sendF9, outDir, summary);
+        RunVoicePass(h, p + "-ctrl-shift-f9-after-typing", 1, hasModelNow, true, sendF9, outDir, summary);
+        WriteSettingsAndReload(h, null, null);
+
+        // No-model Ctrl+Alt+R (Classic EDIT runs before synthetic model install).
+        if (installModelDuringRun) {
+            RunVoicePass(h, p + "-no-model-first-key", 0, false, false, () => SendCtrlAltKey((ushort)'R', false, h.Pump), outDir, summary);
+            RunVoicePass(h, p + "-no-model-after-typing", 0, false, true, () => SendCtrlAltKey((ushort)'R', false, h.Pump), outDir, summary);
+            InstallSyntheticSenseVoiceModel();
+            h.Pump(300);
+        }
+
+        // Synthetic model Ctrl+Alt+R (first key & after typing).
+        RunVoicePass(h, p + "-model-first-key", 1, true, false, () => SendCtrlAltKey((ushort)'R', false, h.Pump), outDir, summary);
+        RunVoicePass(h, p + "-model-after-typing", 1, true, true, () => SendCtrlAltKey((ushort)'R', false, h.Pump), outDir, summary);
+
+        // English mode (first key & after typing 'a').
+        SetInputMode(h.ThreadMgr, true, h.Pump);
+        RunVoicePass(h, p + "-english-first-key", 0, true, false, () => SendCtrlAltKey((ushort)'R', false, h.Pump), outDir, summary);
+        PrepareCleanPass(h, 0, false, false);
+        SendKeyTap((ushort)'A'); h.Pump(200);
+        RunVoicePass(h, p + "-english-after-typing", 0, true, false, () => SendCtrlAltKey((ushort)'R', false, h.Pump), outDir, summary);
+        SetInputMode(h.ThreadMgr, false, h.Pump);
+
+        // Right Alt (first key & after typing).
+        RunVoicePass(h, p + "-right-alt-first-key", 1, true, false, () => SendCtrlAltKey((ushort)'R', true, h.Pump), outDir, summary);
+        RunVoicePass(h, p + "-right-alt-after-typing", 1, true, true, () => SendCtrlAltKey((ushort)'R', true, h.Pump), outDir, summary);
+
+        // Repeat / double-delivery passes: 180 ms double-press, 3 taps with Ctrl+Alt held, key held 2 s.
+        const string aiAssistUri = "keytao://ime/ai-assistant";
+        RunDoublePress180msVoicePass(h, p + "-voice-double-180ms", 0, outDir, summary);
+        RunAiPass(h, p + "-ai-double-180ms", 1, 'A', aiAssistUri, 2, false, () => {
+            Stopwatch sw = Stopwatch.StartNew();
+            SendChord(new ushort[] { VK_LCONTROL, VK_LMENU }, new[] { false, false }, (ushort)'A', 25, h.Pump);
+            int rem = 180 - (int)sw.ElapsedMilliseconds;
+            if (rem > 0) h.Pump(rem);
+            SendChord(new ushort[] { VK_LCONTROL, VK_LMENU }, new[] { false, false }, (ushort)'A', 25, h.Pump);
+        }, summary);
+        RunVoicePass(h, p + "-voice-three-taps-held-mods", 0, true, false,
+            () => SendCtrlAltMultiTap((ushort)'R', 3, 75, h.Pump), outDir, summary);
+        RunAiPass(h, p + "-ai-three-taps-held-mods", 1, 'A', aiAssistUri, 3, false,
+            () => SendCtrlAltMultiTap((ushort)'A', 3, 75, h.Pump), summary);
+        RunHeld2sVoicePass(h, p + "-voice-held-2s", 0, outDir, summary);
+        RunAiPass(h, p + "-ai-held-2s", 1, 'A', aiAssistUri, 1, false,
+            () => SendChord(new ushort[] { VK_LCONTROL, VK_LMENU }, new[] { false, false }, (ushort)'A', 2000, h.Pump), summary);
+
+        // AI shortcuts table: A / T / P (first key & after typing).
+        Tuple<char, string>[] aiCases = new[] {
+            Tuple.Create('A', "keytao://ime/ai-assistant"),
+            Tuple.Create('T', "keytao://ime/ai-assistant?mode=translate&live=1"),
+            Tuple.Create('P', "keytao://ime/ai-assistant?mode=polish&live=1")
+        };
+        foreach (Tuple<char, string> tc in aiCases) {
+            int box = tc.Item1 == 'T' ? 0 : 1;
+            RunAiPass(h, p + "-ai-" + tc.Item1 + "-first-key", box, tc.Item1, tc.Item2, 1, false,
+                () => SendCtrlAltKey((ushort)tc.Item1, false, h.Pump), summary);
+            RunAiPass(h, p + "-ai-" + tc.Item1 + "-after-typing", box, tc.Item1, tc.Item2, 1, true,
+                () => SendCtrlAltKey((ushort)tc.Item1, false, h.Pump), summary);
+        }
+
+        // Password control (ES_PASSWORD on Classic EDIT, PasswordBox on WPF): silent & raw key reached.
+        RunSilentPassthroughPass(h, p + "-password", 2, (ushort)'R', "R",
+            () => SendCtrlAltKey((ushort)'R', false, h.Pump), outDir, summary);
+
+        // Ctrl+C, Ctrl+V, Ctrl+S as first keys after a focus change.
+        char[] hostChords = new[] { 'C', 'V', 'S' };
+        for (int i = 0; i < hostChords.Length; i++) {
+            char ch = hostChords[i];
+            int targetBox = i % 2;
+            h.FocusBox(1 - targetBox);
+            RunSilentPassthroughPass(h, p + "-ctrl-" + ch + "-first-key", targetBox, (ushort)ch, ch.ToString(),
+                () => SendChord(new ushort[] { VK_LCONTROL }, new[] { false }, (ushort)ch, 35, h.Pump), outDir, summary);
+        }
+
+        // Shortcut switched off in settings -> key reaches the box.
+        WriteSettingsAndReload(h, "{\"voiceHotkey\":\"disabled\"}", null);
+        RunSilentPassthroughPass(h, p + "-voice-disabled", 1, (ushort)'R', "R",
+            () => SendCtrlAltKey((ushort)'R', false, h.Pump), outDir, summary);
+        WriteSettingsAndReload(h, null, null);
+
+        // KeyTao paused -> key reaches the box.
+        WriteSettingsAndReload(h, null, false);
+        RunSilentPassthroughPass(h, p + "-keytao-paused", 1, (ushort)'R', "R",
+            () => SendCtrlAltKey((ushort)'R', false, h.Pump), outDir, summary);
+        WriteSettingsAndReload(h, null, true);
+
+        VerifyCandidateControl(h, p + "-after", Path.Combine(outDir, p + "-99-candidate-after.png"), summary);
+
+        // Switch profile away from KeyTao -> key reaches the box, no bar.
+        Guid empty = Guid.Empty;
+        h.ProfileMgr.ActivateProfile(TF_PROFILETYPE_KEYBOARDLAYOUT, LANGID_EN_US, ref empty, ref empty,
+            (IntPtr)0x04090409, TF_IPPMF_FORSESSION | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE);
+        h.Pump(350);
+        RunSilentPassthroughPass(h, p + "-after-profile-switch", 0, (ushort)'R', "R",
+            () => SendCtrlAltKey((ushort)'R', false, h.Pump), outDir, summary);
+    }
+
+    private static void WriteGgufStr(BinaryWriter w, string s) { byte[] b = Encoding.UTF8.GetBytes(s); w.Write((ulong)b.Length); w.Write(b); }
+    private static ulong TensorNBytes(uint gtype, ulong[] dims) {
+        ulong rows = 1; for (int i = 1; i < dims.Length; i++) rows *= dims[i];
+        return gtype == 0 ? rows * dims[0] * 4UL : rows * (dims[0] / 32UL) * 34UL;
+    }
+
+    private static void InstallSyntheticSenseVoiceModel() {
+        string modelRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "ink.rea.keytao-app", "speech-models", "sensevoice-small");
+        string verDir = Path.Combine(modelRoot, "2026-trial");
+        Directory.CreateDirectory(verDir);
+        string ggufPath = Path.Combine(verDir, "sensevoice-small-q8.gguf");
+        const uint F32 = 0, Q8_0 = 8, inSz = 560, outSz = 512, heads = 4, nBlk = 50, tpBlk = 20, kSz = 11, vocab = 25055;
+        List<Tuple<string, ulong[], uint>> tensors = new List<Tuple<string, ulong[], uint>> {
+            Tuple.Create("cmvn.shift", new ulong[] { 1 }, F32),
+            Tuple.Create("cmvn.scale", new ulong[] { inSz }, F32),
+            Tuple.Create("encoder.after_norm.weight", new ulong[] { outSz }, F32),
+            Tuple.Create("encoder.after_norm.bias", new ulong[] { outSz }, F32),
+            Tuple.Create("encoder.tp_norm.weight", new ulong[] { outSz }, F32),
+            Tuple.Create("encoder.tp_norm.bias", new ulong[] { outSz }, F32),
+            Tuple.Create("ctc.ctc_lo.weight", new ulong[] { outSz, vocab }, Q8_0),
+            Tuple.Create("ctc.ctc_lo.bias", new ulong[] { vocab }, F32),
+            Tuple.Create("embed.weight", new ulong[] { inSz, 16 }, F32)
+        };
+        Action<string, ulong, uint> addBlock = (pfx, inDim, qkvT) => {
+            tensors.Add(Tuple.Create(pfx + ".self_attn.linear_out.weight", new ulong[] { outSz, outSz }, Q8_0));
+            tensors.Add(Tuple.Create(pfx + ".self_attn.linear_out.bias", new ulong[] { outSz }, F32));
+            tensors.Add(Tuple.Create(pfx + ".self_attn.linear_q_k_v.weight", new ulong[] { inDim, 3 * outSz }, qkvT));
+            tensors.Add(Tuple.Create(pfx + ".self_attn.linear_q_k_v.bias", new ulong[] { 3 * outSz }, F32));
+            tensors.Add(Tuple.Create(pfx + ".self_attn.fsmn_block.weight", new ulong[] { outSz, kSz }, F32));
+            tensors.Add(Tuple.Create(pfx + ".feed_forward.w_1.weight", new ulong[] { outSz, 4 * outSz }, Q8_0));
+            tensors.Add(Tuple.Create(pfx + ".feed_forward.w_1.bias", new ulong[] { 4 * outSz }, F32));
+            tensors.Add(Tuple.Create(pfx + ".feed_forward.w_2.weight", new ulong[] { 4 * outSz, outSz }, Q8_0));
+            tensors.Add(Tuple.Create(pfx + ".feed_forward.w_2.bias", new ulong[] { outSz }, F32));
+            tensors.Add(Tuple.Create(pfx + ".norm1.weight", new ulong[] { inDim }, F32));
+            tensors.Add(Tuple.Create(pfx + ".norm1.bias", new ulong[] { inDim }, F32));
+            tensors.Add(Tuple.Create(pfx + ".norm2.weight", new ulong[] { outSz }, F32));
+            tensors.Add(Tuple.Create(pfx + ".norm2.bias", new ulong[] { outSz }, F32));
+        };
+        addBlock("encoder.encoders0.0", inSz, F32);
+        for (uint i = 0; i < nBlk - 1; i++) addBlock("encoder.encoders." + i, outSz, Q8_0);
+        for (uint i = 0; i < tpBlk; i++) addBlock("encoder.tp_encoders." + i, outSz, Q8_0);
+
+        byte[] header; ulong totalSize;
+        using (MemoryStream ms = new MemoryStream(256 * 1024))
+        using (BinaryWriter w = new BinaryWriter(ms, Encoding.UTF8, true)) {
+            w.Write(Encoding.ASCII.GetBytes("GGUF")); w.Write((uint)3); w.Write((ulong)tensors.Count); w.Write((ulong)11);
+            WriteGgufStr(w, "general.architecture"); w.Write((uint)8); WriteGgufStr(w, "sensevoice-small");
+            foreach (Tuple<string, uint> kv in new[] {
+                Tuple.Create("sv.input_size", inSz), Tuple.Create("sv.output_size", outSz),
+                Tuple.Create("sv.attention_heads", heads), Tuple.Create("sv.num_blocks", nBlk),
+                Tuple.Create("sv.tp_blocks", tpBlk), Tuple.Create("sv.kernel_size", kSz),
+                Tuple.Create("sv.vocab_size", vocab), Tuple.Create("sv.blank_id", 0u) }) {
+                WriteGgufStr(w, kv.Item1); w.Write((uint)4); w.Write(kv.Item2);
+            }
+            WriteGgufStr(w, "sv.query_tokens"); w.Write((uint)9); w.Write((uint)5); w.Write((ulong)4);
+            foreach (int q in new[] { 0, 1, 2, 14 }) w.Write(q);
+            WriteGgufStr(w, "sv.vocab"); w.Write((uint)9); w.Write((uint)8); w.Write((ulong)vocab);
+            for (uint i = 0; i < vocab; i++) WriteGgufStr(w, "a");
+            ulong nextOff = 0, maxEnd = 0;
+            foreach (Tuple<string, ulong[], uint> t in tensors) {
+                WriteGgufStr(w, t.Item1); w.Write((uint)t.Item2.Length);
+                foreach (ulong d in t.Item2) w.Write(d);
+                w.Write(t.Item3); w.Write(nextOff);
+                ulong end = nextOff + TensorNBytes(t.Item3, t.Item2);
+                if (end > maxEnd) maxEnd = end;
+                nextOff = (end + 31UL) & ~31UL;
+            }
+            w.Flush(); header = ms.ToArray();
+            totalSize = (((ulong)header.Length + 31UL) & ~31UL) + maxEnd;
+        }
+        using (FileStream fs = new FileStream(ggufPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None)) {
+            uint ignored;
+            DeviceIoControl(fs.SafeFileHandle, FSCTL_SET_SPARSE, IntPtr.Zero, 0, IntPtr.Zero, 0, out ignored, IntPtr.Zero);
+            fs.Write(header, 0, header.Length);
+            fs.SetLength((long)totalSize);
+        }
+        File.WriteAllText(Path.Combine(modelRoot, "installed.json"),
+            string.Format("{{\"version\":\"2026-trial\",\"dir\":\"2026-trial\",\"fileName\":\"sensevoice-small-q8.gguf\",\"size\":{0},\"sha256\":\"{1}\",\"format\":\"sensevoice-small-1\"}}",
+                totalSize, new string('a', 64)), new UTF8Encoding(false));
+    }
+
+    private static void ActivateKeyTaoTip(out object profilesObj, out ITfInputProcessorProfileMgr profileMgr) {
+        profilesObj = Activator.CreateInstance(Type.GetTypeFromCLSID(CLSID_TF_InputProcessorProfiles));
+        profileMgr = (ITfInputProcessorProfileMgr)profilesObj;
+        ITfInputProcessorProfiles profiles = (ITfInputProcessorProfiles)profilesObj;
+        Guid clsid = CLSID_KeyTaoTextService, profile = GUID_KeyTaoProfile;
+        Marshal.ThrowExceptionForHR(profileMgr.ActivateProfile(
+            TF_PROFILETYPE_INPUTPROCESSOR, LANGID_ZH_CN, ref clsid, ref profile,
+            IntPtr.Zero, TF_IPPMF_FORSESSION | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE));
+        Marshal.ThrowExceptionForHR(profiles.ActivateLanguageProfile(ref clsid, LANGID_ZH_CN, ref profile));
+    }
+
+    private static void RunClassicEditHost(string outDir, StreamWriter summary) {
+        Console.WriteLine("================ HOST 1: Classic Win32 EDIT ================");
+        summary.WriteLine("================ HOST 1: Classic Win32 EDIT ================");
+        ITfThreadMgr tm = null; object profilesObj = null; uint clientId = 0;
+        IntPtr[] edits = new IntPtr[3];
+        try {
+            tm = (ITfThreadMgr)Activator.CreateInstance(Type.GetTypeFromCLSID(CLSID_TF_ThreadMgr));
+            Marshal.ThrowExceptionForHR(tm.Activate(out clientId));
+            uint baseStyle = WS_OVERLAPPEDWINDOW | WS_VISIBLE | ES_LEFT | ES_AUTOHSCROLL;
+            edits[0] = CreateWindowExW(WS_EX_CLIENTEDGE, "EDIT", "", baseStyle, 80, 60, 660, 110, IntPtr.Zero, IntPtr.Zero, GetModuleHandleW(null), IntPtr.Zero);
+            edits[1] = CreateWindowExW(WS_EX_CLIENTEDGE, "EDIT", "", baseStyle, 110, 200, 660, 110, IntPtr.Zero, IntPtr.Zero, GetModuleHandleW(null), IntPtr.Zero);
+            edits[2] = CreateWindowExW(WS_EX_CLIENTEDGE, "EDIT", "", baseStyle | ES_PASSWORD, 140, 340, 660, 110, IntPtr.Zero, IntPtr.Zero, GetModuleHandleW(null), IntPtr.Zero);
+            foreach (IntPtr e in edits) {
+                if (e == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateWindowExW");
+                SubclassEdit(e); ShowWindow(e, SW_SHOW); UpdateWindow(e);
+            }
+            Action<int> focusEdit = idx => { SetForegroundWindow(edits[idx]); BringWindowToTop(edits[idx]); SetFocus(edits[idx]); PumpWin32(300); };
+            focusEdit(0);
+            ITfInputProcessorProfileMgr profileMgr;
+            ActivateKeyTaoTip(out profilesObj, out profileMgr);
+            PumpWin32(300);
+            if (GetModuleHandleW("keytao_windows_ime.dll") == IntPtr.Zero) throw new InvalidOperationException("keytao_windows_ime.dll not loaded");
+            SetInputMode(tm, false, PumpWin32);
+            summary.WriteLine("HKL=0x{0:X}", GetKeyboardLayout(0).ToInt64());
+            PumpWin32(2000);
+
+            HostAdapter host = new HostAdapter {
+                Prefix = "edit", ThreadMgr = tm, ProfileMgr = profileMgr, Pump = PumpWin32, FocusBox = focusEdit,
+                ReadText = idx => { StringBuilder sb = new StringBuilder(256); GetWindowTextW(edits[idx], sb, sb.Capacity); return sb.ToString(); },
+                RawKeyReached = (evs, vk, name) => EventsContainRawEditVk(evs, vk)
+            };
+            RunHostPasses(host, true, outDir, summary);
+        } finally {
+            foreach (IntPtr e in edits) if (e != IntPtr.Zero) DestroyWindow(e);
+            if (profilesObj != null) Marshal.ReleaseComObject(profilesObj);
+            if (tm != null) { if (clientId != 0) tm.Deactivate(); Marshal.ReleaseComObject(tm); }
+        }
+    }
+
+    private static void RunWpfHost(string outDir, StreamWriter summary) {
+        Console.WriteLine("================ HOST 2: WPF TextBox (TSF-Aware) ================");
+        summary.WriteLine("================ HOST 2: WPF TextBox (TSF-Aware) ================");
+        object profilesObj = null; ITfThreadMgr tm = null; Window win = null;
+        try {
+            TextBox box1 = new TextBox { Height = 44, Margin = new Thickness(12), FontSize = 16 };
+            TextBox box2 = new TextBox { Height = 44, Margin = new Thickness(12), FontSize = 16 };
+            PasswordBox pwBox = new PasswordBox { Height = 44, Margin = new Thickness(12), FontSize = 16 };
+            InputMethod.SetIsInputMethodEnabled(box1, true); InputMethod.SetPreferredImeState(box1, InputMethodState.On);
+            InputMethod.SetIsInputMethodEnabled(box2, true); InputMethod.SetPreferredImeState(box2, InputMethodState.On);
+            UIElement[] elems = new UIElement[] { box1, box2, pwBox };
+            string[] tags = new[] { "box1", "box2", "pwBox" };
+            for (int i = 0; i < elems.Length; i++) {
+                string tag = tags[i];
+                elems[i].PreviewKeyDown += (s, e) => CapturedEvents.Add(string.Format("WPF:{0}:PreviewKeyDown(Key={1},Sys={2},Mods={3},Rep={4},H={5})",
+                    tag, e.Key, e.SystemKey, Keyboard.Modifiers, e.IsRepeat, e.Handled));
+                elems[i].PreviewTextInput += (s, e) => CapturedEvents.Add(string.Format("WPF:{0}:PreviewTextInput({1})", tag, e.Text));
+            }
+            StackPanel panel = new StackPanel();
+            foreach (UIElement el in elems) panel.Children.Add(el);
+            win = new Window { Title = "KeyTao WPF Trial Host", Left = 100, Top = 100, Width = 700, Height = 290, Content = panel };
+            win.Show(); win.Activate();
+            IntPtr hwnd = new WindowInteropHelper(win).EnsureHandle();
+            HwndSource src = HwndSource.FromHwnd(hwnd);
+            if (src != null) {
+                src.AddHook((IntPtr h, int msg, IntPtr wp, IntPtr lp, ref bool handled) => {
+                    string label = MsgName((uint)msg);
+                    if (label != null) CapturedEvents.Add(string.Format("HWND:{0}(vk=0x{1:X2},lp=0x{2:X8})", label, wp.ToInt64() & 0xFFFF, (uint)lp.ToInt64()));
+                    return IntPtr.Zero;
+                });
+            }
+            Action<int> focusWpf = idx => { SetForegroundWindow(hwnd); BringWindowToTop(hwnd); Keyboard.Focus(elems[idx]); PumpWpf(300); };
+            focusWpf(0);
+            ITfInputProcessorProfileMgr profileMgr;
+            ActivateKeyTaoTip(out profilesObj, out profileMgr);
+            PumpWpf(1200);
+            try { TF_GetThreadMgr(out tm); } catch {}
+            if (tm != null) SetInputMode(tm, false, PumpWpf);
+
+            HostAdapter host = new HostAdapter {
+                Prefix = "wpf", ThreadMgr = tm, ProfileMgr = profileMgr, Pump = PumpWpf, FocusBox = focusWpf,
+                ReadText = idx => idx == 0 ? box1.Text : (idx == 1 ? box2.Text : pwBox.Password),
+                RawKeyReached = (evs, vk, name) => EventsContainRawWpfKey(evs, name) || EventsContainRawEditVk(evs, vk)
+            };
+            RunHostPasses(host, false, outDir, summary);
+        } finally {
+            if (tm != null) Marshal.ReleaseComObject(tm);
+            if (profilesObj != null) Marshal.ReleaseComObject(profilesObj);
+            if (win != null) { try { win.Close(); } catch {} }
+            try { Dispatcher.CurrentDispatcher.InvokeShutdown(); } catch {}
+        }
+    }
+
+    private static void RunSta(string label, Action action) {
+        Exception failure = null;
+        Thread sta = new Thread(() => { try { action(); } catch (Exception ex) { failure = ex; } });
+        sta.SetApartmentState(ApartmentState.STA);
+        sta.Start(); sta.Join();
+        if (failure != null) throw new InvalidOperationException(label + " failed: " + failure, failure);
     }
 
     public static void Run(string outputDir, bool expectBroken) {
@@ -1154,605 +1149,33 @@ public static class KeyTaoVoiceTrialHost {
         using (StreamWriter summary = new StreamWriter(Path.Combine(outputDir, "observations.txt"), false, new UTF8Encoding(false))) {
             RunSta("Classic EDIT host", () => RunClassicEditHost(outputDir, summary));
             RunSta("WPF TSF-aware host", () => RunWpfHost(outputDir, summary));
-
-            summary.WriteLine("");
-            summary.WriteLine("================ PASS SUMMARY TABLE ================");
-            Console.WriteLine("");
-            Console.WriteLine("================ PASS SUMMARY TABLE ================");
+            summary.WriteLine("\n================ PASS SUMMARY TABLE ================");
+            Console.WriteLine("\n================ PASS SUMMARY TABLE ================");
             int failed = 0;
             foreach (PassResult r in PassResults) {
                 if (!r.Passed) failed++;
-                string row = string.Format("{0,-4} | {1,-44} | exp={2,-18} | {3}",
-                    r.Passed ? "PASS" : "FAIL", r.Name, r.Expected, r.Actual);
-                Console.WriteLine(row);
-                summary.WriteLine(row);
+                string row = string.Format("{0,-4} | {1,-36} | exp={2,-30} | {3}", r.Passed ? "PASS" : "FAIL", r.Name, r.Expected, r.Actual);
+                Console.WriteLine(row); summary.WriteLine(row);
             }
             string totals = string.Format("TOTAL: {0} passes, {1} passed, {2} failed (expectBroken={3})",
                 PassResults.Count, PassResults.Count - failed, failed, expectBroken);
-            Console.WriteLine(totals);
-            summary.WriteLine(totals);
-            summary.Flush();
-
+            Console.WriteLine(totals); summary.WriteLine(totals); summary.Flush();
             if (failed > 0 && !expectBroken) {
-                throw new InvalidOperationException(string.Format(
-                    "Trial failed: {0} of {1} expected pass(es) did not match (pass -ExpectBroken for baseline alpha.4 runs).",
-                    failed, PassResults.Count));
+                throw new InvalidOperationException(string.Format("Trial failed: {0} of {1} pass(es) failed.", failed, PassResults.Count));
             }
-        }
-    }
-
-    private static void RunSta(string label, Action action) {
-        Exception failure = null;
-        Thread sta = new Thread(() => {
-            try {
-                action();
-            } catch (Exception ex) {
-                failure = ex;
-            }
-        });
-        sta.SetApartmentState(ApartmentState.STA);
-        sta.Start();
-        sta.Join();
-        if (failure != null) {
-            throw new InvalidOperationException(label + " failed: " + failure, failure);
-        }
-    }
-
-    private static void FocusEdit(IntPtr hwnd, Action<int> pump) {
-        SetForegroundWindow(hwnd);
-        BringWindowToTop(hwnd);
-        SetFocus(hwnd);
-        pump(350);
-    }
-
-    private static void RunClassicEditHost(string outputDir, StreamWriter summary) {
-        Console.WriteLine("================ HOST 1: Classic Win32 EDIT ================");
-        summary.WriteLine("================ HOST 1: Classic Win32 EDIT ================");
-        ITfThreadMgr threadMgr = null;
-        object profilesObj = null;
-        uint clientId = 0;
-        IntPtr edit1 = IntPtr.Zero;
-        IntPtr edit2 = IntPtr.Zero;
-
-        try {
-            Type threadMgrType = Type.GetTypeFromCLSID(CLSID_TF_ThreadMgr);
-            threadMgr = (ITfThreadMgr)Activator.CreateInstance(threadMgrType);
-            Marshal.ThrowExceptionForHR(threadMgr.Activate(out clientId));
-
-            edit1 = CreateWindowExW(
-                WS_EX_CLIENTEDGE, "EDIT", "",
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE | ES_LEFT | ES_AUTOHSCROLL,
-                80, 80, 680, 140,
-                IntPtr.Zero, IntPtr.Zero, GetModuleHandleW(null), IntPtr.Zero);
-            edit2 = CreateWindowExW(
-                WS_EX_CLIENTEDGE, "EDIT", "",
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE | ES_LEFT | ES_AUTOHSCROLL,
-                140, 260, 680, 140,
-                IntPtr.Zero, IntPtr.Zero, GetModuleHandleW(null), IntPtr.Zero);
-            if (edit1 == IntPtr.Zero || edit2 == IntPtr.Zero) {
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateWindowExW(edit)");
-            }
-            SubclassEdit(edit1);
-            SubclassEdit(edit2);
-            ShowWindow(edit1, SW_SHOW);
-            ShowWindow(edit2, SW_SHOW);
-            UpdateWindow(edit1);
-            UpdateWindow(edit2);
-            FocusEdit(edit1, PumpFor);
-
-            Type profilesType = Type.GetTypeFromCLSID(CLSID_TF_InputProcessorProfiles);
-            profilesObj = Activator.CreateInstance(profilesType);
-            ITfInputProcessorProfileMgr profileMgr = (ITfInputProcessorProfileMgr)profilesObj;
-            ITfInputProcessorProfiles profiles = (ITfInputProcessorProfiles)profilesObj;
-
-            Guid clsid = CLSID_KeyTaoTextService;
-            Guid profile = GUID_KeyTaoProfile;
-            Marshal.ThrowExceptionForHR(profileMgr.ActivateProfile(
-                TF_PROFILETYPE_INPUTPROCESSOR, LANGID_ZH_CN, ref clsid, ref profile,
-                IntPtr.Zero, TF_IPPMF_FORSESSION | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE));
-            Marshal.ThrowExceptionForHR(profiles.ActivateLanguageProfile(ref clsid, LANGID_ZH_CN, ref profile));
-            PumpFor(300);
-
-            IntPtr dll = GetModuleHandleW("keytao_windows_ime.dll");
-            Console.WriteLine("keytao_windows_ime.dll loaded handle: 0x{0:X}", dll.ToInt64());
-            summary.WriteLine("keytao_windows_ime.dll loaded handle: 0x{0:X}", dll.ToInt64());
-            if (dll == IntPtr.Zero) {
-                throw new InvalidOperationException("keytao_windows_ime.dll was not loaded");
-            }
-
-            string mode = SetInputMode(threadMgr, false, PumpFor);
-            IntPtr hkl = GetKeyboardLayout(0);
-            Console.WriteLine("Initial mode='{0}', HKL=0x{1:X}", mode, hkl.ToInt64());
-            summary.WriteLine("Initial mode='{0}', HKL=0x{1:X}", mode, hkl.ToInt64());
-            PumpFor(2500);
-
-            // Mandatory control check BEFORE shortcuts.
-            VerifyCandidateControl("edit-before", Path.Combine(outputDir, "00-edit-candidate-before.png"), PumpFor, summary);
-
-            // Pass 0: Non-Alt shortcut Control+Shift+F9 (write setting + reload stamp) as FIRST KEY after focus change!
-            Console.WriteLine("=== Pass 0a: Non-Alt Control+Shift+F9 (no model, FIRST key after focus) ===");
-            summary.WriteLine("=== Pass 0a: Non-Alt Control+Shift+F9 (no model, FIRST key after focus) ===");
-            WriteImeSettingsAndReloadStamp("{\"voiceHotkey\":\"Control+Shift+F9\"}");
-            PumpFor(1100);
-            FocusEdit(edit2, PumpFor);
-            PumpFor(1500);
-            DrainEvents();
-            SendCtrlShiftF9(PumpFor);
-            RecordVoiceBarPass("edit-pass0a-ctrl-shift-f9-first-key", true,
-                ObservePass("edit-pass0a-ctrl-shift-f9-first-key", Path.Combine(outputDir, "edit-pass0a-ctrl-shift-f9-first-key"), 5500, 250, PumpFor, summary),
-                summary);
-
-            Console.WriteLine("=== Pass 0b: Non-Alt Control+Shift+F9 (no model, AFTER typing) ===");
-            summary.WriteLine("=== Pass 0b: Non-Alt Control+Shift+F9 (no model, AFTER typing) ===");
-            SendKeyTap((ushort)'F'); PumpFor(100); SendKeyTap(VK_ESCAPE); PumpFor(250);
-            DrainEvents();
-            SendCtrlShiftF9(PumpFor);
-            RecordVoiceBarPass("edit-pass0b-ctrl-shift-f9-after-typing", true,
-                ObservePass("edit-pass0b-ctrl-shift-f9-after-typing", Path.Combine(outputDir, "edit-pass0b-ctrl-shift-f9-after-typing"), 5500, 250, PumpFor, summary),
-                summary);
-
-            // Restore default Control+Alt+r + reload stamp.
-            WriteImeSettingsAndReloadStamp(null);
-            PumpFor(1100);
-
-            // Pass 1a / 1b: No model, Left Ctrl+Alt+R (first key after focus, then after typing).
-            Console.WriteLine("=== Pass 1a: No model, Left Ctrl+Alt+R (FIRST key after focus) ===");
-            summary.WriteLine("=== Pass 1a: No model, Left Ctrl+Alt+R (FIRST key after focus) ===");
-            FocusEdit(edit1, PumpFor);
-            PumpFor(1500);
-            DrainEvents();
-            SendCtrlAltKey((ushort)'R', false, PumpFor);
-            RecordVoiceBarPass("edit-pass1a-no-model-first-key", true,
-                ObservePass("edit-pass1a-no-model-first-key", Path.Combine(outputDir, "edit-pass1a-no-model-first-key"), 5500, 250, PumpFor, summary),
-                summary);
-
-            Console.WriteLine("=== Pass 1b: No model, Left Ctrl+Alt+R (AFTER typing) ===");
-            summary.WriteLine("=== Pass 1b: No model, Left Ctrl+Alt+R (AFTER typing) ===");
-            SendKeyTap((ushort)'F'); PumpFor(100); SendKeyTap(VK_ESCAPE); PumpFor(250);
-            DrainEvents();
-            SendCtrlAltKey((ushort)'R', false, PumpFor);
-            RecordVoiceBarPass("edit-pass1b-no-model-after-typing", true,
-                ObservePass("edit-pass1b-no-model-after-typing", Path.Combine(outputDir, "edit-pass1b-no-model-after-typing"), 5500, 250, PumpFor, summary),
-                summary);
-
-            // Pass 2a / 2b: Synthetic model, Left Ctrl+Alt+R (first key after focus, then after typing).
-            InstallSyntheticSenseVoiceModel();
-            PumpFor(300);
-            Console.WriteLine("=== Pass 2a: Synthetic model, Left Ctrl+Alt+R (FIRST key after focus) ===");
-            summary.WriteLine("=== Pass 2a: Synthetic model, Left Ctrl+Alt+R (FIRST key after focus) ===");
-            FocusEdit(edit2, PumpFor);
-            DrainEvents();
-            SendCtrlAltKey((ushort)'R', false, PumpFor);
-            RecordVoiceBarPass("edit-pass2a-model-first-key", true,
-                ObservePass("edit-pass2a-model-first-key", Path.Combine(outputDir, "edit-pass2a-model-first-key"), 5500, 250, PumpFor, summary),
-                summary);
-
-            Console.WriteLine("=== Pass 2b: Synthetic model, Left Ctrl+Alt+R (AFTER typing) ===");
-            summary.WriteLine("=== Pass 2b: Synthetic model, Left Ctrl+Alt+R (AFTER typing) ===");
-            SendKeyTap((ushort)'F'); PumpFor(100); SendKeyTap(VK_ESCAPE); PumpFor(250);
-            DrainEvents();
-            SendCtrlAltKey((ushort)'R', false, PumpFor);
-            RecordVoiceBarPass("edit-pass2b-model-after-typing", true,
-                ObservePass("edit-pass2b-model-after-typing", Path.Combine(outputDir, "edit-pass2b-model-after-typing"), 5500, 250, PumpFor, summary),
-                summary);
-
-            // Pass 4a / 4b: English mode (first key after focus, then after typing 'a').
-            Console.WriteLine("=== Pass 4a: English mode, Left Ctrl+Alt+R (FIRST key after focus) ===");
-            summary.WriteLine("=== Pass 4a: English mode, Left Ctrl+Alt+R (FIRST key after focus) ===");
-            string enMode = SetInputMode(threadMgr, true, PumpFor);
-            FocusEdit(edit1, PumpFor);
-            DrainEvents();
-            SendCtrlAltKey((ushort)'R', false, PumpFor);
-            RecordVoiceBarPass("edit-pass4a-english-first-key", true,
-                ObservePass("edit-pass4a-english-first-key", Path.Combine(outputDir, "edit-pass4a-english-first-key"), 5000, 250, PumpFor, summary),
-                summary);
-
-            Console.WriteLine("=== Pass 4b: English mode, Left Ctrl+Alt+R (AFTER typing 'a') ===");
-            summary.WriteLine("=== Pass 4b: English mode, Left Ctrl+Alt+R (AFTER typing 'a') ===");
-            SendKeyTap((ushort)'A'); PumpFor(200);
-            StringBuilder editText = new StringBuilder(64);
-            GetWindowTextW(edit1, editText, editText.Capacity);
-            Console.WriteLine("English mode='{0}', edit1 text='{1}'", enMode, editText.ToString());
-            summary.WriteLine("English mode='{0}', edit1 text='{1}'", enMode, editText.ToString());
-            DrainEvents();
-            SendCtrlAltKey((ushort)'R', false, PumpFor);
-            RecordVoiceBarPass("edit-pass4b-english-after-typing", true,
-                ObservePass("edit-pass4b-english-after-typing", Path.Combine(outputDir, "edit-pass4b-english-after-typing"), 5000, 250, PumpFor, summary),
-                summary);
-
-            // Pass 5a / 5b: Right Alt (first key after focus, then after typing).
-            string zhMode = SetInputMode(threadMgr, false, PumpFor);
-            Console.WriteLine("=== Pass 5a: Right Alt, Left Ctrl + Right Alt + R (FIRST key after focus, mode='{0}', HKL=0x{1:X}) ===", zhMode, GetKeyboardLayout(0).ToInt64());
-            summary.WriteLine("=== Pass 5a: Right Alt, Left Ctrl + Right Alt + R (FIRST key after focus) ===");
-            FocusEdit(edit2, PumpFor);
-            DrainEvents();
-            SendCtrlAltKey((ushort)'R', true, PumpFor);
-            RecordVoiceBarPass("edit-pass5a-right-alt-first-key", true,
-                ObservePass("edit-pass5a-right-alt-first-key", Path.Combine(outputDir, "edit-pass5a-right-alt-first-key"), 5000, 250, PumpFor, summary),
-                summary);
-
-            Console.WriteLine("=== Pass 5b: Right Alt, Left Ctrl + Right Alt + R (AFTER typing) ===");
-            summary.WriteLine("=== Pass 5b: Right Alt, Left Ctrl + Right Alt + R (AFTER typing) ===");
-            SendKeyTap((ushort)'F'); PumpFor(100); SendKeyTap(VK_ESCAPE); PumpFor(250);
-            DrainEvents();
-            SendCtrlAltKey((ushort)'R', true, PumpFor);
-            RecordVoiceBarPass("edit-pass5b-right-alt-after-typing", true,
-                ObservePass("edit-pass5b-right-alt-after-typing", Path.Combine(outputDir, "edit-pass5b-right-alt-after-typing"), 5000, 250, PumpFor, summary),
-                summary);
-
-            // Pass 6: Held Left Ctrl+Alt+R for 1.5 s (must toggle once, not cancel itself).
-            Console.WriteLine("=== Pass 6: Held Left Ctrl+Alt+R for 1.5 s ===");
-            summary.WriteLine("=== Pass 6: Held Left Ctrl+Alt+R for 1.5 s ===");
-            DrainEvents();
-            SendCtrlAltKeyHeld((ushort)'R', 1500, PumpFor);
-            RecordVoiceBarPass("edit-pass6-held-repeat", true,
-                ObservePass("edit-pass6-held-repeat", Path.Combine(outputDir, "edit-pass6-held-repeat"), 5000, 250, PumpFor, summary),
-                summary);
-
-            // Pass 7: AI shortcuts Ctrl+Alt+A / T / P — kill app & return focus cleanly between each, testing first key after focus came back.
-            Console.WriteLine("=== Pass 7: AI shortcuts Ctrl+Alt+A / T / P (first key after focus returns) ===");
-            summary.WriteLine("=== Pass 7: AI shortcuts Ctrl+Alt+A / T / P (first key after focus returns) ===");
-            foreach (char ch in new[] { 'A', 'T', 'P' }) {
-                KillSpawnedApp();
-                PumpFor(250);
-                IntPtr targetEdit = (ch == 'T') ? edit1 : edit2;
-                FocusEdit(targetEdit, PumpFor);
-                DrainEvents();
-                SendCtrlAltKey((ushort)ch, false, PumpFor);
-                PumpFor(600);
-                List<string> evsFirst = DrainEvents();
-                bool eatenFirst = !EventsContainRawEditVk(evsFirst, (ushort)ch);
-                string lineFirst = string.Format("AI Ctrl+Alt+{0} (first-key-after-focus): events=[{1}]", ch, string.Join(", ", evsFirst));
-                Console.WriteLine(lineFirst);
-                summary.WriteLine(lineFirst);
-                RecordPass("edit-pass7-ai-" + ch + "-first-key", "eaten=yes",
-                    "eaten=" + (eatenFirst ? "yes" : "no"), eatenFirst, summary);
-
-                KillSpawnedApp();
-                PumpFor(250);
-                FocusEdit(targetEdit, PumpFor);
-                SendKeyTap((ushort)'F'); PumpFor(100); SendKeyTap(VK_ESCAPE); PumpFor(250);
-                DrainEvents();
-                SendCtrlAltKey((ushort)ch, false, PumpFor);
-                PumpFor(600);
-                List<string> evsTyped = DrainEvents();
-                bool eatenTyped = !EventsContainRawEditVk(evsTyped, (ushort)ch);
-                string lineTyped = string.Format("AI Ctrl+Alt+{0} (after-typing): events=[{1}]", ch, string.Join(", ", evsTyped));
-                Console.WriteLine(lineTyped);
-                summary.WriteLine(lineTyped);
-                RecordPass("edit-pass7-ai-" + ch + "-after-typing", "eaten=yes",
-                    "eaten=" + (eatenTyped ? "yes" : "no"), eatenTyped, summary);
-            }
-            KillSpawnedApp();
-            PumpFor(250);
-
-            // Mandatory control check AFTER all EDIT shortcut passes.
-            FocusEdit(edit1, PumpFor);
-            VerifyCandidateControl("edit-after", Path.Combine(outputDir, "99-edit-candidate-after.png"), PumpFor, summary);
-
-            // Pass 8: Switch profile away from KeyTao -> Ctrl+Alt+R must reach edit control.
-            Console.WriteLine("=== Pass 8: Switch profile away from KeyTao ===");
-            summary.WriteLine("=== Pass 8: Switch profile away from KeyTao ===");
-            Guid emptyGuid = Guid.Empty;
-            int hrSwitch = profileMgr.ActivateProfile(
-                TF_PROFILETYPE_KEYBOARDLAYOUT, LANGID_EN_US, ref emptyGuid, ref emptyGuid,
-                (IntPtr)0x04090409, TF_IPPMF_FORSESSION | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE);
-            PumpFor(350);
-            DrainEvents();
-            SendCtrlAltKey((ushort)'R', false, PumpFor);
-            PumpFor(300);
-            List<string> afterSwitch = DrainEvents();
-            bool rawAfterSwitch = EventsContainRawEditVk(afterSwitch, (ushort)'R');
-            string switchLine = string.Format("EDIT_AFTER_PROFILE_SWITCH hr=0x{0:X8} events=[{1}]", hrSwitch, string.Join(", ", afterSwitch));
-            Console.WriteLine(switchLine);
-            summary.WriteLine(switchLine);
-            RecordPass("edit-pass8-after-profile-switch", "eaten=no",
-                "eaten=" + (rawAfterSwitch ? "no" : "yes"), rawAfterSwitch, summary);
-            summary.Flush();
-        } finally {
-            if (edit2 != IntPtr.Zero) DestroyWindow(edit2);
-            if (edit1 != IntPtr.Zero) DestroyWindow(edit1);
-            if (profilesObj != null) Marshal.ReleaseComObject(profilesObj);
-            if (threadMgr != null) {
-                if (clientId != 0) threadMgr.Deactivate();
-                Marshal.ReleaseComObject(threadMgr);
-            }
-        }
-    }
-
-    private static void RunWpfHost(string outputDir, StreamWriter summary) {
-        Console.WriteLine("================ HOST 2: WPF TextBox (TSF-Aware) ================");
-        summary.WriteLine("================ HOST 2: WPF TextBox (TSF-Aware) ================");
-        object profilesObj = null;
-        ITfThreadMgr wpfThreadMgr = null;
-        Window win = null;
-        HwndSource hwndSource = null;
-
-        try {
-            TextBox box1 = new TextBox { Height = 44, Margin = new Thickness(12), FontSize = 16 };
-            TextBox box2 = new TextBox { Height = 44, Margin = new Thickness(12), FontSize = 16 };
-            PasswordBox pwBox = new PasswordBox { Height = 44, Margin = new Thickness(12), FontSize = 16 };
-            InputMethod.SetIsInputMethodEnabled(box1, true);
-            InputMethod.SetIsInputMethodEnabled(box2, true);
-            InputMethod.SetPreferredImeState(box1, InputMethodState.On);
-            InputMethod.SetPreferredImeState(box2, InputMethodState.On);
-
-            Action<string, UIElement> wireElem = (tag, elem) => {
-                elem.PreviewKeyDown += (s, e) => {
-                    CapturedEvents.Add(string.Format("WPF:{0}:PreviewKeyDown(Key={1},Sys={2},Mods={3},Rep={4},H={5})",
-                        tag, e.Key, e.SystemKey, Keyboard.Modifiers, e.IsRepeat, e.Handled));
-                };
-                elem.KeyDown += (s, e) => {
-                    CapturedEvents.Add(string.Format("WPF:{0}:KeyDown(Key={1},Sys={2},Mods={3},H={4})",
-                        tag, e.Key, e.SystemKey, Keyboard.Modifiers, e.Handled));
-                };
-                elem.PreviewKeyUp += (s, e) => {
-                    CapturedEvents.Add(string.Format("WPF:{0}:PreviewKeyUp(Key={1},Sys={2})",
-                        tag, e.Key, e.SystemKey));
-                };
-                elem.PreviewTextInput += (s, e) => {
-                    CapturedEvents.Add(string.Format("WPF:{0}:PreviewTextInput({1})", tag, e.Text));
-                };
-            };
-            wireElem("box1", box1);
-            wireElem("box2", box2);
-            wireElem("pwBox", pwBox);
-
-            StackPanel panel = new StackPanel();
-            panel.Children.Add(box1);
-            panel.Children.Add(box2);
-            panel.Children.Add(pwBox);
-
-            win = new Window {
-                Title = "KeyTao WPF TSF-Aware Trial Host",
-                Left = 100,
-                Top = 100,
-                Width = 700,
-                Height = 290,
-                Content = panel
-            };
-            win.Show();
-            win.Activate();
-
-            WindowInteropHelper helper = new WindowInteropHelper(win);
-            IntPtr hwnd = helper.EnsureHandle();
-            hwndSource = HwndSource.FromHwnd(hwnd);
-            if (hwndSource != null) {
-                hwndSource.AddHook((IntPtr h, int msg, IntPtr wParam, IntPtr lParam, ref bool handled) => {
-                    string label = MsgName((uint)msg);
-                    if (label != null) {
-                        CapturedEvents.Add(string.Format("HWND:{0}(vk=0x{1:X2},lp=0x{2:X8})",
-                            label, wParam.ToInt64() & 0xFFFF, (uint)lParam.ToInt64()));
-                    }
-                    return IntPtr.Zero;
-                });
-            }
-
-            Action<IInputElement> focusWpf = (target) => {
-                SetForegroundWindow(hwnd);
-                BringWindowToTop(hwnd);
-                Keyboard.Focus(target);
-                PumpWpfFor(350);
-            };
-            focusWpf(box1);
-
-            // Activate KeyTao TIP for this WPF thread's session.
-            Type profilesType = Type.GetTypeFromCLSID(CLSID_TF_InputProcessorProfiles);
-            profilesObj = Activator.CreateInstance(profilesType);
-            ITfInputProcessorProfileMgr profileMgr = (ITfInputProcessorProfileMgr)profilesObj;
-            ITfInputProcessorProfiles profiles = (ITfInputProcessorProfiles)profilesObj;
-
-            Guid clsid = CLSID_KeyTaoTextService;
-            Guid profile = GUID_KeyTaoProfile;
-            Marshal.ThrowExceptionForHR(profileMgr.ActivateProfile(
-                TF_PROFILETYPE_INPUTPROCESSOR, LANGID_ZH_CN, ref clsid, ref profile,
-                IntPtr.Zero, TF_IPPMF_FORSESSION | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE));
-            Marshal.ThrowExceptionForHR(profiles.ActivateLanguageProfile(ref clsid, LANGID_ZH_CN, ref profile));
-            PumpWpfFor(1200);
-            try { TF_GetThreadMgr(out wpfThreadMgr); } catch {}
-            if (wpfThreadMgr != null) { SetInputMode(wpfThreadMgr, false, PumpWpfFor); }
-
-            // WPF Control check: typing 'fj' MUST show KeyTaoCandidate!
-            VerifyCandidateControl("wpf-before", Path.Combine(outputDir, "wpf-00-candidate-before.png"), PumpWpfFor, summary);
-
-            // WPF Pass 0a / 0b: Non-Alt Control+Shift+F9 (first key after focus, then after typing).
-            Console.WriteLine("=== WPF Pass 0a: Non-Alt Control+Shift+F9 (FIRST key after focus) ===");
-            summary.WriteLine("=== WPF Pass 0a: Non-Alt Control+Shift+F9 (FIRST key after focus) ===");
-            WriteImeSettingsAndReloadStamp("{\"voiceHotkey\":\"Control+Shift+F9\"}");
-            PumpWpfFor(1100);
-            focusWpf(box2);
-            PumpWpfFor(1500);
-            DrainEvents();
-            SendCtrlShiftF9(PumpWpfFor);
-            RecordVoiceBarPass("wpf-pass0a-ctrl-shift-f9-first-key", true,
-                ObservePass("wpf-pass0a-ctrl-shift-f9-first-key", Path.Combine(outputDir, "wpf-pass0a-ctrl-shift-f9-first-key"), 5500, 250, PumpWpfFor, summary),
-                summary);
-
-            Console.WriteLine("=== WPF Pass 0b: Non-Alt Control+Shift+F9 (AFTER typing) ===");
-            summary.WriteLine("=== WPF Pass 0b: Non-Alt Control+Shift+F9 (AFTER typing) ===");
-            SendKeyTap((ushort)'F'); PumpWpfFor(120); SendKeyTap(VK_ESCAPE); PumpWpfFor(300);
-            DrainEvents();
-            SendCtrlShiftF9(PumpWpfFor);
-            RecordVoiceBarPass("wpf-pass0b-ctrl-shift-f9-after-typing", true,
-                ObservePass("wpf-pass0b-ctrl-shift-f9-after-typing", Path.Combine(outputDir, "wpf-pass0b-ctrl-shift-f9-after-typing"), 5500, 250, PumpWpfFor, summary),
-                summary);
-
-            // Restore default Control+Alt+r + reload stamp.
-            WriteImeSettingsAndReloadStamp(null);
-            PumpWpfFor(1100);
-            focusWpf(box1);
-            PumpWpfFor(1500);
-
-            // WPF Pass 1: Left Ctrl+Alt+R AFTER typing in box1.
-            Console.WriteLine("=== WPF Pass 1: Left Ctrl+Alt+R AFTER typing ===");
-            summary.WriteLine("=== WPF Pass 1: Left Ctrl+Alt+R AFTER typing ===");
-            SendKeyTap((ushort)'F'); PumpWpfFor(120); SendKeyTap(VK_ESCAPE); PumpWpfFor(300);
-            DrainEvents();
-            SendCtrlAltKey((ushort)'R', false, PumpWpfFor);
-            RecordVoiceBarPass("wpf-pass1-after-typing", true,
-                ObservePass("wpf-pass1-after-typing", Path.Combine(outputDir, "wpf-pass1-after-typing"), 5500, 250, PumpWpfFor, summary),
-                summary);
-
-            // WPF Pass 2: Left Ctrl+Alt+R as FIRST KEY after focus change to box2 (nothing typed before).
-            Console.WriteLine("=== WPF Pass 2: Left Ctrl+Alt+R FIRST key after focus change to box2 ===");
-            summary.WriteLine("=== WPF Pass 2: Left Ctrl+Alt+R FIRST key after focus change to box2 ===");
-            focusWpf(box2);
-            DrainEvents();
-            SendCtrlAltKey((ushort)'R', false, PumpWpfFor);
-            RecordVoiceBarPass("wpf-pass2-first-key-after-focus", true,
-                ObservePass("wpf-pass2-first-key-after-focus", Path.Combine(outputDir, "wpf-pass2-first-key-after-focus"), 5500, 250, PumpWpfFor, summary),
-                summary);
-
-            // WPF Pass 3: Left Ctrl+Alt+R in box2 AFTER typing 'f'+Esc.
-            Console.WriteLine("=== WPF Pass 3: Left Ctrl+Alt+R in box2 AFTER typing ===");
-            summary.WriteLine("=== WPF Pass 3: Left Ctrl+Alt+R in box2 AFTER typing ===");
-            SendKeyTap((ushort)'F'); PumpWpfFor(120); SendKeyTap(VK_ESCAPE); PumpWpfFor(300);
-            DrainEvents();
-            SendCtrlAltKey((ushort)'R', false, PumpWpfFor);
-            RecordVoiceBarPass("wpf-pass3-box2-after-typing", true,
-                ObservePass("wpf-pass3-box2-after-typing", Path.Combine(outputDir, "wpf-pass3-box2-after-typing"), 5500, 250, PumpWpfFor, summary),
-                summary);
-
-            // WPF Pass 4a / 4b: English mode (first key after focus, then after typing 'a').
-            Console.WriteLine("=== WPF Pass 4a: English mode, Left Ctrl+Alt+R (FIRST key after focus) ===");
-            summary.WriteLine("=== WPF Pass 4a: English mode, Left Ctrl+Alt+R (FIRST key after focus) ===");
-            string wpfEnMode = SetInputMode(wpfThreadMgr, true, PumpWpfFor);
-            focusWpf(box1);
-            DrainEvents();
-            SendCtrlAltKey((ushort)'R', false, PumpWpfFor);
-            RecordVoiceBarPass("wpf-pass4a-english-first-key", true,
-                ObservePass("wpf-pass4a-english-first-key", Path.Combine(outputDir, "wpf-pass4a-english-first-key"), 5000, 250, PumpWpfFor, summary),
-                summary);
-
-            Console.WriteLine("=== WPF Pass 4b: English mode, Left Ctrl+Alt+R (AFTER typing 'a') ===");
-            summary.WriteLine("=== WPF Pass 4b: English mode, Left Ctrl+Alt+R (AFTER typing 'a') ===");
-            SendKeyTap((ushort)'A'); PumpWpfFor(200);
-            Console.WriteLine("WPF English mode='{0}', box1 text='{1}'", wpfEnMode, box1.Text);
-            summary.WriteLine("WPF English mode='{0}', box1 text='{1}'", wpfEnMode, box1.Text);
-            DrainEvents();
-            SendCtrlAltKey((ushort)'R', false, PumpWpfFor);
-            RecordVoiceBarPass("wpf-pass4b-english-after-typing", true,
-                ObservePass("wpf-pass4b-english-after-typing", Path.Combine(outputDir, "wpf-pass4b-english-after-typing"), 5000, 250, PumpWpfFor, summary),
-                summary);
-
-            // Switch back to Chinese mode.
-            SetInputMode(wpfThreadMgr, false, PumpWpfFor);
-
-            // WPF Pass 5: Left Ctrl+Right Alt+R in box2.
-            Console.WriteLine("=== WPF Pass 5: Left Ctrl+Right Alt+R in box2 ===");
-            summary.WriteLine("=== WPF Pass 5: Left Ctrl+Right Alt+R in box2 ===");
-            focusWpf(box2);
-            DrainEvents();
-            SendCtrlAltKey((ushort)'R', true, PumpWpfFor);
-            RecordVoiceBarPass("wpf-pass5-right-alt", true,
-                ObservePass("wpf-pass5-right-alt", Path.Combine(outputDir, "wpf-pass5-right-alt"), 5000, 250, PumpWpfFor, summary),
-                summary);
-
-            // WPF Pass 6: Held Left Ctrl+Alt+R for 1.5 s (must toggle once, not cancel itself).
-            Console.WriteLine("=== WPF Pass 6: Held Left Ctrl+Alt+R for 1.5 s ===");
-            summary.WriteLine("=== WPF Pass 6: Held Left Ctrl+Alt+R for 1.5 s ===");
-            DrainEvents();
-            SendCtrlAltKeyHeld((ushort)'R', 1500, PumpWpfFor);
-            RecordVoiceBarPass("wpf-pass6-held-repeat", true,
-                ObservePass("wpf-pass6-held-repeat", Path.Combine(outputDir, "wpf-pass6-held-repeat"), 5000, 250, PumpWpfFor, summary),
-                summary);
-
-            // WPF Pass 7: AI shortcuts Ctrl+Alt+A / T / P (first key after focus returns, and after typing).
-            Console.WriteLine("=== WPF Pass 7: AI shortcuts Ctrl+Alt+A / T / P ===");
-            summary.WriteLine("=== WPF Pass 7: AI shortcuts Ctrl+Alt+A / T / P ===");
-            foreach (char ch in new[] { 'A', 'T', 'P' }) {
-                KillSpawnedApp();
-                PumpWpfFor(250);
-                TextBox targetBox = (ch == 'T') ? box1 : box2;
-                focusWpf(targetBox);
-                DrainEvents();
-                SendCtrlAltKey((ushort)ch, false, PumpWpfFor);
-                PumpWpfFor(600);
-                List<string> evsFirst = DrainEvents();
-                bool eatenFirst = !EventsContainRawWpfKey(evsFirst, ch.ToString()) && !EventsContainRawEditVk(evsFirst, (ushort)ch);
-                string lineFirst = string.Format("WPF AI Ctrl+Alt+{0} (first-key-after-focus): events=[{1}]", ch, string.Join(", ", evsFirst));
-                Console.WriteLine(lineFirst);
-                summary.WriteLine(lineFirst);
-                RecordPass("wpf-pass7-ai-" + ch + "-first-key", "eaten=yes",
-                    "eaten=" + (eatenFirst ? "yes" : "no"), eatenFirst, summary);
-
-                KillSpawnedApp();
-                PumpWpfFor(250);
-                focusWpf(targetBox);
-                SendKeyTap((ushort)'F'); PumpWpfFor(120); SendKeyTap(VK_ESCAPE); PumpWpfFor(250);
-                DrainEvents();
-                SendCtrlAltKey((ushort)ch, false, PumpWpfFor);
-                PumpWpfFor(600);
-                List<string> evsTyped = DrainEvents();
-                bool eatenTyped = !EventsContainRawWpfKey(evsTyped, ch.ToString()) && !EventsContainRawEditVk(evsTyped, (ushort)ch);
-                string lineTyped = string.Format("WPF AI Ctrl+Alt+{0} (after-typing): events=[{1}]", ch, string.Join(", ", evsTyped));
-                Console.WriteLine(lineTyped);
-                summary.WriteLine(lineTyped);
-                RecordPass("wpf-pass7-ai-" + ch + "-after-typing", "eaten=yes",
-                    "eaten=" + (eatenTyped ? "yes" : "no"), eatenTyped, summary);
-            }
-            KillSpawnedApp();
-            PumpWpfFor(250);
-
-            // WPF Pass 8: PasswordBox MUST NOT react (no voice bar, key goes to host).
-            Console.WriteLine("=== WPF Pass 8: PasswordBox, Left Ctrl+Alt+R (MUST NOT react) ===");
-            summary.WriteLine("=== WPF Pass 8: PasswordBox, Left Ctrl+Alt+R (MUST NOT react) ===");
-            focusWpf(pwBox);
-            DrainEvents();
-            SendCtrlAltKey((ushort)'R', false, PumpWpfFor);
-            RecordVoiceBarPass("wpf-pass8-password-box", false,
-                ObservePass("wpf-pass8-password-box", Path.Combine(outputDir, "wpf-pass8-password-box"), 2500, 250, PumpWpfFor, summary),
-                summary);
-
-            // WPF Control check AFTER shortcuts.
-            focusWpf(box1);
-            VerifyCandidateControl("wpf-after", Path.Combine(outputDir, "wpf-99-candidate-after.png"), PumpWpfFor, summary);
-
-            // WPF Pass 9: Switch profile away from KeyTao -> Ctrl+Alt+R must NOT show voice bar and MUST reach WPF.
-            Console.WriteLine("=== WPF Pass 9: Switch profile away from KeyTao in WPF ===");
-            summary.WriteLine("=== WPF Pass 9: Switch profile away from KeyTao in WPF ===");
-            Guid emptyGuid = Guid.Empty;
-            int hrSwitch = profileMgr.ActivateProfile(
-                TF_PROFILETYPE_KEYBOARDLAYOUT, LANGID_EN_US, ref emptyGuid, ref emptyGuid,
-                (IntPtr)0x04090409, TF_IPPMF_FORSESSION | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE);
-            PumpWpfFor(350);
-            DrainEvents();
-            SendCtrlAltKey((ushort)'R', false, PumpWpfFor);
-            ObserveResult swRes = ObservePass("wpf-pass9-after-profile-switch", Path.Combine(outputDir, "wpf-pass9-after-profile-switch"), 1500, 250, PumpWpfFor, summary);
-            bool rawReachedWpf = EventsContainRawWpfKey(swRes.Events, "R") || EventsContainRawEditVk(swRes.Events, (ushort)'R');
-            string swLine = string.Format("WPF_AFTER_PROFILE_SWITCH hr=0x{0:X8} voiceBarTicks={1} rawReached={2}",
-                hrSwitch, swRes.VoiceBarTicks, rawReachedWpf);
-            Console.WriteLine(swLine);
-            summary.WriteLine(swLine);
-            RecordPass("wpf-pass9-after-profile-switch", "voiceBar=no&eaten=no",
-                string.Format("voiceBar={0}&eaten={1}", swRes.VoiceBarTicks > 0 ? "yes" : "no", rawReachedWpf ? "no" : "yes"),
-                swRes.VoiceBarTicks == 0 && rawReachedWpf, summary);
-        } finally {
-            if (wpfThreadMgr != null) Marshal.ReleaseComObject(wpfThreadMgr);
-            if (profilesObj != null) Marshal.ReleaseComObject(profilesObj);
-            if (win != null) {
-                try { win.Close(); } catch {}
-            }
-            try { Dispatcher.CurrentDispatcher.InvokeShutdown(); } catch {}
         }
     }
 }
 '@
     Add-Type -TypeDefinition $csharp -ReferencedAssemblies @(
-        "System.Drawing",
-        "PresentationFramework",
-        "PresentationCore",
-        "WindowsBase",
-        "System.Xaml"
+        "System.Drawing", "PresentationFramework", "PresentationCore", "WindowsBase", "System.Xaml"
     )
     [KeyTaoVoiceTrialHost]::Run($OutputDir, [bool]$ExpectBroken)
-
-    # Give runtime logger time to flush buffered records.
-    Start-Sleep -Milliseconds 600
+    Start-Sleep -Milliseconds 500
 } finally {
     Copy-KeyTaoLogs
-    foreach ($p in (Get-Process -Name "keytao-app" -ErrorAction SilentlyContinue)) {
-        try { $p.Kill() } catch {}
+    foreach ($name in @("keytao-app", "keytao-voice")) {
+        foreach ($p in (Get-Process -Name $name -ErrorAction SilentlyContinue)) { try { $p.Kill() } catch {} }
     }
     if ($script:ServerProc -and -not $script:ServerProc.HasExited) {
         try { $script:ServerProc.Kill() } catch {}
