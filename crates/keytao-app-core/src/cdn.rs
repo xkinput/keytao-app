@@ -8,7 +8,7 @@ use crate::{
 };
 use futures_util::StreamExt;
 use reqwest::{Client, Url};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::LazyLock,
@@ -64,7 +64,7 @@ impl CdnFile {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppReleaseIndex {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "readable_list")]
     pub releases: Vec<CdnAppRelease>,
 }
 
@@ -97,17 +97,49 @@ pub struct CdnReleaseAsset {
     pub file: CdnFile,
 }
 
+/// The CDN changes between App releases: an entry this version cannot read counts as missing
+/// and must not take the rest of the file with it.
+fn readable<T: serde::de::DeserializeOwned>(name: &str, value: serde_json::Value) -> Option<T> {
+    serde_json::from_value(value)
+        .map_err(|error| tracing::warn!(name, %error, "skipped an unreadable CDN manifest entry"))
+        .ok()
+}
+
+fn readable_list<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    let raw = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw.into_iter().filter_map(|value| readable("list", value)).collect())
+}
+
+fn readable_map<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    deserializer: D,
+) -> Result<BTreeMap<String, T>, D::Error> {
+    let raw = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|(name, value)| readable(&name, value).map(|entry| (name, entry)))
+        .collect())
+}
+
+fn readable_option<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw.and_then(|value| readable("option", value)))
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct SchemesManifest {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "readable_map")]
     pub schemes: BTreeMap<String, CdnSchemeEntry>,
     #[serde(default)]
     pub addons: CdnAddonsSection,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "readable_map")]
     pub models: BTreeMap<String, CdnEntry>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "readable_map")]
     pub git: BTreeMap<String, CdnEntry>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "readable_map")]
     pub mirrors: BTreeMap<String, CdnFile>,
 }
 
@@ -139,9 +171,9 @@ pub struct CdnEntry {
     pub source: String,
     #[serde(default)]
     pub format: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "readable_option")]
     pub license: Option<String>,
-    #[serde(default, rename = "licenseNote")]
+    #[serde(default, rename = "licenseNote", deserialize_with = "readable_option")]
     pub license_note: Option<String>,
     #[serde(default, rename = "unpackedSize")]
     pub unpacked_size: Option<u64>,
@@ -163,9 +195,9 @@ pub(crate) struct SpeechModelPackage {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct CdnAddonsSection {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "readable_option")]
     pub wanxiang: Option<CdnWanxiangEntry>,
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "readable_map")]
     pub entries: BTreeMap<String, CdnEntry>,
 }
 

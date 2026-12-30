@@ -1137,12 +1137,21 @@ async fn live_cdn_and_wanxiang_v18_4_3_all_packages_install_cleanly() {
                         .await
                 }
                 "triple_pinyin_lssp" => crate::rime_lssp::reinstall_store_only(&core, &root).await,
+                "bopomofo" => crate::language_addons::reinstall_bopomofo_store_only(&core, &root).await,
+                kagiroi if kagiroi.starts_with("kagiroi@") => {
+                    crate::language_addons::reinstall_kagiroi_store_only(&core, &root).await
+                }
+                jaroomaji if jaroomaji.starts_with("jaroomaji@") => {
+                    crate::language_addons::reinstall_jaroomaji_store_only(&core, &root).await
+                }
                 other => Err(format!("unknown addon in manifest: {other}")),
             }
         })
         .await;
         match res {
             Ok(()) => {
+                // The list names prebuilt add-ons `id@librime`; the store does not.
+                let id = id.split('@').next().unwrap();
                 let addon_dir = PackageStore::new(&core).addon_path(id);
                 let (stored, _) = file_inventory(&addon_dir, id).unwrap();
                 let bad: Vec<_> = stored
@@ -1153,9 +1162,9 @@ async fn live_cdn_and_wanxiang_v18_4_3_all_packages_install_cleanly() {
                     .collect();
                 if !bad.is_empty() {
                     failures.push(format!("addon/{id}: leaked user data {bad:?}"));
-                    rows.push(("addon".into(), id.clone(), entry.version.clone(), stored.files.len(), format!("LEAK:{bad:?}")));
+                    rows.push(("addon".into(), id.to_owned(), entry.version.clone(), stored.files.len(), format!("LEAK:{bad:?}")));
                 } else {
-                    rows.push(("addon".into(), id.clone(), entry.version.clone(), stored.files.len(), "OK".into()));
+                    rows.push(("addon".into(), id.to_owned(), entry.version.clone(), stored.files.len(), "OK".into()));
                 }
             }
             Err(err) => {

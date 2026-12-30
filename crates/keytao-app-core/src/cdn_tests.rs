@@ -475,6 +475,15 @@ async fn the_public_cdn_serves_the_built_in_content() {
             .await
             .unwrap();
         assert!(!app_release_index().await.unwrap().releases.is_empty());
+        let manifest = schemes_manifest().await.unwrap();
+        for lang in keytao_core::tinyasr::LANGUAGES {
+            let id = format!("tinyasr-{}", lang.pack);
+            assert!(extract_packed_speech_model(&manifest, &id, "tinyasr-pack-1").is_some(), "{id}");
+        }
+        speech_model_package("sensevoice-small", "sensevoice-small-1")
+            .await
+            .unwrap()
+            .unwrap();
     })
     .await;
     let hosts = CONTACTED_HOSTS
@@ -641,4 +650,31 @@ async fn scheme_download_sizes_reads_schemes_addons_wanxiang_and_recommended_git
         assert!(!sizes.contains_key("empty"));
     })
     .await;
+}
+
+#[test]
+fn an_unreadable_entry_does_not_take_the_manifest_with_it() {
+    let manifest: SchemesManifest = serde_json::from_value(json!({
+        "schemes": {"keytao": {"version": "v1"}, "bad": {"version": 1}},
+        "addons": {
+            "wanxiang": {"version": ["new"]},
+            "bopomofo": {"version": "2", "license": "LGPL-3.0-only"},
+            "bad": "text",
+        },
+        "models": {"tinyasr-zh": {"version": "3", "license": {"key": "LICENSE"}}, "bad": {"size": "1"}},
+        "mirrors": {"https://example.test/a.zip": {"url": "u", "size": 1}, "bad": null},
+    }))
+    .unwrap();
+    assert_eq!(manifest.schemes.keys().collect::<Vec<_>>(), ["keytao"]);
+    assert!(manifest.addons.wanxiang.is_none());
+    assert_eq!(manifest.addons.entries.keys().collect::<Vec<_>>(), ["bopomofo"]);
+    assert_eq!(manifest.models.keys().collect::<Vec<_>>(), ["tinyasr-zh"]);
+    assert_eq!(manifest.mirrors.keys().collect::<Vec<_>>(), ["https://example.test/a.zip"]);
+
+    let index: AppReleaseIndex = serde_json::from_value(json!({
+        "releases": [{"tag": "v5", "assets": "none"}, {"tag": "v4", "notes": "n"}]
+    }))
+    .unwrap();
+    assert_eq!(index.releases.len(), 1);
+    assert_eq!(index.releases[0].tag, "v4");
 }
