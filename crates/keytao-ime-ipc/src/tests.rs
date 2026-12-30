@@ -71,6 +71,7 @@ fn state() -> ImeState {
         schema_id: "xmjd6".into(),
         schema_name: "星猫键道".into(),
         prediction: false,
+        prediction_source: None,
         prediction_loading: false,
         cloud_start: None,
         cloud_focused: false,
@@ -1003,4 +1004,49 @@ fn alpha2_golden_compatibility_in_both_directions() {
     assert_eq!(decoded_state.schema_id, "xmjd6");
     assert_eq!(decoded_state.voice_shortcut, None);
     assert!(!decoded_state.voice_toggle);
+    assert_eq!(decoded_state.prediction_source, None);
+}
+
+#[test]
+fn prediction_source_round_trips_and_unknown_values_degrade_harmlessly() {
+    use keytao_core::PredictionSource;
+
+    for source in [
+        Some(PredictionSource::Habit),
+        Some(PredictionSource::Ai),
+        Some(PredictionSource::Mixed),
+        None,
+    ] {
+        let mut s = state();
+        s.prediction = source.is_some();
+        s.prediction_source = source;
+        let json = serde_json::to_value(&s).unwrap();
+        match source {
+            Some(PredictionSource::Habit) => assert_eq!(json["prediction_source"], "habit"),
+            Some(PredictionSource::Ai) => assert_eq!(json["prediction_source"], "ai"),
+            Some(PredictionSource::Mixed) => assert_eq!(json["prediction_source"], "mixed"),
+            None => assert!(json.get("prediction_source").is_none()),
+        }
+        assert_round_trip(&Response::State(Some(s)));
+    }
+
+    // Future process sends an unknown prediction_source value: older client must
+    // decode the whole IPC frame without error and treat it as None.
+    let mut future = serde_json::to_value(state()).unwrap();
+    future["prediction"] = serde_json::json!(true);
+    future["prediction_source"] = serde_json::json!("future_source_v9");
+    let frame = Envelope {
+        seq: 100,
+        message: serde_json::json!({"State": future}),
+    };
+    let mut wire = Vec::new();
+    write_frame(&mut wire, &frame).unwrap();
+    let decoded: ResponseEnvelope = read_frame(&mut Cursor::new(wire)).unwrap();
+    match decoded.message {
+        Response::State(Some(state)) => {
+            assert!(state.prediction);
+            assert_eq!(state.prediction_source, None);
+        }
+        other => panic!("expected State response, got {other:?}"),
+    }
 }
