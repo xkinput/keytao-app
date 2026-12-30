@@ -1322,6 +1322,7 @@ class AppController extends ChangeNotifier {
   List<Map<String, dynamic>> mobileToolbarButtons = const [];
   bool mobileToolbarBusy = false;
   bool checkingAppUpdate = false;
+  bool _checkingAppUpdateInFlight = false;
   String? appUpdateError;
   bool appUpdateBusy = false;
   InstallProgressDto? appUpdateProgress;
@@ -1368,8 +1369,7 @@ class AppController extends ChangeNotifier {
   final _latestSchemeVersions = <String, String>{};
   Map<String, String> dismissedSchemeUpdates = {};
   bool schemeUpdatesLoading = false;
-  bool get schemeLibraryRefreshing =>
-      _refreshingSchemeLibrary || schemeUpdatesLoading;
+  bool get schemeLibraryRefreshing => _refreshingSchemeLibrary;
   final Set<String> userWordsPendingDeploy = {};
   int userWordsRevision = 0;
   final Set<String> _pendingUserWordDeletes = {};
@@ -3910,6 +3910,7 @@ class AppController extends ChangeNotifier {
     String? desktopAiLivePolishHotkey,
     List<KeyboardSummaryDto> keyboards,
     List<KeyboardSummaryDto> recommendedKeyboards,
+    ActiveKeyboardStatusDto? activeKeyboardStatus,
   }) _captureLiveSchemaSwitchesState() => (
     currentSchemaId: currentSchemaId,
     schemas: schemas,
@@ -3928,6 +3929,7 @@ class AppController extends ChangeNotifier {
     desktopAiLivePolishHotkey: _desktopAiLivePolishHotkey,
     keyboards: keyboards,
     recommendedKeyboards: recommendedKeyboards,
+    activeKeyboardStatus: activeKeyboardStatus,
   );
 
   bool _sameLiveSchemaSwitchesState(
@@ -3947,6 +3949,7 @@ class AppController extends ChangeNotifier {
       String? desktopAiLivePolishHotkey,
       List<KeyboardSummaryDto> keyboards,
       List<KeyboardSummaryDto> recommendedKeyboards,
+      ActiveKeyboardStatusDto? activeKeyboardStatus,
     }) before,
   ) {
     final after = _captureLiveSchemaSwitchesState();
@@ -3974,7 +3977,8 @@ class AppController extends ChangeNotifier {
         _keyboardSummaryListEquals(
           before.recommendedKeyboards,
           after.recommendedKeyboards,
-        );
+        ) &&
+        before.activeKeyboardStatus == after.activeKeyboardStatus;
   }
 
   @visibleForTesting
@@ -4052,7 +4056,7 @@ class AppController extends ChangeNotifier {
       local = snapshot;
       _localSchemaError = null;
       deployWarning = local?.deployWarning;
-      await _readInstalledPackages();
+      final packageLogosChanged = await _readInstalledPackages();
       await refreshIsolatedPackages(notify: false);
       await _readSchemas(refreshKeyboardOnChange: true);
       await _readSchemaSwitches();
@@ -4067,6 +4071,7 @@ class AppController extends ChangeNotifier {
           previousLocalError != _localSchemaError ||
           previousDeployWarning != deployWarning ||
           !listEquals(previousInstalled, installedPackages) ||
+          packageLogosChanged ||
           previousLibjd != libjd ||
           !listEquals(previousUpdates, schemeUpdates) ||
           !_isolatedPackageListEquals(previousIsolated, isolatedPackages) ||
@@ -5185,6 +5190,7 @@ class AppController extends ChangeNotifier {
     if (_disposed ||
         !_foreground ||
         _onboardingBlocking ||
+        _checkingAppUpdateInFlight ||
         checkingAppUpdate ||
         appUpdateBusy) {
       return false;
@@ -5226,15 +5232,23 @@ class AppController extends ChangeNotifier {
   }
 
   Future<AppUpdateDto?> _checkAppUpdate({bool silent = false}) async {
-    if (_disposed || checkingAppUpdate || appUpdateBusy) return null;
+    if (_disposed ||
+        _checkingAppUpdateInFlight ||
+        checkingAppUpdate ||
+        appUpdateBusy) {
+      return null;
+    }
     _appUpdateRetryTimer?.cancel();
     _appUpdateRetryTimer = null;
     _lastAppUpdateAttempt = appUpdateClock();
     final previousUpdate = appUpdate;
     final previousActionError = appUpdateActionError;
-    checkingAppUpdate = true;
-    appUpdateError = null;
-    if (!silent) _changed();
+    _checkingAppUpdateInFlight = true;
+    if (!silent) {
+      checkingAppUpdate = true;
+      appUpdateError = null;
+      _changed();
+    }
     try {
       final update = await core.checkAppUpdate();
       if (isAndroid && update.hasUpdate) {
@@ -5261,7 +5275,8 @@ class AppController extends ChangeNotifier {
       }
       return null;
     } finally {
-      checkingAppUpdate = false;
+      _checkingAppUpdateInFlight = false;
+      if (!silent) checkingAppUpdate = false;
       if (!silent ||
           appUpdate != previousUpdate ||
           appUpdateActionError != previousActionError) {
@@ -5270,17 +5285,17 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<void> _readInstalledPackages() async {
+  Future<bool> _readInstalledPackages() async {
     final request = _schemeUpdatesRequest;
     final packages = await core.listInstalledPackages();
-    if (_disposed || request != _schemeUpdatesRequest) return;
+    if (_disposed || request != _schemeUpdatesRequest) return false;
     LibjdStatusDto? libjdStatus;
     try {
       libjdStatus = await core.libjdStatus();
     } catch (failure) {
       debugPrint('ime-jd status refresh failed: ${errorText(failure)}');
     }
-    if (_disposed || request != _schemeUpdatesRequest) return;
+    if (_disposed || request != _schemeUpdatesRequest) return false;
     installedPackages = packages;
     final logoVersionReads = <Future<bool>>[];
     for (final package in packages) {
@@ -5292,9 +5307,11 @@ class AppController extends ChangeNotifier {
         logoVersionReads.add(_readSchemaLogoVersion(logoPath));
       }
     }
+    var logoChanged = false;
     if (logoVersionReads.isNotEmpty) {
-      await Future.wait(logoVersionReads);
-      if (_disposed || request != _schemeUpdatesRequest) return;
+      final results = await Future.wait(logoVersionReads);
+      if (_disposed || request != _schemeUpdatesRequest) return false;
+      logoChanged = results.any((changed) => changed);
     }
     libjd = libjdStatus;
     schemeUpdates = [
@@ -5306,6 +5323,7 @@ class AppController extends ChangeNotifier {
         ))
           update,
     ];
+    return logoChanged;
   }
 
   Future<void> checkSchemePackageUpdate(String key) async {
@@ -5367,6 +5385,7 @@ class AppController extends ChangeNotifier {
     }
     _refreshingSchemeLibrary = true;
     _addonCheckError = null;
+    _changed();
     try {
       await refreshSchemeUpdates(forceAddonVersions: true);
       unawaited(refreshSchemeDownloadSizes(force: true));
@@ -5412,19 +5431,22 @@ class AppController extends ChangeNotifier {
     bool retryMissingAddonVersions = true,
     bool forceAddonVersions = false,
   }) async {
-    if (_disposed || schemeUpdatesLoading) return false;
+    if (_disposed || (schemeUpdatesLoading && !forceAddonVersions)) {
+      return false;
+    }
     final request = ++_schemeUpdatesRequest;
     schemeUpdatesLoading = true;
     final prevPackages = installedPackages;
     final prevDismissed = Map<String, String>.of(dismissedSchemeUpdates);
     final prevUpdates = schemeUpdates;
     final prevLatest = Map<String, String>.of(_latestSchemeVersions);
+    var packageLogosChanged = false;
     final forced = forceAddonVersions ? _checkAddonUpdates(force: true) : null;
     if (retryMissingAddonVersions && !forceAddonVersions) {
       unawaited(_checkAddonUpdates(retryMissing: true));
     }
     try {
-      await _readInstalledPackages();
+      packageLogosChanged = await _readInstalledPackages();
       final dismissed = await core.getDismissedSchemeUpdates();
       final updates = await core.checkSchemeUpdates();
       if (_disposed || request != _schemeUpdatesRequest) return false;
@@ -5443,6 +5465,7 @@ class AppController extends ChangeNotifier {
       if (request == _schemeUpdatesRequest) {
         schemeUpdatesLoading = false;
         final changed =
+            packageLogosChanged ||
             !listEquals(prevPackages, installedPackages) ||
             !mapEquals(prevDismissed, dismissedSchemeUpdates) ||
             !listEquals(prevUpdates, schemeUpdates) ||

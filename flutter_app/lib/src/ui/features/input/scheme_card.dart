@@ -874,7 +874,10 @@ class _PackageMenuState extends State<_PackageMenu> {
       builder: (sheet) {
         _sheetRoute = ModalRoute.of(sheet);
         return ListenableBuilder(
-          listenable: widget.controller,
+          listenable: Listenable.merge([
+            widget.controller,
+            widget.controller.progressListenable,
+          ]),
           builder: (sheetContext, _) {
             if (!mounted) {
               _closeSheet();
