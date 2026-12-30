@@ -2170,9 +2170,8 @@ impl CandidateWindow {
 
     /// Upload BGRA pixel buffer via UpdateLayeredWindow (per-pixel alpha).
     ///
-    /// Keeps the layered HWND size and DWM redirection surface constant while
-    /// visible by passing `psize = None` (and `pptDst = None` when unmoved) on
-    /// subsequent uploads to the same surface dimensions.
+    /// The layered HWND keeps one size while visible, so DWM can keep its
+    /// redirection surface.
     unsafe fn upload_pixels(
         &mut self,
         pixels: &[u8],
@@ -2222,15 +2221,12 @@ impl CandidateWindow {
             cx: frame.surface_width as i32,
             cy: frame.surface_height as i32,
         };
-        let already_uploaded = self.surface_state.is_some();
-        let pass_pos = !already_uploaded || frame.moved;
-        let pass_size = !already_uploaded || frame.resized;
-
         let upload_result = UpdateLayeredWindow(
             self.hwnd,
             screen_dc,
-            pass_pos.then_some(&pt_dst),
-            pass_size.then_some(&sz),
+            Some(&pt_dst),
+            // Windows reports success without a size but keeps the old picture.
+            Some(&sz),
             surface.mem_dc,
             Some(&pt_src),
             COLORREF(0),
