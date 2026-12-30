@@ -19,6 +19,7 @@ mod app_actions;
 mod appcontainer;
 mod candidate_ui;
 mod candidate_win;
+mod chord_state_refresh;
 mod color_emoji;
 mod composition_rules;
 mod deferred_keys;

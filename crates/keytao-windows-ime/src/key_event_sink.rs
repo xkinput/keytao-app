@@ -4180,13 +4180,52 @@ fn input_engine_paused(shared_state: &SharedState) -> bool {
     true
 }
 
-fn poll_pending_key_state(shared_state: &SharedState) {
+fn poll_pending_key_state(shared_state: &SharedState, pic: Option<&ITfContext>, mods: u32) {
     let pending = {
         let st = shared_state.borrow();
         st.engine_building || st.reload_in_progress || (st.ime_state.is_none() && st.engine_ready())
     };
     if pending {
         poll_engine_builds(shared_state);
+    }
+    // Several paths clear `ime_state` with `session_reset_pending = true` or
+    // after a failed edit session without triggering a refresh. Before
+    // matching a Ctrl/Alt shortcut, fetch a full state once if the engine is
+    // ready and the context is not blocked; ordinary keys never pay an RPC.
+    let (needs_chord_check, session_reset_pending) = {
+        let st = shared_state.borrow();
+        (
+            st.ime_state.is_none()
+                && st.engine_ready()
+                && (mods & (keytao_core::RIME_MOD_CONTROL | keytao_core::RIME_MOD_ALT)) != 0,
+            st.has_pending_session_reset(),
+        )
+    };
+    if !needs_chord_check {
+        return;
+    }
+    let decision = crate::chord_state_refresh::decide_missing_state_fetch_for_chord(
+        false,
+        true,
+        session_reset_pending,
+        mods,
+        input_is_blocked(shared_state, pic),
+    );
+    match decision {
+        crate::chord_state_refresh::ChordStateFetch::None => {}
+        crate::chord_state_refresh::ChordStateFetch::ResetThenStateIfNeeded => {
+            let _ = apply_pending_session_reset(shared_state);
+        }
+        crate::chord_state_refresh::ChordStateFetch::StateOnly => {
+            let session = shared_state.borrow().session();
+            if let Some(ime_state) = session.map(|s| s.state()).filter(|s| !s.schema_id.is_empty())
+            {
+                let mut st = shared_state.borrow_mut();
+                if st.ime_state.is_none() {
+                    st.ime_state = Some(ime_state);
+                }
+            }
+        }
     }
 }
 
@@ -4955,7 +4994,7 @@ impl KeyEventSink_Impl {
         } else {
             false
         };
-        poll_pending_key_state(&state);
+        poll_pending_key_state(&state, pic, mods);
         if let Some(keysym) = modifier {
             record_modifier_press(&state, keysym, lparam.0, mods);
             return Ok(false);
@@ -5154,7 +5193,7 @@ impl KeyEventSink_Impl {
         } else {
             None
         };
-        poll_pending_key_state(&state);
+        poll_pending_key_state(&state, pic, mods);
         if let Some(keysym) = modifier {
             record_modifier_press(&state, keysym, lparam.0, mods);
             return Ok(false);

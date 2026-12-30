@@ -604,6 +604,10 @@ impl TsfState {
         crate::voice_state::voice_shortcut_enabled(engine_supports, self.voice.is_unsupported())
     }
 
+    pub(crate) fn has_pending_session_reset(&self) -> bool {
+        self.session_reset_pending
+    }
+
     pub(crate) fn engine_ready(&self) -> bool {
         self.session.is_some()
             && self.private_engine == self.input_context.uses_private_runtime()
