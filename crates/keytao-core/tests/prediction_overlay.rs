@@ -149,6 +149,7 @@ impl Fixture {
             PredictionRequest {
                 context: context.into(),
                 composing,
+                habits: Vec::new(),
             }
         );
         // The worker notifies the UI right before calling the provider so frontends show loading.
@@ -199,7 +200,7 @@ impl Drop for Fixture {
 fn write_settings(dir: &Path, settings: &str) {
     std::fs::write(
         dir.join(english_mode::SETTINGS_FILE),
-        format!(r#"{{"cloudPrediction":{settings}}}"#),
+        format!(r#"{{"cloudPrediction":{settings},"inputHabits":{{"enabled":false}}}}"#),
     )
     .unwrap();
 }
@@ -1407,4 +1408,102 @@ fn key_left_to_application_handles_modifier_clear_and_plain_keys_with_in_flight_
             fixture.publish(fresh, &["新词"]);
         }
     }
+}
+
+#[test]
+fn default_settings_show_habit_first_send_habits_to_ai_and_reorder_without_flicker() {
+    use keytao_core::PredictionSource;
+
+    // Default settings: no inputHabits key -> inputHabits defaults to enabled=true.
+    let fixture = Fixture::with_files(None, |dir| {
+        std::fs::write(
+            dir.join(english_mode::SETTINGS_FILE),
+            r#"{"cloudPrediction":{"enabled":true,"delayMs":650,"composing":false}}"#,
+        )
+        .unwrap();
+    });
+
+    // Learn 甲 -> 乙 -> 甲. First commit 甲 triggers AI; drain it cleanly.
+    fixture.commit_word(0); // 甲
+    let first_req = fixture.requests.recv_timeout(TIMEOUT).unwrap();
+    first_req.reply.send(Vec::new()).unwrap();
+    while fixture.arrivals.try_recv().is_ok() {}
+
+    fixture.commit_word(1); // 乙 (pending pair: 甲 -> 乙)
+    let second_req = fixture.requests.recv_timeout(TIMEOUT).unwrap();
+    second_req.reply.send(Vec::new()).unwrap();
+    // Wait for `clear_loading` callback from `second_req` before draining so it
+    // cannot arrive after the next commit.
+    let _ = fixture.arrivals.recv_timeout(Duration::from_millis(200));
+    while fixture.arrivals.try_recv().is_ok() {}
+
+    // Third commit 甲 finalizes 甲 -> 乙 and schedules habit at 400 ms, AI at >= 650 ms.
+    let committed_at = Instant::now();
+    fixture.commit_word(0); // 甲
+    assert!(!fixture.session.peek_state().prediction);
+
+    // 1. Habit ["乙"] arrives after the 400 ms desktop delay.
+    fixture.arrivals.recv_timeout(TIMEOUT).unwrap();
+    let habit_elapsed = committed_at.elapsed();
+    assert!(
+        habit_elapsed >= Duration::from_millis(350),
+        "desktop habit should wait ~400ms, got {habit_elapsed:?}"
+    );
+    let habit_state = fixture.session.peek_state();
+    assert!(habit_state.prediction);
+    assert_eq!(habit_state.prediction_source, Some(PredictionSource::Habit));
+    assert!(!habit_state.prediction_loading);
+    assert!(!habit_state.cloud_focused);
+    assert_eq!(
+        habit_state
+            .candidates
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["乙"]
+    );
+
+    // 2. The AI request that follows carries habits: ["乙"], without any
+    //    empty moment or loading spinner callback in between.
+    let ai_req = fixture.requests.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(ai_req.query.context, "甲乙甲");
+    assert_eq!(ai_req.query.habits, vec!["乙"]);
+    assert!(
+        fixture.arrivals.try_recv().is_err(),
+        "must not emit a second loading state while habit list is already visible"
+    );
+    let while_in_flight = fixture.session.peek_state();
+    assert!(while_in_flight.prediction);
+    assert!(!while_in_flight.prediction_loading);
+    assert_eq!(while_in_flight.candidates[0].text, "乙");
+
+    // 3. AI answer reorders the list with remaining habit words appended.
+    ai_req.reply.send(items(&["丙", "丁"])).unwrap();
+    fixture.arrivals.recv_timeout(TIMEOUT).unwrap();
+    let merged = fixture.session.peek_state();
+    assert!(merged.prediction);
+    assert_eq!(merged.prediction_source, Some(PredictionSource::Mixed));
+    assert!(!merged.prediction_loading);
+    assert!(merged.cloud_focused);
+    assert_eq!(
+        merged
+            .candidates
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["丙", "丁", "乙"]
+    );
+
+    // 4. A further rapid key before 400 ms cancels BOTH the habit list and the AI request.
+    fixture.commit_word(0); // 甲 again -> habit scheduled at 400 ms, AI later
+    std::thread::sleep(Duration::from_millis(80));
+    let next_key = fixture.key(b'a'.into());
+    assert!(!next_key.state.prediction);
+    assert_eq!(next_key.state.prediction_source, None);
+    assert!(matches!(
+        fixture.requests.recv_timeout(Duration::from_millis(750)),
+        Err(RecvTimeoutError::Timeout)
+    ));
+    assert!(fixture.arrivals.try_recv().is_err());
+    assert!(!fixture.session.peek_state().prediction);
 }

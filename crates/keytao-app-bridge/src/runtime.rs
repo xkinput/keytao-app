@@ -46,6 +46,10 @@ pub(crate) fn initialize(config: BridgeConfig) -> Result<BridgeInfo, String> {
         .lock()
         .map_err(|_| "Core initialization lock poisoned")?;
     let root = BridgeHost::resolve_root(config.user_root_override.as_deref())?;
+    let habits_dir = match config.input_habits_dir_override.as_deref() {
+        Some(dir) if !dir.trim().is_empty() => absolute_dir(dir)?,
+        _ => root.clone(),
+    };
     let platform = match config.platform {
         BridgePlatform::Windows => Platform::Windows,
         BridgePlatform::MacOs => Platform::MacOs,
@@ -63,11 +67,13 @@ pub(crate) fn initialize(config: BridgeConfig) -> Result<BridgeInfo, String> {
     if let Some(state) = STATE.get() {
         let current = state.core.env();
         let current_root = state.host.user_root()?;
+        let current_habits_dir = state.host.input_habits_dir()?;
         if current.data_dir != env.data_dir
             || current.cache_dir != env.cache_dir
             || current.resource_dir != env.resource_dir
             || current.platform != env.platform
             || current_root != root
+            || current_habits_dir != habits_dir
         {
             return Err("Core is already initialized; restart the process to change config".into());
         }
@@ -116,7 +122,7 @@ pub(crate) fn initialize(config: BridgeConfig) -> Result<BridgeInfo, String> {
             reduce_motion: preferences.reduce_motion,
             desktop_voice_supported: desktop_voice_supported(platform),
         };
-        let host = BridgeHost::new(core.clone(), root);
+        let host = BridgeHost::new(core.clone(), root, habits_dir);
         STATE
             .set(BridgeState {
                 core,

@@ -116,6 +116,7 @@ class KeytaoRimeDeployWorkerService : Service() {
         try {
             check(KeytaoNativeBridge.loaded) { "KeyTao native bridge is unavailable" }
             KeytaoNativeBridge.configureLibjd(applicationContext.dataDir.absolutePath)
+            KeytaoNativeBridge.setInputHabitsDir(applicationContext.noBackupFilesDir.absolutePath)
             val error = checkNotNull(
                 KeytaoNativeBridge.nativeDeployPackages(root, hasPlan),
             ) {

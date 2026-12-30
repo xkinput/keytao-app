@@ -60,6 +60,47 @@ public struct KeyTaoCandidateAiRowLayout: Equatable {
     public let extraCandidateTrailingPadding: CGFloat
     public let heightDelta: CGFloat
     public let shouldPulseSparkle: Bool
+    public let predictionSource: String?
+
+    public var showsHistoryIcon: Bool {
+        placement == .afterCommit && predictionSource == "habit"
+    }
+
+    public var canForgetSuggestion: Bool {
+        placement == .afterCommit && (predictionSource == "habit" || predictionSource == "mixed")
+    }
+
+    public init(
+        placement: KeyTaoCandidateAiPlacement,
+        isVisible: Bool,
+        isCollapsed: Bool,
+        isDraggingHandle: Bool,
+        width: CGFloat,
+        openWidth: CGFloat,
+        collapsedWidth: CGFloat,
+        showsSoftEdge: Bool,
+        showsCloseButton: Bool,
+        showsChips: Bool,
+        extraCandidateTrailingPadding: CGFloat,
+        heightDelta: CGFloat,
+        shouldPulseSparkle: Bool,
+        predictionSource: String? = nil
+    ) {
+        self.placement = placement
+        self.isVisible = isVisible
+        self.isCollapsed = isCollapsed
+        self.isDraggingHandle = isDraggingHandle
+        self.width = width
+        self.openWidth = openWidth
+        self.collapsedWidth = collapsedWidth
+        self.showsSoftEdge = showsSoftEdge
+        self.showsCloseButton = showsCloseButton
+        self.showsChips = showsChips
+        self.extraCandidateTrailingPadding = extraCandidateTrailingPadding
+        self.heightDelta = heightDelta
+        self.shouldPulseSparkle = shouldPulseSparkle
+        self.predictionSource = predictionSource
+    }
 
     public static let hidden = KeyTaoCandidateAiRowLayout(
         placement: .hidden,
@@ -74,7 +115,8 @@ public struct KeyTaoCandidateAiRowLayout: Equatable {
         showsChips: false,
         extraCandidateTrailingPadding: 0,
         heightDelta: 0,
-        shouldPulseSparkle: false
+        shouldPulseSparkle: false,
+        predictionSource: nil
     )
 }
 
@@ -121,6 +163,7 @@ public struct KeyTaoCandidateAiRowModel {
         let code: String
         let generation: UInt64
         let revealAtMs: Int64
+        let predictionSource: String?
     }
 
     public var delayMs: Int64
@@ -132,6 +175,8 @@ public struct KeyTaoCandidateAiRowModel {
     public private(set) var visibleSuggestions: [KeyTaoCandidateAiItem] = []
     public private(set) var visibleSuggestionsCode: String = ""
     public private(set) var visibleSuggestionsGeneration: UInt64 = 0
+    public private(set) var predictionSource: String? = nil
+    public private(set) var predictionInUse: Bool = false
     public private(set) var userCollapsed: Bool = false
     public private(set) var isInteractingWithSuggestions: Bool = false
     public private(set) var isDraggingHandle: Bool = false
@@ -186,6 +231,8 @@ public struct KeyTaoCandidateAiRowModel {
         visibleSuggestions = []
         visibleSuggestionsCode = ""
         visibleSuggestionsGeneration = codeGeneration
+        predictionSource = nil
+        predictionInUse = false
         pendingDelayed = nil
         deferredWhileInteracting = nil
         isInteractingWithSuggestions = false
@@ -201,6 +248,7 @@ public struct KeyTaoCandidateAiRowModel {
         _ suggestions: [KeyTaoCandidateAiItem],
         forCode code: String,
         generation: UInt64? = nil,
+        predictionSource: String? = nil,
         nowMs: Int64
     ) {
         guard compositionActive, mode == .typing else { return }
@@ -212,7 +260,8 @@ public struct KeyTaoCandidateAiRowModel {
             suggestions: suggestions,
             code: code,
             generation: targetGeneration,
-            revealAtMs: revealAt
+            revealAtMs: revealAt,
+            predictionSource: predictionSource
         )
         if isInteractingWithSuggestions {
             deferredWhileInteracting = arrival
@@ -245,12 +294,24 @@ public struct KeyTaoCandidateAiRowModel {
         return true
     }
 
+    @discardableResult
+    public mutating func markPredictionInUse() -> Bool {
+        guard mode == .afterCommit, !visibleSuggestions.isEmpty, !predictionInUse else { return false }
+        predictionInUse = true
+        return true
+    }
+
     /// Enter post-commit suggestion mode (replaces the full toolbar row).
     public mutating func showAfterCommit(
         suggestions: [KeyTaoCandidateAiItem],
-        nowMs: Int64
+        predictionSource: String? = nil,
+        nowMs: Int64,
+        isAsyncPredictionUpdate: Bool = false
     ) {
         _ = nowMs
+        if isAsyncPredictionUpdate && mode == .afterCommit && predictionInUse && !suggestions.isEmpty {
+            return
+        }
         compositionActive = false
         currentCode = ""
         codeGeneration &+= 1
@@ -260,6 +321,9 @@ public struct KeyTaoCandidateAiRowModel {
         isDraggingHandle = false
         handleDragMoved = false
         appearedAtMs = nil
+        if !isAsyncPredictionUpdate && !isInteractingWithSuggestions {
+            predictionInUse = false
+        }
         if suggestions.isEmpty {
             if isInteractingWithSuggestions && !visibleSuggestions.isEmpty {
                 mode = .afterCommit
@@ -267,12 +331,15 @@ public struct KeyTaoCandidateAiRowModel {
                     suggestions: [],
                     code: "",
                     generation: codeGeneration,
-                    revealAtMs: 0
+                    revealAtMs: 0,
+                    predictionSource: nil
                 )
             } else {
                 mode = .none
                 visibleSuggestions = []
                 visibleSuggestionsCode = ""
+                self.predictionSource = nil
+                predictionInUse = false
                 isInteractingWithSuggestions = false
             }
         } else {
@@ -282,12 +349,14 @@ public struct KeyTaoCandidateAiRowModel {
                     suggestions: suggestions,
                     code: "",
                     generation: codeGeneration,
-                    revealAtMs: 0
+                    revealAtMs: 0,
+                    predictionSource: predictionSource
                 )
             } else {
                 visibleSuggestions = suggestions
                 visibleSuggestionsCode = ""
                 visibleSuggestionsGeneration = codeGeneration
+                self.predictionSource = predictionSource
             }
         }
     }
@@ -297,6 +366,8 @@ public struct KeyTaoCandidateAiRowModel {
         mode = .none
         visibleSuggestions = []
         visibleSuggestionsCode = ""
+        predictionSource = nil
+        predictionInUse = false
         deferredWhileInteracting = nil
         isInteractingWithSuggestions = false
         isDraggingHandle = false
@@ -310,6 +381,8 @@ public struct KeyTaoCandidateAiRowModel {
         mode = .none
         visibleSuggestions = []
         visibleSuggestionsCode = ""
+        predictionSource = nil
+        predictionInUse = false
         userCollapsed = false
         pendingDelayed = nil
         deferredWhileInteracting = nil
@@ -326,11 +399,18 @@ public struct KeyTaoCandidateAiRowModel {
         postCommit: Bool,
         suggestions: [KeyTaoCandidateAiItem],
         loading: Bool,
-        nowMs: Int64
+        predictionSource: String? = nil,
+        nowMs: Int64,
+        isAsyncPredictionUpdate: Bool = false
     ) {
         isLoading = loading
         if postCommit {
-            showAfterCommit(suggestions: suggestions, nowMs: nowMs)
+            showAfterCommit(
+                suggestions: suggestions,
+                predictionSource: predictionSource,
+                nowMs: nowMs,
+                isAsyncPredictionUpdate: isAsyncPredictionUpdate
+            )
             return
         }
         if !composing {
@@ -339,7 +419,8 @@ public struct KeyTaoCandidateAiRowModel {
                     suggestions: [],
                     code: "",
                     generation: codeGeneration,
-                    revealAtMs: 0
+                    revealAtMs: 0,
+                    predictionSource: nil
                 )
                 return
             }
@@ -355,17 +436,25 @@ public struct KeyTaoCandidateAiRowModel {
             if !isInteractingWithSuggestions {
                 visibleSuggestions = []
                 visibleSuggestionsCode = ""
+                self.predictionSource = nil
                 appearedAtMs = nil
             } else {
                 deferredWhileInteracting = PendingArrival(
                     suggestions: [],
                     code: code,
                     generation: codeGeneration,
-                    revealAtMs: nowMs
+                    revealAtMs: nowMs,
+                    predictionSource: nil
                 )
             }
-        } else if suggestions != visibleSuggestions || visibleSuggestionsCode != code {
-            onSuggestionsArrived(suggestions, forCode: code, generation: codeGeneration, nowMs: nowMs)
+        } else if suggestions != visibleSuggestions || visibleSuggestionsCode != code || self.predictionSource != predictionSource {
+            onSuggestionsArrived(
+                suggestions,
+                forCode: code,
+                generation: codeGeneration,
+                predictionSource: predictionSource,
+                nowMs: nowMs
+            )
         }
     }
 
@@ -380,9 +469,15 @@ public struct KeyTaoCandidateAiRowModel {
         guard let deferred = deferredWhileInteracting else { return }
         deferredWhileInteracting = nil
         if mode == .afterCommit && deferred.code.isEmpty {
+            if predictionInUse && !deferred.suggestions.isEmpty {
+                return
+            }
             visibleSuggestions = deferred.suggestions
+            predictionSource = deferred.predictionSource
             if visibleSuggestions.isEmpty {
                 mode = .none
+                predictionSource = nil
+                predictionInUse = false
             }
             return
         }
@@ -500,7 +595,8 @@ public struct KeyTaoCandidateAiRowModel {
                 showsChips: true,
                 extraCandidateTrailingPadding: 0,
                 heightDelta: 0,
-                shouldPulseSparkle: isLoading
+                shouldPulseSparkle: isLoading && predictionSource != "habit",
+                predictionSource: predictionSource
             )
         case .typing:
             guard visibleSuggestionsCode == currentCode,
@@ -532,7 +628,8 @@ public struct KeyTaoCandidateAiRowModel {
                 showsChips: showsChips,
                 extraCandidateTrailingPadding: extraPadding,
                 heightDelta: 0,
-                shouldPulseSparkle: isLoading
+                shouldPulseSparkle: isLoading,
+                predictionSource: predictionSource
             )
         }
     }
@@ -612,6 +709,7 @@ public struct KeyTaoCandidateAiRowModel {
         visibleSuggestions = arrival.suggestions
         visibleSuggestionsCode = arrival.code
         visibleSuggestionsGeneration = arrival.generation
+        predictionSource = arrival.predictionSource
 
         let nextLayout = currentLayout()
         let nowCoveringOpen = nextLayout.isVisible

@@ -15,6 +15,9 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
     }
 
     var onTap: ((TapEvent) -> Void)?
+    var onRowTouchDown: (() -> Void)?
+    var onLongPressSuggestion: ((Int) -> Void)?
+    var longPressDelayMs: Int = 300
     var onInteractionChanged: ((Bool) -> Void)?
     var onHandleDragBegan: ((CGFloat) -> Void)?
     var onHandleDragChanged: ((CGFloat) -> Void)?
@@ -42,6 +45,13 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
     private var lastChipsScrollHeight: CGFloat = 0
     private(set) var fullUpdateCountForTesting = 0
     private(set) var chipApplyCountForTesting = 0
+    var retainedChipCountForTesting: Int { chipPool.count }
+    var hasRetainedPanelPathForTesting: Bool { panelLayer.path != nil }
+    var showsHistoryIconForTesting: Bool { handleControl.showsHistoryIcon }
+    var scrollContentOffsetXForTesting: CGFloat { scroll.contentOffset.x }
+    func setScrollOffsetForTesting(_ x: CGFloat) {
+        scroll.setContentOffset(CGPoint(x: x, y: 0), animated: false)
+    }
 
     private struct StyleKey: Equatable {
         let themeSig: String
@@ -54,6 +64,7 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
         let showsSoftEdge: Bool
         let showsCloseButton: Bool
         let showsChips: Bool
+        let predictionSource: String?
     }
 
     private static func themeSignature(_ theme: KeyTaoImeTheme) -> String {
@@ -181,6 +192,12 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
             let point = touch.location(in: superview)
             lastTouchDownPointInSuperview = point
             backgroundTapStartInSuperview = point
+            if currentLayout.placement == .afterCommit {
+                let localPt = touch.location(in: self)
+                if dismissButton.isHidden || !dismissButton.frame.contains(localPt) {
+                    onRowTouchDown?()
+                }
+            }
         }
     }
 
@@ -395,6 +412,36 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
         handleControl.setLoadingPhase(phase)
     }
 
+    /// Release all chip subviews, text placements, and GPU paths when the row
+    /// is hidden so a hidden row retains zero layout or picture memory on iOS.
+    func releaseHiddenResources() {
+        for chip in chipPool {
+            chip.cancelLongPress()
+            chip.removeFromSuperview()
+        }
+        chipPool.removeAll(keepingCapacity: false)
+        candidates.removeAll(keepingCapacity: false)
+        currentLayout = .hidden
+        lastStyleKey = nil
+        lastPanelBounds = .zero
+        lastPanelPlacement = .hidden
+        lastPanelCornerRadius = 0
+        lastTargetChipHeight = 0
+        lastChipsScrollHeight = 0
+        isScrollDragging = false
+        isChipPressed = false
+        scroll.contentSize = .zero
+        scroll.setContentOffset(.zero, animated: false)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        panelLayer.path = nil
+        panelLayer.isHidden = true
+        softEdgeLayer.isHidden = true
+        trailingFadeLayer.isHidden = true
+        CATransaction.commit()
+        handleControl.setLoadingPhase(nil)
+    }
+
     func update(
         candidates: [KeyTaoCandidate],
         layout: KeyTaoCandidateAiRowLayout,
@@ -414,8 +461,10 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
             isCollapsed: layout.isCollapsed,
             showsSoftEdge: layout.showsSoftEdge,
             showsCloseButton: layout.showsCloseButton,
-            showsChips: layout.showsChips
+            showsChips: layout.showsChips,
+            predictionSource: layout.predictionSource
         )
+        let sourceChanged = layout.predictionSource != lastStyleKey?.predictionSource
         let styleChanged = styleKey != lastStyleKey
         let candidatesChanged = candidates != self.candidates
         if !styleChanged && !candidatesChanged {
@@ -522,6 +571,7 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
         CATransaction.commit()
 
         handleControl.tintColor = accentRgba.uiColor
+        handleControl.showsHistoryIcon = layout.showsHistoryIcon
         handleControl.isDraggable = (layout.placement == .overlay || layout.placement == .freeRoom)
         handleControl.isUserInteractionEnabled = (layout.placement == .overlay || layout.placement == .freeRoom)
         handleControl.showsBackdropPill = hasBgImage
@@ -529,10 +579,12 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
         handleControl.backdropPillColor = overlayBase.uiColor.withAlphaComponent(0.90)
         handleControl.updateAccessibility(
             interactive: layout.placement == .overlay || layout.placement == .freeRoom,
-            collapsed: layout.isCollapsed
+            collapsed: layout.isCollapsed,
+            showsHistoryIcon: layout.showsHistoryIcon
         )
 
         dismissButton.tintColor = fgRgba.uiColor
+        dismissButton.accessibilityLabel = layout.showsHistoryIcon ? "关闭输入习惯推荐" : "关闭 AI 联想"
 
         let chipHeight = Self.chipHeight(forBarHeight: barHeight)
         let cornerRadius = min(max(6, style.cornerRadius), chipHeight / 2)
@@ -592,18 +644,21 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
             ? 0
             : max(pixel, style.borderWidth > 0 ? style.borderWidth : toolbar.buttonBorderWidth)
 
-        if candidatesChanged {
+        if candidatesChanged || sourceChanged {
             self.candidates = candidates
             ensureChipPool(count: candidates.count, height: chipHeight)
             scroll.setContentOffset(.zero, animated: false)
         }
 
+        let allowLongPress = layout.canForgetSuggestion
         for index in chipPool.indices {
             let chip = chipPool[index]
             if index < candidates.count {
                 let candidate = candidates[index]
                 let highlighted = index == 0
                 chip.isHidden = false
+                chip.longPressEnabled = allowLongPress
+                chip.longPressDelayMs = longPressDelayMs
                 chip.updateFixedHeight(chipHeight)
                 if chip.apply(
                     text: candidate.text,
@@ -618,6 +673,7 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
                     chipApplyCountForTesting += 1
                 }
             } else {
+                chip.cancelLongPress()
                 chip.isHidden = true
             }
         }
@@ -650,6 +706,10 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
     // MARK: - UIScrollViewDelegate
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        for chip in chipPool { chip.cancelLongPress() }
+        if currentLayout.placement == .afterCommit {
+            onRowTouchDown?()
+        }
         isScrollDragging = true
         notifyInteractionChanged()
     }
@@ -675,6 +735,9 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
             chip.accessibilityIdentifier = "keytao-cloud-chip-\(index)"
             chip.onTouchStateChanged = { [weak self] pressed in
                 guard let self else { return }
+                if pressed && self.currentLayout.placement == .afterCommit {
+                    self.onRowTouchDown?()
+                }
                 self.isChipPressed = pressed
                 self.notifyInteractionChanged()
             }
@@ -687,6 +750,9 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
                     suggestionIndex: index,
                     isClose: false
                 ))
+            }
+            chip.onLongPress = { [weak self] in
+                self?.onLongPressSuggestion?(index)
             }
             chipPool.append(chip)
             scroll.addSubview(chip)
@@ -749,6 +815,14 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
 /// Interactive `✦` handle supporting tap-to-toggle and hold-and-pull drag gestures.
 private final class KeyTaoIOSAiHandleControl: UIControl {
     var isDraggable = true
+    var showsHistoryIcon = false {
+        didSet {
+            if showsHistoryIcon != oldValue {
+                sparkle.isHidden = showsHistoryIcon
+                setNeedsDisplay()
+            }
+        }
+    }
     var verticalIconOffset: CGFloat = 0 {
         didSet {
             if abs(verticalIconOffset - oldValue) > 0.5 {
@@ -807,25 +881,42 @@ private final class KeyTaoIOSAiHandleControl: UIControl {
     }
 
     override func draw(_ rect: CGRect) {
-        guard showsBackdropPill, bounds.width > 8, bounds.height > 8 else { return }
-        let pillSize = min(bounds.width - 6, bounds.height - 8, 30)
-        let pillRect = CGRect(
-            x: (bounds.width - pillSize) * 0.5,
-            y: (bounds.height - pillSize) * 0.5 + verticalIconOffset,
-            width: pillSize,
-            height: pillSize
+        if showsBackdropPill, bounds.width > 8, bounds.height > 8 {
+            let pillSize = min(bounds.width - 6, bounds.height - 8, 30)
+            let pillRect = CGRect(
+                x: (bounds.width - pillSize) * 0.5,
+                y: (bounds.height - pillSize) * 0.5 + verticalIconOffset,
+                width: pillSize,
+                height: pillSize
+            )
+            backdropPillColor.setFill()
+            UIBezierPath(roundedRect: pillRect, cornerRadius: pillSize * 0.4).fill()
+        }
+        guard showsHistoryIcon else { return }
+        let iconSize = min(19, max(14, min(bounds.width - 8, bounds.height - 10)))
+        guard iconSize > 0 else { return }
+        let glyph = KeyTaoIOSKeyboardView.iconFont != nil ? "\u{ebea}" : "↺"
+        let font = KeyTaoIOSKeyboardView.iconFont?.withSize(iconSize) ?? .systemFont(ofSize: iconSize, weight: .regular)
+        let color = tintColor ?? .label
+        let iconRect = CGRect(x: 0, y: verticalIconOffset, width: bounds.width, height: bounds.height)
+        let placed = KeyTaoIOSTextMetrics.placement(for: font, boxHeight: iconRect.height)
+        KeyTaoIOSTextMetrics.drawTextAtBaseline(
+            glyph,
+            rect: iconRect,
+            baselineY: iconRect.minY + placed.baselineOffsetFromTop,
+            color: color,
+            font: placed.font,
+            alignment: .center
         )
-        backdropPillColor.setFill()
-        UIBezierPath(roundedRect: pillRect, cornerRadius: pillSize * 0.4).fill()
     }
 
     func setLoadingPhase(_ phase: CGFloat?) {
         sparkle.loadingPhase = phase
     }
 
-    func updateAccessibility(interactive: Bool, collapsed: Bool) {
+    func updateAccessibility(interactive: Bool, collapsed: Bool, showsHistoryIcon: Bool = false) {
         isAccessibilityElement = true
-        accessibilityLabel = "AI 联想"
+        accessibilityLabel = showsHistoryIcon ? "输入习惯" : "AI 联想"
         if interactive {
             accessibilityTraits = .button
             accessibilityValue = collapsed ? "已收起" : "已展开"
@@ -901,8 +992,13 @@ private final class KeyTaoIOSCloudChipButton: UIButton {
 
     var onTouchStateChanged: ((Bool) -> Void)?
     var onTap: ((CGPoint, Int64) -> Void)?
+    var onLongPress: (() -> Void)?
+    var longPressEnabled: Bool = false
+    var longPressDelayMs: Int = 300
 
     private var fixedHeight: CGFloat
+    private var longPressWorkItem: DispatchWorkItem?
+    private var longPressConsumed = false
     private var text: String = ""
     private var replaceText: String?
     private var baseFont: UIFont = .systemFont(ofSize: 14.5)
@@ -1005,8 +1101,14 @@ private final class KeyTaoIOSCloudChipButton: UIButton {
         }
     }
 
+    func cancelLongPress() {
+        longPressWorkItem?.cancel()
+        longPressWorkItem = nil
+    }
+
     @objc private func handleTouchDown(_ sender: UIButton, event: UIEvent) {
         touchDownTimeMs = Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
+        longPressConsumed = false
         let keyboardView = findKeyboardSuperview()
         if let touch = event.allTouches?.first {
             touchDownPointInKeyboard = touch.location(in: keyboardView)
@@ -1014,14 +1116,37 @@ private final class KeyTaoIOSCloudChipButton: UIButton {
             touchDownPointInKeyboard = convert(CGPoint(x: bounds.midX, y: bounds.midY), to: keyboardView)
         }
         onTouchStateChanged?(true)
+        cancelLongPress()
+        if longPressEnabled {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.isHighlighted, self.longPressEnabled else { return }
+                self.longPressWorkItem = nil
+                self.longPressConsumed = true
+                self.isHighlighted = false
+                self.onTouchStateChanged?(false)
+                self.onLongPress?()
+            }
+            longPressWorkItem = work
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + Double(max(100, longPressDelayMs)) / 1_000.0,
+                execute: work
+            )
+        }
     }
 
     @objc private func handleTouchUpInside() {
-        onTap?(touchDownPointInKeyboard, touchDownTimeMs)
+        cancelLongPress()
+        let consumed = longPressConsumed
+        longPressConsumed = false
+        if !consumed {
+            onTap?(touchDownPointInKeyboard, touchDownTimeMs)
+        }
         onTouchStateChanged?(false)
     }
 
     @objc private func handleTouchEndOther() {
+        cancelLongPress()
+        longPressConsumed = false
         onTouchStateChanged?(false)
     }
 

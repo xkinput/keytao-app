@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, PoisonError},
+    sync::{
+        Arc, Mutex, OnceLock, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 use tokio::{
@@ -76,6 +79,7 @@ pub struct HttpPredictionProvider {
     cached_token: Mutex<Option<(SystemTime, Option<String>)>>,
     client: OnceLock<Option<Client>>,
     metrics: Arc<Mutex<MetricsState>>,
+    habits_unsupported: AtomicBool,
 }
 
 impl HttpPredictionProvider {
@@ -100,6 +104,7 @@ impl HttpPredictionProvider {
             cached_token: Mutex::default(),
             client: OnceLock::new(),
             metrics: Arc::new(Mutex::new(MetricsState::default())),
+            habits_unsupported: AtomicBool::new(false),
         }
     }
 
@@ -121,6 +126,7 @@ impl HttpPredictionProvider {
         };
 
         let started = Instant::now();
+        let sent_habits = !body.habits.is_empty();
         let mut claim_status: Option<u16> = None;
         let mut claim_ms: Option<f64> = None;
         let (status, timings, items) = match client
@@ -182,6 +188,22 @@ impl HttpPredictionProvider {
                         Err(_) => Vec::new(),
                     }
                 } else {
+                    if status == StatusCode::BAD_REQUEST && sent_habits {
+                        let mut response = response;
+                        let mut body = Vec::new();
+                        while body.len() < 4096 {
+                            match response.chunk().await {
+                                Ok(Some(chunk)) => {
+                                    let take = chunk.len().min(4096 - body.len());
+                                    body.extend_from_slice(&chunk[..take]);
+                                }
+                                _ => break,
+                            }
+                        }
+                        if response_body_mentions_habits(&body) {
+                            self.habits_unsupported.store(true, Ordering::Release);
+                        }
+                    }
                     Vec::new()
                 };
                 (Some(status.as_u16()), timings, items)
@@ -203,6 +225,24 @@ impl HttpPredictionProvider {
         );
         items
     }
+}
+
+fn response_body_mentions_habits(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    let needle = "habits";
+    let mut i = 0usize;
+    while let Some(pos) = text[i..].find(needle) {
+        let start = i + pos;
+        let end = start + needle.len();
+        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        i = start + 1;
+    }
+    false
 }
 
 fn extract_known_items(items: Vec<ResponseItem>) -> Vec<PredictionItem> {
@@ -323,7 +363,8 @@ impl PredictionProvider for HttpPredictionProvider {
         if cancel.is_cancelled() {
             return Ok(Vec::new());
         }
-        let Some(body) = RequestBody::new(request) else {
+        let include_habits = !self.habits_unsupported.load(Ordering::Acquire);
+        let Some(body) = RequestBody::new(request, include_habits) else {
             return Ok(Vec::new());
         };
         let Some(token) = self.auth_token() else {
@@ -599,6 +640,8 @@ struct RequestBody<'a> {
     context: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     composing: Option<ComposingBody<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    habits: Vec<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -619,7 +662,7 @@ struct ComposingBody<'a> {
 }
 
 impl<'a> RequestBody<'a> {
-    fn new(request: &'a PredictionRequest) -> Option<Self> {
+    fn new(request: &'a PredictionRequest, include_habits: bool) -> Option<Self> {
         let context = request.context.trim();
         let offset = context.char_indices().rev().nth(63).map_or(0, |(i, _)| i);
         let context = context[offset..].trim_start();
@@ -678,7 +721,26 @@ impl<'a> RequestBody<'a> {
             }
             None
         };
-        Some(Self { context, composing })
+        let habits = if include_habits && composing.is_none() {
+            request
+                .habits
+                .iter()
+                .map(String::as_str)
+                .filter(|text| {
+                    !text.trim().is_empty()
+                        && text.chars().nth(16).is_none()
+                        && !text.chars().any(char::is_control)
+                })
+                .take(5)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Some(Self {
+            context,
+            composing,
+            habits,
+        })
     }
 }
 

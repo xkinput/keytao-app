@@ -206,6 +206,7 @@ internal data class AiRowAvailabilityInput(
     val wordCardOpen: Boolean = false,
     val voiceBarOpen: Boolean = false,
     val clipboardSuggestionsVisible: Boolean = false,
+    val englishMode: Boolean = false,
 )
 
 /**
@@ -224,7 +225,8 @@ internal fun canShowAiSuggestions(input: AiRowAvailabilityInput): Boolean =
         !input.aiPanelOpen &&
         !input.wordCardOpen &&
         !input.voiceBarOpen &&
-        !input.clipboardSuggestionsVisible
+        !input.clipboardSuggestionsVisible &&
+        !input.englishMode
 
 internal data class AiRowColors(
     val overlayBackground: KeytaoRgba,
@@ -398,6 +400,7 @@ internal class AiCandidateRowModel {
         val suggestions: List<KeytaoCandidate>,
         val isPostCommit: Boolean,
         val highlightedIndex: Int?,
+        val predictionSource: String?,
         val delayMs: Long,
         val arrivedAtMs: Long,
     )
@@ -418,6 +421,10 @@ internal class AiCandidateRowModel {
         private set
     var isPostCommit: Boolean = false
         private set
+    var predictionSource: String? = null
+        private set
+    var predictionInUse: Boolean = false
+        private set
     var highlightedIndex: Int? = null
         private set
     var aiScrollX: Float = 0f
@@ -429,6 +436,18 @@ internal class AiCandidateRowModel {
         private set
     var dragWidthPx: Float = 0f
         private set
+
+    val usesHistoryIcon: Boolean
+        get() = isPostCommit && predictionSource == "habit"
+
+    val canForgetSuggestion: Boolean
+        get() = isPostCommit && (predictionSource == "habit" || predictionSource == "mixed")
+
+    fun markPredictionInUse(): Boolean {
+        if (!isPostCommit || suggestions.isEmpty() || predictionInUse) return false
+        predictionInUse = true
+        return true
+    }
 
     private var dragGrabOffsetPx: Float = 0f
     private var pendingUpdate: BufferedSuggestions? = null
@@ -494,6 +513,7 @@ internal class AiCandidateRowModel {
         state: KeytaoImeState,
         rowWidth: Float = 0f,
         candidatesContentWidth: Float = 0f,
+        isAsyncPredictionUpdate: Boolean = false,
     ) {
         loading = state.predictionLoading
         val nextCode = state.preedit
@@ -501,6 +521,7 @@ internal class AiCandidateRowModel {
         val nextPostCommit = state.prediction && state.cloudCandidates.isNotEmpty()
         val nextCloud = if (aiAllowed) state.cloudCandidates else emptyList()
         val nextHighlight = state.highlightedCandidateIndex.takeIf { state.cloudFocused }
+        val nextSource = state.predictionSource
 
         if (!nextComposing) {
             if (compositionActive) {
@@ -528,21 +549,31 @@ internal class AiCandidateRowModel {
         }
         if (nextCloud.isEmpty()) {
             if (pointerActive) {
-                pendingUpdate = BufferedSuggestions(currentCode, emptyList(), false, null, 0L, nowMs)
+                pendingUpdate = BufferedSuggestions(currentCode, emptyList(), false, null, null, 0L, nowMs)
             } else {
                 clearVisible()
             }
             return
         }
-        if (pointerActive) {
-            pendingUpdate = BufferedSuggestions(currentCode, nextCloud, nextPostCommit, nextHighlight, 0L, nowMs)
+        // Once the user has touched a post-commit row, an async AI arrival must not swap it.
+        if (isAsyncPredictionUpdate && isPostCommit && nextPostCommit && predictionInUse) {
             return
+        }
+        if (pointerActive) {
+            pendingUpdate = BufferedSuggestions(
+                currentCode, nextCloud, nextPostCommit, nextHighlight, nextSource, 0L, nowMs,
+            )
+            return
+        }
+        if (!isAsyncPredictionUpdate) {
+            predictionInUse = false
         }
         applySuggestions(
             nowMs = nowMs,
             nextSuggestions = nextCloud,
             postCommit = nextPostCommit,
             nextHighlighted = nextHighlight,
+            nextPredictionSource = nextSource,
             rowWidth = rowWidth,
             candidatesContentWidth = candidatesContentWidth,
         )
@@ -570,13 +601,17 @@ internal class AiCandidateRowModel {
         nextSuggestions: List<KeytaoCandidate>,
         postCommit: Boolean,
         nextHighlighted: Int?,
+        nextPredictionSource: String?,
         rowWidth: Float,
         candidatesContentWidth: Float,
     ) {
-        val listChanged = nextSuggestions != suggestions || postCommit != isPostCommit
+        val listChanged = nextSuggestions != suggestions ||
+            postCommit != isPostCommit ||
+            nextPredictionSource != predictionSource
         val becameVisible = suggestions.isEmpty() && nextSuggestions.isNotEmpty()
         suggestions = nextSuggestions
         isPostCommit = postCommit
+        predictionSource = nextPredictionSource
         highlightedIndex = nextHighlighted
         if (listChanged) {
             aiScrollX = 0f
@@ -606,6 +641,8 @@ internal class AiCandidateRowModel {
     private fun clearVisible() {
         suggestions = emptyList()
         isPostCommit = false
+        predictionSource = null
+        predictionInUse = false
         highlightedIndex = null
         aiScrollX = 0f
         overlayAppearedAtMs = null
@@ -626,6 +663,9 @@ internal class AiCandidateRowModel {
             clearVisible()
             return
         }
+        if (buffered.isPostCommit && isPostCommit && predictionInUse) {
+            return
+        }
         if (!buffered.isPostCommit && buffered.forCode != currentCode) {
             return
         }
@@ -637,6 +677,7 @@ internal class AiCandidateRowModel {
                 nextSuggestions = buffered.suggestions,
                 postCommit = buffered.isPostCommit,
                 nextHighlighted = buffered.highlightedIndex,
+                nextPredictionSource = buffered.predictionSource,
                 rowWidth = rowWidth,
                 candidatesContentWidth = candidatesContentWidth,
             )
@@ -720,7 +761,7 @@ internal class AiCandidateRowModel {
     }
 
     fun shouldPulseSparkle(mode: AiRowMode): Boolean =
-        loading && mode != AiRowMode.HIDDEN
+        loading && mode != AiRowMode.HIDDEN && !usesHistoryIcon
 
     fun resolveMode(rowWidth: Float, candidatesContentWidth: Float): AiRowMode {
         if (!aiAllowed || rowWidth <= 0f) return AiRowMode.HIDDEN

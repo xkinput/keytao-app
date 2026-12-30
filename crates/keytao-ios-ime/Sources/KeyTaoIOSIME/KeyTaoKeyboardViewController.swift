@@ -397,6 +397,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         ])
         view.onSelectCloudCandidate = { [weak self] candidate in self?.selectCloudCandidate(candidate) }
         view.onDismissCloudPrediction = { [weak self] in self?.dismissCloudPrediction() }
+        view.onPredictionInUse = { [weak self] in self?.engine.markPredictionInUse() }
+        view.onForgetHabitSuggestion = { [weak self] text in self?.forgetHabitSuggestion(text) }
         currentTheme = theme
         currentThemeCacheKey = resolvedTheme.cacheKey
         keyboardContainer = container
@@ -428,6 +430,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             DispatchQueue.main.async { KeyTaoKeyboardViewController.predictionOwner?.refreshCloudPrediction() }
         }, nil)
         refreshCloudPredictionAccess(force: true)
+        engine.syncInputHabits()
         watchAlgorithmControl()
         hiddenMemoryReleaseWorkItem?.cancel()
         hiddenMemoryReleaseWorkItem = nil
@@ -1827,7 +1830,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         backspaceGestureComposing = false
-        invalidatePredictionBeforeHostEdit()
+        discardPredictionAfterHostDelete()
         _ = deleteOneBeforeCursorForRestore()
     }
 
@@ -1878,16 +1881,16 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         case "begin":
             break
         case "delete":
-            invalidatePredictionBeforeHostEdit()
+            discardPredictionAfterHostDelete()
             _ = deleteOneBeforeCursorForRestore()
         case "deleteSegment":
-            invalidatePredictionBeforeHostEdit()
+            discardPredictionAfterHostDelete()
             deleteTrailingSegmentBeforeCursorForRestore()
         case "restore":
             invalidatePredictionBeforeHostEdit()
             _ = restoreOneBackspaceText()
         case "deleteAll":
-            invalidatePredictionBeforeHostEdit()
+            discardPredictionAfterHostDelete()
             deleteAllBeforeCursorForRestore()
             backspaceGestureRestoreStart = 0
         case "restoreAll":
@@ -1984,6 +1987,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private func commitBackspaceSelection() {
         guard let session = backspaceSelectionSession else { return }
         backspaceSelectionSession = nil
+        discardPredictionAfterHostDelete()
         let generation = inputContextGeneration
         let documentIdentifier = currentDocumentIdentifier()
         guard let documentIdentifier, session.documentIdentifier == documentIdentifier else {
@@ -2661,6 +2665,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func forwardDelete() {
         clearCompositionBeforeEdit()
+        discardPredictionAfterHostDelete()
         if let selected = textDocumentProxy.selectedText, !selected.isEmpty {
             withHostTextMutation {
                 textDocumentProxy.deleteBackward()
@@ -2683,6 +2688,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func performUndo() {
         clearCompositionBeforeEdit()
+        discardPredictionAfterHostDelete()
         guard !hostTraits.isSensitive else { return }
         if let entry = editUndoStack.popLast() {
             var applied = false
@@ -3718,15 +3724,14 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         panel.open()
     }
 
-    private func updateKeyboardState() {
+    private func updateKeyboardState(isAsyncPredictionUpdate: Bool = false) {
         aiPanel?.editorChanged()
         keyboardView?.update(state: currentState)
-        updateCloudBar()
+        updateCloudBar(isAsyncPredictionUpdate: isAsyncPredictionUpdate)
     }
 
     private func isCloudPredictionAllowedNow() -> Bool {
         keyboardVisible
-            && hasFullAccess
             && inputAvailable
             && !hostTraits.bypassesRime
             && !hostTraits.isSensitive
@@ -3756,16 +3761,17 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         let state = engine.state().withoutTransientCommit()
         if keyboardView?.hasVisibleClipboardSuggestions == true, !state.hasComposition {
             if state.prediction || state.predictionLoading {
-                invalidateCloudPredictionContext()
+                dismissCloudPrediction()
             }
             return
         }
         guard state != currentState,
               state.prediction || state.predictionLoading || state.cloudStart != nil
+                || state.predictionSource != currentState.predictionSource
                 || currentState.prediction || currentState.predictionLoading || currentState.cloudStart != nil
         else { return }
         currentState = state
-        updateKeyboardState()
+        updateKeyboardState(isAsyncPredictionUpdate: true)
     }
 
     private func selectCloudCandidate(_ candidate: KeyTaoCandidate) {
@@ -3803,14 +3809,15 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func dismissCloudPrediction() {
         guard !resettingInputContext else { return }
-        invalidateCloudPredictionContext()
-        if currentState.prediction {
-            if engine.nativeReady {
-                currentState = engine.clearComposition().withoutTransientCommit()
-            } else {
-                currentState.prediction = false
-                currentState.candidates = []
-            }
+        if engine.nativeReady, !currentState.hasComposition {
+            // Also ends a request that is still running, so a late answer cannot bring the row
+            // back. The habit chain stays: the next word is still learned.
+            currentState = engine.clearComposition().withoutTransientCommit()
+            updateKeyboardState()
+        } else if currentState.prediction {
+            currentState.prediction = false
+            currentState.predictionSource = nil
+            currentState.candidates = []
             updateKeyboardState()
         } else if currentState.cloudStart != nil || currentState.predictionLoading {
             if let start = currentState.cloudStart {
@@ -3818,6 +3825,22 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 currentState.cloudStart = nil
             }
             currentState.predictionLoading = false
+            updateKeyboardState()
+        }
+    }
+
+    private func forgetHabitSuggestion(_ text: String) {
+        guard !resettingInputContext, !text.isEmpty, engine.nativeReady else { return }
+        guard let next = engine.forgetHabitSuggestion(text) else { return }
+        currentState = next.withoutTransientCommit()
+        updateKeyboardState()
+    }
+
+    private func discardPredictionAfterHostDelete() {
+        guard !resettingInputContext, !currentState.hasComposition else { return }
+        engine.discardPredictionAfterDelete()
+        if currentState.prediction, engine.nativeReady {
+            currentState = engine.state().withoutTransientCommit()
             updateKeyboardState()
         }
     }
@@ -3835,7 +3858,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         if Self.predictionOwner === self { keytao_clear_prediction_context() }
     }
 
-    private func updateCloudBar() {
+    private func updateCloudBar(isAsyncPredictionUpdate: Bool = false) {
         guard let keyboardView, let keyboardCloudInset else { return }
         let wordCardVisible = wordCardModel.isOpen
         let wordCardHeight = wordCardModel.cardHeight
@@ -3859,10 +3882,13 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         let candidates = canShowCloud ? currentState.cloudCandidates : []
         let postCommit = canShowCloud && currentState.prediction && !candidates.isEmpty
         let loading = canShowCloud && currentState.predictionLoading
+        let source = canShowCloud ? currentState.predictionSource : nil
         keyboardView.updateCloudPredictions(
             candidates: candidates,
             postCommit: postCommit,
-            loading: loading
+            loading: loading,
+            predictionSource: source,
+            isAsyncPredictionUpdate: isAsyncPredictionUpdate
         )
         let inset = KeyTaoKeyboardTopBarInset.topInset(
             aiLiveHeight: aiLiveHeight,
@@ -5085,6 +5111,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     fileprivate func voiceInsertText(_ text: String) {
+        invalidateCloudPredictionContext()
         keyboardView?.clearClipboardSuggestion(consume: true)
         withHostTextMutation {
             textDocumentProxy.insertText(text)

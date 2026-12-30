@@ -46,6 +46,7 @@ pub struct ComposingSnapshot {
 pub struct PredictionRequest {
     pub context: String,
     pub composing: Option<ComposingSnapshot>,
+    pub habits: Vec<String>,
 }
 
 #[derive(Default)]
@@ -236,8 +237,8 @@ impl Default for PredictionSettings {
     target_os = "ios"
 ))]
 pub(crate) use runtime::{
-    is_inline_english_composing, ComposingOverlay, Context, LoadingState, PredictionRuntime,
-    RequestKind,
+    base_overlay_state, build_habit_overlay, is_inline_english_composing, ComposingOverlay,
+    Context, LoadingState, PredictionRuntime, RequestKind,
 };
 
 #[cfg(any(
@@ -252,12 +253,22 @@ mod runtime {
         ComposingSnapshot, InputMetricsDelta, PredictionCancel, PredictionItem, PredictionKind,
         PredictionProvider, PredictionRequest, PredictionSettings,
     };
-    use crate::{english_mode, lock_ignore_poison, Candidate, ImeState, PendingRuntimeInput};
+    use crate::{
+        english_mode,
+        input_habits::{
+            self, HabitChain, HabitStore, InputHabitsSettings, LookupContext, PendingHabitLearn,
+            MAX_FLUSH_INTERVAL, MAX_SUGGESTIONS, PAUSE_FLUSH_DELAY,
+        },
+        lock_ignore_poison, Candidate, ImeState, PendingRuntimeInput, PredictionSource,
+    };
     use std::{
-        collections::VecDeque,
+        collections::{HashSet, VecDeque},
         panic::{catch_unwind, AssertUnwindSafe},
-        path::Path,
-        sync::{Arc, Condvar, Mutex, PoisonError, Weak},
+        path::{Path, PathBuf},
+        sync::{
+            atomic::{AtomicBool, AtomicU64, Ordering},
+            Arc, Condvar, Mutex, PoisonError, Weak,
+        },
         thread,
         time::{Duration, Instant},
     };
@@ -405,9 +416,9 @@ mod runtime {
         Composing(String),
     }
 
-    #[derive(Default)]
     pub(crate) struct Context {
         pub(crate) settings: PredictionSettings,
+        pub(crate) habits_settings: InputHabitsSettings,
         pub(crate) generation: u64,
         pub(crate) active_entries: usize,
         pub(crate) armed: Option<ImeState>,
@@ -415,8 +426,44 @@ mod runtime {
         pub(crate) composing: Option<ComposingOverlay>,
         pub(crate) loading: Option<LoadingState>,
         pub(crate) navigated_native_candidates: bool,
+        pub(crate) habit_chain: HabitChain,
+        pub(crate) habit_context: Option<LookupContext>,
+        pub(crate) active_habits: Vec<String>,
+        pub(crate) ai_candidate_texts: HashSet<String>,
+        pub(crate) forgotten_texts: Vec<String>,
+        pub(crate) overlay_in_use: bool,
+        pub(crate) selection_explicit: bool,
+        pub(crate) ai_swapped: bool,
+        pub(crate) instant_habits: bool,
         history: VecDeque<char>,
         recent_input: VecDeque<Instant>,
+    }
+
+    impl Default for Context {
+        fn default() -> Self {
+            Self {
+                settings: PredictionSettings::default(),
+                habits_settings: InputHabitsSettings::default(),
+                generation: 0,
+                active_entries: 0,
+                armed: None,
+                overlay: None,
+                composing: None,
+                loading: None,
+                navigated_native_candidates: false,
+                habit_chain: HabitChain::default(),
+                habit_context: None,
+                active_habits: Vec::new(),
+                ai_candidate_texts: HashSet::new(),
+                forgotten_texts: Vec::new(),
+                overlay_in_use: false,
+                selection_explicit: false,
+                ai_swapped: false,
+                instant_habits: cfg!(any(target_os = "android", target_os = "ios")),
+                history: VecDeque::new(),
+                recent_input: VecDeque::new(),
+            }
+        }
     }
 
     pub(crate) struct ComposingOverlay {
@@ -457,12 +504,19 @@ mod runtime {
         pub(crate) fn advance(&mut self) -> u64 {
             self.composing = None;
             self.loading = None;
+            self.overlay_in_use = false;
+            self.selection_explicit = false;
+            self.ai_swapped = false;
+            self.active_habits.clear();
+            self.forgotten_texts.clear();
+            self.habit_context = None;
             self.generation = self.generation.wrapping_add(1);
             self.generation
         }
 
         pub(crate) fn clear(&mut self) {
             self.advance();
+            self.ai_candidate_texts.clear();
             self.history.clear();
             self.recent_input.clear();
             self.navigated_native_candidates = false;
@@ -552,7 +606,136 @@ mod runtime {
         worker: Arc<Worker>,
     }
 
+    pub(crate) fn base_overlay_state(state: &ImeState) -> ImeState {
+        ImeState {
+            ascii_mode: state.ascii_mode,
+            chord_composer: state.chord_composer,
+            schema_shortcuts: state.schema_shortcuts.clone(),
+            ai_shortcuts: state.ai_shortcuts.clone(),
+            ai_bindings: state.ai_bindings.clone(),
+            voice_shortcut: state.voice_shortcut,
+            modifier_taps: state.modifier_taps.clone(),
+            schema_id: state.schema_id.clone(),
+            schema_name: state.schema_name.clone(),
+            ..ImeState::empty()
+        }
+    }
+
+    /// Normalize candidate text for AI + habit merge deduplication and
+    /// forgotten-item matching (M12): strip trailing punctuation and all whitespace.
+    pub(crate) fn normalize_for_merge_dedup(text: &str) -> String {
+        let trimmed = text.trim_end_matches(|ch: char| {
+            ch.is_whitespace() || input_habits::is_punctuation_char(ch)
+        });
+        trimmed.chars().filter(|ch| !ch.is_whitespace()).collect()
+    }
+
+    fn merge_texts_equivalent(a: &str, b: &str) -> bool {
+        if a == b {
+            return true;
+        }
+        let na = normalize_for_merge_dedup(a);
+        let nb = normalize_for_merge_dedup(b);
+        !na.is_empty() && na == nb
+    }
+
+    pub(crate) fn build_habit_overlay(mut state: ImeState, habits: &[String]) -> ImeState {
+        state.candidates = habits
+            .iter()
+            .take(MAX_SUGGESTIONS)
+            .map(|text| Candidate {
+                text: text.clone(),
+                comment: None,
+                ..Candidate::default()
+            })
+            .collect();
+        state.page_size = state.candidates.len();
+        state.page = 0;
+        state.is_last_page = true;
+        state.prediction = true;
+        state.prediction_source = Some(PredictionSource::Habit);
+        state.prediction_loading = false;
+        state.cloud_focused = false;
+        state.highlighted_candidate_index = 0;
+        state.select_keys = None;
+        state
+    }
+
     impl PredictionRuntime {
+        pub(crate) fn for_root(root: Option<PathBuf>, habits_enabled: bool) -> Self {
+            let runtime = Self::default();
+            runtime.worker.habits_enabled.store(habits_enabled, Ordering::Release);
+            if let Some(root) = root {
+                runtime.set_habits_root(root);
+            }
+            runtime
+        }
+
+        pub(crate) fn set_habits_root(&self, root: PathBuf) {
+            let enabled = self.worker.habits_enabled.load(Ordering::Acquire);
+            let changed = {
+                let mut input = lock_ignore_poison(&self.worker.input);
+                if input.root.as_ref() == Some(&root) {
+                    return;
+                }
+                input.root = Some(root);
+                if enabled {
+                    input.needs_load = true;
+                    Self::ensure_worker_started(&self.worker, &mut input);
+                } else {
+                    input.needs_load = false;
+                }
+                true
+            };
+            if changed {
+                let old = lock_ignore_poison(&self.worker.habits).reset_for_new_root();
+                drop(old);
+                if enabled {
+                    self.worker.ready.notify_one();
+                }
+            }
+        }
+
+        pub(crate) fn set_habits_enabled(&self, enabled: bool) {
+            let prev = self.worker.habits_enabled.swap(enabled, Ordering::AcqRel);
+            if enabled && !prev {
+                let loaded = lock_ignore_poison(&self.worker.habits).is_loaded();
+                if !loaded {
+                    let mut input = lock_ignore_poison(&self.worker.input);
+                    if input.root.is_some() && !input.shutdown {
+                        input.needs_load = true;
+                        if Self::ensure_worker_started(&self.worker, &mut input) {
+                            self.worker.ready.notify_one();
+                        }
+                    }
+                }
+            }
+        }
+
+        pub(crate) fn habits_root(&self) -> Option<PathBuf> {
+            lock_ignore_poison(&self.worker.input).root.clone()
+        }
+
+        pub(crate) fn clear_seq(&self) -> u64 {
+            self.worker.clear_seq.load(Ordering::Acquire)
+        }
+
+        fn ensure_worker_started(worker: &Arc<Worker>, input: &mut WorkerInput) -> bool {
+            if input.started {
+                return true;
+            }
+            let worker_clone = Arc::clone(worker);
+            if thread::Builder::new()
+                .name("keytao-prediction".into())
+                .spawn(move || worker_clone.run())
+                .is_err()
+            {
+                return false;
+            }
+            input.started = true;
+            true
+        }
+
         pub(crate) fn set_provider(&self, provider: Option<Arc<dyn PredictionProvider>>) {
             let (previous, cancelled) = {
                 let mut input = lock_ignore_poison(&self.worker.input);
@@ -582,16 +765,164 @@ mod runtime {
             }
         }
 
+        pub(crate) fn learn_pending_habit(&self, pending: PendingHabitLearn) {
+            if pending.clear_seq != 0
+                && pending.clear_seq != self.worker.clear_seq.load(Ordering::Acquire)
+            {
+                return;
+            }
+            let learned = {
+                let mut store = lock_ignore_poison(&self.worker.habits);
+                store.learn_pending(pending)
+            };
+            if learned {
+                self.schedule_habit_flush(false);
+            }
+        }
+
+        pub(crate) fn suggest_habits_now(&self, ctx: &LookupContext) -> Vec<String> {
+            let now = input_habits::unix_now_secs();
+            lock_ignore_poison(&self.worker.habits).suggest(ctx, now)
+        }
+
+        pub(crate) fn forget_habit(&self, ctx: &LookupContext, text: &str) -> bool {
+            let now = input_habits::unix_now_secs();
+            let removed = lock_ignore_poison(&self.worker.habits).forget_suggestion(ctx, text, now);
+            if removed {
+                self.schedule_habit_flush(true);
+            }
+            removed
+        }
+
+        pub(crate) fn habits_pair_count(&self) -> usize {
+            lock_ignore_poison(&self.worker.habits).pair_count()
+        }
+
+        pub(crate) fn clear_habits(&self) -> Result<(), String> {
+            self.worker.clear_seq.fetch_add(1, Ordering::AcqRel);
+            let root = lock_ignore_poison(&self.worker.input).root.clone();
+            if let Some(root) = &root {
+                let _io = lock_ignore_poison(&self.worker.habits_io);
+                HabitStore::clear_on_disk(root)?;
+                let cursor = lock_ignore_poison(&self.worker.habits).cursor();
+                let now = input_habits::unix_now_secs();
+                let sync = HabitStore::read_disk_sync(root, cursor, now);
+                let old = {
+                    let mut store = lock_ignore_poison(&self.worker.habits);
+                    store.clear_in_memory();
+                    let (old, _) = store.apply_disk_sync(sync, now);
+                    old
+                };
+                drop(old);
+            } else {
+                lock_ignore_poison(&self.worker.habits).clear_in_memory();
+            }
+            Ok(())
+        }
+
+        /// Clear in-memory habits after another in-process caller already cleared disk.
+        pub(crate) fn apply_external_clear_in_process(&self) {
+            self.worker.clear_seq.fetch_add(1, Ordering::AcqRel);
+            let root = lock_ignore_poison(&self.worker.input).root.clone();
+            if let Some(root) = &root {
+                let _io = lock_ignore_poison(&self.worker.habits_io);
+                let cursor = lock_ignore_poison(&self.worker.habits).cursor();
+                let now = input_habits::unix_now_secs();
+                let sync = HabitStore::read_disk_sync(&root, cursor, now);
+                let old = {
+                    let mut store = lock_ignore_poison(&self.worker.habits);
+                    store.clear_in_memory();
+                    let (old, _) = store.apply_disk_sync(sync, now);
+                    old
+                };
+                drop(old);
+            } else {
+                lock_ignore_poison(&self.worker.habits).clear_in_memory();
+            }
+        }
+
+        /// Synchronously compare the in-memory store with the file on disk
+        /// (called off the key path on field focus / keyboard show).
+        /// Skips disk I/O completely when `inputHabits.enabled` is false (R2).
+        /// Returns `true` if an external clear or file deletion was observed.
+        pub(crate) fn sync_habits_now(&self) -> bool {
+            if !self.worker.habits_enabled.load(Ordering::Acquire) {
+                return false;
+            }
+            self.worker.sync_habits_from_disk()
+        }
+
+        pub(crate) fn schedule_habit_flush(&self, immediate: bool) {
+            let mut input = lock_ignore_poison(&self.worker.input);
+            if input.root.is_none() || input.shutdown {
+                return;
+            }
+            let now = Instant::now();
+            let dirty_since = *input.dirty_since.get_or_insert(now);
+            let target = if immediate {
+                now
+            } else {
+                (now + PAUSE_FLUSH_DELAY).min(dirty_since + MAX_FLUSH_INTERVAL)
+            };
+            input.flush_at = Some(match input.flush_at {
+                Some(existing) if immediate => existing.min(target),
+                Some(existing) => existing.min(dirty_since + MAX_FLUSH_INTERVAL).max(target.min(dirty_since + MAX_FLUSH_INTERVAL)),
+                None => target,
+            });
+            if Self::ensure_worker_started(&self.worker, &mut input) {
+                self.worker.ready.notify_one();
+            }
+        }
+
+        /// Synchronously flush pending habit writes (used in tests or clean shutdown).
+        pub(crate) fn flush_habits_now(&self) {
+            self.worker.flush_habits_blocking();
+        }
+
+        pub(crate) fn schedule_habit_overlay(
+            &self,
+            pending: &Arc<Mutex<PendingRuntimeInput>>,
+            context: &Context,
+            state: &ImeState,
+            lookup: LookupContext,
+            delay_ms: u64,
+        ) {
+            let mut input = lock_ignore_poison(&self.worker.input);
+            if input.shutdown || !Self::ensure_worker_started(&self.worker, &mut input) {
+                return;
+            }
+            input.habit_job = Some(HabitJob {
+                pending: Arc::downgrade(pending),
+                generation: context.generation,
+                ready_at: Instant::now() + Duration::from_millis(delay_ms),
+                base_state: base_overlay_state(state),
+                lookup,
+            });
+            self.worker.ready.notify_one();
+        }
+
         pub(crate) fn cancel_queued(&self, pending: &Arc<Mutex<PendingRuntimeInput>>) {
             let target = Arc::downgrade(pending);
             let cancelled = {
                 let mut input = lock_ignore_poison(&self.worker.input);
+                let mut notify = false;
                 if input
                     .request
                     .as_ref()
                     .is_some_and(|request| request.pending.ptr_eq(&target))
                 {
                     input.request = None;
+                    notify = true;
+                }
+                if input
+                    .habit_job
+                    .as_ref()
+                    .is_some_and(|job| job.pending.ptr_eq(&target))
+                {
+                    input.habit_job = None;
+                    notify = true;
+                }
+                if notify {
                     self.worker.ready.notify_one();
                 }
                 if input
@@ -613,6 +944,7 @@ mod runtime {
             let cancelled = {
                 let mut input = lock_ignore_poison(&self.worker.input);
                 input.request = None;
+                input.habit_job = None;
                 self.worker.ready.notify_one();
                 input.in_flight.take().map(|(_, _, cancel)| cancel)
             };
@@ -631,27 +963,17 @@ mod runtime {
             if !context.settings.enabled
                 || context.history.is_empty()
                 || !state.preedit.is_empty()
-                || !state.candidates.is_empty()
+                || (!state.candidates.is_empty() && !state.prediction)
             {
                 return;
             }
+            let mut base = base_overlay_state(state);
+            base.cloud_focused = true;
             self.enqueue(
                 pending,
                 context,
                 delay_ms,
-                Target::PostCommit(ImeState {
-                    ascii_mode: state.ascii_mode,
-                    chord_composer: state.chord_composer,
-                    schema_shortcuts: state.schema_shortcuts.clone(),
-                    ai_shortcuts: state.ai_shortcuts.clone(),
-                    ai_bindings: state.ai_bindings.clone(),
-                    voice_shortcut: state.voice_shortcut,
-                    modifier_taps: state.modifier_taps.clone(),
-                    schema_id: state.schema_id.clone(),
-                    schema_name: state.schema_name.clone(),
-                    cloud_focused: true,
-                    ..ImeState::empty()
-                }),
+                Target::PostCommit(base),
             );
         }
 
@@ -680,19 +1002,11 @@ mod runtime {
         ) {
             let cancelled = {
                 let mut input = lock_ignore_poison(&self.worker.input);
-                if input.provider.is_none() {
+                if input.provider.is_none() || input.shutdown {
                     return;
                 }
-                if !input.started {
-                    let worker = Arc::clone(&self.worker);
-                    if thread::Builder::new()
-                        .name("keytao-prediction".into())
-                        .spawn(move || worker.run())
-                        .is_err()
-                    {
-                        return;
-                    }
-                    input.started = true;
+                if !Self::ensure_worker_started(&self.worker, &mut input) {
+                    return;
                 }
                 let target_pending = Arc::downgrade(pending);
                 let cancelled = if input.in_flight.as_ref().is_some_and(|(active, gen, _)| {
@@ -724,6 +1038,7 @@ mod runtime {
                 let mut input = lock_ignore_poison(&self.worker.input);
                 input.shutdown = true;
                 input.request = None;
+                input.habit_job = None;
                 let cancelled = input.in_flight.take().map(|(_, _, cancel)| cancel);
                 self.worker.ready.notify_one();
                 cancelled
@@ -731,7 +1046,16 @@ mod runtime {
             if let Some(cancel) = cancelled {
                 cancel.cancel();
             }
+            self.worker.flush_habits_blocking();
         }
+    }
+
+    struct HabitJob {
+        pending: Weak<Mutex<PendingRuntimeInput>>,
+        generation: u64,
+        ready_at: Instant,
+        base_state: ImeState,
+        lookup: LookupContext,
     }
 
     struct Request {
@@ -763,31 +1087,134 @@ mod runtime {
         provider: Option<Arc<dyn PredictionProvider>>,
         provider_generation: u64,
         request: Option<Request>,
+        habit_job: Option<HabitJob>,
         in_flight: Option<(Weak<Mutex<PendingRuntimeInput>>, u64, PredictionCancel)>,
+        root: Option<PathBuf>,
+        needs_load: bool,
+        needs_sync: bool,
+        dirty_since: Option<Instant>,
+        flush_at: Option<Instant>,
         started: bool,
         shutdown: bool,
     }
 
-    #[derive(Default)]
     struct Worker {
         input: Mutex<WorkerInput>,
         ready: Condvar,
+        habits: Mutex<HabitStore>,
+        habits_io: Mutex<()>,
+        clear_seq: AtomicU64,
+        habits_enabled: AtomicBool,
+    }
+
+    impl Default for Worker {
+        fn default() -> Self {
+            Self {
+                input: Mutex::default(),
+                ready: Condvar::new(),
+                habits: Mutex::default(),
+                habits_io: Mutex::new(()),
+                clear_seq: AtomicU64::new(1),
+                habits_enabled: AtomicBool::new(true),
+            }
+        }
+    }
+
+    enum WorkerTask {
+        SyncDisk,
+        PublishHabits(HabitJob),
+        Predict {
+            request: Request,
+            provider: Arc<dyn PredictionProvider>,
+            cancel: PredictionCancel,
+            paired_habits: Option<HabitJob>,
+        },
+        FlushHabits,
     }
 
     impl Worker {
-        fn next_request(&self) -> Option<(Request, Arc<dyn PredictionProvider>, PredictionCancel)> {
+        fn next_task(&self) -> Option<WorkerTask> {
             let mut input = lock_ignore_poison(&self.input);
             while !input.shutdown {
-                if let Some(request) = &input.request {
-                    let remaining = request.ready_at.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        let provider = Arc::clone(input.provider.as_ref()?);
-                        let request = input.request.take()?;
-                        let cancel = PredictionCancel::new();
-                        input.in_flight =
-                            Some((request.pending.clone(), request.generation, cancel.clone()));
-                        return Some((request, provider, cancel));
+                if input.needs_load || input.needs_sync {
+                    input.needs_load = false;
+                    input.needs_sync = false;
+                    return Some(WorkerTask::SyncDisk);
+                }
+
+                let now = Instant::now();
+
+                // 1. Due habit overlay job.
+                if input
+                    .habit_job
+                    .as_ref()
+                    .is_some_and(|job| job.ready_at <= now)
+                {
+                    if let Some(job) = input.habit_job.take() {
+                        return Some(WorkerTask::PublishHabits(job));
                     }
+                }
+
+                // 2. Due AI prediction request.
+                if input
+                    .request
+                    .as_ref()
+                    .is_some_and(|req| req.ready_at <= now)
+                {
+                    if let Some(provider) = input.provider.as_ref().map(Arc::clone) {
+                        if let Some(request) = input.request.take() {
+                            // If a habit job for this exact commit hasn't fired yet
+                            // (e.g. ai_delay < 400ms), publish habits first before calling AI.
+                            let paired_habits = if input.habit_job.as_ref().is_some_and(|job| {
+                                job.generation == request.generation
+                                    && job.pending.ptr_eq(&request.pending)
+                            }) {
+                                input.habit_job.take()
+                            } else {
+                                None
+                            };
+                            let cancel = PredictionCancel::new();
+                            input.in_flight = Some((
+                                request.pending.clone(),
+                                request.generation,
+                                cancel.clone(),
+                            ));
+                            return Some(WorkerTask::Predict {
+                                request,
+                                provider,
+                                cancel,
+                                paired_habits,
+                            });
+                        }
+                    } else {
+                        input.request = None;
+                    }
+                }
+
+                // 3. Due habit flush.
+                if input.flush_at.is_some_and(|at| at <= now) {
+                    input.flush_at = None;
+                    input.dirty_since = None;
+                    return Some(WorkerTask::FlushHabits);
+                }
+
+                // Sleep until earliest deadline or wakeup.
+                let mut earliest: Option<Instant> = None;
+                let mut consider = |t: Instant| {
+                    earliest = Some(earliest.map_or(t, |cur| cur.min(t)));
+                };
+                if let Some(job) = &input.habit_job {
+                    consider(job.ready_at);
+                }
+                if let Some(req) = &input.request {
+                    consider(req.ready_at);
+                }
+                if let Some(at) = input.flush_at {
+                    consider(at);
+                }
+
+                if let Some(deadline) = earliest {
+                    let remaining = deadline.saturating_duration_since(now);
                     (input, _) = self
                         .ready
                         .wait_timeout(input, remaining)
@@ -800,6 +1227,88 @@ mod runtime {
                 }
             }
             None
+        }
+
+        fn sync_habits_from_disk(&self) -> bool {
+            if !self.habits_enabled.load(Ordering::Acquire) {
+                return false;
+            }
+            let Some(root) = lock_ignore_poison(&self.input).root.clone() else {
+                return false;
+            };
+            let _io = lock_ignore_poison(&self.habits_io);
+            let cursor = lock_ignore_poison(&self.habits).cursor();
+            let now = input_habits::unix_now_secs();
+            // M11: Parse outside the habits mutex, swap inside, drop old outside.
+            let sync = HabitStore::read_disk_sync(&root, cursor, now);
+            let (old, cleared) = lock_ignore_poison(&self.habits).apply_disk_sync(sync, now);
+            drop(old);
+            if cleared {
+                self.clear_seq.fetch_add(1, Ordering::AcqRel);
+            }
+            cleared
+        }
+
+        fn flush_habits_blocking(&self) {
+            if !self.habits_enabled.load(Ordering::Acquire)
+                && !lock_ignore_poison(&self.habits).has_pending_writes()
+            {
+                return;
+            }
+            let Some(root) = lock_ignore_poison(&self.input).root.clone() else {
+                return;
+            };
+            let _io = lock_ignore_poison(&self.habits_io);
+            let batch = lock_ignore_poison(&self.habits).take_flush_batch();
+            let now = input_habits::unix_now_secs();
+            if let Some(batch) = batch {
+                let outcome = HabitStore::execute_flush_batch(&root, batch, now);
+                let (old, cleared) =
+                    lock_ignore_poison(&self.habits).apply_flush_outcome(outcome, now);
+                drop(old);
+                if cleared {
+                    self.clear_seq.fetch_add(1, Ordering::AcqRel);
+                }
+            } else {
+                let cursor = lock_ignore_poison(&self.habits).cursor();
+                let sync = HabitStore::read_disk_sync(&root, cursor, now);
+                let (old, cleared) = lock_ignore_poison(&self.habits).apply_disk_sync(sync, now);
+                drop(old);
+                if cleared {
+                    self.clear_seq.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        }
+
+        fn publish_habit_job(&self, job: HabitJob) {
+            let Some(pending) = job.pending.upgrade() else {
+                return;
+            };
+            // Always check for cross-process clear before showing habits.
+            self.sync_habits_from_disk();
+            let now = input_habits::unix_now_secs();
+            let habits = lock_ignore_poison(&self.habits).suggest(&job.lookup, now);
+            if habits.is_empty() {
+                return;
+            }
+            let callback = {
+                let mut pending = lock_ignore_poison(&pending);
+                if pending.prediction.generation != job.generation
+                    || pending.prediction.ai_swapped
+                    || !pending.prediction.habits_settings.enabled
+                {
+                    return;
+                }
+                let overlay = build_habit_overlay(job.base_state, &habits);
+                pending.prediction.ai_candidate_texts.clear();
+                pending.prediction.active_habits = habits;
+                pending.prediction.habit_context = Some(job.lookup);
+                pending.prediction.overlay = Some(overlay);
+                pending.state_callback.clone()
+            };
+            if let Some(callback) = callback {
+                let _ = catch_unwind(AssertUnwindSafe(|| callback()));
+            }
         }
 
         fn clear_in_flight(&self, cancel: &PredictionCancel) {
@@ -819,32 +1328,80 @@ mod runtime {
         }
 
         fn run(&self) {
-            while let Some((request, provider, cancel)) = self.next_request() {
-                if !provider.can_predict() {
-                    self.clear_in_flight(&cancel);
-                    continue;
-                }
-                let Some(context) = request.context_text(self) else {
-                    self.clear_in_flight(&cancel);
-                    continue;
-                };
-                if cancel.is_cancelled() {
-                    self.clear_in_flight(&cancel);
-                    continue;
-                }
-                let loading_callback = {
-                    let Some(pending) = request.pending.upgrade() else {
-                        self.clear_in_flight(&cancel);
-                        continue;
-                    };
-                    let mut pending = lock_ignore_poison(&pending);
-                    if pending.prediction.generation != request.generation
-                        || !self.current_provider(request.provider_generation)
-                        || cancel.is_cancelled()
-                    {
-                        self.clear_in_flight(&cancel);
-                        continue;
+            while let Some(task) = self.next_task() {
+                match task {
+                    WorkerTask::SyncDisk => {
+                        self.sync_habits_from_disk();
                     }
+                    WorkerTask::FlushHabits => {
+                        self.flush_habits_blocking();
+                    }
+                    WorkerTask::PublishHabits(job) => {
+                        self.publish_habit_job(job);
+                    }
+                    WorkerTask::Predict {
+                        request,
+                        provider,
+                        cancel,
+                        paired_habits,
+                    } => {
+                        if let Some(job) = paired_habits {
+                            self.publish_habit_job(job);
+                        }
+                        self.run_prediction(request, provider, cancel);
+                    }
+                }
+            }
+        }
+
+        fn run_prediction(
+            &self,
+            request: Request,
+            provider: Arc<dyn PredictionProvider>,
+            cancel: PredictionCancel,
+        ) {
+            if !provider.can_predict() {
+                self.clear_in_flight(&cancel);
+                return;
+            }
+            let Some(context) = request.context_text(self) else {
+                self.clear_in_flight(&cancel);
+                return;
+            };
+            if cancel.is_cancelled() {
+                self.clear_in_flight(&cancel);
+                return;
+            }
+            let (loading_callback, habits) = {
+                let Some(pending) = request.pending.upgrade() else {
+                    self.clear_in_flight(&cancel);
+                    return;
+                };
+                let mut pending = lock_ignore_poison(&pending);
+                if pending.prediction.generation != request.generation
+                    || !self.current_provider(request.provider_generation)
+                    || cancel.is_cancelled()
+                {
+                    self.clear_in_flight(&cancel);
+                    return;
+                }
+                let habits = match &request.target {
+                    Target::PostCommit(_) => pending
+                        .prediction
+                        .active_habits
+                        .iter()
+                        .take(MAX_SUGGESTIONS)
+                        .cloned()
+                        .collect(),
+                    Target::Composing(_, _) => Vec::new(),
+                };
+                // When habits are already visible for this commit, keep them
+                // visible without an empty moment or loading spinner while AI runs.
+                let show_loading = match &request.target {
+                    Target::PostCommit(_) => pending.prediction.overlay.is_none(),
+                    Target::Composing(_, _) => true,
+                };
+                let callback = if show_loading {
                     pending.prediction.loading = Some(match &request.target {
                         Target::PostCommit(_) => LoadingState::PostCommit,
                         Target::Composing(_, snapshot) => {
@@ -852,147 +1409,244 @@ mod runtime {
                         }
                     });
                     pending.state_callback.clone()
+                } else {
+                    None
                 };
-                if let Some(callback) = loading_callback {
-                    let _ = catch_unwind(AssertUnwindSafe(|| callback()));
-                }
-                let clear_loading = || {
-                    let Some(pending) = request.pending.upgrade() else {
-                        return;
-                    };
-                    let callback = {
-                        let mut pending = lock_ignore_poison(&pending);
-                        if pending.prediction.generation == request.generation
-                            && pending.prediction.loading.take().is_some()
-                        {
-                            pending.state_callback.clone()
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(callback) = callback {
-                        let _ = catch_unwind(AssertUnwindSafe(|| callback()));
-                    }
-                };
-                let input = PredictionRequest {
-                    context,
-                    composing: match &request.target {
-                        Target::PostCommit(_) => None,
-                        Target::Composing(_, snapshot) => Some(snapshot.clone()),
-                    },
-                };
-                let result = catch_unwind(AssertUnwindSafe(|| {
-                    provider.predict_cancellable(&input, &cancel)
-                }));
-                self.clear_in_flight(&cancel);
-                if cancel.is_cancelled() {
-                    clear_loading();
-                    continue;
-                }
-                let Ok(Ok(items)) = result else {
-                    clear_loading();
-                    continue;
-                };
-                if items.is_empty() {
-                    clear_loading();
-                    continue;
-                }
+                (callback, habits)
+            };
+            if let Some(callback) = loading_callback {
+                let _ = catch_unwind(AssertUnwindSafe(|| callback()));
+            }
+            let clear_loading = || {
                 let Some(pending) = request.pending.upgrade() else {
-                    continue;
+                    return;
                 };
-                let publish = |state, composing_input| {
+                let callback = {
                     let mut pending = lock_ignore_poison(&pending);
-                    if pending.prediction.generation != request.generation
-                        || !self.current_provider(request.provider_generation)
+                    if pending.prediction.generation == request.generation
+                        && pending.prediction.loading.take().is_some()
                     {
-                        return (false, None);
-                    }
-                    pending.prediction.loading = None;
-                    if let Some(input) = composing_input {
-                        pending.prediction.composing = Some(ComposingOverlay { input, state });
+                        pending.state_callback.clone()
                     } else {
-                        pending.prediction.overlay = Some(state);
-                    }
-                    (true, pending.state_callback.clone())
-                };
-                let (published, has_correction, callback) = match request.target {
-                    Target::PostCommit(mut state) => {
-                        state.candidates = items
-                            .into_iter()
-                            .filter_map(|item| post_commit_item(item, &input.context))
-                            .take(MAX_ITEMS)
-                            .collect();
-                        if state.candidates.is_empty() {
-                            clear_loading();
-                            continue;
-                        }
-                        let has_correction = state
-                            .candidates
-                            .iter()
-                            .any(|candidate| candidate.replace.is_some());
-                        state.page_size = state.candidates.len();
-                        state.prediction = true;
-                        state.prediction_loading = false;
-                        state.select_keys = Some("123456789"[..state.page_size].into());
-                        let (published, callback) = publish(state, None);
-                        (published, has_correction, callback)
-                    }
-                    Target::Composing(mut state, snapshot) => {
-                        let mut corrections = Vec::new();
-                        let mut completions = Vec::new();
-                        for item in items {
-                            let is_correction = item.kind == PredictionKind::Correction;
-                            let Some(candidate) =
-                                composing_item(item, &snapshot, &state.candidates)
-                            else {
-                                continue;
-                            };
-                            if is_correction {
-                                corrections.push(candidate);
-                            } else {
-                                completions.push(candidate);
-                            }
-                        }
-                        let cap = if corrections.is_empty() {
-                            MAX_COMPOSING_ITEMS
-                        } else {
-                            MAX_COMPOSING_ITEMS + 1
-                        };
-                        let has_correction = !corrections.is_empty();
-                        let candidates: Vec<_> = corrections
-                            .into_iter()
-                            .chain(completions)
-                            .take(cap)
-                            .collect();
-                        if candidates.is_empty() {
-                            clear_loading();
-                            continue;
-                        }
-                        state.cloud_start = Some(state.candidates.len());
-                        state.prediction_loading = false;
-                        state.candidates.extend(candidates);
-                        if state.cloud_start == Some(0) {
-                            state.page_size = state.candidates.len();
-                            if state.select_keys.as_deref().is_none_or(str::is_empty) {
-                                state.select_keys = Some("123456789"[..state.page_size].into());
-                            }
-                        }
-                        let (published, callback) = publish(state, Some(snapshot.input));
-                        (published, has_correction, callback)
+                        None
                     }
                 };
-                if published {
-                    let _ = catch_unwind(AssertUnwindSafe(|| {
-                        provider.record_metrics(InputMetricsDelta {
-                            ai_shown_count: 1,
-                            ai_correction_shown_count: u64::from(has_correction),
-                            ..InputMetricsDelta::default()
-                        })
-                    }));
-                }
                 if let Some(callback) = callback {
                     let _ = catch_unwind(AssertUnwindSafe(|| callback()));
                 }
+            };
+            let input = PredictionRequest {
+                context,
+                composing: match &request.target {
+                    Target::PostCommit(_) => None,
+                    Target::Composing(_, snapshot) => Some(snapshot.clone()),
+                },
+                habits,
+            };
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                provider.predict_cancellable(&input, &cancel)
+            }));
+            self.clear_in_flight(&cancel);
+            if cancel.is_cancelled() {
+                clear_loading();
+                return;
+            }
+            let Ok(Ok(items)) = result else {
+                clear_loading();
+                return;
+            };
+            if items.is_empty() {
+                clear_loading();
+                return;
+            }
+            let Some(pending) = request.pending.upgrade() else {
+                return;
+            };
+            let (published, has_correction, callback) = match request.target {
+                Target::PostCommit(mut state) => {
+                    let mut ai_candidates: Vec<Candidate> = Vec::new();
+                    for item in items {
+                        let Some(candidate) = post_commit_item(item, &input.context) else {
+                            continue;
+                        };
+                        if !ai_candidates.iter().any(|existing| existing.text == candidate.text) {
+                            ai_candidates.push(candidate);
+                            if ai_candidates.len() == MAX_ITEMS {
+                                break;
+                            }
+                        }
+                    }
+                    if ai_candidates.is_empty() {
+                        clear_loading();
+                        return;
+                    }
+                    let (published, has_correction, callback) = {
+                        let mut pending = lock_ignore_poison(&pending);
+                        if pending.prediction.generation != request.generation
+                            || !self.current_provider(request.provider_generation)
+                        {
+                            return;
+                        }
+                        pending.prediction.loading = None;
+                        // Never swap once the user has entered or touched the list,
+                        // and never swap more than once per generation.
+                        if pending.prediction.overlay_in_use || pending.prediction.ai_swapped {
+                            return;
+                        }
+                        // M12: A forgotten entry must not come back with a running AI answer.
+                        let is_forgotten = |candidate_text: &str| {
+                            pending
+                                .prediction
+                                .forgotten_texts
+                                .iter()
+                                .any(|f| merge_texts_equivalent(f, candidate_text))
+                        };
+                        ai_candidates.retain(|c| !is_forgotten(&c.text));
+                        let has_correction = ai_candidates
+                            .iter()
+                            .any(|candidate| candidate.replace.is_some());
+                        let ai_texts: HashSet<String> =
+                            ai_candidates.iter().map(|c| c.text.clone()).collect();
+                        let mut merged = ai_candidates;
+                        let mut appended_habit = false;
+                        for habit in &pending.prediction.active_habits {
+                            if merged.len() >= MAX_ITEMS {
+                                break;
+                            }
+                            if is_forgotten(habit) {
+                                continue;
+                            }
+                            // M12: Texts differing only in trailing punctuation or spaces
+                            // are the same: AI stays, habit is dropped.
+                            if !merged
+                                .iter()
+                                .any(|c| merge_texts_equivalent(&c.text, habit))
+                            {
+                                merged.push(Candidate {
+                                    text: habit.clone(),
+                                    comment: None,
+                                    ..Candidate::default()
+                                });
+                                appended_habit = true;
+                            }
+                        }
+                        if merged.is_empty() {
+                            let cb = pending.state_callback.clone();
+                            pending.prediction.overlay = None;
+                            (false, false, cb)
+                        } else {
+                            let source = if ai_texts.is_empty() {
+                                PredictionSource::Habit
+                            } else if appended_habit {
+                                PredictionSource::Mixed
+                            } else {
+                                PredictionSource::Ai
+                            };
+                            // Keep selection on the explicitly highlighted item if it is still there.
+                            let preserved_index = pending
+                                .prediction
+                                .overlay
+                                .as_ref()
+                                .filter(|ov| {
+                                    pending.prediction.selection_explicit
+                                        || ov.highlighted_candidate_index > 0
+                                })
+                                .and_then(|ov| ov.candidates.get(ov.highlighted_candidate_index))
+                                .and_then(|selected| {
+                                    merged
+                                        .iter()
+                                        .position(|c| merge_texts_equivalent(&c.text, &selected.text))
+                                });
+                            state.candidates = merged;
+                            state.page_size = state.candidates.len();
+                            state.page = 0;
+                            state.is_last_page = true;
+                            state.prediction = true;
+                            state.prediction_source = Some(source);
+                            state.prediction_loading = false;
+                            state.cloud_focused = source != PredictionSource::Habit;
+                            state.highlighted_candidate_index = preserved_index.unwrap_or(0);
+                            state.select_keys = if state.cloud_focused {
+                                Some("123456789"[..state.page_size].into())
+                            } else {
+                                None
+                            };
+                            pending.prediction.ai_candidate_texts = ai_texts;
+                            pending.prediction.ai_swapped = true;
+                            pending.prediction.overlay = Some(state);
+                            (true, has_correction, pending.state_callback.clone())
+                        }
+                    };
+                    (published, has_correction, callback)
+                }
+                Target::Composing(mut state, snapshot) => {
+                    let mut corrections = Vec::new();
+                    let mut completions = Vec::new();
+                    for item in items {
+                        let is_correction = item.kind == PredictionKind::Correction;
+                        let Some(candidate) =
+                            composing_item(item, &snapshot, &state.candidates)
+                        else {
+                            continue;
+                        };
+                        if is_correction {
+                            corrections.push(candidate);
+                        } else {
+                            completions.push(candidate);
+                        }
+                    }
+                    let cap = if corrections.is_empty() {
+                        MAX_COMPOSING_ITEMS
+                    } else {
+                        MAX_COMPOSING_ITEMS + 1
+                    };
+                    let has_correction = !corrections.is_empty();
+                    let candidates: Vec<_> = corrections
+                        .into_iter()
+                        .chain(completions)
+                        .take(cap)
+                        .collect();
+                    if candidates.is_empty() {
+                        clear_loading();
+                        return;
+                    }
+                    state.cloud_start = Some(state.candidates.len());
+                    state.prediction_loading = false;
+                    state.candidates.extend(candidates);
+                    if state.cloud_start == Some(0) {
+                        state.page_size = state.candidates.len();
+                        if state.select_keys.as_deref().is_none_or(str::is_empty) {
+                            state.select_keys = Some("123456789"[..state.page_size].into());
+                        }
+                    }
+                    let (published, callback) = {
+                        let mut pending = lock_ignore_poison(&pending);
+                        if pending.prediction.generation != request.generation
+                            || !self.current_provider(request.provider_generation)
+                        {
+                            return;
+                        }
+                        pending.prediction.loading = None;
+                        pending.prediction.composing = Some(ComposingOverlay {
+                            input: snapshot.input,
+                            state,
+                        });
+                        (true, pending.state_callback.clone())
+                    };
+                    (published, has_correction, callback)
+                }
+            };
+            if published {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    provider.record_metrics(InputMetricsDelta {
+                        ai_shown_count: 1,
+                        ai_correction_shown_count: u64::from(has_correction),
+                        ..InputMetricsDelta::default()
+                    })
+                }));
+            }
+            if let Some(callback) = callback {
+                let _ = catch_unwind(AssertUnwindSafe(|| callback()));
             }
         }
     }

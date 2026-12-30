@@ -267,6 +267,8 @@ final class FakeEngine {
     var nativeReady = true
     var pendingState = KeyTaoImeState.empty
     var resetCount = 0
+    var clearCompositionCount = 0
+    var forgottenTexts: [String] = []
     var processedKeys: [UInt32] = []
 
     func state() -> KeyTaoImeState { pendingState }
@@ -275,6 +277,29 @@ final class FakeEngine {
         resetCount += 1
         pendingState = .empty
         return .empty
+    }
+
+    func clearComposition() -> KeyTaoImeState {
+        clearCompositionCount += 1
+        var out = pendingState
+        out.prediction = false
+        out.predictionSource = nil
+        out.candidates = []
+        out.preedit = ""
+        pendingState = out
+        return out
+    }
+
+    func forgetHabitSuggestion(_ text: String) -> KeyTaoImeState? {
+        forgottenTexts.append(text)
+        var out = pendingState
+        out.candidates.removeAll { $0.text == text }
+        if out.candidates.isEmpty {
+            out.prediction = false
+            out.predictionSource = nil
+        }
+        pendingState = out
+        return out
     }
 
     func processKey(_ key: UInt32) -> KeyTaoImeState {
@@ -372,6 +397,7 @@ final class MarkedTextHarness {
     var replayingPendingHostAction = false
     var hostTextMutationDepth = 0
     var invalidateCloudCount = 0
+    var discardPredictionAfterDeleteCount = 0
     var cancelBackspaceSelectionCount = 0
     var deleteSegmentCount = 0
     var lastMessage: String?
@@ -382,12 +408,16 @@ final class MarkedTextHarness {
         inputDocumentIdentifier = document
     }
 
-    func updateCloudBar() {}
+    func updateCloudBar(isAsyncPredictionUpdate: Bool = false) {}
     func recordEditForUndo(_ kind: EditUndoKind, text: String) {
         editUndoStack.append(EditUndoEntry(kind: kind, text: text))
         editRedoStack.removeAll()
     }
     func invalidateCloudPredictionContext() { invalidateCloudCount += 1 }
+    func discardPredictionAfterHostDelete() {
+        guard !resettingInputContext, !currentState.hasComposition else { return }
+        discardPredictionAfterDeleteCount += 1
+    }
     func invalidatePredictionBeforeHostEdit() {
         guard !resettingInputContext, !currentState.hasComposition else { return }
         invalidateCloudPredictionContext()
@@ -882,6 +912,44 @@ do {
     bs.handleBackspaceGesture("deleteSegment", count: 1)
     bs.handleBackspaceGesture("end", count: 1)
     expect("backspace-gesture", "hold-to-delete crossing into deleteSegment does not stall", bs.deleteSegmentCount, 1)
+    expect("backspace-gesture", "host Backspace discards held-back habit pair instead of finalizing it", bs.discardPredictionAfterDeleteCount >= 4 && bs.invalidateCloudCount == 0, true)
+
+    // Input habits: closing the suggestion row with × must only remove the row
+    // and must NOT call invalidateCloudPredictionContext (which breaks the habit chain).
+    do {
+        let h = MarkedTextHarness(model: HostModel(name: "habit-dismiss"))
+        var st = KeyTaoImeState.empty
+        st.candidates = [
+            KeyTaoCandidate(text: "下午", comment: nil, index: 0),
+            KeyTaoCandidate(text: "开会", comment: nil, index: 1),
+        ]
+        st.prediction = true
+        st.predictionSource = "habit"
+        h.currentState = st
+        h.dismissCloudPrediction()
+        expect("habit-dismiss", "dismiss removes the post-commit suggestion row", h.currentState.prediction, false)
+        expect("habit-dismiss", "dismiss clears visible suggestions", h.currentState.candidates.isEmpty, true)
+        expect("habit-dismiss", "dismiss does NOT break the habit chain via invalidateCloudPredictionContext", h.invalidateCloudCount, 0)
+    }
+
+    // Input habits: forgetting one suggestion calls engine.forgetHabitSuggestion and shows returned state.
+    do {
+        let h = MarkedTextHarness(model: HostModel(name: "habit-forget"))
+        var st = KeyTaoImeState.empty
+        st.candidates = [
+            KeyTaoCandidate(text: "下午", comment: nil, index: 0),
+            KeyTaoCandidate(text: "开会", comment: nil, index: 1),
+        ]
+        st.prediction = true
+        st.predictionSource = "habit"
+        h.engine.pendingState = st
+        h.currentState = st
+        h.forgetHabitSuggestion("下午")
+        expect("habit-forget", "engine received forgotten suggestion text", h.engine.forgottenTexts, ["下午"])
+        expect("habit-forget", "returned state replaces visible suggestions", h.currentState.candidates.map(\.text), ["开会"])
+        expect("habit-forget", "row stays visible with remaining habits", h.currentState.prediction, true)
+        expect("habit-forget", "forget does not invalidate prediction context", h.invalidateCloudCount, 0)
+    }
 
     // M10: Cursor tap in the same document must not reset clipboard state (preserving in-flight
     // multi-image capture and visible suggestion bar), while switching documents resets clipboard state.

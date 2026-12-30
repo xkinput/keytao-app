@@ -649,6 +649,7 @@ impl Session {
             sel_end: caret,
             candidates,
             prediction: false,
+            prediction_source: None,
             prediction_loading: false,
             cloud_start: None,
             cloud_focused: false,
