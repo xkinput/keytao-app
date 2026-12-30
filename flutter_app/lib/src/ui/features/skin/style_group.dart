@@ -57,8 +57,8 @@ class SkinStyleGroup extends StatelessWidget {
   }
 
   @override
-  Widget build(BuildContext context) => SliceListenableBuilder(
-    listenable: Listenable.merge([_controller.skinPageListenable, values]),
+  Widget build(BuildContext context) => VisibleListenableBuilder(
+    listenable: Listenable.merge([_controller, values]),
     builder: (context, _) => _buildContent(context),
   );
 

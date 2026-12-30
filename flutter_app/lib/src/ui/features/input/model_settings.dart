@@ -311,20 +311,27 @@ class _ModelSettingsState extends State<_ModelSettings> {
     }
     final downloading =
         c.isManagingWanxiangGrammar && c.managingGrammarModelId == option.id;
-    final percent = c.wanxiangGrammarProgress?.percent ?? 0;
-    return AppButton(
-      !downloading
-          ? AppStrings.download
-          : percent > 0
-          ? '下载中 $percent%'
-          : '下载中…',
-      key: ValueKey('model-download-${option.id}'),
-      rank: ButtonRank.ghost,
-      semanticsLabel: downloading ? null : '下载${option.shortName}',
-      busy: downloading,
-      onPress: _saving == null && c.canManageGrammarModel(option)
-          ? () => c.manageGrammarModel(option.id, true)
-          : null,
+    Widget buildButton() {
+      final percent = c.wanxiangGrammarProgress?.percent ?? 0;
+      return AppButton(
+        !downloading
+            ? AppStrings.download
+            : percent > 0
+            ? '下载中 $percent%'
+            : '下载中…',
+        key: ValueKey('model-download-${option.id}'),
+        rank: ButtonRank.ghost,
+        semanticsLabel: downloading ? null : '下载${option.shortName}',
+        busy: downloading,
+        onPress: _saving == null && c.canManageGrammarModel(option)
+            ? () => c.manageGrammarModel(option.id, true)
+            : null,
+      );
+    }
+    if (!downloading) return buildButton();
+    return ListenableBuilder(
+      listenable: c.progressListenable,
+      builder: (context, _) => buildButton(),
     );
   }
 }

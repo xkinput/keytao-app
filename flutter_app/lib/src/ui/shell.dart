@@ -49,6 +49,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   bool _cloudDialogOpen = false;
   bool _recommendedKeyboardDialogOpen = false;
   late AppPage _shown = widget.controller.activePage;
+  late bool _builtBridgeReady = widget.controller.bridgeReady;
 
   /// How far each page has moved its header and the bottom bar away.
   final _collapse = {
@@ -61,8 +62,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     widget.controller.attachRouteConsumer();
     widget.controller.setWindowTitle();
-    widget.controller.navigationListenable.addListener(_controllerChanged);
-    widget.controller.actionsListenable.addListener(_controllerChanged);
+    widget.controller.addListener(_controllerChanged);
+    widget.controller.activePageChanges.addListener(_controllerChanged);
     _controllerChanged();
   }
 
@@ -76,16 +77,16 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.detachRouteConsumer();
-      oldWidget.controller.navigationListenable.removeListener(
-        _controllerChanged,
-      );
-      oldWidget.controller.actionsListenable.removeListener(
+      oldWidget.controller.removeListener(_controllerChanged);
+      oldWidget.controller.activePageChanges.removeListener(
         _controllerChanged,
       );
       widget.controller.attachRouteConsumer();
       widget.controller.setWindowTitle();
-      widget.controller.navigationListenable.addListener(_controllerChanged);
-      widget.controller.actionsListenable.addListener(_controllerChanged);
+      widget.controller.addListener(_controllerChanged);
+      widget.controller.activePageChanges.addListener(_controllerChanged);
+      _shown = widget.controller.activePage;
+      _builtBridgeReady = widget.controller.bridgeReady;
       _controllerChanged();
     } else if (oldWidget.onboardingReady != widget.onboardingReady) {
       _controllerChanged();
@@ -99,8 +100,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     }
     WidgetsBinding.instance.removeObserver(this);
     widget.controller.detachRouteConsumer();
-    widget.controller.navigationListenable.removeListener(_controllerChanged);
-    widget.controller.actionsListenable.removeListener(_controllerChanged);
+    widget.controller.removeListener(_controllerChanged);
+    widget.controller.activePageChanges.removeListener(_controllerChanged);
     for (final collapse in _collapse.values) {
       collapse.dispose();
     }
@@ -109,11 +110,20 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   void _controllerChanged() {
     final c = widget.controller;
+    var needsRebuild = false;
     if (_shown != c.activePage) {
       _collapse[_shown]!.value = 0;
       _shown = c.activePage;
       _collapse[_shown]!.value = 0;
       closeSubPages(c);
+      needsRebuild = true;
+    }
+    if (_builtBridgeReady != c.bridgeReady) {
+      _builtBridgeReady = c.bridgeReady;
+      needsRebuild = true;
+    }
+    if (needsRebuild && mounted) {
+      setState(() {});
     }
     _schedulePendingRoute();
     final reason =
@@ -327,13 +337,10 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) => CoveredPage(
-    child: ListenableBuilder(
-      listenable: widget.controller.navigationListenable,
-      builder: _build,
-    ),
+    child: _build(context),
   );
 
-  Widget _build(BuildContext context, Widget? _) {
+  Widget _build(BuildContext context) {
     final c = widget.controller;
     final builders = <AppPage, Widget Function()>{
       AppPage.input: () => InputPage(controller: c),

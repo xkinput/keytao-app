@@ -27,6 +27,7 @@ Future<void> openTinyAsrPage(
       controller: controller,
       selectWhenReady: selectWhenReady,
     ),
+    listenable: const AlwaysStoppedAnimation(null),
   );
 }
 
@@ -66,7 +67,7 @@ class _TinyAsrPageState extends State<TinyAsrPage> {
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: widget.controller.settingsPageListenable,
+    listenable: widget.controller,
     builder: (context, _) {
       final c = widget.controller;
       final status = c.tinyAsr;
@@ -90,26 +91,46 @@ class _TinyAsrPageState extends State<TinyAsrPage> {
                 : SettingGroup(
                     children: [
                       for (final lang in languages)
-                        _TinyAsrLanguageRow(
-                          language: lang,
-                          traditional: status.traditional,
-                          downloading: downloadingId == lang.id,
-                          doneBytes: c.tinyAsrDownloadDoneBytes,
-                          totalBytes: c.tinyAsrDownloadTotalBytes,
-                          showDelete:
-                              lang.installed &&
-                              downloadingId != lang.id &&
-                              !languages.any(
-                                (other) =>
-                                    other.pack == lang.pack && other.enabled,
-                              ),
-                          switchEnabled: downloadingId == lang.id || !busy,
-                          actionsEnabled: !busy,
-                          onToggle: (next) => c.setTinyAsrLanguage(lang.id, next),
-                          onTraditionalChanged: (value) =>
-                              c.setTinyAsrTraditional(value),
-                          onDelete: () => c.deleteTinyAsrPack(lang.pack),
-                        ),
+                        if (downloadingId == lang.id)
+                          ListenableBuilder(
+                            listenable: c.progressListenable,
+                            builder: (context, _) => _TinyAsrLanguageRow(
+                              language: lang,
+                              traditional: status.traditional,
+                              downloading: true,
+                              doneBytes: c.tinyAsrDownloadDoneBytes,
+                              totalBytes: c.tinyAsrDownloadTotalBytes,
+                              showDelete: false,
+                              switchEnabled: true,
+                              actionsEnabled: !busy,
+                              onToggle: (next) =>
+                                  c.setTinyAsrLanguage(lang.id, next),
+                              onTraditionalChanged: (value) =>
+                                  c.setTinyAsrTraditional(value),
+                              onDelete: () => c.deleteTinyAsrPack(lang.pack),
+                            ),
+                          )
+                        else
+                          _TinyAsrLanguageRow(
+                            language: lang,
+                            traditional: status.traditional,
+                            downloading: false,
+                            doneBytes: BigInt.zero,
+                            totalBytes: BigInt.zero,
+                            showDelete:
+                                lang.installed &&
+                                !languages.any(
+                                  (other) =>
+                                      other.pack == lang.pack && other.enabled,
+                                ),
+                            switchEnabled: !busy,
+                            actionsEnabled: !busy,
+                            onToggle: (next) =>
+                                c.setTinyAsrLanguage(lang.id, next),
+                            onTraditionalChanged: (value) =>
+                                c.setTinyAsrTraditional(value),
+                            onDelete: () => c.deleteTinyAsrPack(lang.pack),
+                          ),
                     ],
                   ),
           ),

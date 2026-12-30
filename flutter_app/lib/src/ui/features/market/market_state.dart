@@ -67,6 +67,7 @@ class MarketState extends ChangeNotifier {
     _cachedActiveThemeId = controller.activeThemeId;
     _lastAccountId = controller.accountUser?.id;
     controller.addListener(_onControllerChanged);
+    controller.progressListenable.addListener(_onProgressChanged);
     _catalogRevision = marketCatalogRevision(controller);
     _catalogRevision.addListener(_onCatalogChanged);
   }
@@ -333,6 +334,33 @@ class MarketState extends ChangeNotifier {
     }
   }
 
+  void _onProgressChanged() {
+    if (_disposed) return;
+    var dirty = false;
+    final transfer = controller.cloudTransferProgress;
+    if (transfer != null &&
+        transfer.direction == 'download' &&
+        _downloads.containsKey(transfer.schemeKey)) {
+      final fraction = transfer.totalBytes > BigInt.zero
+          ? (transfer.bytesTransferred.toDouble() /
+                    transfer.totalBytes.toDouble())
+                .clamp(0.0, 1.0)
+          : null;
+      if (_downloads[transfer.schemeKey] != fraction) {
+        _downloads[transfer.schemeKey] = fraction;
+        dirty = true;
+      }
+    }
+    if (!dirty &&
+        _installed.values.any((e) => e.kind == MarketKindDto.scheme) &&
+        (controller.hasPackageDeployProgress ||
+            controller.isDeploying ||
+            controller.isImportingLibjd)) {
+      dirty = true;
+    }
+    if (dirty) _notify();
+  }
+
   void _onControllerChanged() {
     if (_disposed) return;
     var dirty = false;
@@ -408,6 +436,7 @@ class MarketState extends ChangeNotifier {
     _disposed = true;
     _searchTimer?.cancel();
     controller.removeListener(_onControllerChanged);
+    controller.progressListenable.removeListener(_onProgressChanged);
     _catalogRevision.removeListener(_onCatalogChanged);
     for (final notifier in _previewNotifiers.values) {
       notifier.dispose();

@@ -90,8 +90,8 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
     super.initState();
     _syncKnownEntitlement();
     WidgetsBinding.instance.addObserver(this);
-    widget.controller.aiPageListenable.addListener(_syncVisibilityAndCheck);
-    widget.controller.navigationListenable.addListener(_syncVisibilityAndCheck);
+    widget.controller.addListener(_syncVisibilityAndCheck);
+    widget.controller.activePageChanges.addListener(_syncVisibilityAndCheck);
   }
 
   @override
@@ -104,16 +104,12 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
   void didUpdateWidget(covariant AiPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
-      oldWidget.controller.aiPageListenable.removeListener(
+      oldWidget.controller.removeListener(_syncVisibilityAndCheck);
+      oldWidget.controller.activePageChanges.removeListener(
         _syncVisibilityAndCheck,
       );
-      oldWidget.controller.navigationListenable.removeListener(
-        _syncVisibilityAndCheck,
-      );
-      widget.controller.aiPageListenable.addListener(_syncVisibilityAndCheck);
-      widget.controller.navigationListenable.addListener(
-        _syncVisibilityAndCheck,
-      );
+      widget.controller.addListener(_syncVisibilityAndCheck);
+      widget.controller.activePageChanges.addListener(_syncVisibilityAndCheck);
     }
     _syncKnownEntitlement();
     if (oldWidget.controller.info.platform != widget.controller.info.platform &&
@@ -127,10 +123,8 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
-    widget.controller.aiPageListenable.removeListener(_syncVisibilityAndCheck);
-    widget.controller.navigationListenable.removeListener(
-      _syncVisibilityAndCheck,
-    );
+    widget.controller.removeListener(_syncVisibilityAndCheck);
+    widget.controller.activePageChanges.removeListener(_syncVisibilityAndCheck);
     WidgetsBinding.instance.removeObserver(this);
     _axGeneration++;
     _axRestartCheck?.cancel();
@@ -303,8 +297,8 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
   }
 
   @override
-  Widget build(BuildContext context) => SliceListenableBuilder(
-    listenable: widget.controller.aiPageListenable,
+  Widget build(BuildContext context) => VisibleListenableBuilder(
+    listenable: widget.controller,
     builder: (context, _) => _buildPage(context),
   );
 

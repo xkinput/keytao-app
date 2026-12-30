@@ -20,6 +20,7 @@ void openAbout(BuildContext context, AppController controller) {
     controller,
     (context) =>
         AboutPage(controller: controller, onBack: () => Navigator.pop(context)),
+    listenable: const AlwaysStoppedAnimation(null),
   );
 }
 
@@ -29,8 +30,8 @@ class AboutPage extends StatelessWidget {
   final VoidCallback? onBack;
 
   @override
-  Widget build(BuildContext context) => SliceListenableBuilder(
-    listenable: controller.aboutPageListenable,
+  Widget build(BuildContext context) => VisibleListenableBuilder(
+    listenable: controller,
     builder: (context, _) => _build(context),
   );
 

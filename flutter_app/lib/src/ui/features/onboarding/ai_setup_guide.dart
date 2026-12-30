@@ -134,17 +134,15 @@ class _AiSetupGuideState extends State<AiSetupGuide> {
     _wasUnknown = _entitlementUnknown;
     _wasReady = _doneCount == _count;
     _expanded = !_wasUnknown && !_wasReady;
-    widget.controller.aiPageListenable.addListener(_onControllerChanged);
+    widget.controller.addListener(_onControllerChanged);
   }
 
   @override
   void didUpdateWidget(covariant AiSetupGuide oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
-      oldWidget.controller.aiPageListenable.removeListener(
-        _onControllerChanged,
-      );
-      widget.controller.aiPageListenable.addListener(_onControllerChanged);
+      oldWidget.controller.removeListener(_onControllerChanged);
+      widget.controller.addListener(_onControllerChanged);
     }
     _syncReadyCollapse();
   }
@@ -159,7 +157,7 @@ class _AiSetupGuideState extends State<AiSetupGuide> {
 
   @override
   void dispose() {
-    widget.controller.aiPageListenable.removeListener(_onControllerChanged);
+    widget.controller.removeListener(_onControllerChanged);
     _practice.dispose();
     super.dispose();
   }

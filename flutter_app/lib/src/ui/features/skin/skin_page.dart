@@ -74,9 +74,9 @@ class _SkinPageState extends State<SkinPage> {
   }
 
   @override
-  Widget build(BuildContext context) => SliceListenableBuilder(
+  Widget build(BuildContext context) => VisibleListenableBuilder(
     listenable: Listenable.merge([
-      _controller.skinPageListenable,
+      _controller,
       _values,
       _tab(_controller),
     ]),

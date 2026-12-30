@@ -31,9 +31,15 @@ class SchemeCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final initial = view(context);
-    if (initial.job != null) {
-      return ListenableBuilder(
-        listenable: controller.downloadProgressListenable,
+    final tracksProgress =
+        initial.job != null ||
+        initial.actions.any((a) => a.busy) ||
+        controller.installingSchemeKey == initial.schemeKey ||
+        controller.deployingSchemeKey == initial.schemeKey ||
+        controller.hasPackageDeployProgress;
+    if (tracksProgress) {
+      return VisibleListenableBuilder(
+        listenable: controller.progressListenable,
         builder: (context, _) => _buildCard(context, view(context)),
       );
     }

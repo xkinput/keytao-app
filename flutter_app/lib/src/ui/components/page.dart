@@ -49,8 +49,8 @@ class PageVisibilityScope extends InheritedWidget {
 
 /// Like [ListenableBuilder], but defers rebuilds while the enclosing
 /// [PageVisibilityScope] reports `false` and flushes once when visible again.
-class SliceListenableBuilder extends StatefulWidget {
-  const SliceListenableBuilder({
+class VisibleListenableBuilder extends StatefulWidget {
+  const VisibleListenableBuilder({
     super.key,
     required this.listenable,
     required this.builder,
@@ -62,10 +62,11 @@ class SliceListenableBuilder extends StatefulWidget {
   final Widget? child;
 
   @override
-  State<SliceListenableBuilder> createState() => _SliceListenableBuilderState();
+  State<VisibleListenableBuilder> createState() =>
+      _VisibleListenableBuilderState();
 }
 
-class _SliceListenableBuilderState extends State<SliceListenableBuilder> {
+class _VisibleListenableBuilderState extends State<VisibleListenableBuilder> {
   ValueListenable<bool>? _visibility;
   bool _dirtyWhileHidden = false;
 
@@ -74,7 +75,7 @@ class _SliceListenableBuilderState extends State<SliceListenableBuilder> {
   @override
   void initState() {
     super.initState();
-    widget.listenable.addListener(_onSliceChanged);
+    widget.listenable.addListener(_onChanged);
   }
 
   @override
@@ -92,15 +93,15 @@ class _SliceListenableBuilderState extends State<SliceListenableBuilder> {
   }
 
   @override
-  void didUpdateWidget(covariant SliceListenableBuilder oldWidget) {
+  void didUpdateWidget(covariant VisibleListenableBuilder oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.listenable, widget.listenable)) {
-      oldWidget.listenable.removeListener(_onSliceChanged);
-      widget.listenable.addListener(_onSliceChanged);
+      oldWidget.listenable.removeListener(_onChanged);
+      widget.listenable.addListener(_onChanged);
     }
   }
 
-  void _onSliceChanged() {
+  void _onChanged() {
     if (!mounted) return;
     if (_isVisible) {
       _dirtyWhileHidden = false;
@@ -120,7 +121,7 @@ class _SliceListenableBuilderState extends State<SliceListenableBuilder> {
 
   @override
   void dispose() {
-    widget.listenable.removeListener(_onSliceChanged);
+    widget.listenable.removeListener(_onChanged);
     _visibility?.removeListener(_onVisibilityChanged);
     super.dispose();
   }
@@ -188,8 +189,6 @@ class _PageScaffoldState extends State<PageScaffold> {
   final _ownCollapse = ValueNotifier(0.0);
   final _sticky = GlobalKey();
   late ValueNotifier<double> _collapse;
-  (String, TextStyle, TextDirection, TextScaler)? _titleMeasureKey;
-  Size _titleSize = Size.zero;
 
   Size _measureTitle(
     String title,
@@ -197,18 +196,15 @@ class _PageScaffoldState extends State<PageScaffold> {
     TextDirection direction,
     TextScaler scaler,
   ) {
-    final key = (title, style, direction, scaler);
-    if (_titleMeasureKey == key) return _titleSize;
     final painter = TextPainter(
       text: TextSpan(text: title, style: style),
       maxLines: 1,
       textDirection: direction,
       textScaler: scaler,
     )..layout();
-    _titleSize = painter.size;
+    final size = painter.size;
     painter.dispose();
-    _titleMeasureKey = key;
-    return _titleSize;
+    return size;
   }
 
   @override

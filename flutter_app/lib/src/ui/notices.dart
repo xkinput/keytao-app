@@ -122,21 +122,26 @@ class AppUpdateView {
 
   /// Progress or the last error.
   Widget? details() {
-    final progress = controller.appUpdateProgress;
     if (controller.appUpdateBusy) {
-      return AppProgress(
-        label:
-            progress?.message ??
-            switch (controller.appUpdateAction) {
-              AppUpdateAction.download => AppStrings.appUpdateDownloading(
-                _locale,
-              ),
-              AppUpdateAction.restart => AppStrings.appUpdateInstalling(
-                _locale,
-              ),
-              _ => AppStrings.appUpdateOpening(_locale),
-            },
-        value: progress == null ? null : progress.percent / 100,
+      return VisibleListenableBuilder(
+        listenable: controller.progressListenable,
+        builder: (context, _) {
+          final progress = controller.appUpdateProgress;
+          return AppProgress(
+            label:
+                progress?.message ??
+                switch (controller.appUpdateAction) {
+                  AppUpdateAction.download => AppStrings.appUpdateDownloading(
+                    _locale,
+                  ),
+                  AppUpdateAction.restart => AppStrings.appUpdateInstalling(
+                    _locale,
+                  ),
+                  _ => AppStrings.appUpdateOpening(_locale),
+                },
+            value: progress == null ? null : progress.percent / 100,
+          );
+        },
       );
     }
     final error = controller.appUpdateActionError;
@@ -318,71 +323,74 @@ class SchemeUpdateBanner extends StatelessWidget {
   final SchemeUpdateDto update;
 
   @override
-  Widget build(BuildContext context) {
-    final c = controller, key = update.schemeKey;
-    final deploying = c.hasPackageDeployProgress
-        ? c.packageDeployLabel(key)
-        : c.isDeploying && c.deployingSchemeKey == key
-        ? AppStrings.deploying
-        : null;
-    final installing = deploying == null && c.installingSchemeKey == key;
-    final converting = installing && c.isImportingLibjd;
-    final loadingApp =
-        c.appUpdateBusy && c.appUpdateAction == AppUpdateAction.download;
-    final percent = installing
-        ? c.installProgress?.percent.clamp(0, 100)
-        : null;
+  Widget build(BuildContext context) => VisibleListenableBuilder(
+    listenable: controller.progressListenable,
+    builder: (context, _) {
+      final c = controller, key = update.schemeKey;
+      final deploying = c.hasPackageDeployProgress
+          ? c.packageDeployLabel(key)
+          : c.isDeploying && c.deployingSchemeKey == key
+          ? AppStrings.deploying
+          : null;
+      final installing = deploying == null && c.installingSchemeKey == key;
+      final converting = installing && c.isImportingLibjd;
+      final loadingApp =
+          c.appUpdateBusy && c.appUpdateAction == AppUpdateAction.download;
+      final percent = installing
+          ? c.installProgress?.percent.clamp(0, 100)
+          : null;
 
-    String text(String? value, String fallback) =>
-        value == null || value.trim().isEmpty ? fallback : value.trim();
-    final status = deploying == AppStrings.packageDeployQueued
-        ? deploying!
-        : deploying != null
-        ? text(
-            c.deploySteps
-                .where((step) => step.state == DeployStepState.neutral)
-                .lastOrNull
-                ?.message,
-            text(c.progress, AppStrings.deployingLibrime),
-          )
-        : text(
-            c.installProgress?.message,
-            converting ? text(c.progress, '正在转换词库…') : '正在更新…',
-          );
+      String text(String? value, String fallback) =>
+          value == null || value.trim().isEmpty ? fallback : value.trim();
+      final status = deploying == AppStrings.packageDeployQueued
+          ? deploying!
+          : deploying != null
+          ? text(
+              c.deploySteps
+                  .where((step) => step.state == DeployStepState.neutral)
+                  .lastOrNull
+                  ?.message,
+              text(c.progress, AppStrings.deployingLibrime),
+            )
+          : text(
+              c.installProgress?.message,
+              converting ? text(c.progress, '正在转换词库…') : '正在更新…',
+            );
 
-    return NoticeBanner(
-      icon: AppIcons.circleArrowUp,
-      title: c.packageDisplayName(key),
-      description: '→ ${update.latestVersion}',
-      actions: [
-        if (deploying == null && !installing)
-          AppButton(
-            AppStrings.update,
-            onPress: c.busy || loadingApp
-                ? null
-                : () => c.updateSchemePackage(key),
-          )
-        else if (installing && !converting && c.canCancelDownload)
-          AppButton(
-            AppStrings.cancel,
-            icon: AppIcons.x,
-            onPress: c.cancelDownload,
-          ),
-      ],
-      dismissLabel: AppStrings.close,
-      onDismiss: c.busy ? null : () => c.dismissSchemeUpdate(update),
-      child: deploying == null && !installing
-          ? null
-          : _below(
-              AppProgress(
-                label: status,
-                value: !installing
-                    ? null
-                    : percent != null && percent > 0
-                    ? percent / 100
-                    : c.installFraction,
-              ),
+      return NoticeBanner(
+        icon: AppIcons.circleArrowUp,
+        title: c.packageDisplayName(key),
+        description: '→ ${update.latestVersion}',
+        actions: [
+          if (deploying == null && !installing)
+            AppButton(
+              AppStrings.update,
+              onPress: c.busy || loadingApp
+                  ? null
+                  : () => c.updateSchemePackage(key),
+            )
+          else if (installing && !converting && c.canCancelDownload)
+            AppButton(
+              AppStrings.cancel,
+              icon: AppIcons.x,
+              onPress: c.cancelDownload,
             ),
-    );
-  }
+        ],
+        dismissLabel: AppStrings.close,
+        onDismiss: c.busy ? null : () => c.dismissSchemeUpdate(update),
+        child: deploying == null && !installing
+            ? null
+            : _below(
+                AppProgress(
+                  label: status,
+                  value: !installing
+                      ? null
+                      : percent != null && percent > 0
+                      ? percent / 100
+                      : c.installFraction,
+                ),
+              ),
+      );
+    },
+  );
 }

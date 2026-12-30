@@ -1640,7 +1640,9 @@ void main() {
         }
       }
       var changes = 0;
+      var progressChanges = 0;
       controller.addListener(() => changes++);
+      controller.progressListenable.addListener(() => progressChanges++);
       android.progress.add(
         const InstallProgressDto(
           stage: 'downloading',
@@ -1651,6 +1653,7 @@ void main() {
       await settle();
       expect(controller.progress, 'latest download tick');
       expect(changes, 0);
+      expect(progressChanges, 0);
       android.progress.add(
         const InstallProgressDto(
           stage: 'extracting',
@@ -1660,6 +1663,7 @@ void main() {
       );
       await settle();
       expect(changes, 1);
+      expect(progressChanges, 1);
       android.progress.add(
         const InstallProgressDto(
           stage: 'extracting',
@@ -1669,7 +1673,8 @@ void main() {
       );
       await settle();
       expect(controller.installFraction, .8);
-      expect(changes, 2);
+      expect(changes, 1);
+      expect(progressChanges, 2);
       expect(controller.operationLogs, logs);
     },
   );
@@ -1678,14 +1683,16 @@ void main() {
     await controller.connectEvents();
     await settle();
     var changes = 0;
+    var progressChanges = 0;
     controller.addListener(() => changes++);
-    for (final (direction, key, bytes, total, expected) in [
-      ('upload', 'keytao', 0, 0, 1),
-      ('upload', 'keytao', 0, 1000, 2),
-      ('upload', 'keytao', 9, 1000, 2),
-      ('upload', 'keytao', 10, 1000, 3),
-      ('upload', 'rime_ice', 10, 1000, 4),
-      ('download', 'rime_ice', 10, 1000, 5),
+    controller.progressListenable.addListener(() => progressChanges++);
+    for (final (direction, key, bytes, total, expectedState, expectedProgress) in [
+      ('upload', 'keytao', 0, 0, 1, 1),
+      ('upload', 'keytao', 0, 1000, 1, 2),
+      ('upload', 'keytao', 9, 1000, 1, 2),
+      ('upload', 'keytao', 10, 1000, 1, 3),
+      ('upload', 'rime_ice', 10, 1000, 2, 4),
+      ('download', 'rime_ice', 10, 1000, 3, 5),
     ]) {
       final progress = CloudTransferProgressDto(
         direction: direction,
@@ -1701,7 +1708,8 @@ void main() {
       );
       await settle();
       expect(controller.cloudTransferProgress, same(progress));
-      expect(changes, expected);
+      expect(changes, expectedState);
+      expect(progressChanges, expectedProgress);
     }
   });
 

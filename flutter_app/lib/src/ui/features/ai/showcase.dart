@@ -269,8 +269,8 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
     // Re-check visibility if window dimensions changed.
     MediaQuery.sizeOf(context);
     _scheduleVisibilityCheck();
-    return SliceListenableBuilder(
-      listenable: widget.controller.aiPageListenable,
+    return VisibleListenableBuilder(
+      listenable: widget.controller,
       builder: (context, _) => _buildSection(context),
     );
   }
@@ -345,6 +345,7 @@ class _AiFeatureShowcaseState extends State<AiFeatureShowcase>
       rawTheme,
       palette: palette,
       userRoot: widget.controller.info.userRoot,
+      devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
     );
 
     final controls = [

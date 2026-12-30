@@ -143,8 +143,8 @@ class _AiCurrentPlanCardState extends State<AiCurrentPlanCard> {
   }
 
   @override
-  Widget build(BuildContext context) => SliceListenableBuilder(
-    listenable: c.aiPageListenable,
+  Widget build(BuildContext context) => VisibleListenableBuilder(
+    listenable: c,
     builder: (context, _) {
       final hero =
           widget.showRefresh ||

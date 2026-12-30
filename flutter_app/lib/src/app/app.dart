@@ -172,7 +172,7 @@ class _AppActionPresenterState extends State<_AppActionPresenter> {
   @override
   void initState() {
     super.initState();
-    widget.controller.actionsListenable.addListener(_onChanged);
+    widget.controller.addListener(_onChanged);
     _onChanged();
   }
 
@@ -180,15 +180,15 @@ class _AppActionPresenterState extends State<_AppActionPresenter> {
   void didUpdateWidget(covariant _AppActionPresenter oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
-      oldWidget.controller.actionsListenable.removeListener(_onChanged);
-      widget.controller.actionsListenable.addListener(_onChanged);
+      oldWidget.controller.removeListener(_onChanged);
+      widget.controller.addListener(_onChanged);
       _onChanged();
     }
   }
 
   @override
   void dispose() {
-    widget.controller.actionsListenable.removeListener(_onChanged);
+    widget.controller.removeListener(_onChanged);
     super.dispose();
   }
 

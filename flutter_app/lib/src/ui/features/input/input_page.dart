@@ -20,8 +20,8 @@ class InputPage extends StatelessWidget {
   final AppController controller;
 
   @override
-  Widget build(BuildContext context) => SliceListenableBuilder(
-    listenable: controller.inputPageListenable,
+  Widget build(BuildContext context) => VisibleListenableBuilder(
+    listenable: controller,
     builder: (context, _) => _build(context),
   );
 

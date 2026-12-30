@@ -135,7 +135,10 @@ class _CloudPackageTransferDialogState
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: widget.controller,
+    listenable: Listenable.merge([
+      widget.controller,
+      widget.controller.progressListenable,
+    ]),
     builder: (context, _) {
       final palette = AppPalette.of(context);
       final progress = widget.controller.cloudTransferProgress;

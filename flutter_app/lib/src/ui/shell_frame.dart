@@ -390,7 +390,10 @@ class ShellFrame extends StatelessWidget {
                               ),
                             ),
                             child: ListenableBuilder(
-                              listenable: controller.shellChromeListenable,
+                              listenable: Listenable.merge([
+                                controller,
+                                controller.activePageChanges,
+                              ]),
                               builder: (context, child) => _StartupFailure(
                                 controller,
                                 hidden:
@@ -542,7 +545,7 @@ class _SideNavigation extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: controller.shellChromeListenable,
+    listenable: Listenable.merge([controller, controller.activePageChanges]),
     builder: (context, _) => _build(context),
   );
 
@@ -955,7 +958,7 @@ class _NavigationItems extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: controller.shellChromeListenable,
+    listenable: Listenable.merge([controller, controller.activePageChanges]),
     builder: (context, _) => _build(context),
   );
 

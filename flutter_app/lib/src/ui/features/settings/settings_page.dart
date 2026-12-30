@@ -17,8 +17,8 @@ class InputSettingsPage extends StatelessWidget {
   final AppController controller;
 
   @override
-  Widget build(BuildContext context) => SliceListenableBuilder(
-    listenable: controller.settingsPageListenable,
+  Widget build(BuildContext context) => VisibleListenableBuilder(
+    listenable: controller,
     builder: (context, _) => ShellPage(
       controller: controller,
       page: AppPage.settings,

@@ -78,8 +78,8 @@ class _MarketPageState extends State<MarketPage> {
   @override
   void initState() {
     super.initState();
-    widget.controller.actionsListenable.addListener(_onControllerChanged);
-    widget.controller.navigationListenable.addListener(_syncActivation);
+    widget.controller.addListener(_onControllerChanged);
+    widget.controller.activePageChanges.addListener(_syncActivation);
   }
 
   @override
@@ -93,14 +93,10 @@ class _MarketPageState extends State<MarketPage> {
   void didUpdateWidget(MarketPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
-      oldWidget.controller.actionsListenable.removeListener(
-        _onControllerChanged,
-      );
-      oldWidget.controller.navigationListenable.removeListener(
-        _syncActivation,
-      );
-      widget.controller.actionsListenable.addListener(_onControllerChanged);
-      widget.controller.navigationListenable.addListener(_syncActivation);
+      oldWidget.controller.removeListener(_onControllerChanged);
+      oldWidget.controller.activePageChanges.removeListener(_syncActivation);
+      widget.controller.addListener(_onControllerChanged);
+      widget.controller.activePageChanges.addListener(_syncActivation);
       _state?.removeListener(_syncSearchText);
       _state = null;
       _wasActive = false;
@@ -110,8 +106,8 @@ class _MarketPageState extends State<MarketPage> {
 
   @override
   void dispose() {
-    widget.controller.actionsListenable.removeListener(_onControllerChanged);
-    widget.controller.navigationListenable.removeListener(_syncActivation);
+    widget.controller.removeListener(_onControllerChanged);
+    widget.controller.activePageChanges.removeListener(_syncActivation);
     _state?.removeListener(_syncSearchText);
     _search.dispose();
     super.dispose();
@@ -257,8 +253,8 @@ class _MarketPageState extends State<MarketPage> {
   }
 
   @override
-  Widget build(BuildContext context) => SliceListenableBuilder(
-    listenable: widget.controller.navigationListenable,
+  Widget build(BuildContext context) => VisibleListenableBuilder(
+    listenable: widget.controller.activePageChanges,
     builder: (context, _) {
       if (_state == null) _syncActivation();
       return _buildBody(context);
@@ -283,8 +279,8 @@ class _MarketPageState extends State<MarketPage> {
     }
     final windowWidth = MediaQuery.sizeOf(context).width;
 
-    return SliceListenableBuilder(
-      listenable: Listenable.merge([widget.controller.marketPageListenable, state]),
+    return VisibleListenableBuilder(
+      listenable: Listenable.merge([widget.controller, state]),
       builder: (context, _) {
         final items = state.visibleItems;
         final kindLabel = marketKindLabel(state.kind);

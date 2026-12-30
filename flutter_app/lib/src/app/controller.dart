@@ -48,7 +48,128 @@ import 'strings.dart';
 
 export '../billing/billing_service.dart' show BillingChannel;
 
-part 'controller_signals.dart';
+class _ProgressNotifier extends ChangeNotifier {
+  void notify() {
+    if (hasListeners) notifyListeners();
+  }
+}
+
+bool _jsonDeepEquals(Object? a, Object? b) {
+  if (identical(a, b)) return true;
+  if (a is Map && b is Map) {
+    if (a.length != b.length) return false;
+    for (final entry in a.entries) {
+      if (!b.containsKey(entry.key) ||
+          !_jsonDeepEquals(entry.value, b[entry.key])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (a is List && b is List) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (!_jsonDeepEquals(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  return a == b;
+}
+
+bool _schemaSwitchEquals(SchemaSwitchDto a, SchemaSwitchDto b) =>
+    a.schemaId == b.schemaId &&
+    a.name == b.name &&
+    a.value == b.value &&
+    a.title == b.title &&
+    a.toggle == b.toggle &&
+    listEquals(a.states, b.states) &&
+    listEquals(a.options, b.options);
+
+bool _schemaSwitchListEquals(
+  List<SchemaSwitchDto> a,
+  List<SchemaSwitchDto> b,
+) {
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (!_schemaSwitchEquals(a[i], b[i])) return false;
+  }
+  return true;
+}
+
+bool _localSchemaEquals(LocalSchemaDto? a, LocalSchemaDto? b) {
+  if (identical(a, b)) return true;
+  if (a == null || b == null) return false;
+  return a.installed == b.installed &&
+      a.deployed == b.deployed &&
+      a.buildAvailable == b.buildAvailable &&
+      a.version == b.version &&
+      a.installedScheme == b.installedScheme &&
+      a.installedSchemeVersion == b.installedSchemeVersion &&
+      a.deployWarning == b.deployWarning &&
+      listEquals(a.schemas, b.schemas);
+}
+
+bool _isolatedPackageEquals(IsolatedPackageDto a, IsolatedPackageDto b) =>
+    a.packageKey == b.packageKey &&
+    a.displayName == b.displayName &&
+    a.active == b.active &&
+    a.ready == b.ready &&
+    a.engine == b.engine &&
+    listEquals(a.schemas, b.schemas);
+
+bool _isolatedPackageListEquals(
+  List<IsolatedPackageDto> a,
+  List<IsolatedPackageDto> b,
+) {
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (!_isolatedPackageEquals(a[i], b[i])) return false;
+  }
+  return true;
+}
+
+bool _keyboardVariantEquals(
+  KeyboardVariantSummaryDto a,
+  KeyboardVariantSummaryDto b,
+) =>
+    a.id == b.id &&
+    a.name == b.name &&
+    a.current == b.current &&
+    a.hasMnemonics == b.hasMnemonics &&
+    a.previewLayoutJson == b.previewLayoutJson &&
+    listEquals(a.recommendedSchemas, b.recommendedSchemas);
+
+bool _keyboardSummaryEquals(KeyboardSummaryDto a, KeyboardSummaryDto b) {
+  if (a.id != b.id ||
+      a.name != b.name ||
+      a.description != b.description ||
+      a.builtIn != b.builtIn ||
+      a.current != b.current ||
+      a.hasMnemonics != b.hasMnemonics ||
+      a.previewLayoutJson != b.previewLayoutJson ||
+      !listEquals(a.recommendedSchemas, b.recommendedSchemas) ||
+      a.variants.length != b.variants.length) {
+    return false;
+  }
+  for (var i = 0; i < a.variants.length; i++) {
+    if (!_keyboardVariantEquals(a.variants[i], b.variants[i])) return false;
+  }
+  return true;
+}
+
+bool _keyboardSummaryListEquals(
+  List<KeyboardSummaryDto> a,
+  List<KeyboardSummaryDto> b,
+) {
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (!_keyboardSummaryEquals(a[i], b[i])) return false;
+  }
+  return true;
+}
 
 enum AiSubscriptionEntryReason {
   general,
@@ -458,31 +579,20 @@ class AppController extends ChangeNotifier {
   });
   BridgeInfo _info;
   BridgeInfo get info => _info;
-  final _signals = _ControllerSignals();
+  final _progressChanges = _ProgressNotifier();
 
-  Listenable _slice(_SliceNotifier notifier) {
-    _signals.ensureBaseline(this);
-    return notifier;
+  /// Fires on running progress ticks (download percentages, deploy step text,
+  /// speech/grammar model downloads, cloud transfers) without triggering
+  /// full-page rebuilds on [AppController].
+  Listenable get progressListenable => _progressChanges;
+
+  void _progressChanged() {
+    if (!_disposed) _progressChanges.notify();
   }
-
-  Listenable get navigationListenable => _slice(_signals.navigation);
-  Listenable get themeSchemeListenable => _slice(_signals.themeScheme);
-  Listenable get actionsListenable => _slice(_signals.actions);
-  Listenable get shellChromeListenable => _slice(_signals.shellChrome);
-  Listenable get noticesListenable => _slice(_signals.notices);
-  Listenable get downloadProgressListenable => _slice(_signals.downloadProgress);
-  Listenable get inputPageListenable => _slice(_signals.inputPage);
-  Listenable get skinPageListenable => _slice(_signals.skinPage);
-  Listenable get marketPageListenable => _slice(_signals.marketPage);
-  Listenable get libraryPageListenable => _slice(_signals.libraryPage);
-  Listenable get aiPageListenable => _slice(_signals.aiPage);
-  Listenable get settingsPageListenable => _slice(_signals.settingsPage);
-  Listenable get aboutPageListenable => _slice(_signals.aboutPage);
 
   @override
   void notifyListeners() {
     if (_disposed) return;
-    _signals.dispatch(this);
     super.notifyListeners();
   }
   Future<BridgeInfo> Function()? _initializeBridge;
@@ -695,7 +805,6 @@ class AppController extends ChangeNotifier {
   };
 
   PendingAppRoute? _pendingRoute;
-  int _actionEventNonce = 0;
   bool _onboardingBlocking = false;
   int _routeConsumerCount = 0;
 
@@ -722,7 +831,6 @@ class AppController extends ChangeNotifier {
 
   void requestVoiceSettingsRoute() {
     _pendingRoute = const PendingAppRoute.voiceSettings();
-    _actionEventNonce++;
     _changed();
   }
 
@@ -732,7 +840,6 @@ class AppController extends ChangeNotifier {
         cloudProfileBlocking ||
         !bridgeReady) {
       _pendingRoute = PendingAppRoute.page(page);
-      _actionEventNonce++;
       _changed();
       return;
     }
@@ -844,7 +951,6 @@ class AppController extends ChangeNotifier {
       word: nonEmpty(uri.queryParameters['word']),
       code: nonEmpty(uri.queryParameters['code']),
     ));
-    _actionEventNonce++;
     _changed();
     return true;
   }
@@ -1043,7 +1149,6 @@ class AppController extends ChangeNotifier {
       if (wordWindowPaths.containsValue(action.action) ||
           CandidateQuickAction.fromWire(action.action) != null) {
         _pendingLuaActions.add(action);
-        _actionEventNonce++;
         _changed();
       }
     } catch (_) {
@@ -1073,7 +1178,6 @@ class AppController extends ChangeNotifier {
 
   void showToast(String message) {
     _pendingToast = message;
-    _actionEventNonce++;
     _changed();
   }
 
@@ -1097,7 +1201,6 @@ class AppController extends ChangeNotifier {
       activateOnConfirm: activateOnConfirm,
       convert: convert,
     );
-    _actionEventNonce++;
     _changed();
   }
 
@@ -1134,7 +1237,6 @@ class AppController extends ChangeNotifier {
       activateOnConfirm: activateOnConfirm,
       convert: convert,
     );
-    _actionEventNonce++;
     return true;
   }
 
@@ -1173,7 +1275,10 @@ class AppController extends ChangeNotifier {
       (!isMobile || !busyOutsideDeployment);
   int _releaseRequest = 0;
   int _schemeUpdatesRequest = 0;
-  AppPage activePage = AppPage.input;
+  final _activePage = ValueNotifier<AppPage>(AppPage.input);
+  ValueListenable<AppPage> get activePageChanges => _activePage;
+  AppPage get activePage => _activePage.value;
+  set activePage(AppPage value) => _activePage.value = value;
   late final _reduceMotion = ValueNotifier(info.reduceMotion);
   ValueListenable<bool> get reduceMotionChanges => _reduceMotion;
   bool get reduceMotion => _reduceMotion.value;
@@ -3190,16 +3295,24 @@ class AppController extends ChangeNotifier {
         if (event.cloudTransferProgress case final value?) {
           final previous = cloudTransferProgress;
           cloudTransferProgress = value;
-          if (previous == null ||
+          final stageChanged =
+              previous == null ||
               previous.direction != value.direction ||
-              previous.schemeKey != value.schemeKey ||
-              _cloudTransferPercent(previous) != _cloudTransferPercent(value)) {
+              previous.schemeKey != value.schemeKey;
+          final percentChanged =
+              previous == null ||
+              _cloudTransferPercent(previous) != _cloudTransferPercent(value);
+          if (stageChanged) {
             _changed();
+            _progressChanged();
+          } else if (percentChanged) {
+            _progressChanged();
           }
           return;
         }
         if (event.deployProgress case final value?) {
           _receiveDeployProgress(value);
+          return;
         }
         if (isWindows) {
           if (event.windowsImeStatus case final status?) {
@@ -3282,36 +3395,60 @@ class AppController extends ChangeNotifier {
       ? null
       : value.bytesTransferred * BigInt.from(100) ~/ value.totalBytes;
 
+  @visibleForTesting
+  void receiveInstallProgressForTest(InstallProgressDto value) =>
+      _receiveInstallProgress(value);
+
   void _receiveInstallProgress(InstallProgressDto value) {
-    bool changedFrom(InstallProgressDto? previous) =>
+    bool percentChangedFrom(InstallProgressDto? previous) =>
         previous?.stage != value.stage || previous?.percent != value.percent;
 
     if (value.stage == 'app_update_downloading' ||
         value.stage == 'app_update_verifying') {
       if (appUpdateBusy && appUpdateAction == AppUpdateAction.download) {
-        final changed = changedFrom(appUpdateProgress);
+        final previous = appUpdateProgress;
+        final stageChanged = previous == null || previous.stage != value.stage;
+        final changed = percentChangedFrom(previous);
         appUpdateProgress = value;
-        if (changed) _changed();
+        if (stageChanged) {
+          _changed();
+          _progressChanged();
+        } else if (changed) {
+          _progressChanged();
+        }
       }
       return;
     }
     if (value.stage == 'speech-model-download' ||
         value.stage == 'speech-model-done') {
+      final previous = speechModelProgress;
+      final stageChanged = previous == null || previous.stage != value.stage;
       final changed =
-          speechModelProgress?.stage != value.stage ||
-          speechModelProgress?.percent != value.percent ||
-          speechModelProgress?.message != value.message;
+          stageChanged ||
+          previous.percent != value.percent ||
+          previous.message != value.message;
       speechModelProgress = value;
-      if (changed) _changed();
+      if (stageChanged) {
+        _changed();
+        _progressChanged();
+      } else if (changed) {
+        _progressChanged();
+      }
       return;
     }
-    final changed = changedFrom(installProgress);
+    final previous = installProgress;
+    final stageChanged = previous == null || previous.stage != value.stage;
+    final changed = percentChangedFrom(previous);
+    var structuralChange = stageChanged;
     installProgress = value;
     progress = value.message;
     installFraction = value.percent.clamp(0, 100) / 100;
     if (isManagingAddon) addonProgress = value;
-    if (value.stage.contains('deploy') && operation == OperationKind.rimeIce) {
+    if (value.stage.contains('deploy') &&
+        operation == OperationKind.rimeIce &&
+        deployingSchemeKey != 'rime_ice') {
       deployingSchemeKey = 'rime_ice';
+      structuralChange = true;
     }
     if (isManagingWanxiang) wanxiangProgress = value;
     if (isManagingWanxiangGrammar) wanxiangGrammarProgress = value;
@@ -3319,8 +3456,12 @@ class AppController extends ChangeNotifier {
     if (value.stage == 'repairing') {
       addOperationLogs(['[REPAIR] ${value.message}']);
       showToast(value.message);
-    } else if (changed) {
+      _progressChanged();
+    } else if (structuralChange) {
       _changed();
+      _progressChanged();
+    } else if (changed) {
+      _progressChanged();
     }
   }
 
@@ -3345,31 +3486,57 @@ class AppController extends ChangeNotifier {
         return;
       }
       if (message.isEmpty) return;
+      var structuralChange = false;
       if (isManagingAddon || operation == OperationKind.rimeIce) {
-        if (operation == OperationKind.rimeIce) deployingSchemeKey = 'rime_ice';
+        if (operation == OperationKind.rimeIce &&
+            deployingSchemeKey != 'rime_ice') {
+          deployingSchemeKey = 'rime_ice';
+          structuralChange = true;
+        }
         progress = message;
       }
-      if (message == AppStrings.deployDone) deployWarning = null;
+      if (message == AppStrings.deployDone && deployWarning != null) {
+        deployWarning = null;
+        structuralChange = true;
+      }
       final compileWarning = message.contains('编译失败，已跳过：');
       final publicWarning = message.startsWith('系统搜索框方案未更新：');
-      if (compileWarning) deployWarning = message;
-      if (publicWarning) addOperationLogs(['[WARN] $message']);
+      if (compileWarning && deployWarning != message) {
+        deployWarning = message;
+        structuralChange = true;
+      }
+      if (publicWarning) {
+        addOperationLogs(['[WARN] $message']);
+      }
       if (isDeploying ||
           ((isManagingAddon ||
                   isManagingWanxiang ||
                   isManagingWanxiangGrammar ||
                   _managingRimeAddon != null) &&
               (publicWarning || compileWarning))) {
+        final hadSteps = deploySteps.isNotEmpty;
         progress = message;
-        _deployStep(message, DeployStepState.neutral);
+        deploySteps.add(DeployStep(message, DeployStepState.neutral));
         if (!isDeploying && !publicWarning) {
           addOperationLogs(['[WARN] $message']);
+        } else if (structuralChange || !hadSteps) {
+          _changed();
         }
+        _progressChanged();
+        return;
+      }
+      if (structuralChange) {
+        _changed();
+      } else {
+        _progressChanged();
       }
       return;
     }
 
-    if (value.index == 1 && value.step == DeployStepDto.materialize) {
+    final hadSteps = deploySteps.isNotEmpty;
+    final hadPackageProgress = _packageDeployProgress.isNotEmpty;
+    final isStart = value.index == 1 && value.step == DeployStepDto.materialize;
+    if (isStart) {
       _packageDeployProgress
         ..clear()
         ..[value.packageKey] = value;
@@ -3414,6 +3581,18 @@ class AppController extends ChangeNotifier {
     } else {
       deploySteps[row] = step;
     }
+    final structuralChange =
+        isStart ||
+        !hadSteps ||
+        !hadPackageProgress ||
+        _startupInFlight ||
+        value.step == DeployStepDto.done ||
+        value.step == DeployStepDto.skip ||
+        value.step == DeployStepDto.failed;
+    if (structuralChange) {
+      _changed();
+    }
+    _progressChanged();
   }
 
   void addOperationLogs(Iterable<String> lines) {
@@ -3459,7 +3638,6 @@ class AppController extends ChangeNotifier {
       unawaited(_refreshLiveSchemaSwitches());
       unawaited(refreshSchemas());
     }
-    _changed();
   }
 
   Future<bool> saveReduceMotion(bool enabled) async {
@@ -3701,20 +3879,92 @@ class AppController extends ChangeNotifier {
     });
   }
 
-  int _liveSchemaSwitchesHash() => Object.hashAll([
-    currentSchemaId,
-    Object.hashAll(schemas),
-    Object.hashAll(schemaSwitches),
-    schemaSwitchError,
-    activeSchemaLogoPath,
-    desktopEnglishSwitchKey,
-    Object.hashAll(desktopSchemaEnglishSwitchKeys),
-    desktopSwitcherHotkey,
-    Object.hashAll(desktopSchemaSwitcherHotkeys),
-    _desktopAiAssistantHotkey,
-    _desktopAiLiveTranslateHotkey,
-    _desktopAiLivePolishHotkey,
-  ]);
+  ({
+    String? currentSchemaId,
+    List<SchemaDto> schemas,
+    List<SchemaSwitchDto> schemaSwitches,
+    String? schemaSwitchError,
+    String? activeSchemaLogoPath,
+    Object? activeSchemaLogoVersion,
+    String desktopEnglishSwitchKey,
+    List<String> desktopSchemaEnglishSwitchKeys,
+    String desktopSwitcherHotkey,
+    List<String> desktopSchemaSwitcherHotkeys,
+    String? desktopAiAssistantHotkey,
+    String? desktopAiLiveTranslateHotkey,
+    String? desktopAiLivePolishHotkey,
+    List<KeyboardSummaryDto> keyboards,
+    List<KeyboardSummaryDto> recommendedKeyboards,
+  }) _captureLiveSchemaSwitchesState() => (
+    currentSchemaId: currentSchemaId,
+    schemas: schemas,
+    schemaSwitches: schemaSwitches,
+    schemaSwitchError: schemaSwitchError,
+    activeSchemaLogoPath: activeSchemaLogoPath,
+    activeSchemaLogoVersion: activeSchemaLogoPath == null
+        ? null
+        : _schemaLogoVersions[activeSchemaLogoPath],
+    desktopEnglishSwitchKey: desktopEnglishSwitchKey,
+    desktopSchemaEnglishSwitchKeys: desktopSchemaEnglishSwitchKeys,
+    desktopSwitcherHotkey: desktopSwitcherHotkey,
+    desktopSchemaSwitcherHotkeys: desktopSchemaSwitcherHotkeys,
+    desktopAiAssistantHotkey: _desktopAiAssistantHotkey,
+    desktopAiLiveTranslateHotkey: _desktopAiLiveTranslateHotkey,
+    desktopAiLivePolishHotkey: _desktopAiLivePolishHotkey,
+    keyboards: keyboards,
+    recommendedKeyboards: recommendedKeyboards,
+  );
+
+  bool _sameLiveSchemaSwitchesState(
+    ({
+      String? currentSchemaId,
+      List<SchemaDto> schemas,
+      List<SchemaSwitchDto> schemaSwitches,
+      String? schemaSwitchError,
+      String? activeSchemaLogoPath,
+      Object? activeSchemaLogoVersion,
+      String desktopEnglishSwitchKey,
+      List<String> desktopSchemaEnglishSwitchKeys,
+      String desktopSwitcherHotkey,
+      List<String> desktopSchemaSwitcherHotkeys,
+      String? desktopAiAssistantHotkey,
+      String? desktopAiLiveTranslateHotkey,
+      String? desktopAiLivePolishHotkey,
+      List<KeyboardSummaryDto> keyboards,
+      List<KeyboardSummaryDto> recommendedKeyboards,
+    }) before,
+  ) {
+    final after = _captureLiveSchemaSwitchesState();
+    return before.currentSchemaId == after.currentSchemaId &&
+        listEquals(before.schemas, after.schemas) &&
+        _schemaSwitchListEquals(before.schemaSwitches, after.schemaSwitches) &&
+        before.schemaSwitchError == after.schemaSwitchError &&
+        before.activeSchemaLogoPath == after.activeSchemaLogoPath &&
+        before.activeSchemaLogoVersion == after.activeSchemaLogoVersion &&
+        before.desktopEnglishSwitchKey == after.desktopEnglishSwitchKey &&
+        listEquals(
+          before.desktopSchemaEnglishSwitchKeys,
+          after.desktopSchemaEnglishSwitchKeys,
+        ) &&
+        before.desktopSwitcherHotkey == after.desktopSwitcherHotkey &&
+        listEquals(
+          before.desktopSchemaSwitcherHotkeys,
+          after.desktopSchemaSwitcherHotkeys,
+        ) &&
+        before.desktopAiAssistantHotkey == after.desktopAiAssistantHotkey &&
+        before.desktopAiLiveTranslateHotkey ==
+            after.desktopAiLiveTranslateHotkey &&
+        before.desktopAiLivePolishHotkey == after.desktopAiLivePolishHotkey &&
+        _keyboardSummaryListEquals(before.keyboards, after.keyboards) &&
+        _keyboardSummaryListEquals(
+          before.recommendedKeyboards,
+          after.recommendedKeyboards,
+        );
+  }
+
+  @visibleForTesting
+  Future<void> refreshLiveSchemaSwitchesForTest() =>
+      _refreshLiveSchemaSwitches();
 
   Future<void> _refreshLiveSchemaSwitches() async {
     if (_disposed || !_foreground) return;
@@ -3725,14 +3975,14 @@ class AppController extends ChangeNotifier {
     final span = beginAppOperation(AppOperationName.refreshLiveSchemaSwitches);
     try {
       final previous = _activePreviewTarget;
-      final beforeHash = _liveSchemaSwitchesHash();
+      final before = _captureLiveSchemaSwitchesState();
       await _readSchemas(refreshKeyboardOnChange: true);
       await _readSchemaSwitches();
       await _readActiveSchemaLogo();
       if (previous != _activePreviewTarget) {
         unawaited(refreshCandidatePreview());
       }
-      if (beforeHash != _liveSchemaSwitchesHash()) {
+      if (!_sameLiveSchemaSwitchesState(before)) {
         _changed();
       }
     } catch (failure) {
@@ -3769,6 +4019,14 @@ class AppController extends ChangeNotifier {
     try {
       final previous = _activePreviewTarget;
       final previousEngineEnabled = inputEngineEnabled;
+      final previousLocal = local;
+      final previousLocalError = _localSchemaError;
+      final previousDeployWarning = deployWarning;
+      final previousInstalled = installedPackages;
+      final previousLibjd = libjd;
+      final previousUpdates = schemeUpdates;
+      final previousIsolated = isolatedPackages;
+      final beforeLive = _captureLiveSchemaSwitchesState();
       await _readInputEngineEnabled();
       final snapshot = await core.checkLocalSchema();
       if (_disposed) return;
@@ -3788,7 +4046,19 @@ class AppController extends ChangeNotifier {
           previousEngineEnabled != inputEngineEnabled) {
         unawaited(refreshCandidatePreview());
       }
-      _changed();
+      final changed =
+          previousEngineEnabled != inputEngineEnabled ||
+          !_localSchemaEquals(previousLocal, local) ||
+          previousLocalError != _localSchemaError ||
+          previousDeployWarning != deployWarning ||
+          !listEquals(previousInstalled, installedPackages) ||
+          previousLibjd != libjd ||
+          !listEquals(previousUpdates, schemeUpdates) ||
+          !_isolatedPackageListEquals(previousIsolated, isolatedPackages) ||
+          !_sameLiveSchemaSwitchesState(beforeLive);
+      if (changed) {
+        _changed();
+      }
       _deployChangedScheme();
     } catch (_) {
       // Keep the last schema visible if a foreground refresh is unavailable.
@@ -3800,8 +4070,9 @@ class AppController extends ChangeNotifier {
     try {
       final packages = await core.isolatedPackages();
       if (_disposed || request != _isolatedPackagesRequest) return;
+      final changed = !_isolatedPackageListEquals(isolatedPackages, packages);
       isolatedPackages = packages;
-      if (notify) _changed();
+      if (notify && changed) _changed();
     } catch (failure) {
       debugPrint('Package selector refresh failed: ${errorText(failure)}');
     }
@@ -6518,7 +6789,6 @@ class AppController extends ChangeNotifier {
   void requestAccountLogin({String? username}) {
     _loginRequested = true;
     _pendingLoginUsername = username;
-    _actionEventNonce++;
     _changed();
   }
 
@@ -6534,7 +6804,6 @@ class AppController extends ChangeNotifier {
     AiSubscriptionEntryReason reason = AiSubscriptionEntryReason.general,
   }) {
     _aiSubscriptionRequested = reason;
-    _actionEventNonce++;
     _changed();
   }
 
@@ -6629,6 +6898,12 @@ class AppController extends ChangeNotifier {
                 finish();
                 return;
               }
+              final unchanged =
+                  _aiEntitlementAccountId == accountId &&
+                  _aiEntitlement != null &&
+                  _jsonDeepEquals(_aiEntitlement!.data, state.data) &&
+                  aiEntitlementError == null &&
+                  !_pendingWebBillingSync;
               _aiEntitlement = state;
               _aiEntitlementAccountId = accountId;
               if (aiQuotaNotice == null) _dismissedAiQuotaNotice = null;
@@ -6636,7 +6911,7 @@ class AppController extends ChangeNotifier {
               aiEntitlementError = null;
               _pendingWebBillingSync = false;
               finish();
-              _changed();
+              if (!unchanged) _changed();
             },
             onError: (Object failure) {
               timer.cancel();
@@ -9803,11 +10078,16 @@ class AppController extends ChangeNotifier {
     while (!_disposed && request != _candidatePreviewRequest) {
       request = _candidatePreviewRequest;
       if (!inputEngineEnabled) {
+        final unchanged =
+            candidatePreviewCandidates.isEmpty &&
+            candidatePreviewPreedit == null &&
+            candidatePreviewPageSize == null &&
+            _candidatePreviewTarget == null;
         candidatePreviewCandidates = [];
         candidatePreviewPreedit = null;
         candidatePreviewPageSize = null;
         _candidatePreviewTarget = null;
-        _changed();
+        if (!unchanged) _changed();
         break;
       }
       final size = candidatePageSize;
@@ -9834,12 +10114,18 @@ class AppController extends ChangeNotifier {
             target != _activePreviewTarget) {
           continue;
         }
-        candidatePreviewCandidates = candidates;
-        candidatePreviewPreedit =
+        final nextPreedit =
             (preedit != null && preedit.isNotEmpty) ? preedit : null;
+        final unchanged =
+            listEquals(candidatePreviewCandidates, candidates) &&
+            candidatePreviewPreedit == nextPreedit &&
+            candidatePreviewPageSize == pageSize &&
+            _candidatePreviewTarget == target;
+        candidatePreviewCandidates = candidates;
+        candidatePreviewPreedit = nextPreedit;
         candidatePreviewPageSize = pageSize;
         _candidatePreviewTarget = target;
-        _changed();
+        if (!unchanged) _changed();
       } catch (_) {
         // A temporary failure may keep the preview for the same scheme.
         if (!_disposed &&
@@ -10984,7 +11270,8 @@ class AppController extends ChangeNotifier {
   void dispose() {
     billingService.dispose();
     _disposed = true;
-    _signals.dispose();
+    _activePage.dispose();
+    _progressChanges.dispose();
     _cancelAiRefresh();
     _claimAiTrialCancel?.call();
     _reduceMotion.dispose();

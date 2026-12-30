@@ -51,8 +51,8 @@ class _LibraryPageState extends State<LibraryPage> {
   @override
   void initState() {
     super.initState();
-    c.libraryPageListenable.addListener(_onControllerChanged);
-    c.navigationListenable.addListener(_onControllerChanged);
+    c.addListener(_onControllerChanged);
+    c.activePageChanges.addListener(_onControllerChanged);
   }
 
   @override
@@ -66,22 +66,20 @@ class _LibraryPageState extends State<LibraryPage> {
   void didUpdateWidget(covariant LibraryPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != c) {
-      oldWidget.controller.libraryPageListenable.removeListener(
+      oldWidget.controller.removeListener(_onControllerChanged);
+      oldWidget.controller.activePageChanges.removeListener(
         _onControllerChanged,
       );
-      oldWidget.controller.navigationListenable.removeListener(
-        _onControllerChanged,
-      );
-      c.libraryPageListenable.addListener(_onControllerChanged);
-      c.navigationListenable.addListener(_onControllerChanged);
+      c.addListener(_onControllerChanged);
+      c.activePageChanges.addListener(_onControllerChanged);
     }
     unawaited(_load());
   }
 
   @override
   void dispose() {
-    c.libraryPageListenable.removeListener(_onControllerChanged);
-    c.navigationListenable.removeListener(_onControllerChanged);
+    c.removeListener(_onControllerChanged);
+    c.activePageChanges.removeListener(_onControllerChanged);
     super.dispose();
   }
 
@@ -150,8 +148,8 @@ class _LibraryPageState extends State<LibraryPage> {
   }
 
   @override
-  Widget build(BuildContext context) => SliceListenableBuilder(
-    listenable: c.libraryPageListenable,
+  Widget build(BuildContext context) => VisibleListenableBuilder(
+    listenable: c,
     builder: (context, _) => _build(context),
   );
 

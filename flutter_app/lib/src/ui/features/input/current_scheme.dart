@@ -184,8 +184,8 @@ class CurrentSchemeCard extends StatelessWidget {
           ],
         ),
       if (c.isImportingLibjd)
-        ListenableBuilder(
-          listenable: c.downloadProgressListenable,
+        VisibleListenableBuilder(
+          listenable: c.progressListenable,
           builder: (context, _) => AppProgress(
             label: c.installProgress?.message ?? c.progress,
             value: switch (c.installProgress) {
@@ -593,36 +593,39 @@ class _DeploySteps extends StatelessWidget {
   final AppController controller;
 
   @override
-  Widget build(BuildContext context) {
-    final firstNeutral = controller.deploySteps.indexWhere(
-      (step) => step.state == DeployStepState.neutral,
-    );
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: AppSpace.s8,
-      children: [
-        for (final (index, step) in controller.deploySteps.indexed)
-          switch (step.state) {
-            DeployStepState.ok => StatusLine(
-              step.message,
-              tone: Tone.success,
-              icon: AppIcons.circleCheck,
-            ),
-            DeployStepState.failed => StatusLine(
-              step.message,
-              tone: Tone.error,
-              icon: AppIcons.circleX,
-              textColor: AppPalette.of(context).ink,
-            ),
-            DeployStepState.neutral => StatusLine(
-              step.message,
-              icon: index == firstNeutral
-                  ? AppIcons.refresh
-                  : AppIcons.clockHour4,
-              busy: controller.isDeploying && index == firstNeutral,
-            ),
-          },
-      ],
-    );
-  }
+  Widget build(BuildContext context) => VisibleListenableBuilder(
+    listenable: controller.progressListenable,
+    builder: (context, _) {
+      final firstNeutral = controller.deploySteps.indexWhere(
+        (step) => step.state == DeployStepState.neutral,
+      );
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: AppSpace.s8,
+        children: [
+          for (final (index, step) in controller.deploySteps.indexed)
+            switch (step.state) {
+              DeployStepState.ok => StatusLine(
+                step.message,
+                tone: Tone.success,
+                icon: AppIcons.circleCheck,
+              ),
+              DeployStepState.failed => StatusLine(
+                step.message,
+                tone: Tone.error,
+                icon: AppIcons.circleX,
+                textColor: AppPalette.of(context).ink,
+              ),
+              DeployStepState.neutral => StatusLine(
+                step.message,
+                icon: index == firstNeutral
+                    ? AppIcons.refresh
+                    : AppIcons.clockHour4,
+                busy: controller.isDeploying && index == firstNeutral,
+              ),
+            },
+        ],
+      );
+    },
+  );
 }

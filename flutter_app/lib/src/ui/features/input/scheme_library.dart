@@ -61,8 +61,7 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
   void initState() {
     super.initState();
     _resetBundled();
-    _c.inputPageListenable.addListener(_onControllerChanged);
-    _c.actionsListenable.addListener(_onControllerChanged);
+    _c.addListener(_onControllerChanged);
     _reveal.addListener(_onRevealChanged);
     _onControllerChanged();
     if (_c.bridgeReady && _c.schemeDownloadSizes.isEmpty) {
@@ -75,16 +74,10 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != _c) {
       _resetBundled();
-      oldWidget.controller.inputPageListenable.removeListener(
-        _onControllerChanged,
-      );
-      oldWidget.controller.actionsListenable.removeListener(
-        _onControllerChanged,
-      );
+      oldWidget.controller.removeListener(_onControllerChanged);
       _reveal.removeListener(_onRevealChanged);
       _reveal = SearchReveal.of(_c);
-      _c.inputPageListenable.addListener(_onControllerChanged);
-      _c.actionsListenable.addListener(_onControllerChanged);
+      _c.addListener(_onControllerChanged);
       _reveal.addListener(_onRevealChanged);
       _onControllerChanged();
     }
@@ -93,8 +86,7 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
   @override
   void dispose() {
     _reveal.removeListener(_onRevealChanged);
-    _c.inputPageListenable.removeListener(_onControllerChanged);
-    _c.actionsListenable.removeListener(_onControllerChanged);
+    _c.removeListener(_onControllerChanged);
     super.dispose();
   }
 
@@ -301,8 +293,8 @@ class _SchemeLibrarySectionsState extends State<SchemeLibrarySections> {
     ];
   }
 
-  Widget _download() => ListenableBuilder(
-    listenable: _c.downloadProgressListenable,
+  Widget _download() => VisibleListenableBuilder(
+    listenable: _c.progressListenable,
     builder: (context, _) {
       final job = downloadJob(_c.installProgress?.percent ?? 0);
       return AppCard(
