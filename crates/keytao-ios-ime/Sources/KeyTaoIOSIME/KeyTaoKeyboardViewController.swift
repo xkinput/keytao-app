@@ -462,6 +462,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
         syncClipboardPolling()
         checkClipboardChangeCount(automatic: true)
+        refreshClipboardSuggestionBar()
         activateVoiceOnDidAppear()
         KeyTaoLog.event("lifecycle", "view_did_appear", duration: (KeyTaoLog.now() - started) * 1000)
     }
@@ -878,6 +879,12 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     func keyboardViewDidDismissClipboardSuggestion(_ view: KeyTaoIOSKeyboardView) {
         loadClipboardSuggestionTrackerIfNeeded()
         clipboardSuggestionTracker.markDismissedCurrent()
+        clipboardSuggestionTracker.save(to: KeyTaoIOSAppGroup.resolve()?.defaults)
+    }
+
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, didConsumeClipboardSuggestions items: [KeyTaoClipboardSuggestionItem]) {
+        loadClipboardSuggestionTrackerIfNeeded()
+        clipboardSuggestionTracker.markConsumed(items)
         clipboardSuggestionTracker.save(to: KeyTaoIOSAppGroup.resolve()?.defaults)
     }
 
@@ -2511,7 +2518,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         return clipboardHistory.records.compactMap { record in
             guard clipboardConfig.clipboardHistoryEnabled || record.pinned else { return nil }
             if let text = record.text {
-                return ClipboardEntry(key: record.key, text: text, pinned: record.pinned)
+                return ClipboardEntry(key: record.key, text: text, pinned: record.pinned, timestamp: record.timestamp)
             }
             guard let index = clipboardMedia.firstIndex(where: { "media:\($0.id)" == record.key }) else { return nil }
             if clipboardMedia[index].thumb == nil {
@@ -2521,6 +2528,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             }
             var entry = clipboardMedia[index].entry
             entry.pinned = record.pinned
+            entry.timestamp = record.timestamp
             return entry
         }
     }
@@ -2673,6 +2681,28 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         capturePasteboardItems(expectedChangeCount: changeCount, automatic: automatic, completion: nil)
     }
 
+    private func refreshClipboardSuggestionBar(now: TimeInterval = Date().timeIntervalSince1970) {
+        guard keyboardVisible, clipboardCaptureAllowed else {
+            keyboardView?.clearClipboardSuggestion(consume: false)
+            return
+        }
+        loadClipboardHistoryIfNeeded()
+        loadClipboardSuggestionTrackerIfNeeded()
+        let enabled = clipboardAccessPolicy.canSuggest(enabled: clipboardConfig.clipboardSuggestionEnabled)
+        let offers = clipboardSuggestionTracker.eligibleOffers(
+            from: clipboardHistory.records,
+            now: now,
+            timeoutSec: clipboardConfig.clipboardSuggestionTimeoutSec,
+            enabled: enabled,
+            maxCount: 5
+        )
+        if offers.isEmpty {
+            keyboardView?.clearClipboardSuggestion(consume: false)
+        } else {
+            keyboardView?.update(clipboardSuggestions: offers)
+        }
+    }
+
     private func capturePasteboardItems(
         expectedChangeCount: Int,
         automatic: Bool,
@@ -2748,33 +2778,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             }
             if !textEntries.isEmpty {
                 let suggestionEnabled = clipboardAccessPolicy.canSuggest(enabled: clipboardConfig.clipboardSuggestionEnabled)
-                let observedAt: TimeInterval
-                if automatic && mediaEntries.isEmpty {
-                    if let offer = clipboardSuggestionTracker.evaluateOffer(
-                        text: primaryText,
-                        changeCount: expectedChangeCount,
-                        now: baseTimestamp,
-                        timeoutSec: clipboardConfig.clipboardSuggestionTimeoutSec,
-                        enabled: suggestionEnabled
-                    ) {
-                        observedAt = offer.copiedAt
-                        keyboardView?.update(clipboardSuggestion: offer.text, copiedAt: offer.copiedAt)
-                    } else {
-                        observedAt = clipboardSuggestionTracker.observedAt
-                        if !suggestionEnabled {
-                            keyboardView?.clearClipboardSuggestion(consume: false)
-                        }
-                    }
-                } else {
-                    observedAt = clipboardSuggestionTracker.observe(
-                        text: primaryText,
-                        changeCount: expectedChangeCount,
-                        now: baseTimestamp
-                    )
-                    if !suggestionEnabled || !mediaEntries.isEmpty {
-                        keyboardView?.clearClipboardSuggestion(consume: false)
-                    }
-                }
+                let observedAt = clipboardSuggestionTracker.observe(
+                    text: primaryText,
+                    changeCount: expectedChangeCount,
+                    now: baseTimestamp
+                )
                 clipboardSuggestionTracker.save(to: defaults)
                 for entry in textEntries {
                     let ts = KeyTaoClipboardPasteboardPlan.itemTimestamp(
@@ -2788,11 +2796,14 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 if keyboardView?.isClipboardPanelOpen == true {
                     keyboardView?.refreshClipboardItems(clipboardEntries())
                 }
+                if automatic && suggestionEnabled {
+                    refreshClipboardSuggestionBar(now: baseTimestamp)
+                } else if !suggestionEnabled {
+                    keyboardView?.clearClipboardSuggestion(consume: false)
+                }
             }
         } else if automatic && mediaEntries.isEmpty {
-            keyboardView?.clearClipboardSuggestion(consume: false)
-        } else if !mediaEntries.isEmpty {
-            keyboardView?.clearClipboardSuggestion(consume: false)
+            refreshClipboardSuggestionBar(now: baseTimestamp)
         }
 
         guard !mediaEntries.isEmpty else {

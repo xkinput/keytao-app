@@ -11,6 +11,7 @@ struct ClipboardEntry {
     var height: Int = 0
     var thumb: UIImage? = nil
     var pinned: Bool = false
+    var timestamp: TimeInterval = 0
 }
 
 struct KeyTaoCandidateWordRequest: Codable, Equatable {

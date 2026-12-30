@@ -2951,6 +2951,88 @@ public enum KeyTaoPanelTypography {
     }
 }
 
+struct KeyTaoClipboardSuggestionItem: Equatable {
+    let id: String
+    let key: String
+    let text: String
+    let copiedAt: TimeInterval
+
+    init(key: String, text: String, copiedAt: TimeInterval) {
+        self.key = key
+        self.text = text
+        self.copiedAt = copiedAt
+        self.id = "\(KeyTaoClipboardSuggestionTracker.fingerprint(key))@\(Int((copiedAt * 1000).rounded()))"
+    }
+}
+
+func keyTaoFormatClipboardRelativeTime(
+    timestamp: TimeInterval,
+    now: TimeInterval,
+    calendar: Calendar = .current
+) -> String {
+    guard timestamp > 0 else { return "" }
+    let diff = now - timestamp
+    guard diff >= -5 else { return "" }
+    if diff < 60 { return "刚刚" }
+    if diff < 3600 { return "\(Int(diff / 60)) 分钟前" }
+    let nowDate = Date(timeIntervalSince1970: now)
+    let tsDate = Date(timeIntervalSince1970: timestamp)
+    if calendar.isDate(tsDate, inSameDayAs: nowDate) {
+        return "\(max(1, Int(diff / 3600))) 小时前"
+    }
+    if let yesterday = calendar.date(byAdding: .day, value: -1, to: nowDate),
+       calendar.isDate(tsDate, inSameDayAs: yesterday) {
+        return "昨天"
+    }
+    let nowYear = calendar.component(.year, from: nowDate)
+    let tsComponents = calendar.dateComponents([.year, .month, .day], from: tsDate)
+    let month = tsComponents.month ?? 1
+    let day = tsComponents.day ?? 1
+    if tsComponents.year == nowYear {
+        return "\(month)月\(day)日"
+    }
+    return "\(tsComponents.year ?? nowYear)/\(month)/\(day)"
+}
+
+/// Ensures a tap on the clipboard suggestion strip never activates a chip that
+/// just slid under the finger due to expiry, live insertion, or removal.
+struct KeyTaoClipboardSuggestionTouchGuard: Equatable {
+    let shiftLockoutSec: TimeInterval
+    private(set) var pressedChipID: String?
+    private(set) var pressedChipMinX: CGFloat = 0
+    private(set) var lastShiftTime: TimeInterval = -1000
+
+    init(shiftLockoutSec: TimeInterval = 0.24) {
+        self.shiftLockoutSec = shiftLockoutSec
+    }
+
+    mutating func recordShift(now: TimeInterval) {
+        lastShiftTime = now
+        pressedChipID = nil
+    }
+
+    mutating func invalidatePress() {
+        pressedChipID = nil
+    }
+
+    mutating func beginPress(chipID: String, chipMinX: CGFloat, now: TimeInterval) -> Bool {
+        let elapsed = now - lastShiftTime
+        if elapsed >= 0 && elapsed < shiftLockoutSec {
+            pressedChipID = nil
+            return false
+        }
+        pressedChipID = chipID
+        pressedChipMinX = chipMinX
+        return true
+    }
+
+    mutating func canActivate(chipID: String, currentChipMinX: CGFloat, tolerance: CGFloat = 2) -> Bool {
+        let ok = pressedChipID == chipID && abs(currentChipMinX - pressedChipMinX) <= tolerance
+        pressedChipID = nil
+        return ok
+    }
+}
+
 /// Tracks clipboard suggestion observation and single-offer/dismissal state so
 /// iOS keyboard reloads never resurrect expired or dismissed paste prompts.
 struct KeyTaoClipboardSuggestionTracker: Equatable {
@@ -2962,6 +3044,7 @@ struct KeyTaoClipboardSuggestionTracker: Equatable {
     private(set) var observed: Stamp?
     private(set) var observedAt: TimeInterval = 0
     private(set) var offered: Stamp?
+    private(set) var consumedIDs: [String] = []
 
     static func fingerprint(_ text: String) -> String {
         var hash: UInt64 = 14695981039346656037
@@ -3005,6 +3088,44 @@ struct KeyTaoClipboardSuggestionTracker: Equatable {
         return (text, copiedAt)
     }
 
+    func eligibleOffers(
+        from records: [KeyTaoClipboardRecord],
+        now: TimeInterval,
+        timeoutSec: Int,
+        enabled: Bool,
+        maxCount: Int = 5
+    ) -> [KeyTaoClipboardSuggestionItem] {
+        guard enabled, maxCount > 0 else { return [] }
+        let window = TimeInterval(max(5, min(120, timeoutSec)))
+        let consumedSet = Set(consumedIDs)
+        let eligible = records.compactMap { record -> KeyTaoClipboardSuggestionItem? in
+            guard let text = record.text,
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  record.timestamp > 0 else { return nil }
+            let elapsed = now - record.timestamp
+            guard elapsed >= 0, elapsed < window else { return nil }
+            let item = KeyTaoClipboardSuggestionItem(key: record.key, text: text, copiedAt: record.timestamp)
+            guard !consumedSet.contains(item.id) else { return nil }
+            return item
+        }
+        return Array(eligible.sorted { $0.copiedAt > $1.copiedAt }.prefix(maxCount))
+    }
+
+    mutating func markConsumed(_ items: [KeyTaoClipboardSuggestionItem]) {
+        for item in items {
+            if !consumedIDs.contains(item.id) {
+                consumedIDs.append(item.id)
+            }
+        }
+        if consumedIDs.count > 64 {
+            consumedIDs.removeFirst(consumedIDs.count - 64)
+        }
+        if let observed,
+           items.contains(where: { Self.fingerprint($0.text) == observed.fingerprint }) {
+            offered = observed
+        }
+    }
+
     mutating func markDismissedCurrent() {
         if let observed {
             offered = observed
@@ -3028,6 +3149,9 @@ struct KeyTaoClipboardSuggestionTracker: Equatable {
                 fingerprint: fp
             )
         }
+        if let storedConsumed = defaults.stringArray(forKey: "clipboardSuggestionConsumedIDs") {
+            consumedIDs = Array(storedConsumed.suffix(64))
+        }
     }
 
     func save(to defaults: UserDefaults?) {
@@ -3041,6 +3165,7 @@ struct KeyTaoClipboardSuggestionTracker: Equatable {
             defaults.set(offered.changeCount, forKey: "clipboardSuggestionOfferedChangeCount")
             defaults.set(offered.fingerprint, forKey: "clipboardSuggestionOfferedFp")
         }
+        defaults.set(Array(consumedIDs.suffix(64)), forKey: "clipboardSuggestionConsumedIDs")
     }
 }
 

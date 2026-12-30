@@ -1751,6 +1751,47 @@ do {
     } else {
         failures.append("KeyTaoClipboardHistory failed JSON round-trip")
     }
+
+    // Multi-copy suggestion bar offers, consumption, relative timestamps, and shift touch guard.
+    var tracker = KeyTaoClipboardSuggestionTracker()
+    let now: TimeInterval = 1_798_612_200 // 2026-12-30 14:30:00 +0800
+    let records = [
+        KeyTaoClipboardRecord(key: "old-pin", text: "old-pin", timestamp: now - 120, pinned: true),
+        KeyTaoClipboardRecord(key: "c1", text: "c1", timestamp: now - 25),
+        KeyTaoClipboardRecord(key: "c2", text: "c2", timestamp: now - 20),
+        KeyTaoClipboardRecord(key: "c3", text: "c3", timestamp: now - 15),
+        KeyTaoClipboardRecord(key: "c4", text: "c4", timestamp: now - 10),
+        KeyTaoClipboardRecord(key: "c5", text: "c5", timestamp: now - 5),
+        KeyTaoClipboardRecord(key: "c6", text: "c6", timestamp: now - 1),
+        KeyTaoClipboardRecord(key: "media:img", mime: "image/png", name: "a.png", size: 100, timestamp: now - 2),
+    ]
+    let offers = tracker.eligibleOffers(from: records, now: now, timeoutSec: 30, enabled: true)
+    expect(offers.map(\.key), ["c6", "c5", "c4", "c3", "c2"],
+           "bar offers up to 5 recent text copies newest-first and skips images on iOS")
+    tracker.markConsumed([offers[0]])
+    let afterTap = tracker.eligibleOffers(from: records, now: now, timeoutSec: 30, enabled: true)
+    expect(afterTap.map(\.key), ["c5", "c4", "c3", "c2", "c1"],
+           "consuming one chip removes only that chip and leaves the rest")
+    tracker.markConsumed(afterTap)
+    expect(tracker.eligibleOffers(from: records, now: now, timeoutSec: 30, enabled: true), [],
+           "dismissing consumes all offered chips")
+
+    var tzCal = Calendar(identifier: .gregorian)
+    tzCal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+    expect(keyTaoFormatClipboardRelativeTime(timestamp: 0, now: now, calendar: tzCal), "", "zero timestamp hides label")
+    expect(keyTaoFormatClipboardRelativeTime(timestamp: now - 15, now: now, calendar: tzCal), "刚刚", "under 1m shows 刚刚")
+    expect(keyTaoFormatClipboardRelativeTime(timestamp: now - 60, now: now, calendar: tzCal), "1 分钟前", "1m shows 1 分钟前")
+    expect(keyTaoFormatClipboardRelativeTime(timestamp: now - 150, now: now, calendar: tzCal), "2 分钟前", "2m shows 2 分钟前")
+    expect(keyTaoFormatClipboardRelativeTime(timestamp: now - 24 * 3600, now: now, calendar: tzCal), "昨天", "yesterday shows 昨天")
+
+    var guardState = KeyTaoClipboardSuggestionTouchGuard(shiftLockoutSec: 0.24)
+    expect(guardState.beginPress(chipID: "a", chipMinX: 100, now: 10.0), true, "stationary press begins")
+    expect(guardState.canActivate(chipID: "a", currentChipMinX: 100), true, "stationary tap activates")
+    expect(guardState.beginPress(chipID: "b", chipMinX: 120, now: 11.0), true, "press on chip b begins")
+    expect(guardState.canActivate(chipID: "b", currentChipMinX: 40), false, "shifted chip never activates")
+    guardState.recordShift(now: 12.0)
+    expect(guardState.beginPress(chipID: "c", chipMinX: 40, now: 12.1), false, "tap during shift lockout is blocked")
+    expect(guardState.beginPress(chipID: "c", chipMinX: 40, now: 12.3), true, "tap after shift lockout succeeds")
 }
 
 if failures.isEmpty {
