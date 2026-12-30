@@ -3031,6 +3031,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 if keyboardView?.isClipboardPanelOpen == true {
                     keyboardView?.refreshClipboardItems(clipboardEntries())
                 }
+                if automatic {
+                    dismissCloudPrediction()
+                }
                 if automatic && suggestionEnabled {
                     refreshClipboardSuggestionBar(now: baseTimestamp)
                 } else if !suggestionEnabled {
@@ -3272,6 +3275,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func commitDirect(_ text: String) {
         guard !text.isEmpty, commitPendingComposition() else { return }
+        if keyboardView?.isPastingClipboardSuggestion != true {
+            keyboardView?.clearClipboardSuggestion(consume: true)
+        }
         invalidatePredictionBeforeHostEdit()
         guard insertHostText(text) else { return }
         currentState = engine.nativeReady ? engine.state().withoutTransientCommit() : currentState.withoutTransientCommit()
@@ -3291,6 +3297,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
         let generation = inputContextGeneration
         let documentIdentifier = currentDocumentIdentifier()
+        if state.hasComposition || !state.committed.isEmpty {
+            keyboardView?.clearClipboardSuggestion(consume: true)
+        }
         if state.deleteBefore > 0 {
             if wordCardModel.isOpen {
                 if !state.committed.isEmpty {
@@ -3525,6 +3534,12 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
               !resettingInputContext,
               refreshInputDocumentIfNeeded() else { return }
         let state = engine.state().withoutTransientCommit()
+        if keyboardView?.hasVisibleClipboardSuggestions == true, !state.hasComposition {
+            if state.prediction || state.predictionLoading {
+                invalidateCloudPredictionContext()
+            }
+            return
+        }
         guard state != currentState,
               state.prediction || state.predictionLoading || state.cloudStart != nil
                 || currentState.prediction || currentState.predictionLoading || currentState.cloudStart != nil
@@ -3561,9 +3576,24 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     private func dismissCloudPrediction() {
-        guard currentState.prediction, !resettingInputContext, engine.nativeReady else { return }
-        currentState = engine.clearComposition().withoutTransientCommit()
-        updateKeyboardState()
+        guard !resettingInputContext else { return }
+        invalidateCloudPredictionContext()
+        if currentState.prediction {
+            if engine.nativeReady {
+                currentState = engine.clearComposition().withoutTransientCommit()
+            } else {
+                currentState.prediction = false
+                currentState.candidates = []
+            }
+            updateKeyboardState()
+        } else if currentState.cloudStart != nil || currentState.predictionLoading {
+            if let start = currentState.cloudStart {
+                currentState.candidates = Array(currentState.candidates.prefix(start))
+                currentState.cloudStart = nil
+            }
+            currentState.predictionLoading = false
+            updateKeyboardState()
+        }
     }
 
     private func invalidatePredictionBeforeHostEdit() {
@@ -3593,7 +3623,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 fontScale: keyboardView.currentConfig().candidateFontScale
             )
         }
-        let canShowCloud = isCloudPredictionAllowedNow()
+        let canShowCloud = isCloudPredictionAllowedNow() && keyboardView?.hasVisibleClipboardSuggestions != true
         let candidates = canShowCloud ? currentState.cloudCandidates : []
         let postCommit = canShowCloud && currentState.prediction && !candidates.isEmpty
         let loading = canShowCloud && currentState.predictionLoading
@@ -4644,6 +4674,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     // MARK: - Voice Input (iOS SenseVoice IPC)
 
     fileprivate func voiceSetMarkedText(_ markedText: String, selectedRange: NSRange) {
+        keyboardView?.clearClipboardSuggestion(consume: true)
         withHostTextMutation {
             textDocumentProxy.setMarkedText(markedText, selectedRange: selectedRange)
         }
@@ -4656,6 +4687,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     fileprivate func voiceInsertText(_ text: String) {
+        keyboardView?.clearClipboardSuggestion(consume: true)
         withHostTextMutation {
             textDocumentProxy.insertText(text)
         }

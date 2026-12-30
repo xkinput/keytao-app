@@ -808,9 +808,15 @@ final class KeyTaoIOSKeyboardView: UIView {
         hasValidPostCommitCloudBar && candidateBarContent() == .toolbar
     }
 
+    private(set) var isPastingClipboardSuggestion = false
+    var hasVisibleClipboardSuggestions: Bool { !visibleClipboardSuggestions.isEmpty }
+    var visibleClipboardSuggestionTextsForTesting: [String] { visibleClipboardSuggestions.map(\.text) }
+    var visibleClipboardSuggestionIDsForTesting: [String] { visibleClipboardSuggestions.map(\.id) }
+
     var allowsCloudBar: Bool {
         !hostTraits.bypassesRime && !hostTraits.isSensitive
-            && voiceDisplayPhase == .idle && !functionPanelActive && !isEmojiSearching && !usesFullHeightSymbolKeyboard()
+            && voiceDisplayPhase == .idle && !functionPanelActive && !isEmojiSearching
+            && !usesFullHeightSymbolKeyboard() && visibleClipboardSuggestions.isEmpty
     }
     private var voiceFeatureAvailable = false
     private var voiceFieldAllowed = true
@@ -991,7 +997,11 @@ final class KeyTaoIOSKeyboardView: UIView {
     ) {
         let timestampMs = nowMs ?? Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
         let previousLayout = aiRowModel.currentLayout()
-        let items = candidates.enumerated().map { offset, candidate in
+        let clipboardBlocksAi = !visibleClipboardSuggestions.isEmpty
+        let effectiveCandidates = clipboardBlocksAi ? [] : candidates
+        let effectivePostCommit = clipboardBlocksAi ? false : postCommit
+        let effectiveLoading = clipboardBlocksAi ? false : loading
+        let items = effectiveCandidates.enumerated().map { offset, candidate in
             KeyTaoCandidateAiItem(
                 index: candidate.index ?? offset,
                 text: candidate.text,
@@ -1000,15 +1010,15 @@ final class KeyTaoIOSKeyboardView: UIView {
                 replaceTail: candidate.replaceTail
             )
         }
-        let composing = !postCommit && !state.isPackageSwitcher
+        let composing = !effectivePostCommit && !state.isPackageSwitcher
             && (!state.candidatePanel.candidates.isEmpty || !displayedBarPreedit.isEmpty)
         let code = !state.preedit.isEmpty ? state.preedit : candidateSignature(state)
         aiRowModel.syncEngineState(
             composing: composing,
             code: code,
-            postCommit: postCommit,
+            postCommit: effectivePostCommit,
             suggestions: items,
-            loading: loading,
+            loading: effectiveLoading,
             nowMs: timestampMs
         )
         let nextLayout = aiRowModel.currentLayout()
@@ -1586,6 +1596,9 @@ final class KeyTaoIOSKeyboardView: UIView {
         switchHintHideWorkItem?.cancel()
         switchHintHideWorkItem = nil
         switchHintMessage = nil
+        if !state.isPackageSwitcher && state.hasComposition {
+            clearClipboardSuggestion(consume: true)
+        }
         if candidateSignature(state) != candidateSignature(self.state) {
             if let button = pressedToolbar, isCandidatePageCommand(button.action.command) {
                 pressedToolbar = nil
@@ -1639,6 +1652,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         if phaseChanged {
             if phase != .idle {
                 dismissSwitchHint()
+                clearClipboardSuggestion(consume: true)
                 if backspacePreviewText != nil {
                     backspacePreviewHideWorkItem?.cancel()
                     backspacePreviewHideWorkItem = nil
@@ -2099,6 +2113,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         let changed = valid.map(\.id) != clipboardSuggestionItems.map(\.id)
         if !changed {
             clipboardSuggestionItems = valid
+            dismissCloudRowForClipboardSuggestions()
             if clipboardSuggestionExpiryWorkItem == nil {
                 scheduleClipboardSuggestionExpiry()
             }
@@ -2114,8 +2129,26 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         clipboardSuggestionItems = valid
         clipboardSuggestionScrollX = 0
+        dismissCloudRowForClipboardSuggestions()
         scheduleClipboardSuggestionExpiry()
         invalidateLayoutAndDisplay()
+    }
+
+    private func dismissCloudRowForClipboardSuggestions() {
+        guard !visibleClipboardSuggestions.isEmpty else { return }
+        let hadAi = aiRowModel.mode != .hidden || !aiRowModel.visibleSuggestions.isEmpty
+        guard hadAi else { return }
+        let nowMs = Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
+        aiRowModel.syncEngineState(
+            composing: false,
+            code: "",
+            postCommit: false,
+            suggestions: [],
+            loading: false,
+            nowMs: nowMs
+        )
+        syncAiSparkleAnimation()
+        onDismissCloudPrediction?()
     }
 
     func clearClipboardSuggestion(consume: Bool = true) {
@@ -11911,12 +11944,28 @@ final class KeyTaoIOSKeyboardView: UIView {
         dispatchKeyCommand(command)
     }
 
+    func dispatchKeyCommandForTesting(_ command: KeyTaoKeyCommand) {
+        dispatchKeyCommand(command)
+    }
+
     private func dispatchKeyCommand(_ command: KeyTaoKeyCommand) {
         let isClipboardSuggestionCommand = command.type == KeyTaoCommandType.panel
             && (command.value == "pasteClipboardSuggestion"
                 || command.value?.hasPrefix("pasteClipboardSuggestion:") == true
                 || command.value == "dismissClipboardSuggestion")
-        if command.type != KeyTaoCommandType.shift && !isClipboardSuggestionCommand {
+        let consumesClipboardSuggestion = [
+            KeyTaoCommandType.input,
+            KeyTaoCommandType.directInput,
+            KeyTaoCommandType.rimeInput,
+            KeyTaoCommandType.space,
+            KeyTaoCommandType.enter,
+            KeyTaoCommandType.backspace,
+            KeyTaoCommandType.backspaceGesture,
+            KeyTaoCommandType.edit,
+        ].contains(command.type)
+        if consumesClipboardSuggestion {
+            clearClipboardSuggestion(consume: true)
+        } else if command.type != KeyTaoCommandType.shift && !isClipboardSuggestionCommand {
             clearClipboardSuggestion(consume: false)
         }
         let returnsAfterPaste = functionPanelActive && functionPanelMode == .clipboard
@@ -11997,6 +12046,8 @@ final class KeyTaoIOSKeyboardView: UIView {
             if let value = command.value, value.hasPrefix("pasteClipboardSuggestion:") {
                 let id = String(value.dropFirst("pasteClipboardSuggestion:".count))
                 if let item = visibleClipboardSuggestions.first(where: { $0.id == id }) {
+                    isPastingClipboardSuggestion = true
+                    defer { isPastingClipboardSuggestion = false }
                     delegate?.keyboardView(self, didConsumeClipboardSuggestions: [item])
                     removeClipboardSuggestionItem(item)
                     delegate?.keyboardView(self, didTrigger: .directInput(item.text))
@@ -12025,6 +12076,8 @@ final class KeyTaoIOSKeyboardView: UIView {
                 clearClipboardSuggestion(consume: true)
             case "pasteClipboardSuggestion":
                 if let first = visibleClipboardSuggestions.first {
+                    isPastingClipboardSuggestion = true
+                    defer { isPastingClipboardSuggestion = false }
                     delegate?.keyboardView(self, didConsumeClipboardSuggestions: [first])
                     removeClipboardSuggestionItem(first)
                     delegate?.keyboardView(self, didTrigger: .directInput(first.text))
