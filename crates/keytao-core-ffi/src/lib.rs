@@ -1960,7 +1960,7 @@ pub extern "C" fn keytao_resolve_keyboard_json(
                 log_error(format_args!(
                     "keytao_resolve_keyboard_json: serialize failed: {e}"
                 ));
-                to_cstring("{}")
+                std::ptr::null_mut()
             }
         }
     })
@@ -2955,7 +2955,13 @@ mod tests {
         let missing = keytao_resolve_keyboard_json(std::ptr::null(), path_arg.as_ptr());
         assert!(!missing.is_null());
         unsafe { free_cstring(missing) };
+        // Damaged content still gives a keyboard to type on; only a path that cannot be read is null.
         std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        let damaged = keytao_resolve_keyboard_json(std::ptr::null(), path_arg.as_ptr());
+        assert!(!damaged.is_null());
+        unsafe { free_cstring(damaged) };
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
         assert!(keytao_resolve_keyboard_json(std::ptr::null(), path_arg.as_ptr()).is_null());
     }
 

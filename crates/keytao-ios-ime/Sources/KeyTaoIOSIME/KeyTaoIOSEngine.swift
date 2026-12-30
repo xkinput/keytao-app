@@ -316,11 +316,19 @@ struct KeyTaoRimeOptionsState: Equatable {
 }
 
 enum KeyTaoIOSPaths {
-    static func userRoot() -> URL {
+    static func sharedUserRootOrNil() -> URL? {
         if let override = ProcessInfo.processInfo.environment["KEYTAO_IOS_USER_DATA_DIR"], !override.isEmpty {
             return URL(fileURLWithPath: (override as NSString).expandingTildeInPath)
         }
         return KeyTaoIOSAppGroup.resolve()?.userRoot
+    }
+
+    static func hasSharedAppGroup() -> Bool {
+        sharedUserRootOrNil() != nil
+    }
+
+    static func userRoot() -> URL {
+        sharedUserRootOrNil()
             ?? applicationSupportRoot().appendingPathComponent("keytao", isDirectory: true)
     }
 
@@ -483,7 +491,7 @@ final class KeyTaoIOSEngine {
         var generation: UInt64
     }
 
-    let userRoot: URL
+    var userRoot: URL
     private var schemaLogoGeneration: UInt64 = 0
     private var schemaLogoKey: SchemaLogoKey?
     private var schemaLogoRequest: SchemaLogoKey?
@@ -715,6 +723,7 @@ final class KeyTaoIOSEngine {
     /// half-written YAML) keeps the last good result instead of snapping the UI
     /// back to the built-in defaults.
     func resolveTheme(systemColorScheme: KeyTaoEffectiveColorScheme?) -> (theme: KeyTaoImeTheme, cacheKey: String?) {
+        _ = refreshSharedUserRootIfReady()
         let userTheme = KeyTaoIOSPaths.themeFile(userRoot: userRoot)
         let themeSignature = fileSignature(userTheme)
         let fontsStamp = KeyTaoIOSImportedFontRegistry.directoryMtimeSignature(
@@ -756,7 +765,37 @@ final class KeyTaoIOSEngine {
         return (theme, signature)
     }
 
+    private(set) var configLoadedFromSharedStorage = false
+
+    func refreshSharedUserRootIfReady() -> Bool {
+        guard let sharedRoot = KeyTaoIOSPaths.sharedUserRootOrNil() else {
+            return false
+        }
+        if sharedRoot != userRoot {
+            userRoot = sharedRoot
+            lastConfig = nil
+            lastConfigSignature = nil
+            lastTheme = nil
+            lastThemeSignature = nil
+            lastThemeColorScheme = nil
+            return true
+        }
+        return false
+    }
+
     func loadConfig() -> KeyTaoIOSImeConfig {
+        _ = refreshSharedUserRootIfReady()
+        guard KeyTaoIOSPaths.hasSharedAppGroup() else {
+            KeyTaoLog.event("warn", "keyboard_fallback") {
+                ["id": "keytao.qwerty26", "reason": "app_group_unavailable"]
+            }
+            configLoadedFromSharedStorage = false
+            clipboardConfigLoaded = lastConfig != nil
+            return lastConfig ?? KeyTaoIOSImeConfig.load(
+                resolvedKeyboardJson: KeyTaoIOSKeyboardConfigResolver.resolveJson(userKeyboardPath: nil),
+                userConfigURL: nil
+            )
+        }
         let userKeyboard = KeyTaoIOSPaths.keyboardFile(userRoot: userRoot)
         let userConfig = KeyTaoIOSPaths.configFile(userRoot: userRoot)
         let keyboardSignature = fileSignature(userKeyboard)
@@ -768,16 +807,33 @@ final class KeyTaoIOSEngine {
         let resolvedKeyboardJson = KeyTaoIOSKeyboardConfigResolver.resolveJson(
             userKeyboardPath: keyboardSignature == "missing" ? nil : userKeyboard.path
         )
+        if let resolvedKeyboardJson,
+           let data = resolvedKeyboardJson.data(using: .utf8),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let problem = root["problem"] as? [String: Any] {
+            KeyTaoLog.event("warn", "keyboard_fallback") {
+                [
+                    "id": root["id"] as? String ?? "unknown",
+                    "code": problem["code"] as? String ?? "unknown",
+                    "reason": problem["message"] as? String ?? "unknown",
+                ]
+            }
+        }
         guard let config = KeyTaoIOSImeConfig.loadIfAvailable(
             resolvedKeyboardJson: resolvedKeyboardJson,
             userConfigURL: configSignature == "missing" ? nil : userConfig
         ) else {
+            KeyTaoLog.event("error", "keyboard_resolve_failed") {
+                ["reason": "resolve_or_decode_failed", "kept_cached": lastConfig != nil]
+            }
+            configLoadedFromSharedStorage = lastConfig != nil
             clipboardConfigLoaded = lastConfig != nil
             return lastConfig ?? KeyTaoIOSImeConfig.load(
                 resolvedKeyboardJson: resolvedKeyboardJson,
                 userConfigURL: configSignature == "missing" ? nil : userConfig
             )
         }
+        configLoadedFromSharedStorage = true
         clipboardConfigLoaded = true
         lastConfig = config
         lastConfigSignature = signature

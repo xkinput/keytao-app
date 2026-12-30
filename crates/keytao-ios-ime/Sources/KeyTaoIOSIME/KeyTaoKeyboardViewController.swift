@@ -2327,7 +2327,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func updateUnavailableRimeOptions() {
         var options = KeyTaoRimeOptionsState.empty
-        options.showThemeAccessHint = !hasFullAccess
+        options.showThemeAccessHint = !(hasFullAccess && KeyTaoIOSPaths.hasSharedAppGroup())
         keyboardView?.update(rimeOptions: options)
     }
 
@@ -2357,7 +2357,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         for optionName in switches.flatMap(\.optionNames) {
             optionStates[optionName] = engine.getOption(optionName)
         }
-        let fullAccess = hasFullAccess && KeyTaoIOSAppGroup.resolve() != nil
+        let fullAccess = hasFullAccess && KeyTaoIOSPaths.hasSharedAppGroup()
         var themes: [KeyTaoThemeOption] = []
         if optionsOpen, inputAvailable, fullAccess, let keyboardView {
             if let cachedThemes = keyboardView.themeOptionsForOpenPanel {
@@ -2378,7 +2378,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             packages: optionsOpen ? engine.listSwitcherPackages() : [],
             keyboards: (optionsOpen && fullAccess) ? engine.listKeyboards(recommendedFor: currentSchema?.id) : [],
             themes: themes,
-            showThemeAccessHint: optionsOpen && !hasFullAccess
+            showThemeAccessHint: optionsOpen && !fullAccess
         ))
         if optionsOpen {
             keyboardView?.updateSchemeOperationProgress(progress)

@@ -38,11 +38,12 @@ use std::{
 
 /// Compatibility aliases for call sites that still use the pre-split names.
 /// New code should use the [`mobile_layout`] module directly.
+pub use keyboard_store::{resolve_active_keyboard, ResolvedActiveKeyboard};
 pub use mobile_layout::{
     default_mobile_layout_yaml as default_keyboard_yaml,
     mobile_layout_json as resolved_keyboard_json,
     resolve_mobile_layout_from_paths as resolve_keyboard_from_paths,
-    MobileLayout as KeyboardTheme,
+    KeyboardProblem, MobileLayout as KeyboardTheme,
 };
 
 pub const THEME_SCHEMA_VERSION: u32 = 2;

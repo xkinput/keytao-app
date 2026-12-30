@@ -903,6 +903,9 @@ Future<ThemeImportResultDto> importTheme({
 Future<List<KeyboardSummaryDto>> getKeyboardLibrary() =>
     RustLib.instance.api.crateApiCoreGetKeyboardLibrary();
 
+Future<ActiveKeyboardStatusDto> getActiveKeyboardStatus() =>
+    RustLib.instance.api.crateApiCoreGetActiveKeyboardStatus();
+
 Future<KeyboardSummaryDto> applyKeyboard({required String id}) =>
     RustLib.instance.api.crateApiCoreApplyKeyboard(id: id);
 

@@ -830,7 +830,10 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeResolve
         };
         match keytao_theme::resolved_keyboard_json(&keyboard) {
             Ok(json) => jni_string(&mut env, &json),
-            Err(error) => jni_string(&mut env, &format!(r#"{{"error":"{error}"}}"#)),
+            Err(error) => {
+                eprintln!("[keytao-keyboard-fallback] id={} stage=jni_serialize reason={error}", keyboard.id);
+                std::ptr::null_mut()
+            }
         }
     })
 }

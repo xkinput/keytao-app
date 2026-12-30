@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`
 
 class AccountBadgeDto {
   final String key;
@@ -119,6 +119,34 @@ class AccountUserDto {
           email == other.email &&
           level == other.level &&
           badges == other.badges;
+}
+
+class ActiveKeyboardStatusDto {
+  final String id;
+  final String? variant;
+  final String name;
+  final KeyboardProblemDto? problem;
+
+  const ActiveKeyboardStatusDto({
+    required this.id,
+    this.variant,
+    required this.name,
+    this.problem,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^ variant.hashCode ^ name.hashCode ^ problem.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ActiveKeyboardStatusDto &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          variant == other.variant &&
+          name == other.name &&
+          problem == other.problem;
 }
 
 class AndroidImeInputSettingsDto {
@@ -1218,6 +1246,45 @@ class KeyboardImportResultDto {
           name == other.name &&
           disposition == other.disposition &&
           warnings == other.warnings;
+}
+
+class KeyboardProblemDto {
+  final String code;
+  final String message;
+  final String? requestedId;
+  final String? requestedVariant;
+  final bool canReapply;
+  final bool fellBackToDefault;
+
+  const KeyboardProblemDto({
+    required this.code,
+    required this.message,
+    this.requestedId,
+    this.requestedVariant,
+    required this.canReapply,
+    required this.fellBackToDefault,
+  });
+
+  @override
+  int get hashCode =>
+      code.hashCode ^
+      message.hashCode ^
+      requestedId.hashCode ^
+      requestedVariant.hashCode ^
+      canReapply.hashCode ^
+      fellBackToDefault.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is KeyboardProblemDto &&
+          runtimeType == other.runtimeType &&
+          code == other.code &&
+          message == other.message &&
+          requestedId == other.requestedId &&
+          requestedVariant == other.requestedVariant &&
+          canReapply == other.canReapply &&
+          fellBackToDefault == other.fellBackToDefault;
 }
 
 class KeyboardSummaryDto {

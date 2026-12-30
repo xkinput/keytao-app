@@ -1303,40 +1303,44 @@ pub fn has_adjustments_file(theme_path: &Path) -> bool {
         && fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file())
 }
 
-fn read_adjustments_map(theme_path: &Path) -> BTreeMap<String, ThemeAdjustments> {
+fn read_adjustments_map_for_write(
+    theme_path: &Path,
+) -> Result<BTreeMap<String, ThemeAdjustments>, String> {
     let path = adjustments_path(theme_path);
-    if check_store_path(theme_path, &path).is_err() {
-        return BTreeMap::new();
-    }
+    check_store_path(theme_path, &path)?;
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return BTreeMap::new(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(error) => {
-            eprintln!("Warning: inspect theme adjustments {}: {error}", path.display());
-            return BTreeMap::new();
+            return Err(format!(
+                "Inspect theme adjustments {}: {error}",
+                path.display()
+            ))
         }
     };
     if !metadata.is_file() || metadata.len() >= MAX_ADJUSTMENTS_BYTES as u64 {
-        eprintln!(
-            "Warning: ignoring invalid or oversized theme adjustments {}",
+        return Err(format!(
+            "Invalid or oversized theme adjustments {}",
             path.display()
-        );
-        return BTreeMap::new();
+        ));
     }
     let mut bytes = Vec::new();
-    let read = fs::File::open(&path)
-        .and_then(|file| file.take(MAX_ADJUSTMENTS_BYTES as u64).read_to_end(&mut bytes));
-    if let Err(error) = read {
-        eprintln!("Warning: read theme adjustments {}: {error}", path.display());
-        return BTreeMap::new();
-    }
+    fs::File::open(&path)
+        .and_then(|file| file.take(MAX_ADJUSTMENTS_BYTES as u64).read_to_end(&mut bytes))
+        .map_err(|error| format!("Read theme adjustments {}: {error}", path.display()))?;
     if bytes.len() >= MAX_ADJUSTMENTS_BYTES {
-        eprintln!("Warning: ignoring oversized theme adjustments {}", path.display());
-        return BTreeMap::new();
+        return Err(format!(
+            "Theme adjustments exceed 64 KiB: {}",
+            path.display()
+        ));
     }
-    let Ok(Value::Object(entries)) = serde_json::from_slice::<Value>(&bytes) else {
-        eprintln!("Warning: ignoring malformed theme adjustments {}", path.display());
-        return BTreeMap::new();
+    let Value::Object(entries) = serde_json::from_slice::<Value>(&bytes)
+        .map_err(|error| format!("Parse theme adjustments {}: {error}", path.display()))?
+    else {
+        return Err(format!(
+            "Theme adjustments root must be a JSON object: {}",
+            path.display()
+        ));
     };
     let mut out = BTreeMap::new();
     for (key, val) in entries {
@@ -1348,7 +1352,14 @@ fn read_adjustments_map(theme_path: &Path) -> BTreeMap<String, ThemeAdjustments>
             out.insert(key, record);
         }
     }
-    out
+    Ok(out)
+}
+
+fn read_adjustments_map(theme_path: &Path) -> BTreeMap<String, ThemeAdjustments> {
+    read_adjustments_map_for_write(theme_path).unwrap_or_else(|error| {
+        eprintln!("Warning: {error}");
+        BTreeMap::new()
+    })
 }
 
 fn read_adjustments_for(theme_path: &Path, key: &str) -> ThemeAdjustments {
@@ -1395,7 +1406,7 @@ fn write_adjustments_for(
     key: &str,
     record: &ThemeAdjustments,
 ) -> Result<(), String> {
-    let mut map = read_adjustments_map(theme_path);
+    let mut map = read_adjustments_map_for_write(theme_path)?;
     let current = map.get(key).cloned().unwrap_or_default();
     if &current == record {
         return Ok(());
@@ -1409,7 +1420,7 @@ fn write_adjustments_for(
 }
 
 fn remove_adjustments_for(theme_path: &Path, key: &str) -> Result<(), String> {
-    let mut map = read_adjustments_map(theme_path);
+    let mut map = read_adjustments_map_for_write(theme_path)?;
     if map.remove(key).is_none() {
         return Ok(());
     }
@@ -1972,17 +1983,67 @@ fn migrate_retired_to_own_copy(
     let slug = old_id.trim_start_matches("keytao.");
     let copy_id = unused_copy_id(theme_path, &format!("my.{slug}"))?;
     let yaml = value_yaml(base)?;
-    let mut migrated = if compiled_theme_has_manual_edits(&retired, &yaml)? {
-        preserve_manual_changes(retired, base, &copy_id)
-            .or_else(|_| migrate_v2_theme(&yaml, &copy_id, &old_name))?
+    let old_adj = read_adjustments_for(theme_path, old_id);
+    let drawn_retired = adjusted(&retired, &old_adj)?;
+    let has_manual = compiled_theme_has_manual_edits_for_pair(&retired, &drawn_retired, &yaml)?;
+    let (mut migrated, carried_adj) = if has_manual {
+        let copy = preserve_manual_changes(drawn_retired, base, &copy_id)
+            .or_else(|_| migrate_v2_theme(&yaml, &copy_id, &old_name))?;
+        (copy, ThemeAdjustments::default())
     } else {
-        retired
+        (retired, old_adj.clone())
     };
     migrated.value["meta"]["id"] = json!(copy_id);
     migrated.value["meta"]["name"] = json!(old_name);
     let migrated = parse_source_value(migrated.value)?;
-    save_source_and_compile(theme_path, &migrated, base)?;
+    let drawn_copy = adjusted(&migrated, &carried_adj)?;
+    save_library_source(theme_path, &migrated)?;
+    if !carried_adj.is_empty() {
+        write_adjustments_for(theme_path, &copy_id, &carried_adj)?;
+    }
+    if let Err(error) = write_compiled(theme_path, &drawn_copy, base) {
+        if !carried_adj.is_empty() {
+            let _ = remove_adjustments_for(theme_path, &copy_id);
+        }
+        let _ = fs::remove_file(source_path(theme_path, migrated.id()));
+        return Err(error);
+    }
+    if !old_adj.is_empty() {
+        let _ = remove_adjustments_for(theme_path, old_id);
+    }
     Ok(true)
+}
+
+fn migrate_adjustments_to_default(theme_path: &Path, old_id: &str) -> Result<(), String> {
+    let old_adj = read_adjustments_for(theme_path, old_id);
+    if old_adj.is_empty() {
+        return Ok(());
+    }
+    let mut target = read_adjustments_for(theme_path, DEFAULT_ADJUSTMENTS_KEY);
+    if target.accent_color.is_none() {
+        target.accent_color = old_adj.accent_color;
+    }
+    if target.background_color.is_none() {
+        target.background_color = old_adj.background_color;
+    }
+    if target.corner_radius.is_none() {
+        target.corner_radius = old_adj.corner_radius;
+    }
+    if target.font_family.is_none() {
+        target.font_family = old_adj.font_family;
+    }
+    if target.font_weight.is_none() {
+        target.font_weight = old_adj.font_weight;
+    }
+    if target.font_size.is_none() {
+        target.font_size = old_adj.font_size;
+    }
+    if target.orientation.is_none() {
+        target.orientation = old_adj.orientation;
+    }
+    write_adjustments_for(theme_path, DEFAULT_ADJUSTMENTS_KEY, &target)?;
+    remove_adjustments_for(theme_path, old_id)?;
+    Ok(())
 }
 
 fn migrate_theme_from_base(theme_path: &Path, base: &Value) -> Result<bool, String> {
@@ -2004,15 +2065,24 @@ fn migrate_theme_from_base_for(theme_path: &Path, base: &Value, os: &str) -> Res
                 let copy_id = unused_copy_id(theme_path, "my.system")?;
                 let source = migrate_v2_theme(&value_yaml(base)?, &copy_id, "系统默认")?;
                 save_source_and_compile(theme_path, &source, base)?;
+                let _ = remove_adjustments_for(theme_path, id);
                 return Ok(true);
             }
+            migrate_adjustments_to_default(theme_path, id)?;
             return write_compiled_unchosen_if_changed_for(theme_path, os, base);
         }
         if id == OLD_STANDARD_THEME_ID {
             let standard = crate::default_look::source();
-            if compiled_theme_has_manual_edits(&standard, &value_yaml(base)?)? {
+            let old_adj = read_adjustments_for(theme_path, id);
+            let drawn_standard = adjusted(&standard, &old_adj)?;
+            if compiled_theme_has_manual_edits_for_pair(
+                &standard,
+                &drawn_standard,
+                &value_yaml(base)?,
+            )? {
                 return migrate_retired_to_own_copy(theme_path, base, standard, id);
             }
+            migrate_adjustments_to_default(theme_path, id)?;
             return write_compiled_unchosen_if_changed_for(theme_path, os, base);
         }
         if let Some(retired) = retired_theme_source(id) {
@@ -8520,5 +8590,27 @@ pub(crate) mod tests {
             serde_json::to_string(&sheet_rows).unwrap(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn corrupt_theme_adjustments_write_errors_without_wiping_file() {
+        let dir = TempDir::new();
+        let path = dir.0.join("theme.yaml");
+        let adj_path = adjustments_path(&path);
+        fs::create_dir_all(adj_path.parent().unwrap()).unwrap();
+        let corrupt = r#"{"my.keep": {"fontSize": 20"#;
+        fs::write(&adj_path, corrupt).unwrap();
+
+        let rec = ThemeAdjustments {
+            font_size: Some(22.0),
+            ..Default::default()
+        };
+        assert!(write_adjustments_for(&path, "my.other", &rec).is_err());
+        assert!(remove_adjustments_for(&path, "my.other").is_err());
+        assert_eq!(
+            fs::read_to_string(&adj_path).unwrap(),
+            corrupt,
+            "failed write/remove must not wipe existing .theme-adjustments.json"
+        );
     }
 }

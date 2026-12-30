@@ -716,6 +716,7 @@ fn preserved_during_migration(name: &str) -> bool {
             | "keyboard.yaml"
             | "keyboard.yaml.bak"
             | ".keyboard.seed"
+            | ".keyboard.last-good.json"
             | "keyboards"
             | "keyboard-layout.yaml"
             | "clipboard"

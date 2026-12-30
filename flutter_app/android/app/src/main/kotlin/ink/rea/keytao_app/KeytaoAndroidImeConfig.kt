@@ -331,7 +331,7 @@ data class KeytaoAndroidImeConfig(
         return when (layer) {
             "numbers" -> numberRows
             "symbols" -> symbolRows
-            "letters" -> if (english) asciiRows else rows
+            "letters" -> if (english) asciiRows.ifEmpty { rows } else rows
             else -> customRows[layer] ?: rows
         }
     }
@@ -507,16 +507,36 @@ data class KeytaoAndroidImeConfig(
                 .openRawResource(R.raw.keytao_android_ime)
                 .bufferedReader()
                 .use { it.readText() }
-            val userJson = userConfig?.takeIf { it.isFile }?.readText()
-            val userKeyboard = resolvedUserKeyboard(userKeyboardFile)
+            val userJson = userConfig?.takeIf { it.isFile }?.let { runCatching { it.readText() }.getOrNull() }
+            val rawUserKeyboard = resolvedUserKeyboard(userKeyboardFile)
+            val userKeyboard = rawUserKeyboard?.takeIf { parseRows(it.optJSONArray("rows")).isNotEmpty() }
             val defaultRoot = JSONObject(defaultJson)
+            if (userKeyboard == null && (userKeyboardFile?.isFile == true || (userKeyboardFile == null && cachedConfig != null))) {
+                // keyboard.yaml exists (or storage became temporarily unavailable) and did not resolve:
+                // keep the last good layout instead of snapping to default, and never pin a fallback under this signature.
+                val reason = when {
+                    userKeyboardFile == null -> "storage_unavailable"
+                    rawUserKeyboard != null -> "empty_rows"
+                    else -> "resolve_null"
+                }
+                KeytaoRuntimeLog.event("error", "keyboard_resolve_failed") {
+                    put("reason", reason)
+                    put("kept_cached", cachedConfig != null)
+                }
+                cachedConfig?.let { return it }
+            }
+            userKeyboard?.optJSONObject("problem")?.let { problem ->
+                KeytaoRuntimeLog.event("warn", "keyboard_fallback") {
+                    put("id", optJsonString(userKeyboard, "id").orEmpty())
+                    put("code", optJsonString(problem, "code").orEmpty())
+                    put("reason", optJsonString(problem, "message").orEmpty())
+                }
+            }
             val parsed = parseSources(userKeyboard, userJson, defaultRoot) { layer ->
                 KeytaoRuntimeLog.event("error", "config_rows_empty") { put("layer", layer) }
             }
             val config = migrateToolbarCustomization(userConfig, userJson, parsed)
-            if (userKeyboard == null && userKeyboardFile?.isFile == true) {
-                // keyboard.yaml exists but did not resolve: never pin the fallback under its stat signature.
-                KeytaoRuntimeLog.event("error", "keyboard_resolve_failed")
+            if (userKeyboard == null && (userKeyboardFile?.isFile == true || userKeyboardFile == null)) {
                 return cachedConfig ?: config
             }
             cachedSignature = signature
@@ -530,12 +550,14 @@ data class KeytaoAndroidImeConfig(
             defaultRoot: JSONObject,
             onEmptyRows: (String) -> Unit = {},
         ): KeytaoAndroidImeConfig {
-            val parsed = runCatching {
-                val root = userKeyboard ?: userJson?.let { JSONObject(it) } ?: defaultRoot
-                // Runtime settings do not carry rows; missing layout rows come from the bundle.
+            val parsed = if (userKeyboard != null) {
+                // A resolved keyboard layout is used completely: never pull layers from the bundle.
+                parseRoot(userKeyboard, null, onEmptyRows, runtimeDefaultsRoot = defaultRoot)
+            } else {
+                val root = userJson?.let { runCatching { JSONObject(it) }.getOrNull() } ?: defaultRoot
                 val fallbackRoot = if (root === defaultRoot) null else defaultRoot
                 parseRoot(root, fallbackRoot, onEmptyRows)
-            }.getOrElse { parseRoot(defaultRoot, null, onEmptyRows) }
+            }
             val base = if (userKeyboard != null) parsed.copy(embeddedComposition = false) else parsed
             return applyRuntimeSettings(
                 base,
@@ -588,7 +610,9 @@ data class KeytaoAndroidImeConfig(
             root: JSONObject,
             fallbackRoot: JSONObject?,
             onEmptyRows: (String) -> Unit = {},
+            runtimeDefaultsRoot: JSONObject? = fallbackRoot,
         ): KeytaoAndroidImeConfig {
+            val isResolvedLayout = fallbackRoot == null && runtimeDefaultsRoot != null
             val rows = rowArray(root, fallbackRoot, "rows")
                 ?.let { normalizeRows(parseRows(it)) }
                 .orEmpty()
@@ -604,7 +628,7 @@ data class KeytaoAndroidImeConfig(
             if (symbolRows.isEmpty()) onEmptyRows("symbols")
             val customRows = layerRows(root, fallbackRoot, onEmptyRows)
             val haptics = root.optJSONObject("haptics")
-            val fallbackHaptics = fallbackRoot?.optJSONObject("haptics")
+            val fallbackHaptics = runtimeDefaultsRoot?.optJSONObject("haptics")
             val floating = parseFloatingConfig(root, fallbackRoot)
             return KeytaoAndroidImeConfig(
                 keyboardHeightDp = mergedInt(root, fallbackRoot, listOf("height", "heightDp", "keyboardHeightDp"), defaultKeyAreaHeightDp)
@@ -642,80 +666,84 @@ data class KeytaoAndroidImeConfig(
                     .toFloat()
                     .coerceIn(36f, 84f),
                 floating = floating,
-                hapticsEnabled = mergedBoolean(root, fallbackRoot, haptics, fallbackHaptics, "enabled", "hapticsEnabled", true),
-                hapticIntensity = mergedInt(root, fallbackRoot, haptics, fallbackHaptics, "intensity", "hapticIntensity", 42)
+                hapticsEnabled = mergedBoolean(root, runtimeDefaultsRoot, haptics, fallbackHaptics, "enabled", "hapticsEnabled", true),
+                hapticIntensity = mergedInt(root, runtimeDefaultsRoot, haptics, fallbackHaptics, "intensity", "hapticIntensity", 42)
                     .coerceIn(1, 100),
                 enterKeyBehavior = normalizeEnterKeyBehavior(
-                    mergedString(root, fallbackRoot, "enterKeyBehavior", EnterKeyBehaviors.SYSTEM),
+                    mergedString(root, runtimeDefaultsRoot, "enterKeyBehavior", EnterKeyBehaviors.SYSTEM),
                 ),
-                keyPreviewEnabled = mergedBoolean(root, fallbackRoot, "keyPreviewEnabled", true),
+                keyPreviewEnabled = mergedBoolean(root, runtimeDefaultsRoot, "keyPreviewEnabled", true),
                 longPressDelayMs = mergedInt(
                     root,
-                    fallbackRoot,
+                    runtimeDefaultsRoot,
                     "longPressDelayMs",
                     KeytaoImeInteractionTuning.LONG_PRESS_DELAY_DEFAULT_MS.toInt(),
                 ).toLong().coerceIn(
                     KeytaoImeInteractionTuning.LONG_PRESS_DELAY_MIN_MS,
                     KeytaoImeInteractionTuning.LONG_PRESS_DELAY_MAX_MS,
                 ),
-                keyboardHeightScale = mergedKeyboardHeightScale(root, fallbackRoot),
-                deleteSpeed = normalizeDeleteSpeed(mergedString(root, fallbackRoot, "deleteSpeed", "standard")),
-                englishMode = normalizeEnglishMode(mergedString(root, fallbackRoot, "englishMode", "schema")),
+                keyboardHeightScale = mergedKeyboardHeightScale(root, runtimeDefaultsRoot),
+                deleteSpeed = normalizeDeleteSpeed(mergedString(root, runtimeDefaultsRoot, "deleteSpeed", "standard")),
+                englishMode = normalizeEnglishMode(mergedString(root, runtimeDefaultsRoot, "englishMode", "schema")),
                 backspaceGestureMode = normalizeBackspaceGestureMode(
-                    mergedString(root, fallbackRoot, "backspaceGestureMode", "immediate"),
+                    mergedString(root, runtimeDefaultsRoot, "backspaceGestureMode", "immediate"),
                 ),
                 toolbarActionOrder = normalizeToolbarActionOrder(
-                    mergedStringList(root, fallbackRoot, "toolbarActionOrder"),
+                    mergedStringList(root, runtimeDefaultsRoot, "toolbarActionOrder"),
                 ),
-                toolbarPinnedCount = mergedInt(root, fallbackRoot, "toolbarPinnedCount", 5).coerceIn(1, 12),
-                keySoundEnabled = mergedBoolean(root, fallbackRoot, "keySoundEnabled", false),
-                keySoundVolume = mergedInt(root, fallbackRoot, "keySoundVolume", 100).coerceIn(0, 100),
-                keySoundProfile = normalizeKeySoundProfile(mergedString(root, fallbackRoot, "keySoundProfile", "system")),
+                toolbarPinnedCount = mergedInt(root, runtimeDefaultsRoot, "toolbarPinnedCount", 5).coerceIn(1, 12),
+                keySoundEnabled = mergedBoolean(root, runtimeDefaultsRoot, "keySoundEnabled", false),
+                keySoundVolume = mergedInt(root, runtimeDefaultsRoot, "keySoundVolume", 100).coerceIn(0, 100),
+                keySoundProfile = normalizeKeySoundProfile(mergedString(root, runtimeDefaultsRoot, "keySoundProfile", "system")),
                 keySoundCustomStandard = KeytaoKeySoundPlayer.sanitizeFilename(
-                    mergedString(root, fallbackRoot, "keySoundCustomStandard", ""),
+                    mergedString(root, runtimeDefaultsRoot, "keySoundCustomStandard", ""),
                 ),
                 keySoundCustomDelete = KeytaoKeySoundPlayer.sanitizeFilename(
-                    mergedString(root, fallbackRoot, "keySoundCustomDelete", ""),
+                    mergedString(root, runtimeDefaultsRoot, "keySoundCustomDelete", ""),
                 ),
                 keySoundCustomSpace = KeytaoKeySoundPlayer.sanitizeFilename(
-                    mergedString(root, fallbackRoot, "keySoundCustomSpace", ""),
+                    mergedString(root, runtimeDefaultsRoot, "keySoundCustomSpace", ""),
                 ),
                 keySoundCustomReturn = KeytaoKeySoundPlayer.sanitizeFilename(
-                    mergedString(root, fallbackRoot, "keySoundCustomReturn", ""),
+                    mergedString(root, runtimeDefaultsRoot, "keySoundCustomReturn", ""),
                 ),
-                keyHintVisible = mergedBoolean(root, fallbackRoot, "keyHintVisible", true),
-                mnemonicHintsEnabled = mergedBoolean(root, fallbackRoot, "mnemonicHintsEnabled", false),
-                flickKeysEnabled = mergedBoolean(root, fallbackRoot, "flickKeysEnabled", true),
-                numberRowEnabled = mergedBoolean(root, fallbackRoot, "numberRowEnabled", false),
-                candidateFontScale = mergedDouble(root, fallbackRoot, "candidateFontScale", 1.0)
+                keyHintVisible = mergedBoolean(root, runtimeDefaultsRoot, "keyHintVisible", true),
+                mnemonicHintsEnabled = mergedBoolean(root, runtimeDefaultsRoot, "mnemonicHintsEnabled", false),
+                flickKeysEnabled = mergedBoolean(root, runtimeDefaultsRoot, "flickKeysEnabled", true),
+                numberRowEnabled = mergedBoolean(root, runtimeDefaultsRoot, "numberRowEnabled", false),
+                candidateFontScale = mergedDouble(root, runtimeDefaultsRoot, "candidateFontScale", 1.0)
                     .toFloat()
                     .coerceIn(0.8f, 1.4f),
-                doubleSpacePeriodEnabled = mergedBoolean(root, fallbackRoot, "doubleSpacePeriodEnabled", true),
-                embeddedComposition = strictBoolean(root, fallbackRoot, "embeddedComposition", false),
+                doubleSpacePeriodEnabled = mergedBoolean(root, runtimeDefaultsRoot, "doubleSpacePeriodEnabled", true),
+                embeddedComposition = strictBoolean(root, runtimeDefaultsRoot, "embeddedComposition", false),
                 symbolAutoReturn = mergedBoolean(root, fallbackRoot, "symbolAutoReturn", false),
                 phrases = phraseList(root.opt("phrases"))
                     ?: phraseList(fallbackRoot?.opt("phrases"))
                     ?: listOf("谢谢", "好的", "收到", "稍等", "我在路上"),
                 toolbarButtons = parseToolbarButtons(root.optJSONArray("toolbarButtons")),
-                clipboardHistoryEnabled = clipboardBoolean(root, fallbackRoot, "clipboardHistoryEnabled"),
-                clipboardHistoryLimit = clipboardInteger(root, fallbackRoot, "clipboardHistoryLimit", 50, 10, 200),
-                clipboardSuggestionEnabled = clipboardBoolean(root, fallbackRoot, "clipboardSuggestionEnabled"),
-                clipboardSuggestionTimeoutSec = clipboardInteger(root, fallbackRoot, "clipboardSuggestionTimeoutSec", 30, 5, 120),
-                clipboardReturnAfterPaste = clipboardBoolean(root, fallbackRoot, "clipboardReturnAfterPaste"),
-                clipboardHideSensitive = clipboardBoolean(root, fallbackRoot, "clipboardHideSensitive"),
-                swipeThresholdDp = mergedDouble(root, fallbackRoot, "swipeThresholdDp", 34.0).toFloat().coerceIn(12f, 96f),
-                rows = rows.ifEmpty { defaultRows() },
+                clipboardHistoryEnabled = clipboardBoolean(root, runtimeDefaultsRoot, "clipboardHistoryEnabled"),
+                clipboardHistoryLimit = clipboardInteger(root, runtimeDefaultsRoot, "clipboardHistoryLimit", 50, 10, 200),
+                clipboardSuggestionEnabled = clipboardBoolean(root, runtimeDefaultsRoot, "clipboardSuggestionEnabled"),
+                clipboardSuggestionTimeoutSec = clipboardInteger(root, runtimeDefaultsRoot, "clipboardSuggestionTimeoutSec", 30, 5, 120),
+                clipboardReturnAfterPaste = clipboardBoolean(root, runtimeDefaultsRoot, "clipboardReturnAfterPaste"),
+                clipboardHideSensitive = clipboardBoolean(root, runtimeDefaultsRoot, "clipboardHideSensitive"),
+                swipeThresholdDp = mergedDouble(root, runtimeDefaultsRoot, "swipeThresholdDp", 34.0).toFloat().coerceIn(12f, 96f),
+                rows = if (isResolvedLayout) rows else rows.ifEmpty { defaultRows() },
                 asciiRows = asciiRows.ifEmpty {
-                    fallbackRoot?.optJSONArray("rows")?.let { normalizeRows(parseRows(it)) }
-                        ?.takeIf { it.isNotEmpty() } ?: rows.ifEmpty { defaultRows() }
+                    if (isResolvedLayout) {
+                        rows
+                    } else {
+                        fallbackRoot?.optJSONArray("rows")?.let { normalizeRows(parseRows(it)) }
+                            ?.takeIf { it.isNotEmpty() } ?: rows.ifEmpty { defaultRows() }
+                    }
                 },
-                numberRows = numberRows.ifEmpty { defaultNumberRows() },
-                symbolRows = symbolRows.ifEmpty { defaultSymbolRows() },
+                numberRows = if (isResolvedLayout) numberRows else numberRows.ifEmpty { defaultNumberRows() },
+                symbolRows = if (isResolvedLayout) symbolRows else symbolRows.ifEmpty { defaultSymbolRows() },
                 customRows = customRows,
                 toolbarSymbolActionOrder = normalizeToolbarActionOrder(
-                    mergedStringList(root, fallbackRoot, "toolbarSymbolActionOrder"),
+                    mergedStringList(root, runtimeDefaultsRoot, "toolbarSymbolActionOrder"),
                 ),
-                toolbarSymbolPinnedCount = mergedInt(root, fallbackRoot, "toolbarSymbolPinnedCount", 5).coerceIn(1, 12),
+                toolbarSymbolPinnedCount = mergedInt(root, runtimeDefaultsRoot, "toolbarSymbolPinnedCount", 5).coerceIn(1, 12),
                 keyboardId = optJsonString(root, "id")?.takeIf { it.isNotBlank() } ?: "keytao.qwerty26",
                 keyboardVariant = optJsonString(root, "variantId")?.takeIf { it.isNotBlank() },
                 keyboardName = optJsonString(root, "name")?.takeIf { it.isNotBlank() } ?: "标准 26 键",
@@ -1066,8 +1094,14 @@ data class KeytaoAndroidImeConfig(
 
         private fun phraseList(value: Any?): List<String>? {
             val array = value as? JSONArray ?: return null
-            if ((0 until array.length()).any { array.opt(it) !is String }) return null
-            return (0 until array.length()).map { array.getString(it) }
+            if (array.length() == 0) return emptyList()
+            val valid = buildList {
+                for (index in 0 until array.length()) {
+                    val item = array.opt(index)
+                    if (item is String) add(item)
+                }
+            }
+            return valid.takeIf { it.isNotEmpty() }
         }
 
         private fun clipboardBoolean(root: JSONObject, fallbackRoot: JSONObject?, name: String): Boolean {
@@ -1213,6 +1247,18 @@ data class KeytaoAndroidImeConfig(
             runCatching { ensureDefaultKeyboardConfig(file, yaml) }
         }
 
+        private fun hasUserKeyboardOrLastGood(parentDir: File?): Boolean {
+            if (parentDir == null) return false
+            if (File(parentDir, ".keyboard.last-good.json").isFile) return true
+            val keyboardsDir = File(parentDir, "keyboards")
+            val files = keyboardsDir.takeIf { it.isDirectory }?.listFiles() ?: return false
+            return files.any { child ->
+                if (!child.isFile || child.name.startsWith(".")) return@any false
+                val ext = child.extension.lowercase()
+                ext == "yaml" || ext == "yml" || ext == "json"
+            }
+        }
+
         @Synchronized
         internal fun ensureDefaultKeyboardConfig(file: File, yaml: String, restore: Boolean = false) {
             val seedFile = File(file.parentFile, keyboardSeedFileName)
@@ -1225,6 +1271,9 @@ data class KeytaoAndroidImeConfig(
                 val existingHash = sha256(existing)
                 val refreshDefault = shouldRefreshDefaultKeyboard(existingHash, bundledHash, seededHashes)
                 val knownDefault = existingHash == bundledHash || refreshDefault
+                if (!restore && existing.isBlank() && hasUserKeyboardOrLastGood(file.parentFile)) {
+                    return
+                }
                 if (!restore && !existing.isBlank() && !refreshDefault) {
                     if (existingHash == bundledHash && bundledHash !in seededHashes) {
                         seedFile.writeText((seededHashes + bundledHash).joinToString("\n"))
@@ -1242,6 +1291,9 @@ data class KeytaoAndroidImeConfig(
             try {
                 temporary.writeText(yaml)
                 check(temporary.renameTo(file)) { "恢复默认键盘失败" }
+                if (restore) {
+                    File(file.parentFile, ".keyboard.last-good.json").delete()
+                }
                 seedFile.writeText((seededHashes + bundledHash).joinToString("\n"))
             } finally {
                 temporary.delete()
@@ -1468,7 +1520,9 @@ data class KeytaoAndroidImeConfig(
                     val keys = buildList {
                         for (keyIndex in 0 until row.length()) {
                             val key = row.optJSONObject(keyIndex) ?: continue
-                            add(parseKey(key, rowIndex))
+                            if (!key.has("label") || key.opt("label") !is String) continue
+                            val parsed = runCatching { parseKey(key, rowIndex) }.getOrNull()
+                            if (parsed != null) add(parsed)
                         }
                     }
                     if (keys.isNotEmpty()) add(keys)
@@ -1496,7 +1550,7 @@ data class KeytaoAndroidImeConfig(
         internal fun optJsonString(json: JSONObject, name: String): String? {
             if (!json.has(name) || json.isNull(name)) return null
             val raw = json.opt(name) ?: return null
-            if (raw == JSONObject.NULL) return null
+            if (raw == JSONObject.NULL || raw is JSONObject || raw is JSONArray) return null
             return raw as? String ?: raw.toString()
         }
 
@@ -1519,6 +1573,8 @@ data class KeytaoAndroidImeConfig(
             val label = optJsonString(json, "label") ?: ""
             val value = optJsonString(json, "value") ?: label
             val rawAction = parseOptionalCommand(json.opt("action"))
+            val rawWeight = (json.opt("weight") as? Number)?.toDouble()?.takeIf { it.isFinite() } ?: 1.0
+            val rawRowSpan = (json.opt("rowSpan") as? Number)?.toInt() ?: 1
             return KeySpec(
                 label = label,
                 value = value,
@@ -1526,7 +1582,7 @@ data class KeytaoAndroidImeConfig(
                 asciiLabel = optNonEmptyString(json, "asciiLabel"),
                 asciiValue = optNonEmptyString(json, "asciiValue"),
                 rimeValue = optNonEmptyString(json, "rimeValue"),
-                weight = json.optDouble("weight", 1.0).toFloat().coerceIn(0.25f, 8f),
+                weight = rawWeight.toFloat().coerceIn(0.25f, 8f),
                 gapLeft = parseKeyGap(json, "gapLeft"),
                 gapRight = parseKeyGap(json, "gapRight"),
                 style = optJsonString(json, "style")?.takeIf { it.isNotBlank() },
@@ -1546,7 +1602,7 @@ data class KeytaoAndroidImeConfig(
                 asciiLongPress = parseOptionalCommand(json.opt("asciiLongPress")),
                 alternates = parseAlternates(json.optJSONArray("alternates")),
                 asciiAlternates = parseAlternates(json.optJSONArray("asciiAlternates")),
-                rowSpan = json.optInt("rowSpan", 1).coerceIn(1, 8),
+                rowSpan = rawRowSpan.coerceIn(1, 8),
                 stack = parseKeyStack(json.optJSONArray("stack")),
                 stackItemHeightDp = (json.opt("stackItemHeight") as? Number)?.toFloat()
                     ?.takeIf { it.isFinite() }?.coerceIn(24f, 96f),
@@ -1642,7 +1698,7 @@ data class KeytaoAndroidImeConfig(
             return buildList {
                 for (index in 0 until stack.length()) {
                     val item = stack.optJSONObject(index) ?: continue
-                    val label = optJsonString(item, "label") ?: ""
+                    val label = (item.opt("label") as? String) ?: continue
                     val value = optJsonString(item, "value")
                     add(
                         KeyStackItem(
@@ -1691,19 +1747,15 @@ data class KeytaoAndroidImeConfig(
 
         private fun parseOptionalCommand(value: Any?): KeyCommand? {
             if (value == null || value == JSONObject.NULL) return null
-            return parseCommand(value, "")
-        }
-
-        private fun parseCommand(value: Any?, fallbackValue: String): KeyCommand {
             return when (value) {
                 is JSONObject -> {
-                    val type = optJsonString(value, "type")?.takeIf { it.isNotEmpty() } ?: KeyCommandTypes.INPUT
+                    val type = optJsonString(value, "type")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
                     val commandValue = optJsonString(value, "value")
                     val commandFallbackValue = optJsonString(value, "fallbackValue")
                     KeyCommand(type, commandValue, commandFallbackValue)
                 }
-                is String -> KeyCommand.input(value)
-                else -> KeyCommand.input(fallbackValue)
+                is String -> value.takeIf { it.isNotEmpty() }?.let { KeyCommand.input(it) }
+                else -> null
             }
         }
 

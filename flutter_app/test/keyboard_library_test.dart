@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -12,6 +13,7 @@ import 'package:keytao/src/rust/frb_generated.dart';
 import 'package:keytao/src/ui/components/components.dart';
 import 'package:keytao/src/ui/features/skin/skin_page.dart';
 import 'package:keytao/src/ui/features/skin/skin_previews.dart';
+import 'package:keytao/src/ui/features/skin/skin_values.dart';
 import 'package:keytao/src/ui/mobile_keyboard_preview.dart';
 import 'package:keytao/src/ui/theme.dart';
 
@@ -28,6 +30,14 @@ Widget _testApp(Widget child) => KeyTaoTheme(
 
 class _RecommendationCore extends FakeCore {
   final library = sixKeyboards(currentId: 'keytao.keytao26');
+  final appliedKeyboards = <String>[];
+  final downloadedPackages = <String>[];
+  final Map<String, List<PackageSchemaDto>> schemasByKey = {};
+  List<InstalledPackageDto> packages = [];
+
+  @override
+  Future<List<InstalledPackageDto>> crateApiCoreListInstalledPackages() async =>
+      List.of(packages);
 
   @override
   Future<List<KeyboardSummaryDto>> crateApiCoreGetKeyboardLibrary() async =>
@@ -40,9 +50,74 @@ class _RecommendationCore extends FakeCore {
       library.where((k) => k.recommendedSchemas.contains(schemaId)).firstOrNull;
 
   @override
+  Future<KeyboardSummaryDto> crateApiCoreApplyKeyboard({
+    required String id,
+  }) async {
+    appliedKeyboards.add(id);
+    for (var i = 0; i < library.length; i++) {
+      library[i] = KeyboardCalls.summary(
+        library[i],
+        current: library[i].id == id,
+      );
+    }
+    return library.firstWhere((k) => k.id == id);
+  }
+
+  @override
   Future<void> crateApiCoreSelectSchema({required String schemaId}) async {
     previewSchemaList = SchemaListDto(current: schemaId, schemas: const []);
   }
+
+  @override
+  Future<void> crateApiCoreDownloadSchemePackage({
+    required String schemeKey,
+  }) async {
+    downloadedPackages.add(schemeKey);
+    packages = [
+      for (final pkg in packages)
+        if (pkg.schemeKey == schemeKey)
+          InstalledPackageDto(
+            schemeKey: pkg.schemeKey,
+            version: pkg.version,
+            active: pkg.active,
+            inUse: pkg.inUse,
+            hasPackageZip: true,
+            displayName: pkg.displayName,
+          )
+        else
+          pkg,
+    ];
+  }
+
+  @override
+  Future<void> crateApiCoreSwitchPackage({
+    required String packageKey,
+    String? schemaId,
+    required FutureOr<String> Function() androidDeploy,
+  }) async {
+    packages = [
+      for (final pkg in packages)
+        InstalledPackageDto(
+          schemeKey: pkg.schemeKey,
+          version: pkg.version,
+          active: pkg.schemeKey == packageKey,
+          inUse: pkg.schemeKey == packageKey,
+          hasPackageZip: pkg.hasPackageZip,
+          displayName: pkg.displayName,
+        ),
+    ];
+    previewSchemaList = SchemaListDto(
+      current: schemaId ?? packageKey,
+      schemas: const [],
+    );
+  }
+
+  @override
+  Future<List<PackageSchemaDto>> crateApiCorePackageSchemas({
+    required String schemeKey,
+    bool? includeModelTranslators,
+  }) async =>
+      schemasByKey[schemeKey] ?? const [];
 }
 
 /// Answers the clipboard. Returns what was copied.
@@ -596,4 +671,262 @@ void main() {
     expect(byKey('mobile-keyboard-library'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  test(
+    'recommendation sheet never opens for own keyboards or non-user deployments',
+    () async {
+      final api = _RecommendationCore()..local = deployedLocal;
+      api.library.add(
+        KeyboardCalls.summary(
+          api.library.first,
+          id: 'my.custom_board',
+          name: '自用键盘',
+          builtIn: false,
+          current: true,
+        ),
+      );
+      for (var i = 0; i < api.library.length - 1; i++) {
+        api.library[i] = KeyboardCalls.summary(
+          api.library[i],
+          current: false,
+        );
+      }
+      RustLib.initMock(api: api);
+      final c = AppController(
+        info: const BridgeInfo(
+          platform: BridgePlatform.ios,
+          appVersion: 'test',
+          userRoot: '/tmp/keytao-test',
+        ),
+      );
+      addTearDown(() async {
+        c.dispose();
+        await api.events.close();
+        RustLib.dispose();
+      });
+      c.keyboards = api.library;
+      c.currentSchemaId = 'rime_ice';
+      expect(await c.selectSchema('keydo'), isTrue);
+      expect(
+        c.pendingRecommendedKeyboards,
+        isEmpty,
+        reason: 'own keyboard in use must never trigger recommendation sheet',
+      );
+
+      // Even on a built-in keyboard, re-selecting the same scheme (no scheme change) must not prompt.
+      api.library.removeLast();
+      api.library[0] = KeyboardCalls.summary(api.library[0], current: true);
+      c.keyboards = api.library;
+      c.currentSchemaId = 'keydo';
+      expect(await c.selectSchema('keydo'), isTrue);
+      expect(
+        c.pendingRecommendedKeyboards,
+        isEmpty,
+        reason: 'non-change redeploy must not open recommendation sheet',
+      );
+
+      // Direct user choice of another scheme on a built-in keyboard DOES prompt.
+      c.currentSchemaId = 'rime_ice';
+      expect(await c.selectSchema('keydo'), isTrue);
+      expect(c.pendingRecommendedKeyboards.map((k) => k.id), ['keytao.keydo30']);
+    },
+  );
+
+  testWidgets(
+    'default fallback shows one short warning line and a reapply button',
+    (tester) async {
+      final c = KeyboardController();
+      c.activeKeyboardStatus = const ActiveKeyboardStatusDto(
+        id: 'keytao.qwerty26',
+        name: '标准 26 键',
+        problem: KeyboardProblemDto(
+          code: 'default_fallback',
+          message: '当前键盘文件无法读取，已暂时使用默认键盘',
+          requestedId: 'my.broken',
+          canReapply: true,
+          fellBackToDefault: true,
+        ),
+      );
+      await openSections(tester, c, _phone);
+      expect(byKey('keyboard-fallback-notice'), findsOneWidget);
+      expect(find.text('当前键盘文件无法读取，已暂时使用默认键盘'), findsOneWidget);
+      await press(tester, byKey('keyboard-fallback-reapply'));
+      expect(c.applied, ['my.broken']);
+    },
+  );
+
+  testWidgets(
+    'iOS without full access does not claim own keyboard is in use and shows hint',
+    (tester) async {
+      final c = KeyboardController(BridgePlatform.ios);
+      c.iosKeyboardEnabled = true;
+      c.iosKeyboardFullAccess = false;
+      c.keyboards = [
+        KeyboardCalls.summary(
+          c.keyboards.first,
+          id: 'keytao.qwerty26',
+          name: '标准 26 键',
+          builtIn: true,
+          current: false,
+        ),
+        KeyboardCalls.summary(
+          c.keyboards.first,
+          id: 'my.ios_own',
+          name: '我的 iOS 键盘',
+          builtIn: false,
+          current: true,
+        ),
+      ];
+      expect(c.iosKeyboardCannotReadSharedData, isTrue);
+      expect(
+        c.displayedKeyboards.where((k) => k.current).map((k) => k.id).toList(),
+        ['keytao.qwerty26'],
+      );
+      await openSections(tester, c, _phone);
+      expect(byKey('ios-keyboard-access-notice'), findsOneWidget);
+      expect(find.text('开启「允许完全访问」后，键盘才能使用自定义键盘与主题'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'M8: iOS without full access shows hint for non-default built-in keyboard and previews default in SkinKeyboard',
+    (tester) async {
+      final c = KeyboardController(BridgePlatform.ios);
+      c.iosKeyboardEnabled = true;
+      c.iosKeyboardFullAccess = false;
+      final defaultPreview = c.keyboards.first.previewLayoutJson;
+      final customPreview = defaultPreview.replaceFirst('"label":"q"', '"label":"自"');
+      c.keyboards = [
+        KeyboardCalls.summary(
+          c.keyboards.first,
+          id: 'keytao.qwerty26',
+          name: '标准 26 键',
+          builtIn: true,
+          current: false,
+        ),
+        KeyboardSummaryDto(
+          id: 'keytao.keytao26',
+          name: '键道6',
+          builtIn: true,
+          current: true,
+          hasMnemonics: false,
+          recommendedSchemas: const ['keytao'],
+          previewLayoutJson: customPreview,
+          variants: const [],
+        ),
+      ];
+      await openSections(tester, c, _phone);
+      expect(byKey('ios-keyboard-access-notice'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      final skinValues = SkinValues(c);
+      addTearDown(skinValues.dispose);
+      await tester.pumpWidget(_testApp(SkinKeyboard(values: skinValues)));
+      await tester.pumpAndSettle();
+      expect(find.text('自'), findsNothing);
+      expect(find.text('q'), findsOneWidget);
+
+      // With full access granted, SkinKeyboard shows the configured keyboard (`自`).
+      c.iosKeyboardFullAccess = true;
+      await tester.pumpWidget(_testApp(SkinKeyboard(values: skinValues)));
+      await tester.pumpAndSettle();
+      expect(find.text('自'), findsOneWidget);
+    },
+  );
+
+  test(
+    'Small 2: first setup auto-applies recommended keyboard on built-in, and downloading a scheme via activateSchemePackage still offers recommendation',
+    () async {
+      final emptyRoot = await Directory.systemTemp.createTemp('keytao-setup-rec-');
+      addTearDown(() => emptyRoot.delete(recursive: true));
+
+      final api = _RecommendationCore()
+        ..local = deployedLocal
+        ..packages = [
+          const InstalledPackageDto(
+            schemeKey: 'rime_ice',
+            version: '1.0',
+            hasPackageZip: true,
+            active: true,
+            inUse: true,
+            displayName: '雾凇拼音',
+          ),
+          const InstalledPackageDto(
+            schemeKey: 'keydo',
+            version: '1.0',
+            hasPackageZip: false,
+            active: false,
+            inUse: false,
+            displayName: '键道',
+          ),
+        ];
+      // Start on built-in qwerty26.
+      for (var i = 0; i < api.library.length; i++) {
+        api.library[i] = KeyboardCalls.summary(
+          api.library[i],
+          current: api.library[i].id == 'keytao.qwerty26',
+        );
+      }
+      RustLib.initMock(api: api);
+      final c = AppController(
+        info: BridgeInfo(
+          platform: BridgePlatform.ios,
+          appVersion: 'test',
+          userRoot: emptyRoot.path,
+        ),
+      );
+      addTearDown(() async {
+        c.dispose();
+        await api.events.close();
+        RustLib.dispose();
+      });
+      c.keyboards = List.of(api.library);
+      c.installedPackages = List.of(api.packages);
+      c.currentSchemaId = 'rime_ice';
+      c.selectSetupScheme('keydo');
+
+      // 1. First setup installs `keydo` and auto-applies `keytao.keydo30` because user is on built-in and has no keyboard.yaml.
+      expect(await c.installSetupScheme(), isTrue);
+      expect(api.appliedKeyboards, ['keytao.keydo30']);
+
+      // 2. Activating a not-yet-downloaded scheme (`keydo`) on a built-in keyboard downloads, deploys, and offers the recommendation sheet.
+      api.appliedKeyboards.clear();
+      api.downloadedPackages.clear();
+      for (var i = 0; i < api.library.length; i++) {
+        api.library[i] = KeyboardCalls.summary(
+          api.library[i],
+          current: api.library[i].id == 'keytao.qwerty26',
+        );
+      }
+      api.packages = [
+        const InstalledPackageDto(
+          schemeKey: 'rime_ice',
+          version: '1.0',
+          hasPackageZip: true,
+          active: true,
+          inUse: true,
+          displayName: '雾凇拼音',
+        ),
+        const InstalledPackageDto(
+          schemeKey: 'keydo',
+          version: '1.0',
+          hasPackageZip: false,
+          active: false,
+          inUse: false,
+          displayName: '键道',
+        ),
+      ];
+      c.keyboards = List.of(api.library);
+      c.installedPackages = List.of(api.packages);
+      c.currentSchemaId = 'rime_ice';
+      c.pendingRecommendedKeyboards = [];
+
+      expect(await c.activateSchemePackage('keydo'), isTrue);
+      expect(api.downloadedPackages, ['keydo']);
+      expect(
+        c.pendingRecommendedKeyboards.map((k) => k.id).toList(),
+        ['keytao.keydo30'],
+      );
+    },
+  );
 }
