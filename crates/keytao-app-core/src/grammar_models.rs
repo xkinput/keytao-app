@@ -1735,7 +1735,7 @@ fn verify_explicit_patches(
         };
         if read(&format!("{id}.schema.yaml"))?.get("__patch").is_none() { continue; }
         // An explicit root patch disables Rime's automatic schema.custom dependency.
-        let build_dir = RuntimeDirs::build_dir(&runtime)?;
+        let build_dir = keytao_core::RuntimeDirs::build_dir(&runtime)?;
         let compiled_path = crate::packages::safe_path(&build_dir, &format!("{id}.schema.yaml"))?;
         let compiled_bytes = fs::read(compiled_path).map_err(|error| error.to_string())?;
         let compiled =
