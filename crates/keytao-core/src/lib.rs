@@ -214,3 +214,6 @@ mod runtime;
     target_os = "ios"
 ))]
 pub use runtime::*;
+
+#[cfg(test)]
+mod review_storage_2_core_tests;
