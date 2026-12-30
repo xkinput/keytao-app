@@ -138,9 +138,12 @@ pub fn deploy_packages(
     shared: &Path,
     package_data_root: Option<&Path>,
     targets: &[PackageDeployTarget],
-    progress: impl FnMut(DeployProgress),
+    mut progress: impl FnMut(DeployProgress),
 ) -> Result<(), String> {
     let _deploy = deploy_lock(control_root, true)?;
+    if try_skip_all_packages(control_root, shared, package_data_root, targets, &mut progress)? {
+        return Ok(());
+    }
     crate::with_rime_finalized(|| {
         deploy_packages_with(
             control_root,
@@ -151,6 +154,128 @@ pub fn deploy_packages(
             |dirs, steps| rime::deploy_resolved_runtime(control_root, dirs, steps),
         )
     })
+}
+
+/// Fast read-only check (under the package deploy lock) whether every target in `targets`
+/// has no staged edits/errors and already matches its committed build receipt.
+/// Callers can use this to avoid spawning a deployment child process when nothing changed.
+pub fn all_targets_up_to_date(
+    control_root: &Path,
+    shared: &Path,
+    package_data_root: Option<&Path>,
+    targets: &[PackageDeployTarget],
+) -> bool {
+    if targets.is_empty() || cfg!(target_os = "ios") {
+        return false;
+    }
+    let Ok(_deploy) = deploy_lock(control_root, false) else {
+        return false;
+    };
+    targets_all_ready_locked(control_root, shared, package_data_root, targets)
+}
+
+fn targets_all_ready_locked(
+    control_root: &Path,
+    shared: &Path,
+    package_data_root: Option<&Path>,
+    targets: &[PackageDeployTarget],
+) -> bool {
+    if targets.is_empty() || cfg!(target_os = "ios") {
+        return false;
+    }
+    for target in targets {
+        if target.materialize_error.is_some() || target.staged_inputs.is_some() {
+            return false;
+        }
+        let Some(dirs) = package_data_root
+            .and_then(|root| {
+                RuntimeDirs::for_package_in_store(control_root, shared, root, &target.package_key)
+            })
+            .or_else(|| RuntimeDirs::for_package(control_root, shared, &target.package_key))
+        else {
+            return false;
+        };
+        let Ok(_mat) = lock(&dirs.user_data_dir.join(MATERIALIZE_LOCK), true) else {
+            return false;
+        };
+        let versioned_build =
+            use_versioned_build(cfg!(target_os = "windows"), dirs.active_package_key.as_deref());
+        let build = if versioned_build {
+            match runtime_build_dir(&dirs.user_data_dir) {
+                Ok(b) => b,
+                Err(_) => return false,
+            }
+        } else {
+            let b = dirs.user_data_dir.join("build");
+            if recover_build(&b).is_err() {
+                return false;
+            }
+            b
+        };
+        if !has_published_package_build(&dirs) {
+            return false;
+        }
+        match check_package_receipt(control_root, &dirs, &build) {
+            Ok((_, true)) => {
+                if versioned_build {
+                    prune_versioned_builds(&dirs.user_data_dir);
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn try_skip_all_packages(
+    control_root: &Path,
+    shared: &Path,
+    package_data_root: Option<&Path>,
+    targets: &[PackageDeployTarget],
+    progress: &mut impl FnMut(DeployProgress),
+) -> Result<bool, String> {
+    let unique: HashSet<_> = targets.iter().map(|target| &target.package_key).collect();
+    if targets.is_empty() || unique.len() != targets.len() {
+        return Ok(false);
+    }
+    if !targets_all_ready_locked(control_root, shared, package_data_root, targets) {
+        return Ok(false);
+    }
+    let active = RuntimeDirs::active_package_key(control_root)
+        .or_else(|| package_data_root.and_then(RuntimeDirs::active_package_key));
+    let mut ordered: Vec<_> = targets.iter().collect();
+    ordered.sort_by_key(|target| active.as_deref() != Some(&target.package_key));
+    let total = u32::try_from(ordered.len()).map_err(|error| error.to_string())?;
+    for (offset, target) in ordered.iter().enumerate() {
+        progress(DeployProgress {
+            package_key: target.package_key.clone(),
+            package_name: target.package_name.clone(),
+            index: offset as u32 + 1,
+            total,
+            step: DeployStep::Materialize,
+            error: None,
+            legacy_message: None,
+            queued_package_keys: if offset == 0 {
+                ordered[1..]
+                    .iter()
+                    .map(|t| t.package_key.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        });
+        progress(DeployProgress {
+            package_key: target.package_key.clone(),
+            package_name: target.package_name.clone(),
+            index: offset as u32 + 1,
+            total,
+            step: DeployStep::Skip,
+            error: None,
+            legacy_message: None,
+            queued_package_keys: Vec::new(),
+        });
+    }
+    Ok(true)
 }
 
 fn deploy_packages_with(
@@ -566,9 +691,18 @@ fn deploy_package(
         .map(|name| read_input_edits(user, name))
         .transpose()?
         .unwrap_or_default();
+    if edits.is_empty() && !cfg!(target_os = "ios") {
+        let (_, matches) = check_package_receipt(control_root, dirs, &build)?;
+        if matches {
+            if versioned_build {
+                prune_versioned_builds(user);
+            }
+            return Ok(DeployStep::Skip);
+        }
+    }
     let live_runtime_stats = input_stat_signature_runtime(control_root, dirs).ok();
     let cutoff = input_stat_cutoff().ok();
-    let mut file_hashes = HashMap::<PathBuf, (InputStat, [u8; 32])>::new();
+    let mut file_hashes = load_cached_file_hashes(control_root, dirs);
     let mut hash_file = |path: &Path| {
         let before = cutoff.and_then(|cutoff| cacheable_input_stat(path, cutoff).ok());
         if let Some((stat, hash)) = file_hashes.get(path) {
@@ -583,19 +717,7 @@ fn deploy_package(
         }
         Ok(hash)
     };
-    if edits.is_empty() && !cfg!(target_os = "ios") {
-        let live_stats = input_stat_signature(control_root, dirs).ok();
-        let (_, matches) =
-            check_package_receipt_with(control_root, dirs, &build, live_stats, || {
-                input_signature(control_root, dirs, &mut hash_file)
-            })?;
-        if matches {
-            if versioned_build {
-                prune_versioned_builds(user);
-            }
-            return Ok(DeployStep::Skip);
-        }
-    } else if edits.is_empty() {
+    if edits.is_empty() && cfg!(target_os = "ios") {
         let _ = input_signature(control_root, dirs, &mut hash_file)?;
     }
     let live_runtime_inputs = input_signature_runtime(control_root, dirs, &mut hash_file)?;
@@ -1323,6 +1445,17 @@ pub fn invalidate_package_receipt(control_root: &Path) {
     }
 }
 
+fn current_unix_secs() -> Option<i64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|now| i64::try_from(now.as_secs()).ok())
+}
+
+fn cache_clock_valid(recorded_at: i64) -> bool {
+    recorded_at > 0 && current_unix_secs().is_some_and(|now| now >= recorded_at)
+}
+
 fn check_package_receipt(
     control_root: &Path,
     dirs: &RuntimeDirs,
@@ -1332,7 +1465,7 @@ fn check_package_receipt(
     let existing_cache = read_regular_bytes(&cache_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<InputCache>(&bytes).ok())
-        .filter(|cache| cache.version == INPUT_CACHE_VERSION);
+        .filter(|cache| cache.version == INPUT_CACHE_VERSION && cache_clock_valid(cache.recorded_at));
     let cutoff = input_stat_cutoff().ok();
     let walked = walk_input_stats(control_root, dirs, cutoff);
 
@@ -1350,7 +1483,7 @@ fn check_package_receipt(
     let cached_files_map = read_regular_bytes(&files_cache_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<InputFilesCache>(&bytes).ok())
-        .filter(|fc| fc.version == INPUT_CACHE_VERSION)
+        .filter(|fc| fc.version == INPUT_CACHE_VERSION && cache_clock_valid(fc.recorded_at))
         .map(|fc| fc.files);
     let mut next_files = BTreeMap::<String, CachedFile>::new();
     let inputs = match walked {
@@ -1363,11 +1496,14 @@ fn check_package_receipt(
 
     let matched = receipt_matches_with_cache(build, &inputs, existing_cache.as_ref(), cutoff);
     if !next_files.is_empty() {
-        if let Ok(bytes) = serde_json::to_vec(&InputFilesCache {
-            version: INPUT_CACHE_VERSION,
-            files: next_files,
-        }) {
-            let _ = crate::write_file_atomic(&files_cache_path, &bytes);
+        if let Some(recorded_at) = current_unix_secs() {
+            if let Ok(bytes) = serde_json::to_vec(&InputFilesCache {
+                version: INPUT_CACHE_VERSION,
+                recorded_at,
+                files: next_files,
+            }) {
+                let _ = crate::write_file_atomic(&files_cache_path, &bytes);
+            }
         }
     }
     if matched {
@@ -1380,62 +1516,24 @@ fn check_package_receipt(
                 input_stat_signature(control_root, dirs).is_ok_and(|current| current == *stats)
             })
         {
-            let (schema_receipt_stat, schema_receipt_sha256) =
-                cached_schema_receipt_entry(build, existing_cache.as_ref(), cutoff);
-            let updated = InputCache {
-                version: INPUT_CACHE_VERSION,
-                stats,
-                inputs,
-                schema_receipt_stat,
-                schema_receipt_sha256,
-            };
-            if let Ok(bytes) = serde_json::to_vec(&updated) {
-                let _ = crate::write_file_atomic(&cache_path, &bytes);
+            if let Some(recorded_at) = current_unix_secs() {
+                let (schema_receipt_stat, schema_receipt_sha256) =
+                    cached_schema_receipt_entry(build, existing_cache.as_ref(), cutoff);
+                let updated = InputCache {
+                    version: INPUT_CACHE_VERSION,
+                    recorded_at,
+                    stats,
+                    inputs,
+                    schema_receipt_stat,
+                    schema_receipt_sha256,
+                };
+                if let Ok(bytes) = serde_json::to_vec(&updated) {
+                    let _ = crate::write_file_atomic(&cache_path, &bytes);
+                }
             }
         }
     }
     Ok((inputs, matched))
-}
-
-fn check_package_receipt_with(
-    control_root: &Path,
-    dirs: &RuntimeDirs,
-    build: &Path,
-    stats: Option<[u8; 32]>,
-    content_signature: impl FnOnce() -> Result<[u8; 32], String>,
-) -> Result<([u8; 32], bool), String> {
-    let cache_path = dirs.user_data_dir.join(INPUT_CACHE);
-    let cutoff = input_stat_cutoff().ok();
-    let existing_cache = read_regular_bytes(&cache_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<InputCache>(&bytes).ok())
-        .filter(|cache| cache.version == INPUT_CACHE_VERSION);
-    if let (Some(stats), Some(cache)) = (stats.as_ref(), existing_cache.as_ref()) {
-        if cache.stats == *stats && receipt_matches_with_cache(build, &cache.inputs, Some(cache), cutoff) {
-            return Ok((cache.inputs, true));
-        }
-    }
-    let inputs = content_signature()?;
-    if !receipt_matches_with_cache(build, &inputs, existing_cache.as_ref(), cutoff) {
-        return Ok((inputs, false));
-    }
-    if let Some(stats) = stats {
-        // Never pair the content digest with metadata from a concurrent edit.
-        if input_stat_signature(control_root, dirs).is_ok_and(|current| current == stats) {
-            let (schema_receipt_stat, schema_receipt_sha256) =
-                cached_schema_receipt_entry(build, existing_cache.as_ref(), cutoff);
-            if let Ok(bytes) = serde_json::to_vec(&InputCache {
-                version: INPUT_CACHE_VERSION,
-                stats,
-                inputs,
-                schema_receipt_stat,
-                schema_receipt_sha256,
-            }) {
-                let _ = crate::write_file_atomic(&cache_path, &bytes);
-            }
-        }
-    }
-    Ok((inputs, true))
 }
 
 fn persist_deploy_input_cache(
@@ -1445,6 +1543,9 @@ fn persist_deploy_input_cache(
     inputs: [u8; 32],
     file_hashes: &HashMap<PathBuf, (InputStat, [u8; 32])>,
 ) {
+    let Some(recorded_at) = current_unix_secs() else {
+        return;
+    };
     let cutoff = input_stat_cutoff().ok();
     let Ok(walked) = walk_input_stats(control_root, dirs, cutoff) else {
         return;
@@ -1467,36 +1568,77 @@ fn persist_deploy_input_cache(
             }
         }
     }
-    // A file edited since the build started must not be paired with the old content digest.
-    let unchanged =
-        compute_signature_from_walked(control_root, &walked, Some(&files), &mut BTreeMap::new())
-            .is_ok_and(|current| current == inputs);
     if !files.is_empty() {
         if let Ok(bytes) = serde_json::to_vec(&InputFilesCache {
             version: INPUT_CACHE_VERSION,
-            files,
+            recorded_at,
+            files: files.clone(),
         }) {
             let _ = crate::write_file_atomic(&dirs.user_data_dir.join(INPUT_FILES_CACHE), &bytes);
         }
     }
-    if let Some(stats) = walked
-        .aggregate_stats
-        .filter(|_| unchanged)
-        .filter(|s| input_stat_signature(control_root, dirs).is_ok_and(|c| c == *s))
-    {
-        let (schema_receipt_stat, schema_receipt_sha256) =
-            cached_schema_receipt_entry(build, None, cutoff);
-        let cache = InputCache {
-            version: INPUT_CACHE_VERSION,
-            stats,
-            inputs,
-            schema_receipt_stat,
-            schema_receipt_sha256,
-        };
-        if let Ok(bytes) = serde_json::to_vec(&cache) {
-            let _ = crate::write_file_atomic(&dirs.user_data_dir.join(INPUT_CACHE), &bytes);
+    // Only compute the aggregate stat cache when every file stat is already older than cutoff.
+    if let Some(stats) = walked.aggregate_stats {
+        // A file edited since the build started must not be paired with the old content digest.
+        let unchanged = compute_signature_from_walked(
+            control_root,
+            &walked,
+            Some(&files),
+            &mut BTreeMap::new(),
+        )
+        .is_ok_and(|current| current == inputs);
+        if unchanged && input_stat_signature(control_root, dirs).is_ok_and(|c| c == stats) {
+            let (schema_receipt_stat, schema_receipt_sha256) =
+                cached_schema_receipt_entry(build, None, cutoff);
+            let cache = InputCache {
+                version: INPUT_CACHE_VERSION,
+                recorded_at,
+                stats,
+                inputs,
+                schema_receipt_stat,
+                schema_receipt_sha256,
+            };
+            if let Ok(bytes) = serde_json::to_vec(&cache) {
+                let _ = crate::write_file_atomic(&dirs.user_data_dir.join(INPUT_CACHE), &bytes);
+            }
         }
     }
+}
+
+fn load_cached_file_hashes(
+    control_root: &Path,
+    dirs: &RuntimeDirs,
+) -> HashMap<PathBuf, (InputStat, [u8; 32])> {
+    let mut map = HashMap::new();
+    let Ok(bytes) = read_regular_bytes(&dirs.user_data_dir.join(INPUT_FILES_CACHE)) else {
+        return map;
+    };
+    let Ok(cache) = serde_json::from_slice::<InputFilesCache>(&bytes) else {
+        return map;
+    };
+    if cache.version != INPUT_CACHE_VERSION || !cache_clock_valid(cache.recorded_at) {
+        return map;
+    }
+    for (key, entry) in cache.files {
+        let path = if let Some(rel) = key.strip_prefix("user/") {
+            if rel == crate::user_words::USER_DICTIONARY
+                && !dirs.user_data_dir.join(rel).is_file()
+                && control_root.join(rel).is_file()
+            {
+                control_root.join(rel)
+            } else {
+                dirs.user_data_dir.join(rel)
+            }
+        } else if let Some(rel) = key.strip_prefix("shared/") {
+            dirs.shared_data_dir.join(rel)
+        } else if let Some(rel) = key.strip_prefix("prebuilt/") {
+            dirs.prebuilt_data_dir.join(rel)
+        } else {
+            continue;
+        };
+        map.insert(path, (entry.stat, entry.sha256));
+    }
+    map
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -1508,6 +1650,8 @@ struct CachedFile {
 #[derive(Deserialize, Serialize)]
 struct InputFilesCache {
     version: u32,
+    #[serde(default)]
+    recorded_at: i64,
     files: BTreeMap<String, CachedFile>,
 }
 
@@ -1515,6 +1659,8 @@ struct InputFilesCache {
 struct InputCache {
     #[serde(default)]
     version: u32,
+    #[serde(default)]
+    recorded_at: i64,
     stats: [u8; 32],
     inputs: [u8; 32],
     #[serde(default)]
@@ -1991,6 +2137,48 @@ pub fn stable_input_stat(path: &Path) -> io::Result<InputStat> {
     cacheable_input_stat(path, input_stat_cutoff().map_err(io::Error::other)?)
 }
 
+/// Current wall-clock cutoff (unix seconds minus 2) for safe stat-based caching.
+/// Returns `None` if the clock is before epoch + 2s.
+pub fn input_stat_cutoff_secs() -> Option<i64> {
+    input_stat_cutoff().ok()
+}
+
+/// Read cross-platform `InputStat` (dev/ino/len/mtime/ctime on Unix; volume/file_id/len/times on Windows)
+/// and report whether it is strictly older than `cutoff` (safe against same-tick rewrites & backward clocks).
+pub fn input_stat_for_cache(path: &Path, cutoff: Option<i64>) -> io::Result<(InputStat, bool)> {
+    let stat = input_stat(path)?;
+    let cacheable = is_stat_cacheable(&stat, cutoff);
+    Ok((stat, cacheable))
+}
+
+/// Load clock-valid per-file stat+sha256 entries previously persisted by `isolated_deploy`
+/// for files inside `user_data_dir`, returning `(absolute_path -> (InputStat, hex_sha256))`.
+pub fn load_cached_user_file_hex_hashes(user_data_dir: &Path) -> BTreeMap<String, (InputStat, String)> {
+    let mut out = BTreeMap::new();
+    let Ok(bytes) = read_regular_bytes(&user_data_dir.join(INPUT_FILES_CACHE)) else {
+        return out;
+    };
+    let Ok(cache) = serde_json::from_slice::<InputFilesCache>(&bytes) else {
+        return out;
+    };
+    if cache.version != INPUT_CACHE_VERSION || !cache_clock_valid(cache.recorded_at) {
+        return out;
+    }
+    for (key, entry) in cache.files {
+        let Some(rel) = key.strip_prefix("user/") else {
+            continue;
+        };
+        let path = user_data_dir.join(rel);
+        let mut hex = String::with_capacity(64);
+        for b in entry.sha256 {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        out.insert(path.to_string_lossy().into_owned(), (entry.stat, hex));
+    }
+    out
+}
+
 #[doc(hidden)]
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputStat {
@@ -1999,6 +2187,12 @@ pub struct InputStat {
     length: u64,
     modified: [i64; 2],
     changed: [i64; 2],
+}
+
+impl InputStat {
+    pub fn length(&self) -> u64 {
+        self.length
+    }
 }
 
 #[cfg(unix)]

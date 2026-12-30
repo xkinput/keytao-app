@@ -346,6 +346,64 @@ pub(crate) fn verify_android_deployment(root: &std::path::Path) -> Result<(), Co
     crate::upload_bundle::verify_deploy_artifacts(root, Some(&dirs.shared_data_dir), &schemas)
 }
 
+fn render_package_schema_logos(user_dir: &std::path::Path, shared: &std::path::Path, key: &str) {
+    let mut search_dirs = Vec::new();
+    if let Some(dirs) = RuntimeDirs::for_package(user_dir, shared, key) {
+        for dir in [dirs.staging_dir, dirs.user_data_dir, dirs.shared_data_dir] {
+            if dir.is_dir() && !search_dirs.contains(&dir) {
+                search_dirs.push(dir);
+            }
+        }
+    }
+    if search_dirs.is_empty() {
+        render_user_schema_logos(user_dir);
+        return;
+    }
+    let has_any_icon = search_dirs.iter().any(|dir| {
+        std::fs::read_dir(dir).ok().is_some_and(|entries| {
+            entries.filter_map(Result::ok).any(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "svg" | "ico"))
+            })
+        })
+    });
+    if !has_any_icon {
+        return;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for dir in &search_dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            let Some(id) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_suffix(".schema.yaml"))
+            else {
+                continue;
+            };
+            if !seen.insert(id.to_owned()) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let (name, _) = active_schema_header_fields(&text);
+            let source = keytao_schema_logo::SchemaLogoSource {
+                schema_id: id.to_owned(),
+                schema_name: name.unwrap_or_default(),
+                search_dirs: search_dirs.clone(),
+            };
+            keytao_schema_logo::render_single_schema_logo(user_dir, &source, 192);
+        }
+    }
+}
+
 pub fn render_user_schema_logos(user_dir: &std::path::Path) {
     let mut package_dirs: Vec<Vec<PathBuf>> = Vec::new();
     // Prioritize the active package so shared schema IDs resolve from the active package first.
@@ -849,7 +907,7 @@ async fn switch_prepared_package_inner(
         key,
         schema_id,
     )?;
-    render_user_schema_logos(root);
+    render_package_schema_logos(root, shared, key);
     #[cfg(target_os = "windows")]
     if let Some(result) = public
         && let Err(error) = result
@@ -874,12 +932,10 @@ async fn finish_isolated_target(
         IsolatedDeploy::All if RuntimeDirs::active_package_key(root).is_none() => {
             switch_prepared_package(core, root, shared, data_root, first, None).await?;
             persist_result(core, root, true).map_err(|error| error.to_string())?;
-            render_user_schema_logos(root);
         }
         IsolatedDeploy::Refresh(key) if RuntimeDirs::active_package_key(root).is_none() => {
             switch_prepared_package(core, root, shared, data_root, key, None).await?;
             persist_result(core, root, true).map_err(|error| error.to_string())?;
-            render_user_schema_logos(root);
         }
         IsolatedDeploy::Switch { key, schema_id } => {
             switch_prepared_package(core, root, shared, data_root, key, schema_id).await?
@@ -1287,6 +1343,88 @@ async fn deploy_isolated_desktop_inner(
     }
 }
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "ios"
+))]
+async fn try_fast_skip_all_targets(
+    core: &Core,
+    root: &Path,
+    shared: &Path,
+    mode: IsolatedDeploy<'_>,
+    targets: &[PackageDeployTarget],
+) -> Result<Option<DeployResult>, DeployAttemptFailure> {
+    if cfg!(target_os = "ios")
+        || targets
+            .iter()
+            .any(|t| t.materialize_error.is_some() || t.staged_inputs.is_some())
+    {
+        return Ok(None);
+    }
+    if !keytao_core::isolated_deploy::all_targets_up_to_date(root, shared, None, targets) {
+        return Ok(None);
+    }
+    let active = RuntimeDirs::active_package_key(root);
+    let mut ordered: Vec<_> = targets.iter().collect();
+    ordered.sort_by_key(|target| active.as_deref() != Some(&target.package_key));
+    let total = u32::try_from(ordered.len()).map_err(|error| error.to_string())?;
+    for (offset, target) in ordered.iter().enumerate() {
+        core.emit(CoreEvent::DeployProgress(DeployProgress {
+            package_key: target.package_key.clone(),
+            package_name: target.package_name.clone(),
+            index: offset as u32 + 1,
+            total,
+            step: DeployStep::Materialize,
+            error: None,
+            legacy_message: None,
+            queued_package_keys: if offset == 0 {
+                ordered[1..]
+                    .iter()
+                    .map(|t| t.package_key.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        }));
+        core.emit(CoreEvent::DeployProgress(DeployProgress {
+            package_key: target.package_key.clone(),
+            package_name: target.package_name.clone(),
+            index: offset as u32 + 1,
+            total,
+            step: DeployStep::Skip,
+            error: None,
+            legacy_message: None,
+            queued_package_keys: Vec::new(),
+        }));
+    }
+    let publish_deploy = mode.publishes_all() && active.is_some();
+    if publish_deploy {
+        persist_result(core, root, true)
+            .map_err(|error| DeployAttemptFailure::from(error.to_string()))?;
+    }
+    for target in &ordered {
+        crate::grammar_models::cleanup_legacy_runtime_models_after_deploy(
+            core,
+            root,
+            &target.package_key,
+        );
+    }
+    let first = ordered[0].package_key.clone();
+    finish_isolated_target(core, root, shared, mode, &first)
+        .await
+        .map_err(|error| DeployAttemptFailure {
+            error,
+            failed_packages: vec![first],
+        })?;
+    Ok(Some(DeployResult {
+        success: true,
+        message: "部署成功".into(),
+        warning: keytao_core::deployment_warning_with_shared(root, shared),
+    }))
+}
+
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 async fn deploy_isolated_desktop_once(
     core: &Core,
@@ -1331,6 +1469,11 @@ async fn deploy_isolated_desktop_once(
                 });
             }
         }
+    }
+    #[cfg(not(target_os = "windows"))]
+    if let Some(result) = try_fast_skip_all_targets(core, root, shared_dir, mode, &targets).await? {
+        drop(plan_lock);
+        return Ok(result);
     }
     #[cfg(target_os = "linux")]
     let linux_lock = {
@@ -1517,6 +1660,10 @@ async fn deploy_isolated_in_process_once(
                 });
             }
         }
+    }
+    if let Some(result) = try_fast_skip_all_targets(core, root, &shared, mode, &targets).await? {
+        drop(plan_lock);
+        return Ok(result);
     }
     let expected = targets.len();
     let first = targets[0].package_key.clone();

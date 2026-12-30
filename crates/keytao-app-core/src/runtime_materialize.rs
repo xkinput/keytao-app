@@ -8,7 +8,8 @@ use crate::{
 use keytao_core::{
     RuntimeDirs,
     isolated_deploy::{
-        PackageDeployTarget, STAGED_INPUTS_MANIFEST, STAGED_INPUTS_PREFIX, StagedInput,
+        InputStat, PackageDeployTarget, STAGED_INPUTS_MANIFEST, STAGED_INPUTS_PREFIX, StagedInput,
+        input_stat_cutoff_secs, input_stat_for_cache, load_cached_user_file_hex_hashes,
         preserves_runtime_data,
     },
     runtime_log::AppOperation,
@@ -22,12 +23,17 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, ErrorKind, Read, Write},
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const MANIFEST: &str = RuntimeDirs::MANIFEST_FILE;
 const CONVERTED_MANIFEST: &str = ".keytao-materialize-converted.json";
 const PENDING: &str = ".keytao-runtime.pending.json";
 const COPY_STAGE: &str = ".keytao-materialize-copy";
+const STAT_CACHE_FILE: &str = ".keytao-materialize-stat-cache.json";
+const STAT_CACHE_VERSION: u32 = 1;
+const FAST_CACHE_FILE: &str = ".keytao-materialize-fast.json";
+const FAST_CACHE_VERSION: u32 = 1;
 const DEFAULT_CUSTOM: [&str; 2] = ["default.custom.yaml", "default-custom.yaml"];
 const COMMON: [&str; 6] = [
     "default.yaml",
@@ -79,6 +85,35 @@ impl RuntimeFile {
                 Ok(Cow::Owned(bytes))
             }
         }
+    }
+
+    fn dictionary_header_fast(&self) -> Result<Cow<'_, [u8]>, CoreError> {
+        let Self::Disk { path, size, .. } = self else {
+            return self.read();
+        };
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_file() || meta.len() != *size {
+            return self.dictionary_header();
+        }
+        const MAX_HEADER_BYTES: usize = 2 * 1024 * 1024;
+        let mut input = BufReader::new(fs::File::open(path)?.take(size.saturating_add(1)));
+        let mut header = Vec::new();
+        let mut line = String::new();
+        loop {
+            let read = input.read_line(&mut line)?;
+            if read == 0 {
+                break;
+            }
+            if header.len().saturating_add(line.len()) > MAX_HEADER_BYTES {
+                return self.dictionary_header();
+            }
+            header.extend_from_slice(line.as_bytes());
+            if line.trim() == "..." {
+                break;
+            }
+            line.clear();
+        }
+        Ok(Cow::Owned(header))
     }
 
     fn dictionary_header(&self) -> Result<Cow<'_, [u8]>, CoreError> {
@@ -217,7 +252,6 @@ impl RuntimeFile {
                 )?;
                 Self::check_digest(source, *size, sha256, length, hash)?;
                 cloned.set_permissions(fs::Permissions::from_mode(0o600))?;
-                fs::File::options().write(true).open(path)?.sync_all()?;
                 return Ok(());
             }
         }
@@ -231,17 +265,339 @@ impl RuntimeFile {
         }
         let mut staged = options.open(path)?;
         self.copy_to(&mut staged)?;
-        staged.sync_all()?;
         Ok(())
     }
+}
+
+fn current_unix_secs() -> Option<i64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct MaterializeStatCacheData {
+    version: u32,
+    recorded_at: i64,
+    entries: BTreeMap<String, (InputStat, String)>,
+}
+
+struct MaterializeStatCache {
+    cutoff: Option<i64>,
+    entries: BTreeMap<String, (InputStat, String)>,
+    dirty: bool,
+}
+
+impl MaterializeStatCache {
+    fn new() -> Self {
+        Self {
+            cutoff: input_stat_cutoff_secs(),
+            entries: BTreeMap::new(),
+            dirty: false,
+        }
+    }
+
+    fn load(runtime: &Path) -> Self {
+        let cutoff = input_stat_cutoff_secs();
+        let now = current_unix_secs();
+        let mut entries = BTreeMap::new();
+        if let Some(now) = now {
+            if let Ok(Some(bytes)) = read_optional(&runtime.join(STAT_CACHE_FILE)) {
+                if let Ok(data) = serde_json::from_slice::<MaterializeStatCacheData>(&bytes) {
+                    if data.version == STAT_CACHE_VERSION
+                        && data.recorded_at > 0
+                        && now >= data.recorded_at
+                    {
+                        entries = data.entries;
+                    }
+                }
+            }
+            for (k, v) in load_cached_user_file_hex_hashes(runtime) {
+                entries.entry(k).or_insert(v);
+            }
+        }
+        Self {
+            cutoff,
+            entries,
+            dirty: false,
+        }
+    }
+
+    fn save_if_dirty(&mut self, runtime: &Path) {
+        if !self.dirty || !runtime.is_dir() {
+            return;
+        }
+        let Some(recorded_at) = current_unix_secs() else {
+            return;
+        };
+        let data = MaterializeStatCacheData {
+            version: STAT_CACHE_VERSION,
+            recorded_at,
+            entries: self.entries.clone(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&data) {
+            if keytao_core::write_file_atomic(&runtime.join(STAT_CACHE_FILE), &bytes).is_ok() {
+                self.dirty = false;
+            }
+        }
+    }
+
+    fn key(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    fn sha256_of(&mut self, path: &Path) -> Result<String, CoreError> {
+        let key = Self::key(path);
+        let stat_info = input_stat_for_cache(path, self.cutoff).ok();
+        if let Some((ref stat, true)) = stat_info {
+            if let Some((cached_stat, cached_sha)) = self.entries.get(&key) {
+                if cached_stat == stat {
+                    return Ok(cached_sha.clone());
+                }
+            }
+        }
+        let digest = sha256_reader(fs::File::open(path)?)?;
+        if let Some((stat, true)) = stat_info {
+            if input_stat_for_cache(path, self.cutoff)
+                .is_ok_and(|(after, cacheable)| cacheable && after == stat)
+            {
+                self.entries.insert(key, (stat, digest.clone()));
+                self.dirty = true;
+            }
+        }
+        Ok(digest)
+    }
+
+    fn optional_sha256(&mut self, path: &Path) -> Result<Option<String>, CoreError> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => Ok(Some(self.sha256_of(path)?)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn verify_package_file(&mut self, path: &Path, file: &PackageFile) -> Result<(), CoreError> {
+        let key = Self::key(path);
+        let stat_info = input_stat_for_cache(path, self.cutoff).ok();
+        if let Some((ref stat, true)) = stat_info {
+            if stat.length() == file.size {
+                if let Some((cached_stat, cached_sha)) = self.entries.get(&key) {
+                    if cached_stat == stat && cached_sha == &file.sha256 {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        PackageStore::verify_file(path, file)?;
+        if let Some((stat, true)) = stat_info {
+            if stat.length() == file.size
+                && input_stat_for_cache(path, self.cutoff)
+                    .is_ok_and(|(after, cacheable)| cacheable && after == stat)
+            {
+                self.entries.insert(key, (stat, file.sha256.clone()));
+                self.dirty = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn runtime_file_disk(&mut self, path: &Path) -> Result<RuntimeFile, CoreError> {
+        let key = Self::key(path);
+        let stat_info = input_stat_for_cache(path, self.cutoff).ok();
+        if let Some((ref stat, true)) = stat_info {
+            if let Some((cached_stat, cached_sha)) = self.entries.get(&key) {
+                if cached_stat == stat {
+                    return Ok(RuntimeFile::Disk {
+                        path: path.to_owned(),
+                        size: stat.length(),
+                        sha256: cached_sha.clone(),
+                    });
+                }
+            }
+        }
+        let rf = RuntimeFile::disk(path)?;
+        if let (Some((stat, true)), RuntimeFile::Disk { sha256, .. }) = (stat_info, &rf) {
+            if input_stat_for_cache(path, self.cutoff)
+                .is_ok_and(|(after, cacheable)| cacheable && after == stat)
+            {
+                self.entries.insert(key, (stat, sha256.clone()));
+                self.dirty = true;
+            }
+        }
+        Ok(rf)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct MaterializeFastCache {
+    version: u32,
+    recorded_at: i64,
+    digest: [u8; 32],
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_materialize_fast_digest(
+    control_root: &Path,
+    bundled: &Path,
+    runtime: &Path,
+    key: &str,
+    sources: &RuntimeFiles,
+    selection: Option<&[String]>,
+    source_generation: Option<&str>,
+    overlay: Option<&RuntimeFiles>,
+    windows_lua: bool,
+    account_files_follow_control_root: bool,
+) -> Option<[u8; 32]> {
+    let cutoff = input_stat_cutoff_secs()?;
+    if runtime.join(PENDING).try_exists().ok()?
+        || runtime.join(crate::dictionary_editor::DIRECTORY).try_exists().ok()?
+    {
+        return None;
+    }
+    let (manifest_stat, manifest_ok) = input_stat_for_cache(&runtime.join(MANIFEST), Some(cutoff)).ok()?;
+    if !manifest_ok {
+        return None;
+    }
+
+    let mut hash = Sha256::new();
+    hash.update(b"keytao-materialize-fast/v1\0");
+    hash.update(key.as_bytes());
+    hash.update([0, u8::from(windows_lua), u8::from(account_files_follow_control_root), u8::from(crate::grammar_models::hold_back_relative_model_paths())]);
+    hash.update(serde_json::to_vec(&selection).ok()?);
+    hash.update(serde_json::to_vec(&source_generation).ok()?);
+    hash.update(serde_json::to_vec(&manifest_stat).ok()?);
+
+    // Package sources & overlay digests.
+    let mut hash_runtime_files = |tag: u8, files: &RuntimeFiles| -> Option<()> {
+        hash.update([tag]);
+        for (rel, rf) in files {
+            let sha = rf.sha256().ok()?;
+            hash.update(rel.as_bytes());
+            hash.update([0]);
+            hash.update(sha.as_bytes());
+            hash.update([0]);
+        }
+        Some(())
+    };
+    hash_runtime_files(1, sources)?;
+    if let Some(overlay) = overlay {
+        hash_runtime_files(2, overlay)?;
+    }
+
+    // Control root settings & account files.
+    for rel in [RuntimeDirs::SETTINGS_FILE, keytao_core::english_mode::SETTINGS_FILE] {
+        hash.update(rel.as_bytes());
+        match read_optional(&control_root.join(rel)).ok()? {
+            Some(bytes) => {
+                hash.update([1]);
+                hash.update((bytes.len() as u64).to_le_bytes());
+                hash.update(&bytes);
+            }
+            None => hash.update([0]),
+        }
+    }
+    for rel in [crate::account::USER_DICTIONARY, crate::account::USER_WORD_REMOVALS] {
+        let p = control_root.join(rel);
+        hash.update(rel.as_bytes());
+        match fs::symlink_metadata(&p) {
+            Ok(_) => {
+                let (stat, ok) = input_stat_for_cache(&p, Some(cutoff)).ok()?;
+                if !ok {
+                    return None;
+                }
+                hash.update([1]);
+                hash.update(serde_json::to_vec(&stat).ok()?);
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => hash.update([0]),
+            Err(_) => return None,
+        }
+    }
+
+    // Control root models directory stats.
+    let models_dir = control_root.join("models");
+    let mut model_stats = BTreeMap::new();
+    if models_dir.is_dir() {
+        let mut all_ok = true;
+        walk_files(&models_dir, "", private_path, &mut |path, rel| {
+            match input_stat_for_cache(path, Some(cutoff)) {
+                Ok((stat, true)) => {
+                    model_stats.insert(rel.to_owned(), stat);
+                }
+                _ => {
+                    all_ok = false;
+                }
+            }
+            Ok(())
+        })
+        .ok()?;
+        if !all_ok {
+            return None;
+        }
+    }
+    hash.update([3]);
+    hash.update(serde_json::to_vec(&model_stats).ok()?);
+
+    // Bundled files stats.
+    let mut bundled_stats = BTreeMap::new();
+    if !bundled.as_os_str().is_empty() && bundled.is_dir() {
+        let mut all_ok = true;
+        walk_files(bundled, "", private_path, &mut |path, rel| {
+            match input_stat_for_cache(path, Some(cutoff)) {
+                Ok((stat, true)) => {
+                    bundled_stats.insert(rel.to_owned(), stat);
+                }
+                _ => {
+                    all_ok = false;
+                }
+            }
+            Ok(())
+        })
+        .ok()?;
+        if !all_ok {
+            return None;
+        }
+    }
+    hash.update([4]);
+    hash.update(serde_json::to_vec(&bundled_stats).ok()?);
+
+    // Runtime files stats (excluding settings/habits ignored by prepare_runtime).
+    let mut runtime_stats = BTreeMap::new();
+    let mut all_ok = true;
+    walk_files(runtime, "", private_path, &mut |path, rel| {
+        if rel == keytao_core::english_mode::SETTINGS_FILE
+            || rel == keytao_core::input_habits::HABITS_FILE
+            || rel == keytao_core::input_habits::HABITS_LOCK_FILE
+        {
+            return Ok(());
+        }
+        match input_stat_for_cache(path, Some(cutoff)) {
+            Ok((stat, true)) => {
+                runtime_stats.insert(rel.to_owned(), stat);
+            }
+            _ => {
+                all_ok = false;
+            }
+        }
+        Ok(())
+    })
+    .ok()?;
+    if !all_ok {
+        return None;
+    }
+    hash.update([5]);
+    hash.update(serde_json::to_vec(&runtime_stats).ok()?);
+
+    Some(hash.finalize().into())
 }
 
 fn verified_sources(
     stored: StoredPackage,
     paths: Vec<PathBuf>,
+    stat_cache: &mut MaterializeStatCache,
 ) -> Result<(RuntimeFiles, Option<Vec<String>>, Option<String>), CoreError> {
     let files = stored.files.into_iter().zip(paths).map(|(file, path)| {
-        PackageStore::verify_file(&path, &file)?;
+        stat_cache.verify_package_file(&path, &file)?;
         Ok((file.path, RuntimeFile::Disk {
             path,
             size: file.size,
@@ -537,18 +893,18 @@ fn prepare_targets_inner(
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let load_addon = |id: &str| -> Result<_, CoreError> {
+    let load_addon = |id: &str, stat_cache: &mut MaterializeStatCache| -> Result<_, CoreError> {
         let package = store.checked_addon_path(id)?;
         let (stored, paths) = crate::addon_store::file_inventory(&package, id)?;
-        verified_sources(stored, paths)
+        verified_sources(stored, paths, stat_cache)
     };
     let english = std::cell::OnceCell::new();
-    let overlay_for = |key: &str| {
+    let overlay_for = |key: &str, stat_cache: &mut MaterializeStatCache| {
         if key == EASY_EN_ADDON_ID || !addons.contains(EASY_EN_ADDON_ID) {
             return Ok(None);
         }
         english
-            .get_or_init(|| load_addon(EASY_EN_ADDON_ID).map(|(files, _, _)| files))
+            .get_or_init(|| load_addon(EASY_EN_ADDON_ID, stat_cache).map(|(files, _, _)| files))
             .as_ref()
             .map(Some)
             .map_err(|error| CoreError::Other(error.to_string()))
@@ -600,10 +956,15 @@ fn prepare_targets_inner(
         .map(|key| {
             let name = package_name(core, &key);
             let result: Result<Option<String>, CoreError> = (|| {
+                let runtime_dir = RuntimeDirs::isolated_user_data_dir(control_root, &key);
+                let mut stat_cache = runtime_dir
+                    .as_deref()
+                    .map(MaterializeStatCache::load)
+                    .unwrap_or_else(MaterializeStatCache::new);
                 let (files, selection, source_generation) = if key.starts_with("builtin/") {
                     let mut files = RuntimeFiles::new();
                     walk_files(bundled, "", private_path, &mut |source, name| {
-                        files.insert(name.to_owned(), RuntimeFile::disk(source)?);
+                        files.insert(name.to_owned(), stat_cache.runtime_file_disk(source)?);
                         Ok(())
                     })?;
                     (files, None, None)
@@ -613,9 +974,9 @@ fn prepare_targets_inner(
                     let (stored, paths) = PackageStore::file_inventory_at(
                         &store.checked_package_path(&key)?, &key, false,
                     )?;
-                    verified_sources(stored, paths)?
+                    verified_sources(stored, paths, &mut stat_cache)?
                 } else if addons.contains(&key) {
-                    load_addon(&key)?
+                    load_addon(&key, &mut stat_cache)?
                 } else {
                     return Err(CoreError::Other(format!(
                         "Missing package source for {key}"
@@ -637,7 +998,14 @@ fn prepare_targets_inner(
                     if RuntimeDirs::for_package(control_root, bundled, &key)
                         .is_none_or(|dirs| dirs.shared_data_dir != source)
                     {
-                        publish_package_sources(control_root, namespace, &key, &name, &files)?;
+                        publish_package_sources(
+                            control_root,
+                            namespace,
+                            &key,
+                            &name,
+                            &files,
+                            &mut stat_cache,
+                        )?;
                     }
                 }
                 let hans = crate::grammar_models::WANXIANG_HANS_ID;
@@ -649,21 +1017,26 @@ fn prepare_targets_inner(
                 }
                 crate::packages::restore_uninstalled_runtime(core, control_root, &key)
                     .map_err(CoreError::Other)?;
-                let prepared = prepare_runtime(
+                let overlay = overlay_for(&key, &mut stat_cache)?;
+                let prepared = prepare_runtime_with_cache(
                     control_root,
                     bundled,
                     &key,
                     files,
                     selection.as_deref(),
                     source_generation,
-                    overlay_for(&key)?,
+                    overlay,
                     stage,
                     core.env().platform == crate::Platform::Windows,
                     matches!(
                         core.env().platform,
                         crate::Platform::Android | crate::Platform::Ios
                     ),
+                    &mut stat_cache,
                 )?;
+                if let Some(ref runtime) = runtime_dir {
+                    stat_cache.save_if_dirty(runtime);
+                }
                 Ok(prepared.map(|prepared| {
                     let name = prepared
                         .path()
@@ -715,6 +1088,7 @@ fn publish_package_sources(
     key: &str,
     display_name: &str,
     files: &RuntimeFiles,
+    stat_cache: &mut MaterializeStatCache,
 ) -> Result<(), CoreError> {
     let destination = safe(root, &format!("scheme-packages/{namespace}/{key}/files"))?;
     let parent = destination.parent().unwrap();
@@ -742,7 +1116,7 @@ fn publish_package_sources(
             && files.iter().all(|(name, expected)| {
                 safe(&destination, name)
                     .ok()
-                    .and_then(|path| optional_sha256(&path).ok().flatten())
+                    .and_then(|path| stat_cache.optional_sha256(&path).ok().flatten())
                     .is_some_and(|digest| expected.sha256().is_ok_and(|sha256| digest == sha256))
             })
         {
@@ -1197,6 +1571,7 @@ pub(crate) fn commit_converted_source<'a>(
     Ok(())
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn prepare_runtime(
     control_root: &Path,
@@ -1210,6 +1585,36 @@ fn prepare_runtime(
     windows_lua: bool,
     account_files_follow_control_root: bool,
 ) -> Result<Option<tempfile::TempDir>, CoreError> {
+    let mut stat_cache = MaterializeStatCache::new();
+    prepare_runtime_with_cache(
+        control_root,
+        bundled,
+        key,
+        sources,
+        selection,
+        source_generation,
+        overlay,
+        stage,
+        windows_lua,
+        account_files_follow_control_root,
+        &mut stat_cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_runtime_with_cache(
+    control_root: &Path,
+    bundled: &Path,
+    key: &str,
+    sources: RuntimeFiles,
+    selection: Option<&[String]>,
+    source_generation: Option<String>,
+    overlay: Option<&RuntimeFiles>,
+    stage: bool,
+    windows_lua: bool,
+    account_files_follow_control_root: bool,
+    stat_cache: &mut MaterializeStatCache,
+) -> Result<Option<tempfile::TempDir>, CoreError> {
     let runtime = RuntimeDirs::isolated_user_data_dir(control_root, key)
         .ok_or_else(|| CoreError::Other("Invalid runtime package key".into()))?;
     safe(control_root, &format!("runtime/{key}"))?;
@@ -1219,6 +1624,38 @@ fn prepare_runtime(
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
+    }
+    let fast_cache_path = runtime.join(FAST_CACHE_FILE);
+    let fast_digest = if stage {
+        compute_materialize_fast_digest(
+            control_root,
+            bundled,
+            &runtime,
+            key,
+            &sources,
+            selection,
+            source_generation.as_deref(),
+            overlay,
+            windows_lua,
+            account_files_follow_control_root,
+        )
+    } else {
+        None
+    };
+    if let Some(digest) = fast_digest {
+        if let Some(now) = current_unix_secs() {
+            if let Ok(Some(bytes)) = read_optional(&fast_cache_path) {
+                if let Ok(cached) = serde_json::from_slice::<MaterializeFastCache>(&bytes) {
+                    if cached.version == FAST_CACHE_VERSION
+                        && cached.recorded_at > 0
+                        && now >= cached.recorded_at
+                        && cached.digest == digest
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
     }
     let previous = current_manifest(&runtime, key)?;
     let mut resets = backup_source_overrides(
@@ -1290,7 +1727,7 @@ fn prepare_runtime(
     let mut owned = RuntimeFiles::new();
     let mut schema_sources = Files::new();
     let mut bundled_files = RuntimeFiles::new();
-    add_common_files(bundled, &sources, &mut bundled_files)?;
+    add_common_files(bundled, &sources, &mut bundled_files, stat_cache)?;
     if let Some(overlay) = overlay {
         for (path, source) in overlay.iter().filter(|(path, _)| {
             materialized_path(path)
@@ -1381,7 +1818,7 @@ fn prepare_runtime(
         {
             return Ok(());
         }
-        let digest = sha256_reader(fs::File::open(path)?)?;
+        let digest = stat_cache.sha256_of(path)?;
         let changed = tracked != Some(&digest);
         disk_hashes.insert(relative.to_owned(), digest);
         if changed {
@@ -1494,7 +1931,7 @@ fn prepare_runtime(
         if let Some(bytes) = user.get(name) {
             return Ok(Some(Cow::Borrowed(bytes.as_slice())));
         }
-        owned.get(name).map(RuntimeFile::dictionary_header).transpose()
+        owned.get(name).map(RuntimeFile::dictionary_header_fast).transpose()
     })?;
     crate::account::add_runtime_user_dictionary(
         control_root,
@@ -1586,6 +2023,20 @@ fn prepare_runtime(
         &disk_hashes,
         stage,
     )?;
+    if stage && prepared.is_none() {
+        if let (Some(digest), Some(recorded_at)) = (fast_digest, current_unix_secs()) {
+            let cache = MaterializeFastCache {
+                version: FAST_CACHE_VERSION,
+                recorded_at,
+                digest,
+            };
+            if let Ok(bytes) = serde_json::to_vec(&cache) {
+                let _ = keytao_core::write_file_atomic(&fast_cache_path, &bytes);
+            }
+        }
+    } else {
+        let _ = fs::remove_file(&fast_cache_path);
+    }
     Ok(prepared)
 }
 
@@ -1636,6 +2087,7 @@ fn add_common_files(
     bundled: &Path,
     sources: &RuntimeFiles,
     generated: &mut RuntimeFiles,
+    stat_cache: &mut MaterializeStatCache,
 ) -> Result<(), CoreError> {
     if bundled.as_os_str().is_empty() && !sources.contains_key("default.yaml") {
         return Ok(());
@@ -1651,7 +2103,7 @@ fn add_common_files(
                 private_path,
                 &mut |source, relative| {
                     if !sources.contains_key(relative) {
-                        generated.insert(relative.to_owned(), RuntimeFile::disk(source)?);
+                        generated.insert(relative.to_owned(), stat_cache.runtime_file_disk(source)?);
                     }
                     Ok(())
                 },
@@ -1661,7 +2113,7 @@ fn add_common_files(
                 .is_some_and(|bytes| has_preset_default(&bytes))
             {
                 if !bundled.as_os_str().is_empty()
-                    && let Some(source) = optional_source(&bundled.join(path))?
+                    && let Some(source) = optional_source_cached(&bundled.join(path), stat_cache)?
                 {
                     generated.insert(path.to_owned(), source);
                 } else if sources.contains_key("default.yaml") {
@@ -1669,7 +2121,7 @@ fn add_common_files(
                 }
             }
         } else if !sources.contains_key(path) && !bundled.as_os_str().is_empty() {
-            if let Some(source) = optional_source(&bundled.join(path))? {
+            if let Some(source) = optional_source_cached(&bundled.join(path), stat_cache)? {
                 generated.insert(path.to_owned(), source);
             }
         }
@@ -1821,7 +2273,7 @@ fn add_bundled_dependencies(
             Cow::Borrowed(bytes.as_slice())
         } else if let Some(source) = owned.get(&path).or_else(|| bundled_files.get(&path)) {
             if is_dictionary_file(&path) {
-                source.dictionary_header()?
+                source.dictionary_header_fast()?
             } else {
                 source.read()?
             }
@@ -1832,7 +2284,7 @@ fn add_bundled_dependencies(
         {
             let source = RuntimeFile::disk(&on_disk)?;
             let data = if is_dictionary_file(&path) {
-                source.dictionary_header()?.into_owned()
+                source.dictionary_header_fast()?.into_owned()
             } else {
                 source.read()?.into_owned()
             };
@@ -2030,7 +2482,7 @@ fn common_usage(files: &BTreeMap<&str, &RuntimeFile>) -> Result<CommonUsage, Cor
             usage.essay = true;
             break;
         };
-        let header = crate::upload_bundle::yaml(&source.dictionary_header()?, &name);
+        let header = crate::upload_bundle::yaml(&source.dictionary_header_fast()?, &name);
         let Some(header) = header.ok().filter(|header| {
             header.get("name").and_then(Value::as_str)
                 .is_some_and(|name| !primary || name == id)
@@ -2124,9 +2576,12 @@ fn opencc_assets(
     Ok(Some(used))
 }
 
-fn optional_source(path: &Path) -> Result<Option<RuntimeFile>, CoreError> {
+fn optional_source_cached(
+    path: &Path,
+    stat_cache: &mut MaterializeStatCache,
+) -> Result<Option<RuntimeFile>, CoreError> {
     if path.try_exists()? {
-        Ok(Some(RuntimeFile::disk(path)?))
+        Ok(Some(stat_cache.runtime_file_disk(path)?))
     } else {
         Ok(None)
     }
@@ -2833,7 +3288,7 @@ mod tests {
                 utf8(&md5.stdout)?.trim().to_owned()
             };
             #[cfg(not(target_os = "macos"))]
-            let digest = sha256_reader(fs::File::open(path)?)?;
+            let digest = stat_cache.sha256_of(path)?;
             digests.insert(relative.into(), digest);
             Ok(())
         })
