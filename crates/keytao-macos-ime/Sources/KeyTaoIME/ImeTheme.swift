@@ -1,5 +1,6 @@
 import Cocoa
 import CKeytaoCore
+import Darwin
 
 enum CandidatePanelOrientation: String, Codable {
     case horizontal
@@ -294,10 +295,26 @@ final class ImeThemeManager {
     private var fontsDirectory: URL {
         URL(fileURLWithPath: userThemePath).deletingLastPathComponent().appendingPathComponent("fonts", isDirectory: true)
     }
+    private struct FileStamp: Equatable {
+        let sec: Int
+        let nsec: Int
+        let size: Int64
+    }
+
+    private struct ThemeSignature: Equatable {
+        let defaultStamp: FileStamp?
+        let userStamp: FileStamp?
+        let fontsStamp: FileStamp?
+        let colorScheme: EffectiveThemeColorScheme
+    }
+
+    private static let keyPathStatInterval: TimeInterval = 0.5
+
     private let colorSchemeOverride: EffectiveThemeColorScheme?
     private let lock = NSLock()
     private var cachedTheme = ImeTheme.default
-    private var cachedSignature: String?
+    private var cachedSignature: ThemeSignature?
+    private var lastCheckedUptime: TimeInterval = 0
     private var pushedColorScheme: EffectiveThemeColorScheme?
 
     init() {
@@ -328,11 +345,16 @@ final class ImeThemeManager {
             keytao_refresh_current_theme(userPtr)
         }
         if updated {
-            lock.lock()
-            cachedSignature = nil
-            lock.unlock()
+            invalidateCache()
         }
         return updated
+    }
+
+    func invalidateCache() {
+        lock.lock()
+        cachedSignature = nil
+        lastCheckedUptime = 0
+        lock.unlock()
     }
 
     /// Point the shared runtime at the same theme files this renderer reads, so
@@ -350,15 +372,36 @@ final class ImeThemeManager {
         pushSystemColorSchemeLocked(systemColorScheme())
     }
 
+    /// Fast key-path lookup that skips filesystem `stat()` calls while the
+    /// cached theme was verified within `keyPathStatInterval`.
+    func themeForKeyPath() -> ImeTheme {
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        if cachedSignature != nil && (now - lastCheckedUptime) < Self.keyPathStatInterval {
+            let cached = cachedTheme
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+        return theme()
+    }
+
     func theme() -> ImeTheme {
         lock.lock()
         defer { lock.unlock() }
 
         let colorScheme = systemColorScheme()
         pushSystemColorSchemeLocked(colorScheme)
-        let defaultSignature = defaultThemePath.map { fileSignature(for: $0) } ?? "missing"
-        let fontsStamp = ThemeImportedFontRegistry.directoryMtimeSignature(at: fontsDirectory.path)
-        let signature = "\(defaultSignature)|\(fileSignature(for: userThemePath))|\(fontsStamp)|\(colorScheme.rawValue)"
+        let defaultStamp = defaultThemePath.flatMap { Self.fileStamp(for: $0) }
+        let userStamp = Self.fileStamp(for: userThemePath)
+        let fontsStamp = Self.dirStamp(for: fontsDirectory.path)
+        let signature = ThemeSignature(
+            defaultStamp: defaultStamp,
+            userStamp: userStamp,
+            fontsStamp: fontsStamp,
+            colorScheme: colorScheme
+        )
+        lastCheckedUptime = ProcessInfo.processInfo.systemUptime
 
         if signature == cachedSignature {
             return cachedTheme
@@ -369,11 +412,12 @@ final class ImeThemeManager {
             userPath: userThemePath,
             systemColorScheme: colorScheme
         ) ?? .defaultTheme(for: colorScheme)
+        let fontsStampString = fontsStamp.map { "\($0.sec):\($0.nsec)" } ?? "missing"
         ThemeImportedFontRegistry.shared.activate(
             family: theme.font.effectiveFamily,
             file: theme.font.effectiveFile,
             index: theme.font.effectiveIndex,
-            directoryStamp: fontsStamp
+            directoryStamp: fontsStampString
         )
         cachedSignature = signature
         cachedTheme = theme
@@ -449,13 +493,16 @@ final class ImeThemeManager {
         return body(nil)
     }
 
-    private func fileSignature(for path: String) -> String {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else {
-            return "missing"
-        }
-        let modified = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-        return "\(modified):\(size)"
+    private static func fileStamp(for path: String) -> FileStamp? {
+        var st = stat()
+        guard stat(path, &st) == 0 else { return nil }
+        return FileStamp(sec: st.st_mtimespec.tv_sec, nsec: st.st_mtimespec.tv_nsec, size: st.st_size)
+    }
+
+    private static func dirStamp(for path: String) -> FileStamp? {
+        var st = stat()
+        guard stat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
+        return FileStamp(sec: st.st_mtimespec.tv_sec, nsec: st.st_mtimespec.tv_nsec, size: 0)
     }
 
     private func systemColorScheme() -> EffectiveThemeColorScheme {

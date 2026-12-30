@@ -689,4 +689,41 @@ do {
     expect(baselines.allSatisfy { $0 > 5 && $0 < boxHeight - 15 }, "text must stay in its box: \(baselines)")
 }
 
+// Work-counting checks for key-path caches (non-flaky, zero wall-clock assertions).
+do {
+    let font = NSFont.systemFont(ofSize: 16, weight: .regular)
+    let color = ThemeColor(red: 24, green: 28, blue: 36, alpha: 255).nsColor
+    let view = ThemeInkTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 30))
+
+    // Warm one entry, then repeat 50 times across alternating strings to prove CTLine reuse.
+    view.setPlainText("键道", font: font, color: color)
+    view.setPlainText("输入法", font: font, color: color)
+    let hitsBefore = ThemeInkTextView.plainLineCacheHits
+    let missesBefore = ThemeInkTextView.plainLineCacheMisses
+    for i in 0..<50 {
+        view.setPlainText(i % 2 == 0 ? "键道" : "输入法", font: font, color: color)
+    }
+    expect(
+        ThemeInkTextView.plainLineCacheMisses == missesBefore,
+        "Repeated plain text must not reshape CTLine (misses \(ThemeInkTextView.plainLineCacheMisses - missesBefore))"
+    )
+    expect(
+        ThemeInkTextView.plainLineCacheHits == hitsBefore + 50,
+        "Repeated plain text must hit plainLineCache 50 times, got \(ThemeInkTextView.plainLineCacheHits - hitsBefore)"
+    )
+
+    // Bounded cache: inserting 600 distinct strings must evict/reset without unbounded growth.
+    for i in 0..<600 {
+        view.setPlainText("cand-\(i)", font: font, color: color)
+    }
+    // Re-warming after eviction works cleanly.
+    let missesAfterBurst = ThemeInkTextView.plainLineCacheMisses
+    view.setPlainText("cand-599", font: font, color: color)
+    view.setPlainText("cand-598", font: font, color: color)
+    expect(
+        ThemeInkTextView.plainLineCacheMisses == missesAfterBurst,
+        "Recent entries after bounded eviction must remain cached"
+    )
+}
+
 print("ThemeFontTests passed")

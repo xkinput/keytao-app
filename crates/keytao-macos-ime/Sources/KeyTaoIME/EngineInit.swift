@@ -100,8 +100,9 @@ final class KeyTaoRuntime {
     private let deploymentQueue = DispatchQueue(label: "ink.rea.keytao.deployment", qos: .utility)
     private let startLock = NSLock()
     private var started = false
+    private static let maxSpareSessions = 2
     private let sessionPoolLock = NSLock()
-    private var spareSession: (handle: UnsafeMutableRawPointer, generation: UInt64)?
+    private var spareSessions: [(handle: UnsafeMutableRawPointer, generation: UInt64)] = []
 
     private var lastInitializationAttempt: Date?
     private var shutdownScheduled = false
@@ -168,12 +169,14 @@ final class KeyTaoRuntime {
     }
 
     func takeSession() -> UnsafeMutableRawPointer? {
-        guard let spare = removeSpareSession() else { return nil }
-        if spare.generation == keytao_session_pool_generation() {
-            DispatchQueue.main.async { self.queue.async { self.fillSessionPool() } }
-            return spare.handle
+        let generation = keytao_session_pool_generation()
+        while let spare = removeSpareSession() {
+            if spare.generation == generation {
+                DispatchQueue.main.async { self.queue.async { self.fillSessionPool() } }
+                return spare.handle
+            }
+            releaseSession(spare.handle)
         }
-        releaseSession(spare.handle)
         return nil
     }
 
@@ -186,9 +189,8 @@ final class KeyTaoRuntime {
 
     private func removeSpareSession() -> (handle: UnsafeMutableRawPointer, generation: UInt64)? {
         sessionPoolLock.withLock {
-            let spare = spareSession
-            spareSession = nil
-            return spare
+            guard !spareSessions.isEmpty else { return nil }
+            return spareSessions.removeLast()
         }
     }
 
@@ -196,19 +198,34 @@ final class KeyTaoRuntime {
         guard !shutdownScheduled else { return }
         let generation = keytao_session_pool_generation()
         guard generation != UInt64.max else { return }
-        let stale: UnsafeMutableRawPointer? = sessionPoolLock.withLock {
-            guard let spare = spareSession, spare.generation != generation else { return nil }
-            spareSession = nil
-            return spare.handle
+        let stale: [UnsafeMutableRawPointer] = sessionPoolLock.withLock {
+            var dropped: [UnsafeMutableRawPointer] = []
+            spareSessions.removeAll { entry in
+                if entry.generation != generation {
+                    dropped.append(entry.handle)
+                    return true
+                }
+                return false
+            }
+            return dropped
         }
-        if let stale { keytao_destroy_session(stale) }
-        guard sessionPoolLock.withLock({ spareSession == nil }),
-              let session = keytao_try_create_spare_session() else { return }
-        guard generation == keytao_session_pool_generation() else {
-            keytao_destroy_session(session)
-            return
+        for handle in stale { keytao_destroy_session(handle) }
+        while sessionPoolLock.withLock({ spareSessions.count < Self.maxSpareSessions }) {
+            guard let session = keytao_try_create_spare_session() else { return }
+            guard generation == keytao_session_pool_generation() else {
+                keytao_destroy_session(session)
+                return
+            }
+            let kept = sessionPoolLock.withLock { () -> Bool in
+                guard spareSessions.count < Self.maxSpareSessions else { return false }
+                spareSessions.append((session, generation))
+                return true
+            }
+            if !kept {
+                keytao_destroy_session(session)
+                return
+            }
         }
-        sessionPoolLock.withLock { spareSession = (session, generation) }
     }
 
     /// Focus changes are a good moment to notice a deployment, and the check is
@@ -363,7 +380,7 @@ final class KeyTaoRuntime {
     }
 
     private func discardSpareSession() {
-        if let spare = removeSpareSession() { keytao_destroy_session(spare.handle) }
+        while let spare = removeSpareSession() { keytao_destroy_session(spare.handle) }
     }
 
     private func stopIfDisabled() -> Bool {

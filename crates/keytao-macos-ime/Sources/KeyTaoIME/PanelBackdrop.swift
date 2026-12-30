@@ -372,8 +372,12 @@ final class PanelShadowBackdropView: NSView {
     private let shadowLayer = CAShapeLayer()
     private let contactShadowLayer = CAShapeLayer()
     private let exteriorMask = CAShapeLayer()
+    private struct ShadowRectKey: Equatable {
+        let rect: NSRect
+        let radius: CGFloat
+    }
     private var lastSize: NSSize = .zero
-    private var lastPathKey = ""
+    private var lastRects: [ShadowRectKey] = []
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -439,12 +443,10 @@ final class PanelShadowBackdropView: NSView {
                 sublayer.contentsScale = effectiveScale
             }
         }
-        let pathKey = rects.map {
-            "\($0.0.origin.x),\($0.0.origin.y),\($0.0.width),\($0.0.height),\($0.1)"
-        }.joined(separator: ";")
-        guard lastSize != size || lastPathKey != pathKey else { return }
+        let rectKeys = rects.map { ShadowRectKey(rect: $0.0, radius: $0.1) }
+        guard lastSize != size || lastRects != rectKeys else { return }
         lastSize = size
-        lastPathKey = pathKey
+        lastRects = rectKeys
 
         let boundsRect = CGRect(origin: .zero, size: size)
         let combined = CGMutablePath()

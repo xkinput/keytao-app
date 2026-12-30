@@ -417,7 +417,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
 
         let usesEnterPath = keytao_key_policy_is_enter(keyval)
             && modifiers & (rimeModifierControl | rimeModifierAlt) == 0
-        let theme = deploymentTheme ?? ImeThemeManager.shared.theme()
+        let theme = deploymentTheme ?? ImeThemeManager.shared.themeForKeyPath()
         let ffiStarted = recordsTiming ? DispatchTime.now().uptimeNanoseconds : 0
         let json = usesEnterPath
             ? keytao_session_process_enter_json(session)
@@ -647,7 +647,9 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
                 Self.aiLiveBar?.notifyTypingActivity(isComposing: state.hasComposition)
             }
         }
-        KeyTaoRuntime.shared.refreshDeploymentHint()
+        if KeyTaoRuntime.shared.deploymentHint != nil || showingDeploymentHint {
+            KeyTaoRuntime.shared.refreshDeploymentHint()
+        }
         guard inputContextGeneration.isCurrent(generation) else { return }
         showDeploymentIndicator(client: client, theme: theme)
         if let hint = state.switchHint, inputContextGeneration.isCurrent(generation) {
@@ -1242,10 +1244,13 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
     }
 
     private func deploymentKeyPressed(client: IMKTextInput?) -> ImeTheme? {
+        if session != nil && KeyTaoRuntime.shared.deploymentHint == nil && !showingDeploymentHint {
+            return nil
+        }
         keytao_deployment_key_pressed()
         KeyTaoRuntime.shared.refreshDeploymentHint()
         guard KeyTaoRuntime.shared.deploymentHint != nil else { return nil }
-        let theme = ImeThemeManager.shared.theme()
+        let theme = ImeThemeManager.shared.themeForKeyPath()
         showDeploymentIndicator(client: client, theme: theme)
         return theme
     }
@@ -1427,6 +1432,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
     }
 
     private func runtimeDidReload() {
+        ImeThemeManager.shared.invalidateCache()
         updateCachedInputMenuTitles()
         clearPendingSyntheticKeys()
         pendingCorrectionToken &+= 1
@@ -1520,7 +1526,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         guard let state = KeyTaoImeState.consuming(
             keytao_session_process_modifier_tap_json(session, keyval)
         ) else { return false }
-        let theme = deploymentTheme ?? ImeThemeManager.shared.theme()
+        let theme = deploymentTheme ?? ImeThemeManager.shared.themeForKeyPath()
         apply(state, to: client, theme: theme)
         guard inputContextGeneration.isCurrent(generation) else { return state.accepted }
         let handled = state.accepted || englishMode != wasEnglishMode
