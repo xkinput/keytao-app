@@ -1253,11 +1253,7 @@ fn is_public_asset(path: &Path) -> bool {
     let name = lower.rsplit('/').next().unwrap_or(&lower);
     if matches!(
         name,
-        "user.yaml"
-            | "installation.yaml"
-            | "squirrel.yaml"
-            | "weasel.yaml"
-            | keytao_core::user_words::USER_WORDS_TABLE_FILE
+        "user.yaml" | "installation.yaml" | "squirrel.yaml" | "weasel.yaml"
     ) {
         return false;
     }

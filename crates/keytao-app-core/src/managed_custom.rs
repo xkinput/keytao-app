@@ -393,7 +393,6 @@ fn regenerate_patches(
 ) -> Result<bool, String> {
     let mut changed = false;
     changed |= crate::remove_filter::ensure_for_schemas(root, schemas)?;
-    changed |= ensure_user_words_table_for_schemas(root, schemas)?;
     changed |= crate::grammar_hint::ensure_grammar_model_for_schemas(
         root,
         package_key,
@@ -419,49 +418,6 @@ fn regenerate_patches(
         };
         let updated = set_patch(&content, "english", Some("{easy_en/split_sentence: false}"))?;
         changed |= write_custom(root, relative, &content, &updated)?;
-    }
-    Ok(changed)
-}
-
-const USER_WORDS_TABLE_PATCH_NAME: &str = "user-words-table";
-const USER_WORDS_TABLE_PATCH: &str = "{engine/translators/@next: table_translator@keytao_user_words, keytao_user_words/dictionary: \"\", keytao_user_words/user_dict: keytao_user_words, keytao_user_words/db_class: stabledb, keytao_user_words/enable_sentence: false, keytao_user_words/enable_completion: true, keytao_user_words/initial_quality: 100}";
-
-fn ensure_user_words_table_for_schemas(
-    root: &Path,
-    schemas: &BTreeSet<String>,
-) -> Result<bool, String> {
-    let mut changed = false;
-    for id in schemas.iter().filter(|id| id.starts_with("keytao")) {
-        let schema_path = match crate::packages::safe_path(root, &format!("{id}.schema.yaml")) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        let Ok(text) = fs::read_to_string(&schema_path) else {
-            continue;
-        };
-        let Ok(schema) = serde_yaml::from_str::<Value>(&text) else {
-            continue;
-        };
-        let uses_keytao_extended = schema["translator"]["dictionary"]
-            .as_str()
-            .is_some_and(|d| d.starts_with("keytao") && d.ends_with(".extended"));
-        let has_translators = schema["engine"]["translators"].is_sequence();
-        let relative = format!("{id}.custom.yaml");
-        let Ok(custom_path) = crate::packages::safe_path(root, &relative) else {
-            continue;
-        };
-        let content = match fs::read_to_string(&custom_path) {
-            Ok(c) => c,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(error.to_string()),
-        };
-        let original = set_patch(&content, USER_WORDS_TABLE_PATCH_NAME, None)?;
-        let patch = (uses_keytao_extended
-            && has_translators
-            && !original.contains("table_translator@keytao_user_words"))
-            .then_some(USER_WORDS_TABLE_PATCH);
-        let updated = set_patch(&original, USER_WORDS_TABLE_PATCH_NAME, patch)?;
-        changed |= write_custom(root, &relative, &content, &updated)?;
     }
     Ok(changed)
 }

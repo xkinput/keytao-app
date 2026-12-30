@@ -150,15 +150,6 @@ pub fn deploy_packages(
     if try_skip_all_packages(control_root, shared, package_data_root, targets, &mut progress)? {
         return Ok(());
     }
-    if try_deploy_user_words_only_locked(
-        control_root,
-        shared,
-        package_data_root,
-        targets,
-        &mut progress,
-    )? {
-        return Ok(());
-    }
     crate::with_rime_finalized(|| {
         deploy_packages_with_mode(
             control_root,
@@ -175,334 +166,6 @@ pub fn deploy_packages(
             },
         )
     })
-}
-
-/// Fast path when every target in `targets` is either already up-to-date or only
-/// updates user-word runtime files (`keytao_user_words.txt`, `keytao.user.dict.yaml`,
-/// `keytao.user.remove.txt`, `.keytao-runtime.json`) on top of a valid existing build
-/// that already embeds `keytao_user_words.txt`. Avoids spawning a deploy child or
-/// initializing/finalizing librime.
-pub fn try_deploy_user_words_only(
-    control_root: &Path,
-    shared: &Path,
-    package_data_root: Option<&Path>,
-    targets: &[PackageDeployTarget],
-    mut progress: impl FnMut(DeployProgress),
-) -> Result<bool, String> {
-    if targets.is_empty() || cfg!(target_os = "ios") {
-        return Ok(false);
-    }
-    let _deploy = deploy_lock(control_root, true)?;
-    try_deploy_user_words_only_locked(
-        control_root,
-        shared,
-        package_data_root,
-        targets,
-        &mut progress,
-    )
-}
-
-fn is_user_words_edit_path(relative: &Path) -> bool {
-    relative == Path::new(crate::user_words::USER_WORDS_TABLE_FILE)
-        || relative == Path::new(crate::user_words::USER_DICTIONARY)
-        || relative == Path::new(crate::user_words::USER_WORD_REMOVALS)
-        || relative == Path::new(RuntimeDirs::MANIFEST_FILE)
-}
-
-fn try_deploy_user_words_only_locked(
-    control_root: &Path,
-    shared: &Path,
-    package_data_root: Option<&Path>,
-    targets: &[PackageDeployTarget],
-    progress: &mut impl FnMut(DeployProgress),
-) -> Result<bool, String> {
-    let unique: HashSet<_> = targets.iter().map(|t| &t.package_key).collect();
-    if targets.is_empty() || cfg!(target_os = "ios") || unique.len() != targets.len() {
-        return Ok(false);
-    }
-    let active = RuntimeDirs::active_package_key(control_root)
-        .or_else(|| package_data_root.and_then(RuntimeDirs::active_package_key));
-    let mut ordered: Vec<_> = targets.iter().collect();
-    ordered.sort_by_key(|target| active.as_deref() != Some(&target.package_key));
-
-    // Pre-validate every target before mutating any package.
-    enum Plan {
-        Skip,
-        RefreshUserWords {
-            dirs: RuntimeDirs,
-            build: PathBuf,
-            versioned_build: bool,
-            edits: Vec<InputEdit>,
-            receipt: Receipt,
-            file_hashes: HashMap<PathBuf, (InputStat, [u8; 32])>,
-            in_mem_hashes: HashMap<PathBuf, [u8; 32]>,
-        },
-    }
-
-    let mut plans = Vec::with_capacity(ordered.len());
-    let mut any_refresh = false;
-    for target in &ordered {
-        if target.materialize_error.is_some() {
-            return Ok(false);
-        }
-        let Some(dirs) = package_data_root
-            .and_then(|root| {
-                RuntimeDirs::for_package_in_store(control_root, shared, root, &target.package_key)
-            })
-            .or_else(|| RuntimeDirs::for_package(control_root, shared, &target.package_key))
-        else {
-            return Ok(false);
-        };
-        let Ok(_mat) = lock(&dirs.user_data_dir.join(MATERIALIZE_LOCK), true) else {
-            return Ok(false);
-        };
-        let versioned_build =
-            use_versioned_build(cfg!(target_os = "windows"), dirs.active_package_key.as_deref());
-        let build = if versioned_build {
-            match runtime_build_dir(&dirs.user_data_dir) {
-                Ok(b) => b,
-                Err(_) => return Ok(false),
-            }
-        } else {
-            let b = dirs.user_data_dir.join("build");
-            if recover_build(&b).is_err() {
-                return Ok(false);
-            }
-            b
-        };
-        if !has_published_package_build(&dirs) {
-            return Ok(false);
-        }
-        let edits = match target.staged_inputs.as_deref() {
-            Some(name) => match read_input_edits(&dirs.user_data_dir, name) {
-                Ok(e) => e,
-                Err(_) => return Ok(false),
-            },
-            None => Vec::new(),
-        };
-        if edits.is_empty() {
-            match check_package_receipt(control_root, &dirs, &build) {
-                Ok((_, true)) => {
-                    plans.push(Plan::Skip);
-                    continue;
-                }
-                _ => return Ok(false),
-            }
-        }
-        if !edits.iter().all(|e| is_user_words_edit_path(&e.relative)) {
-            return Ok(false);
-        }
-        // Only eligible when `keytao_user_words.txt` ALREADY exists in live runtime AND stays present.
-        let live_table = dirs
-            .user_data_dir
-            .join(crate::user_words::USER_WORDS_TABLE_FILE);
-        if !fs::symlink_metadata(&live_table).is_ok_and(|m| m.is_file()) {
-            return Ok(false);
-        }
-        let removes_table = edits.iter().any(|e| {
-            e.relative == Path::new(crate::user_words::USER_WORDS_TABLE_FILE)
-                && e.staged_source.is_none()
-        });
-        if removes_table {
-            return Ok(false);
-        }
-        let Ok(receipt) = read_regular_bytes(&build.join(RECEIPT))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Receipt>(&b).ok())
-            .ok_or(())
-        else {
-            return Ok(false);
-        };
-        let Some(expected_rt_code) = receipt.runtime_code_inputs else {
-            return Ok(false);
-        };
-        let cutoff = input_stat_cutoff().ok();
-        let mut file_hashes = load_cached_file_hashes(control_root, &dirs);
-        let mut in_mem_hashes: HashMap<PathBuf, [u8; 32]> = HashMap::new();
-        let mut hash_file = |path: &Path| {
-            let before = cutoff.and_then(|c| cacheable_input_stat(path, c).ok());
-            if let Some((stat, hash)) = file_hashes.get(path) {
-                if before.as_ref() == Some(stat) {
-                    return Ok(*hash);
-                }
-            }
-            if let Some(&h) = in_mem_hashes.get(path) {
-                return Ok(h);
-            }
-            let hash = file_hash(path)?;
-            in_mem_hashes.insert(path.to_path_buf(), hash);
-            if let Some(stat) = before.filter(|stat| input_stat(path).is_ok_and(|a| &a == stat)) {
-                file_hashes.insert(path.to_path_buf(), (stat, hash));
-            }
-            Ok(hash)
-        };
-        let Ok(live_rt_code) = runtime_code_signature_runtime(control_root, &dirs, &mut hash_file)
-        else {
-            return Ok(false);
-        };
-        if live_rt_code != expected_rt_code
-            || !previous_receipt_outputs_valid(&build, &receipt)
-        {
-            return Ok(false);
-        }
-        any_refresh = true;
-        plans.push(Plan::RefreshUserWords {
-            dirs,
-            build,
-            versioned_build,
-            edits,
-            receipt,
-            file_hashes,
-            in_mem_hashes,
-        });
-    }
-
-    if !any_refresh {
-        return Ok(false);
-    }
-
-    let total = u32::try_from(ordered.len()).map_err(|error| error.to_string())?;
-    for (offset, (target, plan)) in ordered.iter().zip(plans).enumerate() {
-        let mut emit = |step, error| {
-            progress(DeployProgress {
-                package_key: target.package_key.clone(),
-                package_name: target.package_name.clone(),
-                index: offset as u32 + 1,
-                total,
-                step,
-                error,
-                legacy_message: None,
-                queued_package_keys: if offset == 0 && step == DeployStep::Materialize {
-                    ordered[1..]
-                        .iter()
-                        .map(|t| t.package_key.clone())
-                        .collect()
-                } else {
-                    Vec::new()
-                },
-            });
-        };
-        emit(DeployStep::Materialize, None);
-        match plan {
-            Plan::Skip => emit(DeployStep::Skip, None),
-            Plan::RefreshUserWords {
-                dirs,
-                build,
-                versioned_build,
-                edits,
-                mut receipt,
-                mut file_hashes,
-                mut in_mem_hashes,
-            } => {
-                let user = &dirs.user_data_dir;
-                let _mat = lock(&user.join(MATERIALIZE_LOCK), true)?;
-                for edit in &edits {
-                    if optional_file_sha256(&edit_path(user, &edit.relative)?)?
-                        != edit.previous_sha256
-                    {
-                        return Err(format!(
-                            "package input changed during deployment: {}",
-                            edit.relative.display()
-                        ));
-                    }
-                }
-                let mut applied = 0;
-                let apply_result: Result<(), String> = (|| {
-                    for edit in &edits {
-                        edit.apply_staged(user, false)?;
-                        applied += 1;
-                    }
-                    Ok(())
-                })();
-                if let Err(mut failure) = apply_result {
-                    for edit in edits[..applied].iter().rev() {
-                        if let Err(error) = edit.write_bytes(user, edit.previous.as_deref()) {
-                            failure.push_str(&format!(
-                                "; restoring package input {}: {error}",
-                                edit.relative.display()
-                            ));
-                        }
-                    }
-                    return Err(failure);
-                }
-
-                for edit in &edits {
-                    if let Ok(p) = edit_path(user, &edit.relative) {
-                        in_mem_hashes.remove(&p);
-                        file_hashes.remove(&p);
-                    }
-                }
-                // Recompute package_inputs over live user dir (reusing cached hashes for all unchanged files).
-                let cutoff = input_stat_cutoff().ok();
-                let mut hash_file = |path: &Path| {
-                    let before = cutoff.and_then(|c| cacheable_input_stat(path, c).ok());
-                    if let Some((stat, hash)) = file_hashes.get(path) {
-                        if before.as_ref() == Some(stat) {
-                            return Ok(*hash);
-                        }
-                    }
-                    if let Some(&h) = in_mem_hashes.get(path) {
-                        return Ok(h);
-                    }
-                    let hash = file_hash(path)?;
-                    if let Some(stat) =
-                        before.filter(|stat| input_stat(path).is_ok_and(|a| &a == stat))
-                    {
-                        file_hashes.insert(path.to_path_buf(), (stat, hash));
-                    }
-                    Ok(hash)
-                };
-                let new_inputs = input_signature_runtime(control_root, &dirs, &mut hash_file)?;
-                receipt.package_inputs = new_inputs;
-                let receipt_bytes = serde_json::to_vec(&receipt).map_err(|e| e.to_string())?;
-                let deployed_bytes = fs::read(build.join(crate::DEPLOYED_FILE))
-                    .map_err(|e| format!("read deployed marker: {e}"))?;
-
-                let final_build = if versioned_build {
-                    let next_build = user.join(format!(
-                        "{BUILD_GENERATION_PREFIX}{}-{}",
-                        std::process::id(),
-                        SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_nanos()
-                    ));
-                    fs::create_dir_all(&next_build).map_err(|e| e.to_string())?;
-                    for entry in fs::read_dir(&build).map_err(|e| e.to_string())? {
-                        let entry = entry.map_err(|e| e.to_string())?;
-                        let name = entry.file_name();
-                        if name == RECEIPT || name == crate::DEPLOYED_FILE {
-                            continue;
-                        }
-                        if entry.file_type().map_err(|e| e.to_string())?.is_file() {
-                            let src = entry.path();
-                            let dst = next_build.join(&name);
-                            fs::hard_link(&src, &dst)
-                                .or_else(|_| fs::copy(&src, &dst).map(|_| ()))
-                                .map_err(|e| format!("clone build file: {e}"))?;
-                        }
-                    }
-                    crate::write_file_atomic(&next_build.join(crate::DEPLOYED_FILE), &deployed_bytes)
-                        .map_err(|e| format!("write deployed marker: {e}"))?;
-                    crate::write_file_atomic(&next_build.join(RECEIPT), &receipt_bytes)
-                        .map_err(|e| format!("write receipt: {e}"))?;
-                    promote_versioned_build(&next_build, user)?;
-                    runtime_build_dir(user).unwrap_or(build.clone())
-                } else {
-                    // Rewrite deployed marker atomically so `loaded_deployment_is_current` triggers reload.
-                    crate::write_file_atomic(&build.join(crate::DEPLOYED_FILE), &deployed_bytes)
-                        .map_err(|e| format!("write deployed marker: {e}"))?;
-                    crate::write_file_atomic(&build.join(RECEIPT), &receipt_bytes)
-                        .map_err(|e| format!("write receipt: {e}"))?;
-                    build.clone()
-                };
-
-                persist_deploy_input_cache(control_root, &dirs, &final_build, new_inputs, &file_hashes);
-                emit(DeployStep::Done, None);
-            }
-        }
-    }
-    Ok(true)
 }
 
 /// Fast read-only check (under the package deploy lock) whether every target in `targets`
@@ -840,10 +503,6 @@ pub fn rime_build_cache_files(
                 files.push(entry.path());
             }
         }
-        files.extend(crate::build_cache::exclusive_artifact_cache_files(
-            control_root,
-            &files,
-        ));
         files.sort_unstable_by_key(|path| {
             !matches!(path.file_name().and_then(|name| name.to_str()), Some(RECEIPT | crate::DEPLOYED_FILE))
         });
@@ -867,7 +526,6 @@ pub fn release_rime_build_cache(control_root: &Path, key: &str) -> Result<(), St
         }
         crate::remove_rime_build_artifact(&file)?;
     }
-    crate::build_cache::prune_empty_artifact_cache_entries(control_root);
     for directory in flat_builds {
         match fs::remove_dir(&directory) {
             Ok(()) => {}
@@ -1139,24 +797,6 @@ fn deploy_package_with_mode(
         input_signature_runtime(control_root, &staged_dirs, &mut hash_file)?
     };
     let compile_inputs = compile_signature_runtime(control_root, &staged_dirs, &mut hash_file)?;
-    let runtime_code_inputs =
-        runtime_code_signature_runtime(control_root, &staged_dirs, &mut hash_file)?;
-    // When `keytao_user_words.txt` is projected for `stabledb`, replace ONLY the staged
-    // `keytao.user.dict.yaml` with a fixed empty stub so `keytao*.extended.table.bin` stays
-    // independent of user words (live `runtime/<key>/keytao.user.dict.yaml` stays untouched).
-    if allow_build_seeding
-        && stage
-            .0
-            .join(crate::user_words::USER_WORDS_TABLE_FILE)
-            .is_file()
-        && stage.0.join(crate::user_words::USER_DICTIONARY).is_file()
-    {
-        let stub = b"---\nname: keytao.user\nversion: \"1\"\nsort: original\n...\n";
-        let staged_user_dict = stage.0.join(crate::user_words::USER_DICTIONARY);
-        let _ = fs::remove_file(&staged_user_dict);
-        fs::write(&staged_user_dict, stub)
-            .map_err(|error| format!("stage user dictionary stub: {error}"))?;
-    }
     let user_words_current_before =
         staged_user_words_matches_control(control_root, dirs, &staged_dirs)?;
     let skip = !edits.is_empty()
@@ -1164,81 +804,49 @@ fn deploy_package_with_mode(
         && user_words_current_before
         && receipt_matches(&build, &inputs);
     let mut publish_receipt = true;
-    let mut artifact_index = None;
     if !skip {
+        let prev_receipt = read_regular_bytes(&build.join(RECEIPT))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Receipt>(&bytes).ok());
         let can_validate_only = allow_build_seeding
             && !cfg!(target_os = "ios")
             && build.is_dir()
             && previous_compile_inputs_match(&build, &compile_inputs);
-        let (mode, seeded) = if can_validate_only {
+        let mode = if can_validate_only {
             match crate::build_cache::seed_all_for_validate_only(&build, &staged_dirs.staging_dir) {
-                Ok(seeded) => (CompileMode::ValidateOnly, seeded),
+                Ok(()) => CompileMode::ValidateOnly,
                 Err(_) => {
                     let _ = remove_directory(&staged_dirs.staging_dir);
-                    let mut seeded = crate::build_cache::seed_stage_build(
-                        control_root,
-                        &staged_dirs,
-                        build.is_dir().then_some(build.as_path()),
-                        &mut hash_file,
-                    );
-                    if staged_dirs.prebuilt_data_dir.is_dir() {
-                        seeded.extend(crate::build_cache::seed_verified_prebuilt_binaries(
+                    if let Some(ref prev) = prev_receipt {
+                        crate::build_cache::seed_stage_build(
                             &staged_dirs,
-                            &staged_dirs.prebuilt_data_dir,
-                        ));
+                            &build,
+                            &prev.outputs,
+                            &mut hash_file,
+                        );
                     }
-                    let shared_prebuilt = staged_dirs.shared_data_dir.join("prebuilt");
-                    if shared_prebuilt.is_dir() {
-                        seeded.extend(crate::build_cache::seed_verified_prebuilt_binaries(
-                            &staged_dirs,
-                            &shared_prebuilt,
-                        ));
-                    }
-                    (CompileMode::Full, seeded)
+                    CompileMode::Full
                 }
             }
         } else {
-            let seeded = if allow_build_seeding && !cfg!(target_os = "ios") {
-                let mut s = crate::build_cache::seed_stage_build(
-                    control_root,
-                    &staged_dirs,
-                    build.is_dir().then_some(build.as_path()),
-                    &mut hash_file,
-                );
-                if staged_dirs.prebuilt_data_dir.is_dir() {
-                    s.extend(crate::build_cache::seed_verified_prebuilt_binaries(
+            if allow_build_seeding && !cfg!(target_os = "ios") && build.is_dir() {
+                if let Some(ref prev) = prev_receipt {
+                    crate::build_cache::seed_stage_build(
                         &staged_dirs,
-                        &staged_dirs.prebuilt_data_dir,
-                    ));
+                        &build,
+                        &prev.outputs,
+                        &mut hash_file,
+                    );
                 }
-                let shared_prebuilt = staged_dirs.shared_data_dir.join("prebuilt");
-                if shared_prebuilt.is_dir() {
-                    s.extend(crate::build_cache::seed_verified_prebuilt_binaries(
-                        &staged_dirs,
-                        &shared_prebuilt,
-                    ));
-                }
-                s
-            } else {
-                Vec::new()
-            };
-            (CompileMode::Full, seeded)
+            }
+            CompileMode::Full
         };
         compile(&staged_dirs, mode)?;
-        if !seeded.is_empty() {
-            crate::build_cache::deduplicate_unchanged_seeded_files(&staged_dirs.staging_dir, &seeded);
-        }
-        artifact_index =
-            crate::build_cache::record_stage_artifact_index(&staged_dirs, &mut hash_file);
+        let _ = crate::build_cache::record_stage_artifact_index(&staged_dirs, &mut hash_file);
         // Verify that the user dictionary compiled into this build is still the
         // current one before publishing a ready receipt.
         if staged_user_words_matches_control(control_root, dirs, &staged_dirs)? {
-            write_receipt_with_compile(
-                &staged_dirs.staging_dir,
-                inputs,
-                Some(compile_inputs),
-                Some(runtime_code_inputs),
-            )?;
+            write_receipt_with_compile(&staged_dirs.staging_dir, inputs, Some(compile_inputs))?;
         } else {
             publish_receipt = false;
             let _ = fs::remove_file(staged_dirs.staging_dir.join(RECEIPT));
@@ -1316,9 +924,6 @@ fn deploy_package_with_mode(
             Some(build.clone())
         };
         if let Some(final_build) = final_build {
-            if let Some(ref index) = artifact_index {
-                crate::build_cache::store_in_artifact_cache(control_root, &final_build, index);
-            }
             persist_deploy_input_cache(control_root, dirs, &final_build, inputs, &file_hashes);
         }
     }
@@ -1888,8 +1493,6 @@ struct Receipt {
     package_inputs: [u8; 32],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compile_inputs: Option<[u8; 32]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    runtime_code_inputs: Option<[u8; 32]>,
     schema_receipt: [u8; 32],
     outputs: BTreeMap<PathBuf, u64>,
 }
@@ -2449,19 +2052,17 @@ fn previous_compile_inputs_match(build: &Path, compile_inputs: &[u8; 32]) -> boo
 
 #[cfg(test)]
 fn write_receipt(build: &Path, inputs: [u8; 32]) -> Result<(), String> {
-    write_receipt_with_compile(build, inputs, None, None)
+    write_receipt_with_compile(build, inputs, None)
 }
 
 fn write_receipt_with_compile(
     build: &Path,
     inputs: [u8; 32],
     compile_inputs: Option<[u8; 32]>,
-    runtime_code_inputs: Option<[u8; 32]>,
 ) -> Result<(), String> {
     let receipt = Receipt {
         package_inputs: inputs,
         compile_inputs,
-        runtime_code_inputs,
         schema_receipt: file_hash(&build.join(SCHEMA_RECEIPT))
             .map_err(|error| error.to_string())?,
         outputs: outputs(build).map_err(|error| error.to_string())?,
@@ -2535,48 +2136,17 @@ fn is_runtime_only_input(relative: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"))
 }
 
-fn is_user_words_only_input(relative: &Path, has_user_words_table: bool) -> bool {
-    relative == Path::new(crate::user_words::USER_WORDS_TABLE_FILE)
-        || relative == Path::new(crate::user_words::USER_WORD_REMOVALS)
-        || (has_user_words_table && relative == Path::new(crate::user_words::USER_DICTIONARY))
-}
-
 fn compile_signature_runtime(
     control_root: &Path,
     dirs: &RuntimeDirs,
     hash_file: impl FnMut(&Path) -> io::Result<[u8; 32]>,
 ) -> Result<[u8; 32], String> {
-    let has_table = dirs
-        .user_data_dir
-        .join(crate::user_words::USER_WORDS_TABLE_FILE)
-        .is_file();
     input_signature_with_filter(
         control_root,
         dirs,
         b"keytao-package-compile-inputs/v1\0",
         false,
-        |relative| {
-            !is_runtime_only_input(relative) && !is_user_words_only_input(relative, has_table)
-        },
-        hash_file,
-    )
-}
-
-fn runtime_code_signature_runtime(
-    control_root: &Path,
-    dirs: &RuntimeDirs,
-    hash_file: impl FnMut(&Path) -> io::Result<[u8; 32]>,
-) -> Result<[u8; 32], String> {
-    let has_table = dirs
-        .user_data_dir
-        .join(crate::user_words::USER_WORDS_TABLE_FILE)
-        .is_file();
-    input_signature_with_filter(
-        control_root,
-        dirs,
-        b"keytao-package-runtime-code-inputs/v1\0",
-        false,
-        |relative| !is_user_words_only_input(relative, has_table),
+        |relative| !is_runtime_only_input(relative),
         hash_file,
     )
 }

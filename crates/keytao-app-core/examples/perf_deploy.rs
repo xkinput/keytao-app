@@ -265,8 +265,6 @@ impl SchemeHost for BenchHost {
 #[derive(Clone, PartialEq, Eq)]
 struct FileStamp {
     len: u64,
-    #[cfg(unix)]
-    ino: u64,
     mtime_ns: i128,
 }
 
@@ -300,17 +298,10 @@ fn snapshot_build_files(root: &Path, key: &str) -> BTreeMap<String, FileStamp> {
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_nanos() as i128);
-        #[cfg(unix)]
-        let ino = {
-            use std::os::unix::fs::MetadataExt;
-            meta.ino()
-        };
         out.insert(
             name,
             FileStamp {
                 len: meta.len(),
-                #[cfg(unix)]
-                ino,
                 mtime_ns,
             },
         );
@@ -817,124 +808,6 @@ async fn bench_engine_memory(
     Ok(())
 }
 
-async fn bench_prebuilt_package(
-    name: &str,
-    source_path: &Path,
-    bundled_src: &Path,
-    selected_schemas: Option<&[String]>,
-) -> Result<(), String> {
-    use std::io::Cursor;
-
-    let (_temp_src, host_src, _) = new_workspace(bundled_src)?;
-    let key_src = packages::import_local_scheme_selected(
-        &host_src.core,
-        source_path,
-        name,
-        None,
-        selected_schemas,
-    )
-    .map_err(|e| e.to_string())?;
-    let t_cold = Instant::now();
-    deploy::deploy_package(&host_src.core, &host_src.root, &key_src).await?;
-    let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
-
-    let build_dir = RuntimeDirs::isolated_user_data_dir(&host_src.root, &key_src)
-        .unwrap()
-        .join("build");
-    let mut raw_bytes = 0u64;
-    let mut prebuilt_files: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut sha_map = BTreeMap::new();
-    for entry in fs::read_dir(&build_dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let fname = entry.file_name().to_string_lossy().into_owned();
-        if fname.ends_with(".table.bin") || fname.ends_with(".reverse.bin") {
-            let bytes = fs::read(entry.path()).map_err(|e| e.to_string())?;
-            raw_bytes += bytes.len() as u64;
-            let digest = <sha2::Sha256 as sha2::Digest>::digest(&bytes);
-            let sha: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-            sha_map.insert(fname.clone(), sha);
-            prebuilt_files.push((fname, bytes));
-        }
-    }
-
-    // Measure deflate-compressed size of prebuilt/*.bin inside a zip.
-    let mut zip_buf = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let opts = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
-    for (fname, bytes) in &prebuilt_files {
-        zip_buf
-            .start_file(format!("prebuilt/{fname}"), opts)
-            .map_err(|e| e.to_string())?;
-        zip_buf.write_all(bytes).map_err(|e| e.to_string())?;
-    }
-    let zipped_bytes = zip_buf
-        .finish()
-        .map_err(|e| e.to_string())?
-        .into_inner()
-        .len() as u64;
-    let orig_zip_bytes = fs::metadata(source_path).map_or(0, |m| m.len());
-
-    // Build a local zip combining original sources + prebuilt/*.bin + manifest.json, and time fresh install!
-    let (_temp_pre, host_pre, _) = new_workspace(bundled_src)?;
-    let key_pre = packages::import_local_scheme_selected(
-        &host_pre.core,
-        source_path,
-        name,
-        None,
-        selected_schemas,
-    )
-    .map_err(|e| e.to_string())?;
-    // Materialize runtime first (excludes prebuilt/), then drop prebuilt/ into root projection
-    // and measure isolated_deploy with prebuilt tables seeded!
-    keytao_app_core::runtime_materialize::materialize_all_installed_packages(
-        &host_pre.core,
-        &host_pre.root,
-        &host_pre.shared,
-    )
-    .map_err(|e| e.to_string())?;
-    let root_prebuilt = host_pre
-        .root
-        .join(format!("scheme-packages/local/{key_pre}/files/prebuilt"));
-    fs::create_dir_all(&root_prebuilt).map_err(|e| e.to_string())?;
-    let manifest_bytes = serde_json::to_vec(&keytao_core::build_cache::PrebuiltManifest {
-        version: 1,
-        sha256: sha_map,
-    })
-    .map_err(|e| e.to_string())?;
-    fs::write(root_prebuilt.join("manifest.json"), &manifest_bytes).map_err(|e| e.to_string())?;
-    for (fname, bytes) in &prebuilt_files {
-        fs::write(root_prebuilt.join(fname), bytes).map_err(|e| e.to_string())?;
-    }
-    let targets = vec![keytao_core::isolated_deploy::PackageDeployTarget {
-        package_key: key_pre.clone(),
-        package_name: name.to_owned(),
-        materialize_error: None,
-        staged_inputs: None,
-    }];
-    let t_deploy_pre = Instant::now();
-    keytao_core::isolated_deploy::deploy_packages(
-        &host_pre.root,
-        &host_pre.shared,
-        None,
-        &targets,
-        |_| {},
-    )?;
-    let prebuilt_deploy_ms = t_deploy_pre.elapsed().as_secs_f64() * 1000.0;
-
-    println!(
-        "=== Prebuilt Binaries ({name}) ===\n  count={} files, raw={:.2}MB, zip_deflate={:.2}MB (orig_pkg_zip={:.2}MB, +{:.0}%)\n  cold_deploy={:.1}ms -> with_prebuilt_tables={:.1}ms ({:.1}x faster)",
-        prebuilt_files.len(),
-        raw_bytes as f64 / (1024.0 * 1024.0),
-        zipped_bytes as f64 / (1024.0 * 1024.0),
-        orig_zip_bytes as f64 / (1024.0 * 1024.0),
-        if orig_zip_bytes > 0 { (zipped_bytes as f64 / orig_zip_bytes as f64) * 100.0 } else { 0.0 },
-        cold_ms,
-        prebuilt_deploy_ms,
-        cold_ms / prebuilt_deploy_ms.max(1.0),
-    );
-    Ok(())
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -1055,32 +928,6 @@ async fn main() -> ExitCode {
                 }
                 if keytao.is_file() {
                     bench_engine_memory("keytao", &keytao, &bundled_src, None).await?;
-                }
-            }
-            if only
-                .as_deref()
-                .is_some_and(|o| o.split(',').any(|p| p.trim() == "prebuilt"))
-            {
-                if keytao.is_file() {
-                    bench_prebuilt_package("keytao", &keytao, &bundled_src, None).await?;
-                }
-                if wanxiang.is_file() {
-                    bench_prebuilt_package(
-                        "wanxiang",
-                        &wanxiang,
-                        &bundled_src,
-                        Some(&["wanxiang".to_string()]),
-                    )
-                    .await?;
-                }
-                if frost.is_file() {
-                    bench_prebuilt_package(
-                        "rime_frost",
-                        &frost,
-                        &bundled_src,
-                        Some(&["rime_frost".to_string()]),
-                    )
-                    .await?;
                 }
             }
         }
