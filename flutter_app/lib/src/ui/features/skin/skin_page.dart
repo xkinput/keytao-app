@@ -9,7 +9,6 @@ import '../../shell_frame.dart' show goToPage;
 import '../../shell_page.dart';
 import '../../theme_reveal.dart';
 import '../keyboard/keyboard_section.dart';
-import '../market/market_page.dart' show MarketEntryButton;
 import 'candidate_settings.dart';
 import 'pinned_columns.dart';
 import 'skin_previews.dart';
@@ -120,21 +119,10 @@ class _SkinPageState extends State<SkinPage> {
     ];
 
     final wide = WidthClass.of(context) >= WidthClass.expanded;
-    final narrowEntry =
-        MediaQuery.sizeOf(context).width <
-        MediaQuery.textScalerOf(context).scale(440);
-    final headerActions = [
-      if (!narrowEntry) MarketEntryButton(controller: c),
-    ];
-    final entryRow = narrowEntry
-        ? MarketEntryButton(controller: c, fullRow: true)
-        : null;
     if (!wide) {
       return ShellPage(
         controller: c,
         page: AppPage.skin,
-        actions: headerActions,
-        top: entryRow,
         sticky: c.isMobile
             ? _phoneStage(loading)
             : SkinSwitchedStage(
@@ -150,8 +138,6 @@ class _SkinPageState extends State<SkinPage> {
     return ShellPage(
       controller: c,
       page: AppPage.skin,
-      actions: headerActions,
-      top: entryRow,
       sliver: PinnedColumns(
         columns: [
           (

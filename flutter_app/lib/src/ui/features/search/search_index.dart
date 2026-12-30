@@ -18,7 +18,6 @@ import '../keyboard/toolbar_editor.dart' show showMobileToolbarEditor;
 import '../library/dictionary_page.dart' show openDictionaryEditor;
 import '../library/learning_page.dart' show showLearningPage;
 import '../library/user_words_page.dart' show openUserWords;
-import '../market/market_page.dart' show openMarket;
 import '../settings/display_page.dart' show DisplayPage;
 import '../settings/phone_pages.dart' show GesturePage, InputPage, SystemPage;
 import '../settings/speech_model_widgets.dart' show tinyAsrEngineName;
@@ -193,6 +192,7 @@ List<SearchEntry> buildSearchIndex(
   const pageExtra = {
     AppPage.input: '方案 试打 词库 模型',
     AppPage.skin: '主题 键盘 候选框 声音',
+    AppPage.market: '市场 主题 键盘 分享 下载',
     AppPage.library: '自造词 词典 短语 同步',
     AppPage.ai: '云端 联想 纠错 润色 翻译',
     AppPage.settings: '快捷键 引擎 手势 剪贴板 语音',
@@ -248,20 +248,7 @@ List<SearchEntry> buildSearchIndex(
     );
   }
   if (c.bridgeReady) {
-    entries.addAll([
-      SearchEntry(
-        id: 'page:market',
-        group: SearchGroup.page,
-        icon: AppIcons.buildingStore,
-        name: '在线市场',
-        path: '皮肤与键盘',
-        keywords: const ['在线市场', '市场', '皮肤与键盘', '主题 键盘 分享 下载'],
-        open: (context, c) => goSubPage(
-          context,
-          c,
-          open: () => openMarket(context, c),
-        ),
-      ),
+    entries.add(
       SearchEntry(
         id: 'page:skin-keyboards',
         group: SearchGroup.page,
@@ -275,7 +262,7 @@ List<SearchEntry> buildSearchIndex(
           open: () => openKeyboardLibrary(context, c),
         ),
       ),
-    ]);
+    );
   }
   if (mobile && c.bridgeReady && c.androidSettings != null) {
     entries.add(

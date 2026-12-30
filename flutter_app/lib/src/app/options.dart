@@ -149,6 +149,7 @@ enum AppPage {
   input('ime', AppStrings.input),
   scheme('scheme', AppStrings.scheme),
   skin('skin', AppStrings.skin),
+  market('market', AppStrings.market),
   library('library', AppStrings.library),
   ai('ai', 'AI 智能服务'),
   about('about', AppStrings.about),

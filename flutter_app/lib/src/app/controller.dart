@@ -1084,6 +1084,7 @@ class AppController extends ChangeNotifier {
   List<AppPage> get visiblePages => [
     AppPage.input,
     AppPage.skin,
+    AppPage.market,
     AppPage.library,
     AppPage.ai,
     AppPage.settings,

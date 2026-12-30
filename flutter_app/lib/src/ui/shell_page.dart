@@ -17,8 +17,6 @@ class ShellPage extends StatelessWidget {
     required this.controller,
     required this.page,
     this.onBack,
-    this.actions = const [],
-    this.top,
     this.sticky,
     this.form = false,
     this.children = const [],
@@ -29,12 +27,6 @@ class ShellPage extends StatelessWidget {
 
   /// Set where the page lies above another one: 关于 on a phone.
   final VoidCallback? onBack;
-
-  /// Extra header actions shown before the star button.
-  final List<Widget> actions;
-
-  /// Optional widget shown directly below the header (and above [sticky]).
-  final Widget? top;
 
   /// The rest as in [PageScaffold].
   final Widget? sticky;
@@ -77,32 +69,22 @@ class ShellPage extends StatelessWidget {
           ? [
               Row(
                 mainAxisSize: MainAxisSize.min,
-                children: [...actions, star, ...phoneIcons],
+                children: [star, ...phoneIcons],
               ),
             ]
           : [
-              ...actions,
               star,
               if (compact) ...phoneIcons,
             ],
-      banner: switch ((notices, top)) {
-        (null, null) => null,
-        (final n?, null) =>
-          sticky == null
-              ? n
-              // Keep `.k-banners` 24 px above a sticky stage when `gap` is 16.
-              : Padding(
-                  padding: const EdgeInsets.only(bottom: AppSpace.s8),
-                  child: n,
-                ),
-        (null, final t?) => t,
-        (final n?, final t?) => Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: AppSpace.s16,
-          children: [n, t],
-        ),
-      },
+      banner: notices == null
+          ? null
+          : sticky == null
+          ? notices
+          // Keep `.k-banners` 24 px above a sticky stage when `gap` is 16.
+          : Padding(
+              padding: const EdgeInsets.only(bottom: AppSpace.s8),
+              child: notices,
+            ),
       sticky: sticky,
       form: form,
       gap: sticky != null ? AppSpace.s16 : AppSpace.s32,

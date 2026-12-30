@@ -27,6 +27,7 @@ class AppMenus extends StatelessWidget {
         [
           AppPage.input,
           AppPage.skin,
+          AppPage.market,
           AppPage.library,
           AppPage.ai,
           AppPage.settings,

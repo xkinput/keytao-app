@@ -10,6 +10,7 @@ abstract final class AppStrings {
   static const input = '输入';
   static const scheme = '方案';
   static const skin = '皮肤';
+  static const market = '在线市场';
   static const library = '词库与设置';
   static const selectSchemas = '选择方案';
   static const about = '关于';
