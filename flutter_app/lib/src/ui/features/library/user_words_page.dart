@@ -465,23 +465,10 @@ class _UserWordsPageState extends _UserWordsLogic {
         final extents = _cachedExtents;
         final prefixSums = _cachedPrefixSums;
 
-        Widget buildLine(int index) {
-          final row = rows[index];
-          return SliverCardLine(
-            key: ValueKey((
-              row.status == 'stock',
-              row.entry.id,
-              wordKey(row.entry.word, row.entry.code, row.entry.remove),
-            )),
-            first: !columns && index == 0,
-            last: index == rows.length - 1,
-            divider: true,
-            child: _row(row, view, columns, ticks),
-          );
-        }
-
+        final palette = AppPalette.of(context);
         final sliverCardKey = (
           layoutKey,
+          palette,
           view.editingBlocked,
           view.browsingBlocked,
           view.blocked,
@@ -497,6 +484,53 @@ class _UserWordsPageState extends _UserWordsLogic {
           return _cachedSliverCard!;
         }
         _cachedSliverCardKey = sliverCardKey;
+        final dividerDecoration = BoxDecoration(
+          border: Border(top: BorderSide(color: palette.line)),
+        );
+        final wordTextStyle = density.labelStyle.copyWith(
+          fontWeight: FontWeight.w600,
+        );
+        final codeTextStyle = codeStyle(context).copyWith(color: palette.muted);
+        final codeWidth = scaler.scale(120);
+        final lastIndex = rows.length - 1;
+
+        Widget buildLine(int index) {
+          final row = rows[index];
+          final first = !columns && index == 0;
+          final last = index == lastIndex;
+          final rowKey = wordKey(
+            row.entry.word,
+            row.entry.code,
+            row.entry.remove,
+          );
+          final child = _row(
+            row,
+            view,
+            columns,
+            ticks,
+            key: rowKey,
+            palette: palette,
+            density: density,
+            wordTextStyle: wordTextStyle,
+            codeTextStyle: codeTextStyle,
+            codeWidth: codeWidth,
+          );
+          if (!first && !last) {
+            return DecoratedBox(
+              key: ValueKey((row.status == 'stock', row.entry.id, rowKey)),
+              position: DecorationPosition.foreground,
+              decoration: dividerDecoration,
+              child: child,
+            );
+          }
+          return SliverCardLine(
+            key: ValueKey((row.status == 'stock', row.entry.id, rowKey)),
+            first: first,
+            last: last,
+            divider: true,
+            child: child,
+          );
+        }
         return _cachedSliverCard = SliverCard(
           sliver: SliverMainAxisGroup(
             slivers: [
@@ -517,6 +551,7 @@ class _UserWordsPageState extends _UserWordsLogic {
                   childCount: rows.length,
                   addAutomaticKeepAlives: false,
                   addRepaintBoundaries: false,
+                  addSemanticIndexes: false,
                 ),
               ),
             ],
@@ -542,7 +577,18 @@ class _UserWordsPageState extends _UserWordsLogic {
     ];
   }
 
-  Widget _row(UserWordComparisonDto row, _View view, bool columns, bool ticks) {
+  Widget _row(
+    UserWordComparisonDto row,
+    _View view,
+    bool columns,
+    bool ticks, {
+    required WordKey key,
+    required AppPalette palette,
+    required AppDensity density,
+    required TextStyle wordTextStyle,
+    required TextStyle codeTextStyle,
+    required double codeWidth,
+  }) {
     final entry = row.entry;
     if (_isPendingDelete(row)) {
       return DeletedWordRow(
@@ -551,9 +597,24 @@ class _UserWordsPageState extends _UserWordsLogic {
         onUndo: _isUndoableRow(row) ? _undoDelete : null,
       );
     }
-    final key = wordKey(entry.word, entry.code, entry.remove);
     final stock = row.status == 'stock';
     final canSubmit = _canSubmit(row);
+    final hasConflictBadge = hasConflict(row);
+    final submitted = view.keytao && _submitted.contains(key);
+    final pending = view.keytao && !submitted && _pending.contains(key);
+    final badges =
+        !entry.remove && !submitted && !pending && !canSubmit && !hasConflictBadge
+        ? const <StatusBadge>[]
+        : <StatusBadge>[
+            if (entry.remove) const StatusBadge('已移除'),
+            if (submitted)
+              const StatusBadge('已提交审核', tone: Tone.success)
+            else if (pending)
+              const StatusBadge('审核中', tone: Tone.accent)
+            else if (canSubmit)
+              const StatusBadge('可提交'),
+            if (hasConflictBadge) const StatusBadge('冲突', tone: Tone.warning),
+          ];
     return UserWordRow(
       entry: entry,
       columns: columns,
@@ -565,17 +626,13 @@ class _UserWordsPageState extends _UserWordsLogic {
               value ? _selected.add(key) : _selected.remove(key);
               _selectedRevision++;
             }),
-      badges: [
-        if (entry.remove) const StatusBadge('已移除'),
-        if (view.keytao && _submitted.contains(key))
-          const StatusBadge('已提交审核', tone: Tone.success)
-        else if (view.keytao && _pending.contains(key))
-          const StatusBadge('审核中', tone: Tone.accent)
-        else if (canSubmit)
-          const StatusBadge('可提交'),
-        if (hasConflict(row)) const StatusBadge('冲突', tone: Tone.warning),
-      ],
+      badges: badges,
       onEdit: view.blocked || entry.remove || stock ? null : () => _edit(entry),
+      wordTextStyle: wordTextStyle,
+      codeTextStyle: codeTextStyle,
+      codeWidth: codeWidth,
+      palette: palette,
+      density: density,
       action: entry.remove || stock
           ? AppButton(
               entry.remove ? '恢复' : '移除',
@@ -586,6 +643,8 @@ class _UserWordsPageState extends _UserWordsLogic {
           : RowActionIconButton(
               AppIcons.trash,
               label: '删除 ${entry.word}',
+              palette: palette,
+              density: density,
               onPress: view.blocked ? null : () => _delete(entry),
             ),
     );

@@ -1,3 +1,4 @@
+import 'package:flutter/gestures.dart' show kTouchSlop;
 import 'package:flutter/services.dart' show KeyDownEvent, LogicalKeyboardKey;
 import 'package:material_ui/material_ui.dart';
 
@@ -56,6 +57,11 @@ class UserWordRow extends StatelessWidget {
     required this.badges,
     required this.onEdit,
     required this.action,
+    this.wordTextStyle,
+    this.codeTextStyle,
+    this.codeWidth,
+    this.palette,
+    this.density,
   });
   final UserWordDto entry;
 
@@ -71,32 +77,43 @@ class UserWordRow extends StatelessWidget {
   final List<StatusBadge> badges;
   final VoidCallback? onEdit;
   final Widget action;
+  final TextStyle? wordTextStyle;
+  final TextStyle? codeTextStyle;
+  final double? codeWidth;
+  final AppPalette? palette;
+  final AppDensity? density;
 
   @override
   Widget build(BuildContext context) {
-    final palette = AppPalette.of(context);
-    final word = Wrap(
-      spacing: AppSpace.s8,
-      runSpacing: AppSpace.s2,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      children: [
-        Text(
-          entry.word,
-          style: AppDensity.of(context).labelStyle
-              .copyWith(fontWeight: FontWeight.w600),
-        ),
-        ...badges,
-      ],
+    final palette = this.palette ?? AppPalette.of(context);
+    final density = this.density ?? AppDensity.of(context);
+    final rowHeight = columns ? density.row : density.rowTall;
+    final startInset = ticks
+        ? AppSpace.s4 + density.control + AppSpace.s4
+        : AppSpace.s16;
+    final wordText = Text(
+      entry.word,
+      style:
+          wordTextStyle ??
+          density.labelStyle.copyWith(fontWeight: FontWeight.w600),
     );
+    final word = badges.isEmpty
+        ? wordText
+        : Wrap(
+            spacing: AppSpace.s8,
+            runSpacing: AppSpace.s2,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [wordText, ...badges],
+          );
     final code = Text(
       entry.code,
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
-      style: codeStyle(context).copyWith(color: palette.muted),
+      style: codeTextStyle ?? codeStyle(context).copyWith(color: palette.muted),
     );
     final line = Padding(
       padding: EdgeInsets.fromLTRB(
-        selected == null ? _start(context, ticks) : AppSpace.s4,
+        selected == null ? startInset : AppSpace.s4,
         AppSpace.s4,
         AppSpace.s12,
         AppSpace.s4,
@@ -106,7 +123,7 @@ class UserWordRow extends StatelessWidget {
               spacing: AppSpace.s16,
               children: [
                 Expanded(child: word),
-                SizedBox(width: _codeWidth(context), child: code),
+                SizedBox(width: codeWidth ?? _codeWidth(context), child: code),
               ],
             )
           : Column(
@@ -115,19 +132,28 @@ class UserWordRow extends StatelessWidget {
               children: [word, code],
             ),
     );
-    final name = [
-      entry.word,
-      entry.code,
-      for (final badge in badges) badge.label,
-    ].join('，');
+    final name = badges.isEmpty
+        ? '${entry.word}，${entry.code}'
+        : [
+            entry.word,
+            entry.code,
+            for (final badge in badges) badge.label,
+          ].join('，');
+    final lineBody = onEdit == null
+        ? Semantics(label: name, child: ExcludeSemantics(child: line))
+        : ExcludeSemantics(child: line);
     return ConstrainedBox(
-      constraints: BoxConstraints(minHeight: _height(context, columns)),
+      constraints: BoxConstraints(minHeight: rowHeight),
       child: Stack(
         alignment: AlignmentDirectional.centerStart,
         children: [
           if (onEdit case final onEdit?)
             Positioned.fill(
-              child: _RowPressSurface(label: name, onPress: onEdit),
+              child: _RowPressSurface(
+                label: name,
+                palette: palette,
+                onPress: onEdit,
+              ),
             ),
           Row(
             children: [
@@ -140,23 +166,22 @@ class UserWordRow extends StatelessWidget {
                     onChanged: onSelect,
                   ),
                 ),
-              Expanded(
-                child: IgnorePointer(
-                  child: Semantics(
-                    label: onEdit == null ? name : null,
-                    child: ExcludeSemantics(child: line),
+              Expanded(child: IgnorePointer(child: lineBody)),
+              Padding(
+                padding: const EdgeInsets.only(right: AppSpace.s4),
+                child: SizedBox(
+                  height: rowHeight,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      minWidth: columns ? (density.isTouch ? 72 : 56) : 0,
+                    ),
+                    child: Align(
+                      alignment: AlignmentDirectional.centerEnd,
+                      widthFactor: 1,
+                      child: action,
+                    ),
                   ),
                 ),
-              ),
-              Container(
-                constraints: BoxConstraints(
-                  minWidth: columns ? _actionWidth(context) : 0,
-                ),
-                margin: const EdgeInsets.only(right: AppSpace.s4),
-                alignment: AlignmentDirectional.centerEnd,
-                // As high as the line, not as the list.
-                height: _height(context, columns),
-                child: action,
               ),
             ],
           ),
@@ -215,8 +240,13 @@ bool _isActivateKey(KeyEvent event) =>
 /// keeping 20,000-row virtualized scrolling under 4 ms per frame while
 /// preserving hover, press, keyboard focus ring, and screen-reader semantics.
 class _RowPressSurface extends StatefulWidget {
-  const _RowPressSurface({required this.label, required this.onPress});
+  const _RowPressSurface({
+    required this.label,
+    required this.palette,
+    required this.onPress,
+  });
   final String label;
+  final AppPalette palette;
   final VoidCallback onPress;
 
   @override
@@ -227,10 +257,18 @@ class _RowPressSurfaceState extends State<_RowPressSurface> {
   bool _hovered = false;
   bool _pressed = false;
   bool _focused = false;
+  int? _activePointer;
+  Offset? _downPosition;
+
+  void _cancelPointer() {
+    _activePointer = null;
+    _downPosition = null;
+    if (_pressed) setState(() => _pressed = false);
+  }
 
   @override
   Widget build(BuildContext context) {
-    final palette = AppPalette.of(context);
+    final palette = widget.palette;
     final showRing =
         _focused &&
         FocusManager.instance.highlightMode == FocusHighlightMode.traditional;
@@ -275,17 +313,33 @@ class _RowPressSurfaceState extends State<_RowPressSurface> {
           onExit: (_) {
             if (_hovered) setState(() => _hovered = false);
           },
-          child: GestureDetector(
+          child: Listener(
             behavior: HitTestBehavior.opaque,
-            onTap: widget.onPress,
-            onTapDown: (_) {
+            onPointerDown: (event) {
+              if (_activePointer != null) return;
+              _activePointer = event.pointer;
+              _downPosition = event.position;
               if (!_pressed) setState(() => _pressed = true);
             },
-            onTapUp: (_) {
-              if (_pressed) setState(() => _pressed = false);
+            onPointerMove: (event) {
+              if (event.pointer != _activePointer || _downPosition == null) {
+                return;
+              }
+              if ((event.position - _downPosition!).distance > kTouchSlop) {
+                _cancelPointer();
+              }
             },
-            onTapCancel: () {
-              if (_pressed) setState(() => _pressed = false);
+            onPointerUp: (event) {
+              if (event.pointer != _activePointer) return;
+              final down = _downPosition;
+              _cancelPointer();
+              if (down != null &&
+                  (event.position - down).distance <= kTouchSlop) {
+                widget.onPress();
+              }
+            },
+            onPointerCancel: (event) {
+              if (event.pointer == _activePointer) _cancelPointer();
             },
             child: surface,
           ),
@@ -304,11 +358,15 @@ class RowActionIconButton extends StatefulWidget {
     super.key,
     required this.label,
     required this.onPress,
+    this.palette,
+    this.density,
   });
 
   final IconData icon;
   final String label;
   final VoidCallback? onPress;
+  final AppPalette? palette;
+  final AppDensity? density;
 
   @override
   State<RowActionIconButton> createState() => _RowActionIconButtonState();
@@ -318,15 +376,23 @@ class _RowActionIconButtonState extends State<RowActionIconButton> {
   bool _hovered = false;
   bool _pressed = false;
   bool _focused = false;
+  int? _activePointer;
+  Offset? _downPosition;
 
   void _showTooltip() {
     if (mounted) showToast(context, widget.label);
   }
 
+  void _cancelPointer() {
+    _activePointer = null;
+    _downPosition = null;
+    if (_pressed) setState(() => _pressed = false);
+  }
+
   @override
   Widget build(BuildContext context) {
-    final palette = AppPalette.of(context);
-    final density = AppDensity.of(context);
+    final palette = widget.palette ?? AppPalette.of(context);
+    final density = widget.density ?? AppDensity.of(context);
     final enabled = widget.onPress != null;
     final size = density.control;
     final radius = density.controlRadius;
@@ -345,12 +411,21 @@ class _RowActionIconButtonState extends State<RowActionIconButton> {
         : _hovered
         ? palette.hover
         : null;
-    final decoration = bg == null && !showRing
-        ? null
-        : AppDecoration(
-            color: bg,
-            border: showRing ? palette.focus : null,
-            radius: radius,
+    final iconWidget = Center(
+      child: Icon(widget.icon, size: AppIconSize.normal, color: ink),
+    );
+    final Widget box = bg == null && !showRing
+        ? SizedBox.square(dimension: size, child: iconWidget)
+        : SizedBox.square(
+            dimension: size,
+            child: DecoratedBox(
+              decoration: AppDecoration(
+                color: bg,
+                border: showRing ? palette.focus : null,
+                radius: radius,
+              ),
+              child: iconWidget,
+            ),
           );
     return Semantics(
       container: true,
@@ -379,32 +454,45 @@ class _RowActionIconButtonState extends State<RowActionIconButton> {
           onExit: (_) {
             if (_hovered) setState(() => _hovered = false);
           },
-          child: GestureDetector(
+          child: Listener(
             behavior: HitTestBehavior.opaque,
-            onTap: widget.onPress,
-            onLongPress: _showTooltip,
-            onTapDown: enabled
-                ? (_) {
+            onPointerDown: enabled
+                ? (event) {
+                    if (_activePointer != null) return;
+                    _activePointer = event.pointer;
+                    _downPosition = event.position;
                     if (!_pressed) setState(() => _pressed = true);
                   }
                 : null,
-            onTapUp: enabled
-                ? (_) {
-                    if (_pressed) setState(() => _pressed = false);
+            onPointerMove: enabled
+                ? (event) {
+                    if (event.pointer != _activePointer ||
+                        _downPosition == null) {
+                      return;
+                    }
+                    if ((event.position - _downPosition!).distance >
+                        kTouchSlop) {
+                      _cancelPointer();
+                    }
                   }
                 : null,
-            onTapCancel: enabled
-                ? () {
-                    if (_pressed) setState(() => _pressed = false);
+            onPointerUp: enabled
+                ? (event) {
+                    if (event.pointer != _activePointer) return;
+                    final down = _downPosition;
+                    _cancelPointer();
+                    if (down != null &&
+                        (event.position - down).distance <= kTouchSlop) {
+                      widget.onPress?.call();
+                    }
                   }
                 : null,
-            child: Container(
-              width: size,
-              height: size,
-              alignment: Alignment.center,
-              decoration: decoration,
-              child: Icon(widget.icon, size: AppIconSize.normal, color: ink),
-            ),
+            onPointerCancel: enabled
+                ? (event) {
+                    if (event.pointer == _activePointer) _cancelPointer();
+                  }
+                : null,
+            child: box,
           ),
         ),
       ),
