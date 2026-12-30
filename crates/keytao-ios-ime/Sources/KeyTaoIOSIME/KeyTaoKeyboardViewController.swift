@@ -204,6 +204,13 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private var inputDocumentIdentifier: UUID?
     private var inputContextGeneration: UInt64 = 0
     private var markedTextOwnership = KeyTaoMarkedTextOwnership()
+    private var hostMarkedTextDeferred = false
+    private var hostInsertGeneration: UInt64 = 0
+    private var pendingHostInsert: (text: String, document: UUID)?
+    private var hostClearPending = false
+    private var hostInsertSettling = false
+    private var pendingHostActions: [() -> Void] = []
+    private var replayingPendingHostAction = false
     private var hostTextMutationDepth = 0
     private var runtimeStarting = false
     private var runtimeReleased = false
@@ -543,7 +550,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private func releaseMemoryIfNeeded() {
         guard let reason = memoryReclamation.releaseReason(
             now: KeyTaoLog.now(), composing: currentState.hasComposition,
-            busy: runtimeStarting || !queuedCommands.isEmpty
+            busy: runtimeStarting || !queuedCommands.isEmpty || hasPendingHostCommit || !pendingHostActions.isEmpty
         ) else { return }
         let before = KeyTaoLog.memoryFootprint()
         // Candidate enumeration holds the same native handle off the main queue.
@@ -619,7 +626,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         let documentChanged = currentDocumentIdentifier() != inputDocumentIdentifier
         resetInputContextCaches(
             resetNavigation: documentChanged,
-            preserveComposition: !documentChanged,
+            preserveComposition: !documentChanged && !hasTypingHostMarkedText,
             preserveClipboard: !documentChanged
         )
     }
@@ -632,7 +639,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         let documentChanged = currentDocumentIdentifier() != inputDocumentIdentifier
         resetInputContextCaches(
             resetNavigation: documentChanged,
-            preserveComposition: !documentChanged,
+            preserveComposition: !documentChanged && !hasTypingHostMarkedText,
             preserveClipboard: !documentChanged
         )
     }
@@ -695,9 +702,19 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         // Cold-start keystrokes belong to the context where they were queued.
         // Runtime initialization may finish after a field change or dismissal.
         queuedCommands.removeAll()
+        pendingHostActions.removeAll()
+        hostClearPending = false
+        hostInsertSettling = false
         backspaceGestureComposing = false
         if !preserveClipboard {
             resetClipboardState()
+        }
+        if let pending = pendingHostInsert {
+            if currentDocumentIdentifier() != pending.document {
+                pendingHostInsert = nil
+            } else {
+                scheduleHostMarkedText()
+            }
         }
         clearHostMarkedText()
         if resetNavigation {
@@ -956,6 +973,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             apply(engine.reset())
         }
         invalidatePredictionBeforeHostEdit()
+        if deferHostActionIfPending({ [weak self] in
+            _ = self?.insertHostText(text, intoSearch: false)
+        }) {
+            return
+        }
         _ = insertHostText(text, intoSearch: false)
     }
 
@@ -1014,6 +1036,12 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return false
         }
         closeWordCard()
+        if deferHostActionIfPending({ [weak self, weak view] in
+            guard let self, let view else { return }
+            _ = self.keyboardViewDidRequestVoiceInput(view)
+        }) {
+            return true
+        }
         closeAiPanel()
         invalidatePredictionBeforeHostEdit()
         let outcome = voiceManager.startDictation(
@@ -1078,6 +1106,16 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     func openWordCardForTesting(word: String = "", code: String = "") {
         openWordCard(word: word, code: code, packageKey: nil, fromCandidateMenu: false)
+    }
+
+    func setEmbeddedCompositionForTesting(_ embedded: Bool, config: KeyTaoIOSImeConfig) {
+        var next = config
+        next.embeddedComposition = embedded
+        baseKeyboardConfig = next
+    }
+
+    func insertHostTextForTesting(_ text: String) {
+        _ = insertHostText(text)
     }
 
     func setKeyboardVisibleForTesting(_ visible: Bool) {
@@ -1396,6 +1434,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 keyboardView?.showSwitchHint("切换键盘方案失败", duration: 2.5)
                 return
             }
+            if currentState.hasComposition || hasTypingHostMarkedText {
+                apply(engine.reset())
+            }
             engine.releaseCaches()
             let reloaded = engine.loadConfig()
             baseKeyboardConfig = reloaded
@@ -1713,7 +1754,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             }
             return
         }
-        if currentState.hasComposition {
+        if !replayingPendingHostAction && currentState.hasComposition {
             let result = engine.processKey(rimeKeyBackspace)
             if result.accepted || result.hasComposition {
                 apply(result)
@@ -1723,6 +1764,17 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         if keyboardView?.deleteEmojiSearchText() == true { return }
+        if deferHostActionIfPending({ [weak self] in
+            self?.handleBackspace()
+        }) {
+            return
+        }
+        if !replayingPendingHostAction,
+           markedTextOwnership.belongs(to: currentDocumentIdentifier()),
+           !markedTextOwnership.text.isEmpty {
+            clearHostMarkedText()
+            return
+        }
         backspaceGestureComposing = false
         invalidatePredictionBeforeHostEdit()
         _ = deleteOneBeforeCursorForRestore()
@@ -1737,16 +1789,23 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             if ["delete", "deleteSegment", "deleteAll"].contains(action) { handleBackspace() }
             return
         }
+        if !replayingPendingHostAction && !currentState.hasComposition && !backspaceGestureComposing {
+            if deferHostActionIfPending({ [weak self] in
+                self?.handleBackspaceGesture(action, count: count)
+            }) {
+                return
+            }
+        }
         if action == "end" {
             backspaceGestureComposing = false
             return
         }
         if action == "begin" {
-            backspaceGestureComposing = currentState.hasComposition
+            backspaceGestureComposing = !replayingPendingHostAction && currentState.hasComposition
             if backspaceGestureComposing { return }
             backspaceGestureRestoreStart = backspaceRestoreStack.count
         }
-        if currentState.hasComposition || backspaceGestureComposing {
+        if !replayingPendingHostAction && (currentState.hasComposition || backspaceGestureComposing) {
             switch action {
             case "delete":
                 if currentState.hasComposition { handleBackspace() }
@@ -1919,6 +1978,10 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             guard let before = textDocumentProxy.documentContextBeforeInput,
                   let deleted = before.last else {
                 textDocumentProxy.deleteBackward()
+                if embeddedCompositionEnabled {
+                    hostInsertSettling = true
+                    scheduleHostMarkedText()
+                }
                 return false
             }
             textDocumentProxy.deleteBackward()
@@ -1926,6 +1989,10 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             let deletedText = String(deleted)
             backspaceRestoreStack.append(deletedText)
             recordEditForUndo(.deleteBackward, text: deletedText)
+            if embeddedCompositionEnabled {
+                hostInsertSettling = true
+                scheduleHostMarkedText()
+            }
             return true
         } ?? false
     }
@@ -1997,7 +2064,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     private func resetCompositionBeforeBackspaceGesture() {
-        guard currentState.hasComposition else {
+        guard !replayingPendingHostAction, currentState.hasComposition else {
             return
         }
         let generation = inputContextGeneration
@@ -2019,7 +2086,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             }
             return
         }
-        if currentState.hasComposition {
+        if !replayingPendingHostAction && currentState.hasComposition {
             if confirmQuickAdd(enter: true) { return }
             // Single cross-platform Enter semantics: hand XK_Return to Rime and
             // let the common layer decide, never commit the preedit literally.
@@ -2027,6 +2094,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         if isHostTextProxyLockedBySearch {
+            return
+        }
+        if deferHostActionIfPending({ [weak self] in
+            self?.handleEnter()
+        }) {
             return
         }
         let behavior = keyboardView?.currentConfig().enterKeyBehavior ?? KeyTaoEnterKeyBehavior.system
@@ -2070,6 +2142,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         if confirmQuickAdd() { return }
+        if !replayingPendingHostAction && !currentState.hasComposition && deferHostActionIfPending({ [weak self] in
+            self?.handleSpace()
+        }) {
+            return
+        }
         let config = keyboardView?.currentConfig() ?? .fallback
         let contextBefore = textDocumentProxy.documentContextBeforeInput ?? ""
         let replace = doubleSpacePeriodTracker.shouldReplaceSpace(
@@ -2310,7 +2387,12 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private func handleEditAction(_ action: String, value: String?) {
         if isHostTextProxyLockedBySearch,
            !["paste", "pasteText"].contains(action) { return }
-        if currentState.hasComposition, handleComposingEditAction(action) {
+        if !replayingPendingHostAction && currentState.hasComposition, handleComposingEditAction(action) {
+            return
+        }
+        if !currentState.hasComposition && deferHostActionIfPending({ [weak self] in
+            self?.handleEditAction(action, value: value)
+        }) {
             return
         }
         switch action {
@@ -2397,6 +2479,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         case "deleteWord", "undo", "clearAll":
             apply(engine.reset())
             return true
+        case "redo":
+            return true
         case "copy", "cut":
             let code = currentState.candidatePanel.preedit ?? currentState.preedit
             if !code.isEmpty, clipboardAccessPolicy.canShowHistory {
@@ -2450,6 +2534,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     private func moveToLineBoundary(start: Bool) {
+        if deferHostActionIfPending({ [weak self] in
+            self?.moveToLineBoundary(start: start)
+        }) {
+            return
+        }
         clearCompositionBeforeEdit()
         withHostTextMutation {
             if start {
@@ -2469,6 +2558,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     private func moveCursor(byCharacterOffset offset: Int) {
+        if deferHostActionIfPending({ [weak self] in
+            self?.moveCursor(byCharacterOffset: offset)
+        }) {
+            return
+        }
         clearCompositionBeforeEdit()
         withHostTextMutation {
             textDocumentProxy.adjustTextPosition(byCharacterOffset: offset)
@@ -2479,6 +2573,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     /// lines, so vertical movement is best-effort within the host-provided slice.
     private func moveCursor(lineOffset: Int) {
         guard lineOffset == -1 || lineOffset == 1 else {
+            return
+        }
+        if deferHostActionIfPending({ [weak self] in
+            self?.moveCursor(lineOffset: lineOffset)
+        }) {
             return
         }
         clearCompositionBeforeEdit()
@@ -2572,10 +2671,17 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 if editRedoStack.count > 100 {
                     editRedoStack.removeFirst(editRedoStack.count - 100)
                 }
+                if embeddedCompositionEnabled {
+                    hostInsertSettling = true
+                    scheduleHostMarkedText()
+                }
                 return
             }
         }
-        _ = restoreOneBackspaceText()
+        if restoreOneBackspaceText(), embeddedCompositionEnabled {
+            hostInsertSettling = true
+            scheduleHostMarkedText()
+        }
     }
 
     private func performRedo() {
@@ -2616,10 +2722,15 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             if editUndoStack.count > 100 {
                 editUndoStack.removeFirst(editUndoStack.count - 100)
             }
+            if embeddedCompositionEnabled {
+                hostInsertSettling = true
+                scheduleHostMarkedText()
+            }
         }
     }
 
     private func clearCompositionBeforeEdit() {
+        guard !replayingPendingHostAction else { return }
         invalidatePredictionBeforeHostEdit()
         if !currentState.hasComposition {
             return
@@ -3292,14 +3403,24 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     private func commitDirect(_ text: String) {
-        guard !text.isEmpty, commitPendingComposition() else { return }
+        guard !text.isEmpty else { return }
+        if !replayingPendingHostAction && !currentState.hasComposition && deferHostActionIfPending({ [weak self] in
+            self?.commitDirect(text)
+        }) {
+            return
+        }
+        if !replayingPendingHostAction {
+            guard commitPendingComposition() else { return }
+        }
         if keyboardView?.isPastingClipboardSuggestion != true {
             keyboardView?.clearClipboardSuggestion(consume: true)
         }
         invalidatePredictionBeforeHostEdit()
         guard insertHostText(text) else { return }
-        currentState = engine.nativeReady ? engine.state().withoutTransientCommit() : currentState.withoutTransientCommit()
-        updateKeyboardState()
+        if !replayingPendingHostAction {
+            currentState = engine.nativeReady ? engine.state().withoutTransientCommit() : currentState.withoutTransientCommit()
+            updateKeyboardState()
+        }
         keyboardView?.didCommitDirectInput()
     }
 
@@ -3330,7 +3451,14 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                     committed: state.committed
                 )
             } else if !state.committed.isEmpty {
-                if !applyInlineCorrection(state) {
+                if deferHostActionIfPending({ [weak self] in
+                    guard let self else { return }
+                    if !self.applyInlineCorrection(state) {
+                        self.invalidateCloudPredictionContext()
+                    }
+                }) {
+                    // Pending host commit will settle first, then apply inline correction in order.
+                } else if !applyInlineCorrection(state) {
                     invalidateCloudPredictionContext()
                 }
             }
@@ -3339,6 +3467,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
         guard inputContextIsCurrent(generation, documentIdentifier: documentIdentifier) else { return }
         currentState = state.withoutTransientCommit()
+        updateHostMarkedText()
+        guard inputContextIsCurrent(generation, documentIdentifier: documentIdentifier) else { return }
         updateKeyboardState()
         if let hint = state.switchHint, !hint.isEmpty {
             keyboardView?.showSwitchHint(hint)
@@ -3347,7 +3477,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func applyInlineCorrection(_ state: KeyTaoImeState) -> Bool {
         let proxy = textDocumentProxy
-        guard backspaceSelectionSession == nil,
+        guard pendingHostInsert == nil, markedTextOwnership.text.isEmpty,
+              backspaceSelectionSession == nil,
               proxy.selectedText?.isEmpty != false,
               let original = state.replaceOriginal else { return false }
         if let context = proxy.documentContextBeforeInput {
@@ -3446,6 +3577,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private func openAiPanel() {
         handleVoiceUserInteraction()
         closeWordCard()
+        if deferHostActionIfPending({ [weak self] in
+            self?.openAiPanel()
+        }) {
+            return
+        }
         guard let keyboardView, let container = keyboardView.superview else { return }
         guard !hostTraits.isSensitive, !hostTraits.bypassesRime else {
             showNotice("当前输入框不支持 AI")
@@ -3688,6 +3824,13 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         if wordCardModel.isOpen && word.isEmpty && code.isEmpty {
             return
         }
+        // The open card locks the host document: finish what is still on its way there first.
+        clearHostMarkedText()
+        if deferHostActionIfPending({ [weak self] in
+            self?.openWordCard(word: word, code: code, packageKey: packageKey, fromCandidateMenu: fromCandidateMenu)
+        }) {
+            return
+        }
         let outcome = wordCardModel.open(
             word: word,
             code: code,
@@ -3826,6 +3969,32 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         keyboardView?.isEmojiSearching == true || wordCardModel.blocksHostDocument
     }
 
+    private var embeddedCompositionEnabled: Bool {
+        (baseKeyboardConfig?.embeddedComposition ?? false) && hostTraits.allowsEmbeddedComposition
+    }
+
+    private var hasTypingHostMarkedText: Bool {
+        pendingHostInsert != nil
+            || hostClearPending
+            || (markedTextOwnership.belongs(to: currentDocumentIdentifier()) && !markedTextOwnership.text.isEmpty)
+    }
+
+    private var hasPendingHostCommit: Bool {
+        pendingHostInsert != nil || hostClearPending || hostInsertSettling
+    }
+
+    @discardableResult
+    private func deferHostActionIfPending(_ action: @escaping () -> Void) -> Bool {
+        guard hasPendingHostCommit || !pendingHostActions.isEmpty else {
+            return false
+        }
+        if pendingHostActions.count < 64 {
+            pendingHostActions.append(action)
+        }
+        scheduleHostMarkedText()
+        return true
+    }
+
     /// Single gate for every mutation of `textDocumentProxy`.
     /// While Unified Search is open, only a tapped search result
     /// (`allowDuringSearch: true`) may reach the host application's text field;
@@ -3868,34 +4037,146 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         if intoSearch, keyboardView?.appendEmojiSearchText(text) == true { return true }
         let allowDuringSearch = !intoSearch
         guard allowDuringSearch || !isHostTextProxyLockedBySearch else { return true }
+        if !allowDuringSearch && (hostClearPending || hostInsertSettling || !pendingHostActions.isEmpty) {
+            _ = deferHostActionIfPending { [weak self] in
+                _ = self?.insertHostText(text, intoSearch: intoSearch)
+            }
+            return true
+        }
         let generation = inputContextGeneration
         let documentIdentifier = currentDocumentIdentifier()
         backspaceRestoreStack.removeAll()
         recordEditForUndo(.insert, text: text)
         if text != "\n" { rememberTextToRepeat(text) }
-        if !allowDuringSearch {
-            clearHostMarkedText()
+        let code = markedTextOwnership.text
+        if !allowDuringSearch, let pending = pendingHostInsert, pending.document == documentIdentifier {
+            pendingHostInsert = (pending.text + text, pending.document)
+        } else if !allowDuringSearch, !code.isEmpty, let documentIdentifier, markedTextOwnership.release(for: documentIdentifier) {
+            withHostTextMutation {
+                textDocumentProxy.setMarkedText(code, selectedRange: NSRange(location: 0, length: code.utf16.count))
+            }
             guard inputContextIsCurrent(generation, documentIdentifier: documentIdentifier) else { return false }
+            pendingHostInsert = (text, documentIdentifier)
+        } else {
+            if !allowDuringSearch {
+                clearHostMarkedText()
+                guard inputContextIsCurrent(generation, documentIdentifier: documentIdentifier) else { return false }
+            }
+            withHostTextMutation(allowDuringSearch: allowDuringSearch) {
+                textDocumentProxy.insertText(text)
+            }
+            hostInsertGeneration &+= 1
+            if !allowDuringSearch && embeddedCompositionEnabled {
+                hostInsertSettling = true
+            }
         }
-        withHostTextMutation(allowDuringSearch: allowDuringSearch) {
-            textDocumentProxy.insertText(text)
+        if !isHostTextProxyLockedBySearch && (pendingHostInsert != nil || embeddedCompositionEnabled) {
+            scheduleHostMarkedText()
         }
         return inputContextIsCurrent(generation, documentIdentifier: documentIdentifier)
     }
 
-    /// Clears marked text owned by the backspace select-then-delete session.
-    /// Typing compositions are rendered in the candidate bar and never mark the host field.
+    private func flushPendingHostInsert(allowDuringSearch: Bool = false) {
+        guard allowDuringSearch || !isHostTextProxyLockedBySearch else { return }
+        guard let pending = pendingHostInsert else { return }
+        pendingHostInsert = nil
+        guard currentDocumentIdentifier() == pending.document else { return }
+        withHostTextMutation(allowDuringSearch: allowDuringSearch) {
+            textDocumentProxy.insertText(pending.text)
+        }
+        hostInsertGeneration &+= 1
+        hostInsertSettling = true
+    }
+
+    private func scheduleHostMarkedText(in context: (generation: UInt64, document: UUID?)? = nil) {
+        guard !hostMarkedTextDeferred else { return }
+        hostMarkedTextDeferred = true
+        let insertGeneration = hostInsertGeneration
+        let (generation, documentIdentifier) = context ?? (inputContextGeneration, currentDocumentIdentifier())
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.hostMarkedTextDeferred = false
+            if self.pendingHostInsert != nil {
+                self.flushPendingHostInsert(allowDuringSearch: true)
+                self.scheduleHostMarkedText(in: (generation, documentIdentifier))
+                return
+            }
+            if self.hostClearPending {
+                self.hostClearPending = false
+                if self.inputContextIsCurrent(generation, documentIdentifier: documentIdentifier),
+                   !self.markedTextOwnership.belongs(to: documentIdentifier) {
+                    self.withHostTextMutation {
+                        self.textDocumentProxy.unmarkText()
+                    }
+                }
+            }
+            if self.hostInsertSettling {
+                self.hostInsertSettling = false
+            }
+            guard insertGeneration == self.hostInsertGeneration else {
+                self.scheduleHostMarkedText(in: (generation, documentIdentifier))
+                return
+            }
+            if !self.pendingHostActions.isEmpty {
+                let actions = self.pendingHostActions
+                self.pendingHostActions.removeAll()
+                self.replayingPendingHostAction = true
+                defer { self.replayingPendingHostAction = false }
+                keyTaoReplayPendingCommands(
+                    actions,
+                    isCurrent: { self.inputContextIsCurrent(generation, documentIdentifier: documentIdentifier) },
+                    perform: { $0() }
+                )
+                if self.hasPendingHostCommit || !self.pendingHostActions.isEmpty
+                    || insertGeneration != self.hostInsertGeneration {
+                    self.scheduleHostMarkedText(in: (generation, documentIdentifier))
+                    return
+                }
+            }
+            guard self.inputContextIsCurrent(generation, documentIdentifier: documentIdentifier) else { return }
+            self.updateHostMarkedText()
+        }
+    }
+
+    private func updateHostMarkedText() {
+        guard !isVoiceDictationActive, backspaceSelectionSession == nil,
+              !currentState.isPackageSwitcher, !hostMarkedTextDeferred else { return }
+        let preedit = currentState.candidatePanel.preedit ?? currentState.preedit
+        guard !isHostTextProxyLockedBySearch, embeddedCompositionEnabled, !preedit.isEmpty,
+              let documentIdentifier = currentDocumentIdentifier() else {
+            if !markedTextOwnership.text.isEmpty {
+                clearHostMarkedText()
+            }
+            return
+        }
+        let selected = keyTaoMarkedTextSelectedRange(preedit: preedit, cursor: currentState.cursor)
+        markedTextOwnership.claim(documentIdentifier, text: preedit)
+        withHostTextMutation {
+            textDocumentProxy.setMarkedText(preedit, selectedRange: selected)
+        }
+    }
+
+    /// Clears marked text owned by typing embedded mode or backspace select-then-delete.
     private func clearHostMarkedText() {
         let generation = inputContextGeneration
         let documentIdentifier = currentDocumentIdentifier()
+        let clearedCode = markedTextOwnership.text
         guard markedTextOwnership.release(for: documentIdentifier) else {
+            return
+        }
+        if clearedCode.isEmpty {
+            withHostTextMutation {
+                textDocumentProxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
+                guard inputContextIsCurrent(generation, documentIdentifier: documentIdentifier) else { return }
+                textDocumentProxy.unmarkText()
+            }
             return
         }
         withHostTextMutation {
             textDocumentProxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
-            guard inputContextIsCurrent(generation, documentIdentifier: documentIdentifier) else { return }
-            textDocumentProxy.unmarkText()
         }
+        hostClearPending = true
+        scheduleHostMarkedText(in: (generation, documentIdentifier))
     }
 
     /// `keytao_init` plus the librime session handshake are the only slow part
@@ -4031,6 +4312,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         let systemColorScheme = currentSystemColorScheme()
         updateThemeForCurrentAppearance(systemColorScheme: systemColorScheme)
         applyKeyboardPresentation(config: engine.loadConfig())
+        updateKeyboardState()
         if keyboardView?.isRimeMenuOpen == true { refreshRimeOptions() }
     }
 
@@ -4047,6 +4329,10 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             guard let self else { return }
             if self.keyboardVisible, self.keyboardView?.isRimeMenuOpen == true {
                 self.reloadIfNeeded()
+                let nextConfig = self.engine.loadConfig()
+                if nextConfig != self.baseKeyboardConfig {
+                    self.applyKeyboardPresentation(config: nextConfig)
+                }
                 let progress = self.engine.schemeOperationProgress()
                 let schemeWorkFinished = self.keyboardView?.updateSchemeOperationProgress(progress) == true
                 if schemeWorkFinished, self.inputAvailable {
@@ -4057,6 +4343,12 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 }
             } else {
                 self.refreshAlgorithmControl()
+                if self.keyboardVisible {
+                    let nextConfig = self.engine.loadConfig()
+                    if nextConfig != self.baseKeyboardConfig {
+                        self.applyKeyboardPresentation(config: nextConfig)
+                    }
+                }
             }
         }
         source.setCancelHandler { close(descriptor) }
@@ -4222,6 +4514,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         baseKeyboardConfig = config
+        updateHostMarkedText()
         if clipboardHistory.setLimit(clipboardConfigLoaded ? config.clipboardHistoryLimit : nil) {
             reconcileClipboardMedia()
             persistClipboardHistory()
@@ -4679,6 +4972,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     private func openContainingApp(page: String?, aiReason: String? = nil) {
+        if currentState.hasComposition || hasTypingHostMarkedText {
+            resetInputContextCaches(resetNavigation: false)
+        }
         let page = page ?? "home"
         let destination = page == "ai-subscribe" ? "ime/ai-subscribe" : page
         var components = URLComponents(string: "keytao://\(destination)")
@@ -4761,6 +5057,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         guard isOwnExtensionHost(notification) else { return }
         performVoiceLeave(event: event, flushLog: true)
         keyboardView?.setVoiceAnimationVisible(false)
+        if event == .hostDidEnterBackground, hasTypingHostMarkedText {
+            resetInputContextCaches(resetNavigation: false, preserveClipboard: true)
+        }
     }
 
     private func performVoiceLeave(event: KeyTaoVoiceLeaveEvent, flushLog: Bool) {
@@ -4989,32 +5288,38 @@ struct KeyTaoHostTraits: Equatable {
     var keyboardType: UIKeyboardType
     var autocapitalizationType: UITextAutocapitalizationType
     var isSecureTextEntry: Bool
+    var textContentType: UITextContentType?
 
     static let `default` = KeyTaoHostTraits(
         returnKeyType: .default,
         keyboardType: .default,
         autocapitalizationType: .sentences,
-        isSecureTextEntry: false
+        isSecureTextEntry: false,
+        textContentType: nil
     )
 
     init(
         returnKeyType: UIReturnKeyType,
         keyboardType: UIKeyboardType,
         autocapitalizationType: UITextAutocapitalizationType,
-        isSecureTextEntry: Bool
+        isSecureTextEntry: Bool,
+        textContentType: UITextContentType? = nil
     ) {
         self.returnKeyType = returnKeyType
         self.keyboardType = keyboardType
         self.autocapitalizationType = autocapitalizationType
         self.isSecureTextEntry = isSecureTextEntry
+        self.textContentType = textContentType
     }
 
     init(proxy: UITextDocumentProxy) {
+        let contentType: UITextContentType? = proxy.textContentType ?? nil
         self.init(
             returnKeyType: proxy.returnKeyType ?? .default,
             keyboardType: proxy.keyboardType ?? .default,
             autocapitalizationType: proxy.autocapitalizationType ?? .sentences,
-            isSecureTextEntry: proxy.isSecureTextEntry ?? false
+            isSecureTextEntry: proxy.isSecureTextEntry ?? false,
+            textContentType: contentType
         )
     }
 
@@ -5049,6 +5354,27 @@ struct KeyTaoHostTraits: Equatable {
         default:
             return false
         }
+    }
+
+    var allowsEmbeddedComposition: Bool {
+        if bypassesRime {
+            return false
+        }
+        switch keyboardType {
+        case .URL, .emailAddress, .webSearch, .numbersAndPunctuation:
+            return false
+        default:
+            break
+        }
+        if let textContentType {
+            switch textContentType {
+            case .URL, .emailAddress, .password, .newPassword, .oneTimeCode, .telephoneNumber, .creditCardNumber:
+                return false
+            default:
+                break
+            }
+        }
+        return true
     }
 
     /// Layer the host effectively requires, or nil when the user stays in

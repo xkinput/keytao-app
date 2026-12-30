@@ -350,6 +350,10 @@ final class ContextResetHarness {
     var inputContextGeneration: UInt64 = 0
     var inputDocumentIdentifier: UUID?
     var queuedCommands: [Int] = []
+    var pendingHostActions: [() -> Void] = []
+    var hostClearPending = false
+    var hostInsertSettling = false
+    var pendingHostInsert: (text: String, document: UUID)? = nil
     var backspaceGestureComposing = false
     var backspaceRestoreStack: [Int] = []
     var editUndoStack: [Int] = []
@@ -367,6 +371,8 @@ final class ContextResetHarness {
     func currentDocumentIdentifier() -> UUID? { nil }
     func cancelBackspaceSelection() { cancelBackspaceSelectionCount += 1 }
     func resetClipboardState() {}
+    func scheduleHostMarkedText(in context: (generation: UInt64, document: UUID?)? = nil) {}
+    func flushPendingHostInsert(allowDuringSearch: Bool = false) {}
     func clearHostMarkedText() {}
     func invalidateCloudPredictionContext() { invalidateCloudCount += 1 }
     func updateKeyboardState() { keyboardView?.update(state: currentState) }

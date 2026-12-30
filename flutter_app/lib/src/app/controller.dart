@@ -7193,6 +7193,7 @@ class AppController extends ChangeNotifier {
       final input = settings['android'] as Map;
       final patch = <String, Object>{};
       for (final key in androidDefaults.keys) {
+        if (key == 'embeddedComposition') continue;
         final snakeKey = key.replaceAllMapped(
           RegExp('[A-Z]'),
           (match) => '_${match[0]!.toLowerCase()}',

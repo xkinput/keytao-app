@@ -1190,6 +1190,38 @@ func test12_Small1To5Regressions() {
     vc5.removeFromParent()
 }
 
+func test13_WordCardFinishesEmbeddedHostText() {
+    func pump() { for _ in 0..<12 { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) } }
+    let vc = makeController()
+    vc.setEmbeddedCompositionForTesting(true, config: config)
+    vc.applyHostTraitsForTesting()
+    let typing = makeTypingState(preedit: "ni", nativeTexts: ["你"])
+
+    // The code shown inside the field must leave it before the card locks the document.
+    StubRuntime.shared.currentState = typing
+    vc.applyStateForTesting(typing)
+    pump()
+    expect(vc.mockProxy.setMarkedTextCalls.last == "ni", "T13: code is shown inside the field, got \(vc.mockProxy.setMarkedTextCalls)")
+    vc.openWordCardForTesting(word: "你", code: "ni")
+    pump()
+    expect(vc.isWordCardOpenForTesting, "T13: card opens once the field is clean")
+    expect(vc.mockProxy.setMarkedTextCalls.last == "" && vc.mockProxy.unmarkTextCount > 0,
+           "T13: no code may stay in the field, got \(vc.mockProxy.setMarkedTextCalls)")
+
+    // Committed text that has not reached the field yet must not be lost.
+    let vc2 = makeController()
+    vc2.setEmbeddedCompositionForTesting(true, config: config)
+    vc2.applyHostTraitsForTesting()
+    StubRuntime.shared.currentState = typing
+    vc2.applyStateForTesting(typing)
+    pump()
+    vc2.insertHostTextForTesting("你好")
+    vc2.openWordCardForTesting()
+    pump()
+    expect(vc2.mockProxy.insertedTexts == ["你好"], "T13: committed text reaches the field, got \(vc2.mockProxy.insertedTexts)")
+    expect(vc2.isWordCardOpenForTesting && vc2.wordCardWordForTesting.isEmpty, "T13: card opens empty afterwards")
+}
+
 let benchOnly = CommandLine.arguments.contains("--bench")
 if benchOnly {
     runPerfBenchmark()
@@ -1205,6 +1237,7 @@ if benchOnly {
     test10_InlineCandidateMetricsCacheProof2()
     test11_GateRecoveryAndAsyncQuickAdd()
     test12_Small1To5Regressions()
+    test13_WordCardFinishesEmbeddedHostText()
     testStartupOrderAndPasswordToggle()
     testDigitNeverCommitsUnlabeledAi()
     runPerfBenchmark()

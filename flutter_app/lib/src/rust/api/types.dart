@@ -142,6 +142,7 @@ class AndroidImeInputSettingsDto {
   final bool numberRowEnabled;
   final double candidateFontScale;
   final bool doubleSpacePeriodEnabled;
+  final bool embeddedComposition;
   final bool symbolAutoReturn;
   final List<String> phrases;
   final bool clipboardHistoryEnabled;
@@ -180,6 +181,7 @@ class AndroidImeInputSettingsDto {
     required this.numberRowEnabled,
     required this.candidateFontScale,
     required this.doubleSpacePeriodEnabled,
+    required this.embeddedComposition,
     required this.symbolAutoReturn,
     required this.phrases,
     required this.clipboardHistoryEnabled,
@@ -220,6 +222,7 @@ class AndroidImeInputSettingsDto {
       numberRowEnabled.hashCode ^
       candidateFontScale.hashCode ^
       doubleSpacePeriodEnabled.hashCode ^
+      embeddedComposition.hashCode ^
       symbolAutoReturn.hashCode ^
       phrases.hashCode ^
       clipboardHistoryEnabled.hashCode ^
@@ -262,6 +265,7 @@ class AndroidImeInputSettingsDto {
           numberRowEnabled == other.numberRowEnabled &&
           candidateFontScale == other.candidateFontScale &&
           doubleSpacePeriodEnabled == other.doubleSpacePeriodEnabled &&
+          embeddedComposition == other.embeddedComposition &&
           symbolAutoReturn == other.symbolAutoReturn &&
           phrases == other.phrases &&
           clipboardHistoryEnabled == other.clipboardHistoryEnabled &&
