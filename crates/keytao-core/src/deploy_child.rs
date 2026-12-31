@@ -1000,7 +1000,10 @@ mod tests {
             let dirs = crate::RuntimeDirs::resolve(&root, &shared).unwrap();
             assert_eq!(dirs.active_package_key.as_deref(), Some("local-fixture"));
             assert_eq!(dirs.user_data_dir, root.join("runtime/local-fixture"));
-            assert_eq!(dirs.staging_dir, dirs.user_data_dir.join("build"));
+            assert_eq!(
+                dirs.staging_dir,
+                crate::RuntimeDirs::build_dir(&dirs.user_data_dir).unwrap()
+            );
             assert_eq!(
                 dirs.shared_data_dir,
                 root.join("scheme-packages/local/local-fixture/files")
