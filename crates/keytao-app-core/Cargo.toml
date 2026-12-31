@@ -46,6 +46,10 @@ libc = "0.2"
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
+keytao-handwriting = { path = "../keytao-handwriting" }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+keytao-handwriting = { path = "../keytao-handwriting", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keytao-ime-ipc = { path = "../keytao-ime-ipc" }

@@ -129,6 +129,25 @@ pub(crate) async fn download_with_progress(
     cancel: &mut tokio::sync::watch::Receiver<u64>,
     expected: Option<&CdnFile>,
     max_size: Option<u64>,
+    progress: impl FnMut(u64, u64),
+) -> Result<(tempfile::NamedTempFile, reqwest::header::HeaderMap), String> {
+    download_with_progress_in_dir(
+        &core.env().cache_dir,
+        request,
+        cancel,
+        expected,
+        max_size,
+        progress,
+    )
+    .await
+}
+
+pub(crate) async fn download_with_progress_in_dir(
+    temp_dir: &Path,
+    request: reqwest::RequestBuilder,
+    cancel: &mut tokio::sync::watch::Receiver<u64>,
+    expected: Option<&CdnFile>,
+    max_size: Option<u64>,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<(tempfile::NamedTempFile, reqwest::header::HeaderMap), String> {
     let send = async {
@@ -157,10 +176,9 @@ pub(crate) async fn download_with_progress(
     }
     let mut downloaded = 0u64;
     let mut digest = Sha256::new();
-    let cache_dir = &core.env().cache_dir;
-    std::fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(temp_dir).map_err(|e| e.to_string())?;
     let mut temp =
-        tempfile::NamedTempFile::new_in(cache_dir).map_err(|e| format!("保存临时文件失败: {e}"))?;
+        tempfile::NamedTempFile::new_in(temp_dir).map_err(|e| format!("保存临时文件失败: {e}"))?;
     let headers = response.headers().clone();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = tokio::select! {
