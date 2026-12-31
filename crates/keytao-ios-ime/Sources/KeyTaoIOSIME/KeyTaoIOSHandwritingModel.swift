@@ -309,11 +309,11 @@ public enum KeyTaoHandwritingModelOutput<KeyTag: Equatable>: Equatable {
     case cancelAutoCommitTimer
     case startAutoCommitTimer(generation: UInt64, delayMs: UInt32)
     case requestReadinessCheck
-    case requestModelLoad(path: String)
-    case requestModelUnload
+    case requestModelLoad(path: String, loadID: UInt64)
+    case requestModelUnload(force: Bool)
     case deleteCorruptModelFile(path: String)
     case requestRecognize(KeyTaoHandwritingRecognizeRequest)
-    case startDownload(KeyTaoHandwritingModelInfo)
+    case startDownload(KeyTaoHandwritingModelInfo, downloadID: UInt64)
     case cancelDownload
     case openContainingAppForDownload
     case scheduleIdleUnload(seconds: TimeInterval)
@@ -354,6 +354,10 @@ public final class KeyTaoIOSHandwritingModel<KeyTag: Equatable> {
     private var lastStrokeUpTimeMs: Int64?
     private var readinessCheckInFlight: Bool = false
     private var hasCompletedInitialReadinessCheck: Bool = false
+    private var nextLoadID: UInt64 = 0
+    public private(set) var activeLoadID: UInt64?
+    private var nextDownloadID: UInt64 = 0
+    public private(set) var activeDownloadID: UInt64?
     private var lastPublishedCandidates: [KeyTaoHandwritingCandidate] = []
     private var lastPublishedSelectedIndex: Int = 0
     private var lastPublishedReplaceable: Bool = false
@@ -378,6 +382,9 @@ public final class KeyTaoIOSHandwritingModel<KeyTag: Equatable> {
     public var hasCandidates: Bool { !sessionState.candidates.isEmpty }
     public var pendingKeyCount: Int { pendingKeys.count }
     public var isTrackingPointer: Bool { activePointerID != nil }
+    public func isTrackingPointer(_ pointerID: Int) -> Bool {
+        activePointerID == pointerID && !ignoringActivePointer
+    }
 
     public func updateModelInfo(_ info: KeyTaoHandwritingModelInfo) {
         modelInfo = info
@@ -408,6 +415,7 @@ public final class KeyTaoIOSHandwritingModel<KeyTag: Equatable> {
         if !visible {
             if wasVisible {
                 if case .downloading = downloadState {
+                    activeDownloadID = nil
                     outputs.append(.cancelDownload)
                     transitionDownloadState(.missing(needsFullAccess: !hasFullAccess), animateReadyFade: false, into: &outputs)
                 }
@@ -426,6 +434,7 @@ public final class KeyTaoIOSHandwritingModel<KeyTag: Equatable> {
         var outputs: [KeyTaoHandwritingModelOutput<KeyTag>] = []
         isKeyboardVisible = false
         if case .downloading = downloadState {
+            activeDownloadID = nil
             outputs.append(.cancelDownload)
             transitionDownloadState(.missing(needsFullAccess: !hasFullAccess), animateReadyFade: false, into: &outputs)
         }
@@ -438,21 +447,62 @@ public final class KeyTaoIOSHandwritingModel<KeyTag: Equatable> {
 
     public func onIdleUnloadTimerFired() -> [KeyTaoHandwritingModelOutput<KeyTag>] {
         guard !isKeyboardVisible else { return [] }
-        return performUnload()
+        return performUnload(force: false)
     }
 
     public func onMemoryWarning() -> [KeyTaoHandwritingModelOutput<KeyTag>] {
-        var outputs: [KeyTaoHandwritingModelOutput<KeyTag>] = [.cancelIdleUnload]
-        outputs.append(contentsOf: performUnload())
+        var outputs: [KeyTaoHandwritingModelOutput<KeyTag>] = []
+        let hadPendingWork = hasActiveStrokes || sessionState.waitingKeyCommit || deferredRecognize != nil
+        if hadPendingWork && (isModelLoading || isModelLoaded || deferredRecognize != nil) {
+            // Reset cleanly (replaying any waiting keys in FIFO order) so strokes are never
+            // stranded with recognitionPending == true after unloading under memory pressure.
+            appendReset(discardPendingKeys: false, preserveActivePointer: true, into: &outputs)
+        }
+        outputs.append(.cancelIdleUnload)
+        outputs.append(contentsOf: performUnload(force: true))
         return outputs
     }
 
-    private func performUnload() -> [KeyTaoHandwritingModelOutput<KeyTag>] {
+    public func onPadSizeChanged(areaWidth: Float, areaHeight: Float) -> [KeyTaoHandwritingModelOutput<KeyTag>] {
+        guard areaWidth > 0, areaHeight > 0 else { return [] }
+        let sizeChanged = lastAreaWidth > 0 && lastAreaHeight > 0
+            && (abs(lastAreaWidth - areaWidth) > 0.5 || abs(lastAreaHeight - areaHeight) > 0.5)
+        lastAreaWidth = areaWidth
+        lastAreaHeight = areaHeight
+        guard sizeChanged else { return [] }
+        guard hasActiveStrokes || sessionState.phase == .writing || sessionState.phase == .composing || sessionState.waitingKeyCommit else {
+            return []
+        }
+        var outputs: [KeyTaoHandwritingModelOutput<KeyTag>] = []
+        appendReset(discardPendingKeys: false, into: &outputs)
+        return outputs
+    }
+
+    private func performUnload(force: Bool) -> [KeyTaoHandwritingModelOutput<KeyTag>] {
         guard isModelLoaded || isModelLoading else { return [] }
         isModelLoaded = false
         isModelLoading = false
+        activeLoadID = nil
         deferredRecognize = nil
-        return [.requestModelUnload]
+        return [.requestModelUnload(force: force)]
+    }
+
+    private func beginModelLoad(path: String, into outputs: inout [KeyTaoHandwritingModelOutput<KeyTag>]) {
+        nextLoadID &+= 1
+        if nextLoadID == 0 { nextLoadID = 1 }
+        let loadID = nextLoadID
+        activeLoadID = loadID
+        isModelLoading = true
+        outputs.append(.requestModelLoad(path: path, loadID: loadID))
+    }
+
+    private func beginDownload(into outputs: inout [KeyTaoHandwritingModelOutput<KeyTag>]) {
+        nextDownloadID &+= 1
+        if nextDownloadID == 0 { nextDownloadID = 1 }
+        let downloadID = nextDownloadID
+        activeDownloadID = downloadID
+        transitionDownloadState(.downloading(done: 0, total: modelInfo.size), animateReadyFade: false, into: &outputs)
+        outputs.append(.startDownload(modelInfo, downloadID: downloadID))
     }
 
     private func appendReadinessRequestIfNeeded(into outputs: inout [KeyTaoHandwritingModelOutput<KeyTag>]) {
@@ -489,16 +539,16 @@ public final class KeyTaoIOSHandwritingModel<KeyTag: Equatable> {
             transitionDownloadState(.ready, animateReadyFade: wasShowingOverlay, into: &outputs)
             // If user already started writing while the first readiness check ran, start loading now.
             if (hasActiveStrokes || deferredRecognize != nil), !isModelLoaded, !isModelLoading {
-                isModelLoading = true
-                outputs.append(.requestModelLoad(path: modelPath))
+                beginModelLoad(path: modelPath, into: &outputs)
             }
             return outputs
         }
 
         verifiedModelPath = nil
-        // Drop any strokes written before the first readiness check answered "missing" (Contract).
+        // Drop any strokes written before the first readiness check answered "missing" (Contract),
+        // while preserving and replaying any keys the user pressed in FIFO order.
         if hasActiveStrokes || hasCandidates || !pendingKeys.isEmpty {
-            appendReset(discardPendingKeys: true, into: &outputs)
+            appendReset(discardPendingKeys: false, into: &outputs)
         }
         if hasFullAccess && !hasAppGroup {
             transitionDownloadState(
@@ -532,10 +582,10 @@ public final class KeyTaoIOSHandwritingModel<KeyTag: Equatable> {
                 )
                 return outputs
             }
-            transitionDownloadState(.downloading(done: 0, total: modelInfo.size), animateReadyFade: false, into: &outputs)
-            outputs.append(.startDownload(modelInfo))
+            beginDownload(into: &outputs)
             return outputs
         case .downloading:
+            activeDownloadID = nil
             outputs.append(.cancelDownload)
             transitionDownloadState(.missing(needsFullAccess: !hasFullAccess), animateReadyFade: false, into: &outputs)
             return outputs
@@ -548,14 +598,13 @@ public final class KeyTaoIOSHandwritingModel<KeyTag: Equatable> {
                 appendReadinessRequestIfNeeded(into: &outputs)
                 return outputs
             }
-            transitionDownloadState(.downloading(done: 0, total: modelInfo.size), animateReadyFade: false, into: &outputs)
-            outputs.append(.startDownload(modelInfo))
+            beginDownload(into: &outputs)
             return outputs
         }
     }
 
-    public func onDownloadProgress(done: Int64, total: Int64) -> [KeyTaoHandwritingModelOutput<KeyTag>] {
-        guard case .downloading = downloadState else { return [] }
+    public func onDownloadProgress(downloadID: UInt64, done: Int64, total: Int64) -> [KeyTaoHandwritingModelOutput<KeyTag>] {
+        guard case .downloading = downloadState, activeDownloadID == downloadID else { return [] }
         let effectiveTotal = total > 0 ? total : modelInfo.size
         let clampedDone = max(0, min(done, effectiveTotal))
         var outputs: [KeyTaoHandwritingModelOutput<KeyTag>] = []
@@ -563,8 +612,9 @@ public final class KeyTaoIOSHandwritingModel<KeyTag: Equatable> {
         return outputs
     }
 
-    public func onDownloadSucceeded(verifiedPath: String) -> [KeyTaoHandwritingModelOutput<KeyTag>] {
-        guard case .downloading = downloadState else { return [] }
+    public func onDownloadSucceeded(downloadID: UInt64, verifiedPath: String) -> [KeyTaoHandwritingModelOutput<KeyTag>] {
+        guard case .downloading = downloadState, activeDownloadID == downloadID else { return [] }
+        activeDownloadID = nil
         var outputs: [KeyTaoHandwritingModelOutput<KeyTag>] = []
         verifiedModelPath = verifiedPath
         hasCompletedInitialReadinessCheck = true
@@ -572,8 +622,9 @@ public final class KeyTaoIOSHandwritingModel<KeyTag: Equatable> {
         return outputs
     }
 
-    public func onDownloadFailed(kind: KeyTaoHandwritingDownloadErrorKind) -> [KeyTaoHandwritingModelOutput<KeyTag>] {
-        guard case .downloading = downloadState else { return [] }
+    public func onDownloadFailed(downloadID: UInt64, kind: KeyTaoHandwritingDownloadErrorKind) -> [KeyTaoHandwritingModelOutput<KeyTag>] {
+        guard case .downloading = downloadState, activeDownloadID == downloadID else { return [] }
+        activeDownloadID = nil
         let lastProgress = downloadState.progress
         var outputs: [KeyTaoHandwritingModelOutput<KeyTag>] = []
         let canRetry = kind != .appGroupUnavailable && hasFullAccess
@@ -587,8 +638,18 @@ public final class KeyTaoIOSHandwritingModel<KeyTag: Equatable> {
 
     // MARK: - Model Load Result (including Corrupt-File Recovery)
 
-    public func onModelLoadResult(succeeded: Bool, path: String, unloadedDuringLoad: Bool = false) -> [KeyTaoHandwritingModelOutput<KeyTag>] {
+    public func onModelLoadResult(
+        succeeded: Bool,
+        path: String,
+        unloadedDuringLoad: Bool = false,
+        loadID: UInt64
+    ) -> [KeyTaoHandwritingModelOutput<KeyTag>] {
+        // Drop stale completions from superseded/unloaded load requests.
+        guard let currentLoadID = activeLoadID, loadID == currentLoadID else {
+            return []
+        }
         var outputs: [KeyTaoHandwritingModelOutput<KeyTag>] = []
+        activeLoadID = nil
         isModelLoading = false
 
         if unloadedDuringLoad {
@@ -634,6 +695,12 @@ public final class KeyTaoIOSHandwritingModel<KeyTag: Equatable> {
         guard activePointerID == nil else { return [] }
 
         var outputs: [KeyTaoHandwritingModelOutput<KeyTag>] = []
+        // If pad geometry changed (e.g. rotation) while strokes existed, drop old drawing and
+        // Rust session together before starting the new stroke in the new coordinate space.
+        if hasActiveStrokes, lastAreaWidth > 0, lastAreaHeight > 0,
+           (abs(lastAreaWidth - areaWidth) > 0.5 || abs(lastAreaHeight - areaHeight) > 0.5) {
+            appendReset(discardPendingKeys: false, into: &outputs)
+        }
         activePointerID = pointerID
         ignoringActivePointer = false
         lastAreaWidth = areaWidth
@@ -651,8 +718,7 @@ public final class KeyTaoIOSHandwritingModel<KeyTag: Equatable> {
 
         // Lazy model load on first strokeDown once model is verified on disk.
         if case .ready = downloadState, !isModelLoaded, !isModelLoading, let path = verifiedModelPath {
-            isModelLoading = true
-            outputs.append(.requestModelLoad(path: path))
+            beginModelLoad(path: path, into: &outputs)
         }
 
         return outputs
@@ -753,6 +819,30 @@ public final class KeyTaoIOSHandwritingModel<KeyTag: Equatable> {
         // Contract Section 3: hosts must NEVER pass a cancelled: true response to recognitionResult.
         guard !result.cancelled else { return [] }
         guard result.generation == sessionState.generation else { return [] }
+
+        // Never treat a transient "not_loaded" runtime state (e.g. concurrent unload) as empty "[]"
+        // recognition candidates; instead keep strokes recoverable by reloading if visible & ready.
+        if !result.ok && result.error == "not_loaded" {
+            isModelLoaded = false
+            if !completedStrokeLengths.isEmpty, lastAreaWidth > 0, lastAreaHeight > 0,
+               case .ready = downloadState, isPadVisible, isKeyboardVisible, let path = verifiedModelPath {
+                var outputs: [KeyTaoHandwritingModelOutput<KeyTag>] = []
+                deferredRecognize = KeyTaoHandwritingRecognizeRequest(
+                    generation: result.generation,
+                    pointsXY: completedPointsXY,
+                    strokeLengths: completedStrokeLengths,
+                    areaWidth: lastAreaWidth,
+                    areaHeight: lastAreaHeight,
+                    maxCandidates: 10,
+                    preferSimplified: true
+                )
+                if !isModelLoading {
+                    beginModelLoad(path: path, into: &outputs)
+                }
+                return outputs
+            }
+            return []
+        }
 
         let elapsedMs: UInt32
         if let upMs = lastStrokeUpTimeMs, nowMs >= upMs {
@@ -858,15 +948,23 @@ public final class KeyTaoIOSHandwritingModel<KeyTag: Equatable> {
         case other
     }
 
-    private func appendReset(discardPendingKeys: Bool, into outputs: inout [KeyTaoHandwritingModelOutput<KeyTag>]) {
+    private func appendReset(
+        discardPendingKeys: Bool,
+        preserveActivePointer: Bool = false,
+        into outputs: inout [KeyTaoHandwritingModelOutput<KeyTag>]
+    ) {
         deferredRecognize = nil
         if discardPendingKeys {
             pendingKeys.removeAll(keepingCapacity: true)
         }
         let hadActive = !activePointsXY.isEmpty
         let hadCompleted = !completedStrokeLengths.isEmpty
-        activePointerID = nil
-        ignoringActivePointer = false
+        if preserveActivePointer && activePointerID != nil {
+            ignoringActivePointer = true
+        } else {
+            activePointerID = nil
+            ignoringActivePointer = false
+        }
         activePointsXY.removeAll(keepingCapacity: true)
         completedPointsXY.removeAll(keepingCapacity: true)
         completedStrokeLengths.removeAll(keepingCapacity: true)
@@ -887,6 +985,11 @@ public final class KeyTaoIOSHandwritingModel<KeyTag: Equatable> {
         } else {
             if hadCompleted || hadActive {
                 outputs.append(.clearPadStrokes)
+            }
+            if !discardPendingKeys && !pendingKeys.isEmpty {
+                let drained = pendingKeys
+                pendingKeys.removeAll(keepingCapacity: true)
+                outputs.append(.replayPendingKeys(drained))
             }
             outputs.append(.cancelAutoCommitTimer)
             syncSessionState(.idle, into: &outputs)
@@ -1007,8 +1110,7 @@ public final class KeyTaoIOSHandwritingModel<KeyTag: Equatable> {
             } else {
                 deferredRecognize = req
                 if case .ready = downloadState, !isModelLoading, let path = verifiedModelPath {
-                    isModelLoading = true
-                    outputs.append(.requestModelLoad(path: path))
+                    beginModelLoad(path: path, into: &outputs)
                 }
             }
         }
