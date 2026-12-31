@@ -10580,15 +10580,11 @@ variants:
             pad.action.as_deref().map(|a| a.command_type.as_str()),
             Some("handwriting")
         );
-        // Bottom row provides direct access to English mode (like T9 / stroke) and nextInputMethod.
+        // Bottom row matches approved handwriting-kb-1.html: 123 ， 空格 。 ↵
+        // (iPhone prepends globe automatically; English toggle is in the default toolbar).
         let bottom_row = &active.layout.rows[3];
-        assert!(
-            bottom_row.iter().any(|k| {
-                k.action.as_deref().map(|a| (a.command_type.as_str(), a.value.as_deref()))
-                    == Some(("mode", Some("toggle")))
-            }),
-            "handwriting bottom row must include 中/英 mode toggle key"
-        );
+        let bottom_labels: Vec<&str> = bottom_row.iter().map(|k| k.label.as_str()).collect();
+        assert_eq!(bottom_labels, vec!["123", "，", "空格", "。", "↵"]);
         assert!(
             bottom_row.iter().any(|k| {
                 k.long_press.as_deref().map(|a| a.command_type.as_str())
