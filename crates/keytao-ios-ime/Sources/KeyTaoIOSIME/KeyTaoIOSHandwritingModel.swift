@@ -356,6 +356,7 @@ public final class KeyTaoIOSHandwritingModel<KeyTag: Equatable> {
     private var hasCompletedInitialReadinessCheck: Bool = false
     private var nextLoadID: UInt64 = 0
     public private(set) var activeLoadID: UInt64?
+    private var didRetryUnloadedLoad: Bool = false
     private var nextDownloadID: UInt64 = 0
     public private(set) var activeDownloadID: UInt64?
     private var lastPublishedCandidates: [KeyTaoHandwritingCandidate] = []
@@ -483,16 +484,22 @@ public final class KeyTaoIOSHandwritingModel<KeyTag: Equatable> {
         isModelLoaded = false
         isModelLoading = false
         activeLoadID = nil
+        didRetryUnloadedLoad = false
         deferredRecognize = nil
         return [.requestModelUnload(force: force)]
     }
 
-    private func beginModelLoad(path: String, into outputs: inout [KeyTaoHandwritingModelOutput<KeyTag>]) {
+    private func beginModelLoad(
+        path: String,
+        isUnloadedRetry: Bool = false,
+        into outputs: inout [KeyTaoHandwritingModelOutput<KeyTag>]
+    ) {
         nextLoadID &+= 1
         if nextLoadID == 0 { nextLoadID = 1 }
         let loadID = nextLoadID
         activeLoadID = loadID
         isModelLoading = true
+        didRetryUnloadedLoad = isUnloadedRetry
         outputs.append(.requestModelLoad(path: path, loadID: loadID))
     }
 
@@ -654,10 +661,41 @@ public final class KeyTaoIOSHandwritingModel<KeyTag: Equatable> {
 
         if unloadedDuringLoad {
             isModelLoaded = false
+            let hadPendingWork = hasActiveStrokes || sessionState.waitingKeyCommit || !pendingKeys.isEmpty || deferredRecognize != nil
+            if hadPendingWork {
+                let reloadPath = verifiedModelPath ?? (path.isEmpty ? nil : path)
+                if !didRetryUnloadedLoad,
+                   isPadVisible,
+                   isKeyboardVisible,
+                   case .ready = downloadState,
+                   let reloadPath {
+                    if deferredRecognize == nil,
+                       !completedStrokeLengths.isEmpty,
+                       lastAreaWidth > 0,
+                       lastAreaHeight > 0 {
+                        deferredRecognize = KeyTaoHandwritingRecognizeRequest(
+                            generation: sessionState.generation,
+                            pointsXY: completedPointsXY,
+                            strokeLengths: completedStrokeLengths,
+                            areaWidth: lastAreaWidth,
+                            areaHeight: lastAreaHeight,
+                            maxCandidates: 10,
+                            preferSimplified: true
+                        )
+                    }
+                    beginModelLoad(path: reloadPath, isUnloadedRetry: true, into: &outputs)
+                    return outputs
+                }
+                didRetryUnloadedLoad = false
+                appendReset(discardPendingKeys: false, preserveActivePointer: activePointerID != nil, into: &outputs)
+                return outputs
+            }
+            didRetryUnloadedLoad = false
             deferredRecognize = nil
             return outputs
         }
 
+        didRetryUnloadedLoad = false
         if succeeded {
             isModelLoaded = true
             if let req = deferredRecognize {
@@ -954,6 +992,7 @@ public final class KeyTaoIOSHandwritingModel<KeyTag: Equatable> {
         into outputs: inout [KeyTaoHandwritingModelOutput<KeyTag>]
     ) {
         deferredRecognize = nil
+        didRetryUnloadedLoad = false
         if discardPendingKeys {
             pendingKeys.removeAll(keepingCapacity: true)
         }

@@ -1909,12 +1909,6 @@ private final class KeyTaoIOSHandwritingProcessRuntime: @unchecked Sendable {
         return loaded
     }
 
-    func markLeaseActive(_ leaseID: UInt64) {
-        handleLock.lock()
-        activeLeases.insert(leaseID)
-        handleLock.unlock()
-    }
-
     /// Releases `leaseID`. Unloads the model only when `leaseID` was the last active controller
     /// using it; another active controller keeps the model loaded.
     func releaseLease(_ leaseID: UInt64) {
@@ -1975,6 +1969,7 @@ private final class KeyTaoIOSHandwritingProcessRuntime: @unchecked Sendable {
 
             let loaded = path.withCString { keytao_handwriting_load_file($0) }
             guard let loaded else {
+                self.releaseLease(leaseID)
                 DispatchQueue.main.async { completion(.failed) }
                 return
             }

@@ -328,7 +328,9 @@ final class KeyTaoIOSHandwritingDownloader: NSObject, URLSessionDataDelegate, @u
         let nextHost = request.url?.host?.lowercased() ?? ""
         let nextPort = request.url?.port
         let sameHost = !nextHost.isEmpty && nextHost == current.originalHost
-        let samePort = (current.originalPort == nil && nextPort == nil) || (nextPort == current.originalPort)
+        let originalEffectivePort = Self.normalizedPort(scheme: current.originalScheme, port: current.originalPort)
+        let nextEffectivePort = Self.normalizedPort(scheme: nextScheme, port: nextPort)
+        let samePort = originalEffectivePort == nextEffectivePort
         let allowedScheme = (nextScheme == "https") || (nextScheme == "http" && current.originalScheme == "http")
         if !sameHost || !samePort || !allowedScheme {
             current.rejectedReason = .other
@@ -339,6 +341,14 @@ final class KeyTaoIOSHandwritingDownloader: NSObject, URLSessionDataDelegate, @u
         }
         lock.unlock()
         completionHandler(request)
+    }
+
+    private static func normalizedPort(scheme: String, port: Int?) -> Int? {
+        guard let port else { return nil }
+        if (scheme == "https" && port == 443) || (scheme == "http" && port == 80) {
+            return nil
+        }
+        return port
     }
 
     func urlSession(
