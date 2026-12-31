@@ -842,10 +842,10 @@ while True:
 
         keytao_voice_toggle(handle);
         let starting_view = read_view(handle);
-        assert_eq!(starting_view["phase"], "hidden");
+        assert_eq!(starting_view["phase"], "starting");
         assert_eq!(
             starting_view["active"], true,
-            "Starting stage must report phase=hidden with active=true"
+            "Starting stage must report active=true before the helper is ready"
         );
 
         assert!(wait_until(Duration::from_secs(3), || {
