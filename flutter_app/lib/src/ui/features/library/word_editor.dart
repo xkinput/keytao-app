@@ -74,6 +74,21 @@ typedef _SavedWords = ({
 
 const _suggestDebounceDuration = Duration(milliseconds: 400);
 const _maxSuggestWordChars = 32;
+const _officialKeytaoSchemas = {
+  'keytao',
+  'keytao-dz',
+  'keytao-bj',
+  'keytao-yjl',
+};
+
+/// Package must be official `keytao` or `builtin/keytao` and schema one of the
+/// four official KeyTao 6 schemas. Unknown package or non-official schema -> false.
+bool isKeytaoSuggestPackage(String? packageKey, String? schemaId) {
+  final pkg = packageKey?.trim().toLowerCase() ?? '';
+  if (pkg != 'keytao' && pkg != 'builtin/keytao') return false;
+  final schema = schemaId?.trim().toLowerCase() ?? '';
+  return _officialKeytaoSchemas.contains(schema);
+}
 
 bool _isHanCodePoint(int cp) =>
     cp == 0x3007 ||
@@ -90,7 +105,7 @@ bool _isHanCodePoint(int cp) =>
     (cp >= 0x30000 && cp <= 0x3134F) ||
     (cp >= 0x31350 && cp <= 0x323AF);
 
-String? _normalizeSuggestWord(String raw) {
+String? normalizeSuggestWord(String raw) {
   final trimmed = raw.trim();
   if (trimmed.isEmpty) return null;
   var count = 0;
@@ -101,21 +116,6 @@ String? _normalizeSuggestWord(String raw) {
     if (_isHanCodePoint(cp)) hasHan = true;
   }
   return hasHan ? trimmed : null;
-}
-
-String? _pickFirstFreeCode(CodeSuggestionDto? dto) {
-  if (dto == null || dto.codes.isEmpty) return null;
-  final suggested = dto.suggestion?.trim();
-  if (suggested != null && suggested.isNotEmpty) {
-    final taken = dto.codes.any(
-      (item) => item.code == suggested && item.takenBy != null,
-    );
-    if (!taken) return suggested;
-  }
-  for (final item in dto.codes) {
-    if (item.takenBy == null) return item.code;
-  }
-  return null;
 }
 
 List<CodeSuggestionItemDto> _orderedSuggestionChips(
@@ -135,8 +135,8 @@ List<CodeSuggestionItemDto> _orderedSuggestionChips(
       takenOther.add(item);
     }
   }
-  final preferred = _pickFirstFreeCode(dto);
-  if (preferred != null) {
+  final preferred = dto.codes.isNotEmpty ? dto.suggestion : null;
+  if (preferred != null && preferred.isNotEmpty) {
     final idx = free.indexWhere((item) => item.code == preferred);
     if (idx > 0) {
       final chosen = free.removeAt(idx);
@@ -183,10 +183,10 @@ class _WordEditorState extends State<WordEditor> {
   String? _hint;
 
   bool get _supportsCodeSuggest {
-    final pkg = widget.packageKey;
-    return pkg == 'keytao' ||
-        pkg == 'builtin/keytao' ||
-        widget.controller.isKeytaoScheme(pkg);
+    final schema = widget.schemaId?.trim();
+    final effectiveSchema =
+        (schema != null && schema.isNotEmpty) ? schema : widget.schemeKey;
+    return isKeytaoSuggestPackage(widget.packageKey, effectiveSchema);
   }
 
   bool get _offerDraft =>
@@ -248,7 +248,7 @@ class _WordEditorState extends State<WordEditor> {
       if (account != null) unawaited(_loadDraftPreference(account));
     }
     _lookup();
-    if (_supportsCodeSuggest && _normalizeSuggestWord(_word.text) != null) {
+    if (_supportsCodeSuggest && normalizeSuggestWord(_word.text) != null) {
       _scheduleCodeSuggest(immediate: true);
     }
   }
@@ -290,7 +290,11 @@ class _WordEditorState extends State<WordEditor> {
 
   void _onWordListener() {
     _lookup();
-    if (_supportsCodeSuggest && !_batchMode) {
+    if (_supportsCodeSuggest &&
+        !_batchMode &&
+        !_saving &&
+        _pendingDeployment == null &&
+        !_finished) {
       _scheduleCodeSuggest();
     }
   }
@@ -310,9 +314,10 @@ class _WordEditorState extends State<WordEditor> {
           _suggestionDismissedForWord = false;
           if (widget.entry == null &&
               _suggestions != null &&
+              _suggestions!.codes.isNotEmpty &&
               _suggestionsWord == _lastSuggestWord) {
-            final free = _pickFirstFreeCode(_suggestions);
-            if (free != null) {
+            final free = _suggestions!.suggestion;
+            if (free != null && free.isNotEmpty) {
               _setCodeProgrammatically(free, selectAll: true);
               _codeSuggestedSelected = true;
             }
@@ -351,28 +356,52 @@ class _WordEditorState extends State<WordEditor> {
     _lookup();
   }
 
+  void _clearSuggestionState() {
+    _suggestions = null;
+    _suggestionsWord = null;
+    if (_codeSuggestedSelected) {
+      _codeSuggestedSelected = false;
+      _setCodeProgrammatically('', selectAll: false);
+    }
+    if (mounted) setState(() {});
+  }
+
   void _scheduleCodeSuggest({bool immediate = false}) {
-    final normalized = _normalizeSuggestWord(_word.text);
+    if (_saving || _pendingDeployment != null || _finished) return;
+    if (_word.value.composing.isValid) {
+      _suggestDebounce?.cancel();
+      return;
+    }
+    final normalized = normalizeSuggestWord(_word.text);
     if (!immediate && normalized == _lastSuggestWord) return;
     _lastSuggestWord = normalized;
     _suggestionDismissedForWord = false;
     _suggestDebounce?.cancel();
     final request = ++_suggestRequest;
+    _suggestions = null;
+    _suggestionsWord = null;
+    if (_codeSuggestedSelected) {
+      _codeSuggestedSelected = false;
+      _setCodeProgrammatically('', selectAll: false);
+    }
     if (normalized == null) {
-      _suggestions = null;
-      _suggestionsWord = null;
-      if (_codeSuggestedSelected) {
-        _codeSuggestedSelected = false;
-        _setCodeProgrammatically('', selectAll: false);
-      }
       if (mounted) setState(() {});
       return;
     }
+    final cached = _suggestCache[normalized];
+    if (cached != null) {
+      _applySuggestionResult(normalized, cached);
+      return;
+    }
+    if (mounted) setState(() {});
+
     Future<void> run() async {
-      if (!mounted || request != _suggestRequest || _batchMode) return;
-      final cached = _suggestCache[normalized];
-      if (cached != null) {
-        _applySuggestionResult(normalized, cached);
+      if (!mounted ||
+          request != _suggestRequest ||
+          _batchMode ||
+          _saving ||
+          _pendingDeployment != null ||
+          _finished) {
         return;
       }
       try {
@@ -380,7 +409,14 @@ class _WordEditorState extends State<WordEditor> {
         if (!mounted ||
             request != _suggestRequest ||
             _batchMode ||
+            _saving ||
+            _pendingDeployment != null ||
+            _finished ||
             _lastSuggestWord != normalized) {
+          return;
+        }
+        if (result == null) {
+          _clearSuggestionState();
           return;
         }
         _suggestCache[normalized] = result;
@@ -389,13 +425,13 @@ class _WordEditorState extends State<WordEditor> {
         if (!mounted ||
             request != _suggestRequest ||
             _batchMode ||
+            _saving ||
+            _pendingDeployment != null ||
+            _finished ||
             _lastSuggestWord != normalized) {
           return;
         }
-        setState(() {
-          _suggestions = null;
-          _suggestionsWord = null;
-        });
+        _clearSuggestionState();
       }
     }
 
@@ -407,14 +443,15 @@ class _WordEditorState extends State<WordEditor> {
   }
 
   void _applySuggestionResult(String word, CodeSuggestionDto result) {
+    if (_saving || _pendingDeployment != null || _finished) return;
     final effective = result.codes.isEmpty ? null : result;
     _suggestions = effective;
     _suggestionsWord = effective == null ? null : word;
     if (widget.entry == null &&
         !_userEditedCode &&
         !_suggestionDismissedForWord) {
-      final free = _pickFirstFreeCode(effective);
-      if (free != null) {
+      final free = effective?.suggestion;
+      if (free != null && free.isNotEmpty) {
         _setCodeProgrammatically(free, selectAll: true);
         _codeSuggestedSelected = true;
       } else if (_codeSuggestedSelected) {
@@ -483,6 +520,8 @@ class _WordEditorState extends State<WordEditor> {
     } else {
       if (_wordError != null || _codeError != null) return;
     }
+    _suggestDebounce?.cancel();
+    _suggestRequest++;
     final draftAccount = (_draftChoice ?? _draftByDefault)
         ? _draftAccount
         : null;
@@ -796,7 +835,7 @@ class _WordEditorState extends State<WordEditor> {
                       _hint = null;
                       _suggestDebounce?.cancel();
                     } else if (_supportsCodeSuggest &&
-                        _normalizeSuggestWord(_word.text) != null) {
+                        normalizeSuggestWord(_word.text) != null) {
                       _scheduleCodeSuggest(immediate: true);
                     }
                   })

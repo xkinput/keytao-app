@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -7,7 +8,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/rust/api/types.dart';
 import 'package:keytao/src/rust/frb_generated.dart';
-import 'package:keytao/src/ui/components/components.dart' show showAppDialog;
+import 'package:keytao/src/ui/components/components.dart'
+    show Pressable, showAppDialog;
 import 'package:keytao/src/ui/features/library/word_editor.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
@@ -17,7 +19,8 @@ import 'screenshots/shots.dart' show loadShotFonts;
 class _SuggestCore implements RustLibApi {
   final List<String> requestedWords = [];
   final List<(String, String)> addedWords = [];
-  Future<CodeSuggestionDto> Function(String word)? onSuggest;
+  Future<CodeSuggestionDto?> Function(String word)? onSuggest;
+  Future<UserWordMutationDto> Function(String word, String code)? onAddWord;
 
   @override
   dynamic noSuchMethod(Invocation invocation) {
@@ -29,7 +32,10 @@ class _SuggestCore implements RustLibApi {
         if (onSuggest != null) return onSuggest!(word);
         return Future.value(const CodeSuggestionDto(codes: []));
       case #crateApiCoreAddUserWord:
-        addedWords.add((named[#word] as String, named[#code] as String));
+        final word = named[#word] as String;
+        final code = named[#code] as String;
+        addedWords.add((word, code));
+        if (onAddWord != null) return onAddWord!(word, code);
         return Future.value(const UserWordMutationDto(alreadyExists: false));
       case #crateApiCoreContributionEnabled:
         return Future.value(false);
@@ -357,11 +363,252 @@ void main() {
     expect(_editable(tester, 'code').controller.text, 'fxko');
 
     await tester.enterText(find.byKey(const ValueKey('word')), '高铁站');
-    await tester.pump(const Duration(milliseconds: 420));
     await tester.pump();
     expect(core.requestedWords, ['高铁', '高铁站', '方案库']);
     expect(_editable(tester, 'code').controller.text, 'gtqo');
   });
+
+  testWidgets('Shared parity fixture (C1-C14): chips, words, interactions, and schemes', (
+    tester,
+  ) async {
+    final fixture = jsonDecode(
+      File('../crates/keytao-app-core/fixtures/code_suggest_parity.json')
+          .readAsStringSync(),
+    ) as Map<String, dynamic>;
+
+    // C7: word validation
+    for (final rawCase in fixture['wordValidationCases'] as List<dynamic>) {
+      final c = rawCase as Map<String, dynamic>;
+      expect(
+        normalizeSuggestWord(c['input'] as String),
+        c['expected'],
+        reason: c['id'] as String,
+      );
+    }
+
+    // C13-C14: scheme checks
+    for (final rawCase in fixture['schemeChecks'] as List<dynamic>) {
+      final c = rawCase as Map<String, dynamic>;
+      expect(
+        isKeytaoSuggestPackage(
+          c['packageKey'] as String?,
+          c['schemaId'] as String?,
+        ),
+        c['expected'],
+        reason: c['id'] as String,
+      );
+    }
+
+    // C1-C6: normalized Rust result -> chip order and auto-fill
+    for (final rawCase in fixture['parseCases'] as List<dynamic>) {
+      final c = rawCase as Map<String, dynamic>;
+      final id = c['id'] as String;
+      final word = c['word'] as String;
+      final norm = c['normalizedResult'] as Map<String, dynamic>;
+      final dto = CodeSuggestionDto(
+        suggestion: norm['suggestion'] as String?,
+        codes: [
+          for (final item in norm['codes'] as List<dynamic>)
+            CodeSuggestionItemDto(
+              code: (item as Map<String, dynamic>)['code'] as String,
+              takenBy: item['taken_by'] as String?,
+            ),
+        ],
+      );
+      core.onSuggest = (_) async => dto;
+      await mountEditor(tester, initialWord: word);
+      await tester.pump();
+      final expectedSuggestion = c['expectedSuggestion'] as String?;
+      expect(
+        _editable(tester, 'code').controller.text,
+        expectedSuggestion ?? '',
+        reason: '$id: auto-filled suggestion',
+      );
+      final expectedChips = (c['expectedChips'] as List<dynamic>)
+          .cast<Map<String, dynamic>>();
+      double? prevX;
+      for (final chip in expectedChips) {
+        final chipFinder = find.byKey(
+          ValueKey('code-suggest-chip-${chip['code']}'),
+        );
+        expect(chipFinder, findsOneWidget, reason: '$id: chip ${chip['code']}');
+        final x = tester.getTopLeft(chipFinder).dx;
+        if (prevX != null) {
+          expect(prevX, lessThan(x), reason: '$id: chip order');
+        }
+        prevX = x;
+        final secondary = chip['secondary'] as String?;
+        if (secondary != null) {
+          expect(
+            find.descendant(of: chipFinder, matching: find.text(secondary)),
+            findsOneWidget,
+            reason: '$id: secondary $secondary',
+          );
+        }
+      }
+      if (expectedChips.isEmpty) {
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('code-suggest-row')),
+            matching: find.byType(Pressable),
+          ),
+          findsNothing,
+          reason: '$id: no chips',
+        );
+      }
+    }
+
+    // C13 Widget check: easy_en schema inside keytao package disables suggestions.
+    core.requestedWords.clear();
+    core.onSuggest = (_) async => _fanganku;
+    await mountEditor(
+      tester,
+      schemeKey: 'keytao',
+      sourcePackage: 'keytao',
+      schemaId: 'easy_en',
+    );
+    await tester.enterText(find.byKey(const ValueKey('word')), '方案库');
+    await tester.pump(const Duration(milliseconds: 450));
+    expect(core.requestedWords, isEmpty);
+    expect(find.byKey(const ValueKey('code-suggest-row')), findsNothing);
+  });
+
+  testWidgets(
+    'Word change clears stale preselected code and chips immediately, keeps user code, and leaves empty on failure',
+    (tester) async {
+      const fangan = CodeSuggestionDto(
+        suggestion: 'fa',
+        codes: [CodeSuggestionItemDto(code: 'fa')],
+      );
+      var fail = false;
+      core.onSuggest = (word) async {
+        if (fail) return null;
+        return word == '方案' ? fangan : _fanganku;
+      };
+      await mountEditor(tester);
+
+      // Fill '方案' -> 'fa' selected.
+      await tester.enterText(find.byKey(const ValueKey('word')), '方案');
+      await tester.pump(const Duration(milliseconds: 420));
+      await tester.pump();
+      expect(_editable(tester, 'code').controller.text, 'fa');
+      expect(find.byKey(const ValueKey('code-suggest-chip-fa')), findsOneWidget);
+
+      // Change word to '方案库' -> stale 'fa' and old chips cleared immediately; premature Save is blocked.
+      await tester.enterText(find.byKey(const ValueKey('word')), '方案库');
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(_editable(tester, 'code').controller.text, isEmpty);
+      expect(find.byKey(const ValueKey('code-suggest-chip-fa')), findsNothing);
+      await tester.tap(find.text('保存'));
+      await tester.pump();
+      expect(core.addedWords, isEmpty);
+
+      // Failed fetch (null) leaves code and chips empty and is NOT cached.
+      fail = true;
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pump();
+      expect(_editable(tester, 'code').controller.text, isEmpty);
+      expect(find.byKey(const ValueKey('code-suggest-chip-fxko')), findsNothing);
+
+      // Retry after recovery succeeds because failed null result was not cached.
+      fail = false;
+      await tester.enterText(find.byKey(const ValueKey('word')), '方案');
+      await tester.pump();
+      await tester.enterText(find.byKey(const ValueKey('word')), '方案库');
+      await tester.pump(const Duration(milliseconds: 420));
+      await tester.pump();
+      expect(_editable(tester, 'code').controller.text, 'fxko');
+      expect(find.byKey(const ValueKey('code-suggest-chip-fxko')), findsOneWidget);
+
+      // User-typed code is NEVER touched when changing word.
+      await tester.enterText(find.byKey(const ValueKey('code')), 'mycd');
+      await tester.pump();
+      await tester.enterText(find.byKey(const ValueKey('word')), '高铁站');
+      await tester.pump();
+      expect(_editable(tester, 'code').controller.text, 'mycd');
+      expect(find.byKey(const ValueKey('code-suggest-chip-fxko')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Submit cancels pending suggest timer and in-flight answer never mutates code or chips while saving',
+    (tester) async {
+      final suggestCompleter = Completer<CodeSuggestionDto?>();
+      final saveCompleter = Completer<UserWordMutationDto>();
+      core.onSuggest = (_) => suggestCompleter.future;
+      core.onAddWord = (word, code) => saveCompleter.future;
+      await mountEditor(tester);
+
+      // User types word + own code, starts fetch, then taps 保存 while fetch is in flight.
+      await tester.enterText(find.byKey(const ValueKey('word')), '方案库');
+      await tester.pump(const Duration(milliseconds: 420));
+      await tester.enterText(find.byKey(const ValueKey('code')), 'fa');
+      await tester.pump();
+
+      await tester.tap(find.text('保存'));
+      await tester.pump();
+      expect(core.addedWords, [('方案库', 'fa')]);
+
+      // Suggestion arrives while save is in flight -> must not change code or chips.
+      suggestCompleter.complete(_fanganku);
+      await tester.pump();
+      expect(_editable(tester, 'code').controller.text, 'fa');
+      expect(find.byKey(const ValueKey('code-suggest-chip-fxko')), findsNothing);
+
+      saveCompleter.complete(const UserWordMutationDto(alreadyExists: false));
+      await tester.pumpAndSettle();
+
+      // Pending debounce timer is cancelled on submit so no request fires after submit starts.
+      core.requestedWords.clear();
+      final save2 = Completer<UserWordMutationDto>();
+      core.onAddWord = (word, code) => save2.future;
+      await mountEditor(tester);
+      await tester.enterText(find.byKey(const ValueKey('word')), '高铁站');
+      await tester.enterText(find.byKey(const ValueKey('code')), 'gtz');
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.tap(find.text('保存'));
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(core.requestedWords, isEmpty);
+      save2.complete(const UserWordMutationDto(alreadyExists: false));
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'Composing word suppresses suggestion request until committed, and tapping code field keeps selection',
+    (tester) async {
+      core.onSuggest = (_) async => _fanganku;
+      await mountEditor(tester);
+
+      final wordCtrl = _editable(tester, 'word').controller;
+      wordCtrl.value = const TextEditingValue(
+        text: '方案库',
+        selection: TextSelection.collapsed(offset: 3),
+        composing: TextRange(start: 0, end: 3),
+      );
+      await tester.pump(const Duration(milliseconds: 450));
+      expect(core.requestedWords, isEmpty);
+
+      // Commit composing text -> requests after debounce.
+      wordCtrl.value = const TextEditingValue(
+        text: '方案库',
+        selection: TextSelection.collapsed(offset: 3),
+        composing: TextRange.empty,
+      );
+      await tester.pump(const Duration(milliseconds: 420));
+      await tester.pump();
+      expect(core.requestedWords, ['方案库']);
+      expect(_editable(tester, 'code').controller.text, 'fxko');
+
+      // Tapping into code field keeps full selection so typing replaces it.
+      await tester.tap(find.byKey(const ValueKey('code')));
+      await tester.pump();
+      expect(
+        _editable(tester, 'code').controller.selection,
+        const TextSelection(baseOffset: 0, extentOffset: 4),
+      );
+    },
+  );
 
   testWidgets(
     'render App editor screenshots (light/dark/large/non-keytao)',
