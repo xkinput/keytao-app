@@ -319,7 +319,8 @@ fn deploy_isolated_public_package(
 
     let control_root =
         keytao_core::default_user_data_dir().ok_or("cannot determine Rime directory")?;
-    let dirs = RuntimeDirs::for_package(&control_root, shared, key).ok_or("unknown public package")?;
+    let dirs = RuntimeDirs::resolve_for_package(&control_root, shared, key)
+        .map_err(|reason| format!("unknown public package {key}: {reason}"))?;
     let cache = isolated_public_cache(root, key);
     // Generate from package source only. The desktop build may contain private custom dictionaries.
     let mut sources = public_activation_files(

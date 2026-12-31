@@ -803,8 +803,8 @@ async fn switch_cached_package(
         return Ok(false);
     }
     let key = &target.package_key;
-    let dirs = RuntimeDirs::for_package(root, shared, key)
-        .ok_or_else(|| format!("无法读取方案包：{}", target.package_name))?;
+    let dirs = RuntimeDirs::resolve_for_package(root, shared, key)
+        .map_err(|reason| format!("无法读取方案包 {}：{reason}", target.package_name))?;
     if !keytao_core::isolated_deploy::rime_package_build_ready(root, &dirs) {
         return Ok(false);
     }

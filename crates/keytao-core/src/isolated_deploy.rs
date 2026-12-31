@@ -209,17 +209,22 @@ fn deploy_packages_with(
             if let Some(error) = &target.materialize_error {
                 return Err(error.clone());
             }
-            let dirs = package_data_root
-                .and_then(|root| {
-                    RuntimeDirs::for_package_in_store(
-                        control_root,
-                        shared,
-                        root,
-                        &target.package_key,
-                    )
-                })
-                .or_else(|| RuntimeDirs::for_package(control_root, shared, &target.package_key))
-                .ok_or_else(|| format!("cannot resolve runtime for {}", target.package_key))?;
+            let dirs = match package_data_root {
+                Some(root) => RuntimeDirs::resolve_for_package_in_store(
+                    control_root,
+                    shared,
+                    root,
+                    &target.package_key,
+                )
+                .or_else(|store_err| {
+                    RuntimeDirs::resolve_for_package(control_root, shared, &target.package_key)
+                        .map_err(|fallback_err| format!("{store_err}; {fallback_err}"))
+                }),
+                None => RuntimeDirs::resolve_for_package(control_root, shared, &target.package_key),
+            }
+            .map_err(|reason| {
+                format!("cannot resolve runtime for {}: {reason}", target.package_key)
+            })?;
             deploy_package(
                 control_root,
                 &dirs,
@@ -3158,6 +3163,36 @@ mod tests {
         assert!(
             rime_package_build_ready(root, &ice_dirs),
             "non-KeyTao package must not be invalidated by keytao.user.dict.yaml edits"
+        );
+    }
+
+    #[test]
+    fn deploy_packages_surfaces_runtime_dirs_error_reason() {
+        let fixture = crate::preview::PreviewDirectory::create().unwrap();
+        let root = fixture.path();
+        let shared = root.join("shared");
+        fs::create_dir_all(&shared).unwrap();
+        let targets = vec![PackageDeployTarget {
+            package_key: "missing_pkg".into(),
+            package_name: "Missing".into(),
+            staged_inputs: None,
+            materialize_error: None,
+        }];
+        let err = deploy_packages_with(root, &shared, None, &targets, |_| {}, |_, _| Ok(()))
+            .unwrap_err();
+        assert!(
+            err.contains("cannot resolve runtime for missing_pkg: missing package store"),
+            "{err}"
+        );
+
+        let store = root.join("scheme-packages");
+        fs::create_dir_all(&store).unwrap();
+        let err = deploy_packages_with(root, &shared, None, &targets, |_| {}, |_, _| Ok(()))
+            .unwrap_err();
+        assert!(
+            err.contains("cannot resolve runtime for missing_pkg:")
+                && err.contains("package files directory is missing"),
+            "{err}"
         );
     }
 }
