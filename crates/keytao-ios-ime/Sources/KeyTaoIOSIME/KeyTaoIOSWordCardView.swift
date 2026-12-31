@@ -23,9 +23,6 @@ final class KeyTaoIOSWordCardView: UIView {
     private var fontScale: CGFloat = 1.0
     private(set) var updateCountForTesting: Int = 0
 
-    var suggestChipCountForTesting: Int { suggestStrip.visibleChipCountForTesting }
-    var suggestStripHiddenForTesting: Bool { suggestStrip.isHidden }
-
     private var stripBackgroundColor: UIColor = .clear
     private var cardBackgroundColor: UIColor = .white
     private var cardBorderColor: UIColor = .separator
@@ -481,8 +478,6 @@ private final class WordCardSuggestStripView: UIView {
     private var chips: [KeyTaoWordCodeChip] = []
     private var selectedCode: String = ""
     private var chipStyle: WordCardSuggestChipStyle?
-
-    var visibleChipCountForTesting: Int { chips.count }
 
     override init(frame: CGRect) {
         super.init(frame: frame)

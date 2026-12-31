@@ -13,6 +13,8 @@ final class StubRuntime {
     var initialized = true
     var currentState = KeyTaoImeState.empty
     var rawInputValue: String = ""
+    var loadedPackageKey: String? = nil
+    var listSwitcherPackagesCallCount = 0
     var asciiModeCalls: [Bool] = []
     var selectCandidateCalls: [Int] = []
     var processKeyCalls: [UInt32] = []
@@ -35,6 +37,8 @@ final class StubRuntime {
         initialized = true
         currentState = .empty
         rawInputValue = ""
+        loadedPackageKey = nil
+        listSwitcherPackagesCallCount = 0
         asciiModeCalls = []
         selectCandidateCalls = []
         processKeyCalls = []
@@ -196,6 +200,18 @@ func stub_session_set_policy(_: UnsafeMutableRawPointer?, _: Bool, _: Bool) -> U
 @_cdecl("keytao_session_raw_input")
 func stub_session_raw_input(_: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>? {
     strdup(StubRuntime.shared.rawInputValue)
+}
+
+@_cdecl("keytao_session_loaded_package_key")
+func stub_session_loaded_package_key(_: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>? {
+    guard let key = StubRuntime.shared.loadedPackageKey else { return nil }
+    return strdup(key)
+}
+
+@_cdecl("keytao_session_list_switcher_packages_json")
+func stub_session_list_switcher_packages(_: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>? {
+    StubRuntime.shared.listSwitcherPackagesCallCount += 1
+    return nil
 }
 
 @_cdecl("keytao_engine_enabled_at")
@@ -1428,6 +1444,10 @@ func test15_WordCardCodeSuggestWiring() {
     )
 
     // 1. Non-keytao6 scheme: no request, no chip row slot.
+    var nonKeytaoState = KeyTaoImeState.empty
+    nonKeytaoState.schemaId = "wanxiang"
+    StubRuntime.shared.currentState = nonKeytaoState
+    vc.setCurrentStateForTesting(nonKeytaoState)
     vc.openWordCardForTesting(word: "方案库", code: "", packageKey: "wanxiang")
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
     expect(fetchedWords.isEmpty, "T15: non-keytao6 must make zero suggest requests, got \(fetchedWords)")
@@ -1435,8 +1455,18 @@ func test15_WordCardCodeSuggestWiring() {
     vc.viewWillDisappear(false)
     vc.viewWillAppear(false)
 
-    // 2. 键道6 with prefilled word opens -> immediate fetch (0 ms), no debounce wait needed.
-    vc.openWordCardForTesting(word: "方案库", code: "", packageKey: "builtin/keytao")
+    // 2. 键道6 with prefilled word opens using in-memory loadedPackageKey (no disk scan via listSwitcherPackages).
+    var keytaoState = KeyTaoImeState.empty
+    keytaoState.schemaId = "keytao"
+    StubRuntime.shared.currentState = keytaoState
+    StubRuntime.shared.loadedPackageKey = "builtin/keytao"
+    StubRuntime.shared.listSwitcherPackagesCallCount = 0
+    vc.setCurrentStateForTesting(keytaoState)
+    vc.openWordCardForTesting(word: "方案库", code: "", packageKey: nil)
+    expect(
+        StubRuntime.shared.listSwitcherPackagesCallCount == 0,
+        "T15: opening word card must not scan disk via listSwitcherPackages"
+    )
     expect(vc.wordCardShowsSuggestRowSlotForTesting, "T15: keytao6 reserves chip row slot")
     expect(fetchedWords == ["方案库"], "T15: prefilled word fetches immediately, got \(fetchedWords)")
     pendingCompletion?(fxkResponse)
@@ -1493,6 +1523,19 @@ func test15_WordCardCodeSuggestWiring() {
     expect(fetchedWords.count == countBeforePrivate, "T15: private field makes zero suggest requests")
     vc.mockProxy.mockSecure = false
     vc.applyHostTraitsForTesting()
+
+    // 9. M4: Submit cancels pending suggest timer / in-flight fetch and ignores late completion while saving.
+    StubRuntime.shared.quickAddDelayMs = 80
+    vc.openWordCardForTesting(word: "方案库", code: "fa", packageKey: "builtin/keytao")
+    let cancelsBeforeSubmit = cancelCount
+    let inFlightCompletion = pendingCompletion
+    vc.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.enter, value: nil, fallbackValue: nil))
+    expect(cancelCount > cancelsBeforeSubmit, "T15/M4: submit must cancel in-flight suggest request")
+    inFlightCompletion?(fxkResponse)
+    expect(vc.wordCardCodeForTesting == "fa", "T15/M4: late suggestion during save must not mutate code")
+    expect(vc.wordCardSuggestedCodesForTesting.isEmpty, "T15/M4: late suggestion during save must not mutate chips")
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
+    StubRuntime.shared.quickAddDelayMs = 0
 }
 
 let benchOnly = CommandLine.arguments.contains("--bench")

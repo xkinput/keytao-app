@@ -4121,6 +4121,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             cancelWordCardSuggest(invalidateSession: false)
             guard wordCardModel.isOpen,
                   wordCardModel.codeSuggestEnabled,
+                  !wordCardSubmitting,
+                  !wordCardModel.isSubmitting,
                   hasFullAccess,
                   !hostTraits.isSensitive,
                   !hostTraits.bypassesRime else {
@@ -4134,6 +4136,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                     guard let self,
                           self.wordCardModel.isOpen,
                           self.wordCardModel.codeSuggestEnabled,
+                          !self.wordCardSubmitting,
+                          !self.wordCardModel.isSubmitting,
                           self.wordCardModel.suggestGeneration == generation else {
                         return
                     }
@@ -4149,6 +4153,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private func startWordCardSuggestFetch(word: String, generation: UInt64) {
         guard wordCardModel.isOpen,
               wordCardModel.codeSuggestEnabled,
+              !wordCardSubmitting,
+              !wordCardModel.isSubmitting,
               wordCardModel.suggestGeneration == generation,
               hasFullAccess,
               !hostTraits.isSensitive,
@@ -4158,6 +4164,8 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         let completion: (KeyTaoWordCodeSuggestResponse?) -> Void = { [weak self] response in
             guard let self,
                   self.wordCardModel.isOpen,
+                  !self.wordCardSubmitting,
+                  !self.wordCardModel.isSubmitting,
                   self.wordCardModel.suggestGeneration == generation else {
                 return
             }
@@ -4201,6 +4209,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         case .submit(let word, let code):
             guard !wordCardSubmitting else { return }
             wordCardSubmitting = true
+            wordCardModel.beginSubmit()
+            _ = wordCardModel.takePendingSuggestTrigger()
+            cancelWordCardSuggest(invalidateSession: false)
             let generation = wordCardSubmitGeneration
             let packageKey = wordCardPackageKey
             let schemaID = currentState.schemaId.isEmpty ? currentRimeSchemaID : currentState.schemaId
@@ -4226,6 +4237,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                         self.closeWordCard()
                         self.showNotice(message)
                     } else {
+                        self.wordCardModel.endSubmitFailed()
                         self.wordCardModel.showError(result.error ?? "保存词条失败")
                         self.updateCloudBar()
                     }

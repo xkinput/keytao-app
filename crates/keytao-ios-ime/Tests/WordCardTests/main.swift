@@ -134,7 +134,7 @@ private func testParserAndUrlQualification() {
     expect(damaged?.codes.map(\.code) == ["fxk", "fxko", "fxkoo"], "damaged entries skipped without losing valid codes")
     expect(damaged?.codes[0].takenBy == "复选框", "first valid occupant word survives wrong-type siblings")
     expect(damaged?.codes[1].takenBy == nil, "wrong-type occupants treated as free")
-    expect(damaged?.suggestion == nil, "wrong-type suggestion ignored")
+    expect(damaged?.suggestion == "fxko", "wrong-type suggestion ignored and falls back to first free code")
     expect(damaged?.preferredFreeCode == "fxko", "missing/bad suggestion falls back to first free code")
 
     // Missing all fields parses as empty response without crashing.
@@ -308,32 +308,33 @@ private func testRule3_UserTypedCodeNeverOverwrittenAndEmptyRestoresSuggestion()
 }
 
 private func testRule4_OnlyKeytao6PackageGetsSuggestAndSpace() {
-    // 键道6 package and schemas.
+    // 键道6 package and the four official schemas.
     for (pkg, schema) in [
         ("builtin/keytao", "keytao"),
         ("keytao", "keytao-dz"),
         ("builtin/keytao", "keytao-bj"),
         ("keytao", "keytao-yjl"),
-        ("builtin/keytao", "keytao-custom"),
-        (nil as String?, "keytao"),
-        (nil as String?, "keytao-dz"),
-        (nil as String?, "keytao-bj"),
-        (nil as String?, "keytao-yjl"),
     ] {
-        expect(KeyTaoWordCardModel.isKeytao6(packageKey: pkg, schemaId: schema), "Rule 4: (\(pkg ?? "nil"), \(schema)) must be keytao6")
+        expect(KeyTaoWordCardModel.isKeytao6(packageKey: pkg, schemaId: schema), "Rule 4: (\(pkg), \(schema)) must be keytao6")
     }
 
-    // Non-键道6 packages and schemas.
+    // Non-键道6 packages, unknown package, or non-official schemas (no prefix rule).
     for (pkg, schema) in [
+        ("builtin/keytao", "keytao-custom"),
+        ("builtin/keytao", "easy_en"),
+        ("keytao", "easy_en"),
+        (nil as String?, "keytao"),
+        (nil as String?, "keytao-dz"),
+        (nil as String?, "keytao-market"),
         ("wanxiang", "wanxiang"),
         ("txjx", "txjx"),
         ("xmjd", "xmjd6"),
         ("keydo", "keydo"),
+        ("local-keytao", "keytao"),
+        ("keytao-dz", "keytao-dz"),
         ("rime_ice", "rime_ice"),
-        ("builtin/keytao", "easy_en"),
         ("easy_en", "easy_en"),
         (nil as String?, "wanxiang"),
-        (nil as String?, "keydo"),
         (nil as String?, ""),
         (nil as String?, nil as String?),
     ] {
@@ -438,6 +439,147 @@ private func testRule6_StaleDropInCardMemoryCacheAndClearOnClose() {
     expect(model.code.isEmpty && model.suggestedCodes.isEmpty, "Rule 6: reopened card starts clean")
 }
 
+private func testSharedParityFixtureC1ToC14() {
+    let thisFile = URL(fileURLWithPath: #filePath)
+    let fixtureURL = thisFile
+        .deletingLastPathComponent() // WordCardTests
+        .deletingLastPathComponent() // Tests
+        .deletingLastPathComponent() // keytao-ios-ime
+        .deletingLastPathComponent() // crates
+        .appendingPathComponent("keytao-app-core/fixtures/code_suggest_parity.json")
+
+    guard let data = try? Data(contentsOf: fixtureURL),
+          let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        expect(false, "Failed to load shared parity fixture at \(fixtureURL.path)")
+        return
+    }
+
+    // C1-C6: raw API parsing, normalization, preferredFreeCode, and chip ordering
+    let parseCases = root["parseCases"] as? [[String: Any]] ?? []
+    expect(parseCases.count == 6, "Expected 6 parseCases in shared fixture, got \(parseCases.count)")
+    for c in parseCases {
+        let id = c["id"] as? String ?? "?"
+        let word = c["word"] as? String ?? ""
+        let rawJson = c["rawApiJson"] as? String ?? ""
+        guard let parsed = KeyTaoWordCodeSuggestResponse.parse(data: Data(rawJson.utf8)) else {
+            expect(false, "\(id): parse returned nil")
+            continue
+        }
+        let expectedSuggestion = c["expectedSuggestion"] as? String
+        expect(
+            parsed.preferredFreeCode == expectedSuggestion,
+            "\(id): expected preferredFreeCode=\(String(describing: expectedSuggestion)), got \(String(describing: parsed.preferredFreeCode))"
+        )
+        let chips = parsed.orderedChips(for: word)
+        let expectedChips = c["expectedChips"] as? [[String: Any]] ?? []
+        expect(chips.count == expectedChips.count, "\(id): chip count \(chips.count) != \(expectedChips.count)")
+        for (idx, expChip) in expectedChips.enumerated() where idx < chips.count {
+            let actual = chips[idx]
+            expect(actual.code == (expChip["code"] as? String), "\(id) chip[\(idx)] code mismatch: \(actual.code)")
+            expect(actual.badgeText == (expChip["secondary"] as? String), "\(id) chip[\(idx)] secondary mismatch: \(String(describing: actual.badgeText))")
+            expect(actual.isTaken == (expChip["taken"] as? Bool ?? false), "\(id) chip[\(idx)] taken mismatch")
+        }
+    }
+
+    // C7: Han word validation
+    let wordCases = root["wordValidationCases"] as? [[String: Any]] ?? []
+    expect(!wordCases.isEmpty, "Expected wordValidationCases in shared fixture")
+    for c in wordCases {
+        let id = c["id"] as? String ?? "?"
+        let input = c["input"] as? String ?? ""
+        let expectedValid = (c["expected"] as? String) != nil
+        expect(
+            KeyTaoWordCodeSuggestRequest.isSuggestibleWord(input) == expectedValid,
+            "\(id): isSuggestibleWord(\(input)) expected \(expectedValid)"
+        )
+    }
+
+    // C8-C12: interaction parity
+    if let interactions = root["interactionCases"] as? [String: Any],
+       let c8 = interactions["C8"] as? [String: Any],
+       let c9 = interactions["C9"] as? [String: Any],
+       let c10 = interactions["C10"] as? [String: Any],
+       let c11 = interactions["C11"] as? [String: Any],
+       let c12 = interactions["C12"] as? [String: Any] {
+        let fxkResp = KeyTaoWordCodeSuggestResponse.parse(data: Data(sampleFangAnKuJson.utf8))!
+        var m = KeyTaoWordCardModel()
+        _ = m.open(hasFullAccess: true, hasAppGroup: true, packageKey: "keytao", schemaId: "keytao")
+        _ = m.takePendingSuggestTrigger()
+        m.insertText(c8["word"] as? String ?? "方案库")
+        let g = m.suggestGeneration
+        _ = m.takePendingSuggestTrigger()
+        _ = m.applySuggestResponse(fxkResp, forWord: c8["word"] as? String ?? "方案库", generation: g)
+        m.selectField(.code)
+        m.insertText(c8["typed"] as? String ?? "g")
+        expect(m.code == (c8["expectedCode"] as? String) && m.isCodeSuggestionSelected == (c8["expectedSelected"] as? Bool), "C8 parity")
+        _ = m.backspace()
+        expect(m.code == (c10["expectedAfterClear"] as? String) && m.isCodeSuggestionSelected, "C10 parity")
+        _ = m.backspace()
+        expect(m.code == (c9["expectedAfterBackspace"] as? String) && !m.isCodeSuggestionSelected, "C9 parity")
+
+        // C11 & C12: word change clears stale suggestion and failure leaves empty
+        var m2 = KeyTaoWordCardModel()
+        _ = m2.open(hasFullAccess: true, hasAppGroup: true, packageKey: "keytao", schemaId: "keytao")
+        _ = m2.takePendingSuggestTrigger()
+        let firstWord = c11["firstWord"] as? String ?? "方案"
+        let firstSug = c11["firstSuggestion"] as? String ?? "fa"
+        m2.insertText(firstWord)
+        let g1 = m2.suggestGeneration
+        _ = m2.takePendingSuggestTrigger()
+        _ = m2.applySuggestResponse(
+            KeyTaoWordCodeSuggestResponse(suggestion: firstSug, codes: [KeyTaoWordCodeEntry(code: firstSug)]),
+            forWord: firstWord,
+            generation: g1
+        )
+        m2.insertText("库")
+        expect(m2.code == (c11["expectedCodeBeforeReply"] as? String), "C11: word change clears stale code")
+        if case .error = m2.handleSubmitButton() {
+            // expected submit blocked
+        } else {
+            expect(false, "C11: premature submit must be blocked after word change")
+        }
+        let g2 = m2.suggestGeneration
+        m2.applySuggestFailure(forWord: c12["secondWord"] as? String ?? "方案库", generation: g2)
+        expect(m2.code == (c12["expectedCodeAfterFailure"] as? String), "C12: failure leaves code empty")
+    }
+
+    // C13-C14: scheme checks
+    let schemeChecks = root["schemeChecks"] as? [[String: Any]] ?? []
+    expect(!schemeChecks.isEmpty, "Expected schemeChecks in shared fixture")
+    for c in schemeChecks {
+        let id = c["id"] as? String ?? "?"
+        let pkg = c["packageKey"] as? String
+        let schema = c["schemaId"] as? String
+        let expected = c["expected"] as? Bool ?? false
+        expect(
+            KeyTaoWordCardModel.isKeytao6(packageKey: pkg, schemaId: schema) == expected,
+            "\(id): isKeytao6(\(pkg ?? "nil"), \(schema ?? "nil")) expected \(expected)"
+        )
+    }
+}
+
+private func testSubmitLocksSuggestions() {
+    var model = KeyTaoWordCardModel()
+    _ = model.open(hasFullAccess: true, hasAppGroup: true, packageKey: "keytao", schemaId: "keytao")
+    _ = model.takePendingSuggestTrigger()
+    model.insertText("方案库")
+    let gen = model.suggestGeneration
+    _ = model.takePendingSuggestTrigger()
+    model.selectField(.code)
+    model.insertText("fa")
+
+    model.beginSubmit()
+    expect(model.isSubmitting, "M4: beginSubmit locks suggestions")
+    expect(model.takePendingSuggestTrigger() == .cancel, "M4: beginSubmit cancels pending trigger")
+
+    let fxkResp = KeyTaoWordCodeSuggestResponse.parse(data: Data(sampleFangAnKuJson.utf8))!
+    expect(!model.applySuggestResponse(fxkResp, forWord: "方案库", generation: gen), "M4: response ignored while submitting")
+    expect(model.code == "fa" && model.suggestedCodes.isEmpty, "M4: code and chips unchanged while submitting")
+
+    model.endSubmitFailed()
+    expect(!model.isSubmitting, "M4: endSubmitFailed unlocks card for retry")
+}
+
 testDenyWithoutFullAccessOrAppGroup()
 testFieldRoutingPasteAndEnterOrder()
 testPrefilledEditAndCloseCleanup()
@@ -448,6 +590,8 @@ testRule3_UserTypedCodeNeverOverwrittenAndEmptyRestoresSuggestion()
 testRule4_OnlyKeytao6PackageGetsSuggestAndSpace()
 testRule5_ErrorOfflineEmptyNoJumpAndLandscapeYieldsFirst()
 testRule6_StaleDropInCardMemoryCacheAndClearOnClose()
+testSharedParityFixtureC1ToC14()
+testSubmitLocksSuggestions()
 
 if failures == 0 {
     print("WordCardTests passed")

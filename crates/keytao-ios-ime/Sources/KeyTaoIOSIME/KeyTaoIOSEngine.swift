@@ -1244,7 +1244,8 @@ final class KeyTaoIOSEngine {
     }
 
     func activePackageKey() -> String? {
-        listSwitcherPackages().first(where: \.active)?.packageKey
+        guard let session else { return nil }
+        return ownedCString(keytao_session_loaded_package_key(session))
     }
 
     func schemaSwitches() -> [KeyTaoRimeSchemaSwitch] {

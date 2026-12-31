@@ -53,11 +53,10 @@ public struct KeyTaoWordCodeSuggestResponse: Equatable {
         if let rawOccupancy = root["candidateOccupancy"] as? [Any] {
             for item in rawOccupancy {
                 guard let dict = item as? [String: Any],
-                      let rawCode = dict["code"] as? String else {
+                      let rawCode = dict["code"] as? String,
+                      let code = KeyTaoWordCardModel.normalizeApiCode(rawCode) else {
                     continue
                 }
-                let code = KeyTaoWordCardModel.sanitizeCode(rawCode)
-                guard !code.isEmpty else { continue }
                 guard let rawOccupants = dict["occupants"] as? [Any] else { continue }
                 for occupant in rawOccupants {
                     guard let occupantDict = occupant as? [String: Any],
@@ -80,33 +79,31 @@ public struct KeyTaoWordCodeSuggestResponse: Equatable {
         if let rawCodes = root["codes"] as? [Any] {
             entries.reserveCapacity(rawCodes.count)
             for item in rawCodes {
-                guard let rawCode = item as? String else { continue }
-                let code = KeyTaoWordCardModel.sanitizeCode(rawCode)
-                guard !code.isEmpty, seen.insert(code).inserted else { continue }
+                guard let rawCode = item as? String,
+                      let code = KeyTaoWordCardModel.normalizeApiCode(rawCode),
+                      seen.insert(code).inserted else { continue }
                 entries.append(KeyTaoWordCodeEntry(code: code, takenBy: occupancyByCode[code]))
             }
         }
 
+        if entries.isEmpty {
+            return KeyTaoWordCodeSuggestResponse(suggestion: nil, codes: [])
+        }
+
         var suggestion: String? = nil
-        if let rawSuggestion = root["suggestion"] as? String {
-            let cleaned = KeyTaoWordCardModel.sanitizeCode(rawSuggestion)
-            if !cleaned.isEmpty {
-                suggestion = cleaned
-            }
+        if let rawSuggestion = root["suggestion"] as? String,
+           let cleaned = KeyTaoWordCardModel.normalizeApiCode(rawSuggestion),
+           occupancyByCode[cleaned] == nil {
+            suggestion = cleaned
         }
 
-        // Only treat `suggestion` as free when it is not known to be occupied.
-        let freeSuggestion: String?
-        if let suggestion, occupancyByCode[suggestion] == nil {
-            freeSuggestion = suggestion
-        } else {
-            freeSuggestion = nil
-        }
+        let resolvedSuggestion = suggestion ?? entries.first(where: { $0.takenBy == nil })?.code
 
-        return KeyTaoWordCodeSuggestResponse(suggestion: freeSuggestion, codes: entries)
+        return KeyTaoWordCodeSuggestResponse(suggestion: resolvedSuggestion, codes: entries)
     }
 
     public var preferredFreeCode: String? {
+        guard !codes.isEmpty else { return nil }
         if let suggestion, !suggestion.isEmpty {
             if let existing = codes.first(where: { $0.code == suggestion }) {
                 if existing.takenBy == nil {
@@ -119,9 +116,9 @@ public struct KeyTaoWordCodeSuggestResponse: Equatable {
         return codes.first(where: { $0.takenBy == nil })?.code
     }
 
-    /// Order chips as in the approved design:
+    /// Order chips matching the Rust reference:
     /// 1. Codes already occupied by the same word (`已收录`)
-    /// 2. Free codes (in API order)
+    /// 2. Free codes, with `preferredFreeCode` promoted to the front
     /// 3. Codes occupied by other words (in API order)
     public func orderedChips(for word: String) -> [KeyTaoWordCodeChip] {
         let trimmedWord = word.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -138,6 +135,12 @@ public struct KeyTaoWordCodeSuggestResponse: Equatable {
             } else {
                 free.append(KeyTaoWordCodeChip(code: entry.code, takenBy: nil, isSameWord: false))
             }
+        }
+        if let preferred = preferredFreeCode,
+           let idx = free.firstIndex(where: { $0.code == preferred }),
+           idx > 0 {
+            let chosen = free.remove(at: idx)
+            free.insert(chosen, at: 0)
         }
         return sameWord + free + takenOther
     }
@@ -201,7 +204,8 @@ public enum KeyTaoWordCodeSuggestRequest {
 
     public static func isHanScalar(_ scalar: Unicode.Scalar) -> Bool {
         switch scalar.value {
-        case 0x3400...0x4DBF,
+        case 0x3007,
+             0x3400...0x4DBF,
              0x4E00...0x9FFF,
              0xF900...0xFAFF,
              0x20000...0x2A6DF,
@@ -209,6 +213,7 @@ public enum KeyTaoWordCodeSuggestRequest {
              0x2B740...0x2B81F,
              0x2B820...0x2CEAF,
              0x2CEB0...0x2EBEF,
+             0x2EBF0...0x2EE5F,
              0x2F800...0x2FA1F,
              0x30000...0x323AF:
             return true
@@ -236,6 +241,7 @@ public struct KeyTaoWordCardModel: Equatable {
     public private(set) var errorMessage: String?
 
     public private(set) var codeSuggestEnabled: Bool = false
+    public private(set) var isSubmitting: Bool = false
     public private(set) var isCodeSuggestionSelected: Bool = false
     public private(set) var isCodeUserEdited: Bool = false
     public private(set) var suggestedCodes: [KeyTaoWordCodeChip] = []
@@ -292,24 +298,24 @@ public struct KeyTaoWordCardModel: Equatable {
             && !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private static let officialKeytaoSchemas: Set<String> = [
+        "keytao",
+        "keytao-dz",
+        "keytao-bj",
+        "keytao-yjl",
+    ]
+
     public static func isKeytao6(packageKey: String?, schemaId: String?) -> Bool {
+        let rawPackage = packageKey?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        guard rawPackage == "keytao" || rawPackage == "builtin/keytao" else {
+            return false
+        }
         let normalizedSchema = schemaId?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased() ?? ""
-        if normalizedSchema == "easy_en" {
-            return false
-        }
-        if let rawPackage = packageKey?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-           !rawPackage.isEmpty {
-            let stripped = rawPackage.hasPrefix("builtin/")
-                ? String(rawPackage.dropFirst("builtin/".count))
-                : rawPackage
-            return stripped == "keytao"
-        }
-        guard !normalizedSchema.isEmpty else { return false }
-        return normalizedSchema == "keytao" || normalizedSchema.hasPrefix("keytao-")
+        return officialKeytaoSchemas.contains(normalizedSchema)
     }
 
     @discardableResult
@@ -338,6 +344,7 @@ public struct KeyTaoWordCardModel: Equatable {
         errorMessage = nil
 
         codeSuggestEnabled = hasFullAccess && Self.isKeytao6(packageKey: packageKey, schemaId: schemaId)
+        isSubmitting = false
         self.maxCardHeight = maxCardHeight
         isCodeUserEdited = !cleanedCode.isEmpty
         isCodeSuggestionSelected = false
@@ -374,7 +381,7 @@ public struct KeyTaoWordCardModel: Equatable {
     }
 
     public mutating func insertText(_ text: String) {
-        guard isOpen else { return }
+        guard isOpen, !isSubmitting else { return }
         errorMessage = nil
         switch activeField {
         case .word:
@@ -399,7 +406,7 @@ public struct KeyTaoWordCardModel: Equatable {
 
     @discardableResult
     public mutating func pasteIntoWord(_ text: String?) -> Bool {
-        guard isOpen, let text else { return false }
+        guard isOpen, !isSubmitting, let text else { return false }
         let cleaned = Self.sanitizeWord(text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return false }
         errorMessage = nil
@@ -410,7 +417,7 @@ public struct KeyTaoWordCardModel: Equatable {
 
     @discardableResult
     public mutating func backspace() -> Bool {
-        guard isOpen else { return false }
+        guard isOpen, !isSubmitting else { return false }
         errorMessage = nil
         switch activeField {
         case .word:
@@ -441,7 +448,7 @@ public struct KeyTaoWordCardModel: Equatable {
 
     @discardableResult
     public mutating func selectSuggestedCode(_ suggestedCode: String) -> Bool {
-        guard isOpen else { return false }
+        guard isOpen, !isSubmitting else { return false }
         let cleaned = Self.sanitizeCode(suggestedCode)
         guard !cleaned.isEmpty else { return false }
         errorMessage = nil
@@ -452,13 +459,24 @@ public struct KeyTaoWordCardModel: Equatable {
         return true
     }
 
+    public mutating func beginSubmit() {
+        guard isOpen else { return }
+        isSubmitting = true
+        suggestGeneration &+= 1
+        pendingSuggestTrigger = .cancel
+    }
+
+    public mutating func endSubmitFailed() {
+        isSubmitting = false
+    }
+
     @discardableResult
     public mutating func applySuggestResponse(
         _ response: KeyTaoWordCodeSuggestResponse,
         forWord responseWord: String,
         generation: UInt64
     ) -> Bool {
-        guard isOpen, codeSuggestEnabled else { return false }
+        guard isOpen, codeSuggestEnabled, !isSubmitting else { return false }
         let trimmedResponseWord = responseWord.trimmingCharacters(in: .whitespacesAndNewlines)
         let currentTrimmedWord = word.trimmingCharacters(in: .whitespacesAndNewlines)
         guard generation == suggestGeneration, trimmedResponseWord == currentTrimmedWord else {
@@ -470,7 +488,7 @@ public struct KeyTaoWordCardModel: Equatable {
     }
 
     public mutating func applySuggestFailure(forWord responseWord: String, generation: UInt64) {
-        guard isOpen, codeSuggestEnabled else { return }
+        guard isOpen, codeSuggestEnabled, !isSubmitting else { return }
         let trimmedResponseWord = responseWord.trimmingCharacters(in: .whitespacesAndNewlines)
         let currentTrimmedWord = word.trimmingCharacters(in: .whitespacesAndNewlines)
         guard generation == suggestGeneration, trimmedResponseWord == currentTrimmedWord else {
@@ -515,6 +533,7 @@ public struct KeyTaoWordCardModel: Equatable {
         code = ""
         errorMessage = nil
         codeSuggestEnabled = false
+        isSubmitting = false
         isCodeSuggestionSelected = false
         isCodeUserEdited = false
         suggestedCodes = []
@@ -631,5 +650,19 @@ public struct KeyTaoWordCardModel: Equatable {
 
     static func sanitizeCode(_ raw: String) -> String {
         raw.filter { !$0.isWhitespace && !$0.isNewline }.lowercased()
+    }
+
+    /// Normalizes a code from the suggestion API matching Rust `normalize_code`:
+    /// trims whitespace, lowercases ASCII, and drops empty codes or any code
+    /// containing whitespace or non-ASCII-graphic scalars.
+    static func normalizeApiCode(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        for scalar in trimmed.unicodeScalars {
+            if scalar.value < 0x21 || scalar.value > 0x7E {
+                return nil
+            }
+        }
+        return trimmed.lowercased()
     }
 }

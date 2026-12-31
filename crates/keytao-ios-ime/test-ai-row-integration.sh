@@ -54,6 +54,8 @@ skip = {
     'keytao_session_set_ascii_mode_json',
     'keytao_session_set_input_policy_json',
     'keytao_session_raw_input',
+    'keytao_session_loaded_package_key',
+    'keytao_session_list_switcher_packages_json',
     'keytao_session_candidate_word_action_global_json',
     'keytao_quick_add_user_word_json',
     'keytao_engine_enabled_at',

@@ -1519,6 +1519,17 @@ pub extern "C" fn keytao_session_raw_input(session: *mut c_void) -> *mut c_char 
     })
 }
 
+/// Return the package key backing the currently loaded engine in memory (no disk I/O).
+/// Free the returned string with keytao_free_string().
+#[no_mangle]
+pub extern "C" fn keytao_session_loaded_package_key(session: *mut c_void) -> *mut c_char {
+    guard("keytao_session_loaded_package_key", std::ptr::null_mut(), || {
+        session_handle(session)
+            .and_then(|handle| handle.session.loaded_package_key())
+            .map_or(std::ptr::null_mut(), |key| to_cstring(&key))
+    })
+}
+
 /// Return whether a per-client session is in ASCII mode.
 #[no_mangle]
 pub extern "C" fn keytao_session_get_ascii_mode(session: *mut c_void) -> bool {
