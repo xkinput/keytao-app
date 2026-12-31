@@ -272,11 +272,6 @@ fn link_snapshot(source: &Path, target: &Path) -> Result<(), String> {
 
 /// Run only in the short-lived deployment child, using public sources exclusively.
 pub fn deploy_and_publish() -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    let _engine_guard = crate::ime_status::windows::WindowsImeEngineInitGuard::acquire()?;
-    let _guard = PUBLISH_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     let version =
         keytao_core::librime_runtime_version().ok_or("无法读取 librime 版本，需要重新部署")?;
     let shared = keytao_core::default_shared_data_dir();
@@ -295,6 +290,11 @@ pub fn deploy_and_publish() -> Result<(), String> {
             &root, &key, &version, Path::new(&shared), activate, deploy,
         );
     }
+    #[cfg(target_os = "windows")]
+    let _engine_guard = crate::ime_status::windows::WindowsImeEngineInitGuard::acquire()?;
+    let _guard = PUBLISH_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     deploy_and_publish_at(&root, &version, Path::new(&shared), true, deploy)
 }
 
@@ -560,6 +560,16 @@ fn deploy_isolated_public_package(
         })
         .flatten();
     let cache = isolated_public_cache(root, key);
+    let activate_locked = || {
+        if !activate {
+            return Ok(());
+        }
+        let _engine_guard = crate::ime_status::windows::WindowsImeEngineInitGuard::acquire()?;
+        let _guard = PUBLISH_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        activate_isolated_snapshot(root, &control_root, key)
+    };
     run_public_worker_locked(
         root,
         key,
@@ -577,12 +587,7 @@ fn deploy_isolated_public_package(
                 false,
             )
         },
-        || {
-            if activate {
-                activate_isolated_snapshot(root, &control_root, key)?;
-            }
-            Ok(())
-        },
+        activate_locked,
         || {
             let pre_digest = compute_public_source_stats_digest(
                 &dirs.shared_data_dir,
@@ -645,9 +650,7 @@ fn deploy_isolated_public_package(
                 env!("CARGO_PKG_VERSION"),
                 pre_digest,
             );
-            if activate {
-                activate_isolated_snapshot(root, &control_root, key)?;
-            }
+            activate_locked()?;
             Ok(())
         },
     )
