@@ -5868,4 +5868,314 @@ speller:
             "saved stat cache must record hashed bundled files on first install"
         );
     }
+
+    #[test]
+    fn review3_q1_fast_digest_must_not_ignore_nested_build_or_logs_in_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("control");
+        let bundled = dir.path().join("bundled");
+        let key = "builtin/keytao";
+        fs::create_dir_all(root.join("models")).unwrap();
+        fs::create_dir_all(root.join("rime-data")).unwrap();
+        fs::create_dir_all(&bundled).unwrap();
+        fs::write(
+            bundled.join("default.yaml"),
+            "config_version: '1'\nschema_list: [{schema: demo}]\n",
+        )
+        .unwrap();
+        let mut sources = Files::new();
+        sources.insert(
+            "demo.schema.yaml".into(),
+            b"schema: {schema_id: demo, name: Demo}\n".to_vec(),
+        );
+        sources.insert(
+            "default.yaml".into(),
+            b"config_version: '1'\nschema_list: [{schema: demo}]\n".to_vec(),
+        );
+
+        let mut stat_cache = MaterializeStatCache::new();
+        prepare_runtime_with_cache(
+            &root,
+            &bundled,
+            key,
+            runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            false,
+            "4.0.0",
+            &mut stat_cache,
+        )
+        .unwrap();
+        let runtime = RuntimeDirs::isolated_user_data_dir(&root, key).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        let baseline = compute_materialize_fast_digest(
+            &root,
+            &bundled,
+            &runtime,
+            key,
+            &runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            "4.0.0",
+        )
+        .expect("baseline fast digest must be cacheable");
+
+        // Nested `lua/build/helper.lua` and `dicts/logs/extra.dict.yaml` are NOT excluded by
+        // `private_path` or `isolated_deploy::reserved_package_input_component`.
+        assert!(!private_path("lua/build/helper.lua"));
+        assert!(!private_path("dicts/logs/extra.dict.yaml"));
+        fs::create_dir_all(runtime.join("lua/build")).unwrap();
+        fs::write(runtime.join("lua/build/helper.lua"), "return 1\n").unwrap();
+        fs::create_dir_all(runtime.join("dicts/logs")).unwrap();
+        fs::write(runtime.join("dicts/logs/extra.dict.yaml"), "---\nname: extra\n...\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        let after = compute_materialize_fast_digest(
+            &root,
+            &bundled,
+            &runtime,
+            key,
+            &runtime_files(sources),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            "4.0.0",
+        );
+        assert_ne!(
+            after,
+            Some(baseline),
+            "nested runtime/<key>/lua/build/helper.lua and dicts/logs/extra.dict.yaml must invalidate MaterializeFastCache"
+        );
+    }
+
+    #[test]
+    fn review3_q1_fast_digest_must_not_hide_redeploy_or_deploy_failed_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("control");
+        let bundled = dir.path().join("bundled");
+        let key = "builtin/keytao";
+        fs::create_dir_all(root.join("models")).unwrap();
+        fs::create_dir_all(root.join("rime-data")).unwrap();
+        fs::create_dir_all(&bundled).unwrap();
+        fs::write(
+            bundled.join("default.yaml"),
+            "config_version: '1'\nschema_list: [{schema: demo}]\n",
+        )
+        .unwrap();
+        let mut sources = Files::new();
+        sources.insert(
+            "demo.schema.yaml".into(),
+            b"schema: {schema_id: demo, name: Demo}\n".to_vec(),
+        );
+        sources.insert(
+            "default.yaml".into(),
+            b"config_version: '1'\nschema_list: [{schema: demo}]\n".to_vec(),
+        );
+
+        let mut stat_cache = MaterializeStatCache::new();
+        prepare_runtime_with_cache(
+            &root,
+            &bundled,
+            key,
+            runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            false,
+            "4.0.0",
+            &mut stat_cache,
+        )
+        .unwrap();
+        let runtime = RuntimeDirs::isolated_user_data_dir(&root, key).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        let baseline = compute_materialize_fast_digest(
+            &root,
+            &bundled,
+            &runtime,
+            key,
+            &runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            "4.0.0",
+        )
+        .expect("baseline fast digest must be cacheable");
+
+        // Writing a Lua `.keytao-redeploy` trigger must never be hidden as "nothing changed".
+        fs::write(runtime.join(keytao_core::deploy_child::REDEPLOY_REQUEST_FILE), "1\n").unwrap();
+        let after_runtime_redeploy = compute_materialize_fast_digest(
+            &root,
+            &bundled,
+            &runtime,
+            key,
+            &runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            "4.0.0",
+        );
+        assert_ne!(
+            after_runtime_redeploy,
+            Some(baseline),
+            "runtime/<key>/.keytao-redeploy must invalidate MaterializeFastCache"
+        );
+    }
+
+    #[test]
+    fn review3_q2_real_installation_daily_use_must_still_hit_fast_check() {
+        struct NoopSink;
+        impl crate::EventSink for NoopSink {
+            fn emit(&self, _: crate::CoreEvent) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("control");
+        let bundled = dir.path().join("bundled");
+        let data_dir = dir.path().join("app-data");
+        let cache_dir = dir.path().join("cache");
+        for d in [&root, &bundled, &data_dir, &cache_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        smoke_fixture::write_with_user_dictionary(&bundled, true).unwrap();
+
+        let core = Core::new(
+            crate::AppEnv {
+                data_dir,
+                cache_dir,
+                resource_dir: dir.path().join("resources"),
+                app_version: "4.0.0".into(),
+                platform: crate::Platform::MacOs,
+            },
+            std::sync::Arc::new(NoopSink),
+        )
+        .unwrap();
+
+        // 1. Deploy and activate builtin/keytao with real librime.
+        let (targets, stages) = prepare_deploy_targets(&core, &root, &bundled, Some("builtin/keytao")).unwrap();
+        keytao_core::isolated_deploy::deploy_packages(&root, &bundled, None, &targets, |_| {}).unwrap();
+        drop(stages);
+        keytao_core::isolated_deploy::switch_ready_package(&root, &bundled, "builtin/keytao").unwrap();
+        let runtime = RuntimeDirs::isolated_user_data_dir(&root, "builtin/keytao").unwrap();
+
+        let load_sources = || {
+            let mut stat_cache = MaterializeStatCache::new();
+            let mut sources = RuntimeFiles::new();
+            walk_files(&bundled, "", private_path, &mut |source, name| {
+                sources.insert(name.to_owned(), stat_cache.runtime_file_disk(source)?);
+                Ok(())
+            })
+            .unwrap();
+            sources
+        };
+
+        // Settle > 2s and warm MaterializeFastCache via prepare_deploy_targets.
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let (t1, s1) = prepare_deploy_targets(&core, &root, &bundled, Some("builtin/keytao")).unwrap();
+        assert!(t1[0].staged_inputs.is_none(), "warm materialize must produce no staged edits");
+        drop(s1);
+        let cached = load_materialize_fast_cache(&runtime)
+            .expect("FAST_CACHE_FILE must be written and readable after settled materialize");
+
+        // 2. Real daily use:
+        //    (a) Type and commit 20 words through real ImeRuntime (writes .userdb, user.yaml, .keytao-current-schema).
+        {
+            let ime = keytao_core::ImeRuntime::with_dirs(&root, bundled.to_string_lossy().into_owned());
+            ime.init_without_deploy().unwrap();
+            let session = ime.create_session().unwrap();
+            let mut committed = 0usize;
+            for _ in 0..20 {
+                session.reset().unwrap();
+                for ch in smoke_fixture::CODE.bytes() {
+                    session.process_key_result(ch.into(), 0).unwrap();
+                }
+                let res = session.process_key_result(b' '.into(), 0).unwrap();
+                if res.state.committed.is_some() {
+                    committed += 1;
+                }
+            }
+            assert_eq!(committed, 20, "must commit 20 real words through librime");
+        }
+        //    (b) Record real typing habits, theme, and keyboard edits.
+        fs::write(root.join(keytao_core::input_habits::HABITS_FILE), "V1\n").unwrap();
+        fs::write(root.join(keytao_core::input_habits::HABITS_LOCK_FILE), "").unwrap();
+        fs::write(root.join("theme.yaml"), "ui:\n  colorScheme: dark\n").unwrap();
+        fs::create_dir_all(root.join("themes")).unwrap();
+        fs::write(root.join("themes/my.yaml"), "id: my\n").unwrap();
+        fs::write(root.join("keyboard.yaml"), "layers: {}\n").unwrap();
+        fs::create_dir_all(root.join("keyboards")).unwrap();
+        fs::write(root.join("keyboards/my.yaml"), "id: my\n").unwrap();
+
+        let sources = load_sources();
+        let after_typing = compute_materialize_fast_digest(
+            &root, &bundled, &runtime, "builtin/keytao", &sources,
+            None, None, None, false, false, "4.0.0",
+        );
+        assert_eq!(
+            after_typing,
+            Some(cached.digest),
+            "typing 20 words, theme, keyboard, and habits must keep MaterializeFastCache unchanged"
+        );
+
+        //    (c) Add an own word (must invalidate -> redeploy -> settle -> warm again).
+        crate::user_words::add_user_word(&core, "keytao", &root, "自造词", "zzc", None).unwrap();
+        let (t2, s2) = prepare_deploy_targets(&core, &root, &bundled, Some("builtin/keytao")).unwrap();
+        keytao_core::isolated_deploy::deploy_packages(&root, &bundled, None, &t2, |_| {}).unwrap();
+        drop(s2);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let (t3, s3) = prepare_deploy_targets(&core, &root, &bundled, Some("builtin/keytao")).unwrap();
+        assert!(t3[0].staged_inputs.is_none());
+        drop(s3);
+        let cached_after_word = load_materialize_fast_cache(&runtime)
+            .expect("FAST_CACHE_FILE must be written after own-word deploy settles");
+
+        //    (d) Switch schema/package via real switch_ready_package.
+        keytao_core::isolated_deploy::switch_ready_package(&root, &bundled, "builtin/keytao").unwrap();
+        let after_switch = compute_materialize_fast_digest(
+            &root, &bundled, &runtime, "builtin/keytao", &sources,
+            None, None, None, false, false, "4.0.0",
+        );
+        assert_eq!(
+            after_switch,
+            Some(cached_after_word.digest),
+            "baseline real daily use (20 words, habits, theme/keyboard, switch_ready_package) must hit fast cache"
+        );
+
+        //    (e) Real cross-platform non-deploy entries present on real installs:
+        //        - `engines/libjd/dictionaries` (FAST_DIGEST_IGNORED has `libjd` instead of `engines`),
+        //          which makes `collect_plain_dir_stats(control_root, recursive=false)` return `None`
+        //          on EVERY check forever;
+        //        - `keytao-ime-engine.json`, `android_ime.json`, `ios_ime.json`,
+        //          `.keytao-ime-accessibility.json`, `.keytao-sync-base-1.json`.
+        fs::write(root.join("keytao-ime-engine.json"), "{\"schema\":\"keytao_smoke\"}\n").unwrap();
+        fs::write(root.join("android_ime.json"), "{}\n").unwrap();
+        fs::write(root.join(".keytao-ime-accessibility.json"), "{\"trusted\":true}\n").unwrap();
+        fs::write(root.join(".keytao-sync-base-1.json"), "{}\n").unwrap();
+        fs::create_dir_all(root.join("engines/libjd/dictionaries")).unwrap();
+
+        let after_real_entries = compute_materialize_fast_digest(
+            &root, &bundled, &runtime, "builtin/keytao", &sources,
+            None, None, None, false, false, "4.0.0",
+        );
+        assert_eq!(
+            after_real_entries,
+            Some(cached_after_word.digest),
+            "real non-deploy control_root entries (engines/, keytao-ime-engine.json, android_ime.json, .keytao-ime-accessibility.json, .keytao-sync-base-1.json) must not disable MaterializeFastCache"
+        );
+    }
 }

@@ -4465,4 +4465,22 @@ mod tests {
             "{err}"
         );
     }
+
+    #[test]
+    fn review3_q3_readonly_squashfs_or_erofs_must_not_be_trusted_across_app_update() {
+        const SQUASHFS_MAGIC: u64 = 0x7371_7368;
+        const EROFS_SUPER_MAGIC_V1: u64 = 0xE0F5_E1E2;
+
+        // Read-only AppImage/Snap/erofs images can keep identical (dev, ino, len, mtime, ctime)
+        // across two versions of the App (reproducible build timestamps + deterministic inodes),
+        // and InputCache/InputFilesCache/MaterializeStatCache do not record app_version.
+        assert!(
+            !linux_fs_keeps_ctime(SQUASHFS_MAGIC, true),
+            "read-only squashfs (AppImage) must not be classified as ctime-preserving across updates"
+        );
+        assert!(
+            !linux_fs_keeps_ctime(EROFS_SUPER_MAGIC_V1, true),
+            "read-only erofs must not be classified as ctime-preserving across updates"
+        );
+    }
 }
