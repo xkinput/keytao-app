@@ -2286,6 +2286,7 @@ do {
       ]},
       {"id":"keytao.bopomofo","name":"注音","current":false,"recommendedSchemas":["bopomofo","bopomofo_tw"],"variants":[]},
       {"id":"keytao.stroke","name":"笔画","current":false,"recommendedSchemas":["stroke","rime_frost_stroke_t9"],"variants":[]},
+      {"id":"keytao.handwriting","name":"手写","current":false,"recommendedSchemas":[],"variants":[]},
       {"id":"keytao.japanese","name":"日语","current":false,"recommendedSchemas":["kagiroi_flick","kagiroi","jaroomaji"],"variants":[
         {"id":"keytao.japanese#main","name":"12 键","current":false,"recommendedSchemas":["kagiroi_flick"]},
         {"id":"keytao.japanese#romaji","name":"26 键","current":false,"recommendedSchemas":["kagiroi","jaroomaji"]}
@@ -2297,7 +2298,7 @@ do {
     let forKeytao = KeyTaoIOSEngine.parseKeyboardOptions(json: listJson, recommendedFor: "KEYTAO")
     expect(forKeytao.map(\.id) == [
         "keytao.qwerty26", "keytao.keytao26", "keytao.keydo30", "keytao.pinyin9",
-        "keytao.lssp_3x5", "keytao.bopomofo", "keytao.stroke", "keytao.japanese",
+        "keytao.lssp_3x5", "keytao.bopomofo", "keytao.stroke", "keytao.handwriting", "keytao.japanese",
     ], "keyboard list keeps exact store order")
     expect(forKeytao.filter(\.recommended).map(\.id) == ["keytao.keytao26"], "exact case-insensitive match for KEYTAO")
 

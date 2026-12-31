@@ -10580,6 +10580,22 @@ variants:
             pad.action.as_deref().map(|a| a.command_type.as_str()),
             Some("handwriting")
         );
+        // Bottom row provides direct access to English mode (like T9 / stroke) and nextInputMethod.
+        let bottom_row = &active.layout.rows[3];
+        assert!(
+            bottom_row.iter().any(|k| {
+                k.action.as_deref().map(|a| (a.command_type.as_str(), a.value.as_deref()))
+                    == Some(("mode", Some("toggle")))
+            }),
+            "handwriting bottom row must include 中/英 mode toggle key"
+        );
+        assert!(
+            bottom_row.iter().any(|k| {
+                k.long_press.as_deref().map(|a| a.command_type.as_str())
+                    == Some("nextInputMethod")
+            }),
+            "handwriting bottom row must keep nextInputMethod long-press"
+        );
         assert!(!active.layout.ascii_rows.is_empty());
         assert!(!active.layout.number_rows.is_empty());
         assert!(!active.layout.symbol_rows.is_empty());
