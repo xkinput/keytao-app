@@ -338,6 +338,9 @@ impl OutlineFont {
         }
         let mut outline = Outline::new(self.units_per_em);
         face.outline_glyph(id, &mut outline);
+        // ttf-parser never closes the last contour of CFF2 glyphs (variable OTF such as
+        // Noto Sans CJK VF), and an open contour fills everything beside it.
+        outline.close();
         if outline.overflowed {
             return Default::default();
         }
