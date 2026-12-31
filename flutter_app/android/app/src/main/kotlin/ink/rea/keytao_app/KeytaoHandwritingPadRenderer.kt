@@ -42,6 +42,56 @@ private fun blendRgba(bg: KeytaoRgba, fg: KeytaoRgba, ratio: Double): KeytaoRgba
     )
 }
 
+private const val HANDWRITING_SIZE_TEXT_ALPHA = 0.86
+
+private fun sizeTextContrastRatio(fg: KeytaoRgba, bg: KeytaoRgba): Double {
+    val fg86 = fg.copy(alpha = (255 * HANDWRITING_SIZE_TEXT_ALPHA).roundToInt())
+    return KeytaoColorMath.contrastRatio(KeytaoColorMath.compositeOver(fg86, bg), bg)
+}
+
+private fun goButtonPassesContrast(fg: KeytaoRgba, bg: KeytaoRgba): Boolean =
+    KeytaoColorMath.contrastRatio(fg, bg) >= 4.5 && sizeTextContrastRatio(fg, bg) >= 4.5
+
+private fun shiftBackgroundForGoButton(baseBg: KeytaoRgba, fg: KeytaoRgba): KeytaoRgba {
+    val target = if (KeytaoColorMath.relativeLuminance(fg) >= 0.5) {
+        KeytaoRgba(0, 0, 0, 255)
+    } else {
+        KeytaoRgba(255, 255, 255, 255)
+    }
+    var lo = 0.0
+    var hi = 1.0
+    var best = target
+    repeat(18) {
+        val mid = (lo + hi) * 0.5
+        val candidate = blendRgba(baseBg, target, mid)
+        if (goButtonPassesContrast(fg, candidate)) {
+            best = candidate
+            hi = mid
+        } else {
+            lo = mid
+        }
+    }
+    return best
+}
+
+private fun softenPaleStroke(candidate: KeytaoRgba, padEffective: KeytaoRgba): KeytaoRgba {
+    if (KeytaoColorMath.contrastRatio(candidate, padEffective) <= 1.85) return candidate
+    var lo = 0.0
+    var hi = 1.0
+    var best = blendRgba(padEffective, candidate, 0.25)
+    repeat(16) {
+        val mid = (lo + hi) * 0.5
+        val c = blendRgba(padEffective, candidate, mid)
+        if (KeytaoColorMath.contrastRatio(c, padEffective) <= 1.50) {
+            best = c
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    return best
+}
+
 internal fun resolveHandwritingPadColors(
     isDark: Boolean,
     effectiveKeyboardBackground: KeytaoRgba,
@@ -91,7 +141,8 @@ internal fun resolveHandwritingPadColors(
     }
 
     val fnBgComposite = KeytaoColorMath.compositeOver(fnBackground, padEffective)
-    val paleStroke = if (fnBackground.alpha >= 48 && KeytaoColorMath.contrastRatio(fnBgComposite, padEffective) >= 1.20) {
+    val fnBgContrast = KeytaoColorMath.contrastRatio(fnBgComposite, padEffective)
+    val rawPaleStroke = if (fnBackground.alpha >= 48 && fnBgContrast >= 1.20) {
         fnBgComposite
     } else {
         val accentPale = blendRgba(padEffective, accentOpaque, if (isDark) 0.28 else 0.20)
@@ -101,27 +152,43 @@ internal fun resolveHandwritingPadColors(
             blendRgba(padEffective, ink, if (isDark) 0.22 else 0.16)
         }
     }
+    val paleStroke = softenPaleStroke(rawPaleStroke, padEffective)
 
-    val buttonGoBg = if (accentColor.alpha >= 230) accentColor.copy(alpha = 255) else accentOpaque
-    val buttonGoFg = KeytaoColorMath.readableForeground(
-        preferred = accentForeground,
-        over = buttonGoBg,
-        fallbacks = listOf(
-            KeytaoRgba(255, 255, 255, 255),
-            KeytaoRgba(16, 33, 60, 255),
-        ),
-        minRatio = 4.5,
-    )
+    // Keep the theme's accent colour untouched wherever primary text and 0.86-alpha size text
+    // already reach 4.5:1. Otherwise keep the preferred foreground (white stays white on blue
+    // themes) and move the button background minimally until both reach 4.5:1.
+    val baseGoBg = if (accentColor.alpha >= 230) accentColor.copy(alpha = 255) else accentOpaque
+    val white = KeytaoRgba(255, 255, 255, 255)
+    val darkOnAccent = KeytaoRgba(16, 33, 60, 255)
+    val preferredFg = accentForeground.takeIf { it.alpha >= 200 }?.copy(alpha = 255)
+    val passingFg = listOfNotNull(preferredFg, white, darkOnAccent)
+        .firstOrNull { goButtonPassesContrast(it, baseGoBg) }
+    val buttonGoBg: KeytaoRgba
+    val buttonGoFg: KeytaoRgba
+    if (passingFg != null) {
+        buttonGoBg = baseGoBg
+        buttonGoFg = passingFg
+    } else {
+        val chosenFg = when {
+            preferredFg != null && KeytaoColorMath.contrastRatio(preferredFg, baseGoBg) >= 3.0 -> preferredFg
+            KeytaoColorMath.contrastRatio(white, baseGoBg) >= KeytaoColorMath.contrastRatio(darkOnAccent, baseGoBg) -> white
+            else -> darkOnAccent
+        }
+        buttonGoFg = chosenFg
+        buttonGoBg = shiftBackgroundForGoButton(baseGoBg, chosenFg)
+    }
 
-    val runBgCandidate = blendRgba(padEffective, fnBgComposite, 0.45)
-    val buttonRunBg = if (KeytaoColorMath.contrastRatio(runBgCandidate, padEffective) >= 1.06) {
+    val runBgCandidate = if (fnBgContrast > 2.2) {
+        blendRgba(padEffective, paleStroke, 0.55)
+    } else {
+        blendRgba(padEffective, fnBgComposite, 0.45)
+    }
+    var buttonRunBg = if (KeytaoColorMath.contrastRatio(runBgCandidate, padEffective) >= 1.06) {
         runBgCandidate
     } else {
         blendRgba(padEffective, paleStroke, 0.55)
     }
 
-    // Ensure progress text achieves >= 4.5:1 contrast over BOTH the unfilled run background
-    // and the filled progress bar (adjusting fill slightly toward padEffective if needed).
     val buttonRunText = KeytaoColorMath.readableForeground(
         preferred = ink,
         over = buttonRunBg,
@@ -130,28 +197,78 @@ internal fun resolveHandwritingPadColors(
         ),
         minRatio = 4.5,
     )
-    var buttonRunFill = cellOutline
-    if (KeytaoColorMath.contrastRatio(buttonRunText, buttonRunFill) < 4.5) {
-        var factor = 0.85
-        while (factor >= 0.15) {
-            val softer = blendRgba(buttonRunBg, cellOutline, factor)
-            if (KeytaoColorMath.contrastRatio(buttonRunText, softer) >= 4.5) {
-                buttonRunFill = softer
-                break
-            }
-            factor -= 0.15
+    // If the empty progress field is too close to the text (e.g. lightened mid-gray dark pad),
+    // shift it slightly away from text so the progress bar has room for a distinct filled part.
+    if (KeytaoColorMath.contrastRatio(buttonRunText, buttonRunBg) < 5.6) {
+        val away = if (KeytaoColorMath.relativeLuminance(buttonRunText) >= 0.5) {
+            KeytaoRgba(0, 0, 0, 255)
+        } else {
+            KeytaoRgba(255, 255, 255, 255)
         }
-        if (KeytaoColorMath.contrastRatio(buttonRunText, buttonRunFill) < 4.5) {
-            buttonRunFill = blendRgba(buttonRunBg, cellOutline, 0.20)
+        var t = 0.08
+        while (t <= 0.45 && KeytaoColorMath.contrastRatio(buttonRunText, buttonRunBg) < 5.6) {
+            buttonRunBg = blendRgba(buttonRunBg, away, t)
+            t += 0.08
         }
     }
 
-    val buttonRunCancel = KeytaoColorMath.readableForeground(
+    val preferredCancel = KeytaoColorMath.readableForeground(
         preferred = mutedForeground,
         over = buttonRunBg,
         fallbacks = listOf(buttonRunText),
         minRatio = 3.0,
     )
+    fun fillPasses(fill: KeytaoRgba, cancel: KeytaoRgba): Boolean =
+        KeytaoColorMath.contrastRatio(buttonRunText, fill) >= 4.5 &&
+            KeytaoColorMath.contrastRatio(cancel, fill) >= 3.0
+
+    var buttonRunCancel = preferredCancel
+    var buttonRunFill = cellOutline
+    if (!fillPasses(buttonRunFill, buttonRunCancel)) {
+        // First try softening the filled bar slightly toward buttonRunBg while keeping it visible.
+        var foundFill: KeytaoRgba? = null
+        var factor = 0.85
+        while (factor >= 0.25) {
+            val softer = blendRgba(buttonRunBg, cellOutline, factor)
+            if (fillPasses(softer, buttonRunCancel) && KeytaoColorMath.contrastRatio(softer, buttonRunBg) >= 1.15) {
+                foundFill = softer
+                break
+            }
+            factor -= 0.05
+        }
+        if (foundFill != null) {
+            buttonRunFill = foundFill
+        } else {
+            // Muted cancel is too faint over the filled bar; strengthen cancel toward buttonRunText
+            // and keep the filled bar readable for both text (>= 4.5:1) and cancel (>= 3.0:1).
+            var strengthenedCancel = buttonRunText
+            var ct = 0.25
+            while (ct <= 1.0) {
+                val c = blendRgba(preferredCancel, buttonRunText, ct)
+                if (KeytaoColorMath.contrastRatio(c, buttonRunBg) >= 3.0 &&
+                    KeytaoColorMath.contrastRatio(c, buttonRunFill) >= 3.0
+                ) {
+                    strengthenedCancel = c
+                    break
+                }
+                ct += 0.15
+            }
+            buttonRunCancel = strengthenedCancel
+            if (!fillPasses(buttonRunFill, buttonRunCancel)) {
+                var f2 = 0.85
+                var bestFill = blendRgba(buttonRunBg, cellOutline, 0.20)
+                while (f2 >= 0.15) {
+                    val softer = blendRgba(buttonRunBg, cellOutline, f2)
+                    if (fillPasses(softer, buttonRunCancel)) {
+                        bestFill = softer
+                        break
+                    }
+                    f2 -= 0.05
+                }
+                buttonRunFill = bestFill
+            }
+        }
+    }
 
     return HandwritingPadColors(
         padBackground = keyBackground,
@@ -788,6 +905,23 @@ internal class KeytaoHandwritingPadRenderer {
         canvas.drawRoundRect(tempRect, max(0f, radius - halfB), max(0f, radius - halfB), strokePaint)
     }
 
+    private var lastBaseTypeface: Typeface? = null
+    private var cachedSemiboldTypeface: Typeface? = null
+
+    private fun semiboldTypeface(base: Typeface): Typeface {
+        if (lastBaseTypeface === base && cachedSemiboldTypeface != null) {
+            return cachedSemiboldTypeface!!
+        }
+        val created = if (android.os.Build.VERSION.SDK_INT >= 28) {
+            Typeface.create(base, 600, false)
+        } else {
+            Typeface.create(base, Typeface.BOLD)
+        }
+        lastBaseTypeface = base
+        cachedSemiboldTypeface = created
+        return created
+    }
+
     private fun drawDownloadButton(
         canvas: Canvas,
         layout: HandwritingDownloadBlockLayout,
@@ -804,11 +938,7 @@ internal class KeytaoHandwritingPadRenderer {
         val radius = layout.cornerRadiusPx.coerceAtMost(min(buttonRect.width(), buttonRect.height()) * 0.5f)
         val btnH = buttonRect.height()
         val btnW = buttonRect.width()
-        val semibold = if (android.os.Build.VERSION.SDK_INT >= 28) {
-            Typeface.create(typeface, 600, false)
-        } else {
-            Typeface.create(typeface, Typeface.BOLD)
-        }
+        val semibold = semiboldTypeface(typeface)
 
         val isRunning = uiState.modelState == HandwritingModelState.DOWNLOADING ||
             uiState.modelState == HandwritingModelState.READY
