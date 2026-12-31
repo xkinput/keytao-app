@@ -117,6 +117,20 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeAiTrans
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeSuggestKeytaoCodes(
+    mut env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    word: JString<'_>,
+) -> jstring {
+    android_jni_guard("nativeSuggestKeytaoCodes", std::ptr::null_mut(), || {
+        let word = optional_jni_raw_text(&mut env, word);
+        let response = crate::code_suggest::suggest_codes_json(word.as_deref());
+        jni_string(&mut env, &response)
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeSpeechModelPath(
     mut env: JNIEnv<'_>,
     _receiver: JObject<'_>,
