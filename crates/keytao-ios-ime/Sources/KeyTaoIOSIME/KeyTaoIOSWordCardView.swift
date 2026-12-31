@@ -187,34 +187,19 @@ final class KeyTaoIOSWordCardView: UIView {
             max(1.0, UIFontMetrics.default.scaledValue(for: 14, compatibleWith: effectiveTraits) / 14.0)
         )
         let effectiveScale = max(0.85, min(1.35, self.fontScale * dynamicMultiplier))
-        let textFont = UIFont.keytaoThemeFont(
-            family: theme.font.effectiveFamily,
-            file: theme.font.effectiveFile,
-            index: theme.font.effectiveIndex,
-            size: 14 * effectiveScale,
-            weight: theme.font.weight
-        )
-        let labelFont = UIFont.keytaoThemeFont(
-            family: theme.font.effectiveFamily,
-            file: theme.font.effectiveFile,
-            index: theme.font.effectiveIndex,
-            size: 11.5 * effectiveScale,
-            weight: .medium
-        )
-        let chipCodeFont = UIFont.keytaoThemeFont(
-            family: theme.font.effectiveFamily,
-            file: theme.font.effectiveFile,
-            index: theme.font.effectiveIndex,
-            size: 15 * effectiveScale,
-            weight: .medium
-        )
-        let chipBadgeFont = UIFont.keytaoThemeFont(
-            family: theme.font.effectiveFamily,
-            file: theme.font.effectiveFile,
-            index: theme.font.effectiveIndex,
-            size: 11.5 * effectiveScale,
-            weight: .regular
-        )
+        func cardFont(_ size: CGFloat, weight: KeyTaoThemeFontWeight) -> UIFont {
+            UIFont.keytaoThemeFont(
+                family: theme.font.effectiveFamily,
+                file: theme.font.effectiveFile,
+                index: theme.font.effectiveIndex,
+                size: size * effectiveScale,
+                weight: weight
+            )
+        }
+        let textFont = cardFont(14, weight: theme.font.weight)
+        let labelFont = cardFont(11.5, weight: .medium)
+        let chipCodeFont = cardFont(15, weight: .medium)
+        let chipBadgeFont = cardFont(11.5, weight: .regular)
 
         let selectionFillColor = accentRgba.uiColor.withAlphaComponent(isDark ? 0.30 : 0.22)
 

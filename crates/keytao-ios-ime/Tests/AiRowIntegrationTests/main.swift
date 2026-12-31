@@ -16,6 +16,7 @@ final class StubRuntime {
     var loadedPackageKey: String? = nil
     var listSwitcherPackagesCallCount = 0
     var asciiModeCalls: [Bool] = []
+    var inputPolicyCalls: [(composing: Bool, learning: Bool)] = []
     var selectCandidateCalls: [Int] = []
     var processKeyCalls: [UInt32] = []
     var clearCompositionCalls = 0
@@ -30,6 +31,9 @@ final class StubRuntime {
     var quickAddCalledOnMainThread: Bool?
     var quickAddCallCount = 0
     var quickAddDelayMs: UInt32 = 0
+    var quickAddShouldFail = false
+    var commitCompositionResult: String = ""
+    var schemasJson: String? = nil
     var onProcessKey: ((UInt32) -> KeyTaoImeState?)?
     var onSelectCandidate: ((Int) -> KeyTaoImeState?)?
 
@@ -40,6 +44,7 @@ final class StubRuntime {
         loadedPackageKey = nil
         listSwitcherPackagesCallCount = 0
         asciiModeCalls = []
+        inputPolicyCalls = []
         selectCandidateCalls = []
         processKeyCalls = []
         clearCompositionCalls = 0
@@ -50,6 +55,9 @@ final class StubRuntime {
         candidateWordRequest = nil
         quickAddCallCount = 0
         quickAddDelayMs = 0
+        quickAddShouldFail = false
+        commitCompositionResult = ""
+        schemasJson = nil
         onProcessKey = nil
         onSelectCandidate = nil
     }
@@ -184,6 +192,35 @@ func stub_session_reset(_: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CCh
     stub_session_clear_comp(nil)
 }
 
+@_cdecl("keytao_session_commit_composition_json")
+func stub_session_commit_comp(_: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>? {
+    let rt = StubRuntime.shared
+    var next = KeyTaoImeState.empty
+    next.asciiMode = rt.currentState.asciiMode
+    next.schemaId = rt.currentState.schemaId
+    next.chordComposer = rt.currentState.chordComposer
+    next.committed = rt.commitCompositionResult
+    rt.currentState = next.withoutTransientCommit()
+    return rt.encode(next)
+}
+
+@_cdecl("keytao_session_list_schemas_json")
+func stub_session_list_schemas(_: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>? {
+    guard let json = StubRuntime.shared.schemasJson else { return nil }
+    return strdup(json)
+}
+
+@_cdecl("keytao_session_select_schema_json")
+func stub_session_select_schema(_: UnsafeMutableRawPointer?, _ schemaID: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    let rt = StubRuntime.shared
+    let id = schemaID.map { String(cString: $0) } ?? ""
+    var next = rt.currentState.withoutTransientCommit()
+    next.schemaId = id
+    next.accepted = true
+    rt.currentState = next
+    return rt.encode(next)
+}
+
 @_cdecl("keytao_session_set_ascii_mode_json")
 func stub_session_set_ascii(_: UnsafeMutableRawPointer?, _ ascii: Bool) -> UnsafeMutablePointer<CChar>? {
     let rt = StubRuntime.shared
@@ -193,8 +230,9 @@ func stub_session_set_ascii(_: UnsafeMutableRawPointer?, _ ascii: Bool) -> Unsaf
 }
 
 @_cdecl("keytao_session_set_input_policy_json")
-func stub_session_set_policy(_: UnsafeMutableRawPointer?, _: Bool, _: Bool) -> UnsafeMutablePointer<CChar>? {
-    StubRuntime.shared.encode(StubRuntime.shared.currentState)
+func stub_session_set_policy(_: UnsafeMutableRawPointer?, _ composing: Bool, _ learning: Bool) -> UnsafeMutablePointer<CChar>? {
+    StubRuntime.shared.inputPolicyCalls.append((composing: composing, learning: learning))
+    return StubRuntime.shared.encode(StubRuntime.shared.currentState)
 }
 
 @_cdecl("keytao_session_raw_input")
@@ -236,6 +274,9 @@ func stub_quick_add(
     rt.quickAddCallCount += 1
     let w = word.map { String(cString: $0) } ?? ""
     let c = code.map { String(cString: $0) } ?? ""
+    if rt.quickAddShouldFail {
+        return strdup("{\"ok\":false,\"error\":\"已存在\"}")
+    }
     return strdup("{\"ok\":true,\"word\":\"\(w)\",\"code\":\"\(c)\",\"alreadyExists\":false,\"message\":\"已添加\",\"needsDeploy\":true}")
 }
 
@@ -1524,9 +1565,16 @@ func test15_WordCardCodeSuggestWiring() {
     vc.mockProxy.mockSecure = false
     vc.applyHostTraitsForTesting()
 
-    // 9. M4: Submit cancels pending suggest timer / in-flight fetch and ignores late completion while saving.
+    // 9. M4 + MF4: Submit cancels pending suggest timer / in-flight fetch, ignores late completion while saving,
+    //    and failed save reschedules suggestions for the current word.
     StubRuntime.shared.quickAddDelayMs = 80
+    StubRuntime.shared.quickAddShouldFail = true
+    fetchedWords.removeAll()
     vc.openWordCardForTesting(word: "方案库", code: "fa", packageKey: "builtin/keytao")
+    expect(
+        StubRuntime.shared.inputPolicyCalls.last?.learning == false,
+        "T15/MF6: opening word card must disable learning so card typing is not recorded as host habit/context"
+    )
     let cancelsBeforeSubmit = cancelCount
     let inFlightCompletion = pendingCompletion
     vc.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.enter, value: nil, fallbackValue: nil))
@@ -1534,8 +1582,43 @@ func test15_WordCardCodeSuggestWiring() {
     inFlightCompletion?(fxkResponse)
     expect(vc.wordCardCodeForTesting == "fa", "T15/M4: late suggestion during save must not mutate code")
     expect(vc.wordCardSuggestedCodesForTesting.isEmpty, "T15/M4: late suggestion during save must not mutate chips")
-    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.18))
+    expect(fetchedWords.count == 2 && fetchedWords.last == "方案库", "T15/MF4: failed save must reschedule suggestions for 方案库, got \(fetchedWords)")
     StubRuntime.shared.quickAddDelayMs = 0
+    StubRuntime.shared.quickAddShouldFail = false
+
+    // 10. MF6: Tapping 添加 while composing in 词条 commits into word field and keeps card open;
+    //     0-candidate keeps raw letters visible and saves nothing.
+    vc.selectWordCardFieldForTesting(.word)
+    let savesBeforeZeroCand = StubRuntime.shared.quickAddCallCount
+    var zeroCand = KeyTaoImeState.empty
+    zeroCand.schemaId = "keytao"
+    zeroCand.preedit = "zzzz"
+    StubRuntime.shared.currentState = zeroCand
+    vc.setCurrentStateForTesting(zeroCand)
+    vc.submitWordCardFromButtonForTesting()
+    expect(vc.isWordCardOpenForTesting, "T15/MF6: 0-candidate submit keeps card open")
+    expect(StubRuntime.shared.quickAddCallCount == savesBeforeZeroCand, "T15/MF6: 0-candidate submit saves nothing")
+
+    var composingCand = makeTypingState(preedit: "ku", nativeTexts: ["库"])
+    composingCand.schemaId = "keytao"
+    StubRuntime.shared.currentState = composingCand
+    StubRuntime.shared.commitCompositionResult = "库"
+    vc.setCurrentStateForTesting(composingCand)
+    vc.submitWordCardFromButtonForTesting()
+    expect(vc.isWordCardOpenForTesting, "T15/MF6: composing submit keeps card open after committing candidate")
+    expect(vc.wordCardWordForTesting == "方案库库", "T15/MF6: candidate committed into word field, got '\(vc.wordCardWordForTesting)'")
+    expect(StubRuntime.shared.quickAddCallCount == savesBeforeZeroCand, "T15/MF6: first tap only commits, saving needs next tap")
+
+    // 11. MF7: Switching to easy_en closes word card and restores learning policy.
+    StubRuntime.shared.schemasJson = #"[{"id":"keytao","name":"键道6"},{"id":"easy_en","name":"Easy English"}]"#
+    vc.handleCommandForTesting(KeyTaoKeyCommand(type: KeyTaoCommandType.rimeSchema, value: "easy_en", fallbackValue: nil))
+    expect(!vc.isWordCardOpenForTesting, "T15/MF7: switching to easy_en must close word card")
+    expect(
+        StubRuntime.shared.inputPolicyCalls.last?.learning == true,
+        "T15/MF6: closing word card must restore host learning policy"
+    )
+    StubRuntime.shared.schemasJson = nil
 }
 
 let benchOnly = CommandLine.arguments.contains("--bench")

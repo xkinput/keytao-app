@@ -32,8 +32,14 @@ public struct KeyTaoWordCodeSuggestResponse: Equatable {
     public let codes: [KeyTaoWordCodeEntry]
 
     public init(suggestion: String?, codes: [KeyTaoWordCodeEntry]) {
-        self.suggestion = suggestion
         self.codes = codes
+        if codes.isEmpty {
+            self.suggestion = nil
+        } else if let suggestion, !suggestion.isEmpty {
+            self.suggestion = suggestion
+        } else {
+            self.suggestion = codes.first(where: { $0.takenBy == nil })?.code
+        }
     }
 
     /// Defensively parse `GET /api/phrases/infer?word=...`.
@@ -102,23 +108,9 @@ public struct KeyTaoWordCodeSuggestResponse: Equatable {
         return KeyTaoWordCodeSuggestResponse(suggestion: resolvedSuggestion, codes: entries)
     }
 
-    public var preferredFreeCode: String? {
-        guard !codes.isEmpty else { return nil }
-        if let suggestion, !suggestion.isEmpty {
-            if let existing = codes.first(where: { $0.code == suggestion }) {
-                if existing.takenBy == nil {
-                    return suggestion
-                }
-            } else {
-                return suggestion
-            }
-        }
-        return codes.first(where: { $0.takenBy == nil })?.code
-    }
-
     /// Order chips matching the Rust reference:
     /// 1. Codes already occupied by the same word (`已收录`)
-    /// 2. Free codes, with `preferredFreeCode` promoted to the front
+    /// 2. Free codes, with `suggestion` promoted to the front
     /// 3. Codes occupied by other words (in API order)
     public func orderedChips(for word: String) -> [KeyTaoWordCodeChip] {
         let trimmedWord = word.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -136,7 +128,7 @@ public struct KeyTaoWordCodeSuggestResponse: Equatable {
                 free.append(KeyTaoWordCodeChip(code: entry.code, takenBy: nil, isSameWord: false))
             }
         }
-        if let preferred = preferredFreeCode,
+        if let preferred = codes.isEmpty ? nil : suggestion,
            let idx = free.firstIndex(where: { $0.code == preferred }),
            idx > 0 {
             let chosen = free.remove(at: idx)
@@ -204,18 +196,9 @@ public enum KeyTaoWordCodeSuggestRequest {
 
     public static func isHanScalar(_ scalar: Unicode.Scalar) -> Bool {
         switch scalar.value {
-        case 0x3007,
-             0x3400...0x4DBF,
-             0x4E00...0x9FFF,
-             0xF900...0xFAFF,
-             0x20000...0x2A6DF,
-             0x2A700...0x2B73F,
-             0x2B740...0x2B81F,
-             0x2B820...0x2CEAF,
-             0x2CEB0...0x2EBEF,
-             0x2EBF0...0x2EE5F,
-             0x2F800...0x2FA1F,
-             0x30000...0x323AF:
+        case 0x3007, 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xF900...0xFAFF,
+             0x20000...0x2A6DF, 0x2A700...0x2B73F, 0x2B740...0x2B81F, 0x2B820...0x2CEAF,
+             0x2CEB0...0x2EBEF, 0x2EBF0...0x2EE5F, 0x2F800...0x2FA1F, 0x30000...0x323AF:
             return true
         default:
             return false
@@ -298,24 +281,12 @@ public struct KeyTaoWordCardModel: Equatable {
             && !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private static let officialKeytaoSchemas: Set<String> = [
-        "keytao",
-        "keytao-dz",
-        "keytao-bj",
-        "keytao-yjl",
-    ]
+    private static let officialKeytaoSchemas: Set<String> = ["keytao", "keytao-dz", "keytao-bj", "keytao-yjl"]
 
     public static func isKeytao6(packageKey: String?, schemaId: String?) -> Bool {
-        let rawPackage = packageKey?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased() ?? ""
-        guard rawPackage == "keytao" || rawPackage == "builtin/keytao" else {
-            return false
-        }
-        let normalizedSchema = schemaId?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased() ?? ""
-        return officialKeytaoSchemas.contains(normalizedSchema)
+        let pkg = packageKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let schema = schemaId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return (pkg == "keytao" || pkg == "builtin/keytao") && officialKeytaoSchemas.contains(schema)
     }
 
     @discardableResult
@@ -352,15 +323,7 @@ public struct KeyTaoWordCardModel: Equatable {
         currentPreferredSuggestion = nil
         suggestCache.removeAll(keepingCapacity: false)
         suggestCacheOrder.removeAll(keepingCapacity: false)
-        suggestGeneration &+= 1
-
-        let trimmedWord = cleanedWord.trimmingCharacters(in: .whitespacesAndNewlines)
-        lastSuggestWord = trimmedWord
-        if codeSuggestEnabled && KeyTaoWordCodeSuggestRequest.isSuggestibleWord(trimmedWord) {
-            pendingSuggestTrigger = .fetch(word: trimmedWord, generation: suggestGeneration, delayMs: 0)
-        } else {
-            pendingSuggestTrigger = .cancel
-        }
+        scheduleSuggestForCurrentWord(immediate: true)
         return .opened
     }
 
@@ -468,6 +431,9 @@ public struct KeyTaoWordCardModel: Equatable {
 
     public mutating func endSubmitFailed() {
         isSubmitting = false
+        if codeSuggestEnabled && suggestedCodes.isEmpty {
+            scheduleSuggestForCurrentWord(immediate: false)
+        }
     }
 
     @discardableResult
@@ -561,6 +527,17 @@ public struct KeyTaoWordCardModel: Equatable {
         guard trimmedWord != lastSuggestWord else { return }
         lastSuggestWord = trimmedWord
         guard codeSuggestEnabled else { return }
+        scheduleSuggestForCurrentWord(immediate: false)
+    }
+
+    private mutating func scheduleSuggestForCurrentWord(immediate: Bool) {
+        let trimmedWord = word.trimmingCharacters(in: .whitespacesAndNewlines)
+        lastSuggestWord = trimmedWord
+        guard codeSuggestEnabled else {
+            suggestGeneration &+= 1
+            pendingSuggestTrigger = .cancel
+            return
+        }
 
         suggestGeneration &+= 1
         if isCodeSuggestionSelected {
@@ -580,7 +557,7 @@ public struct KeyTaoWordCardModel: Equatable {
             pendingSuggestTrigger = .fetch(
                 word: trimmedWord,
                 generation: suggestGeneration,
-                delayMs: Self.suggestDebounceMs
+                delayMs: immediate ? 0 : Self.suggestDebounceMs
             )
         } else {
             pendingSuggestTrigger = .cancel
@@ -592,7 +569,7 @@ public struct KeyTaoWordCardModel: Equatable {
         forWord trimmedWord: String
     ) {
         suggestedCodes = response.orderedChips(for: trimmedWord)
-        let preferred = response.preferredFreeCode
+        let preferred = response.codes.isEmpty ? nil : response.suggestion
         currentPreferredSuggestion = preferred
         if !isCodeUserEdited {
             if let preferred, !preferred.isEmpty {

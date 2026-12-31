@@ -135,7 +135,6 @@ private func testParserAndUrlQualification() {
     expect(damaged?.codes[0].takenBy == "复选框", "first valid occupant word survives wrong-type siblings")
     expect(damaged?.codes[1].takenBy == nil, "wrong-type occupants treated as free")
     expect(damaged?.suggestion == "fxko", "wrong-type suggestion ignored and falls back to first free code")
-    expect(damaged?.preferredFreeCode == "fxko", "missing/bad suggestion falls back to first free code")
 
     // Missing all fields parses as empty response without crashing.
     let emptyObj = KeyTaoWordCodeSuggestResponse.parse(data: Data("{}".utf8))
@@ -308,40 +307,7 @@ private func testRule3_UserTypedCodeNeverOverwrittenAndEmptyRestoresSuggestion()
 }
 
 private func testRule4_OnlyKeytao6PackageGetsSuggestAndSpace() {
-    // 键道6 package and the four official schemas.
-    for (pkg, schema) in [
-        ("builtin/keytao", "keytao"),
-        ("keytao", "keytao-dz"),
-        ("builtin/keytao", "keytao-bj"),
-        ("keytao", "keytao-yjl"),
-    ] {
-        expect(KeyTaoWordCardModel.isKeytao6(packageKey: pkg, schemaId: schema), "Rule 4: (\(pkg), \(schema)) must be keytao6")
-    }
-
-    // Non-键道6 packages, unknown package, or non-official schemas (no prefix rule).
-    for (pkg, schema) in [
-        ("builtin/keytao", "keytao-custom"),
-        ("builtin/keytao", "easy_en"),
-        ("keytao", "easy_en"),
-        (nil as String?, "keytao"),
-        (nil as String?, "keytao-dz"),
-        (nil as String?, "keytao-market"),
-        ("wanxiang", "wanxiang"),
-        ("txjx", "txjx"),
-        ("xmjd", "xmjd6"),
-        ("keydo", "keydo"),
-        ("local-keytao", "keytao"),
-        ("keytao-dz", "keytao-dz"),
-        ("rime_ice", "rime_ice"),
-        ("easy_en", "easy_en"),
-        (nil as String?, "wanxiang"),
-        (nil as String?, ""),
-        (nil as String?, nil as String?),
-    ] {
-        expect(!KeyTaoWordCardModel.isKeytao6(packageKey: pkg, schemaId: schema), "Rule 4: (\(pkg ?? "nil"), \(schema ?? "nil")) must NOT be keytao6")
-    }
-
-    // Non-keytao6 card: no request, no row, no empty space.
+    // Non-keytao6 card: no request, no row, no empty space (C13-C14 cover full scheme matrix).
     var other = KeyTaoWordCardModel()
     _ = other.open(word: "高铁站", code: "", hasFullAccess: true, hasAppGroup: true, packageKey: "wanxiang", schemaId: "wanxiang")
     expect(!other.codeSuggestEnabled, "Rule 4: non-keytao6 disables suggest")
@@ -467,8 +433,8 @@ private func testSharedParityFixtureC1ToC14() {
         }
         let expectedSuggestion = c["expectedSuggestion"] as? String
         expect(
-            parsed.preferredFreeCode == expectedSuggestion,
-            "\(id): expected preferredFreeCode=\(String(describing: expectedSuggestion)), got \(String(describing: parsed.preferredFreeCode))"
+            parsed.suggestion == expectedSuggestion,
+            "\(id): expected suggestion=\(String(describing: expectedSuggestion)), got \(String(describing: parsed.suggestion))"
         )
         let chips = parsed.orderedChips(for: word)
         let expectedChips = c["expectedChips"] as? [[String: Any]] ?? []
@@ -578,6 +544,11 @@ private func testSubmitLocksSuggestions() {
 
     model.endSubmitFailed()
     expect(!model.isSubmitting, "M4: endSubmitFailed unlocks card for retry")
+    if case .fetch(word: "方案库", generation: model.suggestGeneration, delayMs: 400) = model.takePendingSuggestTrigger() {
+        // MF4: suggestions rescheduled after failed save
+    } else {
+        expect(false, "MF4: endSubmitFailed must reschedule suggestions when none are loaded")
+    }
 }
 
 testDenyWithoutFullAccessOrAppGroup()
