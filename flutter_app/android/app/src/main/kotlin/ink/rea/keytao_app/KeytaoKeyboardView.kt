@@ -3201,7 +3201,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             append(handwritingUiState.modelState).append(':')
             append((handwritingUiState.progress * 100f).roundToInt()).append(':')
             append(handwritingUiState.retryLabel).append('|')
-            append(handwritingCandidates.size).append(':').append(handwritingSelectedIndex)
+            append(handwritingCandidateSignature())
         }
         if (signature == accessibilityNodeSignature) return
         accessibilityNodeSignature = signature
@@ -3822,6 +3822,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         aiPanelWorkingActive = false
         pressFx?.clear(keyRects.size)
         clearLegacyPressFeedback()
+        cancelHandwritingAnimationsAndTouches()
         cancelDeferredKeySoundWarmUp()
         trimCachesWhileHidden()
         customKeySoundPlayer.release()
@@ -3838,11 +3839,22 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             listener?.onKeyboardLeaving()
             stackOffsets.clear()
             clearActiveKeyTouches()
+            cancelHandwritingAnimationsAndTouches()
             if (pressFx != null) clearPressFx(keyRects.size)
             touchBounceTracker.reset()
         } else {
             pressFx?.readDurationScale()
             refreshFeedbackSystemStateAsync(force = true)
+            if (activeHandwritingPadIndex >= 0 && !handwritingPadDrawRect.isEmpty) {
+                updateHandwritingGestureExclusion(
+                    android.graphics.Rect(
+                        handwritingPadDrawRect.left.toDirtyFloor(),
+                        handwritingPadDrawRect.top.toDirtyFloor(),
+                        handwritingPadDrawRect.right.toDirtyCeil(),
+                        handwritingPadDrawRect.bottom.toDirtyCeil(),
+                    ),
+                )
+            }
         }
         super.onWindowVisibilityChanged(visibility)
     }
@@ -3908,6 +3920,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             MotionEvent.ACTION_DOWN -> {
                 clearActiveKeyTouches()
                 panelGesturePointerId = null
+                handwritingStrokePointerId = null
+                handwritingIgnorePointer = false
+                handwritingDownloadPointerId = null
+                handwritingDownloadButtonPressed = false
                 val pointerId = event.getPointerId(event.actionIndex)
                 if (handleHandwritingPadPointerDown(pointerId, event.x, event.y)) {
                     return true
@@ -10821,7 +10837,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun expandedCandidatePanelHeight(): Float {
-        return if (candidatePanelExpanded && (functionPanelActive || state.candidatePanel.candidates.isNotEmpty() || expandedCandidatesLoading)) {
+        return if (candidatePanelExpanded &&
+            (functionPanelActive ||
+                state.candidatePanel.candidates.isNotEmpty() ||
+                handwritingCandidates.isNotEmpty() ||
+                expandedCandidatesLoading)
+        ) {
             (keyboardBottom() - dp(config.candidateBarHeightDp)).coerceAtLeast(0f)
         } else {
             0f
@@ -13541,9 +13562,18 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         aiAnimatedWidthPx = null
         resetAiTouch(cancelled = true)
         syncAiSparkleAnimator()
+        lastHandwritingPadVisible = false
         cancelHandwritingAnimationsAndTouches()
         cancelDeferredKeySoundWarmUp()
         customKeySoundPlayer.onKeyboardHidden()
+    }
+
+    fun isHandwritingPadVisible(): Boolean = activeHandwritingPadIndex >= 0
+
+    fun syncHandwritingPadOnShow() {
+        if (activeHandwritingPadIndex >= 0 || hasHandwritingLayout()) {
+            syncHandwritingPadSurface()
+        }
     }
 
     fun hasHandwritingLayout(): Boolean =
@@ -13813,7 +13843,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
 
     private fun handleHandwritingPadPointerDown(pointerId: Int, x: Float, y: Float): Boolean {
         if (activeHandwritingPadIndex < 0 || handwritingPadDrawRect.isEmpty) return false
-        if (!handwritingPadDrawRect.contains(x, y)) return false
+        val padHitRect = keyRects.getOrNull(activeHandwritingPadIndex)?.rect ?: handwritingPadDrawRect
+        if (!padHitRect.contains(x, y)) return false
         if (handwritingUiState.showsDownloadBlock) {
             val block = handwritingBlockLayoutCache
             if (handwritingDownloadPointerId == null && block?.buttonContains(x, y, dp(8f)) == true) {
