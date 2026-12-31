@@ -52,7 +52,7 @@ void _useMock(RustLibApi api) {
 
 const _noAppUpdate = AppUpdateDto(
   hasUpdate: false, latestVersion: '1.0.0', currentVersion: '1.0.0', releaseUrl: '',
-  tagName: 'v1.0.0', runtime: 'macos', channel: 'stable', currentRuntime: 'macos', notes: '',
+  tagName: 'v1.0.0', channel: 'stable', notes: '',
 );
 const _keytaoPkg = InstalledPackageDto(
   schemeKey: 'keytao', version: '1.0', active: true, inUse: true,

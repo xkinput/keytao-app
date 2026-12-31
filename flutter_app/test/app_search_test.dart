@@ -813,4 +813,28 @@ void main() {
     expect(find.descendant(of: host, matching: find.text('字重')), findsOneWidget);
     await tester.pump(const Duration(milliseconds: 1600));
   });
+
+  testWidgets('search index includes 更新频道 and excludes removed 客户端版本线 / Exact', (
+    tester,
+  ) async {
+    for (final platform in const [BridgePlatform.macOs, BridgePlatform.ios]) {
+      final (:app, :core) = await _pumpApp(tester, platform: platform);
+      final data = await loadSearchCatalogData(app);
+      final entries = buildSearchIndex(app, data: data);
+      expect(
+        entries.any((e) => e.name == '更新频道'),
+        isTrue,
+        reason: '$platform should index 更新频道',
+      );
+      expect(
+        entries.any(
+          (e) =>
+              e.name.contains('版本线') ||
+              e.keywords.any((k) => k.toLowerCase().contains('exact')),
+        ),
+        isFalse,
+        reason: '$platform must not index 客户端版本线 or Exact',
+      );
+    }
+  });
 }

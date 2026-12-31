@@ -1314,8 +1314,6 @@ class AppController extends ChangeNotifier {
 
   late bool _appUpdatePrereleases = info.appUpdatePrereleases;
   bool get appUpdatePrereleases => _appUpdatePrereleases;
-  late String _appUpdateRuntime = info.appUpdateRuntime;
-  String get appUpdateRuntime => _appUpdateRuntime;
   AppUpdateDto? appUpdate;
   MobileKeySoundSettingsDto? mobileKeySounds;
   bool mobileKeySoundBusy = false;
@@ -1341,8 +1339,7 @@ class AppController extends ChangeNotifier {
   AppUpdateAction get appUpdateAction {
     final update = appUpdate;
     if (update == null) return AppUpdateAction.openLink;
-    if (update.runtime != update.currentRuntime ||
-        (update.installMode != 'package' && update.installMode != 'restart') ||
+    if ((update.installMode != 'package' && update.installMode != 'restart') ||
         (isAndroid && _androidAppUpdateSource != 'package') ||
         _appUpdateMissingPackageVersion == update.latestVersion) {
       return AppUpdateAction.openLink;
@@ -4852,7 +4849,6 @@ class AppController extends ChangeNotifier {
         _initializeBridge = null;
         _reduceMotion.value = configured.reduceMotion;
         _appUpdatePrereleases = configured.appUpdatePrereleases;
-        _appUpdateRuntime = configured.appUpdateRuntime;
       }
       await _refreshState(initializeWorkspace: true);
     } catch (failure) {
@@ -5126,44 +5122,6 @@ class AppController extends ChangeNotifier {
       await core.setAppUpdatePrereleases(enabled: enabled);
       if (_disposed) return false;
       _appUpdatePrereleases = enabled;
-      appUpdate = null;
-      appUpdateError = null;
-      appUpdateActionError = null;
-      _appUpdateDownloadedVersion = null;
-      _appUpdateMissingPackageVersion = null;
-      _lastAppUpdateSuccess = null;
-      _lastAppUpdateAttempt = null;
-      return true;
-    } catch (failure) {
-      if (!_disposed) {
-        showToast(
-          AppStrings.appUpdateChannelSaveFailure(
-            PlatformDispatcher.instance.locale,
-            errorText(failure),
-          ),
-        );
-      }
-      return false;
-    } finally {
-      appUpdateBusy = false;
-      _changed();
-    }
-  }
-
-  Future<bool> setAppUpdateRuntime(String runtime) async {
-    final normalized = runtime.trim().toLowerCase();
-    if (_disposed ||
-        !canChangeAppUpdateChannel ||
-        _appUpdateRuntime == normalized ||
-        (normalized != 'flutter' && normalized != 'exact')) {
-      return false;
-    }
-    appUpdateBusy = true;
-    _changed();
-    try {
-      final saved = await core.setAppUpdateRuntime(runtimeName: normalized);
-      if (_disposed) return false;
-      _appUpdateRuntime = saved;
       appUpdate = null;
       appUpdateError = null;
       appUpdateActionError = null;
@@ -11297,11 +11255,9 @@ class AppController extends ChangeNotifier {
           return true;
         case AppUpdateAction.openLink:
           await _open(
-            update.runtime == 'exact'
-                ? update.releaseUrl
-                : isAndroid &&
-                      _androidAppUpdateSource == 'play' &&
-                      !version.contains('-')
+            isAndroid &&
+                    _androidAppUpdateSource == 'play' &&
+                    !version.contains('-')
                 ? 'https://play.google.com/store/apps/details?id=ink.rea.keytao_app'
                 : installPageUrl,
           );

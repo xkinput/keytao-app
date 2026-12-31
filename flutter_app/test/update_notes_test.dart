@@ -175,7 +175,7 @@ void main() {
           .toList();
       expect(bannerButtons, ['下载升级包', AppStrings.changelog]);
 
-      // Tapping opens the shared dialog with title, version + badge, and notes.
+      // Tapping opens the shared dialog with title, version, and notes (no runtime badge).
       await tester.tap(find.widgetWithText(AppButton, AppStrings.changelog));
       await tester.pumpAndSettle();
       final dialog = find.byType(DialogPane);
@@ -193,7 +193,11 @@ void main() {
       );
       expect(
         find.descendant(of: dialog, matching: find.text('Flutter')),
-        findsOneWidget,
+        findsNothing,
+      );
+      expect(
+        find.descendant(of: dialog, matching: find.text('Exact')),
+        findsNothing,
       );
       expect(
         find.descendant(of: dialog, matching: find.text('语音输入')),
