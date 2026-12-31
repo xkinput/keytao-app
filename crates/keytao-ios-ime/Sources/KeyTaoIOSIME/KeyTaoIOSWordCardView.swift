@@ -1,10 +1,11 @@
 import UIKit
 
-/// Single-row quick-add word card mounted directly on top of the keyboard extension.
+/// Inline quick-add word card mounted directly on top of the keyboard extension.
 /// Uses CoreGraphics + CoreText (`KeyTaoIOSTextMetrics`) so large text / Dynamic Type
 /// never clips, and allocates zero blur layers or cached bitmaps.
 final class KeyTaoIOSWordCardView: UIView {
     var onSelectField: ((KeyTaoWordCardField) -> Void)?
+    var onSelectSuggestedCode: ((String) -> Void)?
     var onPaste: (() -> Void)?
     var onSubmit: (() -> Void)?
     var onClose: (() -> Void)?
@@ -14,6 +15,7 @@ final class KeyTaoIOSWordCardView: UIView {
     private let pasteButton = WordCardPillButton(title: "粘贴")
     private let addButton = WordCardPillButton(title: "添加")
     private let closeButton = WordCardCloseButton()
+    private let suggestStrip = WordCardSuggestStripView()
     private let errorLabel = WordCardErrorView()
 
     private var model = KeyTaoWordCardModel()
@@ -52,6 +54,12 @@ final class KeyTaoIOSWordCardView: UIView {
         closeButton.accessibilityLabel = "关闭加词卡片"
         closeButton.addTarget(self, action: #selector(tapClose), for: .touchUpInside)
 
+        suggestStrip.accessibilityIdentifier = "keytao-word-card-suggest-row"
+        suggestStrip.isHidden = true
+        suggestStrip.onSelectCode = { [weak self] code in
+            self?.onSelectSuggestedCode?(code)
+        }
+
         errorLabel.accessibilityIdentifier = "keytao-word-card-error"
 
         addSubview(wordField)
@@ -59,6 +67,7 @@ final class KeyTaoIOSWordCardView: UIView {
         addSubview(codeField)
         addSubview(addButton)
         addSubview(closeButton)
+        addSubview(suggestStrip)
         addSubview(errorLabel)
     }
 
@@ -74,6 +83,15 @@ final class KeyTaoIOSWordCardView: UIView {
         self.model = model
         self.theme = theme
         self.fontScale = max(0.85, min(1.5, fontScale))
+
+        if !model.isOpen {
+            suggestStrip.clearForClose()
+            suggestStrip.isHidden = true
+            errorLabel.isHidden = true
+            setNeedsLayout()
+            setNeedsDisplay()
+            return
+        }
 
         let isDark = theme.mobile.isDark
         let keyboard = theme.mobile.keyboard
@@ -124,15 +142,26 @@ final class KeyTaoIOSWordCardView: UIView {
             minRatio: 3.0
         )
 
-        let rawBtnBg = style.selectedBackground.alpha >= 120 ? style.selectedBackground.rgba : accentRgba
-        let btnBg = KeyTaoColorMath.compositeOver(rawBtnBg, background: cardBg)
-        let btnFg = KeyTaoColorMath.readableForeground(
-            preferred: style.selectedForeground.alpha > 0 ? style.selectedForeground.rgba : KeyTaoRgba(red: 255, green: 255, blue: 255, alpha: 255),
-            over: btnBg,
+        let activeBtnBg = KeyTaoColorMath.compositeOver(accentRgba, background: cardBg)
+        let activeBtnFg = KeyTaoColorMath.readableForeground(
+            preferred: isDark
+                ? KeyTaoRgba(red: 16, green: 32, blue: 58, alpha: 255)
+                : KeyTaoRgba(red: 255, green: 255, blue: 255, alpha: 255),
+            over: activeBtnBg,
             fallbacks: [
                 KeyTaoRgba(red: 255, green: 255, blue: 255, alpha: 255),
-                KeyTaoRgba(red: 20, green: 22, blue: 28, alpha: 255),
+                KeyTaoRgba(red: 16, green: 22, blue: 32, alpha: 255),
             ],
+            minRatio: 4.5
+        )
+        let idleBtnBg = KeyTaoColorMath.compositeOver(
+            accentRgba.withAlpha(isDark ? 68 : 42),
+            background: cardBg
+        )
+        let idleBtnFg = KeyTaoColorMath.readableForeground(
+            preferred: fgRgba,
+            over: idleBtnBg,
+            fallbacks: [keyboard.key.foreground.rgba, activeBtnFg],
             minRatio: 4.5
         )
 
@@ -158,24 +187,27 @@ final class KeyTaoIOSWordCardView: UIView {
             max(1.0, UIFontMetrics.default.scaledValue(for: 14, compatibleWith: effectiveTraits) / 14.0)
         )
         let effectiveScale = max(0.85, min(1.35, self.fontScale * dynamicMultiplier))
-        let textFont = UIFont.keytaoThemeFont(
-            family: theme.font.effectiveFamily,
-            file: theme.font.effectiveFile,
-            index: theme.font.effectiveIndex,
-            size: 14 * effectiveScale,
-            weight: theme.font.weight
-        )
-        let labelFont = UIFont.keytaoThemeFont(
-            family: theme.font.effectiveFamily,
-            file: theme.font.effectiveFile,
-            index: theme.font.effectiveIndex,
-            size: 11.5 * effectiveScale,
-            weight: .medium
-        )
+        func cardFont(_ size: CGFloat, weight: KeyTaoThemeFontWeight) -> UIFont {
+            UIFont.keytaoThemeFont(
+                family: theme.font.effectiveFamily,
+                file: theme.font.effectiveFile,
+                index: theme.font.effectiveIndex,
+                size: size * effectiveScale,
+                weight: weight
+            )
+        }
+        let textFont = cardFont(14, weight: theme.font.weight)
+        let labelFont = cardFont(11.5, weight: .medium)
+        let chipCodeFont = cardFont(15, weight: .medium)
+        let chipBadgeFont = cardFont(11.5, weight: .regular)
+
+        let selectionFillColor = accentRgba.uiColor.withAlphaComponent(isDark ? 0.30 : 0.22)
 
         wordField.apply(
             text: model.word,
             focused: model.isOpen && model.activeField == .word,
+            textSelected: false,
+            selectionFillColor: selectionFillColor,
             textFont: textFont,
             labelFont: labelFont,
             textColor: fieldFg.uiColor,
@@ -196,6 +228,8 @@ final class KeyTaoIOSWordCardView: UIView {
         codeField.apply(
             text: model.code,
             focused: model.isOpen && model.activeField == .code,
+            textSelected: model.isCodeSuggestionSelected && !model.code.isEmpty,
+            selectionFillColor: selectionFillColor,
             textFont: textFont,
             labelFont: labelFont,
             textColor: fieldFg.uiColor,
@@ -221,6 +255,8 @@ final class KeyTaoIOSWordCardView: UIView {
             cornerRadius: 5
         )
 
+        let btnBg = model.canSubmit ? activeBtnBg : idleBtnBg
+        let btnFg = model.canSubmit ? activeBtnFg : idleBtnFg
         addButton.apply(
             font: textFont,
             foreground: btnFg.uiColor,
@@ -229,6 +265,52 @@ final class KeyTaoIOSWordCardView: UIView {
         )
 
         closeButton.tintColor = fgRgba.uiColor
+
+        let selectedChipBg = KeyTaoColorMath.compositeOver(
+            accentRgba.withAlpha(isDark ? 72 : 46),
+            background: cardBg
+        )
+        let selectedChipFg = KeyTaoColorMath.readableForeground(
+            preferred: fgRgba,
+            over: selectedChipBg,
+            fallbacks: [activeBtnFg, keyboard.key.foreground.rgba],
+            minRatio: 4.5
+        )
+        let selectedChipBadge = KeyTaoColorMath.readableForeground(
+            preferred: accentRgba,
+            over: selectedChipBg,
+            fallbacks: [selectedChipFg, mutedRgba],
+            minRatio: 3.0
+        )
+
+        let chipStyle = WordCardSuggestChipStyle(
+            codeFont: chipCodeFont,
+            badgeFont: chipBadgeFont,
+            normalBg: cardBg.uiColor,
+            normalBorder: accentRgba.uiColor.withAlphaComponent(isDark ? 0.44 : 0.38),
+            normalFg: fgRgba.uiColor,
+            selectedBg: selectedChipBg.uiColor,
+            selectedBorder: accentRgba.uiColor,
+            selectedFg: selectedChipFg.uiColor,
+            selectedBadgeFg: selectedChipBadge.uiColor,
+            takenBg: cardBg.uiColor,
+            takenBorder: cardBorderColor,
+            takenFg: mutedRgba.uiColor,
+            takenBadgeFg: mutedRgba.uiColor,
+            cornerRadius: max(7, min(10, style.cornerRadius + 1)),
+            pixel: pixel
+        )
+        if model.showsSuggestChips {
+            suggestStrip.isHidden = false
+            suggestStrip.update(
+                chips: model.suggestedCodes,
+                selectedCode: model.code,
+                style: chipStyle
+            )
+        } else {
+            suggestStrip.clearChips()
+            suggestStrip.isHidden = true
+        }
 
         let errorColor = isDark
             ? UIColor(red: 1.0, green: 0.48, blue: 0.45, alpha: 1)
@@ -284,8 +366,26 @@ final class KeyTaoIOSWordCardView: UIView {
             )
         }
 
+        let hasRoomForSuggest = model.showsSuggestRowSlot
+            && bounds.height >= KeyTaoWordCardModel.rowHeight + KeyTaoWordCardModel.suggestRowHeight - 2
+        if hasRoomForSuggest && !model.suggestedCodes.isEmpty {
+            suggestStrip.isHidden = false
+            suggestStrip.horizontalInset = outerPadX
+            suggestStrip.frame = CGRect(
+                x: 0,
+                y: cardRect.maxY + 2,
+                width: w,
+                height: KeyTaoWordCardModel.suggestRowHeight
+            )
+        } else {
+            suggestStrip.isHidden = true
+            suggestStrip.frame = .zero
+        }
+
         if !errorLabel.isHidden {
-            let errTop = cardRect.maxY + 2
+            let errTop = hasRoomForSuggest
+                ? (cardRect.maxY + 2 + KeyTaoWordCardModel.suggestRowHeight)
+                : (cardRect.maxY + 2)
             errorLabel.frame = CGRect(
                 x: outerPadX + 4,
                 y: errTop,
@@ -330,10 +430,339 @@ final class KeyTaoIOSWordCardView: UIView {
     @objc private func tapClose() { onClose?() }
 }
 
+private struct WordCardSuggestChipStyle {
+    let codeFont: UIFont
+    let badgeFont: UIFont
+    let normalBg: UIColor
+    let normalBorder: UIColor
+    let normalFg: UIColor
+    let selectedBg: UIColor
+    let selectedBorder: UIColor
+    let selectedFg: UIColor
+    let selectedBadgeFg: UIColor
+    let takenBg: UIColor
+    let takenBorder: UIColor
+    let takenFg: UIColor
+    let takenBadgeFg: UIColor
+    let cornerRadius: CGFloat
+    let pixel: CGFloat
+}
+
+private final class WordCardSuggestStripView: UIView {
+    var onSelectCode: ((String) -> Void)?
+    var horizontalInset: CGFloat = 7 {
+        didSet {
+            if abs(horizontalInset - oldValue) > 0.5 {
+                setNeedsLayout()
+            }
+        }
+    }
+
+    private let scrollView = UIScrollView()
+    private var chipPool: [WordCardSuggestChipControl] = []
+    private var chips: [KeyTaoWordCodeChip] = []
+    private var selectedCode: String = ""
+    private var chipStyle: WordCardSuggestChipStyle?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isOpaque = false
+        backgroundColor = .clear
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.delaysContentTouches = false
+        scrollView.canCancelContentTouches = true
+        scrollView.alwaysBounceHorizontal = false
+        scrollView.bounces = true
+        scrollView.backgroundColor = .clear
+        scrollView.isOpaque = false
+        addSubview(scrollView)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func update(
+        chips: [KeyTaoWordCodeChip],
+        selectedCode: String,
+        style: WordCardSuggestChipStyle
+    ) {
+        let listChanged = self.chips != chips
+        self.chips = chips
+        self.selectedCode = selectedCode
+        self.chipStyle = style
+
+        while chipPool.count < chips.count {
+            let control = WordCardSuggestChipControl()
+            control.addTarget(self, action: #selector(handleChipTap(_:)), for: .touchUpInside)
+            scrollView.addSubview(control)
+            chipPool.append(control)
+        }
+
+        for (index, control) in chipPool.enumerated() {
+            if index < chips.count {
+                let chip = chips[index]
+                let isSelected = !selectedCode.isEmpty && chip.code == selectedCode
+                control.isHidden = false
+                control.accessibilityIdentifier = "keytao-word-card-chip-\(index)"
+                control.apply(chip: chip, selected: isSelected, style: style)
+            } else {
+                control.isHidden = true
+            }
+        }
+
+        if listChanged {
+            scrollView.contentOffset = .zero
+        }
+        setNeedsLayout()
+    }
+
+    func clearChips() {
+        chips = []
+        selectedCode = ""
+        for control in chipPool {
+            control.isHidden = true
+        }
+        scrollView.contentOffset = .zero
+        scrollView.contentSize = .zero
+    }
+
+    func clearForClose() {
+        chips = []
+        selectedCode = ""
+        chipStyle = nil
+        for control in chipPool {
+            control.removeFromSuperview()
+        }
+        chipPool.removeAll(keepingCapacity: false)
+        scrollView.contentOffset = .zero
+        scrollView.contentSize = .zero
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        scrollView.frame = bounds
+        guard bounds.width > 0, bounds.height > 0, !chips.isEmpty else {
+            scrollView.contentSize = .zero
+            return
+        }
+
+        let gap: CGFloat = 5
+        let chipHeight = min(34, max(28, bounds.height - 6))
+        let chipY = ((bounds.height - chipHeight) * 0.5).rounded(.down)
+        var x = horizontalInset
+
+        for index in 0..<chips.count {
+            let control = chipPool[index]
+            let w = control.preferredWidth(forHeight: chipHeight)
+            control.frame = CGRect(x: x, y: chipY, width: w, height: chipHeight)
+            x += w + gap
+        }
+
+        let contentW = max(bounds.width, x - gap + horizontalInset)
+        scrollView.contentSize = CGSize(width: contentW, height: bounds.height)
+    }
+
+    @objc private func handleChipTap(_ sender: WordCardSuggestChipControl) {
+        let code = sender.chipCode
+        guard !code.isEmpty else { return }
+        onSelectCode?(code)
+    }
+}
+
+private final class WordCardSuggestChipControl: UIControl {
+    private(set) var chipCode: String = ""
+    private var badgeText: String? = nil
+    private var fillColor: UIColor = .white
+    private var borderColor: UIColor = .separator
+    private var codeColor: UIColor = .label
+    private var badgeColor: UIColor = .secondaryLabel
+    private var codeFont: UIFont = .systemFont(ofSize: 15, weight: .medium)
+    private var badgeFont: UIFont = .systemFont(ofSize: 11.5)
+    private var cornerRadius: CGFloat = 8
+    private var borderWidth: CGFloat = 1.0
+
+    private var cachedHeight: CGFloat = 0
+    private var cachedCodePlaced: KeyTaoFittedTextPlacement?
+    private var cachedCodeWidth: CGFloat = 0
+    private var cachedBadgePlaced: KeyTaoFittedTextPlacement?
+    private var cachedBadgeDisplay: String = ""
+    private var cachedBadgeWidth: CGFloat = 0
+    private var metricsDirty = true
+
+    private static let padX: CGFloat = 9
+    private static let innerGap: CGFloat = 4
+    private static let maxBadgeWidth: CGFloat = 108
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isOpaque = false
+        backgroundColor = .clear
+        contentMode = .redraw
+        isAccessibilityElement = true
+        accessibilityTraits = .button
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var isHighlighted: Bool {
+        didSet { if isHighlighted != oldValue { setNeedsDisplay() } }
+    }
+
+    /// Expand vertical hit target slightly to cover the full 40 pt row height.
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        let expandY = max(0, (KeyTaoWordCardModel.suggestRowHeight - bounds.height) * 0.5)
+        return bounds.insetBy(dx: -2, dy: -expandY).contains(point)
+    }
+
+    func apply(chip: KeyTaoWordCodeChip, selected: Bool, style: WordCardSuggestChipStyle) {
+        chipCode = chip.code
+        badgeText = chip.badgeText
+        codeFont = style.codeFont
+        badgeFont = style.badgeFont
+        cornerRadius = style.cornerRadius
+        if selected {
+            fillColor = style.selectedBg
+            borderColor = style.selectedBorder
+            codeColor = style.selectedFg
+            badgeColor = style.selectedBadgeFg
+            borderWidth = max(style.pixel, 1.2)
+        } else if chip.isTaken {
+            fillColor = style.takenBg
+            borderColor = style.takenBorder
+            codeColor = style.takenFg
+            badgeColor = style.takenBadgeFg
+            borderWidth = max(style.pixel, 1.0)
+        } else {
+            fillColor = style.normalBg
+            borderColor = style.normalBorder
+            codeColor = style.normalFg
+            badgeColor = style.takenBadgeFg
+            borderWidth = max(style.pixel, 1.0)
+        }
+
+        if let badge = chip.badgeText {
+            if chip.isSameWord {
+                accessibilityLabel = "编码 \(chip.code)，已收录"
+            } else {
+                accessibilityLabel = "编码 \(chip.code)，已被\(badge)占用"
+            }
+        } else {
+            accessibilityLabel = "编码 \(chip.code)"
+        }
+        accessibilityTraits = selected ? [.button, .selected] : .button
+        metricsDirty = true
+        setNeedsDisplay()
+    }
+
+    func preferredWidth(forHeight height: CGFloat) -> CGFloat {
+        recomputeMetricsIfNeeded(forHeight: height)
+        var width = Self.padX * 2 + cachedCodeWidth
+        if !cachedBadgeDisplay.isEmpty {
+            width += Self.innerGap + cachedBadgeWidth
+        }
+        return max(38, ceil(width))
+    }
+
+    private func recomputeMetricsIfNeeded(forHeight height: CGFloat) {
+        let clampedH = max(16, height)
+        guard metricsDirty || abs(cachedHeight - clampedH) > 0.5 else { return }
+        metricsDirty = false
+        cachedHeight = clampedH
+
+        let innerH = max(1, clampedH - 4)
+        let codePlaced = KeyTaoIOSTextMetrics.placement(for: codeFont, boxHeight: innerH)
+        cachedCodePlaced = codePlaced
+        cachedCodeWidth = ceil(KeyTaoIOSTextMetrics.measureWidth(chipCode, font: codePlaced.font))
+
+        guard let badge = badgeText, !badge.isEmpty else {
+            cachedBadgePlaced = nil
+            cachedBadgeDisplay = ""
+            cachedBadgeWidth = 0
+            return
+        }
+        let badgePlaced = KeyTaoIOSTextMetrics.placement(for: badgeFont, boxHeight: innerH)
+        cachedBadgePlaced = badgePlaced
+        let fullW = ceil(KeyTaoIOSTextMetrics.measureWidth(badge, font: badgePlaced.font))
+        if fullW <= Self.maxBadgeWidth {
+            cachedBadgeDisplay = badge
+            cachedBadgeWidth = fullW
+        } else {
+            let chars = Array(badge)
+            var lo = 1
+            var hi = chars.count
+            var best = String(chars.prefix(1)) + "…"
+            var bestW = ceil(KeyTaoIOSTextMetrics.measureWidth(best, font: badgePlaced.font))
+            while lo <= hi {
+                let mid = (lo + hi) / 2
+                let candidate = String(chars.prefix(mid)) + "…"
+                let w = ceil(KeyTaoIOSTextMetrics.measureWidth(candidate, font: badgePlaced.font))
+                if w <= Self.maxBadgeWidth {
+                    best = candidate
+                    bestW = w
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
+            cachedBadgeDisplay = best
+            cachedBadgeWidth = bestW
+        }
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard rect.width > 0, rect.height > 0 else { return }
+        if metricsDirty || abs(cachedHeight - rect.height) > 0.5 {
+            recomputeMetricsIfNeeded(forHeight: rect.height)
+        }
+        let radius = min(cornerRadius, rect.height * 0.5)
+        let inset = borderWidth * 0.5
+        let box = rect.insetBy(dx: inset, dy: inset)
+        let path = UIBezierPath(roundedRect: box, cornerRadius: max(0, radius - inset))
+        let fill = isHighlighted ? fillColor.withAlphaComponent(max(0.65, fillColor.cgColor.alpha * 0.82)) : fillColor
+        fill.setFill()
+        path.fill()
+        borderColor.setStroke()
+        path.lineWidth = borderWidth
+        path.stroke()
+
+        let innerTop = rect.minY + 2
+        let innerH = max(1, rect.height - 4)
+        guard let codePlaced = cachedCodePlaced else { return }
+
+        let totalContentW = cachedCodeWidth + (cachedBadgeDisplay.isEmpty ? 0 : Self.innerGap + cachedBadgeWidth)
+        let startX = max(rect.minX + Self.padX, rect.midX - totalContentW * 0.5)
+
+        let codeRect = CGRect(x: startX, y: innerTop, width: cachedCodeWidth, height: innerH)
+        KeyTaoIOSTextMetrics.drawTextAtBaseline(
+            chipCode,
+            rect: codeRect,
+            baselineY: innerTop + codePlaced.baselineOffsetFromTop,
+            color: codeColor,
+            font: codePlaced.font,
+            alignment: .left
+        )
+
+        if !cachedBadgeDisplay.isEmpty, let badgePlaced = cachedBadgePlaced {
+            let badgeX = codeRect.maxX + Self.innerGap
+            let badgeRect = CGRect(x: badgeX, y: innerTop, width: cachedBadgeWidth, height: innerH)
+            KeyTaoIOSTextMetrics.drawTextAtBaseline(
+                cachedBadgeDisplay,
+                rect: badgeRect,
+                baselineY: innerTop + badgePlaced.baselineOffsetFromTop,
+                color: badgeColor,
+                font: badgePlaced.font,
+                alignment: .left
+            )
+        }
+    }
+}
+
 private final class WordCardFieldControl: UIControl {
     private let placeholder: String
     private var text: String = ""
     private var isFieldFocused = false
+    private var isTextSelected = false
+    private var selectionFillColor: UIColor = UIColor.systemBlue.withAlphaComponent(0.22)
     private var textFont: UIFont = .systemFont(ofSize: 14)
     private var labelFont: UIFont = .systemFont(ofSize: 11.5)
     private var textColor: UIColor = .label
@@ -368,6 +797,8 @@ private final class WordCardFieldControl: UIControl {
     func apply(
         text: String,
         focused: Bool,
+        textSelected: Bool,
+        selectionFillColor: UIColor,
         textFont: UIFont,
         labelFont: UIFont,
         textColor: UIColor,
@@ -382,6 +813,8 @@ private final class WordCardFieldControl: UIControl {
     ) {
         self.text = text
         self.isFieldFocused = focused
+        self.isTextSelected = textSelected
+        self.selectionFillColor = selectionFillColor
         self.textFont = textFont
         self.labelFont = labelFont
         self.textColor = textColor
@@ -424,7 +857,8 @@ private final class WordCardFieldControl: UIControl {
         let valueAvail = max(0, valueRight - valueX)
         let caretW: CGFloat = 1.6
         let caretGap: CGFloat = 2
-        let textMaxW = max(0, valueAvail - (isFieldFocused ? (caretW + caretGap) : 0))
+        let needsCaret = isFieldFocused && !isTextSelected
+        let textMaxW = max(0, valueAvail - (needsCaret ? (caretW + caretGap) : 0))
 
         let valuePlaced = KeyTaoIOSTextMetrics.placement(for: textFont, boxHeight: innerH)
         cachedValuePlaced = valuePlaced
@@ -496,12 +930,25 @@ private final class WordCardFieldControl: UIControl {
         let valueAvail = max(0, valueRight - valueX)
         let caretW: CGFloat = 1.6
         let caretGap: CGFloat = 2
-        let textMaxW = max(0, valueAvail - (isFieldFocused ? (caretW + caretGap) : 0))
+        let needsCaret = isFieldFocused && !isTextSelected
+        let textMaxW = max(0, valueAvail - (needsCaret ? (caretW + caretGap) : 0))
 
         ctx.saveGState()
-        ctx.clip(to: CGRect(x: valueX, y: rect.minY, width: valueAvail, height: rect.height))
+        ctx.clip(to: CGRect(x: valueX - 2, y: rect.minY, width: valueAvail + 4, height: rect.height))
         var caretX = valueX
         if !cachedDisplayText.isEmpty {
+            if isTextSelected {
+                let markH = min(innerH - 2, max(16, valuePlaced.font.pointSize * 1.28))
+                let markW = min(valueAvail + 2, cachedDisplayWidth + 4)
+                let markRect = CGRect(
+                    x: valueX - 2,
+                    y: rect.midY - markH * 0.5,
+                    width: markW,
+                    height: markH
+                )
+                selectionFillColor.setFill()
+                UIBezierPath(roundedRect: markRect, cornerRadius: 3.5).fill()
+            }
             KeyTaoIOSTextMetrics.drawTextAtBaseline(
                 cachedDisplayText,
                 rect: CGRect(x: valueX, y: innerTop, width: max(cachedDisplayWidth, textMaxW), height: innerH),
@@ -512,7 +959,7 @@ private final class WordCardFieldControl: UIControl {
             )
             caretX = min(valueRight - caretW, valueX + cachedDisplayWidth + caretGap)
         }
-        if isFieldFocused && valueAvail >= caretW {
+        if needsCaret && valueAvail >= caretW {
             let caretH = min(innerH - 6, max(12, valuePlaced.font.pointSize * 1.15))
             let caretRect = CGRect(x: caretX, y: rect.midY - caretH * 0.5, width: caretW, height: caretH)
             caretColor.setFill()

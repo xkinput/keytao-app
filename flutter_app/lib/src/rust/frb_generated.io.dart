@@ -166,6 +166,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  CodeSuggestionDto dco_decode_box_autoadd_code_suggestion_dto(dynamic raw);
+
+  @protected
   DebugLogFileDto dco_decode_box_autoadd_debug_log_file_dto(dynamic raw);
 
   @protected
@@ -274,6 +277,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   CloudTransferProgressDto dco_decode_cloud_transfer_progress_dto(dynamic raw);
+
+  @protected
+  CodeSuggestionDto dco_decode_code_suggestion_dto(dynamic raw);
+
+  @protected
+  CodeSuggestionItemDto dco_decode_code_suggestion_item_dto(dynamic raw);
 
   @protected
   ComponentVersionsDto dco_decode_component_versions_dto(dynamic raw);
@@ -412,6 +421,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<AccountBadgeDto> dco_decode_list_account_badge_dto(dynamic raw);
+
+  @protected
+  List<CodeSuggestionItemDto> dco_decode_list_code_suggestion_item_dto(
+    dynamic raw,
+  );
 
   @protected
   List<DictionaryRowDto> dco_decode_list_dictionary_row_dto(dynamic raw);
@@ -697,6 +711,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   CloudTransferProgressDto?
   dco_decode_opt_box_autoadd_cloud_transfer_progress_dto(dynamic raw);
+
+  @protected
+  CodeSuggestionDto? dco_decode_opt_box_autoadd_code_suggestion_dto(
+    dynamic raw,
+  );
 
   @protected
   DebugLogFileDto? dco_decode_opt_box_autoadd_debug_log_file_dto(dynamic raw);
@@ -1124,6 +1143,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  CodeSuggestionDto sse_decode_box_autoadd_code_suggestion_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   DebugLogFileDto sse_decode_box_autoadd_debug_log_file_dto(
     SseDeserializer deserializer,
   );
@@ -1256,6 +1280,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   CloudTransferProgressDto sse_decode_cloud_transfer_progress_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  CodeSuggestionDto sse_decode_code_suggestion_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  CodeSuggestionItemDto sse_decode_code_suggestion_item_dto(
     SseDeserializer deserializer,
   );
 
@@ -1448,6 +1482,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<AccountBadgeDto> sse_decode_list_account_badge_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<CodeSuggestionItemDto> sse_decode_list_code_suggestion_item_dto(
     SseDeserializer deserializer,
   );
 
@@ -1817,6 +1856,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   CloudTransferProgressDto?
   sse_decode_opt_box_autoadd_cloud_transfer_progress_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  CodeSuggestionDto? sse_decode_opt_box_autoadd_code_suggestion_dto(
     SseDeserializer deserializer,
   );
 
@@ -2363,6 +2407,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_code_suggestion_dto(
+    CodeSuggestionDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_debug_log_file_dto(
     DebugLogFileDto self,
     SseSerializer serializer,
@@ -2524,6 +2574,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_cloud_transfer_progress_dto(
     CloudTransferProgressDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_code_suggestion_dto(
+    CodeSuggestionDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_code_suggestion_item_dto(
+    CodeSuggestionItemDto self,
     SseSerializer serializer,
   );
 
@@ -2767,6 +2829,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_account_badge_dto(
     List<AccountBadgeDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_code_suggestion_item_dto(
+    List<CodeSuggestionItemDto> self,
     SseSerializer serializer,
   );
 
@@ -3214,6 +3282,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_cloud_transfer_progress_dto(
     CloudTransferProgressDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_code_suggestion_dto(
+    CodeSuggestionDto? self,
     SseSerializer serializer,
   );
 

@@ -1243,6 +1243,11 @@ final class KeyTaoIOSEngine {
         return (try? decoder.decode([KeyTaoRimePackage].self, from: Data(json.utf8))) ?? []
     }
 
+    func activePackageKey() -> String? {
+        guard let session else { return nil }
+        return ownedCString(keytao_session_loaded_package_key(session))
+    }
+
     func schemaSwitches() -> [KeyTaoRimeSchemaSwitch] {
         guard let session,
               let json = ownedCString(keytao_session_schema_switches_json(session)),
@@ -1641,5 +1646,142 @@ final class KeyTaoIOSEngine {
             return (nil, modificationTime)
         }
         return (UIImage(cgImage: image), modificationTime)
+    }
+}
+
+/// Ephemeral HTTP client for 键道6 code suggestions while the inline word card is open.
+/// Mirrors `KeyTaoIOSCloudPredictionClient` safety rules: no cookies, no disk cache,
+/// no user-identifying headers, no redirects, 4 s timeout, 64 KB response limit, and
+/// full session invalidation when the card closes or the keyboard hides.
+final class KeyTaoIOSCodeSuggestClient: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private final class Flight {
+        let task: URLSessionDataTask
+        var data = Data()
+        var completion: ((KeyTaoWordCodeSuggestResponse?) -> Void)?
+
+        init(task: URLSessionDataTask, completion: @escaping (KeyTaoWordCodeSuggestResponse?) -> Void) {
+            self.task = task
+            self.completion = completion
+        }
+    }
+
+    private let lock = NSLock()
+    private var session: URLSession?
+    private var flight: Flight?
+
+    deinit {
+        invalidateAndCancel()
+    }
+
+    func fetch(
+        word: String,
+        hasFullAccess: Bool,
+        completion: @escaping (KeyTaoWordCodeSuggestResponse?) -> Void
+    ) {
+        guard hasFullAccess, let url = KeyTaoWordCodeSuggestRequest.url(for: word) else {
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
+        var request = URLRequest(url: url, timeoutInterval: KeyTaoWordCodeSuggestRequest.timeoutSeconds)
+        request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.httpShouldHandleCookies = false
+
+        lock.lock()
+        let previous = flight
+        flight = nil
+        let activeSession = session ?? makeSession()
+        session = activeSession
+        let task = activeSession.dataTask(with: request)
+        let current = Flight(task: task, completion: completion)
+        flight = current
+        lock.unlock()
+
+        previous?.completion = nil
+        previous?.task.cancel()
+        task.resume()
+    }
+
+    func cancelCurrent() {
+        lock.lock()
+        let pending = flight
+        flight = nil
+        lock.unlock()
+        pending?.completion = nil
+        pending?.task.cancel()
+    }
+
+    func invalidateAndCancel() {
+        lock.lock()
+        let pending = flight
+        flight = nil
+        let activeSession = session
+        session = nil
+        lock.unlock()
+        pending?.completion = nil
+        pending?.task.cancel()
+        activeSession?.invalidateAndCancel()
+    }
+
+    private func makeSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = KeyTaoWordCodeSuggestRequest.timeoutSeconds
+        config.timeoutIntervalForResource = KeyTaoWordCodeSuggestRequest.timeoutSeconds
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        config.urlCredentialStorage = nil
+        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        let ok = (response as? HTTPURLResponse)?.statusCode == 200
+            && response.expectedContentLength <= Int64(KeyTaoWordCodeSuggestRequest.maxResponseBytes)
+        completionHandler(ok ? .allow : .cancel)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let flight, flight.task === dataTask else { return }
+        guard data.count <= KeyTaoWordCodeSuggestRequest.maxResponseBytes - flight.data.count else {
+            dataTask.cancel()
+            return
+        }
+        flight.data.append(data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        guard let current = flight, current.task === task else {
+            lock.unlock()
+            return
+        }
+        flight = nil
+        let payload = error == nil ? current.data : nil
+        let completion = current.completion
+        current.completion = nil
+        lock.unlock()
+
+        let parsed = payload.flatMap { KeyTaoWordCodeSuggestResponse.parse(data: $0) }
+        guard let completion else { return }
+        DispatchQueue.main.async {
+            completion(parsed)
+        }
     }
 }

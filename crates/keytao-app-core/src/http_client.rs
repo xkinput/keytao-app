@@ -15,6 +15,7 @@ pub(crate) enum ClientProfile {
         timeout: Duration,
     },
     CloudStorage,
+    CodeSuggest,
     Learning,
 }
 

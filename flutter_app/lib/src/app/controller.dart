@@ -2282,11 +2282,12 @@ class AppController extends ChangeNotifier {
 
   String userDictionaryPackage(String key) {
     if (!isKeytaoScheme(key)) return key;
-    if (installedPackageFor('keytao') == null &&
-        activeIsolatedPackageKey == 'builtin/keytao') {
+    final installed = installedPackageFor('keytao');
+    if (installed?.source == 'official') return 'keytao';
+    if (installed == null && activeIsolatedPackageKey == 'builtin/keytao') {
       return 'builtin/keytao';
     }
-    return 'keytao';
+    return key;
   }
 
   bool canContributeDictionary(String package, String? schema) {

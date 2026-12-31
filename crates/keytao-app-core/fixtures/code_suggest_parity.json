@@ -1,0 +1,153 @@
+{
+  "parseCases": [
+    {
+      "id": "C1",
+      "description": "Real 方案库 response: fxk taken by other word, fxko/fxkoo/fxkooo free",
+      "word": "方案库",
+      "rawApiJson": "{\"word\":\"方案库\",\"codes\":[\"fxk\",\"fxko\",\"fxkoo\",\"fxkooo\"],\"candidateOccupancy\":[{\"code\":\"fxk\",\"occupants\":[{\"word\":\"复选框\",\"weight\":100}]},{\"code\":\"fxko\",\"occupants\":[]},{\"code\":\"fxkoo\",\"occupants\":[]},{\"code\":\"fxkooo\",\"occupants\":[]}],\"suggestion\":\"fxko\"}",
+      "normalizedResult": {
+        "suggestion": "fxko",
+        "codes": [
+          { "code": "fxko", "taken_by": null },
+          { "code": "fxkoo", "taken_by": null },
+          { "code": "fxkooo", "taken_by": null },
+          { "code": "fxk", "taken_by": "复选框" }
+        ]
+      },
+      "expectedSuggestion": "fxko",
+      "expectedChips": [
+        { "code": "fxko", "secondary": null, "taken": false },
+        { "code": "fxkoo", "secondary": null, "taken": false },
+        { "code": "fxkooo", "secondary": null, "taken": false },
+        { "code": "fxk", "secondary": "复选框", "taken": true }
+      ]
+    },
+    {
+      "id": "C2",
+      "description": "Real 高铁站 response: gtq taken by same word (已收录 first)",
+      "word": "高铁站",
+      "rawApiJson": "{\"word\":\"高铁站\",\"codes\":[\"gtq\",\"gtqo\",\"gtqoi\",\"gtqoio\"],\"candidateOccupancy\":[{\"code\":\"gtq\",\"occupants\":[{\"word\":\"高铁站\",\"weight\":100}]},{\"code\":\"gtqo\",\"occupants\":[]},{\"code\":\"gtqoi\",\"occupants\":[]},{\"code\":\"gtqoio\",\"occupants\":[]}],\"suggestion\":\"gtqo\"}",
+      "normalizedResult": {
+        "suggestion": "gtqo",
+        "codes": [
+          { "code": "gtq", "taken_by": "高铁站" },
+          { "code": "gtqo", "taken_by": null },
+          { "code": "gtqoi", "taken_by": null },
+          { "code": "gtqoio", "taken_by": null }
+        ]
+      },
+      "expectedSuggestion": "gtqo",
+      "expectedChips": [
+        { "code": "gtq", "secondary": "已收录", "taken": true },
+        { "code": "gtqo", "secondary": null, "taken": false },
+        { "code": "gtqoi", "secondary": null, "taken": false },
+        { "code": "gtqoio", "secondary": null, "taken": false }
+      ]
+    },
+    {
+      "id": "C3",
+      "description": "Suggestion is not the first free code: promoted to front of free chips",
+      "word": "测词",
+      "rawApiJson": "{\"codes\":[\"a\",\"b\",\"c\"],\"candidateOccupancy\":[{\"code\":\"a\",\"occupants\":[{\"word\":\"甲\"}]}],\"suggestion\":\"c\"}",
+      "normalizedResult": {
+        "suggestion": "c",
+        "codes": [
+          { "code": "c", "taken_by": null },
+          { "code": "b", "taken_by": null },
+          { "code": "a", "taken_by": "甲" }
+        ]
+      },
+      "expectedSuggestion": "c",
+      "expectedChips": [
+        { "code": "c", "secondary": null, "taken": false },
+        { "code": "b", "secondary": null, "taken": false },
+        { "code": "a", "secondary": "甲", "taken": true }
+      ]
+    },
+    {
+      "id": "C4",
+      "description": "Empty codes with non-empty suggestion yields no suggestion and no chips",
+      "word": "测词",
+      "rawApiJson": "{\"codes\":[],\"suggestion\":\"x\"}",
+      "normalizedResult": {
+        "suggestion": null,
+        "codes": []
+      },
+      "expectedSuggestion": null,
+      "expectedChips": []
+    },
+    {
+      "id": "C5",
+      "description": "Mixed-case codes and suggestion normalized to lowercase before occupancy match",
+      "word": "方案库",
+      "rawApiJson": "{\"codes\":[\" FXK \",\"fxko\"],\"candidateOccupancy\":[{\"code\":\"fxk\",\"occupants\":[{\"word\":\"复选框\"}]}],\"suggestion\":\"FXKO\"}",
+      "normalizedResult": {
+        "suggestion": "fxko",
+        "codes": [
+          { "code": "fxko", "taken_by": null },
+          { "code": "fxk", "taken_by": "复选框" }
+        ]
+      },
+      "expectedSuggestion": "fxko",
+      "expectedChips": [
+        { "code": "fxko", "secondary": null, "taken": false },
+        { "code": "fxk", "secondary": "复选框", "taken": true }
+      ]
+    },
+    {
+      "id": "C6",
+      "description": "Codes containing whitespace or invalid non-ASCII characters are dropped",
+      "word": "方案库",
+      "rawApiJson": "{\"codes\":[\"fx ko\",\"fx\\tko\",\"fx中\",\"fxkoo\"],\"suggestion\":\"fx ko\"}",
+      "normalizedResult": {
+        "suggestion": "fxkoo",
+        "codes": [
+          { "code": "fxkoo", "taken_by": null }
+        ]
+      },
+      "expectedSuggestion": "fxkoo",
+      "expectedChips": [
+        { "code": "fxkoo", "secondary": null, "taken": false }
+      ]
+    }
+  ],
+  "wordValidationCases": [
+    { "id": "C7-u3007", "input": "〇", "expected": "〇" },
+    { "id": "C7-ext-i", "input": "\uD87A\uDFF0", "expected": "\uD87A\uDFF0" },
+    { "id": "C7-han-emoji", "input": "高😀", "expected": "高😀" },
+    { "id": "C7-emoji-only", "input": "😀", "expected": null },
+    { "id": "C7-latin-only", "input": "hello", "expected": null },
+    { "id": "C7-mixed-latin-han", "input": "AI助手", "expected": "AI助手" },
+    { "id": "C7-trimmed", "input": "  高铁站  ", "expected": "高铁站" },
+    { "id": "C7-inner-space", "input": "高铁 站", "expected": "高铁 站" },
+    { "id": "C7-max-32-scalars", "input": "高😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀", "expected": "高😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀" },
+    { "id": "C7-over-32-scalars", "input": "高😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀", "expected": null }
+  ],
+  "interactionCases": {
+    "C8": { "word": "方案库", "initialSuggestion": "fxko", "typed": "g", "expectedCode": "g", "expectedSelected": false },
+    "C9": { "word": "方案库", "initialSuggestion": "fxko", "expectedAfterBackspace": "", "expectedSelected": false },
+    "C10": { "word": "方案库", "initialSuggestion": "fxko", "userTyped": "fx", "expectedAfterClear": "fxko", "expectedAfterSecondBackspace": "" },
+    "C11": { "firstWord": "方案", "firstSuggestion": "fa", "secondWord": "方案库", "expectedCodeBeforeReply": "", "expectedSubmitBlocked": true },
+    "C12": { "firstWord": "方案", "firstSuggestion": "fa", "secondWord": "方案库", "expectedCodeAfterFailure": "" }
+  },
+  "schemeChecks": [
+    { "id": "C13-official-keytao", "packageKey": "keytao", "schemaId": "keytao", "expected": true },
+    { "id": "C13-official-dz", "packageKey": "keytao", "schemaId": "keytao-dz", "expected": true },
+    { "id": "C13-official-bj", "packageKey": "keytao", "schemaId": "keytao-bj", "expected": true },
+    { "id": "C13-official-yjl", "packageKey": "keytao", "schemaId": "keytao-yjl", "expected": true },
+    { "id": "C13-builtin-keytao", "packageKey": "builtin/keytao", "schemaId": "keytao", "expected": true },
+    { "id": "C13-builtin-dz", "packageKey": "builtin/keytao", "schemaId": "keytao-dz", "expected": true },
+    { "id": "C13-builtin-bj", "packageKey": "builtin/keytao", "schemaId": "keytao-bj", "expected": true },
+    { "id": "C13-builtin-yjl", "packageKey": "builtin/keytao", "schemaId": "keytao-yjl", "expected": true },
+    { "id": "C13-easy-en", "packageKey": "keytao", "schemaId": "easy_en", "expected": false },
+    { "id": "C13-builtin-easy-en", "packageKey": "builtin/keytao", "schemaId": "easy_en", "expected": false },
+    { "id": "C14-no-prefix-rule", "packageKey": "builtin/keytao", "schemaId": "keytao-custom", "expected": false },
+    { "id": "C14-unknown-pkg-keytao", "packageKey": null, "schemaId": "keytao", "expected": false },
+    { "id": "C14-unknown-pkg-dz", "packageKey": null, "schemaId": "keytao-dz", "expected": false },
+    { "id": "C14-unknown-pkg-market", "packageKey": null, "schemaId": "keytao-market", "expected": false },
+    { "id": "C14-keydo", "packageKey": "keydo", "schemaId": "keydo", "expected": false },
+    { "id": "C14-local-keytao", "packageKey": "local-keytao", "schemaId": "keytao", "expected": false },
+    { "id": "C14-schema-as-pkg", "packageKey": "keytao-dz", "schemaId": "keytao-dz", "expected": false },
+    { "id": "C14-xmjd", "packageKey": "xmjd", "schemaId": "xmjd", "expected": false }
+  ]
+}
