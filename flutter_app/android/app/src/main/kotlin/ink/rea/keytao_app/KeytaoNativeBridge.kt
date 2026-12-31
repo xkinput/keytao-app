@@ -611,10 +611,17 @@ object KeytaoNativeBridge {
     // Performs a network request. Call from a background thread.
     external fun nativeSuggestKeytaoCodes(word: String): String?
 
+    external fun nativeCancelKeytaoCodeSuggest()
+
     internal fun suggestKeytaoCodes(word: String): KeytaoCodeSuggestionResult? {
         if (!loaded || word.isBlank()) return null
         val raw = runCatching { nativeSuggestKeytaoCodes(word) }.getOrNull() ?: return null
         return KeytaoCodeSuggestionResult.fromJson(raw)
+    }
+
+    internal fun cancelKeytaoCodeSuggest() {
+        if (!loaded) return
+        runCatching { nativeCancelKeytaoCodeSuggest() }
     }
 
     external fun nativeTriggerArmedPrediction(session: Long): Boolean

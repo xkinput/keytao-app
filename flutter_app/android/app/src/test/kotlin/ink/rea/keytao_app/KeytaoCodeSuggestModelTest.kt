@@ -21,10 +21,10 @@ class KeytaoCodeSuggestModelTest {
     private val fanganku = KeytaoCodeSuggestionResult(
         suggestion = "fxko",
         codes = listOf(
-            KeytaoCodeSuggestionItem("fxk", "复选框"),
             KeytaoCodeSuggestionItem("fxko", null),
             KeytaoCodeSuggestionItem("fxkoo", null),
             KeytaoCodeSuggestionItem("fxkooo", null),
+            KeytaoCodeSuggestionItem("fxk", "复选框"),
         ),
     )
 
@@ -42,23 +42,19 @@ class KeytaoCodeSuggestModelTest {
     fun `rule 1 and 2 - debounce 400ms, immediate on open, auto-fill selected, replace on type, remove on backspace, chip order`() {
         val model = KeytaoCodeSuggestModel(enabled = true)
 
-        // Typing schedules 400ms debounce.
         val effect = model.onWordChanged("方案库")
         assertTrue(effect is CodeSuggestEffect.ScheduleDebounce)
         val sched = effect as CodeSuggestEffect.ScheduleDebounce
         assertEquals("方案库", sched.word)
         assertEquals(400L, sched.delayMs)
 
-        // Debounce fires -> fetch now.
         val fetch = model.onDebounceFired(sched.token, sched.word)
         assertEquals(CodeSuggestEffect.FetchNow(sched.token, "方案库"), fetch)
 
-        // Result fills first free code selected.
         model.onFetchResult(sched.token, "方案库", fanganku)
         assertEquals("fxko", model.codeText)
         assertTrue(model.isSuggestionSelected)
 
-        // Chip order matches picture: free first, taken by other word last.
         val chips = model.chips()
         assertEquals(listOf("fxko", "fxkoo", "fxkooo", "fxk"), chips.map { it.code })
         assertTrue(chips[0].isSelected)
@@ -67,12 +63,10 @@ class KeytaoCodeSuggestModelTest {
         assertTrue(chips[3].isTaken)
         assertEquals("复选框", chips[3].secondaryLabel)
 
-        // First typed letter replaces the selected suggestion.
         model.onCodeAppend("a")
         assertEquals("a", model.codeText)
         assertFalse(model.isSuggestionSelected)
 
-        // Emptying returns suggestion selected, then backspace removes it completely.
         model.onCodeDeleteLast { it.dropLast(1) }
         assertEquals("fxko", model.codeText)
         assertTrue(model.isSuggestionSelected)
@@ -80,13 +74,11 @@ class KeytaoCodeSuggestModelTest {
         assertEquals("", model.codeText)
         assertFalse(model.isSuggestionSelected)
 
-        // Tapping any chip (including taken one) puts its code into the field.
         model.onChipSelected("fxk")
         assertEquals("fxk", model.codeText)
         assertFalse(model.isSuggestionSelected)
         assertTrue(model.chips().first { it.code == "fxk" }.isSelected)
 
-        // Opening with a prefilled word fetches immediately (0ms) and puts 已收录 first.
         val prefilled = KeytaoCodeSuggestModel(enabled = true, initialWord = "高铁站")
         val openEffect = prefilled.onOpen()
         assertTrue(openEffect is CodeSuggestEffect.FetchNow)
@@ -109,20 +101,17 @@ class KeytaoCodeSuggestModelTest {
         val fetch = model.onDebounceFired(sched.token, sched.word) as CodeSuggestEffect.FetchNow
         model.onFetchResult(fetch.token, fetch.word, fanganku)
 
-        // Code stays user-typed, chips still show with none highlighted.
         assertEquals("fx", model.codeText)
         assertFalse(model.isSuggestionSelected)
         assertEquals(4, model.chips().size)
         assertTrue(model.chips().none { it.isSelected })
 
-        // Emptying code field gives suggestion back (selected).
         model.onCodeDeleteLast { it.dropLast(1) }
         assertEquals("f", model.codeText)
         model.onCodeDeleteLast { it.dropLast(1) }
         assertEquals("fxko", model.codeText)
         assertTrue(model.isSuggestionSelected)
 
-        // Edit mode never auto-fills even if emptied.
         val edit = KeytaoCodeSuggestModel(enabled = true, isEditMode = true, initialWord = "方案库", initialCode = "old")
         val editFetch = edit.onOpen() as CodeSuggestEffect.FetchNow
         edit.onFetchResult(editFetch.token, editFetch.word, fanganku)
@@ -133,27 +122,12 @@ class KeytaoCodeSuggestModelTest {
     }
 
     @Test
-    fun `rule 4 - only official keytao package and four official schemas enable suggestions`() {
-        assertTrue(isKeytaoSuggestPackage("keytao", "keytao"))
-        assertTrue(isKeytaoSuggestPackage("keytao", "keytao-dz"))
-        assertTrue(isKeytaoSuggestPackage("builtin/keytao", "keytao-bj"))
-        assertTrue(isKeytaoSuggestPackage("builtin/keytao", "keytao-yjl"))
-        assertFalse(isKeytaoSuggestPackage(null, "keytao-bj"))
-        assertFalse(isKeytaoSuggestPackage(null, "keytao-market"))
-        assertFalse(isKeytaoSuggestPackage("keytao", "easy_en"))
-        assertFalse(isKeytaoSuggestPackage("builtin/keytao", "keytao-custom"))
-        assertFalse(isKeytaoSuggestPackage("xmjd", "xmjd"))
-        assertFalse(isKeytaoSuggestPackage("local-keytao", "keytao"))
-        assertFalse(isKeytaoSuggestPackage("txjx", "txjx"))
-
+    fun `rule 4 and 5 - disabled model, offline failure, empty result, and invalid words stay silent`() {
         val disabled = KeytaoCodeSuggestModel(enabled = false, initialWord = "方案库")
         assertEquals(CodeSuggestEffect.None, disabled.onOpen())
         assertEquals(CodeSuggestEffect.None, disabled.onWordChanged("高铁站"))
         assertTrue(disabled.chips().isEmpty())
-    }
 
-    @Test
-    fun `rule 5 - offline error or empty codes yields empty chips without touching user code`() {
         val model = KeytaoCodeSuggestModel(enabled = true)
         val sched = model.onWordChanged("方案库") as CodeSuggestEffect.ScheduleDebounce
         val fetch = model.onDebounceFired(sched.token, sched.word) as CodeSuggestEffect.FetchNow
@@ -161,12 +135,10 @@ class KeytaoCodeSuggestModelTest {
         assertTrue(model.chips().isEmpty())
         assertEquals("", model.codeText)
 
-        // Empty codes payload also leaves chips empty.
         model.onFetchResult(fetch.token, fetch.word, KeytaoCodeSuggestionResult.EMPTY)
         assertTrue(model.chips().isEmpty())
         assertEquals("", model.codeText)
 
-        // Non-Han or >32-char words never trigger a request.
         assertEquals(CodeSuggestEffect.CancelPending, model.onWordChanged("english"))
         assertEquals(CodeSuggestEffect.None, model.onWordChanged("字".repeat(33)))
     }
@@ -182,7 +154,6 @@ class KeytaoCodeSuggestModelTest {
         model.onFetchResult(f2.token, f2.word, gaotiezhan)
         assertEquals("gtqo", model.codeText)
 
-        // Late answer for old word is dropped.
         model.onFetchResult(
             f1.token,
             f1.word,
@@ -191,7 +162,6 @@ class KeytaoCodeSuggestModelTest {
         assertEquals("gtqo", model.codeText)
         assertEquals(listOf("gtq", "gtqo", "gtqoi", "gtqoio"), model.chips().map { it.code })
 
-        // Switch to 方案库 (new fetch), then back to 高铁站 (immediate cache hit -> CancelPending, no fetch!).
         val s3 = model.onWordChanged("方案库") as CodeSuggestEffect.ScheduleDebounce
         val f3 = model.onDebounceFired(s3.token, s3.word) as CodeSuggestEffect.FetchNow
         model.onFetchResult(f3.token, f3.word, fanganku)
@@ -200,7 +170,6 @@ class KeytaoCodeSuggestModelTest {
         assertEquals(CodeSuggestEffect.CancelPending, model.onWordChanged("高铁站"))
         assertEquals("gtqo", model.codeText)
 
-        // Closing card drops cache and ignores late results.
         model.close()
         assertTrue(model.chips().isEmpty())
         model.onFetchResult(f3.token, "高铁站", gaotiezhan)
@@ -209,19 +178,17 @@ class KeytaoCodeSuggestModelTest {
 
     @Test
     fun `json parser distinguishes failed null from empty result and degrades safely`() {
-        val raw = """{"suggestion":"fxko","codes":[{"code":"fxk","taken_by":"复选框"},{"code":"fxko","taken_by":null}]}"""
+        val raw = """{"suggestion":"fxko","codes":[{"code":"fxko","taken_by":null},{"code":"fxk","taken_by":"复选框"}]}"""
         val parsed = KeytaoCodeSuggestionResult.fromJson(raw)!!
         assertEquals("fxko", parsed.suggestion)
         assertEquals(2, parsed.codes.size)
-        assertEquals("复选框", parsed.codes[0].takenBy)
-        assertNull(parsed.codes[1].takenBy)
+        assertNull(parsed.codes[0].takenBy)
+        assertEquals("复选框", parsed.codes[1].takenBy)
 
-        // Valid empty result ("nothing found") returns EMPTY (cacheable).
         assertEquals(
             KeytaoCodeSuggestionResult.EMPTY,
             KeytaoCodeSuggestionResult.fromJson("""{"suggestion":null,"codes":[]}"""),
         )
-        // Null, blank, or malformed payload returns null (failed, not cacheable).
         assertNull(KeytaoCodeSuggestionResult.fromJson(null))
         assertNull(KeytaoCodeSuggestionResult.fromJson(""))
         assertNull(KeytaoCodeSuggestionResult.fromJson("not json"))
@@ -233,7 +200,6 @@ class KeytaoCodeSuggestModelTest {
             File("../../../crates/keytao-app-core/fixtures/code_suggest_parity.json").readText(),
         )
 
-        // C1-C6: normalized Rust result -> suggestion and chip order
         val parseCases = fixture.getJSONArray("parseCases")
         for (i in 0 until parseCases.length()) {
             val c = parseCases.getJSONObject(i)
@@ -263,7 +229,6 @@ class KeytaoCodeSuggestModelTest {
             }
         }
 
-        // C7: word validation
         val wordCases = fixture.getJSONArray("wordValidationCases")
         for (i in 0 until wordCases.length()) {
             val c = wordCases.getJSONObject(i)
@@ -284,7 +249,6 @@ class KeytaoCodeSuggestModelTest {
         assertEquals(c8.getString("expectedCode"), m8.codeText)
         assertEquals(c8.getBoolean("expectedSelected"), m8.isSuggestionSelected)
 
-        // C10 + C9
         m8.onCodeDeleteLast { it.dropLast(1) }
         assertEquals(interactions.getJSONObject("C10").getString("expectedAfterClear"), m8.codeText)
         assertTrue(m8.isSuggestionSelected)
@@ -292,7 +256,25 @@ class KeytaoCodeSuggestModelTest {
         assertEquals(interactions.getJSONObject("C9").getString("expectedAfterBackspace"), m8.codeText)
         assertFalse(m8.isSuggestionSelected)
 
-        // C13-C14: scheme checks
+        // C11 & C12: word change clears stale suggestion and failure leaves empty
+        val c11 = interactions.getJSONObject("C11")
+        val c12 = interactions.getJSONObject("C12")
+        val m11 = KeytaoCodeSuggestModel(enabled = true)
+        val s11 = m11.onWordChanged(c11.getString("firstWord")) as CodeSuggestEffect.ScheduleDebounce
+        val f11 = m11.onDebounceFired(s11.token, s11.word) as CodeSuggestEffect.FetchNow
+        val firstSug = c11.getString("firstSuggestion")
+        m11.onFetchResult(
+            f11.token,
+            f11.word,
+            KeytaoCodeSuggestionResult(firstSug, listOf(KeytaoCodeSuggestionItem(firstSug, null))),
+        )
+        val s12 = m11.onWordChanged(c11.getString("secondWord")) as CodeSuggestEffect.ScheduleDebounce
+        assertEquals(c11.getString("expectedCodeBeforeReply"), m11.codeText)
+        assertTrue(m11.chips().isEmpty())
+        val f12 = m11.onDebounceFired(s12.token, s12.word) as CodeSuggestEffect.FetchNow
+        m11.onFetchResult(f12.token, f12.word, null, cacheable = false)
+        assertEquals(c12.getString("expectedCodeAfterFailure"), m11.codeText)
+
         val schemeChecks = fixture.getJSONArray("schemeChecks")
         for (i in 0 until schemeChecks.length()) {
             val c = schemeChecks.getJSONObject(i)
@@ -334,7 +316,6 @@ class KeytaoCodeSuggestModelTest {
         assertEquals("fa", popup.currentCode)
         assertTrue(popup.isCodeSuggestionSelected)
 
-        // Changing word to 方案库 immediately clears stale preselected code and chips; submit is blocked.
         popup.appendText("库")
         assertEquals("", popup.currentCode)
         assertFalse(popup.isCodeSuggestionSelected)
@@ -342,13 +323,11 @@ class KeytaoCodeSuggestModelTest {
         popup.submit()
         assertTrue("Must not submit stale code for new word", submitted.isEmpty())
 
-        // Failed fetch leaves both empty and is NOT cached.
         failNext = true
         scheduled.removeAt(0).second.run()
         assertEquals("", popup.currentCode)
         assertTrue(popup.suggestModel.chips().isEmpty())
 
-        // Switching back to 方案 (cached immediately!) and then to 方案库 retries network because failure was not cached.
         failNext = false
         popup.focusField(KeytaoQuickAddPopup.Field.WORD)
         popup.deleteLastUnit { it.dropLast(1) }
@@ -358,7 +337,6 @@ class KeytaoCodeSuggestModelTest {
         assertEquals("fxko", popup.currentCode)
         assertEquals(2, fetched.count { it == "方案库" })
 
-        // User-typed code is never touched when changing word.
         popup.focusField(KeytaoQuickAddPopup.Field.CODE)
         popup.appendText("mycd")
         popup.focusField(KeytaoQuickAddPopup.Field.WORD)
@@ -368,11 +346,11 @@ class KeytaoCodeSuggestModelTest {
     }
 
     @Test
-    fun `submit cancels pending suggest timer, ignores late answers while busy, and commits open composition first`() {
+    fun `MF4 and MF6 - failed save reschedules suggestions, composing submit commits and stays open, 0-candidate preserves preedit`() {
         val scheduled = mutableListOf<Pair<Long, Runnable>>()
         val submitted = mutableListOf<Pair<String, String>>()
         var pendingDeliver: ((KeytaoCodeSuggestionResult?) -> Unit)? = null
-        var committedText: String? = "库"
+        var compositionResponse: Pair<String, String>? = null
         val popup = KeytaoQuickAddPopup(
             context = android.content.ContextWrapper(null),
             packageKey = "keytao",
@@ -381,8 +359,8 @@ class KeytaoCodeSuggestModelTest {
             onSwitchField = {},
             onSubmit = { w, c -> submitted.add(w to c) },
             onCommitComposition = {
-                val out = committedText
-                committedText = null
+                val out = compositionResponse
+                compositionResponse = null
                 out
             },
             onFetchCodeSuggestions = { _, deliver -> pendingDeliver = deliver },
@@ -391,152 +369,202 @@ class KeytaoCodeSuggestModelTest {
             onDismissed = {},
         )
 
-        // Small 2: user types '方案', sets custom code 'mycd', returns to word with open composition '库', taps 添加.
+        // MF6 (0 candidates): raw letters stay visible in card, nothing is saved.
         popup.appendText("方案")
         popup.focusField(KeytaoQuickAddPopup.Field.CODE)
         popup.appendText("mycd")
         popup.focusField(KeytaoQuickAddPopup.Field.WORD)
+        popup.setPreedit("zzzz")
+        compositionResponse = "" to "zzzz"
+        popup.submit()
+        assertTrue("0-candidate submit must not save", submitted.isEmpty())
+        assertEquals("zzzz", popup.currentPreedit)
+        assertEquals("方案", popup.currentWord)
+
+        // MF6 (candidate available): commits into word field and stays open with fresh suggestions; next tap saves.
         popup.setPreedit("ku")
-        // Pending debounce timer is scheduled; submit must commit '库', cancel pending timer, and submit ('方案库', 'mycd').
+        compositionResponse = "库" to ""
+        popup.submit()
+        assertTrue("First tap commits composition and keeps card open", submitted.isEmpty())
+        assertEquals("方案库", popup.currentWord)
+        assertEquals("", popup.currentPreedit)
+        assertEquals(1, scheduled.size)
+
+        // Second tap submits and cancels pending timer.
         popup.submit()
         assertEquals(listOf("方案库" to "mycd"), submitted)
         assertTrue("Pending debounce timer must be cancelled on submit", scheduled.isEmpty())
 
-        // Reset via showError, start an in-flight request, then submit and deliver while busy -> must not mutate code/chips.
-        popup.showError("retry")
-        popup.appendText("台")
-        scheduled.removeAt(0).second.run()
-        popup.submit()
+        // Late answer while busy does not mutate code or chips.
         pendingDeliver?.invoke(fanganku)
         assertEquals("mycd", popup.currentCode)
         assertTrue(popup.suggestModel.chips().isEmpty())
+
+        // MF4: failed save unlocks card and reschedules suggestions for current word.
+        popup.showError("已存在")
+        assertEquals("Failed save must reschedule suggestions for 方案库", 1, scheduled.size)
+        scheduled.removeAt(0).second.run()
+        pendingDeliver?.invoke(fanganku)
+        assertEquals(listOf("fxko", "fxkoo", "fxkooo", "fxk"), popup.suggestModel.chips().map { it.code })
     }
 
     @Test
-    fun `dispatcher does not wait behind an abandoned blocked request and drops waiting requests on card close`() {
-        val blockedStarted = CountDownLatch(1)
-        val releaseBlocked = CountDownLatch(1)
-        val secondDelivered = CountDownLatch(1)
-        val nativeCalls = Collections.synchronizedList(mutableListOf<String>())
-        val delivered = Collections.synchronizedList(mutableListOf<String>())
+    fun `MF1 and MF2 - single-thread dispatcher recovers from exceptions and cancels slow requests immediately`() {
+        val shouldThrow = AtomicBoolean(true)
+        val throwCount = AtomicInteger(0)
+        val throwGate = java.util.concurrent.atomic.AtomicReference<CountDownLatch?>(null)
+        val recovered = CountDownLatch(1)
+        val slowGate = java.util.concurrent.atomic.AtomicReference<CountDownLatch?>(null)
+        val slowStarted = CountDownLatch(1)
+        val fastDelivered = CountDownLatch(1)
+        val cancelCalls = AtomicInteger(0)
 
         val dispatcher = KeytaoCodeSuggestDispatcher(
-            maxConcurrent = 2,
             deliverOnMain = { it() },
+            cancelNative = {
+                cancelCalls.incrementAndGet()
+                slowGate.getAndSet(null)?.countDown()
+            },
             fetchBlocking = { word ->
-                nativeCalls.add(word)
-                if (word.startsWith("阻塞")) {
-                    blockedStarted.countDown()
-                    releaseBlocked.await(5, TimeUnit.SECONDS)
+                if (word.startsWith("错词") && shouldThrow.get()) {
+                    throwCount.incrementAndGet()
+                    throwGate.getAndSet(null)?.countDown()
+                    throw RuntimeException("simulated JNI failure")
                 }
-                KeytaoCodeSuggestionResult(
-                    suggestion = "ok",
-                    codes = listOf(KeytaoCodeSuggestionItem("ok", null)),
-                )
+                if (word.startsWith("慢")) {
+                    val latch = CountDownLatch(1)
+                    slowGate.set(latch)
+                    slowStarted.countDown()
+                    latch.await(5, TimeUnit.SECONDS)
+                    return@KeytaoCodeSuggestDispatcher null
+                }
+                fanganku
             },
         )
         try {
-            val cardGen = dispatcher.openCard()
-
-            // 1. First request blocks; second request must run immediately without waiting behind it.
-            dispatcher.submit(cardGen, "阻塞一") { delivered.add("阻塞一") }
-            assertTrue(blockedStarted.await(2, TimeUnit.SECONDS))
-            dispatcher.submit(cardGen, "新词") {
-                delivered.add("新词")
-                secondDelivered.countDown()
+            // Proof R2-A1: 3 thrown exceptions never leak workers or wedge dispatcher.
+            dispatcher.openCard()
+            for (i in 0 until 3) {
+                val done = CountDownLatch(1)
+                throwGate.set(done)
+                dispatcher.submit("错词$i") {}
+                assertTrue("Throw $i must execute", done.await(2, TimeUnit.SECONDS))
             }
-            assertTrue("New word must not wait behind abandoned blocked request", secondDelivered.await(2, TimeUnit.SECONDS))
-            assertEquals(listOf("新词"), delivered.toList())
-            releaseBlocked.countDown()
-
-            // 2. Fill both worker slots with blocking requests, queue a waiting word, then close the card.
-            val bothBlocked = CountDownLatch(2)
-            val releaseAll = CountDownLatch(1)
-            val afterCloseCalls = AtomicInteger(0)
-            val deliveredAfterClose = AtomicInteger(0)
-            val dispatcher2 = KeytaoCodeSuggestDispatcher(
-                maxConcurrent = 2,
-                deliverOnMain = { it() },
-                fetchBlocking = { word ->
-                    if (word.startsWith("占槽")) {
-                        bothBlocked.countDown()
-                        releaseAll.await(5, TimeUnit.SECONDS)
-                    } else {
-                        afterCloseCalls.incrementAndGet()
-                    }
-                    fanganku
-                },
-            )
-            try {
-                val gen2 = dispatcher2.openCard()
-                dispatcher2.submit(gen2, "占槽一") { deliveredAfterClose.incrementAndGet() }
-                dispatcher2.submit(gen2, "占槽二") { deliveredAfterClose.incrementAndGet() }
-                assertTrue(bothBlocked.await(2, TimeUnit.SECONDS))
-
-                // Queue waiting word while pool is full, then close the card before releasing workers.
-                dispatcher2.submit(gen2, "关闭后绝不能发出") { deliveredAfterClose.incrementAndGet() }
-                dispatcher2.closeCard(gen2)
-                releaseAll.countDown()
-                Thread.sleep(100)
-
-                assertEquals("Waiting request must never reach native after card closes", 0, afterCloseCalls.get())
-                assertEquals("Nothing may deliver after card closes", 0, deliveredAfterClose.get())
-            } finally {
-                dispatcher2.shutdown()
+            assertEquals(3, throwCount.get())
+            dispatcher.closeCard()
+            shouldThrow.set(false)
+            dispatcher.openCard()
+            dispatcher.submit("方案库") { res ->
+                if (res != null) recovered.countDown()
             }
+            assertTrue("Dispatcher must recover after exceptions", recovered.await(1, TimeUnit.SECONDS))
+
+            // Proof R2-A2: slow request is cancelled immediately on closeCard, so reopened card's fast word delivers promptly.
+            dispatcher.submit("慢词") {}
+            assertTrue(slowStarted.await(2, TimeUnit.SECONDS))
+            dispatcher.closeCard()
+            dispatcher.openCard()
+            dispatcher.submit("快词") { res ->
+                if (res != null) fastDelivered.countDown()
+            }
+            assertTrue("Reopened card must not wait behind cancelled slow request", fastDelivered.await(500, TimeUnit.MILLISECONDS))
+            assertTrue("cancelNative must be invoked on submit/close", cancelCalls.get() > 0)
         } finally {
             dispatcher.shutdown()
         }
     }
 
     @Test
-    fun `privacy gate blocks password, private, and number fields while card stays usable`() {
-        assertTrue(allowsCodeSuggestRequest(InputPrivacyMode(), directInputEditor = false))
-        assertTrue(allowsCodeSuggestRequest(InputPrivacyMode(noSuggestions = true), directInputEditor = false))
-        assertFalse(allowsCodeSuggestRequest(InputPrivacyMode(password = true), directInputEditor = false))
-        assertFalse(allowsCodeSuggestRequest(InputPrivacyMode(noLearning = true), directInputEditor = false))
-        assertFalse(allowsCodeSuggestRequest(InputPrivacyMode(), directInputEditor = true))
+    fun `coordinator enforces privacy, dismisses on every schema switch, routes reopen cleanly, and shuts down`() {
+        var privacy = InputPrivacyMode(password = true)
+        var directInput = false
+        var dismissed = 0
+        val nativeCalls = Collections.synchronizedList(mutableListOf<String>())
+        val delivered = Collections.synchronizedList(mutableListOf<String>())
+        val firstStarted = CountDownLatch(1)
+        val inflightGate = java.util.concurrent.atomic.AtomicReference<CountDownLatch?>(null)
+        val secondDone = CountDownLatch(1)
+        val shutdownCancelled = AtomicInteger(0)
 
-        val nativeCount = AtomicInteger(0)
-        val allow = AtomicBoolean(false)
-        val dispatcher = KeytaoCodeSuggestDispatcher(
-            maxConcurrent = 2,
+        lateinit var dispatcher: KeytaoCodeSuggestDispatcher
+        dispatcher = KeytaoCodeSuggestDispatcher(
             deliverOnMain = { it() },
-            fetchBlocking = {
-                nativeCount.incrementAndGet()
+            cancelNative = {
+                shutdownCancelled.incrementAndGet()
+                inflightGate.getAndSet(null)?.countDown()
+            },
+            fetchBlocking = { word ->
+                nativeCalls.add(word)
+                if (word == "旧词") {
+                    val latch = CountDownLatch(1)
+                    inflightGate.set(latch)
+                    firstStarted.countDown()
+                    latch.await(5, TimeUnit.SECONDS)
+                }
                 fanganku
+            },
+            canSend = { allowsCodeSuggestRequest(privacy, directInput) },
+            dismissCard = {
+                dismissed++
+                dispatcher.closeCard()
             },
         )
         try {
-            val gen = dispatcher.openCard()
-            dispatcher.submit(gen, "方案库", canSend = { allow.get() }) {}
+            // (a) Privacy / direct input blocks fetch while card stays open.
+            dispatcher.openCard()
+            dispatcher.submit("方案库") { delivered.add("blocked-pw") }
+            privacy = InputPrivacyMode(noLearning = true)
+            dispatcher.submit("方案库") { delivered.add("blocked-incognito") }
+            privacy = InputPrivacyMode()
+            directInput = true
+            dispatcher.submit("方案库") { delivered.add("blocked-number") }
             Thread.sleep(60)
-            assertEquals("Privacy-blocked field must never invoke native suggest", 0, nativeCount.get())
+            assertTrue("Privacy-blocked editors must invoke fetch 0 times", nativeCalls.isEmpty())
+
+            // (b) Package / schema / easy_en mode switch dismisses card and cancels waiting request.
+            directInput = false
+            dispatcher.submit("旧词") { delivered.add("old") }
+            assertTrue(firstStarted.await(2, TimeUnit.SECONDS))
+            dispatcher.onSchemaSwitch()
+            assertEquals(1, dismissed)
+
+            // (c) Close -> reopen routes results only to the new card.
+            dispatcher.openCard()
+            dispatcher.submit("新词") {
+                delivered.add("new")
+                secondDone.countDown()
+            }
+            assertTrue(secondDone.await(1, TimeUnit.SECONDS))
+            assertEquals(listOf("new"), delivered.toList())
         } finally {
+            // (d) Shutdown cancels native and closes dispatcher.
+            val before = shutdownCancelled.get()
             dispatcher.shutdown()
+            assertTrue(shutdownCancelled.get() > before)
         }
     }
 
     @Test
     fun `selected chip text, border, and save button ink meet contrast requirements on every day and night accent`() {
         val accents = listOf(
-            KeytaoRgba(0x3F, 0x6F, 0xD8, 255), // default day blue
-            KeytaoRgba(0x6E, 0xA8, 0xFF, 255), // default night blue
-            KeytaoRgba(0xFA, 0xCC, 0x15, 255), // bright day yellow
-            KeytaoRgba(0x1E, 0x3A, 0x8A, 255), // dark night navy
-            KeytaoRgba(0xFF, 0xFF, 0xFF, 255), // pure white
-            KeytaoRgba(0x00, 0x00, 0x00, 255), // pure black
-            KeytaoRgba(0x80, 0x80, 0x80, 255), // mid grey
-            KeytaoRgba(0x1E, 0x3A, 0x8A, 64),  // translucent dark accent
-            KeytaoRgba(0xFA, 0xCC, 0x15, 64),  // translucent bright accent
-            KeytaoRgba(0x00, 0x00, 0x00, 0),   // transparent accent
+            KeytaoRgba(0x3F, 0x6F, 0xD8, 255),
+            KeytaoRgba(0x6E, 0xA8, 0xFF, 255),
+            KeytaoRgba(0xFA, 0xCC, 0x15, 255),
+            KeytaoRgba(0x1E, 0x3A, 0x8A, 255),
+            KeytaoRgba(0xFF, 0xFF, 0xFF, 255),
+            KeytaoRgba(0x00, 0x00, 0x00, 255),
+            KeytaoRgba(0x80, 0x80, 0x80, 255),
+            KeytaoRgba(0x1E, 0x3A, 0x8A, 64),
+            KeytaoRgba(0xFA, 0xCC, 0x15, 64),
+            KeytaoRgba(0x00, 0x00, 0x00, 0),
         )
         for (dark in listOf(false, true)) {
             for (accent in accents) {
                 val p = resolveQuickAddPaletteColors(accent, dark)
-                val codeRatio = KeytaoColorMath.contrastRatio(p.selectedChipCodeInk, p.selectedChipBgComposited)
-                val secRatio = KeytaoColorMath.contrastRatio(p.selectedChipSecondaryInk, p.selectedChipBgComposited)
-                val borderRatio = KeytaoColorMath.contrastRatio(p.selectedChipBorder, p.selectedChipBgComposited)
+                val selectedBg = KeytaoColorMath.compositeOver(p.selectedChipBgOverlay, p.cardBg)
+                val codeRatio = KeytaoColorMath.contrastRatio(p.selectedChipCodeInk, selectedBg)
+                val secRatio = KeytaoColorMath.contrastRatio(p.selectedChipSecondaryInk, selectedBg)
+                val borderRatio = KeytaoColorMath.contrastRatio(p.selectedChipBorder, selectedBg)
                 val saveBg = KeytaoColorMath.compositeOver(accent, p.cardBg)
                 val saveRatio = KeytaoColorMath.contrastRatio(p.saveInk, saveBg)
 
@@ -546,80 +574,5 @@ class KeytaoCodeSuggestModelTest {
                 assertTrue("dark=$dark accent=$accent save ink contrast=$saveRatio < 4.5", saveRatio >= 4.5)
             }
         }
-    }
-
-    @Test
-    fun `quick add popup integrates model and service wires dispatcher, privacy, and scheme-switch dismiss`() {
-        val scheduled = mutableListOf<Pair<Long, Runnable>>()
-        val fetched = mutableListOf<String>()
-        val submitted = mutableListOf<Pair<String, String>>()
-        val popup = KeytaoQuickAddPopup(
-            context = android.content.ContextWrapper(null),
-            packageKey = "keytao",
-            schemaId = "keytao-dz",
-            initialWord = "",
-            initialCode = "",
-            onRequestPaste = { null },
-            onSwitchField = {},
-            onSubmit = { w, c -> submitted.add(w to c) },
-            onFetchCodeSuggestions = { word, deliver ->
-                fetched.add(word)
-                deliver(fanganku)
-            },
-            scheduleDelayed = { delay, action -> scheduled.add(delay to action) },
-            cancelDelayed = { action -> scheduled.removeAll { it.second === action } },
-            onDismissed = {},
-        )
-
-        // Type word -> 400ms debounce scheduled, not yet fetched.
-        popup.appendText("方案库")
-        assertTrue(fetched.isEmpty())
-        assertEquals(1, scheduled.size)
-        assertEquals(400L, scheduled.first().first)
-
-        // Fire debounce -> fetches and auto-fills fxko selected.
-        scheduled.removeAt(0).second.run()
-        assertEquals(listOf("方案库"), fetched)
-        assertEquals("fxko", popup.currentCode)
-        assertTrue(popup.isCodeSuggestionSelected)
-
-        // Switch to code field: first typed letter replaces selected suggestion.
-        popup.focusField(KeytaoQuickAddPopup.Field.CODE)
-        popup.appendText("q")
-        assertEquals("q", popup.currentCode)
-        assertFalse(popup.isCodeSuggestionSelected)
-
-        // Backspace empties user code -> restores suggestion selected; next backspace removes it.
-        popup.deleteLastUnit { it.dropLast(1) }
-        assertEquals("fxko", popup.currentCode)
-        assertTrue(popup.isCodeSuggestionSelected)
-        popup.deleteLastUnit { it.dropLast(1) }
-        assertEquals("", popup.currentCode)
-        assertFalse(popup.isCodeSuggestionSelected)
-
-        // Select taken chip -> submits cleanly.
-        popup.selectSuggestedChip("fxk")
-        assertEquals("fxk", popup.currentCode)
-        popup.submit()
-        assertEquals(listOf("方案库" to "fxk"), submitted)
-
-        // Verify Android service wiring: bounded dispatcher, privacy check in onFetchCodeSuggestions (not blocking add-word),
-        // closeCard on dismiss, and dismissQuickAddPopup on scheme/package switch.
-        val serviceSource = File("src/main/kotlin/ink/rea/keytao_app/KeytaoInputMethodService.kt").readText()
-        val fetchBlock = serviceSource
-            .substringAfter("onFetchCodeSuggestions = {")
-            .substringBefore("onDismissed = {")
-        assertTrue("onFetchCodeSuggestions must guard privacy", fetchBlock.contains("allowsCodeSuggestRequest(privacyMode, directInputEditor)"))
-        assertTrue("onFetchCodeSuggestions must dispatch through bounded dispatcher", fetchBlock.contains("codeSuggestDispatcher.submit("))
-        assertFalse("onFetchCodeSuggestions must not start or call the Rime engine", fetchBlock.contains("engine."))
-
-        val selectPkgBlock = serviceSource
-            .substringAfter("private fun selectRimePackageSchema(")
-            .substringBefore("private fun selectRimeSchema(")
-        val selectSchemaBlock = serviceSource
-            .substringAfter("private fun selectRimeSchema(")
-            .substringBefore("private fun setRimeOption(")
-        assertTrue("selectRimePackageSchema must dismiss quickAddPopup", selectPkgBlock.contains("dismissQuickAddPopup()"))
-        assertTrue("selectRimeSchema must dismiss quickAddPopup", selectSchemaBlock.contains("dismissQuickAddPopup()"))
     }
 }

@@ -90,6 +90,8 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private val codeSuggestDispatcher = KeytaoCodeSuggestDispatcher(
         deliverOnMain = { action -> mainHandler.post(action) },
         fetchBlocking = { word -> KeytaoNativeBridge.suggestKeytaoCodes(word) },
+        canSend = { allowsCodeSuggestRequest(privacyMode, directInputEditor) },
+        dismissCard = { dismissQuickAddPopup() },
     )
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private var aiSelectionStart = -1
@@ -3538,7 +3540,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             }
         }
 
-        val selectedState = engine.selectSchema(targetSchemaId)
+        val selectedState = switchEngineSchema(targetSchemaId)
         if (selectedState == null) {
             keyboardView?.showMessage("无法切换输入方案")
             refreshRimeOptions()
@@ -3577,10 +3579,14 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         scheduleReadinessRetry() // The open panel shows scheme-operation progress from the retry.
     }
 
+    private fun switchEngineSchema(schemaId: String, packageKey: String? = null): KeytaoImeState? {
+        codeSuggestDispatcher.onSchemaSwitch()
+        return if (packageKey == null) engine.selectSchema(schemaId) else engine.selectPackageSchema(packageKey, schemaId)
+    }
+
     private fun selectRimePackageSchema(packageKey: String, schemaId: String) {
-        dismissQuickAddPopup()
         if (packageKey.isBlank() || schemaId.isBlank()) return
-        val state = engine.selectPackageSchema(packageKey, schemaId)
+        val state = switchEngineSchema(schemaId, packageKey)
         if (state?.accepted == true) {
             lastChineseSchemaId = null
             chineseSwitchSnapshot = emptyMap()
@@ -3593,7 +3599,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     private fun selectRimeSchema(schemaId: String) {
-        dismissQuickAddPopup()
         if (schemaId.isBlank()) return
         if (schemaId == englishSchemaId) {
             handleMode("ascii", englishMode = "schema")
@@ -3604,7 +3609,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             handleMode("chinese")
             return
         }
-        val state = engine.selectSchema(schemaId)
+        val state = switchEngineSchema(schemaId)
         if (state == null) {
             showRimePanelError("无法切换输入方案")
             refreshRimeOptions()
@@ -5714,6 +5719,11 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     private fun applyState(state: KeytaoImeState) {
         if (!inputViewShown && state.candidates.isNotEmpty()) inputCounts.record("candidates_hidden")
+        quickAddPopup?.schemaId?.takeIf(String::isNotBlank)?.let { cardSchema ->
+            if (state.schemaId.isNotBlank() && state.schemaId != cardSchema) {
+                codeSuggestDispatcher.onSchemaSwitch()
+            }
+        }
         if (state.hasComposition || state.committed.isNotEmpty()) {
             discardPendingHostBackspace()
             if (quickAddPopup?.isShowing != true && emojiSearchQuery == null) {
@@ -5980,8 +5990,11 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         quickAddPopup = null
         current.dismiss()
         stopCursorAnchorMonitoring()
-        if (currentState.hasComposition && ::engine.isInitialized && engine.nativeReady && !editorUpdatePending) {
-            applyState(engine.clearComposition().withoutTransientCommit())
+        if (::engine.isInitialized && engine.nativeReady && !editorUpdatePending) {
+            if (currentState.hasComposition) {
+                applyState(engine.clearComposition().withoutTransientCommit())
+            }
+            engine.setInputPolicy(privacyMode)
         }
         keyboardView?.setCloudSuggestionsAllowed(canUseCloudBar())
         syncFloatingCodeView()
@@ -6113,8 +6126,11 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         closeAiPanel(animated = false)
         onEmojiSearchRequested(false)
         startCursorAnchorMonitoring()
+        if (::engine.isInitialized && engine.nativeReady && !editorUpdatePending) {
+            engine.setInputPolicy(privacyMode.copy(noLearning = true))
+        }
         var popupRef: KeytaoQuickAddPopup? = null
-        val suggestCardGen = codeSuggestDispatcher.openCard()
+        codeSuggestDispatcher.openCard()
         val currentTheme = resolvePresentationTheme()
         val popup = KeytaoQuickAddPopup(
             context = this,
@@ -6143,29 +6159,25 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             },
             onCommitComposition = {
                 if (currentState.hasComposition && ::engine.isInitialized && engine.nativeReady && !editorUpdatePending) {
-                    val committed = engine.commitComposition()
-                    currentState = committed.withoutTransientCommit()
-                    keyboardView?.updateState(currentState)
-                    syncFloatingCodeView()
-                    committed.committed.takeIf { it.isNotEmpty() }
+                    if (currentState.candidates.isEmpty()) {
+                        "" to currentState.preedit
+                    } else {
+                        val committed = engine.commitComposition()
+                        currentState = committed.withoutTransientCommit()
+                        keyboardView?.updateState(currentState)
+                        syncFloatingCodeView()
+                        committed.committed to if (currentState.hasComposition) currentState.preedit else ""
+                    }
                 } else {
                     null
                 }
             },
             onFetchCodeSuggestions = { word, deliver ->
-                if (allowsCodeSuggestRequest(privacyMode, directInputEditor)) {
-                    codeSuggestDispatcher.submit(
-                        cardGen = suggestCardGen,
-                        word = word,
-                        canSend = { allowsCodeSuggestRequest(privacyMode, directInputEditor) },
-                        deliver = { result ->
-                            if (quickAddPopup === popupRef && popupRef?.isShowing == true) {
-                                deliver(result)
-                            }
-                        },
-                    )
+                codeSuggestDispatcher.submit(word) { result ->
+                    if (quickAddPopup === popupRef && popupRef?.isShowing == true) deliver(result)
                 }
             },
+            onCancelCodeSuggestions = { codeSuggestDispatcher.cancelPending() },
             onDismissed = {
                 clearCompositionAndFinishQuickAddDismiss(popupRef)
             },
