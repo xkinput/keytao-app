@@ -163,8 +163,16 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                     handwritingSessionTimerRunnable = null
                 }
 
-                override fun runRecognizeAsync(generation: Long, snapshot: HandwritingStrokeSnapshot) {
+                override fun runRecognizeAsync(generation: Long, snapshot: HandwritingStrokeSnapshot, path: String) {
                     handwritingRecognizeExecutor.execute {
+                        if (serviceDestroyed) return@execute
+                        if (!KeytaoNativeBridge.handwritingIsLoaded() && !KeytaoNativeBridge.handwritingLoadFile(path)) {
+                            mainHandler.post {
+                                if (!serviceDestroyed) handwritingController.onLoadFileFinished(path, false)
+                            }
+                            return@execute
+                        }
+                        if (serviceDestroyed) return@execute
                         val raw = KeytaoNativeBridge.handwritingRecognize(
                             pointsXy = snapshot.pointsXy,
                             strokeLengths = snapshot.strokeLengths,
@@ -176,20 +184,29 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                         )
                         val result = HandwritingRecognizeResult.fromJson(raw, generation)
                         mainHandler.post {
-                            if (!serviceDestroyed) {
-                                handwritingController.onRecognitionFinished(result)
-                            }
+                            if (!serviceDestroyed) handwritingController.onRecognitionFinished(result)
                         }
                     }
                 }
 
                 override fun runLoadFileAsync(path: String) {
                     handwritingRecognizeExecutor.execute {
-                        val ok = KeytaoNativeBridge.handwritingLoadFile(path)
-                        mainHandler.post {
-                            if (!serviceDestroyed) {
-                                handwritingController.onLoadFileFinished(path, ok)
+                        if (serviceDestroyed || KeytaoNativeBridge.handwritingIsLoaded()) return@execute
+                        if (!KeytaoNativeBridge.handwritingLoadFile(path)) {
+                            mainHandler.post {
+                                if (!serviceDestroyed) handwritingController.onLoadFileFinished(path, false)
                             }
+                        }
+                    }
+                }
+
+                override fun runUnloadAsync() {
+                    if (!handwritingRecognizeExecutorDelegate.isInitialized() || handwritingRecognizeExecutor.isShutdown) {
+                        return
+                    }
+                    handwritingRecognizeExecutor.execute {
+                        if (KeytaoNativeBridge.handwritingIsLoaded()) {
+                            KeytaoNativeBridge.handwritingUnload()
                         }
                     }
                 }
@@ -480,7 +497,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private var creatingInputView = false
     private var windowHiddenDuringConfigChange = false
     private var panelBackDownConsumed = false
-    private var serviceDestroyed = false
+    @Volatile private var serviceDestroyed = false
     private var deploymentInputGeneration = 0L
     private var deploymentKeyScheduled = false
     private var runningDeferredDeploymentKey = false
@@ -618,7 +635,8 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         candidateExecutor.shutdownNow()
         ioExecutor.shutdownNow()
         if (handwritingRecognizeExecutorDelegate.isInitialized()) {
-            handwritingRecognizeExecutor.shutdownNow()
+            handwritingRecognizeExecutor.shutdown()
+            runCatching { handwritingRecognizeExecutor.awaitTermination(250, TimeUnit.MILLISECONDS) }
         }
         if (handwritingDownloadExecutorDelegate.isInitialized()) {
             handwritingDownloadExecutor.shutdownNow()
