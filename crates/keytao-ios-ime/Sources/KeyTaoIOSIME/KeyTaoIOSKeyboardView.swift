@@ -881,6 +881,7 @@ final class KeyTaoIOSKeyboardView: UIView {
     private var handwritingPadVisible: Bool = false
     private var lastHandwritingPadSize: CGSize = .zero
     private var handwritingTouchIdentifier: ObjectIdentifier?
+    private var handwritingTouchIgnored: Bool = false
     private var dispatchingHandwritingStrokeDownIdentifier: ObjectIdentifier?
     private var handwritingDownloadButtonTouchIdentifier: ObjectIdentifier?
     private var handwritingDownloadState: KeyTaoHandwritingDownloadState = .checking
@@ -3566,7 +3567,7 @@ final class KeyTaoIOSKeyboardView: UIView {
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
             let id = ObjectIdentifier(touch)
-            if handwritingPadKeyIndex != nil, (id == handwritingTouchIdentifier || id == handwritingDownloadButtonTouchIdentifier) {
+            if id == handwritingTouchIdentifier || id == handwritingDownloadButtonTouchIdentifier {
                 let coalesced = event?.coalescedTouches(for: touch) ?? [touch]
                 let points = coalesced.map { $0.location(in: self) }
                 handleHandwritingTouchMoved(identifier: id, points: points)
@@ -5436,6 +5437,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         if let hwID = handwritingTouchIdentifier {
             handleHandwritingTouchCancelled(identifier: hwID)
         }
+        handwritingTouchIgnored = false
         handwritingDownloadButtonTouchIdentifier = nil
         handwritingPointerIDs.removeAll()
         candidateGestureTouchIdentifier = nil
@@ -15592,8 +15594,7 @@ extension KeyTaoIOSKeyboardView: UIInputViewAudioFeedback {
         handwritingPadView?.clearAllStrokes()
         if let activeID = handwritingTouchIdentifier,
            activeID != dispatchingHandwritingStrokeDownIdentifier {
-            handwritingTouchIdentifier = nil
-            handwritingPointerIDs.removeValue(forKey: activeID)
+            handwritingTouchIgnored = true
         }
     }
 
@@ -15603,10 +15604,18 @@ extension KeyTaoIOSKeyboardView: UIInputViewAudioFeedback {
 
     func finishActiveHandwritingStroke() {
         handwritingPadView?.finishActiveStroke()
+        if let activeID = handwritingTouchIdentifier,
+           activeID != dispatchingHandwritingStrokeDownIdentifier {
+            handwritingTouchIgnored = true
+        }
     }
 
     func discardActiveHandwritingStroke() {
         handwritingPadView?.discardActiveStroke()
+        if let activeID = handwritingTouchIdentifier,
+           activeID != dispatchingHandwritingStrokeDownIdentifier {
+            handwritingTouchIgnored = true
+        }
     }
 
     var handwritingPadViewForTesting: KeyTaoIOSHandwritingPadView? { handwritingPadView }
@@ -15702,10 +15711,9 @@ extension KeyTaoIOSKeyboardView: UIInputViewAudioFeedback {
             padView.frame = drawnRect
         }
         if sizeChanged {
-            // Rotation / resize while writing: drop drawing and Rust session at the same moment.
+            // Rotation / resize while writing: cancel active finger and drop drawing and Rust session together.
             if let hwID = handwritingTouchIdentifier {
-                handwritingTouchIdentifier = nil
-                handwritingPointerIDs.removeValue(forKey: hwID)
+                handleHandwritingTouchCancelled(identifier: hwID)
             }
             padView.clearAllStrokes()
             delegate?.keyboardView(self, handwritingPadSizeDidChange: drawnRect.size)
@@ -15763,6 +15771,7 @@ extension KeyTaoIOSKeyboardView: UIInputViewAudioFeedback {
             return true
         }
         handwritingTouchIdentifier = identifier
+        handwritingTouchIgnored = false
         dispatchingHandwritingStrokeDownIdentifier = identifier
         defer { dispatchingHandwritingStrokeDownIdentifier = nil }
         let pointerID = handwritingPointerID(for: identifier)
@@ -15778,10 +15787,11 @@ extension KeyTaoIOSKeyboardView: UIInputViewAudioFeedback {
             areaWidth: areaW,
             areaHeight: areaH
         ) ?? false
-        if accepted, handwritingTouchIdentifier == identifier, !padView.isHidden {
+        if accepted, handwritingTouchIdentifier == identifier, !handwritingTouchIgnored, !padView.isHidden {
             padView.beginStroke(at: localPoint)
         } else if !accepted, handwritingTouchIdentifier == identifier {
             handwritingTouchIdentifier = nil
+            handwritingTouchIgnored = false
             handwritingPointerIDs.removeValue(forKey: identifier)
         }
         return true
@@ -15792,6 +15802,7 @@ extension KeyTaoIOSKeyboardView: UIInputViewAudioFeedback {
             return
         }
         guard identifier == handwritingTouchIdentifier,
+              !handwritingTouchIgnored,
               let padView = handwritingPadView else {
             return
         }
@@ -15829,9 +15840,28 @@ extension KeyTaoIOSKeyboardView: UIInputViewAudioFeedback {
         guard identifier == handwritingTouchIdentifier else {
             return
         }
+        let wasIgnored = handwritingTouchIgnored
         handwritingTouchIdentifier = nil
+        handwritingTouchIgnored = false
         let pointerID = handwritingPointerIDs.removeValue(forKey: identifier) ?? 0
-        guard let padView = handwritingPadView else { return }
+        if wasIgnored {
+            let localPoint = handwritingPadView.map { convert(point, to: $0) } ?? .zero
+            let areaW = Float(handwritingPadView?.bounds.width ?? 0)
+            let areaH = Float(handwritingPadView?.bounds.height ?? 0)
+            delegate?.keyboardView(
+                self,
+                handwritingStrokeUp: pointerID,
+                x: Float(localPoint.x),
+                y: Float(localPoint.y),
+                areaWidth: areaW,
+                areaHeight: areaH
+            )
+            return
+        }
+        guard let padView = handwritingPadView else {
+            delegate?.keyboardView(self, handwritingStrokeCancel: pointerID)
+            return
+        }
         let localPoint = convert(point, to: padView)
         padView.endStroke(at: localPoint)
         delegate?.keyboardView(
@@ -15852,9 +15882,13 @@ extension KeyTaoIOSKeyboardView: UIInputViewAudioFeedback {
         guard identifier == handwritingTouchIdentifier else {
             return
         }
+        let wasIgnored = handwritingTouchIgnored
         handwritingTouchIdentifier = nil
+        handwritingTouchIgnored = false
         let pointerID = handwritingPointerIDs.removeValue(forKey: identifier) ?? 0
-        handwritingPadView?.discardActiveStroke()
+        if !wasIgnored {
+            handwritingPadView?.discardActiveStroke()
+        }
         delegate?.keyboardView(self, handwritingStrokeCancel: pointerID)
     }
 }
