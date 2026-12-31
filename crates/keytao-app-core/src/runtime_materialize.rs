@@ -393,15 +393,15 @@ const FAST_DIGEST_IGNORED: &[(FastIgnore, &[&str], &str)] = &[
     (FastIgnore::Name, &["log", "logs", "sync"], "runtime/librime log folders and Rime sync output"),
     (FastIgnore::Name, &[keytao_core::input_habits::HABITS_FILE, keytao_core::input_habits::HABITS_LOCK_FILE], "typing habits store and lock updated on commits"),
     (FastIgnore::Name, &[FAST_CACHE_FILE, STAT_CACHE_FILE, ".keytao-package-input-cache.json", ".keytao-package-input-files.json"], "stat cache files of this branch"),
-    (FastIgnore::Name, &[".keytao-materialize.lock", ".keytao-package-deploy.lock", ".keytao-migration.lock", keytao_core::user_words::USER_WORDS_LOCK_FILE, keytao_core::english_mode::SETTINGS_LOCK_FILE, ".keytao-library-usage.lock", ".keytao-user-data-sync.lock", ".keytao-rime-installation.lock", "keytao-librime-upgrade.lock"], "advisory lock files"),
+    (FastIgnore::Name, &[".keytao-materialize.lock", ".keytao-package-deploy.lock", ".keytao-deploy-plan.lock", ".keytao-migration.lock", keytao_core::user_words::USER_WORDS_LOCK_FILE, keytao_core::english_mode::SETTINGS_LOCK_FILE, ".keytao-library-usage.lock", ".keytao-user-data-sync.lock", ".keytao-rime-installation.lock", ".keytao-wanxiang-stage.lock", ".theme-store.lock", ".keyboard-store.lock", ".rime-data.lock", "keytao-librime-upgrade.lock"], "advisory lock files"),
     (FastIgnore::Name, &[".keytao-deploy-progress.json", ".keytao-conversion-progress.json", ".keytao-deploying", ".keytao-windows-build-repair-v1", ".keytao-redeploy", ".keytao-deploy-failed"], "deploy progress, markers, and redeploy trigger"),
     (FastIgnore::Name, &[keytao_core::RELOAD_STAMP_FILE_NAME, keytao_core::SCHEMA_SWITCH_REQUEST_FILE, keytao_core::SCHEMA_SWITCH_APPLIED_FILE, ".keytao-live-switches.json", ".keytao-library-usage.json"], "IME reload stamp, runtime switch IPC, and usage history"),
     (FastIgnore::Name, &[keytao_core::USER_DATA_SYNC_REQUEST_FILE, keytao_core::USER_DATA_SYNC_RESULT_FILE, ".keytao-user-data-sync.applied", keytao_core::lua_action::ACTION_REQUEST_FILE, keytao_core::lua_action::PENDING_APP_ACTION_FILE], "user-data sync and Lua UI action IPC files"),
-    (FastIgnore::Name, &["app-state.json", "auth-tokens.json", keytao_core::runtime_log::SETTINGS_FILE], "App state, auth tokens, and log verbosity settings"),
+    (FastIgnore::Name, &["app-state.json", "auth-tokens.json", crate::account::CLOUD_PREDICTION_AUTH, keytao_core::runtime_log::SETTINGS_FILE], "App state, auth tokens, and log verbosity settings"),
     (FastIgnore::Name, &["theme.yaml", "keyboard.yaml", "keyboard.yaml.bak", ".keyboard.seed", ".keyboard.last-good.json", "keyboard-layout.yaml"], "UI theme and virtual keyboard config files"),
     (FastIgnore::Name, &[".ds_store", "thumbs.db", "desktop.ini"], "OS folder metadata files"),
     (FastIgnore::ControlDir, &["runtime", "models", "scheme-packages", "rime-data"], "control_root subdirs hashed separately (runtime/<key>/, models/, PackageStore, bundled)"),
-    (FastIgnore::ControlDir, &["themes", "theme-backgrounds", "fonts", "keyboards", "speech-models", "clipboard", "libjd", "backups", "migrations", "trash", "cache", "app-state", "resources", "shared"], "non-Rime-deploy App/UI directories directly in control_root"),
+    (FastIgnore::ControlDir, &[".keytao-logo", "themes", "theme-backgrounds", "fonts", "keyboards", "key-sounds", "speech-models", "clipboard", "libjd", "backups", "migrations", "trash", "cache", "app-state", "resources", "shared"], "non-Rime-deploy App/UI directories directly in control_root"),
 ];
 
 fn is_fast_ignored_entry(name: &str, rel: Option<&str>, is_control_dir: bool) -> bool {
@@ -5628,7 +5628,13 @@ speller:
         fs::write(root.join(".keytao-live-switches.json"), "{}\n").unwrap();
         fs::write(runtime.join(".keytao-current-schema"), "demo\n").unwrap();
         fs::write(root.join(keytao_core::RELOAD_STAMP_FILE_NAME), "2\n").unwrap();
-        // 3. Changing theme and keyboard.
+        // 3. Changing theme and keyboard (+ rendered logo cache & store locks).
+        fs::create_dir_all(root.join(".keytao-logo")).unwrap();
+        fs::write(root.join(".keytao-logo/demo.png"), "png\n").unwrap();
+        fs::write(root.join(".keytao-deploy-plan.lock"), "").unwrap();
+        fs::write(root.join(".keytao-wanxiang-stage.lock"), "").unwrap();
+        fs::write(root.join(".theme-store.lock"), "").unwrap();
+        fs::write(root.join(".keyboard-store.lock"), "").unwrap();
         fs::write(root.join("theme.yaml"), "ui:\n  colorScheme: dark\n").unwrap();
         fs::create_dir_all(root.join("themes")).unwrap();
         fs::write(root.join("themes/my.yaml"), "id: my\n").unwrap();
