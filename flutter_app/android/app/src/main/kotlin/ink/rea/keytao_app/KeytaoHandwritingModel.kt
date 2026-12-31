@@ -430,8 +430,9 @@ internal interface KeytaoHandwritingHost<K> {
     fun replayPendingKey(key: K)
     fun scheduleSessionTimer(generation: Long, delayMs: Long)
     fun cancelSessionTimer()
-    fun runRecognizeAsync(generation: Long, snapshot: HandwritingStrokeSnapshot)
+    fun runRecognizeAsync(generation: Long, snapshot: HandwritingStrokeSnapshot, path: String)
     fun runLoadFileAsync(path: String)
+    fun runUnloadAsync()
     fun runCheckModelStatusAsync()
     fun runDownloadModelAsync()
     fun scheduleDownloadPoll(delayMs: Long)
@@ -456,24 +457,25 @@ internal class KeytaoHandwritingController<K>(
     private val host: KeytaoHandwritingHost<K>,
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
+    private data class PendingUnknownRecognize(
+        val generation: Long,
+        val snapshot: HandwritingStrokeSnapshot,
+    )
+
     private var sessionHandle: Long = 0L
     private var sessionState: HandwritingSessionState = HandwritingSessionState()
     private val pendingKeys = ArrayDeque<K>()
     private var padVisible = false
     private var keyboardHidden = false
     private var modelPath: String? = null
-    private var modelLoading = false
-    private var loadEpoch: Long = 0L
-    private var inFlightLoadEpoch: Long? = null
+    private var warmedUpPath: String? = null
     private var downloadWorkerRunning = false
     private var downloadCancelRequested = false
     private var statusCheckInFlight = false
     private var pollScheduled = false
     private var lastStrokeLiftTimeMs: Long = 0L
-    private var pendingRecognizeGeneration: Long? = null
-    private var pendingRecognizeSnapshot: HandwritingStrokeSnapshot? = null
+    private var pendingUnknownRecognize: PendingUnknownRecognize? = null
     private var destroyed = false
-    private var strokeStartedWhileUnknown = false
 
     var uiState: HandwritingUiState = HandwritingUiState()
         private set
@@ -560,25 +562,15 @@ internal class KeytaoHandwritingController<K>(
 
     fun onIdleUnloadTimerFired() {
         if (destroyed || !keyboardHidden) return
-        loadEpoch += 1L
-        modelLoading = false
-        inFlightLoadEpoch = null
-        pendingRecognizeGeneration = null
-        pendingRecognizeSnapshot = null
-        native.unload()
+        warmedUpPath = null
+        host.runUnloadAsync()
     }
 
     fun onMemoryWarning() {
         if (destroyed) return
         host.cancelIdleUnload()
-        loadEpoch += 1L
-        native.unload()
-        if (keyboardHidden || !hasActiveStrokesOrWait) {
-            modelLoading = false
-            inFlightLoadEpoch = null
-            pendingRecognizeGeneration = null
-            pendingRecognizeSnapshot = null
-        }
+        warmedUpPath = null
+        host.runUnloadAsync()
     }
 
     fun onFieldChanged() {
@@ -605,9 +597,8 @@ internal class KeytaoHandwritingController<K>(
         val handle = ensureSession()
         if (handle == 0L) return false
         if (uiState.modelState == HandwritingModelState.READY) {
-            ensureModelLoadingStarted()
+            warmUpModel()
         } else if (uiState.modelState == HandwritingModelState.UNKNOWN) {
-            strokeStartedWhileUnknown = true
             requestModelStatusCheck()
         }
         val resp = HandwritingSessionResponse.fromJson(native.sessionStrokeDown(handle))
@@ -698,35 +689,12 @@ internal class KeytaoHandwritingController<K>(
     }
 
     fun onLoadFileFinished(path: String, loaded: Boolean) {
-        if (destroyed) return
-        val finishedEpoch = inFlightLoadEpoch
-        modelLoading = false
-        inFlightLoadEpoch = null
-        if (loaded) {
-            val pendingGen = pendingRecognizeGeneration
-            val pendingSnap = pendingRecognizeSnapshot
-            val hasMatchingPendingRecognize = !keyboardHidden &&
-                pendingGen != null &&
-                pendingSnap != null &&
-                pendingGen == sessionState.generation &&
-                sessionState.strokeCount > 0
-            if (keyboardHidden || (finishedEpoch != loadEpoch && !hasMatchingPendingRecognize)) {
-                pendingRecognizeGeneration = null
-                pendingRecognizeSnapshot = null
-                native.unload()
-                return
-            }
-            pendingRecognizeGeneration = null
-            pendingRecognizeSnapshot = null
-            if (hasMatchingPendingRecognize) {
-                host.runRecognizeAsync(pendingGen, pendingSnap)
-            }
-            return
-        }
+        if (destroyed || loaded || path != modelPath) return
         // Corrupt-file recovery (Contract §2 & §4): reset session, replay kept keys,
         // delete the corrupt file once, and show `missing` without auto-retrying.
-        pendingRecognizeGeneration = null
-        pendingRecognizeSnapshot = null
+        modelPath = null
+        warmedUpPath = null
+        pendingUnknownRecognize = null
         val handle = sessionHandle
         if (handle != 0L && hasSessionActivity) {
             val resp = HandwritingSessionResponse.fromJson(native.sessionReset(handle))
@@ -735,8 +703,8 @@ internal class KeytaoHandwritingController<K>(
             flushPendingKeysQueue()
             host.clearStrokes()
         }
+        if (destroyed) return
         native.deleteFile(path)
-        modelPath = null
         updateUiState(
             HandwritingUiState(
                 modelState = HandwritingModelState.MISSING,
@@ -829,13 +797,13 @@ internal class KeytaoHandwritingController<K>(
         host.cancelSessionTimer()
         host.cancelIdleUnload()
         pendingKeys.clear()
-        pendingRecognizeGeneration = null
-        pendingRecognizeSnapshot = null
+        pendingUnknownRecognize = null
+        warmedUpPath = null
         if (sessionHandle != 0L) {
             native.sessionDestroy(sessionHandle)
             sessionHandle = 0L
         }
-        native.unload()
+        host.runUnloadAsync()
     }
 
     private fun applyModelStatus(status: HandwritingModelStatus, fromDownloadCompletion: Boolean) {
@@ -846,7 +814,12 @@ internal class KeytaoHandwritingController<K>(
         when (status.state) {
             HandwritingModelState.READY -> {
                 stopDownloadPoll()
-                modelPath = status.path
+                val prevPath = modelPath
+                val path = status.path
+                modelPath = path
+                if (prevPath != path) {
+                    warmedUpPath = null
+                }
                 updateUiState(
                     HandwritingUiState(
                         modelState = HandwritingModelState.READY,
@@ -859,16 +832,23 @@ internal class KeytaoHandwritingController<K>(
                 if (prevState == HandwritingModelState.DOWNLOADING) {
                     host.onDownloadCompletedFadeOut()
                 }
-                if (strokeStartedWhileUnknown) {
-                    strokeStartedWhileUnknown = false
-                    if (hasActiveStrokesOrWait || pendingRecognizeGeneration != null) {
-                        ensureModelLoadingStarted()
-                    }
+                val pending = pendingUnknownRecognize
+                pendingUnknownRecognize = null
+                if (path != null &&
+                    pending != null &&
+                    pending.generation == sessionState.generation &&
+                    sessionState.strokeCount > 0
+                ) {
+                    warmedUpPath = path
+                    host.runRecognizeAsync(pending.generation, pending.snapshot, path)
+                } else if (prevState == HandwritingModelState.UNKNOWN && hasActiveStrokesOrWait) {
+                    warmUpModel()
                 }
             }
             HandwritingModelState.DOWNLOADING -> {
-                dropUnknownPreCheckStrokesIfNeeded(prevState)
+                dropUnknownPreCheckStrokesIfNeeded()
                 modelPath = null
+                warmedUpPath = null
                 updateUiState(
                     HandwritingUiState(
                         modelState = HandwritingModelState.DOWNLOADING,
@@ -883,9 +863,10 @@ internal class KeytaoHandwritingController<K>(
                 }
             }
             HandwritingModelState.FAILED -> {
-                dropUnknownPreCheckStrokesIfNeeded(prevState)
+                dropUnknownPreCheckStrokesIfNeeded()
                 stopDownloadPoll()
                 modelPath = null
+                warmedUpPath = null
                 // Keep the written strokes progress where it stopped when a download fails.
                 val preservedProgress = if (prevState == HandwritingModelState.DOWNLOADING || prevState == HandwritingModelState.FAILED) {
                     uiState.progress
@@ -908,9 +889,10 @@ internal class KeytaoHandwritingController<K>(
                 )
             }
             HandwritingModelState.MISSING, HandwritingModelState.UNKNOWN -> {
-                dropUnknownPreCheckStrokesIfNeeded(prevState)
+                dropUnknownPreCheckStrokesIfNeeded()
                 stopDownloadPoll()
                 modelPath = null
+                warmedUpPath = null
                 updateUiState(
                     HandwritingUiState(
                         modelState = HandwritingModelState.MISSING,
@@ -924,19 +906,16 @@ internal class KeytaoHandwritingController<K>(
         }
     }
 
-    private fun dropUnknownPreCheckStrokesIfNeeded(prevState: HandwritingModelState) {
-        if (strokeStartedWhileUnknown || hasSessionActivity) {
-            strokeStartedWhileUnknown = false
+    private fun dropUnknownPreCheckStrokesIfNeeded() {
+        if (hasSessionActivity || pendingUnknownRecognize != null) {
             resetSession(discardPendingKeys = false)
         }
     }
 
-    private fun ensureModelLoadingStarted() {
+    private fun warmUpModel() {
         val path = modelPath ?: return
-        if (modelLoading || native.isLoaded()) return
-        modelLoading = true
-        loadEpoch += 1L
-        inFlightLoadEpoch = loadEpoch
+        if (warmedUpPath == path) return
+        warmedUpPath = path
         host.runLoadFileAsync(path)
     }
 
@@ -960,8 +939,7 @@ internal class KeytaoHandwritingController<K>(
     }
 
     private fun resetSession(discardPendingKeys: Boolean) {
-        pendingRecognizeGeneration = null
-        pendingRecognizeSnapshot = null
+        pendingUnknownRecognize = null
         if (discardPendingKeys) {
             pendingKeys.clear()
         }
@@ -1026,27 +1004,18 @@ internal class KeytaoHandwritingController<K>(
         }
 
         // Step 2: Clear or pop strokes
-        var pointerIgnored = false
         if (resp.strokesCleared) {
-            pendingRecognizeGeneration = null
-            pendingRecognizeSnapshot = null
+            pendingUnknownRecognize = null
             host.clearStrokes()
             if (trigger !is Trigger.STROKE_DOWN) {
                 host.ignoreActivePointerUntilDown()
-                pointerIgnored = true
             }
         } else if (resp.popStroke) {
-            pendingRecognizeGeneration = null
-            pendingRecognizeSnapshot = null
+            pendingUnknownRecognize = null
             host.popStroke()
             host.ignoreActivePointerUntilDown()
-            pointerIgnored = true
         } else if (wasWriting && resp.state.phase != HandwritingSessionPhase.WRITING && trigger !is Trigger.STROKE_DOWN) {
             host.ignoreActivePointerUntilDown()
-            pointerIgnored = true
-        }
-        if (pointerIgnored) {
-            // Active finger was detached from writing by this transition.
         }
 
         // Step 3: Flush pending keys in FIFO order
@@ -1055,6 +1024,7 @@ internal class KeytaoHandwritingController<K>(
         } else if (resp.flushPendingKeys || (trigger is Trigger.REPLAY_ON_RESET && pendingKeys.isNotEmpty())) {
             flushPendingKeysQueue()
         }
+        if (destroyed) return
 
         // Step 4: Handle triggering event
         when (trigger) {
@@ -1088,16 +1058,13 @@ internal class KeytaoHandwritingController<K>(
         if (resp.needRecognize) {
             val snapshot = host.snapshotStrokes()
             if (snapshot != null && snapshot.strokeLengths.isNotEmpty()) {
-                if (native.isLoaded()) {
-                    pendingRecognizeGeneration = null
-                    pendingRecognizeSnapshot = null
-                    host.runRecognizeAsync(resp.state.generation, snapshot)
-                } else {
-                    pendingRecognizeGeneration = resp.state.generation
-                    pendingRecognizeSnapshot = snapshot
-                    if (uiState.modelState == HandwritingModelState.READY) {
-                        ensureModelLoadingStarted()
-                    }
+                val path = modelPath
+                if (path != null) {
+                    pendingUnknownRecognize = null
+                    warmedUpPath = path
+                    host.runRecognizeAsync(resp.state.generation, snapshot, path)
+                } else if (uiState.modelState == HandwritingModelState.UNKNOWN) {
+                    pendingUnknownRecognize = PendingUnknownRecognize(resp.state.generation, snapshot)
                 }
             }
         }
@@ -1121,6 +1088,7 @@ internal class KeytaoHandwritingController<K>(
             snapshot.add(pendingKeys.removeFirst())
         }
         for (key in snapshot) {
+            if (destroyed) return
             host.replayPendingKey(key)
         }
     }

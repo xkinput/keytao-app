@@ -8,6 +8,11 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
 
 class KeytaoHandwritingModelTest {
@@ -545,6 +550,7 @@ class KeytaoHandwritingModelTest {
         var timerDelay: Long? = null
         val recognizeRequests = mutableListOf<Long>()
         val loadRequests = mutableListOf<String>()
+        var unloadRequestCount = 0
         var statusCheckCount = 0
         var downloadRunCount = 0
         var pollScheduled = false
@@ -621,12 +627,16 @@ class KeytaoHandwritingModelTest {
             timerDelay = null
         }
 
-        override fun runRecognizeAsync(generation: Long, snapshot: HandwritingStrokeSnapshot) {
+        override fun runRecognizeAsync(generation: Long, snapshot: HandwritingStrokeSnapshot, path: String) {
             recognizeRequests.add(generation)
         }
 
         override fun runLoadFileAsync(path: String) {
             loadRequests.add(path)
+        }
+
+        override fun runUnloadAsync() {
+            unloadRequestCount++
         }
 
         override fun runCheckModelStatusAsync() {
@@ -727,7 +737,7 @@ class KeytaoHandwritingModelTest {
     }
 
     @Test
-    fun `model loads only on first strokeDown, unloads on hide timer and memory warning`() {
+    fun `model loads only on first strokeDown, unloads via queue on hide timer and memory warning`() {
         val native = FakeHandwritingNative()
         val host = RecordingHost()
         val ctrl = KeytaoHandwritingController(native, host)
@@ -738,32 +748,36 @@ class KeytaoHandwritingModelTest {
         assertEquals(0, host.loadRequests.size)
         assertEquals(HandwritingModelState.READY, ctrl.uiState.modelState)
 
-        // First strokeDown triggers async loadFile
+        // First strokeDown triggers async warm-up loadFile once
         assertTrue(ctrl.onStrokeDown(10f, 10f))
         assertEquals(listOf("/data/model.kthw"), host.loadRequests)
 
-        // Lifting stroke before load finishes queues recognition until load succeeds
+        // Lifting stroke queues recognition directly with path (same ordered queue loads if needed)
         host.completedStrokes = 1
         host.activeStroke = false
         ctrl.onStrokeUp()
-        assertEquals(0, host.recognizeRequests.size)
-
-        native.loaded = true
-        ctrl.onLoadFileFinished("/data/model.kthw", loaded = true)
         assertEquals(1, host.recognizeRequests.size)
 
-        // Hide schedules 20s idle unload, firing unloads
+        // Second stroke does not enqueue a redundant warm-up load before an unload
+        assertTrue(ctrl.onStrokeDown(20f, 20f))
+        assertEquals(listOf("/data/model.kthw"), host.loadRequests)
+
+        // Hide schedules 20s idle unload, firing queues async unload (never unloads synchronously on main thread)
         ctrl.onKeyboardHidden()
         assertTrue(host.idleUnloadScheduled)
+        assertEquals(0, host.unloadRequestCount)
         assertEquals(0, native.unloadCallCount)
         ctrl.onIdleUnloadTimerFired()
-        assertEquals(1, native.unloadCallCount)
+        assertEquals(1, host.unloadRequestCount)
+        assertEquals(0, native.unloadCallCount)
 
-        // Memory warning unloads immediately
-        native.loaded = true
+        // Memory warning queues async unload and next stroke warms up again
         ctrl.onPadVisibleChanged(true)
         ctrl.onMemoryWarning()
-        assertEquals(2, native.unloadCallCount)
+        assertEquals(2, host.unloadRequestCount)
+        assertEquals(0, native.unloadCallCount)
+        assertTrue(ctrl.onStrokeDown(30f, 30f))
+        assertEquals(listOf("/data/model.kthw", "/data/model.kthw"), host.loadRequests)
     }
 
     @Test
@@ -779,7 +793,7 @@ class KeytaoHandwritingModelTest {
         host.activeStroke = false
         ctrl.onStrokeUp()
 
-        // Press keys while waiting on recognition (which is waiting on loadFile)
+        // Press keys while waiting on recognition
         assertTrue(ctrl.onBeforeKeyCommit("，"))
         assertTrue(ctrl.onBeforeKeyCommit(" "))
 
@@ -789,6 +803,150 @@ class KeytaoHandwritingModelTest {
         assertEquals(listOf("/data/corrupt.kthw"), native.deletedFiles)
         assertEquals(HandwritingModelState.MISSING, ctrl.uiState.modelState)
         assertEquals(1, host.loadRequests.size) // no auto-retry loop
+
+        // Duplicate failure from queued recognize after file was already cleared is ignored
+        ctrl.onLoadFileFinished("/data/corrupt.kthw", loaded = false)
+        assertEquals(listOf("/data/corrupt.kthw"), native.deletedFiles)
+        assertEquals("， ", host.editor.toString())
+    }
+
+    @Test
+    fun `stroke written while model status is UNKNOWN waits for path then recognizes and replays key`() {
+        val native = FakeHandwritingNative()
+        val host = RecordingHost()
+        val ctrl = KeytaoHandwritingController(native, host)
+
+        ctrl.onPadVisibleChanged(true)
+        assertEquals(HandwritingModelState.UNKNOWN, ctrl.uiState.modelState)
+        assertTrue(ctrl.onStrokeDown(10f, 10f))
+        host.completedStrokes = 1
+        host.activeStroke = false
+        ctrl.onStrokeUp()
+        assertTrue(ctrl.onBeforeKeyCommit("。"))
+        assertTrue("no recognize submitted before path is known", host.recognizeRequests.isEmpty())
+
+        // Memory warning while UNKNOWN must not discard strokes, waiting keys, or pending unknown recognition
+        ctrl.onMemoryWarning()
+        assertEquals(1, host.unloadRequestCount)
+
+        // Status resolves READY with path -> pending unknown recognition runs immediately
+        ctrl.onModelStatusChecked(HandwritingModelStatus(state = HandwritingModelState.READY, path = "/data/model.kthw"))
+        assertEquals(1, host.recognizeRequests.size)
+        val gen = host.recognizeRequests.single()
+        ctrl.onRecognitionFinished(recognizeJson(gen, "好" to 0.96f))
+        assertEquals("好。", host.editor.toString())
+    }
+
+    @Test
+    fun `destroy waits for running job on ordered executor, releases model once, and ignores post-destroy callbacks`() {
+        val executor = Executors.newSingleThreadExecutor()
+        val jobStarted = CountDownLatch(1)
+        val allowJobFinish = CountDownLatch(1)
+        val loadCount = AtomicInteger(0)
+        val recognizeCount = AtomicInteger(0)
+        val unloadCount = AtomicInteger(0)
+        var modelLoaded = false
+        val serviceDestroyed = AtomicBoolean(false)
+        var sessionCallsAfterDestroy = 0
+        var sessionDestroyedCount = 0
+
+        val baseNative = FakeHandwritingNative()
+        val guardedNative = object : KeytaoHandwritingNative by baseNative {
+            private var destroyedSession = false
+            override fun loadFile(path: String): Boolean {
+                loadCount.incrementAndGet()
+                modelLoaded = true
+                return true
+            }
+            override fun isLoaded(): Boolean = modelLoaded
+            override fun unload() {
+                unloadCount.incrementAndGet()
+                modelLoaded = false
+            }
+            override fun sessionDestroy(session: Long) {
+                destroyedSession = true
+                sessionDestroyedCount++
+                baseNative.sessionDestroy(session)
+            }
+            override fun sessionRecognitionResult(session: Long, generation: Long, candidatesJson: String, elapsedMs: Int): String {
+                if (destroyedSession) sessionCallsAfterDestroy++
+                return baseNative.sessionRecognitionResult(session, generation, candidatesJson, elapsedMs)
+            }
+            override fun sessionReset(session: Long): String {
+                if (destroyedSession) sessionCallsAfterDestroy++
+                return baseNative.sessionReset(session)
+            }
+            override fun sessionTimerFired(session: Long, generation: Long): String {
+                if (destroyedSession) sessionCallsAfterDestroy++
+                return baseNative.sessionTimerFired(session, generation)
+            }
+        }
+
+        val recording = RecordingHost()
+        val host = object : KeytaoHandwritingHost<String> by recording {
+            override fun runLoadFileAsync(path: String) {
+                executor.execute {
+                    if (serviceDestroyed.get() || guardedNative.isLoaded()) return@execute
+                    jobStarted.countDown()
+                    allowJobFinish.await(5, TimeUnit.SECONDS)
+                    guardedNative.loadFile(path)
+                }
+            }
+
+            override fun runRecognizeAsync(generation: Long, snapshot: HandwritingStrokeSnapshot, path: String) {
+                recording.recognizeRequests.add(generation)
+                executor.execute {
+                    if (serviceDestroyed.get()) return@execute
+                    if (!guardedNative.isLoaded() && !guardedNative.loadFile(path)) return@execute
+                    if (serviceDestroyed.get()) return@execute
+                    recognizeCount.incrementAndGet()
+                }
+            }
+
+            override fun runUnloadAsync() {
+                if (executor.isShutdown) return
+                executor.execute {
+                    if (guardedNative.isLoaded()) {
+                        guardedNative.unload()
+                    }
+                }
+            }
+        }
+
+        val ctrl = KeytaoHandwritingController(guardedNative, host)
+        ctrl.onPadVisibleChanged(true)
+        ctrl.onModelStatusChecked(HandwritingModelStatus(state = HandwritingModelState.READY, path = "/data/model.kthw"))
+        ctrl.onStrokeDown(10f, 10f)
+        assertTrue("running load job started on worker thread", jobStarted.await(5, TimeUnit.SECONDS))
+
+        // Queue a recognition and a memory-warning unload behind the running load
+        recording.completedStrokes = 1
+        recording.activeStroke = false
+        ctrl.onStrokeUp()
+        val queuedGen = recording.recognizeRequests.single()
+        ctrl.onMemoryWarning()
+
+        // Destroy while load is still running: graceful shutdown lets load finish, skips queued recognize, unloads ONCE
+        serviceDestroyed.set(true)
+        ctrl.destroy()
+        ctrl.destroy() // idempotent
+        executor.shutdown()
+
+        allowJobFinish.countDown()
+        assertTrue("executor terminated cleanly", executor.awaitTermination(5, TimeUnit.SECONDS))
+
+        assertEquals("running load completed", 1, loadCount.get())
+        assertEquals("queued recognize skipped after destroy", 0, recognizeCount.get())
+        assertEquals("model released exactly once after running job ended", 1, unloadCount.get())
+        assertFalse("model is unloaded after destroy", modelLoaded)
+        assertEquals("session destroyed once", 1, sessionDestroyedCount)
+
+        // Post-destroy callbacks must never touch the destroyed session
+        ctrl.onRecognitionFinished(recognizeJson(queuedGen, "你" to 0.95f))
+        ctrl.onLoadFileFinished("/data/model.kthw", loaded = false)
+        ctrl.onTimerFired(queuedGen)
+        ctrl.onFieldChanged()
+        assertEquals("no calls on destroyed session", 0, sessionCallsAfterDestroy)
     }
 
     @Test
@@ -1031,11 +1189,12 @@ class KeytaoHandwritingModelTest {
             }
             override fun scheduleSessionTimer(generation: Long, delayMs: Long) = host.scheduleSessionTimer(generation, delayMs)
             override fun cancelSessionTimer() = host.cancelSessionTimer()
-            override fun runRecognizeAsync(generation: Long, snapshot: HandwritingStrokeSnapshot) {
+            override fun runRecognizeAsync(generation: Long, snapshot: HandwritingStrokeSnapshot, path: String) {
                 inFlightRecognitions.add(generation)
-                host.runRecognizeAsync(generation, snapshot)
+                host.runRecognizeAsync(generation, snapshot, path)
             }
             override fun runLoadFileAsync(path: String) = host.runLoadFileAsync(path)
+            override fun runUnloadAsync() = host.runUnloadAsync()
             override fun runCheckModelStatusAsync() = host.runCheckModelStatusAsync()
             override fun runDownloadModelAsync() = host.runDownloadModelAsync()
             override fun scheduleDownloadPoll(delayMs: Long) = host.scheduleDownloadPoll(delayMs)
