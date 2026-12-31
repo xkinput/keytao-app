@@ -26,10 +26,14 @@ final class KeyTaoIOSHandwritingDownloader: NSObject, URLSessionDataDelegate, @u
 
     private final class Flight {
         let info: KeyTaoHandwritingModelInfo
+        let originalScheme: String
+        let originalHost: String
+        let originalPort: Int?
         let modelsDir: URL
         let tempDir: URL
         let tempFileURL: URL
         let finalFileURL: URL
+        var session: URLSession?
         var task: URLSessionDataTask?
         var fileHandle: FileHandle?
         var hasher = SHA256()
@@ -41,6 +45,9 @@ final class KeyTaoIOSHandwritingDownloader: NSObject, URLSessionDataDelegate, @u
 
         init(
             info: KeyTaoHandwritingModelInfo,
+            originalScheme: String,
+            originalHost: String,
+            originalPort: Int?,
             modelsDir: URL,
             tempDir: URL,
             tempFileURL: URL,
@@ -48,6 +55,9 @@ final class KeyTaoIOSHandwritingDownloader: NSObject, URLSessionDataDelegate, @u
             callbacks: Callbacks
         ) {
             self.info = info
+            self.originalScheme = originalScheme
+            self.originalHost = originalHost
+            self.originalPort = originalPort
             self.modelsDir = modelsDir
             self.tempDir = tempDir
             self.tempFileURL = tempFileURL
@@ -57,7 +67,10 @@ final class KeyTaoIOSHandwritingDownloader: NSObject, URLSessionDataDelegate, @u
     }
 
     private let lock = NSLock()
-    private var session: URLSession?
+    private let ioQueue = DispatchQueue(
+        label: "ink.rea.keytao.ios.handwriting.downloader.io",
+        qos: .utility
+    )
     private var flight: Flight?
     private let sessionConfigurationFactory: () -> URLSessionConfiguration
     private let nowProvider: () -> Date
@@ -145,62 +158,115 @@ final class KeyTaoIOSHandwritingDownloader: NSObject, URLSessionDataDelegate, @u
     ) {
         guard let url = URL(string: info.url),
               let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http" else {
+              scheme == "https" || scheme == "http",
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
             DispatchQueue.main.async { callbacks.onFailure(.other) }
             return
         }
 
         let tempDir = appGroupContainer.appendingPathComponent("tmp-handwriting", isDirectory: true)
-        let fm = FileManager.default
-        do {
-            try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
-            Self.excludeFromBackup(tempDir)
-            try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
-            Self.excludeFromBackup(modelsDir)
-        } catch {
-            DispatchQueue.main.async { callbacks.onFailure(.other) }
-            return
-        }
-
-        Self.cleanupStaleTempFiles(in: tempDir, now: nowProvider())
-
         let tempFileURL = tempDir.appendingPathComponent("\(UUID().uuidString).tmp", isDirectory: false)
         let finalFileURL = modelsDir.appendingPathComponent(info.fileName, isDirectory: false)
-        guard fm.createFile(atPath: tempFileURL.path, contents: nil, attributes: nil),
-              let handle = try? FileHandle(forWritingTo: tempFileURL) else {
-            try? fm.removeItem(at: tempFileURL)
-            DispatchQueue.main.async { callbacks.onFailure(.other) }
-            return
-        }
-        Self.excludeFromBackup(tempFileURL)
-
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: Self.dataTimeoutSeconds)
-        request.httpMethod = "GET"
-        request.httpShouldHandleCookies = false
 
         let newFlight = Flight(
             info: info,
+            originalScheme: scheme,
+            originalHost: host,
+            originalPort: url.port,
             modelsDir: modelsDir,
             tempDir: tempDir,
             tempFileURL: tempFileURL,
             finalFileURL: finalFileURL,
             callbacks: callbacks
         )
-        newFlight.fileHandle = handle
 
         lock.lock()
         let previous = flight
         flight = newFlight
-        let activeSession = session ?? URLSession(configuration: sessionConfigurationFactory(), delegate: self, delegateQueue: nil)
-        session = activeSession
-        let task = activeSession.dataTask(with: request)
-        newFlight.task = task
         lock.unlock()
 
         if let previous {
             cancelFlight(previous)
         }
-        task.resume()
+
+        // Perform all App Group directory creation, stale temp cleanup, and temp file creation
+        // off the main thread on a serial I/O queue.
+        let nowProvider = self.nowProvider
+        let configFactory = self.sessionConfigurationFactory
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let stillCurrent = (self.flight === newFlight) && !newFlight.cancelled
+            self.lock.unlock()
+            guard stillCurrent else { return }
+
+            let fm = FileManager.default
+            do {
+                try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                Self.excludeFromBackup(tempDir)
+                try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+                Self.excludeFromBackup(modelsDir)
+            } catch {
+                self.failFlightBeforeTask(newFlight, kind: .other)
+                return
+            }
+
+            Self.cleanupStaleTempFiles(in: tempDir, now: nowProvider())
+
+            guard fm.createFile(atPath: tempFileURL.path, contents: nil, attributes: nil),
+                  let handle = try? FileHandle(forWritingTo: tempFileURL) else {
+                try? fm.removeItem(at: tempFileURL)
+                self.failFlightBeforeTask(newFlight, kind: .other)
+                return
+            }
+            Self.excludeFromBackup(tempFileURL)
+
+            var request = URLRequest(
+                url: url,
+                cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
+                timeoutInterval: Self.dataTimeoutSeconds
+            )
+            request.httpMethod = "GET"
+            request.httpShouldHandleCookies = false
+
+            self.lock.lock()
+            guard self.flight === newFlight, !newFlight.cancelled else {
+                self.lock.unlock()
+                try? handle.close()
+                try? fm.removeItem(at: tempFileURL)
+                return
+            }
+            // Per-flight URLSession invalidated on completion or cancel so delegate (self)
+            // is never retained past the flight lifetime.
+            let flightSession = URLSession(configuration: configFactory(), delegate: self, delegateQueue: nil)
+            let task = flightSession.dataTask(with: request)
+            newFlight.fileHandle = handle
+            newFlight.session = flightSession
+            newFlight.task = task
+            self.lock.unlock()
+
+            task.resume()
+        }
+    }
+
+    private func failFlightBeforeTask(_ target: Flight, kind: KeyTaoHandwritingDownloadErrorKind) {
+        lock.lock()
+        let shouldNotify = (flight === target) && !target.cancelled
+        if flight === target {
+            flight = nil
+        }
+        lock.unlock()
+        guard shouldNotify else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let cancelled = target.cancelled
+            self.lock.unlock()
+            if !cancelled {
+                target.callbacks.onFailure(kind)
+            }
+        }
     }
 
     func cancel() {
@@ -214,16 +280,7 @@ final class KeyTaoIOSHandwritingDownloader: NSObject, URLSessionDataDelegate, @u
     }
 
     func invalidateAndCancel() {
-        lock.lock()
-        let current = flight
-        flight = nil
-        let activeSession = session
-        session = nil
-        lock.unlock()
-        if let current {
-            cancelFlight(current)
-        }
-        activeSession?.invalidateAndCancel()
+        cancel()
     }
 
     private func cancelFlight(_ target: Flight) {
@@ -232,10 +289,17 @@ final class KeyTaoIOSHandwritingDownloader: NSObject, URLSessionDataDelegate, @u
         let handle = target.fileHandle
         target.fileHandle = nil
         let task = target.task
+        target.task = nil
+        let flightSession = target.session
+        target.session = nil
         lock.unlock()
         task?.cancel()
-        try? handle?.close()
-        try? FileManager.default.removeItem(at: target.tempFileURL)
+        flightSession?.invalidateAndCancel()
+        let tempURL = target.tempFileURL
+        ioQueue.async {
+            try? handle?.close()
+            try? FileManager.default.removeItem(at: tempURL)
+        }
     }
 
     private static func excludeFromBackup(_ url: URL) {
@@ -246,6 +310,36 @@ final class KeyTaoIOSHandwritingDownloader: NSObject, URLSessionDataDelegate, @u
     }
 
     // MARK: - URLSessionDataDelegate
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        lock.lock()
+        guard let current = flight, current.task === task, !current.cancelled else {
+            lock.unlock()
+            completionHandler(nil)
+            return
+        }
+        let nextScheme = request.url?.scheme?.lowercased() ?? ""
+        let nextHost = request.url?.host?.lowercased() ?? ""
+        let nextPort = request.url?.port
+        let sameHost = !nextHost.isEmpty && nextHost == current.originalHost
+        let samePort = (current.originalPort == nil && nextPort == nil) || (nextPort == current.originalPort)
+        let allowedScheme = (nextScheme == "https") || (nextScheme == "http" && current.originalScheme == "http")
+        if !sameHost || !samePort || !allowedScheme {
+            current.rejectedReason = .other
+            lock.unlock()
+            completionHandler(nil)
+            task.cancel()
+            return
+        }
+        lock.unlock()
+        completionHandler(request)
+    }
 
     func urlSession(
         _ session: URLSession,
@@ -306,13 +400,20 @@ final class KeyTaoIOSHandwritingDownloader: NSObject, URLSessionDataDelegate, @u
         lock.unlock()
 
         if shouldReport {
-            DispatchQueue.main.async {
-                callbacks.onProgress(nextTotal, expected)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                let cancelled = current.cancelled
+                self.lock.unlock()
+                if !cancelled {
+                    callbacks.onProgress(nextTotal, expected)
+                }
             }
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        defer { session.finishTasksAndInvalidate() }
         lock.lock()
         guard let current = flight, current.task === task else {
             lock.unlock()
@@ -323,6 +424,8 @@ final class KeyTaoIOSHandwritingDownloader: NSObject, URLSessionDataDelegate, @u
         let rejected = current.rejectedReason
         let handle = current.fileHandle
         current.fileHandle = nil
+        current.task = nil
+        current.session = nil
         let bytesWritten = current.bytesWritten
         let digest = current.hasher.finalize()
         let info = current.info
@@ -341,7 +444,15 @@ final class KeyTaoIOSHandwritingDownloader: NSObject, URLSessionDataDelegate, @u
 
         if let rejected {
             try? FileManager.default.removeItem(at: tempURL)
-            DispatchQueue.main.async { callbacks.onFailure(rejected) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                let cancelled = current.cancelled
+                self.lock.unlock()
+                if !cancelled {
+                    callbacks.onFailure(rejected)
+                }
+            }
             return
         }
 
@@ -352,7 +463,15 @@ final class KeyTaoIOSHandwritingDownloader: NSObject, URLSessionDataDelegate, @u
                 return
             }
             let kind = Self.classifyError(error)
-            DispatchQueue.main.async { callbacks.onFailure(kind) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                let cancelled = current.cancelled
+                self.lock.unlock()
+                if !cancelled {
+                    callbacks.onFailure(kind)
+                }
+            }
             return
         }
 
@@ -360,7 +479,15 @@ final class KeyTaoIOSHandwritingDownloader: NSObject, URLSessionDataDelegate, @u
         let digestHex = digest.map { String(format: "%02x", $0) }.joined()
         guard bytesWritten == info.size, digestHex == info.sha256.lowercased() else {
             try? FileManager.default.removeItem(at: tempURL)
-            DispatchQueue.main.async { callbacks.onFailure(.other) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                let cancelled = current.cancelled
+                self.lock.unlock()
+                if !cancelled {
+                    callbacks.onFailure(.other)
+                }
+            }
             return
         }
 
@@ -374,14 +501,28 @@ final class KeyTaoIOSHandwritingDownloader: NSObject, URLSessionDataDelegate, @u
         }
         guard renameResult == 0 else {
             try? FileManager.default.removeItem(at: tempURL)
-            DispatchQueue.main.async { callbacks.onFailure(.other) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                let cancelled = current.cancelled
+                self.lock.unlock()
+                if !cancelled {
+                    callbacks.onFailure(.other)
+                }
+            }
             return
         }
         Self.excludeFromBackup(finalURL)
 
-        DispatchQueue.main.async {
-            callbacks.onProgress(bytesWritten, info.size)
-            callbacks.onSuccess(finalURL.path)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let cancelled = current.cancelled
+            self.lock.unlock()
+            if !cancelled {
+                callbacks.onProgress(bytesWritten, info.size)
+                callbacks.onSuccess(finalURL.path)
+            }
         }
     }
 }
