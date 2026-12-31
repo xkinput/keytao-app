@@ -678,6 +678,21 @@ pub async fn lookup_user_word(
     )
 }
 
+pub async fn suggest_keytao_codes(word: String) -> CodeSuggestionDto {
+    let result = keytao_app_core::code_suggest::fetch_code_suggestions(&word).await;
+    CodeSuggestionDto {
+        suggestion: result.suggestion,
+        codes: result
+            .codes
+            .into_iter()
+            .map(|item| CodeSuggestionItemDto {
+                code: item.code,
+                taken_by: item.taken_by,
+            })
+            .collect(),
+    }
+}
+
 pub async fn search_stock_words(
     scheme_key: String,
     query: String,

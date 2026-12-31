@@ -272,6 +272,9 @@ Future<UserWordComparisonDto> lookupUserWord({
   code: code,
 );
 
+Future<CodeSuggestionDto> suggestKeytaoCodes({required String word}) =>
+    RustLib.instance.api.crateApiCoreSuggestKeytaoCodes(word: word);
+
 Future<List<UserWordDto>> searchStockWords({
   required String schemeKey,
   required String query,
