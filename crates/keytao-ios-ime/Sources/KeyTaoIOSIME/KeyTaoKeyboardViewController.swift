@@ -125,12 +125,18 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private var wordCardModel = KeyTaoWordCardModel()
     private var wordCardViewStorage: KeyTaoIOSWordCardView?
     private var wordCardHeightConstraint: NSLayoutConstraint?
+    private var wordCardSuggestDebounceWorkItem: DispatchWorkItem?
+    private var wordCardSuggestClient: KeyTaoIOSCodeSuggestClient?
+    private var wordCardSuggestCancelForTesting: (() -> Void)?
+    var wordCardSuggestFetcherForTesting: ((String, @escaping (KeyTaoWordCodeSuggestResponse?) -> Void) -> (() -> Void)?)?
+    var wordCardSuggestDebounceMsOverrideForTesting: Int?
 
     private func ensureWordCardView() -> KeyTaoIOSWordCardView {
         if let existing = wordCardViewStorage { return existing }
         let card = KeyTaoIOSWordCardView()
         card.translatesAutoresizingMaskIntoConstraints = false
         card.onSelectField = { [weak self] field in self?.selectWordCardField(field) }
+        card.onSelectSuggestedCode = { [weak self] code in self?.selectWordCardSuggestedCode(code) }
         card.onPaste = { [weak self] in self?.pasteIntoWordCard() }
         card.onSubmit = { [weak self] in self?.submitWordCardFromButton() }
         card.onClose = { [weak self] in self?.closeWordCard() }
@@ -308,6 +314,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     deinit {
+        wordCardSuggestDebounceWorkItem?.cancel()
+        wordCardSuggestCancelForTesting?()
+        wordCardSuggestClient?.invalidateAndCancel()
         hiddenMemoryReleaseWorkItem?.cancel()
         engineControlWatcher?.cancel()
         voiceStateObserver?.cancel()
@@ -525,6 +534,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         keyboardView?.cancelPressEffects()
         // Equivalent of macOS deactivateServer / Android onFinishInput: the
         // input context is over, so nothing may survive into the next one.
+        cancelWordCardSuggest(invalidateSession: true)
         resetInputContextCaches(resetNavigation: true)
         keyboardView?.releaseTransientCachesOnDisappear()
         keyboardView?.releaseKeywordCaches()
@@ -1183,13 +1193,20 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     var wordCardCodeForTesting: String { wordCardModel.code }
     var wordCardActiveFieldForTesting: KeyTaoWordCardField { wordCardModel.activeField }
     var wordCardUpdateCountForTesting: Int { wordCardViewStorage?.updateCountForTesting ?? 0 }
+    var wordCardSuggestedCodesForTesting: [KeyTaoWordCodeChip] { wordCardModel.suggestedCodes }
+    var wordCardShowsSuggestRowSlotForTesting: Bool { wordCardModel.showsSuggestRowSlot }
+    var wordCardIsCodeSuggestionSelectedForTesting: Bool { wordCardModel.isCodeSuggestionSelected }
 
     func selectWordCardFieldForTesting(_ field: KeyTaoWordCardField) {
         selectWordCardField(field)
     }
 
-    func openWordCardForTesting(word: String = "", code: String = "") {
-        openWordCard(word: word, code: code, packageKey: nil, fromCandidateMenu: false)
+    func selectWordCardSuggestedCodeForTesting(_ code: String) {
+        selectWordCardSuggestedCode(code)
+    }
+
+    func openWordCardForTesting(word: String = "", code: String = "", packageKey: String? = nil) {
+        openWordCard(word: word, code: code, packageKey: packageKey, fromCandidateMenu: false)
     }
 
     func setEmbeddedCompositionForTesting(_ embedded: Bool, config: KeyTaoIOSImeConfig) {
@@ -3890,6 +3907,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func updateCloudBar(isAsyncPredictionUpdate: Bool = false) {
         guard let keyboardView, let keyboardCloudInset else { return }
+        if wordCardModel.isOpen {
+            wordCardModel.setMaxCardHeight(wordCardMaxHeight())
+        }
         let wordCardVisible = wordCardModel.isOpen
         let wordCardHeight = wordCardModel.cardHeight
         if wordCardVisible {
@@ -3958,12 +3978,17 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }) {
             return
         }
+        let effectivePackageKey = packageKey ?? engine.activePackageKey()
+        let effectiveSchemaID = currentState.schemaId.isEmpty ? currentRimeSchemaID : currentState.schemaId
         let outcome = wordCardModel.open(
             word: word,
             code: code,
             hasFullAccess: hasFullAccess,
             hasAppGroup: KeyTaoIOSAppGroup.resolve() != nil,
-            fromCandidateMenu: fromCandidateMenu
+            fromCandidateMenu: fromCandidateMenu,
+            packageKey: effectivePackageKey,
+            schemaId: effectiveSchemaID,
+            maxCardHeight: wordCardMaxHeight()
         )
         switch outcome {
         case .denied(let message):
@@ -3975,20 +4000,26 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 keyboardView?.endSearch()
             }
             closeAiPanel(animated: false)
-            wordCardPackageKey = packageKey
+            wordCardPackageKey = effectivePackageKey
             invalidateCloudPredictionContext()
             if currentState.hasComposition || currentState.prediction {
                 apply(engine.clearComposition())
             }
             updateCloudBar()
+            syncWordCardSuggestTrigger()
         }
     }
 
     private func closeWordCard(clearComposition: Bool = true) {
-        guard wordCardModel.isOpen else { return }
+        guard wordCardModel.isOpen else {
+            cancelWordCardSuggest(invalidateSession: true)
+            return
+        }
         wordCardSubmitGeneration &+= 1
         wordCardSubmitting = false
+        cancelWordCardSuggest(invalidateSession: true)
         wordCardModel.close()
+        _ = wordCardModel.takePendingSuggestTrigger()
         wordCardPackageKey = nil
         if clearComposition, currentState.hasComposition, engine.nativeReady {
             currentState = engine.clearComposition().withoutTransientCommit()
@@ -4007,16 +4038,29 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         updateCloudBar()
     }
 
+    private func selectWordCardSuggestedCode(_ code: String) {
+        guard wordCardModel.isOpen else { return }
+        if currentState.hasComposition, engine.nativeReady {
+            currentState = engine.clearComposition().withoutTransientCommit()
+            keyboardView?.update(state: currentState)
+        }
+        if wordCardModel.selectSuggestedCode(code) {
+            updateCloudBar()
+        }
+    }
+
     private func appendWordCardText(_ text: String) {
         guard wordCardModel.isOpen else { return }
         wordCardModel.insertText(text)
         updateCloudBar()
+        syncWordCardSuggestTrigger()
     }
 
     private func backspaceWordCard() {
         guard wordCardModel.isOpen else { return }
         _ = wordCardModel.backspace()
         updateCloudBar()
+        syncWordCardSuggestTrigger()
     }
 
     private func pasteIntoWordCard() {
@@ -4027,6 +4071,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
         if wordCardModel.pasteIntoWord(text) {
             updateCloudBar()
+            syncWordCardSuggestTrigger()
         }
     }
 
@@ -4041,11 +4086,110 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             let committed = engine.commitComposition()
             if !committed.committed.isEmpty {
                 wordCardModel.insertText(committed.committed)
+                syncWordCardSuggestTrigger()
             }
             currentState = committed.withoutTransientCommit()
             keyboardView?.update(state: currentState)
         }
         applyWordCardSubmitAction(wordCardModel.handleSubmitButton())
+    }
+
+    private func wordCardMaxHeight() -> CGFloat? {
+        guard traitCollection.userInterfaceIdiom == .phone,
+              traitCollection.verticalSizeClass == .compact,
+              currentInterfaceIsLandscape() else {
+            return nil
+        }
+        let screenH = (view.window?.windowScene?.screen.bounds ?? UIScreen.main.bounds).height
+        guard screenH > 0 else { return KeyTaoWordCardModel.rowHeight }
+        let baseTotal = keyboardView.map {
+            let cfg = $0.currentConfig()
+            return cfg.effectiveKeyboardHeightDp + cfg.candidateBarHeightDp
+        } ?? 200
+        let maxTotal = screenH * 0.65
+        return max(KeyTaoWordCardModel.rowHeight, maxTotal - baseTotal)
+    }
+
+    private func syncWordCardSuggestTrigger() {
+        let trigger = wordCardModel.takePendingSuggestTrigger()
+        switch trigger {
+        case .none:
+            return
+        case .cancel:
+            cancelWordCardSuggest(invalidateSession: false)
+        case .fetch(let word, let generation, let delayMs):
+            cancelWordCardSuggest(invalidateSession: false)
+            guard wordCardModel.isOpen,
+                  wordCardModel.codeSuggestEnabled,
+                  hasFullAccess,
+                  !hostTraits.isSensitive,
+                  !hostTraits.bypassesRime else {
+                return
+            }
+            let effectiveDelayMs = delayMs == 0 ? 0 : (wordCardSuggestDebounceMsOverrideForTesting ?? delayMs)
+            if effectiveDelayMs <= 0 {
+                startWordCardSuggestFetch(word: word, generation: generation)
+            } else {
+                let item = DispatchWorkItem { [weak self] in
+                    guard let self,
+                          self.wordCardModel.isOpen,
+                          self.wordCardModel.codeSuggestEnabled,
+                          self.wordCardModel.suggestGeneration == generation else {
+                        return
+                    }
+                    self.wordCardSuggestDebounceWorkItem = nil
+                    self.startWordCardSuggestFetch(word: word, generation: generation)
+                }
+                wordCardSuggestDebounceWorkItem = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(effectiveDelayMs), execute: item)
+            }
+        }
+    }
+
+    private func startWordCardSuggestFetch(word: String, generation: UInt64) {
+        guard wordCardModel.isOpen,
+              wordCardModel.codeSuggestEnabled,
+              wordCardModel.suggestGeneration == generation,
+              hasFullAccess,
+              !hostTraits.isSensitive,
+              !hostTraits.bypassesRime else {
+            return
+        }
+        let completion: (KeyTaoWordCodeSuggestResponse?) -> Void = { [weak self] response in
+            guard let self,
+                  self.wordCardModel.isOpen,
+                  self.wordCardModel.suggestGeneration == generation else {
+                return
+            }
+            if let response {
+                if self.wordCardModel.applySuggestResponse(response, forWord: word, generation: generation) {
+                    self.updateCloudBar()
+                }
+            } else {
+                self.wordCardModel.applySuggestFailure(forWord: word, generation: generation)
+                self.updateCloudBar()
+            }
+        }
+        if let fetcher = wordCardSuggestFetcherForTesting {
+            wordCardSuggestCancelForTesting = fetcher(word, completion)
+            return
+        }
+        let client = wordCardSuggestClient ?? KeyTaoIOSCodeSuggestClient()
+        wordCardSuggestClient = client
+        client.fetch(word: word, hasFullAccess: hasFullAccess, completion: completion)
+    }
+
+    private func cancelWordCardSuggest(invalidateSession: Bool) {
+        wordCardSuggestDebounceWorkItem?.cancel()
+        wordCardSuggestDebounceWorkItem = nil
+        wordCardSuggestCancelForTesting?()
+        wordCardSuggestCancelForTesting = nil
+        if invalidateSession {
+            wordCardSuggestClient?.invalidateAndCancel()
+            wordCardSuggestClient = nil
+        } else {
+            wordCardSuggestClient?.cancelCurrent()
+        }
     }
 
     private func applyWordCardSubmitAction(_ action: KeyTaoWordCardSubmitAction) {
