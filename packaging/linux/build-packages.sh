@@ -84,12 +84,14 @@ while IFS= read -r -d '' binary; do
 done < <(find "$APP" -type f -print0)
 
 mkdir -p "$OUTPUT/bundle/deb" "$OUTPUT/bundle/rpm" "$OUTPUT/rpmbuild"
-RPM_VERSION="${VERSION//-/_}"
+# "~" sorts before the final release. Packages up to 4.0.0-alpha.4 used "-" and "_", which sort
+# after it, so epoch 1 is what lets those installations update.
+PACKAGE_VERSION="$(printf '%s' "$VERSION" | tr - '~')"
 rpmbuild -bb --target "$RPM_ARCH" \
   --define "_topdir $OUTPUT/rpmbuild" \
-  --define "keytao_root $ROOT" --define "keytao_version $RPM_VERSION" \
+  --define "keytao_root $ROOT" --define "keytao_version $PACKAGE_VERSION" \
   "$PROJECT_DIR/packaging/linux/key-tao.spec"
-cp "$OUTPUT/rpmbuild/RPMS/$RPM_ARCH/key-tao-$RPM_VERSION-1.$RPM_ARCH.rpm" \
+cp "$OUTPUT/rpmbuild/RPMS/$RPM_ARCH/key-tao-$PACKAGE_VERSION-1.$RPM_ARCH.rpm" \
   "$OUTPUT/bundle/rpm/keytao-app-$VERSION-linux-$ASSET_ARCH.rpm"
 
 # Resolve package dependencies from the bundled ELF binaries.
@@ -102,7 +104,7 @@ shlibdeps="$(cd "$OUTPUT" && dpkg-shlibdeps -O -xkey-tao -l"$APP/lib" -l"$APP/ru
 DEB_DEPENDS="libegl1, libgl1, procps, ${shlibdeps#shlibs:Depends=}"
 cat > "$ROOT/DEBIAN/control" <<EOF
 Package: key-tao
-Version: $VERSION
+Version: 1:$PACKAGE_VERSION
 Architecture: $DEB_ARCH
 Maintainer: Rea <hi@rea.ink>
 Depends: $DEB_DEPENDS

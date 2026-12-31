@@ -1,4 +1,5 @@
 Name: key-tao
+Epoch: 1
 Version: %{keytao_version}
 Release: 1
 Summary: KeyTao input method app
