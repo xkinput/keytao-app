@@ -131,6 +131,17 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeSuggest
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeCancelKeytaoCodeSuggest(
+    _env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+) {
+    android_jni_guard("nativeCancelKeytaoCodeSuggest", (), || {
+        crate::code_suggest::cancel_code_suggest();
+    });
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeSpeechModelPath(
     mut env: JNIEnv<'_>,
     _receiver: JObject<'_>,

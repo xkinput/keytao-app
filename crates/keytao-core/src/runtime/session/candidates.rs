@@ -1,5 +1,6 @@
 use super::*;
 use crate::runtime_log::Level;
+use std::sync::atomic::Ordering;
 
 impl ImeRuntimeSession {
     pub fn select_candidate_on_page(&self, index: usize) -> Option<ImeState> {
@@ -175,10 +176,27 @@ impl ImeRuntimeSession {
         self.with_engine(|engine| engine.raw_input()).flatten()
     }
 
-    /// The package backing the live candidates can differ from the next package on disk.
+    /// Reads the package key backing this session's currently loaded engine in memory.
+    /// Does no disk I/O, never rebuilds, and never waits for locks or builds.
     pub fn loaded_package_key(&self) -> Option<String> {
-        self.with_engine(|_| Self::current_engine_package())
-            .flatten()
+        let _build = PROCESS_RIME.build.try_acquire_background()?;
+        let initialized = try_lock_ignore_poison(&PROCESS_RIME.initialized)?;
+        if initialized.as_ref() != Some(&self.dirs) {
+            return None;
+        }
+        let _barrier = try_read_ignore_poison(&PROCESS_RIME.reload_barrier)?;
+        drop(initialized);
+        let inner = try_lock_ignore_poison(&self.inner)?;
+        if inner.engine.is_none()
+            || inner.generation != PROCESS_RIME.generation.load(Ordering::SeqCst)
+        {
+            return None;
+        }
+        drop(inner);
+        if let Some(jd) = try_lock_ignore_poison(&PROCESS_RIME.libjd)?.as_ref() {
+            return jd.package_key.clone();
+        }
+        rime::try_loaded_runtime()?.active_package_key
     }
 
     fn current_engine_package() -> Option<String> {

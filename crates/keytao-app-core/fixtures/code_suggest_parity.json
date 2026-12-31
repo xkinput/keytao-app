@@ -8,10 +8,10 @@
       "normalizedResult": {
         "suggestion": "fxko",
         "codes": [
-          { "code": "fxk", "taken_by": "复选框" },
           { "code": "fxko", "taken_by": null },
           { "code": "fxkoo", "taken_by": null },
-          { "code": "fxkooo", "taken_by": null }
+          { "code": "fxkooo", "taken_by": null },
+          { "code": "fxk", "taken_by": "复选框" }
         ]
       },
       "expectedSuggestion": "fxko",
@@ -52,9 +52,9 @@
       "normalizedResult": {
         "suggestion": "c",
         "codes": [
-          { "code": "a", "taken_by": "甲" },
+          { "code": "c", "taken_by": null },
           { "code": "b", "taken_by": null },
-          { "code": "c", "taken_by": null }
+          { "code": "a", "taken_by": "甲" }
         ]
       },
       "expectedSuggestion": "c",
@@ -84,8 +84,8 @@
       "normalizedResult": {
         "suggestion": "fxko",
         "codes": [
-          { "code": "fxk", "taken_by": "复选框" },
-          { "code": "fxko", "taken_by": null }
+          { "code": "fxko", "taken_by": null },
+          { "code": "fxk", "taken_by": "复选框" }
         ]
       },
       "expectedSuggestion": "fxko",

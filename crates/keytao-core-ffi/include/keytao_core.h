@@ -354,7 +354,8 @@ char *keytao_session_candidate_word_action_global_json(void *session, uintptr_t 
 char *keytao_session_raw_input(void *session);
 
 /**
- * Return the package key backing the currently loaded engine in memory (no disk I/O).
+ * Return the package key backing this session's currently loaded engine in memory
+ * without disk I/O, rebuilding, or waiting for locks or builds (returns NULL if unavailable or busy).
  * Free the returned string with keytao_free_string().
  */
 char *keytao_session_loaded_package_key(void *session);
