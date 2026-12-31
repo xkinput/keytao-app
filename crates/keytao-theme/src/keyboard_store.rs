@@ -9,9 +9,9 @@ use crate::{
         default_layer_names, extract_header_hints, extract_layout_id_and_variant,
         log_keyboard_fallback, mobile_layout_json, parse_mobile_layout_value_strict,
         parse_mobile_layout_yaml_tolerant, resolve_ascii_rows_from_partial,
-        resolve_mobile_layout_from_partial, resolve_mobile_layout_from_yaml_with_built_in,
-        resolve_mobile_layout_preview_from_partial, KeyboardProblem, MobileKey, MobileLayout,
-        PartialMobileLayout, DEFAULT_KEYBOARD_ID,
+        resolve_mobile_layout_from_partial, resolve_mobile_layout_from_yaml,
+        resolve_mobile_layout_from_yaml_with_built_in, resolve_mobile_layout_preview_from_partial,
+        KeyboardProblem, MobileKey, MobileLayout, PartialMobileLayout, DEFAULT_KEYBOARD_ID,
         DEFAULT_MOBILE_LAYOUT_YAML, KEYBOARD_SOURCE_VERSION,
     },
     share::THEME_SHARE_FILE_THRESHOLD,
@@ -3815,7 +3815,7 @@ pub fn preview_keyboard_import(
     keyboard_path: &Path,
     text: &str,
 ) -> Result<KeyboardImportPreview, String> {
-    let (_value, meta, warnings) = decode_keyboard_source(text)?;
+    let (value, meta, warnings) = decode_keyboard_source(text)?;
     let user_items = load_user_keyboards(keyboard_path);
     let existing = collect_taken_ids(keyboard_path, &user_items);
     let valid_id = validate_keyboard_id(&meta.id).ok();
@@ -3843,8 +3843,31 @@ pub fn preview_keyboard_import(
         built_in_conflict,
         has_mnemonics: meta.has_mnemonics,
         warnings,
-        preview_layout_json: meta.preview_layout_json,
+        preview_layout_json: preview_json_with_layers(&meta.preview_layout_json, &value)?,
     })
+}
+
+/// Card JSON plus the number and symbol rows, for previews with a layer switch.
+/// Other layers appear by name only: the symbol page needs just their names.
+fn preview_json_with_layers(card_json: &str, source: &Value) -> Result<String, String> {
+    let layout = resolve_mobile_layout_from_yaml(&source.to_string());
+    // Through text: `to_value` would widen every f32 to a long f64.
+    let rows_value = |rows: &[Vec<MobileKey>]| -> serde_json::Result<Value> {
+        serde_json::from_str(&serde_json::to_string(rows)?)
+    };
+    let names: Map<String, Value> = layout
+        .layers
+        .into_keys()
+        .map(|name| (name, Value::Array(Vec::new())))
+        .collect();
+    let build = || -> serde_json::Result<String> {
+        let mut preview: Value = serde_json::from_str(card_json)?;
+        preview["numberRows"] = rows_value(&layout.number_rows)?;
+        preview["symbolRows"] = rows_value(&layout.symbol_rows)?;
+        preview["layers"] = Value::Object(names);
+        serde_json::to_string(&preview)
+    };
+    build().map_err(|e| format!("序列化预览布局失败: {e}"))
 }
 
 pub fn import_keyboard(
@@ -5635,7 +5658,6 @@ pub fn rename_keyboard(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mobile_layout::resolve_mobile_layout_from_yaml;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_keyboard_path(name: &str) -> (PathBuf, PathBuf) {
@@ -6655,6 +6677,13 @@ mod tests {
         let preview = preview_keyboard_import(&path, &import_obj.to_string()).unwrap();
         let preview_json: Value = serde_json::from_str(&preview.preview_layout_json).unwrap();
         assert_eq!(preview_json["rows"][0][0]["label"], "imported_custom");
+        // The market page switches layers on this JSON; library cards stay short.
+        for field in ["numberRows", "symbolRows"] {
+            assert!(!preview_json[field].as_array().unwrap().is_empty());
+            assert_eq!(preview_json[field], saved_bad_json[field], "{field}");
+        }
+        assert_eq!(preview_json["layers"]["obj_layer"], serde_json::json!([]));
+        assert!(preview.preview_layout_json.len() < 24 * 1024);
         assert!(preview_json["rows"][0][0].get("gapLeft").is_none());
         assert!(preview_json["rows"][0][0].get("gapRight").is_none());
 

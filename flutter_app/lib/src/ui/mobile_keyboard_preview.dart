@@ -1002,8 +1002,9 @@ class MobileKeyboardPreview extends StatelessWidget {
     final hintAlign = hintPosition(layout?['hintAlign'], 'left');
     final bottomHintAlign = hintPosition(layout?['bottomHintAlign'], 'right');
     final nativeRows = _rawLayerRows(layout);
-    final letterRows = nativeRows == null || nativeRows.isEmpty
-        ? _bundledRows
+    final missingRows = nativeRows == null || nativeRows.isEmpty;
+    final letterRows = missingRows
+        ? (layerName == 'letters' ? _bundledRows : const <List<_PreviewKey>>[])
         : [
             for (final row in nativeRows.cast<List<dynamic>>())
               row
@@ -1140,7 +1141,7 @@ class MobileKeyboardPreview extends StatelessWidget {
         : math.min(height, fadeStart + keyHeight);
     double rowWeight(List<_PreviewKey> row) =>
         row.fold(0.0, (weight, key) => weight + key.spanWeight);
-    final referenceRow = rows.reduce((a, b) {
+    final referenceRow = rows.fold(const <_PreviewKey>[], (a, b) {
       if (a.length != b.length) return a.length > b.length ? a : b;
       return rowWeight(a) >= rowWeight(b) ? a : b;
     });
@@ -1794,62 +1795,72 @@ class MobileKeyboardPreview extends StatelessWidget {
       final borderColor = resolved.borderColor;
       final borderWidth = resolved.borderWidth;
       if (spec.stack.isNotEmpty) {
-        final itemHeight =
-            spec.stackItemHeight ??
-            math.max(
-              24.0,
-              (effectiveHeight - 2 * borderWidth) /
-                  math.min(4, spec.stack.length),
-            );
+        // Every entry is a key of its own, as both phones draw it.
+        final itemGap = math.min(6.0, verticalGap);
+        final slots = math.min(4, spec.stack.length);
+        final itemHeight = math.max(
+          0.0,
+          math.max(
+                24.0,
+                spec.stackItemHeight ??
+                    (effectiveHeight + 2 * insetY - itemGap * (slots - 1)) /
+                        slots,
+              ) -
+              2 * insetY,
+        );
         return wrapInteractiveKey(
-          (touchPressed, [_]) => Container(
+          (touchPressed, [_]) => SizedBox(
             key: ValueKey('keyboard-preview-key-${spec.label}'),
             width: width,
             height: effectiveHeight,
-            clipBehavior: Clip.antiAlias,
-            decoration: _KeySurfaceDecoration(
-              color: keyGradient == null || touchPressed ? bgColor : null,
-              gradient: touchPressed
-                  ? glassHighlight
-                  : keyGradient ?? glassHighlight,
-              borderRadius: BorderRadius.circular(
-                _metric(style, 'cornerRadius'),
-              ),
-              border: Border.all(
-                color: borderColor,
-                width: borderWidth,
-                style: borderWidth > 0 ? BorderStyle.solid : BorderStyle.none,
-              ),
-              shadows: _keyShadows(style, pressed: pressed || touchPressed),
-            ),
-            child: ListView.builder(
+            child: ListView.separated(
               key: ValueKey((layout?['id'], layerName, layerRow, layerCol)),
               primary: false,
               padding: EdgeInsets.zero,
               physics: const ClampingScrollPhysics(),
-              itemExtent: itemHeight,
               itemCount: spec.stack.length,
+              separatorBuilder: (_, _) => SizedBox(height: itemGap + 2 * insetY),
               itemBuilder: (_, index) {
                 final item = spec.stack[index];
                 final label =
                     ((asciiMode ? item['asciiLabel'] : null) ?? item['label'])
                         as String;
                 final itemSignIcon = iconForKeySign(item, label);
-                final itemStyle = textStyle(
-                  15 * fontScale,
-                  foreground,
-                  _weight(style['fontWeight']),
-                );
-                return Center(
+                final itemSize =
+                    (label.length > 2 || _cjk.hasMatch(label) ? 15 : 20) *
+                    fontScale;
+                return Container(
+                  height: itemHeight,
+                  alignment: Alignment.center,
+                  decoration: _KeySurfaceDecoration(
+                    color: keyGradient == null || touchPressed ? bgColor : null,
+                    gradient: touchPressed
+                        ? glassHighlight
+                        : keyGradient ?? glassHighlight,
+                    borderRadius: BorderRadius.circular(
+                      _metric(style, 'cornerRadius'),
+                    ),
+                    border: Border.all(
+                      color: borderColor,
+                      width: borderWidth,
+                      style: borderWidth > 0
+                          ? BorderStyle.solid
+                          : BorderStyle.none,
+                    ),
+                    shadows: _keyShadows(
+                      style,
+                      pressed: pressed || touchPressed,
+                    ),
+                  ),
                   child: itemSignIcon != null
-                      ? Icon(
-                          itemSignIcon,
-                          size: 15 * fontScale,
-                          color: foreground,
-                        )
+                      ? Icon(itemSignIcon, size: itemSize, color: foreground)
                       : ThemeInkText(
                           label,
-                          style: itemStyle,
+                          style: textStyle(
+                            itemSize,
+                            foreground,
+                            _weight(style['fontWeight']),
+                          ),
                           maxHeight: math.max(12.0, itemHeight - 2),
                         ),
                 );

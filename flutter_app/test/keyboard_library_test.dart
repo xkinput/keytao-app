@@ -182,6 +182,66 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('s7').hitTestable(), findsOneWidget);
   });
+  testWidgets('another layer never falls back to the letters', (tester) async {
+    final controller = ViewController(BridgePlatform.android);
+    addTearDown(controller.dispose);
+    final theme = controller.resolveCandidatePanelPreview(
+      colorScheme: UiColorSchemeDto.light,
+      accentColor: '#3B73D9',
+      fontSize: 20,
+      systemDark: false,
+    );
+    Future<void> show(String layer, Map<String, dynamic> layout) =>
+        tester.pumpWidget(
+          _testApp(
+            MobileKeyboardPreview(
+              schemeName: 'Demo',
+              theme: theme,
+              fullHeight: true,
+              showToolbar: false,
+              layoutOverride: layout,
+              layerName: layer,
+            ),
+          ),
+        );
+    const letters = [
+      [
+        {'label': 'q'},
+        {'label': 'w'},
+      ],
+    ];
+    await show('letters', const {'rows': letters});
+    expect(find.text('q'), findsOneWidget);
+    // A card carries the letters only.
+    for (final layer in ['numbers', 'symbols']) {
+      await show(layer, const {'rows': letters});
+      expect(tester.takeException(), isNull);
+      expect(find.text('q'), findsNothing);
+    }
+    await show('numbers', const {
+      'rows': letters,
+      'numberRows': [
+        [
+          {
+            'label': 'ops',
+            'stack': [
+              {'label': '+'},
+              {'label': '/'},
+            ],
+          },
+          {'label': '7'},
+        ],
+      ],
+    });
+    expect(find.text('7'), findsOneWidget);
+    // Two keys with a gap, not one tall key.
+    Rect cell(String label) => tester.getRect(
+      find.ancestor(of: find.text(label), matching: find.byType(Container)).first,
+    );
+    expect(cell('/').top, greaterThan(cell('+').bottom));
+    expect(cell('+').height, cell('/').height);
+  });
+
   test(
     'switch keeps either recommended variant and only offers keydo for keydo',
     () async {
