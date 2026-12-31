@@ -1,5 +1,8 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:ui' as ui;
 
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keytao/src/app/controller.dart';
 import 'package:keytao/src/rust/api/types.dart';
@@ -8,6 +11,8 @@ import 'package:keytao/src/ui/components/components.dart' show showAppDialog;
 import 'package:keytao/src/ui/features/library/word_editor.dart';
 import 'package:keytao/src/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
+
+import 'screenshots/shots.dart' show loadShotFonts;
 
 class _SuggestCore implements RustLibApi {
   final List<String> requestedWords = [];
@@ -357,4 +362,118 @@ void main() {
     expect(core.requestedWords, ['高铁', '高铁站', '方案库']);
     expect(_editable(tester, 'code').controller.text, 'gtqo');
   });
+
+  testWidgets(
+    'render App editor screenshots (light/dark/large/non-keytao)',
+    (tester) async {
+      final outDir =
+          Platform.environment['CODE_SUGGEST_SHOTS_DIR'] ??
+          '/Users/rea/code/keytao-org/keytao-app/.agent-runs/redesign/code-suggest';
+      Directory(outDir).createSync(recursive: true);
+      await tester.runAsync(loadShotFonts);
+      debugDisableShadows = false;
+      addTearDown(() => debugDisableShadows = true);
+      core.onSuggest = (word) async => switch (word) {
+        '方案库' => _fanganku,
+        '高铁站' => _gaotiezhan,
+        _ => const CodeSuggestionDto(codes: []),
+      };
+
+      Future<void> capture({
+        required String fileName,
+        required UiColorSchemeDto scheme,
+        required String schemeKey,
+        required String word,
+        double textScale = 1.0,
+      }) async {
+        tester.view.devicePixelRatio = 2.0;
+        tester.view.physicalSize = const Size(1280, 1080);
+        addTearDown(tester.view.reset);
+        final boundaryKey = GlobalKey();
+        await tester.pumpWidget(
+          RepaintBoundary(
+            key: boundaryKey,
+            child: MediaQuery(
+              data: MediaQueryData(
+                size: const Size(640, 540),
+                devicePixelRatio: 2.0,
+                textScaler: TextScaler.linear(textScale),
+              ),
+              child: KeyTaoTheme(
+                key: UniqueKey(),
+                platform: BridgePlatform.macOs,
+                scheme: scheme,
+                home: Builder(
+                  builder: (context) => GestureDetector(
+                    key: const ValueKey('open-shot-dialog'),
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () {
+                      showAppDialog<bool>(
+                        context,
+                        dismissible: false,
+                        builder: (_) => WordEditor(
+                          controller: controller,
+                          schemeKey: schemeKey,
+                          initialWord: word,
+                          lookup: _neutralLookup,
+                          onChanged: () {},
+                        ),
+                      );
+                    },
+                    child: const SizedBox.expand(),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.byKey(const ValueKey('open-shot-dialog')));
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 250));
+        await tester.pumpAndSettle();
+        final boundary =
+            boundaryKey.currentContext!.findRenderObject()!
+                as RenderRepaintBoundary;
+        await tester.runAsync(() async {
+          final image = await boundary.toImage(pixelRatio: 2.0);
+          final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+          image.dispose();
+          File('$outDir/$fileName').writeAsBytesSync(bytes!.buffer.asUint8List());
+        });
+      }
+
+      await capture(
+        fileName: 'app-editor-fanganku-light.png',
+        scheme: UiColorSchemeDto.light,
+        schemeKey: 'keytao',
+        word: '方案库',
+      );
+      await capture(
+        fileName: 'app-editor-fanganku-dark.png',
+        scheme: UiColorSchemeDto.dark,
+        schemeKey: 'keytao',
+        word: '方案库',
+      );
+      await capture(
+        fileName: 'app-editor-gaotiezhan-dark.png',
+        scheme: UiColorSchemeDto.dark,
+        schemeKey: 'keytao',
+        word: '高铁站',
+      );
+      await capture(
+        fileName: 'app-editor-gaotiezhan-light-large.png',
+        scheme: UiColorSchemeDto.light,
+        schemeKey: 'keytao',
+        word: '高铁站',
+        textScale: 1.5,
+      );
+      await capture(
+        fileName: 'app-editor-xmjd-light.png',
+        scheme: UiColorSchemeDto.light,
+        schemeKey: 'xmjd',
+        word: '方案库',
+      );
+    },
+    skip: Platform.environment['CODE_SUGGEST_SHOTS'] != '1',
+  );
 }
