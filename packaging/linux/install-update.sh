@@ -63,7 +63,8 @@ case "$1" in
     version=$(/usr/bin/rpm -qp --queryformat "$format" -- "$package")
     installed=$(/usr/bin/rpm -q --queryformat "$format" key-tao)
     [[ -n $installed && $installed != "$version" ]] || fail 'The RPM package must update the installed KeyTao.'
-    install_package /usr/bin/rpm --freshen -- "$package"
+    # rpm 6 (Fedora 43) refuses unsigned packages; the checksum above replaces the signature.
+    install_package /usr/bin/rpm --freshen --nosignature -- "$package"
     [[ $(/usr/bin/rpm -q --queryformat "$format" key-tao) == "$version" ]] \
       || fail 'The requested KeyTao RPM version was not installed.'
     ;;
