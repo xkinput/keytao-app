@@ -87,7 +87,10 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private var voiceScreenOffReceiver: BroadcastReceiver? = null
     private val candidateExecutor = Executors.newSingleThreadExecutor()
     private val aiExecutor = Executors.newSingleThreadExecutor()
-    private val codeSuggestExecutor = Executors.newSingleThreadExecutor()
+    private val codeSuggestDispatcher = KeytaoCodeSuggestDispatcher(
+        deliverOnMain = { action -> mainHandler.post(action) },
+        fetchBlocking = { word -> KeytaoNativeBridge.suggestKeytaoCodes(word) },
+    )
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private var aiSelectionStart = -1
     private var clipboardHistory = ClipboardHistoryState()
@@ -263,9 +266,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private val doubleSpacePeriodTracker = DoubleSpacePeriodTracker()
     private var lastCommittedText: String? = null
     private var restoreAllOnNextDirectionalRestore = false
-    private var privacyMode = InputPrivacyMode()
+    @Volatile private var privacyMode = InputPrivacyMode()
     private var inputStarted = false
-    private var directInputEditor = false
+    @Volatile private var directInputEditor = false
     private var clipboardListenerRegistered = false
     private var availabilityRefreshPending = false
     private var lastReadiness: Readiness? = null
@@ -410,7 +413,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         }
         closeAiPanel()
         aiExecutor.shutdownNow()
-        codeSuggestExecutor.shutdownNow()
+        codeSuggestDispatcher.shutdown()
         candidateExecutor.shutdownNow()
         ioExecutor.shutdownNow()
         clipboardExecutor.shutdown()
@@ -3575,6 +3578,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     private fun selectRimePackageSchema(packageKey: String, schemaId: String) {
+        dismissQuickAddPopup()
         if (packageKey.isBlank() || schemaId.isBlank()) return
         val state = engine.selectPackageSchema(packageKey, schemaId)
         if (state?.accepted == true) {
@@ -3589,6 +3593,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     private fun selectRimeSchema(schemaId: String) {
+        dismissQuickAddPopup()
         if (schemaId.isBlank()) return
         if (schemaId == englishSchemaId) {
             handleMode("ascii", englishMode = "schema")
@@ -5971,6 +5976,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private fun clearCompositionAndFinishQuickAddDismiss(expectedPopup: KeytaoQuickAddPopup? = null) {
         val current = quickAddPopup ?: return
         if (expectedPopup != null && current !== expectedPopup) return
+        codeSuggestDispatcher.closeCard()
         quickAddPopup = null
         current.dismiss()
         stopCursorAnchorMonitoring()
@@ -6108,6 +6114,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         onEmojiSearchRequested(false)
         startCursorAnchorMonitoring()
         var popupRef: KeytaoQuickAddPopup? = null
+        val suggestCardGen = codeSuggestDispatcher.openCard()
         val currentTheme = resolvePresentationTheme()
         val popup = KeytaoQuickAddPopup(
             context = this,
@@ -6134,14 +6141,29 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                     submitQuickAddPopupWord(activePopup, packageKey, schemaId, word, code)
                 }
             },
+            onCommitComposition = {
+                if (currentState.hasComposition && ::engine.isInitialized && engine.nativeReady && !editorUpdatePending) {
+                    val committed = engine.commitComposition()
+                    currentState = committed.withoutTransientCommit()
+                    keyboardView?.updateState(currentState)
+                    syncFloatingCodeView()
+                    committed.committed.takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
+            },
             onFetchCodeSuggestions = { word, deliver ->
-                codeSuggestExecutor.execute {
-                    val result = KeytaoNativeBridge.suggestKeytaoCodes(word)
-                    mainHandler.post {
-                        if (quickAddPopup === popupRef && popupRef?.isShowing == true) {
-                            deliver(result)
-                        }
-                    }
+                if (allowsCodeSuggestRequest(privacyMode, directInputEditor)) {
+                    codeSuggestDispatcher.submit(
+                        cardGen = suggestCardGen,
+                        word = word,
+                        canSend = { allowsCodeSuggestRequest(privacyMode, directInputEditor) },
+                        deliver = { result ->
+                            if (quickAddPopup === popupRef && popupRef?.isShowing == true) {
+                                deliver(result)
+                            }
+                        },
+                    )
                 }
             },
             onDismissed = {

@@ -1,6 +1,10 @@
 package ink.rea.keytao_app
 
 import org.json.JSONObject
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 data class KeytaoCodeSuggestionItem(
     val code: String,
@@ -14,11 +18,16 @@ data class KeytaoCodeSuggestionResult(
     companion object {
         val EMPTY = KeytaoCodeSuggestionResult()
 
-        fun fromJson(raw: String?): KeytaoCodeSuggestionResult {
-            if (raw.isNullOrBlank()) return EMPTY
+        /**
+         * Parses Rust `suggest_codes_json` output. Returns `null` when [raw] is null,
+         * blank, or malformed (failed request, not cacheable), and [EMPTY] when the
+         * server returned a valid empty result ("nothing found", cacheable).
+         */
+        fun fromJson(raw: String?): KeytaoCodeSuggestionResult? {
+            if (raw.isNullOrBlank()) return null
             return runCatching {
                 val root = JSONObject(raw)
-                val codesArr = root.optJSONArray("codes") ?: return EMPTY
+                val codesArr = root.optJSONArray("codes") ?: return null
                 val items = buildList {
                     for (i in 0 until codesArr.length()) {
                         val obj = codesArr.optJSONObject(i) ?: continue
@@ -33,16 +42,13 @@ data class KeytaoCodeSuggestionResult(
                     }
                 }
                 if (items.isEmpty()) return EMPTY
-                val rawSuggestion = if (root.isNull("suggestion")) {
+                val suggestion = if (root.isNull("suggestion")) {
                     null
                 } else {
                     root.optString("suggestion").trim().ifEmpty { null }
                 }
-                val suggestion = rawSuggestion
-                    ?.takeIf { candidate -> items.none { it.code == candidate && it.takenBy != null } }
-                    ?: items.firstOrNull { it.takenBy == null }?.code
                 KeytaoCodeSuggestionResult(suggestion = suggestion, codes = items)
-            }.getOrDefault(EMPTY)
+            }.getOrNull()
         }
     }
 }
@@ -61,14 +67,19 @@ internal sealed class CodeSuggestEffect {
     data class FetchNow(val token: Int, val word: String) : CodeSuggestEffect()
 }
 
+private val OFFICIAL_KEYTAO_SCHEMAS = setOf("keytao", "keytao-dz", "keytao-bj", "keytao-yjl")
+
 internal fun isKeytaoSuggestPackage(packageKey: String?, schemaId: String?): Boolean {
-    val pkg = packageKey?.trim().orEmpty()
-    if (pkg.isNotEmpty()) {
-        return pkg.removePrefix("builtin/") == "keytao"
-    }
-    val schema = schemaId?.trim().orEmpty()
-    return schema == "keytao" || schema.startsWith("keytao-")
+    val pkg = packageKey?.trim()?.lowercase().orEmpty()
+    if (pkg != "keytao" && pkg != "builtin/keytao") return false
+    val schema = schemaId?.trim()?.lowercase().orEmpty()
+    return schema in OFFICIAL_KEYTAO_SCHEMAS
 }
+
+internal fun allowsCodeSuggestRequest(
+    privacyMode: InputPrivacyMode,
+    directInputEditor: Boolean,
+): Boolean = privacyMode.allowsAi && !directInputEditor
 
 internal fun isHanCodePoint(cp: Int): Boolean =
     cp == 0x3007 ||
@@ -101,14 +112,135 @@ internal fun normalizeCodeSuggestWord(raw: String): String? {
     return if (hasHan) trimmed else null
 }
 
-internal fun pickFirstFreeCode(result: KeytaoCodeSuggestionResult?): String? {
-    if (result == null || result.codes.isEmpty()) return null
-    val suggested = result.suggestion?.trim()
-    if (!suggested.isNullOrEmpty()) {
-        val taken = result.codes.any { it.code == suggested && it.takenBy != null }
-        if (!taken) return suggested
+/**
+ * Bounded background dispatcher for Android code suggestions.
+ * - Checks card-open, latest-request generation, and privacy directly before calling native.
+ * - Keeps only the single newest waiting request (drops stale queued words) on a small bounded pool
+ *   so a new word does not wait behind an abandoned slow request.
+ * - Closing the card drops every waiting request immediately.
+ */
+internal class KeytaoCodeSuggestDispatcher(
+    private val maxConcurrent: Int = 3,
+    private val executor: ExecutorService = ThreadPoolExecutor(
+        maxConcurrent,
+        maxConcurrent,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(),
+    ) { runnable ->
+        Thread(runnable, "KeyTao-CodeSuggest").apply { isDaemon = true }
+    }.apply { allowCoreThreadTimeOut(true) },
+    private val deliverOnMain: (() -> Unit) -> Unit,
+    private val fetchBlocking: (String) -> KeytaoCodeSuggestionResult?,
+) {
+    private data class PendingRequest(
+        val cardGen: Long,
+        val reqGen: Long,
+        val word: String,
+        val canSend: () -> Boolean,
+        val deliver: (KeytaoCodeSuggestionResult?) -> Unit,
+    )
+
+    private val lock = Any()
+    private var cardOpen = false
+    private var cardGen = 0L
+    private var requestGen = 0L
+    private var activeWorkers = 0
+    private var pending: PendingRequest? = null
+    private var closed = false
+
+    fun openCard(): Long = synchronized(lock) {
+        if (closed) return -1L
+        cardGen++
+        requestGen++
+        cardOpen = true
+        pending = null
+        cardGen
     }
-    return result.codes.firstOrNull { it.takenBy == null }?.code
+
+    fun closeCard(expectedCardGen: Long? = null) {
+        synchronized(lock) {
+            if (expectedCardGen != null && expectedCardGen != cardGen) return
+            cardOpen = false
+            cardGen++
+            requestGen++
+            pending = null
+        }
+    }
+
+    fun submit(
+        cardGen: Long,
+        word: String,
+        canSend: () -> Boolean = { true },
+        deliver: (KeytaoCodeSuggestionResult?) -> Unit,
+    ) {
+        val shouldStartWorker = synchronized(lock) {
+            if (closed || !cardOpen || cardGen != this.cardGen || !canSend()) return
+            val reqGen = ++requestGen
+            pending = PendingRequest(cardGen, reqGen, word, canSend, deliver)
+            if (activeWorkers < maxConcurrent) {
+                activeWorkers++
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldStartWorker) {
+            runCatching { executor.execute { workerLoop() } }.onFailure {
+                synchronized(lock) { activeWorkers = (activeWorkers - 1).coerceAtLeast(0) }
+            }
+        }
+    }
+
+    private fun workerLoop() {
+        while (true) {
+            val req = synchronized(lock) {
+                val next = pending
+                if (next == null || closed) {
+                    activeWorkers = (activeWorkers - 1).coerceAtLeast(0)
+                    return
+                }
+                pending = null
+                if (!cardOpen || next.cardGen != cardGen || next.reqGen != requestGen) {
+                    null
+                } else {
+                    next
+                }
+            } ?: continue
+
+            val maySend = synchronized(lock) {
+                !closed && cardOpen && req.cardGen == cardGen && req.reqGen == requestGen && req.canSend()
+            }
+            if (!maySend) continue
+
+            val result = fetchBlocking(req.word)
+
+            val mayDeliver = synchronized(lock) {
+                !closed && cardOpen && req.cardGen == cardGen && req.reqGen == requestGen
+            }
+            if (mayDeliver) {
+                deliverOnMain {
+                    val stillDeliverable = synchronized(lock) {
+                        !closed && cardOpen && req.cardGen == cardGen && req.reqGen == requestGen
+                    }
+                    if (stillDeliverable) {
+                        req.deliver(result)
+                    }
+                }
+            }
+        }
+    }
+
+    fun shutdown() {
+        synchronized(lock) {
+            closed = true
+            cardOpen = false
+            cardGen++
+            requestGen++
+            pending = null
+        }
+        executor.shutdownNow()
+    }
 }
 
 /**
@@ -134,6 +266,7 @@ internal class KeytaoCodeSuggestModel(
 
     private var userEditedCode: Boolean = isEditMode || initialCode.isNotEmpty()
     private var suggestionDismissedForWord: Boolean = false
+    private var submitting: Boolean = false
     private var closed: Boolean = false
     private var generation: Int = 0
     private var activeWord: String? = null
@@ -142,7 +275,7 @@ internal class KeytaoCodeSuggestModel(
     private val cache = HashMap<String, KeytaoCodeSuggestionResult>()
 
     fun onOpen(): CodeSuggestEffect {
-        if (!enabled || closed) return CodeSuggestEffect.None
+        if (!enabled || closed || submitting) return CodeSuggestEffect.None
         val normalized = normalizeCodeSuggestWord(wordText) ?: return CodeSuggestEffect.None
         activeWord = normalized
         val token = ++generation
@@ -151,26 +284,31 @@ internal class KeytaoCodeSuggestModel(
 
     fun onWordChanged(newWord: String): CodeSuggestEffect {
         wordText = newWord
-        if (!enabled || closed) return CodeSuggestEffect.None
+        if (!enabled || closed || submitting) return CodeSuggestEffect.None
         val normalized = normalizeCodeSuggestWord(newWord)
         if (normalized == activeWord) return CodeSuggestEffect.None
         activeWord = normalized
         suggestionDismissedForWord = false
         val token = ++generation
+        currentResult = null
+        resultWord = null
+        if (isSuggestionSelected) {
+            codeText = ""
+            isSuggestionSelected = false
+        }
         if (normalized == null) {
-            currentResult = null
-            resultWord = null
-            if (isSuggestionSelected) {
-                codeText = ""
-                isSuggestionSelected = false
-            }
+            return CodeSuggestEffect.CancelPending
+        }
+        val cached = cache[normalized]
+        if (cached != null) {
+            applyResult(normalized, cached)
             return CodeSuggestEffect.CancelPending
         }
         return CodeSuggestEffect.ScheduleDebounce(token, normalized, DEBOUNCE_MS)
     }
 
     fun onDebounceFired(token: Int, word: String): CodeSuggestEffect {
-        if (!enabled || closed || token != generation || word != activeWord) {
+        if (!enabled || closed || submitting || token != generation || word != activeWord) {
             return CodeSuggestEffect.None
         }
         val cached = cache[word]
@@ -187,10 +325,14 @@ internal class KeytaoCodeSuggestModel(
         result: KeytaoCodeSuggestionResult?,
         cacheable: Boolean = true,
     ) {
-        if (!enabled || closed || token != generation || word != activeWord) return
+        if (!enabled || closed || submitting || token != generation || word != activeWord) return
         if (result == null) {
             currentResult = null
             resultWord = null
+            if (isSuggestionSelected) {
+                codeText = ""
+                isSuggestionSelected = false
+            }
             return
         }
         if (cacheable) {
@@ -199,12 +341,21 @@ internal class KeytaoCodeSuggestModel(
         applyResult(word, result)
     }
 
+    fun onSubmitStarted() {
+        submitting = true
+        generation++
+    }
+
+    fun onSubmitFailed() {
+        submitting = false
+    }
+
     private fun applyResult(word: String, result: KeytaoCodeSuggestionResult) {
         val effective = result.takeIf { it.codes.isNotEmpty() }
         currentResult = effective
         resultWord = if (effective != null) word else null
         if (!isEditMode && !userEditedCode && !suggestionDismissedForWord) {
-            val free = pickFirstFreeCode(effective)
+            val free = effective?.suggestion?.takeIf { it.isNotEmpty() }
             if (free != null) {
                 codeText = free.lowercase()
                 isSuggestionSelected = true
@@ -216,6 +367,7 @@ internal class KeytaoCodeSuggestModel(
     }
 
     fun onCodeAppend(rawText: String) {
+        if (submitting) return
         val filtered = rawText.lowercase().filter { !it.isWhitespace() }
         if (filtered.isEmpty()) return
         if (isSuggestionSelected) {
@@ -229,6 +381,7 @@ internal class KeytaoCodeSuggestModel(
     }
 
     fun onCodeDeleteLast(dropUnit: (String) -> String) {
+        if (submitting) return
         if (isSuggestionSelected) {
             codeText = ""
             isSuggestionSelected = false
@@ -242,7 +395,7 @@ internal class KeytaoCodeSuggestModel(
     }
 
     fun onCodeDeleteBefore(deleteCodePoints: Int, replaceOriginal: String?) {
-        if (deleteCodePoints <= 0) return
+        if (submitting || deleteCodePoints <= 0) return
         if (isSuggestionSelected) {
             codeText = ""
             isSuggestionSelected = false
@@ -255,6 +408,7 @@ internal class KeytaoCodeSuggestModel(
     }
 
     fun onCodeCleared() {
+        if (submitting) return
         if (isSuggestionSelected) {
             codeText = ""
             isSuggestionSelected = false
@@ -272,7 +426,7 @@ internal class KeytaoCodeSuggestModel(
             userEditedCode = false
             suggestionDismissedForWord = false
             if (!isEditMode && resultWord == activeWord) {
-                val free = pickFirstFreeCode(currentResult)
+                val free = currentResult?.takeIf { it.codes.isNotEmpty() }?.suggestion?.takeIf { it.isNotEmpty() }
                 if (free != null) {
                     codeText = free.lowercase()
                     isSuggestionSelected = true
@@ -282,6 +436,7 @@ internal class KeytaoCodeSuggestModel(
     }
 
     fun onChipSelected(code: String) {
+        if (submitting) return
         val normalized = code.trim().lowercase()
         if (normalized.isEmpty()) return
         codeText = normalized
@@ -304,7 +459,7 @@ internal class KeytaoCodeSuggestModel(
                 else -> takenOther.add(item)
             }
         }
-        val preferred = pickFirstFreeCode(res)
+        val preferred = res.suggestion?.takeIf { it.isNotEmpty() }
         if (preferred != null) {
             val idx = free.indexOfFirst { it.code == preferred }
             if (idx > 0) {

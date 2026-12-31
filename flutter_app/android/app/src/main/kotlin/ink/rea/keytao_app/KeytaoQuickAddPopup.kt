@@ -239,6 +239,81 @@ internal fun resolveQuickAddCardPlacement(
     )
 }
 
+internal data class QuickAddPaletteColors(
+    val cardBg: KeytaoRgba,
+    val saveInk: KeytaoRgba,
+    val selectedChipBgOverlay: KeytaoRgba,
+    val selectedChipBgComposited: KeytaoRgba,
+    val selectedChipBorder: KeytaoRgba,
+    val selectedChipCodeInk: KeytaoRgba,
+    val selectedChipSecondaryInk: KeytaoRgba,
+    val freeChipBorder: KeytaoRgba,
+)
+
+internal fun resolveQuickAddPaletteColors(
+    rawAccent: KeytaoRgba,
+    dark: Boolean,
+): QuickAddPaletteColors {
+    val cardBg = if (dark) {
+        KeytaoColorMath.compositeOver(
+            KeytaoRgba(0x1E, 0x24, 0x30, 0xF5),
+            KeytaoRgba(0x11, 0x12, 0x14, 255),
+        )
+    } else {
+        KeytaoRgba(0xFC, 0xFD, 0xFF, 255)
+    }
+    val titleInk = if (dark) {
+        KeytaoRgba(0xF3, 0xF6, 0xFB, 255)
+    } else {
+        KeytaoRgba(0x1C, 0x1F, 0x26, 255)
+    }
+    val saveBg = KeytaoColorMath.compositeOver(rawAccent, cardBg)
+    val saveInk = KeytaoColorMath.readableForeground(
+        preferred = KeytaoRgba(255, 255, 255, 255),
+        over = saveBg,
+        fallbacks = listOf(KeytaoRgba(17, 24, 39, 255), KeytaoRgba(0, 0, 0, 255)),
+        minRatio = 4.5,
+    )
+    val cardAccent = KeytaoColorMath.readableAccent(
+        candidates = listOf(rawAccent),
+        over = cardBg,
+        fallbackForeground = titleInk,
+        minRatio = 3.0,
+    )
+    val tintSource = if (rawAccent.alpha > 0) rawAccent else cardAccent
+    val selectedOverlay = tintSource.copy(alpha = if (dark) 72 else 40)
+    val selectedBg = KeytaoColorMath.compositeOver(selectedOverlay, cardBg)
+    val selectedBorder = KeytaoColorMath.readableAccent(
+        candidates = listOf(cardAccent),
+        over = selectedBg,
+        fallbackForeground = titleInk,
+        minRatio = 3.0,
+    )
+    val selectedCodeInk = KeytaoColorMath.readableForeground(
+        preferred = titleInk,
+        over = selectedBg,
+        fallbacks = listOf(KeytaoRgba(255, 255, 255, 255), KeytaoRgba(0, 0, 0, 255)),
+        minRatio = 4.5,
+    )
+    val selectedSecondaryInk = KeytaoColorMath.readableForeground(
+        preferred = selectedBorder,
+        over = selectedBg,
+        fallbacks = listOf(titleInk, KeytaoRgba(255, 255, 255, 255), KeytaoRgba(0, 0, 0, 255)),
+        minRatio = 4.5,
+    )
+    val freeBorder = cardAccent.copy(alpha = 115)
+    return QuickAddPaletteColors(
+        cardBg = cardBg,
+        saveInk = saveInk,
+        selectedChipBgOverlay = selectedOverlay,
+        selectedChipBgComposited = selectedBg,
+        selectedChipBorder = selectedBorder,
+        selectedChipCodeInk = selectedCodeInk,
+        selectedChipSecondaryInk = selectedSecondaryInk,
+        freeChipBorder = freeBorder,
+    )
+}
+
 /**
  * Compact single-row IME-attached PopupWindow for `ozz`, toolbar 加词, `add-word`,
  * and candidate `edit_code_order`. Floats above the keyboard with zero inset changes
@@ -258,6 +333,7 @@ class KeytaoQuickAddPopup(
     private val onRequestPaste: () -> String?,
     private val onSwitchField: (editingCode: Boolean) -> Unit,
     private val onSubmit: (word: String, code: String) -> Unit,
+    private val onCommitComposition: (() -> String?)? = null,
     private val onFetchCodeSuggestions: ((word: String, deliver: (KeytaoCodeSuggestionResult?) -> Unit) -> Unit)? = null,
     private val scheduleDelayed: ((delayMs: Long, action: Runnable) -> Unit)? = null,
     private val cancelDelayed: ((action: Runnable) -> Unit)? = null,
@@ -329,11 +405,15 @@ class KeytaoQuickAddPopup(
         keyboardTheme?.accentColor?.toArgb()
             ?: if (dark) Color.parseColor("#6EA8FF") else Color.parseColor("#3F6FD8")
 
-    /** The accent comes from the theme, so the ink of the button follows its brightness, not the day/night mode. */
-    private fun resolveSaveInk(accent: Int): Int = KeytaoColorMath.readableForeground(
-        preferred = KeytaoRgba(255, 255, 255, 255),
-        over = KeytaoRgba(Color.red(accent), Color.green(accent), Color.blue(accent), 255),
-    ).let { Color.rgb(it.red, it.green, it.blue) }
+    private fun intToRgba(color: Int): KeytaoRgba =
+        KeytaoRgba(Color.red(color), Color.green(color), Color.blue(color), Color.alpha(color))
+
+    private fun rgbaToInt(rgba: KeytaoRgba): Int =
+        Color.argb(rgba.alpha, rgba.red, rgba.green, rgba.blue)
+
+    /** Composites a possibly translucent accent over the card before choosing save button ink. */
+    private fun resolveSaveInk(accent: Int, dark: Boolean): Int =
+        rgbaToInt(resolveQuickAddPaletteColors(intToRgba(accent), dark).saveInk)
 
     private fun dp(value: Float): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, context.resources.displayMetrics).roundToInt()
@@ -342,13 +422,6 @@ class KeytaoQuickAddPopup(
         if (keyboardTheme === theme && darkTheme == theme.isDark) return
         keyboardTheme = theme
         darkTheme = theme.isDark
-        applyCardColors()
-        renderState()
-    }
-
-    fun updateThemeDark(dark: Boolean) {
-        if (darkTheme == dark) return
-        darkTheme = dark
         applyCardColors()
         renderState()
     }
@@ -486,9 +559,10 @@ class KeytaoQuickAddPopup(
             CodeSuggestEffect.CancelPending -> cancelSuggestTimer()
             is CodeSuggestEffect.ScheduleDebounce -> {
                 cancelSuggestTimer()
-                if (onFetchCodeSuggestions == null) return
+                if (busy || dismissNotified || onFetchCodeSuggestions == null) return
                 val runnable = Runnable {
                     pendingDebounceRunnable = null
+                    if (busy || dismissNotified) return@Runnable
                     handleSuggestEffect(suggestModel.onDebounceFired(effect.token, effect.word))
                     renderState()
                 }
@@ -503,8 +577,10 @@ class KeytaoQuickAddPopup(
             }
             is CodeSuggestEffect.FetchNow -> {
                 cancelSuggestTimer()
+                if (busy || dismissNotified) return
                 val fetcher = onFetchCodeSuggestions ?: return
                 fetcher(effect.word) { result ->
+                    if (busy || dismissNotified) return@fetcher
                     suggestModel.onFetchResult(effect.token, effect.word, result, cacheable = result != null)
                     renderState()
                 }
@@ -622,12 +698,23 @@ class KeytaoQuickAddPopup(
 
     fun showError(message: String) {
         busy = false
+        suggestModel.onSubmitFailed()
         errorText = message
         renderState()
     }
 
     internal fun submit() {
         if (busy) return
+        if (activeField == Field.WORD) {
+            val committed = onCommitComposition?.invoke()?.replace("\n", "")?.replace("\t", "")
+            if (!committed.isNullOrEmpty()) {
+                wordText += committed
+                preeditText = ""
+                handleSuggestEffect(suggestModel.onWordChanged(wordText))
+            } else if (preeditText.isNotEmpty()) {
+                preeditText = ""
+            }
+        }
         val w = wordText.trim()
         val c = codeText.trim().lowercase()
         if (w.isEmpty()) {
@@ -653,6 +740,8 @@ class KeytaoQuickAddPopup(
             return
         }
         busy = true
+        cancelSuggestTimer()
+        suggestModel.onSubmitStarted()
         errorText = null
         renderState()
         onSubmit(w, c)
@@ -684,7 +773,7 @@ class KeytaoQuickAddPopup(
         val mutedInk = if (dark) Color.parseColor("#9BA6B8") else Color.parseColor("#7B8798")
         val closeInk = if (dark) Color.parseColor("#B6C0D0") else Color.parseColor("#445466")
         val accent = resolveAccent(dark)
-        val saveInk = resolveSaveInk(accent)
+        val saveInk = resolveSaveInk(accent, dark)
 
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -935,7 +1024,7 @@ class KeytaoQuickAddPopup(
         val errColor = if (dark) Color.parseColor("#F87171") else Color.parseColor("#DC2626")
         val titleInk = if (dark) Color.parseColor("#F3F6FB") else Color.parseColor("#1C1F26")
         val mutedInk = if (dark) Color.parseColor("#9BA6B8") else Color.parseColor("#7B8798")
-        val saveInk = resolveSaveInk(accent)
+        val saveInk = resolveSaveInk(accent, dark)
 
         saveButton.setTextColor(saveInk)
         saveButton.background = GradientDrawable().apply {
@@ -1051,33 +1140,27 @@ class KeytaoQuickAddPopup(
         }
         scroll.visibility = View.VISIBLE
         val rowHeight = if (chipRowHeightPx > 0) chipRowHeightPx else dp(40f)
-        val selectedBg = Color.argb(
-            if (dark) 72 else 40,
-            Color.red(accent),
-            Color.green(accent),
-            Color.blue(accent),
-        )
-        val freeBorder = Color.argb(
-            115,
-            Color.red(accent),
-            Color.green(accent),
-            Color.blue(accent),
-        )
+        val palette = resolveQuickAddPaletteColors(intToRgba(accent), dark)
+        val selectedBg = rgbaToInt(palette.selectedChipBgOverlay)
+        val selectedBorder = rgbaToInt(palette.selectedChipBorder)
+        val selectedCodeInk = rgbaToInt(palette.selectedChipCodeInk)
+        val selectedSecondaryInk = rgbaToInt(palette.selectedChipSecondaryInk)
+        val freeBorder = rgbaToInt(palette.freeChipBorder)
         val gapPx = dp(6f)
         val radiusPx = dp(8.5f).toFloat()
         for ((index, chip) in chips.withIndex()) {
             val chipBg = if (chip.isSelected) selectedBg else idleBg
             val chipBorder = when {
-                chip.isSelected -> accent
+                chip.isSelected -> selectedBorder
                 chip.isTaken -> idleBorder
                 else -> freeBorder
             }
             val codeInk = when {
-                chip.isSelected -> titleInk
+                chip.isSelected -> selectedCodeInk
                 chip.isTaken -> mutedInk
                 else -> titleInk
             }
-            val secondaryInk = if (chip.isSelected) accent else mutedInk
+            val secondaryInk = if (chip.isSelected) selectedSecondaryInk else mutedInk
             val chipView = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
