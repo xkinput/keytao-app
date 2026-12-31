@@ -211,7 +211,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failed = $true }
           cargo test --locked --no-fail-fast -p keytao-app-core --lib -- --test-threads=1 --skip scheme_sync::devices_tests
           if ($LASTEXITCODE -ne 0) { $failed = $true }
-          cargo test --locked --no-fail-fast -p keytao-app-core --tests -- --test-threads=1
+          cargo test --locked --no-fail-fast -p keytao-app-core --test '*' -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { $failed = $true }
           cargo test --locked --no-fail-fast -p keytao-core -p keytao-theme -p keytao-windows-ime -p keytao-windows-ime-server -p keytao-ime-ipc -p keytao-voice -p keytao-voice-helper -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { $failed = $true }
