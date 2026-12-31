@@ -2562,7 +2562,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     private fun dismissPostCommitPrediction() {
-        if (!currentState.prediction || editorUpdatePending || !engine.nativeReady) return
+        if (!currentState.hasVisiblePrediction || editorUpdatePending || !engine.nativeReady) return
         currentState = engine.clearComposition().withoutTransientCommit()
         keyboardView?.updateState(currentState)
     }
@@ -2570,7 +2570,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private fun discardPredictionAfterHostDelete() {
         if (editorUpdatePending || composing || currentState.hasComposition) return
         engine.discardPredictionAfterDelete()
-        if (currentState.prediction) {
+        if (currentState.hasVisiblePrediction) {
             currentState = engine.state()
             keyboardView?.updateState(currentState)
         }
@@ -2579,7 +2579,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private fun invalidatePredictionBeforeHostEdit() {
         if (editorUpdatePending || composing || currentState.hasComposition) return
         engine.invalidatePredictionContext()
-        if (currentState.prediction) {
+        if (currentState.hasVisiblePrediction) {
             currentState = engine.state()
             keyboardView?.updateState(currentState)
         }

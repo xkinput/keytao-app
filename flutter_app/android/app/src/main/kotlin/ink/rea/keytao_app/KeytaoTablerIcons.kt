@@ -28,10 +28,8 @@ internal object KeytaoTablerIcons {
     const val ARROW_BIG_UP_FILLED = "\uf6cf"
     const val ARROW_BIG_UP_LINES = "\uefef"
     const val ARROW_BIG_UP_LINES_FILLED = "\uf6d1"
-    const val HISTORY = "\uebea"
 
     const val FALLBACK_X = "×"
-    const val FALLBACK_HISTORY = "↺"
     const val FALLBACK_CHEVRON_LEFT = "‹"
     const val FALLBACK_CHEVRON_RIGHT = "›"
     const val FALLBACK_CHEVRON_DOWN = "▾"
@@ -116,7 +114,6 @@ internal object KeytaoTablerIcons {
 
     fun fallbackForGlyph(glyph: String): String? = when (glyph) {
         X -> FALLBACK_X
-        HISTORY -> FALLBACK_HISTORY
         CHEVRON_LEFT, "\uea19" -> FALLBACK_CHEVRON_LEFT
         CHEVRON_RIGHT -> FALLBACK_CHEVRON_RIGHT
         CHEVRON_DOWN -> FALLBACK_CHEVRON_DOWN

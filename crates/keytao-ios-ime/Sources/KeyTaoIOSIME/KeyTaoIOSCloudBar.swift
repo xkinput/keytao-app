@@ -47,7 +47,11 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
     private(set) var chipApplyCountForTesting = 0
     var retainedChipCountForTesting: Int { chipPool.count }
     var hasRetainedPanelPathForTesting: Bool { panelLayer.path != nil }
-    var showsHistoryIconForTesting: Bool { handleControl.showsHistoryIcon }
+    /// Fixed soft cool grey (`#8B93A1`) for still own-word sparkle icons
+    /// (matches `keytao_theme::ai_card::HABIT_SPARKLE_COLOR`).
+    static let habitSparkleColor = KeyTaoRgba(red: 0x8B, green: 0x93, blue: 0xA1, alpha: 0xFF)
+
+    private(set) var usesHabitSparkleColorForTesting = false
     var scrollContentOffsetXForTesting: CGFloat { scroll.contentOffset.x }
     func setScrollOffsetForTesting(_ x: CGFloat) {
         scroll.setContentOffset(CGPoint(x: x, y: 0), animated: false)
@@ -65,6 +69,7 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
         let showsCloseButton: Bool
         let showsChips: Bool
         let predictionSource: String?
+        let usesHabitSparkleColor: Bool
     }
 
     private static func themeSignature(_ theme: KeyTaoImeTheme) -> String {
@@ -462,7 +467,8 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
             showsSoftEdge: layout.showsSoftEdge,
             showsCloseButton: layout.showsCloseButton,
             showsChips: layout.showsChips,
-            predictionSource: layout.predictionSource
+            predictionSource: layout.predictionSource,
+            usesHabitSparkleColor: layout.usesHabitSparkleColor
         )
         let sourceChanged = layout.predictionSource != lastStyleKey?.predictionSource
         let styleChanged = styleKey != lastStyleKey
@@ -570,8 +576,10 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
         panelLayer.fillColor = areaFillColor.cgColor
         CATransaction.commit()
 
-        handleControl.tintColor = accentRgba.uiColor
-        handleControl.showsHistoryIcon = layout.showsHistoryIcon
+        usesHabitSparkleColorForTesting = layout.usesHabitSparkleColor
+        handleControl.tintColor = layout.usesHabitSparkleColor
+            ? Self.habitSparkleColor.uiColor
+            : accentRgba.uiColor
         handleControl.isDraggable = (layout.placement == .overlay || layout.placement == .freeRoom)
         handleControl.isUserInteractionEnabled = (layout.placement == .overlay || layout.placement == .freeRoom)
         handleControl.showsBackdropPill = hasBgImage
@@ -579,12 +587,11 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
         handleControl.backdropPillColor = overlayBase.uiColor.withAlphaComponent(0.90)
         handleControl.updateAccessibility(
             interactive: layout.placement == .overlay || layout.placement == .freeRoom,
-            collapsed: layout.isCollapsed,
-            showsHistoryIcon: layout.showsHistoryIcon
+            collapsed: layout.isCollapsed
         )
 
         dismissButton.tintColor = fgRgba.uiColor
-        dismissButton.accessibilityLabel = layout.showsHistoryIcon ? "关闭输入习惯推荐" : "关闭 AI 联想"
+        dismissButton.accessibilityLabel = "关闭 AI 联想"
 
         let chipHeight = Self.chipHeight(forBarHeight: barHeight)
         let cornerRadius = min(max(6, style.cornerRadius), chipHeight / 2)
@@ -815,14 +822,6 @@ final class KeyTaoIOSCloudBar: UIView, UIScrollViewDelegate {
 /// Interactive `✦` handle supporting tap-to-toggle and hold-and-pull drag gestures.
 private final class KeyTaoIOSAiHandleControl: UIControl {
     var isDraggable = true
-    var showsHistoryIcon = false {
-        didSet {
-            if showsHistoryIcon != oldValue {
-                sparkle.isHidden = showsHistoryIcon
-                setNeedsDisplay()
-            }
-        }
-    }
     var verticalIconOffset: CGFloat = 0 {
         didSet {
             if abs(verticalIconOffset - oldValue) > 0.5 {
@@ -892,31 +891,15 @@ private final class KeyTaoIOSAiHandleControl: UIControl {
             backdropPillColor.setFill()
             UIBezierPath(roundedRect: pillRect, cornerRadius: pillSize * 0.4).fill()
         }
-        guard showsHistoryIcon else { return }
-        let iconSize = min(19, max(14, min(bounds.width - 8, bounds.height - 10)))
-        guard iconSize > 0 else { return }
-        let glyph = KeyTaoIOSKeyboardView.iconFont != nil ? "\u{ebea}" : "↺"
-        let font = KeyTaoIOSKeyboardView.iconFont?.withSize(iconSize) ?? .systemFont(ofSize: iconSize, weight: .regular)
-        let color = tintColor ?? .label
-        let iconRect = CGRect(x: 0, y: verticalIconOffset, width: bounds.width, height: bounds.height)
-        let placed = KeyTaoIOSTextMetrics.placement(for: font, boxHeight: iconRect.height)
-        KeyTaoIOSTextMetrics.drawTextAtBaseline(
-            glyph,
-            rect: iconRect,
-            baselineY: iconRect.minY + placed.baselineOffsetFromTop,
-            color: color,
-            font: placed.font,
-            alignment: .center
-        )
     }
 
     func setLoadingPhase(_ phase: CGFloat?) {
         sparkle.loadingPhase = phase
     }
 
-    func updateAccessibility(interactive: Bool, collapsed: Bool, showsHistoryIcon: Bool = false) {
+    func updateAccessibility(interactive: Bool, collapsed: Bool) {
         isAccessibilityElement = true
-        accessibilityLabel = showsHistoryIcon ? "输入习惯" : "AI 联想"
+        accessibilityLabel = "AI 联想"
         if interactive {
             accessibilityTraits = .button
             accessibilityValue = collapsed ? "已收起" : "已展开"

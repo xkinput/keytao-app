@@ -157,7 +157,18 @@ fn works_without_ai_provider_and_enforces_desktop_key_rules() {
     f.commit_code("kh", 0); // 开会
     f.session.invalidate_prediction_context();
 
+    // Typing 第 then '1' BEFORE the 400 ms list appears still types '1'.
+    f.drain_arrivals();
+    let commit_fast = f.commit_code("dd", 0);
+    assert!(!commit_fast.prediction, "desktop must not show habits synchronously");
+    let digit1_before_list = f.session.process_key_result(b'1'.into(), 0).unwrap();
+    assert!(!digit1_before_list.accepted, "digit 1 before list appears must pass through");
+    assert!(digit1_before_list.state.committed.is_none());
+    assert!(!digit1_before_list.state.prediction);
+    assert!(f.arrivals.recv_timeout(Duration::from_millis(500)).is_err());
+
     // Commit 第 and wait for the 400 ms desktop habit list.
+    f.session.invalidate_prediction_context();
     f.drain_arrivals();
     let started = Instant::now();
     let commit = f.commit_code("dd", 0);
@@ -166,47 +177,42 @@ fn works_without_ai_provider_and_enforces_desktop_key_rules() {
     assert!(started.elapsed() >= Duration::from_millis(350));
     assert!(overlay.prediction);
     assert_eq!(overlay.prediction_source, Some(PredictionSource::Habit));
-    assert!(!overlay.cloud_focused);
-    assert_eq!(overlay.select_keys, None);
+    assert!(overlay.cloud_focused);
+    assert_eq!(overlay.select_keys.as_deref(), Some("123"));
     assert_eq!(overlay.candidates.len(), 3);
 
-    // Before Down (M1/M2 single rule): only plain Tab, Esc, and Down belong to the list;
-    // Left/Right/Up/Space/Enter bypass empty composition as if there were no list.
+    // Unified rule: Tab, 1..=count, arrows, Esc belong to the list; Backspace bypasses.
     assert!(!should_bypass_empty_composition(XK_TAB, 0, &overlay));
     assert!(!should_bypass_empty_composition(XK_ESCAPE, 0, &overlay));
+    assert!(!should_bypass_empty_composition(XK_LEFT, 0, &overlay));
+    assert!(!should_bypass_empty_composition(XK_RIGHT, 0, &overlay));
+    assert!(!should_bypass_empty_composition(XK_UP, 0, &overlay));
     assert!(!should_bypass_empty_composition(XK_DOWN, 0, &overlay));
-    assert!(should_bypass_empty_composition(XK_LEFT, 0, &overlay));
-    assert_eq!(enter_action(&overlay), EnterAction::Bypass);
+    assert!(should_bypass_empty_composition(XK_BACK_SPACE, 0, &overlay));
+    assert_eq!(enter_action(&overlay), EnterAction::ForwardToRime);
 
-    // Before Down: digit '1' after 第 goes to app/scheme as if there were no list (第 + 1 -> 第1).
-    let digit1 = f.session.process_key_result(b'1'.into(), 0).unwrap();
-    assert!(!digit1.accepted, "digit 1 before Down must pass through");
-    assert!(digit1.state.committed.is_none());
-    assert!(!digit1.state.prediction);
-    assert_eq!(digit1.state.prediction_source, None);
+    // Digit above count ('4') closes list and passes through.
+    let digit4 = f.session.process_key_result(b'4'.into(), 0).unwrap();
+    assert!(!digit4.accepted);
+    assert!(digit4.state.committed.is_none());
+    assert!(!digit4.state.prediction);
 
-    // Trigger list again, verify Left/Right/Up/Space/Enter pass through and dismiss before Down.
-    for nav in [XK_LEFT, XK_RIGHT, XK_UP, XK_SPACE] {
-        f.session.invalidate_prediction_context();
-        f.drain_arrivals();
-        f.commit_code("dd", 0);
-        let ov = f.wait_overlay();
-        assert_eq!(ov.prediction_source, Some(PredictionSource::Habit));
-        let res = f.session.process_key_result(nav, 0).unwrap();
-        assert!(!res.accepted, "key {nav:#x} before Down must pass through");
-        assert!(res.state.committed.is_none());
-        assert!(!res.state.prediction);
-    }
+    // Space / Enter before moving highlight with an arrow pass through and close the list.
     f.session.invalidate_prediction_context();
     f.drain_arrivals();
     f.commit_code("dd", 0);
     f.wait_overlay();
-    let enter_before_down = f.session.process_enter().unwrap();
-    assert!(!enter_before_down.accepted, "Enter before Down must pass through");
-    assert!(enter_before_down.state.committed.is_none());
-    assert!(!enter_before_down.state.prediction);
+    let space_unmoved = f.session.process_key_result(XK_SPACE, 0).unwrap();
+    assert!(!space_unmoved.accepted && space_unmoved.state.committed.is_none() && !space_unmoved.state.prediction);
 
-    // Trigger list again: Esc closes.
+    f.session.invalidate_prediction_context();
+    f.drain_arrivals();
+    f.commit_code("dd", 0);
+    f.wait_overlay();
+    let enter_unmoved = f.session.process_enter().unwrap();
+    assert!(!enter_unmoved.accepted && enter_unmoved.state.committed.is_none() && !enter_unmoved.state.prediction);
+
+    // Esc closes.
     f.session.invalidate_prediction_context();
     f.drain_arrivals();
     f.commit_code("dd", 0);
@@ -214,7 +220,7 @@ fn works_without_ai_provider_and_enforces_desktop_key_rules() {
     let esc = f.session.process_key_result(XK_ESCAPE, 0).unwrap();
     assert!(esc.accepted && !esc.state.prediction && esc.state.committed.is_none());
 
-    // Trigger list again: Tab before Down commits the first suggestion.
+    // Tab commits the first suggestion.
     f.session.invalidate_prediction_context();
     f.drain_arrivals();
     f.commit_code("dd", 0);
@@ -224,46 +230,36 @@ fn works_without_ai_provider_and_enforces_desktop_key_rules() {
     assert!(tab.accepted);
     assert_eq!(tab.state.committed.as_deref(), Some(expected_first.as_str()));
 
-    // Trigger list again: Down enters the list; only then do arrows, digits, Space, Enter act on it.
+    // Digit '3' commits third item directly without pressing Down first.
     f.session.invalidate_prediction_context();
     f.drain_arrivals();
     f.commit_code("dd", 0);
     let ov = f.wait_overlay();
-    let second = ov.candidates[1].text.clone();
     let third = ov.candidates[2].text.clone();
+    let digit3 = f.session.process_key_result(b'3'.into(), 0).unwrap();
+    assert!(digit3.accepted && digit3.state.committed.as_deref() == Some(third.as_str()));
 
-    let entered = f.session.process_key_result(XK_DOWN, 0).unwrap();
-    assert!(entered.accepted);
-    assert!(entered.state.cloud_focused);
-    assert_eq!(entered.state.highlighted_candidate_index, 0);
-    assert_eq!(entered.state.select_keys.as_deref(), Some("123"));
-    assert_eq!(enter_action(&entered.state), EnterAction::ForwardToRime);
-
-    // Arrow moves to index 1, Space commits it.
+    // Arrow moves to index 1, then Space commits it.
+    f.session.invalidate_prediction_context();
+    f.drain_arrivals();
+    f.commit_code("dd", 0);
+    let ov_after_digit = f.wait_overlay();
+    let expected_second = ov_after_digit.candidates[1].text.clone();
     let moved = f.session.process_key_result(XK_RIGHT, 0).unwrap();
     assert!(moved.accepted && moved.state.highlighted_candidate_index == 1);
     let spaced = f.session.process_key_result(XK_SPACE, 0).unwrap();
-    assert!(spaced.accepted && spaced.state.committed.as_deref() == Some(second.as_str()));
+    assert!(spaced.accepted && spaced.state.committed.as_deref() == Some(expected_second.as_str()));
 
-    // Down + Enter commits highlighted item.
+    // Arrow + Enter commits highlighted item.
     f.session.invalidate_prediction_context();
     f.drain_arrivals();
     f.commit_code("dd", 0);
-    f.wait_overlay();
+    let ov_before_enter = f.wait_overlay();
+    let expected_enter = ov_before_enter.candidates[1].text.clone();
     f.session.process_key_result(XK_DOWN, 0).unwrap();
-    f.session.process_key_result(XK_DOWN, 0).unwrap(); // index 1
     let entered_commit = f.session.process_enter().unwrap();
     assert!(entered_commit.accepted);
-    assert!(entered_commit.state.committed.is_some());
-
-    // Down + digit '3' commits third item.
-    f.session.invalidate_prediction_context();
-    f.drain_arrivals();
-    f.commit_code("dd", 0);
-    f.wait_overlay();
-    f.session.process_key_result(XK_DOWN, 0).unwrap();
-    let digit3 = f.session.process_key_result(b'3'.into(), 0).unwrap();
-    assert!(digit3.accepted && digit3.state.committed.as_deref() == Some(third.as_str()));
+    assert_eq!(entered_commit.state.committed.as_deref(), Some(expected_enter.as_str()));
 }
 
 #[test]
@@ -380,9 +376,12 @@ fn ai_order_swap_error_slow_in_use_selection_and_mobile_instant_modes() {
         vec!["下午", "开会"]
     );
 
-    // AI request carries habits: ["下午", "开会"].
+    // AI request carries habits: ["下午", "开会"] and publishes loading=true alongside habits.
     let req = requests.recv_timeout(TIMEOUT).unwrap();
     assert_eq!(req.query.habits, vec!["下午", "开会"]);
+    let loading_state = f.wait_overlay();
+    assert!(loading_state.prediction_loading);
+    assert_eq!(loading_state.prediction_source, Some(PredictionSource::Habit));
 
     // Highlight "开会" explicitly before AI arrives; selection must stay on "开会" after swap.
     let hl = f.session.highlight_candidate_on_page(1).unwrap();
@@ -394,6 +393,7 @@ fn ai_order_swap_error_slow_in_use_selection_and_mobile_instant_modes() {
         .unwrap();
     let merged = f.wait_overlay();
     assert_eq!(merged.prediction_source, Some(PredictionSource::Mixed));
+    assert!(!merged.prediction_loading);
     assert_eq!(
         merged.candidates.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
         vec!["下午三点", "开会", "都可以", "下午"]
@@ -404,13 +404,15 @@ fn ai_order_swap_error_slow_in_use_selection_and_mobile_instant_modes() {
         "selected item must stay selected after AI swap"
     );
 
-    // 2. Touch/in-use guard: mark_prediction_in_use prevents AI swap!
+    // 2. Touch/in-use guard: mark_prediction_in_use prevents AI swap and stops loading!
     f.session.invalidate_prediction_context();
     f.drain_arrivals();
     let commit = f.commit_code("mt", 0);
     assert_eq!(commit.prediction_source, Some(PredictionSource::Habit));
     let req = requests.recv_timeout(TIMEOUT).unwrap();
+    f.drain_arrivals();
     f.session.mark_prediction_in_use();
+    f.drain_arrivals();
     req.reply.send(Ok(items(&["替换词"]))).unwrap();
     assert!(matches!(
         f.arrivals.recv_timeout(Duration::from_millis(300)),
@@ -418,6 +420,7 @@ fn ai_order_swap_error_slow_in_use_selection_and_mobile_instant_modes() {
     ));
     let stayed = f.session.peek_state();
     assert_eq!(stayed.prediction_source, Some(PredictionSource::Habit));
+    assert!(!stayed.prediction_loading);
     assert_eq!(
         stayed.candidates.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
         vec!["下午", "开会"]
@@ -454,14 +457,18 @@ fn ai_order_swap_error_slow_in_use_selection_and_mobile_instant_modes() {
     let commit = f.commit_code("mt", 0);
     assert!(commit.prediction);
     let slow_req = requests.recv_timeout(TIMEOUT).unwrap();
+    // Drain the loading=true notification emitted when the AI request started.
+    let _ = f.wait_overlay();
+    f.drain_arrivals();
     let typed = f.session.process_key_result(b'a'.into(), 0).unwrap();
-    assert!(!typed.state.prediction);
+    assert!(!typed.state.prediction && !typed.state.prediction_loading);
     let _ = slow_req.reply.send(Ok(items(&["太晚了"])));
     assert!(matches!(
         f.arrivals.recv_timeout(Duration::from_millis(300)),
         Err(RecvTimeoutError::Timeout)
     ));
     assert!(!f.session.peek_state().prediction);
+    assert!(!f.session.peek_state().prediction_loading);
 }
 
 #[test]
@@ -814,8 +821,8 @@ fn replay_study_compares_scoring_formulas_for_jiandao_and_pinyin() {
 }
 
 #[test]
-fn focused_habit_delete_chord_forgets_highlighted_suggestion_and_unfocused_does_not() {
-    use keytao_core::key_policy;
+fn habit_delete_chords_forget_highlighted_suggestion_immediately() {
+    use keytao_core::key_policy::{self, PredictionListKeyAction};
     let f = HabitFixture::new(None, false, "明天\tmt\n下午\txw\n开会\tkh\n见\tjn\n");
     f.session.set_instant_habits(true);
 
@@ -828,38 +835,26 @@ fn focused_habit_delete_chord_forgets_highlighted_suggestion_and_unfocused_does_
         }
     }
 
-    // 1. Unfocused habit list: Shift+Delete / Ctrl+Delete must NOT forget and must NOT be owned.
+    // 1. Habit list starts focused: Shift/Ctrl + Delete/Backspace forget immediately.
     let commit = f.commit_code("mt", 0);
-    assert!(commit.is_unfocused_habit_prediction());
+    assert!(commit.prediction && commit.cloud_focused);
     assert_eq!(commit.candidates.len(), 3);
-    assert!(!key_policy::unfocused_habit_list_owns_key(
-        key_policy::XK_DELETE,
-        keytao_core::RIME_MOD_CONTROL,
-        &commit
-    ));
-    assert!(!key_policy::unfocused_habit_list_owns_key(
-        key_policy::XK_DELETE,
-        keytao_core::RIME_MOD_SHIFT,
-        &commit
-    ));
-    let unfocused_del = f
-        .session
-        .process_key_result(key_policy::XK_DELETE, keytao_core::RIME_MOD_CONTROL)
-        .unwrap();
-    assert!(!unfocused_del.accepted);
-    assert!(!unfocused_del.state.prediction);
-
-    // Re-trigger: all 3 habits are still present.
-    let commit = f.commit_code("mt", 0);
     assert_eq!(
         commit.candidates.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
         vec!["下午", "开会", "见"]
     );
+    for mods in [keytao_core::RIME_MOD_CONTROL, keytao_core::RIME_MOD_SHIFT] {
+        for sym in [key_policy::XK_DELETE, key_policy::XK_BACK_SPACE] {
+            assert_eq!(
+                key_policy::prediction_list_key_action(sym, mods, &commit, false),
+                Some(PredictionListKeyAction::ForgetHabit)
+            );
+        }
+    }
 
-    // 2. Focus with ↓, move to "开会" (index 1), press Ctrl+Delete -> forgets "开会".
-    let focused = f.session.process_key_result(key_policy::XK_DOWN, 0).unwrap();
-    assert!(focused.accepted && focused.state.cloud_focused);
+    // 2. Move with ↓ to "开会" (index 1), press Ctrl+Delete -> forgets "开会".
     let moved = f.session.process_key_result(key_policy::XK_DOWN, 0).unwrap();
+    assert!(moved.accepted && moved.state.cloud_focused);
     assert_eq!(moved.state.highlighted_candidate_index, 1);
     assert_eq!(moved.state.candidates[1].text, "开会");
 

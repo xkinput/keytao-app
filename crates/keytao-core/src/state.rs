@@ -915,12 +915,9 @@ impl ImeState {
         self.schema_id == switcher_model::SCHEMA_ID
     }
 
-    /// True when a habit-only prediction list is shown passively on desktop
-    /// (before the user enters it with Down).
-    pub fn is_unfocused_habit_prediction(&self) -> bool {
-        self.prediction
-            && self.prediction_source == Some(PredictionSource::Habit)
-            && !self.cloud_focused
+    /// Whether a post-commit prediction list or loading indicator is visible.
+    pub fn has_visible_prediction(&self) -> bool {
+        self.prediction || self.prediction_loading
     }
 
     pub fn empty() -> Self {

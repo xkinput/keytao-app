@@ -28,12 +28,11 @@ struct KeyTaoPanelModel: Decodable {
     var isPrediction: Bool = false
     var predictionSource: String? = nil
     var isPredictionLoading: Bool = false
+    var hasVisiblePrediction: Bool {
+        isPrediction || isPredictionLoading
+    }
     var cloudStart: Int? = nil
     var cloudFocused: Bool = false
-
-    var isUnfocusedHabitPrediction: Bool {
-        isPrediction && predictionSource == "habit" && !cloudFocused
-    }
     var schemaID: String = ""
     var orientation: CandidatePanelOrientation
     var candidates: [KeyTaoPanelCandidate]
@@ -97,8 +96,8 @@ struct KeyTaoImeState: Decodable {
         prediction && !candidatePanel.candidates.isEmpty
     }
 
-    var isUnfocusedHabitPrediction: Bool {
-        prediction && predictionSource == "habit" && !cloudFocused
+    var hasVisiblePrediction: Bool {
+        prediction || predictionLoading
     }
 
     var isPackageSwitcher: Bool {

@@ -1346,7 +1346,8 @@ func test14_InputHabitsFullFlowAndMemory() {
         noAccessVc.applyStateForTesting(habitNoAccess)
         noAccessKb.layoutIfNeeded()
         expect(!noAccessBar.isHidden, "T14: habit row must show even when hasFullAccess is false (no AI login)")
-        expect(noAccessBar.showsHistoryIconForTesting, "T14: habit row without Full Access shows Tabler history icon")
+        expect(noAccessBar.usesHabitSparkleColorForTesting, "T14: habit row without Full Access uses soft grey sparkle (#8B93A1)")
+        expect(KeyTaoIOSCloudBar.habitSparkleColor == KeyTaoRgba(red: 0x8B, green: 0x93, blue: 0xA1, alpha: 0xFF), "T14: iOS habit sparkle grey equals #8B93A1")
         expect(noAccessKb.visibleCloudSuggestionTextsForTesting == ["下午", "开会"], "T14: habit items visible without Full Access")
     }
 
@@ -1367,7 +1368,7 @@ func test14_InputHabitsFullFlowAndMemory() {
     vc.applyStateForTesting(habitPost)
     kbView.layoutIfNeeded()
     expect(!aiBar.isHidden, "T14: habit row visible after commit")
-    expect(aiBar.showsHistoryIconForTesting, "T14: prediction_source == habit must show Tabler history icon")
+    expect(aiBar.usesHabitSparkleColorForTesting, "T14: prediction_source == habit must use soft grey sparkle")
     expect(kbView.visibleCloudSuggestionTextsForTesting == ["下午", "开会", "见", "明天再说", "大概三点"], "T14: habit suggestions visible")
     expect(StubRuntime.shared.syncInputHabitsCalls == syncAfterShow, "T14: committing/typing must not call keytao_sync_input_habits")
 
@@ -1386,7 +1387,7 @@ func test14_InputHabitsFullFlowAndMemory() {
     expect(aiBar.fullUpdateCountForTesting == updatesBeforeAi + 1, "T14: AI arrival must redraw row exactly once, got delta \(aiBar.fullUpdateCountForTesting - updatesBeforeAi)")
     expect(kbView.keyboardFullRedrawCountForTesting == 0, "T14: AI arrival must not trigger extra full keyboard redraws, got \(kbView.keyboardFullRedrawCountForTesting)")
     expect(aiBar.scrollContentOffsetXForTesting == 0, "T14: AI arrival resets scroll position to start, got \(aiBar.scrollContentOffsetXForTesting)")
-    expect(!aiBar.showsHistoryIconForTesting, "T14: mixed source switches icon to sparkle")
+    expect(!aiBar.usesHabitSparkleColorForTesting, "T14: mixed source switches sparkle to AI theme colour")
     kbView.recordInvalidationsForTesting = false
 
     // 5. Touch down calls markPredictionInUse and stops later async AI swap.
@@ -1400,7 +1401,7 @@ func test14_InputHabitsFullFlowAndMemory() {
     StubRuntime.shared.triggerPredictionCallback()
     drainMainQueue()
     expect(aiBar.fullUpdateCountForTesting == updatesBeforeTouch, "T14: touched row must not be swapped or redrawn on AI arrival")
-    expect(aiBar.showsHistoryIconForTesting, "T14: touched habit row keeps history icon")
+    expect(aiBar.usesHabitSparkleColorForTesting, "T14: touched habit row keeps soft grey sparkle")
     expect(kbView.visibleCloudSuggestionTextsForTesting == ["下午", "开会", "见", "明天再说", "大概三点"], "T14: touched habit row keeps original items")
 
     // 6. Tap commits suggestion and immediately shows next habit suggestions.
@@ -1414,7 +1415,7 @@ func test14_InputHabitsFullFlowAndMemory() {
     kbView.layoutIfNeeded()
     expect(vc.mockProxy.insertedTexts == ["下午"], "T14: tap commits suggestion text")
     expect(kbView.visibleCloudSuggestionTextsForTesting == ["三点", "见"], "T14: tap shows next habit suggestions at once")
-    expect(aiBar.showsHistoryIconForTesting, "T14: next habit suggestions keep history icon")
+    expect(aiBar.usesHabitSparkleColorForTesting, "T14: next habit suggestions keep soft grey sparkle")
     StubRuntime.shared.onSelectCandidate = nil
 
     // 7. Long press opens forget menu (hiding row & releasing hidden memory), forgetting updates state.
@@ -1456,6 +1457,83 @@ func test14_InputHabitsFullFlowAndMemory() {
     vc.applyStateForTesting(englishHabit)
     kbView.layoutIfNeeded()
     expect(aiBar.isHidden, "T14: English mode hides habit row")
+
+    // 9b. Verify iOS habitSparkleColor matches keytao-theme HABIT_SPARKLE_COLOR (#8B93A1).
+    let themeAiCardUrl = URL(fileURLWithPath: lightThemePath)
+        .deletingLastPathComponent() // fixtures
+        .deletingLastPathComponent() // tests
+        .deletingLastPathComponent() // keytao-theme
+        .appendingPathComponent("src/ai_card.rs")
+    if let themeSrc = try? String(contentsOf: themeAiCardUrl, encoding: .utf8) {
+        let pattern = #"HABIT_SPARKLE_COLOR:\s*RgbaColor\s*=\s*RgbaColor\s*\{\s*red:\s*0x([0-9A-Fa-f]{2}),\s*green:\s*0x([0-9A-Fa-f]{2}),\s*blue:\s*0x([0-9A-Fa-f]{2}),\s*alpha:\s*0x([0-9A-Fa-f]{2}),?\s*\}"#
+        let regex = try? NSRegularExpression(pattern: pattern)
+        let nsRange = NSRange(themeSrc.startIndex..<themeSrc.endIndex, in: themeSrc)
+        let match = regex?.firstMatch(in: themeSrc, range: nsRange)
+        expect(match != nil, "T14: found HABIT_SPARKLE_COLOR in keytao-theme/src/ai_card.rs")
+        if let match {
+            func hexByte(_ group: Int) -> Int {
+                let r = Range(match.range(at: group), in: themeSrc)!
+                return Int(themeSrc[r], radix: 16)!
+            }
+            let c = KeyTaoIOSCloudBar.habitSparkleColor
+            expect(
+                Int(c.red) == hexByte(1) &&
+                Int(c.green) == hexByte(2) &&
+                Int(c.blue) == hexByte(3) &&
+                Int(c.alpha) == hexByte(4),
+                "T14: iOS habitSparkleColor must match keytao-theme HABIT_SPARKLE_COLOR"
+            )
+        }
+    } else {
+        expect(false, "T14: could not read \(themeAiCardUrl.path)")
+    }
+
+    // 10. Optional visual snapshot export for habit-still (#8B93A1 grey) vs ai-still (theme blue).
+    if let shotsDir = ProcessInfo.processInfo.environment["KEYTAO_HABIT_PANEL_SHOTS"], !shotsDir.isEmpty {
+        try? FileManager.default.createDirectory(atPath: shotsDir, withIntermediateDirectories: true)
+        func snapshotBar(_ state: KeyTaoImeState, fileName: String, bg: UIColor) {
+            StubRuntime.shared.currentState = state
+            vc.applyStateForTesting(state)
+            kbView.layoutIfNeeded()
+            aiBar.layoutIfNeeded()
+            let size = aiBar.bounds.size
+            guard size.width > 0 && size.height > 0 else { return }
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 2.0
+            let renderer = UIGraphicsImageRenderer(size: size, format: format)
+            let img = renderer.image { ctx in
+                bg.setFill()
+                ctx.fill(CGRect(origin: .zero, size: size))
+                aiBar.layer.render(in: ctx.cgContext)
+            }
+            if let data = img.pngData() {
+                let path = (shotsDir as NSString).appendingPathComponent(fileName)
+                try? data.write(to: URL(fileURLWithPath: path))
+            }
+        }
+        let habitRow = makePostCommitState(texts: ["下午", "开会", "见"], predictionSource: "habit")
+        var habitLoadingRow = habitRow
+        habitLoadingRow.predictionLoading = true
+        let aiRow = makePostCommitState(texts: ["下午", "开会", "见"], predictionSource: "ai")
+        let mixedRow = makePostCommitState(texts: ["下午", "开会", "见"], predictionSource: "mixed")
+        snapshotBar(habitRow, fileName: "ios-row-habit-still-light.png", bg: UIColor(white: 0.94, alpha: 1.0))
+        snapshotBar(habitLoadingRow, fileName: "ios-row-habit-loading-light.png", bg: UIColor(white: 0.94, alpha: 1.0))
+        snapshotBar(aiRow, fileName: "ios-row-ai-still-light.png", bg: UIColor(white: 0.94, alpha: 1.0))
+        snapshotBar(mixedRow, fileName: "ios-row-mixed-still-light.png", bg: UIColor(white: 0.94, alpha: 1.0))
+
+        let darkThemeUrl = URL(fileURLWithPath: lightThemePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("default-ios-dark.json")
+        if let darkData = try? Data(contentsOf: darkThemeUrl),
+           let darkTheme = try? JSONDecoder().decode(KeyTaoImeTheme.self, from: darkData) {
+            kbView.update(theme: darkTheme)
+            snapshotBar(habitRow, fileName: "ios-row-habit-still-dark.png", bg: UIColor(white: 0.14, alpha: 1.0))
+            snapshotBar(habitLoadingRow, fileName: "ios-row-habit-loading-dark.png", bg: UIColor(white: 0.14, alpha: 1.0))
+            snapshotBar(aiRow, fileName: "ios-row-ai-still-dark.png", bg: UIColor(white: 0.14, alpha: 1.0))
+            snapshotBar(mixedRow, fileName: "ios-row-mixed-still-dark.png", bg: UIColor(white: 0.14, alpha: 1.0))
+            kbView.update(theme: theme)
+        }
+    }
 }
 
 // MARK: - Test 15: Word Card Code Suggest Controller Wiring

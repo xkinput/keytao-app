@@ -437,8 +437,8 @@ internal class AiCandidateRowModel {
     var dragWidthPx: Float = 0f
         private set
 
-    val usesHistoryIcon: Boolean
-        get() = isPostCommit && predictionSource == "habit"
+    val usesHabitSparkleColor: Boolean
+        get() = isPostCommit && predictionSource == "habit" && !loading
 
     val canForgetSuggestion: Boolean
         get() = isPostCommit && (predictionSource == "habit" || predictionSource == "mixed")
@@ -520,7 +520,7 @@ internal class AiCandidateRowModel {
         val nextComposing = state.hasComposition
         val nextPostCommit = state.prediction && state.cloudCandidates.isNotEmpty()
         val nextCloud = if (aiAllowed) state.cloudCandidates else emptyList()
-        val nextHighlight = state.highlightedCandidateIndex.takeIf { state.cloudFocused }
+        val nextHighlight = state.highlightedCandidateIndex.takeIf { state.cloudFocused && !state.prediction }
         val nextSource = state.predictionSource
 
         if (!nextComposing) {
@@ -761,7 +761,7 @@ internal class AiCandidateRowModel {
     }
 
     fun shouldPulseSparkle(mode: AiRowMode): Boolean =
-        loading && mode != AiRowMode.HIDDEN && !usesHistoryIcon
+        loading && mode != AiRowMode.HIDDEN
 
     fun resolveMode(rowWidth: Float, candidatesContentWidth: Float): AiRowMode {
         if (!aiAllowed || rowWidth <= 0f) return AiRowMode.HIDDEN
@@ -980,6 +980,8 @@ internal class AiCandidateRowModel {
     }
 
     companion object {
+        /** Fixed soft cool grey (#8B93A1) for still own-word sparkle icons (matches keytao-theme HABIT_SPARKLE_COLOR). */
+        const val HABIT_SPARKLE_COLOR_ARGB: Int = 0xFF8B93A1.toInt()
         const val FREE_ROOM_RATIO = 0.30f
         const val OVERLAY_WIDTH_RATIO = 0.50f
         const val MIN_HANDLE_WIDTH_DP = 40f

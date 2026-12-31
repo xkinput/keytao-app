@@ -501,6 +501,14 @@ mod runtime {
     }
 
     impl Context {
+        pub(crate) fn has_visible_ui(&self) -> bool {
+            self.overlay.is_some() || self.loading.is_some()
+        }
+
+        pub(crate) fn has_post_commit_ui(&self) -> bool {
+            self.overlay.is_some() || matches!(self.loading, Some(LoadingState::PostCommit))
+        }
+
         pub(crate) fn advance(&mut self) -> u64 {
             self.composing = None;
             self.loading = None;
@@ -655,9 +663,9 @@ mod runtime {
         state.prediction = true;
         state.prediction_source = Some(PredictionSource::Habit);
         state.prediction_loading = false;
-        state.cloud_focused = false;
+        state.cloud_focused = true;
         state.highlighted_candidate_index = 0;
-        state.select_keys = None;
+        state.select_keys = Some("123456789"[..state.page_size.min(9)].into());
         state
     }
 
@@ -1299,7 +1307,9 @@ mod runtime {
                 {
                     return;
                 }
-                let overlay = build_habit_overlay(job.base_state, &habits);
+                let mut overlay = build_habit_overlay(job.base_state, &habits);
+                overlay.prediction_loading =
+                    matches!(pending.prediction.loading, Some(LoadingState::PostCommit));
                 pending.prediction.ai_candidate_texts.clear();
                 pending.prediction.active_habits = habits;
                 pending.prediction.habit_context = Some(job.lookup);
@@ -1385,6 +1395,12 @@ mod runtime {
                     self.clear_in_flight(&cancel);
                     return;
                 }
+                if matches!(&request.target, Target::PostCommit(_))
+                    && (pending.prediction.overlay_in_use || pending.prediction.ai_swapped)
+                {
+                    self.clear_in_flight(&cancel);
+                    return;
+                }
                 let habits = match &request.target {
                     Target::PostCommit(_) => pending
                         .prediction
@@ -1395,23 +1411,20 @@ mod runtime {
                         .collect(),
                     Target::Composing(_, _) => Vec::new(),
                 };
-                // When habits are already visible for this commit, keep them
-                // visible without an empty moment or loading spinner while AI runs.
-                let show_loading = match &request.target {
-                    Target::PostCommit(_) => pending.prediction.overlay.is_none(),
-                    Target::Composing(_, _) => true,
-                };
-                let callback = if show_loading {
-                    pending.prediction.loading = Some(match &request.target {
-                        Target::PostCommit(_) => LoadingState::PostCommit,
-                        Target::Composing(_, snapshot) => {
-                            LoadingState::Composing(snapshot.input.clone())
+                // Publish loading even while own-word suggestions are already visible so
+                // frontends animate the sparkle in the AI colour until AI finishes.
+                pending.prediction.loading = Some(match &request.target {
+                    Target::PostCommit(_) => {
+                        if let Some(ov) = pending.prediction.overlay.as_mut() {
+                            ov.prediction_loading = true;
                         }
-                    });
-                    pending.state_callback.clone()
-                } else {
-                    None
-                };
+                        LoadingState::PostCommit
+                    }
+                    Target::Composing(_, snapshot) => {
+                        LoadingState::Composing(snapshot.input.clone())
+                    }
+                });
+                let callback = pending.state_callback.clone();
                 (callback, habits)
             };
             if let Some(callback) = loading_callback {
@@ -1426,6 +1439,9 @@ mod runtime {
                     if pending.prediction.generation == request.generation
                         && pending.prediction.loading.take().is_some()
                     {
+                        if let Some(ov) = pending.prediction.overlay.as_mut() {
+                            ov.prediction_loading = false;
+                        }
                         pending.state_callback.clone()
                     } else {
                         None
@@ -1487,10 +1503,20 @@ mod runtime {
                         {
                             return;
                         }
-                        pending.prediction.loading = None;
+                        let was_loading = pending.prediction.loading.take().is_some();
+                        if let Some(ov) = pending.prediction.overlay.as_mut() {
+                            ov.prediction_loading = false;
+                        }
                         // Never swap once the user has entered or touched the list,
                         // and never swap more than once per generation.
                         if pending.prediction.overlay_in_use || pending.prediction.ai_swapped {
+                            let cb = was_loading
+                                .then(|| pending.state_callback.clone())
+                                .flatten();
+                            drop(pending);
+                            if let Some(callback) = cb {
+                                let _ = catch_unwind(AssertUnwindSafe(|| callback()));
+                            }
                             return;
                         }
                         // M12: A forgotten entry must not come back with a running AI answer.
@@ -1542,7 +1568,8 @@ mod runtime {
                             } else {
                                 PredictionSource::Ai
                             };
-                            // Keep selection on the explicitly highlighted item if it is still there.
+                            // Keep selection on an item highlighted via `highlight_candidate_on_page`
+                            // (which updates `selection_explicit` without setting `overlay_in_use`).
                             let preserved_index = pending
                                 .prediction
                                 .overlay
@@ -1564,13 +1591,9 @@ mod runtime {
                             state.prediction = true;
                             state.prediction_source = Some(source);
                             state.prediction_loading = false;
-                            state.cloud_focused = source != PredictionSource::Habit;
+                            state.cloud_focused = true;
                             state.highlighted_candidate_index = preserved_index.unwrap_or(0);
-                            state.select_keys = if state.cloud_focused {
-                                Some("123456789"[..state.page_size].into())
-                            } else {
-                                None
-                            };
+                            state.select_keys = Some("123456789"[..state.page_size.min(9)].into());
                             pending.prediction.ai_candidate_texts = ai_texts;
                             pending.prediction.ai_swapped = true;
                             pending.prediction.overlay = Some(state);

@@ -457,20 +457,47 @@ pub fn is_enter_vk(vk: u16) -> bool {
     matches!(VIRTUAL_KEY(vk), VK_RETURN)
 }
 
-pub fn unfocused_habit_list_owns_vk(vk: u16, mods: u32, state: &keytao_core::ImeState) -> bool {
+fn prediction_keysym_for_vk(vk: u16) -> Option<u32> {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
-    let sym = match VIRTUAL_KEY(vk) {
-        VK_TAB => key_policy::XK_TAB,
-        VK_DOWN => key_policy::XK_DOWN,
-        VK_ESCAPE => key_policy::XK_ESCAPE,
-        _ => return false,
-    };
-    key_policy::unfocused_habit_list_owns_key(sym, mods, state)
+    match VIRTUAL_KEY(vk) {
+        VK_TAB => Some(key_policy::XK_TAB),
+        VK_LEFT => Some(key_policy::XK_LEFT),
+        VK_UP => Some(key_policy::XK_UP),
+        VK_RIGHT => Some(key_policy::XK_RIGHT),
+        VK_DOWN => Some(key_policy::XK_DOWN),
+        VK_ESCAPE => Some(key_policy::XK_ESCAPE),
+        VK_SPACE => Some(key_policy::XK_SPACE),
+        VK_RETURN => Some(key_policy::XK_RETURN),
+        VK_DELETE => Some(key_policy::XK_DELETE),
+        VK_BACK => Some(key_policy::XK_BACK_SPACE),
+        key if (VK_1.0..=VK_9.0).contains(&key.0) => Some(u32::from(key.0)),
+        key if (VK_NUMPAD1.0..=VK_NUMPAD9.0).contains(&key.0) => {
+            Some(0x31 + u32::from(key.0 - VK_NUMPAD1.0))
+        }
+        _ => None,
+    }
 }
 
-pub fn should_bypass_empty_composition(vk: u16, mods: u32, state: &keytao_core::ImeState) -> bool {
-    if unfocused_habit_list_owns_vk(vk, mods, state) {
+pub fn prediction_list_owns_vk(
+    vk: u16,
+    mods: u32,
+    state: &keytao_core::ImeState,
+    selection_explicit: bool,
+) -> bool {
+    let Some(sym) = prediction_keysym_for_vk(vk) else {
+        return false;
+    };
+    key_policy::prediction_list_key_action(sym, mods, state, selection_explicit).is_some()
+}
+
+pub fn should_bypass_empty_composition(
+    vk: u16,
+    mods: u32,
+    state: &keytao_core::ImeState,
+    selection_explicit: bool,
+) -> bool {
+    if prediction_list_owns_vk(vk, mods, state, selection_explicit) {
         return false;
     }
     key_policy::should_bypass_empty_composition_key(is_nonstarter_vk(vk), mods, state)
@@ -1140,7 +1167,7 @@ mod tests {
         let empty = ImeState::empty();
         for vk in [VK_BACK, VK_RETURN, VK_SPACE] {
             assert!(!should_eat_key(vk.0, false, 0));
-            assert!(should_bypass_empty_composition(vk.0, 0, &empty));
+            assert!(should_bypass_empty_composition(vk.0, 0, &empty, false));
         }
         // With a composition (including the candidate-only F4 switcher menu,
         // even when ascii_mode is true) navigation and Return belong to the IME.
@@ -1156,7 +1183,7 @@ mod tests {
         for state in [&composing, &switcher] {
             for vk in [VK_BACK, VK_RETURN, VK_SPACE, VK_UP, VK_DOWN, VK_ESCAPE, VK_1] {
                 assert!(should_eat_key(vk.0, true, 0));
-                assert!(!should_bypass_empty_composition(vk.0, 0, state));
+                assert!(!should_bypass_empty_composition(vk.0, 0, state, false));
             }
         }
     }
@@ -1290,9 +1317,9 @@ mod tests {
         let composing = composing_state();
         assert_eq!(vk_to_keysym(VK_DECIMAL.0, 0, 0), Some(key_policy::XK_KP_DECIMAL));
         assert!(!should_eat_key(VK_DECIMAL.0, false, 0));
-        assert!(should_bypass_empty_composition(VK_DECIMAL.0, 0, &empty));
+        assert!(should_bypass_empty_composition(VK_DECIMAL.0, 0, &empty, false));
         assert!(should_eat_key(VK_DECIMAL.0, true, 0));
-        assert!(!should_bypass_empty_composition(VK_DECIMAL.0, 0, &composing));
+        assert!(!should_bypass_empty_composition(VK_DECIMAL.0, 0, &composing, false));
     }
 
     #[test]

@@ -171,6 +171,10 @@ public struct KeyTaoImeState: Codable, Equatable {
         schemaId == ".keytao_packages"
     }
 
+    var hasVisiblePrediction: Bool {
+        prediction || predictionLoading
+    }
+
     public func withoutTransientCommit() -> KeyTaoImeState {
         var next = self
         next.committed = ""

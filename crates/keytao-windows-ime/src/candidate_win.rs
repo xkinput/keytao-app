@@ -1820,7 +1820,7 @@ impl CandidateWindow {
             native_x: rendered.native_x,
         };
         self.last_had_card = rendered.shows_card;
-        self.showing_loading_pill = rendered.loading_only;
+        self.showing_loading_pill = rendered.shows_card && raw_focus.loading;
         if let Some(cached) = self.cached_panel.as_mut() {
             cached.frame = active_frame;
             cached.ai_focus = raw_focus;
@@ -1994,8 +1994,9 @@ impl CandidateWindow {
             }
         }
         let card_entrance = self.current_card_entrance(scale);
+        let sparkle_loading = parts_preview.sparkle == ai_card::SparkleState::AiLoading;
         let animating =
-            should_animate_loading_sparkle(loading_only, animations_enabled)
+            should_animate_loading_sparkle(sparkle_loading, animations_enabled)
                 || card_entrance.is_some();
         let gap = (4.0 * scale).round() as i32;
         if !animating {
@@ -2143,7 +2144,7 @@ impl CandidateWindow {
             native_x,
         };
         self.last_had_card = rendered.shows_card;
-        self.showing_loading_pill = rendered.loading_only;
+        self.showing_loading_pill = rendered.shows_card && ai_focus.loading;
         let _ = rendered.shows_native;
         self.cached_panel = Some(CachedPanel {
             model,

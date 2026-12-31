@@ -292,7 +292,7 @@ void keytao_session_discard_prediction_after_delete(void *session);
 /**
  * Record that a key press was left to the application rather than consumed by
  * the IME (discards held-back habit pair on Backspace/Delete, breaks chain on
- * Enter/Space/navigation, and clears any unfocused prediction overlay without
+ * Enter/Space/navigation, and clears any post-commit prediction overlay without
  * disk I/O).
  */
 void keytao_session_key_left_to_application(void *session, uint32_t keyval, uint32_t modifiers);
@@ -408,10 +408,10 @@ uint32_t keytao_text_to_keysym(const char *text);
 bool keytao_key_policy_is_enter(uint32_t keyval);
 
 /**
- * Whether an unfocused desktop habit-only prediction list owns this key event
- * (only plain Tab, Down, and Esc with CapsLock ignored).
+ * Fixed soft cool grey (`#8B93A1`) RGBA packed as `0xRRGGBBAA` for still
+ * own-word sparkle icons across all themes.
  */
-bool keytao_key_policy_unfocused_habit_owns_key(void *session, uint32_t keyval, uint32_t modifiers);
+uint32_t keytao_theme_habit_sparkle_rgba(void);
 
 /**
  * Whether a key must be handed straight to the application instead of librime.

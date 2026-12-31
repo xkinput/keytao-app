@@ -569,9 +569,8 @@ impl App {
         let pruned = self.prune_session_corrections();
         let mut state = self.session.peek_state();
         strip_stale_corrections(&mut state, &self.surrounding_text);
-        if state.prediction
+        if state.has_visible_prediction()
             || state.cloud_start.is_some()
-            || state.prediction_loading
             || self.panel_visible
             || pruned
         {
@@ -1054,8 +1053,11 @@ impl App {
             self.surrounding_text.invalidate();
             self.session.key_left_to_application(sym, self.mods);
             if self.panel_visible
-                && self.ime_state.as_ref().is_some_and(|s| s.prediction)
-                && !self.session.peek_state().prediction
+                && self
+                    .ime_state
+                    .as_ref()
+                    .is_some_and(ImeState::has_visible_prediction)
+                && !self.session.peek_state().has_visible_prediction()
             {
                 self.clear_kimpanel();
                 self.hide_panel_popup();

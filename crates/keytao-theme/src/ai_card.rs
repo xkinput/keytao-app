@@ -20,11 +20,24 @@ const CARD_STACK_GAP: f32 = 4.0;
 const CARD_ENTRANCE_DURATION_SECS: f32 = 0.18;
 const CARD_ENTRANCE_SLIDE_PX: f32 = 12.0;
 
+/// Fixed soft cool grey (`#8B93A1`) for the sparkle icon when the post-commit
+/// card shows only local input-habit suggestions and no AI request is in flight.
+pub const HABIT_SPARKLE_COLOR: RgbaColor = RgbaColor {
+    red: 0x8B,
+    green: 0x93,
+    blue: 0xA1,
+    alpha: 0xFF,
+};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CardIcon {
+pub enum SparkleState {
+    /// AI answer (or composing cloud): theme AI colour, still.
     #[default]
-    Sparkle,
-    History,
+    AiStatic,
+    /// AI request in flight (with or without own words shown): theme AI colour, moving.
+    AiLoading,
+    /// Own words only, no AI request in flight: fixed `#8B93A1`, still.
+    HabitStatic,
 }
 
 #[derive(Clone, Debug)]
@@ -35,9 +48,7 @@ pub struct PanelParts {
     pub shows_card: bool,
     pub loading_only: bool,
     pub native_opacity: f32,
-    pub card_icon: CardIcon,
-    pub soft_first_option: bool,
-    pub compact_unlabeled_card: bool,
+    pub sparkle: SparkleState,
 }
 
 /// `focus` carries prediction, cloud_start, cloud_focused, loading, habit_only.
@@ -92,32 +103,29 @@ pub fn split_panel(model: &CandidatePanelModel, focus: AiFocus) -> PanelParts {
     }
 
     let card_start = start.unwrap_or(0);
-    let is_habit_card = focus.prediction && focus.habit_only && !loading_only;
-    let unfocused_habit = is_habit_card && !focus.cloud_focused;
-    let focused = if is_habit_card {
-        focus.cloud_focused
-    } else {
-        focus.prediction || focus.cloud_focused
-    };
+    let focused = focus.prediction || focus.cloud_focused;
     for candidate in &mut card {
-        if unfocused_habit {
-            candidate.label.clear();
-            candidate.selected = false;
+        let number = if focused {
+            candidate.index.saturating_sub(card_start)
         } else {
-            let number = if focused {
-                candidate.index.saturating_sub(card_start)
-            } else {
-                candidate.index
-            }
-            .saturating_add(1);
-            candidate.label = if (1..=9).contains(&number) {
-                number.to_string()
-            } else {
-                String::new()
-            };
-            candidate.selected = focused && candidate.selected;
+            candidate.index
         }
+        .saturating_add(1);
+        candidate.label = if (1..=9).contains(&number) {
+            number.to_string()
+        } else {
+            String::new()
+        };
+        candidate.selected = focused && candidate.selected;
     }
+
+    let sparkle = if focus.loading {
+        SparkleState::AiLoading
+    } else if focus.prediction && focus.habit_only {
+        SparkleState::HabitStatic
+    } else {
+        SparkleState::AiStatic
+    };
 
     PanelParts {
         native,
@@ -126,32 +134,19 @@ pub fn split_panel(model: &CandidatePanelModel, focus: AiFocus) -> PanelParts {
         shows_card,
         loading_only,
         native_opacity,
-        card_icon: if is_habit_card {
-            CardIcon::History
-        } else {
-            CardIcon::Sparkle
-        },
-        soft_first_option: unfocused_habit && shows_card,
-        compact_unlabeled_card: unfocused_habit,
+        sparkle,
     }
 }
 
-/// Soft accent-tinted background and readable foreground for the first
-/// suggestion of an unfocused habit card (before pressing ↓).
-pub fn habit_first_option_colors(theme: &ResolvedImeTheme) -> (RgbaColor, RgbaColor) {
-    let effective_bg = crate::voice_bar::effective_background(theme);
-    let accent = crate::voice_bar::panel_accent_color(theme);
-    let is_dark = crate::mobile_theme::relative_luminance(effective_bg) < 0.35;
-    let tint_alpha: u8 = if is_dark { 62 } else { 42 };
-    let soft_bg = RgbaColor {
-        red: accent.red,
-        green: accent.green,
-        blue: accent.blue,
-        alpha: tint_alpha,
-    };
-    let rendered_bg = crate::mix_color(effective_bg, soft_bg, f32::from(tint_alpha) / 255.0);
-    let text = crate::voice_bar::readable_ink(accent, rendered_bg);
-    (soft_bg, text)
+/// Sparkle icon colour for the card state: fixed `#8B93A1` for still own-word
+/// lists, and the theme's AI accent colour while AI is thinking or answered.
+pub fn sparkle_color(theme: &ResolvedImeTheme, state: SparkleState) -> RgbaColor {
+    match state {
+        SparkleState::HabitStatic => HABIT_SPARKLE_COLOR,
+        SparkleState::AiStatic | SparkleState::AiLoading => {
+            crate::voice_bar::panel_accent_color(theme)
+        }
+    }
 }
 
 fn sanitize_scale(scale: f32) -> f32 {
@@ -1606,32 +1601,12 @@ mod tests {
     }
 
     #[test]
-    fn split_panel_habit_card_unfocused_and_focused_rules() {
+    fn split_panel_unifies_habit_and_ai_cards_with_stateful_sparkle() {
         let model = sample_panel(None, 3, Some(0));
 
-        // Unfocused habit list: History icon, no labels, no selection, soft first option, compact.
-        let unfocused = split_panel(
+        // 1. Own words only, no AI running: numbered 1..3, first selected, fixed soft grey sparkle.
+        let habit_still = split_panel(
             &model,
-            AiFocus {
-                prediction: true,
-                cloud_start: None,
-                cloud_focused: false,
-                loading: false,
-                habit_only: true,
-            },
-        );
-        assert!(!unfocused.shows_native);
-        assert!(unfocused.shows_card);
-        assert_eq!(unfocused.card_icon, CardIcon::History);
-        assert!(unfocused.soft_first_option);
-        assert!(unfocused.compact_unlabeled_card);
-        assert!(unfocused.card.iter().all(|c| c.label.is_empty()));
-        assert!(unfocused.card.iter().all(|c| !c.selected));
-
-        // Focused habit list (after ↓): History icon, numbers 1..3, selection active like AI list.
-        let focused_model = sample_panel(None, 3, Some(1));
-        let focused = split_panel(
-            &focused_model,
             AiFocus {
                 prediction: true,
                 cloud_start: None,
@@ -1640,13 +1615,12 @@ mod tests {
                 habit_only: true,
             },
         );
-        assert!(!focused.shows_native);
-        assert!(focused.shows_card);
-        assert_eq!(focused.card_icon, CardIcon::History);
-        assert!(!focused.soft_first_option);
-        assert!(!focused.compact_unlabeled_card);
+        assert!(!habit_still.shows_native);
+        assert!(habit_still.shows_card);
+        assert!(!habit_still.loading_only);
+        assert_eq!(habit_still.sparkle, SparkleState::HabitStatic);
         assert_eq!(
-            focused
+            habit_still
                 .card
                 .iter()
                 .map(|c| c.label.as_str())
@@ -1654,11 +1628,35 @@ mod tests {
             vec!["1", "2", "3"]
         );
         assert_eq!(
-            focused.card.iter().map(|c| c.selected).collect::<Vec<_>>(),
-            vec![false, true, false]
+            habit_still.card.iter().map(|c| c.selected).collect::<Vec<_>>(),
+            vec![true, false, false]
         );
 
-        // AI / Mixed list stays Sparkle and focused as before.
+        // 2. Own words visible while AI is thinking: same card, AI-colour animated sparkle.
+        let habit_loading = split_panel(
+            &model,
+            AiFocus {
+                prediction: true,
+                cloud_start: None,
+                cloud_focused: true,
+                loading: true,
+                habit_only: true,
+            },
+        );
+        assert!(!habit_loading.loading_only);
+        assert!(habit_loading.shows_card);
+        assert_eq!(habit_loading.sparkle, SparkleState::AiLoading);
+        assert_eq!(
+            habit_loading
+                .card
+                .iter()
+                .map(|c| c.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["1", "2", "3"]
+        );
+
+        // 3. AI / Mixed answer: identical labels & selection, AI-colour static sparkle.
+        let focused_model = sample_panel(None, 3, Some(1));
         let ai_list = split_panel(
             &focused_model,
             AiFocus {
@@ -1669,28 +1667,48 @@ mod tests {
                 habit_only: false,
             },
         );
-        assert_eq!(ai_list.card_icon, CardIcon::Sparkle);
-        assert!(!ai_list.soft_first_option);
-        assert!(!ai_list.compact_unlabeled_card);
-        assert!(ai_list.card[1].selected);
+        assert_eq!(ai_list.sparkle, SparkleState::AiStatic);
+        assert_eq!(
+            ai_list
+                .card
+                .iter()
+                .map(|c| c.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["1", "2", "3"]
+        );
+        assert_eq!(
+            ai_list.card.iter().map(|c| c.selected).collect::<Vec<_>>(),
+            vec![false, true, false]
+        );
     }
 
     #[test]
-    fn habit_first_option_colors_are_readable_in_light_and_dark_themes() {
+    fn habit_sparkle_color_is_fixed_constant_across_themes() {
+        assert_eq!(
+            HABIT_SPARKLE_COLOR,
+            RgbaColor {
+                red: 0x8B,
+                green: 0x93,
+                blue: 0xA1,
+                alpha: 0xFF,
+            }
+        );
         for scheme in [
             crate::EffectiveColorScheme::Light,
             crate::EffectiveColorScheme::Dark,
         ] {
             let theme = crate::resolve_theme_from_paths_with_system_scheme(None, None, scheme);
-            let (soft_bg, text) = habit_first_option_colors(&theme);
-            assert!(soft_bg.alpha > 0 && soft_bg.alpha < 128);
-            let effective_bg = crate::voice_bar::effective_background(&theme);
-            let rendered_bg =
-                crate::mix_color(effective_bg, soft_bg, f32::from(soft_bg.alpha) / 255.0);
-            let ratio = crate::contrast_ratio(rendered_bg, text);
-            assert!(
-                ratio >= 4.5,
-                "expected >= 4.5 contrast in {scheme:?}, got {ratio:.2}"
+            assert_eq!(
+                sparkle_color(&theme, SparkleState::HabitStatic),
+                HABIT_SPARKLE_COLOR
+            );
+            assert_eq!(
+                sparkle_color(&theme, SparkleState::AiLoading),
+                crate::voice_bar::panel_accent_color(&theme)
+            );
+            assert_eq!(
+                sparkle_color(&theme, SparkleState::AiStatic),
+                crate::voice_bar::panel_accent_color(&theme)
             );
         }
     }

@@ -1640,6 +1640,10 @@ impl PanelRenderer {
         let icon_size = ai_card::card_icon_size(c_theme.font.size, scale);
         let ai_color = keytao_theme::voice_bar::panel_accent_color(theme);
 
+        let icon_color = ai_card::sparkle_color(theme, parts.sparkle);
+        let icon_phase = (parts.sparkle == ai_card::SparkleState::AiLoading && animations_enabled)
+            .then(ai_sparkle::ai_sparkle_phase);
+
         if loading_only || candidates.is_empty() {
             let card_layout = ai_card::layout_loading_pill(icon_size, max_width, scale);
             let mut pm = allocate_panel_pixmap(
@@ -1665,8 +1669,8 @@ impl PanelRenderer {
                 card_layout.icon.x + card_layout.icon.width * 0.5,
                 card_layout.icon.y + card_layout.icon.height * 0.5,
                 card_layout.icon.width,
-                ai_color,
-                animations_enabled.then(ai_sparkle::ai_sparkle_phase),
+                icon_color,
+                icon_phase,
             );
             return Some((pm, card_layout));
         }
@@ -1697,11 +1701,7 @@ impl PanelRenderer {
             .iter()
             .map(|candidate| {
                 let label_width = self.text_width(&candidate.label, label_size, font_weight);
-                let label_slot = if parts.compact_unlabeled_card && candidate.label.is_empty() {
-                    0.0
-                } else {
-                    label_width + inline_gap
-                };
+                let label_slot = label_width + inline_gap;
                 if let Some(wrong) = candidate.replace.as_deref() {
                     let max_text_w =
                         (card_inner_width - pad_x * 2.0 - label_slot).max(1.0);
@@ -1775,23 +1775,14 @@ impl PanelRenderer {
             Finish::panel(theme, scale),
         );
 
-        match parts.card_icon {
-            ai_card::CardIcon::Sparkle => ai_sparkle::draw_ai_sparkle(
-                &mut pm,
-                card_layout.icon.x + card_layout.icon.width * 0.5,
-                card_layout.icon.y + card_layout.icon.height * 0.5,
-                card_layout.icon.width,
-                ai_color,
-                None,
-            ),
-            ai_card::CardIcon::History => ai_sparkle::draw_habit_history(
-                &mut pm,
-                card_layout.icon.x + card_layout.icon.width * 0.5,
-                card_layout.icon.y + card_layout.icon.height * 0.5,
-                card_layout.icon.width,
-                ai_color,
-            ),
-        }
+        ai_sparkle::draw_ai_sparkle(
+            &mut pm,
+            card_layout.icon.x + card_layout.icon.width * 0.5,
+            card_layout.icon.y + card_layout.icon.height * 0.5,
+            card_layout.icon.width,
+            icon_color,
+            icon_phase,
+        );
 
         let fg = theme.candidate.foreground;
         if let Some(tab_rect) = card_layout.tab {
@@ -1851,15 +1842,10 @@ impl PanelRenderer {
             );
         }
 
-        let soft_first_colors = parts
-            .soft_first_option
-            .then(|| ai_card::habit_first_option_colors(theme));
-
-        for (opt_idx, ((candidate, measure), opt_rect)) in candidates
+        for ((candidate, measure), opt_rect) in candidates
             .iter()
             .zip(measures.iter())
             .zip(card_layout.options.iter())
-            .enumerate()
         {
             if opt_rect.width <= 0.0 || opt_rect.height <= 0.0 {
                 continue;
@@ -1879,8 +1865,6 @@ impl PanelRenderer {
                 &c_theme,
                 hovered == Some(PanelClick::Candidate(candidate.index)),
                 pressed == Some(PanelClick::Candidate(candidate.index)),
-                soft_first_colors.filter(|_| opt_idx == 0),
-                parts.compact_unlabeled_card && candidate.label.is_empty(),
             );
         }
 
@@ -2039,8 +2023,6 @@ impl PanelRenderer {
         c_theme: &ResolvedImeTheme,
         hovered: bool,
         pressed: bool,
-        soft_first: Option<(RgbaColor, RgbaColor)>,
-        compact_unlabeled: bool,
     ) {
         let option = &c_theme.candidate;
         let PanelRect {
@@ -2058,8 +2040,6 @@ impl PanelRenderer {
             option.selected_background
         } else if hovered {
             option.hover_background
-        } else if let Some((soft_bg, _)) = soft_first {
-            soft_bg
         } else {
             option.background
         };
@@ -2087,11 +2067,7 @@ impl PanelRenderer {
         );
 
         let label_x = x + option.padding_x;
-        let text_x = if compact_unlabeled {
-            label_x
-        } else {
-            label_x + measure.label_width + option.inline_gap
-        };
+        let text_x = label_x + measure.label_width + option.inline_gap;
         let text_area = (x + width - option.padding_x - text_x).max(0.0);
         let card_ink = self
             .ink_metrics(font_size, font_weight)
@@ -2109,8 +2085,6 @@ impl PanelRenderer {
             option.pressed_foreground
         } else if candidate.selected {
             option.selected_foreground
-        } else if let Some((_, soft_fg)) = soft_first {
-            soft_fg
         } else {
             option.foreground
         };
@@ -5191,22 +5165,28 @@ mod tests {
         if let Some(dir) = &out_dir {
             std::fs::create_dir_all(dir).expect("create KEYTAO_HABIT_PANEL_SHOTS directory");
         }
-        let mut unfocused_state = ImeState::empty();
-        unfocused_state.prediction = true;
-        unfocused_state.prediction_source = Some(keytao_core::PredictionSource::Habit);
-        unfocused_state.cloud_focused = false;
-        unfocused_state.candidates = ["下午", "开会", "见"]
-            .into_iter()
-            .map(|text| keytao_core::Candidate {
-                text: text.into(),
-                ..keytao_core::Candidate::default()
-            })
-            .collect();
-        unfocused_state.page_size = unfocused_state.candidates.len();
+        let make_state = |source: keytao_core::PredictionSource, loading: bool| {
+            let mut st = ImeState::empty();
+            st.prediction = true;
+            st.prediction_source = Some(source);
+            st.prediction_loading = loading;
+            st.cloud_focused = true;
+            st.candidates = ["下午", "开会", "见"]
+                .into_iter()
+                .map(|text| keytao_core::Candidate {
+                    text: text.into(),
+                    ..keytao_core::Candidate::default()
+                })
+                .collect();
+            st.page_size = st.candidates.len();
+            st.select_keys = Some("123".into());
+            st
+        };
 
-        let mut focused_state = unfocused_state.clone();
-        focused_state.cloud_focused = true;
-        focused_state.select_keys = Some("123".into());
+        let habit_still = make_state(keytao_core::PredictionSource::Habit, false);
+        let habit_loading = make_state(keytao_core::PredictionSource::Habit, true);
+        let ai_still = make_state(keytao_core::PredictionSource::Ai, false);
+        let mixed_still = make_state(keytao_core::PredictionSource::Mixed, false);
 
         clear_font_cache();
         let theme_dir = tempfile::tempdir().expect("tempdir for windows theme");
@@ -5255,16 +5235,33 @@ mod tests {
                         None,
                     )
                 };
-                let unfocused = render_one(&unfocused_state);
-                let focused = render_one(&focused_state);
-                assert!(unfocused.width > 0 && unfocused.height > 0);
-                assert!(focused.width > 0 && focused.height > 0);
-                assert_ne!(
-                    unfocused.pixels, focused.pixels,
-                    "unfocused and focused habit panel must differ ({orient_name}-{scheme_name})"
-                );
+                let r_habit = render_one(&habit_still);
+                let r_loading = render_one(&habit_loading);
+                let r_ai = render_one(&ai_still);
+                let r_mixed = render_one(&mixed_still);
+                for (name, r) in [
+                    ("habit-still", &r_habit),
+                    ("habit-loading", &r_loading),
+                    ("ai-still", &r_ai),
+                    ("mixed-still", &r_mixed),
+                ] {
+                    assert!(r.width > 0 && r.height > 0, "{name} must render non-empty");
+                }
+                // Same geometry across all 4 states: card never jumps size or place!
+                assert_eq!((r_habit.width, r_habit.height), (r_ai.width, r_ai.height));
+                assert_eq!((r_habit.width, r_habit.height), (r_loading.width, r_loading.height));
+                assert_eq!((r_ai.width, r_ai.height), (r_mixed.width, r_mixed.height));
+                // AI and Mixed cards are pixel-identical; Habit-still differs only in sparkle grey.
+                assert_eq!(r_ai.pixels, r_mixed.pixels);
+                assert_ne!(r_habit.pixels, r_ai.pixels);
+
                 if let Some(dir) = &out_dir {
-                    for (tag, rendered) in [("unfocused", unfocused), ("focused", focused)] {
+                    for (tag, rendered) in [
+                        ("habit-still", r_habit),
+                        ("habit-loading", r_loading),
+                        ("ai-still", r_ai),
+                        ("mixed-still", r_mixed),
+                    ] {
                         let mut rgba = rendered.pixels;
                         for px in rgba.chunks_exact_mut(4) {
                             px.swap(0, 2);
@@ -5276,9 +5273,9 @@ mod tests {
                         )
                         .expect("construct pixmap");
                         let path = dir.join(format!(
-                            "windows-habit-{tag}-{orient_name}-{scheme_name}.png"
+                            "windows-{tag}-{orient_name}-{scheme_name}.png"
                         ));
-                        pixmap.save_png(&path).expect("save Windows habit PNG");
+                        pixmap.save_png(&path).expect("save Windows panel PNG");
                     }
                 }
             }

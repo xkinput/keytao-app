@@ -62,8 +62,8 @@ public struct KeyTaoCandidateAiRowLayout: Equatable {
     public let shouldPulseSparkle: Bool
     public let predictionSource: String?
 
-    public var showsHistoryIcon: Bool {
-        placement == .afterCommit && predictionSource == "habit"
+    public var usesHabitSparkleColor: Bool {
+        placement == .afterCommit && predictionSource == "habit" && !shouldPulseSparkle
     }
 
     public var canForgetSuggestion: Bool {
@@ -595,7 +595,7 @@ public struct KeyTaoCandidateAiRowModel {
                 showsChips: true,
                 extraCandidateTrailingPadding: 0,
                 heightDelta: 0,
-                shouldPulseSparkle: isLoading && predictionSource != "habit",
+                shouldPulseSparkle: isLoading,
                 predictionSource: predictionSource
             )
         case .typing:

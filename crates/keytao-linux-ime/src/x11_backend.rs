@@ -223,7 +223,7 @@ enum PredictionUpdateAction {
 
 fn should_hide_panel_on_bypass(before_state: &ImeState) -> bool {
     before_state.preedit.is_empty()
-        && (before_state.candidates.is_empty() || before_state.is_unfocused_habit_prediction())
+        && (before_state.candidates.is_empty() || before_state.has_visible_prediction())
 }
 
 fn prediction_update_action(state: &ImeState, panel_visible: bool) -> PredictionUpdateAction {
@@ -232,7 +232,7 @@ fn prediction_update_action(state: &ImeState, panel_visible: bool) -> Prediction
         &mut sanitized,
         &crate::surrounding::SurroundingText::default(),
     );
-    if sanitized.prediction || sanitized.cloud_start.is_some() || sanitized.prediction_loading {
+    if sanitized.has_visible_prediction() || sanitized.cloud_start.is_some() {
         PredictionUpdateAction::Redraw
     } else if panel_visible {
         if sanitized.preedit.is_empty() && sanitized.candidates.is_empty() {
@@ -2004,8 +2004,8 @@ impl ServerHandler<MyServer> for KeyTaoHandler {
         self.refresh_deployment_hint();
         if key_policy::should_bypass_empty_composition(keysym, effective_mods, &before_state) {
             // R3: System-reserved chords also bypass Rime while composing; they
-            // must not hide UI for a real composition, but an unfocused habit
-            // list must be hidden and core notified via `key_left_to_application`.
+            // must not hide UI for a real composition, but a post-commit
+            // prediction list must be hidden and core notified via `key_left_to_application`.
             if !key_policy::is_modifier_keysym(keysym) {
                 user_ic
                     .user_data
@@ -2587,21 +2587,26 @@ mod tests {
     }
 
     #[test]
-    fn r3_bypass_hides_panel_for_unfocused_habit_but_not_composition() {
-        let mut unfocused_habit = keytao_core::ImeState::empty();
-        unfocused_habit.prediction = true;
-        unfocused_habit.prediction_source = Some(keytao_core::PredictionSource::Habit);
-        unfocused_habit.cloud_focused = false;
-        unfocused_habit.candidates.push(keytao_core::Candidate {
-            text: "下午".into(),
-            comment: None,
-            ..keytao_core::Candidate::default()
-        });
-        assert!(super::should_hide_panel_on_bypass(&unfocused_habit));
-
-        let mut focused_habit = unfocused_habit.clone();
-        focused_habit.cloud_focused = true;
-        assert!(!super::should_hide_panel_on_bypass(&focused_habit));
+    fn bypass_hides_panel_for_any_prediction_list_but_not_composition() {
+        for source in [
+            keytao_core::PredictionSource::Ai,
+            keytao_core::PredictionSource::Mixed,
+            keytao_core::PredictionSource::Habit,
+        ] {
+            let mut pred = keytao_core::ImeState::empty();
+            pred.prediction = true;
+            pred.prediction_source = Some(source);
+            pred.cloud_focused = true;
+            pred.candidates.push(keytao_core::Candidate {
+                text: "下午".into(),
+                comment: None,
+                ..keytao_core::Candidate::default()
+            });
+            assert!(
+                super::should_hide_panel_on_bypass(&pred),
+                "{source:?} prediction list must hide on bypass"
+            );
+        }
 
         let mut composing = keytao_core::ImeState::empty();
         composing.preedit = "mt".into();

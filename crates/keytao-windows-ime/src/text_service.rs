@@ -441,7 +441,7 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             st.preserved_keys_sync_pending = false;
             st.language_bar = None;
             st.thread_mgr = None;
-            st.ime_state = None;
+            st.clear_ime_state();
             st.client_id = 0;
             st.activation_flags = 0;
             st.thread_mgr_flags = 0;

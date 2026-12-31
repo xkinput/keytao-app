@@ -9,7 +9,8 @@ use keytao_core::input_habits::{
     HABITS_FILE, HABITS_LOCK_FILE,
 };
 use keytao_core::key_policy::{
-    should_bypass_empty_composition, unfocused_habit_list_owns_key, XK_BACK_SPACE, XK_DELETE,
+    prediction_list_key_action, should_bypass_empty_composition, PredictionListKeyAction,
+    XK_BACK_SPACE, XK_DELETE,
     XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN, XK_RIGHT, XK_SPACE, XK_TAB, XK_UP,
 };
 use keytao_core::{
@@ -567,10 +568,10 @@ fn fault2_07_fifo_hangs_count_and_flush() {
     assert!(clear_failed, "clear_on_disk must refuse a FIFO");
 }
 
-/// R3: On Linux X11, bypassing an unfocused habit overlay hides the panel and
+/// R3: On Linux X11, bypassing a prediction overlay hides the panel and
 /// notifies core via `key_left_to_application` so the overlay is never stuck.
 #[test]
-fn fault2_08_x11_bypass_condition_leaves_unfocused_habit_stuck() {
+fn fault2_08_x11_bypass_condition_hides_prediction_overlay() {
     let f = Fixture::new(None, false, "");
     f.commit_code(smoke_fixture::CODE, 0);
     f.commit_code(smoke_fixture::CODE, 1);
@@ -579,18 +580,18 @@ fn fault2_08_x11_bypass_condition_leaves_unfocused_habit_stuck() {
     f.drain_arrivals();
     f.commit_code(smoke_fixture::CODE, 0);
     let before_state = f.wait_overlay();
-    assert!(before_state.is_unfocused_habit_prediction());
+    assert!(before_state.prediction && before_state.cloud_focused);
 
     // Exact guard in `crates/keytao-linux-ime/src/x11_backend.rs` (`should_hide_panel_on_bypass`):
-    let x11_takes_bypass = should_bypass_empty_composition(XK_LEFT, 0, &before_state);
+    let x11_takes_bypass = should_bypass_empty_composition(XK_BACK_SPACE, 0, &before_state);
     let x11_hides_panel = before_state.preedit.is_empty()
-        && (before_state.candidates.is_empty() || before_state.is_unfocused_habit_prediction());
+        && (before_state.candidates.is_empty() || before_state.prediction);
     assert!(x11_takes_bypass && x11_hides_panel);
 
-    f.session.key_left_to_application(XK_LEFT, 0);
+    f.session.key_left_to_application(XK_BACK_SPACE, 0);
     assert!(
         !f.session.peek_state().prediction,
-        "key_left_to_application must dismiss unfocused habit overlay in core"
+        "key_left_to_application must dismiss prediction overlay in core"
     );
 }
 
@@ -608,7 +609,7 @@ fn small_1_key_release_with_active_overlay_preserves_solo_shift() {
     f.drain_arrivals();
     f.commit_code("mt", 0);
     let ov = f.wait_overlay();
-    assert!(ov.is_unfocused_habit_prediction());
+    assert!(ov.prediction && ov.cloud_focused);
 
     // A release-only Shift_L while the overlay is visible falls through to Rime
     // while keeping returned state and core state strictly in sync.
@@ -697,7 +698,7 @@ fn verify2_m1_m2_other_keys_modifiers_and_habits_off() {
         f.drain_arrivals();
         f.commit_code("mt", 0);
         let ov = f.wait_overlay();
-        assert!(ov.is_unfocused_habit_prediction());
+        assert!(ov.prediction && ov.cloud_focused);
         ov
     };
 
@@ -712,18 +713,22 @@ fn verify2_m1_m2_other_keys_modifiers_and_habits_off() {
         (XK_ESCAPE, RIME_MOD_SHIFT),
         (XK_ESCAPE, RIME_MOD_CONTROL),
     ] {
-        assert!(!unfocused_habit_list_owns_key(sym, mods, &ov));
+        assert_eq!(prediction_list_key_action(sym, mods, &ov, false), None);
     }
-    for sym in [XK_TAB, XK_DOWN, XK_ESCAPE] {
-        assert!(unfocused_habit_list_owns_key(sym, 0, &ov));
-        assert!(unfocused_habit_list_owns_key(sym, RIME_MOD_LOCK, &ov));
+    for sym in [XK_TAB, XK_LEFT, XK_RIGHT, XK_UP, XK_DOWN, XK_ESCAPE, b'1' as u32] {
+        assert!(prediction_list_key_action(sym, 0, &ov, false).is_some());
+        assert!(prediction_list_key_action(sym, RIME_MOD_LOCK, &ov, false).is_some());
     }
+    assert_eq!(
+        prediction_list_key_action(b'2' as u32, 0, &ov, false),
+        None,
+        "digit above count (len=1) must not belong to list"
+    );
+    assert_eq!(
+        prediction_list_key_action(XK_DELETE, RIME_MOD_CONTROL, &ov, false),
+        Some(PredictionListKeyAction::ForgetHabit)
+    );
     for (sym, mods) in [
-        (XK_LEFT, 0),
-        (XK_RIGHT, 0),
-        (XK_UP, 0),
-        (XK_SPACE, 0),
-        (XK_RETURN, 0),
         (XK_BACK_SPACE, 0),
         (XK_DELETE, 0),
         (XK_HOME, 0),
@@ -733,8 +738,10 @@ fn verify2_m1_m2_other_keys_modifiers_and_habits_off() {
     ] {
         assert!(should_bypass_empty_composition(sym, mods, &ov));
     }
+    // Digit '1' commits the single habit suggestion "下午".
     let res = f.session.process_key_result(b'1' as u32, 0).unwrap();
-    assert!(!res.state.prediction && res.state.committed.is_none());
+    assert!(res.accepted && !res.state.prediction);
+    assert_eq!(res.state.committed.as_deref(), Some("下午"));
     assert!(!f.session.peek_state().prediction);
 
     let _ov = show_habit();
@@ -745,7 +752,7 @@ fn verify2_m1_m2_other_keys_modifiers_and_habits_off() {
             .unwrap();
         assert!(
             rel.state.prediction && f.session.peek_state().prediction,
-            "release of {sym:#x} hid unfocused habit overlay!"
+            "release of {sym:#x} hid habit overlay!"
         );
     }
     let tab = f
@@ -860,8 +867,12 @@ fn verify2_m12_dedup_fullwidth_and_in_use_guard() {
     let commit = f.commit_code("mt", 0);
     assert_eq!(commit.candidates[0].text, "下午");
     let req = requests.recv_timeout(TIMEOUT).unwrap();
+    let loading = f.wait_overlay();
+    assert!(loading.prediction_loading);
+    assert_eq!(loading.candidates[0].text, "下午");
     req.reply.send(Ok(items(&["  下午……", "晚上"]))).unwrap();
     let merged = f.wait_overlay();
+    assert!(!merged.prediction_loading);
     let texts: Vec<&str> = merged.candidates.iter().map(|c| c.text.as_str()).collect();
     assert_eq!(texts, vec!["  下午……", "晚上"]);
     assert_eq!(merged.prediction_source, Some(PredictionSource::Ai));
@@ -869,13 +880,17 @@ fn verify2_m12_dedup_fullwidth_and_in_use_guard() {
     f.session.invalidate_prediction_context();
     let commit = f.commit_code("mt", 0);
     assert_eq!(commit.prediction_source, Some(PredictionSource::Habit));
-    f.session.mark_prediction_in_use();
     let req = requests.recv_timeout(TIMEOUT).unwrap();
+    let loading = f.wait_overlay();
+    assert!(loading.prediction_loading);
+    f.session.mark_prediction_in_use();
+    assert!(!f.session.peek_state().prediction_loading);
     req.reply.send(Ok(items(&["新词"]))).unwrap();
     std::thread::sleep(Duration::from_millis(120));
     let still_habit = f.session.peek_state();
     assert_eq!(still_habit.prediction_source, Some(PredictionSource::Habit));
     assert_eq!(still_habit.candidates[0].text, "下午");
+    assert!(!still_habit.prediction_loading);
 }
 
 #[test]

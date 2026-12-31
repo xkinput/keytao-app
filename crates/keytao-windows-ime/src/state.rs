@@ -164,6 +164,7 @@ pub struct TsfState {
     pub layout_reposition_pending: bool,
     pub(crate) prediction_poll_ticks: u16,
     pub(crate) prediction_context: Option<ITfContext>,
+    pub(crate) prediction_selection_explicit: bool,
     pub ime_state: Option<ImeState>,
     /// Last complete (`!schema_id.is_empty()`) shortcut snapshot; survives
     /// `ime_state = None` so key callbacks and `PreserveKey` never need an RPC
@@ -397,6 +398,7 @@ impl TsfState {
             layout_reposition_pending: false,
             prediction_poll_ticks: 0,
             prediction_context: None,
+            prediction_selection_explicit: false,
             ime_state: None,
             known_shortcuts: None,
             deployment_state: DeploymentState::default(),
@@ -567,9 +569,17 @@ impl TsfState {
     }
 
     pub(crate) fn store_ime_state(&mut self, ime: ImeState) -> bool {
+        if !ime.prediction || ime.candidates.is_empty() {
+            self.prediction_selection_explicit = false;
+        }
         let changed = self.remember_shortcuts(&ime);
         self.ime_state = Some(ime);
         changed
+    }
+
+    pub(crate) fn clear_ime_state(&mut self) {
+        self.ime_state = None;
+        self.prediction_selection_explicit = false;
     }
 
     pub(crate) fn shortcut_state(&self) -> Option<&ImeState> {
@@ -746,7 +756,7 @@ impl TsfState {
         }
         self.runtime = None;
         self.engine_install_sync_pending = false;
-        self.ime_state = None;
+        self.clear_ime_state();
         self.shown_correction_anchor = None;
         self.pending_accessible_correction = None;
         self.prediction_gate.clear();
@@ -1693,7 +1703,7 @@ pub(crate) fn apply_pending_session_reset(shared_state: &SharedState) -> bool {
         let changed = match ime_state {
             Some(ime) => state.store_ime_state(ime),
             None => {
-                state.ime_state = None;
+                state.clear_ime_state();
                 false
             }
         };
@@ -1737,7 +1747,7 @@ pub(crate) fn sync_input_policy(shared_state: &SharedState) {
     // Pipe contention may skip the RPC entirely; retry until the server acknowledges it.
     st.input_policy_applied = acknowledged.then_some(policy);
     if !policy.composing {
-        st.ime_state = None;
+        st.clear_ime_state();
         drop(st);
         sync_preserved_keys(shared_state);
     } else if let Some(ime_state) = ime_state {
@@ -2652,7 +2662,7 @@ pub(crate) fn set_english_mode_from_language_bar(shared_state: &SharedState, eng
                 state.store_ime_state(ime);
             }
             None => {
-                state.ime_state = None;
+                state.clear_ime_state();
             }
         }
     }
@@ -3178,7 +3188,7 @@ fn take_active_composition(
         .take()
         .zip(st.composition_context.take())
         .map(|(composition, context)| (context, composition, st.client_id));
-    st.ime_state = None;
+    st.clear_ime_state();
     st.panel_context = None;
     st.prediction_poll_ticks = 0;
     st.prediction_context = None;
@@ -3263,7 +3273,7 @@ pub(crate) fn clear_input_after_composition_terminated(
         st.composition = None;
         st.composition_context = None;
         st.panel_context = None;
-        st.ime_state = None;
+        st.clear_ime_state();
         st.last_caret = None;
         st.last_shown_caret = None;
         st.last_shown_caret_source = None;
@@ -3354,7 +3364,7 @@ pub(crate) fn hide_candidate_window(shared_state: &SharedState) {
 pub(crate) fn clear_stale_correction_session(shared_state: &SharedState) {
     {
         let mut st = shared_state.borrow_mut();
-        st.ime_state = None;
+        st.clear_ime_state();
         st.shown_correction_anchor = None;
         st.pending_accessible_correction = None;
         st.prediction_gate.clear();

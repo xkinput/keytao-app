@@ -113,6 +113,22 @@ impl Fixture {
         self.session.peek_state()
     }
 
+    fn wait_settled_overlay(&self) -> ImeState {
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        loop {
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("timed out waiting for settled prediction overlay");
+            self.arrivals
+                .recv_timeout(remaining)
+                .expect("expected settled prediction arrival");
+            let state = self.session.peek_state();
+            if !state.prediction_loading {
+                return state;
+            }
+        }
+    }
+
     fn drain_arrivals(&self) {
         while self.arrivals.try_recv().is_ok() {}
     }
@@ -172,11 +188,11 @@ fn fault_01_key_release_desyncs_overlay_and_invisible_list_steals_tab() {
     );
 }
 
-/// Fault 2: `should_bypass_key` dead code for `unfocused_habit` AND
-/// `should_bypass_empty_composition` returns `false` on unfocused habit overlay,
-/// so `Super+a` / `Left` / `Backspace` are not bypassed.
+/// Fault 2: `should_bypass_key` and `should_bypass_empty_composition` must
+/// bypass non-owned keys (Backspace, Super+a, unmoved Enter/Space) on a
+/// prediction overlay while keeping owned keys (Tab, arrows, digits, Esc).
 #[test]
-fn fault_02_should_bypass_key_fails_on_unfocused_habit_overlay() {
+fn fault_02_should_bypass_key_on_habit_overlay() {
     let f = Fixture::new(None, false, "");
     f.commit_word(0); // 甲
     f.commit_word(1); // 乙
@@ -185,18 +201,21 @@ fn fault_02_should_bypass_key_fails_on_unfocused_habit_overlay() {
     f.drain_arrivals();
     f.commit_word(0); // 甲
     let ov = f.wait_overlay();
-    assert!(ov.is_unfocused_habit_prediction());
+    assert!(ov.prediction && ov.cloud_focused);
 
-    // `should_bypass_key` has 40 lines specifically meant to bypass non-Tab/Esc/Down
-    // keys on unfocused habit overlays, yet returns false for all of them!
     assert!(
-        f.session.should_bypass_key(XK_LEFT, 0),
-        "should_bypass_key(XK_LEFT, 0) returned false on unfocused habit overlay (dead code)"
+        !f.session.should_bypass_key(XK_LEFT, 0),
+        "arrows belong to the prediction list"
     );
     assert!(
         should_bypass_empty_composition(b'a'.into(), RIME_MOD_SUPER, &ov),
-        "Super+a must bypass empty composition on unfocused habit overlay"
+        "Super+a must bypass empty composition on prediction overlay"
     );
+    assert!(
+        f.session.should_bypass_key(XK_BACK_SPACE, 0),
+        "Backspace must bypass and close prediction overlay"
+    );
+    assert!(!f.session.peek_state().prediction);
 }
 
 /// Fault 3: On phones (`instant_habits = true`), a clear from the App (second
@@ -433,7 +452,7 @@ fn fault_10_ai_habit_merge_duplicates_differing_only_in_punctuation() {
     assert_eq!(commit.candidates[0].text, "好的");
     let req = requests.recv_timeout(TIMEOUT).unwrap();
     req.reply.send(Ok(items(&["好的！", "见"]))).unwrap();
-    let merged = f.wait_overlay();
+    let merged = f.wait_settled_overlay();
     let texts: Vec<&str> = merged.candidates.iter().map(|c| c.text.as_str()).collect();
     assert!(
         !(texts.contains(&"好的！") && texts.contains(&"好的")),
@@ -894,7 +913,7 @@ fn m12_and_small_3_4_merge_dedup_forgotten_race_metrics_and_correction_source() 
     req.reply
         .send(Ok(items(&["开会！", "下午 三点", "见"])))
         .unwrap();
-    let merged = f.wait_overlay();
+    let merged = f.wait_settled_overlay();
     let texts: Vec<&str> = merged.candidates.iter().map(|c| c.text.as_str()).collect();
     assert_eq!(
         texts,
@@ -907,7 +926,7 @@ fn m12_and_small_3_4_merge_dedup_forgotten_race_metrics_and_correction_source() 
     f.commit_code("mt", 0);
     let req = requests.recv_timeout(TIMEOUT).unwrap();
     req.reply.send(Ok(items(&["新词"]))).unwrap();
-    let mixed = f.wait_overlay();
+    let mixed = f.wait_settled_overlay();
     assert_eq!(mixed.prediction_source, Some(PredictionSource::Mixed));
     assert_eq!(mixed.candidates[0].text, "新词");
     assert_eq!(mixed.candidates[1].text, "下午三点");
@@ -934,7 +953,7 @@ fn m12_and_small_3_4_merge_dedup_forgotten_race_metrics_and_correction_source() 
             commit_text: Some("后天".into()),
         }]))
         .unwrap();
-    let mixed_corr = f.wait_overlay();
+    let mixed_corr = f.wait_settled_overlay();
     assert_eq!(mixed_corr.prediction_source, Some(PredictionSource::Mixed));
     assert!(f.session.clear_inline_corrections());
     let after_strip = f.session.peek_state();

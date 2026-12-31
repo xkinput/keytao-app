@@ -668,82 +668,101 @@ do {
         try? FileManager.default.createDirectory(atPath: shotsDir, withIntermediateDirectories: true)
     }
 
+    // Verify Swift habit sparkle colour matches the Rust single source of truth (#8B93A1).
+    let rustRgba = keytao_theme_habit_sparkle_rgba()
+    let swiftColor = VoiceBarLayoutEngine.habitSparkleColor
+    let swiftRgba = (UInt32(swiftColor.red) << 24)
+        | (UInt32(swiftColor.green) << 16)
+        | (UInt32(swiftColor.blue) << 8)
+        | UInt32(swiftColor.alpha)
+    expect(swiftRgba == rustRgba && rustRgba == 0x8B93_A1FF, "macOS habit sparkle grey must equal Rust HABIT_SPARKLE_COLOR (#8B93A1)")
+
     for (sysPrefix, themeId) in [("macos", "keytao.macos"), ("linux-gnome", "keytao.gnome")] {
         for schemeName in ["light", "dark"] {
             let baseTheme = resolveTheme(id: themeId, scheme: schemeName)
-            let soft = VoiceBarLayoutEngine.habitFirstOptionColors(theme: baseTheme)
-            expect(soft.background.alpha > 0 && soft.background.alpha < 128, "\(sysPrefix) soft habit bg alpha in \(schemeName)")
 
             for orientation in [CandidatePanelOrientation.horizontal, CandidatePanelOrientation.vertical] {
                 var theme = baseTheme
                 theme.panel.orientation = orientation
                 let orientName = orientation == .horizontal ? "horizontal" : "vertical"
 
-                var unfocusedModel = KeyTaoPanelModel(
-                    preedit: nil,
-                    orientation: orientation,
-                    candidates: habitCandidates,
-                    navigation: .empty
-                )
-                unfocusedModel.isPrediction = true
-                unfocusedModel.predictionSource = "habit"
-                unfocusedModel.cloudFocused = false
-                expect(unfocusedModel.isUnfocusedHabitPrediction, "unfocused habit model flag")
+                func makeModel(source: String, loading: Bool) -> KeyTaoPanelModel {
+                    var model = KeyTaoPanelModel(
+                        preedit: nil,
+                        orientation: orientation,
+                        candidates: habitCandidates,
+                        navigation: .empty
+                    )
+                    model.isPrediction = true
+                    model.predictionSource = source
+                    model.isPredictionLoading = loading
+                    model.cloudFocused = true
+                    return model
+                }
 
-                var focusedModel = unfocusedModel
-                focusedModel.cloudFocused = true
-                expect(!focusedModel.isUnfocusedHabitPrediction, "focused habit model flag")
+                func render(_ model: KeyTaoPanelModel) -> NSBitmapImageRep {
+                    let panel = CandidatePanel()
+                    panel.update(model: model, theme: theme, windowLevel: .popUpMenu, near: anchor)
+                    let rep = captureWindow(panel, scale: 2.0)
+                    panel.orderOut(nil)
+                    return rep
+                }
 
-                let unfocusedPanel = CandidatePanel()
-                unfocusedPanel.update(model: unfocusedModel, theme: theme, windowLevel: .popUpMenu, near: anchor)
-                let unfocusedRep = captureWindow(unfocusedPanel, scale: 2.0)
-                unfocusedPanel.orderOut(nil)
+                let habitStill = render(makeModel(source: "habit", loading: false))
+                let habitLoading = render(makeModel(source: "habit", loading: true))
+                let aiStill = render(makeModel(source: "ai", loading: false))
+                let mixedStill = render(makeModel(source: "mixed", loading: false))
 
-                let focusedPanel = CandidatePanel()
-                focusedPanel.update(model: focusedModel, theme: theme, windowLevel: .popUpMenu, near: anchor)
-                let focusedRep = captureWindow(focusedPanel, scale: 2.0)
-                focusedPanel.orderOut(nil)
-
-                expect(unfocusedRep.pixelsWide > 0 && unfocusedRep.pixelsHigh > 0, "unfocused habit render \(sysPrefix)-\(schemeName)-\(orientName)")
-                expect(focusedRep.pixelsWide > 0 && focusedRep.pixelsHigh > 0, "focused habit render \(sysPrefix)-\(schemeName)-\(orientName)")
+                expect(habitStill.pixelsWide > 0 && habitStill.pixelsHigh > 0, "habit-still render \(sysPrefix)-\(schemeName)-\(orientName)")
                 expect(
-                    unfocusedRep.representation(using: .png, properties: [:]) != focusedRep.representation(using: .png, properties: [:]),
-                    "unfocused and focused habit panels must look distinct (\(sysPrefix)-\(schemeName)-\(orientName))"
+                    habitStill.pixelsWide == aiStill.pixelsWide && habitStill.pixelsHigh == aiStill.pixelsHigh,
+                    "habit and ai card must have identical geometry (\(sysPrefix)-\(schemeName)-\(orientName))"
+                )
+                expect(
+                    habitStill.pixelsWide == habitLoading.pixelsWide && habitStill.pixelsHigh == habitLoading.pixelsHigh,
+                    "habit-loading card must keep identical geometry (\(sysPrefix)-\(schemeName)-\(orientName))"
+                )
+                expect(
+                    aiStill.pixelsWide == mixedStill.pixelsWide && aiStill.pixelsHigh == mixedStill.pixelsHigh,
+                    "mixed card must have identical geometry (\(sysPrefix)-\(schemeName)-\(orientName))"
+                )
+                expect(
+                    habitStill.representation(using: .png, properties: [:]) != aiStill.representation(using: .png, properties: [:]),
+                    "habit-still (#8B93A1) and ai-still (accent) sparkle colours must differ (\(sysPrefix)-\(schemeName)-\(orientName))"
                 )
 
                 if let shotsDir, !shotsDir.isEmpty {
-                    let uPath = (shotsDir as NSString).appendingPathComponent("\(sysPrefix)-habit-unfocused-\(orientName)-\(schemeName).png")
-                    let fPath = (shotsDir as NSString).appendingPathComponent("\(sysPrefix)-habit-focused-\(orientName)-\(schemeName).png")
-                    try? unfocusedRep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: uPath))
-                    try? focusedRep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: fPath))
+                    let outputs: [(String, NSBitmapImageRep)] = [
+                        ("habit-still", habitStill),
+                        ("habit-loading", habitLoading),
+                        ("ai-still", aiStill),
+                        ("mixed-still", mixedStill),
+                    ]
+                    for (tag, rep) in outputs {
+                        let path = (shotsDir as NSString).appendingPathComponent("\(sysPrefix)-\(tag)-\(orientName)-\(schemeName).png")
+                        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+                    }
                 }
             }
         }
     }
 
-    // Verify FFI state JSON decoding of prediction_source and unfocused habit flag, plus null-safety of FFI key rule.
-    let decodedUnfocused = try! JSONDecoder().decode(
+    // Verify FFI state JSON decoding of prediction_source / prediction_loading / cloud_focused, plus null-safety.
+    let decodedHabit = try! JSONDecoder().decode(
         KeyTaoImeState.self,
         from: Data("""
-            {"prediction":true,"prediction_source":"habit","cloud_focused":false}
+            {"prediction":true,"prediction_source":"habit","prediction_loading":true,"cloud_focused":true,"selectKeys":"123"}
             """.utf8)
     )
-    expect(decodedUnfocused.isUnfocusedHabitPrediction, "decoded unfocused habit state")
-    let decodedFocused = try! JSONDecoder().decode(
-        KeyTaoImeState.self,
-        from: Data("""
-            {"prediction":true,"prediction_source":"habit","cloud_focused":true}
-            """.utf8)
-    )
-    expect(!decodedFocused.isUnfocusedHabitPrediction, "decoded focused habit state")
+    expect(decodedHabit.prediction && decodedHabit.predictionSource == "habit" && decodedHabit.predictionLoading && decodedHabit.cloudFocused, "decoded habit+loading state")
     let decodedMixed = try! JSONDecoder().decode(
         KeyTaoImeState.self,
         from: Data("""
-            {"prediction":true,"prediction_source":"mixed","cloud_focused":true}
+            {"prediction":true,"prediction_source":"mixed","cloud_focused":true,"selectKeys":"123"}
             """.utf8)
     )
-    expect(!decodedMixed.isUnfocusedHabitPrediction && decodedMixed.predictionSource == "mixed", "decoded mixed state")
-    expect(!keytao_key_policy_unfocused_habit_owns_key(nil, 0xff09, 0), "null session returns false safely")
+    expect(decodedMixed.prediction && decodedMixed.predictionSource == "mixed" && decodedMixed.cloudFocused, "decoded mixed state")
+    expect(!keytao_key_policy_should_bypass(nil, 0xff09, 0), "null session should_bypass returns false safely")
 }
 
 if failures > 0 {

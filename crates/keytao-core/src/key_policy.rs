@@ -181,22 +181,90 @@ pub fn clears_prediction_context_on_application_key(sym: u32, mods: u32) -> bool
 /// because only the schema's editor knows whether `Return` confirms the
 /// highlighted candidate or commits the raw code.
 pub fn enter_action(state: &ImeState) -> EnterAction {
-    if (state.preedit.is_empty() && state.candidates.is_empty())
-        || state.is_unfocused_habit_prediction()
-    {
+    if state.preedit.is_empty() && state.candidates.is_empty() {
         EnterAction::Bypass
     } else {
         EnterAction::ForwardToRime
     }
 }
 
-/// Single rule for an unfocused desktop habit-only prediction list (M1, M2):
-/// only plain `Tab`, `↓`, and `Esc` belong to the list (CapsLock counts as no
-/// modifier). Every other key goes the way it would go without a list.
-pub fn unfocused_habit_list_owns_key(sym: u32, mods: u32, state: &ImeState) -> bool {
-    state.is_unfocused_habit_prediction()
-        && (rime_modifier_mask(mods) & !RIME_RELEASE_MASK) == 0
-        && matches!(sym, XK_TAB | XK_DOWN | XK_ESCAPE)
+/// How a post-commit prediction list (`state.prediction && !state.candidates.is_empty()`)
+/// handles a key press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PredictionListKeyAction {
+    /// Commit the 0-based candidate index (`Tab`, `1..=count`, or `Space`/`Enter`
+    /// after an arrow key moved the highlight).
+    Accept(usize),
+    /// Move the highlight forward (`true`) or backward (`false`), wrapping around.
+    Move { forward: bool },
+    /// Close the list and consume the key (`Esc`).
+    Dismiss,
+    /// Forget the highlighted habit entry (`Shift`/`Ctrl` + `Delete`/`Backspace`
+    /// when `prediction_source` is `Habit` or `Mixed`).
+    ForgetHabit,
+}
+
+/// Single rule for every post-commit prediction list (`Ai`, `Mixed`, `Habit`),
+/// shared by core and every desktop frontend.
+///
+/// CapsLock (`RIME_MOD_LOCK`) is ignored by `rime_modifier_mask`. Key releases
+/// return `None` (releases never own or dismiss a prediction list).
+///
+/// `selection_explicit` is `true` only after the user moved the highlight with
+/// an arrow key. Frontends without that flag pass `true` so `Space` and `Enter`
+/// reach core, which passes them back unaccepted when `selection_explicit` is `false`.
+pub fn prediction_list_key_action(
+    sym: u32,
+    mods: u32,
+    state: &ImeState,
+    selection_explicit: bool,
+) -> Option<PredictionListKeyAction> {
+    if !state.prediction || state.candidates.is_empty() {
+        return None;
+    }
+    let effective = rime_modifier_mask(mods);
+    if effective & RIME_RELEASE_MASK != 0 {
+        return None;
+    }
+    if matches!(effective, RIME_MOD_SHIFT | RIME_MOD_CONTROL)
+        && matches!(sym, XK_DELETE | XK_BACK_SPACE)
+        && matches!(
+            state.prediction_source,
+            Some(PredictionSource::Habit | PredictionSource::Mixed)
+        )
+    {
+        return Some(PredictionListKeyAction::ForgetHabit);
+    }
+    if effective != 0 {
+        return None;
+    }
+    let count = state.candidates.len();
+    let highlighted = state.highlighted_candidate_index.min(count - 1);
+    match (sym, CandidateArrowAction::from_keycode(sym)) {
+        (XK_TAB, _) => Some(PredictionListKeyAction::Accept(highlighted)),
+        (0x31..=0x39, _) => {
+            let idx = (sym - 0x31) as usize;
+            (idx < count).then_some(PredictionListKeyAction::Accept(idx))
+        }
+        (0xffb1..=0xffb9, _) => {
+            let idx = (sym - 0xffb1) as usize;
+            (idx < count).then_some(PredictionListKeyAction::Accept(idx))
+        }
+        (XK_UP | XK_LEFT, _)
+        | (
+            _,
+            Some(CandidateArrowAction::PreviousCandidate | CandidateArrowAction::PreviousPage),
+        ) => Some(PredictionListKeyAction::Move { forward: false }),
+        (XK_DOWN | XK_RIGHT, _)
+        | (_, Some(CandidateArrowAction::NextCandidate | CandidateArrowAction::NextPage)) => {
+            Some(PredictionListKeyAction::Move { forward: true })
+        }
+        (XK_ESCAPE, _) => Some(PredictionListKeyAction::Dismiss),
+        (XK_SPACE, _) | (XK_RETURN | XK_KP_ENTER, _) if selection_explicit => {
+            Some(PredictionListKeyAction::Accept(highlighted))
+        }
+        _ => None,
+    }
 }
 
 /// Modifiers the window system reserves for itself (Command on macOS, the
@@ -214,7 +282,18 @@ pub fn is_system_reserved_modifier(mods: u32) -> bool {
 /// switching, punctuation and the schema's bindings, and it reports the
 /// key as not accepted when the application should get it.
 pub fn should_bypass_empty_composition(sym: u32, mods: u32, state: &ImeState) -> bool {
-    if unfocused_habit_list_owns_key(sym, mods, state) {
+    should_bypass_empty_composition_with_selection(sym, mods, state, true)
+}
+
+/// Like [`should_bypass_empty_composition`], using the caller's exact
+/// `selection_explicit` flag for `Space` and `Enter` on a prediction list.
+pub fn should_bypass_empty_composition_with_selection(
+    sym: u32,
+    mods: u32,
+    state: &ImeState,
+    selection_explicit: bool,
+) -> bool {
+    if prediction_list_key_action(sym, mods, state, selection_explicit).is_some() {
         return false;
     }
     should_bypass_empty_composition_key(is_nonstarter_key(sym), mods, state)
@@ -263,9 +342,7 @@ pub fn should_bypass_empty_composition_key(
     mods: u32,
     state: &ImeState,
 ) -> bool {
-    if !state.preedit.is_empty()
-        || (!state.candidates.is_empty() && !state.is_unfocused_habit_prediction())
-    {
+    if !state.preedit.is_empty() || (!state.candidates.is_empty() && !state.prediction) {
         return false;
     }
     if is_system_reserved_modifier(mods) {

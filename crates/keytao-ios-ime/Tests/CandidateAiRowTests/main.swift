@@ -463,16 +463,29 @@ func testInputHabitsSourceTouchSwapAndForget() {
         KeyTaoCandidateAiItem(index: 1, text: "开会"),
         KeyTaoCandidateAiItem(index: 2, text: "见"),
     ]
+    // 1. Own words only, no AI running: soft grey sparkle, still.
     model.syncEngineState(
         composing: false, code: "", postCommit: true,
-        suggestions: habits, loading: true, predictionSource: "habit", nowMs: 1_000
+        suggestions: habits, loading: false, predictionSource: "habit", nowMs: 900
     )
-    let habitLayout = model.currentLayout()
-    expect(habitLayout.placement == .afterCommit, "habit post-commit uses afterCommit placement")
-    expect(habitLayout.showsHistoryIcon, "habit source shows Tabler history icon")
-    expect(habitLayout.canForgetSuggestion, "habit source enables long-press forget")
-    expect(!habitLayout.shouldPulseSparkle, "habit history icon does not pulse sparkle")
+    let habitStillLayout = model.currentLayout()
+    expect(habitStillLayout.placement == .afterCommit, "habit post-commit uses afterCommit placement")
+    expect(habitStillLayout.usesHabitSparkleColor, "still habit source uses soft grey sparkle")
+    expect(habitStillLayout.canForgetSuggestion, "habit source enables long-press forget")
+    expect(!habitStillLayout.shouldPulseSparkle, "still habit sparkle does not pulse")
 
+    // 2. Own words visible while AI is thinking: AI-colour sparkle, pulsing.
+    model.syncEngineState(
+        composing: false, code: "", postCommit: true,
+        suggestions: habits, loading: true, predictionSource: "habit", nowMs: 1_000,
+        isAsyncPredictionUpdate: true
+    )
+    let habitLoadingLayout = model.currentLayout()
+    expect(!habitLoadingLayout.usesHabitSparkleColor, "loading over habit uses AI theme colour sparkle")
+    expect(habitLoadingLayout.canForgetSuggestion, "habit source still enables long-press forget while loading")
+    expect(habitLoadingLayout.shouldPulseSparkle, "sparkle pulses while AI is thinking over habits")
+
+    // 3. Mixed answer: AI-colour sparkle, still, long-press forget stays enabled.
     let mixed = [
         KeyTaoCandidateAiItem(index: 0, text: "下午三点"),
         KeyTaoCandidateAiItem(index: 1, text: "开会"),
@@ -484,8 +497,9 @@ func testInputHabitsSourceTouchSwapAndForget() {
         isAsyncPredictionUpdate: true
     )
     let mixedLayout = model.currentLayout()
-    expect(!mixedLayout.showsHistoryIcon, "mixed source shows sparkle icon")
+    expect(!mixedLayout.usesHabitSparkleColor, "mixed source uses AI colour sparkle")
     expect(mixedLayout.canForgetSuggestion, "mixed source still allows long-press forget")
+    expect(!mixedLayout.shouldPulseSparkle, "mixed answer stops pulsing")
     expect(model.visibleSuggestions.map(\.text) == ["下午三点", "开会", "都可以"], "untouched habit row swaps on AI arrival")
 
     let aiOnly = [KeyTaoCandidateAiItem(index: 0, text: "收到")]
@@ -494,7 +508,7 @@ func testInputHabitsSourceTouchSwapAndForget() {
         suggestions: aiOnly, loading: true, predictionSource: "ai", nowMs: 1_400
     )
     let aiLayout = model.currentLayout()
-    expect(!aiLayout.showsHistoryIcon, "ai source shows sparkle icon")
+    expect(!aiLayout.usesHabitSparkleColor, "ai source uses AI colour sparkle")
     expect(!aiLayout.canForgetSuggestion, "ai-only source does not show habit forget")
     expect(aiLayout.shouldPulseSparkle, "ai source keeps loading sparkle pulse")
 
@@ -512,7 +526,7 @@ func testInputHabitsSourceTouchSwapAndForget() {
         isAsyncPredictionUpdate: true
     )
     expect(model.visibleSuggestions.map(\.text) == ["下午", "开会", "见"], "touch stops later async AI swap")
-    expect(model.currentLayout().showsHistoryIcon, "icon remains history after touch stopped swap")
+    expect(model.currentLayout().usesHabitSparkleColor, "sparkle remains soft grey after touch stopped swap")
 
     // Forget (non-async) updates visible suggestions immediately.
     let remaining = [

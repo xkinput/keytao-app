@@ -449,9 +449,10 @@ fn handle_key_left_to_application(
         st.pending_accessible_correction = None;
         st.prediction_poll_ticks = 0;
         st.prediction_context = None;
-        let standalone_prediction = st.ime_state.as_ref().is_some_and(|ime| {
-            ime.preedit.is_empty() && (ime.prediction || ime.prediction_loading)
-        });
+        let standalone_prediction = st
+            .ime_state
+            .as_ref()
+            .is_some_and(|ime| ime.preedit.is_empty() && ime.has_visible_prediction());
         let had_cloud = st
             .ime_state
             .as_ref()
@@ -465,7 +466,7 @@ fn handle_key_left_to_application(
             None
         };
         if standalone_prediction {
-            st.ime_state = None;
+            st.clear_ime_state();
         } else if let Some(ime) = st.ime_state.as_mut() {
             if let Some(cloud_start) = ime.cloud_start.take() {
                 ime.candidates.truncate(cloud_start);
@@ -3130,10 +3131,14 @@ fn apply_ime_state(
     if shared_state.borrow().pending_ime_apply.is_some() {
         return Err(E_UNEXPECTED.into());
     }
-    let update_generation = {
+    let (update_generation, was_loading) = {
         let mut st = shared_state.borrow_mut();
         st.ime_update_generation = st.ime_update_generation.wrapping_add(1);
-        st.ime_update_generation
+        let was_loading = st
+            .ime_state
+            .as_ref()
+            .is_some_and(|ime| ime.prediction_loading);
+        (st.ime_update_generation, was_loading)
     };
     let state_arc = Rc::clone(shared_state);
     let state_arc_for_session = Rc::clone(&state_arc);
@@ -3555,7 +3560,7 @@ fn apply_ime_state(
             st.composition = None;
             st.composition_context = None;
             st.panel_context = None;
-            st.ime_state = None;
+            st.clear_ime_state();
             st.pending_window_update = None;
             drop(st);
             keytao_core::rt_log!(
@@ -3701,7 +3706,7 @@ fn apply_ime_state(
                 st.clear_host_ascii_override_fields();
             }
             if aborted_correction_for_session.get() {
-                st.ime_state = None;
+                st.clear_ime_state();
                 st.shown_correction_anchor = None;
                 st.prediction_poll_ticks = 0;
                 st.prediction_context = None;
@@ -3817,8 +3822,11 @@ fn apply_ime_state(
             let _ = crate::state::with_detached_windows(&state_arc, false, |win, _| {
                 win.arm_prediction_poll(&weak);
             });
-        } else if (ime_state.prediction && !ime_state.is_unfocused_habit_prediction())
+        } else if (ime_state.prediction
+            && ime_state.prediction_source != Some(keytao_core::PredictionSource::Habit))
             || ime_state.cloud_start.is_some()
+            || (was_loading && !ime_state.prediction_loading)
+            || state_arc.borrow().prediction_selection_explicit
         {
             {
                 let mut st = state_arc.borrow_mut();
@@ -3840,7 +3848,7 @@ const PREDICTION_POLL_INITIAL_TICKS: u16 = 140;
 /// Floor of 4.0s remaining ticks whenever the backend reports active loading.
 const PREDICTION_POLL_LOADING_MIN_TICKS: u16 = 80;
 
-/// Bounded remaining ticks while an unfocused habit list is up so an in-flight
+/// Bounded remaining ticks while a habit-only list is up so an in-flight
 /// AI reply can still merge `Habit` -> `Mixed`/`Ai`, stopping cleanly afterwards.
 const PREDICTION_POLL_HABIT_AI_TICKS: u16 = 40;
 
@@ -3901,8 +3909,7 @@ pub(crate) fn poll_cloud_prediction(shared_state: &SharedState) -> bool {
     {
         return false;
     }
-    let has_cloud_update =
-        latest.prediction || latest.cloud_start.is_some() || latest.prediction_loading;
+    let has_cloud_update = latest.has_visible_prediction() || latest.cloud_start.is_some();
     let was_loading = prev_sig.as_ref().is_some_and(|sig| sig.3);
     if has_cloud_update || was_loading {
         let next_sig = Some((
@@ -3916,13 +3923,22 @@ pub(crate) fn poll_cloud_prediction(shared_state: &SharedState) -> bool {
             latest.candidates.last().map(|c| c.text.clone()),
         ));
         if next_sig != prev_sig {
-            let keep_polling =
-                latest.prediction_loading || latest.is_unfocused_habit_prediction();
+            let candidates_changed = prev_sig.as_ref().is_some_and(|prev| {
+                prev.5 != latest.candidates.len()
+                    || prev.6 != latest.candidates.first().map(|c| c.text.clone())
+                    || prev.7 != latest.candidates.last().map(|c| c.text.clone())
+            });
+            let is_habit_only = latest.prediction
+                && latest.prediction_source == Some(keytao_core::PredictionSource::Habit);
+            let keep_polling = latest.prediction_loading || (is_habit_only && !was_loading);
             if let Ok(mut st) = shared_state.try_borrow_mut() {
+                if !latest.prediction || candidates_changed {
+                    st.prediction_selection_explicit = false;
+                }
                 if latest.prediction_loading {
                     st.prediction_poll_ticks =
                         st.prediction_poll_ticks.max(PREDICTION_POLL_LOADING_MIN_TICKS);
-                } else if latest.is_unfocused_habit_prediction() {
+                } else if is_habit_only && !was_loading {
                     st.prediction_poll_ticks =
                         st.prediction_poll_ticks.min(PREDICTION_POLL_HABIT_AI_TICKS);
                 } else {
@@ -4209,12 +4225,70 @@ pub(crate) fn has_visible_state(state: &ImeState) -> bool {
     !state.preedit.is_empty() || !state.candidates.is_empty()
 }
 
-pub(crate) fn has_active_list_for_key(vk: u16, mods: u32, state: &ImeState) -> bool {
-    if state.is_unfocused_habit_prediction() {
-        crate::key_map::unfocused_habit_list_owns_vk(vk, mods, state)
+pub(crate) fn has_active_list_for_key(
+    vk: u16,
+    mods: u32,
+    state: &ImeState,
+    selection_explicit: bool,
+) -> bool {
+    if state.prediction {
+        crate::key_map::prediction_list_owns_vk(vk, mods, state, selection_explicit)
     } else {
         has_visible_state(state)
     }
+}
+
+/// Single pre-engine decision shared by `OnTestKeyDown` and `OnKeyDown`:
+/// whether a non-modifier key press (outside voice/AI shortcut overrides)
+/// should be claimed by the IME.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_claim_non_modifier_key(
+    vk: u16,
+    mods: u32,
+    ime_state: Option<&ImeState>,
+    selection_explicit: bool,
+    ascii_mode: bool,
+    deferred_pending: bool,
+    has_shortcut: bool,
+    has_chord_key: bool,
+) -> bool {
+    let prediction_owned = ime_state.is_some_and(|ime| {
+        crate::key_map::prediction_list_owns_vk(vk, mods, ime, selection_explicit)
+    });
+    let composing = ime_state
+        .is_some_and(|ime| has_active_list_for_key(vk, mods, ime, selection_explicit))
+        || deferred_pending;
+    if !prediction_owned && !has_shortcut && is_application_shortcut(vk, mods, composing) {
+        return false;
+    }
+    if !prediction_owned
+        && !has_shortcut
+        && !composing
+        && ascii_mode
+        && ascii_mode_rejects_key(vk, mods)
+    {
+        return false;
+    }
+    prediction_owned || has_shortcut || has_chord_key || should_eat_key(vk, composing, mods)
+}
+
+/// Whether the highlight on a post-commit prediction list was explicitly moved
+/// by this key (enabling Space/Enter confirmation on the next press).
+pub(crate) fn next_prediction_selection_explicit(
+    before: &ImeState,
+    after: &ImeState,
+    accepted: bool,
+    keysym: u32,
+    mods: u32,
+) -> bool {
+    accepted
+        && before.prediction
+        && after.prediction
+        && !after.candidates.is_empty()
+        && matches!(
+            key_policy::prediction_list_key_action(keysym, mods, before, false),
+            Some(key_policy::PredictionListKeyAction::Move { .. })
+        )
 }
 
 pub(crate) fn has_visible_panel_state(state: &ImeState) -> bool {
@@ -4480,7 +4554,7 @@ fn should_apply_processed_state(consumed: bool, before: &ImeState, after: &ImeSt
 fn should_consume_processed_state(accepted: bool, before: &ImeState, after: &ImeState) -> bool {
     if !accepted
         && !has_commit(after)
-        && before.is_unfocused_habit_prediction()
+        && before.has_visible_prediction()
         && !has_visible_state(after)
     {
         return false;
@@ -4725,6 +4799,14 @@ pub(crate) fn flush_deferred_keys(state: &SharedState) {
                 }
             } else {
                 complete_unhandled_key(key.keysym, key.mods, &mut result);
+                state.borrow_mut().prediction_selection_explicit =
+                    next_prediction_selection_explicit(
+                        &before,
+                        &result.state,
+                        result.accepted,
+                        key.keysym,
+                        key.mods,
+                    );
             }
             // Timer replay runs outside TSF key callbacks, where synchronous writes may be rejected.
             apply_ime_state(&context, client_id, state, result.state, true, true, None)?;
@@ -5034,11 +5116,24 @@ impl KeyEventSink_Impl {
         swallowed_repeat: bool,
     ) -> Result<bool> {
         let state = state.clone();
-        let (composing, schema_shortcut, ai_shortcut, voice_shortcut, voice_esc, voice_error) = {
+        let (
+            composing,
+            prediction_owned,
+            schema_shortcut,
+            ai_shortcut,
+            voice_shortcut,
+            voice_esc,
+            voice_error,
+        ) = {
             let st = state.borrow();
             let ime_state = st.ime_state.as_ref();
+            let selection_explicit = st.prediction_selection_explicit;
             let shortcut_state = st.shortcut_state();
-            let composing = ime_state.is_some_and(|ime| has_active_list_for_key(vk, mods, ime))
+            let prediction_owned = ime_state.is_some_and(|ime| {
+                crate::key_map::prediction_list_owns_vk(vk, mods, ime, selection_explicit)
+            });
+            let composing = ime_state
+                .is_some_and(|ime| has_active_list_for_key(vk, mods, ime, selection_explicit))
                 || deferred_input_pending(&state, pic);
             let voice_shortcut = st
                 .supports_voice()
@@ -5055,6 +5150,7 @@ impl KeyEventSink_Impl {
             );
             (
                 composing,
+                prediction_owned,
                 shortcut_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
                 shortcut_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
                 voice_shortcut,
@@ -5070,6 +5166,7 @@ impl KeyEventSink_Impl {
             return Ok(true);
         }
         if !swallowed_repeat
+            && !prediction_owned
             && schema_shortcut.is_none()
             && ai_shortcut.is_none()
             && voice_shortcut.is_none()
@@ -5079,13 +5176,18 @@ impl KeyEventSink_Impl {
         }
         prime_theme_resolver();
         poll_engine_builds(&state);
-        let (composing, schema_shortcut, ai_shortcut, voice_shortcut, chord_key) = {
+        let (composing, prediction_owned, schema_shortcut, ai_shortcut, voice_shortcut, chord_key) = {
             let st = state.borrow();
             let ime_state = st.ime_state.as_ref();
+            let selection_explicit = st.prediction_selection_explicit;
             let shortcut_state = st.shortcut_state();
             (
-                ime_state.is_some_and(|ime| has_active_list_for_key(vk, mods, ime))
+                ime_state
+                    .is_some_and(|ime| has_active_list_for_key(vk, mods, ime, selection_explicit))
                     || deferred_input_pending(&state, pic),
+                ime_state.is_some_and(|ime| {
+                    crate::key_map::prediction_list_owns_vk(vk, mods, ime, selection_explicit)
+                }),
                 shortcut_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
                 shortcut_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
                 st.supports_voice()
@@ -5098,6 +5200,7 @@ impl KeyEventSink_Impl {
             )
         };
         if !swallowed_repeat
+            && !prediction_owned
             && schema_shortcut.is_none()
             && ai_shortcut.is_none()
             && voice_shortcut.is_none()
@@ -5121,7 +5224,8 @@ impl KeyEventSink_Impl {
         let (
             engine_ready,
             reload_needed,
-            visible,
+            ime_state,
+            selection_explicit,
             schema_shortcut,
             ai_shortcut,
             voice_shortcut,
@@ -5130,12 +5234,14 @@ impl KeyEventSink_Impl {
         ) = {
             let mut st = state.borrow_mut();
             let reload_needed = st.reload_needed_cached();
-            let ime_state = st.ime_state.as_ref();
+            let ime_state = st.ime_state.clone();
+            let selection_explicit = st.prediction_selection_explicit;
             let shortcut_state = st.shortcut_state();
             (
                 st.engine_ready(),
                 reload_needed,
-                ime_state.is_some_and(|ime| has_active_list_for_key(vk, mods, ime)),
+                ime_state.clone(),
+                selection_explicit,
                 shortcut_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
                 shortcut_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
                 st.supports_voice()
@@ -5144,8 +5250,9 @@ impl KeyEventSink_Impl {
                     })
                     .flatten(),
                 ime_state
+                    .as_ref()
                     .is_some_and(|ime| chord_keysym_for_vk(vk, lparam.0, mods, ime).is_some()),
-                ime_state.map_or(st.ascii_mode, |ime| ime.ascii_mode),
+                ime_state.as_ref().map_or(st.ascii_mode, |ime| ime.ascii_mode),
             )
         };
         let swallow_shortcut_repeat = crate::preserved_keys::should_swallow_shortcut_repeat(
@@ -5177,14 +5284,20 @@ impl KeyEventSink_Impl {
             );
             return Ok(true);
         }
-        let is_composing = visible || deferred_input_pending(&state, pic);
-        let ascii_rejects = schema_shortcut.is_none()
-            && ai_shortcut.is_none()
-            && voice_shortcut.is_none()
-            && !is_composing
-            && ascii_mode
-            && ascii_mode_rejects_key(vk, mods);
-        if ascii_rejects {
+        let deferred_pending = deferred_input_pending(&state, pic);
+        let has_shortcut =
+            schema_shortcut.is_some() || ai_shortcut.is_some() || voice_shortcut.is_some();
+        let should_claim = should_claim_non_modifier_key(
+            vk,
+            mods,
+            ime_state.as_ref(),
+            selection_explicit,
+            ascii_mode,
+            deferred_pending,
+            has_shortcut,
+            chord_key,
+        );
+        if !should_claim {
             return Ok(false);
         }
         if !engine_ready || reload_needed {
@@ -5200,16 +5313,15 @@ impl KeyEventSink_Impl {
             state.borrow_mut().claimed_key = eat.then_some((vk, lparam.0));
             return Ok(eat);
         }
-        let eat = schema_shortcut.is_some()
-            || ai_shortcut.is_some()
-            || voice_shortcut.is_some()
-            || chord_key
-            || should_eat_key(vk, is_composing, mods);
-        state.borrow_mut().claimed_key = eat.then_some((vk, lparam.0));
+        state.borrow_mut().claimed_key = Some((vk, lparam.0));
         append_key_diagnostic!(
-            "OnTestKeyDown ready={engine_ready} reload={reload_needed} composing={is_composing} eat={eat}"
+            "OnTestKeyDown ready={engine_ready} reload={reload_needed} composing={} eat=true",
+            ime_state
+                .as_ref()
+                .is_some_and(|ime| has_active_list_for_key(vk, mods, ime, selection_explicit))
+                || deferred_pending,
         );
-        Ok(eat)
+        Ok(true)
     }
 
     fn key_down_inner(
@@ -5260,11 +5372,24 @@ impl KeyEventSink_Impl {
         // Some hosts call OnKeyDown without OnTestKeyDown. Apply the same
         // shortcut policy before context inspection, warmup, or Enter's
         // modifier-free process_enter path.
-        let (composing, schema_shortcut, ai_shortcut, voice_shortcut, voice_esc, voice_error) = {
+        let (
+            composing,
+            prediction_owned,
+            schema_shortcut,
+            ai_shortcut,
+            voice_shortcut,
+            voice_esc,
+            voice_error,
+        ) = {
             let st = state.borrow();
             let ime_state = st.ime_state.as_ref();
+            let selection_explicit = st.prediction_selection_explicit;
             let shortcut_state = st.shortcut_state();
-            let composing = ime_state.is_some_and(|ime| has_active_list_for_key(vk, mods, ime))
+            let prediction_owned = ime_state.is_some_and(|ime| {
+                crate::key_map::prediction_list_owns_vk(vk, mods, ime, selection_explicit)
+            });
+            let composing = ime_state
+                .is_some_and(|ime| has_active_list_for_key(vk, mods, ime, selection_explicit))
                 || deferred_input_pending(&state, pic);
             let voice_shortcut = st
                 .supports_voice()
@@ -5281,6 +5406,7 @@ impl KeyEventSink_Impl {
             );
             (
                 composing,
+                prediction_owned,
                 shortcut_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
                 shortcut_state.and_then(|ime| ai_shortcut_binding(vk, lparam.0, mods, ime)),
                 voice_shortcut,
@@ -5303,6 +5429,7 @@ impl KeyEventSink_Impl {
             .or_else(|| ai_shortcut.map(|hit| (hit.keysym, hit.mods)))
             .or(voice_shortcut);
         if !claimed
+            && !prediction_owned
             && claimed_ai.is_none()
             && shortcut_hit.is_none()
             && is_application_shortcut(vk, mods, composing)
@@ -5310,9 +5437,10 @@ impl KeyEventSink_Impl {
             return Ok(false);
         }
         poll_engine_builds(&state);
-        let (schema_shortcut, ai_shortcut, voice_shortcut, composing, ascii_mode) = {
+        let (schema_shortcut, ai_shortcut, voice_shortcut, ime_state, selection_explicit, ascii_mode, chord_key) = {
             let st = state.borrow();
-            let ime_state = st.ime_state.as_ref();
+            let ime_state = st.ime_state.clone();
+            let selection_explicit = st.prediction_selection_explicit;
             let shortcut_state = st.shortcut_state();
             (
                 shortcut_state.and_then(|ime| schema_shortcut_key(vk, lparam.0, mods, ime)),
@@ -5322,32 +5450,30 @@ impl KeyEventSink_Impl {
                         shortcut_state.and_then(|ime| voice_shortcut_key(vk, lparam.0, mods, ime))
                     })
                     .flatten(),
-                ime_state.is_some_and(|ime| has_active_list_for_key(vk, mods, ime))
-                    || deferred_input_pending(&state, pic),
-                ime_state.map_or(st.ascii_mode, |ime| ime.ascii_mode),
+                ime_state.clone(),
+                selection_explicit,
+                ime_state.as_ref().map_or(st.ascii_mode, |ime| ime.ascii_mode),
+                ime_state
+                    .as_ref()
+                    .is_some_and(|ime| chord_keysym_for_vk(vk, lparam.0, mods, ime).is_some()),
             )
         };
         let schema_shortcut = schema_shortcut
             .or_else(|| ai_shortcut.map(|hit| (hit.keysym, hit.mods)))
             .or(voice_shortcut);
+        let deferred_pending = deferred_input_pending(&state, pic);
         if !claimed
             && claimed_ai.is_none()
-            && schema_shortcut.is_none()
-            && !composing
-            && ascii_mode
-            && ascii_mode_rejects_key(vk, mods)
-        {
-            return Ok(false);
-        }
-        if !claimed
-            && claimed_ai.is_none()
-            && schema_shortcut.is_none()
-            && !should_eat_key(vk, composing, mods)
-            && !state
-                .borrow()
-                .ime_state
-                .as_ref()
-                .is_some_and(|ime| chord_keysym_for_vk(vk, lparam.0, mods, ime).is_some())
+            && !should_claim_non_modifier_key(
+                vk,
+                mods,
+                ime_state.as_ref(),
+                selection_explicit,
+                ascii_mode,
+                deferred_pending,
+                schema_shortcut.is_some(),
+                chord_key,
+            )
         {
             return Ok(false);
         }
@@ -5443,11 +5569,17 @@ impl KeyEventSink_Impl {
             }
         };
 
-        let before_state = cached_ime_state(&state).unwrap_or_else(ImeState::empty);
+        let (before_state, selection_explicit) = {
+            let st = state.borrow();
+            (
+                st.ime_state.clone().unwrap_or_else(ImeState::empty),
+                st.prediction_selection_explicit,
+            )
+        };
 
         if !claimed
             && schema_shortcut.is_none()
-            && should_bypass_empty_composition(vk, mods, &before_state)
+            && should_bypass_empty_composition(vk, mods, &before_state, selection_explicit)
             && chord_keysym_for_vk(vk, lparam.0, mods, &before_state).is_none()
         {
             hide_candidate_window(&state);
@@ -5616,6 +5748,14 @@ impl KeyEventSink_Impl {
             }
             return Ok(false);
         }
+
+        state.borrow_mut().prediction_selection_explicit = next_prediction_selection_explicit(
+            before_state,
+            &ime_state,
+            result.accepted,
+            keysym,
+            mods,
+        );
 
         if consumed && is_chord {
             let gen = state.borrow().input_generation;
@@ -6646,28 +6786,235 @@ mod tests {
     }
 
     #[test]
-    fn r4_unfocused_habit_active_list_and_unhandled_key_dismissal() {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_SPACE, VK_TAB};
-        let mut unfocused = empty_state();
-        unfocused.prediction = true;
-        unfocused.prediction_source = Some(keytao_core::PredictionSource::Habit);
-        unfocused.cloud_focused = false;
-        unfocused.candidates.push(keytao_core::Candidate {
-            text: "下午".into(),
-            comment: None,
-            ..keytao_core::Candidate::default()
-        });
-        assert!(super::has_active_list_for_key(VK_TAB.0, 0, &unfocused));
-        assert!(super::has_active_list_for_key(VK_DOWN.0, 0, &unfocused));
-        assert!(super::has_active_list_for_key(VK_ESCAPE.0, 0, &unfocused));
-        assert!(!super::has_active_list_for_key(VK_LEFT.0, 0, &unfocused));
-        assert!(!super::has_active_list_for_key(VK_BACK.0, 0, &unfocused));
-        assert!(!super::has_active_list_for_key(VK_SPACE.0, 0, &unfocused));
-        assert!(!should_consume_processed_state(
-            false,
-            &unfocused,
-            &empty_state()
-        ));
+    fn prediction_list_key_decision_table_all_three_sources() {
+        use keytao_core::{
+            key_policy::{self, PredictionListKeyAction},
+            KeyProcessResult, PredictionSource, RIME_MOD_ALT, RIME_MOD_CONTROL, RIME_MOD_LOCK,
+            RIME_MOD_SHIFT, RIME_MOD_SUPER,
+        };
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            VK_0, VK_1, VK_2, VK_3, VK_4, VK_9, VK_A, VK_BACK, VK_C, VK_DECIMAL, VK_DELETE,
+            VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_NUMPAD0, VK_NUMPAD1,
+            VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4, VK_NUMPAD9, VK_OEM_COMMA, VK_PRIOR, VK_RETURN,
+            VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+        };
+
+        // Full Windows OnTestKeyDown / OnKeyDown agreement table over all keys of the brief
+        // × 3 sources (Ai, Mixed, Habit) × selection_explicit (false, true) × ascii_mode (false, true).
+        for source in [
+            PredictionSource::Ai,
+            PredictionSource::Mixed,
+            PredictionSource::Habit,
+        ] {
+            for selection_explicit in [false, true] {
+                for ascii_mode in [false, true] {
+                    let mut pred = empty_state();
+                    pred.prediction = true;
+                    pred.prediction_source = Some(source);
+                    pred.cloud_focused = true;
+                    pred.ascii_mode = ascii_mode;
+                    pred.select_keys = Some("123".into());
+                    for text in ["下午", "开会", "见"] {
+                        pred.candidates.push(keytao_core::Candidate {
+                            text: text.into(),
+                            comment: None,
+                            ..keytao_core::Candidate::default()
+                        });
+                    }
+                    pred.page_size = 3;
+
+                    let is_habit_or_mixed =
+                        matches!(source, PredictionSource::Habit | PredictionSource::Mixed);
+
+                    // (label, vk, lparam, mods, keysym, rime_accepts_if_sent, expected_eaten)
+                    let cases: Vec<(&str, u16, isize, u32, u32, bool, bool)> = vec![
+                        // Owned unconditionally (plain + CapsLock): Tab, 1..=3, Numpad 1..=3, arrows, Esc.
+                        ("Tab", VK_TAB.0, 0, 0, key_policy::XK_TAB, false, true),
+                        ("Tab+Caps", VK_TAB.0, 0, RIME_MOD_LOCK, key_policy::XK_TAB, false, true),
+                        ("1", VK_1.0, 0, 0, b'1' as u32, false, true),
+                        ("2", VK_2.0, 0, 0, b'2' as u32, false, true),
+                        ("3", VK_3.0, 0, RIME_MOD_LOCK, b'3' as u32, false, true),
+                        ("KP_1", VK_NUMPAD1.0, 0, 0, b'1' as u32, false, true),
+                        ("KP_2", VK_NUMPAD2.0, 0, 0, b'2' as u32, false, true),
+                        ("KP_3", VK_NUMPAD3.0, 0, RIME_MOD_LOCK, b'3' as u32, false, true),
+                        ("Left", VK_LEFT.0, 0, 0, key_policy::XK_LEFT, false, true),
+                        ("Up", VK_UP.0, 0, 0, key_policy::XK_UP, false, true),
+                        ("Right", VK_RIGHT.0, 0, RIME_MOD_LOCK, key_policy::XK_RIGHT, false, true),
+                        ("Down", VK_DOWN.0, 0, 0, key_policy::XK_DOWN, false, true),
+                        ("Esc", VK_ESCAPE.0, 0, 0, key_policy::XK_ESCAPE, false, true),
+                        // Space, Enter, Keypad Enter: owned ONLY when highlight was moved.
+                        ("Space", VK_SPACE.0, 0, 0, key_policy::XK_SPACE, false, selection_explicit),
+                        ("Space+Caps", VK_SPACE.0, 0, RIME_MOD_LOCK, key_policy::XK_SPACE, false, selection_explicit),
+                        ("Enter", VK_RETURN.0, 0, 0, key_policy::XK_RETURN, false, selection_explicit),
+                        ("Enter+Caps", VK_RETURN.0, 0, RIME_MOD_LOCK, key_policy::XK_RETURN, false, selection_explicit),
+                        ("KP_Enter", VK_RETURN.0, 1 << 24, 0, key_policy::XK_RETURN, false, selection_explicit),
+                        // Forget chords: owned on Habit & Mixed, passthrough on Ai.
+                        ("Shift+Del", VK_DELETE.0, 0, RIME_MOD_SHIFT, key_policy::XK_DELETE, false, is_habit_or_mixed),
+                        ("Ctrl+Del", VK_DELETE.0, 0, RIME_MOD_CONTROL, key_policy::XK_DELETE, false, is_habit_or_mixed),
+                        ("Shift+Back", VK_BACK.0, 0, RIME_MOD_SHIFT, key_policy::XK_BACK_SPACE, false, is_habit_or_mixed),
+                        ("Ctrl+Back", VK_BACK.0, 0, RIME_MOD_CONTROL, key_policy::XK_BACK_SPACE, false, is_habit_or_mixed),
+                        // Non-owned editing/navigation keys: ALWAYS false on both OnTestKeyDown and OnKeyDown.
+                        ("BackSpace", VK_BACK.0, 0, 0, key_policy::XK_BACK_SPACE, false, false),
+                        ("Delete", VK_DELETE.0, 0, 0, key_policy::XK_DELETE, false, false),
+                        ("Home", VK_HOME.0, 0, 0, key_policy::XK_HOME, false, false),
+                        ("End", VK_END.0, 0, 0, key_policy::XK_END, false, false),
+                        ("PgUp", VK_PRIOR.0, 0, 0, key_policy::XK_PAGE_UP, false, false),
+                        ("PgDn", VK_NEXT.0, 0, 0, key_policy::XK_PAGE_DOWN, false, false),
+                        ("KP_Decimal", VK_DECIMAL.0, 0, 0, key_policy::XK_KP_DECIMAL, false, false),
+                        // Non-owned chords: ALWAYS false on both OnTestKeyDown and OnKeyDown.
+                        ("Ctrl+C", VK_C.0, 0, RIME_MOD_CONTROL, b'c' as u32, false, false),
+                        ("Shift+Tab", VK_TAB.0, 0, RIME_MOD_SHIFT, key_policy::XK_TAB, false, false),
+                        ("Shift+Left", VK_LEFT.0, 0, RIME_MOD_SHIFT, key_policy::XK_LEFT, false, false),
+                        ("Alt+Left", VK_LEFT.0, 0, RIME_MOD_ALT, key_policy::XK_LEFT, false, false),
+                        ("Win+A", VK_A.0, 0, RIME_MOD_SUPER, b'a' as u32, false, false),
+                        ("Shift+Enter", VK_RETURN.0, 0, RIME_MOD_SHIFT, key_policy::XK_RETURN, false, false),
+                        ("Ctrl+Enter", VK_RETURN.0, 0, RIME_MOD_CONTROL, key_policy::XK_RETURN, false, false),
+                        ("Alt+Enter", VK_RETURN.0, 0, RIME_MOD_ALT, key_policy::XK_RETURN, false, false),
+                        ("Shift+Space", VK_SPACE.0, 0, RIME_MOD_SHIFT, key_policy::XK_SPACE, false, false),
+                        ("Ctrl+Space", VK_SPACE.0, 0, RIME_MOD_CONTROL, key_policy::XK_SPACE, false, false),
+                        ("Ctrl+1", VK_1.0, 0, RIME_MOD_CONTROL, b'1' as u32, false, false),
+                        ("Alt+1", VK_1.0, 0, RIME_MOD_ALT, b'1' as u32, false, false),
+                        ("Win+1", VK_1.0, 0, RIME_MOD_SUPER, b'1' as u32, false, false),
+                        ("Ctrl+Shift+Del", VK_DELETE.0, 0, RIME_MOD_CONTROL | RIME_MOD_SHIFT, key_policy::XK_DELETE, false, false),
+                        // Digits above count & 0 (main + numpad): in Chinese mode OnTestKeyDown claims
+                        // and OnKeyDown commits via complete_unhandled_key (true/true); in English mode
+                        // ascii_mode_rejects_key declines both (false/false).
+                        ("4", VK_4.0, 0, 0, b'4' as u32, false, !ascii_mode),
+                        ("9", VK_9.0, 0, 0, b'9' as u32, false, !ascii_mode),
+                        ("0", VK_0.0, 0, 0, b'0' as u32, false, !ascii_mode),
+                        ("KP_4", VK_NUMPAD4.0, 0, 0, b'4' as u32, false, !ascii_mode),
+                        ("KP_9", VK_NUMPAD9.0, 0, 0, b'9' as u32, false, !ascii_mode),
+                        ("KP_0", VK_NUMPAD0.0, 0, 0, b'0' as u32, false, !ascii_mode),
+                        // Letters & punctuation: in Chinese mode claimed & accepted/completed (true/true);
+                        // in English mode declined by both (false/false).
+                        ("a (starts comp)", VK_A.0, 0, 0, b'a' as u32, true, !ascii_mode),
+                        ("Shift+A (unwanted letter)", VK_A.0, 0, RIME_MOD_SHIFT, b'A' as u32, false, !ascii_mode),
+                        ("comma (punct)", VK_OEM_COMMA.0, 0, 0, b',' as u32, true, !ascii_mode),
+                        ("Shift+1 ('!')", VK_1.0, 0, RIME_MOD_SHIFT, b'!' as u32, false, !ascii_mode),
+                    ];
+
+                    for (label, vk, lparam, mods, keysym, rime_accepts, expected_eaten) in cases {
+                        let on_test = super::should_claim_non_modifier_key(
+                            vk,
+                            mods,
+                            Some(&pred),
+                            selection_explicit,
+                            ascii_mode,
+                            false,
+                            false,
+                            false,
+                        );
+                        assert_eq!(
+                            on_test, expected_eaten,
+                            "{source:?} sel_exp={selection_explicit} ascii={ascii_mode} {label}: OnTestKeyDown mismatch"
+                        );
+
+                        // Simulate OnKeyDown using the real pre-engine gate + post-engine decision.
+                        let on_down = if !on_test {
+                            // Pre-engine gate in key_down_inner returns false, and
+                            // finish_key_press_callback triggers handle_key_left_to_application.
+                            assert_eq!(
+                                super::decide_key_passthrough_action(
+                                    false,
+                                    false,
+                                    super::is_lone_modifier_vk(vk, lparam),
+                                ),
+                                super::PassedThroughKeyAction::EndCorrection,
+                                "{source:?} {label}: passthrough must close prediction list"
+                            );
+                            false
+                        } else {
+                            let mut result = match key_policy::prediction_list_key_action(
+                                keysym,
+                                mods,
+                                &pred,
+                                selection_explicit,
+                            ) {
+                                Some(PredictionListKeyAction::Accept(idx)) => KeyProcessResult {
+                                    accepted: true,
+                                    state: state_with_commit(&pred.candidates[idx].text),
+                                },
+                                Some(PredictionListKeyAction::Move { forward }) => {
+                                    let mut moved = pred.clone();
+                                    let n = moved.candidates.len();
+                                    moved.highlighted_candidate_index =
+                                        (moved.highlighted_candidate_index
+                                            + if forward { 1 } else { n - 1 })
+                                            % n;
+                                    KeyProcessResult {
+                                        accepted: true,
+                                        state: moved,
+                                    }
+                                }
+                                Some(PredictionListKeyAction::Dismiss) => KeyProcessResult {
+                                    accepted: true,
+                                    state: empty_state(),
+                                },
+                                Some(PredictionListKeyAction::ForgetHabit) => {
+                                    let mut kept = pred.clone();
+                                    kept.candidates.remove(0);
+                                    KeyProcessResult {
+                                        accepted: true,
+                                        state: kept,
+                                    }
+                                }
+                                None if rime_accepts => KeyProcessResult {
+                                    accepted: true,
+                                    state: state_with_preedit("a"),
+                                },
+                                None => KeyProcessResult {
+                                    accepted: false,
+                                    state: empty_state(),
+                                },
+                            };
+                            super::complete_unhandled_key(keysym, mods, &mut result);
+                            should_consume_processed_state(result.accepted, &pred, &result.state)
+                        };
+
+                        assert_eq!(
+                            on_test, on_down,
+                            "{source:?} sel_exp={selection_explicit} ascii={ascii_mode} {label}: OnTestKeyDown ({on_test}) and OnKeyDown ({on_down}) must agree"
+                        );
+                    }
+
+                    // Verify `next_prediction_selection_explicit` transitions.
+                    let mut moved = pred.clone();
+                    moved.highlighted_candidate_index = 1;
+                    assert!(super::next_prediction_selection_explicit(
+                        &pred,
+                        &moved,
+                        true,
+                        key_policy::XK_RIGHT,
+                        0,
+                    ));
+                    assert!(!super::next_prediction_selection_explicit(
+                        &pred,
+                        &empty_state(),
+                        true,
+                        key_policy::XK_ESCAPE,
+                        0,
+                    ));
+                    assert!(!super::next_prediction_selection_explicit(
+                        &pred,
+                        &state_with_commit("下午"),
+                        true,
+                        key_policy::XK_TAB,
+                        0,
+                    ));
+                    if is_habit_or_mixed {
+                        let mut forgotten = pred.clone();
+                        forgotten.candidates.remove(0);
+                        assert!(!super::next_prediction_selection_explicit(
+                            &pred,
+                            &forgotten,
+                            true,
+                            key_policy::XK_DELETE,
+                            RIME_MOD_SHIFT,
+                        ));
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -100,6 +100,9 @@ data class KeytaoImeState(
     val hasComposition: Boolean
         get() = !prediction && (preedit.isNotEmpty() || candidates.isNotEmpty())
 
+    val hasVisiblePrediction: Boolean
+        get() = prediction || predictionLoading
+
     val nativeCandidates: List<KeytaoCandidate>
         get() = when {
             prediction -> emptyList()

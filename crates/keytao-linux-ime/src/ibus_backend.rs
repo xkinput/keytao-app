@@ -890,7 +890,7 @@ impl InputContext {
             self.note_key_left_to_application(keyval, state);
             if forwarded_without_ui
                 && self.deployment.showing_prediction()
-                && !self.session.peek_state().prediction
+                && !self.session.peek_state().has_visible_prediction()
             {
                 self.clear_ui(&ctxt, is_active).await;
             }
@@ -1133,7 +1133,11 @@ impl IBusBus {
                 }
                 let pruned = guard.surrounding_text.prune_session(&guard.session);
                 let state = guard.session.peek_state();
-                if state.prediction || state.cloud_start.is_some() || state.prediction_loading || pruned {
+                if state.has_visible_prediction()
+                    || state.cloud_start.is_some()
+                    || pruned
+                    || guard.deployment.showing_prediction()
+                {
                     guard.apply_ime_state(state, &ctxt, true).await;
                 }
             }

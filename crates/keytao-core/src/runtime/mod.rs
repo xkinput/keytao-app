@@ -80,6 +80,7 @@ enum AiAcceptSource {
 #[derive(Default)]
 struct PredictionCommits {
     composing: Option<(u64, prediction::ComposingOverlay)>,
+    selection_explicit: bool,
     skip_composing_request: bool,
     navigated_native_candidates: bool,
     bytes: usize,
@@ -90,6 +91,7 @@ struct PredictionCommits {
     space: bool,
     had_space_press: bool,
     had_tab_press: bool,
+    had_enter_press: bool,
     ai_commit_recorded: bool,
     metrics: InputMetricsDelta,
 }
@@ -462,8 +464,7 @@ impl ImeRuntime {
             if same_runtime || same_root {
                 if let Some(pending) = session.pending.upgrade() {
                     let mut pending = lock_ignore_poison(&pending);
-                    let had_ui =
-                        pending.prediction.loading.is_some() || pending.prediction.overlay.is_some();
+                    let had_ui = pending.prediction.has_visible_ui();
                     pending.prediction.habit_chain.discard_and_break();
                     pending.prediction.clear();
                     if had_ui {
@@ -504,8 +505,7 @@ impl ImeRuntime {
             if session.prediction.as_ptr() == Arc::as_ptr(&self.0.prediction) {
                 if let Some(pending) = session.pending.upgrade() {
                     let mut pending = lock_ignore_poison(&pending);
-                    let had_ui =
-                        pending.prediction.loading.is_some() || pending.prediction.overlay.is_some();
+                    let had_ui = pending.prediction.has_visible_ui();
                     if let Some(pair) = pending.prediction.habit_chain.finalize_and_break() {
                         finalized_pairs.push(pair);
                     }

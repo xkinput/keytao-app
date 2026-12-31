@@ -9,41 +9,36 @@ impl ImeRuntimeSession {
     /// Apply empty-composition bypass and invalidate predictions when the host
     /// owns the key. Use this at the point of forwarding the key to the host.
     pub fn should_bypass_key(&self, sym: u32, mods: u32) -> bool {
-        if !key_policy::should_bypass_empty_composition(sym, mods, &self.state()) {
+        let state = self.state();
+        let selection_explicit = lock_ignore_poison(&self.pending).prediction.selection_explicit;
+        if !key_policy::should_bypass_empty_composition_with_selection(
+            sym,
+            mods,
+            &state,
+            selection_explicit,
+        ) {
             return false;
         }
         let mut finalized_pair = None;
         let callback = {
             let mut pending = lock_ignore_poison(&self.pending);
             let context = &mut pending.prediction;
-            let unfocused_habit = context
-                .overlay
-                .as_ref()
-                .is_some_and(ImeState::is_unfocused_habit_prediction);
-            if (context.overlay.is_some() && !unfocused_habit)
-                || (sym == key_policy::XK_SPACE
-                    && rime_modifier_mask(mods) == 0
-                    && context.armed.is_some())
-            {
-                return false;
-            }
-            if context
-                .overlay
-                .as_ref()
-                .is_some_and(|ov| key_policy::unfocused_habit_list_owns_key(sym, mods, ov))
+            if context.overlay.as_ref().is_some_and(|ov| {
+                key_policy::prediction_list_key_action(sym, mods, ov, context.selection_explicit)
+                    .is_some()
+            }) || (sym == key_policy::XK_SPACE
+                && rime_modifier_mask(mods) == 0
+                && context.armed.is_some())
             {
                 return false;
             }
             let pressed = mods & RIME_RELEASE_MASK == 0;
-            let had_loading = context.loading.is_some();
-            let had_overlay = unfocused_habit && pressed;
+            let had_visible = pressed && context.has_visible_ui();
             if pressed {
                 self.prediction.cancel_queued(&self.pending);
                 context.record_input(Instant::now());
                 context.navigated_native_candidates = false;
-                if unfocused_habit {
-                    context.overlay = None;
-                }
+                context.overlay = None;
             }
             if pressed && Self::is_prediction_delete_key(sym) {
                 context.habit_chain.discard_and_break();
@@ -69,7 +64,7 @@ impl ImeRuntimeSession {
                 context.armed = None;
                 context.advance();
             }
-            ((had_loading && context.loading.is_none()) || had_overlay)
+            (had_visible && !context.has_visible_ui())
                 .then(|| pending.state_callback.clone())
                 .flatten()
         };
@@ -319,8 +314,13 @@ impl ImeRuntimeSession {
             .iter()
             .filter(|(_, mask)| mask & RIME_RELEASE_MASK == 0)
             .count();
+        let modifier_only_presses = key_presses > 0
+            && keys.iter().all(|&(key, mask)| {
+                mask & RIME_RELEASE_MASK != 0 || key_policy::is_modifier_keysym(key)
+            });
         self.observe_input(
             Some(key_presses),
+            modifier_only_presses,
             |commits| {
                 if !self.input_policy().composing {
                     Some(KeyProcessResult {
@@ -940,7 +940,9 @@ impl ImeRuntimeSession {
         PROCESS_RIME.record_input_activity();
         self.observe(
             |commits| {
-                if let Some(result) = self.commit_focused_habit_enter() {
+                commits.had_enter_press = true;
+                if let Some(result) = self.process_prediction_key(key_policy::XK_RETURN, 0, commits)
+                {
                     return Some(result);
                 }
                 self.dismiss_prediction();

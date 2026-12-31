@@ -83,7 +83,7 @@ class KeytaoCloudPredictionTest {
             pageSize = ai.size.coerceAtLeast(1),
             prediction = true,
             cloudStart = null,
-            cloudFocused = false,
+            cloudFocused = true,
         )
     }
 
@@ -848,32 +848,67 @@ class KeytaoCloudPredictionTest {
         val model = AiCandidateRowModel()
         model.setAiAllowed(true)
 
-        val habitState = postCommitAiState(listOf("下午", "开会", "见"))
-            .copy(predictionSource = "habit", predictionLoading = true)
-        model.syncFromEngineState(1_000L, habitState, rowWidth = 900f)
+        // 1. Habit still (no AI running): soft grey #8B93A1 sparkle, not pulsing,
+        //    and passive first-chip tint (highlightedIndex == null despite cloudFocused == true).
+        val habitStill = postCommitAiState(listOf("下午", "开会", "见"))
+            .copy(predictionSource = "habit", predictionLoading = false)
+        assertTrue(habitStill.cloudFocused)
+        model.syncFromEngineState(900L, habitStill, rowWidth = 900f)
         assertTrue(model.isPostCommitVisible())
-        assertTrue(model.usesHistoryIcon)
+        assertTrue(model.usesHabitSparkleColor)
         assertTrue(model.canForgetSuggestion)
+        assertNull(model.highlightedIndex)
         assertFalse(model.shouldPulseSparkle(AiRowMode.POST_COMMIT))
 
-        val mixedState = postCommitAiState(listOf("下午三点", "开会", "都可以"))
-            .copy(predictionSource = "mixed", predictionLoading = false)
-        model.syncFromEngineState(1_100L, mixedState, rowWidth = 900f, isAsyncPredictionUpdate = true)
-        assertFalse(model.usesHistoryIcon)
+        // 2. Habit while AI is thinking: theme AI colour sparkle, pulsing, still passive tint.
+        val habitLoading = habitStill.copy(predictionLoading = true)
+        model.syncFromEngineState(1_000L, habitLoading, rowWidth = 900f, isAsyncPredictionUpdate = true)
+        assertFalse(model.usesHabitSparkleColor)
         assertTrue(model.canForgetSuggestion)
-
-        val aiState = postCommitAiState(listOf("好的", "收到"))
-            .copy(predictionSource = "ai", predictionLoading = true)
-        model.syncFromEngineState(1_200L, aiState, rowWidth = 900f)
-        assertFalse(model.usesHistoryIcon)
-        assertFalse(model.canForgetSuggestion)
+        assertNull(model.highlightedIndex)
         assertTrue(model.shouldPulseSparkle(AiRowMode.POST_COMMIT))
 
-        assertEquals("\uebea", KeytaoTablerIcons.HISTORY)
+        // 3. Mixed answer: theme AI colour sparkle, still, long-press forget still enabled, passive tint.
+        val mixedState = postCommitAiState(listOf("下午三点", "开会", "都可以"))
+            .copy(predictionSource = "mixed", predictionLoading = false)
+        assertTrue(mixedState.cloudFocused)
+        model.syncFromEngineState(1_100L, mixedState, rowWidth = 900f, isAsyncPredictionUpdate = true)
+        assertFalse(model.usesHabitSparkleColor)
+        assertTrue(model.canForgetSuggestion)
+        assertNull(model.highlightedIndex)
+        assertFalse(model.shouldPulseSparkle(AiRowMode.POST_COMMIT))
+
+        // 4. AI-only loading: theme AI colour sparkle, pulsing, no habit forget, passive tint.
+        val aiState = postCommitAiState(listOf("好的", "收到"))
+            .copy(predictionSource = "ai", predictionLoading = true)
+        assertTrue(aiState.cloudFocused)
+        model.syncFromEngineState(1_200L, aiState, rowWidth = 900f)
+        assertFalse(model.usesHabitSparkleColor)
+        assertFalse(model.canForgetSuggestion)
+        assertNull(model.highlightedIndex)
+        assertTrue(model.shouldPulseSparkle(AiRowMode.POST_COMMIT))
+
+        // 5. Composing cloud-focused state (where Space/Enter confirms) keeps solid selection fill.
+        val composingFocused = composingAiState("mt", listOf("明天见"), nativeCount = 2, cloudFocused = true, highlighted = 2)
+        model.onKey(nowMs = 1_300L, nextCode = "mt", hasComposition = true)
+        model.syncFromEngineState(1_350L, composingFocused, rowWidth = 900f, candidatesContentWidth = 400f)
+        assertEquals(2, model.highlightedIndex)
+
+        // Verify Android constant matches keytao-theme HABIT_SPARKLE_COLOR (#8B93A1).
+        val themeCardSrc = java.io.File("../../../crates/keytao-theme/src/ai_card.rs").readText()
+        val themeMatch = Regex(
+            """HABIT_SPARKLE_COLOR:\s*RgbaColor\s*=\s*RgbaColor\s*\{\s*red:\s*0x([0-9A-Fa-f]{2}),\s*green:\s*0x([0-9A-Fa-f]{2}),\s*blue:\s*0x([0-9A-Fa-f]{2}),\s*alpha:\s*0x([0-9A-Fa-f]{2}),?\s*\}""",
+        ).find(themeCardSrc)
+        assertTrue("Expected HABIT_SPARKLE_COLOR in keytao-theme/src/ai_card.rs", themeMatch != null)
+        val (rHex, gHex, bHex, aHex) = themeMatch!!.destructured
+        val expectedArgb = (aHex.toInt(16) shl 24) or (rHex.toInt(16) shl 16) or (gHex.toInt(16) shl 8) or bHex.toInt(16)
+        assertEquals(expectedArgb, AiCandidateRowModel.HABIT_SPARKLE_COLOR_ARGB)
+        assertEquals(0xFF8B93A1.toInt(), AiCandidateRowModel.HABIT_SPARKLE_COLOR_ARGB)
         val view = java.io.File("src/main/kotlin/ink/rea/keytao_app/KeytaoKeyboardView.kt").readText()
         assertTrue(
-            "KeytaoKeyboardView must draw Tabler history icon when predictionSource is habit",
-            view.contains("if (aiRowModel.usesHistoryIcon)") && view.contains("KeytaoTablerIcons.HISTORY"),
+            "KeytaoKeyboardView must draw sparkle with HABIT_SPARKLE_COLOR_ARGB when usesHabitSparkleColor",
+            view.contains("aiRowModel.usesHabitSparkleColor") &&
+                view.contains("AiCandidateRowModel.HABIT_SPARKLE_COLOR_ARGB"),
         )
     }
 
@@ -898,7 +933,7 @@ class KeytaoCloudPredictionTest {
         // Fresh commit resets predictionInUse and shows habit suggestions again.
         model.syncFromEngineState(2_000L, habitState, rowWidth = 900f, isAsyncPredictionUpdate = false)
         assertFalse(model.predictionInUse)
-        assertTrue(model.usesHistoryIcon)
+        assertTrue(model.usesHabitSparkleColor)
 
         // First touch down marks prediction in use; even after finger lifts, async AI arrival must not swap.
         assertTrue(model.markPredictionInUse())
@@ -911,7 +946,7 @@ class KeytaoCloudPredictionTest {
         model.syncFromEngineState(2_300L, mixedState, rowWidth = 900f, isAsyncPredictionUpdate = true)
         assertEquals(listOf("下午", "开会", "见", "再联系"), model.suggestions.map { it.text })
         assertEquals("habit", model.predictionSource)
-        assertTrue(model.usesHistoryIcon)
+        assertTrue(model.usesHabitSparkleColor)
         assertEquals(95f, model.aiScrollX, 0.001f)
 
         // Forget or next commit (non-async) updates the row immediately.

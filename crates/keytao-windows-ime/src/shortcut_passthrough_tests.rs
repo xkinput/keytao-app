@@ -843,92 +843,91 @@ fn on_test_key_down_declined_keys_end_correction_and_keep_lone_modifiers() {
     .unwrap();
 }
 
+struct RecordingPredictionBackend {
+    calls: std::sync::Mutex<Vec<(u32, u32)>>,
+    generation: std::sync::atomic::AtomicU64,
+    overlay: std::sync::Mutex<Option<ImeState>>,
+}
+
+impl RecordingPredictionBackend {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            calls: std::sync::Mutex::new(Vec::new()),
+            generation: std::sync::atomic::AtomicU64::new(1),
+            overlay: std::sync::Mutex::new(None),
+        })
+    }
+
+    fn deliver_late_prediction(&self, request_generation: u64, state: ImeState) {
+        if self.generation.load(std::sync::atomic::Ordering::Acquire) == request_generation {
+            *self.overlay.lock().unwrap() = Some(state);
+        }
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+}
+
+impl crate::engine_backend::ImeEngineBackend for RecordingPredictionBackend {
+    fn build(&self) -> std::result::Result<crate::engine_backend::EngineHandle, String> {
+        Ok(crate::engine_backend::EngineHandle {
+            schema_id: "keytao".into(),
+        })
+    }
+    fn reload_needed(&self) -> bool {
+        false
+    }
+    fn drop_session(&self) {}
+    fn process_key(&self, _: u32, _: u32) -> Option<keytao_core::KeyProcessResult> {
+        None
+    }
+    fn process_keys(&self, _: &[(u32, u32)]) -> Option<keytao_core::KeyProcessResult> {
+        None
+    }
+    fn process_enter(&self) -> Option<keytao_core::KeyProcessResult> {
+        None
+    }
+    fn select_candidate_on_page(&self, _: usize) -> Option<ImeState> {
+        None
+    }
+    fn change_page(&self, _: bool) -> Option<ImeState> {
+        None
+    }
+    fn reset(&self) -> Option<ImeState> {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        *self.overlay.lock().unwrap() = None;
+        Some(ImeState::empty())
+    }
+    fn key_left_to_application(&self, keysym: u32, mask: u32) {
+        self.calls.lock().unwrap().push((keysym, mask));
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        *self.overlay.lock().unwrap() = None;
+    }
+    fn state(&self) -> ImeState {
+        self.overlay
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(ImeState::empty)
+    }
+    fn set_input_policy(&self, _: keytao_core::InputContextPolicy) -> Option<ImeState> {
+        Some(ImeState::empty())
+    }
+    fn set_context_ascii_mode(&self, _: Option<bool>) -> Option<ImeState> {
+        Some(ImeState::empty())
+    }
+    fn set_english_mode(&self, _: bool) -> std::result::Result<ImeState, String> {
+        Ok(ImeState::empty())
+    }
+}
+
 #[test]
 fn late_prediction_after_app_key_is_not_shown_and_plain_english_sends_zero_messages() {
     use crate::engine_backend::{EngineHandle, ImeEngineBackend};
-    use std::sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
-    };
-
-    struct RecordingPredictionBackend {
-        calls: Mutex<Vec<(u32, u32)>>,
-        generation: AtomicU64,
-        overlay: Mutex<Option<ImeState>>,
-    }
-
-    impl RecordingPredictionBackend {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                calls: Mutex::new(Vec::new()),
-                generation: AtomicU64::new(1),
-                overlay: Mutex::new(None),
-            })
-        }
-
-        fn deliver_late_prediction(&self, request_generation: u64, state: ImeState) {
-            if self.generation.load(Ordering::Acquire) == request_generation {
-                *self.overlay.lock().unwrap() = Some(state);
-            }
-        }
-
-        fn call_count(&self) -> usize {
-            self.calls.lock().unwrap().len()
-        }
-    }
-
-    impl ImeEngineBackend for RecordingPredictionBackend {
-        fn build(&self) -> std::result::Result<EngineHandle, String> {
-            Ok(EngineHandle {
-                schema_id: "keytao".into(),
-            })
-        }
-        fn reload_needed(&self) -> bool {
-            false
-        }
-        fn drop_session(&self) {}
-        fn process_key(&self, _: u32, _: u32) -> Option<keytao_core::KeyProcessResult> {
-            None
-        }
-        fn process_keys(&self, _: &[(u32, u32)]) -> Option<keytao_core::KeyProcessResult> {
-            None
-        }
-        fn process_enter(&self) -> Option<keytao_core::KeyProcessResult> {
-            None
-        }
-        fn select_candidate_on_page(&self, _: usize) -> Option<ImeState> {
-            None
-        }
-        fn change_page(&self, _: bool) -> Option<ImeState> {
-            None
-        }
-        fn reset(&self) -> Option<ImeState> {
-            self.generation.fetch_add(1, Ordering::AcqRel);
-            *self.overlay.lock().unwrap() = None;
-            Some(ImeState::empty())
-        }
-        fn key_left_to_application(&self, keysym: u32, mask: u32) {
-            self.calls.lock().unwrap().push((keysym, mask));
-            self.generation.fetch_add(1, Ordering::AcqRel);
-            *self.overlay.lock().unwrap() = None;
-        }
-        fn state(&self) -> ImeState {
-            self.overlay
-                .lock()
-                .unwrap()
-                .clone()
-                .unwrap_or_else(ImeState::empty)
-        }
-        fn set_input_policy(&self, _: keytao_core::InputContextPolicy) -> Option<ImeState> {
-            Some(ImeState::empty())
-        }
-        fn set_context_ascii_mode(&self, _: Option<bool>) -> Option<ImeState> {
-            Some(ImeState::empty())
-        }
-        fn set_english_mode(&self, _: bool) -> std::result::Result<ImeState, String> {
-            Ok(ImeState::empty())
-        }
-    }
+    use std::sync::{atomic::Ordering, Arc, Mutex};
 
     std::thread::spawn(|| {
         let keyboard = KeyboardStateGuard::save();
@@ -1282,6 +1281,119 @@ fn chords_match_known_shortcuts_when_ime_state_is_none_for_empty_composition() {
             !eaten_composing,
             "composing-only shortcut must not match known_shortcuts when ime_state is None"
         );
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn prediction_list_unmoved_enter_space_and_editing_keys_decline_in_on_test_key_down_and_close_list() {
+    use crate::engine_backend::EngineHandle;
+    use keytao_core::PredictionSource;
+
+    std::thread::spawn(|| {
+        let keyboard = KeyboardStateGuard::save();
+        let calls = Calls::default();
+        let context: ITfContext = SpyContext {
+            calls: calls.clone(),
+            allow_input: true,
+        }
+        .into();
+
+        let make_prediction = |source: PredictionSource| {
+            let mut ime = ImeState::empty();
+            ime.prediction = true;
+            ime.prediction_source = Some(source);
+            ime.cloud_focused = true;
+            ime.select_keys = Some("123".into());
+            for text in ["下午", "开会", "见"] {
+                ime.candidates.push(Candidate {
+                    text: text.into(),
+                    comment: None,
+                    ..Candidate::default()
+                });
+            }
+            ime.page_size = 3;
+            ime
+        };
+
+        for source in [
+            PredictionSource::Ai,
+            PredictionSource::Mixed,
+            PredictionSource::Habit,
+        ] {
+            // Unmoved Enter, Keypad Enter, Space, Backspace, Delete must be declined directly
+            // in OnTestKeyDown, close the list, disarm polling, and notify core once.
+            for (label, vk, lparam, expected_sym) in [
+                ("Enter", VK_RETURN, LPARAM(0x001C_0001), 0xff0du32),
+                ("KP_Enter", VK_RETURN, LPARAM(0x011C_0001), 0xff0du32),
+                ("Space", VK_SPACE, LPARAM(0x0039_0001), 0x0020u32),
+                ("BackSpace", VK_BACK, LPARAM(0x000E_0001), 0xff08u32),
+                ("Delete", VK_DELETE, LPARAM(0x0153_0001), 0xffffu32),
+            ] {
+                keyboard.set(vk, 0);
+                let backend = RecordingPredictionBackend::new();
+                let (state, sink) = state_and_sink(make_prediction(source));
+                {
+                    let mut st = state.borrow_mut();
+                    st.adopt_input_context(&context);
+                    st.runtime = Some(backend.clone());
+                    st.session = Some(EngineHandle {
+                        schema_id: "keytao".into(),
+                    });
+                    st.prediction_gate.mark_possible();
+                    st.prediction_poll_ticks = 80;
+                    st.prediction_context = Some(context.clone());
+                    st.prediction_selection_explicit = false;
+                }
+                let eaten_test =
+                    unsafe { sink.OnTestKeyDown(&context, WPARAM(vk.0.into()), lparam) }
+                        .unwrap()
+                        .as_bool();
+                assert!(
+                    !eaten_test,
+                    "{source:?} {label}: unmoved OnTestKeyDown must decline key"
+                );
+                assert!(
+                    state.borrow().ime_state.is_none(),
+                    "{source:?} {label}: declined key must close prediction list"
+                );
+                assert_eq!(
+                    state.borrow().prediction_poll_ticks,
+                    0,
+                    "{source:?} {label}: poll ticks must disarm on close"
+                );
+                assert_eq!(
+                    backend.calls.lock().unwrap().as_slice(),
+                    &[(expected_sym, 0)],
+                    "{source:?} {label}: core must receive key_left_to_application once"
+                );
+            }
+
+            // Once highlight is moved (`prediction_selection_explicit = true`), Enter, Keypad Enter,
+            // and Space are claimed in OnTestKeyDown.
+            for (label, vk, lparam) in [
+                ("Enter", VK_RETURN, LPARAM(0x001C_0001)),
+                ("KP_Enter", VK_RETURN, LPARAM(0x011C_0001)),
+                ("Space", VK_SPACE, LPARAM(0x0039_0001)),
+            ] {
+                keyboard.set(vk, 0);
+                let (state, sink) = state_and_sink(make_prediction(source));
+                {
+                    let mut st = state.borrow_mut();
+                    st.adopt_input_context(&context);
+                    st.prediction_selection_explicit = true;
+                }
+                let eaten_test =
+                    unsafe { sink.OnTestKeyDown(&context, WPARAM(vk.0.into()), lparam) }
+                        .unwrap()
+                        .as_bool();
+                assert!(
+                    eaten_test,
+                    "{source:?} {label}: moved OnTestKeyDown must claim key"
+                );
+            }
+        }
     })
     .join()
     .unwrap();

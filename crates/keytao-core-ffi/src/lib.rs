@@ -1308,7 +1308,7 @@ pub extern "C" fn keytao_session_discard_prediction_after_delete(session: *mut c
 
 /// Record that a key press was left to the application rather than consumed by
 /// the IME (discards held-back habit pair on Backspace/Delete, breaks chain on
-/// Enter/Space/navigation, and clears any unfocused prediction overlay without
+/// Enter/Space/navigation, and clears any post-commit prediction overlay without
 /// disk I/O).
 #[no_mangle]
 pub extern "C" fn keytao_session_key_left_to_application(
@@ -1663,21 +1663,15 @@ pub extern "C" fn keytao_key_policy_is_enter(keyval: u32) -> bool {
     })
 }
 
-/// Whether an unfocused desktop habit-only prediction list owns this key event
-/// (only plain Tab, Down, and Esc with CapsLock ignored).
+/// Fixed soft cool grey (`#8B93A1`) RGBA packed as `0xRRGGBBAA` for still
+/// own-word sparkle icons across all themes.
 #[no_mangle]
-pub extern "C" fn keytao_key_policy_unfocused_habit_owns_key(
-    session: *mut c_void,
-    keyval: u32,
-    modifiers: u32,
-) -> bool {
-    guard("keytao_key_policy_unfocused_habit_owns_key", false, || {
-        let Some(handle) = session_handle(session) else {
-            return false;
-        };
-        let state = handle.session.peek_state();
-        keytao_core::key_policy::unfocused_habit_list_owns_key(keyval, modifiers, &state)
-    })
+pub extern "C" fn keytao_theme_habit_sparkle_rgba() -> u32 {
+    let c = keytao_theme::ai_card::HABIT_SPARKLE_COLOR;
+    (u32::from(c.red) << 24)
+        | (u32::from(c.green) << 16)
+        | (u32::from(c.blue) << 8)
+        | u32::from(c.alpha)
 }
 
 /// Whether a key must be handed straight to the application instead of librime.
@@ -4268,85 +4262,59 @@ light:
         commit(1);
         runtime.clear_prediction_context();
 
-        // Next commit of 甲 immediately shows habit ["乙"].
+        // Next commit of 甲 immediately shows focused habit ["乙"] with select_keys "1".
         let after = commit(0);
         assert_eq!(after["prediction"], true);
         assert_eq!(after["prediction_source"], "habit");
+        assert_eq!(after["cloud_focused"], true);
+        assert_eq!(after["selectKeys"], "1");
         assert_eq!(after["candidates"][0]["text"], "乙");
+        assert_eq!(keytao_theme_habit_sparkle_rgba(), 0x8B93_A1FF);
 
-        // Exhaustive unfocused habit key rule through FFI across all ASCII & special keys × modifiers:
-        // only plain Tab, Down, Esc (CapsLock ignored) are owned; 第 + 1 stays 第1; Enter is bypassed.
-        let owned_plain = [
+        // Unified prediction list bypass rules through FFI:
+        // Tab, arrows, Esc, and forget chords are NOT bypassed; unmoved Enter/Space/Backspace ARE bypassed.
+        for key in [
             key_policy::XK_TAB,
-            key_policy::XK_DOWN,
-            key_policy::XK_ESCAPE,
-        ];
-        let modifier_cases = [
-            (0u32, true),
-            (keytao_core::RIME_MOD_LOCK, true),
-            (keytao_core::RIME_MOD_SHIFT, false),
-            (keytao_core::RIME_MOD_CONTROL, false),
-            (keytao_core::RIME_MOD_ALT, false),
-            (keytao_core::RIME_MOD_SUPER, false),
-        ];
-        let mut all_keys: Vec<u32> = (0x20u32..=0x7eu32).collect();
-        all_keys.extend_from_slice(&[
-            key_policy::XK_BACK_SPACE,
-            key_policy::XK_TAB,
-            key_policy::XK_RETURN,
-            key_policy::XK_ESCAPE,
-            key_policy::XK_HOME,
             key_policy::XK_LEFT,
-            key_policy::XK_UP,
             key_policy::XK_RIGHT,
+            key_policy::XK_UP,
             key_policy::XK_DOWN,
-            key_policy::XK_PAGE_UP,
-            key_policy::XK_PAGE_DOWN,
-            key_policy::XK_END,
-            key_policy::XK_KP_ENTER,
-            key_policy::XK_DELETE,
-            0xffbe, // F1
-            key_policy::XK_F4,
-        ]);
-        for &key in &all_keys {
-            for &(mods, is_plain) in &modifier_cases {
-                let expected = is_plain && owned_plain.contains(&key);
-                assert_eq!(
-                    keytao_key_policy_unfocused_habit_owns_key(session, key, mods),
-                    expected,
-                    "unfocused habit key rule mismatch for key={key:#x} mods={mods:#x}"
-                );
-            }
+            key_policy::XK_ESCAPE,
+        ] {
+            assert!(
+                !keytao_key_policy_should_bypass(session, key, 0),
+                "owned key {key:#x} must not bypass"
+            );
+            assert!(
+                !keytao_key_policy_should_bypass(session, key, keytao_core::RIME_MOD_LOCK),
+                "owned key {key:#x} with CapsLock must not bypass"
+            );
         }
         assert!(
             keytao_key_policy_should_bypass(session, key_policy::XK_RETURN, 0),
-            "Enter must be bypassed so it sends in the app"
+            "unmoved Enter must be bypassed so it sends in the app"
         );
-        // Re-commit 甲 because should_bypass(Return) dismissed the unfocused habit list.
+        // Re-commit 甲 because should_bypass(Return) dismissed the habit list.
         let after = commit(0);
         assert_eq!(after["prediction_source"], "habit");
-        assert!(!keytao_key_policy_should_bypass(
-            session,
-            key_policy::XK_TAB,
-            0
-        ));
-        assert!(!keytao_key_policy_should_bypass(
-            session,
-            key_policy::XK_DOWN,
-            0
-        ));
-        assert!(!keytao_key_policy_should_bypass(
-            session,
-            key_policy::XK_ESCAPE,
-            0
-        ));
-        // Digit '1' must NOT commit the unfocused habit suggestion (第 + 1 stays 第1).
+        // Digit '2' above count (len=1) dismisses the list and passes through.
+        let after_two_ptr = keytao_session_process_key_json(session, b'2' as u32, 0);
+        let after_two: serde_json::Value =
+            serde_json::from_str(&c_string_arg(after_two_ptr, "two").unwrap()).unwrap();
+        unsafe { keytao_free_string(after_two_ptr) };
+        assert_eq!(after_two["prediction"], false);
+        assert!(after_two["committed"].as_str().unwrap_or("").is_empty());
+
+        // Re-commit 甲: digit '1' commits the habit suggestion "乙" directly!
+        runtime.clear_prediction_context();
+        let after = commit(0);
+        assert_eq!(after["prediction_source"], "habit");
         let after_one_ptr = keytao_session_process_key_json(session, b'1' as u32, 0);
         let after_one: serde_json::Value =
             serde_json::from_str(&c_string_arg(after_one_ptr, "one").unwrap()).unwrap();
         unsafe { keytao_free_string(after_one_ptr) };
         assert_eq!(after_one["prediction"], false);
-        assert!(after_one["committed"].as_str().unwrap_or("").is_empty());
+        assert_eq!(after_one["committed"], "乙");
 
         // Re-trigger habit ["乙"] for the mark_in_use + forget_habit checks below.
         runtime.clear_prediction_context();
@@ -4421,6 +4389,292 @@ light:
         runtime.flush_input_habits();
         assert_eq!(runtime.input_habits_count(), 0);
 
+        keytao_destroy_session(session);
+        runtime.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mirrors macOS `InputController.swift`'s key decision path (`should_bypass`
+    /// -> `process_enter` / `process_key_with_panel`) across all three prediction
+    /// sources (`Ai`, `Mixed`, `Habit`) and every key in the unified table.
+    #[test]
+    fn macos_ffi_key_decision_table_all_three_sources() {
+        const CHILD: &str = "KEYTAO_TEST_FFI_MACOS_PRED_TABLE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::macos_ffi_key_decision_table_all_three_sources",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        use keytao_core::{
+            PredictionCancel, PredictionItem, PredictionKind, PredictionProvider,
+            PredictionRequest, PredictionSource, RIME_MOD_ALT, RIME_MOD_CONTROL, RIME_MOD_LOCK,
+            RIME_MOD_SHIFT, RIME_MOD_SUPER,
+        };
+        use std::sync::mpsc;
+
+        struct ChannelProvider {
+            tx: mpsc::Sender<mpsc::Sender<Vec<PredictionItem>>>,
+        }
+        impl PredictionProvider for ChannelProvider {
+            fn predict(&self, req: &PredictionRequest) -> Result<Vec<PredictionItem>, String> {
+                self.predict_cancellable(req, &PredictionCancel::new())
+            }
+
+            fn predict_cancellable(
+                &self,
+                _: &PredictionRequest,
+                cancel: &PredictionCancel,
+            ) -> Result<Vec<PredictionItem>, String> {
+                let (rtx, rrx) = mpsc::channel();
+                self.tx.send(rtx).map_err(|e| e.to_string())?;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while std::time::Instant::now() < deadline {
+                    if cancel.is_cancelled() {
+                        return Err("cancelled".into());
+                    }
+                    match rrx.recv_timeout(std::time::Duration::from_millis(15)) {
+                        Ok(items) => return Ok(items),
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return Err("dropped".into()),
+                    }
+                }
+                Err("timeout".into())
+            }
+        }
+        let make_items = |words: &[&str]| -> Vec<PredictionItem> {
+            words
+                .iter()
+                .map(|w| PredictionItem {
+                    text: (*w).into(),
+                    kind: PredictionKind::Phrase,
+                    replace: None,
+                    delete_chars: None,
+                    commit_text: None,
+                })
+                .collect()
+        };
+
+        let dir = smoke_fixture::scratch_dir("ffi-macos-pred-table");
+        smoke_fixture::write(&dir).unwrap();
+        let dict_path = dir.join(format!("{}.dict.yaml", smoke_fixture::SCHEMA_ID));
+        let mut dict = std::fs::read_to_string(&dict_path).unwrap();
+        dict.push_str("明天\tmt\n下午\txw\n开会\tkh\n见\tjn\n早上\tzs\n");
+        std::fs::write(&dict_path, dict).unwrap();
+        std::fs::write(
+            dir.join(keytao_core::english_mode::SETTINGS_FILE),
+            r#"{"cloudPrediction":{"enabled":true,"delayMs":50,"composing":false},"inputHabits":{"enabled":true}}"#,
+        )
+        .unwrap();
+
+        let runtime =
+            ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned()).with_ime_host();
+        runtime.init().unwrap();
+        let (req_tx, req_rx) = mpsc::channel();
+        runtime.set_prediction_provider(Some(Arc::new(ChannelProvider { tx: req_tx })));
+        let session_obj = runtime.create_session().unwrap();
+        let session_clone = session_obj.clone();
+        let session = Box::into_raw(Box::new(SessionHandle::new(
+            session_obj,
+            *read_ignore_poison(&SESSION_EPOCH),
+        )))
+        .cast::<c_void>();
+        let (arr_tx, arr_rx) = mpsc::channel();
+        session_clone.set_state_callback(Some(Arc::new(move || {
+            let _ = arr_tx.send(());
+        })));
+
+        let drain_reqs = || {
+            while let Ok(r) = req_rx.try_recv() {
+                let _ = r.send(Vec::new());
+            }
+        };
+        let commit_code = |code: &str| {
+            for ch in code.chars() {
+                let p = keytao_session_process_key_json(session, ch as u32, 0);
+                unsafe { keytao_free_string(p) };
+            }
+            let p = keytao_session_select_candidate_json(session, 0);
+            unsafe { keytao_free_string(p) };
+        };
+        for second in ["xw", "kh", "jn"] {
+            commit_code("mt");
+            drain_reqs();
+            commit_code(second);
+            drain_reqs();
+            runtime.clear_prediction_context();
+        }
+
+        let send_next_ai = |reply_items: Vec<PredictionItem>| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let r = req_rx.recv_timeout(remaining).unwrap();
+                if r.send(reply_items.clone()).is_ok() {
+                    break;
+                }
+            }
+        };
+
+        let spawn = |source: PredictionSource| {
+            runtime.clear_prediction_context();
+            drain_reqs();
+            while arr_rx.try_recv().is_ok() {}
+            match source {
+                PredictionSource::Habit => {
+                    session_clone.set_instant_habits(true);
+                    commit_code("mt");
+                    if let Ok(r) = req_rx.try_recv() {
+                        let _ = r.send(Vec::new());
+                    }
+                    assert_eq!(
+                        session_clone.peek_state().prediction_source,
+                        Some(PredictionSource::Habit)
+                    );
+                }
+                PredictionSource::Ai => {
+                    session_clone.set_instant_habits(false);
+                    commit_code("zs");
+                    send_next_ai(make_items(&["方案", "进度", "结果"]));
+                    while session_clone.peek_state().prediction_source != Some(PredictionSource::Ai)
+                        || session_clone.peek_state().prediction_loading
+                    {
+                        arr_rx
+                            .recv_timeout(std::time::Duration::from_secs(5))
+                            .unwrap();
+                    }
+                }
+                PredictionSource::Mixed => {
+                    session_clone.set_instant_habits(true);
+                    commit_code("mt");
+                    send_next_ai(make_items(&["下午"]));
+                    while session_clone.peek_state().prediction_source
+                        != Some(PredictionSource::Mixed)
+                        || session_clone.peek_state().prediction_loading
+                    {
+                        arr_rx
+                            .recv_timeout(std::time::Duration::from_secs(5))
+                            .unwrap();
+                    }
+                }
+            }
+            assert_eq!(session_clone.peek_state().candidates.len(), 3);
+        };
+
+        // Exact macOS InputController.swift decision: returns (eaten, prediction_still_open).
+        let mac_handle = |keyval: u32, mods: u32| -> (bool, bool) {
+            if mods & RIME_MOD_SUPER != 0 {
+                runtime.clear_prediction_context();
+                return (false, session_clone.peek_state().prediction);
+            }
+            if keytao_key_policy_should_bypass(session, keyval, mods) {
+                keytao_session_key_left_to_application(session, keyval, mods);
+                return (false, session_clone.peek_state().prediction);
+            }
+            let ptr = if keytao_key_policy_is_enter(keyval)
+                && mods & (RIME_MOD_CONTROL | RIME_MOD_ALT) == 0
+            {
+                keytao_session_process_enter_json(session)
+            } else {
+                keytao_session_process_key_with_panel_json(session, keyval, mods, true, false)
+            };
+            let val: serde_json::Value =
+                serde_json::from_str(&c_string_arg(ptr, "mac").unwrap()).unwrap();
+            unsafe { keytao_free_string(ptr) };
+            (
+                val["accepted"].as_bool().unwrap_or(false),
+                session_clone.peek_state().prediction,
+            )
+        };
+
+        for source in [
+            PredictionSource::Ai,
+            PredictionSource::Mixed,
+            PredictionSource::Habit,
+        ] {
+            // Owned and eaten keys (plain & CapsLock): Tab, 1..=3, arrows, Esc.
+            for (key, mods, stays_open) in [
+                (key_policy::XK_TAB, 0, false),
+                (key_policy::XK_TAB, RIME_MOD_LOCK, false),
+                (b'1' as u32, 0, false),
+                (b'2' as u32, 0, false),
+                (b'3' as u32, RIME_MOD_LOCK, false),
+                (key_policy::XK_LEFT, 0, true),
+                (key_policy::XK_UP, 0, true),
+                (key_policy::XK_RIGHT, 0, true),
+                (key_policy::XK_DOWN, 0, true),
+                (key_policy::XK_ESCAPE, 0, false),
+            ] {
+                spawn(source);
+                let (eaten, open) = mac_handle(key, mods);
+                assert!(eaten, "mac {source:?} key={key:#x} mods={mods:#x} must be eaten");
+                assert_eq!(open, stays_open, "mac {source:?} key={key:#x} open state");
+            }
+
+            // Unmoved Space / Enter / KP_Enter, digit above count, Backspace, Delete, Home, End, chords -> passed to app & list closed.
+            for (key, mods) in [
+                (key_policy::XK_SPACE, 0),
+                (key_policy::XK_RETURN, 0),
+                (key_policy::XK_KP_ENTER, 0),
+                (b'4' as u32, 0),
+                (key_policy::XK_BACK_SPACE, 0),
+                (key_policy::XK_DELETE, 0),
+                (key_policy::XK_HOME, 0),
+                (key_policy::XK_END, 0),
+                (b'c' as u32, RIME_MOD_CONTROL),
+                (key_policy::XK_TAB, RIME_MOD_SHIFT),
+                (key_policy::XK_LEFT, RIME_MOD_ALT),
+                (b'v' as u32, RIME_MOD_SUPER),
+            ] {
+                spawn(source);
+                let (eaten, open) = mac_handle(key, mods);
+                assert!(!eaten, "mac {source:?} key={key:#x} mods={mods:#x} must pass to app");
+                assert!(!open, "mac {source:?} key={key:#x} mods={mods:#x} must close list");
+            }
+
+            // Space & Enter AFTER arrow move -> eaten and list closed.
+            for confirm in [key_policy::XK_SPACE, key_policy::XK_RETURN, key_policy::XK_KP_ENTER] {
+                spawn(source);
+                assert_eq!(mac_handle(key_policy::XK_RIGHT, 0), (true, true));
+                assert_eq!(mac_handle(confirm, 0), (true, false));
+            }
+        }
+
+        // Forget chord check: Ai -> passed to app; Habit & Mixed -> eaten!
+        // Run after the non-destructive loop above because forgetting removes a habit.
+        for source in [
+            PredictionSource::Ai,
+            PredictionSource::Mixed,
+            PredictionSource::Habit,
+        ] {
+            runtime.clear_prediction_context();
+            drain_reqs();
+            while arr_rx.try_recv().is_ok() {}
+            if source == PredictionSource::Habit {
+                session_clone.set_instant_habits(true);
+                commit_code("mt");
+                if let Ok(r) = req_rx.try_recv() {
+                    let _ = r.send(Vec::new());
+                }
+            } else {
+                spawn(source);
+            }
+            let (eaten, _) = mac_handle(key_policy::XK_DELETE, RIME_MOD_CONTROL);
+            assert_eq!(
+                eaten,
+                matches!(source, PredictionSource::Habit | PredictionSource::Mixed),
+                "mac {source:?} Ctrl+Delete forget chord"
+            );
+        }
+
+        drain_reqs();
+        runtime.set_prediction_provider(None);
         keytao_destroy_session(session);
         runtime.shutdown().unwrap();
         let _ = std::fs::remove_dir_all(&dir);

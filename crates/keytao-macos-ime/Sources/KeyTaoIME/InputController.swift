@@ -244,8 +244,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
 
     private func hostApplicationWentAway(_ notification: Notification) {
         guard !hasComposition,
-              normalCandidateModel?.isPrediction == true
-                || normalCandidateModel?.isPredictionLoading == true
+              normalCandidateModel?.hasVisiblePrediction == true
                 || ownedCandidatePanel?.isShowingCandidates == true else { return }
         if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
            let clientBundle = activeClient?.bundleIdentifier(),
@@ -275,7 +274,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         // The composition belongs to the client that is going away, so it has to
         // be handed back before the session is dropped; otherwise the client
         // keeps underlined marked text nobody owns any more.
-        if hasComposition || hasMarkedText || normalCandidateModel?.isPrediction == true {
+        if hasComposition || hasMarkedText || normalCandidateModel?.hasVisiblePrediction == true {
             endComposition(commit: true, client: client)
         }
         guard inputContextGeneration.isCurrent(generation) else {
@@ -429,7 +428,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
                 } else {
                     keytao_clear_prediction_context()
                 }
-                if normalCandidateModel?.isPrediction == true {
+                if normalCandidateModel?.hasVisiblePrediction == true {
                     normalCandidateModel = nil
                     hideCandidates()
                 }
@@ -450,7 +449,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
             // Nothing librime can be told about this key. Handing it to the app
             // while marked text is still on screen would interleave the two, so
             // the composition is closed first.
-            if hasComposition || hasMarkedText || normalCandidateModel?.isPrediction == true {
+            if hasComposition || hasMarkedText || normalCandidateModel?.hasVisiblePrediction == true {
                 commitComposition(sender)
             }
             return false
@@ -459,8 +458,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         // flag skips the call only during real composition. Core routes
         // prediction keys even while the placeholder owns marked text.
         if !hasComposition, keytao_key_policy_should_bypass(session, keyval, modifiers) {
-            let hadStandalonePrediction = normalCandidateModel?.isPrediction == true
-                || normalCandidateModel?.isPredictionLoading == true
+            let hadStandalonePrediction = normalCandidateModel?.hasVisiblePrediction == true
             if hasMarkedText {
                 clearMarkedText(client: sender as? IMKTextInput)
             }
@@ -470,7 +468,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
             }
             // Notify core off the disk path: discards held-back habit pair on
             // Backspace/Delete, breaks habit chain on Enter/Space/navigation,
-            // and clears any unfocused prediction overlay.
+            // and clears any post-commit prediction overlay.
             keytao_session_key_left_to_application(session, keyval, modifiers)
             if Self.clearsPredictionContextOnBypass(keyval) {
                 keytao_clear_prediction_context()
@@ -586,7 +584,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
     // MARK: Commit / cancel
 
     override func commitComposition(_ sender: Any!) {
-        let shouldEndComposition = hasComposition || hasMarkedText || normalCandidateModel?.isPrediction == true
+        let shouldEndComposition = hasComposition || hasMarkedText || normalCandidateModel?.hasVisiblePrediction == true
         let generation = invalidateInputContext()
         resetDeploymentInput()
         clearPendingChordReleases()
@@ -706,7 +704,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
 
         let suppressStandalonePrediction = isLiveBarActiveOnSelf
             && !state.hasComposition
-            && (state.prediction || state.predictionLoading)
+            && state.hasVisiblePrediction
         if suppressStandalonePrediction
             || (!state.predictionLoading && state.candidatePanel.candidates.isEmpty && (state.preedit.isEmpty || theme.ui.effectiveEmbeddedComposition)) {
             normalCandidateModel = nil
@@ -1187,7 +1185,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
     private func showCandidates(_ model: KeyTaoPanelModel, client: IMKTextInput?, theme: ImeTheme) {
         let generation = inputContextGeneration.current
         guard isActive,
-              !theme.ui.hideCandidatePanel || model.isPackageSwitcher || model.isPrediction || model.isPredictionLoading || showingDeploymentHint else {
+              !theme.ui.hideCandidatePanel || model.isPackageSwitcher || model.hasVisiblePrediction || showingDeploymentHint else {
             hideCandidates()
             return
         }
@@ -1597,8 +1595,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
             isActive: isActive
         )
         keytao_clear_prediction_context()
-        if normalCandidateModel?.isPrediction == true
-            || normalCandidateModel?.isPredictionLoading == true
+        if normalCandidateModel?.hasVisiblePrediction == true
             || (hasMarkedText && !hasComposition) {
             normalCandidateModel = nil
             hideCandidates()
@@ -1674,7 +1671,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
     func prepareForVoiceDictation(client: AnyObject) -> Bool {
         guard let imkClient = client as? IMKTextInput else { return false }
         guard !IsSecureEventInputEnabled() else { return false }
-        if hasComposition || hasMarkedText || normalCandidateModel?.isPrediction == true {
+        if hasComposition || hasMarkedText || normalCandidateModel?.hasVisiblePrediction == true {
             let commitTarget = liveVoiceClient().flatMap {
                 sameVoiceClient(imkClient, $0) ? $0 : nil
             } ?? imkClient
@@ -1691,7 +1688,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         let commitTarget = liveVoiceClient().flatMap {
             sameVoiceClient(expectedClient, $0) ? $0 : nil
         } ?? expectedClient
-        if hasComposition || hasMarkedText || normalCandidateModel?.isPrediction == true {
+        if hasComposition || hasMarkedText || normalCandidateModel?.hasVisiblePrediction == true {
             _ = withObjCExceptionCatch {
                 self.commitComposition(commitTarget)
             }
@@ -1920,11 +1917,11 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
 
     private static func activeImePopupController() -> KeyTaoInputController? {
         if let focused = focusedController,
-           focused.hasComposition || focused.normalCandidateModel?.isPrediction == true || focused.ownedCandidatePanel?.isShowingCandidates == true {
+           focused.hasComposition || focused.normalCandidateModel?.hasVisiblePrediction == true || focused.ownedCandidatePanel?.isShowingCandidates == true {
             return focused
         }
         return controllers.allObjects.first {
-            $0.hasComposition || $0.normalCandidateModel?.isPrediction == true || $0.ownedCandidatePanel?.isShowingCandidates == true
+            $0.hasComposition || $0.normalCandidateModel?.hasVisiblePrediction == true || $0.ownedCandidatePanel?.isShowingCandidates == true
         }
     }
 
@@ -1933,7 +1930,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
             clearMarkedText(client: activeClient)
         }
         keytao_clear_prediction_context()
-        if normalCandidateModel?.isPrediction == true || ownedCandidatePanel?.isShowingCandidates == true {
+        if normalCandidateModel?.hasVisiblePrediction == true || ownedCandidatePanel?.isShowingCandidates == true {
             normalCandidateModel = nil
             hideCandidates()
         }
@@ -1952,7 +1949,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         guard let host = NSWorkspace.shared.frontmostApplication,
               host.processIdentifier != ProcessInfo.processInfo.processIdentifier,
               client.bundleIdentifier() == host.bundleIdentifier else { return }
-        if hasComposition || hasMarkedText || normalCandidateModel?.isPrediction == true {
+        if hasComposition || hasMarkedText || normalCandidateModel?.hasVisiblePrediction == true {
             commitComposition(client)
         }
         guard isActive, activeClient === client, !hasMarkedText else { return }
@@ -1965,7 +1962,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
             }
             return (
                 hasComposition: active.hasComposition,
-                hasVisiblePopup: active.normalCandidateModel?.isPrediction == true || active.ownedCandidatePanel?.isShowingCandidates == true
+                hasVisiblePopup: active.normalCandidateModel?.hasVisiblePrediction == true || active.ownedCandidatePanel?.isShowingCandidates == true
             )
         }
         panel.dismissImePopup = {
@@ -2102,7 +2099,7 @@ final class KeyTaoInputController: IMKInputController, VoiceTextClientController
         guard let host = NSWorkspace.shared.frontmostApplication,
               host.processIdentifier != ProcessInfo.processInfo.processIdentifier,
               client.bundleIdentifier() == host.bundleIdentifier else { return }
-        if normalCandidateModel?.isPrediction == true {
+        if normalCandidateModel?.hasVisiblePrediction == true {
             dismissVisiblePredictionPopup()
         }
         guard isActive, activeClient === client else { return }

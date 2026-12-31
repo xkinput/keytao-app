@@ -7,16 +7,42 @@ use std::time::Instant;
 
 impl ImeRuntimeSession {
     pub(super) fn prediction_state(&self) -> Option<ImeState> {
-        lock_ignore_poison(&self.pending).prediction.overlay.clone()
+        let pending = lock_ignore_poison(&self.pending);
+        let mut overlay = pending.prediction.overlay.clone()?;
+        overlay.prediction_loading = matches!(
+            pending.prediction.loading,
+            Some(prediction::LoadingState::PostCommit)
+        );
+        Some(overlay)
     }
 
     /// Tell the overlay that the user is actively interacting with the current
     /// prediction list (e.g., touched/scrolled on a phone), preventing an
     /// in-flight AI reply from swapping or reordering the visible items.
     pub fn mark_prediction_in_use(&self) {
-        let mut pending = lock_ignore_poison(&self.pending);
-        if pending.prediction.overlay.is_some() {
-            pending.prediction.overlay_in_use = true;
+        let callback = {
+            let mut pending = lock_ignore_poison(&self.pending);
+            if pending.prediction.overlay.is_some() {
+                pending.prediction.overlay_in_use = true;
+                let was_loading = matches!(
+                    pending.prediction.loading,
+                    Some(prediction::LoadingState::PostCommit)
+                );
+                if was_loading {
+                    pending.prediction.loading = None;
+                    if let Some(ov) = pending.prediction.overlay.as_mut() {
+                        ov.prediction_loading = false;
+                    }
+                    pending.state_callback.clone()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(callback) = callback {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback()));
         }
     }
 
@@ -73,13 +99,13 @@ impl ImeRuntimeSession {
                                 overlay.prediction_source = Some(PredictionSource::Ai);
                             }
                         }
-                        if overlay.cloud_focused
-                            || overlay.prediction_source != Some(PredictionSource::Habit)
-                        {
-                            overlay.select_keys =
-                                Some("123456789"[..overlay.page_size.min(9)].into());
-                        }
+                        overlay.select_keys =
+                            Some("123456789"[..overlay.page_size.min(9)].into());
                     }
+                    overlay.prediction_loading = matches!(
+                        ctx.loading,
+                        Some(prediction::LoadingState::PostCommit)
+                    );
                     Some(overlay.clone())
                 }
             } else {
@@ -97,10 +123,17 @@ impl ImeRuntimeSession {
     /// key path when an input field gets focus or the keyboard is shown).
     pub fn sync_input_habits(&self) {
         if self.prediction.sync_habits_now() {
-            let mut pending = lock_ignore_poison(&self.pending);
-            self.prediction.cancel_queued(&self.pending);
-            pending.prediction.habit_chain.discard_and_break();
-            pending.prediction.clear();
+            let callback = {
+                let mut pending = lock_ignore_poison(&self.pending);
+                let had_visible = pending.prediction.has_visible_ui();
+                self.prediction.cancel_queued(&self.pending);
+                pending.prediction.habit_chain.discard_and_break();
+                pending.prediction.clear();
+                had_visible.then(|| pending.state_callback.clone()).flatten()
+            };
+            if let Some(callback) = callback {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback()));
+            }
         }
     }
 
@@ -154,29 +187,43 @@ impl ImeRuntimeSession {
         action: impl FnOnce(&mut PredictionCommits) -> T,
         state: impl FnOnce(&mut T) -> Option<&mut ImeState>,
     ) -> T {
-        self.observe_input(None, action, state)
+        self.observe_input(None, false, action, state)
     }
 
     pub(super) fn observe_input<T>(
         &self,
         key_presses: Option<usize>,
+        modifier_only_presses: bool,
         action: impl FnOnce(&mut PredictionCommits) -> T,
         state: impl FnOnce(&mut T) -> Option<&mut ImeState>,
     ) -> T {
         let is_release_only = key_presses == Some(0);
-        let (generation, overlapping, composing, navigated_native_candidates) = {
+        let (
+            generation,
+            overlapping,
+            composing,
+            navigated_native_candidates,
+            selection_explicit,
+            preserve_post_commit,
+        ) = {
             let mut pending = lock_ignore_poison(&self.pending);
             let context = &mut pending.prediction;
             let now = Instant::now();
-            for _ in 0..key_presses.unwrap_or(0).min(4) {
-                context.record_input(now);
+            if !modifier_only_presses {
+                for _ in 0..key_presses.unwrap_or(0).min(4) {
+                    context.record_input(now);
+                }
             }
             // Releases can arrive in a separate batch after native candidate navigation.
             let navigated_native_candidates =
                 std::mem::take(&mut context.navigated_native_candidates) && is_release_only;
+            let selection_explicit = context.selection_explicit;
+            let preserve_post_commit = is_release_only
+                || (modifier_only_presses
+                    && (context.has_post_commit_ui() || context.armed.is_some()));
             context.active_entries += 1;
             let composing = context.composing.take();
-            let generation = if is_release_only && !navigated_native_candidates {
+            let generation = if preserve_post_commit && !navigated_native_candidates {
                 context.generation
             } else {
                 self.prediction.cancel_queued(&self.pending);
@@ -187,11 +234,14 @@ impl ImeRuntimeSession {
                 context.active_entries > 1,
                 composing,
                 navigated_native_candidates,
+                selection_explicit,
+                preserve_post_commit,
             )
         };
         let _entry = PredictionEntry(&self.pending);
         let mut commits = PredictionCommits {
             composing: composing.map(|overlay| (generation, overlay)),
+            selection_explicit,
             navigated_native_candidates,
             ..PredictionCommits::default()
         };
@@ -327,18 +377,27 @@ impl ImeRuntimeSession {
             self.prediction.schedule_habit_flush(true);
         }
 
-        if is_release_only && !navigated_native_candidates && state.committed.is_none() {
-            // M1 & Small 1: Keep frontend state and core overlay strictly
-            // identical across key releases while preserving any mode toggle
-            // (e.g. solo-Shift) that Rime applied on the release.
+        if preserve_post_commit && !navigated_native_candidates && state.committed.is_none() {
+            // Keep frontend state and core overlay strictly identical across
+            // key releases and modifier-only presses while preserving any mode
+            // toggle (e.g. solo-Shift) that Rime applied.
             if state.preedit.is_empty() && state.candidates.is_empty() {
+                let loading_post_commit = matches!(
+                    context.loading,
+                    Some(prediction::LoadingState::PostCommit)
+                );
                 if let Some(overlay) = context.overlay.as_mut() {
                     overlay.ascii_mode = state.ascii_mode;
                     overlay.schema_id = state.schema_id.clone();
                     overlay.schema_name = state.schema_name.clone();
+                    overlay.prediction_loading = loading_post_commit;
                     let switch_hint = state.switch_hint.take();
                     *state = overlay.clone();
                     state.switch_hint = switch_hint;
+                } else if loading_post_commit {
+                    state.prediction_loading = true;
+                    state.is_last_page = true;
+                    state.page = 0;
                 }
             } else if !state.prediction {
                 context.overlay = None;
@@ -352,9 +411,13 @@ impl ImeRuntimeSession {
 
         let space = commits.space;
         let navigated = commits.navigated_native_candidates;
+        let enter_committed = commits.had_enter_press;
+        if enter_committed {
+            context.armed = None;
+        }
 
         // 1. Habits source (completely independent of AI; zero disk I/O on key path).
-        if !overlapping && idle && habits_allowed && habit_suggestable {
+        if !enter_committed && !overlapping && idle && habits_allowed && habit_suggestable {
             if let Some(lookup) = LookupContext::from_chain(&context.habit_chain) {
                 if context.instant_habits {
                     let habits = self.prediction.suggest_habits_now(&lookup);
@@ -370,9 +433,9 @@ impl ImeRuntimeSession {
                         state.prediction = true;
                         state.prediction_source = Some(PredictionSource::Habit);
                         state.prediction_loading = false;
-                        state.cloud_focused = false;
+                        state.cloud_focused = overlay.cloud_focused;
                         state.highlighted_candidate_index = 0;
-                        state.select_keys = None;
+                        state.select_keys = overlay.select_keys.clone();
                         context.ai_candidate_texts.clear();
                         context.active_habits = habits;
                         context.habit_context = Some(lookup);
@@ -414,7 +477,7 @@ impl ImeRuntimeSession {
                 self.prediction.record_metrics(metrics);
             }
             return result;
-        } else if idle && space {
+        } else if !enter_committed && idle && space {
             // M12: With trigger = "space", send current habits to AI too.
             if habits_allowed && context.active_habits.is_empty() {
                 if let Some(lookup) = LookupContext::from_chain(&context.habit_chain) {
@@ -426,7 +489,7 @@ impl ImeRuntimeSession {
                 }
             }
             self.prediction.request(&self.pending, context, state, 0);
-        } else if idle && recorded_ai {
+        } else if !enter_committed && idle && recorded_ai {
             match context.settings.trigger {
                 PredictionTrigger::Auto => {
                     self.prediction.request(
@@ -511,26 +574,6 @@ impl ImeRuntimeSession {
             .map(Self::without_prediction)
     }
 
-    /// Commit the highlighted item when the user pressed Enter inside a
-    /// habit-only list that they had already entered with Down.
-    pub(super) fn commit_focused_habit_enter(&self) -> Option<KeyProcessResult> {
-        let mut pending = lock_ignore_poison(&self.pending);
-        let context = &mut pending.prediction;
-        let is_focused_habit = context.overlay.as_ref().is_some_and(|s| {
-            s.prediction_source == Some(PredictionSource::Habit) && s.cloud_focused
-        });
-        if !is_focused_habit {
-            return None;
-        }
-        let state = context.overlay.take()?;
-        let index = state.highlighted_candidate_index;
-        let state = Self::commit_prediction(context, state, index)?;
-        Some(KeyProcessResult {
-            state,
-            accepted: true,
-        })
-    }
-
     /// Drop post-commit inline-replacement candidates from the active prediction
     /// overlay unless `keep_replacement(replace, replace_tail)` returns `true`.
     /// Pure suggestions that only add text are preserved. Returns `true` if the
@@ -593,13 +636,7 @@ impl ImeRuntimeSession {
                 }
             }
             overlay.page_size = overlay.candidates.len();
-            overlay.select_keys = if overlay.cloud_focused
-                || overlay.prediction_source != Some(PredictionSource::Habit)
-            {
-                Some("123456789"[..overlay.page_size.min(9)].into())
-            } else {
-                None
-            };
+            overlay.select_keys = Some("123456789"[..overlay.page_size.min(9)].into());
             overlay.highlighted_candidate_index = new_highlighted.unwrap_or(0);
         }
         true
@@ -641,11 +678,16 @@ impl ImeRuntimeSession {
         commits: &mut PredictionCommits,
     ) -> Option<KeyProcessResult> {
         for &(key, mask) in keys {
-            if mask & RIME_RELEASE_MASK == 0 && rime_modifier_mask(mask) == 0 {
-                if key == key_policy::XK_SPACE {
-                    commits.had_space_press = true;
-                } else if key == key_policy::XK_TAB {
-                    commits.had_tab_press = true;
+            if mask & RIME_RELEASE_MASK == 0 {
+                if key_policy::is_enter_key(key) {
+                    commits.had_enter_press = true;
+                }
+                if rime_modifier_mask(mask) == 0 {
+                    if key == key_policy::XK_SPACE {
+                        commits.had_space_press = true;
+                    } else if key == key_policy::XK_TAB {
+                        commits.had_tab_press = true;
+                    }
                 }
             }
         }
@@ -653,11 +695,13 @@ impl ImeRuntimeSession {
         let intercept = {
             let mut pending = lock_ignore_poison(&self.pending);
             let context = &mut pending.prediction;
-            // Only the first press can use the previous commit's Space trigger.
+            // Only the first non-modifier press can use the previous commit's Space trigger.
             let first_press = context.armed.as_ref().and_then(|_| {
                 keys.iter()
                     .copied()
-                    .find(|(_, mask)| mask & RIME_RELEASE_MASK == 0)
+                    .find(|&(key, mask)| {
+                        mask & RIME_RELEASE_MASK == 0 && !key_policy::is_modifier_keysym(key)
+                    })
             });
             let armed_space = first_press
                 .is_some_and(|(key, mask)| key == key_policy::XK_SPACE && rime_modifier_mask(mask) == 0);
@@ -851,7 +895,7 @@ impl ImeRuntimeSession {
         })
     }
 
-    fn process_prediction_key(
+    pub(super) fn process_prediction_key(
         &self,
         key: u32,
         mask: u32,
@@ -874,13 +918,20 @@ impl ImeRuntimeSession {
             return None;
         };
 
-        // M1 & Small 1: Key releases never dismiss an active overlay. Consume
-        // focused arrow releases; let other releases (solo-Shift, chord
-        // releases) fall through to Rime while keeping the overlay intact.
-        if mask & RIME_RELEASE_MASK != 0 {
-            let is_arrow_release = (rime_modifier_mask(mask) & !RIME_RELEASE_MASK) == 0
+        // Key releases and modifier-only presses (e.g. Shift_L before
+        // Shift+Delete on Linux, or solo-Shift over an open list) never
+        // dismiss an active overlay. Consume focused arrow releases; let
+        // modifier presses and other releases fall through to Rime while
+        // keeping the overlay intact.
+        if mask & RIME_RELEASE_MASK != 0 || key_policy::is_modifier_keysym(key) {
+            let is_arrow_release = mask & RIME_RELEASE_MASK != 0
+                && (rime_modifier_mask(mask) & !RIME_RELEASE_MASK) == 0
                 && matches!(key, XK_UP | XK_LEFT | XK_DOWN | XK_RIGHT)
                 && state.cloud_focused;
+            state.prediction_loading = matches!(
+                context.loading,
+                Some(prediction::LoadingState::PostCommit)
+            );
             context.overlay = Some(state.clone());
             if is_arrow_release {
                 return Some(KeyProcessResult {
@@ -900,134 +951,83 @@ impl ImeRuntimeSession {
 
         let is_habit_only = state.prediction_source == Some(PredictionSource::Habit);
 
-        // M1/M2/Rule 8: Single rule shared with every frontend (`unfocused_habit_list_owns_key`).
-        // Only plain Tab, Down, and Esc belong to an unfocused desktop habit list (CapsLock ignored);
-        // every other key closes it on press and behaves as if there were no list.
-        if state.is_unfocused_habit_prediction() {
-            if unfocused_habit_list_owns_key(key, mask, &state) {
-                match key {
-                    XK_TAB => {
-                        state = Self::commit_prediction(context, state, 0)?;
+        match prediction_list_key_action(key, mask, &state, commits.selection_explicit) {
+            Some(PredictionListKeyAction::ForgetHabit) => {
+                let target = state
+                    .candidates
+                    .get(state.highlighted_candidate_index)
+                    .map(|c| c.text.clone());
+                context.overlay_in_use = true;
+                context.overlay = Some(state);
+                drop(pending);
+                if let Some(text) = target {
+                    if let Some(updated) = self.forget_habit_suggestion(&text) {
                         return Some(KeyProcessResult {
-                            state,
+                            state: updated,
                             accepted: true,
                         });
                     }
-                    XK_ESCAPE => {
+                }
+                None
+            }
+            Some(PredictionListKeyAction::Move { forward }) => {
+                let count = state.candidates.len();
+                let index = state.highlighted_candidate_index.min(count - 1);
+                state.highlighted_candidate_index =
+                    (index + if forward { 1 } else { count - 1 }) % count;
+                state.prediction_loading = false;
+                context.overlay_in_use = true;
+                context.selection_explicit = true;
+                commits.selection_explicit = true;
+                context.overlay = Some(state.clone());
+                Some(KeyProcessResult {
+                    state,
+                    accepted: true,
+                })
+            }
+            Some(PredictionListKeyAction::Dismiss) => Some(KeyProcessResult {
+                state: Self::without_prediction(state),
+                accepted: true,
+            }),
+            Some(PredictionListKeyAction::Accept(index)) => {
+                let source = if key == XK_TAB {
+                    AiAcceptSource::Tab
+                } else if key == XK_SPACE {
+                    AiAcceptSource::Space
+                } else {
+                    AiAcceptSource::Other
+                };
+                let (is_correction, is_ai) = state.candidates.get(index).map_or((false, false), |c| {
+                    (
+                        c.replace.is_some(),
+                        !is_habit_only && context.ai_candidate_texts.contains(&c.text),
+                    )
+                });
+                state = Self::commit_prediction(context, state, index)?;
+                if state.committed.is_some() && is_ai {
+                    commits.record_ai_accept(source, is_correction);
+                }
+                Some(KeyProcessResult {
+                    state,
+                    accepted: true,
+                })
+            }
+            None => {
+                if key == XK_SPACE
+                    && rime_modifier_mask(mask) == 0
+                    && self.prediction.has_provider()
+                {
+                    if let Some(armed) = context.armed.take() {
+                        commits.space = true;
                         return Some(KeyProcessResult {
-                            state: Self::without_prediction(state),
+                            state: armed,
                             accepted: true,
                         });
                     }
-                    XK_DOWN => {
-                        state.cloud_focused = true;
-                        state.highlighted_candidate_index = 0;
-                        state.select_keys =
-                            Some("123456789"[..state.candidates.len().min(9)].into());
-                        context.overlay_in_use = true;
-                        context.selection_explicit = true;
-                        context.overlay = Some(state.clone());
-                        return Some(KeyProcessResult {
-                            state,
-                            accepted: true,
-                        });
-                    }
-                    _ => unreachable!(),
                 }
+                None
             }
-            if key == XK_SPACE && rime_modifier_mask(mask) == 0 && self.prediction.has_provider() {
-                if let Some(armed) = context.armed.take() {
-                    commits.space = true;
-                    return Some(KeyProcessResult {
-                        state: armed,
-                        accepted: true,
-                    });
-                }
-            }
-            return None;
         }
-
-        let mods = rime_modifier_mask(mask);
-        let plain = mods == 0;
-        let is_delete_habit_chord = state.cloud_focused
-            && matches!(
-                state.prediction_source,
-                Some(PredictionSource::Habit | PredictionSource::Mixed)
-            )
-            && matches!(mods, RIME_MOD_SHIFT | RIME_MOD_CONTROL)
-            && matches!(key, XK_DELETE | XK_BACK_SPACE);
-        if is_delete_habit_chord {
-            let target = state
-                .candidates
-                .get(state.highlighted_candidate_index)
-                .map(|c| c.text.clone());
-            context.overlay = Some(state);
-            drop(pending);
-            if let Some(text) = target {
-                if let Some(updated) = self.forget_habit_suggestion(&text) {
-                    return Some(KeyProcessResult {
-                        state: updated,
-                        accepted: true,
-                    });
-                }
-            }
-            return None;
-        }
-        let arrow = match (key, CandidateArrowAction::from_keycode(key)) {
-            (XK_UP | XK_LEFT, _)
-            | (
-                _,
-                Some(CandidateArrowAction::PreviousCandidate | CandidateArrowAction::PreviousPage),
-            ) => Some(false),
-            (XK_DOWN | XK_RIGHT, _)
-            | (_, Some(CandidateArrowAction::NextCandidate | CandidateArrowAction::NextPage)) => {
-                Some(true)
-            }
-            _ => None,
-        };
-        if let Some(forward) = arrow.filter(|_| plain) {
-            let count = state.candidates.len();
-            let index = state.highlighted_candidate_index;
-            state.highlighted_candidate_index =
-                (index + if forward { 1 } else { count - 1 }) % count;
-            context.overlay_in_use = true;
-            context.selection_explicit = true;
-            context.overlay = Some(state.clone());
-        } else if plain {
-            let (index, source) = match key {
-                XK_TAB => (state.highlighted_candidate_index, AiAcceptSource::Tab),
-                XK_SPACE if is_habit_only => {
-                    (state.highlighted_candidate_index, AiAcceptSource::Space)
-                }
-                k if is_habit_only && is_enter_key(k) => {
-                    (state.highlighted_candidate_index, AiAcceptSource::Other)
-                }
-                0x31..=0x39 => ((key - 0x31) as usize, AiAcceptSource::Other),
-                XK_ESCAPE => {
-                    return Some(KeyProcessResult {
-                        state: Self::without_prediction(state),
-                        accepted: true,
-                    });
-                }
-                _ => return None,
-            };
-            let (is_correction, is_ai) = state.candidates.get(index).map_or((false, false), |c| {
-                (
-                    c.replace.is_some(),
-                    !is_habit_only && context.ai_candidate_texts.contains(&c.text),
-                )
-            });
-            state = Self::commit_prediction(context, state, index)?;
-            if state.committed.is_some() && is_ai {
-                commits.record_ai_accept(source, is_correction);
-            }
-        } else {
-            return None;
-        }
-        Some(KeyProcessResult {
-            state,
-            accepted: true,
-        })
     }
 
     pub(super) fn select_prediction_with_kind(&self, index: usize) -> Option<(ImeState, bool, bool)> {
@@ -1140,25 +1140,37 @@ impl ImeRuntimeSession {
     /// Cmd+Backspace or Cmd+Z). Discards any held-back habit pair instead of
     /// learning it, clears the prediction context, and performs zero disk I/O.
     pub fn discard_prediction_after_delete(&self) {
-        let mut pending = lock_ignore_poison(&self.pending);
-        self.prediction.cancel_queued(&self.pending);
-        pending.prediction.habit_chain.discard_and_break();
-        pending.prediction.clear();
+        let callback = {
+            let mut pending = lock_ignore_poison(&self.pending);
+            let had_visible = pending.prediction.has_visible_ui();
+            self.prediction.cancel_queued(&self.pending);
+            pending.prediction.habit_chain.discard_and_break();
+            pending.prediction.clear();
+            had_visible.then(|| pending.state_callback.clone()).flatten()
+        };
+        if let Some(callback) = callback {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback()));
+        }
     }
 
     pub fn invalidate_prediction_context(&self) {
         // R2: Zero disk I/O on the key path; finalized pairs are written on
         // the background worker (which observes any external clear first).
-        let finalized = {
+        let (finalized, callback) = {
             let mut pending = lock_ignore_poison(&self.pending);
+            let had_visible = pending.prediction.has_visible_ui();
             self.prediction.cancel_queued(&self.pending);
             let pair = pending.prediction.habit_chain.finalize_and_break();
             pending.prediction.clear();
-            pair
+            let cb = had_visible.then(|| pending.state_callback.clone()).flatten();
+            (pair, cb)
         };
         if let Some(pair) = finalized {
             self.prediction.learn_pending_habit(pair);
             self.prediction.schedule_habit_flush(true);
+        }
+        if let Some(callback) = callback {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback()));
         }
     }
 
@@ -1185,17 +1197,22 @@ impl ImeRuntimeSession {
             self.invalidate_prediction_context();
             return;
         }
-        let finalized = {
+        let (finalized, callback) = {
             let mut pending = lock_ignore_poison(&self.pending);
+            let had_visible = pending.prediction.has_visible_ui();
             self.prediction.cancel_queued(&self.pending);
             let pair = pending.prediction.habit_chain.finalize_and_break();
             pending.prediction.advance();
             pending.prediction.armed = None;
             pending.prediction.overlay = None;
-            pair
+            let cb = had_visible.then(|| pending.state_callback.clone()).flatten();
+            (pair, cb)
         };
         if let Some(pair) = finalized {
             self.prediction.learn_pending_habit(pair);
+        }
+        if let Some(callback) = callback {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback()));
         }
     }
 }

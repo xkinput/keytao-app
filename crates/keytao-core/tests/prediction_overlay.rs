@@ -1354,18 +1354,23 @@ fn key_left_to_application_handles_modifier_clear_and_plain_keys_with_in_flight_
         !fixture.session.peek_state().prediction,
         "plain character forwarded to app must drop active overlay"
     );
+    while fixture.arrivals.try_recv().is_ok() {}
     fixture.commit_word(1); // "乙" -> history should be "甲乙" (kept "甲"!)
     let in_flight_plain = fixture.request("甲乙");
+    while fixture.arrivals.try_recv().is_ok() {}
     fixture
         .session
         .key_left_to_application(b'y' as u32, RIME_MOD_SHIFT);
+    // Loading end is published immediately so frontends hide the loading panel.
+    fixture.arrivals.recv_timeout(TIMEOUT).unwrap();
+    assert!(!fixture.session.peek_state().has_visible_prediction());
     // Reply arrives AFTER plain key was forwarded: nothing may appear.
     in_flight_plain.reply.send(items(&["过期联想"])).unwrap();
     assert_eq!(
         fixture.arrivals.recv_timeout(QUIET),
         Err(RecvTimeoutError::Timeout)
     );
-    assert!(!fixture.session.peek_state().prediction);
+    assert!(!fixture.session.peek_state().has_visible_prediction());
 
     // History ("甲乙") was preserved across the plain key: next commit appends to it.
     fixture.commit_word(2); // "丙" -> history should be "甲乙丙"
@@ -1384,13 +1389,16 @@ fn key_left_to_application_handles_modifier_clear_and_plain_keys_with_in_flight_
     ] {
         // First iteration tests the live in-flight request from "甲乙丙".
         if let Some(req) = in_flight_clear.take() {
+            while fixture.arrivals.try_recv().is_ok() {}
             fixture.session.key_left_to_application(sym, mask);
+            fixture.arrivals.recv_timeout(TIMEOUT).unwrap();
+            assert!(!fixture.session.peek_state().has_visible_prediction());
             req.reply.send(items(&["已取消纠错"])).unwrap();
             assert_eq!(
                 fixture.arrivals.recv_timeout(QUIET),
                 Err(RecvTimeoutError::Timeout)
             );
-            assert!(!fixture.session.peek_state().prediction);
+            assert!(!fixture.session.peek_state().has_visible_prediction());
             // History was cleared: next commit starts fresh with only "甲", not "甲乙丙甲".
             fixture.commit_word(0);
             let fresh = fixture.request("甲");
@@ -1398,6 +1406,7 @@ fn key_left_to_application_handles_modifier_clear_and_plain_keys_with_in_flight_
             assert!(fixture.session.peek_state().prediction);
         } else {
             fixture.session.key_left_to_application(sym, mask);
+            fixture.arrivals.recv_timeout(TIMEOUT).unwrap();
             assert!(
                 !fixture.session.peek_state().prediction,
                 "key {sym:#x} (mask={mask:#x}) must drop active overlay"
@@ -1451,7 +1460,8 @@ fn default_settings_show_habit_first_send_habits_to_ai_and_reorder_without_flick
     assert!(habit_state.prediction);
     assert_eq!(habit_state.prediction_source, Some(PredictionSource::Habit));
     assert!(!habit_state.prediction_loading);
-    assert!(!habit_state.cloud_focused);
+    assert!(habit_state.cloud_focused);
+    assert_eq!(habit_state.select_keys.as_deref(), Some("1"));
     assert_eq!(
         habit_state
             .candidates
@@ -1461,18 +1471,15 @@ fn default_settings_show_habit_first_send_habits_to_ai_and_reorder_without_flick
         vec!["乙"]
     );
 
-    // 2. The AI request that follows carries habits: ["乙"], without any
-    //    empty moment or loading spinner callback in between.
+    // 2. The AI request that follows carries habits: ["乙"] and publishes
+    //    prediction_loading = true while keeping the visible habit list intact.
     let ai_req = fixture.requests.recv_timeout(TIMEOUT).unwrap();
     assert_eq!(ai_req.query.context, "甲乙甲");
     assert_eq!(ai_req.query.habits, vec!["乙"]);
-    assert!(
-        fixture.arrivals.try_recv().is_err(),
-        "must not emit a second loading state while habit list is already visible"
-    );
+    fixture.arrivals.recv_timeout(TIMEOUT).unwrap();
     let while_in_flight = fixture.session.peek_state();
     assert!(while_in_flight.prediction);
-    assert!(!while_in_flight.prediction_loading);
+    assert!(while_in_flight.prediction_loading);
     assert_eq!(while_in_flight.candidates[0].text, "乙");
 
     // 3. AI answer reorders the list with remaining habit words appended.

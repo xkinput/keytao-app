@@ -3374,7 +3374,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             val handleLabel = when (aiGeometry.mode) {
                 AiRowMode.OVERLAY_EXPANDED, AiRowMode.OVERLAY_DRAGGING -> "AI 联想，已展开"
                 AiRowMode.OVERLAY_SHRUNK -> "AI 联想，已收起"
-                else -> if (aiRowModel.usesHistoryIcon) "输入习惯" else "AI 联想"
+                else -> "AI 联想"
             }
             val handleHint = when (aiGeometry.mode) {
                 AiRowMode.OVERLAY_EXPANDED, AiRowMode.OVERLAY_DRAGGING -> "收起"
@@ -3426,7 +3426,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     targets.add(
                         AccessibilityTarget(
                             accessibilityAiCloseNodeId,
-                            if (aiRowModel.usesHistoryIcon) "关闭输入习惯推荐" else "关闭 AI 联想",
+                            "关闭 AI 联想",
                             closeRect,
                             zOrder = 1,
                         ) {
@@ -4807,20 +4807,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 canvas.drawRoundRect(aiTempRect, dp(8f), dp(8f), paint)
             }
             val badgeSize = dp(18f).coerceAtMost(barHeight - dp(10f))
-            if (aiRowModel.usesHistoryIcon) {
-                drawIcon(
-                    canvas = canvas,
-                    glyph = KeytaoTablerIcons.HISTORY,
-                    x = handleCenterX,
-                    y = centerY,
-                    size = badgeSize,
-                    color = colors.accent.toArgb(),
-                    fallback = KeytaoTablerIcons.FALLBACK_HISTORY,
-                )
+            val sparkleColor = if (aiRowModel.usesHabitSparkleColor) {
+                AiCandidateRowModel.HABIT_SPARKLE_COLOR_ARGB
             } else {
-                val phase = if (aiRowModel.shouldPulseSparkle(geometry.mode)) aiSparklePhase else null
-                drawAiSparkle(canvas, handleCenterX, centerY, badgeSize, colors.accent.toArgb(), phase)
+                colors.accent.toArgb()
             }
+            val phase = if (aiRowModel.shouldPulseSparkle(geometry.mode)) aiSparklePhase else null
+            drawAiSparkle(canvas, handleCenterX, centerY, badgeSize, sparkleColor, phase)
         }
 
         // Suggestion chips

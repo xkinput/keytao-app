@@ -386,7 +386,7 @@ impl IbusDeploymentHint {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .is_some_and(|state| state.visible && state.state.prediction)
+            .is_some_and(|state| state.visible && state.state.has_visible_prediction())
     }
 
     pub async fn apply_state(&self, state: &ImeState, visible: bool, auxiliary_preedit: bool) {
@@ -1070,20 +1070,13 @@ pub fn state_to_panel_model(
     theme_resolver: &ThemeResolver,
 ) -> CandidatePanelModel {
     let theme = theme_resolver.current_for_key_path();
-    let mut model = theme.candidate_panel_model(
+    theme.candidate_panel_model(
         state_to_desktop_panel_input(state),
         &UiCapabilities {
             supports_vertical: true,
             ..UiCapabilities::system_lookup_table()
         },
-    );
-    if state.is_unfocused_habit_prediction() {
-        for candidate in &mut model.candidates {
-            candidate.label.clear();
-            candidate.selected = false;
-        }
-    }
-    model
+    )
 }
 
 /// Build an IBusLookupTable: `("IBusLookupTable", a{sv}, u, u, b, b, i, av, av)`.
@@ -1382,12 +1375,14 @@ mod tests {
         assert_eq!(super::candidate_display_text(&sug_model.candidates[0]), "真不错 Tab");
         assert_eq!(super::candidate_display_text(&sug_model.candidates[1]), "挺好的");
 
-        // Unfocused habit list on GNOME plain IBus: Tab hint on first item, no numbers or selection.
-        let mut unfocused_habit = ImeState::empty();
-        unfocused_habit.prediction = true;
-        unfocused_habit.prediction_source = Some(keytao_core::PredictionSource::Habit);
-        unfocused_habit.cloud_focused = false;
-        unfocused_habit.candidates = vec![
+        // Habit list on GNOME plain IBus uses the same numbers, selection, and Tab hint as AI.
+        let mut habit = ImeState::empty();
+        habit.prediction = true;
+        habit.prediction_source = Some(keytao_core::PredictionSource::Habit);
+        habit.cloud_focused = true;
+        habit.highlighted_candidate_index = 1;
+        habit.select_keys = Some("12".into());
+        habit.candidates = vec![
             Candidate {
                 text: "下午".into(),
                 ..Candidate::default()
@@ -1397,30 +1392,120 @@ mod tests {
                 ..Candidate::default()
             },
         ];
-        let unfocused_model =
-            state_to_panel_model(&unfocused_habit, &ThemeResolver::new(None, None));
+        let habit_model = state_to_panel_model(&habit, &ThemeResolver::new(None, None));
         assert_eq!(
-            super::candidate_display_text(&unfocused_model.candidates[0]),
+            super::candidate_display_text(&habit_model.candidates[0]),
             "下午 Tab"
         );
-        assert!(unfocused_model.candidates.iter().all(|c| c.label.is_empty()));
-        assert!(unfocused_model.candidates.iter().all(|c| !c.selected));
+        assert_eq!(habit_model.candidates[0].label, "1");
+        assert_eq!(habit_model.candidates[1].label, "2");
+        assert!(!habit_model.candidates[0].selected);
+        assert!(habit_model.candidates[1].selected);
         assert_eq!(
-            ibus_lookup_table_value(&unfocused_model)
+            ibus_lookup_table_value(&habit_model)
                 .value_signature()
                 .as_str(),
             "(sa{sv}uubbiavav)"
         );
 
-        // Focused habit list (after ↓) restores numbers and selection.
-        let mut focused_habit = unfocused_habit.clone();
-        focused_habit.cloud_focused = true;
-        focused_habit.highlighted_candidate_index = 1;
-        focused_habit.select_keys = Some("12".into());
-        let focused_model = state_to_panel_model(&focused_habit, &ThemeResolver::new(None, None));
-        assert!(!focused_model.candidates[0].label.is_empty());
-        assert!(!focused_model.candidates[0].selected);
-        assert!(focused_model.candidates[1].selected);
+        // Linux press_route table over all three sources × all keys of the spec table.
+        for source in [
+            keytao_core::PredictionSource::Ai,
+            keytao_core::PredictionSource::Mixed,
+            keytao_core::PredictionSource::Habit,
+        ] {
+            let mut pred = ImeState::empty();
+            pred.prediction = true;
+            pred.prediction_source = Some(source);
+            pred.cloud_focused = true;
+            pred.select_keys = Some("123".into());
+            pred.candidates = ["下午", "开会", "见"]
+                .into_iter()
+                .map(|text| Candidate {
+                    text: text.into(),
+                    ..Candidate::default()
+                })
+                .collect();
+            pred.page_size = 3;
+
+            for key in [
+                key_policy::XK_TAB,
+                b'1' as u32,
+                b'2' as u32,
+                b'3' as u32,
+                0xffb1, // XK_KP_1
+                0xffb2, // XK_KP_2
+                0xffb3, // XK_KP_3
+                key_policy::XK_LEFT,
+                key_policy::XK_UP,
+                key_policy::XK_RIGHT,
+                key_policy::XK_DOWN,
+                key_policy::XK_ESCAPE,
+                key_policy::XK_SPACE,
+                b'4' as u32,
+                0xffb4, // XK_KP_4 (above count)
+                0xffb0, // XK_KP_0 (not selectable)
+                b'a' as u32,
+            ] {
+                assert_eq!(
+                    press_route(key, 0, &pred),
+                    PressRoute::Rime,
+                    "{source:?} key {key:#x} must route to Rime/core"
+                );
+            }
+            for (idx, kp) in [0xffb1u32, 0xffb2, 0xffb3].into_iter().enumerate() {
+                assert_eq!(
+                    key_policy::prediction_list_key_action(kp, 0x10, &pred, false),
+                    Some(key_policy::PredictionListKeyAction::Accept(idx)),
+                    "{source:?} XK_KP digit {kp:#x} with NumLock must select candidate {idx}"
+                );
+            }
+            for kp in [0xffb0u32, 0xffb4] {
+                assert_eq!(
+                    key_policy::prediction_list_key_action(kp, 0x10, &pred, false),
+                    None,
+                    "{source:?} XK_KP digit {kp:#x} with NumLock must not select"
+                );
+            }
+            assert_eq!(
+                press_route(key_policy::XK_RETURN, 0, &pred),
+                PressRoute::Enter,
+                "{source:?} Return must route to Enter"
+            );
+            for key in [
+                key_policy::XK_BACK_SPACE,
+                key_policy::XK_DELETE,
+                key_policy::XK_HOME,
+                key_policy::XK_END,
+            ] {
+                assert_eq!(
+                    press_route(key, 0, &pred),
+                    PressRoute::BypassEmptyComposition,
+                    "{source:?} key {key:#x} must bypass empty composition"
+                );
+            }
+            assert_eq!(
+                press_route(b'v' as u32, keytao_core::RIME_MOD_SUPER, &pred),
+                PressRoute::SystemShortcut
+            );
+            let expected_forget = if matches!(
+                source,
+                keytao_core::PredictionSource::Habit | keytao_core::PredictionSource::Mixed
+            ) {
+                PressRoute::Rime
+            } else {
+                PressRoute::BypassEmptyComposition
+            };
+            for mods in [keytao_core::RIME_MOD_SHIFT, keytao_core::RIME_MOD_CONTROL] {
+                for key in [key_policy::XK_DELETE, key_policy::XK_BACK_SPACE] {
+                    assert_eq!(
+                        press_route(key, mods, &pred),
+                        expected_forget,
+                        "{source:?} forget chord ({key:#x},{mods:#x})"
+                    );
+                }
+            }
+        }
 
         let mut composing = composing_state();
         composing.cloud_start = Some(composing.candidates.len());

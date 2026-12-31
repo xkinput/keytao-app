@@ -2202,47 +2202,32 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
             CursorAnchor,
         )> = None;
         loop {
-            let animating = panel
+            let entrance_active = panel
                 .as_ref()
                 .is_some_and(|panel| panel.card_entrance.is_active());
-            let timeout = match (mode_hint_until, animating) {
-                (Some(deadline), true) => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        if let Some(panel) = panel.as_mut() {
-                            if let Some((state, _, _, anchor)) = composition.as_ref() {
-                                panel.show(state, *anchor);
-                            } else {
-                                panel.hide();
-                            }
+            let loading = panel.is_some()
+                && composition
+                    .as_ref()
+                    .is_some_and(|(state, ..)| state.prediction_loading);
+            let animating = entrance_active || loading;
+            let mode_hint_remaining = if let Some(deadline) = mode_hint_until {
+                let now = Instant::now();
+                if now >= deadline {
+                    if let Some(panel) = panel.as_mut() {
+                        if let Some((state, _, _, anchor)) = composition.as_ref() {
+                            panel.show(state, *anchor);
+                        } else {
+                            panel.hide();
                         }
-                        mode_hint_until = None;
-                        continue;
                     }
-                    Some(
-                        deadline
-                            .saturating_duration_since(now)
-                            .min(Duration::from_millis(16)),
-                    )
+                    mode_hint_until = None;
+                    continue;
                 }
-                (Some(deadline), false) => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        if let Some(panel) = panel.as_mut() {
-                            if let Some((state, _, _, anchor)) = composition.as_ref() {
-                                panel.show(state, *anchor);
-                            } else {
-                                panel.hide();
-                            }
-                        }
-                        mode_hint_until = None;
-                        continue;
-                    }
-                    Some(deadline.saturating_duration_since(now))
-                }
-                (None, true) => Some(Duration::from_millis(16)),
-                (None, false) => None,
+                Some(deadline.saturating_duration_since(now))
+            } else {
+                None
             };
+            let timeout = x11_overlay_wait_timeout(entrance_active, loading, mode_hint_remaining);
             let msg = match timeout {
                 Some(wait) => match rx.recv_timeout(wait) {
                     Ok(msg) => Some(msg),
@@ -2359,6 +2344,9 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
                                 composition = None;
                             } else {
                                 panel.show(&latest, *anchor);
+                                if let Some((stored_state, ..)) = composition.as_mut() {
+                                    *stored_state = latest;
+                                }
                             }
                         } else if let (3, Some(crate::panel_hit::PanelClick::Candidate(index))) =
                             (button, hit)
@@ -2461,6 +2449,26 @@ pub fn spawn_x11_overlay_panel(rx: Receiver<OverlayPanelMessage>, tx: &OverlaySe
         }
     });
     ready_rx.recv().unwrap_or(false)
+}
+
+fn x11_overlay_wait_timeout(
+    entrance_active: bool,
+    loading: bool,
+    mode_hint_remaining: Option<Duration>,
+) -> Option<Duration> {
+    let anim = if entrance_active {
+        Some(Duration::from_millis(16))
+    } else if loading {
+        Some(Duration::from_millis(50))
+    } else {
+        None
+    };
+    match (mode_hint_remaining, anim) {
+        (Some(hint), Some(tick)) => Some(hint.min(tick)),
+        (Some(hint), None) => Some(hint),
+        (None, Some(tick)) => Some(tick),
+        (None, None) => None,
+    }
 }
 
 impl PanelRenderer {
@@ -3107,6 +3115,9 @@ impl PanelRenderer {
         let card_inline_gap = card_theme.candidate.inline_gap;
         let card_icon = ai_card::card_icon_size(card_font_size, self.scale);
         let ai_color = keytao_theme::voice_bar::panel_accent_color(theme);
+        let icon_color = ai_card::sparkle_color(theme, parts.sparkle);
+        let icon_phase =
+            (parts.sparkle == ai_card::SparkleState::AiLoading).then(ai_sparkle::ai_sparkle_phase);
 
         if parts.loading_only {
             let layout = ai_card::layout_loading_pill(card_icon, max_width, self.scale);
@@ -3133,8 +3144,8 @@ impl PanelRenderer {
                 layout.icon.x + layout.icon.width * 0.5,
                 layout.icon.y + layout.icon.height * 0.5,
                 layout.icon.width,
-                ai_color,
-                Some(ai_sparkle::ai_sparkle_phase()),
+                icon_color,
+                icon_phase,
             );
             return Some((pm, layout.radius, Vec::new()));
         }
@@ -3166,14 +3177,7 @@ impl PanelRenderer {
                     card_label_size,
                     card_theme.font.weight,
                 );
-                // Keep `card_inline_gap` for labeled AI/mixed lists (e.g. 10th item),
-                // matching macOS and Windows; omit it for unlabeled unfocused habit chips
-                // so horizontal padding stays symmetric around the text.
-                let label_slot = if parts.compact_unlabeled_card && candidate.label.is_empty() {
-                    0.0
-                } else {
-                    label_width + card_inline_gap
-                };
+                let label_slot = label_width + card_inline_gap;
                 if let Some(wrong) = candidate.replace.as_deref().filter(|s| !s.is_empty()) {
                     let runs = self.build_correction_runs(
                         wrong,
@@ -3255,23 +3259,14 @@ impl PanelRenderer {
             Finish::panel(theme, self.s(1.0)),
         );
 
-        match parts.card_icon {
-            ai_card::CardIcon::Sparkle => ai_sparkle::draw_ai_sparkle(
-                &mut pm,
-                card_layout.icon.x + card_layout.icon.width * 0.5,
-                card_layout.icon.y + card_layout.icon.height * 0.5,
-                card_layout.icon.width,
-                ai_color,
-                None,
-            ),
-            ai_card::CardIcon::History => ai_sparkle::draw_habit_history(
-                &mut pm,
-                card_layout.icon.x + card_layout.icon.width * 0.5,
-                card_layout.icon.y + card_layout.icon.height * 0.5,
-                card_layout.icon.width,
-                ai_color,
-            ),
-        }
+        ai_sparkle::draw_ai_sparkle(
+            &mut pm,
+            card_layout.icon.x + card_layout.icon.width * 0.5,
+            card_layout.icon.y + card_layout.icon.height * 0.5,
+            card_layout.icon.width,
+            icon_color,
+            icon_phase,
+        );
 
         let fg = theme.candidate.foreground;
         if let Some(tab_rect) = card_layout.tab {
@@ -3316,16 +3311,12 @@ impl PanelRenderer {
 
         let mut option_hits = Vec::with_capacity(parts.card.len());
         let strike_color = ai_card::CORRECTION_STRIKE_COLOR;
-        let soft_first_colors = parts
-            .soft_first_option
-            .then(|| ai_card::habit_first_option_colors(theme));
 
-        for (opt_idx, ((candidate, measure), rect)) in parts
+        for ((candidate, measure), rect) in parts
             .card
             .iter()
             .zip(&measures)
             .zip(&card_layout.options)
-            .enumerate()
         {
             let opt_rect = PanelRect {
                 x: rect.x,
@@ -3336,7 +3327,6 @@ impl PanelRenderer {
             option_hits.push((candidate.index, opt_rect));
             let is_hovered = hovered == Some(PanelClick::Candidate(candidate.index));
             let is_pressed = pressed == Some(PanelClick::Candidate(candidate.index));
-            let is_soft_first = opt_idx == 0 && soft_first_colors.is_some();
             let candidate_theme = &theme.candidate;
             let background = if is_pressed {
                 candidate_theme.pressed_background
@@ -3344,8 +3334,6 @@ impl PanelRenderer {
                 candidate_theme.selected_background
             } else if is_hovered {
                 candidate_theme.hover_background
-            } else if let Some((soft_bg, _)) = soft_first_colors.filter(|_| is_soft_first) {
-                soft_bg
             } else {
                 candidate_theme.background
             };
@@ -3400,17 +3388,11 @@ impl PanelRenderer {
                 candidate_theme.pressed_foreground
             } else if candidate.selected {
                 candidate_theme.selected_foreground
-            } else if let Some((_, soft_fg)) = soft_first_colors.filter(|_| is_soft_first) {
-                soft_fg
             } else {
                 candidate_theme.foreground
             };
             let label_x = opt_rect.x + card_pad_x;
-            let text_x = if parts.compact_unlabeled_card && candidate.label.is_empty() {
-                label_x
-            } else {
-                label_x + measure.label_width + card_inline_gap
-            };
+            let text_x = label_x + measure.label_width + card_inline_gap;
             let right = opt_rect.x + opt_rect.width - card_pad_x;
 
             if let Some(lines) = measure.correction_lines.as_ref() {
@@ -5521,9 +5503,7 @@ fn state_to_panel_input_with_tab_comment(
     } else {
         state.cloud_start
     };
-    let tab_index = (include_tab_comment && !state.prediction_loading)
-        .then_some(cloud_start)
-        .flatten();
+    let tab_index = include_tab_comment.then_some(cloud_start).flatten();
     CandidatePanelInput {
         preedit: state.preedit.clone(),
         candidates: state
@@ -9030,22 +9010,28 @@ mod tests {
         )
         .expect("apply keytao.gnome theme");
 
-        let mut unfocused_state = ImeState::empty();
-        unfocused_state.prediction = true;
-        unfocused_state.prediction_source = Some(keytao_core::PredictionSource::Habit);
-        unfocused_state.cloud_focused = false;
-        unfocused_state.candidates = ["下午", "开会", "见"]
-            .into_iter()
-            .map(|text| Candidate {
-                text: text.into(),
-                ..Candidate::default()
-            })
-            .collect();
-        unfocused_state.page_size = unfocused_state.candidates.len();
+        let make_state = |source: keytao_core::PredictionSource, loading: bool| {
+            let mut st = ImeState::empty();
+            st.prediction = true;
+            st.prediction_source = Some(source);
+            st.prediction_loading = loading;
+            st.cloud_focused = true;
+            st.candidates = ["下午", "开会", "见"]
+                .into_iter()
+                .map(|text| Candidate {
+                    text: text.into(),
+                    ..Candidate::default()
+                })
+                .collect();
+            st.page_size = st.candidates.len();
+            st.select_keys = Some("123".into());
+            st
+        };
 
-        let mut focused_state = unfocused_state.clone();
-        focused_state.cloud_focused = true;
-        focused_state.select_keys = Some("123".into());
+        let habit_still = make_state(keytao_core::PredictionSource::Habit, false);
+        let habit_loading = make_state(keytao_core::PredictionSource::Habit, true);
+        let ai_still = make_state(keytao_core::PredictionSource::Ai, false);
+        let mixed_still = make_state(keytao_core::PredictionSource::Mixed, false);
 
         let scale = 2.0_f32;
         let mut renderer = PanelRenderer::with_scale(source, scale).expect("build PanelRenderer");
@@ -9065,20 +9051,30 @@ mod tests {
             ] {
                 let mut theme = base_theme.clone();
                 theme.panel.orientation = orientation;
-                let (u_pixels, uw, uh, _) =
-                    renderer.render_themed(&unfocused_state, 1920.0 * scale, &theme, true);
-                let (f_pixels, fw, fh, _) =
-                    renderer.render_themed(&focused_state, 1920.0 * scale, &theme, true);
-                assert!(uw > 0 && uh > 0 && !u_pixels.is_empty());
-                assert!(fw > 0 && fh > 0 && !f_pixels.is_empty());
+                let (h_pixels, hw, hh, _) =
+                    renderer.render_themed(&habit_still, 1920.0 * scale, &theme, true);
+                let (l_pixels, lw, lh, _) =
+                    renderer.render_themed(&habit_loading, 1920.0 * scale, &theme, true);
+                let (a_pixels, aw, ah, _) =
+                    renderer.render_themed(&ai_still, 1920.0 * scale, &theme, true);
+                let (m_pixels, mw, mh, _) =
+                    renderer.render_themed(&mixed_still, 1920.0 * scale, &theme, true);
+                assert!(hw > 0 && hh > 0 && !h_pixels.is_empty());
+                assert_eq!((hw, hh), (aw, ah));
+                assert_eq!((hw, hh), (lw, lh));
+                assert_eq!((aw, ah), (mw, mh));
+                assert_eq!(a_pixels, m_pixels);
                 assert_ne!(
-                    u_pixels, f_pixels,
-                    "unfocused and focused habit panel must differ ({orient_name}-{scheme_name})"
+                    h_pixels, a_pixels,
+                    "habit-still and ai-still sparkle colour must differ ({orient_name}-{scheme_name})"
                 );
                 if let Some(out) = &out_dir {
-                    for (tag, mut pixels, w, h) in
-                        [("unfocused", u_pixels, uw, uh), ("focused", f_pixels, fw, fh)]
-                    {
+                    for (tag, mut pixels, w, h) in [
+                        ("habit-still", h_pixels, hw, hh),
+                        ("habit-loading", l_pixels, lw, lh),
+                        ("ai-still", a_pixels, aw, ah),
+                        ("mixed-still", m_pixels, mw, mh),
+                    ] {
                         for px in pixels.chunks_exact_mut(4) {
                             px.swap(0, 2);
                         }
@@ -9088,13 +9084,38 @@ mod tests {
                         )
                         .expect("wrap rendered buffer");
                         let path = out.join(format!(
-                            "linux-habit-{tag}-{orient_name}-{scheme_name}.png"
+                            "linux-{tag}-{orient_name}-{scheme_name}.png"
                         ));
-                        pixmap.save_png(&path).expect("save Linux habit PNG");
+                        pixmap.save_png(&path).expect("save Linux panel PNG");
                     }
                 }
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn x11_overlay_animates_while_loading_and_blocks_at_rest() {
+        use std::time::Duration;
+        assert_eq!(
+            super::x11_overlay_wait_timeout(false, false, None),
+            None,
+            "idle overlay must block with no timer"
+        );
+        assert_eq!(
+            super::x11_overlay_wait_timeout(false, true, None),
+            Some(Duration::from_millis(50)),
+            "loading overlay must animate at 50 ms"
+        );
+        assert_eq!(
+            super::x11_overlay_wait_timeout(true, true, None),
+            Some(Duration::from_millis(16)),
+            "card entrance takes precedence at 16 ms"
+        );
+        assert_eq!(
+            super::x11_overlay_wait_timeout(false, true, Some(Duration::from_millis(20))),
+            Some(Duration::from_millis(20)),
+            "shorter mode hint deadline wins over loading tick"
+        );
     }
 }

@@ -6,7 +6,7 @@ use std::{
     sync::OnceLock,
     time::Instant,
 };
-use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
 
 const CYCLE_SECS: f32 = 1.3;
 
@@ -117,67 +117,5 @@ pub(super) fn draw_ai_sparkle(
                 None,
             );
         }
-    }
-}
-
-/// Draws the Tabler `history` icon (`M12 8v4l2 2 M3.05 11a9 9 0 1 1 .5 4 m-.5 5v-5h5`)
-/// centered at `(cx, cy)` inside a `size × size` box. Static (never animated).
-pub(super) fn draw_habit_history(
-    pm: &mut Pixmap,
-    cx: f32,
-    cy: f32,
-    size: f32,
-    color: RgbaColor,
-) {
-    if size <= 1.0 {
-        return;
-    }
-    let unit = size / 24.0;
-    let left = cx - size * 0.5;
-    let top = cy - size * 0.5;
-    let px = |x: f32| left + x * unit;
-    let py = |y: f32| top + y * unit;
-
-    let mut pb = PathBuilder::new();
-
-    // Clock hands: M 12 8 L 12 12 L 14 14
-    pb.move_to(px(12.0), py(8.0));
-    pb.line_to(px(12.0), py(12.0));
-    pb.line_to(px(14.0), py(14.0));
-
-    // Arc: M 3.05 11 A 9 9 0 1 1 3.55 15 (clockwise around (12, 12), radius 9)
-    let start_angle = (-1.0_f32).atan2(-8.95);
-    let mut end_angle = (3.0_f32).atan2(-8.45);
-    if end_angle <= start_angle {
-        end_angle += TAU;
-    }
-    let steps = 48;
-    let r = 9.0_f32;
-    for i in 0..=steps {
-        let t = i as f32 / steps as f32;
-        let angle = start_angle + (end_angle - start_angle) * t;
-        let x = px(12.0 + r * angle.cos());
-        let y = py(12.0 + r * angle.sin());
-        if i == 0 {
-            pb.move_to(x, y);
-        } else {
-            pb.line_to(x, y);
-        }
-    }
-
-    // Counterclockwise arrowhead: M 3.05 20 L 3.05 15 L 8.05 15
-    pb.move_to(px(3.05), py(20.0));
-    pb.line_to(px(3.05), py(15.0));
-    pb.line_to(px(8.05), py(15.0));
-
-    if let Some(path) = pb.finish() {
-        let paint = paint_color(color, 1.0);
-        let stroke = Stroke {
-            width: (2.0 * unit).max(1.25),
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Stroke::default()
-        };
-        pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
     }
 }

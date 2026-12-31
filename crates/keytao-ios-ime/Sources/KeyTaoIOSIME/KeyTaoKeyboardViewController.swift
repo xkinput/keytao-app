@@ -3878,7 +3878,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         predictionAccess = allowed
         let file = allowed ? KeyTaoIOSAppGroup.resolve()?.predictionAuthFile : nil
         KeyTaoIOSEngine.configureCloudPrediction(authFile: file)
-        if file == nil, currentState.prediction || currentState.predictionLoading || currentState.cloudStart != nil {
+        if file == nil, currentState.hasVisiblePrediction || currentState.cloudStart != nil {
             currentState = engine.state().withoutTransientCommit()
             updateKeyboardState()
         }
@@ -3891,15 +3891,15 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
               refreshInputDocumentIfNeeded() else { return }
         let state = engine.state().withoutTransientCommit()
         if keyboardView?.hasVisibleClipboardSuggestions == true, !state.hasComposition {
-            if state.prediction || state.predictionLoading {
+            if state.hasVisiblePrediction {
                 dismissCloudPrediction()
             }
             return
         }
         guard state != currentState,
-              state.prediction || state.predictionLoading || state.cloudStart != nil
+              state.hasVisiblePrediction || state.cloudStart != nil
                 || state.predictionSource != currentState.predictionSource
-                || currentState.prediction || currentState.predictionLoading || currentState.cloudStart != nil
+                || currentState.hasVisiblePrediction || currentState.cloudStart != nil
         else { return }
         currentState = state
         updateKeyboardState(isAsyncPredictionUpdate: true)
@@ -3970,7 +3970,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private func discardPredictionAfterHostDelete() {
         guard !resettingInputContext, !currentState.hasComposition else { return }
         engine.discardPredictionAfterDelete()
-        if currentState.prediction, engine.nativeReady {
+        if currentState.hasVisiblePrediction, engine.nativeReady {
             currentState = engine.state().withoutTransientCommit()
             updateKeyboardState()
         }
@@ -3979,7 +3979,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private func invalidatePredictionBeforeHostEdit() {
         guard !resettingInputContext, !currentState.hasComposition else { return }
         invalidateCloudPredictionContext()
-        if currentState.prediction, engine.nativeReady {
+        if currentState.hasVisiblePrediction, engine.nativeReady {
             currentState = engine.state().withoutTransientCommit()
             updateKeyboardState()
         }
