@@ -73,37 +73,24 @@ typedef _SavedWords = ({
 });
 
 const _suggestDebounceDuration = Duration(milliseconds: 400);
-const _maxSuggestWordChars = 32;
-const _officialKeytaoSchemas = {
-  'keytao',
-  'keytao-dz',
-  'keytao-bj',
-  'keytao-yjl',
-};
+const _officialKeytaoSchemas = {'keytao', 'keytao-dz', 'keytao-bj', 'keytao-yjl'};
 
 /// Package must be official `keytao` or `builtin/keytao` and schema one of the
-/// four official KeyTao 6 schemas. Unknown package or non-official schema -> false.
+/// four official KeyTao 6 schemas.
 bool isKeytaoSuggestPackage(String? packageKey, String? schemaId) {
   final pkg = packageKey?.trim().toLowerCase() ?? '';
-  if (pkg != 'keytao' && pkg != 'builtin/keytao') return false;
-  final schema = schemaId?.trim().toLowerCase() ?? '';
-  return _officialKeytaoSchemas.contains(schema);
+  return (pkg == 'keytao' || pkg == 'builtin/keytao') &&
+      _officialKeytaoSchemas.contains(schemaId?.trim().toLowerCase() ?? '');
 }
 
 bool _isHanCodePoint(int cp) =>
     cp == 0x3007 ||
-    (cp >= 0x3400 && cp <= 0x4DBF) ||
-    (cp >= 0x4E00 && cp <= 0x9FFF) ||
-    (cp >= 0xF900 && cp <= 0xFAFF) ||
-    (cp >= 0x20000 && cp <= 0x2A6DF) ||
-    (cp >= 0x2A700 && cp <= 0x2B73F) ||
-    (cp >= 0x2B740 && cp <= 0x2B81F) ||
-    (cp >= 0x2B820 && cp <= 0x2CEAF) ||
-    (cp >= 0x2CEB0 && cp <= 0x2EBEF) ||
-    (cp >= 0x2EBF0 && cp <= 0x2EE5F) ||
-    (cp >= 0x2F800 && cp <= 0x2FA1F) ||
-    (cp >= 0x30000 && cp <= 0x3134F) ||
-    (cp >= 0x31350 && cp <= 0x323AF);
+    (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x4E00 && cp <= 0x9FFF) ||
+    (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0x20000 && cp <= 0x2A6DF) ||
+    (cp >= 0x2A700 && cp <= 0x2B73F) || (cp >= 0x2B740 && cp <= 0x2B81F) ||
+    (cp >= 0x2B820 && cp <= 0x2CEAF) || (cp >= 0x2CEB0 && cp <= 0x2EBEF) ||
+    (cp >= 0x2EBF0 && cp <= 0x2EE5F) || (cp >= 0x2F800 && cp <= 0x2FA1F) ||
+    (cp >= 0x30000 && cp <= 0x323AF);
 
 String? normalizeSuggestWord(String raw) {
   final trimmed = raw.trim();
@@ -111,39 +98,10 @@ String? normalizeSuggestWord(String raw) {
   var count = 0;
   var hasHan = false;
   for (final cp in trimmed.runes) {
-    count++;
-    if (count > _maxSuggestWordChars) return null;
+    if (++count > 32) return null;
     if (_isHanCodePoint(cp)) hasHan = true;
   }
   return hasHan ? trimmed : null;
-}
-
-List<CodeSuggestionItemDto> _orderedSuggestionChips(
-  CodeSuggestionDto dto,
-  String word,
-) {
-  final sameWord = <CodeSuggestionItemDto>[];
-  final free = <CodeSuggestionItemDto>[];
-  final takenOther = <CodeSuggestionItemDto>[];
-  for (final item in dto.codes) {
-    final owner = item.takenBy;
-    if (owner == null) {
-      free.add(item);
-    } else if (owner == word) {
-      sameWord.add(item);
-    } else {
-      takenOther.add(item);
-    }
-  }
-  final preferred = dto.codes.isNotEmpty ? dto.suggestion : null;
-  if (preferred != null && preferred.isNotEmpty) {
-    final idx = free.indexWhere((item) => item.code == preferred);
-    if (idx > 0) {
-      final chosen = free.removeAt(idx);
-      free.insert(0, chosen);
-    }
-  }
-  return [...sameWord, ...free, ...takenOther];
 }
 
 class _WordEditorState extends State<WordEditor> {
@@ -186,7 +144,13 @@ class _WordEditorState extends State<WordEditor> {
     final schema = widget.schemaId?.trim();
     final effectiveSchema =
         (schema != null && schema.isNotEmpty) ? schema : widget.schemeKey;
-    return isKeytaoSuggestPackage(widget.packageKey, effectiveSchema);
+    final pkg = widget.packageKey;
+    if (!isKeytaoSuggestPackage(pkg, effectiveSchema)) return false;
+    if (widget.sourcePackage == null && pkg.trim().toLowerCase() == 'keytao') {
+      return widget.controller.installedPackageFor('keytao')?.source ==
+          'official';
+    }
+    return true;
   }
 
   bool get _offerDraft =>
@@ -290,13 +254,7 @@ class _WordEditorState extends State<WordEditor> {
 
   void _onWordListener() {
     _lookup();
-    if (_supportsCodeSuggest &&
-        !_batchMode &&
-        !_saving &&
-        _pendingDeployment == null &&
-        !_finished) {
-      _scheduleCodeSuggest();
-    }
+    _scheduleCodeSuggest();
   }
 
   void _onCodeListener() {
@@ -327,6 +285,22 @@ class _WordEditorState extends State<WordEditor> {
         _userEditedCode = true;
         _codeSuggestedSelected = false;
         _suggestionDismissedForWord = false;
+      }
+    } else if (_codeSuggestedSelected && text.isNotEmpty) {
+      void markUserCode() {
+        _userEditedCode = true;
+        _codeSuggestedSelected = false;
+        _suggestionDismissedForWord = false;
+      }
+
+      if (_codeFocus.hasFocus) {
+        markUserCode();
+      } else {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || !_codeSuggestedSelected || _code.text.isEmpty) return;
+          final full = TextSelection(baseOffset: 0, extentOffset: _code.text.length);
+          if (!_codeFocus.hasFocus || _code.selection != full) markUserCode();
+        });
       }
     }
     _lookup();
@@ -366,52 +340,47 @@ class _WordEditorState extends State<WordEditor> {
     if (mounted) setState(() {});
   }
 
+  bool get _suggestActive =>
+      mounted &&
+      _supportsCodeSuggest &&
+      !_batchMode &&
+      !_saving &&
+      _pendingDeployment == null &&
+      !_finished;
+
   void _scheduleCodeSuggest({bool immediate = false}) {
-    if (_saving || _pendingDeployment != null || _finished) return;
+    if (!_suggestActive) return;
+    final normalized = normalizeSuggestWord(_word.text);
+    final wordChanged = normalized != _lastSuggestWord;
     if (_word.value.composing.isValid) {
       _suggestDebounce?.cancel();
+      if (wordChanged) {
+        _lastSuggestWord = null;
+        _suggestionDismissedForWord = false;
+        _suggestRequest++;
+        _clearSuggestionState();
+      }
       return;
     }
-    final normalized = normalizeSuggestWord(_word.text);
-    if (!immediate && normalized == _lastSuggestWord) return;
+    if (!immediate && !wordChanged) return;
     _lastSuggestWord = normalized;
     _suggestionDismissedForWord = false;
     _suggestDebounce?.cancel();
     final request = ++_suggestRequest;
-    _suggestions = null;
-    _suggestionsWord = null;
-    if (_codeSuggestedSelected) {
-      _codeSuggestedSelected = false;
-      _setCodeProgrammatically('', selectAll: false);
-    }
-    if (normalized == null) {
-      if (mounted) setState(() {});
-      return;
-    }
+    _clearSuggestionState();
+    if (normalized == null) return;
     final cached = _suggestCache[normalized];
     if (cached != null) {
       _applySuggestionResult(normalized, cached);
       return;
     }
-    if (mounted) setState(() {});
 
     Future<void> run() async {
-      if (!mounted ||
-          request != _suggestRequest ||
-          _batchMode ||
-          _saving ||
-          _pendingDeployment != null ||
-          _finished) {
-        return;
-      }
+      if (!_suggestActive || request != _suggestRequest) return;
       try {
         final result = await core.suggestKeytaoCodes(word: normalized);
-        if (!mounted ||
+        if (!_suggestActive ||
             request != _suggestRequest ||
-            _batchMode ||
-            _saving ||
-            _pendingDeployment != null ||
-            _finished ||
             _lastSuggestWord != normalized) {
           return;
         }
@@ -422,16 +391,11 @@ class _WordEditorState extends State<WordEditor> {
         _suggestCache[normalized] = result;
         _applySuggestionResult(normalized, result);
       } catch (_) {
-        if (!mounted ||
-            request != _suggestRequest ||
-            _batchMode ||
-            _saving ||
-            _pendingDeployment != null ||
-            _finished ||
-            _lastSuggestWord != normalized) {
-          return;
+        if (_suggestActive &&
+            request == _suggestRequest &&
+            _lastSuggestWord == normalized) {
+          _clearSuggestionState();
         }
-        _clearSuggestionState();
       }
     }
 
@@ -522,6 +486,9 @@ class _WordEditorState extends State<WordEditor> {
     }
     _suggestDebounce?.cancel();
     _suggestRequest++;
+    if (_suggestionsWord != normalizeSuggestWord(_word.text)) {
+      _lastSuggestWord = null;
+    }
     final draftAccount = (_draftChoice ?? _draftByDefault)
         ? _draftAccount
         : null;
@@ -658,7 +625,12 @@ class _WordEditorState extends State<WordEditor> {
       if (mounted && widget.standalone && !_finished) {
         await quickAddChannel.invokeMethod<void>('setBusy', false);
       }
-      if (mounted) setState(() => _saving = false);
+      if (mounted) {
+        setState(() => _saving = false);
+        if (!_finished && _pendingDeployment == null) {
+          _scheduleCodeSuggest();
+        }
+      }
     }
   }
 
@@ -937,12 +909,8 @@ class _WordEditorState extends State<WordEditor> {
     final dto = _suggestions;
     final word = _suggestionsWord;
     if (dto == null || word == null || dto.codes.isEmpty) {
-      return SizedBox(
-        key: const ValueKey('code-suggest-row'),
-        height: rowHeight,
-      );
+      return SizedBox(key: const ValueKey('code-suggest-row'), height: rowHeight);
     }
-    final chips = _orderedSuggestionChips(dto, word);
     final currentCode = _code.text.trim();
     return SizedBox(
       key: const ValueKey('code-suggest-row'),
@@ -952,7 +920,7 @@ class _WordEditorState extends State<WordEditor> {
         child: Row(
           spacing: AppSpace.s8,
           children: [
-            for (final item in chips)
+            for (final item in dto.codes)
               _codeSuggestChip(
                 context,
                 palette: palette,
@@ -978,72 +946,54 @@ class _WordEditorState extends State<WordEditor> {
     required VoidCallback? onTap,
   }) {
     final owner = item.takenBy;
-    final taken = owner != null;
-    final secondary = owner == null
-        ? null
-        : owner == word
-        ? '已收录'
-        : owner;
+    final secondary = owner == null ? null : (owner == word ? '已收录' : owner);
     final bg = selected ? palette.accentSoft : palette.fieldFill;
     final border = selected
         ? palette.accentUi
-        : taken
-        ? palette.hairline
-        : palette.accentUi.withValues(alpha: 0.45);
+        : (owner != null ? palette.hairline : palette.accentUi.withValues(alpha: 0.45));
     final codeColor = selected
         ? palette.onAccentSoft
-        : taken
-        ? palette.muted
-        : palette.ink;
+        : (owner != null ? palette.muted : palette.ink);
     final secondaryColor = selected ? palette.accentText : palette.muted;
-    final label = secondary == null ? item.code : '${item.code} $secondary';
 
     return Pressable(
       key: ValueKey('code-suggest-chip-${item.code}'),
-      label: label,
+      label: secondary == null ? item.code : '${item.code} $secondary',
       toggled: selected,
       radius: AppRadius.sm,
       onPress: onTap,
-      builder: (context, state) {
-        final fill = state == PressState.hovered && !selected
-            ? palette.hover
-            : bg;
-        return Container(
-          height: height,
-          padding: const EdgeInsets.symmetric(horizontal: AppSpace.s12),
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: fill,
-            borderRadius: BorderRadius.circular(AppRadius.sm),
-            border: Border.all(
-              color: border,
-              width: selected ? 1.2 : 1.0,
+      builder: (context, state) => Container(
+        height: height,
+        padding: const EdgeInsets.symmetric(horizontal: AppSpace.s12),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: state == PressState.hovered && !selected ? palette.hover : bg,
+          borderRadius: BorderRadius.circular(AppRadius.sm),
+          border: Border.all(color: border, width: selected ? 1.2 : 1.0),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          spacing: AppSpace.s4,
+          children: [
+            Text(
+              item.code,
+              maxLines: 1,
+              softWrap: false,
+              style: codeStyle(context, AppType.body).copyWith(
+                color: codeColor,
+                fontWeight: FontWeight.w500,
+              ),
             ),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            spacing: AppSpace.s4,
-            children: [
+            if (secondary != null)
               Text(
-                item.code,
+                secondary,
                 maxLines: 1,
                 softWrap: false,
-                style: codeStyle(context, AppType.body).copyWith(
-                  color: codeColor,
-                  fontWeight: FontWeight.w500,
-                ),
+                style: AppType.caption.copyWith(color: secondaryColor),
               ),
-              if (secondary != null)
-                Text(
-                  secondary,
-                  maxLines: 1,
-                  softWrap: false,
-                  style: AppType.caption.copyWith(color: secondaryColor),
-                ),
-            ],
-          ),
-        );
-      },
+          ],
+        ),
+      ),
     );
   }
 }

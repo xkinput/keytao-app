@@ -68,10 +68,10 @@ class _TestController extends AppController {
 const _fanganku = CodeSuggestionDto(
   suggestion: 'fxko',
   codes: [
-    CodeSuggestionItemDto(code: 'fxk', takenBy: '复选框'),
     CodeSuggestionItemDto(code: 'fxko'),
     CodeSuggestionItemDto(code: 'fxkoo'),
     CodeSuggestionItemDto(code: 'fxkooo'),
+    CodeSuggestionItemDto(code: 'fxk', takenBy: '复选框'),
   ],
 );
 
@@ -458,7 +458,84 @@ void main() {
       }
     }
 
+    // C8-C12: interaction cases from shared fixture
+    final interactions = fixture['interactionCases'] as Map<String, dynamic>;
+    final c8 = interactions['C8'] as Map<String, dynamic>;
+    final c9 = interactions['C9'] as Map<String, dynamic>;
+    final c10 = interactions['C10'] as Map<String, dynamic>;
+    final c11 = interactions['C11'] as Map<String, dynamic>;
+    final c12 = interactions['C12'] as Map<String, dynamic>;
+
+    var failSuggest = false;
+    core.onSuggest = (word) async {
+      if (failSuggest) return null;
+      if (word == c11['firstWord']) {
+        final s = c11['firstSuggestion'] as String;
+        return CodeSuggestionDto(
+          suggestion: s,
+          codes: [CodeSuggestionItemDto(code: s)],
+        );
+      }
+      return _fanganku;
+    };
+    await mountEditor(tester);
+    await tester.enterText(
+      find.byKey(const ValueKey('word')),
+      c8['word'] as String,
+    );
+    await tester.pump(const Duration(milliseconds: 420));
+    await tester.pump();
+    expect(_editable(tester, 'code').controller.text, c8['initialSuggestion']);
+    await tester.enterText(
+      find.byKey(const ValueKey('code')),
+      c8['typed'] as String,
+    );
+    await tester.pump();
+    expect(_editable(tester, 'code').controller.text, c8['expectedCode']);
+    // C10: clearing user code restores suggestion selected; C9: emptying selected removes it.
+    await tester.enterText(find.byKey(const ValueKey('code')), '');
+    await tester.pump();
+    expect(_editable(tester, 'code').controller.text, c10['expectedAfterClear']);
+    await tester.enterText(find.byKey(const ValueKey('code')), '');
+    await tester.pump();
+    expect(
+      _editable(tester, 'code').controller.text,
+      c9['expectedAfterBackspace'],
+    );
+
+    // C11 & C12: word change clears stale code & blocks premature save; failure leaves empty.
+    await mountEditor(tester);
+    await tester.enterText(
+      find.byKey(const ValueKey('word')),
+      c11['firstWord'] as String,
+    );
+    await tester.pump(const Duration(milliseconds: 420));
+    await tester.pump();
+    expect(_editable(tester, 'code').controller.text, c11['firstSuggestion']);
+    failSuggest = true;
+    await tester.enterText(
+      find.byKey(const ValueKey('word')),
+      c11['secondWord'] as String,
+    );
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(
+      _editable(tester, 'code').controller.text,
+      c11['expectedCodeBeforeReply'],
+    );
+    if (c11['expectedSubmitBlocked'] == true) {
+      await tester.tap(find.text('保存'));
+      await tester.pump();
+      expect(core.addedWords, isEmpty);
+    }
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.pump();
+    expect(
+      _editable(tester, 'code').controller.text,
+      c12['expectedCodeAfterFailure'],
+    );
+
     // C13 Widget check: easy_en schema inside keytao package disables suggestions.
+    failSuggest = false;
     core.requestedWords.clear();
     core.onSuggest = (_) async => _fanganku;
     await mountEditor(
@@ -607,6 +684,98 @@ void main() {
         _editable(tester, 'code').controller.selection,
         const TextSelection(baseOffset: 0, extentOffset: 4),
       );
+    },
+  );
+
+  testWidgets(
+    'MF3, MF4, R2-F4, and official package check: composing clears stale/in-flight, failed save reschedules, touched code kept, non-official keytao disabled',
+    (tester) async {
+      const fangan = CodeSuggestionDto(
+        suggestion: 'fa',
+        codes: [CodeSuggestionItemDto(code: 'fa')],
+      );
+
+      // MF3a: editing word while OS IME composing clears stale code & chip immediately.
+      core.onSuggest = (word) async => word == '方案' ? fangan : _fanganku;
+      await mountEditor(tester);
+      await tester.enterText(find.byKey(const ValueKey('word')), '方案');
+      await tester.pump(const Duration(milliseconds: 420));
+      await tester.pump();
+      expect(_editable(tester, 'code').controller.text, 'fa');
+      final wordCtrl = _editable(tester, 'word').controller;
+      wordCtrl.value = const TextEditingValue(
+        text: '方案库',
+        selection: TextSelection.collapsed(offset: 3),
+        composing: TextRange(start: 2, end: 3),
+      );
+      await tester.pump();
+      expect(_editable(tester, 'code').controller.text, isEmpty);
+      expect(find.byKey(const ValueKey('code-suggest-chip-fa')), findsNothing);
+      await tester.tap(find.text('保存'));
+      await tester.pump();
+      expect(core.addedWords, isEmpty);
+
+      // MF3b: late reply for old word is dropped while composing a new word.
+      final fanganCompleter = Completer<CodeSuggestionDto?>();
+      core.onSuggest = (_) => fanganCompleter.future;
+      await mountEditor(tester);
+      await tester.enterText(find.byKey(const ValueKey('word')), '方案');
+      await tester.pump(const Duration(milliseconds: 420));
+      _editable(tester, 'word').controller.value = const TextEditingValue(
+        text: '方案k',
+        selection: TextSelection.collapsed(offset: 3),
+        composing: TextRange(start: 2, end: 3),
+      );
+      await tester.pump();
+      fanganCompleter.complete(fangan);
+      await tester.pump();
+      expect(_editable(tester, 'code').controller.text, isEmpty);
+
+      // MF4: after failed save cancels pending suggest, suggestions for current word come back.
+      core.onSuggest = (_) async => _fanganku;
+      core.onAddWord = (_, _) async => const UserWordMutationDto(alreadyExists: true);
+      await mountEditor(tester);
+      await tester.enterText(find.byKey(const ValueKey('word')), '方案库');
+      await tester.enterText(find.byKey(const ValueKey('code')), 'fxk');
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.tap(find.text('保存'));
+      await tester.pump();
+      expect(find.text('已存在'), findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 450));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('code-suggest-chip-fxko')), findsOneWidget);
+
+      // R2-F4: collapsing selection / pasting identical text over auto-filled code counts as user's own code.
+      core.onSuggest = (word) async => word == '方案' ? fangan : _fanganku;
+      await mountEditor(tester);
+      await tester.enterText(find.byKey(const ValueKey('word')), '方案');
+      await tester.pump(const Duration(milliseconds: 420));
+      await tester.pump();
+      _editable(tester, 'code').controller.value = const TextEditingValue(
+        text: 'fa',
+        selection: TextSelection.collapsed(offset: 2),
+      );
+      await tester.pump();
+      await tester.enterText(find.byKey(const ValueKey('word')), '方案库');
+      await tester.pump();
+      expect(_editable(tester, 'code').controller.text, 'fa');
+
+      // Item 8: official scheme names count as 键道6 only when installed package is official.
+      controller.installedPackages = const [
+        InstalledPackageDto(
+          schemeKey: 'keytao',
+          active: true,
+          hasPackageZip: true,
+          source: 'local',
+        ),
+      ];
+      expect(controller.userDictionaryPackage('keytao-dz'), 'keytao-dz');
+      core.requestedWords.clear();
+      await mountEditor(tester, schemeKey: 'keytao');
+      expect(find.byKey(const ValueKey('code-suggest-row')), findsNothing);
+      await tester.enterText(find.byKey(const ValueKey('word')), '方案库');
+      await tester.pump(const Duration(milliseconds: 450));
+      expect(core.requestedWords, isEmpty);
     },
   );
 
