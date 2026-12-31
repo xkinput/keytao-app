@@ -382,9 +382,10 @@ pub(crate) fn list_switch_settings(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
         Err(error) => return Err(format!("read Rime user config: {error}")),
     };
-    let request = schema_switch_request::read_at(user_dir)?;
+    let request_dir = super::schema_root_for(control_root, dirs);
+    let request = schema_switch_request::read_at(&request_dir)?;
     let live = schema_switch_request::live_state(control_root, dirs, schema_id, request.generation);
-    let pending = request.generation > schema_switch_applied_generation(user_dir)?;
+    let pending = request.generation > schema_switch_applied_generation(&request_dir)?;
     let raw_switches = read_schema_switches_locked(schema_id);
     Ok(visible_switch_entries(
         schema_id,
@@ -419,7 +420,8 @@ pub(crate) fn set_switch_setting(
         let _rime = rime_api_lock();
         read_schema_switches_locked(schema_id)
     };
-    let previous = schema_switch_request::read_at(&dirs.user_data_dir)?;
+    let request_dir = super::schema_root_for(control_root, dirs);
+    let previous = schema_switch_request::read_at(&request_dir)?;
     let live =
         schema_switch_request::live_state(control_root, dirs, schema_id, previous.generation);
     let user: Value = match std::fs::read(dirs.user_data_dir.join("user.yaml")) {
@@ -428,7 +430,7 @@ pub(crate) fn set_switch_setting(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
         Err(error) => return Err(format!("read Rime user config: {error}")),
     };
-    let pending = previous.generation > schema_switch_applied_generation(&dirs.user_data_dir)?;
+    let pending = previous.generation > schema_switch_applied_generation(&request_dir)?;
     let visible = visible_switch_entries(schema_id, &raw_switches, |name, has_reset| {
         if let Some(value) = live.as_ref().and_then(|state| state.option(name)) {
             return Some(value);
@@ -456,7 +458,7 @@ pub(crate) fn set_switch_setting(
             let enabled = live.as_ref()?.option(&name)?;
             Some((name, enabled))
         });
-    let _ = schema_switch_request::merge(&dirs.user_data_dir, carry_forward.chain(values))?;
+    let _ = schema_switch_request::merge(&request_dir, carry_forward.chain(values))?;
     list_switch_settings(control_root, dirs, schema_id)
 }
 

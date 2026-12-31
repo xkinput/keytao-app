@@ -764,7 +764,8 @@ impl ProcessRimeState {
         schema_root: &Path,
         state: &global_input::InputState,
     ) {
-        if let Some(dirs) = rime::loaded_runtime().filter(|dirs| dirs.user_data_dir == schema_root)
+        if let Some(dirs) =
+            rime::loaded_runtime().filter(|dirs| rime::schema_root_for(root, dirs) == schema_root)
         {
             schema_switch_request::publish_live_state(root, &dirs, state);
         }
@@ -781,9 +782,9 @@ impl ProcessRimeState {
         package_changed: bool,
     ) -> Result<(), String> {
         match initialized.as_ref() {
-            None => return Ok(()),
+            None if !rime::is_initialized() => return Ok(()),
             Some(current) if current == wanted && !package_changed => return Ok(()),
-            Some(_) => {}
+            _ => {}
         }
         self.drop_live_engines();
         if package_changed {

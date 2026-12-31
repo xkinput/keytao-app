@@ -306,15 +306,10 @@ pub fn reinitialize(user_data_dir: String, shared_data_dir: String) -> Result<()
     }
     let runtime = RuntimeDirs::resolve(&dirs.user, Path::new(&dirs.shared))?;
     let changed = PROCESS_RIME.using_libjd() || rime::loaded_package_changed(&runtime);
-    if changed {
-        PROCESS_RIME.shutdown_for_dir_change(&mut initialized, &dirs, true)?;
-    } else {
-        PROCESS_RIME.drop_live_engines();
-        PROCESS_RIME.generation.fetch_add(1, Ordering::SeqCst);
-    }
-    let result = rime::reinitialize_resolved_runtime(&dirs.user, &runtime);
-    *initialized = result.is_ok().then_some(dirs);
-    result
+    ImeRuntime::start_live_runtime(&mut initialized, &dirs, &runtime, changed, |chosen| {
+        rime::reinitialize_resolved_runtime(&dirs.user, chosen)
+    })
+    .map(|_| ())
 }
 
 #[cfg(any(
@@ -324,9 +319,8 @@ pub fn reinitialize(user_data_dir: String, shared_data_dir: String) -> Result<()
     target_os = "android",
     target_os = "ios"
 ))]
-pub(crate) fn with_rime_finalized(
-    action: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
+#[doc(hidden)]
+pub fn with_rime_finalized(action: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     let _build = PROCESS_RIME
         .build
         .acquire()
@@ -583,13 +577,21 @@ impl ImeRuntime {
         let signature = ReloadStamp::current_signature(&dirs.user);
         finish_composition();
         self.reload_without_deploy_inner()?;
-        let target = RuntimeDirs::isolated_user_data_dir(&dirs.user, key);
         if !PROCESS_RIME.using_libjd()
-            && target.as_deref() != Some(rime::loaded_schema_root(&dirs.user).as_path())
+            && rime::loaded_runtime()
+                .and_then(|loaded| loaded.active_package_key)
+                .as_deref()
+                != Some(key)
         {
             return Err(PACKAGE_SWITCH_PENDING.into());
         }
-        *applied = signature.map(|signature| (dirs.user, signature, self.generation()));
+        let matched = PROCESS_RIME.using_libjd()
+            || RuntimeDirs::isolated_user_data_dir(&dirs.user, key)
+                .is_some_and(|dir| rime::loaded_runtime().is_some_and(|l| l.user_data_dir == dir));
+        *applied = matched
+            .then_some(signature)
+            .flatten()
+            .map(|s| (dirs.user, s, self.generation()));
         Ok(())
     }
 
@@ -668,6 +670,126 @@ impl ImeRuntime {
         Ok(true)
     }
 
+    fn stop_live_runtime(
+        initialized: &mut Option<RimeDataDirs>,
+        dirs: &RimeDataDirs,
+        package_changed: bool,
+    ) -> Result<(), String> {
+        if package_changed || initialized.as_ref() != Some(dirs) {
+            PROCESS_RIME.shutdown_for_dir_change(initialized, dirs, package_changed)?;
+        } else if initialized.is_some() || rime::is_initialized() || PROCESS_RIME.using_libjd() {
+            PROCESS_RIME.drop_live_engines();
+            *initialized = None;
+            PROCESS_RIME.generation.fetch_add(1, Ordering::SeqCst);
+            PROCESS_RIME.finalize_backend()?;
+        }
+        Ok(())
+    }
+
+    /// Single entry point for starting librime on a live runtime:
+    /// finalize -> move sibling learned data -> choose runtime folders -> start librime.
+    pub(crate) fn start_live_runtime(
+        initialized: &mut Option<RimeDataDirs>,
+        dirs: &RimeDataDirs,
+        runtime: &RuntimeDirs,
+        package_changed: bool,
+        mut start: impl FnMut(&RuntimeDirs) -> Result<(), String>,
+    ) -> Result<RuntimeDirs, String> {
+        Self::stop_live_runtime(initialized, dirs, package_changed)?;
+        let fallback = match isolated_deploy::reconcile_sibling_learned_data(&dirs.user, runtime) {
+            Ok(()) => None,
+            Err(error) => {
+                crate::rt_log!(
+                    Level::Info,
+                    "rime",
+                    "sibling_learned_move_deferred",
+                    severity = "warn",
+                    msg = &error
+                );
+                let target_has_db =
+                    isolated_deploy::collect_learned_runtime_entries(&runtime.user_data_dir)
+                        .is_ok_and(|es| {
+                            es.iter().any(|r| {
+                                r.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(isolated_deploy::is_learned_db_name)
+                            })
+                        });
+                (!target_has_db)
+                    .then(|| {
+                        isolated_deploy::sibling_key_for(
+                            runtime.active_package_key.as_deref().unwrap_or_default(),
+                        )
+                    })
+                    .flatten()
+                    .and_then(|sib_key| {
+                        let sib_dir = RuntimeDirs::isolated_user_data_dir(&dirs.user, sib_key)?;
+                        std::fs::symlink_metadata(&sib_dir)
+                            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+                            .then(|| {
+                                match RuntimeDirs::for_package(
+                                    &dirs.user,
+                                    Path::new(&dirs.shared),
+                                    sib_key,
+                                ) {
+                                    Some(sib)
+                                        if !resolved_schema_install_state(runtime).deployed
+                                            && resolved_schema_install_state(&sib).deployed =>
+                                    {
+                                        RuntimeDirs {
+                                            active_package_key: runtime.active_package_key.clone(),
+                                            ..sib
+                                        }
+                                    }
+                                    _ => RuntimeDirs {
+                                        user_data_dir: sib_dir,
+                                        ..runtime.clone()
+                                    },
+                                }
+                            })
+                    })
+            }
+        };
+        if let Some(chosen) = fallback {
+            match start(&chosen) {
+                Ok(()) => {
+                    *initialized = Some(dirs.clone());
+                    return Ok(chosen);
+                }
+                Err(error) => crate::rt_log!(
+                    Level::Info,
+                    "rime",
+                    "sibling_fallback_failed",
+                    severity = "warn",
+                    msg = &error
+                ),
+            }
+            let _ = PROCESS_RIME.finalize_backend();
+        }
+        start(runtime)?;
+        *initialized = Some(dirs.clone());
+        Ok(runtime.clone())
+    }
+
+    /// Deploy the active package, then start librime on the folders that hold
+    /// its learned words. Only another package resets the input state.
+    fn deploy_and_start_live(
+        initialized: &mut Option<RimeDataDirs>,
+        dirs: &RimeDataDirs,
+        runtime: &RuntimeDirs,
+    ) -> Result<RuntimeDirs, String> {
+        let changed = PROCESS_RIME.using_libjd() || rime::loaded_package_changed(runtime);
+        Self::stop_live_runtime(initialized, dirs, changed)?;
+        deploy(
+            dirs.user.to_string_lossy().into_owned(),
+            dirs.shared.clone(),
+        )?;
+        *initialized = Some(dirs.clone());
+        Self::start_live_runtime(initialized, dirs, runtime, false, |chosen| {
+            rime::reinitialize_resolved_runtime(&dirs.user, chosen)
+        })
+    }
+
     /// Initialize and deploy. Idempotent per process: librime can only run for
     /// one pair of directories, so a second runtime asking for the ones it is
     /// already running for is a no-op instead of a second deployment.
@@ -695,7 +817,10 @@ impl ImeRuntime {
             let mut initialized = lock_ignore_poison(&PROCESS_RIME.initialized);
             let runtime = RuntimeDirs::resolve(&dirs.user, Path::new(&dirs.shared))?;
             let changed = PROCESS_RIME.using_libjd() || rime::loaded_package_changed(&runtime);
-            if initialized.as_ref() == Some(&dirs) && !changed {
+            if initialized.as_ref() == Some(&dirs)
+                && !changed
+                && rime::loaded_user_dir_matches(&runtime)
+            {
                 return Ok(());
             }
 
@@ -705,18 +830,8 @@ impl ImeRuntime {
             {
                 return Err("Rime deployment is busy".into());
             }
-            PROCESS_RIME.shutdown_for_dir_change(&mut initialized, &dirs, changed)?;
-            deploy(
-                dirs.user.to_string_lossy().into_owned(),
-                dirs.shared.clone(),
-            )?;
-            // Deployment may have just enabled or disabled Wanxiang grammar.
-            rime::reinitialize_rime(
-                dirs.user.to_string_lossy().into_owned(),
-                dirs.shared.clone(),
-            )?;
+            Self::deploy_and_start_live(&mut initialized, &dirs, &runtime)?;
             deployed = true;
-            *initialized = Some(dirs.clone());
             drop(_barrier);
             drop(initialized);
             Ok(())
@@ -752,7 +867,10 @@ impl ImeRuntime {
             let mut initialized = lock_ignore_poison(&PROCESS_RIME.initialized);
             let runtime = RuntimeDirs::resolve(&dirs.user, Path::new(&dirs.shared))?;
             let changed = PROCESS_RIME.using_libjd() || rime::loaded_package_changed(&runtime);
-            if initialized.as_ref() == Some(&dirs) && !changed {
+            if initialized.as_ref() == Some(&dirs)
+                && !changed
+                && rime::loaded_user_dir_matches(&runtime)
+            {
                 return Ok(());
             }
             if deployment_in_progress(&dirs.user) {
@@ -772,20 +890,18 @@ impl ImeRuntime {
             }
 
             #[cfg(target_os = "windows")]
-            {
-                if windows_rime_build_repair_required(&dirs.user) {
-                    return Err(
-                        "Windows RIME build repair is pending; open the KeyTao app to finish it"
-                            .into(),
-                    );
-                }
-                patch_windows_lua_compatibility(&runtime.user_data_dir)?;
+            if windows_rime_build_repair_required(&dirs.user) {
+                return Err(
+                    "Windows RIME build repair is pending; open the KeyTao app to finish it".into(),
+                );
             }
 
             let _barrier = write_ignore_poison(&PROCESS_RIME.reload_barrier);
-            PROCESS_RIME.shutdown_for_dir_change(&mut initialized, &dirs, changed)?;
-            rime::setup_resolved_runtime(&dirs.user, &runtime, DeployProcess::InProcess)?;
-            *initialized = Some(dirs.clone());
+            Self::start_live_runtime(&mut initialized, &dirs, &runtime, changed, |chosen| {
+                #[cfg(target_os = "windows")]
+                patch_windows_lua_compatibility(&chosen.user_data_dir)?;
+                rime::setup_resolved_runtime(&dirs.user, chosen, DeployProcess::InProcess)
+            })?;
             drop(_barrier);
             drop(initialized);
             Ok(())
@@ -967,19 +1083,18 @@ impl ImeRuntime {
                     return Ok(request.schema_id.is_some());
                 }
             }
-            if package_changed {
-                PROCESS_RIME.shutdown_for_dir_change(&mut initialized, &dirs, true)?;
-            } else {
-                PROCESS_RIME.drop_live_engines();
-                PROCESS_RIME.generation.fetch_add(1, Ordering::SeqCst);
-            }
-            let result = rime::reinitialize_resolved_runtime(&dirs.user, &runtime);
-            *initialized = result.is_ok().then(|| dirs.clone());
-            let result = result.and_then(|()| self.apply_pending_switch_request(&dirs.user));
-            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-            let result = result.and_then(|()| {
-                self.apply_pending_user_data_sync(&dirs.user, &runtime.user_data_dir)
-                    .map(|_| ())
+            let result = Self::start_live_runtime(
+                &mut initialized,
+                &dirs,
+                &runtime,
+                package_changed,
+                |chosen| rime::reinitialize_resolved_runtime(&dirs.user, chosen),
+            )
+            .and_then(|chosen| {
+                self.apply_pending_switch_request(&dirs.user)?;
+                #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+                self.apply_pending_user_data_sync(&dirs.user, &chosen.user_data_dir)?;
+                Ok(())
             });
             drop(barrier);
             result.map(|()| true)
@@ -1143,32 +1258,13 @@ impl ImeRuntime {
         {
             return Err("Rime deployment is busy".into());
         }
-        PROCESS_RIME.drop_live_engines();
-        if PROCESS_RIME.clear_libjd() {
-            *initialized = None;
+        let runtime = RuntimeDirs::resolve(&dirs.user, Path::new(&dirs.shared))?;
+        let generation_before = PROCESS_RIME.generation.load(Ordering::SeqCst);
+        let result = Self::deploy_and_start_live(&mut initialized, &dirs, &runtime);
+        if PROCESS_RIME.generation.load(Ordering::SeqCst) == generation_before {
+            PROCESS_RIME.generation.fetch_add(1, Ordering::SeqCst);
         }
-        // Deploying while an old session keeps librime's config and dictionary
-        // caches alive would rebuild the artifacts but keep serving the stale
-        // ones, so the engine is torn down first.
-        let result = (|| {
-            if initialized.is_some() {
-                rime::reinitialize_rime(
-                    dirs.user.to_string_lossy().into_owned(),
-                    dirs.shared.clone(),
-                )?;
-            }
-            deploy(
-                dirs.user.to_string_lossy().into_owned(),
-                dirs.shared.clone(),
-            )?;
-            rime::reinitialize_rime(
-                dirs.user.to_string_lossy().into_owned(),
-                dirs.shared.clone(),
-            )
-        })();
-        PROCESS_RIME.generation.fetch_add(1, Ordering::SeqCst);
-        *initialized = result.is_ok().then(|| dirs.clone());
-        let result = result.and_then(|()| self.apply_pending_switch_request(&dirs.user));
+        let result = result.and_then(|_| self.apply_pending_switch_request(&dirs.user));
         drop(barrier);
         if let Some(started) = started {
             crate::rt_log!(

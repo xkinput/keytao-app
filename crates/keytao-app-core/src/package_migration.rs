@@ -48,6 +48,7 @@ pub fn start_app(core: &Core, root: &Path) -> Result<(), CoreError> {
     keytao_core::isolated_deploy::prune_stale_deploy_artifacts(root);
     keytao_core::prune_rime_logs_for_root(root);
     crate::libjd::prune_legacy_engine_versions(&core.env().data_dir);
+    crate::packages::restore_repaired_runtimes(core, root);
     if let Err(error) = crate::package_orphans::prune_orphan_runtime_builds(core, root) {
         tracing::warn!(%error, "Could not prune orphan runtime builds");
     }
@@ -210,9 +211,16 @@ fn backup_and_reset_to_isolated(core: &Core, root: &Path) -> Result<u64, CoreErr
     if let Ok(lexical) = lexical_sync_path(root) {
         retained.push(lexical);
     }
-    preserve_dictionary_data(core, root, &mut retained)?;
+    let mut adopted_flat = Vec::new();
+    preserve_dictionary_data(core, root, &mut retained, &mut adopted_flat)?;
 
     move_root_entries(root, root, &backup_dir, &retained)?;
+    if !adopted_flat.is_empty()
+        && let Some(backup_name) = backup_dir.file_name().and_then(|n| n.to_str())
+    {
+        let _ =
+            crate::packages::record_backup_adopted_entries(root, "", backup_name, &adopted_flat);
+    }
 
     let store_root = PackageStore::new(core).root();
     let root_store = root.join("scheme-packages");
@@ -328,18 +336,6 @@ fn move_root_entries(
     Ok(())
 }
 
-fn dictionary_data(name: &str) -> bool {
-    name == crate::dictionary_editor::DIRECTORY
-        || name == "custom_phrase.txt"
-        || name == "user_dict.txt"
-        || name == crate::account::USER_WORD_REMOVALS
-        || name.ends_with("_user.txt")
-        || name.ends_with(".user.dict.yaml")
-        || name.ends_with(".userdb")
-        || name.ends_with(".userdb.txt")
-        || name.ends_with(".leveldb")
-}
-
 fn binds_user_dictionary(path: &Path) -> Result<bool, CoreError> {
     let config: serde_yaml::Value = match serde_yaml::from_reader(fs::File::open(path)?) {
         Ok(config) => config,
@@ -359,10 +355,11 @@ fn preserve_dictionary_data(
     core: &Core,
     root: &Path,
     retained: &mut Vec<PathBuf>,
+    adopted_flat: &mut Vec<String>,
 ) -> Result<(), CoreError> {
     let runtime = safe_path(root, "runtime").map_err(CoreError::Other)?;
     retained.push(runtime.join(".keytao-migration.lock"));
-    retain_flat_dictionary_data(core, root, retained)?;
+    retain_flat_dictionary_data(core, root, retained, adopted_flat)?;
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         if entry
@@ -395,13 +392,8 @@ fn preserve_dictionary_data(
                 retained.push(run.join(RuntimeDirs::MANIFEST_FILE));
                 retained.push(run.join(".keytao-runtime.pending.json"));
             }
-            for entry in fs::read_dir(&run)? {
-                let entry = entry?;
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if dictionary_data(&name) {
-                    retained.push(entry.path());
-                }
+            for rel in isolated_deploy::collect_learned_runtime_entries(&run)? {
+                retained.push(run.join(rel));
             }
             crate::runtime_materialize::walk_files(
                 &run,
@@ -434,6 +426,7 @@ fn retain_flat_dictionary_data(
     core: &Core,
     root: &Path,
     retained: &mut Vec<PathBuf>,
+    adopted_flat: &mut Vec<String>,
 ) -> Result<(), CoreError> {
     let records = package_activation::read_all(core, root).unwrap_or_default();
     let active = RuntimeDirs::active_package_key(root)
@@ -504,6 +497,19 @@ fn retain_flat_dictionary_data(
                     claim((*name).into());
                 }
             }
+            let lua_dir = root.join("lua");
+            if fs::symlink_metadata(&lua_dir)
+                .is_ok_and(|m| m.is_dir() && !crate::package_fs::is_link(&m))
+            {
+                for rel in
+                    isolated_deploy::collect_learned_lua_entries(&lua_dir).unwrap_or_default()
+                {
+                    let s = format!("lua/{}", rel.to_string_lossy().replace('\\', "/"));
+                    if crate::packages::validate_relative(&s).is_ok() {
+                        claim(s);
+                    }
+                }
+            }
         }
         for schema in schemas {
             claim(format!("{}/{schema}", crate::dictionary_editor::DIRECTORY));
@@ -517,6 +523,7 @@ fn retain_flat_dictionary_data(
                 format!("{schema}_user.txt"),
                 format!("{schema}.userdb"),
                 format!("{schema}.userdb.txt"),
+                format!("{schema}.userdb.kct"),
                 format!("{schema}.leveldb"),
             ] {
                 claim(name);
@@ -552,6 +559,7 @@ fn retain_flat_dictionary_data(
             && let Some(path) = adopt_flat_entry(root, &target, &name)?
         {
             retained.push(path);
+            adopted_flat.push(name);
         }
     }
     Ok(())
@@ -666,11 +674,14 @@ pub(crate) fn copy_repair_backup(from: &Path, to: &Path) -> Result<(), CoreError
             let entry = entry?;
             copy_repair_backup(&entry.path(), &to.join(entry.file_name()))?;
         }
+        keytao_core::sync_dir(to)?;
     } else {
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(from, to)?;
+        let mut out = fs::File::create(to)?;
+        std::io::copy(&mut fs::File::open(from)?, &mut out)?;
+        out.sync_all()?;
     }
     Ok(())
 }
@@ -757,6 +768,9 @@ fn preserved_during_migration(name: &str) -> bool {
             | crate::account::USER_DICTIONARY
             | "keytao.user.remove.txt"
             | crate::user_words::USER_WORDS_LOCK_FILE
+            | crate::packages::REPAIR_RESTORE_STATE_FILE
+            | crate::packages::REPAIR_RESTORE_STATE_LOCK
+            | crate::packages::REPAIR_RESTORE_STATE_DAMAGED
             | ".keytao-migration.lock"
             | ".keytao-package-deploy.lock"
             | ".theme-store.lock"
@@ -856,8 +870,29 @@ fn collect_migration_backups(root: &Path, backups: &mut Vec<PathBuf>) -> Result<
     }, backups)
 }
 
+pub(crate) fn parse_repair_backup_name(name: &str) -> Option<(&str, u128, u32)> {
+    let (key, suffix) = name.strip_prefix("repair-")?.rsplit_once('-')?;
+    let (key, ts, att) = match suffix
+        .len()
+        .lt(&3)
+        .then(|| suffix.parse::<u8>().ok())
+        .flatten()
+    {
+        Some(a) => {
+            let (k, t) = key.rsplit_once('-')?;
+            (k, t, u32::from(a))
+        }
+        None => (key, suffix, 0),
+    };
+    (!key.is_empty() && ts.len() == 13 && ts.bytes().all(|c| c.is_ascii_digit()))
+        .then(|| Some((key, ts.parse().ok()?, att)))?
+}
+
 fn is_package_backup(name: &str) -> bool {
-    let Some(tail) = name.strip_prefix("removed-").or_else(|| name.strip_prefix("repair-")) else {
+    if parse_repair_backup_name(name).is_some() {
+        return true;
+    }
+    let Some(tail) = name.strip_prefix("removed-") else {
         return false;
     };
     let Some((key, suffix)) = tail.rsplit_once('-') else { return false };

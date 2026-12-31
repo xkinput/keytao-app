@@ -410,25 +410,183 @@ enum FastIgnore { TopLevelName, AnyDepthName, TopLevelPrefix, Contains, ControlD
 /// Single allowlist of names excluded from `compute_materialize_fast_digest`; everything else
 /// counts as an input. Every entry was checked with `rg` not to affect deployment outputs.
 const FAST_DIGEST_IGNORED: &[(FastIgnore, &[&str], &str)] = &[
-    (FastIgnore::TopLevelName, &["user.yaml", ".keytao-current-schema"], "librime/IME active-schema state; legacy model migration runs before fast cache exists"),
-    (FastIgnore::TopLevelName, &["installation.yaml"], "librime installation UUID and sync_dir; excluded from isolated deploy"),
-    (FastIgnore::Contains, &[".userdb", ".leveldb"], "librime user dictionary and LevelDB state updated while typing/learning"),
-    (FastIgnore::TopLevelName, &["build", "previous-build"], "compiled Rime build output folders at top level, never inputs"),
-    (FastIgnore::TopLevelPrefix, &[".keytao-build-"], "Windows versioned build folders and .keytao-build-current pointer"),
-    (FastIgnore::AnyDepthName, &["log", "sync"], "runtime/librime log folders and Rime sync output excluded at all depths"),
-    (FastIgnore::TopLevelName, &["logs"], "top-level runtime log folder, never a deploy input"),
-    (FastIgnore::TopLevelName, &[keytao_core::input_habits::HABITS_FILE, keytao_core::input_habits::HABITS_LOCK_FILE], "typing habits store and lock updated on commits"),
-    (FastIgnore::TopLevelName, &[FAST_CACHE_FILE, STAT_CACHE_FILE, ".keytao-package-input-cache.json", ".keytao-package-input-files.json"], "stat cache files of this branch"),
-    (FastIgnore::TopLevelName, &[".keytao-materialize.lock", ".keytao-package-deploy.lock", ".keytao-deploy-plan.lock", ".keytao-migration.lock", keytao_core::user_words::USER_WORDS_LOCK_FILE, keytao_core::english_mode::SETTINGS_LOCK_FILE, ".keytao-library-usage.lock", ".keytao-user-data-sync.lock", ".keytao-rime-installation.lock", ".keytao-wanxiang-stage.lock", ".theme-store.lock", ".keyboard-store.lock", ".rime-data.lock", "keytao-librime-upgrade.lock", ".keytao-engine-enabled.lock", ".keytao-macos-engine-control.lock", ".keytao-windows-engine-control.lock"], "advisory lock files"),
-    (FastIgnore::TopLevelName, &[".keytao-deploy-progress.json", ".keytao-conversion-progress.json"], "ephemeral deploy and conversion progress snapshots"),
-    (FastIgnore::TopLevelName, &[keytao_core::RELOAD_STAMP_FILE_NAME, keytao_core::SCHEMA_SWITCH_REQUEST_FILE, keytao_core::SCHEMA_SWITCH_APPLIED_FILE, ".keytao-live-switches.json", ".keytao-library-usage.json", "keytao-ime-engine.json", ".keytao-ime-accessibility.json", "keytao-librime.version"], "IME reload stamp, runtime switch IPC, status files, and usage history"),
-    (FastIgnore::TopLevelName, &[keytao_core::USER_DATA_SYNC_REQUEST_FILE, keytao_core::USER_DATA_SYNC_RESULT_FILE, ".keytao-user-data-sync.applied", keytao_core::lua_action::ACTION_REQUEST_FILE, keytao_core::lua_action::PENDING_APP_ACTION_FILE], "user-data sync and Lua UI action IPC files"),
-    (FastIgnore::TopLevelPrefix, &[".keytao-sync-base-"], "cloud account sync base snapshots directly in control_root"),
-    (FastIgnore::TopLevelName, &["app-state.json", "auth-tokens.json", crate::account::CLOUD_PREDICTION_AUTH, keytao_core::runtime_log::SETTINGS_FILE, "android_ime.json", "ios_ime.json"], "App state, auth tokens, log verbosity, and mobile IME UI settings"),
-    (FastIgnore::TopLevelName, &["theme.yaml", "keyboard.yaml", "keyboard.yaml.bak", ".keyboard.seed", ".keyboard.last-good.json", "keyboard-layout.yaml"], "UI theme and virtual keyboard config files"),
-    (FastIgnore::AnyDepthName, &[".ds_store", "thumbs.db", "desktop.ini"], "OS folder metadata files"),
-    (FastIgnore::ControlDir, &["runtime", "models", "scheme-packages", "rime-data"], "control_root subdirs hashed separately (runtime/<key>/, models/, PackageStore, bundled)"),
-    (FastIgnore::ControlDir, &[".keytao-logo", "themes", "theme-backgrounds", "fonts", "keyboards", "key-sounds", "speech-models", "clipboard", "engines", "libjd", "no_backup", "backups", "migrations", "trash", "cache", "app-state", "resources", "shared"], "non-Rime-deploy App/UI directories directly in control_root"),
+    (
+        FastIgnore::TopLevelName,
+        &["user.yaml", ".keytao-current-schema"],
+        "librime/IME active-schema state; legacy model migration runs before fast cache exists",
+    ),
+    (
+        FastIgnore::TopLevelName,
+        &["installation.yaml"],
+        "librime installation UUID and sync_dir; excluded from isolated deploy",
+    ),
+    (
+        FastIgnore::Contains,
+        &[".userdb", ".leveldb"],
+        "librime user dictionary and LevelDB state updated while typing/learning",
+    ),
+    (
+        FastIgnore::TopLevelName,
+        &["build", "previous-build"],
+        "compiled Rime build output folders at top level, never inputs",
+    ),
+    (
+        FastIgnore::TopLevelPrefix,
+        &[".keytao-build-"],
+        "Windows versioned build folders and .keytao-build-current pointer",
+    ),
+    (
+        FastIgnore::TopLevelPrefix,
+        &[keytao_core::isolated_deploy::LEARNED_RESTORE_PREFIX],
+        "crash leftovers from repair backup learned-data restore",
+    ),
+    (
+        FastIgnore::AnyDepthName,
+        &["log", "sync"],
+        "runtime/librime log folders and Rime sync output excluded at all depths",
+    ),
+    (
+        FastIgnore::TopLevelName,
+        &["logs"],
+        "top-level runtime log folder, never a deploy input",
+    ),
+    (
+        FastIgnore::TopLevelName,
+        &[
+            keytao_core::input_habits::HABITS_FILE,
+            keytao_core::input_habits::HABITS_LOCK_FILE,
+        ],
+        "typing habits store and lock updated on commits",
+    ),
+    (
+        FastIgnore::TopLevelName,
+        &[
+            FAST_CACHE_FILE,
+            STAT_CACHE_FILE,
+            ".keytao-package-input-cache.json",
+            ".keytao-package-input-files.json",
+        ],
+        "stat cache files of this branch",
+    ),
+    (
+        FastIgnore::TopLevelName,
+        &[
+            ".keytao-materialize.lock",
+            ".keytao-package-deploy.lock",
+            ".keytao-deploy-plan.lock",
+            ".keytao-migration.lock",
+            keytao_core::user_words::USER_WORDS_LOCK_FILE,
+            keytao_core::english_mode::SETTINGS_LOCK_FILE,
+            ".keytao-library-usage.lock",
+            ".keytao-user-data-sync.lock",
+            ".keytao-rime-installation.lock",
+            ".keytao-wanxiang-stage.lock",
+            ".theme-store.lock",
+            ".keyboard-store.lock",
+            ".rime-data.lock",
+            "keytao-librime-upgrade.lock",
+            ".keytao-engine-enabled.lock",
+            ".keytao-macos-engine-control.lock",
+            ".keytao-windows-engine-control.lock",
+        ],
+        "advisory lock files",
+    ),
+    (
+        FastIgnore::TopLevelName,
+        &[
+            ".keytao-deploy-progress.json",
+            ".keytao-conversion-progress.json",
+        ],
+        "ephemeral deploy and conversion progress snapshots",
+    ),
+    (
+        FastIgnore::TopLevelName,
+        &[
+            keytao_core::RELOAD_STAMP_FILE_NAME,
+            keytao_core::SCHEMA_SWITCH_REQUEST_FILE,
+            keytao_core::SCHEMA_SWITCH_APPLIED_FILE,
+            ".keytao-live-switches.json",
+            ".keytao-library-usage.json",
+            "keytao-ime-engine.json",
+            ".keytao-ime-accessibility.json",
+            "keytao-librime.version",
+        ],
+        "IME reload stamp, runtime switch IPC, status files, and usage history",
+    ),
+    (
+        FastIgnore::TopLevelName,
+        &[
+            keytao_core::USER_DATA_SYNC_REQUEST_FILE,
+            keytao_core::USER_DATA_SYNC_RESULT_FILE,
+            ".keytao-user-data-sync.applied",
+            keytao_core::lua_action::ACTION_REQUEST_FILE,
+            keytao_core::lua_action::PENDING_APP_ACTION_FILE,
+        ],
+        "user-data sync and Lua UI action IPC files",
+    ),
+    (
+        FastIgnore::TopLevelPrefix,
+        &[".keytao-sync-base-"],
+        "cloud account sync base snapshots directly in control_root",
+    ),
+    (
+        FastIgnore::TopLevelName,
+        &[
+            "app-state.json",
+            "auth-tokens.json",
+            crate::account::CLOUD_PREDICTION_AUTH,
+            keytao_core::runtime_log::SETTINGS_FILE,
+            "android_ime.json",
+            "ios_ime.json",
+        ],
+        "App state, auth tokens, log verbosity, and mobile IME UI settings",
+    ),
+    (
+        FastIgnore::TopLevelName,
+        &[
+            "theme.yaml",
+            "keyboard.yaml",
+            "keyboard.yaml.bak",
+            ".keyboard.seed",
+            ".keyboard.last-good.json",
+            "keyboard-layout.yaml",
+        ],
+        "UI theme and virtual keyboard config files",
+    ),
+    (
+        FastIgnore::AnyDepthName,
+        &[".ds_store", "thumbs.db", "desktop.ini"],
+        "OS folder metadata files",
+    ),
+    (
+        FastIgnore::ControlDir,
+        &["runtime", "models", "scheme-packages", "rime-data"],
+        "control_root subdirs hashed separately (runtime/<key>/, models/, PackageStore, bundled)",
+    ),
+    (
+        FastIgnore::ControlDir,
+        &[
+            ".keytao-logo",
+            "themes",
+            "theme-backgrounds",
+            "fonts",
+            "keyboards",
+            "key-sounds",
+            "speech-models",
+            "clipboard",
+            "engines",
+            "libjd",
+            "no_backup",
+            "backups",
+            "migrations",
+            "trash",
+            "cache",
+            "app-state",
+            "resources",
+            "shared",
+        ],
+        "non-Rime-deploy App/UI directories directly in control_root",
+    ),
 ];
 
 fn is_fast_ignored_entry(name: &str, rel: Option<&str>, is_control_dir: bool, top_level: bool) -> bool {
@@ -1049,6 +1207,8 @@ fn prepare_targets_inner(
                     crate::wanxiang::migrate_isolated_grammar(core, control_root).map_err(CoreError::Other)?;
                 }
                 crate::packages::restore_uninstalled_runtime(core, control_root, &key)
+                    .map_err(CoreError::Other)?;
+                crate::packages::restore_repaired_runtime(control_root, &key)
                     .map_err(CoreError::Other)?;
                 let overlay = overlay_for(&key, &mut stat_cache)?;
                 let prepared = prepare_runtime_with_cache(

@@ -31,10 +31,18 @@ fn with_schema_switch_config<T>(
     rime::initialized_user_dir()?;
     let runtime = RuntimeDirs::resolve(user_dir, Path::new(&dirs.shared))?;
     let changed = PROCESS_RIME.using_libjd() || rime::loaded_package_changed(&runtime);
-    PROCESS_RIME.shutdown_for_dir_change(&mut initialized, &dirs, changed)?;
-    rime::setup_switch_config(user_dir, &runtime)?;
-    *initialized = Some(dirs);
-    action(&runtime)
+    let active = if initialized.as_ref() == Some(&dirs)
+        && !changed
+        && rime::is_initialized()
+        && rime::loaded_user_dir_matches(&runtime)
+    {
+        rime::loaded_runtime().unwrap_or(runtime)
+    } else {
+        ImeRuntime::start_live_runtime(&mut initialized, &dirs, &runtime, changed, |chosen| {
+            rime::setup_switch_config(user_dir, chosen)
+        })?
+    };
+    action(&active)
 }
 
 /// Release the App's Rime configuration runtime when switching input engines.

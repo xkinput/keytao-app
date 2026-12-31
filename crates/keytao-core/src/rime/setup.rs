@@ -91,7 +91,7 @@ pub(crate) fn finalize_rime() -> Result<(), String> {
     Ok(())
 }
 
-/// Finalize librime and initialize it again.
+/// Finalize librime and initialize it again on `dirs`.
 ///
 /// librime caches compiled config, tables and prisms behind `weak_ptr`s that
 /// are only re-read once the last reference is gone, so reloading after a
@@ -99,15 +99,6 @@ pub(crate) fn finalize_rime() -> Result<(), String> {
 /// every live session first, otherwise the sessions outlive their engine —
 /// which is why the crate-level [`crate::reinitialize`] is the only public
 /// way in.
-pub(crate) fn reinitialize_rime(
-    user_data_dir: String,
-    shared_data_dir: String,
-) -> Result<(), String> {
-    let control_root = Path::new(&user_data_dir);
-    let dirs = RuntimeDirs::resolve(control_root, Path::new(&shared_data_dir))?;
-    reinitialize_resolved_runtime(control_root, &dirs)
-}
-
 pub(crate) fn reinitialize_resolved_runtime(
     control_root: &Path,
     dirs: &RuntimeDirs,
@@ -294,6 +285,10 @@ fn ensure_installation_branding(control_root: &Path, user_dir: &Path) {
     }
 }
 
+pub(crate) fn is_initialized() -> bool {
+    *lock_ignore_poison(&RIME_INITIALIZED)
+}
+
 pub(crate) fn loaded_runtime() -> Option<RuntimeDirs> {
     lock_ignore_poison(&RIME_RUNTIME_DIRS).clone()
 }
@@ -308,13 +303,26 @@ pub(crate) fn loaded_package_changed(wanted: &RuntimeDirs) -> bool {
         .is_some_and(|loaded| loaded.active_package_key != wanted.active_package_key)
 }
 
+pub(crate) fn loaded_user_dir_matches(wanted: &RuntimeDirs) -> bool {
+    lock_ignore_poison(&RIME_RUNTIME_DIRS)
+        .as_ref()
+        .is_some_and(|loaded| loaded.user_data_dir == wanted.user_data_dir)
+}
+
+pub(crate) fn schema_root_for(control_root: &Path, dirs: &RuntimeDirs) -> PathBuf {
+    dirs.active_package_key
+        .as_deref()
+        .and_then(|key| RuntimeDirs::isolated_user_data_dir(control_root, key))
+        .unwrap_or_else(|| dirs.user_data_dir.clone())
+}
+
 pub(crate) fn loaded_schema_root(control_root: &Path) -> PathBuf {
     lock_ignore_poison(&RIME_RUNTIME_DIRS)
         .as_ref()
         .filter(|dirs| dirs.active_package_key.is_some())
         .map_or_else(
             || control_root.to_path_buf(),
-            |dirs| dirs.user_data_dir.clone(),
+            |dirs| schema_root_for(control_root, dirs),
         )
 }
 
@@ -322,7 +330,9 @@ pub(crate) fn loaded_deployment_is_current(dirs: &RuntimeDirs) -> bool {
     if dirs.active_package_key.is_some()
         && lock_ignore_poison(&RIME_RUNTIME_DIRS)
             .as_ref()
-            .is_none_or(|loaded| loaded.staging_dir != dirs.staging_dir)
+            .is_none_or(|loaded| {
+                loaded.staging_dir != dirs.staging_dir || loaded.user_data_dir != dirs.user_data_dir
+            })
     {
         return false;
     }

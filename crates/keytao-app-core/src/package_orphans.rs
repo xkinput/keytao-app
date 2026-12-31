@@ -165,6 +165,9 @@ pub fn report(core: &Core, root: &Path) -> Result<OrphanReport, CoreError> {
         }
     }
     for backup in crate::package_migration::completed_backups(root)? {
+        if backup_holds_missing_learned_data(root, &backup)? {
+            continue;
+        }
         files.push(OrphanFile {
             path: backup.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"),
             sha256: backup_fingerprint(&backup)?,
@@ -387,6 +390,132 @@ pub(crate) fn prune_runtime_build(root: &Path, key: &str) -> Result<(), CoreErro
         tracing::info!(path = %build.display(), "Removed empty orphan runtime build directory");
     }
     Ok(())
+}
+
+fn all_live_runtimes(root: &Path) -> Vec<PathBuf> {
+    let rt = root.join("runtime");
+    [rt.clone(), rt.join("builtin")]
+        .into_iter()
+        .filter_map(|p| fs::read_dir(p).ok())
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            (e.file_name() != "builtin" && crate::packages::is_real_dir(&e.path()))
+                .then(|| e.path())
+        })
+        .collect()
+}
+
+fn entry_covered(
+    src: &Path,
+    rel: &Path,
+    live_dirs: &[PathBuf],
+    adopted: &[String],
+) -> Result<bool, CoreError> {
+    let mut items = Vec::new();
+    if rel.to_string_lossy().eq_ignore_ascii_case("sync") && crate::packages::is_real_dir(src) {
+        let _ =
+            crate::packages::collect_files_under(src, src, Path::new("sync"), false, &mut items);
+    } else {
+        items.push((src.to_path_buf(), rel.to_path_buf()));
+    }
+    Ok(items.into_iter().all(|(p, r)| {
+        let k = r.to_string_lossy().replace('\\', "/");
+        if adopted
+            .iter()
+            .any(|i| i == &k || (k.starts_with("sync/") && i == "sync"))
+        {
+            live_dirs
+                .iter()
+                .any(|l| fs::symlink_metadata(l.join(&r)).is_ok())
+        } else {
+            live_dirs
+                .iter()
+                .any(|l| crate::packages::paths_byte_identical(&p, &l.join(&r)))
+        }
+    }))
+}
+
+fn backup_holds_missing_learned_data(root: &Path, backup: &Path) -> Result<bool, CoreError> {
+    let name = backup
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let any_missing = |dir: &Path,
+                       live: &[PathBuf],
+                       adopted: &[String],
+                       db_only: bool|
+     -> Result<bool, CoreError> {
+        for rel in keytao_core::isolated_deploy::collect_learned_runtime_entries(dir)? {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if db_only
+                && (rel_str.to_ascii_lowercase().starts_with("runtime/")
+                    || !rel_str
+                        .split('/')
+                        .any(keytao_core::isolated_deploy::is_learned_db_name))
+            {
+                continue;
+            }
+            if crate::packages::is_valid_learned_entry(&dir.join(&rel), &rel_str)
+                && !entry_covered(&dir.join(&rel), &rel, live, adopted)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    if name.starts_with("removed-") {
+        let live = all_live_runtimes(root);
+        return Ok([backup.to_path_buf(), backup.join("conflicts")]
+            .iter()
+            .any(|sub| {
+                crate::packages::is_real_dir(sub)
+                    && any_missing(sub, &live, &[], false).unwrap_or(true)
+            }));
+    }
+    let state = crate::packages::read_repair_restore_state(root);
+    let backed_up_rt = backup.join("runtime");
+    if crate::packages::is_real_dir(&backed_up_rt) {
+        for (prefix, parent) in [
+            ("", backed_up_rt.clone()),
+            ("builtin/", backed_up_rt.join("builtin")),
+        ] {
+            if !crate::packages::is_real_dir(&parent) {
+                continue;
+            }
+            for entry in fs::read_dir(&parent)? {
+                let entry = entry?;
+                let (sub, key) = (
+                    entry.path(),
+                    format!("{prefix}{}", entry.file_name().to_string_lossy()),
+                );
+                if key == "builtin" || !crate::packages::is_real_dir(&sub) {
+                    continue;
+                }
+                let live: Vec<PathBuf> = std::iter::once(key.as_str())
+                    .chain(keytao_core::isolated_deploy::sibling_key_for(&key))
+                    .filter_map(|k| RuntimeDirs::isolated_user_data_dir(root, k))
+                    .collect();
+                if any_missing(
+                    &sub,
+                    &live,
+                    state.adopted_for(&format!("runtime/{key}"), name),
+                    false,
+                )? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    if crate::package_migration::parse_repair_backup_name(name).is_some() {
+        return Ok(false);
+    }
+    any_missing(
+        backup,
+        &all_live_runtimes(root),
+        state.adopted_for("", name),
+        true,
+    )
 }
 
 fn backup_fingerprint(path: &Path) -> Result<String, CoreError> {

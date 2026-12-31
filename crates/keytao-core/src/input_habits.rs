@@ -2728,13 +2728,21 @@ mod tests {
     impl ScratchDir {
         fn new(label: &str) -> Self {
             static SEQ: AtomicU64 = AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "keytao-habits-{label}-{}-{}",
-                std::process::id(),
-                SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            loop {
+                let path = std::env::temp_dir().join(format!(
+                    "keytao-habits-{label}-{}-{nanos}-{}",
+                    std::process::id(),
+                    SEQ.fetch_add(1, Ordering::Relaxed)
+                ));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("create scratch dir {}: {err}", path.display()),
+                }
+            }
         }
 
         fn path(&self) -> &Path {
@@ -2919,7 +2927,7 @@ mod tests {
 
     #[test]
     fn clear_from_second_process_wipes_running_store_without_writing_old_entries_back() {
-        let dir = ScratchDir::new("torn");
+        let dir = ScratchDir::new("clear-second-process");
         let t = 1_700_000_000;
         let mut ime = HabitStore::new();
         ime.load_from_disk(dir.path(), t);
@@ -2947,7 +2955,7 @@ mod tests {
 
     #[test]
     fn two_writers_merge_without_losing_entries() {
-        let dir = ScratchDir::new("torn");
+        let dir = ScratchDir::new("two-writers");
         let t = 1_700_000_000;
         let mut writer_a = HabitStore::new();
         let mut writer_b = HabitStore::new();
@@ -2970,7 +2978,7 @@ mod tests {
     #[test]
     fn habits_file_is_owner_only_on_unix() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = ScratchDir::new("torn");
+        let dir = ScratchDir::new("owner-only");
         let t = 1_700_000_000;
         let mut store = HabitStore::new();
         store.load_from_disk(dir.path(), t);
@@ -2986,7 +2994,7 @@ mod tests {
 
     #[test]
     fn settings_default_on_and_preserve_unknown_keys() {
-        let dir = ScratchDir::new("torn");
+        let dir = ScratchDir::new("settings");
         assert!(InputHabitsSettings::read(dir.path()).enabled);
 
         fs::write(

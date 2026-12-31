@@ -56,9 +56,9 @@ pub(crate) fn publish_live_state(
         return;
     }
     let result = (|| -> Result<(), String> {
-        let schema_root = &dirs.user_data_dir;
-        let generation = read_at(schema_root)?.generation;
-        if generation > crate::lock_ignore_poison(&PROCESS_SWITCH_STATE).applied(schema_root)? {
+        let schema_root = crate::rime::schema_root_for(root, dirs);
+        let generation = read_at(&schema_root)?.generation;
+        if generation > crate::lock_ignore_poison(&PROCESS_SWITCH_STATE).applied(&schema_root)? {
             return Ok(());
         }
         let data = serde_json::to_vec(&LiveSwitches {

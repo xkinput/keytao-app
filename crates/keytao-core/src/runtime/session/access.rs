@@ -253,14 +253,14 @@ impl ImeRuntimeSession {
             if !reinitialize {
                 return Err("Rime Lua reload requires background rebuilding".into());
             }
-            PROCESS_RIME.drop_live_engines();
-            let result = rime::reinitialize_rime(
-                self.dirs.user.to_string_lossy().into_owned(),
-                self.dirs.shared.clone(),
-            );
-            PROCESS_RIME.generation.fetch_add(1, Ordering::SeqCst);
-            *initialized = result.is_ok().then(|| self.dirs.clone());
-            result?;
+            let runtime = RuntimeDirs::resolve(&self.dirs.user, Path::new(&self.dirs.shared))?;
+            ImeRuntime::start_live_runtime(
+                &mut initialized,
+                &self.dirs,
+                &runtime,
+                false,
+                |chosen| rime::reinitialize_resolved_runtime(&self.dirs.user, chosen),
+            )?;
             if save_error.is_none() {
                 PROCESS_RIME.apply_pending_switch_request(&self.dirs.user)?;
             }

@@ -741,18 +741,19 @@ pub(crate) fn unique_migration_dir(root: &Path, prefix: &str) -> Result<PathBuf,
     Err(format!("无法在 {} 创建 {prefix} 备份目录", base.display()))
 }
 
+#[derive(serde::Deserialize)]
+struct RuntimeManifest {
+    #[serde(default)]
+    package: String,
+    #[serde(default)]
+    owned: BTreeMap<String, String>,
+    #[serde(default)]
+    generated: BTreeMap<String, String>,
+    #[serde(default)]
+    user_owned: BTreeMap<String, String>,
+}
+
 fn strip_ephemeral_runtime_artifacts(dir: &Path, preserve_user_manifest: bool) {
-    #[derive(serde::Deserialize)]
-    struct RuntimeManifest {
-        #[serde(default)]
-        package: String,
-        #[serde(default)]
-        owned: BTreeMap<String, String>,
-        #[serde(default)]
-        generated: BTreeMap<String, String>,
-        #[serde(default)]
-        user_owned: BTreeMap<String, String>,
-    }
 
     let mut keep_manifest = false;
     let sync_dir = crate::runtime_materialize::legacy_sync_dir(dir).unwrap_or_else(|_| dir.join("sync"));
@@ -763,8 +764,17 @@ fn strip_ephemeral_runtime_artifacts(dir: &Path, preserve_user_manifest: bool) {
         keep_manifest = preserve_user_manifest && !manifest.user_owned.is_empty();
         let is_local_pkg = crate::scheme::is_local_scheme_key(&manifest.package);
         for (relative, expected) in manifest.owned.into_iter().chain(manifest.generated) {
+            let lower = relative.to_ascii_lowercase();
+            let is_core_learned = keytao_core::isolated_deploy::is_learned_db_name(&lower)
+                || matches!(lower.as_str(), "user.yaml" | "installation.yaml")
+                || (lower.starts_with("lua/")
+                    && lower
+                        .split('/')
+                        .skip(1)
+                        .any(keytao_core::isolated_deploy::is_learned_db_name));
             if manifest.user_owned.contains_key(&relative)
-                || (is_local_pkg && relative.to_ascii_lowercase().ends_with(".gram"))
+                || is_core_learned
+                || (is_local_pkg && lower.ends_with(".gram"))
                 || dir.join(&relative).starts_with(&sync_dir)
                 || Path::new(&relative)
                     .iter()
@@ -805,6 +815,7 @@ fn strip_ephemeral_runtime_artifacts(dir: &Path, preserve_user_manifest: bool) {
             || name_str.starts_with(".keytao-inputs-")
             || name_str.starts_with(".keytao-staged-inputs-")
             || name_str.starts_with(".keytao-materialize-")
+            || name_str.starts_with(keytao_core::isolated_deploy::LEARNED_RESTORE_PREFIX)
         {
             if path.is_dir() {
                 let _ = crate::package_fs::remove_dir_all(&path);
@@ -844,27 +855,682 @@ fn dir_has_any_file(dir: &Path) -> bool {
 
 type BackupSource = (PathBuf, PathBuf);
 
-fn runtime_entries_without_sync(runtime: &Path) -> Result<Vec<fs::DirEntry>, String> {
-    let entries = match fs::read_dir(runtime) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.to_string()),
-    };
-    entries
-        .filter(|entry| {
-            entry
-                .as_ref()
-                .map_or(true, |entry| !entry.file_name().eq_ignore_ascii_case("sync"))
-        })
-        .collect::<Result<_, _>>()
-        .map_err(|error| error.to_string())
+pub(crate) const REPAIR_RESTORE_STATE_FILE: &str = ".keytao-repair-restore.json";
+pub(crate) const REPAIR_RESTORE_STATE_LOCK: &str = ".keytao-repair-restore.lock";
+pub(crate) const REPAIR_RESTORE_STATE_DAMAGED: &str = ".keytao-repair-restore.json.damaged";
+const REPAIR_RESTORE_STATE_VERSION: u32 = 1;
+fn repair_state_v1() -> u32 {
+    REPAIR_RESTORE_STATE_VERSION
 }
 
-fn runtime_backup_sources(runtime: &Path, relative: &str) -> Result<Vec<BackupSource>, String> {
-    Ok(runtime_entries_without_sync(runtime)?
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RepairRestoreState {
+    #[serde(default = "repair_state_v1")]
+    pub version: u32,
+    #[serde(default)]
+    pub handled: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    pub adopted: BTreeMap<String, Vec<String>>,
+}
+impl Default for RepairRestoreState {
+    fn default() -> Self {
+        Self {
+            version: REPAIR_RESTORE_STATE_VERSION,
+            handled: BTreeMap::new(),
+            adopted: BTreeMap::new(),
+        }
+    }
+}
+impl RepairRestoreState {
+    pub(crate) fn adopted_for(&self, rt_rel: &str, backup_name: &str) -> &[String] {
+        self.adopted
+            .get(&format!("{backup_name}/{rt_rel}"))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+}
+
+pub(crate) fn is_real_dir(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !crate::package_fs::is_link(&m))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FAULT: std::cell::Cell<Option<(&'static str, usize)>> = const { std::cell::Cell::new(None) };
+    static TEST_FAULT_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(crate) fn set_fault_injection_for_test(tag: Option<(&'static str, usize)>) {
+    TEST_FAULT.with(|c| c.set(tag));
+    TEST_FAULT_HITS.with(|c| c.set(0));
+}
+fn maybe_inject_fault(_tag: &str) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some((target, step)) = TEST_FAULT.with(|c| c.get())
+        && target == _tag
+        && TEST_FAULT_HITS.with(|c| {
+            let n = c.get() + 1;
+            c.set(n);
+            n
+        }) == step
+    {
+        return Err(format!("injected fault at {_tag} step {step}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn is_valid_learned_entry(path: &Path, rel: &str) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if crate::package_fs::is_link(&meta) {
+        return false;
+    }
+    let lower = rel.replace('\\', "/").to_ascii_lowercase();
+    if lower.ends_with(".userdb") || lower.ends_with(".leveldb") {
+        meta.is_dir() && !fs::symlink_metadata(path.join("LOCK")).is_ok_and(|m| !m.is_file())
+    } else if matches!(lower.as_str(), "sync" | ".keytao-dictionary") {
+        meta.is_dir()
+    } else if matches!(lower.as_str(), "user.yaml" | "installation.yaml") {
+        meta.is_file()
+            && fs::read(path)
+                .ok()
+                .and_then(|b| serde_yaml::from_slice::<serde_yaml::Value>(&b).ok())
+                .is_some_and(|v| {
+                    matches!(v, serde_yaml::Value::Mapping(_) | serde_yaml::Value::Null)
+                })
+    } else if lower.ends_with(".user.dict.yaml") || lower.ends_with(".user.dict.yml") {
+        meta.is_file()
+            && fs::read(path)
+                .ok()
+                .is_some_and(|b| crate::user_words::dictionary_header(&b).is_ok())
+    } else {
+        meta.is_file()
+    }
+}
+
+fn should_keep_on_repair(
+    path: &Path,
+    rel: &str,
+    old: Option<&RuntimeManifest>,
+    fresh: &BTreeMap<String, String>,
+) -> bool {
+    if rel.eq_ignore_ascii_case(".keytao-materialize.lock") {
+        return true;
+    }
+    let lower = rel.replace('\\', "/").to_ascii_lowercase();
+    let editable = if !lower.contains('/') {
+        matches!(
+            lower.as_str(),
+            "custom_phrase.txt" | "user_dict.txt" | "keytao.user.remove.txt"
+        ) || lower.ends_with("_user.txt")
+            || lower.ends_with(".user.dict.yaml")
+            || lower.ends_with(".user.dict.yml")
+    } else {
+        keytao_core::isolated_deploy::LUA_RUNTIME_STATE
+            .iter()
+            .any(|s| lower == s.to_ascii_lowercase())
+    };
+    if !editable {
+        return keytao_core::isolated_deploy::dictionary_data(rel)
+            && is_valid_learned_entry(path, rel);
+    }
+    if !is_valid_learned_entry(path, rel) {
+        return false;
+    }
+    let Ok(actual) = fs::File::open(path).and_then(sha256_reader) else {
+        return false;
+    };
+    let same_old = old.is_some_and(|m| {
+        !m.user_owned.contains_key(rel)
+            && m.owned.get(rel).or_else(|| m.generated.get(rel)) == Some(&actual)
+    });
+    !same_old && fresh.get(rel) != Some(&actual)
+}
+
+fn copy_learned_entry_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+    maybe_inject_fault("restore_copy")?;
+    let meta = fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+    if crate::package_fs::is_link(&meta) {
+        return Ok(());
+    }
+    let parent = dst.parent().ok_or("invalid learned restore destination")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let placed = if meta.is_file() {
+        let mut copy = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+        std::io::copy(
+            &mut fs::File::open(src).map_err(|e| e.to_string())?,
+            &mut copy,
+        )
+        .map_err(|e| e.to_string())?;
+        copy.as_file().sync_all().map_err(|e| e.to_string())?;
+        crate::package_fs::persist_new_file(copy, dst)
+    } else if meta.is_dir() {
+        let stage = tempfile::Builder::new()
+            .prefix(keytao_core::isolated_deploy::LEARNED_RESTORE_PREFIX)
+            .tempdir_in(parent)
+            .map_err(|e| e.to_string())?;
+        let staged = stage.path().join("entry");
+        crate::package_migration::copy_repair_backup(src, &staged).map_err(|e| e.to_string())?;
+        crate::package_fs::rename(&staged, dst)
+    } else {
+        return Ok(());
+    };
+    match placed {
+        Ok(()) => keytao_core::sync_dir(parent).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+pub(crate) fn paths_byte_identical(a: &Path, b: &Path) -> bool {
+    let eq = |x: &Path, y: &Path| matches!((fs::File::open(x).and_then(sha256_reader), fs::File::open(y).and_then(sha256_reader)), (Ok(ha), Ok(hb)) if ha == hb);
+    let (Ok(ma), Ok(mb)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) else {
+        return false;
+    };
+    if crate::package_fs::is_link(&ma) || crate::package_fs::is_link(&mb) {
+        return false;
+    }
+    if ma.is_file() && mb.is_file() {
+        return ma.len() == mb.len() && eq(a, b);
+    }
+    let (mut fa, mut fb) = (Vec::new(), Vec::new());
+    if !(ma.is_dir()
+        && mb.is_dir()
+        && collect_files_under(a, a, Path::new(""), true, &mut fa).is_ok()
+        && collect_files_under(b, b, Path::new(""), true, &mut fb).is_ok())
+    {
+        return false;
+    }
+    let to_map = |v: Vec<(PathBuf, PathBuf)>| -> Option<BTreeMap<PathBuf, u64>> {
+        v.into_iter()
+            .map(|(p, r)| Some((r, fs::symlink_metadata(&p).ok()?.len())))
+            .collect()
+    };
+    matches!((to_map(fa), to_map(fb)), (Some(ma), Some(mb)) if ma == mb && ma.keys().all(|r| eq(&a.join(r), &b.join(r))))
+}
+
+fn push_unique(vec: &mut Vec<String>, item: String) {
+    if !vec.contains(&item) {
+        vec.push(item);
+    }
+}
+
+fn parse_repair_state(bytes: &[u8]) -> Result<Option<RepairRestoreState>, ()> {
+    let val: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| ())?;
+    let obj = val.as_object().ok_or(())?;
+    if let Some(v) = obj.get("version") {
+        let n = v.as_u64().ok_or(())?;
+        if n == 0 {
+            return Err(());
+        }
+        if n > u64::from(REPAIR_RESTORE_STATE_VERSION) {
+            return Ok(None);
+        }
+    }
+    serde_json::from_value(val).map(Some).map_err(|_| ())
+}
+
+fn repair_backups(root: &Path) -> Vec<(String, String, (u128, u32), PathBuf)> {
+    let Ok(m) = safe_path(root, crate::package_migration::MIGRATIONS_DIR) else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(&m) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let (p, n) = (e.path(), e.file_name().to_str()?.to_owned());
+            let (bk, ts, att) = crate::package_migration::parse_repair_backup_name(&n)?;
+            is_real_dir(&p).then_some((bk.to_owned(), n, (ts, att), p))
+        })
+        .collect()
+}
+
+pub(crate) fn read_repair_restore_state(root: &Path) -> RepairRestoreState {
+    fs::read(root.join(REPAIR_RESTORE_STATE_FILE))
+        .ok()
+        .and_then(|b| parse_repair_state(&b).ok().flatten())
+        .unwrap_or_default()
+}
+
+fn write_repair_restore_state(root: &Path, state: &RepairRestoreState) -> Result<(), String> {
+    maybe_inject_fault("restore_marker")?;
+    crate::scheme_files::write_file_atomic(
+        &root.join(REPAIR_RESTORE_STATE_FILE),
+        &serde_json::to_vec(state).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn update_repair_state(
+    root: &Path,
+    on_damaged_continue: bool,
+    f: impl FnOnce(&mut RepairRestoreState) -> Result<bool, String>,
+) -> Result<(), String> {
+    let _lock = crate::package_fs::file_lease(&root.join(REPAIR_RESTORE_STATE_LOCK), true)
+        .map_err(|e| e.to_string())?;
+    let path = root.join(REPAIR_RESTORE_STATE_FILE);
+    let mut state = match fs::symlink_metadata(&path) {
+        Ok(m) if !m.is_file() || crate::package_fs::is_link(&m) => {
+            return Err(format!(
+                "repair restore state is not a regular file: {}",
+                path.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => RepairRestoreState::default(),
+        Err(e) => return Err(format!("stat repair restore state: {e}")),
+        Ok(_) => match parse_repair_state(
+            &fs::read(&path).map_err(|e| format!("read repair restore state: {e}"))?,
+        ) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                tracing::warn!("Skipping repair state update: newer state file version");
+                return Ok(());
+            }
+            Err(()) => {
+                let damaged = root.join(REPAIR_RESTORE_STATE_DAMAGED);
+                let _ = crate::package_fs::remove_file(&damaged);
+                crate::package_fs::rename(&path, &damaged).map_err(|e| e.to_string())?;
+                let mut fresh = RepairRestoreState::default();
+                for (bk, name, _, _) in repair_backups(root) {
+                    fresh
+                        .handled
+                        .entry(format!("runtime/{bk}"))
+                        .or_default()
+                        .insert(name.clone());
+                    if bk == "keytao" {
+                        fresh
+                            .handled
+                            .entry("runtime/builtin/keytao".into())
+                            .or_default()
+                            .insert(name);
+                    }
+                }
+                write_repair_restore_state(root, &fresh)?;
+                if !on_damaged_continue {
+                    tracing::warn!("Quarantined damaged repair restore state; skipping restore");
+                    return Ok(());
+                }
+                fresh
+            }
+        },
+    };
+    if f(&mut state)? {
+        write_repair_restore_state(root, &state)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn record_backup_adopted_entries(
+    root: &Path,
+    rt_rel: &str,
+    backup_name: &str,
+    adopted: &[String],
+) -> Result<(), String> {
+    update_repair_state(root, true, |state| {
+        let list = state
+            .adopted
+            .entry(format!("{backup_name}/{rt_rel}"))
+            .or_default();
+        for item in adopted {
+            push_unique(list, item.clone());
+        }
+        Ok(true)
+    })
+}
+
+fn mark_repaired_runtimes(
+    root: &Path,
+    backup_key: &str,
+    runtimes: &[(PathBuf, String)],
+    backup_root: Option<&Path>,
+) {
+    let mut names: BTreeSet<String> = repair_backups(root)
         .into_iter()
-        .map(|entry| (entry.path(), Path::new(relative).join(entry.file_name())))
-        .collect())
+        .filter(|(bk, _, _, _)| bk == backup_key)
+        .map(|(_, n, _, _)| n)
+        .collect();
+    if let Some(n) = backup_root
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+    {
+        names.insert(n.to_owned());
+    }
+    if names.is_empty() {
+        return;
+    }
+    if let Err(error) = update_repair_state(root, true, |state| {
+        for (_, rel) in runtimes {
+            state
+                .handled
+                .entry(rel.clone())
+                .or_default()
+                .extend(names.iter().cloned());
+        }
+        Ok(true)
+    }) {
+        tracing::warn!(%error, "Could not update repair restore state after repair");
+    }
+}
+
+fn latest_mtime(path: &Path) -> Option<std::time::SystemTime> {
+    let meta = fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| !crate::package_fs::is_link(m))?;
+    let mut best = meta.modified().ok();
+    if meta.is_dir()
+        && let Ok(es) = fs::read_dir(path)
+    {
+        for e in es.flatten() {
+            best = best.max(latest_mtime(&e.path()));
+        }
+    }
+    best
+}
+
+pub(crate) fn collect_files_under(
+    root: &Path,
+    dir: &Path,
+    prefix: &Path,
+    strict: bool,
+    out: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<(), String> {
+    for e in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let p = e.map_err(|e| e.to_string())?.path();
+        let m = fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
+        if crate::package_fs::is_link(&m) {
+            if strict {
+                return Err("symlink".into());
+            } else {
+                continue;
+            }
+        }
+        if m.is_dir() {
+            collect_files_under(root, &p, prefix, strict, out)?;
+        } else if m.is_file() {
+            out.push((
+                p.clone(),
+                prefix.join(p.strip_prefix(root).map_err(|e| e.to_string())?),
+            ));
+        } else if strict {
+            return Err("special file".into());
+        }
+    }
+    Ok(())
+}
+
+/// Restore learned data moved aside by an earlier `repair_package_for_redeploy` once.
+pub(crate) fn restore_repaired_runtime(root: &Path, key: &str) -> Result<(), String> {
+    let (backup_key, rt_rel) = (
+        key.strip_prefix("builtin/").unwrap_or(key),
+        format!("runtime/{key}"),
+    );
+    if !repair_backups(root)
+        .iter()
+        .any(|(bk, _, _, _)| bk == backup_key)
+    {
+        return Ok(());
+    }
+    update_repair_state(root, false, |state| {
+        let pkg_backups: Vec<_> = repair_backups(root)
+            .into_iter()
+            .filter(|(bk, _, _, _)| bk == backup_key)
+            .collect();
+        let unhandled: Vec<_> = pkg_backups
+            .iter()
+            .filter(|(_, n, _, _)| !state.handled.get(&rt_rel).is_some_and(|s| s.contains(n)))
+            .collect();
+        if unhandled.is_empty() {
+            return Ok(false);
+        }
+        let state_path = root.join(REPAIR_RESTORE_STATE_FILE);
+        if fs::symlink_metadata(&state_path).is_ok_and(|m| m.permissions().readonly()) {
+            return Err(format!(
+                "repair restore state file is not writable: {}",
+                state_path.display()
+            ));
+        }
+        tempfile::NamedTempFile::new_in(root)
+            .map_err(|e| format!("repair restore state dir is not writable: {e}"))?;
+
+        let has_learned = |dir: &Path| {
+            keytao_core::isolated_deploy::collect_learned_runtime_entries(dir).is_ok_and(|es| {
+                es.iter().any(|r| {
+                    is_valid_learned_entry(&dir.join(r), &r.to_string_lossy().replace('\\', "/"))
+                })
+            })
+        };
+        let newest = unhandled
+            .iter()
+            .filter(|(_, _, _, p)| {
+                let rt = p.join(&rt_rel);
+                is_real_dir(&rt) && has_learned(&rt)
+            })
+            .max_by_key(|(_, _, o, _)| *o);
+        if let Some((_, backup_name, _, backup_dir)) = newest {
+            let sib_key = keytao_core::isolated_deploy::sibling_key_for(key)
+                .filter(|s| is_real_dir(&backup_dir.join(format!("runtime/{s}"))));
+            let source_rels: Vec<String> = std::iter::once(rt_rel.clone())
+                .chain(sib_key.map(|s| format!("runtime/{s}")))
+                .collect();
+            let dest_key = if sib_key.is_some() {
+                match keytao_core::RuntimeDirs::active_package_key(root).as_deref() {
+                    Some("keytao") => "keytao",
+                    Some("builtin/keytao") => "builtin/keytao",
+                    _ => key,
+                }
+            } else {
+                key
+            };
+            let Some(dest_live) = keytao_core::RuntimeDirs::isolated_user_data_dir(root, dest_key)
+            else {
+                return Ok(false);
+            };
+            let other_live = keytao_core::isolated_deploy::sibling_key_for(dest_key)
+                .and_then(|s| keytao_core::RuntimeDirs::isolated_user_data_dir(root, s))
+                .filter(|p| is_real_dir(p));
+            let (mut chosen, dest_rt_rel) = (
+                BTreeMap::<String, (String, PathBuf, PathBuf, Option<std::time::SystemTime>)>::new(
+                ),
+                format!("runtime/{dest_key}"),
+            );
+            for src_rt_rel in &source_rels {
+                let backup_rt = backup_dir.join(src_rt_rel);
+                for rel in keytao_core::isolated_deploy::collect_learned_runtime_entries(&backup_rt)
+                    .map_err(|e| e.to_string())?
+                {
+                    let (src, rel_str) = (
+                        backup_rt.join(&rel),
+                        rel.to_string_lossy().replace('\\', "/"),
+                    );
+                    if !is_valid_learned_entry(&src, &rel_str) {
+                        continue;
+                    }
+                    let mtime = (source_rels.len() > 1)
+                        .then(|| latest_mtime(&src))
+                        .flatten();
+                    let k = rel_str.to_ascii_lowercase();
+                    if chosen.get(&k).is_none_or(|(pr, _, _, pm)| {
+                        mtime > *pm
+                            || (mtime == *pm && src_rt_rel == &dest_rt_rel && pr != &dest_rt_rel)
+                    }) {
+                        chosen.insert(k, (src_rt_rel.clone(), src, rel, mtime));
+                    }
+                }
+            }
+            fs::create_dir_all(&dest_live).map_err(|e| e.to_string())?;
+            let mut to_lock: Vec<_> = std::iter::once((dest_key, dest_live.clone()))
+                .chain(other_live.clone().map(|p| {
+                    (
+                        keytao_core::isolated_deploy::sibling_key_for(dest_key).unwrap(),
+                        p,
+                    )
+                }))
+                .collect();
+            to_lock.sort_by(|a, b| a.0.cmp(b.0));
+            let Ok(leases): Result<Vec<_>, _> = to_lock
+                .iter()
+                .map(|(_, d)| crate::runtime_materialize::lock_runtime(d, false))
+                .collect()
+            else {
+                return Ok(false);
+            };
+            let live_dirs: Vec<PathBuf> = std::iter::once(dest_live.clone())
+                .chain(other_live)
+                .collect();
+            let (mut adopted_by_rt, mut restored_any) =
+                (BTreeMap::<String, Vec<String>>::new(), false);
+            for (_, (src_rt_rel, src, rel, _)) in chosen {
+                let adopted = adopted_by_rt.entry(src_rt_rel).or_default();
+                let mut items = Vec::new();
+                if rel.to_string_lossy().eq_ignore_ascii_case("sync")
+                    && is_real_dir(&src)
+                    && live_dirs.iter().any(|l| is_real_dir(&l.join("sync")))
+                {
+                    collect_files_under(&src, &src, Path::new("sync"), false, &mut items)?;
+                } else {
+                    items.push((src, rel));
+                }
+                for (item_src, item_rel) in items {
+                    let item_key = item_rel.to_string_lossy().replace('\\', "/");
+                    let mut exists = false;
+                    for live in &live_dirs {
+                        match fs::symlink_metadata(live.join(&item_rel)) {
+                            Ok(_) => {
+                                exists = true;
+                                if paths_byte_identical(&item_src, &live.join(&item_rel)) {
+                                    push_unique(adopted, item_key.clone());
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(e.to_string()),
+                        }
+                    }
+                    if !exists {
+                        copy_learned_entry_atomic(&item_src, &dest_live.join(&item_rel))?;
+                        restored_any = true;
+                        push_unique(adopted, item_key);
+                    }
+                }
+            }
+            drop(leases);
+            if restored_any {
+                keytao_core::ReloadStamp::write(root)?;
+            }
+            for src_rt_rel in source_rels {
+                if src_rt_rel != rt_rel {
+                    state
+                        .handled
+                        .entry(src_rt_rel.clone())
+                        .or_default()
+                        .insert(backup_name.clone());
+                }
+                if let Some(items) = adopted_by_rt.remove(&src_rt_rel)
+                    && !items.is_empty()
+                {
+                    let list = state
+                        .adopted
+                        .entry(format!("{backup_name}/{src_rt_rel}"))
+                        .or_default();
+                    for item in items {
+                        push_unique(list, item);
+                    }
+                }
+            }
+        }
+        state
+            .handled
+            .entry(rt_rel)
+            .or_default()
+            .extend(pkg_backups.into_iter().map(|(_, n, _, _)| n));
+        Ok(true)
+    })
+}
+
+pub(crate) fn restore_repaired_runtimes(_core: &Core, root: &Path) {
+    if !keytao_core::RuntimeDirs::migration_complete(root) {
+        return;
+    }
+    let keys: BTreeSet<String> = repair_backups(root)
+        .into_iter()
+        .flat_map(|(bk, _, _, p)| {
+            let b = (bk == "keytao" && p.join("runtime/builtin/keytao").is_dir())
+                .then(|| "builtin/keytao".into());
+            p.join(format!("runtime/{bk}"))
+                .is_dir()
+                .then_some(bk)
+                .into_iter()
+                .chain(b)
+        })
+        .collect();
+    for key in keys {
+        if let Err(error) = restore_repaired_runtime(root, &key) {
+            tracing::warn!(%key, %error, "Could not restore learned data from earlier repair backup");
+        }
+    }
+}
+
+fn runtime_backup_sources(
+    runtime: &Path,
+    relative: &str,
+    fresh: &BTreeMap<String, String>,
+) -> Result<Vec<BackupSource>, String> {
+    let old = safe_path(runtime, keytao_core::RuntimeDirs::MANIFEST_FILE)
+        .ok()
+        .and_then(|p| fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice::<RuntimeManifest>(&b).ok());
+    fn visit(
+        dir: &Path,
+        rel_prefix: &str,
+        backup: &Path,
+        old: Option<&RuntimeManifest>,
+        fresh: &BTreeMap<String, String>,
+        out: &mut Vec<BackupSource>,
+    ) -> Result<bool, String> {
+        let entries = match fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut kept = false;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let (path, name) = (entry.path(), entry.file_name());
+            let rel = if rel_prefix.is_empty() {
+                name.to_string_lossy().into_owned()
+            } else {
+                format!("{rel_prefix}/{}", name.to_string_lossy())
+            };
+            if should_keep_on_repair(&path, &rel, old, fresh) {
+                kept = true;
+                continue;
+            }
+            if is_real_dir(&path) && keytao_core::isolated_deploy::dir_may_hold_learned(&rel) {
+                let mut child = Vec::new();
+                if visit(&path, &rel, &backup.join(&name), old, fresh, &mut child)? {
+                    kept = true;
+                    out.extend(child);
+                } else {
+                    out.push((path, backup.join(&name)));
+                }
+            } else {
+                out.push((path, backup.join(&name)));
+            }
+        }
+        Ok(kept)
+    }
+    let mut out = Vec::new();
+    visit(
+        runtime,
+        "",
+        Path::new(relative),
+        old.as_ref(),
+        fresh,
+        &mut out,
+    )?;
+    Ok(out)
 }
 
 fn prune_runtime_dir(runtime: &Path) -> Result<(), String> {
@@ -916,7 +1582,86 @@ fn uninstall_backup_path(core: &Core, base: &Path, key: &str) -> Result<PathBuf,
     safe_path(base, &digest)
 }
 
-fn restore_runtime_backup(root: &Path, key: &str, backup: &Path, runtime: &Path) -> Result<(), String> {
+fn move_missing_archive_dir(
+    src_dir: &Path,
+    dst_dir: &Path,
+    sibling_dir: Option<&Path>,
+    rel_prefix: &str,
+    learned_only: bool,
+) -> Result<(), String> {
+    fs::create_dir_all(dst_dir).map_err(|e| e.to_string())?;
+    for entry in fs::read_dir(src_dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let (src, name) = (entry.path(), entry.file_name());
+        let src_meta = fs::symlink_metadata(&src).map_err(|e| e.to_string())?;
+        if crate::package_fs::is_link(&src_meta) {
+            continue;
+        }
+        let rel = if rel_prefix.is_empty() {
+            name.to_string_lossy().into_owned()
+        } else {
+            format!("{rel_prefix}/{}", name.to_string_lossy())
+        };
+        let (is_learned, is_sync) = (
+            keytao_core::isolated_deploy::is_learned_runtime_path(&rel),
+            rel.eq_ignore_ascii_case("sync"),
+        );
+        let (target, sib) = (dst_dir.join(&name), sibling_dir.map(|d| d.join(&name)));
+        let sib_exists = sib
+            .as_ref()
+            .is_some_and(|p| fs::symlink_metadata(p).is_ok());
+        if learned_only && !is_learned {
+            if src_meta.is_dir() && keytao_core::isolated_deploy::dir_may_hold_learned(&rel) {
+                move_missing_archive_dir(&src, &target, sib.as_deref(), &rel, true)?;
+                let _ = fs::remove_dir(&src);
+            }
+            continue;
+        }
+        if is_learned && !is_sync && sib_exists {
+            continue;
+        }
+        match fs::symlink_metadata(&target) {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && !(is_sync && src_meta.is_dir() && sib_exists) =>
+            {
+                maybe_inject_fault("reinstall_move")?;
+                crate::package_fs::rename(&src, &target).map_err(|e| e.to_string())?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                move_missing_archive_dir(&src, &target, sib.as_deref(), &rel, false)?;
+                let _ = fs::remove_dir(&src);
+            }
+            Ok(dm)
+                if src_meta.is_dir()
+                    && dm.is_dir()
+                    && !crate::package_fs::is_link(&dm)
+                    && !(is_learned && !is_sync) =>
+            {
+                move_missing_archive_dir(
+                    &src,
+                    &target,
+                    sib.as_deref(),
+                    &rel,
+                    if is_sync { false } else { learned_only },
+                )?;
+                let _ = fs::remove_dir(&src);
+            }
+            Ok(_) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn restore_runtime_backup(
+    root: &Path,
+    key: &str,
+    backup: &Path,
+    runtime: &Path,
+    sibling_live: Option<&Path>,
+    evict_conflicts: bool,
+) -> Result<(), String> {
     if !backup.try_exists().map_err(|e| e.to_string())? {
         return Ok(());
     }
@@ -928,27 +1673,26 @@ fn restore_runtime_backup(root: &Path, key: &str, backup: &Path, runtime: &Path)
         Err(error) => return Err(error.to_string()),
     }
     fs::create_dir_all(runtime.parent().unwrap()).map_err(|e| e.to_string())?;
-    if !runtime.try_exists().map_err(|e| e.to_string())? {
+    let sibling_has_conflict = sibling_live.is_some_and(|sib| {
+        keytao_core::isolated_deploy::collect_learned_runtime_entries(backup).is_ok_and(|entries| {
+            entries
+                .iter()
+                .any(|rel| fs::symlink_metadata(sib.join(rel)).is_ok())
+        })
+    });
+    if !runtime.try_exists().map_err(|e| e.to_string())? && !sibling_has_conflict {
+        maybe_inject_fault("reinstall_move")?;
         return crate::package_fs::rename(backup, runtime).map_err(|e| e.to_string());
     }
-    // Installation may have already created files. Keep live entries, including entire
-    // LevelDB directories, intact and retain any conflicting older copy as a recovery backup.
-    for entry in fs::read_dir(backup).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let target = runtime.join(entry.file_name());
-        match fs::symlink_metadata(&target) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                crate::package_fs::rename(&entry.path(), &target).map_err(|e| e.to_string())?;
-            }
-            Err(e) => return Err(e.to_string()),
+    move_missing_archive_dir(backup, runtime, sibling_live, "", false)?;
+    if dir_has_any_file(backup) {
+        if evict_conflicts {
+            let recovery = unique_migration_dir(root, &format!("removed-{key}"))?;
+            crate::package_fs::rename(backup, &recovery.join("conflicts"))
+                .map_err(|e| e.to_string())?;
         }
-    }
-    if fs::read_dir(backup).map_err(|e| e.to_string())?.next().is_some() {
-        let recovery = unique_migration_dir(root, &format!("removed-{key}"))?;
-        crate::package_fs::rename(backup, &recovery.join("conflicts")).map_err(|e| e.to_string())?;
     } else {
-        fs::remove_dir(backup).map_err(|e| e.to_string())?;
+        let _ = crate::package_fs::remove_dir_all(backup);
     }
     Ok(())
 }
@@ -999,21 +1743,37 @@ pub(crate) fn reclaim_pending_uninstall(root: &Path, key: &str, runtime: &Path) 
 pub(crate) fn restore_uninstalled_runtime(core: &Core, root: &Path, key: &str) -> Result<(), String> {
     let base = safe_path(root, &format!("migrations/uninstalled/{key}"))?;
     let pending = pending_uninstall_backup(root, key)?;
-    if pending.is_none() && !base.try_exists().map_err(|e| e.to_string())? {
-        return Ok(());
-    }
-    let backup = uninstall_backup_path(core, &base, key)?;
     let runtime = safe_path(root, &format!("runtime/{key}"))?;
-    if let Some(previous) = pending {
-        if previous == backup {
-            // Reinstalling the same sources can reuse their learning in place.
-            let marker = safe_path(&runtime, keytao_core::RuntimeDirs::UNINSTALL_PENDING)?;
-            crate::package_fs::remove_file(&marker).map_err(|error| error.to_string())?;
-        } else {
-            reclaim_pending_uninstall(root, key, &runtime)?;
+    let sibling_live = keytao_core::isolated_deploy::sibling_key_for(key)
+        .and_then(|s| keytao_core::RuntimeDirs::isolated_user_data_dir(root, s))
+        .filter(|dir| is_real_dir(dir));
+    if pending.is_some() || base.try_exists().map_err(|e| e.to_string())? {
+        let backup = uninstall_backup_path(core, &base, key)?;
+        if let Some(previous) = pending {
+            if previous == backup {
+                // Reinstalling the same sources can reuse their learning in place.
+                let marker = safe_path(&runtime, keytao_core::RuntimeDirs::UNINSTALL_PENDING)?;
+                crate::package_fs::remove_file(&marker).map_err(|error| error.to_string())?;
+            } else {
+                reclaim_pending_uninstall(root, key, &runtime)?;
+            }
+        }
+        restore_runtime_backup(root, key, &backup, &runtime, sibling_live.as_deref(), false)?;
+    }
+    if let Some(sibling) = keytao_core::isolated_deploy::sibling_key_for(key) {
+        let sib_bk = safe_path(root, &format!("migrations/uninstalled/{sibling}"))?;
+        if is_real_dir(&sib_bk)
+            && !keytao_core::isolated_deploy::collect_learned_runtime_entries(&sib_bk)
+                .map_err(|e| e.to_string())?
+                .is_empty()
+        {
+            move_missing_archive_dir(&sib_bk, &runtime, sibling_live.as_deref(), "", true)?;
+            if !dir_has_any_file(&sib_bk) {
+                let _ = crate::package_fs::remove_dir_all(&sib_bk);
+            }
         }
     }
-    restore_runtime_backup(root, key, &backup, &runtime)
+    Ok(())
 }
 
 pub(crate) fn uninstall_runtime(
@@ -1077,7 +1837,7 @@ fn uninstall_runtime_with(
     }
     crate::package_fs::clear_readonly(&runtime).map_err(|e| e.to_string())?;
     let lease = crate::runtime_materialize::lock_runtime(&runtime, false).map_err(|e| e.to_string())?;
-    restore_runtime_backup(root, key, &backup, &runtime)?;
+    restore_runtime_backup(root, key, &backup, &runtime, None, true)?;
     fs::create_dir_all(backup.parent().unwrap()).map_err(|e| e.to_string())?;
     // Windows cannot move a directory with open files. The uninstall locks still serialize this move.
     drop(lease);
@@ -1527,176 +2287,238 @@ async fn repair_package_for_redeploy_inner(
         )
         .await?;
 
-    let backup_root = keytao_core::isolated_deploy::with_isolated_package_lock(root, || {
-        let _store_guard = core
-            .pending_package
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let staged_store = PackageStore::new(&staged_core);
-        let (fresh, destination, namespace) = if is_addon {
-            (
-                staged_store.checked_addon_path(key),
-                store.checked_addon_path(key),
-                "addon-store",
-            )
-        } else {
-            (
-                staged_store.checked_package_path(key),
-                store.checked_package_path(key),
-                "package-store",
-            )
-        };
-        let fresh = fresh.map_err(|error| error.to_string())?;
-        let destination = destination.map_err(|error| error.to_string())?;
-        let installed = staged_core.state().installed_packages.remove(key);
-        if !fresh.is_dir() || (!is_addon && installed.is_none()) {
-            return Err(format!("重新下载后缺少方案包：{key}"));
-        }
-        let parent = destination.parent().unwrap();
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        let promotion = tempfile::tempdir_in(parent).map_err(|error| error.to_string())?;
-        let prepared = promotion.path().join("package");
-        // The user root and the package store may be on separate filesystems.
-        crate::package_migration::move_path(&fresh, &prepared).map_err(|error| error.to_string())?;
-
-        // Take care of store paths first because they can be on a different filesystem.
-        let mut sources = vec![(destination.clone(), PathBuf::from(format!("{namespace}/{key}")))];
-        if key == crate::rime_snow::SCHEMA_ID {
-            let addon_dir = store
-                .checked_addon_path(key)
+    let run_locked = || {
+        keytao_core::isolated_deploy::with_isolated_package_lock(root, || {
+            let _store_guard = core
+                .pending_package
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let staged_store = PackageStore::new(&staged_core);
+            let (fresh, destination, namespace) = if is_addon {
+                (
+                    staged_store.checked_addon_path(key),
+                    store.checked_addon_path(key),
+                    "addon-store",
+                )
+            } else {
+                (
+                    staged_store.checked_package_path(key),
+                    store.checked_package_path(key),
+                    "package-store",
+                )
+            };
+            let fresh = fresh.map_err(|error| error.to_string())?;
+            let destination = destination.map_err(|error| error.to_string())?;
+            let installed = staged_core.state().installed_packages.remove(key);
+            if !fresh.is_dir() || (!is_addon && installed.is_none()) {
+                return Err(format!("重新下载后缺少方案包：{key}"));
+            }
+            let parent = destination.parent().unwrap();
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            let promotion = tempfile::tempdir_in(parent).map_err(|error| error.to_string())?;
+            let prepared = promotion.path().join("package");
+            // The user root and the package store may be on separate filesystems.
+            crate::package_migration::move_path(&fresh, &prepared)
                 .map_err(|error| error.to_string())?;
-            sources.push((addon_dir, PathBuf::from(format!("addon-store/{key}"))));
-        }
-        let runtime = format!("runtime/{key}");
-        let mut runtimes = vec![(safe_path(root, &runtime)?, runtime)];
-        if package_key == "builtin/keytao" {
-            let builtin_runtime = "runtime/builtin/keytao";
-            runtimes.push((safe_path(root, builtin_runtime)?, builtin_runtime.into()));
-        }
-        for (path, relative) in &runtimes {
-            let entries = runtime_backup_sources(path, relative)?;
-            if !entries.is_empty() {
-                crate::package_fs::clear_readonly(path).map_err(|error| error.to_string())?;
-                sources.extend(entries);
+            let fresh_hashes: BTreeMap<String, String> = if is_addon {
+                crate::addon_store::file_inventory(&prepared, key)
+            } else {
+                PackageStore::file_inventory_at(&prepared, key, false)
             }
-        }
-        let proj_ns = if is_addon { "addons" } else { "cloud" };
-        let projected = safe_path(root, &format!("scheme-packages/{proj_ns}/{key}"))?;
-        sources.push((projected, PathBuf::from(format!("projected/{key}"))));
+            .map(|(s, _)| s.files.into_iter().map(|f| (f.path, f.sha256)).collect())
+            .unwrap_or_default();
 
-        let had_cloud_id = core.state().scheme_cloud_ids.contains_key(key);
-        let mut backup_root = None;
-        let mut moves = Vec::new();
-        let mut published = false;
-        let mut active_manifest = None;
-        let result = (|| -> Result<(), String> {
-            for (source, relative) in sources {
-                match fs::symlink_metadata(&source) {
-                    Ok(_) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => {
-                        return Err(crate::package_fs::context("读取文件属性", &source, error)
-                            .to_string());
-                    }
+            // Take care of store paths first because they can be on a different filesystem.
+            let mut sources = vec![(
+                destination.clone(),
+                PathBuf::from(format!("{namespace}/{key}")),
+            )];
+            if key == crate::rime_snow::SCHEMA_ID {
+                let addon_dir = store
+                    .checked_addon_path(key)
+                    .map_err(|error| error.to_string())?;
+                sources.push((addon_dir, PathBuf::from(format!("addon-store/{key}"))));
+            }
+            let runtime = format!("runtime/{key}");
+            let mut runtimes = vec![(safe_path(root, &runtime)?, runtime)];
+            if package_key == "builtin/keytao" {
+                let builtin_runtime = "runtime/builtin/keytao";
+                runtimes.insert(
+                    0,
+                    (safe_path(root, builtin_runtime)?, builtin_runtime.into()),
+                );
+            }
+            let mut runtime_leases = Vec::new();
+            for (path, relative) in &runtimes {
+                if is_real_dir(path) {
+                    crate::package_fs::clear_readonly(path).map_err(|error| error.to_string())?;
+                    runtime_leases.push(
+                        crate::runtime_materialize::lock_runtime(path, false)
+                            .map_err(|e| e.to_string())?,
+                    );
                 }
-                let backup = match &backup_root {
-                    Some(path) => path,
-                    None => backup_root.insert(unique_migration_dir(root, &format!("repair-{key}"))?),
-                };
-                let target = backup.join(relative);
-                let moved = backup_repair_path(source.clone(), &target, rename_repair_path)
-                    .map_err(|error| {
-                        format!("备份 {} → {} 失败：{error}", source.display(), target.display())
-                    })?;
-                moves.push(moved);
+                sources.extend(runtime_backup_sources(path, relative, &fresh_hashes)?);
             }
-            crate::package_store::publish_directory(&destination, &prepared, |from, to| {
-                crate::package_fs::rename(from, to)?;
-                published = true;
-                Ok(())
-            })
-            .map_err(|error| error.to_string())?;
+            let proj_ns = if is_addon { "addons" } else { "cloud" };
+            let projected = safe_path(root, &format!("scheme-packages/{proj_ns}/{key}"))?;
+            sources.push((projected, PathBuf::from(format!("projected/{key}"))));
 
-            active_manifest = clear_active_package_unlocked(root, &[key, package_key])
-                .map_err(|error| format!("清除活动方案清单失败：{error}"))?;
-            if let Some(installed) = installed {
-                core.update_state(|state| {
-                    state.installed_packages.insert(key.into(), installed);
-                    state.scheme_cloud_ids.remove(key);
-                    if state.active_scheme.as_deref() == Some(key) {
-                        state.active_scheme = None;
+            let had_cloud_id = core.state().scheme_cloud_ids.contains_key(key);
+            let mut backup_root = None;
+            let mut moves = Vec::new();
+            let mut published = false;
+            let mut active_manifest = None;
+            let result = (|| -> Result<(), String> {
+                for (source, relative) in sources {
+                    match fs::symlink_metadata(&source) {
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(error) => {
+                            return Err(crate::package_fs::context("读取文件属性", &source, error)
+                                .to_string());
+                        }
                     }
+                    maybe_inject_fault("repair_move")?;
+                    let backup = match &backup_root {
+                        Some(path) => path,
+                        None => backup_root
+                            .insert(unique_migration_dir(root, &format!("repair-{key}"))?),
+                    };
+                    let target = backup.join(relative);
+                    let moved = backup_repair_path(source.clone(), &target, rename_repair_path)
+                        .map_err(|error| {
+                            format!(
+                                "备份 {} → {} 失败：{error}",
+                                source.display(),
+                                target.display()
+                            )
+                        })?;
+                    moves.push(moved);
+                }
+                maybe_inject_fault("repair_publish")?;
+                crate::package_store::publish_directory(&destination, &prepared, |from, to| {
+                    crate::package_fs::rename(from, to)?;
+                    published = true;
+                    Ok(())
                 })
-                .map_err(|error| format!("保存修复后的应用状态失败：{error}"))?;
-            }
-            Ok(())
-        })();
+                .map_err(|error| error.to_string())?;
 
-        if let Err(error) = result {
-            let mut rollback_errors = Vec::new();
-            if let Some((path, previous)) = active_manifest {
-                let restored = match previous {
-                    Some(bytes) => crate::scheme_files::write_file_atomic(&path, &bytes),
-                    None => crate::package_fs::remove_file(&path),
-                };
-                if let Err(error) = restored {
-                    rollback_errors.push(error.to_string());
+                maybe_inject_fault("repair_clear_active")?;
+                active_manifest = clear_active_package_unlocked(root, &[key, package_key])
+                    .map_err(|error| format!("清除活动方案清单失败：{error}"))?;
+                if let Some(installed) = installed {
+                    maybe_inject_fault("repair_update_state")?;
+                    core.update_state(|state| {
+                        state.installed_packages.insert(key.into(), installed);
+                        state.scheme_cloud_ids.remove(key);
+                        if state.active_scheme.as_deref() == Some(key) {
+                            state.active_scheme = None;
+                        }
+                    })
+                    .map_err(|error| format!("保存修复后的应用状态失败：{error}"))?;
                 }
-            }
-            if published {
-                let restored = destination.try_exists().and_then(|exists| {
-                    if exists {
-                        crate::package_fs::rename(&destination, &prepared)
-                    } else {
-                        Ok(())
+                Ok(())
+            })();
+
+            if let Err(error) = result {
+                let mut rollback_errors = Vec::new();
+                if let Some((path, previous)) = active_manifest {
+                    let restored = match previous {
+                        Some(bytes) => crate::scheme_files::write_file_atomic(&path, &bytes),
+                        None => crate::package_fs::remove_file(&path),
+                    };
+                    if let Err(error) = restored {
+                        rollback_errors.push(error.to_string());
                     }
-                });
-                if let Err(error) = restored {
-                    rollback_errors.push(error.to_string());
                 }
-            }
-            rollback_errors.extend(restore_backup_moves(moves));
-            if rollback_errors.is_empty() {
-                if let Some(path) = &backup_root
-                    && let Err(cleanup) = crate::package_fs::remove_dir_all(path)
-                {
-                    return Err(format!("{error}；已恢复原有方案和运行数据；{cleanup}"));
+                if published {
+                    let restored = destination.try_exists().and_then(|exists| {
+                        if exists {
+                            crate::package_fs::rename(&destination, &prepared)
+                        } else {
+                            Ok(())
+                        }
+                    });
+                    if let Err(error) = restored {
+                        rollback_errors.push(error.to_string());
+                    }
                 }
-                return Err(format!("{error}；已恢复原有方案和运行数据"));
+                rollback_errors.extend(restore_backup_moves(moves));
+                if rollback_errors.is_empty() {
+                    if let Some(path) = &backup_root
+                        && let Err(cleanup) = crate::package_fs::remove_dir_all(path)
+                    {
+                        return Err(format!("{error}；已恢复原有方案和运行数据；{cleanup}"));
+                    }
+                    return Err(format!("{error}；已恢复原有方案和运行数据"));
+                }
+                return Err(format!(
+                    "{error}；修复回滚失败：{}",
+                    rollback_errors.join("；")
+                ));
             }
-            return Err(format!(
-                "{error}；修复回滚失败：{}",
-                rollback_errors.join("；")
-            ));
-        }
 
-        for (runtime, relative) in runtimes {
+            for (_, relative) in &runtimes {
+                if let Some(path) = &backup_root {
+                    let backed_up = path.join(relative);
+                    crate::grammar_models::strip_managed_models_in_backup(root, &backed_up);
+                    strip_ephemeral_runtime_artifacts(&backed_up, false);
+                }
+            }
             if let Some(path) = &backup_root {
-                let backed_up = path.join(relative);
-                crate::grammar_models::strip_managed_models_in_backup(root, &backed_up);
-                strip_ephemeral_runtime_artifacts(&backed_up, false);
-            }
-            let _ = prune_runtime_dir(&runtime);
-        }
-        if let Some(path) = &backup_root {
-            let backed_up_store = path.join(format!("{namespace}/{key}"));
-            if is_verified_unmodified_official_store(&backed_up_store, is_addon, had_cloud_id) {
-                let _ = crate::package_fs::remove_dir_all(&backed_up_store);
-                let _ = fs::remove_dir(path.join(namespace));
-                let _ = crate::package_fs::remove_dir_all(&path.join(format!("projected/{key}")));
-                let _ = fs::remove_dir(path.join("projected"));
-                if key == crate::rime_snow::SCHEMA_ID {
-                    let addon_backup = path.join(format!("addon-store/{key}"));
-                    if is_verified_unmodified_official_store(&addon_backup, true, false) {
-                        let _ = crate::package_fs::remove_dir_all(&addon_backup);
-                        let _ = fs::remove_dir(path.join("addon-store"));
+                let backed_up_store = path.join(format!("{namespace}/{key}"));
+                if is_verified_unmodified_official_store(&backed_up_store, is_addon, had_cloud_id) {
+                    let _ = crate::package_fs::remove_dir_all(&backed_up_store);
+                    let _ = fs::remove_dir(path.join(namespace));
+                    let _ =
+                        crate::package_fs::remove_dir_all(&path.join(format!("projected/{key}")));
+                    let _ = fs::remove_dir(path.join("projected"));
+                    if key == crate::rime_snow::SCHEMA_ID {
+                        let addon_backup = path.join(format!("addon-store/{key}"));
+                        if is_verified_unmodified_official_store(&addon_backup, true, false) {
+                            let _ = crate::package_fs::remove_dir_all(&addon_backup);
+                            let _ = fs::remove_dir(path.join("addon-store"));
+                        }
                     }
                 }
             }
-        }
-        Ok(backup_root)
-    })
-    .map_err(CoreError::Other)?;
+            drop(runtime_leases);
+            mark_repaired_runtimes(root, key, &runtimes, backup_root.as_deref());
+            for (runtime, _) in runtimes {
+                if fs::read_dir(&runtime).ok().is_some_and(|mut it| {
+                    it.all(|e| {
+                        e.ok().is_some_and(|e| {
+                            e.file_name()
+                                .eq_ignore_ascii_case(".keytao-materialize.lock")
+                        })
+                    })
+                }) {
+                    let _ =
+                        crate::package_fs::remove_file(&runtime.join(".keytao-materialize.lock"));
+                }
+                let _ = prune_runtime_dir(&runtime);
+            }
+            Ok(backup_root)
+        })
+    };
+    #[cfg(target_os = "windows")]
+    let backup_root = if crate::windows_public_schemas::is_default_user_root(root)
+        && keytao_core::RuntimeDirs::active_package_key(root)
+            .as_deref()
+            .is_some_and(|active| active == key || active == package_key)
+    {
+        let mut out = None;
+        crate::ime_status::windows::with_released_runtime(|| {
+            out = run_locked().map_err(std::io::Error::other)?;
+            Ok(())
+        })
+        .map_err(|error| CoreError::Other(error.to_string()))?;
+        out
+    } else {
+        run_locked().map_err(CoreError::Other)?
+    };
+    #[cfg(not(target_os = "windows"))]
+    let backup_root = run_locked().map_err(CoreError::Other)?;
 
     #[cfg(target_os = "windows")]
     crate::windows_public_schemas::remove_isolated_package_cache(key);

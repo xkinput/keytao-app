@@ -626,10 +626,7 @@ async fn repair_package_backs_up_cloud_files() {
     .unwrap();
     let backup = Path::new(&backup);
     assert!(backup.is_dir());
-    assert_eq!(
-        fs::read(backup.join("runtime/keytao/keytao.userdb/words")).unwrap(),
-        b"learned content"
-    );
+    assert!(!backup.join("runtime/keytao/keytao.userdb").exists());
     assert_eq!(
         fs::read(backup.join("runtime/keytao/keytao.custom.yaml")).unwrap(),
         b"corrupted: [\n"
@@ -644,7 +641,11 @@ async fn repair_package_backs_up_cloud_files() {
     );
     assert_eq!(fs::read(snapshot).unwrap(), b"sync snapshot");
     assert!(!backup.join("runtime/keytao/sync").exists());
-    assert!(!runtime.join("keytao.userdb").exists());
+    assert_eq!(
+        fs::read(runtime.join("keytao.userdb/words")).unwrap(),
+        b"learned content"
+    );
+    assert!(!runtime.join("keytao.custom.yaml").exists());
     assert_eq!(host.core.state().installed_packages["keytao"].version.as_deref(), Some("v2"));
     let (stored, meta) = PackageStore::new(&host.core).read_files("keytao").unwrap();
     assert_eq!(meta.version.as_deref(), Some("v2"));

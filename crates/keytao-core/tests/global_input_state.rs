@@ -333,3 +333,16 @@ fn f4_schema_changes_publish_the_current_schema_and_durable_selection() {
     keytao_core::runtime_log::flush_blocking(std::time::Duration::from_secs(1));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_redeploy_keeps_english_mode() {
+    let _serial = LIBRIME.lock().unwrap_or_else(|error| error.into_inner());
+    let (runtime, dir) = fixture("redeploy-keeps-english");
+    let session = runtime.create_session().unwrap();
+    session.set_ascii_mode(true).unwrap();
+    runtime.reload().unwrap();
+    assert!(session.state().ascii_mode);
+    drop(session);
+    keytao_core::runtime_log::flush_blocking(std::time::Duration::from_secs(1));
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -195,6 +195,7 @@ fn is_dict_path(path: &Path) -> bool {
 const DEPLOY_LOCK: &str = ".keytao-package-deploy.lock";
 const MIGRATION_LOCK: &str = ".keytao-migration.lock";
 const MATERIALIZE_LOCK: &str = ".keytao-materialize.lock";
+pub const LEARNED_RESTORE_PREFIX: &str = ".learned-restore-";
 
 // Lua scripts update these files while typing and learning phrases.
 // shortcut: keep the paths explicit until scheme packages can declare mutable data.
@@ -223,6 +224,115 @@ fn is_runtime_model_file(relative: &Path) -> bool {
                     crate::MANAGED_SENTENCE_MODEL_FILE | crate::MANAGED_SENTENCE_25M_MODEL_FILE
                 )
         })
+}
+
+pub fn is_learned_db_name(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    l.ends_with(".userdb")
+        || l.ends_with(".userdb.txt")
+        || l.ends_with(".userdb.kct")
+        || l.ends_with(".leveldb")
+}
+
+/// Single classifier for learned and user-dictionary entries below a package runtime.
+pub fn dictionary_data(relative: &str) -> bool {
+    let lower = relative
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    match lower.split_once('/') {
+        None => {
+            is_learned_db_name(&lower)
+                || matches!(
+                    lower.as_str(),
+                    "sync"
+                        | ".keytao-dictionary"
+                        | "custom_phrase.txt"
+                        | "user_dict.txt"
+                        | "keytao.user.remove.txt"
+                        | "user.yaml"
+                        | "installation.yaml"
+                )
+                || lower.ends_with("_user.txt")
+                || lower.ends_with(".user.dict.yaml")
+                || lower.ends_with(".user.dict.yml")
+        }
+        Some((first, rest)) => {
+            first == "sync"
+                || first == ".keytao-dictionary"
+                || is_learned_db_name(first)
+                || (first == "lua" && rest.split('/').any(is_learned_db_name))
+        }
+    }
+}
+
+pub fn dir_may_hold_learned(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    lower == "lua"
+        || lower.starts_with("lua/")
+        || LUA_RUNTIME_STATE
+            .iter()
+            .any(|s| s.to_ascii_lowercase().starts_with(&format!("{lower}/")))
+}
+
+pub fn is_learned_runtime_path(rel: &str) -> bool {
+    dictionary_data(rel)
+        || LUA_RUNTIME_STATE
+            .iter()
+            .any(|s| rel.eq_ignore_ascii_case(s))
+}
+
+fn collect_learned_under(
+    root: &Path,
+    dir: &Path,
+    prefix: Option<&str>,
+    out: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let rel = path.strip_prefix(root).unwrap().to_path_buf();
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let full = match prefix {
+            Some(p) => format!("{p}/{rel_str}"),
+            None => rel_str,
+        };
+        if dictionary_data(&full)
+            || (prefix.is_none()
+                && LUA_RUNTIME_STATE
+                    .iter()
+                    .any(|s| full.eq_ignore_ascii_case(s)))
+        {
+            out.push(rel);
+        } else if meta.is_dir() && (prefix.is_some() || dir_may_hold_learned(&full)) {
+            collect_learned_under(root, &path, prefix, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_learned_sorted(root: &Path, prefix: Option<&str>) -> io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    collect_learned_under(root, root, prefix, &mut out)?;
+    out.sort();
+    Ok(out)
+}
+pub fn collect_learned_runtime_entries(runtime: &Path) -> io::Result<Vec<PathBuf>> {
+    collect_learned_sorted(runtime, None)
+}
+pub fn collect_learned_lua_entries(lua_dir: &Path) -> io::Result<Vec<PathBuf>> {
+    collect_learned_sorted(lua_dir, Some("lua"))
 }
 
 /// User-writable runtime inputs that package materialization should preserve.
@@ -814,6 +924,228 @@ fn switch_package(
     Ok(())
 }
 
+#[cfg(any(test, debug_assertions))]
+thread_local! {
+    static FAIL_SIBLING_RENAME: std::cell::Cell<(Option<usize>, usize)> = const { std::cell::Cell::new((None, 0)) };
+}
+
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub fn set_fail_sibling_rename_step_for_test(step: Option<usize>) {
+    FAIL_SIBLING_RENAME.with(|c| c.set((step, 0)));
+}
+
+pub fn sibling_key_for(key: &str) -> Option<&'static str> {
+    match key {
+        "keytao" => Some("builtin/keytao"),
+        "builtin/keytao" => Some("keytao"),
+        _ => None,
+    }
+}
+
+/// Probe whether another process holds LevelDB's `LOCK` file.
+/// POSIX `close()` drops all same-process `fcntl` locks on the inode, so callers
+/// must only invoke this when this process holds zero open LevelDB instances.
+#[cfg(unix)]
+fn leveldb_lock_held(dir: &Path) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("LOCK"))
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+    fl.l_type = libc::F_WRLCK as libc::c_short;
+    fl.l_whence = libc::SEEK_SET as libc::c_short;
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut fl) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fl.l_type != libc::F_UNLCK as libc::c_short)
+}
+
+fn is_real_dir(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+}
+
+fn collect_missing_moves(
+    sibling_dir: &Path,
+    target_dir: &Path,
+) -> io::Result<Vec<(PathBuf, PathBuf)>> {
+    fn sync_moves(
+        src_dir: &Path,
+        dst_dir: &Path,
+        out: &mut Vec<(PathBuf, PathBuf)>,
+    ) -> io::Result<()> {
+        for entry in fs::read_dir(src_dir)? {
+            let entry = entry?;
+            let (src, dst) = (entry.path(), dst_dir.join(entry.file_name()));
+            let meta = fs::symlink_metadata(&src)?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            match fs::symlink_metadata(&dst) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => out.push((src, dst)),
+                Ok(dm) if meta.is_dir() && dm.is_dir() && !dm.file_type().is_symlink() => {
+                    sync_moves(&src, &dst, out)?
+                }
+                Ok(_) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+    let mut entries = collect_learned_runtime_entries(sibling_dir)?;
+    entries.sort_by_key(|r| {
+        (
+            !r.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_learned_db_name),
+            r.clone(),
+        )
+    });
+    let mut out = Vec::new();
+    for rel in entries {
+        let (src, dst) = (sibling_dir.join(&rel), target_dir.join(&rel));
+        if rel.to_string_lossy().eq_ignore_ascii_case("sync")
+            && is_real_dir(&src)
+            && is_real_dir(&dst)
+        {
+            sync_moves(&src, &dst, &mut out)?;
+        } else if matches!(fs::symlink_metadata(&dst), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        {
+            out.push((src, dst));
+        }
+    }
+    Ok(out)
+}
+
+/// Move missing learned stores from the inactive sibling (`builtin/keytao` <-> `keytao`)
+/// into the active package after librime is finalized and before it is initialized again.
+pub(crate) fn reconcile_sibling_learned_data(
+    control_root: &Path,
+    runtime: &RuntimeDirs,
+) -> Result<(), String> {
+    debug_assert!(
+        !rime::is_initialized(),
+        "reconcile_sibling_learned_data requires librime finalized"
+    );
+    let Some(target_key) = runtime.active_package_key.as_deref() else {
+        return Ok(());
+    };
+    let Some(sibling_key) = sibling_key_for(target_key) else {
+        return Ok(());
+    };
+    let target_dir = &runtime.user_data_dir;
+    let Some(sibling_dir) = RuntimeDirs::isolated_user_data_dir(control_root, sibling_key) else {
+        return Ok(());
+    };
+    if !is_real_dir(target_dir)
+        || !is_real_dir(&sibling_dir)
+        || collect_missing_moves(&sibling_dir, target_dir)
+            .map_err(|e| format!("scan sibling learned data: {e}"))?
+            .is_empty()
+    {
+        return Ok(());
+    }
+    let (a, b) = if target_key < sibling_key {
+        (target_dir.as_path(), sibling_dir.as_path())
+    } else {
+        (sibling_dir.as_path(), target_dir.as_path())
+    };
+    let (_l1, _l2) = (
+        lock(&a.join(MATERIALIZE_LOCK), false)?,
+        lock(&b.join(MATERIALIZE_LOCK), false)?,
+    );
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (src, dst) in collect_missing_moves(&sibling_dir, target_dir)
+        .map_err(|e| format!("scan sibling learned data: {e}"))?
+    {
+        let res = (|| -> io::Result<()> {
+            #[cfg(any(test, debug_assertions))]
+            if FAIL_SIBLING_RENAME.with(|c| {
+                let (t, n) = c.get();
+                c.set((t, n + 1));
+                t == Some(n + 1)
+            }) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "injected sibling rename failure",
+                ));
+            }
+            #[cfg(unix)]
+            if is_real_dir(&src)
+                && src
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(is_learned_db_name)
+                && leveldb_lock_held(&src)?
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "sibling learned database is open",
+                ));
+            }
+            if let Some(p) = dst.parent() {
+                fs::create_dir_all(p)?;
+            }
+            fs::rename(&src, &dst)?;
+            moved.push((dst.clone(), src.clone()));
+            Ok(())
+        })();
+        if let Err(error) = res {
+            for (d, s) in moved.into_iter().rev() {
+                if let Some(p) = s.parent() {
+                    let _ = fs::create_dir_all(p);
+                }
+                let _ = fs::rename(&d, &s);
+            }
+            return Err(format!(
+                "move sibling learned data {}: {error}",
+                src.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the inactive sibling still holds a learned database that the active
+/// package does not have. Unreadable folders count as pending.
+pub(crate) fn sibling_learned_db_pending(control_root: &Path, runtime: &RuntimeDirs) -> bool {
+    let sibling = runtime
+        .active_package_key
+        .as_deref()
+        .and_then(sibling_key_for)
+        .and_then(|key| RuntimeDirs::isolated_user_data_dir(control_root, key))
+        .filter(|dir| is_real_dir(dir));
+    let is_db = |path: &Path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_learned_db_name)
+    };
+    sibling.is_some_and(|dir| {
+        collect_missing_moves(&dir, &runtime.user_data_dir)
+            .map_or(true, |moves| moves.iter().any(|(source, _)| is_db(source)))
+    })
+}
+
+/// Run `validate` on a staged copy of the package inputs, with the finished
+/// build of `dirs`.
+pub(crate) fn with_validation_stage(
+    dirs: &RuntimeDirs,
+    validate: impl FnOnce(&RuntimeDirs) -> Result<(), String>,
+) -> Result<(), String> {
+    let _lock = lock(&dirs.user_data_dir.join(MATERIALIZE_LOCK), true)?;
+    let (_stage, staged) = prepare_stage_dir(&dirs.user_data_dir, dirs, &[])?;
+    validate(&RuntimeDirs {
+        staging_dir: dirs.staging_dir.clone(),
+        ..staged
+    })
+}
+
 fn prepare_stage_dir(
     user: &Path,
     dirs: &RuntimeDirs,
@@ -1353,7 +1685,9 @@ impl VersionedBuildReader {
             .try_lock_shared()
             .map_err(|error| error.to_string())?;
         // The publisher may have switched generations while the reader was opening the receipt.
-        if runtime_build_dir(&dirs.user_data_dir)? != *build {
+        // The build can belong to another folder than the learned words (sibling fallback).
+        let owner = build.parent().ok_or("package build has no owner")?;
+        if runtime_build_dir(owner)? != *build {
             return Err("package build changed while opening it".into());
         }
         Ok(Some(Self {
@@ -1419,26 +1753,29 @@ pub fn prune_stale_deploy_artifacts_at(
         return;
     }
     let deploy_lock_path = control_root.join(DEPLOY_LOCK);
-    let _deploy_lock = match fs::symlink_metadata(&deploy_lock_path) {
+    let deploy_lock = match fs::symlink_metadata(&deploy_lock_path) {
         Ok(m) if m.is_file() && !m.file_type().is_symlink() => {
             match fs::File::options()
                 .read(true)
                 .write(true)
                 .open(&deploy_lock_path)
             {
-                Ok(file) if crate::lock_file(&file, false).is_ok() => file,
+                Ok(file) if crate::lock_file(&file, false).is_ok() => Some(file),
                 _ => return,
             }
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         _ => return,
     };
-    if let Ok(entries) = fs::read_dir(control_root) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with(".keytao-ctime-probe-")
-                && fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_file())
-            {
-                let _ = fs::remove_file(entry.path());
+    if deploy_lock.is_some() {
+        if let Ok(entries) = fs::read_dir(control_root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with(".keytao-ctime-probe-")
+                    && fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_file())
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
             }
         }
     }
@@ -1492,7 +1829,9 @@ pub fn prune_stale_deploy_artifacts_at(
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(_) => continue,
         };
-        prune_versioned_builds(&dir);
+        if deploy_lock.is_some() {
+            prune_versioned_builds(&dir);
+        }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
@@ -1516,13 +1855,16 @@ pub fn prune_stale_deploy_artifacts_at(
             }
             let is_materialize_dir = meta.is_dir()
                 && (name.starts_with(STAGED_INPUTS_PREFIX)
-                    || name.starts_with(".keytao-materialize-"));
+                    || name.starts_with(".keytao-materialize-")
+                    || name.starts_with(LEARNED_RESTORE_PREFIX));
             let is_deploy_stage_dir = meta.is_dir() && name == STAGE;
             let is_stale_temp_file = meta.is_file()
                 && (name.starts_with(".keytao-link-") || name.starts_with(".keytao-ctime-probe-"));
-            if is_deploy_stage_dir || (is_materialize_dir && mat_lock.is_some()) {
+            if (is_deploy_stage_dir && deploy_lock.is_some())
+                || (is_materialize_dir && mat_lock.is_some())
+            {
                 let _ = fs::remove_dir_all(&path);
-            } else if is_stale_temp_file {
+            } else if is_stale_temp_file && deploy_lock.is_some() {
                 let _ = fs::remove_file(&path);
             }
         }
@@ -2744,6 +3086,21 @@ mod tests {
         drop(second);
         assert!(!old.exists());
         assert_eq!(fs::read(current.join("default.yaml")).unwrap(), b"third");
+    }
+
+    #[test]
+    fn versioned_build_is_checked_in_its_own_folder() {
+        let package = crate::preview::PreviewDirectory::create().unwrap();
+        let sibling = crate::preview::PreviewDirectory::create().unwrap();
+        publish_test_generation(package.path(), b"first");
+        let dirs = RuntimeDirs {
+            staging_dir: runtime_build_dir(package.path()).unwrap(),
+            active_package_key: Some("package".into()),
+            ..RuntimeDirs::flat(sibling.path(), sibling.path())
+        };
+        assert!(VersionedBuildReader::acquire(&dirs).unwrap().is_some());
+        publish_test_generation(package.path(), b"second");
+        assert!(VersionedBuildReader::acquire(&dirs).is_err());
     }
 
     #[test]

@@ -664,3 +664,6 @@ mod package_files_tests;
 
 #[cfg(test)]
 mod storage_lifecycle_tests;
+
+#[cfg(test)]
+mod learned_words_tests;

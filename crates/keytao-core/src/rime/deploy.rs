@@ -115,10 +115,12 @@ pub fn deploy_for_process(
                     .ok_or("full deployment did not finish")?
             };
             patch_neutral_grammar(user_dir);
-            validate_deployed_schemas(user_dir, &deployed, dirs.active_package_key.is_some())
-                .map_err(|error| {
-                    deploy_log.failure_message(Some(&format!("部署验证失败：{error}")))
-                })?;
+            if crate::isolated_deploy::sibling_learned_db_pending(control_root, &dirs) {
+                validate_on_stage(control_root, &dirs, &deployed, process)
+            } else {
+                validate_deployed_schemas(user_dir, &deployed, dirs.active_package_key.is_some())
+            }
+            .map_err(|error| deploy_log.failure_message(Some(&format!("部署验证失败：{error}"))))?;
         }
         complete_resolved_deployment(user_dir, package_shared, || {
             #[cfg(not(target_os = "android"))]
@@ -546,6 +548,25 @@ fn validate_deployed_schema_files(user_dir: &Path) -> Result<Vec<String>, String
         require_compiled_schema(&compiled_schema_path(user_dir, schema_id)?, schema_id)?;
     }
     Ok(schemas)
+}
+
+/// Validate a package whose learned words still wait in its sibling folder.
+/// A session opened in place would create an empty user dictionary there, and
+/// the waiting one could never move in; so the session runs on a staged copy.
+#[cfg(not(target_os = "android"))]
+fn validate_on_stage(
+    control_root: &Path,
+    dirs: &RuntimeDirs,
+    deployed: &[String],
+    process: DeployProcess,
+) -> Result<(), String> {
+    crate::isolated_deploy::with_validation_stage(dirs, |staged| {
+        reinitialize_resolved_runtime(control_root, staged)?;
+        let isolated = dirs.active_package_key.is_some();
+        let result = validate_deployed_schemas(&dirs.user_data_dir, deployed, isolated);
+        result.and(finalize_rime())
+    })?;
+    setup_resolved_runtime(control_root, dirs, process)
 }
 
 fn validate_deployed_schemas(

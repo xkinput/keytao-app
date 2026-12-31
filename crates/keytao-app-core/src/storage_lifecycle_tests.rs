@@ -729,14 +729,25 @@ async fn failed_deploy_keeps_legacy_runtime_link_and_retires_only_after_publish(
     assert!(root.join("models/wanxiang-lts-zh-hans.gram").is_file());
 }
 
-/// Upgrade proof: 3.0.4 flat layout and alpha.4 isolated layout (including real fixture
-/// directories from `/private/tmp/claude-501/int-next/upg/data` when available + legacy
-/// model links) go through start_app -> deploy -> switch -> repair while keeping user words,
+/// Upgrade proof: 3.0.4 flat layout and alpha.3 / alpha.4 / alpha.5 isolated layouts (including
+/// real fixture directories from `/private/tmp/claude-501/int-next/upg/data` when available + legacy
+/// model links) go through start_app -> deploy -> switch -> repair while keeping learned words
+/// (`*.userdb`, `lua/*.userdb`, `*.userdb.txt`, `*.userdb.kct`, `*.leveldb`, `user.yaml`,
+/// `installation.yaml`, `sync/`, `*.user.dict.yaml`), input habits (`.keytao-input-habits`),
 /// user files, custom keyboards, and settings byte-identical.
 #[tokio::test]
 async fn upgrade_304_and_alpha4_preserves_user_words_files_and_settings_byte_identical() {
     let _serial = wanxiang::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let upg_base = Path::new("/private/tmp/claude-501/int-next/upg/data");
+
+    let seed_habits = |root: &Path| -> Vec<u8> {
+        let now = keytao_core::input_habits::unix_now_secs();
+        let mut habits = keytao_core::input_habits::HabitStore::new();
+        habits.learn_pair(None, "键道", "输入法", now);
+        habits.learn_pair(Some("键道"), "输入法", "保留", now);
+        habits.flush_to_disk(root, now);
+        fs::read(root.join(keytao_core::input_habits::HABITS_FILE)).unwrap()
+    };
 
     // --- Part A: 3.0.4 flat layout ---
     {
@@ -754,13 +765,52 @@ async fn upgrade_304_and_alpha4_preserves_user_words_files_and_settings_byte_ide
                 }
             }
         }
-        // Populate 3.0.4 flat Rime files + user words + settings + compiled build/.
+        // Populate 3.0.4 flat Rime files + learned words + habits + settings + compiled build/.
         fs::create_dir_all(root.join("build")).unwrap();
         fs::write(root.join("build/xmjd6.table.bin"), b"OLD-COMPILED-TABLE").unwrap();
-        fs::write(root.join("default.custom.yaml"), b"patch:\n  schema_list:\n    - schema: xmjd6\n").unwrap();
-        fs::write(root.join("xmjd6.schema.yaml"), b"schema: {schema_id: xmjd6}\n").unwrap();
+        fs::write(
+            root.join("default.custom.yaml"),
+            b"patch:\n  schema_list:\n    - schema: xmjd6\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("xmjd6.schema.yaml"),
+            b"schema: {schema_id: xmjd6}\ntranslator: {dictionary: xmjd6}\n",
+        )
+        .unwrap();
+        let marker = serde_json::json!({
+            "root": root.canonicalize().unwrap(),
+            "scheme_key": "xmjd",
+            "manifest": {"xmjd6.schema.yaml": "old-sha"}
+        });
+        fs::write(
+            root.join(keytao_core::ACTIVE_SCHEME_MANIFEST),
+            serde_json::to_vec(&marker).unwrap(),
+        )
+        .unwrap();
         let user_phrase = b"keytao_word\tkt\t999\n";
         fs::write(root.join("custom_phrase.txt"), user_phrase).unwrap();
+        let user_dict_yaml = "---\nname: xmjd6.user\nversion: '1'\n...\n自造词\tzzc\n".as_bytes();
+        fs::write(root.join("xmjd6.user.dict.yaml"), user_dict_yaml).unwrap();
+        fs::create_dir_all(root.join("xmjd6.userdb")).unwrap();
+        let userdb_bytes = b"304-USERDB-BINARY";
+        fs::write(root.join("xmjd6.userdb/000001.ldb"), userdb_bytes).unwrap();
+        let userdb_txt = b"# Rime user dictionary 3.0.4\n";
+        fs::write(root.join("xmjd6.userdb.txt"), userdb_txt).unwrap();
+        let userdb_kct = b"304-KCT-BINARY";
+        fs::write(root.join("xmjd6.userdb.kct"), userdb_kct).unwrap();
+        fs::create_dir_all(root.join("lua/script.leveldb")).unwrap();
+        let lua_ldb_bytes = b"304-LUA-LEVELDB";
+        fs::write(root.join("lua/script.leveldb/000001.ldb"), lua_ldb_bytes).unwrap();
+        fs::create_dir_all(root.join("lua/extra.userdb")).unwrap();
+        let lua_userdb_bytes = b"304-LUA-USERDB";
+        fs::write(root.join("lua/extra.userdb/CURRENT"), lua_userdb_bytes).unwrap();
+        let installation_bytes = b"installation_id: '304-dev'\nsync_dir: /tmp/sync-304\n";
+        fs::write(root.join("installation.yaml"), installation_bytes).unwrap();
+        fs::create_dir_all(root.join("sync/304-dev")).unwrap();
+        let sync_bytes = b"304-SYNC-SNAPSHOT";
+        fs::write(root.join("sync/304-dev/xmjd6.userdb.txt"), sync_bytes).unwrap();
+        let habits_bytes = seed_habits(&root);
         let theme_bytes = b"theme: ridge-day\ncustom: true\n";
         fs::write(root.join("theme.yaml"), theme_bytes).unwrap();
         fs::create_dir_all(root.join("models")).unwrap();
@@ -771,10 +821,47 @@ async fn upgrade_304_and_alpha4_preserves_user_words_files_and_settings_byte_ide
         host.write_bundled_keytao();
         package_migration::start_app(&host.core, &root).unwrap();
 
-        // Migration committed: build/ removed from backup, user data preserved byte-identical.
+        // Migration committed: build/ removed from backup, learned words, habits & user data preserved byte-identical.
         assert!(!keytao_core::RuntimeDirs::needs_migration(&root));
         assert_eq!(fs::read(root.join("theme.yaml")).unwrap(), theme_bytes);
         assert_eq!(fs::read(root.join("models/wanxiang-lts-zh-hans.gram")).unwrap(), gram_bytes);
+        assert_eq!(
+            fs::read(root.join(keytao_core::input_habits::HABITS_FILE)).unwrap(),
+            habits_bytes,
+            "3.0.4 input habits must stay byte-identical"
+        );
+        assert_eq!(
+            fs::read(root.join("xmjd6.user.dict.yaml")).unwrap(),
+            user_dict_yaml
+        );
+        assert_eq!(
+            fs::read(root.join("installation.yaml")).unwrap(),
+            installation_bytes
+        );
+        assert_eq!(
+            fs::read(root.join("sync/304-dev/xmjd6.userdb.txt")).unwrap(),
+            sync_bytes
+        );
+        assert_eq!(
+            fs::read(root.join("runtime/xmjd/xmjd6.userdb/000001.ldb")).unwrap(),
+            userdb_bytes
+        );
+        assert_eq!(
+            fs::read(root.join("runtime/xmjd/xmjd6.userdb.txt")).unwrap(),
+            userdb_txt
+        );
+        assert_eq!(
+            fs::read(root.join("runtime/xmjd/xmjd6.userdb.kct")).unwrap(),
+            userdb_kct
+        );
+        assert_eq!(
+            fs::read(root.join("runtime/xmjd/lua/script.leveldb/000001.ldb")).unwrap(),
+            lua_ldb_bytes
+        );
+        assert_eq!(
+            fs::read(root.join("runtime/xmjd/lua/extra.userdb/CURRENT")).unwrap(),
+            lua_userdb_bytes
+        );
         for (rel, bytes) in &expected_kb_files {
             assert_eq!(fs::read(root.join(rel)).unwrap(), *bytes, "3.0.4 {}", rel.display());
         }
@@ -786,10 +873,14 @@ async fn upgrade_304_and_alpha4_preserves_user_words_files_and_settings_byte_ide
             .path();
         assert!(!mig_dir.join("build").exists(), "committed migration backup must strip build/");
         assert!(
-            root.join("custom_phrase.txt").is_file() || mig_dir.join("custom_phrase.txt").is_file(),
+            root.join("runtime/xmjd/custom_phrase.txt").is_file()
+                || root.join("custom_phrase.txt").is_file()
+                || mig_dir.join("custom_phrase.txt").is_file(),
             "user custom_phrase.txt must be preserved"
         );
-        let phrase_found = if root.join("custom_phrase.txt").is_file() {
+        let phrase_found = if root.join("runtime/xmjd/custom_phrase.txt").is_file() {
+            fs::read(root.join("runtime/xmjd/custom_phrase.txt")).unwrap()
+        } else if root.join("custom_phrase.txt").is_file() {
             fs::read(root.join("custom_phrase.txt")).unwrap()
         } else {
             fs::read(mig_dir.join("custom_phrase.txt")).unwrap()
@@ -797,12 +888,12 @@ async fn upgrade_304_and_alpha4_preserves_user_words_files_and_settings_byte_ide
         assert_eq!(phrase_found, user_phrase);
     }
 
-    // --- Part B: alpha.4 isolated layout with legacy hard-linked model ---
-    {
+    // --- Part B: alpha.3, alpha.4 (legacy hard-linked model) and alpha.5 (../../models/ layout) ---
+    for (label, legacy_hardlink) in [("alpha.3", true), ("alpha.4", true), ("alpha.5", false)] {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("upg-alpha4");
+        let root = temp.path().join(format!("upg-{label}"));
         fs::create_dir_all(&root).unwrap();
-        let kb_src = upg_base.join("alpha.4/keytao_keytao26-copy_edited");
+        let kb_src = upg_base.join(format!("{label}/keytao_keytao26-copy_edited"));
         let mut expected_kb_files: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
         if kb_src.is_dir() {
             copy_dir_recursive(&kb_src, &root);
@@ -830,26 +921,66 @@ async fn upgrade_304_and_alpha4_preserves_user_words_files_and_settings_byte_ide
         )
         .unwrap();
         host.deploy_package("xmjd").await.unwrap();
-        install_fake_model(&root, b"ALPHA4-GRAM-MODEL-BYTES");
+        install_fake_model(&root, format!("{label}-GRAM-MODEL-BYTES").as_bytes());
 
-        // Write alpha.4 user words, user custom file, settings, and legacy runtime hard link.
+        // Write learned words (all forms), habits, user custom file, settings, and model state.
         let rt_wx = root.join("runtime/wanxiang");
-        let user_phrase = b"alpha4_phrase\ta4\t888\n";
-        fs::write(rt_wx.join("custom_phrase.txt"), user_phrase).unwrap();
-        fs::create_dir_all(rt_wx.join("wanxiang.userdb")).unwrap();
-        let userdb_bytes = b"ALPHA4-USERDB-BINARY-PAYLOAD";
-        fs::write(rt_wx.join("wanxiang.userdb/000001.ldb"), userdb_bytes).unwrap();
+        let habits_bytes = seed_habits(&root);
+        let root_user_dict =
+            format!("---\nname: keytao.user\nversion: '{label}'\n...\n自造词\tzzc\n").into_bytes();
+        fs::write(root.join("keytao.user.dict.yaml"), &root_user_dict).unwrap();
+
+        let user_phrase = format!("{label}_phrase\ta4\t888\n").into_bytes();
+        let userdb_bytes = format!("{label}-USERDB-BINARY-PAYLOAD").into_bytes();
+        let lua_userdb_bytes = format!("{label}-LUA-USERDB").into_bytes();
+        let userdb_txt_bytes = format!("# {label} userdb.txt\n").into_bytes();
+        let userdb_kct_bytes = format!("{label}-KCT-PAYLOAD").into_bytes();
+        let lua_ldb_bytes = format!("{label}-LUA-LEVELDB").into_bytes();
+        let user_yaml_bytes =
+            format!("var:\n  previously_selected_schema: wanxiang\n  ver: {label}\n").into_bytes();
+        let installation_bytes = format!("installation_id: '{label}-dev'\n").into_bytes();
+        let sync_bytes = format!("{label}-SYNC-SNAPSHOT").into_bytes();
+
+        let learned_files: Vec<(&str, &[u8])> = vec![
+            ("custom_phrase.txt", &user_phrase),
+            ("wanxiang.userdb/000001.ldb", &userdb_bytes),
+            ("lua/custom.userdb/CURRENT", &lua_userdb_bytes),
+            ("wanxiang.userdb.txt", &userdb_txt_bytes),
+            ("wanxiang.userdb.kct", &userdb_kct_bytes),
+            ("lua/memo.leveldb/000001.ldb", &lua_ldb_bytes),
+            ("user.yaml", &user_yaml_bytes),
+            ("installation.yaml", &installation_bytes),
+            ("sync/dev/wanxiang.userdb.txt", &sync_bytes),
+        ];
+        for (rel, bytes) in &learned_files {
+            let p = rt_wx.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, bytes).unwrap();
+        }
         let user_note = b"my personal notes\n";
         fs::write(rt_wx.join("my_notes.txt"), user_note).unwrap();
-        let legacy_link = rt_wx.join("wanxiang-lts-zh-hans.gram");
-        fs::hard_link(root.join("models/wanxiang-lts-zh-hans.gram"), &legacy_link).unwrap();
 
-        // Simulate alpha.4 already-deployed schema pointing to bare name `wanxiang-lts-zh-hans`.
-        fs::write(
-            RuntimeDirs::build_dir(&rt_wx).unwrap().join("wanxiang.schema.yaml"),
-            "schema:\n  schema_id: wanxiang\ngrammar:\n  language: wanxiang-lts-zh-hans\n",
-        )
-        .unwrap();
+        let legacy_link = rt_wx.join("wanxiang-lts-zh-hans.gram");
+        if legacy_hardlink {
+            fs::hard_link(root.join("models/wanxiang-lts-zh-hans.gram"), &legacy_link).unwrap();
+            fs::write(
+                RuntimeDirs::build_dir(&rt_wx)
+                    .unwrap()
+                    .join("wanxiang.schema.yaml"),
+                "schema:\n  schema_id: wanxiang\ngrammar:\n  language: wanxiang-lts-zh-hans\n",
+            )
+            .unwrap();
+        } else {
+            grammar_models::set_schema_model(
+                &host.core,
+                "wanxiang",
+                "wanxiang",
+                Some(WANXIANG_HANS_ID),
+                &host,
+            )
+            .await
+            .unwrap();
+        }
         let deploys_before = host.deploys.load(Ordering::SeqCst);
 
         // 1. start_app + status: NO forced deploy on update; legacy link keeps working!
@@ -858,14 +989,32 @@ async fn upgrade_304_and_alpha4_preserves_user_words_files_and_settings_byte_ide
             .await
             .unwrap();
         assert!(ov.migration_errors.is_empty());
-        assert_eq!(host.deploys.load(Ordering::SeqCst), deploys_before, "update must not force deploy");
-        assert!(legacy_link.is_file(), "legacy link must stay intact before next deploy");
+        assert_eq!(
+            host.deploys.load(Ordering::SeqCst),
+            deploys_before,
+            "{label}: update must not force deploy"
+        );
+        if legacy_hardlink {
+            assert!(
+                legacy_link.is_file(),
+                "{label}: legacy link must stay intact before next deploy"
+            );
+        }
 
-        // 2. Enable model & deploy (next deploy for another reason): switches to ../../models/ and retires legacy link.
-        grammar_models::set_schema_model(&host.core, "wanxiang", "wanxiang", Some(WANXIANG_HANS_ID), &host)
-            .await
-            .unwrap();
-        assert!(!legacy_link.exists(), "legacy link must retire after published deploy");
+        // 2. Enable model & deploy: switches to ../../models/ and retires legacy link.
+        grammar_models::set_schema_model(
+            &host.core,
+            "wanxiang",
+            "wanxiang",
+            Some(WANXIANG_HANS_ID),
+            &host,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !legacy_link.exists(),
+            "{label}: legacy link must retire after published deploy"
+        );
         assert_eq!(
             compiled_grammar_language(&root, "wanxiang", "wanxiang").as_deref(),
             Some("../../models/wanxiang-lts-zh-hans")
@@ -876,15 +1025,35 @@ async fn upgrade_304_and_alpha4_preserves_user_words_files_and_settings_byte_ide
         keytao_core::isolated_deploy::switch_ready_package(&root, &shared, "xmjd").unwrap();
         keytao_core::isolated_deploy::switch_ready_package(&root, &shared, "wanxiang").unwrap();
 
-        // Verify user files & keyboard settings byte-identical before repair.
-        assert_eq!(fs::read(rt_wx.join("custom_phrase.txt")).unwrap(), user_phrase);
-        assert_eq!(fs::read(rt_wx.join("wanxiang.userdb/000001.ldb")).unwrap(), userdb_bytes);
+        // Verify ALL learned words, habits & keyboard settings byte-identical before repair.
+        assert_eq!(
+            fs::read(root.join(keytao_core::input_habits::HABITS_FILE)).unwrap(),
+            habits_bytes,
+            "{label} habits"
+        );
+        assert_eq!(
+            fs::read(root.join("keytao.user.dict.yaml")).unwrap(),
+            root_user_dict,
+            "{label} root user dict"
+        );
+        for (rel, bytes) in &learned_files {
+            assert_eq!(
+                fs::read(rt_wx.join(rel)).unwrap(),
+                *bytes,
+                "{label} pre-repair {rel}"
+            );
+        }
         assert_eq!(fs::read(rt_wx.join("my_notes.txt")).unwrap(), user_note);
         for (rel, bytes) in &expected_kb_files {
-            assert_eq!(fs::read(root.join(rel)).unwrap(), *bytes, "alpha.4 {}", rel.display());
+            assert_eq!(
+                fs::read(root.join(rel)).unwrap(),
+                *bytes,
+                "{label} {}",
+                rel.display()
+            );
         }
 
-        // 4. Repair wanxiang -> user words & files preserved byte-identical in repair backup!
+        // 4. Repair wanxiang -> learned words & habits stay in place byte-identical (not duplicated in backup)!
         let fresh_wx = fake_wanxiang_archive("v2");
         let backup = packages::repair_package_for_redeploy_with(
             &host.core,
@@ -900,13 +1069,37 @@ async fn upgrade_304_and_alpha4_preserves_user_words_files_and_settings_byte_ide
         .unwrap()
         .expect("repair backup");
         let b = Path::new(&backup);
-        assert_eq!(fs::read(b.join("runtime/wanxiang/custom_phrase.txt")).unwrap(), user_phrase);
-        assert_eq!(fs::read(b.join("runtime/wanxiang/wanxiang.userdb/000001.ldb")).unwrap(), userdb_bytes);
+        assert_eq!(
+            fs::read(root.join(keytao_core::input_habits::HABITS_FILE)).unwrap(),
+            habits_bytes,
+            "{label} post-repair habits"
+        );
+        assert_eq!(
+            fs::read(root.join("keytao.user.dict.yaml")).unwrap(),
+            root_user_dict,
+            "{label} post-repair root user dict"
+        );
+        for (rel, bytes) in &learned_files {
+            assert_eq!(
+                fs::read(rt_wx.join(rel)).unwrap(),
+                *bytes,
+                "{label} post-repair live {rel}"
+            );
+            assert!(
+                !b.join("runtime/wanxiang").join(rel).exists(),
+                "{label} learned {rel} stays in place, not copied to backup"
+            );
+        }
         assert_eq!(fs::read(b.join("runtime/wanxiang/my_notes.txt")).unwrap(), user_note);
         assert!(!b.join("runtime/wanxiang/build").exists());
         assert!(root.join("models/wanxiang-lts-zh-hans.gram").is_file());
         for (rel, bytes) in &expected_kb_files {
-            assert_eq!(fs::read(root.join(rel)).unwrap(), *bytes, "alpha.4 post-repair {}", rel.display());
+            assert_eq!(
+                fs::read(root.join(rel)).unwrap(),
+                *bytes,
+                "{label} post-repair {}",
+                rel.display()
+            );
         }
     }
 }
@@ -1604,6 +1797,9 @@ async fn complete_foreign_or_replaced_model_is_preserved_while_incomplete_file_i
 /// `models/wanxiang-lts-zh-hans.gram` as damaged when `.keytao-wanxiang-grammar.json` is absent.
 #[test]
 fn legacy_wanxiang_addon_manifest_never_marks_hand_placed_gram_damaged() {
+    let _serial = wanxiang::TEST_SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("user");
     fs::create_dir_all(root.join("models")).unwrap();

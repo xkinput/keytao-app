@@ -1636,6 +1636,32 @@ fn write_single_imported_package(
         None => digest[..12].to_owned(),
     };
     let state = core.state();
+    let matched_git_key = options
+        .git
+        .as_ref()
+        .filter(|_| scheme_key.is_none() && options.recommended_key.is_none())
+        .and_then(|git| {
+            state
+                .installed_packages
+                .keys()
+                .filter(|k| crate::scheme::is_local_scheme_key(k))
+                .find(|k| {
+                    store
+                        .checked_metadata_path(k)
+                        .ok()
+                        .and_then(|p| PackageStore::read_meta_at(&p, k).ok().flatten())
+                        .is_some_and(|meta| meta.git.as_ref() == Some(git))
+                })
+                .cloned()
+        });
+    let existing_meta = existing_meta.or_else(|| {
+        matched_git_key.as_deref().and_then(|k| {
+            store
+                .checked_metadata_path(k)
+                .ok()
+                .and_then(|p| PackageStore::read_meta_at(&p, k).ok().flatten())
+        })
+    });
     let scheme_key = if let Some(key) = scheme_key {
         if !crate::scheme::is_local_scheme_key(key) || !state.installed_packages.contains_key(key) {
             return Err(CoreError::Other("本地方案不存在".into()));
@@ -1646,6 +1672,8 @@ fn write_single_imported_package(
             return Err(CoreError::Other("推荐方案的位置已被占用".into()));
         }
         key.to_owned()
+    } else if let Some(key) = matched_git_key {
+        key
     } else {
         let base_slug = slug_hint
             .map(slug_from_str)
