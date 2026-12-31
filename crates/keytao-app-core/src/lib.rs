@@ -1,6 +1,7 @@
 pub mod account;
 pub mod cdn;
 pub mod cloud_packages;
+pub mod code_suggest;
 pub mod upload_bundle;
 pub(crate) mod profile_parts;
 pub mod scheme_sync;

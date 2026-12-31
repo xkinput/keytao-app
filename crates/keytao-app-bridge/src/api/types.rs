@@ -884,3 +884,17 @@ pub struct UserDictionaryDeletionConfirmationDto {
     pub local_deletions: Vec<UserDictionaryDeletionDto>,
     pub server_deletions: Vec<UserDictionaryDeletionDto>,
 }
+
+#[flutter_rust_bridge::frb]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeSuggestionItemDto {
+    pub code: String,
+    pub taken_by: Option<String>,
+}
+
+#[flutter_rust_bridge::frb]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeSuggestionDto {
+    pub suggestion: Option<String>,
+    pub codes: Vec<CodeSuggestionItemDto>,
+}

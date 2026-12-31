@@ -2086,3 +2086,91 @@ fn mobile_switch_publish_updates_live_file_for_non_reset_non_saved_switch() {
     runtime_log::flush_blocking(Duration::from_secs(1));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn loaded_package_key_reads_memory_without_disk_or_waiting_for_build() {
+    let Some((runtime, root)) =
+        native_fixture("loaded_package_key_reads_memory_without_disk_or_waiting_for_build")
+    else {
+        return;
+    };
+    runtime.shutdown().unwrap();
+    std::fs::create_dir_all(root.join("runtime")).unwrap();
+    std::fs::write(
+        root.join(RuntimeDirs::MIGRATION_MARKER),
+        br#"{"version":1,"runtime_package":"first"}"#,
+    )
+    .unwrap();
+    let shared = crate::package_store::root(&root).join("cloud/first/files");
+    smoke_fixture::write(&shared).unwrap();
+    std::fs::write(
+        shared.join("default.yaml"),
+        format!(
+            "config_version: '1'\nschema_list:\n  - schema: {}\n",
+            smoke_fixture::SCHEMA_ID
+        ),
+    )
+    .unwrap();
+    let user = root.join("runtime/first");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(
+        user.join("default.custom.yaml"),
+        format!(
+            "patch:\n  schema_list:\n    - schema: {}\n",
+            smoke_fixture::SCHEMA_ID
+        ),
+    )
+    .unwrap();
+    isolated_deploy::deploy_packages(
+        &root,
+        &root,
+        None,
+        &[isolated_deploy::PackageDeployTarget {
+            package_key: "first".into(),
+            package_name: "first".into(),
+            materialize_error: None,
+            staged_inputs: None,
+        }],
+        |_| {},
+    )
+    .unwrap();
+    runtime.switch_package("first").unwrap();
+    runtime.init_without_deploy().unwrap();
+
+    let session = runtime.create_session().unwrap();
+    assert_eq!(session.loaded_package_key().as_deref(), Some("first"));
+
+    // Pending switch file + changed migration marker on disk must not be read or applied.
+    schema_switch_request::request_schema(&user, smoke_fixture::SCHEMA_ID).unwrap();
+    std::fs::write(
+        root.join(RuntimeDirs::MIGRATION_MARKER),
+        br#"{"version":1,"runtime_package":"second"}"#,
+    )
+    .unwrap();
+    ENGINE_ACCESS_BUDGET.with(|budget| *budget.borrow_mut() = Some((0, 0)));
+    let key = session.loaded_package_key();
+    let (_, attempts) = ENGINE_ACCESS_BUDGET.with(|budget| budget.borrow_mut().take().unwrap());
+    assert_eq!(attempts, 0, "loaded_package_key must never enter with_engine");
+    assert_eq!(key.as_deref(), Some("first"));
+    assert!(
+        schema_switch_request::pending_for_process(&user)
+            .unwrap()
+            .is_some(),
+        "loaded_package_key must not acknowledge pending switch file"
+    );
+
+    // While a build is running, loaded_package_key returns None immediately without waiting.
+    let build_guard = PROCESS_RIME.build.acquire().unwrap();
+    let started = Instant::now();
+    assert_eq!(session.loaded_package_key(), None);
+    assert!(started.elapsed() < Duration::from_millis(200));
+    drop(build_guard);
+
+    // Once the build finishes, the in-memory loaded package key is available again.
+    assert_eq!(session.loaded_package_key().as_deref(), Some("first"));
+
+    drop(session);
+    runtime.shutdown().unwrap();
+    runtime_log::flush_blocking(Duration::from_secs(1));
+    let _ = std::fs::remove_dir_all(root);
+}

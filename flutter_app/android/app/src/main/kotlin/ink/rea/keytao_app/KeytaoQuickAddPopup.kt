@@ -7,12 +7,19 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.TextPaint
 import android.text.TextUtils
+import android.text.style.BackgroundColorSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.TextView
@@ -232,6 +239,46 @@ internal fun resolveQuickAddCardPlacement(
     )
 }
 
+internal data class QuickAddPaletteColors(
+    val cardBg: KeytaoRgba,
+    val titleInk: KeytaoRgba,
+    val saveInk: KeytaoRgba,
+    val selectedChipBgOverlay: KeytaoRgba,
+    val selectedChipBorder: KeytaoRgba,
+    val selectedChipCodeInk: KeytaoRgba,
+    val selectedChipSecondaryInk: KeytaoRgba,
+    val freeChipBorder: KeytaoRgba,
+)
+
+internal fun resolveQuickAddPaletteColors(rawAccent: KeytaoRgba, dark: Boolean): QuickAddPaletteColors {
+    val white = KeytaoRgba(255, 255, 255, 255)
+    val black = KeytaoRgba(0, 0, 0, 255)
+    val cardBg = if (dark) {
+        KeytaoColorMath.compositeOver(KeytaoRgba(0x1E, 0x24, 0x30, 0xF5), KeytaoRgba(0x11, 0x12, 0x14, 255))
+    } else {
+        KeytaoRgba(0xFC, 0xFD, 0xFF, 255)
+    }
+    val titleInk = if (dark) KeytaoRgba(0xF3, 0xF6, 0xFB, 255) else KeytaoRgba(0x1C, 0x1F, 0x26, 255)
+    val saveBg = KeytaoColorMath.compositeOver(rawAccent, cardBg)
+    val saveInk = KeytaoColorMath.readableForeground(white, saveBg, listOf(KeytaoRgba(17, 24, 39, 255), black), 4.5)
+    val cardAccent = KeytaoColorMath.readableAccent(listOf(rawAccent), cardBg, titleInk, 3.0)
+    val selectedOverlay = (if (rawAccent.alpha > 0) rawAccent else cardAccent).copy(alpha = if (dark) 72 else 40)
+    val selectedBg = KeytaoColorMath.compositeOver(selectedOverlay, cardBg)
+    val selectedBorder = KeytaoColorMath.readableAccent(listOf(cardAccent), selectedBg, titleInk, 3.0)
+    val selectedCodeInk = KeytaoColorMath.readableForeground(titleInk, selectedBg, listOf(white, black), 4.5)
+    val selectedSecondaryInk = KeytaoColorMath.readableForeground(selectedBorder, selectedBg, listOf(titleInk, white, black), 4.5)
+    return QuickAddPaletteColors(
+        cardBg = cardBg,
+        titleInk = titleInk,
+        saveInk = saveInk,
+        selectedChipBgOverlay = selectedOverlay,
+        selectedChipBorder = selectedBorder,
+        selectedChipCodeInk = selectedCodeInk,
+        selectedChipSecondaryInk = selectedSecondaryInk,
+        freeChipBorder = cardAccent.copy(alpha = 115),
+    )
+}
+
 /**
  * Compact single-row IME-attached PopupWindow for `ozz`, toolbar 加词, `add-word`,
  * and candidate `edit_code_order`. Floats above the keyboard with zero inset changes
@@ -247,23 +294,46 @@ class KeytaoQuickAddPopup(
     val originalWord: String = initialWord,
     val originalCode: String = initialCode.lowercase(),
     private var darkTheme: Boolean? = null,
+    private var keyboardTheme: KeytaoImeTheme? = null,
     private val onRequestPaste: () -> String?,
     private val onSwitchField: (editingCode: Boolean) -> Unit,
     private val onSubmit: (word: String, code: String) -> Unit,
+    private val onCommitComposition: (() -> Pair<String, String>?)? = null,
+    private val onFetchCodeSuggestions: ((word: String, deliver: (KeytaoCodeSuggestionResult?) -> Unit) -> Unit)? = null,
+    private val onCancelCodeSuggestions: (() -> Unit)? = null,
+    private val scheduleDelayed: ((delayMs: Long, action: Runnable) -> Unit)? = null,
+    private val cancelDelayed: ((action: Runnable) -> Unit)? = null,
     private val onDismissed: () -> Unit,
 ) {
     enum class Field { WORD, CODE }
 
+    internal val suggestModel = KeytaoCodeSuggestModel(
+        enabled = isKeytaoSuggestPackage(packageKey, schemaId),
+        isEditMode = isEditMode,
+        initialWord = initialWord,
+        initialCode = initialCode,
+    )
+
     private var activeField: Field = if (initialWord.isNotEmpty() && initialCode.isEmpty()) Field.CODE else Field.WORD
     private var wordText: String = initialWord
-    private var codeText: String = initialCode.lowercase()
+    private val codeText: String
+        get() = suggestModel.codeText
     private var preeditText: String = ""
     private var busy: Boolean = false
     private var errorText: String? = null
 
+    private var suggestHandler: Handler? = null
+    private var pendingDebounceRunnable: Runnable? = null
+
     private var popupWindow: PopupWindow? = null
     private var anchorView: View? = null
     private var contentRoot: LinearLayout? = null
+    private var chipScrollView: HorizontalScrollView? = null
+    private var chipContainer: LinearLayout? = null
+    private var chipRowHeightPx: Int = 0
+    private var lastRenderedChips: List<KeytaoCodeChip>? = null
+    private var lastRenderedChipDark: Boolean? = null
+    private var lastRenderedChipAccent: Int? = null
     private var cardWidthPx: Int = 0
     private var dismissNotified: Boolean = false
     private lateinit var wordBox: LinearLayout
@@ -287,21 +357,34 @@ class KeytaoQuickAddPopup(
 
     val currentWord: String get() = wordText
     val currentCode: String get() = codeText
+    val currentPreedit: String get() = preeditText
+    val isCodeSuggestionSelected: Boolean get() = suggestModel.isSuggestionSelected
     val currentError: String? get() = errorText
     val currentActiveField: Field get() = activeField
 
     private val isDark: Boolean
-        get() = darkTheme ?: (
+        get() = darkTheme ?: keyboardTheme?.isDark ?: (
             (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
                 Configuration.UI_MODE_NIGHT_YES
             )
 
+    private fun resolveAccent(dark: Boolean): Int =
+        keyboardTheme?.accentColor?.toArgb()
+            ?: if (dark) Color.parseColor("#6EA8FF") else Color.parseColor("#3F6FD8")
+
+    private fun intToRgba(color: Int): KeytaoRgba =
+        KeytaoRgba(Color.red(color), Color.green(color), Color.blue(color), Color.alpha(color))
+
+    private fun rgbaToInt(rgba: KeytaoRgba): Int =
+        Color.argb(rgba.alpha, rgba.red, rgba.green, rgba.blue)
+
     private fun dp(value: Float): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, context.resources.displayMetrics).roundToInt()
 
-    fun updateThemeDark(dark: Boolean) {
-        if (darkTheme == dark) return
-        darkTheme = dark
+    fun updateTheme(theme: KeytaoImeTheme) {
+        if (keyboardTheme === theme && darkTheme == theme.isDark) return
+        keyboardTheme = theme
+        darkTheme = theme.isDark
         applyCardColors()
         renderState()
     }
@@ -342,6 +425,7 @@ class KeytaoQuickAddPopup(
                 placement.yOffsetFromBottom,
             )
             announceFocusedField()
+            triggerInitialSuggestions()
             true
         }.getOrElse {
             popupWindow = null
@@ -417,13 +501,84 @@ class KeytaoQuickAddPopup(
         )
     }
 
+    private fun cancelSuggestTimer() {
+        val pending = pendingDebounceRunnable ?: return
+        pendingDebounceRunnable = null
+        val customCancel = cancelDelayed
+        if (customCancel != null) {
+            customCancel(pending)
+        } else {
+            suggestHandler?.removeCallbacks(pending)
+        }
+    }
+
+    internal fun triggerInitialSuggestions() {
+        handleSuggestEffect(suggestModel.onOpen())
+    }
+
+    private fun handleSuggestEffect(effect: CodeSuggestEffect) {
+        when (effect) {
+            CodeSuggestEffect.None -> Unit
+            CodeSuggestEffect.CancelPending -> {
+                cancelSuggestTimer()
+                onCancelCodeSuggestions?.invoke()
+            }
+            is CodeSuggestEffect.ScheduleDebounce -> {
+                cancelSuggestTimer()
+                onCancelCodeSuggestions?.invoke()
+                if (busy || dismissNotified || onFetchCodeSuggestions == null) return
+                val runnable = Runnable {
+                    pendingDebounceRunnable = null
+                    if (busy || dismissNotified) return@Runnable
+                    handleSuggestEffect(suggestModel.onDebounceFired(effect.token, effect.word))
+                    renderState()
+                }
+                pendingDebounceRunnable = runnable
+                val customSchedule = scheduleDelayed
+                if (customSchedule != null) {
+                    customSchedule(effect.delayMs, runnable)
+                } else {
+                    val handler = suggestHandler ?: Handler(Looper.getMainLooper()).also { suggestHandler = it }
+                    handler.postDelayed(runnable, effect.delayMs)
+                }
+            }
+            is CodeSuggestEffect.FetchNow -> {
+                cancelSuggestTimer()
+                if (busy || dismissNotified) return
+                val fetcher = onFetchCodeSuggestions ?: return
+                fetcher(effect.word) { result ->
+                    if (busy || dismissNotified) return@fetcher
+                    suggestModel.onFetchResult(effect.token, effect.word, result, cacheable = result != null)
+                    renderState()
+                }
+            }
+        }
+    }
+
+    internal fun selectSuggestedChip(code: String) {
+        if (busy) return
+        errorText = null
+        suggestModel.onChipSelected(code)
+        if (activeField != Field.CODE) {
+            activeField = Field.CODE
+            preeditText = ""
+            onSwitchField(true)
+            announceFocusedField()
+        }
+        renderState()
+    }
+
     private fun notifyDismissedOnce() {
+        cancelSuggestTimer()
+        suggestModel.close()
         if (dismissNotified) return
         dismissNotified = true
         onDismissed()
     }
 
     fun dismiss() {
+        cancelSuggestTimer()
+        suggestModel.close()
         val current = popupWindow ?: return
         popupWindow = null
         anchorView = null
@@ -441,11 +596,11 @@ class KeytaoQuickAddPopup(
         if (busy || text.isEmpty()) return
         errorText = null
         when (activeField) {
-            Field.WORD -> wordText += text.replace("\n", "").replace("\t", "")
-            Field.CODE -> {
-                val filtered = text.lowercase().filter { !it.isWhitespace() }
-                if (filtered.isNotEmpty()) codeText += filtered
+            Field.WORD -> {
+                wordText += text.replace("\n", "").replace("\t", "")
+                handleSuggestEffect(suggestModel.onWordChanged(wordText))
             }
+            Field.CODE -> suggestModel.onCodeAppend(text)
         }
         renderState()
     }
@@ -454,8 +609,11 @@ class KeytaoQuickAddPopup(
         if (busy) return
         errorText = null
         when (activeField) {
-            Field.WORD -> if (wordText.isNotEmpty()) wordText = dropUnit(wordText)
-            Field.CODE -> if (codeText.isNotEmpty()) codeText = dropUnit(codeText)
+            Field.WORD -> if (wordText.isNotEmpty()) {
+                wordText = dropUnit(wordText)
+                handleSuggestEffect(suggestModel.onWordChanged(wordText))
+            }
+            Field.CODE -> suggestModel.onCodeDeleteLast(dropUnit)
         }
         renderState()
     }
@@ -464,8 +622,11 @@ class KeytaoQuickAddPopup(
         if (busy || deleteCodePoints <= 0) return
         errorText = null
         when (activeField) {
-            Field.WORD -> wordText = KeytaoHostInputGate.applyDeleteBeforeToQuery(wordText, deleteCodePoints, replaceOriginal)
-            Field.CODE -> codeText = KeytaoHostInputGate.applyDeleteBeforeToQuery(codeText, deleteCodePoints, replaceOriginal)
+            Field.WORD -> {
+                wordText = KeytaoHostInputGate.applyDeleteBeforeToQuery(wordText, deleteCodePoints, replaceOriginal)
+                handleSuggestEffect(suggestModel.onWordChanged(wordText))
+            }
+            Field.CODE -> suggestModel.onCodeDeleteBefore(deleteCodePoints, replaceOriginal)
         }
         renderState()
     }
@@ -474,8 +635,11 @@ class KeytaoQuickAddPopup(
         if (busy) return
         errorText = null
         when (activeField) {
-            Field.WORD -> wordText = ""
-            Field.CODE -> codeText = ""
+            Field.WORD -> {
+                wordText = ""
+                handleSuggestEffect(suggestModel.onWordChanged(wordText))
+            }
+            Field.CODE -> suggestModel.onCodeCleared()
         }
         renderState()
     }
@@ -502,11 +666,28 @@ class KeytaoQuickAddPopup(
     fun showError(message: String) {
         busy = false
         errorText = message
+        handleSuggestEffect(suggestModel.onSubmitFailed())
         renderState()
     }
 
     internal fun submit() {
         if (busy) return
+        if (activeField == Field.WORD) {
+            val composition = onCommitComposition?.invoke()
+            if (composition != null) {
+                val (rawCommitted, remainingPreedit) = composition
+                val committed = rawCommitted.replace("\n", "").replace("\t", "")
+                preeditText = remainingPreedit
+                if (committed.isNotEmpty()) {
+                    wordText += committed
+                    handleSuggestEffect(suggestModel.onWordChanged(wordText))
+                }
+                errorText = null
+                renderState()
+                return
+            }
+            if (preeditText.isNotEmpty()) return
+        }
         val w = wordText.trim()
         val c = codeText.trim().lowercase()
         if (w.isEmpty()) {
@@ -532,6 +713,9 @@ class KeytaoQuickAddPopup(
             return
         }
         busy = true
+        cancelSuggestTimer()
+        onCancelCodeSuggestions?.invoke()
+        suggestModel.onSubmitStarted()
         errorText = null
         renderState()
         onSubmit(w, c)
@@ -544,13 +728,27 @@ class KeytaoQuickAddPopup(
         root.announceForAccessibility(text)
     }
 
+    private fun computeChipRowHeightPx(): Int {
+        val paint = TextPaint().apply {
+            textSize = TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_SP,
+                14f,
+                context.resources.displayMetrics,
+            )
+        }
+        val fm = paint.fontMetrics
+        val textHeight = (fm.descent - fm.ascent).roundToInt()
+        return maxOf(dp(40f), textHeight + dp(16f))
+    }
+
     internal fun buildContentView(): LinearLayout {
         val dark = isDark
-        val titleInk = if (dark) Color.parseColor("#F3F6FB") else Color.parseColor("#1C1F26")
+        val accent = resolveAccent(dark)
+        val palette = resolveQuickAddPaletteColors(intToRgba(accent), dark)
+        val titleInk = rgbaToInt(palette.titleInk)
         val mutedInk = if (dark) Color.parseColor("#9BA6B8") else Color.parseColor("#7B8798")
         val closeInk = if (dark) Color.parseColor("#B6C0D0") else Color.parseColor("#445466")
-        val accent = if (dark) Color.parseColor("#6EA8FF") else Color.parseColor("#3F6FD8")
-        val saveInk = if (dark) Color.parseColor("#111722") else Color.WHITE
+        val saveInk = rgbaToInt(palette.saveInk)
 
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -636,6 +834,37 @@ class KeytaoQuickAddPopup(
             ),
         )
         root.addView(row)
+
+        if (suggestModel.enabled) {
+            val rowHeight = computeChipRowHeightPx()
+            chipRowHeightPx = rowHeight
+            val container = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    rowHeight,
+                )
+            }
+            val scroll = HorizontalScrollView(context).apply {
+                isHorizontalScrollBarEnabled = false
+                isFillViewport = false
+                overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+                visibility = View.INVISIBLE
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    rowHeight,
+                ).apply { topMargin = dp(6f) }
+                addView(container)
+            }
+            chipContainer = container
+            chipScrollView = scroll
+            root.addView(scroll)
+        } else {
+            chipContainer = null
+            chipScrollView = null
+            chipRowHeightPx = 0
+        }
 
         errorView = KeytaoInkTextView(context).apply {
             applyInkFlowing(11.5f, typeface, extraLineGapDp = 1f)
@@ -763,11 +992,25 @@ class KeytaoQuickAddPopup(
     internal fun renderState() {
         if (!::wordBox.isInitialized) return
         val dark = isDark
-        val accent = if (dark) Color.parseColor("#6EA8FF") else Color.parseColor("#3F6FD8")
+        val accent = resolveAccent(dark)
+        val palette = resolveQuickAddPaletteColors(intToRgba(accent), dark)
         val idleBg = if (dark) Color.parseColor("#14FFFFFF") else Color.parseColor("#FFFFFF")
         val activeBg = if (dark) Color.parseColor("#1F3B82F6") else Color.parseColor("#FFFFFF")
         val idleBorder = if (dark) Color.parseColor("#2BFFFFFF") else Color.parseColor("#D3DAE5")
         val errColor = if (dark) Color.parseColor("#F87171") else Color.parseColor("#DC2626")
+        val titleInk = rgbaToInt(palette.titleInk)
+        val mutedInk = if (dark) Color.parseColor("#9BA6B8") else Color.parseColor("#7B8798")
+        val saveInk = rgbaToInt(palette.saveInk)
+
+        saveButton.setTextColor(saveInk)
+        saveButton.background = GradientDrawable().apply {
+            setColor(accent)
+            cornerRadius = dp(8.5f).toFloat()
+        }
+        wordValueView.setTextColor(titleInk)
+        codeValueView.setTextColor(titleInk)
+        wordLabelView.setTextColor(mutedInk)
+        codeLabelView.setTextColor(mutedInk)
 
         fun styleBox(box: LinearLayout, active: Boolean) {
             box.background = GradientDrawable().apply {
@@ -806,7 +1049,14 @@ class KeytaoQuickAddPopup(
             }
         }
         wordValueView.text = if (wordText.isEmpty() && preeditText.isEmpty() && activeField != Field.WORD) "" else shownWord
-        codeValueView.text = if (codeText.isEmpty() && activeField != Field.CODE) "" else shownCode
+        if (suggestModel.isSuggestionSelected && codeText.isNotEmpty() && !busy) {
+            val markBg = Color.argb(61, Color.red(accent), Color.green(accent), Color.blue(accent))
+            codeValueView.text = SpannableString(codeText).apply {
+                setSpan(BackgroundColorSpan(markBg), 0, codeText.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+        } else {
+            codeValueView.text = if (codeText.isEmpty() && activeField != Field.CODE) "" else shownCode
+        }
         val dm = context.resources.displayMetrics
         val widthDp = (if (cardWidthPx > 0) cardWidthPx else dm.widthPixels) / dm.density.coerceAtLeast(1f)
         val fontScale = context.resources.configuration.fontScale.coerceAtLeast(1f)
@@ -828,8 +1078,95 @@ class KeytaoQuickAddPopup(
             errorView.visibility = View.GONE
         }
 
+        renderSuggestionChips(
+            dark = dark,
+            accent = accent,
+            palette = palette,
+            titleInk = titleInk,
+            mutedInk = mutedInk,
+            idleBg = idleBg,
+            idleBorder = idleBorder,
+        )
+
         val baseSaveLabel = if (isEditMode) "保存" else "添加"
         saveButton.text = if (busy) "…" else baseSaveLabel
         saveButton.alpha = if (busy) 0.65f else 1f
+    }
+
+    private fun renderSuggestionChips(
+        dark: Boolean,
+        accent: Int,
+        palette: QuickAddPaletteColors,
+        titleInk: Int,
+        mutedInk: Int,
+        idleBg: Int,
+        idleBorder: Int,
+    ) {
+        val scroll = chipScrollView ?: return
+        val container = chipContainer ?: return
+        val chips = suggestModel.chips()
+        if (chips == lastRenderedChips && dark == lastRenderedChipDark && accent == lastRenderedChipAccent) return
+        lastRenderedChips = chips
+        lastRenderedChipDark = dark
+        lastRenderedChipAccent = accent
+        container.removeAllViews()
+        if (chips.isEmpty()) {
+            scroll.visibility = View.INVISIBLE
+            return
+        }
+        scroll.visibility = View.VISIBLE
+        val rowHeight = if (chipRowHeightPx > 0) chipRowHeightPx else dp(40f)
+        val selectedBg = rgbaToInt(palette.selectedChipBgOverlay)
+        val selectedBorder = rgbaToInt(palette.selectedChipBorder)
+        val selectedCodeInk = rgbaToInt(palette.selectedChipCodeInk)
+        val selectedSecondaryInk = rgbaToInt(palette.selectedChipSecondaryInk)
+        val freeBorder = rgbaToInt(palette.freeChipBorder)
+        val gapPx = dp(6f)
+        val radiusPx = dp(8.5f).toFloat()
+        for ((index, chip) in chips.withIndex()) {
+            val chipView = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = rowHeight
+                setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
+                background = GradientDrawable().apply {
+                    setColor(if (chip.isSelected) selectedBg else idleBg)
+                    cornerRadius = radiusPx
+                    setStroke(
+                        if (chip.isSelected) dp(1.2f) else dp(1f),
+                        when { chip.isSelected -> selectedBorder; chip.isTaken -> idleBorder; else -> freeBorder },
+                    )
+                }
+                isSelected = chip.isSelected
+                contentDescription = chip.secondaryLabel?.let { "${chip.code} $it" } ?: chip.code
+                setOnClickListener { selectSuggestedChip(chip.code) }
+            }
+            chipView.addView(KeytaoInkTextView(context).apply {
+                text = chip.code
+                applyInkFlowing(14f, Typeface.create(typeface, Typeface.BOLD), extraLineGapDp = 1f)
+                setTextColor(when { chip.isSelected -> selectedCodeInk; chip.isTaken -> mutedInk; else -> titleInk })
+                isSingleLine = true
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            })
+            chip.secondaryLabel?.let { sec ->
+                chipView.addView(KeytaoInkTextView(context).apply {
+                    text = sec
+                    applyInkFlowing(11.5f, typeface, extraLineGapDp = 1f)
+                    setTextColor(if (chip.isSelected) selectedSecondaryInk else mutedInk)
+                    isSingleLine = true
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { marginStart = dp(4f) }
+                })
+            }
+            container.addView(
+                chipView,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, rowHeight).apply {
+                    if (index < chips.lastIndex) marginEnd = gapPx
+                },
+            )
+        }
     }
 }

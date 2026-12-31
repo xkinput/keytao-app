@@ -298,6 +298,10 @@ pub(crate) fn loaded_runtime() -> Option<RuntimeDirs> {
     lock_ignore_poison(&RIME_RUNTIME_DIRS).clone()
 }
 
+pub(crate) fn try_loaded_runtime() -> Option<RuntimeDirs> {
+    try_lock_ignore_poison(&RIME_RUNTIME_DIRS)?.clone()
+}
+
 pub(crate) fn loaded_package_changed(wanted: &RuntimeDirs) -> bool {
     lock_ignore_poison(&RIME_RUNTIME_DIRS)
         .as_ref()

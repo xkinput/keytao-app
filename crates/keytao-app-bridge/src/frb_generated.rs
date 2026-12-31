@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 33166225;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1271822175;
 
 // Section: executor
 
@@ -9458,6 +9458,43 @@ fn wire__crate__api__core__submit_billing_payer_note_impl(
         },
     )
 }
+fn wire__crate__api__core__suggest_keytao_codes_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "suggest_keytao_codes",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_word = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, ()>(
+                    (move || async move {
+                        let output_ok =
+                            Ok::<_, ()>(crate::api::core::suggest_keytao_codes(api_word).await)?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__core__switch_package_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -10872,6 +10909,31 @@ impl SseDecode for crate::api::types::CloudTransferProgressDto {
     }
 }
 
+impl SseDecode for crate::api::types::CodeSuggestionDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_suggestion = <Option<String>>::sse_decode(deserializer);
+        let mut var_codes =
+            <Vec<crate::api::types::CodeSuggestionItemDto>>::sse_decode(deserializer);
+        return crate::api::types::CodeSuggestionDto {
+            suggestion: var_suggestion,
+            codes: var_codes,
+        };
+    }
+}
+
+impl SseDecode for crate::api::types::CodeSuggestionItemDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_code = <String>::sse_decode(deserializer);
+        let mut var_takenBy = <Option<String>>::sse_decode(deserializer);
+        return crate::api::types::CodeSuggestionItemDto {
+            code: var_code,
+            taken_by: var_takenBy,
+        };
+    }
+}
+
 impl SseDecode for crate::api::types::ComponentVersionsDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -11644,6 +11706,20 @@ impl SseDecode for Vec<crate::api::types::AccountBadgeDto> {
         let mut ans_ = Vec::with_capacity(len_ as usize);
         for idx_ in 0..len_ {
             ans_.push(<crate::api::types::AccountBadgeDto>::sse_decode(
+                deserializer,
+            ));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::types::CodeSuggestionItemDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::types::CodeSuggestionItemDto>::sse_decode(
                 deserializer,
             ));
         }
@@ -12859,6 +12935,19 @@ impl SseDecode for Option<crate::api::types::CloudTransferProgressDto> {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         if (<bool>::sse_decode(deserializer)) {
             return Some(<crate::api::types::CloudTransferProgressDto>::sse_decode(
+                deserializer,
+            ));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<crate::api::types::CodeSuggestionDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::types::CodeSuggestionDto>::sse_decode(
                 deserializer,
             ));
         } else {
@@ -14625,65 +14714,66 @@ fn pde_ffi_dispatcher_primary_impl(
             rust_vec_len,
             data_len,
         ),
-        259 => wire__crate__api__core__switch_package_impl(port, ptr, rust_vec_len, data_len),
-        260 => wire__crate__api__core__sync_rime_user_data_impl(port, ptr, rust_vec_len, data_len),
-        261 => wire__crate__api__core__system_font_path_impl(port, ptr, rust_vec_len, data_len),
-        262 => {
+        259 => wire__crate__api__core__suggest_keytao_codes_impl(port, ptr, rust_vec_len, data_len),
+        260 => wire__crate__api__core__switch_package_impl(port, ptr, rust_vec_len, data_len),
+        261 => wire__crate__api__core__sync_rime_user_data_impl(port, ptr, rust_vec_len, data_len),
+        262 => wire__crate__api__core__system_font_path_impl(port, ptr, rust_vec_len, data_len),
+        263 => {
             wire__crate__api__core__take_user_words_report_impl(port, ptr, rust_vec_len, data_len)
         }
-        263 => wire__crate__api__types__theme_adjustments_dto_default_impl(
+        264 => wire__crate__api__types__theme_adjustments_dto_default_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        264 => wire__crate__api__core__tiny_asr_status_impl(port, ptr, rust_vec_len, data_len),
-        265 => {
+        265 => wire__crate__api__core__tiny_asr_status_impl(port, ptr, rust_vec_len, data_len),
+        266 => {
             wire__crate__api__core__trash_package_orphans_impl(port, ptr, rust_vec_len, data_len)
         }
-        266 => wire__crate__api__core__update_theme_editor_impl(port, ptr, rust_vec_len, data_len),
-        267 => wire__crate__api__core__update_user_word_impl(port, ptr, rust_vec_len, data_len),
-        268 => wire__crate__api__core__upload_cloud_package_impl(port, ptr, rust_vec_len, data_len),
-        269 => {
+        267 => wire__crate__api__core__update_theme_editor_impl(port, ptr, rust_vec_len, data_len),
+        268 => wire__crate__api__core__update_user_word_impl(port, ptr, rust_vec_len, data_len),
+        269 => wire__crate__api__core__upload_cloud_package_impl(port, ptr, rust_vec_len, data_len),
+        270 => {
             wire__crate__api__core__upload_scheme_profile_impl(port, ptr, rust_vec_len, data_len)
         }
-        270 => wire__crate__api__core__verify_apple_iap_impl(port, ptr, rust_vec_len, data_len),
-        271 => wire__crate__api__core__verify_google_play_purchase_impl(
+        271 => wire__crate__api__core__verify_apple_iap_impl(port, ptr, rust_vec_len, data_len),
+        272 => wire__crate__api__core__verify_google_play_purchase_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        272 => {
+        273 => {
             wire__crate__api__core__wanxiang_grammar_status_impl(port, ptr, rust_vec_len, data_len)
         }
-        273 => wire__crate__api__core__wanxiang_status_impl(port, ptr, rust_vec_len, data_len),
-        274 => wire__crate__api__core__windows_dismiss_ime_action_impl(
+        274 => wire__crate__api__core__wanxiang_status_impl(port, ptr, rust_vec_len, data_len),
+        275 => wire__crate__api__core__windows_dismiss_ime_action_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        275 => wire__crate__api__core__windows_ime_ensure_registered_impl(
+        276 => wire__crate__api__core__windows_ime_ensure_registered_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        276 => wire__crate__api__core__windows_ime_status_impl(port, ptr, rust_vec_len, data_len),
-        277 => wire__crate__api__core__windows_pending_ime_action_impl(
+        277 => wire__crate__api__core__windows_ime_status_impl(port, ptr, rust_vec_len, data_len),
+        278 => wire__crate__api__core__windows_pending_ime_action_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        278 => wire__crate__api__core__windows_prepare_search_schemas_impl(
+        279 => wire__crate__api__core__windows_prepare_search_schemas_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        279 => wire__crate__api__core__windows_redeploy_ime_action_impl(
+        280 => wire__crate__api__core__windows_redeploy_ime_action_impl(
             port,
             ptr,
             rust_vec_len,
@@ -15208,6 +15298,48 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::types::CloudTransferProgressD
     for crate::api::types::CloudTransferProgressDto
 {
     fn into_into_dart(self) -> crate::api::types::CloudTransferProgressDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::CodeSuggestionDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.suggestion.into_into_dart().into_dart(),
+            self.codes.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::CodeSuggestionDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::CodeSuggestionDto>
+    for crate::api::types::CodeSuggestionDto
+{
+    fn into_into_dart(self) -> crate::api::types::CodeSuggestionDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::CodeSuggestionItemDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.code.into_into_dart().into_dart(),
+            self.taken_by.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::CodeSuggestionItemDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::CodeSuggestionItemDto>
+    for crate::api::types::CodeSuggestionItemDto
+{
+    fn into_into_dart(self) -> crate::api::types::CodeSuggestionItemDto {
         self
     }
 }
@@ -18150,6 +18282,22 @@ impl SseEncode for crate::api::types::CloudTransferProgressDto {
     }
 }
 
+impl SseEncode for crate::api::types::CodeSuggestionDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <Option<String>>::sse_encode(self.suggestion, serializer);
+        <Vec<crate::api::types::CodeSuggestionItemDto>>::sse_encode(self.codes, serializer);
+    }
+}
+
+impl SseEncode for crate::api::types::CodeSuggestionItemDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.code, serializer);
+        <Option<String>>::sse_encode(self.taken_by, serializer);
+    }
+}
+
 impl SseEncode for crate::api::types::ComponentVersionsDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -18671,6 +18819,16 @@ impl SseEncode for Vec<crate::api::types::AccountBadgeDto> {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <crate::api::types::AccountBadgeDto>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::types::CodeSuggestionItemDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::types::CodeSuggestionItemDto>::sse_encode(item, serializer);
         }
     }
 }
@@ -19574,6 +19732,16 @@ impl SseEncode for Option<crate::api::types::CloudTransferProgressDto> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <crate::api::types::CloudTransferProgressDto>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<crate::api::types::CodeSuggestionDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::types::CodeSuggestionDto>::sse_encode(value, serializer);
         }
     }
 }

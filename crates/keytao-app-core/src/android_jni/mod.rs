@@ -117,6 +117,31 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeAiTrans
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeSuggestKeytaoCodes(
+    mut env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    word: JString<'_>,
+) -> jstring {
+    android_jni_guard("nativeSuggestKeytaoCodes", std::ptr::null_mut(), || {
+        let word = optional_jni_raw_text(&mut env, word);
+        crate::code_suggest::suggest_codes_json(word.as_deref())
+            .map_or(std::ptr::null_mut(), |json| jni_string(&mut env, &json))
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeCancelKeytaoCodeSuggest(
+    _env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+) {
+    android_jni_guard("nativeCancelKeytaoCodeSuggest", (), || {
+        crate::code_suggest::cancel_code_suggest();
+    });
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeSpeechModelPath(
     mut env: JNIEnv<'_>,
     _receiver: JObject<'_>,
