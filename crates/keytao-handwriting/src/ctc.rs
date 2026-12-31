@@ -36,7 +36,10 @@ pub fn ctc_beam_decode(
     dict: &[String],
     max_results: usize,
 ) -> Vec<DecodedHypothesis> {
-    if steps == 0 || num_classes <= 1 || max_results == 0 {
+    let Some(needed) = steps.checked_mul(num_classes) else {
+        return Vec::new();
+    };
+    if steps == 0 || num_classes <= 1 || max_results == 0 || probs.len() < needed {
         return Vec::new();
     }
 
