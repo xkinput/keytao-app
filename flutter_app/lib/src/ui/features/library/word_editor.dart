@@ -352,9 +352,12 @@ class _WordEditorState extends State<WordEditor> {
     if (!_suggestActive) return;
     final normalized = normalizeSuggestWord(_word.text);
     final wordChanged = normalized != _lastSuggestWord;
-    if (_word.value.composing.isValid) {
+    final composing = _word.value.composing;
+    if (composing.isValid && !composing.isCollapsed) {
+      final waiting = _suggestDebounce?.isActive ?? false;
       _suggestDebounce?.cancel();
-      if (wordChanged) {
+      // A cancelled wait counts as never asked, or the same word stays without codes.
+      if (wordChanged || waiting) {
         _lastSuggestWord = null;
         _suggestionDismissedForWord = false;
         _suggestRequest++;

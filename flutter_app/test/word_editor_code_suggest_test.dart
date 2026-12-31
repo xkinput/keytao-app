@@ -652,6 +652,32 @@ void main() {
   );
 
   testWidgets(
+    'A collapsed composing range or a preedit within the wait never loses the request',
+    (tester) async {
+      core.onSuggest = (_) async => _fanganku;
+      await mountEditor(tester);
+      final word = _editable(tester, 'word').controller;
+      Future<void> type(String text, TextRange composing, int ms) async {
+        word.value = TextEditingValue(
+          text: text,
+          selection: TextSelection.collapsed(offset: text.length),
+          composing: composing,
+        );
+        await tester.pump(Duration(milliseconds: ms));
+        await tester.pump();
+      }
+
+      await type('方案', const TextRange.collapsed(2), 450);
+      expect(core.requestedWords, ['方案']);
+
+      await type('方案库', TextRange.empty, 100);
+      await type('方案库 ', const TextRange(start: 3, end: 4), 50);
+      await type('方案库', TextRange.empty, 450);
+      expect(core.requestedWords, ['方案', '方案库']);
+    },
+  );
+
+  testWidgets(
     'Composing word suppresses suggestion request until committed, and tapping code field keeps selection',
     (tester) async {
       core.onSuggest = (_) async => _fanganku;

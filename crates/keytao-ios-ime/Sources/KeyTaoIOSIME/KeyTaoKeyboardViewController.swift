@@ -4741,7 +4741,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         guard engine.nativeReady else {
             return
         }
-        let state = engine.setInputPolicy(composing: composing, learning: learning)
+        // The open word card keeps learning off; closing it restores the policy of the field.
+        let state = engine.setInputPolicy(
+            composing: composing, learning: learning && !wordCardModel.isOpen)
         if !composing {
             clearHostMarkedText()
         }
