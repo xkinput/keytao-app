@@ -358,7 +358,11 @@ fn compute_public_source_stats_digest(
     } else {
         crate::runtime_materialize::collect_plain_dir_stats(d, cutoff, true, |_, _, _| false)
     };
-    let (pkg, eng, shared) = (walk(package_dir)?, english_dir.map(walk).transpose()?, walk(shared_dir)?);
+    let (pkg, eng, shared) = (
+        walk(package_dir)?,
+        match english_dir { Some(d) => Some(walk(d)?), None => None },
+        walk(shared_dir)?,
+    );
     let mut hash = Sha256::new();
     hash.update(b"keytao-windows-public-source-stats/v2\0");
     hash.update(serde_json::to_vec(&pkg).ok()?);
