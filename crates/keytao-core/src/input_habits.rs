@@ -3322,6 +3322,14 @@ fn write_journal_op(buf: &mut Vec<u8>, op: &JournalOp, now_secs: u64) {
     }
 }
 
+/// Android's shared storage names the media provider as the owner of every file,
+/// also of our own; only the permission of this App guards that folder.
+#[cfg(unix)]
+fn owned_by_this_user(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    cfg!(target_os = "android") || meta.uid() == unsafe { libc::geteuid() }
+}
+
 /// Reject symlinks, non-regular files (FIFOs, dirs, devices), and files owned
 /// by another UID before calling `open()` (R9).
 fn check_path_before_open(path: &Path, allow_missing: bool) -> std::io::Result<()> {
@@ -3335,8 +3343,7 @@ fn check_path_before_open(path: &Path, allow_missing: bool) -> std::io::Result<(
             }
             #[cfg(unix)]
             {
-                use std::os::unix::fs::MetadataExt;
-                if meta.uid() != unsafe { libc::geteuid() } {
+                if !owned_by_this_user(&meta) {
                     return Err(std::io::Error::new(
                         ErrorKind::PermissionDenied,
                         "habits path is owned by another user",
@@ -3363,7 +3370,7 @@ fn validate_owned_regular_file(file: &File, reject_hardlinks: bool) -> std::io::
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if meta.uid() != unsafe { libc::geteuid() } {
+        if !owned_by_this_user(&meta) {
             return Err(std::io::Error::new(
                 ErrorKind::PermissionDenied,
                 "habits file is owned by another user",
