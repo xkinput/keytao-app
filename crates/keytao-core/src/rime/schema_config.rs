@@ -331,7 +331,7 @@ pub(crate) fn initialized_user_dir() -> Result<Option<PathBuf>, String> {
         if current.is_null() {
             return Err("librime user directory is unavailable".into());
         }
-        if CStr::from_ptr(current).to_bytes() != expected {
+        if CStr::from_ptr(current).to_bytes() != *expected {
             return Err("librime is initialized for another user directory".into());
         }
     }

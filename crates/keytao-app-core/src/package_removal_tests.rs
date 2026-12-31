@@ -778,10 +778,7 @@ async fn repair_removes_only_stale_staging_directories() {
     fs::write(&regular, b"fixture").unwrap();
     std::os::unix::fs::symlink(&unrelated, &symlink).unwrap();
     for path in [&stale, &in_use, &unrelated, &regular] {
-        fs::File::open(path)
-            .unwrap()
-            .set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
-            .unwrap();
+        crate::set_test_mtime(path, std::time::UNIX_EPOCH);
     }
 
     let error = repair_package_for_redeploy_with(

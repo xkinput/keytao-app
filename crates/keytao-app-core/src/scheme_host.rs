@@ -146,16 +146,16 @@ pub(crate) mod tests {
         }
         async fn deploy_package(&self, key: &str) -> Result<(), String> {
             self.start_deployment()?;
-            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "windows"))]
             return crate::deploy::deploy_package(&self.core, &self.root, key).await;
-            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "windows")))]
             Err(format!("No scratch-root deployment backend for {key}"))
         }
         async fn switch_package(&self, key: &str) -> Result<(), String> {
             self.start_deployment()?;
-            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "windows"))]
             return crate::deploy::switch_package(&self.core, &self.root, key).await;
-            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "windows")))]
             Err(format!("No scratch-root deployment backend for {key}"))
         }
         fn write_reload_stamp(&self, _: &Path) -> Result<Option<PathBuf>, String> {

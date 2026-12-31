@@ -135,9 +135,23 @@ fn deployment_skips_a_broken_listed_schema_and_selects_the_first_compiled_schema
     runtime
         .init()
         .expect("one compiled listed schema is enough");
+    #[cfg(not(target_os = "windows"))]
     assert_eq!(
         keytao_core::deployment_warning(&dir).as_deref(),
         Some("方案 keytao_broken 编译失败，已跳过：copy on write failed; incompatible node type: commit\n已从切换列表移除")
+    );
+    // Windows librime is built with `nologging` (scripts/build-librime-windows.ps1), so
+    // glog error lines are unavailable and the warning falls back to the missing output path.
+    #[cfg(target_os = "windows")]
+    assert_eq!(
+        keytao_core::deployment_warning(&dir).as_deref(),
+        Some(
+            format!(
+                "方案 keytao_broken 编译失败，已跳过：schema keytao_broken was not compiled to {}\n已从切换列表移除",
+                dir.join("build").join("keytao_broken.schema.yaml").display()
+            )
+            .as_str()
+        )
     );
     assert!(keytao_core::schema_install_state(&dir).deployed);
     assert_eq!(
@@ -197,9 +211,23 @@ fn deployment_skips_a_broken_listed_schema_and_selects_the_first_compiled_schema
         .reload()
         .expect("an old compiled schema must not hide a new compilation failure");
     assert!(!dir.join("build/keytao_broken.schema.yaml").is_file());
+    #[cfg(not(target_os = "windows"))]
     assert_eq!(
         keytao_core::deployment_warning(&dir).as_deref(),
         Some("方案 keytao_broken 编译失败，已跳过：copy on write failed; incompatible node type: commit\n已从切换列表移除")
+    );
+    // Windows librime is built with `nologging` (scripts/build-librime-windows.ps1), so
+    // glog error lines are unavailable and the warning falls back to the missing output path.
+    #[cfg(target_os = "windows")]
+    assert_eq!(
+        keytao_core::deployment_warning(&dir).as_deref(),
+        Some(
+            format!(
+                "方案 keytao_broken 编译失败，已跳过：schema keytao_broken was not compiled to {}\n已从切换列表移除",
+                dir.join("build").join("keytao_broken.schema.yaml").display()
+            )
+            .as_str()
+        )
     );
     let session = runtime.create_session().unwrap();
     assert_eq!(session.current_schema().unwrap().id, "keytao_good");

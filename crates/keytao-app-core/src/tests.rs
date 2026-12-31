@@ -654,8 +654,8 @@ fn fresh_install_isolated_packages_returns_inactive_unready_builtin_keytao() {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("data");
     let resource_dir = dir.path().join("resources");
-    // Linux packages keep the bundled data one level deeper than macOS.
-    let shared = resource_dir.join(if cfg!(target_os = "linux") {
+    // Linux and Windows keep the bundled data one level deeper than macOS.
+    let shared = resource_dir.join(if cfg!(any(target_os = "linux", target_os = "windows")) {
         "runtime/rime-data"
     } else {
         "rime-data"

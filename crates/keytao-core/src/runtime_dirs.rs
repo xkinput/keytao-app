@@ -181,7 +181,15 @@ impl RuntimeDirs {
     }
 
     pub fn for_package(control_root: &Path, shared: &Path, key: &str) -> Option<Self> {
-        Self::resolve_package(control_root, shared, key).ok()
+        Self::resolve_for_package(control_root, shared, key).ok()
+    }
+
+    pub fn resolve_for_package(
+        control_root: &Path,
+        shared: &Path,
+        key: &str,
+    ) -> Result<Self, String> {
+        Self::resolve_package(control_root, shared, key)
     }
 
     fn resolve_package(control_root: &Path, shared: &Path, key: &str) -> Result<Self, String> {
@@ -209,9 +217,27 @@ impl RuntimeDirs {
         data_root: &Path,
         key: &str,
     ) -> Option<Self> {
+        Self::resolve_for_package_in_store(control_root, shared, data_root, key).ok()
+    }
+
+    pub fn resolve_for_package_in_store(
+        control_root: &Path,
+        shared: &Path,
+        data_root: &Path,
+        key: &str,
+    ) -> Result<Self, String> {
         let store = crate::package_store::root(data_root);
-        fs::symlink_metadata(&store).ok()?.is_dir().then_some(())?;
-        Self::isolated(control_root, shared, Some(&store), key).ok()
+        match fs::symlink_metadata(&store) {
+            Ok(meta) if meta.is_dir() => Self::isolated(control_root, shared, Some(&store), key),
+            Ok(_) => Err(format!(
+                "package store is not a directory: {}",
+                store.display()
+            )),
+            Err(error) => Err(format!(
+                "missing package store {}: {error}",
+                store.display()
+            )),
+        }
     }
 
     pub(crate) fn app_data_root(control_root: &Path) -> Option<PathBuf> {
@@ -315,6 +341,10 @@ impl RuntimeDirs {
         }
     }
 
+    pub fn build_dir(user_dir: &Path) -> Result<PathBuf, String> {
+        runtime_build_dir(user_dir)
+    }
+
     #[cfg(any(
         target_os = "linux",
         target_os = "windows",
@@ -324,24 +354,182 @@ impl RuntimeDirs {
     ))]
     pub(crate) fn with_rime_traits<T>(
         &self,
+        log_dir: &Path,
         action: impl FnOnce(librime_sys::RimeTraits) -> T,
-    ) -> T {
-        use std::ffi::CString;
-        let user = CString::new(self.user_data_dir.to_string_lossy().as_bytes())
-            .expect("valid user data dir");
-        let shared = CString::new(self.shared_data_dir.to_string_lossy().as_bytes())
-            .expect("valid shared data dir");
-        let staging =
-            CString::new(self.staging_dir.to_string_lossy().as_bytes()).expect("valid staging dir");
-        let prebuilt = CString::new(self.prebuilt_data_dir.to_string_lossy().as_bytes())
-            .expect("valid prebuilt data dir");
+    ) -> Result<T, String> {
+        let user = librime_cstring(&self.user_data_dir, "user data")?;
+        let shared = librime_cstring(&self.shared_data_dir, "shared data")?;
+        let staging = librime_cstring(&self.staging_dir, "staging")?;
+        let prebuilt = librime_cstring(&self.prebuilt_data_dir, "prebuilt data")?;
+        let log = librime_cstring(log_dir, "log")?;
         librime_sys::rime_struct!(traits: librime_sys::RimeTraits);
         traits.user_data_dir = user.as_ptr();
         traits.shared_data_dir = shared.as_ptr();
         traits.staging_dir = staging.as_ptr();
         traits.prebuilt_data_dir = prebuilt.as_ptr();
+        traits.log_dir = log.as_ptr();
         // Keep directory strings alive until librime has consumed the traits.
-        action(traits)
+        Ok(action(traits))
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "android",
+    target_os = "ios"
+))]
+fn librime_cstring(path: &Path, role: &str) -> Result<std::ffi::CString, String> {
+    let compatible = librime_compatible_path(path, role)?;
+    std::ffi::CString::new(compatible.to_string_lossy().as_bytes())
+        .map_err(|_| format!("librime {role} path contains a NUL byte: {}", path.display()))
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    target_os = "ios"
+))]
+fn librime_compatible_path(path: &Path, _role: &str) -> Result<PathBuf, String> {
+    Ok(path.to_path_buf())
+}
+
+#[cfg(windows)]
+fn librime_compatible_path(path: &Path, role: &str) -> Result<PathBuf, String> {
+    resolve_librime_path_with(path, role, path_fits_windows_acp, |candidate| {
+        short_path_via_existing_ancestor(candidate, Path::exists, windows_short_path)
+    })
+}
+
+/// librime 1.19 and librime-lua pass `std::filesystem::path::string()` (the Windows ANSI
+/// code page) to YAML, leveldb, Lua init, and `RimeGet*Dir*`, throwing C++ exceptions
+/// across FFI when a path contains characters outside CP_ACP. Keep representable paths
+/// unchanged; otherwise substitute the 8.3 short path, or refuse before calling librime.
+#[cfg(any(windows, test))]
+fn resolve_librime_path_with(
+    path: &Path,
+    role: &str,
+    fits_ansi: impl Fn(&Path) -> bool,
+    short_path: impl Fn(&Path) -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    if fits_ansi(path) {
+        return Ok(path.to_path_buf());
+    }
+    let shortened = short_path(path).map_err(|reason| {
+        format!(
+            "librime {role} path '{}' contains characters outside the Windows ANSI code page and cannot be converted to an 8.3 short path: {reason}",
+            path.display()
+        )
+    })?;
+    if fits_ansi(&shortened) {
+        return Ok(shortened);
+    }
+    Err(format!(
+        "librime {role} path '{}' contains characters outside the Windows ANSI code page and has no usable 8.3 short path (8.3 short names may be disabled on this volume)",
+        path.display()
+    ))
+}
+
+#[cfg(any(windows, test))]
+fn short_path_via_existing_ancestor(
+    path: &Path,
+    exists: impl Fn(&Path) -> bool,
+    get_short: impl Fn(&Path) -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    let mut current = path;
+    let mut tail = Vec::new();
+    while !exists(current) {
+        let Some(name) = current.file_name() else {
+            return Err(format!("path does not exist: {}", path.display()));
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            return Err(format!("path does not exist: {}", path.display()));
+        };
+        current = parent;
+    }
+    let mut resolved = get_short(current)?;
+    for component in tail.into_iter().rev() {
+        resolved.push(component);
+    }
+    Ok(resolved)
+}
+
+#[cfg(windows)]
+fn path_fits_windows_acp(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCSTR;
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::Globalization::{
+        CP_ACP, GetACP, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte,
+    };
+
+    const CP_UTF8_ID: u32 = 65001;
+    if unsafe { GetACP() } == CP_UTF8_ID {
+        return true;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.is_empty() {
+        return true;
+    }
+    let mut used_default = BOOL(0);
+    let required = unsafe {
+        WideCharToMultiByte(
+            CP_ACP,
+            WC_NO_BEST_FIT_CHARS,
+            &wide,
+            None,
+            PCSTR::null(),
+            Some(&mut used_default),
+        )
+    };
+    if required <= 0 || used_default.as_bool() {
+        return false;
+    }
+    let mut buffer = vec![0u8; required as usize];
+    let written = unsafe {
+        WideCharToMultiByte(
+            CP_ACP,
+            WC_NO_BEST_FIT_CHARS,
+            &wide,
+            Some(&mut buffer),
+            PCSTR::null(),
+            Some(&mut used_default),
+        )
+    };
+    written > 0 && !used_default.as_bool()
+}
+
+#[cfg(windows)]
+fn windows_short_path(path: &Path) -> Result<PathBuf, String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut cap = unsafe { GetShortPathNameW(PCWSTR(wide.as_ptr()), None) };
+    if cap == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    loop {
+        let mut buffer = vec![0u16; cap as usize];
+        let written = unsafe { GetShortPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buffer)) };
+        if written == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        if written < cap {
+            return Ok(PathBuf::from(OsString::from_wide(
+                &buffer[..written as usize],
+            )));
+        }
+        cap = written;
     }
 }
 
@@ -603,5 +791,72 @@ mod tests {
         let error = resolved.unwrap_err();
         assert!(error.contains("active package \"package\""));
         assert!(error.contains("symlinked"));
+    }
+
+    #[test]
+    fn librime_path_keeps_ansi_paths_and_uses_short_name_or_errors_otherwise() {
+        let ascii_only = |p: &Path| p.to_string_lossy().is_ascii();
+
+        // Representable path stays byte-for-byte unchanged without invoking short-path lookup.
+        let plain = Path::new("/tmp/keytao/plain");
+        let kept = resolve_librime_path_with(plain, "user data", ascii_only, |_| {
+            panic!("short_path must not be called for representable paths")
+        })
+        .unwrap();
+        assert_eq!(kept, plain);
+
+        // Non-representable path resolves through 8.3 short name when available.
+        let unicode = Path::new("/tmp/用户 𠮷/runtime");
+        let short = Path::new("/tmp/5C9D~1/runtime");
+        let converted = resolve_librime_path_with(unicode, "user data", ascii_only, |p| {
+            assert_eq!(p, unicode);
+            Ok(short.to_path_buf())
+        })
+        .unwrap();
+        assert_eq!(converted, short);
+
+        // When 8.3 short names are disabled on the volume, GetShortPathNameW returns the
+        // unchanged long path; we must return an explicit error rather than calling librime.
+        let no_short =
+            resolve_librime_path_with(unicode, "staging", ascii_only, |p| Ok(p.to_path_buf()))
+                .unwrap_err();
+        assert!(no_short.contains("staging"), "{no_short}");
+        assert!(no_short.contains("8.3 short path"), "{no_short}");
+
+        // OS failure during short-path resolution surfaces the underlying reason.
+        let failed = resolve_librime_path_with(unicode, "log", ascii_only, |_| {
+            Err("access denied".into())
+        })
+        .unwrap_err();
+        assert!(failed.contains("log"), "{failed}");
+        assert!(failed.contains("access denied"), "{failed}");
+
+        // Non-existent ASCII tail (such as `prebuilt`) shortens its existing ancestor.
+        let prebuilt = Path::new("/tmp/用户 𠮷/runtime/prebuilt");
+        let existing = Path::new("/tmp/用户 𠮷/runtime");
+        let via_ancestor = resolve_librime_path_with(prebuilt, "prebuilt data", ascii_only, |p| {
+            short_path_via_existing_ancestor(
+                p,
+                |candidate| candidate == existing,
+                |ancestor| {
+                    assert_eq!(ancestor, existing);
+                    Ok(short.to_path_buf())
+                },
+            )
+        })
+        .unwrap();
+        assert_eq!(via_ancestor, short.join("prebuilt"));
+
+        // Non-existent non-ANSI tail still fails after ancestor shortening.
+        let missing_unicode = Path::new("/tmp/用户 𠮷/runtime/不存在");
+        let err = resolve_librime_path_with(missing_unicode, "user data", ascii_only, |p| {
+            short_path_via_existing_ancestor(
+                p,
+                |candidate| candidate == existing,
+                |_| Ok(short.to_path_buf()),
+            )
+        })
+        .unwrap_err();
+        assert!(err.contains("8.3 short path"), "{err}");
     }
 }

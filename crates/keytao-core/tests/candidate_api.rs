@@ -43,6 +43,8 @@ fn deployed_runtime_with_user_dictionary(name: &str) -> (ImeRuntime, std::path::
     smoke_fixture::write_with_user_dictionary(&dir, true).expect("write the fixture");
     let runtime = ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned());
     runtime.init().expect("deploy the fixture");
+    #[cfg(target_os = "windows")]
+    keytao_core::mark_windows_rime_build_repair_complete(&dir).unwrap();
     (runtime, dir)
 }
 
@@ -1384,6 +1386,8 @@ fn learned_word_survives_a_kill_after_touch_selection_in_another_session() {
 
     let runtime = ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned());
     runtime.init().expect("deploy the two-schema fixture");
+    #[cfg(target_os = "windows")]
+    keytao_core::mark_windows_rime_build_repair_complete(&dir).unwrap();
     runtime.shutdown().expect("close the user dictionary");
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([

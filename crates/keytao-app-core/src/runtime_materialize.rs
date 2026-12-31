@@ -621,7 +621,6 @@ fn prepare_targets_inner(
                         "Missing package source for {key}"
                     )));
                 };
-                #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos", target_os = "linux"))]
                 if core.env().data_dir != control_root && !key.starts_with("builtin/") {
                     let (namespace, package) = if installed.contains(&key) {
                         let namespace = if crate::scheme::is_local_scheme_key(&key) {
@@ -635,7 +634,7 @@ fn prepare_targets_inner(
                     };
                     let source = package.join("files");
                     if RuntimeDirs::for_package(control_root, bundled, &key)
-                        .is_none_or(|dirs| dirs.shared_data_dir != source)
+                        .is_none_or(|dirs| !same_existing_dir(&dirs.shared_data_dir, &source))
                     {
                         publish_package_sources(control_root, namespace, &key, &name, &files)?;
                     }
@@ -708,7 +707,16 @@ pub(crate) fn installed_addons(store: &PackageStore<'_>) -> Result<Vec<&'static 
     Ok(addons)
 }
 
-#[cfg(any(target_os = "android", target_os = "ios", target_os = "macos", target_os = "linux"))]
+fn same_existing_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 fn publish_package_sources(
     root: &Path,
     namespace: &str,
