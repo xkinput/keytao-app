@@ -155,7 +155,8 @@ pub extern "C" fn keytao_handwriting_load_bytes(data: *const u8, len: usize) -> 
     })
 }
 
-/// Unload the model and retire `handle`. Null and already-unloaded handles are harmless no-ops.
+/// Unload the model and retire `handle` without blocking on an in-flight recognition.
+/// Null and already-unloaded handles are harmless no-ops.
 #[no_mangle]
 pub extern "C" fn keytao_handwriting_unload(handle: *mut c_void) {
     guard("keytao_handwriting_unload", (), || {
@@ -167,17 +168,6 @@ pub extern "C" fn keytao_handwriting_unload(handle: *mut c_void) {
             rec.unload();
         }
     });
-}
-
-/// Cheaply cancel any in-flight recognition on `handle` and return the new generation.
-#[no_mangle]
-pub extern "C" fn keytao_handwriting_cancel(handle: *mut c_void) -> u64 {
-    guard("keytao_handwriting_cancel", 0, || {
-        let Some(rec) = lookup_recognizer(handle) else {
-            return 0;
-        };
-        rec.cancel()
-    })
 }
 
 /// Recognize strokes represented as flat `[x0, y0, ...]` (`point_count` points =
@@ -219,7 +209,27 @@ pub extern "C" fn keytao_handwriting_recognize_json(
             let pts: &[f32] = if points_xy.is_null() || point_count == 0 {
                 &[]
             } else {
-                unsafe { std::slice::from_raw_parts(points_xy, point_count.saturating_mul(2)) }
+                let Some(float_len) = point_count.checked_mul(2) else {
+                    let payload = serde_json::json!({
+                        "ok": false,
+                        "generation": generation,
+                        "cancelled": false,
+                        "error": "points_xy length overflow",
+                        "candidates": [],
+                    });
+                    return to_cstring(&payload.to_string());
+                };
+                if float_len > (isize::MAX as usize) / std::mem::size_of::<f32>() {
+                    let payload = serde_json::json!({
+                        "ok": false,
+                        "generation": generation,
+                        "cancelled": false,
+                        "error": "points_xy length overflow",
+                        "candidates": [],
+                    });
+                    return to_cstring(&payload.to_string());
+                }
+                unsafe { std::slice::from_raw_parts(points_xy, float_len) }
             };
             let lens: &[u32] = if stroke_lengths.is_null() || stroke_count == 0 {
                 &[]
@@ -310,6 +320,18 @@ pub extern "C" fn keytao_handwriting_session_stroke_up_json(session: *mut c_void
     with_session("keytao_handwriting_session_stroke_up_json", session, |s| {
         s.stroke_up()
     })
+}
+
+/// Notify the session that the running stroke was cancelled (e.g. touchesCancelled).
+#[no_mangle]
+pub extern "C" fn keytao_handwriting_session_stroke_cancel_json(
+    session: *mut c_void,
+) -> *mut c_char {
+    with_session(
+        "keytao_handwriting_session_stroke_cancel_json",
+        session,
+        |s| s.stroke_cancel(),
+    )
 }
 
 /// Feed background recognition results for `generation` into the session.

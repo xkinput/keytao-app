@@ -2377,22 +2377,33 @@ static ANDROID_HW_SESSIONS: LazyLock<
 > = LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
 #[cfg(target_os = "android")]
-fn android_hw_session_response_json(
-    env: &mut JNIEnv<'_>,
-    resp: keytao_handwriting::SessionResponse,
+fn android_hw_jni_json(
+    name: &str,
+    mut env: JNIEnv<'_>,
+    fallback_json: String,
+    body: impl FnOnce(&mut JNIEnv<'_>) -> String,
 ) -> jstring {
-    let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
-    jni_string(env, &json)
+    let json = android_jni_guard(name, fallback_json, || body(&mut env));
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    jni_string(&mut env, &json)
+}
+
+#[cfg(target_os = "android")]
+fn android_hw_idle_session_json() -> String {
+    let resp = keytao_handwriting::Session::new().state_response();
+    serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string())
 }
 
 #[cfg(target_os = "android")]
 fn android_hw_with_session(
     name: &str,
-    mut env: JNIEnv<'_>,
+    env: JNIEnv<'_>,
     session: jlong,
-    f: impl FnOnce(&mut keytao_handwriting::Session) -> keytao_handwriting::SessionResponse,
+    f: impl FnOnce(&mut JNIEnv<'_>, &mut keytao_handwriting::Session) -> keytao_handwriting::SessionResponse,
 ) -> jstring {
-    android_jni_guard(name, std::ptr::null_mut(), || {
+    android_hw_jni_json(name, env, android_hw_idle_session_json(), |env| {
         let entry = if session <= 0 {
             None
         } else {
@@ -2405,11 +2416,11 @@ fn android_hw_with_session(
         let resp = match entry {
             Some(entry) => {
                 let mut guard = entry.lock().unwrap_or_else(PoisonError::into_inner);
-                f(&mut guard)
+                f(env, &mut guard)
             }
             None => keytao_handwriting::Session::new().state_response(),
         };
-        android_hw_session_response_json(&mut env, resp)
+        serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string())
     })
 }
 
@@ -2421,7 +2432,7 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwri
     path: JString<'_>,
 ) -> jboolean {
     android_jni_guard("nativeHandwritingLoadFile", JNI_FALSE, || {
-        let Some(path) = optional_jni_path(&mut env, path) else {
+        let Some(path) = optional_jni_path(&mut env, path).filter(|p| p.is_absolute()) else {
             return JNI_FALSE;
         };
         if ANDROID_HANDWRITING_RECOGNIZER.reload_file(&path).is_ok() {
@@ -2485,19 +2496,8 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwri
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingCancel(
-    _env: JNIEnv<'_>,
-    _receiver: JObject<'_>,
-) -> jlong {
-    android_jni_guard("nativeHandwritingCancel", 0, || {
-        ANDROID_HANDWRITING_RECOGNIZER.cancel() as jlong
-    })
-}
-
-#[cfg(target_os = "android")]
-#[unsafe(no_mangle)]
 pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingRecognize(
-    mut env: JNIEnv<'_>,
+    env: JNIEnv<'_>,
     _receiver: JObject<'_>,
     points_xy: JFloatArray<'_>,
     stroke_lengths: JIntArray<'_>,
@@ -2507,8 +2507,16 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwri
     max_candidates: jint,
     prefer_simplified: jboolean,
 ) -> jstring {
-    android_jni_guard("nativeHandwritingRecognize", std::ptr::null_mut(), || {
-        let gen_u64 = generation.max(0) as u64;
+    let gen_u64 = generation.max(0) as u64;
+    let fallback = serde_json::json!({
+        "ok": false,
+        "generation": gen_u64,
+        "cancelled": false,
+        "error": "手写识别异常",
+        "candidates": [],
+    })
+    .to_string();
+    android_hw_jni_json("nativeHandwritingRecognize", env, fallback, |env| {
         let pts = if points_xy.is_null() {
             Vec::new()
         } else {
@@ -2566,7 +2574,7 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwri
                 "candidates": [],
             }),
         };
-        jni_string(&mut env, &payload.to_string())
+        payload.to_string()
     })
 }
 
@@ -2581,91 +2589,91 @@ static ANDROID_HW_DOWNLOAD_RT: LazyLock<Option<tokio::runtime::Runtime>> = LazyL
 });
 
 #[cfg(target_os = "android")]
+fn android_hw_model_error_json(error: &str) -> String {
+    let status = match crate::handwriting_model::current_platform_target() {
+        Some(target) => crate::handwriting_model::HandwritingModelStatus::failed(&target, error),
+        None => crate::handwriting_model::HandwritingModelStatus::unsupported(),
+    };
+    serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string())
+}
+
+#[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingModelStatus(
-    mut env: JNIEnv<'_>,
+    env: JNIEnv<'_>,
     _receiver: JObject<'_>,
     data_dir: JString<'_>,
 ) -> jstring {
-    android_jni_guard("nativeHandwritingModelStatus", std::ptr::null_mut(), || {
-        let Some(target) = crate::handwriting_model::current_platform_target() else {
-            let json = serde_json::to_string(
-                &crate::handwriting_model::HandwritingModelStatus::unsupported(),
-            )
-            .unwrap_or_else(|_| "{}".to_string());
-            return jni_string(&mut env, &json);
-        };
-        let Some(data_dir) = optional_jni_path(&mut env, data_dir) else {
-            let status = crate::handwriting_model::HandwritingModelStatus {
-                state: "failed".into(),
-                id: target.id,
-                file_name: target.file_name,
-                size: target.size,
-                done: 0,
-                total: target.size,
-                path: None,
-                error: Some("缺少数据目录".into()),
+    android_hw_jni_json(
+        "nativeHandwritingModelStatus",
+        env,
+        android_hw_model_error_json("手写模型状态异常"),
+        |env| {
+            let Some(target) = crate::handwriting_model::current_platform_target() else {
+                return serde_json::to_string(
+                    &crate::handwriting_model::HandwritingModelStatus::unsupported(),
+                )
+                .unwrap_or_else(|_| "{}".to_string());
             };
-            let json = serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string());
-            return jni_string(&mut env, &json);
-        };
-        let dir = crate::handwriting_model::android_models_dir(&data_dir);
-        let status = crate::handwriting_model::status_in_dir(&dir, &target);
-        let json = serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string());
-        jni_string(&mut env, &json)
-    })
+            let Some(data_dir) = optional_jni_path(env, data_dir).filter(|p| p.is_absolute()) else {
+                return serde_json::to_string(
+                    &crate::handwriting_model::HandwritingModelStatus::failed(
+                        &target,
+                        "缺少数据目录",
+                    ),
+                )
+                .unwrap_or_else(|_| "{}".to_string());
+            };
+            let dir = crate::handwriting_model::android_models_dir(&data_dir);
+            let status = crate::handwriting_model::status_in_dir(&dir, &target);
+            serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string())
+        },
+    )
 }
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingModelDownload(
-    mut env: JNIEnv<'_>,
+    env: JNIEnv<'_>,
     _receiver: JObject<'_>,
     data_dir: JString<'_>,
 ) -> jstring {
-    android_jni_guard("nativeHandwritingModelDownload", std::ptr::null_mut(), || {
-        let Some(target) = crate::handwriting_model::current_platform_target() else {
-            let json = serde_json::to_string(
-                &crate::handwriting_model::HandwritingModelStatus::unsupported(),
-            )
-            .unwrap_or_else(|_| "{}".to_string());
-            return jni_string(&mut env, &json);
-        };
-        let Some(data_dir) = optional_jni_path(&mut env, data_dir) else {
-            let status = crate::handwriting_model::HandwritingModelStatus {
-                state: "failed".into(),
-                id: target.id,
-                file_name: target.file_name,
-                size: target.size,
-                done: 0,
-                total: target.size,
-                path: None,
-                error: Some("缺少数据目录".into()),
+    android_hw_jni_json(
+        "nativeHandwritingModelDownload",
+        env,
+        android_hw_model_error_json("手写模型下载异常"),
+        |env| {
+            let Some(target) = crate::handwriting_model::current_platform_target() else {
+                return serde_json::to_string(
+                    &crate::handwriting_model::HandwritingModelStatus::unsupported(),
+                )
+                .unwrap_or_else(|_| "{}".to_string());
             };
-            let json = serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string());
-            return jni_string(&mut env, &json);
-        };
-        let Some(rt) = ANDROID_HW_DOWNLOAD_RT.as_ref() else {
-            let status = crate::handwriting_model::HandwritingModelStatus {
-                state: "failed".into(),
-                id: target.id,
-                file_name: target.file_name,
-                size: target.size,
-                done: 0,
-                total: target.size,
-                path: None,
-                error: Some("无法启动下载线程".into()),
+            let Some(data_dir) = optional_jni_path(env, data_dir).filter(|p| p.is_absolute()) else {
+                return serde_json::to_string(
+                    &crate::handwriting_model::HandwritingModelStatus::failed(
+                        &target,
+                        "缺少数据目录",
+                    ),
+                )
+                .unwrap_or_else(|_| "{}".to_string());
             };
-            let json = serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string());
-            return jni_string(&mut env, &json);
-        };
-        let dir = crate::handwriting_model::android_models_dir(&data_dir);
-        let status = rt.block_on(crate::handwriting_model::download_in_dir(
-            &dir, &target, None,
-        ));
-        let json = serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string());
-        jni_string(&mut env, &json)
-    })
+            let Some(rt) = ANDROID_HW_DOWNLOAD_RT.as_ref() else {
+                return serde_json::to_string(
+                    &crate::handwriting_model::HandwritingModelStatus::failed(
+                        &target,
+                        "无法启动下载线程",
+                    ),
+                )
+                .unwrap_or_else(|_| "{}".to_string());
+            };
+            let dir = crate::handwriting_model::android_models_dir(&data_dir);
+            let status = rt.block_on(crate::handwriting_model::download_in_dir(
+                &dir, &target, None,
+            ));
+            serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string())
+        },
+    )
 }
 
 #[cfg(target_os = "android")]
@@ -2719,9 +2727,12 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwri
     _receiver: JObject<'_>,
     session: jlong,
 ) -> jstring {
-    android_hw_with_session("nativeHandwritingSessionStrokeDown", env, session, |s| {
-        s.stroke_down()
-    })
+    android_hw_with_session(
+        "nativeHandwritingSessionStrokeDown",
+        env,
+        session,
+        |_, s| s.stroke_down(),
+    )
 }
 
 #[cfg(target_os = "android")]
@@ -2731,29 +2742,44 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwri
     _receiver: JObject<'_>,
     session: jlong,
 ) -> jstring {
-    android_hw_with_session("nativeHandwritingSessionStrokeUp", env, session, |s| {
+    android_hw_with_session("nativeHandwritingSessionStrokeUp", env, session, |_, s| {
         s.stroke_up()
     })
 }
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingSessionStrokeCancel(
+    env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    session: jlong,
+) -> jstring {
+    android_hw_with_session(
+        "nativeHandwritingSessionStrokeCancel",
+        env,
+        session,
+        |_, s| s.stroke_cancel(),
+    )
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingSessionRecognitionResult(
-    mut env: JNIEnv<'_>,
+    env: JNIEnv<'_>,
     _receiver: JObject<'_>,
     session: jlong,
     generation: jlong,
     candidates_json: JString<'_>,
     elapsed_ms: jint,
 ) -> jstring {
-    let raw = optional_jni_raw_text(&mut env, candidates_json).unwrap_or_default();
     let gen_u64 = generation.max(0) as u64;
     let elapsed = elapsed_ms.max(0) as u32;
     android_hw_with_session(
         "nativeHandwritingSessionRecognitionResult",
         env,
         session,
-        move |s| {
+        move |env, s| {
+            let raw = optional_jni_raw_text(env, candidates_json).unwrap_or_default();
             let candidates = keytao_handwriting::parse_candidates_json(&raw).unwrap_or_default();
             s.recognition_result(gen_u64, candidates, elapsed)
         },
@@ -2769,9 +2795,12 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwri
     generation: jlong,
 ) -> jstring {
     let gen_u64 = generation.max(0) as u64;
-    android_hw_with_session("nativeHandwritingSessionTimerFired", env, session, move |s| {
-        s.timer_fired(gen_u64)
-    })
+    android_hw_with_session(
+        "nativeHandwritingSessionTimerFired",
+        env,
+        session,
+        move |_, s| s.timer_fired(gen_u64),
+    )
 }
 
 #[cfg(target_os = "android")]
@@ -2787,7 +2816,7 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwri
         "nativeHandwritingSessionSelectCandidate",
         env,
         session,
-        move |s| s.select_candidate(idx),
+        move |_, s| s.select_candidate(idx),
     )
 }
 
@@ -2798,9 +2827,12 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwri
     _receiver: JObject<'_>,
     session: jlong,
 ) -> jstring {
-    android_hw_with_session("nativeHandwritingSessionBackspace", env, session, |s| {
-        s.backspace()
-    })
+    android_hw_with_session(
+        "nativeHandwritingSessionBackspace",
+        env,
+        session,
+        |_, s| s.backspace(),
+    )
 }
 
 #[cfg(target_os = "android")]
@@ -2814,7 +2846,7 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwri
         "nativeHandwritingSessionBeforeKeyCommit",
         env,
         session,
-        |s| s.before_key_commit(),
+        |_, s| s.before_key_commit(),
     )
 }
 
@@ -2829,7 +2861,7 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwri
         "nativeHandwritingSessionInvalidateReplace",
         env,
         session,
-        |s| s.invalidate_replace(),
+        |_, s| s.invalidate_replace(),
     )
 }
 
@@ -2840,7 +2872,9 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwri
     _receiver: JObject<'_>,
     session: jlong,
 ) -> jstring {
-    android_hw_with_session("nativeHandwritingSessionReset", env, session, |s| s.reset())
+    android_hw_with_session("nativeHandwritingSessionReset", env, session, |_, s| {
+        s.reset()
+    })
 }
 
 #[cfg(target_os = "android")]
@@ -2850,7 +2884,7 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwri
     _receiver: JObject<'_>,
     session: jlong,
 ) -> jstring {
-    android_hw_with_session("nativeHandwritingSessionState", env, session, |s| {
+    android_hw_with_session("nativeHandwritingSessionState", env, session, |_, s| {
         s.state_response()
     })
 }

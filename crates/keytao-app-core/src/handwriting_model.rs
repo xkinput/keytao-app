@@ -1,15 +1,15 @@
 //! On-demand handwriting model downloader (Android `handwriting-small`, iPhone `handwriting-tiny`).
 //!
-//! Built on top of [`crate::download::download_with_progress_in_dir`] and
-//! [`crate::http_client`]. Single file per platform, verified by exact byte size
-//! and SHA-256 before atomic rename, protected against concurrent App/keyboard
-//! processes with an advisory file lock. Desktop platforms do not download any
-//! handwriting model.
+//! Built on top of [`crate::download::download_with_progress_in_dir_with_prefix`]
+//! and [`crate::http_client`]. Single file per platform, verified by exact byte
+//! size and SHA-256 before atomic rename, protected against concurrent
+//! App/keyboard processes with an advisory file lock. Desktop platforms do not
+//! download any handwriting model.
 
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
-    io::{self, Read},
+    io,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
@@ -19,22 +19,29 @@ use std::{
 };
 
 use serde::Serialize;
-use sha2::{Digest, Sha256};
+
+pub use keytao_handwriting::model_spec::{
+    MODELS_DIR_NAME, android_models_dir, ios_models_dir, sha256_file_hex,
+};
 
 use crate::{
     Core, CoreEvent,
     cdn::CdnFile,
-    download::{DOWNLOAD_CANCELLED, download_with_progress_in_dir},
+    download::{DOWNLOAD_CANCELLED, download_with_progress_in_dir_with_prefix},
     events::InstallProgress,
     http_client::{ClientProfile, cached_client},
 };
 
-pub const MODELS_DIR_NAME: &str = "handwriting-models";
 pub const DOWNLOAD_STAGE: &str = "handwriting-model-download";
 pub const DONE_STAGE: &str = "handwriting-model-done";
+pub const SHARED_CONTAINER_ERROR: &str = "无法访问共享容器";
 
 const LOCK_FILE_NAME: &str = ".lock";
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// Prefix owned exclusively by Rust downloads so cleanup never touches files
+/// staged elsewhere or belonging to another implementation (e.g. iOS Swift).
+const RUST_TEMP_PREFIX: &str = ".keytao-hw-dl-";
+/// Match `cdn.rs`: no short wall-clock total timeout; rely on 30 s data/read timeout.
+const FILE_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const LOCK_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_HANDWRITING_MODEL_BYTES: u64 = 32 * 1024 * 1024;
@@ -73,6 +80,19 @@ impl HandwritingModelStatus {
             total: 0,
             path: None,
             error: None,
+        }
+    }
+
+    pub fn failed(target: &ModelTarget, error: impl Into<String>) -> Self {
+        Self {
+            state: "failed".into(),
+            id: target.id.clone(),
+            file_name: target.file_name.clone(),
+            size: target.size,
+            done: 0,
+            total: target.size,
+            path: None,
+            error: Some(error.into()),
         }
     }
 }
@@ -118,45 +138,38 @@ fn dir_key(dir: &Path) -> PathBuf {
     dir.to_path_buf()
 }
 
+fn target_from_spec(spec: &keytao_handwriting::ModelSpec) -> ModelTarget {
+    ModelTarget {
+        id: spec.id.to_string(),
+        file_name: spec.file_name.to_string(),
+        size: spec.size,
+        sha256: spec.sha256.to_string(),
+        url: spec.url(),
+    }
+}
+
 /// Platform model spec for the current target (`None` on desktop).
 pub fn current_platform_target() -> Option<ModelTarget> {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    {
-        let spec = keytao_handwriting::current_platform_model()?;
-        Some(ModelTarget {
-            id: spec.id.to_string(),
-            file_name: spec.file_name.to_string(),
-            size: spec.size,
-            sha256: spec.sha256.to_string(),
-            url: spec.url(),
-        })
-    }
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        None
-    }
+    keytao_handwriting::current_platform_model().map(target_from_spec)
 }
 
-/// Android handwriting-models root inside `context.dataDir` (`no_backup/handwriting-models`).
-pub fn android_models_dir(app_data_dir: &Path) -> PathBuf {
-    app_data_dir.join("no_backup").join(MODELS_DIR_NAME)
-}
-
-/// iOS handwriting-models root beside `speech-models` inside the App Group container.
-pub fn ios_models_dir(user_root: &Path) -> PathBuf {
-    user_root
-        .parent()
-        .unwrap_or(user_root)
-        .join(MODELS_DIR_NAME)
+fn target_for_platform(platform: crate::Platform) -> Option<ModelTarget> {
+    match platform {
+        crate::Platform::Android => Some(target_from_spec(&keytao_handwriting::SMALL_MODEL)),
+        crate::Platform::Ios => Some(target_from_spec(&keytao_handwriting::TINY_MODEL)),
+        _ => None,
+    }
 }
 
 /// Resolve the handwriting models directory for the Flutter App (`Core`).
+///
+/// On iOS, the App Group `user_root` is mandatory so both the containing App
+/// and keyboard extension see the same file; never falls back to the private
+/// App sandbox.
 pub fn models_dir_for_core(core: &Core, user_root: Option<&Path>) -> Option<PathBuf> {
     match core.env().platform {
         crate::Platform::Android => Some(android_models_dir(&core.env().data_dir)),
-        crate::Platform::Ios => user_root
-            .map(ios_models_dir)
-            .or_else(|| Some(core.env().data_dir.join(MODELS_DIR_NAME))),
+        crate::Platform::Ios => user_root.map(ios_models_dir),
         _ => None,
     }
 }
@@ -191,28 +204,6 @@ fn exclude_from_ios_backup(path: &Path) {
     }
 }
 
-fn sha256_file_hex(path: &Path) -> io::Result<(u64, String)> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        total += n as u64;
-    }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    Ok((total, hex))
-}
-
 /// Check whether `models_dir/<file_name>` exists and matches `target.size` and `target.sha256`.
 /// Uses an in-process `(len, mtime)` cache to avoid re-hashing on frequent polls while
 /// still re-verifying whenever size or mtime changes.
@@ -240,34 +231,59 @@ pub fn is_valid_installed(models_dir: &Path, target: &ModelTarget) -> bool {
     match sha256_file_hex(&path) {
         Ok((len, hex)) if len == target.size && hex.eq_ignore_ascii_case(&target.sha256) => {
             let mut guard = manager().lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .verified_cache
-                .insert(key, (len, modified, hex));
+            guard.verified_cache.insert(key, (len, modified, hex));
             true
         }
         _ => false,
     }
 }
 
-/// Clean up leftover temp files and unexpected/stale model files in `models_dir`.
-fn cleanup_leftovers(models_dir: &Path, keep_file_name: &str) {
+/// Clean up only leftover temp files created by Rust (`RUST_TEMP_PREFIX`).
+/// Never deletes `.lock`, the existing model file, or unrelated files.
+fn cleanup_rust_temp_leftovers(models_dir: &Path) {
     let Ok(entries) = fs::read_dir(models_dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name == LOCK_FILE_NAME || name == keep_file_name {
+        if !name.starts_with(RUST_TEMP_PREFIX) {
             continue;
         }
         let path = entry.path();
-        if let Ok(meta) = fs::symlink_metadata(&path) {
-            if meta.is_dir() {
-                let _ = fs::remove_dir_all(&path);
-            } else {
-                let _ = fs::remove_file(&path);
-            }
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.is_file()
+        {
+            let _ = fs::remove_file(&path);
         }
+    }
+}
+
+/// If another process currently holds `.lock`, return the current byte size of
+/// its in-progress Rust temp file (`RUST_TEMP_PREFIX*`) in `models_dir`.
+fn probe_other_process_download_bytes(models_dir: &Path) -> Option<u64> {
+    let lock_path = models_dir.join(LOCK_FILE_NAME);
+    let file = OpenOptions::new().read(true).open(&lock_path).ok()?;
+    match file.try_lock() {
+        Ok(()) => None,
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let mut best = 0u64;
+            if let Ok(entries) = fs::read_dir(models_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if !name.to_string_lossy().starts_with(RUST_TEMP_PREFIX) {
+                        continue;
+                    }
+                    if let Ok(meta) = fs::symlink_metadata(entry.path())
+                        && meta.is_file()
+                    {
+                        best = best.max(meta.len());
+                    }
+                }
+            }
+            Some(best)
+        }
+        Err(std::fs::TryLockError::Error(_)) => None,
     }
 }
 
@@ -276,7 +292,10 @@ struct DirFileLock {
 }
 
 impl DirFileLock {
-    async fn acquire(models_dir: &Path) -> Result<Self, String> {
+    async fn acquire(
+        models_dir: &Path,
+        mut cancel_rx: Option<&mut tokio::sync::watch::Receiver<u64>>,
+    ) -> Result<Self, String> {
         fs::create_dir_all(models_dir).map_err(|_| "无法创建手写模型目录".to_string())?;
         exclude_from_ios_backup(models_dir);
         let lock_path = models_dir.join(LOCK_FILE_NAME);
@@ -289,13 +308,26 @@ impl DirFileLock {
             .map_err(|_| "无法锁定手写模型目录".to_string())?;
         let deadline = Instant::now() + LOCK_TIMEOUT;
         loop {
+            if let Some(rx) = cancel_rx.as_deref_mut()
+                && *rx.borrow() != 0
+            {
+                return Err(DOWNLOAD_CANCELLED.to_string());
+            }
             match file.try_lock() {
                 Ok(()) => return Ok(Self { _file: file }),
                 Err(std::fs::TryLockError::WouldBlock) => {
                     if Instant::now() >= deadline {
                         return Err("手写模型正在被另一进程更新，请稍后重试".to_string());
                     }
-                    tokio::time::sleep(LOCK_POLL_INTERVAL).await;
+                    if let Some(rx) = cancel_rx.as_deref_mut() {
+                        tokio::select! {
+                            biased;
+                            _ = rx.changed() => return Err(DOWNLOAD_CANCELLED.to_string()),
+                            _ = tokio::time::sleep(LOCK_POLL_INTERVAL) => {}
+                        }
+                    } else {
+                        tokio::time::sleep(LOCK_POLL_INTERVAL).await;
+                    }
                 }
                 Err(std::fs::TryLockError::Error(err))
                     if err.kind() == io::ErrorKind::Unsupported =>
@@ -308,9 +340,14 @@ impl DirFileLock {
     }
 }
 
+/// Convert any internal/OS/reqwest failure string into a short Chinese sentence
+/// with no raw English system error text.
 fn short_chinese_error(raw: &str) -> String {
     if raw == DOWNLOAD_CANCELLED {
         return DOWNLOAD_CANCELLED.to_string();
+    }
+    if raw.contains(SHARED_CONTAINER_ERROR) {
+        return SHARED_CONTAINER_ERROR.to_string();
     }
     if raw.contains("校验") || raw.contains("digest") || raw.contains("sha256") {
         return "文件校验失败，请重试".to_string();
@@ -318,14 +355,34 @@ fn short_chinese_error(raw: &str) -> String {
     if raw.contains("大小") {
         return "文件大小不符，请重试".to_string();
     }
-    if raw.contains("超时") {
+    if raw.contains("超时") || raw.to_ascii_lowercase().contains("timed out") {
         return "下载超时，请重试".to_string();
     }
-    if raw.contains("HTTP") {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("no space left")
+        || lower.contains("storage full")
+        || lower.contains("enospc")
+        || raw.contains("空间不足")
+    {
+        return "存储空间不足，请清理后重试".to_string();
+    }
+    if raw.contains("另一进程") {
+        return "手写模型正在被另一进程更新，请稍后重试".to_string();
+    }
+    if raw.starts_with("无法创建手写模型目录") || raw.starts_with("无法锁定手写模型目录") {
         return raw.to_string();
     }
-    if raw.starts_with("下载") || raw.starts_with("无法") || raw.starts_with("保存") {
-        return raw.to_string();
+    if raw.contains("保存") {
+        return "保存文件失败，请重试".to_string();
+    }
+    if raw.contains("HTTP") {
+        return "下载失败，服务器返回错误，请重试".to_string();
+    }
+    if raw.contains("中断") {
+        return "下载中断，请重试".to_string();
+    }
+    if raw.contains("服务器上的文件信息无效") {
+        return "下载地址无效，请稍后重试".to_string();
     }
     "网络异常，请重试".to_string()
 }
@@ -348,6 +405,19 @@ pub fn status_in_dir(models_dir: &Path, target: &ModelTarget) -> HandwritingMode
             size: target.size,
             done,
             total,
+            path: None,
+            error: None,
+        };
+    }
+
+    if let Some(other_done) = probe_other_process_download_bytes(models_dir) {
+        return HandwritingModelStatus {
+            state: "downloading".into(),
+            id: target.id.clone(),
+            file_name: target.file_name.clone(),
+            size: target.size,
+            done: other_done.min(target.size),
+            total: target.size,
             path: None,
             error: None,
         };
@@ -476,32 +546,41 @@ async fn perform_download_locked(
     run: &ActiveRun,
     core: Option<&Core>,
 ) -> Result<(), String> {
-    let _lock = DirFileLock::acquire(models_dir).await?;
+    let mut cancel_rx = run.cancel_tx.subscribe();
+    if *cancel_rx.borrow_and_update() != 0 {
+        return Err(DOWNLOAD_CANCELLED.to_string());
+    }
+
+    let _lock = DirFileLock::acquire(models_dir, Some(&mut cancel_rx)).await?;
     let key = dir_key(models_dir);
 
     // Another process may have completed the download while we waited for `.lock`.
     if is_valid_installed(models_dir, target) {
-        cleanup_leftovers(models_dir, &target.file_name);
+        cleanup_rust_temp_leftovers(models_dir);
         return Ok(());
     }
 
-    // Remove any broken/stale leftovers before streaming the new file.
+    #[cfg(not(test))]
+    {
+        if !crate::cdn::is_cdn_url(&target.url)? {
+            return Err(crate::cdn::INVALID_FILE.into());
+        }
+    }
+
+    // Do NOT delete any older model file before the new file is complete and verified;
+    // clean only stale temp files with our own Rust prefix.
     {
         let mut guard = manager().lock().unwrap_or_else(|e| e.into_inner());
         guard.verified_cache.remove(&key);
     }
-    let final_path = models_dir.join(&target.file_name);
-    if final_path.exists() {
-        let _ = fs::remove_file(&final_path);
-    }
-    cleanup_leftovers(models_dir, &target.file_name);
+    cleanup_rust_temp_leftovers(models_dir);
 
-    let client = cached_client(ClientProfile::Cdn { timeout: DOWNLOAD_TIMEOUT }, || {
+    let client = cached_client(ClientProfile::Cdn { timeout: FILE_TIMEOUT }, || {
         reqwest::Client::builder()
             .user_agent("KeyTao-CDN-Client/1.0")
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(30))
-            .timeout(DOWNLOAD_TIMEOUT)
+            .timeout(FILE_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .https_only(cfg!(not(test)))
     })?;
@@ -511,13 +590,12 @@ async fn perform_download_locked(
         size: Some(target.size),
         sha256: Some(target.sha256.clone()),
     };
-    let mut cancel_rx = run.cancel_tx.subscribe();
-    cancel_rx.borrow_and_update();
 
     let done_counter = Arc::clone(&run.done);
     let mut last_emit = Instant::now() - Duration::from_secs(1);
-    let (temp, _headers) = download_with_progress_in_dir(
+    let (temp, _headers) = download_with_progress_in_dir_with_prefix(
         models_dir,
+        RUST_TEMP_PREFIX,
         request,
         &mut cancel_rx,
         Some(&expected),
@@ -546,12 +624,13 @@ async fn perform_download_locked(
     )
     .await?;
 
-    // Size and SHA-256 were verified while streaming by `download_with_progress_in_dir`.
-    // Atomically move into place on the same filesystem.
+    // Size and SHA-256 were verified while streaming by `download_with_progress_in_dir_with_prefix`.
+    // Atomically move into place on the same filesystem, replacing any older model file.
+    let final_path = models_dir.join(&target.file_name);
     temp.persist(&final_path)
         .map_err(|e| format!("保存手写模型失败: {}", e.error))?;
     exclude_from_ios_backup(&final_path);
-    cleanup_leftovers(models_dir, &target.file_name);
+    cleanup_rust_temp_leftovers(models_dir);
 
     // Populate verified cache immediately.
     if let Ok(meta) = fs::symlink_metadata(&final_path) {
@@ -582,7 +661,7 @@ pub fn cancel_in_dir(models_dir: Option<&Path>) {
     }
 }
 
-/// Delete the installed handwriting model and any leftovers in `models_dir`.
+/// Delete the installed handwriting model and any Rust temp leftovers in `models_dir`.
 pub async fn delete_in_dir(models_dir: &Path, target: &ModelTarget) -> HandwritingModelStatus {
     cancel_in_dir(Some(models_dir));
     let key = dir_key(models_dir);
@@ -595,10 +674,10 @@ pub async fn delete_in_dir(models_dir: &Path, target: &ModelTarget) -> Handwriti
     }
 
     if models_dir.exists() {
-        if let Ok(_lock) = DirFileLock::acquire(models_dir).await {
+        if let Ok(_lock) = DirFileLock::acquire(models_dir, None).await {
             let final_path = models_dir.join(&target.file_name);
             let _ = fs::remove_file(&final_path);
-            cleanup_leftovers(models_dir, "");
+            cleanup_rust_temp_leftovers(models_dir);
         }
     }
     {
@@ -611,22 +690,34 @@ pub async fn delete_in_dir(models_dir: &Path, target: &ModelTarget) -> Handwriti
 
 // ── Public Core-level entry points for Flutter bridge ────────────────────────
 
+fn resolve_core_target_and_dir(
+    core: &Core,
+    user_root: Option<&Path>,
+) -> Result<(ModelTarget, PathBuf), HandwritingModelStatus> {
+    let Some(target) = target_for_platform(core.env().platform) else {
+        return Err(HandwritingModelStatus::unsupported());
+    };
+    let Some(dir) = models_dir_for_core(core, user_root) else {
+        return Err(HandwritingModelStatus::failed(
+            &target,
+            SHARED_CONTAINER_ERROR,
+        ));
+    };
+    Ok((target, dir))
+}
+
 pub fn status(core: &Core, user_root: Option<&Path>) -> HandwritingModelStatus {
-    let (Some(target), Some(dir)) = (
-        current_platform_target(),
-        models_dir_for_core(core, user_root),
-    ) else {
-        return HandwritingModelStatus::unsupported();
+    let (target, dir) = match resolve_core_target_and_dir(core, user_root) {
+        Ok(v) => v,
+        Err(st) => return st,
     };
     status_in_dir(&dir, &target)
 }
 
 pub async fn download(core: &Core, user_root: Option<&Path>) -> HandwritingModelStatus {
-    let (Some(target), Some(dir)) = (
-        current_platform_target(),
-        models_dir_for_core(core, user_root),
-    ) else {
-        return HandwritingModelStatus::unsupported();
+    let (target, dir) = match resolve_core_target_and_dir(core, user_root) {
+        Ok(v) => v,
+        Err(st) => return st,
     };
     download_in_dir(&dir, &target, Some(core)).await
 }
@@ -637,11 +728,9 @@ pub fn cancel(core: &Core, user_root: Option<&Path>) {
 }
 
 pub async fn delete(core: &Core, user_root: Option<&Path>) -> HandwritingModelStatus {
-    let (Some(target), Some(dir)) = (
-        current_platform_target(),
-        models_dir_for_core(core, user_root),
-    ) else {
-        return HandwritingModelStatus::unsupported();
+    let (target, dir) = match resolve_core_target_and_dir(core, user_root) {
+        Ok(v) => v,
+        Err(st) => return st,
     };
     delete_in_dir(&dir, &target).await
 }
@@ -649,9 +738,16 @@ pub async fn delete(core: &Core, user_root: Option<&Path>) -> HandwritingModelSt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{AppEnv, EventSink, Platform};
+    use sha2::{Digest, Sha256};
     use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    struct NullSink;
+    impl EventSink for NullSink {
+        fn emit(&self, _: CoreEvent) {}
+    }
 
     fn sha256_hex(bytes: &[u8]) -> String {
         let digest = Sha256::digest(bytes);
@@ -718,7 +814,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn downloads_verifies_replaces_broken_file_and_deletes() {
+    async fn downloads_verifies_replaces_broken_file_keeps_foreign_files_and_deletes() {
         let dir = tempfile::tempdir().unwrap();
         let models_dir = dir.path().join("handwriting-models");
         let payload = vec![0x5Au8; 16 * 1024];
@@ -729,17 +825,26 @@ mod tests {
         // 1. Missing initially.
         assert_eq!(status_in_dir(&models_dir, &target).state, "missing");
 
-        // 2. Broken file with wrong content (even same size) counts as missing and is replaced.
+        // 2. Broken/older file counts as missing and is replaced atomically;
+        // only Rust-prefixed temp leftovers are deleted (other files stay untouched).
         fs::create_dir_all(&models_dir).unwrap();
         fs::write(models_dir.join(&target.file_name), vec![0x00u8; payload.len()]).unwrap();
-        fs::write(models_dir.join("stale.part"), b"leftover").unwrap();
+        fs::write(models_dir.join(format!("{RUST_TEMP_PREFIX}stale")), b"leftover").unwrap();
+        fs::write(models_dir.join("foreign.keep"), b"keep-me").unwrap();
         assert_eq!(status_in_dir(&models_dir, &target).state, "missing");
 
         let st = download_in_dir(&models_dir, &target, None).await;
         assert_eq!(st.state, "ready");
         assert_eq!(st.size, payload.len() as u64);
         assert_eq!(fs::read(models_dir.join(&target.file_name)).unwrap(), payload);
-        assert!(!models_dir.join("stale.part").exists(), "leftovers must be cleaned");
+        assert!(
+            !models_dir.join(format!("{RUST_TEMP_PREFIX}stale")).exists(),
+            "Rust temp leftovers must be cleaned"
+        );
+        assert!(
+            models_dir.join("foreign.keep").exists(),
+            "unrelated files must not be deleted by Rust cleanup"
+        );
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
         // 3. Repeated start when already ready does not hit the server again.
@@ -747,7 +852,7 @@ mod tests {
         assert_eq!(again.state, "ready");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        // 4. Delete removes the file and returns to missing.
+        // 4. Delete removes the model file and returns to missing.
         let del = delete_in_dir(&models_dir, &target).await;
         assert_eq!(del.state, "missing");
         assert!(!models_dir.join(&target.file_name).exists());
@@ -756,27 +861,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_wrong_size_and_wrong_hash_leaving_no_final_file() {
+    async fn keeps_older_model_file_untouched_when_download_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let models_dir = dir.path().join("handwriting-models");
+        fs::create_dir_all(&models_dir).unwrap();
+        let old_bytes = b"older-version-model-bytes";
+        fs::write(models_dir.join("ppocrv6-test.onnx"), old_bytes).unwrap();
+
+        let target = ModelTarget {
+            id: "handwriting-test".into(),
+            file_name: "ppocrv6-test.onnx".into(),
+            size: 1024,
+            sha256: "a".repeat(64),
+            url: "http://127.0.0.1:1/unreachable.onnx".into(),
+        };
+        assert_eq!(status_in_dir(&models_dir, &target).state, "missing");
+        let st = download_in_dir(&models_dir, &target, None).await;
+        assert_eq!(st.state, "failed");
+        assert_eq!(
+            fs::read(models_dir.join("ppocrv6-test.onnx")).unwrap(),
+            old_bytes,
+            "old model file must not be deleted before a new one is complete"
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_mismatched_content_length_before_transfer_and_rejects_wrong_hash() {
         let dir = tempfile::tempdir().unwrap();
         let models_dir = dir.path().join("handwriting-models");
         let real_payload = vec![0x11u8; 8192];
         let hits = Arc::new(AtomicUsize::new(0));
         let (url, server) = spawn_server(real_payload.clone(), None, Arc::clone(&hits)).await;
 
-        // Wrong expected size
+        // Wrong expected size vs server Content-Length: rejected before writing any temp file.
         let mut bad_size = target_for(url.clone(), &real_payload);
         bad_size.size += 100;
         let st_size = download_in_dir(&models_dir, &bad_size, None).await;
         assert_eq!(st_size.state, "failed");
-        assert!(st_size.error.as_deref().is_some_and(|e| e.contains("大小")));
+        assert_eq!(st_size.error.as_deref(), Some("文件大小不符，请重试"));
         assert!(!models_dir.join(&bad_size.file_name).exists());
 
-        // Wrong expected SHA-256 (same size)
+        // Wrong expected SHA-256 (same size).
         let mut bad_hash = target_for(url, &real_payload);
         bad_hash.sha256 = "0".repeat(64);
         let st_hash = download_in_dir(&models_dir, &bad_hash, None).await;
         assert_eq!(st_hash.state, "failed");
-        assert!(st_hash.error.as_deref().is_some_and(|e| e.contains("校验")));
+        assert_eq!(st_hash.error.as_deref(), Some("文件校验失败，请重试"));
         assert!(!models_dir.join(&bad_hash.file_name).exists());
 
         server.abort();
@@ -800,7 +930,6 @@ mod tests {
         let target_clone = target.clone();
         let task = tokio::spawn(async move { download_in_dir(&dir_clone, &target_clone, None).await });
 
-        // Wait until status reports downloading, then cancel.
         let mut saw_downloading = false;
         for _ in 0..40 {
             let st = status_in_dir(&models_dir, &target);
@@ -818,6 +947,127 @@ mod tests {
         assert!(!models_dir.join(&target.file_name).exists());
 
         server.abort();
+    }
+
+    /// Review proof 4 (MF-3): `cancel_in_dir` must abort immediately while waiting on `.lock`.
+    #[tokio::test]
+    async fn cancel_aborts_immediately_while_waiting_on_cross_process_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let models_dir = dir.path().join("handwriting-models");
+        fs::create_dir_all(&models_dir).unwrap();
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(models_dir.join(LOCK_FILE_NAME))
+            .unwrap();
+        lock_file.lock().unwrap();
+
+        let target = ModelTarget {
+            id: "handwriting-small".into(),
+            file_name: "ppocrv6-small.onnx".into(),
+            size: 100,
+            sha256: "0".repeat(64),
+            url: "https://127.0.0.1:1/never.onnx".into(),
+        };
+        let md = models_dir.clone();
+        let t = target.clone();
+        let handle = tokio::spawn(async move { download_in_dir(&md, &t, None).await });
+
+        let key = dir_key(&models_dir);
+        for _ in 0..40 {
+            if manager().lock().unwrap().active.contains_key(&key) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            manager().lock().unwrap().active.contains_key(&key),
+            "download_in_dir did not register active run"
+        );
+        cancel_in_dir(Some(&models_dir));
+
+        let res = tokio::time::timeout(Duration::from_millis(500), handle).await;
+        drop(lock_file);
+        assert!(
+            res.is_ok(),
+            "download_in_dir ignored cancel_in_dir while waiting on cross-process .lock"
+        );
+    }
+
+    /// Review proof 5 (MF-4): iOS without App Group `user_root` must NOT fall back to private
+    /// sandbox and must report explicit Chinese error `无法访问共享容器`.
+    #[test]
+    fn ios_without_app_group_never_falls_back_to_private_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let private_data = dir.path().join("app-private-sandbox");
+        let core = Core::new(
+            AppEnv {
+                data_dir: private_data,
+                cache_dir: dir.path().join("cache"),
+                resource_dir: dir.path().join("resources"),
+                app_version: "test".into(),
+                platform: Platform::Ios,
+            },
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        assert_eq!(models_dir_for_core(&core, None), None);
+        let st = status(&core, None);
+        assert_eq!(st.state, "failed");
+        assert_eq!(st.error.as_deref(), Some(SHARED_CONTAINER_ERROR));
+    }
+
+    /// Repair 12: Cross-process status reports `downloading` with `done` = temp file size
+    /// while another process holds `.lock`, then `missing` or `ready` once it releases.
+    #[test]
+    fn status_reports_cross_process_downloading_then_missing_or_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let models_dir = dir.path().join("handwriting-models");
+        fs::create_dir_all(&models_dir).unwrap();
+        let payload = vec![0x42u8; 8192];
+        let target = target_for("https://dl.keytao.rea.ink/test.onnx".into(), &payload);
+
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(models_dir.join(LOCK_FILE_NAME))
+            .unwrap();
+        lock_file.lock().unwrap();
+
+        let temp_path = models_dir.join(format!("{RUST_TEMP_PREFIX}other"));
+        fs::write(&temp_path, vec![0x11u8; 3072]).unwrap();
+
+        let st_dl = status_in_dir(&models_dir, &target);
+        assert_eq!(st_dl.state, "downloading");
+        assert_eq!(st_dl.done, 3072);
+        assert_eq!(st_dl.total, payload.len() as u64);
+
+        // Other process cancels/fails and releases lock without final file -> missing.
+        fs::remove_file(&temp_path).unwrap();
+        drop(lock_file);
+        let st_missing = status_in_dir(&models_dir, &target);
+        assert_eq!(st_missing.state, "missing");
+
+        // Other process locks again, finishes writing valid model, releases -> ready.
+        let lock_file2 = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(models_dir.join(LOCK_FILE_NAME))
+            .unwrap();
+        lock_file2.lock().unwrap();
+        fs::write(&temp_path, vec![0x22u8; 6000]).unwrap();
+        assert_eq!(status_in_dir(&models_dir, &target).done, 6000);
+        fs::write(models_dir.join(&target.file_name), &payload).unwrap();
+        fs::remove_file(&temp_path).unwrap();
+        drop(lock_file2);
+
+        let st_ready = status_in_dir(&models_dir, &target);
+        assert_eq!(st_ready.state, "ready");
+        assert_eq!(st_ready.done, payload.len() as u64);
     }
 
     #[tokio::test]
@@ -840,7 +1090,11 @@ mod tests {
         );
         assert_eq!(r1.state, "ready");
         assert_eq!(r2.state, "ready");
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "single-flight must avoid duplicate download");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "single-flight must avoid duplicate download"
+        );
         assert_eq!(fs::read(models_dir.join(&target.file_name)).unwrap(), payload);
 
         server.abort();
@@ -856,7 +1110,6 @@ mod tests {
         let (url, server) = spawn_server(payload.clone(), None, Arc::clone(&hits)).await;
         let target = target_for(url, &payload);
 
-        // Simulate another process (e.g. IME keyboard) holding `.lock` while finishing its download.
         let lock_file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -873,14 +1126,34 @@ mod tests {
         });
 
         tokio::time::sleep(Duration::from_millis(60)).await;
-        // Other process writes final verified file and releases lock.
         fs::write(models_dir.join(&target.file_name), &payload).unwrap();
         drop(lock_file);
 
         let st = waiter.await.unwrap();
         assert_eq!(st.state, "ready");
-        assert_eq!(hits.load(Ordering::SeqCst), 0, "must reuse file written by other process");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "must reuse file written by other process"
+        );
 
         server.abort();
+    }
+
+    #[test]
+    fn short_chinese_error_strips_english_system_details() {
+        for raw in [
+            "保存临时文件失败: No space left on device (os error 28)",
+            "保存手写模型失败: Permission denied (os error 13)",
+            "下载中断: error decoding response body",
+            "下载失败，HTTP 404 Not Found",
+            "request timed out",
+        ] {
+            let msg = short_chinese_error(raw);
+            assert!(
+                !msg.chars().any(|c| c.is_ascii_alphabetic()),
+                "error leaked ASCII/English text: {raw:?} -> {msg:?}"
+            );
+        }
     }
 }

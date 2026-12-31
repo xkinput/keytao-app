@@ -704,14 +704,10 @@ void *keytao_handwriting_load_file(const char *path);
 void *keytao_handwriting_load_bytes(const uint8_t *data, uintptr_t len);
 
 /**
- * Unload the model and retire `handle`. Null and already-unloaded handles are harmless no-ops.
+ * Unload the model and retire `handle` without blocking on an in-flight recognition.
+ * Null and already-unloaded handles are harmless no-ops.
  */
 void keytao_handwriting_unload(void *handle);
-
-/**
- * Cheaply cancel any in-flight recognition on `handle` and return the new generation.
- */
-uint64_t keytao_handwriting_cancel(void *handle);
 
 /**
  * Recognize strokes represented as flat `[x0, y0, ...]` (`point_count` points =
@@ -755,6 +751,11 @@ char *keytao_handwriting_session_stroke_down_json(void *session);
  * Notify the session that the user lifted their finger after finishing a stroke.
  */
 char *keytao_handwriting_session_stroke_up_json(void *session);
+
+/**
+ * Notify the session that the running stroke was cancelled (e.g. touchesCancelled).
+ */
+char *keytao_handwriting_session_stroke_cancel_json(void *session);
 
 /**
  * Feed background recognition results for `generation` into the session.
