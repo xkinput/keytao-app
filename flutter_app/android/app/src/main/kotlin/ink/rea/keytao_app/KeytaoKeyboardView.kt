@@ -106,6 +106,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         fun onEmojiSearchResult(emoji: String)
         fun onSettingPreview(key: String, value: String)
         fun onSettingChanged(key: String, value: String)
+        fun onHandwritingPadVisibilityChanged(visible: Boolean) {}
+        fun onHandwritingStrokeDown(x: Float, y: Float, padWidth: Float, padHeight: Float): Boolean = false
+        fun onHandwritingStrokeUp() {}
+        fun onHandwritingStrokeCancel() {}
+        fun onHandwritingDownloadButtonTapped() {}
+        fun onHandwritingCandidateSelected(index: Int) {}
+        fun onBeforeHandwritingKeyAction(action: () -> Unit): Boolean = false
     }
 
     private enum class KeyVisualRole {
@@ -726,6 +733,28 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private var expandedDownY = 0f
     private var expandedDownScrollY = 0f
     private var candidateSignature = ""
+    // Handwriting pad state: zero per-frame work on layouts without a handwriting pad (`activeHandwritingPadIndex < 0`).
+    private var activeHandwritingPadIndex: Int = -1
+    private val handwritingPadDrawRect = RectF()
+    private var handwritingRenderer: KeytaoHandwritingPadRenderer? = null
+    internal val handwritingStrokeBuffer = HandwritingStrokeBuffer(buildPaths = true)
+    private var handwritingUiState: HandwritingUiState = HandwritingUiState()
+    private var handwritingCandidates: List<HandwritingCandidate> = emptyList()
+    private var handwritingSelectedIndex: Int = 0
+    private var handwritingReplaceable: Boolean = false
+    private var handwritingStrokePointerId: Int? = null
+    private var handwritingIgnorePointer: Boolean = false
+    private var handwritingDownloadPointerId: Int? = null
+    private var handwritingDownloadButtonPressed: Boolean = false
+    private var handwritingDisplayProgress: Float = 0f
+    private var handwritingProgressAnimator: ValueAnimator? = null
+    private var handwritingFadeAlpha: Float = 0f
+    private var handwritingFadeAnimator: ValueAnimator? = null
+    private var handwritingPadColorsCacheTheme: KeytaoImeTheme? = null
+    private var handwritingPadColorsCache: HandwritingPadColors? = null
+    private var handwritingBlockLayoutCache: HandwritingDownloadBlockLayout? = null
+    private var lastHandwritingPadVisible: Boolean = false
+    private var lastGestureExclusionRect: android.graphics.Rect? = null
     private var contentTransitionStartMs = 0L
     private var contentTransitionMode = ContentTransitionMode.PANEL
     private var tabTransitionDirection = 0f
@@ -1201,6 +1230,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         accentPreviewColor = null
         invalidateCandidateRowMeasureCaches()
         invalidateExpandedCandidateItemsCache()
+        handwritingPadColorsCacheTheme = null
+        handwritingPadColorsCache = null
         invalidateKeyboardLayoutCache()
         updateKeyboardOutline()
         invalidateOutline()
@@ -1593,7 +1624,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             candidateMenuActionRects = emptyList()
         }
         val wasExpanded = candidatePanelExpanded
-        if (next.candidatePanel.candidates.isEmpty() && !functionPanelActive) {
+        if (next.candidatePanel.candidates.isEmpty() && handwritingCandidates.isEmpty() && !functionPanelActive) {
             navigate(expanded = false)
             expandedCandidates = emptyList()
             expandedCandidatesLoading = false
@@ -2537,28 +2568,36 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 resetCandidateScroll()
             }
             CandidateBarContent.CANDIDATES -> {
-                val layout = CandidateStripLayout(width.toFloat(), leftPadding, dp(48f), state.candidatePanel.navigation)
+                val hasHwCandidates = handwritingCandidates.isNotEmpty()
+                val nav = if (hasHwCandidates) KeytaoPanelNavigation() else state.candidatePanel.navigation
+                val layout = CandidateStripLayout(width.toFloat(), leftPadding, dp(48f), nav)
                 fun slot(left: Float) = RectF(left, 0f, left + layout.buttonWidth, barHeight)
-                candidateExpandRect = slot(layout.expandLeft).takeIf { state.candidatePanel.candidates.isNotEmpty() }
+                candidateExpandRect = slot(layout.expandLeft).takeIf { hasHwCandidates || state.candidatePanel.candidates.isNotEmpty() }
                 val viewportRight = if (candidateExpandRect != null) layout.viewportRight else (width - leftPadding).coerceAtLeast(layout.viewportLeft)
                 candidateViewport.set(layout.viewportLeft, 0f, viewportRight, barHeight)
                 val baseTrailing = layout.trailingSpace(gap)
                 aiBaseTrailingSpace = baseTrailing
                 val baseContentWidth = ensureInlineCandidateMeasurements(barHeight) + baseTrailing
                 aiBaseCandidateContentWidth = baseContentWidth
-                aiRowModel.onLayoutMeasured(SystemClock.uptimeMillis(), candidateViewport.width(), baseContentWidth)
-                aiGeometry = aiRowModel.computeGeometry(
-                    viewportLeft = candidateViewport.left,
-                    viewportRight = candidateViewport.right,
-                    candidatesContentWidth = baseContentWidth,
-                    handleWidthPx = dp(AiCandidateRowModel.MIN_HANDLE_WIDTH_DP),
-                    closeWidthPx = dp(40f),
-                    freeGapPx = dp(4f),
-                    animatedOverlayWidthPx = aiAnimatedWidthPx,
-                )
-                candidateRects = inlineCandidateLayout(barHeight, baseTrailing + aiGeometry.extraCandidateTrailingSpace)
-                aiChipRects = buildAiChipRects(barHeight, aiGeometry)
-                toolbarRects = candidatePageToolbarRects(layout, barHeight, baseContentWidth)
+                if (hasHwCandidates) {
+                    aiChipRects = emptyList()
+                    candidateRects = inlineCandidateLayout(barHeight, baseTrailing)
+                    toolbarRects = emptyList()
+                } else {
+                    aiRowModel.onLayoutMeasured(SystemClock.uptimeMillis(), candidateViewport.width(), baseContentWidth)
+                    aiGeometry = aiRowModel.computeGeometry(
+                        viewportLeft = candidateViewport.left,
+                        viewportRight = candidateViewport.right,
+                        candidatesContentWidth = baseContentWidth,
+                        handleWidthPx = dp(AiCandidateRowModel.MIN_HANDLE_WIDTH_DP),
+                        closeWidthPx = dp(40f),
+                        freeGapPx = dp(4f),
+                        animatedOverlayWidthPx = aiAnimatedWidthPx,
+                    )
+                    candidateRects = inlineCandidateLayout(barHeight, baseTrailing + aiGeometry.extraCandidateTrailingSpace)
+                    aiChipRects = buildAiChipRects(barHeight, aiGeometry)
+                    toolbarRects = candidatePageToolbarRects(layout, barHeight, baseContentWidth)
+                }
             }
             CandidateBarContent.POST_COMMIT_AI -> {
                 resetCandidateScroll()
@@ -2606,6 +2645,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         if (candidatePanelExpanded) {
             rebuildExpandedCandidateLayout()
         }
+        syncHandwritingPadSurface()
         interactiveRectsDirty = false
         accessibilityTargetCache = null
     }
@@ -2618,8 +2658,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             rimePanelOpen -> CandidateBarContent.FUNCTION_PANEL
             visibleDeploymentHint != null -> CandidateBarContent.STATUS_MESSAGE
             candidateMenu != null -> CandidateBarContent.CANDIDATE_MENU
-            message != null -> CandidateBarContent.STATUS_MESSAGE
             functionPanelActive -> CandidateBarContent.FUNCTION_PANEL
+            handwritingCandidates.isNotEmpty() -> CandidateBarContent.CANDIDATES
+            message != null -> CandidateBarContent.STATUS_MESSAGE
             !state.isPackageSwitcher && usesFullHeightSymbolKeyboard() -> CandidateBarContent.FULL_HEIGHT_SYMBOL_KEYBOARD
             panelModel.candidates.isNotEmpty() || aiRowModel.isTypingVisible() -> CandidateBarContent.CANDIDATES
             !backspacePreviewText.isNullOrEmpty() -> CandidateBarContent.BACKSPACE_HINT
@@ -2844,7 +2885,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             scaledDensity = resources.displayMetrics.scaledDensity,
             density = resources.displayMetrics.density,
         )
-        if (cachedInlineCandSignature == candidateSignature &&
+        if (cachedInlineCandSignature == effectiveInlineCandidateSignature() &&
             cachedInlineCandMeasureKey == measureKey &&
             cachedInlineCandItems != null
         ) {
@@ -2866,7 +2907,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
         val total = if (items.isEmpty()) 0f else sum + gap * (items.size - 1).coerceAtLeast(0)
         cachedInlineCandItems = items
-        cachedInlineCandSignature = candidateSignature
+        cachedInlineCandSignature = effectiveInlineCandidateSignature()
         cachedInlineCandMeasureKey = measureKey
         cachedInlineCandStacked = stacked
         cachedInlineCandWidths = widths
@@ -3155,7 +3196,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             append('|')
             append(clipboardClearConfirmationPending).append('|')
             append(candidateExpandRect != null).append('|')
-            append(candidateSignature)
+            append(candidateSignature).append('|')
+            append(activeHandwritingPadIndex).append('|')
+            append(handwritingUiState.modelState).append(':')
+            append((handwritingUiState.progress * 100f).roundToInt()).append(':')
+            append(handwritingUiState.retryLabel).append('|')
+            append(handwritingCandidates.size).append(':').append(handwritingSelectedIndex)
         }
         if (signature == accessibilityNodeSignature) return
         accessibilityNodeSignature = signature
@@ -3439,6 +3485,39 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 return@forEachIndexed
             }
             val command = actionForMode(key.spec)
+            if (command.type == KeyCommandTypes.HANDWRITING) {
+                if (index == activeHandwritingPadIndex && !handwritingPadDrawRect.isEmpty) {
+                    val block = handwritingBlockLayoutCache
+                    if (handwritingUiState.showsDownloadBlock && block != null) {
+                        val btnLabel = handwritingUiState.buttonAccessibilityLabel
+                        if (btnLabel.isNotBlank()) {
+                            targets.add(
+                                AccessibilityTarget(
+                                    id = accessibilityHandwritingDownloadNodeId,
+                                    label = btnLabel,
+                                    rect = RectF(block.buttonLeft, block.buttonTop, block.buttonRight, block.buttonBottom),
+                                    zOrder = 1,
+                                    clickable = true,
+                                ) {
+                                    performConfiguredSelectionFeedback(playSound = false)
+                                    listener?.onHandwritingDownloadButtonTapped()
+                                },
+                            )
+                        }
+                    }
+                    targets.add(
+                        AccessibilityTarget(
+                            id = accessibilityKeyNodeBase + index,
+                            label = key.spec.accessibilityLabel?.takeIf(String::isNotBlank) ?: "手写区",
+                            rect = RectF(handwritingPadDrawRect),
+                            className = View::class.java.name,
+                            zOrder = 0,
+                            clickable = false,
+                        ) {},
+                    )
+                }
+                return@forEachIndexed
+            }
             if (command.isTextInputCommand() && command.value.isNullOrEmpty()) return@forEachIndexed
             val label = when (key.role) {
                 KeyVisualRole.PAGE_CELL -> {
@@ -3705,6 +3784,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         resolvedCacheLayout = null
         invalidateCandidateRowMeasureCaches()
         invalidateExpandedCandidateItemsCache()
+        handwritingPadColorsCacheTheme = null
+        handwritingPadColorsCache = null
         invalidateKeyboardLayoutCache()
         updateBackgroundImage()
         invalidate()
@@ -3828,6 +3909,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 clearActiveKeyTouches()
                 panelGesturePointerId = null
                 val pointerId = event.getPointerId(event.actionIndex)
+                if (handleHandwritingPadPointerDown(pointerId, event.x, event.y)) {
+                    return true
+                }
                 if (isBounceDown(pointerId, event.eventTime, event.x, event.y)) {
                     invalidate()
                     return true
@@ -3945,9 +4029,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                     invalidate()
                     return true
                 }
+                val hasHandwritingCands = handwritingCandidates.isNotEmpty()
                 val hasRimeCandidates = state.candidatePanel.candidates.isNotEmpty()
-                val hasCandidates = (hasRimeCandidates || aiRowModel.isTypingVisible()) && emojiSearchQuery == null
-                candidateExpandPressed = !functionPanelActive && hasRimeCandidates && isInCandidateBar(event.y) &&
+                val hasCandidates = (hasHandwritingCands || hasRimeCandidates || aiRowModel.isTypingVisible()) && emojiSearchQuery == null
+                candidateExpandPressed = !functionPanelActive && (hasHandwritingCands || hasRimeCandidates) && isInCandidateBar(event.y) &&
                     candidateExpandRect?.contains(event.x, event.y) == true
                 if (!functionPanelActive && !candidateExpandPressed && isInCandidateBar(event.y) &&
                     barContent == CandidateBarContent.CANDIDATES && aiGeometry.visible &&
@@ -4064,7 +4149,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 val longPressCandidate = pressedInlineCandidate ?: pressedExpandedCandidate?.takeIf {
                     it.global && !functionPanelActive && verticalScrollBrakeSurfaceAtDown != VerticalScrollSurface.EXPANDED_PANEL
                 }
-                if (longPressCandidate?.global == true && longPressCandidate.command == null) {
+                if (!hasHandwritingCands && longPressCandidate?.global == true && longPressCandidate.command == null) {
                     pendingLongPressTarget = listener?.candidateWordTarget(longPressCandidate.index)
                     longPressHandler.postDelayed(candidateLongPressRunnable, config.longPressDelayMs)
                 }
@@ -4091,6 +4176,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 val pointerId = event.getPointerId(pointerIndex)
                 val x = event.getX(pointerIndex)
                 val y = event.getY(pointerIndex)
+                if (handleHandwritingPadPointerDown(pointerId, x, y)) {
+                    return true
+                }
                 if (isBounceDown(pointerId, event.eventTime, x, y)) {
                     return true
                 }
@@ -4130,6 +4218,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
+                handleHandwritingPadMove(event)
                 updatePanelGestureMove(event)
                 for (pointerIndex in 0 until event.pointerCount) {
                     val pointerId = event.getPointerId(pointerIndex)
@@ -4147,6 +4236,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 val pointerId = event.getPointerId(pointerIndex)
                 val x = event.getX(pointerIndex)
                 val y = event.getY(pointerIndex)
+                if (handleHandwritingPadPointerUp(pointerId, x, y)) {
+                    return true
+                }
                 if (recordPointerUp(pointerId, event.eventTime, x, y)) {
                     alternatePanelTapTracker.clearForPointer(pointerId)
                     if (pointerId == panelGesturePointerId) panelGesturePointerId = null
@@ -4171,6 +4263,9 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             }
             MotionEvent.ACTION_UP -> {
                 val pointerId = event.getPointerId(event.actionIndex)
+                if (handleHandwritingPadPointerUp(pointerId, event.x, event.y)) {
+                    return true
+                }
                 if (recordPointerUp(pointerId, event.eventTime, event.x, event.y)) {
                     alternatePanelTapTracker.clearForPointer(pointerId)
                     panelGesturePointerId = null
@@ -4199,6 +4294,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 return true
             }
             MotionEvent.ACTION_CANCEL -> {
+                handleHandwritingPadCancel()
                 finishSettingControl(event.x, event.y, cancelled = true)
                 for (pointerIndex in 0 until event.pointerCount) {
                     touchBounceTracker.cancel(event.getPointerId(pointerIndex))
@@ -5874,6 +5970,18 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             }
             return items
         }
+        if (handwritingCandidates.isNotEmpty()) {
+            return handwritingCandidates.mapIndexed { idx, cand ->
+                CandidateDrawItem(
+                    index = idx,
+                    label = theme.candidateLabel(idx),
+                    text = cand.text,
+                    comment = null,
+                    selected = idx == handwritingSelectedIndex,
+                    global = false,
+                )
+            }
+        }
         val all = expandedCandidates
             .takeIf { it.isNotEmpty() }
             ?: state.candidates.map { candidate ->
@@ -5901,6 +6009,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             append(panelColumns(if (functionPanelActive) functionPanelMode else FunctionPanelMode.RIME) ?: "flow")
             append('|')
             append(candidateSignature)
+            append('|')
+            append(handwritingCandidateSignature())
             append('|')
             append(theme.candidateLabel(0))
             append('|')
@@ -8765,6 +8875,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         slot: KeytaoPressSlots.Slot? = null,
     ) {
         val key = bounds.spec
+        if (activeHandwritingPadIndex >= 0 && key.action.type == KeyCommandTypes.HANDWRITING) {
+            drawHandwritingPad(canvas, index, bounds.rect)
+            return
+        }
         val rect = bounds.rect
         if (key.stack.isNotEmpty()) {
             drawStackKey(canvas, index, bounds, pressProgress)
@@ -10739,7 +10853,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun openCandidatePanel() {
-        if (state.candidatePanel.candidates.isEmpty()) return
+        if (state.candidatePanel.candidates.isEmpty() && handwritingCandidates.isEmpty()) return
         val started = System.nanoTime()
         navigate(expanded = true, panel = null)
         clipboardClearConfirmationPending = false
@@ -10818,6 +10932,15 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun handleToolbarCommand(command: KeyCommand) {
+        if (shouldCommitHandwritingBeforeCommand(command) &&
+            listener?.onBeforeHandwritingKeyAction { executeToolbarCommandNow(command) } == true
+        ) {
+            return
+        }
+        executeToolbarCommandNow(command)
+    }
+
+    private fun executeToolbarCommandNow(command: KeyCommand) {
         if (command.type == KeyCommandTypes.KEYBOARD_MODE) {
             val target = config.normalizedLayer(navigation.resolveLayer(command.value))
             val active = target == keyboardLayer || command.value == "emoji:last" && keyboardLayer.isEmojiLayer()
@@ -10957,6 +11080,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         }
         closeCandidatePanel()
         performConfiguredSelectionFeedback()
+        if (handwritingCandidates.isNotEmpty()) {
+            listener?.onHandwritingCandidateSelected(candidate.index)
+            return
+        }
         listener?.onCandidate(candidate.index, candidate.global)
     }
 
@@ -11014,7 +11141,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun canRequestExpandedCandidates(): Boolean {
-        if (!candidatePanelExpanded || state.candidatePanel.candidates.isEmpty()) return false
+        if (!candidatePanelExpanded || handwritingCandidates.isNotEmpty() || state.candidatePanel.candidates.isEmpty()) return false
         return !functionPanelActive
     }
 
@@ -12229,6 +12356,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun beginKeyTouch(pointerId: Int, key: KeyRect, x: Float, y: Float, eventTime: Long): Boolean {
+        if (key.spec.action.type == KeyCommandTypes.HANDWRITING) return false
         val keyIndex = keyRects.indexOfFirst { it === key }
         if (keyIndex < 0) return false
         val touch = KeyTouch(
@@ -12596,6 +12724,15 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun dispatchKeyCommand(command: KeyCommand) {
+        if (shouldCommitHandwritingBeforeCommand(command) &&
+            listener?.onBeforeHandwritingKeyAction { executeKeyCommandNow(command) } == true
+        ) {
+            return
+        }
+        executeKeyCommandNow(command)
+    }
+
+    private fun executeKeyCommandNow(command: KeyCommand) {
         rememberRecentEmoji(command)
         clearRecentClipboardSuggestionForCommand(command)
         if (command.type == KeyCommandTypes.KEYBOARD_MODE) {
@@ -12773,6 +12910,18 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     }
 
     private fun inlineCandidateItems(): List<CandidateDrawItem> {
+        if (handwritingCandidates.isNotEmpty()) {
+            return handwritingCandidates.mapIndexed { index, candidate ->
+                CandidateDrawItem(
+                    index = index,
+                    label = theme.candidateLabel(index),
+                    text = candidate.text,
+                    comment = null,
+                    selected = index == handwritingSelectedIndex,
+                    global = false,
+                )
+            }
+        }
         if (state.candidatePanel.candidates.isNotEmpty()) {
             return state.candidatePanel.candidates.map { candidate ->
                 CandidateDrawItem(
@@ -12790,7 +12939,11 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private fun activateInlineCandidate(candidate: CandidateRect) {
         performConfiguredSelectionFeedback()
         candidate.command?.let(::dispatchKeyCommand)
-            ?: listener?.onCandidate(candidate.index, candidate.global)
+            ?: if (handwritingCandidates.isNotEmpty()) {
+                listener?.onHandwritingCandidateSelected(candidate.pageIndex)
+            } else {
+                listener?.onCandidate(candidate.index, candidate.global)
+            }
     }
 
     private fun isBackspaceKey(key: KeySpec): Boolean {
@@ -13388,8 +13541,505 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         aiAnimatedWidthPx = null
         resetAiTouch(cancelled = true)
         syncAiSparkleAnimator()
+        cancelHandwritingAnimationsAndTouches()
         cancelDeferredKeySoundWarmUp()
         customKeySoundPlayer.onKeyboardHidden()
+    }
+
+    fun hasHandwritingLayout(): Boolean =
+        activeHandwritingPadIndex >= 0 || config.rows.any { row -> row.any { it.action.type == KeyCommandTypes.HANDWRITING } }
+
+    fun hasHandwritingCandidates(): Boolean = handwritingCandidates.isNotEmpty()
+
+    internal fun updateHandwritingUiState(next: HandwritingUiState) {
+        val prev = handwritingUiState
+        handwritingUiState = next
+        if (next.modelState == HandwritingModelState.DOWNLOADING) {
+            handwritingFadeAnimator?.cancel()
+            handwritingFadeAnimator = null
+            handwritingFadeAlpha = 0f
+            val target = next.progress.coerceIn(0f, 1f)
+            if (prev.modelState != HandwritingModelState.DOWNLOADING) {
+                handwritingProgressAnimator?.cancel()
+                handwritingProgressAnimator = null
+                handwritingDisplayProgress = target
+            } else if (abs(target - handwritingDisplayProgress) >= 0.002f) {
+                animateHandwritingProgress(handwritingDisplayProgress, target)
+            }
+        } else if (next.modelState == HandwritingModelState.FAILED) {
+            handwritingProgressAnimator?.cancel()
+            handwritingProgressAnimator = null
+            handwritingDisplayProgress = next.progress.coerceIn(0f, 1f)
+        } else if (next.modelState == HandwritingModelState.MISSING) {
+            handwritingProgressAnimator?.cancel()
+            handwritingProgressAnimator = null
+            handwritingFadeAnimator?.cancel()
+            handwritingFadeAnimator = null
+            handwritingDisplayProgress = 0f
+            handwritingFadeAlpha = 0f
+        } else if (next.modelState == HandwritingModelState.READY) {
+            handwritingProgressAnimator?.cancel()
+            handwritingProgressAnimator = null
+            handwritingDisplayProgress = 1f
+        }
+        accessibilityTargetCache = null
+        refreshAccessibilityNodes()
+        invalidateHandwritingPad()
+    }
+
+    fun startHandwritingDownloadFadeOut() {
+        handwritingFadeAnimator?.cancel()
+        handwritingFadeAnimator = null
+        if (!systemKeyAnimationsEnabled()) {
+            handwritingFadeAlpha = 0f
+            invalidateHandwritingPad()
+            return
+        }
+        handwritingFadeAlpha = 1f
+        handwritingFadeAnimator = ValueAnimator.ofFloat(1f, 0f).apply {
+            duration = 250L
+            interpolator = android.view.animation.DecelerateInterpolator()
+            addUpdateListener { anim ->
+                handwritingFadeAlpha = (anim.animatedValue as Float).coerceIn(0f, 1f)
+                invalidateHandwritingPad()
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (handwritingFadeAnimator === animation) {
+                        handwritingFadeAnimator = null
+                        handwritingFadeAlpha = 0f
+                        invalidateHandwritingPad()
+                    }
+                }
+            })
+            start()
+        }
+    }
+
+    internal fun updateHandwritingCandidates(
+        candidates: List<HandwritingCandidate>,
+        selectedIndex: Int,
+        replaceable: Boolean,
+    ) {
+        val listChanged = handwritingCandidates != candidates
+        handwritingCandidates = candidates
+        handwritingSelectedIndex = selectedIndex.coerceIn(0, (candidates.size - 1).coerceAtLeast(0))
+        handwritingReplaceable = replaceable
+        if (listChanged) {
+            resetCandidateScroll()
+            invalidateExpandedCandidateItemsCache()
+        }
+        if (candidates.isEmpty() && candidatePanelExpanded && !functionPanelActive && state.candidatePanel.candidates.isEmpty()) {
+            navigate(expanded = false)
+            resetExpandedCandidateScroll()
+        }
+        interactiveRectsDirty = true
+        rebuildInteractiveRects()
+        invalidate()
+    }
+
+    fun clearHandwritingStrokes() {
+        handwritingStrokeBuffer.clear()
+        invalidateHandwritingPad()
+    }
+
+    fun popHandwritingStroke() {
+        if (handwritingStrokeBuffer.popLastStroke()) {
+            invalidateHandwritingPad()
+        }
+    }
+
+    fun startHandwritingStrokeAt(x: Float, y: Float) {
+        if (handwritingPadDrawRect.isEmpty) return
+        handwritingStrokeBuffer.resetDirty()
+        handwritingStrokeBuffer.beginStroke(x, y, handwritingPadDrawRect.width(), handwritingPadDrawRect.height())
+        invalidateDirtyHandwritingPadRect()
+    }
+
+    fun finishHandwritingActiveStrokeForWait() {
+        if (handwritingPadDrawRect.isEmpty) return
+        handwritingStrokeBuffer.resetDirty()
+        if (handwritingStrokeBuffer.finishActiveStroke(handwritingPadDrawRect.height())) {
+            invalidateDirtyHandwritingPadRect()
+        }
+    }
+
+    fun ignoreActiveHandwritingPointer() {
+        handwritingIgnorePointer = true
+        handwritingStrokeBuffer.discardActiveStroke()
+        invalidateHandwritingPad()
+    }
+
+    internal fun snapshotHandwritingStrokes(): HandwritingStrokeSnapshot? {
+        if (handwritingPadDrawRect.isEmpty) return null
+        return handwritingStrokeBuffer.snapshotCompleted(
+            areaWidth = handwritingPadDrawRect.width(),
+            areaHeight = handwritingPadDrawRect.height(),
+        )
+    }
+
+    private fun animateHandwritingProgress(from: Float, to: Float) {
+        handwritingProgressAnimator?.cancel()
+        handwritingProgressAnimator = null
+        if (!systemKeyAnimationsEnabled() || abs(to - from) < 0.002f) {
+            handwritingDisplayProgress = to
+            invalidateHandwritingPad()
+            return
+        }
+        handwritingProgressAnimator = ValueAnimator.ofFloat(from, to).apply {
+            duration = 250L
+            interpolator = android.view.animation.DecelerateInterpolator()
+            addUpdateListener { anim ->
+                handwritingDisplayProgress = (anim.animatedValue as Float).coerceIn(0f, 1f)
+                invalidateHandwritingPad()
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (handwritingProgressAnimator === animation) {
+                        handwritingProgressAnimator = null
+                        handwritingDisplayProgress = to
+                        invalidateHandwritingPad()
+                    }
+                }
+            })
+            start()
+        }
+    }
+
+    private fun cancelHandwritingAnimationsAndTouches() {
+        handwritingProgressAnimator?.cancel()
+        handwritingProgressAnimator = null
+        handwritingFadeAnimator?.cancel()
+        handwritingFadeAnimator = null
+        handwritingFadeAlpha = 0f
+        handwritingStrokePointerId = null
+        handwritingIgnorePointer = false
+        handwritingDownloadPointerId = null
+        handwritingDownloadButtonPressed = false
+        updateHandwritingGestureExclusion(null)
+    }
+
+    private fun handwritingCandidateSignature(): String {
+        if (handwritingCandidates.isEmpty()) return ""
+        return buildString {
+            append("hw:")
+            append(handwritingSelectedIndex)
+            append(':')
+            append(if (handwritingReplaceable) '1' else '0')
+            for (c in handwritingCandidates) {
+                append('|').append(c.text)
+            }
+        }
+    }
+
+    private fun effectiveInlineCandidateSignature(): String =
+        if (handwritingCandidates.isNotEmpty()) handwritingCandidateSignature() else candidateSignature
+
+    private fun shouldCommitHandwritingBeforeCommand(command: KeyCommand): Boolean {
+        return when (command.type) {
+            KeyCommandTypes.BACKSPACE,
+            KeyCommandTypes.BACKSPACE_GESTURE,
+            KeyCommandTypes.DISMISS_KEYBOARD,
+            KeyCommandTypes.RESET,
+            KeyCommandTypes.SHIFT,
+            KeyCommandTypes.ONE_HANDED,
+            KeyCommandTypes.FLOATING,
+            KeyCommandTypes.SETTING,
+            KeyCommandTypes.HANDWRITING,
+            -> false
+            KeyCommandTypes.PANEL -> command.value !in setOf(
+                "close",
+                "dismissClipboard",
+                "colorPickerDrag",
+                "colorPickerConfirm",
+                "colorPickerCancel",
+            )
+            else -> true
+        }
+    }
+
+    private fun syncHandwritingPadSurface() {
+        val visible = !candidatePanelExpanded &&
+            !showCandidateStrip &&
+            emojiSearchQuery == null &&
+            voiceState == KeytaoVoiceInput.State.IDLE &&
+            !usesCategorizedSymbolKeyboard()
+        val firstPadIndex = if (visible) {
+            keyRects.indexOfFirst { it.spec.action.type == KeyCommandTypes.HANDWRITING }
+        } else {
+            -1
+        }
+        activeHandwritingPadIndex = firstPadIndex
+        val padVisible = firstPadIndex >= 0
+        if (padVisible) {
+            val raw = keyRects[firstPadIndex].rect
+            handwritingPadDrawRect.set(raw)
+            handwritingPadDrawRect.inset(dp(theme.keyInsetXDp), dp(theme.keyInsetYDp))
+            handwritingBlockLayoutCache = computeHandwritingDownloadBlockLayout(
+                padLeft = handwritingPadDrawRect.left,
+                padTop = handwritingPadDrawRect.top,
+                padWidth = handwritingPadDrawRect.width(),
+                padHeight = handwritingPadDrawRect.height(),
+                density = resources.displayMetrics.density,
+            )
+            updateHandwritingGestureExclusion(
+                android.graphics.Rect(
+                    handwritingPadDrawRect.left.toDirtyFloor(),
+                    handwritingPadDrawRect.top.toDirtyFloor(),
+                    handwritingPadDrawRect.right.toDirtyCeil(),
+                    handwritingPadDrawRect.bottom.toDirtyCeil(),
+                ),
+            )
+        } else {
+            handwritingPadDrawRect.setEmpty()
+            handwritingBlockLayoutCache = null
+            handwritingStrokePointerId = null
+            handwritingDownloadPointerId = null
+            handwritingDownloadButtonPressed = false
+            updateHandwritingGestureExclusion(null)
+        }
+        if (padVisible != lastHandwritingPadVisible) {
+            lastHandwritingPadVisible = padVisible
+            listener?.onHandwritingPadVisibilityChanged(padVisible)
+        }
+    }
+
+    private fun updateHandwritingGestureExclusion(rect: android.graphics.Rect?) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (rect == lastGestureExclusionRect) return
+        lastGestureExclusionRect = rect?.let { android.graphics.Rect(it) }
+        systemGestureExclusionRects = if (rect != null && !rect.isEmpty) listOf(rect) else emptyList()
+    }
+
+    private fun handleHandwritingPadPointerDown(pointerId: Int, x: Float, y: Float): Boolean {
+        if (activeHandwritingPadIndex < 0 || handwritingPadDrawRect.isEmpty) return false
+        if (!handwritingPadDrawRect.contains(x, y)) return false
+        if (handwritingUiState.showsDownloadBlock) {
+            val block = handwritingBlockLayoutCache
+            if (handwritingDownloadPointerId == null && block?.buttonContains(x, y, dp(8f)) == true) {
+                handwritingDownloadPointerId = pointerId
+                handwritingDownloadButtonPressed = true
+                invalidateHandwritingPad()
+            }
+            return true
+        }
+        if (handwritingUiState.canWrite && handwritingStrokePointerId == null) {
+            handwritingStrokePointerId = pointerId
+            handwritingIgnorePointer = false
+            val lx = (x - handwritingPadDrawRect.left).coerceIn(0f, handwritingPadDrawRect.width())
+            val ly = (y - handwritingPadDrawRect.top).coerceIn(0f, handwritingPadDrawRect.height())
+            val accepted = listener?.onHandwritingStrokeDown(
+                lx,
+                ly,
+                handwritingPadDrawRect.width(),
+                handwritingPadDrawRect.height(),
+            ) ?: false
+            if (!accepted) {
+                handwritingStrokePointerId = null
+            }
+        }
+        return true
+    }
+
+    private fun handleHandwritingPadMove(event: MotionEvent) {
+        val strokePid = handwritingStrokePointerId
+        if (strokePid != null && !handwritingIgnorePointer && !handwritingPadDrawRect.isEmpty) {
+            val pIdx = event.findPointerIndex(strokePid)
+            if (pIdx >= 0) {
+                val padL = handwritingPadDrawRect.left
+                val padT = handwritingPadDrawRect.top
+                val padW = handwritingPadDrawRect.width()
+                val padH = handwritingPadDrawRect.height()
+                handwritingStrokeBuffer.resetDirty()
+                val hist = event.historySize
+                for (h in 0 until hist) {
+                    handwritingStrokeBuffer.appendPoint(
+                        event.getHistoricalX(pIdx, h) - padL,
+                        event.getHistoricalY(pIdx, h) - padT,
+                        padW,
+                        padH,
+                    )
+                }
+                handwritingStrokeBuffer.appendPoint(
+                    event.getX(pIdx) - padL,
+                    event.getY(pIdx) - padT,
+                    padW,
+                    padH,
+                )
+                if (handwritingStrokeBuffer.hasDirty) {
+                    invalidateDirtyHandwritingPadRect()
+                }
+            }
+        }
+        val dlPid = handwritingDownloadPointerId
+        if (dlPid != null) {
+            val pIdx = event.findPointerIndex(dlPid)
+            if (pIdx >= 0) {
+                val inside = handwritingBlockLayoutCache?.buttonContains(
+                    event.getX(pIdx),
+                    event.getY(pIdx),
+                    dp(12f),
+                ) == true
+                if (inside != handwritingDownloadButtonPressed) {
+                    handwritingDownloadButtonPressed = inside
+                    invalidateHandwritingPad()
+                }
+            }
+        }
+    }
+
+    private fun handleHandwritingPadPointerUp(pointerId: Int, x: Float, y: Float): Boolean {
+        if (pointerId == handwritingStrokePointerId) {
+            handwritingStrokePointerId = null
+            if (!handwritingIgnorePointer) {
+                handwritingStrokeBuffer.resetDirty()
+                handwritingStrokeBuffer.finishActiveStroke(handwritingPadDrawRect.height())
+                invalidateDirtyHandwritingPadRect()
+                listener?.onHandwritingStrokeUp()
+            }
+            handwritingIgnorePointer = false
+            return true
+        }
+        if (pointerId == handwritingDownloadPointerId) {
+            handwritingDownloadPointerId = null
+            val shouldTap = handwritingDownloadButtonPressed &&
+                handwritingBlockLayoutCache?.buttonContains(x, y, dp(12f)) == true
+            handwritingDownloadButtonPressed = false
+            invalidateHandwritingPad()
+            if (shouldTap) {
+                performConfiguredSelectionFeedback(playSound = false)
+                listener?.onHandwritingDownloadButtonTapped()
+            }
+            return true
+        }
+        return false
+    }
+
+    private fun handleHandwritingPadCancel() {
+        if (handwritingStrokePointerId != null) {
+            handwritingStrokePointerId = null
+            if (!handwritingIgnorePointer) {
+                handwritingStrokeBuffer.discardActiveStroke()
+                invalidateHandwritingPad()
+                listener?.onHandwritingStrokeCancel()
+            }
+            handwritingIgnorePointer = false
+        }
+        if (handwritingDownloadPointerId != null) {
+            handwritingDownloadPointerId = null
+            handwritingDownloadButtonPressed = false
+            invalidateHandwritingPad()
+        }
+    }
+
+    private fun invalidateHandwritingPad() {
+        if (handwritingPadDrawRect.isEmpty) {
+            invalidate()
+            return
+        }
+        @Suppress("DEPRECATION")
+        invalidate(
+            handwritingPadDrawRect.left.toDirtyFloor(),
+            handwritingPadDrawRect.top.toDirtyFloor(),
+            handwritingPadDrawRect.right.toDirtyCeil(),
+            handwritingPadDrawRect.bottom.toDirtyCeil(),
+        )
+    }
+
+    private fun invalidateDirtyHandwritingPadRect() {
+        if (!handwritingStrokeBuffer.hasDirty || handwritingPadDrawRect.isEmpty) return
+        val l = (handwritingPadDrawRect.left + handwritingStrokeBuffer.dirtyLeft)
+            .coerceAtLeast(handwritingPadDrawRect.left).toDirtyFloor()
+        val t = (handwritingPadDrawRect.top + handwritingStrokeBuffer.dirtyTop)
+            .coerceAtLeast(handwritingPadDrawRect.top).toDirtyFloor()
+        val r = (handwritingPadDrawRect.left + handwritingStrokeBuffer.dirtyRight)
+            .coerceAtMost(handwritingPadDrawRect.right).toDirtyCeil()
+        val b = (handwritingPadDrawRect.top + handwritingStrokeBuffer.dirtyBottom)
+            .coerceAtMost(handwritingPadDrawRect.bottom).toDirtyCeil()
+        @Suppress("DEPRECATION")
+        invalidate(l, t, r, b)
+    }
+
+    private fun handwritingPadColors(): HandwritingPadColors {
+        val current = theme
+        if (handwritingPadColorsCacheTheme === current && handwritingPadColorsCache != null) {
+            return handwritingPadColorsCache!!
+        }
+        val fnStyle = current.keyStyle("backspace", accent = false, selected = false, shiftOn = false)
+        val resolved = resolveHandwritingPadColors(
+            isDark = current.isDark,
+            effectiveKeyboardBackground = effectiveKeyboardBackgroundRgba(),
+            keyBackground = current.key.background.toRgba(),
+            keyBorder = current.key.borderColor.toRgba(),
+            panelBorder = current.panelBorder.toRgba(),
+            keyForeground = current.keyForeground.toRgba(),
+            fnBackground = fnStyle.background.toRgba(),
+            fnBorder = fnStyle.borderColor.toRgba(),
+            accentColor = current.accentColor.toRgba(),
+            accentForeground = current.candidateSelectedForeground.toRgba(),
+            mutedForeground = current.commentColor.toRgba(),
+        )
+        handwritingPadColorsCacheTheme = current
+        handwritingPadColorsCache = resolved
+        return resolved
+    }
+
+    private fun drawHandwritingPad(canvas: Canvas, keyIndex: Int, rawRect: RectF) {
+        val renderer = handwritingRenderer ?: KeytaoHandwritingPadRenderer().also { handwritingRenderer = it }
+        val colors = handwritingPadColors()
+        val drawRect = if (keyIndex == activeHandwritingPadIndex && !handwritingPadDrawRect.isEmpty) {
+            handwritingPadDrawRect
+        } else {
+            RectF(rawRect).apply { inset(dp(theme.keyInsetXDp), dp(theme.keyInsetYDp)) }
+        }
+        val radius = clampedCornerRadius(
+            dp((theme.keyCornerRadiusDp + 2f).coerceIn(4f, 14f)),
+            drawRect.width(),
+            drawRect.height(),
+        )
+        if (keyIndex != activeHandwritingPadIndex) {
+            // Secondary duplicate pad in custom layout: draw quiet empty surface only, no crash.
+            renderer.drawPad(
+                canvas = canvas,
+                padRect = drawRect,
+                cornerRadiusPx = radius,
+                colors = colors,
+                strokeBuffer = EMPTY_HANDWRITING_BUFFER,
+                uiState = READY_EMPTY_HANDWRITING_UI_STATE,
+                blockLayout = EMPTY_HANDWRITING_BLOCK_LAYOUT,
+                displayProgress = 0f,
+                fadeAlpha = 0f,
+                buttonPressed = false,
+                density = resources.displayMetrics.density,
+                scaledDensity = resources.displayMetrics.scaledDensity,
+                typeface = theme.typeface,
+                iconTypeface = iconPaint.typeface,
+            )
+            return
+        }
+        val block = handwritingBlockLayoutCache ?: computeHandwritingDownloadBlockLayout(
+            padLeft = drawRect.left,
+            padTop = drawRect.top,
+            padWidth = drawRect.width(),
+            padHeight = drawRect.height(),
+            density = resources.displayMetrics.density,
+        )
+        renderer.drawPad(
+            canvas = canvas,
+            padRect = drawRect,
+            cornerRadiusPx = radius,
+            colors = colors,
+            strokeBuffer = handwritingStrokeBuffer,
+            uiState = handwritingUiState,
+            blockLayout = block,
+            displayProgress = handwritingDisplayProgress,
+            fadeAlpha = handwritingFadeAlpha,
+            buttonPressed = handwritingDownloadButtonPressed,
+            density = resources.displayMetrics.density,
+            scaledDensity = resources.displayMetrics.scaledDensity,
+            typeface = theme.typeface,
+            iconTypeface = iconPaint.typeface,
+        )
     }
 
     /** Releases the decoded background photo: on detach, or hidden under memory pressure (a reopen would flash without it). */
@@ -13598,6 +14248,15 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         private const val accessibilityAiCloseNodeId = 901
         private const val accessibilityStatusActionNodeId = 902
         private const val accessibilityStatusDismissNodeId = 903
+        private const val accessibilityHandwritingDownloadNodeId = 904
+        private val EMPTY_HANDWRITING_BUFFER = HandwritingStrokeBuffer(buildPaths = false)
+        private val READY_EMPTY_HANDWRITING_UI_STATE = HandwritingUiState(modelState = HandwritingModelState.READY)
+        private val EMPTY_HANDWRITING_BLOCK_LAYOUT = HandwritingDownloadBlockLayout(
+            showCells = false, scale = 1f,
+            cellsLeft = 0f, cellsTop = 0f, cellsRight = 0f, cellsBottom = 0f,
+            buttonLeft = 0f, buttonTop = 0f, buttonRight = 0f, buttonBottom = 0f,
+            cornerRadiusPx = 0f,
+        )
         private const val accessibilityToolbarNodeBase = 1_000
         private const val accessibilityAiChipNodeBase = 1_500
         private const val accessibilityCandidateNodeBase = 2_000

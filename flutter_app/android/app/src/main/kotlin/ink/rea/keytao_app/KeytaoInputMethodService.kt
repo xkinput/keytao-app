@@ -94,6 +94,195 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         dismissCard = { dismissQuickAddPopup() },
     )
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val handwritingRecognizeExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "keytao-hw-rec").apply { isDaemon = true }
+    }
+    private val handwritingDownloadExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "keytao-hw-dl").apply { isDaemon = true }
+    }
+    private var handwritingSessionTimerRunnable: Runnable? = null
+    private var handwritingDownloadPollRunnable: Runnable? = null
+    private var handwritingIdleUnloadRunnable: Runnable? = null
+    private val handwritingController: KeytaoHandwritingController<() -> Unit> by lazy {
+        KeytaoHandwritingController(
+            native = KeytaoNativeBridgeHandwriting,
+            host = object : KeytaoHandwritingHost<() -> Unit> {
+                override fun commitText(text: String) {
+                    commitHandwritingText(text)
+                }
+
+                override fun replaceText(deleteChars: Int, deleteUtf16: Int, previousText: String?, text: String) {
+                    replaceHandwritingText(deleteChars, deleteUtf16, previousText, text)
+                }
+
+                override fun clearStrokes() {
+                    keyboardView?.clearHandwritingStrokes()
+                }
+
+                override fun popStroke() {
+                    keyboardView?.popHandwritingStroke()
+                }
+
+                override fun startNewStroke(x: Float, y: Float) {
+                    keyboardView?.startHandwritingStrokeAt(x, y)
+                }
+
+                override fun finishActiveStrokeForWait() {
+                    keyboardView?.finishHandwritingActiveStrokeForWait()
+                }
+
+                override fun ignoreActivePointerUntilDown() {
+                    keyboardView?.ignoreActiveHandwritingPointer()
+                }
+
+                override fun snapshotStrokes(): HandwritingStrokeSnapshot? =
+                    keyboardView?.snapshotHandwritingStrokes()
+
+                override fun replayPendingKey(key: () -> Unit) {
+                    if (!serviceDestroyed) key()
+                }
+
+                override fun scheduleSessionTimer(generation: Long, delayMs: Long) {
+                    handwritingSessionTimerRunnable?.let(mainHandler::removeCallbacks)
+                    val runnable = Runnable {
+                        handwritingSessionTimerRunnable = null
+                        if (!serviceDestroyed) handwritingController.onTimerFired(generation)
+                    }
+                    handwritingSessionTimerRunnable = runnable
+                    mainHandler.postDelayed(runnable, delayMs.coerceAtLeast(0L))
+                }
+
+                override fun cancelSessionTimer() {
+                    handwritingSessionTimerRunnable?.let(mainHandler::removeCallbacks)
+                    handwritingSessionTimerRunnable = null
+                }
+
+                override fun runRecognizeAsync(generation: Long, snapshot: HandwritingStrokeSnapshot) {
+                    handwritingRecognizeExecutor.execute {
+                        val raw = KeytaoNativeBridge.handwritingRecognize(
+                            pointsXy = snapshot.pointsXy,
+                            strokeLengths = snapshot.strokeLengths,
+                            areaWidth = snapshot.areaWidth,
+                            areaHeight = snapshot.areaHeight,
+                            generation = generation,
+                            maxCandidates = HANDWRITING_MAX_CANDIDATES,
+                            preferSimplified = true,
+                        )
+                        val result = HandwritingRecognizeResult.fromJson(raw, generation)
+                        mainHandler.post {
+                            if (!serviceDestroyed) {
+                                handwritingController.onRecognitionFinished(result)
+                            }
+                        }
+                    }
+                }
+
+                override fun runLoadFileAsync(path: String) {
+                    handwritingRecognizeExecutor.execute {
+                        val ok = KeytaoNativeBridge.handwritingLoadFile(path)
+                        mainHandler.post {
+                            if (!serviceDestroyed) {
+                                handwritingController.onLoadFileFinished(path, ok)
+                            }
+                        }
+                    }
+                }
+
+                override fun runCheckModelStatusAsync() {
+                    val dataDir = applicationContext.dataDir.absolutePath
+                    ioExecutor.execute {
+                        val status = HandwritingModelStatus.fromJson(
+                            KeytaoNativeBridge.handwritingModelStatus(dataDir),
+                        )
+                        mainHandler.post {
+                            if (!serviceDestroyed) {
+                                handwritingController.onModelStatusChecked(status)
+                            }
+                        }
+                    }
+                }
+
+                override fun runDownloadModelAsync() {
+                    val hasNetPerm = runCatching {
+                        checkSelfPermission(android.Manifest.permission.INTERNET) ==
+                            android.content.pm.PackageManager.PERMISSION_GRANTED
+                    }.getOrDefault(false)
+                    if (!hasNetPerm) {
+                        mainHandler.post {
+                            if (!serviceDestroyed) {
+                                handwritingController.onDownloadFinished(
+                                    HandwritingModelStatus(
+                                        state = HandwritingModelState.FAILED,
+                                        error = "网络异常，请重试",
+                                    ),
+                                )
+                            }
+                        }
+                        return
+                    }
+                    val dataDir = applicationContext.dataDir.absolutePath
+                    handwritingDownloadExecutor.execute {
+                        val status = HandwritingModelStatus.fromJson(
+                            KeytaoNativeBridge.handwritingModelDownload(dataDir),
+                        )
+                        mainHandler.post {
+                            if (!serviceDestroyed) {
+                                handwritingController.onDownloadFinished(status)
+                            }
+                        }
+                    }
+                }
+
+                override fun scheduleDownloadPoll(delayMs: Long) {
+                    handwritingDownloadPollRunnable?.let(mainHandler::removeCallbacks)
+                    val runnable = Runnable {
+                        handwritingDownloadPollRunnable = null
+                        if (!serviceDestroyed) handwritingController.onDownloadPollTick()
+                    }
+                    handwritingDownloadPollRunnable = runnable
+                    mainHandler.postDelayed(runnable, delayMs.coerceAtLeast(1L))
+                }
+
+                override fun cancelDownloadPoll() {
+                    handwritingDownloadPollRunnable?.let(mainHandler::removeCallbacks)
+                    handwritingDownloadPollRunnable = null
+                }
+
+                override fun scheduleIdleUnload(delayMs: Long) {
+                    handwritingIdleUnloadRunnable?.let(mainHandler::removeCallbacks)
+                    val runnable = Runnable {
+                        handwritingIdleUnloadRunnable = null
+                        if (!serviceDestroyed) handwritingController.onIdleUnloadTimerFired()
+                    }
+                    handwritingIdleUnloadRunnable = runnable
+                    mainHandler.postDelayed(runnable, delayMs.coerceAtLeast(0L))
+                }
+
+                override fun cancelIdleUnload() {
+                    handwritingIdleUnloadRunnable?.let(mainHandler::removeCallbacks)
+                    handwritingIdleUnloadRunnable = null
+                }
+
+                override fun onUiStateChanged(uiState: HandwritingUiState) {
+                    keyboardView?.updateHandwritingUiState(uiState)
+                }
+
+                override fun onCandidatesChanged(
+                    candidates: List<HandwritingCandidate>,
+                    selectedIndex: Int,
+                    replaceable: Boolean,
+                ) {
+                    keyboardView?.updateHandwritingCandidates(candidates, selectedIndex, replaceable)
+                    keyboardView?.setCloudSuggestionsAllowed(canUseCloudBar())
+                }
+
+                override fun onDownloadCompletedFadeOut() {
+                    keyboardView?.startHandwritingDownloadFadeOut()
+                }
+            },
+            clockMs = { SystemClock.uptimeMillis() },
+        )
+    }
     private var aiSelectionStart = -1
     private var clipboardHistory = ClipboardHistoryState()
     private val clipboardPreferences by lazy { getSharedPreferences("keytao_ime_clipboard", MODE_PRIVATE) }
@@ -413,11 +602,14 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (::engine.isInitialized) {
             engine.close()
         }
+        handwritingController.destroy()
         closeAiPanel()
         aiExecutor.shutdownNow()
         codeSuggestDispatcher.shutdown()
         candidateExecutor.shutdownNow()
         ioExecutor.shutdownNow()
+        handwritingRecognizeExecutor.shutdownNow()
+        handwritingDownloadExecutor.shutdownNow()
         clipboardExecutor.shutdown()
         runCatching { clipboardExecutor.awaitTermination(250, TimeUnit.MILLISECONDS) }
         super.onDestroy()
@@ -620,6 +812,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         }
         keptFloatingRestart = false
         lastEditorIdentity = nextIdentity
+        handwritingController.onFieldChanged()
         pendingWordCardQueue.clear()
         dismissQuickAddPopup()
         stopCursorAnchorMonitoring()
@@ -741,6 +934,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         syncFloatingCodeView()
         refreshVoiceInput()
         refreshVoiceRecognitionAvailability()
+        handwritingController.onKeyboardShownWithPad()
         if (!configurationChanging) scheduleAvailabilityRefresh()
         drainPendingWordCardPlan()
         logStartInput("input_view", info, restarting, started)
@@ -776,6 +970,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         leaveVoiceInput()
         mainHandler.removeCallbacks(readinessRetry)
         if (!configurationChanging) {
+            handwritingController.onKeyboardHidden()
             keyboardView?.clearRecentClipboardSuggestion()
             keyboardView?.resetClipboardClearConfirmation()
         }
@@ -795,6 +990,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         super.onWindowShown()
         windowHiddenDuringConfigChange = false
         if (::engine.isInitialized) engine.runInBackground { engine.syncInputHabits() }
+        handwritingController.onKeyboardShownWithPad()
         applyFullHeightImeWindow()
         val theme = presentedTheme ?: resolvePresentationTheme().also { presentedTheme = it }
         applyNavigationBarAppearance(theme)
@@ -844,6 +1040,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (!configurationChanging) {
             navigationResetOnShow = true
             dropFloatingCompositionIfOpen()
+            handwritingController.onKeyboardHidden()
         }
         keyboardHost?.floatingCodeView?.updateCode("", null)
         panelBackDownConsumed = false
@@ -855,6 +1052,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        handwritingController.onMemoryWarning()
         releaseClipboardMediaThumbnails()
         keyboardView?.onTrimMemory(level)
         // Android dispatches TRIM_MEMORY_UI_HIDDEN (20) whenever the keyboard hides; releasing
@@ -872,6 +1070,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     override fun onLowMemory() {
         super.onLowMemory()
+        handwritingController.onMemoryWarning()
         releaseClipboardMediaThumbnails()
         keyboardView?.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
         keyboardView?.trimKeySoundPlayer()
@@ -1143,6 +1342,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             candidatesStart >= 0 && candidatesEnd >= candidatesStart -> candidatesStart
             selectionOutcome == HostSelectionUpdateOutcome.OWN_CURRENT && composing -> hostComposingTracker.spanStart
             else -> -1
+        }
+        if (selectionOutcome == HostSelectionUpdateOutcome.EXTERNAL) {
+            handwritingController.onExternalSelectionChanged()
         }
         if (composing && selectionOutcome == HostSelectionUpdateOutcome.EXTERNAL) {
             abandonCompositionAfterExternalEdit(newSelStart, newSelEnd, candidatesStart, candidatesEnd)
@@ -1604,6 +1806,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     override fun onFinishInput() {
         closeAiPanel()
+        handwritingController.onFieldChanged()
         pendingWordCardQueue.clear()
         dismissQuickAddPopup()
         stopCursorAnchorMonitoring()
@@ -2149,8 +2352,10 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (inputKey && privacyMode.allowsComposing && !directInputEditor &&
             deferDeploymentKey { onKeyCommand(command) }
         ) return
-        val directEnter = lastReadiness == Readiness.ENGINE_DISABLED && command.type == KeyCommandTypes.ENTER
-        if (!inputAvailable && command.requiresInstalledSchema() && !directEnter) {
+        val directEnter = (lastReadiness == Readiness.ENGINE_DISABLED || keyboardView?.hasHandwritingLayout() == true) &&
+            command.type == KeyCommandTypes.ENTER
+        val directMode = keyboardView?.hasHandwritingLayout() == true && command.type == KeyCommandTypes.MODE
+        if (!inputAvailable && command.requiresInstalledSchema() && !directEnter && !directMode) {
             showUnavailableMessage()
             return
         }
@@ -2172,7 +2377,12 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 KeyCommandTypes.KEYBOARD_MODE -> keyboardView?.setKeyboardLayer(command.value)
                 KeyCommandTypes.NEXT_PAGE -> applyState(engine.changePage(backward = false))
                 KeyCommandTypes.PREVIOUS_PAGE -> applyState(engine.changePage(backward = true))
-                KeyCommandTypes.RESET -> applyState(engine.reset())
+                KeyCommandTypes.RESET -> {
+                    if (handwritingController.hasSessionActivity) {
+                        handwritingController.onResetRequested()
+                    }
+                    if (inputAvailable) applyState(engine.reset())
+                }
                 KeyCommandTypes.RIME_SCHEMA -> {
                     val schemaId = command.value.orEmpty()
                     val packageKey = command.fallbackValue
@@ -2242,6 +2452,37 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
 
     override fun isCloudSuggestionsAllowed(): Boolean = canUseCloudBar()
 
+    override fun onHandwritingPadVisibilityChanged(visible: Boolean) {
+        handwritingController.onPadVisibleChanged(visible)
+    }
+
+    override fun onHandwritingStrokeDown(x: Float, y: Float, padWidth: Float, padHeight: Float): Boolean {
+        onUserInteraction()
+        return handwritingController.onStrokeDown(x, y)
+    }
+
+    override fun onHandwritingStrokeUp() {
+        handwritingController.onStrokeUp()
+    }
+
+    override fun onHandwritingStrokeCancel() {
+        handwritingController.onStrokeCancel()
+    }
+
+    override fun onHandwritingDownloadButtonTapped() {
+        onUserInteraction()
+        handwritingController.onDownloadButtonTapped()
+    }
+
+    override fun onHandwritingCandidateSelected(index: Int) {
+        onUserInteraction()
+        handwritingController.onSelectCandidate(index)
+    }
+
+    override fun onBeforeHandwritingKeyAction(action: () -> Unit): Boolean {
+        return handwritingController.onBeforeKeyCommit(action)
+    }
+
     override fun onKeyboardSizeChanged() {
         pendingWordCardQueue.clear()
         dismissQuickAddPopup()
@@ -2257,24 +2498,29 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         }
     }
 
-    private fun canUseCloudBar(): Boolean = canShowAiSuggestions(
-        AiRowAvailabilityInput(
-            serviceDestroyed = serviceDestroyed,
-            inputViewShown = inputViewShown,
-            editorUpdatePending = editorUpdatePending,
-            inputAvailable = inputAvailable,
-            hasInputConnection = currentInputConnection != null,
-            privacyAllowsAi = privacyMode.allowsAi &&
-                (currentState.predictionSource != "habit" || privacyMode.allowsLearning),
-            directInputEditor = directInputEditor,
-            searchActive = emojiSearchQuery != null,
-            aiPanelOpen = keyboardHost?.aiPanel != null,
-            wordCardOpen = isWordCardVisible(),
-            voiceBarOpen = voiceInput.state != KeytaoVoiceInput.State.IDLE,
-            clipboardSuggestionsVisible = keyboardView?.hasRecentClipboardSuggestions() == true,
-            englishMode = isEnglishMode(),
-        ),
-    )
+    private fun canUseCloudBar(): Boolean {
+        if (handwritingController.hasActiveCandidates || handwritingController.hasActiveStrokesOrWait) {
+            return false
+        }
+        return canShowAiSuggestions(
+            AiRowAvailabilityInput(
+                serviceDestroyed = serviceDestroyed,
+                inputViewShown = inputViewShown,
+                editorUpdatePending = editorUpdatePending,
+                inputAvailable = inputAvailable,
+                hasInputConnection = currentInputConnection != null,
+                privacyAllowsAi = privacyMode.allowsAi &&
+                    (currentState.predictionSource != "habit" || privacyMode.allowsLearning),
+                directInputEditor = directInputEditor,
+                searchActive = emojiSearchQuery != null,
+                aiPanelOpen = keyboardHost?.aiPanel != null,
+                wordCardOpen = isWordCardVisible(),
+                voiceBarOpen = voiceInput.state != KeytaoVoiceInput.State.IDLE,
+                clipboardSuggestionsVisible = keyboardView?.hasRecentClipboardSuggestions() == true,
+                englishMode = isEnglishMode(),
+            ),
+        )
+    }
 
     private fun dismissPostCommitPrediction() {
         if (!currentState.prediction || editorUpdatePending || !engine.nativeReady) return
@@ -2642,6 +2888,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 return
             }
             dropFloatingCompositionIfOpen()
+            handwritingController.onKeyboardSwitched()
             KeytaoAndroidImeConfig.invalidateCache()
             val reloaded = loadPresentationConfig()
             baseKeyboardConfig = reloaded
@@ -2977,6 +3224,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     private fun handleBackspace() {
+        if (handwritingController.onBackspace()) {
+            return
+        }
         if (currentState.isPackageSwitcher) {
             applyState(engine.processKey(AndroidKeyMapper.XK_BACK_SPACE, 0))
             return
@@ -3065,6 +3315,24 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             ?.toIntOrNull()
             ?.coerceIn(1, maxBackspaceGestureBatchCount)
             ?: 1
+        if (handwritingController.hasActiveStrokesOrWait) {
+            when (action) {
+                "begin" -> backspaceGestureRestoreStart = backspaceRestoreStack.size
+                "delete" -> repeat(count) {
+                    if (!handwritingController.onBackspace()) {
+                        handleBackspace()
+                    }
+                }
+                "deleteSegment" -> {
+                    if (!handwritingController.onBackspace()) {
+                        handleBackspace()
+                    }
+                }
+                "deleteAll", "commitSelection" -> handwritingController.onResetRequested()
+                else -> Unit
+            }
+            return
+        }
         if (currentState.hasComposition || composing) {
             when (action) {
                 "begin" -> backspaceGestureRestoreStart = backspaceRestoreStack.size
@@ -3492,6 +3760,16 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private fun handleMode(value: String?, englishMode: String = configuredEnglishMode()) {
         if (emojiSearchQuery != null) {
             onUnifiedSearchToggleLanguage()
+            return
+        }
+        if (!inputAvailable) {
+            val targetEnglish = when (value) {
+                "ascii" -> true
+                "chinese" -> false
+                else -> !currentState.asciiMode
+            }
+            currentState = currentState.copy(asciiMode = targetEnglish)
+            keyboardView?.updateState(currentState)
             return
         }
         applyModeChange(value, englishMode)
@@ -5624,6 +5902,85 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         keyboardView?.updateState(currentState)
         syncFloatingCodeView()
         keyboardView?.onDirectTextCommitted()
+    }
+
+    private fun commitHandwritingText(text: String) {
+        if (text.isEmpty()) return
+        commitDirect(text)
+    }
+
+    private fun replaceHandwritingText(
+        deleteChars: Int,
+        deleteUtf16: Int,
+        previousText: String?,
+        text: String,
+    ) {
+        if (text.isEmpty()) return
+        keyboardView?.clearRecentClipboardSuggestion()
+        discardPendingHostBackspace()
+        invalidatePredictionBeforeHostEdit()
+        if (quickAddPopup?.isShowing == true) {
+            repeat(deleteChars.coerceAtLeast(0)) {
+                quickAddPopup?.deleteLastUnit { existing ->
+                    val lastUnit = textUnits(existing).lastOrNull().orEmpty()
+                    existing.dropLast(lastUnit.length)
+                }
+            }
+            hostInputGate.commitText(null, text, routeToSearch = true)
+            return
+        }
+        if (emojiSearchQuery != null) {
+            val current = emojiSearchQuery.orEmpty()
+            val trimmed = if (deleteUtf16 in 1..current.length) current.dropLast(deleteUtf16) else current
+            emojiSearchQuery = trimmed + text
+            keyboardView?.updateUnifiedSearch(emojiSearchQuery, searchLanguageSession.searchEnglishMode)
+            return
+        }
+        val connection = hostInputGate.hostConnection(currentInputConnection) ?: return
+        engine.invalidatePredictionContext()
+        backspaceRestoreStack.clear()
+        restoreAllOnNextDirectionalRestore = false
+        connection.beginBatchEdit()
+        try {
+            var deletedUtf16 = 0
+            var insertText = text
+            if (previousText != null && previousText.isNotEmpty()) {
+                val actual = connection.getTextBeforeCursor(previousText.length, 0)?.toString()
+                if (actual != null && actual != previousText) {
+                    return
+                }
+                val prefixLen = sharedCodePointPrefixLength(previousText, text)
+                val toDelete = previousText.length - prefixLen
+                insertText = text.substring(prefixLen)
+                if (toDelete > 0 && !connection.deleteSurroundingText(toDelete, 0)) {
+                    return
+                }
+                deletedUtf16 = toDelete
+            } else if (deleteUtf16 > 0) {
+                if (!connection.deleteSurroundingText(deleteUtf16, 0)) {
+                    if (deleteChars <= 0 || !connection.deleteSurroundingTextInCodePoints(deleteChars, 0)) {
+                        return
+                    }
+                }
+                deletedUtf16 = deleteUtf16
+            }
+            if (insertText.isNotEmpty()) {
+                connection.commitText(insertText, 1)
+            }
+            hostComposingTracker.onCommit(insertText.length, deletedUtf16)
+            rememberCommit(text)
+            composing = false
+            selectionModeActive = false
+        } finally {
+            connection.endBatchEdit()
+        }
+        currentState = if (editorUpdatePending || !engine.nativeReady) {
+            currentState.withoutTransientCommit()
+        } else {
+            engine.state().withoutTransientCommit()
+        }
+        keyboardView?.updateState(currentState)
+        syncFloatingCodeView()
     }
 
     private fun commitDirect(
