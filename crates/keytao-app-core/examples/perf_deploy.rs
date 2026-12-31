@@ -104,8 +104,6 @@ struct RunSample {
     total_ms: f64,
     hashed_bytes: u64,
     files_hashed: u64,
-    sync_ms: f64,
-    sync_files: u64,
     rebuilt: usize,
     total_outputs: usize,
 }
@@ -118,8 +116,8 @@ fn print_scenario(label: &str, samples: &[RunSample]) {
     let worst = samples[idx[idx.len() - 1]].total_ms;
     let med = if idx.len() % 2 == 1 { med_s.total_ms } else { (samples[idx[idx.len() / 2 - 1]].total_ms + med_s.total_ms) / 2.0 };
     println!(
-        "{label:<28} worst={worst:8.1}ms med={med:8.1}ms | sync={:6.1}ms({:3}) | hash={:5.1}MB({:3}) | rebuilt={}/{}",
-        med_s.sync_ms, med_s.sync_files, med_s.hashed_bytes as f64 / 1_048_576.0, med_s.files_hashed, med_s.rebuilt, med_s.total_outputs
+        "{label:<28} worst={worst:8.1}ms med={med:8.1}ms | hash={:5.1}MB({:3}) | rebuilt={}/{}",
+        med_s.hashed_bytes as f64 / 1_048_576.0, med_s.files_hashed, med_s.rebuilt, med_s.total_outputs
     );
 }
 
@@ -164,7 +162,7 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn new_workspace(bundled_src: &Path) -> Result<(tempfile::TempDir, BenchHost), String> {
+fn new_workspace(bundled_src: &Path, readonly_bundled: bool) -> Result<(tempfile::TempDir, BenchHost), String> {
     let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let (root, data_dir, cache_dir, resource_dir) = (
         temp.path().join("user"),
@@ -173,13 +171,23 @@ fn new_workspace(bundled_src: &Path) -> Result<(tempfile::TempDir, BenchHost), S
         temp.path().join("resources"),
     );
     for d in [&root, &data_dir, &cache_dir] { fs::create_dir_all(d).map_err(|e| e.to_string())?; }
-    let shared = resource_dir.join("rime-data");
-    if bundled_src.is_dir() {
-        copy_dir(bundled_src, &shared)?;
+    let (shared, resource_dir) = if readonly_bundled && bundled_src.is_dir() {
+        let parent = bundled_src
+            .parent()
+            .filter(|_| bundled_src.file_name().and_then(|n| n.to_str()) == Some("rime-data"))
+            .map(Path::to_path_buf)
+            .unwrap_or(resource_dir);
+        (bundled_src.to_path_buf(), parent)
     } else {
-        fs::create_dir_all(&shared).map_err(|e| e.to_string())?;
-        fs::write(shared.join("default.yaml"), "config_version: '1'\nschema_list: []\n").map_err(|e| e.to_string())?;
-    }
+        let shared = resource_dir.join("rime-data");
+        if bundled_src.is_dir() {
+            copy_dir(bundled_src, &shared)?;
+        } else {
+            fs::create_dir_all(&shared).map_err(|e| e.to_string())?;
+            fs::write(shared.join("default.yaml"), "config_version: '1'\nschema_list: []\n").map_err(|e| e.to_string())?;
+        }
+        (shared, resource_dir)
+    };
     let core = Core::new(
         AppEnv { data_dir, cache_dir, resource_dir, app_version: "bench".into(), platform: Platform::MacOs },
         Arc::new(NullSink),
@@ -204,8 +212,6 @@ where
         total_ms,
         hashed_bytes: c.bytes_hashed,
         files_hashed: c.files_hashed,
-        sync_ms: c.sync_barrier_ns as f64 / 1_000_000.0,
-        sync_files: c.sync_barrier_files,
         rebuilt: after.iter().filter(|(k, v)| before.get(*k) != Some(*v)).count(),
         total_outputs: after.len(),
     })
@@ -216,6 +222,7 @@ async fn bench_package_suite(
     name: &str,
     source_path: &Path,
     bundled_src: &Path,
+    readonly_bundled: bool,
     repeats: usize,
     selected: Option<&[String]>,
     user_word: bool,
@@ -226,7 +233,7 @@ async fn bench_package_suite(
     println!("\n=== Package: {name} (repeats={repeats}, load={}) ===", load_avg_string());
     let mut rows: [Vec<RunSample>; 9] = Default::default();
     for rep in 0..repeats {
-        let (temp, host) = new_workspace(bundled_src)?;
+        let (temp, host) = new_workspace(bundled_src, readonly_bundled)?;
         let peer_dir = temp.path().join("tiny-peer");
         fs::create_dir_all(&peer_dir).map_err(|e| e.to_string())?;
         fs::write(peer_dir.join("tinypeer.schema.yaml"), "schema: {schema_id: tinypeer, name: TinyPeer}\nengine: {translators: [table_translator]}\ntranslator: {dictionary: tinypeer, enable_user_dict: false}\n").map_err(|e| e.to_string())?;
@@ -293,18 +300,20 @@ async fn bench_package_suite(
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    let (mut pkg_dir, mut bundled, mut repeats, mut big_lines, mut only) = (
+    let (mut pkg_dir, mut bundled, mut repeats, mut big_lines, mut only, mut readonly_bundled) = (
         None::<PathBuf>,
         PathBuf::from("vendor/librime/macos-universal/rime-data"),
         3usize,
         100_000usize,
         None::<String>,
+        false,
     );
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--pkg-dir" => { i += 1; pkg_dir = Some(PathBuf::from(&args[i])); }
             "--bundled" => { i += 1; bundled = PathBuf::from(&args[i]); }
+            "--readonly-bundled" => { readonly_bundled = true; }
             "--repeats" => { i += 1; repeats = args[i].parse().unwrap_or(3); }
             "--big-lines" => { i += 1; big_lines = args[i].parse().unwrap_or(100_000); }
             "--only" => { i += 1; only = Some(args[i].clone()); }
@@ -312,7 +321,7 @@ async fn main() -> ExitCode {
         }
         i += 1;
     }
-    println!("perf_deploy: repeats={repeats} big_lines={big_lines} load={}", load_avg_string());
+    println!("perf_deploy: repeats={repeats} big_lines={big_lines} readonly_bundled={readonly_bundled} load={}", load_avg_string());
     let should = |tag: &str| only.as_deref().is_none_or(|o| o.split(',').any(|p| p.trim() == tag));
     let run = async {
         if let Some(dir) = &pkg_dir {
@@ -323,14 +332,14 @@ async fn main() -> ExitCode {
             ] {
                 let p = dir.join(zip);
                 if should(tag) && p.is_file() {
-                    bench_package_suite(tag, &p, &bundled, repeats, sel.as_deref(), uw, sw, dict, lua).await?;
+                    bench_package_suite(tag, &p, &bundled, readonly_bundled, repeats, sel.as_deref(), uw, sw, dict, lua).await?;
                 }
             }
         }
         if should("big") {
             let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
             generate_big_scheme(tmp.path(), big_lines)?;
-            bench_package_suite("bigscheme", tmp.path(), &bundled, repeats, None, false, None, Some("bigscheme.part2.dict.yaml"), Some("bigscheme.schema.yaml")).await?;
+            bench_package_suite("bigscheme", tmp.path(), &bundled, readonly_bundled, repeats, None, false, None, Some("bigscheme.part2.dict.yaml"), Some("bigscheme.schema.yaml")).await?;
         }
         Ok::<(), String>(())
     };

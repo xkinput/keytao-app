@@ -1723,9 +1723,7 @@ fn load_input_files_cache(control_root: &Path, dirs: &RuntimeDirs) -> Option<Inp
 }
 
 fn check_package_receipt(
-    control_root: &Path,
-    dirs: &RuntimeDirs,
-    build: &Path,
+    control_root: &Path, dirs: &RuntimeDirs, build: &Path,
 ) -> Result<([u8; 32], bool), String> {
     if !dirs_keep_ctime(control_root, dirs) {
         let inputs = input_signature(control_root, dirs, file_hash)?;
@@ -1734,17 +1732,12 @@ fn check_package_receipt(
     let existing_cache = load_input_cache(control_root, dirs);
     let cutoff = input_stat_cutoff().ok();
     let walked = walk_input_stats(control_root, dirs, cutoff);
-
-    // Fast path: every file stat is cacheable and the aggregate stat digest matches.
-    if let (Ok(ref walked), Some(cache)) = (&walked, &existing_cache) {
-        if let Some(stats) = walked.aggregate_stats {
-            if cache.stats == stats && receipt_matches(build, &cache.inputs) {
-                return Ok((cache.inputs, true));
-            }
-        }
+    if let (Ok(ref walked), Some(cache)) = (&walked, &existing_cache)
+        && let Some(stats) = walked.aggregate_stats
+        && cache.stats == stats && receipt_matches(build, &cache.inputs)
+    {
+        return Ok((cache.inputs, true));
     }
-
-    // Incremental path: load per-file cache only when the fast aggregate check misses.
     let cached_files_map = load_input_files_cache(control_root, dirs).map(|fc| fc.files);
     let mut next_files = BTreeMap::<String, CachedFile>::new();
     let inputs = match walked {
@@ -1754,86 +1747,39 @@ fn check_package_receipt(
         }
         Err(_) => input_signature(control_root, dirs, file_hash)?,
     };
-
     let matched = receipt_matches(build, &inputs);
-    if !next_files.is_empty() {
-        if let Some(recorded_at) = current_unix_secs() {
-            if let Ok(bytes) = serde_json::to_vec(&InputFilesCache {
-                version: INPUT_CACHE_VERSION,
-                recorded_at,
-                files: next_files,
-            }) {
-                let _ = crate::write_file_atomic(&dirs.user_data_dir.join(INPUT_FILES_CACHE), &bytes);
-            }
-        }
-    }
-    if matched {
-        if let Some(stats) = walked
-            .as_ref()
-            .ok()
-            .and_then(|w| w.aggregate_stats)
-            .filter(|stats| {
-                // Never pair the content digest with metadata from a concurrent edit.
-                input_stat_signature(control_root, dirs).is_ok_and(|current| current == *stats)
-            })
+    if let Some(recorded_at) = current_unix_secs() {
+        if !next_files.is_empty()
+            && let Ok(bytes) = serde_json::to_vec(&InputFilesCache { version: INPUT_CACHE_VERSION, recorded_at, files: next_files })
         {
-            if let Some(recorded_at) = current_unix_secs() {
-                let updated = InputCache {
-                    version: INPUT_CACHE_VERSION,
-                    recorded_at,
-                    stats,
-                    inputs,
-                };
-                if let Ok(bytes) = serde_json::to_vec(&updated) {
-                    let _ = crate::write_file_atomic(&dirs.user_data_dir.join(INPUT_CACHE), &bytes);
-                }
-            }
+            let _ = crate::write_file_atomic(&dirs.user_data_dir.join(INPUT_FILES_CACHE), &bytes);
+        }
+        if matched
+            && let Some(stats) = walked.as_ref().ok().and_then(|w| w.aggregate_stats)
+                .filter(|stats| input_stat_signature(control_root, dirs).is_ok_and(|cur| cur == *stats))
+            && let Ok(bytes) = serde_json::to_vec(&InputCache { version: INPUT_CACHE_VERSION, recorded_at, stats, inputs })
+        {
+            let _ = crate::write_file_atomic(&dirs.user_data_dir.join(INPUT_CACHE), &bytes);
         }
     }
     Ok((inputs, matched))
 }
 
 fn persist_deploy_input_cache(
-    control_root: &Path,
-    dirs: &RuntimeDirs,
-    file_hashes: &HashMap<PathBuf, (InputStat, [u8; 32])>,
+    control_root: &Path, dirs: &RuntimeDirs, file_hashes: &HashMap<PathBuf, (InputStat, [u8; 32])>,
 ) {
-    if !dirs_keep_ctime(control_root, dirs) {
-        return;
-    }
-    let Some(recorded_at) = current_unix_secs() else {
-        return;
-    };
-    let cutoff = input_stat_cutoff().ok();
-    let Ok(walked) = walk_input_stats(control_root, dirs, cutoff) else {
-        return;
-    };
+    if !dirs_keep_ctime(control_root, dirs) { return; }
+    let (Some(recorded_at), Ok(walked)) = (current_unix_secs(), walk_input_stats(control_root, dirs, input_stat_cutoff().ok())) else { return };
     let mut files = BTreeMap::new();
     for (bucket, entries) in walked.buckets() {
         for (rel, entry) in entries {
-            if entry.cacheable {
-                if let Some((stat, sha)) = file_hashes.get(&entry.path) {
-                    if *stat == entry.stat {
-                        files.insert(
-                            cache_file_key(bucket, rel),
-                            CachedFile {
-                                stat: entry.stat.clone(),
-                                sha256: *sha,
-                            },
-                        );
-                    }
-                }
+            if entry.cacheable && let Some((stat, sha)) = file_hashes.get(&entry.path) && *stat == entry.stat {
+                files.insert(cache_file_key(bucket, rel), CachedFile { stat: entry.stat.clone(), sha256: *sha });
             }
         }
     }
-    if !files.is_empty() {
-        if let Ok(bytes) = serde_json::to_vec(&InputFilesCache {
-            version: INPUT_CACHE_VERSION,
-            recorded_at,
-            files,
-        }) {
-            let _ = crate::write_file_atomic(&dirs.user_data_dir.join(INPUT_FILES_CACHE), &bytes);
-        }
+    if !files.is_empty() && let Ok(bytes) = serde_json::to_vec(&InputFilesCache { version: INPUT_CACHE_VERSION, recorded_at, files }) {
+        let _ = crate::write_file_atomic(&dirs.user_data_dir.join(INPUT_FILES_CACHE), &bytes);
     }
 }
 

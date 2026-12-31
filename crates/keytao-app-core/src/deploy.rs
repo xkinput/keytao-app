@@ -1287,49 +1287,27 @@ async fn deploy_isolated_desktop_inner(
     }
 }
 
-#[cfg(any(
-    target_os = "linux",
-    target_os = "windows",
-    target_os = "macos",
-    target_os = "ios"
-))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "ios"))]
 async fn try_fast_skip_all_targets(
-    core: &Core,
-    root: &Path,
-    shared: &Path,
-    mode: IsolatedDeploy<'_>,
-    targets: &[PackageDeployTarget],
+    core: &Core, root: &Path, shared: &Path, mode: IsolatedDeploy<'_>, targets: &[PackageDeployTarget],
 ) -> Result<Option<DeployResult>, DeployAttemptFailure> {
     if !keytao_core::isolated_deploy::try_skip_all_targets(
-        root,
-        shared,
-        None,
-        targets,
-        &mut |progress| core.emit(CoreEvent::DeployProgress(progress)),
+        root, shared, None, targets, &mut |p| core.emit(CoreEvent::DeployProgress(p)),
     )? {
         return Ok(None);
     }
     let active = RuntimeDirs::active_package_key(root);
     if mode.publishes_all() && active.is_some() {
-        persist_result(core, root, true)
-            .map_err(|error| DeployAttemptFailure::from(error.to_string()))?;
+        persist_result(core, root, true).map_err(|e| DeployAttemptFailure::from(e.to_string()))?;
     }
-    for target in targets {
-        crate::grammar_models::cleanup_legacy_runtime_models_after_deploy(
-            core,
-            root,
-            &target.package_key,
-        );
+    for t in targets {
+        crate::grammar_models::cleanup_legacy_runtime_models_after_deploy(core, root, &t.package_key);
     }
-    let first = active
-        .filter(|a| targets.iter().any(|t| &t.package_key == a))
+    let first = active.filter(|a| targets.iter().any(|t| &t.package_key == a))
         .unwrap_or_else(|| targets[0].package_key.clone());
     finish_isolated_target(core, root, shared, mode, &first)
         .await
-        .map_err(|error| DeployAttemptFailure {
-            error,
-            failed_packages: vec![first],
-        })?;
+        .map_err(|error| DeployAttemptFailure { error, failed_packages: vec![first] })?;
     Ok(Some(DeployResult {
         success: true,
         message: "部署成功".into(),
