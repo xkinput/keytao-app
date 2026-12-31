@@ -517,10 +517,10 @@ pub fn run_preview_child_command_with_snapshot_lock<G>(
         .map_err(|e| format!("cannot spawn preview child: {e}"))?;
     // The child cannot read live inputs until it receives the request.
     let mut snapshot_guard;
-    let guard = ChildGuard(&mut child);
+    let mut guard = ChildGuard { child: &mut child, kill_on_drop: true };
     snapshot_guard = Some(lock_snapshot()?);
     guard
-        .0
+        .child
         .stdin
         .take()
         .ok_or("preview child stdin is not piped")?
@@ -530,8 +530,8 @@ pub fn run_preview_child_command_with_snapshot_lock<G>(
         expect_preview: true,
         ..Protocol::default()
     };
-    wait_for_child_protocol(
-        guard.0,
+    wait_for_child_protocol_inner(
+        guard.child,
         timeout,
         &mut |progress| {
             if snapshot_progress && progress.message() == PREVIEW_SNAPSHOT_READY {
@@ -539,7 +539,9 @@ pub fn run_preview_child_command_with_snapshot_lock<G>(
             }
         },
         &mut protocol,
+        false,
     )?;
+    guard.kill_on_drop = false;
     protocol
         .preview
         .ok_or("preview child did not emit candidates".into())
@@ -594,13 +596,28 @@ pub fn run_deploy_child_command_with_subcommand(
     wait_for_child(&mut child, timeout, &mut progress)
 }
 
-struct ChildGuard<'a>(&'a mut Child);
+/// Wait for a spawned deploy child using the JSON-lines protocol.
+/// Returns `Ok(true)` if the child finished cleanly, `Ok(false)` if `timeout` elapsed
+/// (leaving the child running without killing it), or `Err` on protocol/exit failure.
+pub fn wait_for_deploy_child_detachable(
+    child: &mut Child,
+    timeout: Duration,
+) -> Result<bool, String> {
+    wait_for_child_protocol_inner(child, timeout, &mut |_| {}, &mut Protocol::default(), true)
+}
+
+struct ChildGuard<'a> {
+    child: &'a mut Child,
+    kill_on_drop: bool,
+}
 
 impl Drop for ChildGuard<'_> {
     fn drop(&mut self) {
-        // Also reap the child if a progress callback unwinds.
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if self.kill_on_drop {
+            // Also reap the child if a progress callback unwinds.
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 
@@ -609,19 +626,24 @@ fn wait_for_child(
     timeout: Duration,
     progress: &mut impl FnMut(&DeployProgress),
 ) -> Result<(), String> {
-    wait_for_child_protocol(child, timeout, progress, &mut Protocol::default())
+    wait_for_child_protocol_inner(child, timeout, progress, &mut Protocol::default(), false)?;
+    Ok(())
 }
 
-fn wait_for_child_protocol(
+fn wait_for_child_protocol_inner(
     child: &mut Child,
     timeout: Duration,
     progress: &mut impl FnMut(&DeployProgress),
     protocol: &mut Protocol,
-) -> Result<(), String> {
-    let guard = ChildGuard(child);
-    let child = &mut *guard.0;
+    detach_on_timeout: bool,
+) -> Result<bool, String> {
+    let mut guard = ChildGuard {
+        child,
+        kill_on_drop: true,
+    };
     let started = Instant::now();
-    let stdout = child
+    let stdout = guard
+        .child
         .stdout
         .take()
         .ok_or("deploy child stdout is not piped")?;
@@ -655,14 +677,21 @@ fn wait_for_child_protocol(
     loop {
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
+            if detach_on_timeout {
+                guard.kill_on_drop = false;
+                return Ok(false);
+            }
             return Err("deploy child timed out".into());
         }
         if stdout_closed {
-            if let Some(status) = child
+            if let Some(status) = guard
+                .child
                 .try_wait()
                 .map_err(|error| format!("cannot wait for deploy child: {error}"))?
             {
-                return protocol.finish(status);
+                guard.kill_on_drop = false;
+                protocol.finish(status)?;
+                return Ok(true);
             }
             thread::sleep(remaining.min(Duration::from_millis(10)));
         } else {
@@ -673,6 +702,10 @@ fn wait_for_child_protocol(
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if detach_on_timeout {
+                        guard.kill_on_drop = false;
+                        return Ok(false);
+                    }
                     return Err("deploy child timed out".into());
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => stdout_closed = true,
@@ -1882,5 +1915,29 @@ printf '%s\n' '{"preview":{"candidates":[],"page_size":1}}' '{"ok":true}'
         }
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detachable_wait_leaves_child_running_after_timeout() {
+        let dir = crate::preview::PreviewDirectory::create().unwrap();
+        let marker = dir.path().join("child-done.txt");
+        let exe = helper_script(
+            "detachable-timeout",
+            &format!("sleep 0.25\nprintf finished > '{}'\nprintf '{{\"ok\":true}}\\n'", marker.display()),
+        );
+        let mut child = Command::new(&exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let finished = wait_for_deploy_child_detachable(&mut child, Duration::from_millis(60))
+            .expect("timeout should detach cleanly");
+        assert!(!finished, "parent wait must time out before child finishes");
+        let status = child.wait().unwrap();
+        let _ = std::fs::remove_dir_all(exe.parent().unwrap());
+        assert!(status.success(), "detached child must finish cleanly: {status}");
+        assert_eq!(std::fs::read(&marker).unwrap(), b"finished");
     }
 }
