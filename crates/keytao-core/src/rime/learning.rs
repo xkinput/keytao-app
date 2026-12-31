@@ -108,12 +108,9 @@ fn ensure_learning_session_locked<'a>(
         let (snapshot, owns_rime) = if !already_init {
             let snap = preview::PreviewDirectory::snapshot(&runtime)?;
             let dirs = RuntimeDirs::flat(snap.path(), &runtime.user_data_dir);
-            setup_rime(
-                &dirs,
-                &snap.path().join("log").to_string_lossy(),
-                false,
-                &runtime.user_data_dir,
-            );
+            let log_dir = snap.path().join("log");
+            let _ = std::fs::create_dir_all(&log_dir);
+            setup_rime(&dirs, &log_dir, false, &runtime.user_data_dir)?;
             *lock_ignore_poison(&RIME_INITIALIZED) = true;
             (Some(snap), true)
         } else {

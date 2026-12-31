@@ -431,9 +431,9 @@ mod tests {
             let root = self.root.clone();
             let key = key.to_owned();
             async move {
-                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "windows"))]
                 return crate::deploy::deploy_package(&core, &root, &key).await;
-                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "windows")))]
                 Err(format!("No scratch-root deployment backend for {key}"))
             }
         }
@@ -446,9 +446,9 @@ mod tests {
             let root = self.root.clone();
             let key = key.to_owned();
             async move {
-                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "windows"))]
                 return crate::deploy::switch_package(&core, &root, &key).await;
-                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "windows")))]
                 Err(format!("No scratch-root switch backend for {key}"))
             }
         }

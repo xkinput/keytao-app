@@ -88,10 +88,7 @@ fn deployed_fixture_with_sink(
         schema.push(char::from(b'!' + (seed >> 24) as u8 % 94));
     }
     std::fs::write(root.join("xmjd6.schema.yaml"), &schema).unwrap();
-    std::fs::File::open(root.join("xmjd6.schema.yaml"))
-        .unwrap()
-        .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
-        .unwrap();
+    crate::set_test_mtime(&root.join("xmjd6.schema.yaml"), std::time::UNIX_EPOCH);
     std::fs::write(root.join("build/xmjd6.schema.yaml"), &schema).unwrap();
     core.update_state(|state| state.active_scheme = Some("xmjd".into()))
         .unwrap();
@@ -570,10 +567,7 @@ async fn android_prepare_resolves_bundled_shared_data() {
     std::fs::write(shared.join("default.yaml"), "menu: {page_size: 6}\n").unwrap();
     let schema = "schema:\n  schema_id: xmjd6\nspeller:\n  alphabet: abc\nmenu:\n  __include: default:/menu\n";
     std::fs::write(root.join("xmjd6.schema.yaml"), schema).unwrap();
-    std::fs::File::open(root.join("xmjd6.schema.yaml"))
-        .unwrap()
-        .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
-        .unwrap();
+    crate::set_test_mtime(&root.join("xmjd6.schema.yaml"), std::time::UNIX_EPOCH);
     std::fs::write(root.join("build/xmjd6.schema.yaml"), schema).unwrap();
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     zip.start_file(
@@ -610,10 +604,7 @@ fn android_deploy_receipt_requires_every_active_schema_and_dictionary_artifact()
     std::fs::write(root.join("english.schema.yaml"), english).unwrap();
     std::fs::write(root.join("english.dict.yaml"), "name: english\n").unwrap();
     for name in ["english.schema.yaml", "english.dict.yaml"] {
-        std::fs::File::open(root.join(name))
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
-            .unwrap();
+        crate::set_test_mtime(&root.join(name), std::time::UNIX_EPOCH);
     }
     for next in [
         "english.schema.yaml",
@@ -741,10 +732,7 @@ fn android_deploy_accepts_unchanged_sources_newer_than_artifacts() {
             ("xmjd6.custom.yaml", "# Comment-only edit\npatch: {}\n"),
         ] {
             std::fs::write(root.join(name), text).unwrap();
-            std::fs::File::open(root.join(name))
-                .unwrap()
-                .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
-                .unwrap();
+            crate::set_test_mtime(&root.join(name), std::time::UNIX_EPOCH);
         }
         for suffix in ["schema.yaml", "table.bin", "reverse.bin", "prism.bin"] {
             let path = root.join(format!("build/xmjd6.{suffix}"));
@@ -757,21 +745,15 @@ fn android_deploy_accepts_unchanged_sources_newer_than_artifacts() {
                 },
             )
             .unwrap();
-            std::fs::File::open(path)
-                .unwrap()
-                .set_times(
-                    std::fs::FileTimes::new()
-                        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000)),
-                )
-                .unwrap();
+            crate::set_test_mtime(
+                &path,
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000),
+            );
         }
-        std::fs::File::open(root.join(source))
-            .unwrap()
-            .set_times(
-                std::fs::FileTimes::new()
-                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(2000)),
-            )
-            .unwrap();
+        crate::set_test_mtime(
+            &root.join(source),
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(2000),
+        );
 
         crate::deploy::record_android_result(&core, &root, true).unwrap();
         assert!(core.state().last_deploy.unwrap().success);
@@ -791,10 +773,7 @@ async fn upload_rechecks_with_the_prepared_shared_directory() {
     std::fs::write(shared.join("symbols.yaml"), "punctuator: {}\n").unwrap();
     let schema = "schema:\n  schema_id: xmjd6\nspeller:\n  alphabet: abc\npunctuator:\n  import_preset: symbols\n";
     std::fs::write(root.join("xmjd6.schema.yaml"), schema).unwrap();
-    std::fs::File::open(root.join("xmjd6.schema.yaml"))
-        .unwrap()
-        .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
-        .unwrap();
+    crate::set_test_mtime(&root.join("xmjd6.schema.yaml"), std::time::UNIX_EPOCH);
     std::fs::write(root.join("build/xmjd6.schema.yaml"), schema).unwrap();
     let prepared = prepare_with_smoke(&core, "xmjd", &root, Some(&shared), |_, _, _| Ok(())).unwrap();
     assert_eq!(

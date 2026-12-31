@@ -301,10 +301,10 @@ fn parse_schema_yaml_for_dicts(
     shared_data_dir: &Path,
     schema_id: &str,
 ) -> (Vec<String>, Vec<String>, Vec<AlgebraRule>) {
+    let build_dir = keytao_core::RuntimeDirs::build_dir(runtime_user_dir)
+        .unwrap_or_else(|_| runtime_user_dir.join("build"));
     let candidates = [
-        runtime_user_dir
-            .join("build")
-            .join(format!("{schema_id}.schema.yaml")),
+        build_dir.join(format!("{schema_id}.schema.yaml")),
         runtime_user_dir.join(format!("{schema_id}.schema.yaml")),
         shared_data_dir.join(format!("{schema_id}.schema.yaml")),
     ];

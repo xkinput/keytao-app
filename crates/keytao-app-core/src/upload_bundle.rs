@@ -1480,9 +1480,10 @@ mod streaming_tests {
         let compiled = "schema: {schema_id: b}\nspeller: {alphabet: a}\nengine: {filters: [lua_filter@filter]}\n";
         fs::write(root.join("build/b.schema.yaml"), compiled).unwrap();
         for (name, seconds) in [("b.schema.yaml", 1), ("build/b.schema.yaml", 2)] {
-            fs::File::open(root.join(name)).unwrap().set_times(fs::FileTimes::new().set_modified(
-                std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)
-            )).unwrap();
+            crate::set_test_mtime(
+                &root.join(name),
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds),
+            );
         }
         let mut smoked = false;
         verified(root, None, &["b".into()], |source, id, key| {

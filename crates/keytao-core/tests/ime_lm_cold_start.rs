@@ -67,6 +67,8 @@ fn ime_lm_filter_loads_on_cold_start_without_root_sentence_model_files() {
         root.to_string_lossy().into_owned(),
     )
     .unwrap();
+    #[cfg(target_os = "windows")]
+    keytao_core::mark_windows_rime_build_repair_complete(&root).unwrap();
     let compiled_schema = std::fs::read_to_string(
         root.join("build")
             .join(format!("{}.schema.yaml", smoke_fixture::SCHEMA_ID)),

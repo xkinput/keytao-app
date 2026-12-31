@@ -91,6 +91,33 @@ pub use events::{CoreEvent, EventSink};
 pub use state::AppState;
 
 #[cfg(test)]
+pub(crate) fn set_test_mtime(path: &std::path::Path, modified: SystemTime) {
+    let file = {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+            };
+            let mut opts = fs::OpenOptions::new();
+            if fs::metadata(path).is_ok_and(|meta| meta.is_dir()) {
+                opts.access_mode(FILE_WRITE_ATTRIBUTES.0)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0);
+            } else {
+                opts.write(true);
+            }
+            opts.open(path).unwrap()
+        }
+        #[cfg(not(windows))]
+        {
+            fs::File::open(path).unwrap()
+        }
+    };
+    file.set_times(fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+}
+
+#[cfg(test)]
 fn run_librime_test_in_child(name: &str) -> bool {
     const CASE: &str = "KEYTAO_APP_CORE_LIBRIME_TEST";
     if std::env::var(CASE).as_deref() == Ok(name) {

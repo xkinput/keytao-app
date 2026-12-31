@@ -205,7 +205,17 @@ jobs:
         shell: pwsh
         run: |
           . ./vendor/librime/windows-x64/env.ps1
-          cargo test --locked --no-fail-fast -p keytao-theme -p keytao-windows-ime -p keytao-windows-ime-server -p keytao-ime-ipc -p keytao-voice -p keytao-voice-helper -- --test-threads=1
+          $failed = $false
+          # `scheme_sync::devices_tests` uses isolated temp dirs without librime (~8 min single-threaded on Windows).
+          cargo test --locked --no-fail-fast -p keytao-app-core --lib scheme_sync::devices_tests -- --test-threads=4
+          if ($LASTEXITCODE -ne 0) { $failed = $true }
+          cargo test --locked --no-fail-fast -p keytao-app-core --lib -- --test-threads=1 --skip scheme_sync::devices_tests
+          if ($LASTEXITCODE -ne 0) { $failed = $true }
+          cargo test --locked --no-fail-fast -p keytao-app-core --test '*' -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { $failed = $true }
+          cargo test --locked --no-fail-fast -p keytao-core -p keytao-theme -p keytao-windows-ime -p keytao-windows-ime-server -p keytao-ime-ipc -p keytao-voice -p keytao-voice-helper -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { $failed = $true }
+          if ($failed) { exit 1 }
       # Same compiler and CRT as scripts/build-windows-ime.ps1 -Arch arm64, in minutes
       # instead of a whole trial release.
       - name: Build the ARM64 voice helper

@@ -66,7 +66,7 @@ mod tests {
     #[test]
     fn atomic_write_error_includes_operation_and_destination() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("missing/example.schema.yaml");
+        let path = directory.path().join("missing").join("example.schema.yaml");
         let error = write_file_atomic(&path, b"replacement").unwrap_err();
         assert!(error.to_string().contains("写入文件"));
         assert!(error.to_string().contains(path.to_str().unwrap()));

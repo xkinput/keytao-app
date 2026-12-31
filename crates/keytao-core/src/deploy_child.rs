@@ -1000,7 +1000,10 @@ mod tests {
             let dirs = crate::RuntimeDirs::resolve(&root, &shared).unwrap();
             assert_eq!(dirs.active_package_key.as_deref(), Some("local-fixture"));
             assert_eq!(dirs.user_data_dir, root.join("runtime/local-fixture"));
-            assert_eq!(dirs.staging_dir, dirs.user_data_dir.join("build"));
+            assert_eq!(
+                dirs.staging_dir,
+                crate::RuntimeDirs::build_dir(&dirs.user_data_dir).unwrap()
+            );
             assert_eq!(
                 dirs.shared_data_dir,
                 root.join("scheme-packages/local/local-fixture/files")
@@ -1206,8 +1209,8 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         );
-        let build = runtime.join("build");
-        let other_build = other.join("build");
+        let build = RuntimeDirs::build_dir(&runtime).unwrap();
+        let other_build = RuntimeDirs::build_dir(&other).unwrap();
         for (build, size) in [(&build, 7), (&other_build, 3)] {
             let compiled: serde_yaml::Value = serde_yaml::from_slice(
                 &fs::read(build.join(format!("{SCHEMA}.schema.yaml"))).unwrap(),

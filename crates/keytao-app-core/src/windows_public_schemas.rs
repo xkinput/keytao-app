@@ -654,7 +654,8 @@ fn deploy_isolated_public_package(
     let _worker_lock = acquire_public_worker_lock(root, key)?;
     let control_root =
         keytao_core::default_user_data_dir().ok_or("cannot determine Rime directory")?;
-    let dirs = RuntimeDirs::for_package(&control_root, shared, key).ok_or("unknown public package")?;
+    let dirs = RuntimeDirs::resolve_for_package(&control_root, shared, key)
+        .map_err(|reason| format!("unknown public package {key}: {reason}"))?;
     let english_dir = (key != EASY_EN_ADDON_ID)
         .then(|| {
             RuntimeDirs::for_package(&control_root, shared, EASY_EN_ADDON_ID)

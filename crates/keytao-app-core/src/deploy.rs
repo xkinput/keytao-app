@@ -777,7 +777,7 @@ async fn deploy_package_mode<#[cfg(target_os = "android")] F: std::future::Futur
     }
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", all(target_os = "windows", test)))]
         if keytao_core::default_user_data_dir().as_deref() != Some(root) {
             let shared = deploy_shared_data_dir(core, root);
             return deploy_isolated_in_process_target(core, root, shared, mode)
@@ -803,8 +803,8 @@ async fn switch_cached_package(
         return Ok(false);
     }
     let key = &target.package_key;
-    let dirs = RuntimeDirs::for_package(root, shared, key)
-        .ok_or_else(|| format!("无法读取方案包：{}", target.package_name))?;
+    let dirs = RuntimeDirs::resolve_for_package(root, shared, key)
+        .map_err(|reason| format!("无法读取方案包 {}：{reason}", target.package_name))?;
     if !keytao_core::isolated_deploy::rime_package_build_ready(root, &dirs) {
         return Ok(false);
     }
@@ -1498,7 +1498,7 @@ pub async fn deploy_isolated_in_process(
     deploy_isolated_in_process_target(core, root, shared, IsolatedDeploy::All).await
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "ios", all(target_os = "windows", test)))]
 async fn deploy_isolated_in_process_target(
     core: &Core,
     root: &Path,
@@ -1514,7 +1514,7 @@ async fn deploy_isolated_in_process_target(
     )
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "ios", all(target_os = "windows", test)))]
 async fn deploy_isolated_in_process_with_repair<Repair, RepairFut>(
     core: &Core,
     root: &Path,
@@ -1549,7 +1549,7 @@ where
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "ios", all(target_os = "windows", test)))]
 async fn deploy_isolated_in_process_once(
     core: &Core,
     root: &Path,

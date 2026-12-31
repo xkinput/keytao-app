@@ -971,9 +971,11 @@ fn windows_normal_path(path: &Path) -> String {
 
 #[cfg(target_os = "windows")]
 pub fn windows_app_shared_data_dir(core: &Core) -> Option<String> {
-    windows_ime_runtime_dir(core)
-        .map(|dir| dir.join("rime-data"))
-        .filter(|dir| dir.join("default.yaml").is_file())
+    let dir = windows_ime_runtime_dir(core).map(|dir| dir.join("rime-data"));
+    // The tests run without an installed input method.
+    #[cfg(test)]
+    let dir = dir.or_else(|| Some(core.env().resource_dir.join("runtime").join("rime-data")));
+    dir.filter(|dir| dir.join("default.yaml").is_file())
         .map(|dir| windows_normal_path(&dir))
 }
 

@@ -63,6 +63,8 @@ fn native_fixture(name: &str) -> Option<(ImeRuntime, PathBuf)> {
     smoke_fixture::write(&dir).unwrap();
     let runtime = ImeRuntime::with_dirs(&dir, dir.to_string_lossy().into_owned()).with_ime_host();
     runtime.init().unwrap();
+    #[cfg(target_os = "windows")]
+    mark_windows_rime_build_repair_complete(&dir).unwrap();
     Some((runtime, dir))
 }
 
