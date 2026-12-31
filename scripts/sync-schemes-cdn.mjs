@@ -63,6 +63,7 @@ export const SENSEVOICE_LICENSE_REPO = "FunAudioLLM/SenseVoiceSmall"
 export const SENSEVOICE_FILE_NAME = "sensevoice-small-q8.gguf"
 export const SENSEVOICE_LICENSE_FILE_NAME = "MODEL_LICENSE.md"
 export const SENSEVOICE_CREDIT = "SenseVoiceSmall by FunAudioLLM / FunASR, Alibaba Group"
+export const HANDWRITING_KEY_PREFIX = "schemes/packages/models/handwriting-"
 export const KNOWN_SENSEVOICE_REPOS = [
   "SenseVoiceSmall",
   "SenseVoiceSmall-GGUF",
@@ -1731,6 +1732,9 @@ export async function syncSchemesCdn({
       ...collectManifestKeys(previous),
     ])
     for (const key of await storage.listKeys("schemes/packages/")) {
+      // Handwriting models are addressed directly by pinned sha256 in the App (not listed
+      // in manifest.json), and older versions must stay available for older Apps.
+      if (key.startsWith(HANDWRITING_KEY_PREFIX)) continue
       if (!activeKeys.has(key)) await storage.deleteObject(key)
     }
   }
