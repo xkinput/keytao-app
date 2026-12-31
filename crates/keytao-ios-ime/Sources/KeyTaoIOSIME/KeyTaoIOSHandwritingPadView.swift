@@ -224,18 +224,29 @@ final class KeyTaoIOSHandwritingPadView: UIView {
             fallbackForeground: inkRgba,
             minRatio: 3.0
         )
-        let accentRgba = KeyTaoColorMath.compositeOver(accentRaw, background: padBase)
+        var accentRgba = KeyTaoColorMath.compositeOver(accentRaw, background: padBase)
 
-        let preferredOnAccent = isDark
-            ? KeyTaoRgba(red: 16, green: 33, blue: 60, alpha: 255)
-            : KeyTaoRgba(red: 255, green: 255, blue: 255, alpha: 255)
+        let white = KeyTaoRgba(red: 255, green: 255, blue: 255, alpha: 255)
+        let darkInk = KeyTaoRgba(red: 16, green: 33, blue: 60, alpha: 255)
+        if !isDark {
+            // In light themes, keep crisp white button text (matching approved mockup) by
+            // deepening a mid-tone accent just enough to achieve >= 4.5:1 against white.
+            var factor = 0.92
+            while KeyTaoColorMath.contrastRatio(white, accentRgba) < 4.55 && factor >= 0.55 {
+                accentRgba = KeyTaoRgba(
+                    red: max(0, Int((Double(accentRgba.red) * factor).rounded())),
+                    green: max(0, Int((Double(accentRgba.green) * factor).rounded())),
+                    blue: max(0, Int((Double(accentRgba.blue) * factor).rounded())),
+                    alpha: 255
+                )
+                factor -= 0.06
+            }
+        }
+        let preferredOnAccent = isDark ? darkInk : white
         let onAccentRgba = KeyTaoColorMath.readableForeground(
             preferred: preferredOnAccent,
             over: accentRgba,
-            fallbacks: [
-                KeyTaoRgba(red: 255, green: 255, blue: 255, alpha: 255),
-                KeyTaoRgba(red: 16, green: 24, blue: 38, alpha: 255),
-            ],
+            fallbacks: [white, darkInk],
             minRatio: 4.5
         )
 
