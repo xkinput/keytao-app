@@ -28,8 +28,6 @@ pub struct BridgeInfo {
     pub bundled_scheme_directory: Option<String>,
     #[frb(default = false)]
     pub app_update_prereleases: bool,
-    #[frb(default = "flutter")]
-    pub app_update_runtime: String,
     pub website_origin: Option<String>,
     #[frb(default = false)]
     pub website_hidden: bool,
@@ -225,14 +223,8 @@ pub struct AppUpdateDto {
     #[frb(default = "")]
     pub tag_name: String,
     #[serde(default)]
-    #[frb(default = "flutter")]
-    pub runtime: String,
-    #[serde(default)]
     #[frb(default = "stable")]
     pub channel: String,
-    #[serde(default)]
-    #[frb(default = "flutter")]
-    pub current_runtime: String,
     #[serde(default)]
     #[frb(default = "")]
     pub notes: String,

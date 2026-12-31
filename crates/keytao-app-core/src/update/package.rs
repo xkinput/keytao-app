@@ -1,4 +1,4 @@
-use super::{AppUpdateInfo, includes_prereleases, parse_version, update_runtime};
+use super::{AppUpdateInfo, includes_prereleases, parse_version};
 use crate::{
     AppRuntime, Core,
     cdn::{AppReleaseIndex, CdnReleaseAsset},
@@ -31,23 +31,19 @@ const PACKAGE_ASSET_SUFFIXES: &[&str] = &[
 ];
 
 pub(crate) struct VerifiedPackage {
-    runtime: AppRuntime,
     version: Version,
     path: PathBuf,
     digest: [u8; 32],
 }
 
 pub(super) fn install_mode(info: &AppUpdateInfo) -> &'static str {
-    let current_runtime =
-        AppRuntime::from_str_opt(&info.current_runtime).unwrap_or(AppRuntime::Flutter);
-    let target_runtime = AppRuntime::from_str_opt(&info.runtime).unwrap_or(current_runtime);
-    if target_runtime != current_runtime {
+    if info.tag_name.starts_with("exact-") {
         return "link";
     }
-    match package_suffix(current_runtime) {
+    match package_suffix(AppRuntime::Flutter) {
         None => "link",
         #[cfg(windows)]
-        Some(_) if super::windows::can_restart(current_runtime) => "restart",
+        Some(_) if super::windows::can_restart(AppRuntime::Flutter) => "restart",
         #[cfg(target_os = "linux")]
         Some(suffix)
             if linux_can_upgrade(&info.current_version, &info.latest_version)
@@ -88,10 +84,8 @@ fn package_suffix(runtime: AppRuntime) -> Option<&'static str> {
     }
 }
 
-fn validate_version_for_runtime(
+fn validate_version(
     current: &str,
-    current_runtime: AppRuntime,
-    target_runtime: AppRuntime,
     requested: &str,
     include_prereleases: bool,
 ) -> Result<Version, String> {
@@ -100,36 +94,26 @@ fn validate_version_for_runtime(
     if !include_prereleases && !requested.pre.is_empty() {
         return Err("升级版本不适用于当前 KeyTao 通道".into());
     }
-    if target_runtime == current_runtime && requested <= current {
+    if requested <= current {
         return Err("升级版本不适用于当前 KeyTao".into());
     }
     Ok(requested)
 }
 
-#[cfg(test)]
-fn validate_version(
-    current: &str,
-    requested: &str,
-    include_prereleases: bool,
-) -> Result<Version, String> {
-    validate_version_for_runtime(
-        current,
-        AppRuntime::Flutter,
-        AppRuntime::Flutter,
-        requested,
-        include_prereleases,
-    )
-}
-
 fn package_asset<'a>(
     index: &'a AppReleaseIndex,
     tag: &str,
-    runtime: AppRuntime,
     version: &Version,
     suffix: &str,
 ) -> Option<&'a CdnReleaseAsset> {
-    let release = index.releases.iter().find(|release| release.tag == tag)?;
-    let prefix = runtime.asset_prefix();
+    if tag.starts_with("exact-") {
+        return None;
+    }
+    let release = index.releases.iter().find(|release| {
+        release.tag == tag
+            && (release.runtime.is_empty() || release.runtime.eq_ignore_ascii_case("flutter"))
+    })?;
+    let prefix = AppRuntime::Flutter.asset_prefix();
     let find = |suffix: &str| {
         let name = format!("{prefix}{version}-{suffix}");
         release.assets.iter().find(|asset| asset.name == name)
@@ -194,8 +178,8 @@ fn verified_update_cache(cache_root: &Path) -> Result<Option<PathBuf>, String> {
     Ok(Some(cache))
 }
 
-fn cached_package_version_for_runtime(name: &str, runtime: AppRuntime) -> Option<Version> {
-    let name = name.strip_prefix(runtime.asset_prefix())?;
+fn cached_package_version(name: &str) -> Option<Version> {
+    let name = name.strip_prefix(AppRuntime::Flutter.asset_prefix())?;
     let release = PACKAGE_ASSET_SUFFIXES
         .iter()
         .find_map(|suffix| name.strip_suffix(suffix))?;
@@ -228,10 +212,8 @@ fn remove_cached_file(path: &Path) -> bool {
 
 fn prune_cached_updates_at(
     cache: &Path,
-    active_runtime: AppRuntime,
-    target_runtime: AppRuntime,
     installed: &Version,
-    pending: Option<(AppRuntime, &str)>,
+    pending: Option<&str>,
     now: SystemTime,
 ) -> bool {
     if ![cache.parent().unwrap_or(cache), cache].into_iter().all(|dir| {
@@ -243,8 +225,7 @@ fn prune_cached_updates_at(
     let Ok(entries) = fs::read_dir(cache) else {
         return false;
     };
-    let mut flutter_candidates = Vec::new();
-    let mut exact_candidates = Vec::new();
+    let mut candidates = Vec::new();
     let mut stale_temps = Vec::new();
     for entry in entries.flatten() {
         let Ok(name) = entry.file_name().into_string() else {
@@ -264,44 +245,26 @@ fn prune_cached_updates_at(
                 continue;
             }
         }
-        if let Some(version) = cached_package_version_for_runtime(&name, AppRuntime::Flutter) {
-            flutter_candidates.push((version, name, path));
-        } else if let Some(version) = cached_package_version_for_runtime(&name, AppRuntime::Exact) {
-            exact_candidates.push((version, name, path));
+        if let Some(version) = cached_package_version(&name) {
+            candidates.push((version, name, path));
         } else if is_stale_temp_entry(&name, &meta, now) {
             stale_temps.push(path);
         }
     }
 
     let mut had_retryable_error = false;
-    for (runtime, candidates) in [
-        (AppRuntime::Flutter, &flutter_candidates),
-        (AppRuntime::Exact, &exact_candidates),
-    ] {
-        let keep = pending
-            .and_then(|(pending_runtime, name)| (pending_runtime == runtime).then_some(name))
-            .or_else(|| {
-                if runtime == active_runtime {
-                    candidates
-                        .iter()
-                        .filter(|(version, _, _)| version > installed)
-                        .max_by(|a, b| a.0.cmp(&b.0))
-                        .map(|(_, name, _)| name.as_str())
-                } else if runtime == target_runtime {
-                    candidates
-                        .iter()
-                        .max_by(|a, b| a.0.cmp(&b.0))
-                        .map(|(_, name, _)| name.as_str())
-                } else {
-                    None
-                }
-            });
-        for (_, name, path) in candidates {
-            if keep == Some(name.as_str()) {
-                continue;
-            }
-            had_retryable_error |= remove_cached_file(path);
+    let keep = pending.or_else(|| {
+        candidates
+            .iter()
+            .filter(|(version, _, _)| version > installed)
+            .max_by(|a, b| a.0.cmp(&b.0))
+            .map(|(_, name, _)| name.as_str())
+    });
+    for (_, name, path) in &candidates {
+        if keep == Some(name.as_str()) {
+            continue;
         }
+        had_retryable_error |= remove_cached_file(path);
     }
     for path in stale_temps {
         had_retryable_error |= remove_cached_file(&path);
@@ -317,18 +280,9 @@ pub(crate) fn prune_app_update_cache(core: &Core) {
     let Ok(Some(cache)) = verified_update_cache(&cache_root) else {
         return;
     };
-    let active_runtime = core.runtime();
-    let target_runtime = update_runtime(core);
     let had_retryable_error =
         if let Ok(_lease) = crate::package_fs::file_lease(&cache.join(".lease"), false) {
-            prune_cached_updates_at(
-                &cache,
-                active_runtime,
-                target_runtime,
-                &installed,
-                None,
-                SystemTime::now(),
-            )
+            prune_cached_updates_at(&cache, &installed, None, SystemTime::now())
         } else {
             false
         };
@@ -344,14 +298,7 @@ pub(crate) fn prune_app_update_cache(core: &Core) {
                     return;
                 };
                 if let Ok(_lease) = crate::package_fs::file_lease(&cache.join(".lease"), false) {
-                    prune_cached_updates_at(
-                        &cache,
-                        active_runtime,
-                        target_runtime,
-                        &installed,
-                        None,
-                        SystemTime::now(),
-                    );
+                    prune_cached_updates_at(&cache, &installed, None, SystemTime::now());
                 }
             });
     }
@@ -393,27 +340,20 @@ pub async fn download_app_update(core: &Core, requested: &str) -> Result<bool, S
 
 async fn download_app_update_inner(core: &Core, requested: &str) -> Result<bool, String> {
     let mut package = core.app_update_package.lock().await;
-    let current_runtime = core.runtime();
-    let target_runtime = update_runtime(core);
-    if target_runtime != current_runtime {
-        return Ok(false);
-    }
-    let version = validate_version_for_runtime(
+    let version = validate_version(
         &core.env().app_version,
-        current_runtime,
-        target_runtime,
         requested,
         includes_prereleases(core),
     )?;
-    let Some(suffix) = tokio::task::spawn_blocking(move || package_suffix(current_runtime))
+    let Some(suffix) = tokio::task::spawn_blocking(move || package_suffix(AppRuntime::Flutter))
         .await
         .map_err(|error| error.to_string())?
     else {
         return Ok(false);
     };
-    let tag = target_runtime.format_tag(&version);
+    let tag = AppRuntime::Flutter.format_tag(&version);
     let index = crate::cdn::app_release_index().await?;
-    let Some(asset) = package_asset(&index, &tag, target_runtime, &version, suffix) else {
+    let Some(asset) = package_asset(&index, &tag, &version, suffix) else {
         return Ok(false);
     };
     let filename = asset.name.clone();
@@ -463,10 +403,8 @@ async fn download_app_update_inner(core: &Core, requested: &str) -> Result<bool,
         if let Some(installed) = installed {
             prune_cached_updates_at(
                 &cache,
-                current_runtime,
-                target_runtime,
                 &installed,
-                Some((target_runtime, &filename)),
+                Some(&filename),
                 SystemTime::now(),
             );
         }
@@ -475,7 +413,6 @@ async fn download_app_update_inner(core: &Core, requested: &str) -> Result<bool,
     .await
     .map_err(|error| error.to_string())??;
     *package = Some(VerifiedPackage {
-        runtime: target_runtime,
         version,
         path,
         digest,
@@ -502,15 +439,8 @@ async fn open_app_update_package_inner(
 ) -> Result<String, String> {
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(unused_mut))]
     let mut package = core.app_update_package.lock().await;
-    let current_runtime = core.runtime();
-    let target_runtime = update_runtime(core);
-    if target_runtime != current_runtime {
-        return Err("跨客户端版本线切换不支持一键安装".into());
-    }
-    let version = validate_version_for_runtime(
+    let version = validate_version(
         &core.env().app_version,
-        current_runtime,
-        target_runtime,
         requested,
         includes_prereleases(core),
     )?;
@@ -520,9 +450,8 @@ async fn open_app_update_package_inner(
     }
     let verified = package
         .as_ref()
-        .filter(|package| package.runtime == target_runtime && package.version == version)
+        .filter(|package| package.version == version)
         .ok_or("请先下载并校验此版本的升级包")?;
-    let current_runtime = core.runtime();
     let path = verified.path.clone();
     let digest = verified.digest;
     let installed_path = tokio::task::spawn_blocking(move || {
@@ -530,25 +459,23 @@ async fn open_app_update_package_inner(
         #[cfg(windows)]
         {
             let _keep_locked = file;
-            super::windows::open_installer(current_runtime, &path, restart)?;
+            super::windows::open_installer(AppRuntime::Flutter, &path, restart)?;
         }
         #[cfg(target_os = "linux")]
         if restart {
-            let suffix = package_suffix(current_runtime)
+            let suffix = package_suffix(AppRuntime::Flutter)
                 .ok_or("当前 Linux 安装来源已变化，请重新检查更新")?;
             super::linux::install_update(&path, suffix, digest, file)?;
             remove_cached_file(&path);
         }
         #[cfg(target_os = "macos")]
         if restart {
-            let _ = current_runtime;
             super::macos::install_update(&path, digest, file)?;
             remove_cached_file(&path);
         }
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
             let _keep_verified = file;
-            let _ = current_runtime;
             if restart {
                 return Err("当前平台需要在系统安装程序中升级".into());
             }
@@ -586,8 +513,7 @@ mod tests {
     fn package_must_belong_to_the_exact_release_and_architecture() {
         let version = Version::new(1, 2, 16);
         let find = |index: &AppReleaseIndex, tag: &str, suffix: &str| {
-            package_asset(index, tag, AppRuntime::Flutter, &version, suffix)
-                .map(|asset| asset.name.clone())
+            package_asset(index, tag, &version, suffix).map(|asset| asset.name.clone())
         };
         let universal = "keytao-app-1.2.16-macos.dmg";
         let only_universal = index(&[universal, "exact-1.2.16-linux-x86_64.rpm"]);
@@ -704,14 +630,7 @@ mod tests {
         fs::write(protected_dir.join("personal.userdb"), b"dictionary").unwrap();
 
         let now = SystemTime::now();
-        assert!(!prune_cached_updates_at(
-            dir.path(),
-            AppRuntime::Flutter,
-            AppRuntime::Flutter,
-            &installed,
-            None,
-            now,
-        ));
+        assert!(!prune_cached_updates_at(dir.path(), &installed, None, now));
         for removed in [
             older_dmg,
             current_dmg,
@@ -720,11 +639,12 @@ mod tests {
             older_rpm,
             current_apk,
             pending_dmg,
-            old_exact,
         ] {
             assert!(!dir.path().join(removed).exists(), "{removed}");
         }
         assert!(dir.path().join(newest_dmg).is_file());
+        // Files belonging to another product line are treated as foreign and left alone.
+        assert!(dir.path().join(old_exact).is_file());
 
         // When a specific pending installer is verified, supersede even higher cached versions.
         let universal = "keytao-app-1.2.18-macos.dmg";
@@ -734,16 +654,14 @@ mod tests {
         fs::write(dir.path().join(newer_win), b"test").unwrap();
         assert!(!prune_cached_updates_at(
             dir.path(),
-            AppRuntime::Flutter,
-            AppRuntime::Flutter,
             &installed,
-            Some((AppRuntime::Flutter, pending_dmg)),
+            Some(pending_dmg),
             now,
         ));
         assert!(!dir.path().join(newest_dmg).exists());
         assert!(!dir.path().join(universal).exists());
         assert!(!dir.path().join(newer_win).exists());
-        for retained in [pending_dmg, downloading, foreign_dmg, foreign_exe] {
+        for retained in [pending_dmg, downloading, old_exact, foreign_dmg, foreign_exe] {
             assert!(dir.path().join(retained).is_file(), "{retained}");
         }
         assert_eq!(
@@ -755,14 +673,12 @@ mod tests {
         let future = now + STALE_TEMP_AGE + Duration::from_secs(5);
         assert!(!prune_cached_updates_at(
             dir.path(),
-            AppRuntime::Flutter,
-            AppRuntime::Flutter,
             &installed,
-            Some((AppRuntime::Flutter, pending_dmg)),
+            Some(pending_dmg),
             future,
         ));
         assert!(!dir.path().join(downloading).exists());
-        for retained in [pending_dmg, foreign_dmg, foreign_exe] {
+        for retained in [pending_dmg, old_exact, foreign_dmg, foreign_exe] {
             assert!(dir.path().join(retained).is_file(), "{retained}");
         }
     }
@@ -786,8 +702,6 @@ mod tests {
 
         prune_cached_updates_at(
             &cache,
-            AppRuntime::Flutter,
-            AppRuntime::Flutter,
             &Version::parse("2.0.0").unwrap(),
             None,
             SystemTime::now(),
@@ -816,18 +730,14 @@ mod tests {
     }
 
     #[test]
-    fn major_upgrade_uses_one_click_mode_and_cross_runtime_uses_link() {
+    fn major_upgrade_uses_one_click_mode() {
         let minor = super::super::app_update_info_from_entries(
             "3.0.4",
-            AppRuntime::Flutter,
-            AppRuntime::Flutter,
             false,
             &[("v3.0.5".into(), "https://example/v3.0.5".into())],
         );
         let major = super::super::app_update_info_from_entries(
             "3.0.4",
-            AppRuntime::Flutter,
-            AppRuntime::Flutter,
             false,
             &[("v4.0.0".into(), "https://example/v4.0.0".into())],
         );
@@ -836,33 +746,10 @@ mod tests {
         if package_suffix(AppRuntime::Flutter).is_some() {
             assert!(matches!(install_mode(&major), "package" | "restart"));
         }
-
-        let to_exact = super::super::app_update_info_from_entries(
-            "3.0.4",
-            AppRuntime::Flutter,
-            AppRuntime::Exact,
-            true,
-            &[(
-                "exact-v6.0.0-alpha.1".into(),
-                "https://github.com/xkinput/keytao-app/releases/tag/exact-v6.0.0-alpha.1".into(),
-            )],
-        );
-        assert!(to_exact.has_update);
-        assert_eq!(install_mode(&to_exact), "link");
-
-        let to_flutter = super::super::app_update_info_from_entries(
-            "6.0.0-alpha.1",
-            AppRuntime::Exact,
-            AppRuntime::Flutter,
-            false,
-            &[("v4.0.0".into(), "https://example/v4.0.0".into())],
-        );
-        assert!(to_flutter.has_update);
-        assert_eq!(install_mode(&to_flutter), "link");
     }
 
     #[tokio::test]
-    async fn download_app_update_refuses_other_client_runtime() {
+    async fn download_and_open_refuse_exact_packages() {
         let dir = tempfile::tempdir().unwrap();
         let core = Core::new(
             crate::AppEnv {
@@ -875,16 +762,62 @@ mod tests {
             std::sync::Arc::new(crate::tests::NullSink),
         )
         .unwrap();
-        super::super::set_app_update_runtime(&core, "exact")
-            .await
-            .unwrap();
         super::super::set_app_update_prereleases(&core, true)
             .await
             .unwrap();
         let cdn = TestCdn::start().await;
-        let result = with_test_cdn_base(&cdn.base, download_app_update(&core, "6.0.0-alpha.1"))
-            .await;
-        assert_eq!(result, Ok(false));
+        let exact_asset = cdn.file("keytao-exact-6.0.0-alpha.1-macos-arm64.dmg", b"exact-dmg");
+        cdn.release_index(json!({
+            "schemaVersion": 1,
+            "latest": {
+                "flutter": { "stable": null, "alpha": null },
+                "exact": { "stable": null, "alpha": "exact-v6.0.0-alpha.1" }
+            },
+            "releases": [
+                {
+                    "tag": "exact-v6.0.0-alpha.1",
+                    "version": "6.0.0-alpha.1",
+                    "runtime": "exact",
+                    "prerelease": true,
+                    "assets": [with(exact_asset.clone(), json!({"name": "keytao-exact-6.0.0-alpha.1-macos-arm64.dmg"}))]
+                },
+                {
+                    "tag": "v6.0.0-alpha.2",
+                    "version": "6.0.0-alpha.2",
+                    "runtime": "exact",
+                    "prerelease": true,
+                    "assets": [with(exact_asset.clone(), json!({"name": "keytao-app-6.0.0-alpha.2-macos-arm64.dmg"}))]
+                },
+                {
+                    "tag": "v6.0.0-alpha.3",
+                    "version": "6.0.0-alpha.3",
+                    "runtime": "flutter",
+                    "prerelease": true,
+                    "assets": [with(exact_asset, json!({"name": "keytao-exact-6.0.0-alpha.3-macos-arm64.dmg"}))]
+                }
+            ]
+        }));
+
+        // 1. exact-v* version string is rejected outright without touching the CDN.
+        assert!(
+            with_test_cdn_base(&cdn.base, download_app_update(&core, "exact-v6.0.0-alpha.1"))
+                .await
+                .is_err()
+        );
+        assert!(
+            open_app_update_package(&core, "exact-v6.0.0-alpha.1", false)
+                .await
+                .is_err()
+        );
         assert!(cdn.requests().is_empty());
+
+        // 2. Numeric versions that only match exact-* tags, runtime=="exact", or keytao-exact-* assets are refused.
+        for version in ["6.0.0-alpha.1", "6.0.0-alpha.2", "6.0.0-alpha.3"] {
+            let result = with_test_cdn_base(&cdn.base, download_app_update(&core, version)).await;
+            assert_eq!(result, Ok(false), "{version}");
+            assert!(open_app_update_package(&core, version, false).await.is_err(), "{version}");
+        }
+        assert!(cdn.requests().iter().all(|path| path == "/releases/app/index.json"));
+        assert_only_the_cdn_was_contacted();
     }
 }

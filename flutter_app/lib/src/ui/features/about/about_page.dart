@@ -81,7 +81,7 @@ class AboutPage extends StatelessWidget {
 
   Widget _update(BuildContext context) {
     final c = controller;
-    // Another line or channel means another package.
+    // Another channel means another package.
     ValueChanged<T>? change<T>(Future<bool> Function(T) save) =>
         c.canChangeAppUpdateChannel
         ? (value) async {
@@ -102,18 +102,6 @@ class AboutPage extends StatelessWidget {
               options: const {false: '正式版', true: '测试版'},
               value: c.appUpdatePrereleases,
               onChanged: change(c.setAppUpdatePrereleases),
-            ),
-          ),
-        ),
-        SettingTile(
-          label: '客户端版本线',
-          control: _Airy(
-            Segmented(
-              key: const ValueKey('app-update-runtime'),
-              label: '客户端版本线',
-              options: const {'flutter': 'Flutter', 'exact': 'Exact'},
-              value: c.appUpdateRuntime,
-              onChanged: change(c.setAppUpdateRuntime),
             ),
           ),
         ),

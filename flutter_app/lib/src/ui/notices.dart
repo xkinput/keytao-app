@@ -117,9 +117,6 @@ class AppUpdateView {
     return '$latest，${AppStrings.currentVersion(update.currentVersion)}';
   }
 
-  /// The client the update belongs to.
-  String get runtime => update.runtime == 'exact' ? 'Exact' : 'Flutter';
-
   /// Progress or the last error.
   Widget? details() {
     if (controller.appUpdateBusy) {
@@ -258,19 +255,11 @@ Future<void> showAppUpdateDialog(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           spacing: AppSpace.s16,
           children: [
-            Row(
-              spacing: AppSpace.s12,
-              children: [
-                Expanded(
-                  child: Text(
-                    view.version,
-                    style: AppType.body
-                        .merge(AppType.tabular)
-                        .copyWith(color: AppPalette.of(context).muted),
-                  ),
-                ),
-                StatusBadge(view.runtime),
-              ],
+            Text(
+              view.version,
+              style: AppType.body
+                  .merge(AppType.tabular)
+                  .copyWith(color: AppPalette.of(context).muted),
             ),
             ?view.details(),
             if (notes.isNotEmpty) UpdateNotes(notes),

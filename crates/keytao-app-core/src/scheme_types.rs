@@ -51,9 +51,7 @@ pub struct AppUpdateInfo {
     pub release_url: String,
     pub install_mode: Option<String>,
     pub tag_name: String,
-    pub runtime: String,
     pub channel: String,
-    pub current_runtime: String,
     pub notes: String,
 }
 

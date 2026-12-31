@@ -670,7 +670,7 @@ void main() {
   });
 
   testWidgets(
-    'major version upgrade downloads in one click and Flutter to Exact opens release link',
+    'major version upgrade downloads in one click and About omits runtime line selector',
     (tester) async {
       final core = _AboutCore();
       RustLib.initMock(api: core);
@@ -681,7 +681,6 @@ void main() {
           appVersion: '3.0.4',
           userRoot: '/isolated/keytao',
           appUpdatePrereleases: false,
-          appUpdateRuntime: 'flutter',
         ),
       );
       addTearDown(controller.dispose);
@@ -694,9 +693,7 @@ void main() {
               'https://github.com/xkinput/keytao-app/releases/tag/v4.0.0',
           installMode: 'restart',
           tagName: 'v4.0.0',
-          runtime: 'flutter',
           channel: 'stable',
-          currentRuntime: 'flutter',
         ),
       );
       await controller.checkAppUpdateNow();
@@ -704,37 +701,13 @@ void main() {
       expect(controller.canDownloadAppUpdate, isTrue);
 
       await _mount(tester, controller);
+      expect(find.text('更新频道'), findsOneWidget);
+      expect(find.text('客户端版本线'), findsNothing);
+      expect(find.text('Exact'), findsNothing);
+      expect(find.byKey(const ValueKey('app-update-runtime')), findsNothing);
       expect(find.text('下载升级包'), findsOneWidget);
       expect(find.text('请先卸载当前版本后再安装'), findsNothing);
       expect(find.text('前往发布页手动下载'), findsNothing);
-
-      const exactUrl =
-          'https://github.com/xkinput/keytao-app/releases/tag/exact-v6.0.0-alpha.1';
-      core.update = Completer<AppUpdateDto>()
-        ..complete(
-          const AppUpdateDto(
-            currentVersion: '3.0.4',
-            latestVersion: '6.0.0-alpha.1',
-            hasUpdate: true,
-            releaseUrl: exactUrl,
-            installMode: 'link',
-            tagName: 'exact-v6.0.0-alpha.1',
-            runtime: 'exact',
-            channel: 'alpha',
-            currentRuntime: 'flutter',
-          ),
-        );
-      await controller.checkAppUpdateNow();
-      await tester.pumpAndSettle();
-      expect(controller.appUpdateAction, AppUpdateAction.openLink);
-      expect(find.text('前往下载'), findsOneWidget);
-      expect(find.text('请先卸载当前版本后再安装'), findsNothing);
-      expect(find.text('下载升级包'), findsNothing);
-
-      expect(await controller.openAppUpdate(), isTrue);
-      expect(controller.openedUrls, [exactUrl]);
-      expect(core.downloads, isEmpty);
-      expect(core.installerCalls, isEmpty);
     },
   );
 
@@ -794,7 +767,6 @@ void main() {
           appVersion: '3.0.4-alpha.12',
           userRoot: '/tmp/keytao',
           appUpdatePrereleases: true,
-          appUpdateRuntime: 'flutter',
         ),
         runDesktopOpen: (executable, arguments) async {
           openedCommands.add((executable, List<String>.from(arguments)));
@@ -811,9 +783,7 @@ void main() {
           releaseUrl: 'https://github.com/xkinput/keytao-app/releases/tag/v3.0.4-alpha.13',
           installMode: 'restart',
           tagName: 'v3.0.4-alpha.13',
-          runtime: 'flutter',
           channel: 'alpha',
-          currentRuntime: 'flutter',
         ),
       );
       core.download.complete(true);

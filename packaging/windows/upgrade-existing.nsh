@@ -28,12 +28,12 @@ Function PrepareExistingInstallation
 !else
   ReadRegStr $R0 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\KeyTao" "ClientRuntime"
   ${If} $R0 == "exact"
-    Abort "Detected an existing KeyTao (Exact) installation. Please uninstall the existing version before installing KeyTao (Flutter)."
+    Abort "Detected an incompatible existing KeyTao installation. Please uninstall the existing version before installing KeyTao."
   ${ElseIf} ${FileExists} "$INSTDIR\keytao-app.exe"
   ${AndIf} ${FileExists} "$INSTDIR\rime.dll"
   ${AndIfNot} ${FileExists} "$INSTDIR\flutter_windows.dll"
   ${AndIfNot} ${FileExists} "$INSTDIR\keytao_app_bridge.dll"
-    Abort "Detected an existing KeyTao (Exact) installation. Please uninstall the existing version before installing KeyTao (Flutter)."
+    Abort "Detected an incompatible existing KeyTao installation. Please uninstall the existing version before installing KeyTao."
   ${ElseIf} ${FileExists} "$INSTDIR\flutter_windows.dll"
   ${AndIf} ${FileExists} "$INSTDIR\keytao_app_bridge.dll"
     ; Flutter upgrades replace the owned payload in place. This also repairs
