@@ -16,6 +16,7 @@ internal object KeytaoTablerIcons {
     const val CHEVRON_DOWN = "\uea5f"
     const val CHEVRON_UP = "\uea62"
     const val REFRESH = "\ueb13"
+    const val DOWNLOAD = "\uea96"
     const val ARROW_RIGHT = "\uea1f"
     const val WORLD = "\ueb54"
     const val MOOD_SMILE = "\ueaf7"
@@ -36,6 +37,7 @@ internal object KeytaoTablerIcons {
     const val FALLBACK_CHEVRON_DOWN = "▾"
     const val FALLBACK_CHEVRON_UP = "⌃"
     const val FALLBACK_REFRESH = "↻"
+    const val FALLBACK_DOWNLOAD = "↓"
     const val FALLBACK_ARROW_RIGHT = "→"
     const val FALLBACK_CAPS_LOCK = "⇪"
 
@@ -120,6 +122,7 @@ internal object KeytaoTablerIcons {
         CHEVRON_DOWN -> FALLBACK_CHEVRON_DOWN
         CHEVRON_UP -> FALLBACK_CHEVRON_UP
         REFRESH -> FALLBACK_REFRESH
+        DOWNLOAD -> FALLBACK_DOWNLOAD
         ARROW_RIGHT -> FALLBACK_ARROW_RIGHT
         WORLD -> "🌐"
         MOOD_SMILE -> "☺"
