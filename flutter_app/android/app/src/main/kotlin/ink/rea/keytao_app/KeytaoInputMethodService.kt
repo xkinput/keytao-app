@@ -94,12 +94,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         dismissCard = { dismissQuickAddPopup() },
     )
     private val ioExecutor = Executors.newSingleThreadExecutor()
-    private val handwritingRecognizeExecutorDelegate = lazy {
-        Executors.newSingleThreadExecutor { runnable ->
-            Thread(runnable, "keytao-hw-rec").apply { isDaemon = true }
-        }
-    }
-    private val handwritingRecognizeExecutor by handwritingRecognizeExecutorDelegate
     private val handwritingDownloadExecutorDelegate = lazy {
         Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "keytao-hw-dl").apply { isDaemon = true }
@@ -201,9 +195,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                 }
 
                 override fun runUnloadAsync() {
-                    if (!handwritingRecognizeExecutorDelegate.isInitialized() || handwritingRecognizeExecutor.isShutdown) {
-                        return
-                    }
+                    if (!handwritingRecognizeExecutorDelegate.isInitialized()) return
                     handwritingRecognizeExecutor.execute {
                         if (KeytaoNativeBridge.handwritingIsLoaded()) {
                             KeytaoNativeBridge.handwritingUnload()
@@ -634,10 +626,6 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         codeSuggestDispatcher.shutdown()
         candidateExecutor.shutdownNow()
         ioExecutor.shutdownNow()
-        if (handwritingRecognizeExecutorDelegate.isInitialized()) {
-            handwritingRecognizeExecutor.shutdown()
-            runCatching { handwritingRecognizeExecutor.awaitTermination(250, TimeUnit.MILLISECONDS) }
-        }
         if (handwritingDownloadExecutorDelegate.isInitialized()) {
             handwritingDownloadExecutor.shutdownNow()
         }
@@ -6804,6 +6792,16 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         keyCode == KeyEvent.KEYCODE_CAPS_LOCK || keyCode == KeyEvent.KEYCODE_LANGUAGE_SWITCH
 
     companion object {
+        // The native recognizer exists once per process, so its queue does too: a service being
+        // destroyed and its successor may overlap. Each job checks and loads the model itself,
+        // so an unload queued by the old service costs a reload, never a written character.
+        private val handwritingRecognizeExecutorDelegate = lazy {
+            Executors.newSingleThreadExecutor { runnable ->
+                Thread(runnable, "keytao-hw-rec").apply { isDaemon = true }
+            }
+        }
+        private val handwritingRecognizeExecutor by handwritingRecognizeExecutorDelegate
+
         private const val defaultUnavailableMessage = "请先在 KeyTao App 安装键道方案"
         private const val preparingMessage = "正在准备 KeyTao 输入法"
         private const val clipboardTextMaxChars = 20_000
