@@ -138,7 +138,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private var handwritingCandidates: [KeyTaoHandwritingCandidate] = []
     private var handwritingSelectedIndex: Int = 0
     private var handwritingReplaceable: Bool = false
+    private var handwritingReplaceableText: String?
     private var handwritingBackspaceConsumedSession: Bool = false
+    private let deferredEdgeGestureRecognizers = NSHashTable<UIGestureRecognizer>.weakObjects()
 
     public override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge {
         if keyboardView?.hasVisibleHandwritingPad == true {
@@ -329,6 +331,14 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     deinit {
+        handwritingAutoCommitWorkItem?.cancel()
+        handwritingIdleUnloadWorkItem?.cancel()
+        handwritingDownloader?.invalidateAndCancel()
+        handwritingRuntime?.unloadForIdle()
+        for recognizer in deferredEdgeGestureRecognizers.allObjects {
+            recognizer.delaysTouchesBegan = true
+        }
+        deferredEdgeGestureRecognizers.removeAllObjects()
         wordCardSuggestDebounceWorkItem?.cancel()
         wordCardSuggestCancelForTesting?()
         wordCardSuggestClient?.invalidateAndCancel()
@@ -620,8 +630,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         guard hostTextMutationDepth == 0 else {
             return
         }
-        if refreshInputDocumentIfNeeded(), currentState.hasComposition {
-            resetInputContextCaches(resetNavigation: false, preserveComposition: true)
+        if refreshInputDocumentIfNeeded() {
+            invalidateHandwritingReplaceIfHostDiverged()
+            if currentState.hasComposition {
+                resetInputContextCaches(resetNavigation: false, preserveComposition: true)
+            }
         }
         reloadIfNeeded()
         keyboardView?.updateInputModeSwitchKey(visible: needsInputModeSwitchKey)
@@ -737,9 +750,6 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         let documentChanged = currentDocumentIdentifier() != inputDocumentIdentifier
-        if !documentChanged {
-            invalidateHandwritingReplace()
-        }
         resetInputContextCaches(
             resetNavigation: documentChanged,
             preserveComposition: !documentChanged && !hasTypingHostMarkedText,
@@ -753,9 +763,6 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             return
         }
         let documentChanged = currentDocumentIdentifier() != inputDocumentIdentifier
-        if !documentChanged {
-            invalidateHandwritingReplace()
-        }
         resetInputContextCaches(
             resetNavigation: documentChanged,
             preserveComposition: !documentChanged && !hasTypingHostMarkedText,
@@ -767,8 +774,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         super.selectionDidChange(textInput)
         aiPanel?.editorChanged()
         guard hostTextMutationDepth == 0 else { return }
-        if refreshInputDocumentIfNeeded(), currentState.hasComposition {
-            resetInputContextCaches(resetNavigation: false, preserveComposition: true)
+        if refreshInputDocumentIfNeeded() {
+            invalidateHandwritingReplaceIfHostDiverged()
+            if currentState.hasComposition {
+                resetInputContextCaches(resetNavigation: false, preserveComposition: true)
+            }
         }
         applyHostTraits()
         checkClipboardChangeCount(automatic: true)
@@ -4078,6 +4088,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             cancelWordCardSuggest(invalidateSession: true)
             return
         }
+        invalidateHandwritingReplace()
         wordCardSubmitGeneration &+= 1
         cancelWordCardSuggest(invalidateSession: true)
         wordCardModel.close()
@@ -4097,6 +4108,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func selectWordCardField(_ field: KeyTaoWordCardField) {
         guard wordCardModel.isOpen else { return }
+        invalidateHandwritingReplace()
         if currentState.hasComposition, engine.nativeReady {
             currentState = engine.clearComposition().withoutTransientCommit()
             keyboardView?.update(state: currentState)
@@ -4123,6 +4135,14 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         syncWordCardSuggestTrigger()
     }
 
+    private func replaceWordCardText(previousText: String, deleteChars: Int, with text: String) {
+        guard wordCardModel.isOpen else { return }
+        if wordCardModel.replaceTrailingText(previousText, deleteChars: deleteChars, with: text) {
+            updateCloudBar()
+            syncWordCardSuggestTrigger()
+        }
+    }
+
     private func backspaceWordCard() {
         guard wordCardModel.isOpen else { return }
         _ = wordCardModel.backspace()
@@ -4136,6 +4156,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             showNotice("剪贴板为空")
             return
         }
+        invalidateHandwritingReplace()
         if wordCardModel.pasteIntoWord(text) {
             updateCloudBar()
             syncWordCardSuggestTrigger()
@@ -5657,9 +5678,20 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func configureHandwritingEdgeTouches(enabled: Bool) {
         setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
-        guard enabled, let recognizers = view.window?.gestureRecognizers else { return }
-        for recognizer in recognizers where recognizer.delaysTouchesBegan {
-            recognizer.delaysTouchesBegan = false
+        applyHandwritingEdgeTouches(enabled: enabled, recognizers: view.window?.gestureRecognizers ?? [])
+    }
+
+    func applyHandwritingEdgeTouches(enabled: Bool, recognizers: [UIGestureRecognizer]) {
+        if enabled {
+            for recognizer in recognizers where recognizer.delaysTouchesBegan {
+                recognizer.delaysTouchesBegan = false
+                deferredEdgeGestureRecognizers.add(recognizer)
+            }
+        } else {
+            for recognizer in deferredEdgeGestureRecognizers.allObjects {
+                recognizer.delaysTouchesBegan = true
+            }
+            deferredEdgeGestureRecognizers.removeAllObjects()
         }
     }
 
@@ -5690,6 +5722,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     private func handleHandwritingDisappear() {
+        configureHandwritingEdgeTouches(enabled: false)
         guard let model = handwritingModel else { return }
         handwritingBackspaceConsumedSession = false
         let outputs = model.onKeyboardDisappear()
@@ -5710,13 +5743,31 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     private func invalidateHandwritingReplace() {
+        handwritingReplaceableText = nil
         guard let model = handwritingModel,
               model.sessionState.replaceable || model.sessionState.phase == .writing else { return }
         let outputs = model.onInvalidateReplace()
         applyHandwritingOutputs(outputs)
     }
 
+    /// Reuses the same `textDocumentProxy` check as `applyInlineCorrection` on post-change
+    /// (`textDidChange`/`selectionDidChange`) callbacks: late XPC echoes of our own commit or
+    /// replace still end with `expected` and have no selection, so `.replaceable` survives;
+    /// cursor movement, selection, or external App edits diverge and invalidate immediately.
+    private func invalidateHandwritingReplaceIfHostDiverged() {
+        guard let expected = handwritingReplaceableText, !expected.isEmpty,
+              !wordCardModel.isOpen,
+              keyboardView?.isEmojiSearching != true else { return }
+        let proxy = textDocumentProxy
+        let diverged = (proxy.selectedText?.isEmpty == false)
+            || (proxy.documentContextBeforeInput.map { !$0.hasSuffix(expected) } ?? false)
+        if diverged {
+            invalidateHandwritingReplace()
+        }
+    }
+
     private func resetHandwritingForContextChange() {
+        handwritingReplaceableText = nil
         guard let model = handwritingModel else { return }
         handwritingBackspaceConsumedSession = false
         let outputs = model.onReset(discardPendingKeys: true)
@@ -5857,6 +5908,15 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         applyHandwritingOutputs(outputs)
     }
 
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, handwritingPadSizeDidChange size: CGSize) {
+        guard let model = handwritingModel else { return }
+        let outputs = model.onPadSizeChanged(
+            areaWidth: Float(size.width),
+            areaHeight: Float(size.height)
+        )
+        applyHandwritingOutputs(outputs)
+    }
+
     func keyboardView(
         _ view: KeyTaoIOSKeyboardView,
         handwritingStrokeDown pointerID: Int,
@@ -5864,9 +5924,9 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         y: Float,
         areaWidth: Float,
         areaHeight: Float
-    ) {
+    ) -> Bool {
         handleVoiceUserInteraction()
-        guard refreshInputDocumentIfNeeded() else { return }
+        guard refreshInputDocumentIfNeeded() else { return false }
         // Contract Section 4: there is never a Rime composition while strokes exist.
         if currentState.hasComposition {
             apply(engine.clearComposition())
@@ -5880,6 +5940,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             areaHeight: areaHeight
         )
         applyHandwritingOutputs(outputs)
+        return model.isTrackingPointer(pointerID)
     }
 
     func keyboardView(
@@ -6002,7 +6063,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 )
                 self.applyHandwritingOutputs(next)
             }
-        case .requestModelLoad(let path):
+        case .requestModelLoad(let path, let loadID):
             let runtime = handwritingRuntime ?? KeyTaoIOSHandwritingRuntime()
             handwritingRuntime = runtime
             runtime.loadFile(path: path) { [weak self] outcome in
@@ -6010,18 +6071,24 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 let next: [KeyTaoHandwritingModelOutput<KeyTaoKeyCommand>]
                 switch outcome {
                 case .loaded:
-                    next = model.onModelLoadResult(succeeded: true, path: path, unloadedDuringLoad: false)
+                    next = model.onModelLoadResult(succeeded: true, path: path, unloadedDuringLoad: false, loadID: loadID)
                 case .failed:
-                    next = model.onModelLoadResult(succeeded: false, path: path, unloadedDuringLoad: false)
+                    next = model.onModelLoadResult(succeeded: false, path: path, unloadedDuringLoad: false, loadID: loadID)
                 case .unloadedDuringLoad:
-                    next = model.onModelLoadResult(succeeded: false, path: path, unloadedDuringLoad: true)
+                    next = model.onModelLoadResult(succeeded: false, path: path, unloadedDuringLoad: true, loadID: loadID)
                 }
                 self.applyHandwritingOutputs(next)
             }
-        case .requestModelUnload:
-            handwritingRuntime?.unload()
+        case .requestModelUnload(let force):
+            if force {
+                handwritingRuntime?.unload()
+            } else {
+                handwritingRuntime?.unloadForIdle()
+            }
         case .deleteCorruptModelFile(let path):
-            try? FileManager.default.removeItem(atPath: path)
+            let runtime = handwritingRuntime ?? KeyTaoIOSHandwritingRuntime()
+            handwritingRuntime = runtime
+            runtime.deleteCorruptFile(atPath: path)
         case .requestRecognize(let req):
             guard let runtime = handwritingRuntime else { return }
             runtime.recognize(request: req) { [weak self] result, rawJson in
@@ -6029,10 +6096,10 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 let next = model.onRecognitionResult(result, rawJson: rawJson, nowMs: self.handwritingNowMs())
                 self.applyHandwritingOutputs(next)
             }
-        case .startDownload(let info):
+        case .startDownload(let info, let downloadID):
             guard let resolved = handwritingModelsDirectory() else {
                 if let model = handwritingModel {
-                    applyHandwritingOutputs(model.onDownloadFailed(kind: .appGroupUnavailable))
+                    applyHandwritingOutputs(model.onDownloadFailed(downloadID: downloadID, kind: .appGroupUnavailable))
                 }
                 return
             }
@@ -6045,15 +6112,15 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
                 callbacks: KeyTaoIOSHandwritingDownloader.Callbacks(
                     onProgress: { [weak self] done, total in
                         guard let self, let model = self.handwritingModel else { return }
-                        self.applyHandwritingOutputs(model.onDownloadProgress(done: done, total: total))
+                        self.applyHandwritingOutputs(model.onDownloadProgress(downloadID: downloadID, done: done, total: total))
                     },
                     onSuccess: { [weak self] verifiedPath in
                         guard let self, let model = self.handwritingModel else { return }
-                        self.applyHandwritingOutputs(model.onDownloadSucceeded(verifiedPath: verifiedPath))
+                        self.applyHandwritingOutputs(model.onDownloadSucceeded(downloadID: downloadID, verifiedPath: verifiedPath))
                     },
                     onFailure: { [weak self] kind in
                         guard let self, let model = self.handwritingModel else { return }
-                        self.applyHandwritingOutputs(model.onDownloadFailed(kind: kind))
+                        self.applyHandwritingOutputs(model.onDownloadFailed(downloadID: downloadID, kind: kind))
                     }
                 )
             )
@@ -6077,6 +6144,11 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             handwritingCandidates = candidates
             handwritingSelectedIndex = selectedIndex
             handwritingReplaceable = replaceable
+            if replaceable && candidates.indices.contains(selectedIndex) {
+                handwritingReplaceableText = candidates[selectedIndex].text
+            } else if handwritingModel?.sessionState.phase != .writing {
+                handwritingReplaceableText = nil
+            }
             keyboardView?.updateHandwritingHasCandidates(!candidates.isEmpty)
             updateKeyboardState()
         case .updatePadUIState(let state, let animateReadyFade):
@@ -6131,7 +6203,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         keyboardView?.clearClipboardSuggestion(consume: true)
         invalidateCloudPredictionContext()
         if wordCardModel.isOpen {
-            appendWordCardText(text)
+            replaceWordCardText(previousText: previousText, deleteChars: deleteChars, with: text)
             return
         }
         if keyboardView?.isEmojiSearching == true {
