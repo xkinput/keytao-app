@@ -191,6 +191,33 @@ Future<void> downloadCloudPackage({required String id}) =>
 Future<void> deleteCloudPackage({required String id}) =>
     RustLib.instance.api.crateApiCoreDeleteCloudPackage(id: id);
 
+Future<CloudUsageDto> getCloudUsage() =>
+    RustLib.instance.api.crateApiCoreGetCloudUsage();
+
+Future<List<CloudItemDto>> listCloudItems({required String kind}) =>
+    RustLib.instance.api.crateApiCoreListCloudItems(kind: kind);
+
+Future<CloudItemDto> setCloudItemSynced({
+  required String kind,
+  required String key,
+  required bool synced,
+}) => RustLib.instance.api.crateApiCoreSetCloudItemSynced(
+  kind: kind,
+  key: key,
+  synced: synced,
+);
+
+Future<CloudItemDto> downloadCloudItem({
+  required String kind,
+  required String key,
+}) => RustLib.instance.api.crateApiCoreDownloadCloudItem(kind: kind, key: key);
+
+Future<void> deleteCloudItem({required String kind, required String key}) =>
+    RustLib.instance.api.crateApiCoreDeleteCloudItem(kind: kind, key: key);
+
+Future<CloudItemsSyncResultDto> syncCloudItems({required bool force}) =>
+    RustLib.instance.api.crateApiCoreSyncCloudItems(force: force);
+
 Future<List<UserWordDto>> listUserWords({required String schemeKey}) =>
     RustLib.instance.api.crateApiCoreListUserWords(schemeKey: schemeKey);
 
@@ -910,6 +937,9 @@ Future<ActiveKeyboardStatusDto> getActiveKeyboardStatus() =>
 Future<KeyboardSummaryDto> applyKeyboard({required String id}) =>
     RustLib.instance.api.crateApiCoreApplyKeyboard(id: id);
 
+Future<bool> applySyncedKeyboard({required String id}) =>
+    RustLib.instance.api.crateApiCoreApplySyncedKeyboard(id: id);
+
 Future<void> deleteKeyboard({required String id}) =>
     RustLib.instance.api.crateApiCoreDeleteKeyboard(id: id);
 
@@ -1094,19 +1124,23 @@ Future<CloudPredictionSettingsDto> setCloudPredictionSettings({
   settings: settings,
 );
 
-Future<InputHabitsSettingsDto> getInputHabitsSettings() =>
-    RustLib.instance.api.crateApiCoreGetInputHabitsSettings();
+Future<InputMemoryStateDto> getInputMemoryState() =>
+    RustLib.instance.api.crateApiCoreGetInputMemoryState();
 
-Future<InputHabitsSettingsDto> setInputHabitsSettings({
-  required InputHabitsSettingsDto settings,
-}) =>
-    RustLib.instance.api.crateApiCoreSetInputHabitsSettings(settings: settings);
+Future<InputMemoryStateDto> setInputMemoryEnabled({required bool enabled}) =>
+    RustLib.instance.api.crateApiCoreSetInputMemoryEnabled(enabled: enabled);
 
-Future<BigInt> getInputHabitsCount() =>
-    RustLib.instance.api.crateApiCoreGetInputHabitsCount();
+Future<InputMemoryStateDto> answerCloudConsent({required bool allow}) =>
+    RustLib.instance.api.crateApiCoreAnswerCloudConsent(allow: allow);
 
-Future<void> clearInputHabits() =>
-    RustLib.instance.api.crateApiCoreClearInputHabits();
+Future<InputMemoryStateDto> syncInputMemory({required bool force}) =>
+    RustLib.instance.api.crateApiCoreSyncInputMemory(force: force);
+
+Future<InputMemoryStateDto> clearInputMemory() =>
+    RustLib.instance.api.crateApiCoreClearInputMemory();
+
+Future<InputMemoryStateDto> dismissInputMemoryReminder({required int step}) =>
+    RustLib.instance.api.crateApiCoreDismissInputMemoryReminder(step: step);
 
 Future<String> previewCandidates({int? size}) =>
     RustLib.instance.api.crateApiCorePreviewCandidates(size: size);

@@ -1447,6 +1447,24 @@ final class KeyTaoIOSEngine {
         }
     }
 
+    /// Query the core for a due memory reminder step off the key path on the
+    /// serial startup queue (after any queued `syncInputHabits()`).
+    func checkMemoryReminderAsync(completion: @escaping (_ step: Int?) -> Void) {
+        startupQueue.async {
+            let raw = keytao_memory_reminder_step()
+            let step = raw > 0 ? Int(raw) : nil
+            DispatchQueue.main.async { completion(step) }
+        }
+    }
+
+    /// Record `shownKeyboard` atomically in the core on the background queue.
+    func markMemoryReminderShownAsync(step: Int) {
+        guard step > 0 else { return }
+        startupQueue.async {
+            _ = keytao_memory_reminder_shown(UInt32(step))
+        }
+    }
+
     /// Mark the active prediction list as being touched/used by the user so an
     /// in-flight AI reply will not swap or reorder it underneath the finger.
     func markPredictionInUse() {

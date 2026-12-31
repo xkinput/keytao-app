@@ -120,7 +120,8 @@ impl ImeRuntimeSession {
     }
 
     /// Compare the in-memory habit store with the file on disk (called off the
-    /// key path when an input field gets focus or the keyboard is shown).
+    /// key path when an input field gets focus or the keyboard is shown) and
+    /// carry out any waiting learned-word clear.
     pub fn sync_input_habits(&self) {
         if self.prediction.sync_habits_now() {
             let callback = {
@@ -135,6 +136,7 @@ impl ImeRuntimeSession {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback()));
             }
         }
+        PROCESS_RIME.execute_pending_clear_now(&self.dirs.user, true);
     }
 
     /// Control whether habit suggestions are attached synchronously with commits

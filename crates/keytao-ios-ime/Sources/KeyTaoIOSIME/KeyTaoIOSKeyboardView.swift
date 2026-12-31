@@ -47,9 +47,11 @@ protocol KeyTaoIOSKeyboardViewDelegate: AnyObject {
     func keyboardView(_ view: KeyTaoIOSKeyboardView, handwritingStrokeCancel pointerID: Int)
     func keyboardViewDidTapHandwritingDownloadButton(_ view: KeyTaoIOSKeyboardView)
     func keyboardView(_ view: KeyTaoIOSKeyboardView, shouldInterceptHandwritingKeyCommand command: KeyTaoKeyCommand) -> Bool
+    func keyboardViewDidTapMemoryReminderLogin(_ view: KeyTaoIOSKeyboardView)
 }
 
 extension KeyTaoIOSKeyboardViewDelegate {
+    func keyboardViewDidTapMemoryReminderLogin(_ view: KeyTaoIOSKeyboardView) {}
     func keyboardView(_ view: KeyTaoIOSKeyboardView, didConsumeClipboardSuggestions items: [KeyTaoClipboardSuggestionItem]) {}
     func keyboardViewDidUserInteract(_ view: KeyTaoIOSKeyboardView) {}
     func keyboardViewDidRequestVoiceInput(_ view: KeyTaoIOSKeyboardView) -> Bool { false }
@@ -109,6 +111,7 @@ private enum KeyTaoCandidateBarContent {
     case candidates
     case backspaceHint
     case clipboardSuggestion
+    case memoryReminder
     case toolbar
 }
 
@@ -1093,6 +1096,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         let aiPanelLoading: Bool
         let hasValidPostCommitCloudBar: Bool
         let isEmojiSearching: Bool
+        let memoryReminderStep: Int?
     }
 
     private var shadowImageCache: [ShadowCacheKey: CachedShadowImage] = [:]
@@ -1220,7 +1224,8 @@ final class KeyTaoIOSKeyboardView: UIView {
             aiSource: aiRowModel.predictionSource,
             aiPanelLoading: aiPanelLoading,
             hasValidPostCommitCloudBar: hasValidPostCommitCloudBar,
-            isEmojiSearching: isEmojiSearching
+            isEmojiSearching: isEmojiSearching,
+            memoryReminderStep: memoryReminderStep
         )
     }
 
@@ -1530,6 +1535,9 @@ final class KeyTaoIOSKeyboardView: UIView {
     private var backspacePreviewHideWorkItem: DispatchWorkItem?
     private var statusMessageDismissRect: CGRect?
     private var statusMessageDismissPressed = false
+    private var memoryReminderStep: Int?
+    private var memoryReminderActionRect: CGRect?
+    private var memoryReminderActionPressed = false
     private let emojiPreferences = KeyTaoIOSAppGroup.resolve()?.defaults ?? .standard
     private lazy var recentEmojis: [String] = loadRecentList(forKey: Self.recentEmojiPreferenceKey)
     private lazy var recentSymbols: [String] = loadRecentList(forKey: Self.recentSymbolPreferenceKey)
@@ -2248,6 +2256,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         switchHintHideWorkItem?.cancel()
         switchHintMessage = message
         statusMessageDismissPressed = false
+        memoryReminderActionPressed = false
         let workItem = DispatchWorkItem { [weak self] in
             self?.switchHintMessage = nil
             self?.switchHintHideWorkItem = nil
@@ -2266,6 +2275,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         switchHintMessage = nil
         statusMessageDismissRect = nil
         statusMessageDismissPressed = false
+        memoryReminderActionPressed = false
         invalidateLayoutAndDisplay()
     }
 
@@ -3871,6 +3881,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         backspacePreviewPressed = false
         backspacePreviewDismissPressed = false
         statusMessageDismissPressed = false
+        memoryReminderActionPressed = false
         toolbarTouchActive = false
         toolbarDragging = false
         toolbarLongPressConsumed = false
@@ -4068,6 +4079,10 @@ final class KeyTaoIOSKeyboardView: UIView {
             statusMessageDismissPressed = true
             return true
         }
+        if candidateBarContent() == .memoryReminder, memoryReminderActionRect?.contains(point) == true {
+            memoryReminderActionPressed = true
+            return true
+        }
         if candidateMenu != nil {
             pressedCandidateMenuAction = candidateMenuActionRects.first { $0.rect.contains(point) }
             return true
@@ -4189,6 +4204,11 @@ final class KeyTaoIOSKeyboardView: UIView {
         }
         if statusMessageDismissPressed {
             statusMessageDismissPressed = statusMessageDismissRect?.contains(point) == true
+            setNeedsDisplay()
+            return
+        }
+        if memoryReminderActionPressed {
+            memoryReminderActionPressed = memoryReminderActionRect?.contains(point) == true
             setNeedsDisplay()
             return
         }
@@ -4363,6 +4383,17 @@ final class KeyTaoIOSKeyboardView: UIView {
             if activate {
                 performSelectionFeedback(playSound: false)
                 dismissSwitchHint()
+            } else {
+                setNeedsDisplay()
+            }
+            return
+        }
+        if memoryReminderActionPressed || memoryReminderActionRect?.contains(gestureTouchStart) == true {
+            let activate = memoryReminderActionPressed && memoryReminderActionRect?.contains(point) == true
+            clearCandidateOrPanelTouchState()
+            if activate {
+                performSelectionFeedback(playSound: false)
+                delegate?.keyboardViewDidTapMemoryReminderLogin(self)
             } else {
                 setNeedsDisplay()
             }
@@ -5510,6 +5541,7 @@ final class KeyTaoIOSKeyboardView: UIView {
             || barContent == .unifiedSearch
             || barContent == .voiceInput
             || barContent == .clipboardSuggestion
+            || barContent == .memoryReminder
         candidateExpandRect = barContent == .candidates ? expandButtonRect() : nil
         searchFieldRect = .zero
         searchClearRect = nil
@@ -5564,6 +5596,62 @@ final class KeyTaoIOSKeyboardView: UIView {
             backspacePreviewDismissRect = nil
         }
         statusMessageDismissRect = barContent == .statusMessage ? statusMessageDismissLayout() : nil
+        memoryReminderActionRect = barContent == .memoryReminder ? memoryReminderActionRectLayout() : nil
+    }
+
+    func update(memoryReminderStep step: Int?) {
+        let next = (step ?? 0) > 0 ? step : nil
+        guard memoryReminderStep != next else { return }
+        memoryReminderStep = next
+        if next == nil {
+            memoryReminderActionRect = nil
+            memoryReminderActionPressed = false
+        }
+        invalidateLayoutAndDisplay()
+    }
+
+    var currentMemoryReminderStepForTesting: Int? { memoryReminderStep }
+
+    var isShowingMemoryReminderForTesting: Bool {
+        candidateBarContent() == .memoryReminder
+    }
+
+    var memoryReminderActionRectForTesting: CGRect? { memoryReminderActionRect }
+
+    func hasCompetingBarContentForMemoryReminder() -> Bool {
+        candidateMenu != nil
+            || voiceDisplayPhase != .idle
+            || (!state.isPackageSwitcher && usesFullHeightSymbolKeyboard())
+            || candidateBarMessage != nil
+            || functionPanelActive
+            || isEmojiSearching
+            || candidatePanelExpanded
+            || hasActiveComposition
+            || !state.candidatePanel.candidates.isEmpty
+            || !displayedBarPreedit.isEmpty
+            || backspacePreviewText?.isEmpty == false
+            || !visibleClipboardSuggestions.isEmpty
+            || hasValidPostCommitCloudBar
+    }
+
+    private func memoryReminderActionRectLayout() -> CGRect? {
+        guard memoryReminderStep != nil, bounds.width > 0 else { return nil }
+        let barHeight = config.candidateBarHeightDp
+        let font = UIFont.keytaoThemeFont(
+            family: theme.font.effectiveFamily,
+            file: theme.font.effectiveFile,
+            index: theme.font.effectiveIndex,
+            size: 13.5,
+            weight: .semiBold
+        )
+        let actionWidth = ceil((KeyTaoMemoryReminder.actionLabel as NSString).size(withAttributes: [.font: font]).width)
+        let layout = computeMemoryStripLayout(
+            width: bounds.width,
+            barHeight: barHeight,
+            actionTextWidth: actionWidth,
+            leftPadding: panelGap * 1.5
+        )
+        return layout.actionRect
     }
 
     private var candidateBarMessage: String? {
@@ -5651,6 +5739,9 @@ final class KeyTaoIOSKeyboardView: UIView {
         if backspacePreviewText?.isEmpty == false { return .backspaceHint }
         if !candidatePanelExpanded, !hasActiveComposition, !visibleClipboardSuggestions.isEmpty {
             return .clipboardSuggestion
+        }
+        if memoryReminderStep != nil, !candidatePanelExpanded, !hasActiveComposition, !hasValidPostCommitCloudBar {
+            return .memoryReminder
         }
         return .toolbar
     }
@@ -5783,6 +5874,28 @@ final class KeyTaoIOSKeyboardView: UIView {
                 statusElement.accessibilityLabel = "正在识别语音"
                 elements.append(statusElement)
             }
+        }
+        if candidateBarContent() == .memoryReminder, let step = memoryReminderStep, let actionRect = memoryReminderActionRect {
+            let textFrame = CGRect(x: 0, y: 0, width: max(0, actionRect.minX), height: config.candidateBarHeightDp)
+            if textFrame.width > 0 {
+                let textElement = UIAccessibilityElement(accessibilityContainer: self)
+                textElement.accessibilityFrameInContainerSpace = textFrame
+                textElement.accessibilityTraits = .staticText
+                textElement.accessibilityIdentifier = "keytao-memory-reminder-text"
+                textElement.accessibilityLabel = KeyTaoMemoryReminder.message(forStep: step)
+                elements.append(textElement)
+            }
+            let actionElement = KeyTaoActivatingAccessibilityElement(accessibilityContainer: self)
+            actionElement.accessibilityFrameInContainerSpace = actionRect
+            actionElement.accessibilityTraits = .button
+            actionElement.accessibilityIdentifier = "keytao-memory-reminder-login"
+            actionElement.accessibilityLabel = KeyTaoMemoryReminder.actionLabel
+            actionElement.activation = { [weak self] in
+                guard let self else { return false }
+                self.delegate?.keyboardViewDidTapMemoryReminderLogin(self)
+                return true
+            }
+            elements.append(actionElement)
         }
         let viewport = CGRect(x: 0, y: keyboardScrollViewportTop, width: bounds.width, height: keyboardScrollViewportHeight)
         let keywordSnapshot: KeyTaoIOSKeywordStore.Snapshot? = (keyRectsCategorized || isEmojiSearching)
@@ -6257,7 +6370,7 @@ final class KeyTaoIOSKeyboardView: UIView {
         let barHeight = config.candidateBarHeightDp
         let content = candidateBarContent()
         if candidateBackdrop?.isHidden != false && keyGlassBackdrop?.isHidden != false {
-            let background = content == .toolbar || content == .functionPanel || content == .clipboardSuggestion || content == .voiceInput
+            let background = content == .toolbar || content == .functionPanel || content == .clipboardSuggestion || content == .voiceInput || content == .memoryReminder
                 ? theme.mobile.keyboard.toolbar.background : theme.mobile.candidateBar.background
             if background.alpha > 0 {
                 background.uiColor.setFill()
@@ -6381,6 +6494,9 @@ final class KeyTaoIOSKeyboardView: UIView {
             return
         case .clipboardSuggestion:
             drawClipboardSuggestionBar()
+            return
+        case .memoryReminder:
+            drawMemoryReminderStrip()
             return
         case .toolbar:
             break
@@ -8796,6 +8912,93 @@ final class KeyTaoIOSKeyboardView: UIView {
             fixedButton: true
         ))
         return rects
+    }
+
+    private func drawMemoryReminderStrip() {
+        guard let step = memoryReminderStep, bounds.width > 0 else { return }
+        let barHeight = config.candidateBarHeightDp
+        let colors = resolveMemoryStripColors(theme: theme)
+        let textFont = UIFont.keytaoThemeFont(
+            family: theme.font.effectiveFamily,
+            file: theme.font.effectiveFile,
+            index: theme.font.effectiveIndex,
+            size: 13.5,
+            weight: theme.font.weight
+        )
+        let actionFont = UIFont.keytaoThemeFont(
+            family: theme.font.effectiveFamily,
+            file: theme.font.effectiveFile,
+            index: theme.font.effectiveIndex,
+            size: 13.5,
+            weight: .semiBold
+        )
+        let actionTextSize = (KeyTaoMemoryReminder.actionLabel as NSString).size(withAttributes: [.font: actionFont])
+        let layout = computeMemoryStripLayout(
+            width: bounds.width,
+            barHeight: barHeight,
+            actionTextWidth: ceil(actionTextSize.width),
+            leftPadding: panelGap * 1.5
+        )
+
+        drawMemoryHistoryIcon(in: layout.iconRect, color: colors.iconColor.uiColor)
+
+        if layout.textRect.width > 0 {
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineBreakMode = .byTruncatingTail
+            paragraph.alignment = .left
+            let message = KeyTaoMemoryReminder.message(forStep: step) as NSString
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: textFont,
+                .foregroundColor: colors.textColor.uiColor,
+                .paragraphStyle: paragraph,
+            ]
+            let measuredHeight = ceil(message.size(withAttributes: [.font: textFont]).height)
+            let drawRect = CGRect(
+                x: layout.textRect.minX,
+                y: layout.centerY - measuredHeight * 0.5,
+                width: layout.textRect.width,
+                height: measuredHeight
+            )
+            message.draw(with: drawRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: attrs, context: nil)
+        }
+
+        if memoryReminderActionPressed {
+            colors.actionPressedBackground.uiColor.setFill()
+            UIBezierPath(roundedRect: layout.actionRect, cornerRadius: 8).fill()
+        }
+        let actionLabel = KeyTaoMemoryReminder.actionLabel as NSString
+        let actionColor = (memoryReminderActionPressed ? colors.actionPressedTextColor : colors.actionTextColor).uiColor
+        let actionDrawRect = CGRect(
+            x: layout.actionRect.midX - actionTextSize.width * 0.5,
+            y: layout.centerY - actionTextSize.height * 0.5,
+            width: ceil(actionTextSize.width),
+            height: ceil(actionTextSize.height)
+        )
+        actionLabel.draw(in: actionDrawRect, withAttributes: [.font: actionFont, .foregroundColor: actionColor])
+    }
+
+    private func drawMemoryHistoryIcon(in rect: CGRect, color: UIColor) {
+        let scale = rect.width / 24.0
+        let path = UIBezierPath()
+        let center = CGPoint(x: rect.minX + 12.0 * scale, y: rect.minY + 12.0 * scale)
+        let radius = 9.0 * scale
+        // Open circle from ~9:15 clockwise to ~8:15 (Tabler history icon)
+        let startAngle = CGFloat(186.0 * .pi / 180.0)
+        let endAngle = CGFloat((186.0 + 328.0) * .pi / 180.0)
+        path.addArc(withCenter: center, radius: radius, startAngle: startAngle, endAngle: endAngle, clockwise: true)
+        // Counter-clockwise arrow head at lower-left
+        path.move(to: CGPoint(x: rect.minX + 3.05 * scale, y: rect.minY + 19.6 * scale))
+        path.addLine(to: CGPoint(x: rect.minX + 3.05 * scale, y: rect.minY + 15.0 * scale))
+        path.addLine(to: CGPoint(x: rect.minX + 7.65 * scale, y: rect.minY + 15.0 * scale))
+        // Clock hands: 12 o'clock -> center -> 4:30
+        path.move(to: CGPoint(x: rect.minX + 12.0 * scale, y: rect.minY + 8.0 * scale))
+        path.addLine(to: CGPoint(x: rect.minX + 12.0 * scale, y: rect.minY + 12.0 * scale))
+        path.addLine(to: CGPoint(x: rect.minX + 14.5 * scale, y: rect.minY + 14.0 * scale))
+        path.lineWidth = max(1.2, 1.9 * scale)
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+        color.setStroke()
+        path.stroke()
     }
 
     private func drawClipboardSuggestionBar() {

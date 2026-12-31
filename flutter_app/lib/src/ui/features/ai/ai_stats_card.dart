@@ -233,7 +233,7 @@ class _AiAdoptionStatsCardState extends State<AiAdoptionStatsCard> {
                 else
                   statsList,
                 Text(
-                  '仅统计选词与采用次数，绝不记录或上传任何输入词条内容。',
+                  '这里只统计选词与采用次数。',
                   style: AppType.caption.copyWith(color: palette.muted),
                 ),
               ],

@@ -117,6 +117,8 @@ pub use schema_switch_request::{
     read_schema_switch_request, request_schema, schema_switch_applied_generation,
     write_file_atomic, SchemaSwitchRequest, SCHEMA_SWITCH_APPLIED_FILE, SCHEMA_SWITCH_REQUEST_FILE,
 };
+pub mod memory_mailbox;
+pub mod memory_notice;
 mod user_data_sync;
 pub use user_data_sync::{
     cancel_user_data_sync, read_user_data_sync_result, request_user_data_sync, UserDataSyncResult,
@@ -207,7 +209,10 @@ mod rime;
     target_os = "android",
     target_os = "ios"
 ))]
-pub use rime::{deploy, deploy_for_process};
+pub use rime::{
+    active_package_user_dictionaries, deploy, deploy_for_process,
+    export_and_merge_user_dicts_in_scratch, is_valid_user_dict_name,
+};
 
 #[cfg(any(
     target_os = "linux",

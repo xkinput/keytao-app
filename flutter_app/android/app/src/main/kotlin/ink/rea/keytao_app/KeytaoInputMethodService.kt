@@ -476,6 +476,36 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     @Volatile private var privacyMode = InputPrivacyMode()
     private var inputStarted = false
     @Volatile private var directInputEditor = false
+    @Volatile private var currentEditorInputType = InputType.TYPE_NULL
+    private var memoryReminderTimerRunnable: Runnable? = null
+    private val memoryReminderController by lazy {
+        KeytaoMemoryReminderController(
+            scheduleOneSecondTimer = { delayMs, action ->
+                memoryReminderTimerRunnable?.let(mainHandler::removeCallbacks)
+                val runnable = Runnable {
+                    memoryReminderTimerRunnable = null
+                    action()
+                }
+                memoryReminderTimerRunnable = runnable
+                mainHandler.postDelayed(runnable, delayMs)
+            },
+            cancelOneSecondTimer = {
+                memoryReminderTimerRunnable?.let(mainHandler::removeCallbacks)
+                memoryReminderTimerRunnable = null
+            },
+            onDisplayChanged = { step ->
+                keyboardView?.updateMemoryReminder(step)
+            },
+            onCommitShown = { step ->
+                if (::engine.isInitialized) {
+                    engine.runInBackground { engine.markMemoryReminderShown(step) }
+                }
+            },
+            onOpenLogin = {
+                openAppPage("ai-subscribe", "AUTH_REQUIRED")
+            },
+        )
+    }
     private var clipboardListenerRegistered = false
     private var availabilityRefreshPending = false
     private var lastReadiness: Readiness? = null
@@ -609,6 +639,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         stopCursorAnchorMonitoring()
         stopReloadStampObserver()
         cancelVoiceNoSpeechTimeout()
+        memoryReminderController.onKeyboardHidden()
         mainHandler.removeCallbacksAndMessages(null)
         editorUpdateGeneration++
         rimeOptionsGeneration++
@@ -916,6 +947,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         readinessRetryDelayMs = 500L
         mainHandler.removeCallbacks(readinessRetry)
         keyboardView?.beginRenderSession()
+        memoryReminderController.onOpeningStarted()
         applyEditorInfo(info, reloadIfNeeded = true)
         val resetNavigationForShow = !configurationChanging && (navigationResetOnShow || !restarting)
         applySearchLifecycleAction(
@@ -964,6 +996,9 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         }
         if (!configurationChanging) scheduleAvailabilityRefresh()
         drainPendingWordCardPlan()
+        if (!configurationChanging && isInputViewShown) {
+            keyboardView?.post { scheduleMemoryReminderCheck() }
+        }
         logStartInput("input_view", info, restarting, started)
         logMemorySnapshot("start_input_view")
         if (!startupLatencyLogged) {
@@ -975,6 +1010,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     override fun onFinishInputView(finishingInput: Boolean) {
         closeAiPanel()
         releaseHardwareChordKeys()
+        memoryReminderController.onKeyboardHidden()
         keyboardView?.clearActiveKeyTouches()
         keyboardView?.onKeyboardHidden()
         val started = System.nanoTime()
@@ -1017,6 +1053,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         super.onWindowShown()
         windowHiddenDuringConfigChange = false
         if (::engine.isInitialized) engine.runInBackground { engine.syncInputHabits() }
+        keyboardView?.post { scheduleMemoryReminderCheck() }
         keyboardView?.syncHandwritingPadOnShow()
         if (handwritingControllerDelegate.isInitialized() || keyboardView?.hasHandwritingLayout() == true) {
             handwritingController.onKeyboardShownWithPad(keyboardView?.isHandwritingPadVisible() == true)
@@ -1053,6 +1090,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     override fun onWindowHidden() {
         closeAiPanel()
         dismissQuickAddPopup()
+        memoryReminderController.onKeyboardHidden()
         consumedKeyUps.clear()
         releaseHardwareChordKeys()
         keyboardView?.clearActiveKeyTouches()
@@ -1192,6 +1230,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         reloadIfNeeded: Boolean = false,
     ) {
         val inputType = info?.inputType ?: InputType.TYPE_NULL
+        currentEditorInputType = inputType
         val imeOptions = info?.imeOptions ?: EditorInfo.IME_ACTION_NONE
         val nextPrivacy = KeytaoEditorPolicy.resolvePrivacyMode(inputType, imeOptions)
         val nextDirectInput = KeytaoEditorPolicy.isDirectInputEditor(inputType)
@@ -1220,6 +1259,10 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         } else if (directInputChanged) {
             if (directInputEditor) leaveVoiceInput()
             refreshVoiceInput()
+        }
+        // Some hosts move to a password field without a new onStartInputView.
+        if (!isNormalTextFieldForMemoryReminder(inputType, privacyMode)) {
+            memoryReminderController.onCompetingStripAppeared()
         }
         val bypass = !privacyMode.allowsComposing || directInputEditor
         val targetAsciiMode = if (bypass && !bypassAsciiActive) {
@@ -1932,6 +1975,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         super.onShowInputRequested(flags, configChange) || candidateStripOnly
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        memoryReminderController.onKeyPressed()
         if (!runningDeferredDeploymentKey) {
             inputCounts.record("key_down")
             if (!loggedHardwareDevice) logHardwareDevice(event)
@@ -2278,6 +2322,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     private fun openAiPanel() {
+        memoryReminderController.onCompetingStripAppeared()
         val host = keyboardHost ?: return
         dismissQuickAddPopup()
         if (emojiSearchQuery != null) return
@@ -2346,6 +2391,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     override fun onKeyCommand(command: KeyCommand) {
+        memoryReminderController.onKeyPressed()
         if (command.type == KeyCommandTypes.PANEL && command.value == "ai") {
             openAiPanel()
             return
@@ -2489,6 +2535,48 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         keyboardView?.updateState(currentState)
     }
 
+    override fun onMemoryReminderLoginTapped() {
+        memoryReminderController.onLoginTapped()
+    }
+
+    private fun canShowMemoryReminderNow(): Boolean {
+        val view = keyboardView
+        if (serviceDestroyed || !inputViewShown || view?.isShown == false || editorUpdatePending) return false
+        if (!isNormalTextFieldForMemoryReminder(currentEditorInputType, privacyMode)) return false
+        val hasComposition = currentState.hasComposition ||
+            currentState.candidatePanel.candidates.isNotEmpty() ||
+            handwritingController.hasActiveCandidates ||
+            handwritingController.hasActiveStrokesOrWait
+        val hasCompetingUi = (currentState.cloudCandidates.isNotEmpty() && !isEnglishMode()) ||
+            keyboardHost?.aiPanel != null ||
+            currentState.hasVisiblePrediction ||
+            voiceInput.state != KeytaoVoiceInput.State.IDLE ||
+            isWordCardVisible() ||
+            view?.hasCompetingBarContentForMemoryReminder() == true
+        return !hasComposition && !hasCompetingUi
+    }
+
+    private fun scheduleMemoryReminderCheck() {
+        if (!::engine.isInitialized || !inputViewShown || serviceDestroyed) return
+        val windowVisible = keyboardView?.isShown == true
+        val generation = memoryReminderController.beginBackgroundCheck(
+            canShow = canShowMemoryReminderNow(),
+            windowVisible = windowVisible,
+        ) ?: return
+        engine.runInBackground {
+            engine.syncInputHabits()
+            val step = engine.memoryReminderStep()
+            mainHandler.post {
+                if (serviceDestroyed) return@post
+                memoryReminderController.onBackgroundCheckResult(
+                    generation = generation,
+                    step = step,
+                    canShow = canShowMemoryReminderNow(),
+                )
+            }
+        }
+    }
+
     override fun isCloudSuggestionsAllowed(): Boolean = canUseCloudBar()
 
     override fun onHandwritingPadVisibilityChanged(visible: Boolean) {
@@ -2496,6 +2584,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     override fun onHandwritingStrokeDown(x: Float, y: Float, padWidth: Float, padHeight: Float): Boolean {
+        memoryReminderController.onKeyPressed()
         onUserInteraction()
         return handwritingController.onStrokeDown(x, y)
     }
@@ -5224,6 +5313,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         if (chips.isEmpty()) return
         val newest = chips.first()
         newest.text?.let { lastOfferedClip = ClipboardSuggestionOffer(it, newest.timestamp) }
+        memoryReminderController.onCompetingStripAppeared()
         keyboardView?.showRecentClipboardSuggestions(chips, timeoutMs)
     }
 
@@ -5763,6 +5853,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     override fun onVoiceInputRequested(): Boolean {
+        memoryReminderController.onCompetingStripAppeared()
         dismissQuickAddPopup()
         if (emojiSearchQuery != null) return false
         if (voiceInput.state != KeytaoVoiceInput.State.IDLE || !inputViewShown || serviceDestroyed || currentInputConnection == null) return false
@@ -6029,6 +6120,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         clearClipboardSuggestions: Boolean = true,
     ) {
         if (text.isEmpty()) return
+        memoryReminderController.onKeyPressed()
         if (clearClipboardSuggestions) {
             keyboardView?.clearRecentClipboardSuggestion()
         }
@@ -6412,6 +6504,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     }
 
     private fun openWordWindow(request: Map<String, *>): Boolean {
+        memoryReminderController.onCompetingStripAppeared()
         val plan = resolveWordCardAction(
             request = request,
             fallbackPackageKey = engine.loadedPackageKey(),

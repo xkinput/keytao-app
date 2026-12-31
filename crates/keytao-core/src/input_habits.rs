@@ -28,6 +28,8 @@ pub const DESKTOP_HABIT_DELAY_MS: u64 = 400;
 pub const PAUSE_FLUSH_DELAY: Duration = Duration::from_secs(3);
 pub const MAX_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 
+pub const MAX_FORGET_MARKS: usize = 5_000;
+pub const MIN_VALID_UNIX_SECS: u64 = 1_577_836_800; // 2020-01-01T00:00:00Z
 const COMPOUND_MIN_COUNT: u32 = 3;
 const BIGRAM_SEP: char = '\u{1f}';
 const BIGRAM_STACK_BUF: usize = MAX_KEY_CHARS * 4 + 4;
@@ -36,10 +38,11 @@ const CLEAR_LOCK_POLL: Duration = Duration::from_millis(10);
 const COMPACT_MIN_OPS: usize = 512;
 const FORMAT_MAJOR_VERSION: u32 = 1;
 const CLOCK_SKEW_GRACE_SECS: u64 = 3_600;
-const MIN_VALID_UNIX_SECS: u64 = 1_577_836_800; // 2020-01-01T00:00:00Z
 const MAX_READ_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_FULL_READ_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 4 * 1024;
 const READ_BUF_BYTES: usize = 16 * 1024;
+const CLOUD_HABIT_HALF_LIFE_DAYS: f64 = 90.0;
 
 #[cfg(target_os = "ios")]
 pub const DEFAULT_MAX_PAIRS: usize = 4_000;
@@ -440,12 +443,363 @@ pub(crate) enum JournalOp {
     ForgetUnigram {
         a: Box<str>,
         b: Box<str>,
+        forgotten_at: u64,
     },
     ForgetBigram {
         a1: Box<str>,
         a2: Box<str>,
         b: Box<str>,
+        forgotten_at: u64,
     },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HabitUnigram {
+    pub a: String,
+    pub b: String,
+    pub count: u32,
+    pub last_used: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HabitBigram {
+    pub a1: String,
+    pub a2: String,
+    pub b: String,
+    pub count: u32,
+    pub last_used: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HabitForgetUnigram {
+    pub a: String,
+    pub b: String,
+    pub forgotten_at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HabitForgetBigram {
+    pub a1: String,
+    pub a2: String,
+    pub b: String,
+    pub forgotten_at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HabitSnapshot {
+    pub clear_epoch: u64,
+    pub unigrams: Vec<HabitUnigram>,
+    pub bigrams: Vec<HabitBigram>,
+    pub forget_unigrams: Vec<HabitForgetUnigram>,
+    pub forget_bigrams: Vec<HabitForgetBigram>,
+}
+
+impl HabitSnapshot {
+    pub fn live_count(&self) -> usize {
+        self.unigrams.len() + self.bigrams.len()
+    }
+
+    pub fn forget_count(&self) -> usize {
+        self.forget_unigrams.len() + self.forget_bigrams.len()
+    }
+
+    /// Select up to `limit` live habits ranked by 90-day half-life decayed count
+    /// (ties broken deterministically by canonical wire bytes).
+    pub fn select_top_live(
+        &self,
+        limit: usize,
+        now_secs: u64,
+    ) -> (Vec<HabitUnigram>, Vec<HabitBigram>) {
+        if limit == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        if self.live_count() <= limit {
+            return (self.unigrams.clone(), self.bigrams.clone());
+        }
+        let ref_secs = self
+            .unigrams
+            .iter()
+            .map(|u| u.last_used)
+            .chain(self.bigrams.iter().map(|b| b.last_used))
+            .max()
+            .unwrap_or(now_secs);
+        enum Ranked<'a> {
+            U(&'a HabitUnigram),
+            B(&'a HabitBigram),
+        }
+        let mut ranked: Vec<(f64, String, Ranked<'_>)> = Vec::with_capacity(self.live_count());
+        for u in &self.unigrams {
+            ranked.push((
+                habit_ranking_score(u.count, u.last_used, ref_secs),
+                format!("U\t{}\t{}\t{}\t{}", u.a, u.b, u.count, u.last_used),
+                Ranked::U(u),
+            ));
+        }
+        for b in &self.bigrams {
+            ranked.push((
+                habit_ranking_score(b.count, b.last_used, ref_secs),
+                format!(
+                    "B\t{}\t{}\t{}\t{}\t{}",
+                    b.a1, b.a2, b.b, b.count, b.last_used
+                ),
+                Ranked::B(b),
+            ));
+        }
+        ranked.sort_by(|x, y| {
+            y.0.total_cmp(&x.0)
+                .then_with(|| x.1.as_bytes().cmp(y.1.as_bytes()))
+        });
+        let mut unigrams = Vec::new();
+        let mut bigrams = Vec::new();
+        for (_, _, item) in ranked.into_iter().take(limit) {
+            match item {
+                Ranked::U(u) => unigrams.push(u.clone()),
+                Ranked::B(b) => bigrams.push(b.clone()),
+            }
+        }
+        (unigrams, bigrams)
+    }
+}
+
+/// Clamp a future habit timestamp to `now_secs` when `now_secs` is a valid clock.
+pub fn clamp_future_habit_ts(ts: u64, now_secs: u64) -> u64 {
+    if now_secs >= MIN_VALID_UNIX_SECS && ts > now_secs {
+        now_secs
+    } else {
+        ts
+    }
+}
+
+/// Ranking score for cloud / file selection: count with a 90-day half-life.
+pub fn habit_ranking_score(count: u32, last_used: u64, ref_secs: u64) -> f64 {
+    let age_days = ref_secs.saturating_sub(last_used) as f64 / 86_400.0;
+    (count.max(1) as f64) * 0.5_f64.powf(age_days / CLOUD_HABIT_HALF_LIFE_DAYS)
+}
+
+/// Deterministic, commutative, associative, idempotent merge of two habit snapshots
+/// following the cloud memory contract:
+/// - U/B same key: count = max, last_used = max.
+/// - X/Y same key: forgotten_at = max.
+/// - A forget mark wins iff forgotten_at >= live.last_used.
+/// - Habits and forget marks older than 180 days expire.
+/// - If `clear_before_secs` is Some(cut), local entries/marks with time <= cut are dropped.
+pub fn merge_habit_snapshots(
+    local: &HabitSnapshot,
+    incoming: &HabitSnapshot,
+    now_secs: u64,
+    clear_before_secs: Option<u64>,
+) -> HabitSnapshot {
+    use std::collections::BTreeMap;
+
+    let mut unigrams: BTreeMap<(String, String), (u32, u64)> = BTreeMap::new();
+    let mut bigrams: BTreeMap<(String, String, String), (u32, u64)> = BTreeMap::new();
+    let mut forget_u: BTreeMap<(String, String), u64> = BTreeMap::new();
+    let mut forget_b: BTreeMap<(String, String, String), u64> = BTreeMap::new();
+
+    let mut add_u = |u: &HabitUnigram, cut: Option<u64>, clamp_local: bool| {
+        if u.count == 0
+            || u.last_used < MIN_VALID_UNIX_SECS
+            || !is_valid_key(&u.a)
+            || !is_valid_value(&u.b)
+            || has_four_digits_over_parts(&[&u.a, &u.b])
+            || is_expired(u.last_used, now_secs)
+            || cut.is_some_and(|c| u.last_used <= c)
+        {
+            return;
+        }
+        let ts = if clamp_local {
+            clamp_future_habit_ts(u.last_used, now_secs)
+        } else {
+            u.last_used
+        };
+        let key = (u.a.clone(), u.b.clone());
+        unigrams
+            .entry(key)
+            .and_modify(|(c, cur_ts)| {
+                *c = (*c).max(u.count);
+                *cur_ts = (*cur_ts).max(ts);
+            })
+            .or_insert((u.count, ts));
+    };
+
+    let mut add_b = |b: &HabitBigram, cut: Option<u64>, clamp_local: bool| {
+        if b.count == 0
+            || b.last_used < MIN_VALID_UNIX_SECS
+            || !is_valid_bigram(&b.a1, &b.a2)
+            || !is_valid_value(&b.b)
+            || has_four_digits_over_parts(&[&b.a1, &b.a2, &b.b])
+            || is_expired(b.last_used, now_secs)
+            || cut.is_some_and(|c| b.last_used <= c)
+        {
+            return;
+        }
+        let ts = if clamp_local {
+            clamp_future_habit_ts(b.last_used, now_secs)
+        } else {
+            b.last_used
+        };
+        let key = (b.a1.clone(), b.a2.clone(), b.b.clone());
+        bigrams
+            .entry(key)
+            .and_modify(|(c, cur_ts)| {
+                *c = (*c).max(b.count);
+                *cur_ts = (*cur_ts).max(ts);
+            })
+            .or_insert((b.count, ts));
+    };
+
+    let mut add_fu = |f: &HabitForgetUnigram, cut: Option<u64>| {
+        if f.forgotten_at < MIN_VALID_UNIX_SECS
+            || !is_valid_key(&f.a)
+            || !is_valid_value(&f.b)
+            || is_expired(f.forgotten_at, now_secs)
+            || cut.is_some_and(|c| f.forgotten_at <= c)
+        {
+            return;
+        }
+        let key = (f.a.clone(), f.b.clone());
+        forget_u
+            .entry(key)
+            .and_modify(|ts| *ts = (*ts).max(f.forgotten_at))
+            .or_insert(f.forgotten_at);
+    };
+
+    let mut add_fb = |f: &HabitForgetBigram, cut: Option<u64>| {
+        if f.forgotten_at < MIN_VALID_UNIX_SECS
+            || !is_valid_bigram(&f.a1, &f.a2)
+            || !is_valid_value(&f.b)
+            || is_expired(f.forgotten_at, now_secs)
+            || cut.is_some_and(|c| f.forgotten_at <= c)
+        {
+            return;
+        }
+        let key = (f.a1.clone(), f.a2.clone(), f.b.clone());
+        forget_b
+            .entry(key)
+            .and_modify(|ts| *ts = (*ts).max(f.forgotten_at))
+            .or_insert(f.forgotten_at);
+    };
+
+    for u in &local.unigrams {
+        add_u(u, clear_before_secs, true);
+    }
+    for u in &incoming.unigrams {
+        add_u(u, None, false);
+    }
+    for b in &local.bigrams {
+        add_b(b, clear_before_secs, true);
+    }
+    for b in &incoming.bigrams {
+        add_b(b, None, false);
+    }
+    for f in &local.forget_unigrams {
+        add_fu(f, None);
+    }
+    for f in &incoming.forget_unigrams {
+        add_fu(f, None);
+    }
+    for f in &local.forget_bigrams {
+        add_fb(f, None);
+    }
+    for f in &incoming.forget_bigrams {
+        add_fb(f, None);
+    }
+
+    // Apply forget precedence: forget wins when forgotten_at >= live.last_used.
+    forget_u.retain(|key, &mut f_ts| {
+        if let Some(&(_, live_ts)) = unigrams.get(key) {
+            if f_ts >= live_ts {
+                unigrams.remove(key);
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        }
+    });
+    forget_b.retain(|key, &mut f_ts| {
+        if let Some(&(_, live_ts)) = bigrams.get(key) {
+            if f_ts >= live_ts {
+                bigrams.remove(key);
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        }
+    });
+
+    // Cap forget marks to MAX_FORGET_MARKS newest (ties broken by bytes).
+    if forget_u.len() + forget_b.len() > MAX_FORGET_MARKS {
+        enum FKey {
+            U(String, String),
+            B(String, String, String),
+        }
+        let mut all: Vec<(u64, String, FKey)> = Vec::with_capacity(forget_u.len() + forget_b.len());
+        for ((a, b), ts) in forget_u {
+            let line = format!("X\t{a}\t{b}\t{ts}");
+            all.push((ts, line, FKey::U(a, b)));
+        }
+        for ((a1, a2, b), ts) in forget_b {
+            let line = format!("Y\t{a1}\t{a2}\t{b}\t{ts}");
+            all.push((ts, line, FKey::B(a1, a2, b)));
+        }
+        all.sort_by(|x, y| {
+            y.0.cmp(&x.0)
+                .then_with(|| x.1.as_bytes().cmp(y.1.as_bytes()))
+        });
+        all.truncate(MAX_FORGET_MARKS);
+        forget_u = BTreeMap::new();
+        forget_b = BTreeMap::new();
+        for (ts, _, key) in all {
+            match key {
+                FKey::U(a, b) => {
+                    forget_u.insert((a, b), ts);
+                }
+                FKey::B(a1, a2, b) => {
+                    forget_b.insert((a1, a2, b), ts);
+                }
+            }
+        }
+    }
+
+    HabitSnapshot {
+        clear_epoch: local.clear_epoch,
+        unigrams: unigrams
+            .into_iter()
+            .map(|((a, b), (count, last_used))| HabitUnigram {
+                a,
+                b,
+                count,
+                last_used,
+            })
+            .collect(),
+        bigrams: bigrams
+            .into_iter()
+            .map(|((a1, a2, b), (count, last_used))| HabitBigram {
+                a1,
+                a2,
+                b,
+                count,
+                last_used,
+            })
+            .collect(),
+        forget_unigrams: forget_u
+            .into_iter()
+            .map(|((a, b), forgotten_at)| HabitForgetUnigram { a, b, forgotten_at })
+            .collect(),
+        forget_bigrams: forget_b
+            .into_iter()
+            .map(|((a1, a2, b), forgotten_at)| HabitForgetBigram {
+                a1,
+                a2,
+                b,
+                forgotten_at,
+            })
+            .collect(),
+    }
 }
 
 /// A held-back pair waiting for the next commit or a normal context end before
@@ -723,6 +1077,8 @@ pub struct HabitStore {
     heap: Vec<u32>,
     unigrams: HashMap<Arc<str>, Vec<u32>>,
     bigrams: HashMap<Arc<str>, Vec<u32>>,
+    forgotten_unigrams: HashMap<(Arc<str>, Arc<str>), u64>,
+    forgotten_bigrams: HashMap<(Arc<str>, Arc<str>), u64>,
     total_pairs: usize,
     max_pairs: usize,
     scoring: ScoringParams,
@@ -755,6 +1111,8 @@ impl HabitStore {
             heap: Vec::new(),
             unigrams: HashMap::new(),
             bigrams: HashMap::new(),
+            forgotten_unigrams: HashMap::new(),
+            forgotten_bigrams: HashMap::new(),
             total_pairs: 0,
             max_pairs: max_pairs.max(1),
             scoring: ScoringParams::default(),
@@ -919,7 +1277,9 @@ impl HabitStore {
     }
 
     fn snapshot_ops(&self) -> Vec<JournalOp> {
-        let mut ops = Vec::with_capacity(self.total_pairs);
+        let mut ops = Vec::with_capacity(
+            self.total_pairs + self.forgotten_unigrams.len() + self.forgotten_bigrams.len(),
+        );
         for slot in &self.entries {
             let Some(entry) = slot else { continue };
             if entry.is_bigram {
@@ -938,6 +1298,23 @@ impl HabitStore {
                     b: entry.text.as_ref().into(),
                     delta: entry.count,
                     last_used: entry.last_used,
+                });
+            }
+        }
+        for ((a, b), &forgotten_at) in &self.forgotten_unigrams {
+            ops.push(JournalOp::ForgetUnigram {
+                a: a.as_ref().into(),
+                b: b.as_ref().into(),
+                forgotten_at,
+            });
+        }
+        for ((key, b), &forgotten_at) in &self.forgotten_bigrams {
+            if let Some((a1, a2)) = key.split_once(BIGRAM_SEP) {
+                ops.push(JournalOp::ForgetBigram {
+                    a1: a1.into(),
+                    a2: a2.into(),
+                    b: b.as_ref().into(),
+                    forgotten_at,
                 });
             }
         }
@@ -1093,7 +1470,7 @@ impl HabitStore {
             buf.push(b'\n');
         }
         for op in &batch.ops {
-            write_journal_op(&mut buf, op);
+            write_journal_op(&mut buf, op, now_secs);
         }
         let Ok(mut file) = open_owner_only_append(&path) else {
             return FlushOutcome::Retry(batch.ops, false);
@@ -1418,14 +1795,14 @@ impl HabitStore {
         if let Some(a1) = ctx.prev_commit.as_deref() {
             let mut buf = [0u8; BIGRAM_STACK_BUF];
             if let Some(key) = encode_bigram(a1, &ctx.last_commit, &mut buf) {
-                if self.remove_bigram_entry(key, a1, &ctx.last_commit, suggestion, true) {
+                if self.remove_bigram_entry(key, a1, &ctx.last_commit, suggestion, now_secs, true) {
                     removed = true;
                 }
             }
         }
 
         // 2. Direct unigram match on `last_commit`.
-        if self.remove_unigram_entry(&ctx.last_commit, suggestion, true) {
+        if self.remove_unigram_entry(&ctx.last_commit, suggestion, now_secs, true) {
             removed = true;
         }
 
@@ -1442,7 +1819,7 @@ impl HabitStore {
             .map(str::to_owned)
             .collect();
         for key in matching_suffixes {
-            if self.remove_unigram_entry(&key, suggestion, true) {
+            if self.remove_unigram_entry(&key, suggestion, now_secs, true) {
                 removed = true;
             }
         }
@@ -1453,7 +1830,7 @@ impl HabitStore {
         if current.len() >= 2 && current[1] == suggestion {
             let best = &current[0];
             if let Some(second) = suggestion.strip_prefix(best.as_str()) {
-                if !second.is_empty() && self.remove_unigram_entry(best, second, true) {
+                if !second.is_empty() && self.remove_unigram_entry(best, second, now_secs, true) {
                     removed = true;
                 }
             }
@@ -1468,6 +1845,8 @@ impl HabitStore {
         self.heap.clear();
         self.unigrams.clear();
         self.bigrams.clear();
+        self.forgotten_unigrams.clear();
+        self.forgotten_bigrams.clear();
         self.total_pairs = 0;
         self.pending_ops.clear();
         self.pending_ops.shrink_to_fit();
@@ -1496,7 +1875,42 @@ impl HabitStore {
         if self.total_pairs > self.max_pairs {
             self.evict_to_limit();
         }
+        self.forgotten_unigrams
+            .retain(|_, &mut ts| ts >= MIN_VALID_UNIX_SECS && !is_expired(ts, now_secs));
+        self.forgotten_bigrams
+            .retain(|_, &mut ts| ts >= MIN_VALID_UNIX_SECS && !is_expired(ts, now_secs));
+        self.trim_forget_marks();
         before.saturating_sub(self.total_pairs)
+    }
+
+    fn trim_forget_marks(&mut self) {
+        let total = self.forgotten_unigrams.len() + self.forgotten_bigrams.len();
+        if total <= MAX_FORGET_MARKS {
+            return;
+        }
+        let mut all: Vec<(u64, bool, Arc<str>, Arc<str>)> = Vec::with_capacity(total);
+        for ((k, b), &ts) in &self.forgotten_unigrams {
+            all.push((ts, false, Arc::clone(k), Arc::clone(b)));
+        }
+        for ((k, b), &ts) in &self.forgotten_bigrams {
+            all.push((ts, true, Arc::clone(k), Arc::clone(b)));
+        }
+        all.sort_by(|x, y| {
+            y.0.cmp(&x.0)
+                .then_with(|| x.1.cmp(&y.1))
+                .then_with(|| x.2.as_bytes().cmp(y.2.as_bytes()))
+                .then_with(|| x.3.as_bytes().cmp(y.3.as_bytes()))
+        });
+        all.truncate(MAX_FORGET_MARKS);
+        self.forgotten_unigrams.clear();
+        self.forgotten_bigrams.clear();
+        for (ts, is_bigram, k, b) in all {
+            if is_bigram {
+                self.forgotten_bigrams.insert((k, b), ts);
+            } else {
+                self.forgotten_unigrams.insert((k, b), ts);
+            }
+        }
     }
 
     /// Shrink internal containers so resident heap stays bound to `max_pairs` (R9).
@@ -1513,6 +1927,8 @@ impl HabitStore {
         self.heap.shrink_to_fit();
         self.unigrams.shrink_to_fit();
         self.bigrams.shrink_to_fit();
+        self.forgotten_unigrams.shrink_to_fit();
+        self.forgotten_bigrams.shrink_to_fit();
     }
 
     /// Approximate heap bytes owned by the store (including hashbrown bucket
@@ -1520,12 +1936,12 @@ impl HabitStore {
     pub fn estimated_heap_bytes(&self) -> usize {
         // hashbrown allocates `(cap * 8 / 7).next_power_of_two()` buckets (min 4),
         // with `size_of::<(K, V)>()` per bucket plus 1 control byte + 16 group bytes.
-        let hashbrown_buckets = |cap: usize| -> usize {
+        let hashbrown_buckets = |cap: usize, elem_size: usize| -> usize {
             if cap == 0 {
                 0
             } else {
                 let raw = (cap.saturating_mul(8) / 7).max(4).next_power_of_two();
-                raw * (std::mem::size_of::<(Arc<str>, Vec<u32>)>() + 1) + 16
+                raw * (elem_size + 1) + 16
             }
         };
         let arc_str_bytes = |len: usize| -> usize {
@@ -1533,10 +1949,22 @@ impl HabitStore {
             2 * std::mem::size_of::<usize>() + len
         };
         let map_bytes = |map: &HashMap<Arc<str>, Vec<u32>>| -> usize {
-            let table = hashbrown_buckets(map.capacity());
+            let table =
+                hashbrown_buckets(map.capacity(), std::mem::size_of::<(Arc<str>, Vec<u32>)>());
             let entries: usize = map
                 .iter()
                 .map(|(k, v)| arc_str_bytes(k.len()) + v.capacity() * std::mem::size_of::<u32>())
+                .sum();
+            table + entries
+        };
+        let forget_map_bytes = |map: &HashMap<(Arc<str>, Arc<str>), u64>| -> usize {
+            let table = hashbrown_buckets(
+                map.capacity(),
+                std::mem::size_of::<((Arc<str>, Arc<str>), u64)>(),
+            );
+            let entries: usize = map
+                .keys()
+                .map(|(k, v)| arc_str_bytes(k.len()) + arc_str_bytes(v.len()))
                 .sum();
             table + entries
         };
@@ -1554,14 +1982,19 @@ impl HabitStore {
                 .pending_ops
                 .iter()
                 .map(|op| match op {
-                    JournalOp::AddUnigram { a, b, .. } | JournalOp::ForgetUnigram { a, b } => {
+                    JournalOp::AddUnigram { a, b, .. } | JournalOp::ForgetUnigram { a, b, .. } => {
                         a.len() + b.len()
                     }
                     JournalOp::AddBigram { a1, a2, b, .. }
-                    | JournalOp::ForgetBigram { a1, a2, b } => a1.len() + a2.len() + b.len(),
+                    | JournalOp::ForgetBigram { a1, a2, b, .. } => a1.len() + a2.len() + b.len(),
                 })
                 .sum::<usize>();
-        map_bytes(&self.unigrams) + map_bytes(&self.bigrams) + arena_bytes + pending_bytes
+        map_bytes(&self.unigrams)
+            + map_bytes(&self.bigrams)
+            + forget_map_bytes(&self.forgotten_unigrams)
+            + forget_map_bytes(&self.forgotten_bigrams)
+            + arena_bytes
+            + pending_bytes
     }
 
     // ── Persistence ───────────────────────────────────────────────────────────
@@ -1627,6 +2060,226 @@ impl HabitStore {
         store.pair_count()
     }
 
+    /// Export all live pairs and forget marks currently held in this store.
+    pub fn to_snapshot(&self, now_secs: u64) -> HabitSnapshot {
+        let mut unigrams = Vec::new();
+        let mut bigrams = Vec::new();
+        for slot in &self.entries {
+            let Some(entry) = slot else { continue };
+            if entry.last_used < MIN_VALID_UNIX_SECS || is_expired(entry.last_used, now_secs) {
+                continue;
+            }
+            if entry.is_bigram {
+                if let Some((a1, a2)) = entry.key.split_once(BIGRAM_SEP) {
+                    bigrams.push(HabitBigram {
+                        a1: a1.to_owned(),
+                        a2: a2.to_owned(),
+                        b: entry.text.to_string(),
+                        count: entry.count,
+                        last_used: entry.last_used,
+                    });
+                }
+            } else {
+                unigrams.push(HabitUnigram {
+                    a: entry.key.to_string(),
+                    b: entry.text.to_string(),
+                    count: entry.count,
+                    last_used: entry.last_used,
+                });
+            }
+        }
+        let mut forget_unigrams: Vec<HabitForgetUnigram> = self
+            .forgotten_unigrams
+            .iter()
+            .filter(|(_, &ts)| ts >= MIN_VALID_UNIX_SECS && !is_expired(ts, now_secs))
+            .map(|((a, b), &forgotten_at)| HabitForgetUnigram {
+                a: a.to_string(),
+                b: b.to_string(),
+                forgotten_at,
+            })
+            .collect();
+        let mut forget_bigrams: Vec<HabitForgetBigram> = self
+            .forgotten_bigrams
+            .iter()
+            .filter(|(_, &ts)| ts >= MIN_VALID_UNIX_SECS && !is_expired(ts, now_secs))
+            .filter_map(|((key, b), &forgotten_at)| {
+                let (a1, a2) = key.split_once(BIGRAM_SEP)?;
+                Some(HabitForgetBigram {
+                    a1: a1.to_owned(),
+                    a2: a2.to_owned(),
+                    b: b.to_string(),
+                    forgotten_at,
+                })
+            })
+            .collect();
+        unigrams.sort_by(|x, y| {
+            x.a.as_bytes()
+                .cmp(y.a.as_bytes())
+                .then_with(|| x.b.as_bytes().cmp(y.b.as_bytes()))
+        });
+        bigrams.sort_by(|x, y| {
+            x.a1.as_bytes()
+                .cmp(y.a1.as_bytes())
+                .then_with(|| x.a2.as_bytes().cmp(y.a2.as_bytes()))
+                .then_with(|| x.b.as_bytes().cmp(y.b.as_bytes()))
+        });
+        forget_unigrams.sort_by(|x, y| {
+            x.a.as_bytes()
+                .cmp(y.a.as_bytes())
+                .then_with(|| x.b.as_bytes().cmp(y.b.as_bytes()))
+        });
+        forget_bigrams.sort_by(|x, y| {
+            x.a1.as_bytes()
+                .cmp(y.a1.as_bytes())
+                .then_with(|| x.a2.as_bytes().cmp(y.a2.as_bytes()))
+                .then_with(|| x.b.as_bytes().cmp(y.b.as_bytes()))
+        });
+        HabitSnapshot {
+            clear_epoch: self.clear_epoch,
+            unigrams,
+            bigrams,
+            forget_unigrams,
+            forget_bigrams,
+        }
+    }
+
+    /// Read all live pairs and forget marks from disk under the habits lock
+    /// (for App-side cloud sync, never called on the key path).
+    pub fn read_all_on_disk(root: &Path, now_secs: u64) -> Result<HabitSnapshot, String> {
+        let path = root.join(HABITS_FILE);
+        match check_path_before_open(&path, false) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Ok(HabitSnapshot::default());
+            }
+            Err(err) => return Err(format!("read input habits: {err}")),
+        }
+        let lock = open_lock_file(root).map_err(|e| format!("read input habits: {e}"))?;
+        acquire_lock_with_timeout(&lock, CLEAR_LOCK_TIMEOUT)
+            .map_err(|e| format!("read input habits: {e}"))?;
+        let file = match open_regular_read_nofollow(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Ok(HabitSnapshot::default());
+            }
+            Err(err) => return Err(format!("read input habits: {err}")),
+        };
+        let mut store = Self::with_limit(usize::MAX / 2);
+        store.load_from_file(file, now_secs);
+        Ok(store.to_snapshot(now_secs))
+    }
+
+    /// Merge an incoming cloud snapshot into the habits file in one atomic step
+    /// under the existing file lock. Returns the FULL merged snapshot (even when
+    /// the on-disk file is capped, e.g. 4,000 pairs on iOS) so the App always
+    /// uploads from `cloud ∪ local`.
+    pub fn merge_on_disk(
+        root: &Path,
+        incoming: &HabitSnapshot,
+        now_secs: u64,
+        clear_before_secs: Option<u64>,
+    ) -> Result<HabitSnapshot, String> {
+        Self::merge_on_disk_with_limit(
+            root,
+            incoming,
+            now_secs,
+            clear_before_secs,
+            DEFAULT_MAX_PAIRS,
+        )
+    }
+
+    /// Same as [`Self::merge_on_disk`] with an explicit on-disk file cap
+    /// (for deterministic iOS-cap testing on desktop hosts).
+    pub fn merge_on_disk_with_limit(
+        root: &Path,
+        incoming: &HabitSnapshot,
+        now_secs: u64,
+        clear_before_secs: Option<u64>,
+        file_max_pairs: usize,
+    ) -> Result<HabitSnapshot, String> {
+        fs::create_dir_all(root).map_err(|e| format!("merge input habits: {e}"))?;
+        let path = root.join(HABITS_FILE);
+        check_path_before_open(&path, true).map_err(|e| format!("merge input habits: {e}"))?;
+        let lock = open_lock_file(root).map_err(|e| format!("merge input habits: {e}"))?;
+        acquire_lock_with_timeout(&lock, CLEAR_LOCK_TIMEOUT)
+            .map_err(|e| format!("merge input habits: {e}"))?;
+        check_path_before_open(&path, true).map_err(|e| format!("merge input habits: {e}"))?;
+
+        let mut disk_store = Self::with_limit(usize::MAX / 2);
+        let mut existed = false;
+        match open_regular_read_nofollow(&path) {
+            Ok(file) => {
+                existed = true;
+                disk_store.load_from_file(file, now_secs);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("merge input habits: {err}")),
+        }
+        if disk_store.read_only_disk {
+            return Err("habits file has an unsupported newer format version".into());
+        }
+
+        let local_snapshot = disk_store.to_snapshot(now_secs);
+        let mut merged =
+            merge_habit_snapshots(&local_snapshot, incoming, now_secs, clear_before_secs);
+
+        // Select up to `file_max_pairs` highest-ranked entries for the on-disk file
+        // (keeping the full `merged` snapshot in memory for the App's cloud upload).
+        let cap = file_max_pairs.max(1);
+        let mut out_store = Self::with_limit(cap);
+        out_store.clear_epoch = if clear_before_secs.is_some() {
+            disk_store
+                .clear_epoch
+                .saturating_add(1)
+                .max(unix_now_millis())
+        } else {
+            disk_store.clear_epoch
+        };
+        out_store.rewrite_seq = disk_store.rewrite_seq;
+
+        let (kept_u, kept_b) = merged.select_top_live(cap, now_secs);
+        for u in &kept_u {
+            out_store.insert_unigram(&u.a, &u.b, u.count, u.last_used, false);
+        }
+        for b in &kept_b {
+            out_store.insert_bigram(&b.a1, &b.a2, &b.b, b.count, b.last_used, false);
+        }
+
+        for f in &merged.forget_unigrams {
+            out_store.record_forget_unigram(&f.a, &f.b, f.forgotten_at);
+        }
+        for f in &merged.forget_bigrams {
+            out_store.record_forget_bigram(&f.a1, &f.a2, &f.b, f.forgotten_at);
+        }
+
+        let unchanged = !existed
+            && merged.live_count() == 0
+            && merged.forget_count() == 0
+            && clear_before_secs.is_none();
+        if !unchanged {
+            out_store
+                .write_compacted_under_lock(&path, now_secs)
+                .map_err(|e| format!("merge input habits: {e}"))?;
+        }
+        merged.clear_epoch = out_store.clear_epoch;
+        Ok(merged)
+    }
+
+    /// Remove habits with timestamp <= `cleared_at_secs` while keeping newer
+    /// entries, bumping `clear_epoch` so running IME processes drop pre-clear state.
+    pub fn clear_before_on_disk(
+        root: &Path,
+        cleared_at_secs: u64,
+        now_secs: u64,
+    ) -> Result<HabitSnapshot, String> {
+        Self::merge_on_disk(
+            root,
+            &HabitSnapshot::default(),
+            now_secs,
+            Some(cleared_at_secs),
+        )
+    }
+
     // ── Internal helpers ──────────────────────────────────────────────────────
 
     /// Stream at most the last 4 MB of `file` line by line (R9), preserving
@@ -1666,7 +2319,12 @@ impl HabitStore {
             }
         }
 
-        let tail_start = file_len.saturating_sub(MAX_READ_TAIL_BYTES).max(header_end);
+        let max_tail = if self.max_pairs > DEFAULT_MAX_PAIRS {
+            MAX_FULL_READ_BYTES
+        } else {
+            MAX_READ_TAIL_BYTES
+        };
+        let tail_start = file_len.saturating_sub(max_tail).max(header_end);
         let seek_pos = if tail_start > header_end {
             tail_start
         } else {
@@ -1724,14 +2382,11 @@ impl HabitStore {
         match op {
             BorrowedOp::AddU(a, b, d, ts) => self.insert_unigram(a, b, d, ts, false),
             BorrowedOp::AddB(a1, a2, b, d, ts) => self.insert_bigram(a1, a2, b, d, ts, false),
-            BorrowedOp::ForgetU(a, b) => {
-                self.remove_unigram_entry(a, b, false);
+            BorrowedOp::ForgetU(a, b, ts) => {
+                self.apply_forget_unigram(a, b, ts);
             }
-            BorrowedOp::ForgetB(a1, a2, b) => {
-                let mut buf = [0u8; BIGRAM_STACK_BUF];
-                if let Some(key) = encode_bigram(a1, a2, &mut buf) {
-                    self.remove_bigram_entry(key, a1, a2, b, false);
-                }
+            BorrowedOp::ForgetB(a1, a2, b, ts) => {
+                self.apply_forget_bigram(a1, a2, b, ts);
             }
         }
     }
@@ -1740,7 +2395,10 @@ impl HabitStore {
         check_path_before_open(path, true)?;
         self.prune(now_secs);
         let next_rewrite = self.rewrite_seq.wrapping_add(1);
-        let mut buf = Vec::with_capacity(self.total_pairs * 40 + 32);
+        let mut buf = Vec::with_capacity(
+            (self.total_pairs + self.forgotten_unigrams.len() + self.forgotten_bigrams.len()) * 40
+                + 32,
+        );
         let _ = writeln!(
             buf,
             "H\t{}\t{}\tv{FORMAT_MAJOR_VERSION}",
@@ -1768,6 +2426,32 @@ impl HabitStore {
                 );
             }
         }
+        // Persist timed forget marks after live entries. Older versions (alpha.4/alpha.5)
+        // parse the first 2/3 fields and ignore the trailing timestamp; because live
+        // entries and forget marks are disjoint, older versions lose zero live words.
+        let mut fu_lines: Vec<(&str, &str, u64)> = self
+            .forgotten_unigrams
+            .iter()
+            .filter(|(_, &ts)| ts >= MIN_VALID_UNIX_SECS)
+            .map(|((a, b), &ts)| (a.as_ref(), b.as_ref(), ts))
+            .collect();
+        fu_lines.sort_unstable();
+        for (a, b, ts) in fu_lines {
+            let _ = writeln!(buf, "FU\t{a}\t{b}\t{ts}");
+        }
+        let mut fb_lines: Vec<(&str, &str, &str, u64)> = self
+            .forgotten_bigrams
+            .iter()
+            .filter(|(_, &ts)| ts >= MIN_VALID_UNIX_SECS)
+            .filter_map(|((key, b), &ts)| {
+                let (a1, a2) = key.split_once(BIGRAM_SEP)?;
+                Some((a1, a2, b.as_ref(), ts))
+            })
+            .collect();
+        fb_lines.sort_unstable();
+        for (a1, a2, b, ts) in fb_lines {
+            let _ = writeln!(buf, "FB\t{a1}\t{a2}\t{b}\t{ts}");
+        }
         write_owner_only_atomic(path, &buf)?;
         self.rewrite_seq = next_rewrite;
         self.read_offset = buf.len() as u64;
@@ -1793,13 +2477,26 @@ impl HabitStore {
                 delta,
                 last_used,
             } => self.insert_bigram(a1, a2, b, *delta, *last_used, record_pending),
-            JournalOp::ForgetUnigram { a, b } => {
-                self.remove_unigram_entry(a, b, record_pending);
+            JournalOp::ForgetUnigram { a, b, forgotten_at } => {
+                if record_pending {
+                    self.remove_unigram_entry(a, b, *forgotten_at, true);
+                } else {
+                    self.apply_forget_unigram(a, b, *forgotten_at);
+                }
             }
-            JournalOp::ForgetBigram { a1, a2, b } => {
-                let mut buf = [0u8; BIGRAM_STACK_BUF];
-                if let Some(key) = encode_bigram(a1, a2, &mut buf) {
-                    self.remove_bigram_entry(key, a1, a2, b, record_pending);
+            JournalOp::ForgetBigram {
+                a1,
+                a2,
+                b,
+                forgotten_at,
+            } => {
+                if record_pending {
+                    let mut buf = [0u8; BIGRAM_STACK_BUF];
+                    if let Some(key) = encode_bigram(a1, a2, &mut buf) {
+                        self.remove_bigram_entry(key, a1, a2, b, *forgotten_at, true);
+                    }
+                } else {
+                    self.apply_forget_bigram(a1, a2, b, *forgotten_at);
                 }
             }
         }
@@ -1976,14 +2673,58 @@ impl HabitStore {
         self.total_pairs += 1;
     }
 
+    fn clear_forget_unigram(&mut self, a: &str, b: &str) -> Option<u64> {
+        let key = (Arc::from(a), Arc::from(b));
+        self.forgotten_unigrams.remove(&key)
+    }
+
+    fn clear_forget_bigram(&mut self, key_ref: &str, b: &str) -> Option<u64> {
+        let key = (Arc::from(key_ref), Arc::from(b));
+        self.forgotten_bigrams.remove(&key)
+    }
+
+    fn record_forget_unigram(&mut self, a: &str, b: &str, forgotten_at: u64) {
+        if forgotten_at < MIN_VALID_UNIX_SECS || !is_valid_key(a) || !is_valid_value(b) {
+            return;
+        }
+        let key = (Arc::from(a), Arc::from(b));
+        self.forgotten_unigrams
+            .entry(key)
+            .and_modify(|ts| *ts = (*ts).max(forgotten_at))
+            .or_insert(forgotten_at);
+        if self.forgotten_unigrams.len() + self.forgotten_bigrams.len() > MAX_FORGET_MARKS + 256 {
+            self.trim_forget_marks();
+        }
+    }
+
+    fn record_forget_bigram(&mut self, a1: &str, a2: &str, b: &str, forgotten_at: u64) {
+        if forgotten_at < MIN_VALID_UNIX_SECS || !is_valid_bigram(a1, a2) || !is_valid_value(b) {
+            return;
+        }
+        let key = (encode_bigram_owned(a1, a2), Arc::from(b));
+        self.forgotten_bigrams
+            .entry(key)
+            .and_modify(|ts| *ts = (*ts).max(forgotten_at))
+            .or_insert(forgotten_at);
+        if self.forgotten_unigrams.len() + self.forgotten_bigrams.len() > MAX_FORGET_MARKS + 256 {
+            self.trim_forget_marks();
+        }
+    }
+
     fn insert_unigram(&mut self, a: &str, b: &str, delta: u32, last_used: u64, record: bool) {
-        self.upsert_entry(false, a, || Arc::from(a), b, delta, last_used);
+        let mut effective_ts = last_used;
+        if let Some(f_ts) = self.clear_forget_unigram(a, b) {
+            if record && effective_ts >= MIN_VALID_UNIX_SECS && f_ts >= effective_ts {
+                effective_ts = f_ts.saturating_add(1);
+            }
+        }
+        self.upsert_entry(false, a, || Arc::from(a), b, delta, effective_ts);
         if record {
             self.push_pending_op(JournalOp::AddUnigram {
                 a: a.into(),
                 b: b.into(),
                 delta,
-                last_used,
+                last_used: effective_ts,
             });
         }
     }
@@ -2001,41 +2742,70 @@ impl HabitStore {
         let Some(key_ref) = encode_bigram(a1, a2, &mut buf) else {
             return;
         };
-        self.upsert_entry(true, key_ref, || encode_bigram_owned(a1, a2), b, delta, last_used);
+        let mut effective_ts = last_used;
+        if let Some(f_ts) = self.clear_forget_bigram(key_ref, b) {
+            if record && effective_ts >= MIN_VALID_UNIX_SECS && f_ts >= effective_ts {
+                effective_ts = f_ts.saturating_add(1);
+            }
+        }
+        self.upsert_entry(
+            true,
+            key_ref,
+            || encode_bigram_owned(a1, a2),
+            b,
+            delta,
+            effective_ts,
+        );
         if record {
             self.push_pending_op(JournalOp::AddBigram {
                 a1: a1.into(),
                 a2: a2.into(),
                 b: b.into(),
                 delta,
-                last_used,
+                last_used: effective_ts,
             });
         }
     }
 
-    fn remove_entry(&mut self, is_bigram: bool, key: &str, b: &str) -> bool {
+    fn remove_entry(&mut self, is_bigram: bool, key: &str, b: &str) -> Option<u64> {
         let map = if is_bigram { &self.bigrams } else { &self.unigrams };
-        let Some(id) = map.get(key).and_then(|list| {
+        let id = map.get(key).and_then(|list| {
             list.iter()
                 .copied()
                 .find(|&id| self.entries[id as usize].as_ref().is_some_and(|e| e.text.as_ref() == b))
-        }) else {
-            return false;
-        };
-        let heap_idx = self.entries[id as usize].as_ref().unwrap().heap_idx as usize;
+        })?;
+        let entry = self.entries[id as usize].as_ref().unwrap();
+        let last_used = entry.last_used;
+        let heap_idx = entry.heap_idx as usize;
         self.heap_remove_at(heap_idx);
         self.detach_entry(id);
-        true
+        Some(last_used)
     }
 
-    fn remove_unigram_entry(&mut self, a: &str, b: &str, record: bool) -> bool {
-        if !self.remove_entry(false, a, b) {
-            return false;
+    fn apply_forget_unigram(&mut self, a: &str, b: &str, forgotten_at: u64) {
+        let _ = self.remove_entry(false, a, b);
+        self.record_forget_unigram(a, b, forgotten_at);
+    }
+
+    fn apply_forget_bigram(&mut self, a1: &str, a2: &str, b: &str, forgotten_at: u64) {
+        let mut buf = [0u8; BIGRAM_STACK_BUF];
+        if let Some(key) = encode_bigram(a1, a2, &mut buf) {
+            let _ = self.remove_entry(true, key, b);
         }
+        self.record_forget_bigram(a1, a2, b, forgotten_at);
+    }
+
+    fn remove_unigram_entry(&mut self, a: &str, b: &str, forgotten_at: u64, record: bool) -> bool {
+        let Some(prev_last_used) = self.remove_entry(false, a, b) else {
+            return false;
+        };
+        let effective_ts = forgotten_at.max(prev_last_used);
+        self.record_forget_unigram(a, b, effective_ts);
         if record {
             self.push_pending_op(JournalOp::ForgetUnigram {
                 a: a.into(),
                 b: b.into(),
+                forgotten_at: effective_ts,
             });
         }
         true
@@ -2047,16 +2817,20 @@ impl HabitStore {
         a1: &str,
         a2: &str,
         b: &str,
+        forgotten_at: u64,
         record: bool,
     ) -> bool {
-        if !self.remove_entry(true, key, b) {
+        let Some(prev_last_used) = self.remove_entry(true, key, b) else {
             return false;
-        }
+        };
+        let effective_ts = forgotten_at.max(prev_last_used);
+        self.record_forget_bigram(a1, a2, b, effective_ts);
         if record {
             self.push_pending_op(JournalOp::ForgetBigram {
                 a1: a1.into(),
                 a2: a2.into(),
                 b: b.into(),
+                forgotten_at: effective_ts,
             });
         }
         true
@@ -2182,17 +2956,37 @@ fn is_expired(last_used: u64, now_secs: u64) -> bool {
 enum BorrowedOp<'a> {
     AddU(&'a str, &'a str, u32, u64),
     AddB(&'a str, &'a str, &'a str, u32, u64),
-    ForgetU(&'a str, &'a str),
-    ForgetB(&'a str, &'a str, &'a str),
+    ForgetU(&'a str, &'a str, u64),
+    ForgetB(&'a str, &'a str, &'a str, u64),
 }
 
 impl BorrowedOp<'_> {
     fn into_owned(self) -> JournalOp {
         match self {
-            Self::AddU(a, b, delta, last_used) => JournalOp::AddUnigram { a: a.into(), b: b.into(), delta, last_used },
-            Self::AddB(a1, a2, b, delta, last_used) => JournalOp::AddBigram { a1: a1.into(), a2: a2.into(), b: b.into(), delta, last_used },
-            Self::ForgetU(a, b) => JournalOp::ForgetUnigram { a: a.into(), b: b.into() },
-            Self::ForgetB(a1, a2, b) => JournalOp::ForgetBigram { a1: a1.into(), a2: a2.into(), b: b.into() },
+            Self::AddU(a, b, delta, last_used) => JournalOp::AddUnigram {
+                a: a.into(),
+                b: b.into(),
+                delta,
+                last_used,
+            },
+            Self::AddB(a1, a2, b, delta, last_used) => JournalOp::AddBigram {
+                a1: a1.into(),
+                a2: a2.into(),
+                b: b.into(),
+                delta,
+                last_used,
+            },
+            Self::ForgetU(a, b, forgotten_at) => JournalOp::ForgetUnigram {
+                a: a.into(),
+                b: b.into(),
+                forgotten_at,
+            },
+            Self::ForgetB(a1, a2, b, forgotten_at) => JournalOp::ForgetBigram {
+                a1: a1.into(),
+                a2: a2.into(),
+                b: b.into(),
+                forgotten_at,
+            },
         }
     }
 }
@@ -2336,15 +3130,22 @@ fn parse_journal_line(line: &str, now_secs: u64) -> Option<LineEvent<'_>> {
                 && !is_expired(ts, now_secs))
             .then_some(LineEvent::Op(BorrowedOp::AddB(a1, a2, b, delta, ts)))
         }
-        "FU" => Some(LineEvent::Op(BorrowedOp::ForgetU(
-            parts.next()?,
-            parts.next()?,
-        ))),
-        "FB" => Some(LineEvent::Op(BorrowedOp::ForgetB(
-            parts.next()?,
-            parts.next()?,
-            parts.next()?,
-        ))),
+        "FU" => {
+            let (a, b) = (parts.next()?, parts.next()?);
+            let ts = parts
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            Some(LineEvent::Op(BorrowedOp::ForgetU(a, b, ts)))
+        }
+        "FB" => {
+            let (a1, a2, b) = (parts.next()?, parts.next()?, parts.next()?);
+            let ts = parts
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            Some(LineEvent::Op(BorrowedOp::ForgetB(a1, a2, b, ts)))
+        }
         _ => None,
     }
 }
@@ -2477,7 +3278,7 @@ fn parse_header_str(line: &str) -> Option<ParsedHeader> {
     })
 }
 
-fn write_journal_op(buf: &mut Vec<u8>, op: &JournalOp) {
+fn write_journal_op(buf: &mut Vec<u8>, op: &JournalOp, now_secs: u64) {
     match op {
         JournalOp::AddUnigram {
             a,
@@ -2485,7 +3286,8 @@ fn write_journal_op(buf: &mut Vec<u8>, op: &JournalOp) {
             delta,
             last_used,
         } if *last_used >= MIN_VALID_UNIX_SECS => {
-            let _ = writeln!(buf, "U\t{a}\t{b}\t{delta}\t{last_used}");
+            let ts = clamp_future_habit_ts(*last_used, now_secs);
+            let _ = writeln!(buf, "U\t{a}\t{b}\t{delta}\t{ts}");
         }
         JournalOp::AddBigram {
             a1,
@@ -2494,13 +3296,27 @@ fn write_journal_op(buf: &mut Vec<u8>, op: &JournalOp) {
             delta,
             last_used,
         } if *last_used >= MIN_VALID_UNIX_SECS => {
-            let _ = writeln!(buf, "B\t{a1}\t{a2}\t{b}\t{delta}\t{last_used}");
+            let ts = clamp_future_habit_ts(*last_used, now_secs);
+            let _ = writeln!(buf, "B\t{a1}\t{a2}\t{b}\t{delta}\t{ts}");
         }
-        JournalOp::ForgetUnigram { a, b } => {
-            let _ = writeln!(buf, "FU\t{a}\t{b}");
+        JournalOp::ForgetUnigram { a, b, forgotten_at } => {
+            if *forgotten_at >= MIN_VALID_UNIX_SECS {
+                let _ = writeln!(buf, "FU\t{a}\t{b}\t{forgotten_at}");
+            } else {
+                let _ = writeln!(buf, "FU\t{a}\t{b}");
+            }
         }
-        JournalOp::ForgetBigram { a1, a2, b } => {
-            let _ = writeln!(buf, "FB\t{a1}\t{a2}\t{b}");
+        JournalOp::ForgetBigram {
+            a1,
+            a2,
+            b,
+            forgotten_at,
+        } => {
+            if *forgotten_at >= MIN_VALID_UNIX_SECS {
+                let _ = writeln!(buf, "FB\t{a1}\t{a2}\t{b}\t{forgotten_at}");
+            } else {
+                let _ = writeln!(buf, "FB\t{a1}\t{a2}\t{b}");
+            }
         }
         _ => {}
     }
@@ -3263,7 +4079,12 @@ mod tests {
             .suggest(&ctx(None, "明天", "明天"), t + 42)
             .iter()
             .any(|s| s == "错词");
-        let resurrected_on_disk = disk_text.contains("\t明天\t错词\t");
+        let resurrected_on_disk = disk_text
+            .lines()
+            .any(|line| line.starts_with("U\t明天\t错词\t"));
+        let forget_mark_on_disk = disk_text
+            .lines()
+            .any(|line| line.starts_with(&format!("FU\t明天\t错词\t{}", t + 40)));
         let kept_count: Option<u32> = disk_text.lines().find_map(|line| {
             let parts: Vec<&str> = line.split('\t').collect();
             (parts.len() >= 5 && parts[0] == "U" && parts[1] == "明天" && parts[2] == "保留词")
@@ -3271,8 +4092,8 @@ mod tests {
                 .flatten()
         });
         assert!(
-            !resurrected_in_mem && !resurrected_on_disk && kept_count == Some(5),
-            "needs_full_rewrite corrupted state: resurrected_in_mem={resurrected_in_mem}, resurrected_on_disk={resurrected_on_disk}, kept_count={kept_count:?}"
+            !resurrected_in_mem && !resurrected_on_disk && forget_mark_on_disk && kept_count == Some(5),
+            "needs_full_rewrite corrupted state: resurrected_in_mem={resurrected_in_mem}, resurrected_on_disk={resurrected_on_disk}, forget_mark_on_disk={forget_mark_on_disk}, kept_count={kept_count:?}"
         );
         // Peer append after our cursor MUST survive the full rewrite.
         assert!(

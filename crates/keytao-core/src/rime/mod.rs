@@ -24,3 +24,11 @@ pub(crate) use preview::*;
 pub(crate) use schema_config::*;
 pub(crate) use setup::*;
 use user_dictionary::*;
+pub use user_dictionary::{
+    active_package_user_dictionaries, export_and_merge_user_dicts_in_scratch,
+    is_valid_user_dict_name,
+};
+pub(crate) use user_dictionary::{
+    cached_user_dictionary_word_count, clear_user_dictionary_cache_entries, clear_userdbs_in_dir,
+    copy_userdb_dirs, import_user_dict_part_in_ime,
+};

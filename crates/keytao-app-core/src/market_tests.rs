@@ -1416,9 +1416,14 @@ async fn market_door_enforces_change2_keyboard_limits_and_bounds_copy_id_to_64_c
     })
     .to_string();
 
-    // 4. Windows reserved meta.id 'my.CON' works locally but is refused at market door.
+    // 4. Windows reserved meta.id 'my.CON' is rewritten on import, and even a pre-existing legacy file is refused at market door.
     let reserved_kb = sample_keyboard_json("my.CON", "Reserved");
-    keyboard_store::import_keyboard(&paths.keyboard_path, &reserved_kb, false).unwrap();
+    let imported_reserved =
+        keyboard_store::import_keyboard(&paths.keyboard_path, &reserved_kb, false).unwrap();
+    assert_ne!(imported_reserved.id, "my.CON");
+    let legacy_kbs_dir = paths.keyboard_path.with_file_name("keyboards");
+    fs::create_dir_all(&legacy_kbs_dir).unwrap();
+    fs::write(legacy_kbs_dir.join("my.CON.yaml"), &reserved_kb).unwrap();
     assert_eq!(
         share_preview_in(&paths, MarketKind::Keyboard, "my.CON").unwrap_err().code,
         MarketErrorCode::Invalid

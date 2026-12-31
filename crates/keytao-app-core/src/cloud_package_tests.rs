@@ -963,3 +963,68 @@ async fn logout_while_storage_download_is_running_prevents_local_account_referen
     assert!(!core.state().scheme_cloud_ids.contains_key("txjx"));
     assert!(!PackageStore::new(&core).package_path("txjx").exists());
 }
+
+#[tokio::test]
+async fn upload_cloud_limit_returns_clear_chinese_message() {
+    let (dir, core, _) = deployed_fixture();
+    let mock = server(|_| {
+        vec![
+            response("200 OK", json!({"packages": []})),
+            response(
+                "403 Forbidden",
+                json!({
+                    "error": "Cloud limit reached",
+                    "code": "cloud_limit",
+                    "kind": "scheme",
+                    "used": 10,
+                    "limit": 10
+                }),
+            ),
+        ]
+    })
+    .await;
+    let err = upload_at(&core, "xmjd", &dir.path().join("rime"), &mock.url)
+        .await
+        .unwrap_err();
+    mock.finish().await;
+    assert_eq!(err.to_string(), "云端方案已存满（10 个）");
+}
+
+#[tokio::test]
+async fn upload_cloud_limit_at_complete_returns_clear_chinese_message() {
+    let (dir, core, _) = deployed_fixture();
+    let mock = server(|url| {
+        vec![
+            response("200 OK", json!({"packages": []})),
+            response(
+                "201 Created",
+                json!({
+                    "id": 99,
+                    "uploadUrl": format!("{url}/storage/99"),
+                    "headers": {}
+                }),
+            ),
+            Response {
+                status: "200 OK",
+                headers: vec![],
+                body: vec![],
+            },
+            response(
+                "403 Forbidden",
+                json!({
+                    "error": "Cloud limit reached",
+                    "code": "cloud_limit",
+                    "kind": "scheme",
+                    "used": 3,
+                    "limit": 3
+                }),
+            ),
+        ]
+    })
+    .await;
+    let err = upload_at(&core, "xmjd", &dir.path().join("rime"), &mock.url)
+        .await
+        .unwrap_err();
+    mock.finish().await;
+    assert_eq!(err.to_string(), "云端方案已存满（3 个）");
+}

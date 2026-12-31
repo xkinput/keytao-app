@@ -16,6 +16,7 @@ import '../onboarding/ai_setup_guide.dart';
 import 'ai_prediction_card.dart';
 import 'ai_stats_card.dart';
 import 'ai_workbench_card.dart';
+import 'input_memory_card.dart';
 import 'plans.dart';
 import 'showcase.dart';
 
@@ -39,12 +40,12 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
   bool _axRefreshPending = false;
   bool _axRequested = false;
   bool _axNeedsRefresh = false;
+  bool _memoryRefreshed = false;
   bool _wasOnAiPage = false;
   int _axGeneration = 0;
   Timer? _axRestartCheck;
   Timer? _axTimeout;
   ValueListenable<bool>? _pageSettled;
-  bool _workbenchHasOutput = false;
   int? _knownAccountId;
   AiEntitlementState? _knownEntitlement;
 
@@ -80,6 +81,10 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
     final visible = _isVisiblePage();
     final becameVisible = visible && !_wasOnAiPage;
     _wasOnAiPage = visible;
+    if (visible && (!_memoryRefreshed || becameVisible)) {
+      _memoryRefreshed = true;
+      unawaited(Future.microtask(widget.controller.refreshInputMemoryState));
+    }
     if (!_isMacOs || !visible) return;
     if (!_axRequested || becameVisible || _axNeedsRefresh) {
       _axRequested = true;
@@ -397,8 +402,29 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
           : showAiSubscriptionDialog(context, c, reason: reason),
     );
 
-    final equalWorkRow =
-        signedIn && (c.aiTransformBlockedNotice == null || _workbenchHasOutput);
+    final leftColumn = LayoutBuilder(
+      builder: (context, constraints) {
+        final bounded = constraints.hasBoundedHeight;
+        final prediction = AiPredictionCard(key: _predictionKey, controller: c);
+        final memory = InputMemoryCard(
+          key: const ValueKey('ai-input-memory-card'),
+          controller: c,
+        );
+        return Column(
+          mainAxisSize: bounded ? MainAxisSize.max : MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: AppSpace.s16,
+          children: [
+            prediction,
+            Flexible(
+              flex: bounded ? 1 : 0,
+              fit: bounded ? FlexFit.tight : FlexFit.loose,
+              child: memory,
+            ),
+          ],
+        );
+      },
+    );
 
     return ShellPage(
       controller: c,
@@ -422,17 +448,12 @@ class _AiPageState extends State<AiPage> with WidgetsBindingObserver {
         PageColumns(
           key: const ValueKey('ai-work-columns'),
           flex: const [5, 7],
-          equal: equalWorkRow,
+          equal: true,
           children: [
-            AiPredictionCard(key: _predictionKey, controller: c),
+            leftColumn,
             AiWorkbenchCard(
               key: _workbenchKey,
               controller: c,
-              onHasOutputChanged: (has) {
-                if (_workbenchHasOutput != has && mounted) {
-                  setState(() => _workbenchHasOutput = has);
-                }
-              },
             ),
           ],
         ),

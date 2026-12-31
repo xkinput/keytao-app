@@ -186,11 +186,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64 dco_decode_box_autoadd_i_64(dynamic raw);
 
   @protected
-  InputHabitsSettingsDto dco_decode_box_autoadd_input_habits_settings_dto(
-    dynamic raw,
-  );
-
-  @protected
   InstallProgressDto dco_decode_box_autoadd_install_progress_dto(dynamic raw);
 
   @protected
@@ -268,6 +263,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BridgePlatform dco_decode_bridge_platform(dynamic raw);
 
   @protected
+  CloudItemDto dco_decode_cloud_item_dto(dynamic raw);
+
+  @protected
+  CloudItemsSyncResultDto dco_decode_cloud_items_sync_result_dto(dynamic raw);
+
+  @protected
   CloudPredictionSettingsDto dco_decode_cloud_prediction_settings_dto(
     dynamic raw,
   );
@@ -279,6 +280,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   CloudTransferProgressDto dco_decode_cloud_transfer_progress_dto(dynamic raw);
+
+  @protected
+  CloudUsageCountDto dco_decode_cloud_usage_count_dto(dynamic raw);
+
+  @protected
+  CloudUsageDto dco_decode_cloud_usage_dto(dynamic raw);
 
   @protected
   CodeSuggestionDto dco_decode_code_suggestion_dto(dynamic raw);
@@ -366,7 +373,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ImeUiSettingsDto dco_decode_ime_ui_settings_dto(dynamic raw);
 
   @protected
-  InputHabitsSettingsDto dco_decode_input_habits_settings_dto(dynamic raw);
+  InputMemoryStateDto dco_decode_input_memory_state_dto(dynamic raw);
 
   @protected
   InstallProgressDto dco_decode_install_progress_dto(dynamic raw);
@@ -428,6 +435,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<AccountBadgeDto> dco_decode_list_account_badge_dto(dynamic raw);
+
+  @protected
+  List<CloudItemDto> dco_decode_list_cloud_item_dto(dynamic raw);
 
   @protected
   List<CodeSuggestionItemDto> dco_decode_list_code_suggestion_item_dto(
@@ -1176,11 +1186,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64 sse_decode_box_autoadd_i_64(SseDeserializer deserializer);
 
   @protected
-  InputHabitsSettingsDto sse_decode_box_autoadd_input_habits_settings_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   InstallProgressDto sse_decode_box_autoadd_install_progress_dto(
     SseDeserializer deserializer,
   );
@@ -1276,6 +1281,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BridgePlatform sse_decode_bridge_platform(SseDeserializer deserializer);
 
   @protected
+  CloudItemDto sse_decode_cloud_item_dto(SseDeserializer deserializer);
+
+  @protected
+  CloudItemsSyncResultDto sse_decode_cloud_items_sync_result_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   CloudPredictionSettingsDto sse_decode_cloud_prediction_settings_dto(
     SseDeserializer deserializer,
   );
@@ -1289,6 +1302,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   CloudTransferProgressDto sse_decode_cloud_transfer_progress_dto(
     SseDeserializer deserializer,
   );
+
+  @protected
+  CloudUsageCountDto sse_decode_cloud_usage_count_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  CloudUsageDto sse_decode_cloud_usage_dto(SseDeserializer deserializer);
 
   @protected
   CodeSuggestionDto sse_decode_code_suggestion_dto(
@@ -1406,7 +1427,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ImeUiSettingsDto sse_decode_ime_ui_settings_dto(SseDeserializer deserializer);
 
   @protected
-  InputHabitsSettingsDto sse_decode_input_habits_settings_dto(
+  InputMemoryStateDto sse_decode_input_memory_state_dto(
     SseDeserializer deserializer,
   );
 
@@ -1494,6 +1515,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<AccountBadgeDto> sse_decode_list_account_badge_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<CloudItemDto> sse_decode_list_cloud_item_dto(
     SseDeserializer deserializer,
   );
 
@@ -2452,12 +2478,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_box_autoadd_input_habits_settings_dto(
-    InputHabitsSettingsDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_box_autoadd_install_progress_dto(
     InstallProgressDto self,
     SseSerializer serializer,
@@ -2572,6 +2592,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_cloud_item_dto(CloudItemDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_cloud_items_sync_result_dto(
+    CloudItemsSyncResultDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_cloud_prediction_settings_dto(
     CloudPredictionSettingsDto self,
     SseSerializer serializer,
@@ -2588,6 +2617,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     CloudTransferProgressDto self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_cloud_usage_count_dto(
+    CloudUsageCountDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_cloud_usage_dto(CloudUsageDto self, SseSerializer serializer);
 
   @protected
   void sse_encode_code_suggestion_dto(
@@ -2737,8 +2775,8 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_input_habits_settings_dto(
-    InputHabitsSettingsDto self,
+  void sse_encode_input_memory_state_dto(
+    InputMemoryStateDto self,
     SseSerializer serializer,
   );
 
@@ -2847,6 +2885,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_account_badge_dto(
     List<AccountBadgeDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_cloud_item_dto(
+    List<CloudItemDto> self,
     SseSerializer serializer,
   );
 

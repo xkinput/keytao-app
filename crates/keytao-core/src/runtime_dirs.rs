@@ -380,7 +380,7 @@ impl RuntimeDirs {
     target_os = "android",
     target_os = "ios"
 ))]
-fn librime_cstring(path: &Path, role: &str) -> Result<std::ffi::CString, String> {
+pub(crate) fn librime_cstring(path: &Path, role: &str) -> Result<std::ffi::CString, String> {
     let compatible = librime_compatible_path(path, role)?;
     std::ffi::CString::new(compatible.to_string_lossy().as_bytes())
         .map_err(|_| format!("librime {role} path contains a NUL byte: {}", path.display()))
@@ -392,12 +392,12 @@ fn librime_cstring(path: &Path, role: &str) -> Result<std::ffi::CString, String>
     target_os = "android",
     target_os = "ios"
 ))]
-fn librime_compatible_path(path: &Path, _role: &str) -> Result<PathBuf, String> {
+pub(crate) fn librime_compatible_path(path: &Path, _role: &str) -> Result<PathBuf, String> {
     Ok(path.to_path_buf())
 }
 
 #[cfg(windows)]
-fn librime_compatible_path(path: &Path, role: &str) -> Result<PathBuf, String> {
+pub(crate) fn librime_compatible_path(path: &Path, role: &str) -> Result<PathBuf, String> {
     resolve_librime_path_with(path, role, path_fits_windows_acp, |candidate| {
         short_path_via_existing_ancestor(candidate, Path::exists, windows_short_path)
     })

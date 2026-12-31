@@ -98,7 +98,9 @@ pub(crate) const BUILTIN_SCHEMES: &[&str] =
     &["keytao", "xmjd", "xmjd-feiding", "txjx", "keydo", "snow_jiandao"];
 
 pub fn validate_scheme_key(scheme: &str) -> Result<&str, String> {
-    if BUILTIN_SCHEMES.contains(&scheme) || is_local_scheme_key(scheme) {
+    if !keytao_theme::source::has_windows_reserved_segment(scheme)
+        && (BUILTIN_SCHEMES.contains(&scheme) || is_local_scheme_key(scheme))
+    {
         Ok(scheme)
     } else {
         Err("不支持的方案".into())

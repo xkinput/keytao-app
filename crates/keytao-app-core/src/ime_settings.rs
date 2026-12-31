@@ -84,17 +84,14 @@ pub fn set_cloud_prediction_settings(
     Ok(settings)
 }
 
-pub fn get_input_habits_settings(host: impl ImeHost) -> Result<InputHabitsSettings, String> {
-    Ok(InputHabitsSettings::read(&host.user_root()?))
-}
-
-pub fn set_input_habits_settings(
+pub(crate) fn set_input_habits_settings(
     host: impl ImeHost,
     settings: InputHabitsSettings,
 ) -> Result<InputHabitsSettings, String> {
     let root = host.user_root()?;
     let _ = crate::packages::safe_path(&root, SETTINGS_FILE)?;
     let updated = InputHabitsSettings::write_enabled(&root, settings.enabled)?;
+    let _ = keytao_core::memory_mailbox::set_enabled(&root, updated.enabled);
     #[cfg(target_os = "windows")]
     host.publish_english_settings(
         keytao_core::english_mode::read_english_mode(&root)
@@ -104,15 +101,7 @@ pub fn set_input_habits_settings(
     Ok(updated)
 }
 
-pub fn get_input_habits_count(host: impl ImeHost) -> Result<u64, String> {
-    let habits_dir = host.input_habits_dir()?;
-    Ok(keytao_core::input_habits::HabitStore::count_on_disk(
-        &habits_dir,
-        keytao_core::input_habits::unix_now_secs(),
-    ) as u64)
-}
-
-pub fn clear_input_habits(host: impl ImeHost) -> Result<(), String> {
+pub(crate) fn clear_input_habits(host: impl ImeHost) -> Result<(), String> {
     let root = host.user_root()?;
     let habits_dir = host.input_habits_dir()?;
     keytao_core::input_habits::HabitStore::clear_on_disk(&habits_dir)?;
@@ -4877,8 +4866,12 @@ mod tests {
         };
 
         // Defaults to enabled = true and count = 0.
-        assert!(get_input_habits_settings(host.clone()).unwrap().enabled);
-        assert_eq!(get_input_habits_count(host.clone()).unwrap(), 0);
+        let now = keytao_core::input_habits::unix_now_secs();
+        assert!(InputHabitsSettings::read(dir.path()).enabled);
+        assert_eq!(
+            keytao_core::input_habits::HabitStore::count_on_disk(dir.path(), now),
+            0
+        );
 
         // Preserve unrelated top-level keys and unknown future keys inside inputHabits.
         std::fs::write(
@@ -4889,7 +4882,7 @@ mod tests {
         let saved = set_input_habits_settings(host.clone(), InputHabitsSettings { enabled: false })
             .unwrap();
         assert!(!saved.enabled);
-        assert!(!get_input_habits_settings(host.clone()).unwrap().enabled);
+        assert!(!InputHabitsSettings::read(dir.path()).enabled);
         assert_eq!(host.stamps.load(Ordering::SeqCst), 1);
 
         let raw: serde_json::Value = serde_json::from_slice(
@@ -4901,15 +4894,20 @@ mod tests {
         assert_eq!(raw["inputHabits"]["futureKey"], 7);
 
         // Seed habits on disk, verify count, then clear.
-        let now = keytao_core::input_habits::unix_now_secs();
         let mut store = keytao_core::input_habits::HabitStore::new();
         store.learn_pair(None, "明天", "下午", now);
         store.learn_pair(Some("明天"), "下午", "开会", now);
         store.flush_to_disk(dir.path(), now);
-        assert_eq!(get_input_habits_count(host.clone()).unwrap(), 3);
+        assert_eq!(
+            keytao_core::input_habits::HabitStore::count_on_disk(dir.path(), now),
+            3
+        );
 
         clear_input_habits(host.clone()).unwrap();
-        assert_eq!(get_input_habits_count(host.clone()).unwrap(), 0);
+        assert_eq!(
+            keytao_core::input_habits::HabitStore::count_on_disk(dir.path(), now),
+            0
+        );
         assert_eq!(host.stamps.load(Ordering::SeqCst), 2);
 
         // Small 6: Custom `input_habits_dir` overrides storage folder independently of `user_root`.
@@ -4962,10 +4960,19 @@ mod tests {
         let mut custom_store = keytao_core::input_habits::HabitStore::new();
         custom_store.learn_pair(None, "自定义", "目录", now);
         custom_store.flush_to_disk(&custom_dir, now);
-        assert_eq!(get_input_habits_count(separate.clone()).unwrap(), 1);
-        assert_eq!(get_input_habits_count(host.clone()).unwrap(), 0);
+        assert_eq!(
+            keytao_core::input_habits::HabitStore::count_on_disk(&custom_dir, now),
+            1
+        );
+        assert_eq!(
+            keytao_core::input_habits::HabitStore::count_on_disk(dir.path(), now),
+            0
+        );
         clear_input_habits(separate.clone()).unwrap();
-        assert_eq!(get_input_habits_count(separate).unwrap(), 0);
+        assert_eq!(
+            keytao_core::input_habits::HabitStore::count_on_disk(&custom_dir, now),
+            0
+        );
     }
 
     #[tokio::test]

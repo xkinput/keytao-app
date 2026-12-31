@@ -230,6 +230,35 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     private var clipboardMediaCapturePending = false
     private var clipboardMediaCompletions: [([ClipboardEntry]) -> Void] = []
     private let clipboardMediaLifetime = KeyTaoClipboardMediaLifetime()
+    private var memoryReminderTimerWorkItem: DispatchWorkItem?
+    private lazy var memoryReminderController: KeyTaoMemoryReminderController = {
+        KeyTaoMemoryReminderController(
+            scheduleOneSecondTimer: { [weak self] delay, action in
+                guard let self else { return }
+                self.memoryReminderTimerWorkItem?.cancel()
+                let workItem = DispatchWorkItem { [weak self] in
+                    self?.memoryReminderTimerWorkItem = nil
+                    action()
+                }
+                self.memoryReminderTimerWorkItem = workItem
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+            },
+            cancelOneSecondTimer: { [weak self] in
+                self?.memoryReminderTimerWorkItem?.cancel()
+                self?.memoryReminderTimerWorkItem = nil
+            },
+            onDisplayChanged: { [weak self] step in
+                self?.keyboardView?.update(memoryReminderStep: step)
+            },
+            onCommitShown: { [weak self] step in
+                guard let self, self.hasFullAccess, KeyTaoIOSPaths.hasSharedAppGroup() else { return }
+                self.engine.markMemoryReminderShownAsync(step: step)
+            },
+            onOpenLogin: { [weak self] in
+                self?.openContainingApp(page: "ai-subscribe", aiReason: "AUTH_REQUIRED")
+            }
+        )
+    }()
     private enum EditUndoKind {
         case insert
         case deleteBackward
@@ -478,6 +507,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
         super.viewWillAppear(animated)
         keyboardVisible = true
+        memoryReminderController.onOpeningStarted()
         Self.predictionOwner = self
         keytao_set_prediction_callback({ _ in
             DispatchQueue.main.async { KeyTaoKeyboardViewController.predictionOwner?.refreshCloudPrediction() }
@@ -540,6 +570,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             flushRuntimeMetrics()
         }
         super.viewWillDisappear(animated)
+        memoryReminderController.onKeyboardHidden()
         performVoiceLeave(event: .viewWillDisappear, flushLog: false)
         keyboardVisible = false
         engineControlWatcher?.cancel()
@@ -590,6 +621,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
             guard let self, self.keyboardVisible else { return }
             self.checkClipboardChangeCount(automatic: true)
             self.refreshClipboardSuggestionBar()
+            self.scheduleMemoryReminderCheck()
         }
         activateVoiceOnDidAppear()
         configureHandwritingEdgeTouches(enabled: keyboardView?.hasVisibleHandwritingPad == true)
@@ -893,6 +925,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     func keyboardView(_ view: KeyTaoIOSKeyboardView, didTrigger command: KeyTaoKeyCommand) {
+        memoryReminderController.onKeyPressed()
         let started = KeyTaoLog.now()
         let previousKeystrokeStarted = pendingKeystrokeStarted
         pendingKeystrokeStarted = started
@@ -912,6 +945,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     func keyboardView(_ view: KeyTaoIOSKeyboardView, didTriggerChordKey event: KeyTaoChordKeyEvent) {
+        memoryReminderController.onKeyPressed()
         handleVoiceUserInteraction()
         if wordCardModel.isOpen && !wordCardModel.usesNormalScheme {
             if !event.released {
@@ -1163,6 +1197,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     func keyboardViewDidRequestVoiceInput(_ view: KeyTaoIOSKeyboardView) -> Bool {
+        memoryReminderController.onCompetingStripAppeared()
         guard refreshInputDocumentIfNeeded() else { return false }
         if hasFullAccess, voiceSwitchEnabled, let group = voiceAppGroup {
             voiceInstalledModel = KeyTaoIOSEngine.installedSpeechModel(userRoot: group.userRoot)
@@ -1293,6 +1328,17 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     func updateCloudBarForTesting() {
         updateCloudBar()
     }
+
+    func presentMemoryReminderForTesting(step: Int) {
+        keyboardVisible = true
+        memoryReminderController.onOpeningStarted()
+        if let gen = memoryReminderController.beginBackgroundCheck(canShow: true) {
+            memoryReminderController.onBackgroundCheckResult(generation: gen, step: step, canShow: true)
+        }
+    }
+
+    var memoryReminderActiveStepForTesting: Int? { memoryReminderController.activeStep }
+    var hasPendingMemoryReminderTimerForTesting: Bool { memoryReminderTimerWorkItem != nil }
 
     func refreshCloudPredictionForTesting() {
         refreshCloudPrediction()
@@ -3255,6 +3301,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         if offers.isEmpty {
             keyboardView?.clearClipboardSuggestion(consume: false)
         } else {
+            memoryReminderController.onCompetingStripAppeared()
             keyboardView?.update(clipboardSuggestions: offers)
         }
     }
@@ -3778,6 +3825,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     }
 
     private func openAiPanel() {
+        memoryReminderController.onCompetingStripAppeared()
         handleVoiceUserInteraction()
         closeWordCard()
         if deferHostActionIfPending({ [weak self] in
@@ -4047,6 +4095,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
     // MARK: - Word card
 
     private func openWordCard(word: String, code: String, packageKey: String?, fromCandidateMenu: Bool) {
+        memoryReminderController.onCompetingStripAppeared()
         handleVoiceUserInteraction()
         guard !hostTraits.bypassesRime, !hostTraits.isSensitive else {
             showNotice("当前输入框不支持快捷加词")
@@ -4772,6 +4821,13 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         if traits.isSensitive || traits.bypassesRime {
             closeWordCard()
         }
+        if !isNormalTextFieldForMemoryReminder(
+            isSecureTextEntry: traits.isSecureTextEntry,
+            keyboardType: traits.keyboardType,
+            textContentType: traits.textContentType
+        ) {
+            memoryReminderController.onCompetingStripAppeared()
+        }
         guard traits != hostTraits else {
             keyboardView?.learningEnabled = !traits.bypassesRime && !traits.isSensitive
             keyboardView?.updateVoiceInput(
@@ -5372,6 +5428,51 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         }
     }
 
+    func keyboardViewDidTapMemoryReminderLogin(_ view: KeyTaoIOSKeyboardView) {
+        memoryReminderController.onLoginTapped()
+    }
+
+    private func canShowMemoryReminderNow() -> Bool {
+        guard keyboardVisible,
+              hasFullAccess,
+              KeyTaoIOSPaths.hasSharedAppGroup(),
+              isNormalTextFieldForMemoryReminder(
+                  isSecureTextEntry: hostTraits.isSecureTextEntry,
+                  keyboardType: hostTraits.keyboardType,
+                  textContentType: hostTraits.textContentType
+              ) else {
+            return false
+        }
+        let hasComposition = currentState.hasComposition
+            || !currentState.candidatePanel.candidates.isEmpty
+            || hasTypingHostMarkedText
+        let hasCompetingUi = (!currentState.cloudCandidates.isEmpty && !isEnglishMode)
+            || aiPanel != nil
+            || voiceManager?.isActive == true
+            || wordCardModel.isOpen
+            || keyboardView?.hasCompetingBarContentForMemoryReminder() == true
+        return !hasComposition && !hasCompetingUi
+    }
+
+    private func scheduleMemoryReminderCheck() {
+        guard keyboardVisible, hasFullAccess, KeyTaoIOSPaths.hasSharedAppGroup() else { return }
+        guard let generation = memoryReminderController.beginBackgroundCheck(canShow: canShowMemoryReminderNow()) else {
+            return
+        }
+        engine.checkMemoryReminderAsync { [weak self] step in
+            guard let self else { return }
+            self.memoryReminderController.onBackgroundCheckResult(
+                generation: generation,
+                step: step,
+                canShow: self.canShowMemoryReminderNow()
+            )
+        }
+    }
+
+    private func handleMemoryReminderHostLeave() {
+        memoryReminderController.onKeyboardHidden()
+    }
+
     // MARK: - Voice Input (iOS SenseVoice IPC)
 
     fileprivate func voiceSetMarkedText(_ markedText: String, selectedRange: NSRange) {
@@ -5437,6 +5538,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
 
     private func handleExtensionHostLeave(_ notification: Notification, event: KeyTaoVoiceLeaveEvent) {
         guard isOwnExtensionHost(notification) else { return }
+        handleMemoryReminderHostLeave()
         performVoiceLeave(event: event, flushLog: true)
         handleHandwritingHostLeave(event: event)
         keyboardView?.setVoiceAnimationVisible(false)
@@ -5949,6 +6051,7 @@ open class KeyTaoKeyboardViewController: UIInputViewController, KeyTaoIOSKeyboar
         areaWidth: Float,
         areaHeight: Float
     ) -> Bool {
+        memoryReminderController.onKeyPressed()
         handleVoiceUserInteraction()
         guard refreshInputDocumentIfNeeded() else { return false }
         // Contract Section 4: there is never a Rime composition while strokes exist.

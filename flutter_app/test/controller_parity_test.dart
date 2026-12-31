@@ -259,13 +259,228 @@ class FakeCore implements RustLibApi {
     yield* events.stream;
   }
 
+  InputMemoryStateDto inputMemoryState = const InputMemoryStateDto(
+    enabled: true,
+    localCount: 0,
+    consent: 'none',
+    otherAccount: false,
+    syncing: false,
+  );
+  CloudUsageDto? cloudUsage;
+  Object? cloudUsageError;
+  final Map<String, List<CloudItemDto>> cloudItems = {
+    'theme': [],
+    'keyboard': [],
+  };
+  Completer<InputMemoryStateDto>? syncInputMemoryGate;
+  Completer<CloudItemsSyncResultDto>? syncCloudItemsGate;
+  CloudItemsSyncResultDto? syncCloudItemsResult;
+  bool applySyncedKeyboardResult = true;
+
   @override
   Future<LocalSchemaDto> crateApiCoreCheckLocalSchema() async => local;
   @override
-  Future<InputHabitsSettingsDto> crateApiCoreGetInputHabitsSettings() async =>
-      const InputHabitsSettingsDto(enabled: true);
+  Future<InputMemoryStateDto> crateApiCoreGetInputMemoryState() async {
+    calls.add('getInputMemoryState');
+    return inputMemoryState;
+  }
+
   @override
-  Future<BigInt> crateApiCoreGetInputHabitsCount() async => BigInt.zero;
+  Future<InputMemoryStateDto> crateApiCoreSetInputMemoryEnabled({
+    required bool enabled,
+  }) async {
+    calls.add('setInputMemoryEnabled:$enabled');
+    inputMemoryState = InputMemoryStateDto(
+      enabled: enabled,
+      localCount: inputMemoryState.localCount,
+      cloudCount: inputMemoryState.cloudCount,
+      lastSyncedAt: inputMemoryState.lastSyncedAt,
+      consent: inputMemoryState.consent,
+      otherAccount: inputMemoryState.otherAccount,
+      syncing: inputMemoryState.syncing,
+      error: inputMemoryState.error,
+      reminder: inputMemoryState.reminder,
+    );
+    return inputMemoryState;
+  }
+
+  @override
+  Future<InputMemoryStateDto> crateApiCoreAnswerCloudConsent({
+    required bool allow,
+  }) async {
+    calls.add('answerCloudConsent:$allow');
+    inputMemoryState = InputMemoryStateDto(
+      enabled: inputMemoryState.enabled,
+      localCount: inputMemoryState.localCount,
+      cloudCount: inputMemoryState.cloudCount,
+      lastSyncedAt: inputMemoryState.lastSyncedAt,
+      consent: allow ? 'yes' : 'no',
+      otherAccount: false,
+      syncing: inputMemoryState.syncing,
+      error: inputMemoryState.error,
+      reminder: inputMemoryState.reminder,
+    );
+    return inputMemoryState;
+  }
+
+  @override
+  Future<InputMemoryStateDto> crateApiCoreSyncInputMemory({
+    required bool force,
+  }) async {
+    calls.add('syncInputMemory:$force');
+    if (syncInputMemoryGate case final gate?) {
+      return gate.future;
+    }
+    return inputMemoryState;
+  }
+
+  @override
+  Future<InputMemoryStateDto> crateApiCoreClearInputMemory() async {
+    calls.add('clearInputMemory');
+    inputMemoryState = InputMemoryStateDto(
+      enabled: inputMemoryState.enabled,
+      localCount: 0,
+      cloudCount: inputMemoryState.cloudCount != null ? 0 : null,
+      lastSyncedAt: inputMemoryState.lastSyncedAt,
+      consent: inputMemoryState.consent,
+      otherAccount: inputMemoryState.otherAccount,
+      syncing: false,
+      error: null,
+      reminder: null,
+    );
+    return inputMemoryState;
+  }
+
+  @override
+  Future<InputMemoryStateDto> crateApiCoreDismissInputMemoryReminder({
+    required int step,
+  }) async {
+    calls.add('dismissInputMemoryReminder:$step');
+    inputMemoryState = InputMemoryStateDto(
+      enabled: inputMemoryState.enabled,
+      localCount: inputMemoryState.localCount,
+      cloudCount: inputMemoryState.cloudCount,
+      lastSyncedAt: inputMemoryState.lastSyncedAt,
+      consent: inputMemoryState.consent,
+      otherAccount: inputMemoryState.otherAccount,
+      syncing: inputMemoryState.syncing,
+      error: inputMemoryState.error,
+      reminder: null,
+    );
+    return inputMemoryState;
+  }
+
+  @override
+  Future<CloudUsageDto> crateApiCoreGetCloudUsage() async {
+    calls.add('getCloudUsage');
+    if (cloudUsageError case final err?) throw err;
+    return cloudUsage ??
+        const CloudUsageDto(
+          tier: 'free',
+          themes: CloudUsageCountDto(used: 0, limit: 3),
+          keyboards: CloudUsageCountDto(used: 0, limit: 3),
+          schemes: CloudUsageCountDto(used: 0, limit: 3),
+        );
+  }
+
+  @override
+  Future<List<CloudItemDto>> crateApiCoreListCloudItems({
+    required String kind,
+  }) async {
+    calls.add('listCloudItems:$kind');
+    return List<CloudItemDto>.from(cloudItems[kind] ?? const []);
+  }
+
+  @override
+  Future<CloudItemDto> crateApiCoreSetCloudItemSynced({
+    required String kind,
+    required String key,
+    required bool synced,
+  }) async {
+    calls.add('setCloudItemSynced:$kind:$key:$synced');
+    final list = cloudItems[kind] ?? const <CloudItemDto>[];
+    final current = list.firstWhere((item) => item.key == key);
+    final updated = CloudItemDto(
+      kind: current.kind,
+      key: current.key,
+      name: current.name,
+      local: current.local,
+      cloud: synced,
+      synced: synced,
+      size: current.size,
+      updatedAt: current.updatedAt,
+      hasImage: current.hasImage,
+      state: synced ? 'changed' : 'off',
+    );
+    cloudItems[kind] = [
+      for (final item in list) item.key == key ? updated : item,
+    ];
+    return updated;
+  }
+
+  @override
+  Future<CloudItemDto> crateApiCoreDownloadCloudItem({
+    required String kind,
+    required String key,
+  }) async {
+    calls.add('downloadCloudItem:$kind:$key');
+    final list = cloudItems[kind] ?? const <CloudItemDto>[];
+    final current = list.firstWhere((item) => item.key == key);
+    final updated = CloudItemDto(
+      kind: current.kind,
+      key: current.key,
+      name: current.name,
+      local: true,
+      cloud: true,
+      synced: true,
+      size: current.size,
+      updatedAt: current.updatedAt,
+      hasImage: current.hasImage,
+      state: 'synced',
+    );
+    cloudItems[kind] = [
+      for (final item in list) item.key == key ? updated : item,
+    ];
+    return updated;
+  }
+
+  @override
+  Future<void> crateApiCoreDeleteCloudItem({
+    required String kind,
+    required String key,
+  }) async {
+    calls.add('deleteCloudItem:$kind:$key');
+    final list = cloudItems[kind] ?? const <CloudItemDto>[];
+    cloudItems[kind] = [
+      for (final item in list)
+        if (item.key != key || item.local) item,
+    ];
+  }
+
+  @override
+  Future<CloudItemsSyncResultDto> crateApiCoreSyncCloudItems({
+    required bool force,
+  }) async {
+    calls.add('syncCloudItems:$force');
+    if (syncCloudItemsGate case final gate?) {
+      return gate.future;
+    }
+    return syncCloudItemsResult ??
+        CloudItemsSyncResultDto(
+          items: [
+            ...?cloudItems['theme'],
+            ...?cloudItems['keyboard'],
+          ],
+          themesChanged: false,
+          keyboardsChanged: false,
+        );
+  }
+
+  @override
+  Future<bool> crateApiCoreApplySyncedKeyboard({required String id}) async {
+    calls.add('applySyncedKeyboard:$id');
+    return applySyncedKeyboardResult;
+  }
   @override
   Future<String> crateApiCoreInputEngine() async => 'rime';
   @override

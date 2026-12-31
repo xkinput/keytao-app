@@ -1249,6 +1249,18 @@ class _PlanOptionCardState extends State<_PlanOptionCard>
     String quotaValue(Object? v) =>
         v is int ? aiFormatCount(context, v) : '${v ?? '—'}';
 
+    String? cloudLimitsLine;
+    final rawCloudLimits = plan?['cloudLimits'];
+    if (rawCloudLimits is Map) {
+      final themes = rawCloudLimits['themes'];
+      final keyboards = rawCloudLimits['keyboards'];
+      final schemes = rawCloudLimits['schemes'];
+      if (themes is num && keyboards is num && schemes is num) {
+        cloudLimitsLine =
+            '云同步：主题 ${themes.toInt()} · 键盘 ${keyboards.toInt()} · 方案 ${schemes.toInt()}';
+      }
+    }
+
     final semanticsParts = <String>[
       name,
       ?badgeText,
@@ -1265,6 +1277,7 @@ class _PlanOptionCardState extends State<_PlanOptionCard>
       if (plan != null)
         '润色 ${quotaValue(plan['dailyTransformLimit'])} 次/日，'
             '${quotaValue(plan['monthlyTransformLimit'])} 次/月',
+      ?cloudLimitsLine,
     ];
 
     return Pressable(
@@ -1471,6 +1484,8 @@ class _PlanOptionCardState extends State<_PlanOptionCard>
                       plan['dailyTransformLimit'],
                       plan['monthlyTransformLimit'],
                     ),
+                    if (cloudLimitsLine != null)
+                      Text(cloudLimitsLine, style: quotaStyle),
                   ],
                 ],
               );

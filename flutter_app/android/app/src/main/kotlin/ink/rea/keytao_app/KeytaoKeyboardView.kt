@@ -83,6 +83,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         fun onDismissCloudPrediction() {}
         fun onPredictionInUse() {}
         fun onForgetHabitSuggestion(text: String) {}
+        fun onMemoryReminderLoginTapped() {}
         fun isCloudSuggestionsAllowed(): Boolean = true
         fun onKeyboardSizeChanged() {}
         fun onKeyboardPositionChanged() {}
@@ -352,6 +353,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         BACKSPACE_HINT,
         CLIPBOARD_SUGGESTION,
         POST_COMMIT_AI,
+        MEMORY_REMINDER,
         TOOLBAR,
     }
     private enum class VerticalScrollSurface { EXPANDED_PANEL, SYMBOL_KEYBOARD }
@@ -594,6 +596,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
     private var statusMessageActionPressed = false
     private var statusMessageDismissRect: RectF? = null
     private var statusMessageDismissPressed = false
+    private var memoryReminderStep: Int? = null
+    private var memoryReminderActionRect: RectF? = null
+    private var memoryReminderActionPressed = false
+    private val memoryHistoryIconPath = Path()
     private val hideStatusMessage = Runnable {
         statusMessage = null
         statusMessageActionLabel = null
@@ -1799,6 +1805,41 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         statusMessageDismissPressed = false
     }
 
+    fun updateMemoryReminder(step: Int?) {
+        val next = step?.takeIf { it > 0 }
+        if (memoryReminderStep == next) return
+        memoryReminderStep = next
+        if (next == null) {
+            memoryReminderActionRect = null
+            memoryReminderActionPressed = false
+        }
+        rebuildInteractiveRects()
+        invalidate()
+    }
+
+    internal fun currentMemoryReminderStep(): Int? = memoryReminderStep
+
+    internal fun isShowingMemoryReminder(): Boolean =
+        candidateBarContent() == CandidateBarContent.MEMORY_REMINDER
+
+    internal fun hasCompetingBarContentForMemoryReminder(): Boolean =
+        emojiSearchQuery != null ||
+            rimePanelOpen ||
+            (!state.isPackageSwitcher && usesFullHeightSymbolKeyboard()) ||
+            visibleDeploymentHint != null ||
+            candidateMenu != null ||
+            (handwritingCandidates.isNotEmpty() && !functionPanelActive) ||
+            !statusMessage.isNullOrBlank() ||
+            functionPanelActive ||
+            candidatePanelExpanded ||
+            hasActiveComposition() ||
+            state.candidatePanel.candidates.isNotEmpty() ||
+            aiRowModel.isTypingVisible() ||
+            (!isEnglishMode && aiRowModel.isPostCommitVisible()) ||
+            !backspacePreviewText.isNullOrEmpty() ||
+            recentClipboardSuggestions.isNotEmpty() ||
+            voiceState != KeytaoVoiceInput.State.IDLE
+
     private fun dismissStatusMessage() {
         clearStatusMessageState()
         rebuildInteractiveRects()
@@ -2505,6 +2546,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         backspacePreviewDismissRect = null
         statusMessageActionRect = null
         statusMessageDismissRect = null
+        memoryReminderActionRect = null
         searchBackRect = null
         searchFieldRect = null
         searchClearRect = null
@@ -2637,6 +2679,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 resetCandidateScroll()
                 toolbarRects = clipboardSuggestionToolbarLayout(barHeight, leftPadding)
             }
+            CandidateBarContent.MEMORY_REMINDER -> {
+                resetCandidateScroll()
+                memoryReminderActionRect = memoryReminderActionRectLayout(barHeight, leftPadding)
+            }
             CandidateBarContent.TOOLBAR -> {
                 resetCandidateScroll()
                 toolbarRects = toolbarLayout(barHeight, leftPadding)
@@ -2673,6 +2719,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 hasSuggestions = recentClipboardSuggestions.isNotEmpty(),
             ) -> CandidateBarContent.CLIPBOARD_SUGGESTION
             !isEnglishMode && aiRowModel.isPostCommitVisible() -> CandidateBarContent.POST_COMMIT_AI
+            memoryReminderStep != null &&
+                voiceState == KeytaoVoiceInput.State.IDLE &&
+                !candidatePanelExpanded &&
+                !hasActiveComposition() -> CandidateBarContent.MEMORY_REMINDER
             else -> CandidateBarContent.TOOLBAR
         }
     }
@@ -3347,6 +3397,33 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 )
             }
         }
+        if (candidateBarContent() == CandidateBarContent.MEMORY_REMINDER) {
+            val step = memoryReminderStep
+            val actionRect = memoryReminderActionRect
+            if (step != null && actionRect != null) {
+                val barHeight = dp(config.candidateBarHeightDp)
+                val textRect = RectF(0f, 0f, actionRect.left, barHeight)
+                if (textRect.width() > 0f) {
+                    targets.add(
+                        AccessibilityTarget(
+                            accessibilityMemoryReminderTextNodeId,
+                            KeytaoMemoryReminder.message(step),
+                            textRect,
+                            clickable = false,
+                            zOrder = 1,
+                        ) {}
+                    )
+                }
+                targets.add(
+                    AccessibilityTarget(
+                        accessibilityMemoryReminderActionNodeId,
+                        KeytaoMemoryReminder.ACTION_LABEL,
+                        actionRect,
+                        zOrder = 1,
+                    ) { listener?.onMemoryReminderLoginTapped() }
+                )
+            }
+        }
         candidateRects.forEachIndexed { index, candidate ->
             val touchRect = if (aiGeometry.visible && aiGeometry.opaqueBackdrop) {
                 val visibleRight = min(candidate.rect.right, aiGeometry.areaLeft)
@@ -3941,8 +4018,12 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 statusMessageActionPressed = statusMessageActionRect?.contains(event.x, event.y) == true
                 statusMessageDismissPressed = !statusMessageActionPressed &&
                     statusMessageDismissRect?.contains(event.x, event.y) == true
+                memoryReminderActionPressed = !statusMessageActionPressed &&
+                    !statusMessageDismissPressed &&
+                    memoryReminderActionRect?.contains(event.x, event.y) == true
                 if (backspacePreviewPressed || backspacePreviewDismissPressed ||
-                    statusMessageActionPressed || statusMessageDismissPressed
+                    statusMessageActionPressed || statusMessageDismissPressed ||
+                    memoryReminderActionPressed
                 ) {
                     panelGesturePointerId = pointerId
                     downX = event.x
@@ -4330,6 +4411,7 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 backspacePreviewDismissPressed = false
                 statusMessageActionPressed = false
                 statusMessageDismissPressed = false
+                memoryReminderActionPressed = false
                 resetExpandedCandidateTouch()
                 keyboardScrollTouchActive = false
                 keyboardDragging = false
@@ -4427,7 +4509,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 theme.toolbar.themeColor("background").toRgba(),
                 theme.keyboard.themeColor("pageBackground").toRgba(),
             ).toArgb()
-            CandidateBarContent.TOOLBAR, CandidateBarContent.CLIPBOARD_SUGGESTION -> {
+            CandidateBarContent.TOOLBAR,
+            CandidateBarContent.CLIPBOARD_SUGGESTION,
+            CandidateBarContent.MEMORY_REMINDER,
+            -> {
                 theme.toolbar.themeColor("background").toArgb()
             }
             else -> theme.candidateBar.themeColor("background").toArgb()
@@ -4495,6 +4580,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             }
             CandidateBarContent.POST_COMMIT_AI -> {
                 drawAiRow(canvas, barHeight)
+                return
+            }
+            CandidateBarContent.MEMORY_REMINDER -> {
+                drawMemoryReminderStrip(canvas, barHeight, leftPadding)
                 return
             }
             CandidateBarContent.TOOLBAR -> {
@@ -7439,6 +7528,127 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         toolbarRects.forEach { toolbar -> drawToolbarChip(canvas, toolbar.copy(rect = toolbar.drawingRect)) }
         canvas.restore()
         drawKeytaoLogo(canvas, barHeight, leftPadding, toolbarLogoSize)
+    }
+
+    private fun resolveCurrentMemoryStripColors(): KeytaoMemoryStripColors =
+        resolveMemoryStripColors(
+            isDark = theme.isDark,
+            panelBackground = theme.panelBackground.toRgba(),
+            toolbarBackground = theme.toolbar.themeColor("background").toRgba(),
+            toolbarForeground = theme.toolbar.themeColor("foreground").toRgba(),
+            candidateForeground = theme.candidateForeground.toRgba(),
+            keyForeground = theme.keyForeground.toRgba(),
+            accentColor = theme.accentColor.toRgba(),
+            selectedLabelColor = theme.selectedLabelColor.toRgba(),
+            activeBorderColor = theme.toolbar.themeColor("activeBorderColor").toRgba(),
+            selectedBackground = theme.candidateSelectedBackground.toRgba(),
+        )
+
+    private fun memoryReminderActionRectLayout(barHeight: Float, leftPadding: Float): RectF? {
+        if (memoryReminderStep == null || width <= 0) return null
+        val controlHeight = barControlHeight(barHeight)
+        fitTextSize(sp(13.5f), controlHeight)
+        textPaint.isFakeBoldText = true
+        val actionWidth = textPaint.measureText(KeytaoMemoryReminder.ACTION_LABEL)
+        textPaint.isFakeBoldText = false
+        val layout = computeMemoryStripLayout(
+            width = width.toFloat(),
+            barHeight = barHeight,
+            density = resources.displayMetrics.density,
+            actionTextWidth = actionWidth,
+            leftPadding = leftPadding,
+        )
+        return RectF(layout.actionLeft, layout.actionTop, layout.actionRight, layout.actionBottom)
+    }
+
+    private fun drawMemoryReminderStrip(canvas: Canvas, barHeight: Float, leftPadding: Float) {
+        val step = memoryReminderStep ?: return
+        val colors = resolveCurrentMemoryStripColors()
+        val controlHeight = barControlHeight(barHeight)
+        val fitted = fitTextSize(sp(13.5f), controlHeight)
+        textPaint.isFakeBoldText = true
+        val actionWidth = textPaint.measureText(KeytaoMemoryReminder.ACTION_LABEL)
+        textPaint.isFakeBoldText = false
+        val layout = computeMemoryStripLayout(
+            width = width.toFloat(),
+            barHeight = barHeight,
+            density = resources.displayMetrics.density,
+            actionTextWidth = actionWidth,
+            leftPadding = leftPadding,
+        )
+
+        drawMemoryHistoryIcon(canvas, layout.iconLeft, layout.iconTop, layout.iconSize, colors.iconColor.toArgb())
+
+        val availableTextWidth = (layout.textRight - layout.textLeft).coerceAtLeast(0f)
+        if (availableTextWidth > 0f) {
+            val message = KeytaoMemoryReminder.message(step)
+            val displayText = TextUtils.ellipsize(
+                message,
+                textPaint,
+                availableTextWidth,
+                TextUtils.TruncateAt.END,
+            ).toString()
+            textPaint.color = colors.textColor.toArgb()
+            textPaint.textAlign = Paint.Align.LEFT
+            canvas.save()
+            canvas.clipRect(layout.textLeft, 0f, layout.textRight, barHeight)
+            canvas.drawText(displayText, layout.textLeft, layout.centerY + fitted.baselineOffsetPx, textPaint)
+            canvas.restore()
+        }
+
+        val actionRect = RectF(layout.actionLeft, layout.actionTop, layout.actionRight, layout.actionBottom)
+        if (memoryReminderActionPressed) {
+            paint.style = Paint.Style.FILL
+            paint.color = colors.actionPressedBackground.toArgb()
+            canvas.drawRoundRect(actionRect, dp(8f), dp(8f), paint)
+        }
+        textPaint.isFakeBoldText = true
+        textPaint.color = (if (memoryReminderActionPressed) colors.actionPressedTextColor else colors.actionTextColor).toArgb()
+        textPaint.textAlign = Paint.Align.CENTER
+        canvas.drawText(
+            KeytaoMemoryReminder.ACTION_LABEL,
+            layout.actionTextCenterX,
+            layout.centerY + fitted.baselineOffsetPx,
+            textPaint,
+        )
+        textPaint.isFakeBoldText = false
+    }
+
+    private fun drawMemoryHistoryIcon(canvas: Canvas, left: Float, top: Float, size: Float, color: Int) {
+        val scale = size / 24f
+        val prevStyle = paint.style
+        val prevCap = paint.strokeCap
+        val prevJoin = paint.strokeJoin
+        val prevWidth = paint.strokeWidth
+        paint.style = Paint.Style.STROKE
+        paint.color = color
+        paint.strokeWidth = max(1.3f, 1.9f * scale)
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.strokeJoin = Paint.Join.ROUND
+
+        val oval = RectF(
+            left + 3f * scale,
+            top + 3f * scale,
+            left + 21f * scale,
+            top + 21f * scale,
+        )
+        memoryHistoryIconPath.reset()
+        // Outer open circle from ~9:15 clockwise to ~8:15 (Tabler history icon)
+        memoryHistoryIconPath.arcTo(oval, 186f, 328f, true)
+        // Counter-clockwise arrow head at lower-left
+        memoryHistoryIconPath.moveTo(left + 3.05f * scale, top + 19.6f * scale)
+        memoryHistoryIconPath.lineTo(left + 3.05f * scale, top + 15f * scale)
+        memoryHistoryIconPath.lineTo(left + 7.65f * scale, top + 15f * scale)
+        // Clock hands: 12 o'clock -> center -> 4:30
+        memoryHistoryIconPath.moveTo(left + 12f * scale, top + 8f * scale)
+        memoryHistoryIconPath.lineTo(left + 12f * scale, top + 12f * scale)
+        memoryHistoryIconPath.lineTo(left + 14.5f * scale, top + 14f * scale)
+        canvas.drawPath(memoryHistoryIconPath, paint)
+
+        paint.style = prevStyle
+        paint.strokeCap = prevCap
+        paint.strokeJoin = prevJoin
+        paint.strokeWidth = prevWidth
     }
 
     private fun drawUnifiedSearchBar(canvas: Canvas) {
@@ -11870,6 +12080,10 @@ class KeytaoKeyboardView @JvmOverloads constructor(
                 statusMessageDismissPressed = statusMessageDismissRect?.contains(x, y) == true
                 invalidate()
             }
+            memoryReminderActionPressed -> {
+                memoryReminderActionPressed = memoryReminderActionRect?.contains(x, y) == true
+                invalidate()
+            }
             candidateMenu != null -> {
                 val pressed = pressedCandidateMenuAction
                 if (pressed != null && !pressed.rect.contains(x, y)) {
@@ -12161,6 +12375,17 @@ class KeytaoKeyboardView @JvmOverloads constructor(
             if (activate) {
                 performConfiguredSelectionFeedback(playSound = false)
                 dismissStatusMessage()
+            } else {
+                invalidate()
+            }
+            return true
+        }
+        if (memoryReminderActionPressed || memoryReminderActionRect?.contains(downX, downY) == true) {
+            val activate = memoryReminderActionPressed && memoryReminderActionRect?.contains(x, y) == true
+            memoryReminderActionPressed = false
+            if (activate) {
+                performConfiguredSelectionFeedback(playSound = false)
+                listener?.onMemoryReminderLoginTapped()
             } else {
                 invalidate()
             }
@@ -14274,6 +14499,8 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         private const val accessibilityStatusActionNodeId = 902
         private const val accessibilityStatusDismissNodeId = 903
         private const val accessibilityHandwritingDownloadNodeId = 904
+        private const val accessibilityMemoryReminderTextNodeId = 905
+        private const val accessibilityMemoryReminderActionNodeId = 906
         private val EMPTY_HANDWRITING_BUFFER = HandwritingStrokeBuffer(buildPaths = false)
         private val READY_EMPTY_HANDWRITING_UI_STATE = HandwritingUiState(modelState = HandwritingModelState.READY)
         private val EMPTY_HANDWRITING_BLOCK_LAYOUT = HandwritingDownloadBlockLayout(

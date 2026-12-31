@@ -492,10 +492,19 @@ pub struct CloudPredictionSettingsDto {
     pub context_chars: u32,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[flutter_rust_bridge::frb]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct InputHabitsSettingsDto {
+pub struct InputMemoryStateDto {
     pub enabled: bool,
+    pub local_count: Option<u32>,
+    pub cloud_count: Option<u32>,
+    pub last_synced_at: Option<String>,
+    pub consent: String,
+    pub other_account: bool,
+    pub syncing: bool,
+    pub error: Option<String>,
+    pub reminder: Option<u32>,
 }
 
 #[derive(serde::Deserialize)]
@@ -649,6 +658,45 @@ pub struct DebugLogsDto {
     pub ime: DebugLogFileDto,
     pub app: DebugLogFileDto,
     pub macos_ime: Option<DebugLogFileDto>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudUsageCountDto {
+    pub used: u32,
+    pub limit: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudUsageDto {
+    pub tier: String,
+    pub themes: CloudUsageCountDto,
+    pub keyboards: CloudUsageCountDto,
+    pub schemes: CloudUsageCountDto,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudItemDto {
+    pub kind: String,
+    pub key: String,
+    pub name: String,
+    pub local: bool,
+    pub cloud: bool,
+    pub synced: bool,
+    pub size: u64,
+    pub updated_at: Option<String>,
+    pub has_image: bool,
+    pub state: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudItemsSyncResultDto {
+    pub items: Vec<CloudItemDto>,
+    pub themes_changed: bool,
+    pub keyboards_changed: bool,
 }
 
 #[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]

@@ -117,6 +117,34 @@ class ShotCore implements RustLibApi {
         ),
         #crateApiCoreDismissSchemeUpdate => Future<void>.value(),
         #crateApiCoreGetVoiceEngine => Future.value('sensevoice'),
+        #crateApiCoreGetInputMemoryState => Future.value(
+          const InputMemoryStateDto(
+            enabled: true,
+            localCount: 0,
+            consent: 'none',
+            otherAccount: false,
+            syncing: false,
+          ),
+        ),
+        #crateApiCoreGetCloudUsage => Future.value(
+          const CloudUsageDto(
+            tier: 'lite',
+            themes: CloudUsageCountDto(used: 4, limit: 10),
+            keyboards: CloudUsageCountDto(used: 2, limit: 10),
+            schemes: CloudUsageCountDto(used: 3, limit: 10),
+          ),
+        ),
+        #crateApiCoreListCloudItems => Future.value(const <CloudItemDto>[]),
+        #crateApiCoreSyncInputMemory => Future.value(
+          const InputMemoryStateDto(
+            enabled: true,
+            localCount: 0,
+            consent: 'none',
+            otherAccount: false,
+            syncing: false,
+          ),
+        ),
+        #crateApiCoreSyncCloudItems => Future.value(const <CloudItemDto>[]),
         #crateApiCoreSchemeDownloadSizes => Future.value(const <String, BigInt>{}),
         #crateApiCoreRemoteSchemeLogo => Future.value(null),
         #crateApiCoreKagiroiStatus => Future.value(

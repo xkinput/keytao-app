@@ -1473,6 +1473,7 @@ fn empty_runtime_session() -> (ImeRuntime, ImeRuntimeSession) {
             engine: None,
             usable: None,
             generation: PROCESS_RIME.generation.load(Ordering::SeqCst),
+            carried_input_state: None,
             carried_ascii_mode: None,
             carried_english_mode: None,
             english_mode: english_mode::EnglishModeController::default(),

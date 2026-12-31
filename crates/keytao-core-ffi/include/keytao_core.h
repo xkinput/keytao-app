@@ -277,6 +277,19 @@ void keytao_set_input_habits_dir(const char *dir);
 void keytao_sync_input_habits(void);
 
 /**
+ * Return the one-time memory reminder step for the running runtime's root
+ * directory (0 = none). Call on a background queue only.
+ */
+uint32_t keytao_memory_reminder_step(void);
+
+/**
+ * Record `shownKeyboard = max(existing, step)` in `.keytao-memory-notice.json`
+ * for the running runtime's root directory. The lock is released before
+ * returning. Call on a background queue only.
+ */
+bool keytao_memory_reminder_shown(uint32_t step);
+
+/**
  * Clear prediction history and invalidate any visible or pending predictions.
  */
 void keytao_clear_prediction_context(void);

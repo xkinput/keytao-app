@@ -10,6 +10,9 @@ pub(super) fn extract_state_with_commit(engine: &RimeBackend) -> ImeState {
         // A mouse or touch selection comes without a key press.
         backend::save_commit_of_other_session(engine.session.session_id);
         backend::LAST_COMMIT_SESSION.store(engine.session.session_id, Ordering::Relaxed);
+        if !backend::get_session_option(&engine.session, "private_mode") {
+            PROCESS_RIME.record_word_mutation();
+        }
     }
     extract_state(engine, committed)
 }

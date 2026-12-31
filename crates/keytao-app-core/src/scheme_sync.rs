@@ -68,12 +68,222 @@ pub(crate) fn export_raw_local_profile_from_state(
             })
         })
         .collect::<Result<Vec<_>, CoreError>>()?;
+    let aliases =
+        crate::cloud_items::move_aliases_for_account(core, state.authenticated_account_id());
     Ok(serde_json::to_value(SchemeProfile {
         version: 1,
         active_scheme: state.active_scheme.clone(),
         packages,
-        settings: sanitize_profile_settings(&state.scheme_sync_settings),
+        settings: canonical_profile_settings_with_aliases(
+            &state.scheme_sync_settings,
+            state,
+            &aliases,
+        ),
     })?)
+}
+
+fn keyboard_base_id(raw: &str) -> &str {
+    raw.split('#').next().unwrap_or(raw)
+}
+
+fn split_keyboard_ref(raw: &str) -> (&str, Option<&str>) {
+    match raw.split_once('#') {
+        Some((base, variant)) if !variant.is_empty() => (base, Some(variant)),
+        Some((base, _)) => (base, None),
+        None => (raw, None),
+    }
+}
+
+/// Returns whether `scheme_sync_settings` currently points to `id` for `kind`.
+pub(crate) fn active_setting_matches(core: &Core, kind: &str, id: &str) -> bool {
+    let state = core.state();
+    match kind {
+        "theme" => {
+            state
+                .scheme_sync_settings
+                .pointer("/ime_ui/theme_id")
+                .and_then(Value::as_str)
+                == Some(id)
+        }
+        "keyboard" => state
+            .scheme_sync_settings
+            .pointer("/android/active_keyboard")
+            .and_then(Value::as_str)
+            .is_some_and(|kb| keyboard_base_id(kb) == id),
+        _ => false,
+    }
+}
+
+/// Repoint `scheme_sync_settings` in-place from `old_id` to `new_id` after the
+/// active item was conflict-moved (call after persisting the move alias in
+/// `cloud-items-state.json` so `scheme_profile_dirty` stays false).
+pub(crate) fn repoint_active_setting_if_matches(
+    core: &Core,
+    kind: &str,
+    old_id: &str,
+    new_id: &str,
+) -> Result<(), CoreError> {
+    core.update_state(|state| {
+        if kind == "theme"
+            && state
+                .scheme_sync_settings
+                .pointer("/ime_ui/theme_id")
+                .and_then(Value::as_str)
+                == Some(old_id)
+            && let Some(ui) = state
+                .scheme_sync_settings
+                .get_mut("ime_ui")
+                .and_then(Value::as_object_mut)
+        {
+            ui.insert("theme_id".into(), json!(new_id));
+        } else if kind == "keyboard"
+            && let Some(current_kb) = state
+                .scheme_sync_settings
+                .pointer("/android/active_keyboard")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            && keyboard_base_id(&current_kb) == old_id
+            && let Some(android) = state
+                .scheme_sync_settings
+                .get_mut("android")
+                .and_then(Value::as_object_mut)
+        {
+            let next_ref = match split_keyboard_ref(&current_kb).1 {
+                Some(variant) => format!("{new_id}#{variant}"),
+                None => new_id.to_owned(),
+            };
+            android.insert("active_keyboard".into(), json!(next_ref));
+        }
+    })
+}
+
+/// Sanitize profile settings while translating any conflict-moved active item ID
+/// back to its pre-move cloud ID so a conflict move never uploads the moved ID
+/// as a new user choice and never attaches quick adjustments to another theme ID.
+pub(crate) fn canonical_profile_settings_with_aliases(
+    raw_settings: &Value,
+    state: &crate::AppState,
+    aliases: &BTreeMap<String, String>,
+) -> Value {
+    let mut settings = sanitize_profile_settings(raw_settings);
+    if aliases.is_empty() {
+        return settings;
+    }
+    let ref_profile = state
+        .last_cloud_profile
+        .as_ref()
+        .or(state.last_local_profile.as_ref());
+    if let Some(ui) = settings.get_mut("ime_ui").and_then(Value::as_object_mut)
+        && let Some(tid) = ui
+            .get("theme_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        && let Some(old_id) = aliases.get(&format!("theme:{tid}"))
+    {
+        ui.insert("theme_id".into(), json!(old_id));
+        if let Some(ref_ui) = ref_profile
+            .and_then(|p| p.pointer("/settings/ime_ui"))
+            .and_then(Value::as_object)
+            && ref_ui.get("theme_id").and_then(Value::as_str) == Some(old_id.as_str())
+        {
+            match ref_ui.get("theme_adjustments") {
+                Some(adj) => {
+                    ui.insert("theme_adjustments".into(), adj.clone());
+                }
+                None => {
+                    ui.remove("theme_adjustments");
+                }
+            }
+        } else {
+            ui.remove("theme_adjustments");
+        }
+    }
+    if let Some(android) = settings.get_mut("android").and_then(Value::as_object_mut)
+        && let Some(kb_ref) = android
+            .get("active_keyboard")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        && let Some(old_id) = aliases.get(&format!("keyboard:{}", keyboard_base_id(&kb_ref)))
+    {
+        let mapped = match split_keyboard_ref(&kb_ref).1 {
+            Some(variant) => format!("{old_id}#{variant}"),
+            None => old_id.clone(),
+        };
+        android.insert("active_keyboard".into(), json!(mapped));
+    }
+    settings
+}
+
+/// Adjust an incoming profile offer against this device's conflict-move notes:
+/// - Only applies while the item currently in use is STILL the exact moved item.
+/// - For keyboards, compares main ID and treats a different `#variant` in the
+///   cloud as a real user choice: rewrites it onto the moved keyboard when that
+///   moved keyboard has the variant, otherwise leaves `old_id#variant` intact.
+fn adjust_aliased_offer_items(
+    offer: &mut Value,
+    local_settings: &Value,
+    aliases: &BTreeMap<String, String>,
+    keyboard_path: Option<&Path>,
+) {
+    if aliases.is_empty() {
+        return;
+    }
+    let Some(settings) = offer.get_mut("settings").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if let Some(local_tid) = local_settings
+        .pointer("/ime_ui/theme_id")
+        .and_then(Value::as_str)
+        && let Some(aliased_old_id) = aliases.get(&format!("theme:{local_tid}"))
+    {
+        let mut remove_ui = false;
+        if let Some(ui) = settings.get_mut("ime_ui").and_then(Value::as_object_mut)
+            && ui.get("theme_id").and_then(Value::as_str) == Some(aliased_old_id.as_str())
+        {
+            ui.remove("theme_id");
+            ui.remove("theme_adjustments");
+            remove_ui = ui.is_empty();
+        }
+        if remove_ui {
+            settings.remove("ime_ui");
+        }
+    }
+    if let Some(local_kb) = local_settings
+        .pointer("/android/active_keyboard")
+        .and_then(Value::as_str)
+    {
+        let (local_base, local_variant) = split_keyboard_ref(local_kb);
+        if let Some(aliased_old_id) = aliases.get(&format!("keyboard:{local_base}")) {
+            let mut remove_android = false;
+            if let Some(android) = settings.get_mut("android").and_then(Value::as_object_mut)
+                && let Some(offer_kb) = android
+                    .get("active_keyboard")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            {
+                let (offer_base, offer_variant) = split_keyboard_ref(&offer_kb);
+                if offer_base == aliased_old_id.as_str() {
+                    if offer_variant == local_variant {
+                        android.remove("active_keyboard");
+                        remove_android = android.is_empty();
+                    } else {
+                        let candidate = match offer_variant {
+                            Some(variant) => format!("{local_base}#{variant}"),
+                            None => local_base.to_owned(),
+                        };
+                        if keyboard_path.is_some_and(|kp| {
+                            keytao_theme::keyboard_store::is_own_keyboard_installed(kp, &candidate)
+                        }) {
+                            android.insert("active_keyboard".into(), json!(candidate));
+                        }
+                    }
+                }
+            }
+            if remove_android {
+                settings.remove("android");
+            }
+        }
+    }
 }
 
 fn export_profile_from_state(core: &Core, state: &crate::AppState) -> Result<Value, CoreError> {
@@ -626,6 +836,21 @@ fn sanitize_settings(input: &Value) -> Value {
             settings["phrases"] = input[group]["phrases"].clone();
         }
         if group == "android" {
+            if let Some(active_kb) = input[group]["active_keyboard"]
+                .as_str()
+                .map(str::trim)
+                .filter(|id| {
+                    !id.is_empty()
+                        && id.len() <= 128
+                        && !id.contains("..")
+                        && id.matches('#').count() <= 1
+                        && id.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'#')
+                        })
+                })
+            {
+                settings["active_keyboard"] = json!(active_kb);
+            }
             if settings
                 .get("keyboard_height_scale")
                 .and_then(Value::as_f64)
@@ -784,6 +1009,7 @@ pub fn set_preferences(
         _ => None,
     };
     let mut was_dirty = false;
+    let mut updated_settings_non_meta = false;
     let (snapshot, _) = core.update_state_with_post(
         |state| {
             was_dirty = state.scheme_profile_dirty;
@@ -868,6 +1094,7 @@ pub fn set_preferences(
                     state.pending_apply = None;
                 }
                 state.scheme_sync_settings = sanitize_settings(&settings);
+                updated_settings_non_meta = true;
             }
             if upload_whole && account_ok {
                 state.upload_whole_profile = true;
@@ -957,6 +1184,16 @@ pub fn set_preferences(
             }
         },
     )?;
+    if let Some(follow) = follow {
+        crate::input_memory::on_follow_account_sync_changed(core, follow);
+    }
+    if updated_settings_non_meta {
+        crate::cloud_items::prune_move_aliases_for_settings(
+            core,
+            snapshot.authenticated_account_id(),
+            &snapshot.scheme_sync_settings,
+        );
+    }
     let mut output = sync_state_from(&snapshot);
     output["was_dirty"] = json!(was_dirty);
     Ok(output)
@@ -1044,7 +1281,7 @@ pub async fn apply_profile_at(
         Some(value) if !value.is_null() => checked_offer(value)?,
         _ => full_profile.clone(),
     };
-    let offer_value = serde_json::to_value(&offer)?;
+    let mut offer_value = serde_json::to_value(&offer)?;
     let initial = core.state();
     let account = initial.authenticated_account_id();
     let was_dirty = initial.scheme_profile_dirty;
@@ -1052,7 +1289,48 @@ pub async fn apply_profile_at(
         base_revision.unwrap_or_else(|| initial.scheme_profile_revision.get());
     let mut skipped = Vec::new();
     let mut cloud_packages = None;
+    let mut keyboard_path_opt = None;
     if account.is_some() {
+        let (theme_path, keyboard_path) = {
+            #[cfg(any(test, target_os = "android", target_os = "ios"))]
+            {
+                (
+                    user_root.join("theme.yaml"),
+                    user_root.join("keyboard.yaml"),
+                )
+            }
+            #[cfg(not(any(test, target_os = "android", target_os = "ios")))]
+            {
+                let tp = keytao_theme::default_user_theme_path()
+                    .unwrap_or_else(|| user_root.join("theme.yaml"));
+                let kp = tp
+                    .parent()
+                    .map(|p| p.join("keyboard.yaml"))
+                    .unwrap_or_else(|| user_root.join("keyboard.yaml"));
+                (tp, kp)
+            }
+        };
+        crate::cloud_items::remember_keyboard_path(core, &keyboard_path);
+        let initial_aliases = crate::cloud_items::move_aliases_for_account(core, account);
+        adjust_aliased_offer_items(
+            &mut offer_value,
+            &initial.scheme_sync_settings,
+            &initial_aliases,
+            Some(&keyboard_path),
+        );
+        let prefetch_settings = offer_value
+            .get("settings")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        crate::cloud_items::download_missing_profile_items_at(
+            core,
+            &prefetch_settings,
+            &theme_path,
+            &keyboard_path,
+            api_base,
+        )
+        .await;
+        keyboard_path_opt = Some(keyboard_path);
         for package in &offer.packages {
             let current = core.state();
             if current.authenticated_account_id() != account {
@@ -1104,6 +1382,19 @@ pub async fn apply_profile_at(
             }
         }
     }
+    let post_state = core.state();
+    let aliases_after_prefetch =
+        crate::cloud_items::move_aliases_for_account(core, post_state.authenticated_account_id());
+    adjust_aliased_offer_items(
+        &mut offer_value,
+        &post_state.scheme_sync_settings,
+        &aliases_after_prefetch,
+        keyboard_path_opt.as_deref(),
+    );
+    let effective_offer_settings = offer_value
+        .get("settings")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     if packages_only {
         let mut account_changed = false;
         let mut concurrent_change = false;
@@ -1167,13 +1458,20 @@ pub async fn apply_profile_at(
             )
         },
     )?;
+    if !account_changed {
+        crate::cloud_items::prune_move_aliases_for_settings(
+            core,
+            final_state.authenticated_account_id(),
+            &final_state.scheme_sync_settings,
+        );
+    }
     let active_scheme = (!account_changed)
         .then_some(offer.active_scheme.as_deref())
         .flatten()
         .filter(|key| final_state.installed_packages.contains_key(*key));
     Ok(json!({
         "active_scheme": active_scheme,
-        "settings": offer.settings,
+        "settings": effective_offer_settings,
         "skipped": skipped,
         "dirty": final_state.scheme_profile_dirty,
         "was_dirty": was_dirty,
@@ -1282,8 +1580,18 @@ pub(crate) async fn fetch_profile_at(core: &Core, api_base: &str) -> Result<Valu
     let offer = if profile.is_null() {
         Value::Null
     } else {
-        let seen = core.state().last_cloud_profile;
-        profile_parts::compute_offer(&profile, seen.as_ref())
+        let state = core.state();
+        let aliases =
+            crate::cloud_items::move_aliases_for_account(core, state.authenticated_account_id());
+        let kb_path = crate::cloud_items::known_keyboard_path(core);
+        let mut offer = profile_parts::compute_offer(&profile, state.last_cloud_profile.as_ref());
+        adjust_aliased_offer_items(
+            &mut offer,
+            &state.scheme_sync_settings,
+            &aliases,
+            kb_path.as_deref(),
+        );
+        offer
     };
     Ok(json!({"profile": profile, "offer": offer, "updateAt": updated_at}))
 }

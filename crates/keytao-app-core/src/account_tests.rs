@@ -263,6 +263,10 @@ async fn login_storage_failure_does_not_publish_a_partial_session() {
         }
         let before = core.state();
         std::fs::create_dir(dir.path().join("app-state.json")).unwrap();
+        let before_entries = std::fs::read_dir(dir.path()).unwrap().count();
+        if !existing_session {
+            assert_eq!(before_entries, 1);
+        }
         let body = r#"{"token":"new-token","user":{"id":9}}"#;
         let (url, server) = respond("200 OK", body).await;
         let error = keytao_login_at(&core, "alice".into(), "password".into(), &url)
@@ -272,7 +276,7 @@ async fn login_storage_failure_does_not_publish_a_partial_session() {
         server.await.unwrap();
         assert!(error.to_string().contains("登录成功但无法保存登录状态"));
         assert!(core.state() == before);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), before_entries);
     }
 }
 
@@ -328,6 +332,7 @@ async fn me_storage_failure_returns_user_without_changing_session() {
     let before = core.state();
     std::fs::remove_file(dir.path().join("app-state.json")).unwrap();
     std::fs::create_dir(dir.path().join("app-state.json")).unwrap();
+    let before_entries = std::fs::read_dir(dir.path()).unwrap().count();
     let expected = json!({"id":7,"name":"updated","nickname":null,"email":null});
     let (url, server) = respond("200 OK", &expected.to_string()).await;
     let user = keytao_me_at(&core, "stored-token".into(), &url)
@@ -336,7 +341,7 @@ async fn me_storage_failure_returns_user_without_changing_session() {
     server.await.unwrap();
     assert_eq!(serde_json::to_value(user).unwrap(), expected);
     assert!(core.state() == before);
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), before_entries);
 }
 
 #[tokio::test]

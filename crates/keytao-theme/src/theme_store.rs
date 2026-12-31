@@ -938,6 +938,400 @@ pub fn delete_theme(theme_path: &Path, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `id` belongs to the read-only built-in namespace (`keytao.*`).
+pub fn is_built_in_theme_id(id: &str) -> bool {
+    is_built_in(id)
+}
+
+/// Whether `id` is an installed own theme source in `themes/`.
+pub fn is_own_theme_installed(theme_path: &Path, id: &str) -> bool {
+    !is_built_in(id) && read_source(theme_path, id).is_ok()
+}
+
+/// Snapshot of a user-owned theme prepared for cloud sync.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnThemeEntry {
+    pub id: String,
+    pub name: String,
+    pub export_json: String,
+    pub background_images: Vec<String>,
+    pub modified_epoch_ms: u64,
+}
+
+/// Extract all non-bundled background image IDs referenced by a theme document.
+pub fn extract_non_bundled_background_images(value: &Value) -> Vec<String> {
+    let mut images = std::collections::BTreeSet::new();
+    let mut collect_slot = |container: &Value| {
+        for path in [
+            &["pc", "panel", "backgroundImage"][..],
+            &["mobile", "keyboard", "backgroundImage"][..],
+        ] {
+            let mut cur = container;
+            for seg in path {
+                match cur.get(*seg) {
+                    Some(next) => cur = next,
+                    None => {
+                        cur = &Value::Null;
+                        break;
+                    }
+                }
+            }
+            if let Some(id) = cur.as_str() {
+                if crate::is_theme_background_id(id) && !crate::is_builtin_theme_background(id) {
+                    images.insert(id.to_owned());
+                }
+            }
+        }
+    };
+    collect_slot(value);
+    for variant in ["light", "dark"] {
+        if let Some(v) = value.get(variant) {
+            collect_slot(v);
+        }
+    }
+    images.into_iter().collect()
+}
+
+fn file_mtime_epoch_ms(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+fn read_own_theme_entry_unlocked(
+    theme_path: &Path,
+    base: &Value,
+    adj_mtime: u64,
+    id: &str,
+) -> Result<Option<OwnThemeEntry>, String> {
+    if is_built_in(id) || crate::source::validate_theme_id(id).is_err() {
+        return Ok(None);
+    }
+    let path = source_path(theme_path, id);
+    if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+        return Ok(None);
+    }
+    let Ok(source) = read_source(theme_path, id) else {
+        return Ok(None);
+    };
+    let key = adjustments_key_for_id(theme_path, base, id)?;
+    let has_adj = !read_adjustments_for(theme_path, &key).is_empty();
+    let drawn = drawn_source_for(Some(theme_path), source, &key)?;
+    let export_json = export_theme_source_json(&drawn)?;
+    let parsed: Value = serde_json::from_str(&export_json).map_err(|error| error.to_string())?;
+    let background_images = extract_non_bundled_background_images(&parsed);
+    let mut modified_epoch_ms = file_mtime_epoch_ms(&path);
+    if has_adj && adj_mtime > modified_epoch_ms {
+        modified_epoch_ms = adj_mtime;
+    }
+    Ok(Some(OwnThemeEntry {
+        id: drawn.id().to_owned(),
+        name: drawn.name().to_owned(),
+        export_json,
+        background_images,
+        modified_epoch_ms,
+    }))
+}
+
+/// List valid user-owned theme IDs in `themes/` by filename only (no YAML reads).
+pub fn list_own_theme_ids(theme_path: &Path) -> Result<Vec<String>, String> {
+    let directory = source_path(theme_path, DEFAULT_THEME_ID)
+        .parent()
+        .unwrap()
+        .to_owned();
+    check_store_path(theme_path, &directory)?;
+    let entries = match fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("Read themes directory {}: {error}", directory.display())),
+    };
+    let mut ids = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            continue;
+        }
+        let Some(id) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".yaml"))
+        else {
+            continue;
+        };
+        if !is_built_in(id) && crate::source::validate_theme_id(id).is_ok() {
+            ids.push(id.to_owned());
+        }
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+/// Read and export a single user-owned theme (including its local quick adjustments).
+pub fn read_own_theme_for_cloud(
+    theme_path: &Path,
+    id: &str,
+) -> Result<Option<OwnThemeEntry>, String> {
+    let _lock = lock_store_at(theme_path, false)?;
+    let base = read_base(theme_path)?;
+    let adj_mtime = file_mtime_epoch_ms(&adjustments_path(theme_path));
+    read_own_theme_entry_unlocked(theme_path, &base, adj_mtime, id)
+}
+
+/// List all user-owned themes in `themes/` (excluding built-ins) with canonical
+/// export JSON, referenced non-bundled background image IDs, and modification time.
+pub fn list_own_themes_for_cloud(theme_path: &Path) -> Result<Vec<OwnThemeEntry>, String> {
+    let _lock = lock_store_at(theme_path, false)?;
+    let ids = list_own_theme_ids(theme_path)?;
+    let base = read_base(theme_path)?;
+    let adj_mtime = file_mtime_epoch_ms(&adjustments_path(theme_path));
+    let mut own = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(entry) = read_own_theme_entry_unlocked(theme_path, &base, adj_mtime, &id)? {
+            own.push(entry);
+        }
+    }
+    Ok(own)
+}
+
+fn backup_broken_theme_source(theme_path: &Path, id: &str) -> Result<Option<PathBuf>, String> {
+    let path = source_path(theme_path, id);
+    check_store_path(theme_path, &path)?;
+    if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+        return Ok(None);
+    }
+    if read_source(theme_path, id).is_ok() {
+        return Ok(None);
+    }
+    let content = fs::read(&path).map_err(|e| format!("Read broken theme {}: {e}", path.display()))?;
+    let mut timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs();
+    loop {
+        let backup = path.with_file_name(format!("{id}.broken-{timestamp}.bak"));
+        check_store_path(theme_path, &backup)?;
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&backup)
+        {
+            Ok(mut file) => {
+                file.write_all(&content)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|e| format!("Back up broken theme {}: {e}", backup.display()))?;
+                return Ok(Some(backup));
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => timestamp += 1,
+            Err(error) => {
+                return Err(format!("Back up broken theme {}: {error}", backup.display()));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloudThemeSaveOutcome {
+    Saved(String),
+    LocalChanged,
+}
+
+/// Save a cloud-synced own theme under its exact `id`. Preserves manual edits on
+/// `theme.yaml` and broken local source files, compiles the incoming cloud source
+/// alone (never baking stale local quick adjustments), writes compiled `theme.yaml`
+/// then `themes/<id>.yaml` atomically with rollback, and never switches active theme.
+pub fn save_cloud_theme(
+    theme_path: &Path,
+    id: &str,
+    source_json: &str,
+) -> Result<String, String> {
+    match save_cloud_theme_checked(theme_path, id, source_json, None)? {
+        CloudThemeSaveOutcome::Saved(name) => Ok(name),
+        CloudThemeSaveOutcome::LocalChanged => unreachable!(),
+    }
+}
+
+/// Like `save_cloud_theme`, but verifies under the store write lock that the local
+/// drawn export JSON (including `.theme-adjustments.json`) still matches
+/// `expected_drawn_export_json`. If quick settings or the source changed during
+/// download, returns `Ok(CloudThemeSaveOutcome::LocalChanged)` without writing.
+pub fn save_cloud_theme_if_unchanged(
+    theme_path: &Path,
+    id: &str,
+    source_json: &str,
+    expected_drawn_export_json: &str,
+) -> Result<CloudThemeSaveOutcome, String> {
+    save_cloud_theme_checked(theme_path, id, source_json, Some(expected_drawn_export_json))
+}
+
+fn save_cloud_theme_checked(
+    theme_path: &Path,
+    id: &str,
+    source_json: &str,
+    expected_drawn_export_json: Option<&str>,
+) -> Result<CloudThemeSaveOutcome, String> {
+    crate::source::validate_theme_id(id)?;
+    if is_built_in(id) {
+        return Err("Built-in themes cannot be synced as own items".into());
+    }
+    let parsed = crate::source::parse_theme_source_json(source_json)?;
+    if parsed.id() != id {
+        return Err("Cloud theme id does not match source meta.id".into());
+    }
+    let portable_json = export_theme_source_json(&parsed)?;
+    let source = crate::source::parse_theme_source_json(&portable_json)?;
+    let _lock = lock_store_at(theme_path, true)?;
+    check_store_path(theme_path, theme_path)?;
+
+    if let Some(expected) = expected_drawn_export_json {
+        let base = read_base(theme_path)?;
+        if let Some(current) = read_own_theme_entry_unlocked(theme_path, &base, 0, id)? {
+            if current.export_json != expected {
+                return Ok(CloudThemeSaveOutcome::LocalChanged);
+            }
+        }
+    }
+
+    backup_broken_theme_source(theme_path, id)?;
+
+    let mut base = read_base(theme_path)?;
+    if base.get("themeId").and_then(Value::as_str) == Some(id) {
+        // If a previous save_cloud_theme crashed between writing theme.yaml and
+        // themes/<id>.yaml, theme.yaml already matches the incoming cloud source;
+        // do not misclassify that half-applied update as a manual edit.
+        let already_matches = value_yaml(&base)
+            .ok()
+            .is_some_and(|yaml| {
+                compiled_theme_has_manual_edits(&source, &yaml).ok() == Some(false)
+                    && compile_theme(&source, &yaml)
+                        .ok()
+                        .and_then(|text| yaml_object(&text).ok())
+                        .and_then(|v| v.get("themeHash").cloned())
+                        == base.get("themeHash").cloned()
+            });
+        if !already_matches {
+            resolve_manual_theme_edits_unlocked(theme_path)?;
+            base = read_base(theme_path)?;
+        }
+    }
+
+    let active = base.get("themeId").and_then(Value::as_str) == Some(id);
+    let src_path = source_path(theme_path, source.id());
+    check_store_path(theme_path, &src_path)?;
+    let src_content = canonical_source_json(&source)?;
+    if let Some(parent) = src_path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    if active {
+        let compiled_text = compile_theme(&source, &value_yaml(&base)?)?;
+        let compiled_yaml: serde_yaml::Value =
+            serde_yaml::from_str(&compiled_text).map_err(|error| error.to_string())?;
+        let compiled_bytes = serde_yaml::to_string(&compiled_yaml)
+            .map_err(|e| format!("序列化主题配置失败: {e}"))?;
+        if let Some(parent) = theme_path.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        // Write compiled theme.yaml first, then library source second, staging both
+        // before any rename. On error neither changes; on crash between renames the
+        // library source stays old so the next sync finishes converging both files.
+        crate::write_two_files_atomic(
+            (theme_path, compiled_bytes.as_bytes()),
+            (&src_path, src_content.as_bytes()),
+        )
+        .map_err(|e| format!("写入主题配置失败 {}: {e}", theme_path.display()))?;
+    } else {
+        write_store_file_atomic(&src_path, &src_content)?;
+    }
+    if !read_adjustments_for(theme_path, id).is_empty() {
+        remove_adjustments_for(theme_path, id)?;
+    }
+    Ok(CloudThemeSaveOutcome::Saved(source.name().to_owned()))
+}
+
+/// Allocate a fresh globally unique `my.<slug>-<10 hex>` theme ID for moving a
+/// conflicting local own theme off `old_id`.
+pub fn allocate_cloud_move_theme_id(theme_path: &Path, old_id: &str) -> Result<String, String> {
+    let _lock = lock_store_at(theme_path, true)?;
+    let base = format!(
+        "my.{}",
+        old_id
+            .trim_start_matches("keytao.")
+            .trim_start_matches("my.")
+    );
+    unused_copy_id(theme_path, &base)
+}
+
+/// Step 1 of the conflict move rule: write this device's own theme from `old_id`
+/// under `new_id` with the next free numbered name, without touching `old_id`,
+/// adjustments, or `theme.yaml`. Idempotent if `new_id` already exists on disk.
+pub fn copy_own_theme_to_id(
+    theme_path: &Path,
+    old_id: &str,
+    new_id: &str,
+) -> Result<(String, String), String> {
+    crate::source::validate_theme_id(old_id)?;
+    crate::source::validate_theme_id(new_id)?;
+    if is_built_in(old_id) || is_built_in(new_id) {
+        return Err("Built-in themes cannot be moved as own items".into());
+    }
+    let _lock = lock_store_at(theme_path, true)?;
+    if let Ok(existing) = read_source(theme_path, new_id) {
+        return Ok((existing.id().to_owned(), existing.name().to_owned()));
+    }
+    let mut raw = read_source(theme_path, old_id)?;
+    let next_name = unused_copy_name(theme_path, raw.name())?;
+    raw.value["meta"]["id"] = json!(new_id);
+    raw.value["meta"]["name"] = json!(next_name);
+    let copied =
+        crate::source::parse_theme_source_json(&crate::share::canonical_json(&raw.value)?)?;
+    save_library_source(theme_path, &copied)?;
+    Ok((copied.id().to_owned(), copied.name().to_owned()))
+}
+
+/// Step 2 of the conflict move rule: move local pointers (`.theme-adjustments.json`
+/// and active `theme.yaml`) from `old_id` to `new_id` while keeping the exact visible
+/// appearance and quick settings intact. Returns `true` if `theme.yaml` was repointed.
+/// Idempotent across crash recovery.
+pub fn repoint_theme_references(
+    theme_path: &Path,
+    old_id: &str,
+    new_id: &str,
+) -> Result<bool, String> {
+    crate::source::validate_theme_id(old_id)?;
+    crate::source::validate_theme_id(new_id)?;
+    let _lock = lock_store_at(theme_path, true)?;
+    check_store_path(theme_path, theme_path)?;
+
+    let old_adj = read_adjustments_for(theme_path, old_id);
+    if !old_adj.is_empty() && read_adjustments_for(theme_path, new_id).is_empty() {
+        write_adjustments_for(theme_path, new_id, &old_adj)?;
+    }
+
+    let base = read_base(theme_path)?;
+    if base.get("themeId").and_then(Value::as_str) != Some(old_id) {
+        return Ok(false);
+    }
+
+    let has_manual = (|| -> Result<bool, String> {
+        let Ok(raw_old) = read_source(theme_path, old_id) else {
+            return Ok(false);
+        };
+        let drawn_old = drawn_source_for(Some(theme_path), raw_old.clone(), old_id)?;
+        compiled_theme_has_manual_edits_for_pair(&raw_old, &drawn_old, &value_yaml(&base)?)
+    })()?;
+    if has_manual {
+        resolve_manual_theme_edits_unlocked(theme_path)?;
+        return Ok(false);
+    }
+
+    let raw_new = read_source(theme_path, new_id)?;
+    let drawn_new = drawn_source_for(Some(theme_path), raw_new, new_id)?;
+    write_compiled(theme_path, &drawn_new, &base)?;
+    Ok(true)
+}
+
 pub fn export_theme(theme_path: &Path, id: &str) -> Result<ThemeExport, String> {
     let _lock = lock_store_at(theme_path, false)?;
     let base = read_base(theme_path)?;
@@ -978,6 +1372,17 @@ fn resolve_store_import_conflict(
         ThemeImportDisposition::Install | ThemeImportDisposition::SaveAsCopy
     ) {
         let source = resolution.source.as_mut().unwrap();
+        if resolution.disposition == ThemeImportDisposition::SaveAsCopy {
+            let base = if is_built_in(incoming.id()) {
+                format!("my.{}", incoming.id().trim_start_matches("keytao."))
+            } else {
+                incoming.id().to_owned()
+            };
+            source.value["meta"]["id"] = json!(unused_copy_id(theme_path, &base)?);
+            *source = crate::source::parse_theme_source_json(&crate::share::canonical_json(
+                &source.value,
+            )?)?;
+        }
         let path = source_path(theme_path, source.id());
         check_store_path(theme_path, &path)?;
         // Invalid source files still reserve their filenames until explicitly overwritten.
@@ -1839,7 +2244,7 @@ fn editor_snapshot_unlocked(
             |raw| compiled_theme_has_manual_edits_for_pair(raw, &source, &yaml),
         )?
     {
-        let id = unused_copy_id(theme_path, CURRENT_THEME_ID)?;
+        let id = unused_preview_copy_id(theme_path, CURRENT_THEME_ID)?;
         source = preserve_manual_changes(source.clone(), &base, &id).unwrap_or(source);
     }
     let local = crate::resolve_compiled_theme_yaml(&yaml, EffectiveColorScheme::Light).ui;
@@ -3717,7 +4122,7 @@ fn source_path(theme_path: &Path, id: &str) -> PathBuf {
         .join(format!("{id}.yaml"))
 }
 
-fn unused_copy_id(theme_path: &Path, id: &str) -> Result<String, String> {
+fn unused_preview_copy_id(theme_path: &Path, id: &str) -> Result<String, String> {
     for suffix in 2u64.. {
         let suffix = format!("-{suffix}");
         let root = &id[..id.len().min(64 - suffix.len())];
@@ -3731,45 +4136,35 @@ fn unused_copy_id(theme_path: &Path, id: &str) -> Result<String, String> {
     unreachable!()
 }
 
-fn strip_copy_number_suffix(name: &str) -> &str {
-    let trimmed = name
-        .trim()
-        .trim_end_matches("（副本）")
-        .trim_end_matches(" (copy)")
-        .trim_end();
-    if let Some((prefix, suffix)) = trimmed.rsplit_once(' ') {
-        if !prefix.is_empty()
-            && !suffix.is_empty()
-            && suffix.bytes().all(|b| b.is_ascii_digit())
-            && suffix.parse::<u64>().is_ok_and(|n| n >= 2)
-        {
-            return prefix.trim_end();
+fn unused_copy_id(theme_path: &Path, id: &str) -> Result<String, String> {
+    let base_root = id.trim_end_matches(['.', '-', '_']);
+    for _ in 0..1024 {
+        let suffix = format!("-{}", crate::random_id_token());
+        let root = &base_root[..base_root.len().min(64 - suffix.len())];
+        let copy = format!("{}{suffix}", root.trim_end_matches(['.', '-', '_']));
+        if crate::source::validate_theme_id(&copy).is_err() {
+            continue;
+        }
+        match fs::symlink_metadata(source_path(theme_path, &copy)) {
+            Ok(_) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(copy),
+            Err(error) => return Err(format!("Inspect theme copy id: {error}")),
         }
     }
-    trimmed
+    Err("Failed to allocate a unique theme copy id".into())
 }
 
 fn unused_copy_name(theme_path: &Path, original_name: &str) -> Result<String, String> {
-    let existing: std::collections::HashSet<String> = installed_sources(theme_path)?
+    let names: Vec<String> = installed_sources(theme_path)?
         .into_iter()
         .map(|source| source.name().to_string())
         .collect();
-    let base = strip_copy_number_suffix(original_name);
-    let base = if base.is_empty() {
-        original_name.trim()
-    } else {
-        base
-    };
-    for n in 2u64.. {
-        let suffix = format!(" {n}");
-        let max_base = 64usize.saturating_sub(suffix.len());
-        let truncated: String = base.graphemes(true).take(max_base).collect();
-        let candidate = format!("{}{suffix}", truncated.trim_end());
-        if !existing.contains(&candidate) {
-            return Ok(candidate);
-        }
-    }
-    unreachable!()
+    let existing: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+    Ok(crate::next_numbered_copy_name(
+        &existing,
+        original_name,
+        Some(64),
+    ))
 }
 
 /// The id and name an edited built-in continues under.
@@ -4305,6 +4700,7 @@ pub(crate) mod tests {
             ),
             ("mobile.candidateBar.showComment", json!(false)),
         ];
+        let mut forked_id: Option<String> = None;
         for target in ["light", "dark"] {
             for (path, value) in &fields {
                 let snapshot =
@@ -4312,7 +4708,14 @@ pub(crate) mod tests {
                         .unwrap();
                 let snapshot: Value = serde_json::from_str(&snapshot).unwrap();
                 let id = snapshot["source"]["meta"]["id"].as_str().unwrap();
-                assert_eq!(id, "my.blank-2");
+                match &forked_id {
+                    None => {
+                        assert!(id.starts_with("my.blank-"), "unexpected forked id: {id}");
+                        crate::source::validate_theme_id(id).unwrap();
+                        forked_id = Some(id.to_owned());
+                    }
+                    Some(expected) => assert_eq!(id, expected),
+                }
                 let source = read_source(&dir.theme(), id).unwrap();
                 let pointer = format!("/{target}/{}", path.replace('.', "/"));
                 assert_eq!(
@@ -4385,7 +4788,13 @@ pub(crate) mod tests {
         )
         .unwrap();
         let snapshot: Value = serde_json::from_str(&snapshot).unwrap();
-        assert_eq!(snapshot["source"]["meta"], preview["source"]["meta"]);
+        let saved_id = snapshot["source"]["meta"]["id"].as_str().unwrap();
+        assert!(saved_id.starts_with("my.current-"), "unexpected id: {saved_id}");
+        assert_eq!(snapshot["source"]["meta"]["name"], preview["source"]["meta"]["name"]);
+        assert_eq!(
+            snapshot["source"]["meta"]["appearance"],
+            preview["source"]["meta"]["appearance"]
+        );
         assert_eq!(snapshot["source"]["light"], preview["source"]["light"]);
         assert_eq!(snapshot["resolvedLight"]["panel"]["paddingX"], 17.0);
         assert_eq!(snapshot["resolvedDark"]["font"]["size"], 26.0);
@@ -4602,7 +5011,11 @@ pub(crate) mod tests {
             fs::read_to_string(dir.0.join("themes/my.current.yaml")).unwrap(),
             original
         );
-        assert_eq!(path.file_name().unwrap(), "my.current-2.yaml");
+        let file_name = path.file_name().unwrap().to_str().unwrap();
+        assert!(
+            file_name.starts_with("my.current-") && file_name.ends_with(".yaml"),
+            "unexpected manual copy file: {file_name}"
+        );
         assert_eq!(compiled["candidate"]["labelSuffix"], ")");
     }
 
@@ -5192,18 +5605,19 @@ pub(crate) mod tests {
                 assert_eq!(crate::resolved_theme_json(&theme).unwrap(), expected[index]);
             }
         }
-        let expected_id = if preserve_manual_edit {
-            "my.current-2"
+        let current_id = read_current_theme_source(&dir.theme())
+            .unwrap()
+            .unwrap()
+            .id()
+            .to_owned();
+        if preserve_manual_edit {
+            assert!(
+                current_id.starts_with("my.current-"),
+                "unexpected preserved manual id: {current_id}"
+            );
         } else {
-            CURRENT_THEME_ID
-        };
-        assert_eq!(
-            read_current_theme_source(&dir.theme())
-                .unwrap()
-                .unwrap()
-                .id(),
-            expected_id
-        );
+            assert_eq!(current_id, CURRENT_THEME_ID);
+        }
         assert_eq!(
             fs::read_to_string(dir.0.join("themes/my.current.yaml")).unwrap(),
             original_source
@@ -5275,13 +5689,15 @@ pub(crate) mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(first["source"]["meta"]["id"], "my.liquid-glass-2");
+        let first_id = first["source"]["meta"]["id"].as_str().unwrap().to_owned();
+        assert!(first_id.starts_with("my.liquid-glass-"), "unexpected id: {first_id}");
+        crate::source::validate_theme_id(&first_id).unwrap();
         assert_eq!(first["source"]["meta"]["name"], "液态玻璃 2");
         let base = read_base(&dir.theme()).unwrap();
-        assert_eq!(base["themeId"], "my.liquid-glass-2");
+        assert_eq!(base["themeId"], first_id);
         assert_eq!(base["candidate"]["paddingY"], 9.0);
 
-        // Editing the built-in theme again allocates the next unused number and activates it.
+        // Editing the built-in theme again allocates the next unused number and a distinct unique id.
         apply_theme(&dir.theme(), "keytao.liquid-glass").unwrap();
         let second: Value = serde_json::from_str(
             &update_theme_editor(
@@ -5294,10 +5710,12 @@ pub(crate) mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(second["source"]["meta"]["id"], "my.liquid-glass-3");
+        let second_id = second["source"]["meta"]["id"].as_str().unwrap().to_owned();
+        assert!(second_id.starts_with("my.liquid-glass-"), "unexpected id: {second_id}");
+        assert_ne!(second_id, first_id);
         assert_eq!(second["source"]["meta"]["name"], "液态玻璃 3");
         let base = read_base(&dir.theme()).unwrap();
-        assert_eq!(base["themeId"], "my.liquid-glass-3");
+        assert_eq!(base["themeId"], second_id);
         assert_eq!(base["candidate"]["paddingY"], 11.0);
     }
 
@@ -5384,7 +5802,8 @@ pub(crate) mod tests {
         let preview = preview_theme_import(&dir.theme(), &changed).unwrap();
         assert!(preview.conflict && preview.can_overwrite);
         let copy = import_theme(&dir.theme(), &changed, false).unwrap();
-        assert_eq!(copy.id, "my.mint-2");
+        assert!(copy.id.starts_with("my.mint-"), "unexpected copy id: {}", copy.id);
+        assert_ne!(copy.id, "my.mint");
         assert_eq!(copy.name, "薄荷（副本）");
         assert_eq!(copy.renamed_from.as_deref(), Some("my.mint"));
         assert!(copy
@@ -6267,14 +6686,11 @@ pub(crate) mod tests {
         );
         assert!(!source_path(&dir.theme(), DEFAULT_THEME_ID).exists());
         assert!(!source_path(&dir.theme(), "my.blank-2").exists());
-        assert_eq!(
-            duplicate_theme(&dir.theme(), DEFAULT_THEME_ID).unwrap(),
-            "my.blank-2"
-        );
-        assert_eq!(
-            duplicate_theme(&dir.theme(), DEFAULT_THEME_ID).unwrap(),
-            "my.blank-3"
-        );
+        let dup1 = duplicate_theme(&dir.theme(), DEFAULT_THEME_ID).unwrap();
+        let dup2 = duplicate_theme(&dir.theme(), DEFAULT_THEME_ID).unwrap();
+        assert!(dup1.starts_with("my.blank-"), "unexpected dup1: {dup1}");
+        assert!(dup2.starts_with("my.blank-"), "unexpected dup2: {dup2}");
+        assert_ne!(dup1, dup2);
         crate::write_theme_ui_to_path(&dir.theme(), UiColorScheme::Auto, Some("#123456".into()))
             .unwrap();
         assert_eq!(read_base(&dir.theme()).unwrap()["themeId"], DEFAULT_THEME_ID);
@@ -6286,22 +6702,29 @@ pub(crate) mod tests {
             Some(json!(9)),
         )
         .unwrap();
-        assert_eq!(read_base(&dir.theme()).unwrap()["themeId"], "my.blank-4");
+        let forked_id = read_base(&dir.theme()).unwrap()["themeId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(forked_id.starts_with("my.blank-"), "unexpected forked_id: {forked_id}");
+        assert_ne!(forked_id, dup1);
+        assert_ne!(forked_id, dup2);
         let builtin = import_source(DEFAULT_THEME_ID, json!({"common":{"accentColor":"#F00"}}));
         let preview = preview_theme_import(&dir.theme(), &builtin).unwrap();
         assert!(preview.conflict && !preview.can_overwrite);
         let result = import_theme(&dir.theme(), &builtin, true).unwrap();
         assert_eq!(result.disposition, "copied");
-        assert_eq!(result.id, "my.blank-5");
+        assert!(result.id.starts_with("my.blank-"), "unexpected imported copy id: {}", result.id);
+        assert_ne!(result.id, forked_id);
         assert!(delete_theme(&dir.theme(), "keytao.other").is_err());
-        delete_theme(&dir.theme(), "my.blank-4").unwrap();
+        delete_theme(&dir.theme(), &forked_id).unwrap();
         assert!(is_theme_unchosen(&dir.theme()).unwrap());
         assert!(list_themes(&dir.theme())
             .unwrap()
             .into_iter()
             .any(|entry| entry.id == expected_default && entry.current));
         assert!(refresh_current_theme(&dir.theme()).is_ok());
-        assert!(!source_path(&dir.theme(), "my.blank-4").exists());
+        assert!(!source_path(&dir.theme(), &forked_id).exists());
     }
 
     #[test]
@@ -6518,7 +6941,8 @@ pub(crate) mod tests {
         let preview = preview_theme_import(&dir.theme(), &incoming).unwrap();
         assert!(preview.conflict && preview.can_overwrite);
         let imported = import_theme(&dir.theme(), &incoming, false).unwrap();
-        assert_eq!(imported.id, "my.bad-3");
+        assert!(imported.id.starts_with("my.bad-"), "unexpected copy id: {}", imported.id);
+        assert_ne!(imported.id, "my.bad-2");
         assert_eq!(imported.disposition, "copied");
         for id in ["my.bad", "my.bad-2"] {
             assert_eq!(
@@ -6533,10 +6957,14 @@ pub(crate) mod tests {
             "overwritten"
         );
         let changed = import_source("my.bad", json!({"common":{"accentColor":"#123"}}));
-        assert_eq!(
-            import_theme(&dir.theme(), &changed, false).unwrap().id,
-            "my.bad-4"
+        let second_copy = import_theme(&dir.theme(), &changed, false).unwrap();
+        assert!(
+            second_copy.id.starts_with("my.bad-"),
+            "unexpected second copy id: {}",
+            second_copy.id
         );
+        assert_ne!(second_copy.id, "my.bad-2");
+        assert_ne!(second_copy.id, imported.id);
         assert_eq!(
             fs::read_to_string(source_path(&dir.theme(), "my.bad-2")).unwrap(),
             "version: ["
@@ -8627,5 +9055,46 @@ pub(crate) mod tests {
             corrupt,
             "failed write/remove must not wipe existing .theme-adjustments.json"
         );
+    }
+
+    #[test]
+    fn unique_ids_across_devices_and_cloud_store_helpers() {
+        let dev_a = TempDir::new();
+        let dev_b = TempDir::new();
+        let id_a = duplicate_theme(&dev_a.theme(), BLANK_THEME_ID).unwrap();
+        let id_b = duplicate_theme(&dev_b.theme(), BLANK_THEME_ID).unwrap();
+        assert!(id_a.starts_with("my.blank-"));
+        assert!(id_b.starts_with("my.blank-"));
+        assert_ne!(id_a, id_b, "two devices duplicating the same built-in must not collide");
+
+        // Cloud export -> save_cloud_theme round-trip preserves exact ID and canonical JSON.
+        let own_a = list_own_themes_for_cloud(&dev_a.theme()).unwrap();
+        assert_eq!(own_a.len(), 1);
+        assert_eq!(own_a[0].id, id_a);
+        save_cloud_theme(&dev_b.theme(), &id_a, &own_a[0].export_json).unwrap();
+        let own_b = list_own_themes_for_cloud(&dev_b.theme()).unwrap();
+        let fetched = own_b.iter().find(|t| t.id == id_a).unwrap();
+        assert_eq!(fetched.export_json, own_a[0].export_json);
+
+        // Conflict move copies local own theme to a fresh unique ID and repoints active theme + adjustments.
+        apply_theme(&dev_b.theme(), &id_a).unwrap();
+        set_theme_adjustment(&dev_b.theme(), "cornerRadius", Some(json!(18.0))).unwrap();
+        let move_id = allocate_cloud_move_theme_id(&dev_b.theme(), &id_a).unwrap();
+        assert!(move_id.starts_with("my."));
+        assert_ne!(move_id, id_a);
+        let (copy_id, copy_name) = copy_own_theme_to_id(&dev_b.theme(), &id_a, &move_id).unwrap();
+        assert_eq!(copy_id, move_id);
+        assert!(copy_name.ends_with(" 2") || copy_name.ends_with(" 3"));
+        assert!(repoint_theme_references(&dev_b.theme(), &id_a, &move_id).unwrap());
+        assert_eq!(
+            read_current_theme_source(&dev_b.theme()).unwrap().unwrap().id(),
+            move_id
+        );
+        assert_eq!(
+            get_theme_adjustments(&dev_b.theme()).unwrap().corner_radius,
+            Some(18.0)
+        );
+        assert!(is_own_theme_installed(&dev_b.theme(), &id_a));
+        assert!(is_own_theme_installed(&dev_b.theme(), &copy_id));
     }
 }

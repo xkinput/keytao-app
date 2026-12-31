@@ -357,4 +357,23 @@ class ViewController extends AppController {
 
   @override
   void onResume() {}
+
+  @override
+  Future<void> refreshInputMemoryState() async {}
+
+  @override
+  Future<void> refreshCloudUsage({
+    bool force = false,
+    Duration maxAge = const Duration(minutes: 10),
+  }) async {}
+
+  @override
+  Future<void> syncAccountCloud({
+    bool force = false,
+    bool checkProfile = true,
+  }) async {}
+
+  @override
+  Future<List<CloudItemDto>> loadCloudItems(String kind) async =>
+      cloudItemsFor(kind) ?? const [];
 }

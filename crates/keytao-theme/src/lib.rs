@@ -47,6 +47,79 @@ pub use mobile_layout::{
 };
 
 pub const THEME_SCHEMA_VERSION: u32 = 2;
+
+/// Generates a 10-hex-character (40-bit) OS-seeded random token for globally
+/// unique user theme and keyboard IDs without adding crate dependencies.
+pub(crate) fn random_id_token() -> String {
+    use sha2::{Digest, Sha256};
+    use std::{
+        collections::hash_map::RandomState,
+        hash::BuildHasher,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut hasher = Sha256::new();
+    hasher.update(RandomState::new().hash_one(seq).to_le_bytes());
+    hasher.update(RandomState::new().hash_one(now).to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    hasher.update(now.to_le_bytes());
+    let digest = hasher.finalize();
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4]
+    )
+}
+
+/// Shared copy-name numbering (`"Foo 2"`, `"Foo 3"`, …) used by both theme and keyboard stores.
+pub(crate) fn next_numbered_copy_name(
+    existing: &std::collections::HashSet<&str>,
+    original_name: &str,
+    max_graphemes: Option<usize>,
+) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    let trimmed = original_name
+        .trim()
+        .trim_end_matches("（副本）")
+        .trim_end_matches(" (copy)")
+        .trim_end();
+    let stripped = trimmed
+        .rsplit_once(' ')
+        .filter(|(prefix, suffix)| {
+            !prefix.is_empty()
+                && !suffix.is_empty()
+                && suffix.bytes().all(|b| b.is_ascii_digit())
+                && suffix.parse::<u64>().is_ok_and(|n| n >= 2)
+        })
+        .map(|(prefix, _)| prefix.trim_end())
+        .unwrap_or(trimmed);
+    let base = if stripped.is_empty() {
+        original_name.trim()
+    } else {
+        stripped
+    };
+    for n in 2u64.. {
+        let suffix = format!(" {n}");
+        let prefix = match max_graphemes {
+            Some(limit) => {
+                let max_base = limit.saturating_sub(suffix.len());
+                let truncated: String = base.graphemes(true).take(max_base).collect();
+                truncated.trim_end().to_owned()
+            }
+            None => base.to_owned(),
+        };
+        let candidate = format!("{prefix}{suffix}");
+        if !existing.contains(candidate.as_str()) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
 pub const DEFAULT_THEME_YAML: &str = include_str!("../default-theme.yaml");
 pub const MIN_CANDIDATE_FONT_SIZE: f32 = 10.0;
 pub const MAX_CANDIDATE_FONT_SIZE: f32 = 36.0;

@@ -1119,7 +1119,7 @@ void main() {
     expect(find.text('35.0%'), findsOneWidget);
     expect(find.text('200 词'), findsOneWidget);
     expect(find.text('空格 150 · Tab 50'), findsOneWidget);
-    expect(find.text('仅统计选词与采用次数，绝不记录或上传任何输入词条内容。'), findsOneWidget);
+    expect(find.text('这里只统计选词与采用次数。'), findsOneWidget);
   });
 
   testWidgets('AppShell shows global AI quota exhaustion banner and tab badge', (

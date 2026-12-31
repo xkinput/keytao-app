@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 
 impl ImeRuntimeSession {
     pub fn select_candidate_on_page(&self, index: usize) -> Option<ImeState> {
+        PROCESS_RIME.record_input_activity();
         self.observe(
             |commits| self.select_candidate(index, false, commits),
             Option::as_mut,
@@ -11,6 +12,7 @@ impl ImeRuntimeSession {
     }
 
     pub fn select_candidate_global(&self, index: usize) -> Option<ImeState> {
+        PROCESS_RIME.record_input_activity();
         self.observe(
             |commits| self.select_candidate(index, true, commits),
             Option::as_mut,
@@ -115,6 +117,7 @@ impl ImeRuntimeSession {
     }
 
     pub fn delete_candidate_on_page_result(&self, index: usize) -> Option<(ImeState, bool)> {
+        PROCESS_RIME.record_input_activity();
         self.observe(
             |_| {
                 self.with_package_menu(|menu| menu.state())

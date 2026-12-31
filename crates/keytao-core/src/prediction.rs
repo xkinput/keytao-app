@@ -909,6 +909,11 @@ mod runtime {
             self.worker.ready.notify_one();
         }
 
+        pub(crate) fn has_active_or_queued_request(&self) -> bool {
+            let input = lock_ignore_poison(&self.worker.input);
+            input.in_flight.is_some() || input.request.is_some()
+        }
+
         pub(crate) fn cancel_queued(&self, pending: &Arc<Mutex<PendingRuntimeInput>>) {
             let target = Arc::downgrade(pending);
             let cancelled = {

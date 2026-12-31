@@ -5,6 +5,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Instant;
 
+pub fn record_external_input_activity() {
+    PROCESS_RIME.record_input_activity();
+}
+
 mod process_state;
 mod session;
 
@@ -353,6 +357,7 @@ pub(crate) struct ImeRuntimeSessionInner {
     pub(crate) usable: Option<Arc<()>>,
     pub(crate) generation: u64,
     /// ascii_mode of the engine that was dropped, restored on the rebuilt one.
+    pub(crate) carried_input_state: Option<global_input::InputState>,
     pub(crate) carried_ascii_mode: Option<bool>,
     pub(crate) carried_english_mode: Option<bool>,
     pub(crate) english_mode: english_mode::EnglishModeController,
@@ -425,10 +430,27 @@ impl ImeRuntime {
         self.0.prediction.habits_pair_count()
     }
 
-    /// Compare the in-memory habit store with the file on disk (off the key path).
+    pub fn memory_reminder_step(&self) -> Option<u32> {
+        let root = self.0.user_data_dir.clone().or_else(default_user_data_dir)?;
+        let live_habits = self.input_habits_count().min(u32::MAX as usize) as u32;
+        memory_notice::keyboard_reminder_step(&root, live_habits)
+    }
+
+    pub fn mark_memory_reminder_shown(&self, step: u32) -> bool {
+        let Some(root) = self.0.user_data_dir.clone().or_else(default_user_data_dir) else {
+            return false;
+        };
+        memory_notice::mark_keyboard_reminder_shown(&root, step)
+    }
+
+    /// Compare the in-memory habit store with the file on disk (off the key path)
+    /// and carry out any waiting learned-word clear at focus/keyboard appear.
     pub fn sync_input_habits(&self) {
         if self.0.prediction.sync_habits_now() {
             self.discard_all_sessions_after_clear();
+        }
+        if let Some(root) = self.0.user_data_dir.clone().or_else(default_user_data_dir) {
+            PROCESS_RIME.execute_pending_clear_now(&root, true);
         }
     }
 
@@ -495,6 +517,7 @@ impl ImeRuntime {
         self.0.prediction.cancel_all();
         let mut callbacks = Vec::new();
         let mut finalized_pairs = Vec::new();
+        let mut dismissed_ui = false;
         for session in lock_ignore_poison(&PROCESS_RIME.sessions).iter() {
             if session.prediction.as_ptr() == Arc::as_ptr(&self.0.prediction) {
                 if let Some(pending) = session.pending.upgrade() {
@@ -505,12 +528,16 @@ impl ImeRuntime {
                     }
                     pending.prediction.clear();
                     if had_ui {
+                        dismissed_ui = true;
                         if let Some(callback) = pending.state_callback.clone() {
                             callbacks.push(callback);
                         }
                     }
                 }
             }
+        }
+        if dismissed_ui {
+            PROCESS_RIME.arm_memory_idle_timer();
         }
         let had_pairs = !finalized_pairs.is_empty();
         for pair in finalized_pairs {
@@ -612,6 +639,34 @@ impl ImeRuntime {
         Ok(())
     }
 
+    /// Run the mailbox idle step directly (for tests; production runs from the
+    /// core one-shot timer and at engine start). The timer shares one worker with the
+    /// spare session, so end that work first: from here both could want the build lock.
+    pub fn memory_idle_step(&self) {
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        self.release_spare_session();
+        if let Ok(dirs) = self.data_dirs() {
+            PROCESS_RIME.memory_idle_step(&dirs.user);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn set_memory_idle_ms(&self, ms: u64) {
+        PROCESS_RIME.memory_idle_ms.store(ms, Ordering::Release);
+    }
+
+    #[doc(hidden)]
+    pub fn set_memory_snapshot_interval_ms(&self, ms: u64) {
+        PROCESS_RIME
+            .memory_snapshot_interval_ms
+            .store(ms, Ordering::Release);
+    }
+
+    #[doc(hidden)]
+    pub fn memory_timer_wakeups() -> u64 {
+        PROCESS_RIME.memory_timer_wakeups.load(Ordering::Relaxed)
+    }
+
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     fn apply_pending_user_data_sync(
         &self,
@@ -658,6 +713,7 @@ impl ImeRuntime {
         let _barrier = write_ignore_poison(&PROCESS_RIME.reload_barrier);
         PROCESS_RIME.drop_live_engines();
         *initialized = None;
+        PROCESS_RIME.set_memory_host_root(None);
         PROCESS_RIME.generation.fetch_add(1, Ordering::SeqCst);
         PROCESS_RIME.finalize_backend()
     }
@@ -687,7 +743,8 @@ impl ImeRuntime {
     }
 
     /// Single entry point for starting librime on a live runtime:
-    /// finalize -> move sibling learned data -> choose runtime folders -> start librime.
+    /// finalize -> move sibling learned data -> choose runtime folders -> clear the
+    /// input memory if the App asked for it -> start librime.
     pub(crate) fn start_live_runtime(
         initialized: &mut Option<RimeDataDirs>,
         dirs: &RimeDataDirs,
@@ -750,10 +807,12 @@ impl ImeRuntime {
                     })
             }
         };
+        PROCESS_RIME.memory_prepare_before_start(&dirs.user, fallback.as_ref().unwrap_or(runtime));
         if let Some(chosen) = fallback {
             match start(&chosen) {
                 Ok(()) => {
                     *initialized = Some(dirs.clone());
+                    PROCESS_RIME.arm_memory_idle_timer();
                     return Ok(chosen);
                 }
                 Err(error) => crate::rt_log!(
@@ -768,6 +827,7 @@ impl ImeRuntime {
         }
         start(runtime)?;
         *initialized = Some(dirs.clone());
+        PROCESS_RIME.arm_memory_idle_timer();
         Ok(runtime.clone())
     }
 
@@ -830,6 +890,7 @@ impl ImeRuntime {
             {
                 return Err("Rime deployment is busy".into());
             }
+            PROCESS_RIME.set_memory_host_root(self.0.ime_host.then(|| dirs.user.clone()));
             Self::deploy_and_start_live(&mut initialized, &dirs, &runtime)?;
             deployed = true;
             drop(_barrier);
@@ -897,6 +958,7 @@ impl ImeRuntime {
             }
 
             let _barrier = write_ignore_poison(&PROCESS_RIME.reload_barrier);
+            PROCESS_RIME.set_memory_host_root(self.0.ime_host.then(|| dirs.user.clone()));
             Self::start_live_runtime(&mut initialized, &dirs, &runtime, changed, |chosen| {
                 #[cfg(target_os = "windows")]
                 patch_windows_lua_compatibility(&chosen.user_data_dir)?;
@@ -1083,6 +1145,7 @@ impl ImeRuntime {
                     return Ok(request.schema_id.is_some());
                 }
             }
+            PROCESS_RIME.set_memory_host_root(self.0.ime_host.then(|| dirs.user.clone()));
             let result = Self::start_live_runtime(
                 &mut initialized,
                 &dirs,
@@ -1455,6 +1518,7 @@ impl ImeRuntime {
                 engine,
                 usable,
                 generation,
+                carried_input_state: None,
                 carried_ascii_mode: None,
                 carried_english_mode: None,
                 english_mode,

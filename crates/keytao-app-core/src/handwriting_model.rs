@@ -473,19 +473,7 @@ pub fn status_in_dir(models_dir: &Path, target: &ModelTarget) -> HandwritingMode
         };
     }
 
-    if let Some(other_done) = probe_other_process_download_bytes(models_dir) {
-        return HandwritingModelStatus {
-            state: "downloading".into(),
-            id: target.id.clone(),
-            file_name: target.file_name.clone(),
-            size: target.size,
-            done: other_done.min(target.size),
-            total: target.size,
-            path: None,
-            error: None,
-        };
-    }
-
+    // Checked before the lock: a complete model is ready even while someone still holds it.
     if is_valid_installed(models_dir, target) {
         let path = models_dir.join(&target.file_name);
         let mut guard = manager().lock().unwrap_or_else(|e| e.into_inner());
@@ -498,6 +486,19 @@ pub fn status_in_dir(models_dir: &Path, target: &ModelTarget) -> HandwritingMode
             done: target.size,
             total: target.size,
             path: Some(path.to_string_lossy().into_owned()),
+            error: None,
+        };
+    }
+
+    if let Some(other_done) = probe_other_process_download_bytes(models_dir) {
+        return HandwritingModelStatus {
+            state: "downloading".into(),
+            id: target.id.clone(),
+            file_name: target.file_name.clone(),
+            size: target.size,
+            done: other_done.min(target.size),
+            total: target.size,
+            path: None,
             error: None,
         };
     }
@@ -564,7 +565,17 @@ pub async fn download_in_dir(
     };
 
     if !is_owner {
-        run.finished.notified().await;
+        let finished = run.finished.notified();
+        // The owner may have finished before this waiter was registered.
+        let still_running = manager()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .get(&key)
+            .is_some_and(|active| Arc::ptr_eq(active, &run));
+        if still_running {
+            finished.await;
+        }
         return status_in_dir(models_dir, target);
     }
 
@@ -1086,6 +1097,7 @@ mod tests {
         assert_eq!(status_in_dir(&models_dir, &target).done, 6000);
         fs::write(models_dir.join(&target.file_name), &payload).unwrap();
         fs::remove_file(&temp_path).unwrap();
+        assert_eq!(status_in_dir(&models_dir, &target).state, "ready");
         drop(lock_file2);
 
         let st_ready = status_in_dir(&models_dir, &target);

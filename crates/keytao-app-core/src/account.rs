@@ -159,6 +159,37 @@ async fn throttle(api_base: &str) {
     requests.insert(api_base.into(), Instant::now());
 }
 
+const MAX_RATE_LIMIT_RETRIES: usize = 5;
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(2);
+const MIN_RETRY_AFTER: Duration = Duration::from_millis(100);
+
+fn retry_after_delay(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(if secs == 0 {
+            MIN_RETRY_AFTER
+        } else {
+            Duration::from_secs(secs).min(MAX_RETRY_AFTER)
+        });
+    }
+    if let Ok(target) = time::OffsetDateTime::parse(
+        raw,
+        &time::format_description::well_known::Rfc2822,
+    ) {
+        let delta = target - time::OffsetDateTime::now_utc();
+        let ms = delta.whole_milliseconds().clamp(
+            MIN_RETRY_AFTER.as_millis() as i128,
+            MAX_RETRY_AFTER.as_millis() as i128,
+        ) as u64;
+        return Some(Duration::from_millis(ms));
+    }
+    None
+}
+
 pub(crate) struct ApiClient<'a> {
     core: &'a Core,
     api_base: &'a str,
@@ -221,6 +252,59 @@ impl<'a> ApiClient<'a> {
             .await
     }
 
+    pub(crate) async fn send_bytes(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        headers: &[(&str, String)],
+        body: Option<Vec<u8>>,
+        timeout: Duration,
+    ) -> Result<reqwest::Response, CoreError> {
+        let client = build_client(self.core).map_err(CoreError::Other)?;
+        let mut refreshed = false;
+        let mut rate_limit_retries = 0usize;
+        loop {
+            let token = self.token()?;
+            throttle(self.api_base).await;
+            self.token()?;
+            let mut request = client
+                .request(method.clone(), format!("{}{path}", self.api_base))
+                .bearer_auth(&token)
+                .header("X-KeyTao-Client-Version", env!("CARGO_PKG_VERSION"))
+                .timeout(timeout);
+            for (name, value) in headers {
+                request = request.header(*name, value);
+            }
+            if let Some(bytes) = &body {
+                request = request.body(bytes.clone());
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|error| CoreError::Network(error.without_url().to_string()))?;
+            let status = response.status();
+            self.token()?;
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                && rate_limit_retries < MAX_RATE_LIMIT_RETRIES
+                && let Some(delay) = retry_after_delay(response.headers())
+            {
+                rate_limit_retries += 1;
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                if !refreshed {
+                    refreshed = true;
+                    self.refresh(&token).await?;
+                    continue;
+                }
+                clear_token(self.core, &token)?;
+                return Ok(response);
+            }
+            return Ok(response);
+        }
+    }
+
     async fn send_raw_with_client(
         &self,
         client: &reqwest::Client,
@@ -229,7 +313,9 @@ impl<'a> ApiClient<'a> {
         body: Option<&Value>,
         check_account_after_send: bool,
     ) -> Result<reqwest::Response, CoreError> {
-        for attempt in 0..2 {
+        let mut refreshed = false;
+        let mut rate_limit_retries = 0usize;
+        loop {
             let token = self.token()?;
             throttle(self.api_base).await;
             self.token()?;
@@ -244,13 +330,22 @@ impl<'a> ApiClient<'a> {
             let response = request
                 .send()
                 .await
-                .map_err(|error| CoreError::Network(error.to_string()))?;
+                .map_err(|error| CoreError::Network(error.without_url().to_string()))?;
             let status = response.status();
             if check_account_after_send || status == reqwest::StatusCode::UNAUTHORIZED {
                 self.token()?;
             }
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                && rate_limit_retries < MAX_RATE_LIMIT_RETRIES
+                && let Some(delay) = retry_after_delay(response.headers())
+            {
+                rate_limit_retries += 1;
+                tokio::time::sleep(delay).await;
+                continue;
+            }
             if status == reqwest::StatusCode::UNAUTHORIZED {
-                if attempt == 0 {
+                if !refreshed {
+                    refreshed = true;
                     self.refresh(&token).await?;
                     continue;
                 }
@@ -259,7 +354,6 @@ impl<'a> ApiClient<'a> {
             }
             return Ok(response);
         }
-        unreachable!()
     }
 
     async fn request_with_client(
@@ -315,7 +409,9 @@ impl<'a> ApiClient<'a> {
 
     pub(crate) async fn download_url(&self, path: &str) -> Result<String, CoreError> {
         let client = build_client_with_redirects(self.core, false).map_err(CoreError::Other)?;
-        for attempt in 0..2 {
+        let mut refreshed = false;
+        let mut rate_limit_retries = 0usize;
+        loop {
             let token = self.token()?;
             throttle(self.api_base).await;
             self.token()?;
@@ -325,11 +421,20 @@ impl<'a> ApiClient<'a> {
                 .timeout(Duration::from_secs(15))
                 .send()
                 .await
-                .map_err(|error| CoreError::Network(error.to_string()))?;
+                .map_err(|error| CoreError::Network(error.without_url().to_string()))?;
             self.token()?;
             let status = response.status();
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                && rate_limit_retries < MAX_RATE_LIMIT_RETRIES
+                && let Some(delay) = retry_after_delay(response.headers())
+            {
+                rate_limit_retries += 1;
+                tokio::time::sleep(delay).await;
+                continue;
+            }
             if status == reqwest::StatusCode::UNAUTHORIZED {
-                if attempt == 0 {
+                if !refreshed {
+                    refreshed = true;
                     self.refresh(&token).await?;
                     continue;
                 }
@@ -350,7 +455,6 @@ impl<'a> ApiClient<'a> {
                 api_error_message(response, "方案包下载失败").await
             )));
         }
-        unreachable!()
     }
 
     async fn refresh(&self, token: &str) -> Result<(), CoreError> {
@@ -375,7 +479,7 @@ impl<'a> ApiClient<'a> {
             .timeout(Duration::from_secs(12))
             .send()
             .await
-            .map_err(|error| CoreError::Network(error.to_string()))?;
+            .map_err(|error| CoreError::Network(error.without_url().to_string()))?;
         let status = response.status();
         if !status.is_success() {
             let message = api_error_message(response, "刷新登录失败").await;
@@ -1618,5 +1722,70 @@ mod tests {
         assert!(!txjx.contains("- keytao.user"));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn refresh_network_error_omits_url() {
+        fn b64url_encode(input: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut out = String::new();
+            for chunk in input.chunks(3) {
+                let b0 = chunk[0];
+                let b1 = *chunk.get(1).unwrap_or(&0);
+                let b2 = *chunk.get(2).unwrap_or(&0);
+                out.push(TABLE[(b0 >> 2) as usize] as char);
+                out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+                if chunk.len() > 1 {
+                    out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+                }
+                if chunk.len() > 2 {
+                    out.push(TABLE[(b2 & 0x3f) as usize] as char);
+                }
+            }
+            out
+        }
+
+        struct NullSink;
+        impl crate::EventSink for NullSink {
+            fn emit(&self, _event: crate::CoreEvent) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::new(
+            crate::AppEnv {
+                data_dir: dir.path().join("data"),
+                cache_dir: dir.path().join("cache"),
+                resource_dir: dir.path().join("res"),
+                app_version: "4.0.0-alpha.6".into(),
+                platform: crate::Platform::MacOs,
+            },
+            std::sync::Arc::new(NullSink),
+        )
+        .unwrap();
+
+        let now = now_seconds();
+        let payload = serde_json::json!({ "id": 1, "iat": now, "exp": now + 3600 }).to_string();
+        let token = format!("e30.{}.sig", b64url_encode(payload.as_bytes()));
+        core.update_state(|s| {
+            s.auth_token = Some(token.clone());
+            s.user = Some(serde_json::json!({ "id": 1, "username": "u1" }));
+        })
+        .unwrap();
+
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = dead.local_addr().unwrap();
+        drop(dead);
+        let base_url = format!("http://{addr}");
+
+        let err = ApiClient::for_account(&core, &base_url, 1)
+            .refresh(&token)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains("/api/auth/refresh") && !err.contains(&addr.to_string()),
+            "refresh network error must omit address: {err}"
+        );
     }
 }

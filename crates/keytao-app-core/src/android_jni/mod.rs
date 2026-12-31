@@ -1605,6 +1605,43 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeSyncInp
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeMemoryReminderStep(
+    _env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+) -> jint {
+    android_jni_guard("nativeMemoryReminderStep", 0, || {
+        let runtime = ANDROID_IME_RUNTIME
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        runtime
+            .and_then(|rt| rt.memory_reminder_step())
+            .map(|step| step.min(i32::MAX as u32) as jint)
+            .unwrap_or(0)
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeMemoryReminderShown(
+    _env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    step: jint,
+) -> jboolean {
+    android_jni_guard("nativeMemoryReminderShown", 0, || {
+        if step <= 0 {
+            return 0;
+        }
+        let runtime = ANDROID_IME_RUNTIME
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        jboolean::from(runtime.is_some_and(|rt| rt.mark_memory_reminder_shown(step as u32)))
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeMarkPredictionInUse(
     _env: JNIEnv<'_>,
     _receiver: JObject<'_>,

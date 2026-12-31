@@ -156,7 +156,6 @@ class _DesktopSettingsState extends State<DesktopSettings> {
           if (controller.supportsDesktopVoice) _voice(context),
         ]),
         _groups([
-          InputHabitsGroup(controller: controller),
           _app(),
           if (controller.isWindows &&
               controller.deploySteps.isNotEmpty &&
@@ -523,59 +522,6 @@ class DeployStepTile extends StatelessWidget {
           ? const Spinner(size: AppIconSize.normal)
           : Icon(icon, size: AppIconSize.normal, color: color),
     );
-  }
-}
-
-/// 记住输入习惯 & 已记住的习惯, shared on PC and phone input settings pages.
-class InputHabitsGroup extends StatelessWidget {
-  const InputHabitsGroup({super.key, required this.controller});
-  final AppController controller;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = controller;
-    final editable =
-        !c.busyOutsideDeployment && (!c.isAndroid || c.storageReady);
-    final count = c.inputHabitsCount;
-    return SettingGroup(
-      title: '输入习惯',
-      children: [
-        SettingTile(
-          label: '记住输入习惯',
-          enabled: editable,
-          control: AppSwitch(
-            label: '记住输入习惯',
-            value: c.inputHabitsEnabled,
-            onChanged: editable ? c.saveInputHabitsEnabled : null,
-          ),
-        ),
-        SettingTile(
-          label: '已记住的习惯',
-          value: '$count',
-          enabled: editable,
-          control: AppButton(
-            '清空',
-            key: const ValueKey('input-habits-clear-button'),
-            rank: ButtonRank.secondary,
-            onPress: editable && count > 0
-                ? () => _confirmClear(context, c)
-                : null,
-          ),
-        ),
-      ],
-    );
-  }
-
-  Future<void> _confirmClear(BuildContext context, AppController c) async {
-    final ok = await confirm(
-      context,
-      title: '清空已记住的习惯',
-      ok: '清空',
-      danger: true,
-    );
-    if (ok) {
-      await c.clearInputHabits();
-    }
   }
 }
 

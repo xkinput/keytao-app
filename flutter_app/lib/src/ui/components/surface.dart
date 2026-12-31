@@ -325,6 +325,12 @@ class _RenderAmbient extends RenderProxyBox {
 /// becomes opaque too (`base.css`: `[inert]` turns glass off).
 final _floating = _FloatingStack();
 
+/// Notifies whenever a floating dialog, sheet, or menu mounts or unmounts.
+Listenable get floatingLayersListenable => _floating;
+
+/// True while any dialog, sheet, or menu is mounted.
+bool get hasFloatingLayer => _floating.any;
+
 class _FloatingStack extends ChangeNotifier {
   final _layers = <Object>[];
 

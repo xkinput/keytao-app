@@ -147,33 +147,44 @@ struct SpareFillTarget {
     due_ms: u64,
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 struct SpareWorkerState {
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     pending_fill: Option<SpareFillTarget>,
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     cancel_epoch: u64,
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     creating: bool,
+    memory_idle_pending: bool,
+    memory_armed_at_ms: u64,
+    memory_root: Option<PathBuf>,
     started: bool,
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 struct SpareSessionWorker {
     state: Mutex<SpareWorkerState>,
     wake: Condvar,
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 static SPARE_WORKER: LazyLock<SpareSessionWorker> = LazyLock::new(|| SpareSessionWorker {
     state: Mutex::new(SpareWorkerState {
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         pending_fill: None,
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         cancel_epoch: 0,
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         creating: false,
+        memory_idle_pending: false,
+        memory_armed_at_ms: 0,
+        memory_root: None,
         started: false,
     }),
     wake: Condvar::new(),
 });
 
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-fn monotonic_now_ms() -> u64 {
+pub(crate) const DEFAULT_MEMORY_IDLE_MS: u64 = 2_000;
+pub(crate) const DEFAULT_MEMORY_SNAPSHOT_INTERVAL_MS: u64 = 10 * 60 * 1000;
+
+pub(crate) fn monotonic_now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     let base = START.get_or_init(Instant::now);
     Instant::now().saturating_duration_since(*base).as_millis() as u64
@@ -244,8 +255,17 @@ pub(crate) struct ProcessRimeState {
     pub(crate) session_config_cache: Mutex<Option<CachedSessionConfig>>,
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     pub(super) spare_backend: Mutex<Option<SpareBackend>>,
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     pub(crate) last_activity_ms: AtomicU64,
+    pub(crate) input_activity_seq: AtomicU64,
+    pub(crate) word_mutation_seq: AtomicU64,
+    pub(crate) last_snapshot_mutation_seq: AtomicU64,
+    pub(crate) last_snapshot_monotonic_ms: AtomicU64,
+    pub(crate) memory_idle_ms: AtomicU64,
+    pub(crate) memory_snapshot_interval_ms: AtomicU64,
+    pub(crate) memory_timer_armed: AtomicBool,
+    pub(crate) memory_timer_wakeups: AtomicU64,
+    pub(crate) memory_step_lock: Mutex<()>,
+    pub(crate) ime_host_active: AtomicBool,
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     pub(crate) spare_idle_timeout_ms: AtomicU64,
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
@@ -280,8 +300,17 @@ pub(crate) static PROCESS_RIME: ProcessRimeState = ProcessRimeState {
     session_config_cache: Mutex::new(None),
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     spare_backend: Mutex::new(None),
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     last_activity_ms: AtomicU64::new(0),
+    input_activity_seq: AtomicU64::new(0),
+    word_mutation_seq: AtomicU64::new(0),
+    last_snapshot_mutation_seq: AtomicU64::new(0),
+    last_snapshot_monotonic_ms: AtomicU64::new(0),
+    memory_idle_ms: AtomicU64::new(DEFAULT_MEMORY_IDLE_MS),
+    memory_snapshot_interval_ms: AtomicU64::new(DEFAULT_MEMORY_SNAPSHOT_INTERVAL_MS),
+    memory_timer_armed: AtomicBool::new(false),
+    memory_timer_wakeups: AtomicU64::new(0),
+    memory_step_lock: Mutex::new(()),
+    ime_host_active: AtomicBool::new(false),
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     spare_idle_timeout_ms: AtomicU64::new(DEFAULT_SPARE_IDLE_TIMEOUT_MS),
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
@@ -345,10 +374,546 @@ impl ProcessRimeState {
         drop(drained);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    /// Record user input activity and arm the one-shot memory idle timer.
     pub(crate) fn record_input_activity(&self) {
-        self.last_activity_ms
-            .store(monotonic_now_ms(), Ordering::Relaxed);
+        let now = monotonic_now_ms().max(1);
+        self.last_activity_ms.store(now, Ordering::Release);
+        self.input_activity_seq.fetch_add(1, Ordering::Release);
+        if self.ime_host_active.load(Ordering::Relaxed)
+            && !self.memory_timer_armed.load(Ordering::Acquire)
+        {
+            self.arm_memory_idle_timer();
+        }
+    }
+
+    pub(crate) fn record_word_mutation(&self) {
+        self.word_mutation_seq.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn set_memory_host_root(&self, root: Option<PathBuf>) {
+        self.ime_host_active
+            .store(root.is_some(), Ordering::Release);
+        let mut state = lock_ignore_poison(&SPARE_WORKER.state);
+        state.memory_root = root;
+        if state.memory_root.is_none() {
+            state.memory_idle_pending = false;
+            self.memory_timer_armed.store(false, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn arm_memory_idle_timer(&self) {
+        if !self.ime_host_active.load(Ordering::Acquire) || self.using_libjd() {
+            return;
+        }
+        let mut state = lock_ignore_poison(&SPARE_WORKER.state);
+        if state.memory_root.is_none() {
+            return;
+        }
+        self.memory_timer_armed.store(true, Ordering::Release);
+        state.memory_idle_pending = true;
+        state.memory_armed_at_ms = monotonic_now_ms();
+        if !state.started {
+            state.started = true;
+            let _ = std::thread::Builder::new()
+                .name("keytao-spare".into())
+                .spawn(spare_worker_loop);
+        }
+        SPARE_WORKER.wake.notify_all();
+    }
+
+    fn is_idle_time_elapsed(&self) -> bool {
+        let last = self.last_activity_ms.load(Ordering::Relaxed);
+        last == 0
+            || monotonic_now_ms().saturating_sub(last)
+                >= self.memory_idle_ms.load(Ordering::Acquire)
+    }
+
+    fn any_session_busy_for_memory(&self, user_dir: &Path) -> bool {
+        lock_ignore_poison(&self.sessions).iter().any(|session| {
+            let Some(inner_arc) = session.inner.upgrade() else {
+                return false;
+            };
+            let Some(inner) = try_lock_ignore_poison(&inner_arc) else {
+                return true;
+            };
+            if inner.user_data_dir != user_dir {
+                return false;
+            }
+            if inner
+                .engine
+                .as_deref()
+                .is_some_and(ImeBackend::is_composing)
+            {
+                return true;
+            }
+            drop(inner);
+            if let Some(p_arc) = session.pending.upgrade() {
+                let Some(p) = try_lock_ignore_poison(&p_arc) else {
+                    return true;
+                };
+                if p.prediction.overlay.is_some()
+                    || p.prediction.loading.is_some()
+                    || p.package_menu.is_some()
+                {
+                    return true;
+                }
+            }
+            session
+                .prediction
+                .upgrade()
+                .is_some_and(|pred| pred.has_active_or_queued_request())
+        })
+    }
+
+    fn drop_live_engines_for_memory(&self, root: &Path) -> bool {
+        self.clear_backend_pool();
+        let mut dropped = false;
+        let mut sessions = lock_ignore_poison(&self.sessions);
+        sessions.retain(|session| {
+            let Some(inner_arc) = session.inner.upgrade() else {
+                return false;
+            };
+            let mut inner = lock_ignore_poison(&inner_arc);
+            if inner.user_data_dir == root {
+                if let Some(engine) = inner.engine.take() {
+                    inner.carried_input_state =
+                        Some(global_input::InputState::read(engine.as_ref()));
+                    inner.carried_ascii_mode = Some(engine.is_ascii_mode());
+                    inner.carried_english_mode =
+                        Some(inner.english_mode.is_english(engine.as_ref()));
+                    dropped = true;
+                }
+            }
+            true
+        });
+        dropped
+    }
+
+    fn warm_up_live_engines_silently(&self, root: &Path, seq_start: u64) {
+        let sessions: Vec<_> = lock_ignore_poison(&self.sessions)
+            .iter()
+            .filter_map(WeakRuntimeSession::upgrade)
+            .filter(|s| s.dirs.user == root)
+            .collect();
+        for session in sessions {
+            if self.input_activity_seq.load(Ordering::Acquire) != seq_start
+                || deployment_in_progress(root)
+            {
+                break;
+            }
+            let Some(_build) = self.build.try_acquire_background() else {
+                break;
+            };
+            let Some(initialized) = try_lock_ignore_poison(&self.initialized) else {
+                break;
+            };
+            if initialized.as_ref().is_none_or(|d| d.user != root) {
+                break;
+            }
+            let barrier = self
+                .reload_barrier
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            drop(initialized);
+            let mut inner = lock_ignore_poison(&session.inner);
+            if inner.engine.is_none() {
+                let _rime = rime::rime_api_lock();
+                let _ = ImeRuntimeSession::rebuild_engine(
+                    &mut inner,
+                    root,
+                    &session.pending,
+                    &session.prediction,
+                );
+            }
+            drop(inner);
+            drop(barrier);
+        }
+    }
+
+    fn any_session_composing(&self, user_dir: &Path) -> bool {
+        lock_ignore_poison(&self.sessions).iter().any(|session| {
+            let Some(inner_arc) = session.inner.upgrade() else {
+                return false;
+            };
+            let Some(inner) = try_lock_ignore_poison(&inner_arc) else {
+                return true;
+            };
+            inner.user_data_dir == user_dir
+                && inner
+                    .engine
+                    .as_deref()
+                    .is_some_and(ImeBackend::is_composing)
+        })
+    }
+
+    fn needs_memory_snapshot(&self, root: &Path, runtime_key: &str, runtime_root: &Path) -> bool {
+        if !memory_mailbox::is_enabled(root) || memory_mailbox::clear_exists(root) {
+            return false;
+        }
+        let Some(snap_mtime) = memory_mailbox::snapshot_mtime(root, runtime_key) else {
+            return memory_mailbox::has_any_userdb_dir(runtime_root);
+        };
+        let mutated_in_process = self.word_mutation_seq.load(Ordering::Acquire)
+            != self.last_snapshot_mutation_seq.load(Ordering::Acquire);
+        let interval = self.memory_snapshot_interval_ms.load(Ordering::Acquire);
+        let interval_elapsed = |last_mono: u64| {
+            if interval == 0 {
+                return true;
+            }
+            if last_mono != 0 {
+                return monotonic_now_ms().saturating_sub(last_mono) >= interval;
+            }
+            SystemTime::now()
+                .duration_since(snap_mtime)
+                .map_or(true, |age| age.as_millis() as u64 >= interval)
+        };
+        if mutated_in_process {
+            return interval_elapsed(self.last_snapshot_monotonic_ms.load(Ordering::Acquire));
+        }
+        // Fresh process (no in-process mutations or snapshots yet): snapshot when
+        // actual userdb data files are newer than the existing snapshot (after the
+        // usual interval), without triggering on LevelDB open/close bookkeeping.
+        if self.last_snapshot_monotonic_ms.load(Ordering::Acquire) == 0 {
+            let Some(data_mtime) = memory_mailbox::newest_userdb_data_mtime(runtime_root) else {
+                return false;
+            };
+            if data_mtime > snap_mtime && interval_elapsed(0) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn memory_prepare_before_start(&self, root: &Path, runtime: &RuntimeDirs) {
+        if !self.ime_host_active.load(Ordering::Acquire)
+            || deployment_in_progress(root)
+            || !memory_mailbox::is_writable(root)
+        {
+            return;
+        }
+        if memory_mailbox::clear_exists(root) {
+            self.execute_mailbox_clear(root, runtime.user_data_dir.as_path());
+        } else if memory_mailbox::has_pending_clear_dirs(root) {
+            self.retry_pending_clear_dirs(root);
+        }
+    }
+
+    fn clear_active_runtime_dir_locked(&self, root: &Path, runtime_root: &Path) -> bool {
+        if memory_mailbox::any_userdb_locked_by_other_process(runtime_root)
+            || rime::clear_userdbs_in_dir(runtime_root).is_err()
+        {
+            return false;
+        }
+        rime::clear_user_dictionary_cache_entries(runtime_root);
+        memory_mailbox::empty_all_mailboxes(root);
+        self.last_snapshot_mutation_seq.store(
+            self.word_mutation_seq.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        true
+    }
+
+    fn execute_mailbox_clear(&self, root: &Path, runtime_root: &Path) {
+        let Some(token) = memory_mailbox::read_clear_token(root) else {
+            return;
+        };
+        if !self.clear_active_runtime_dir_locked(root, runtime_root) {
+            return;
+        }
+        memory_mailbox::clear_migration_backup_userdbs(root);
+
+        let mut remaining = Vec::new();
+        let mut candidates = memory_mailbox::discover_all_runtime_dirs(root, runtime_root);
+        for prev in memory_mailbox::read_pending_clear_dirs(root) {
+            if !candidates.contains(&prev) {
+                candidates.push(prev);
+            }
+        }
+        for dir in candidates {
+            if dir == runtime_root {
+                continue;
+            }
+            if matches!(
+                std::fs::symlink_metadata(&dir),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ) {
+                continue;
+            }
+            if memory_mailbox::any_userdb_locked_by_other_process(&dir)
+                || rime::clear_userdbs_in_dir(&dir).is_err()
+            {
+                remaining.push(dir);
+            }
+        }
+        let _ = memory_mailbox::write_pending_clear_dirs(root, &remaining);
+        memory_mailbox::remove_clear_if_matches(root, &token);
+    }
+
+    /// Retry clearing runtime directories that could not be cleared during an
+    /// earlier clear (used before startup when no engines are live yet).
+    fn retry_pending_clear_dirs(&self, root: &Path) {
+        let pending = memory_mailbox::read_pending_clear_dirs(root);
+        if pending.is_empty() {
+            return;
+        }
+        let mut remaining = Vec::new();
+        for dir in pending {
+            if matches!(
+                std::fs::symlink_metadata(&dir),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ) {
+                continue;
+            }
+            if memory_mailbox::any_userdb_locked_by_other_process(&dir)
+                || rime::clear_userdbs_in_dir(&dir).is_err()
+            {
+                remaining.push(dir);
+            }
+        }
+        let _ = memory_mailbox::write_pending_clear_dirs(root, &remaining);
+    }
+
+    /// Execute a waiting mailbox clear right away (called at focus/keyboard appear
+    /// and before a key that arrives while nothing is being composed).
+    pub(crate) fn execute_pending_clear_now(&self, root: &Path, warm_up: bool) {
+        if !self.ime_host_active.load(Ordering::Acquire)
+            || self.using_libjd()
+            || !memory_mailbox::clear_exists(root)
+            || deployment_in_progress(root)
+        {
+            return;
+        }
+        let _step_guard = lock_ignore_poison(&self.memory_step_lock);
+        if !self.ime_host_active.load(Ordering::Acquire)
+            || self.using_libjd()
+            || deployment_in_progress(root)
+            || !memory_mailbox::clear_exists(root)
+            || !memory_mailbox::is_writable(root)
+        {
+            return;
+        }
+        let seq_start = self.input_activity_seq.load(Ordering::Acquire);
+        let dropped_any = {
+            let Some(_build) = self.build.acquire() else {
+                return;
+            };
+            let initialized = lock_ignore_poison(&self.initialized);
+            if initialized.as_ref().is_none_or(|d| d.user != root) {
+                return;
+            }
+            let _barrier = self
+                .reload_barrier
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if deployment_in_progress(root)
+                || !memory_mailbox::clear_exists(root)
+                || self.any_session_composing(root)
+            {
+                return;
+            }
+            let Some(loaded) = rime::loaded_runtime() else {
+                return;
+            };
+            rime::flush_last_commit_session();
+            let dropped = self.drop_live_engines_for_memory(root);
+            self.execute_mailbox_clear(root, &loaded.user_data_dir);
+            dropped
+        };
+        if warm_up && dropped_any {
+            self.warm_up_live_engines_silently(root, seq_start);
+        }
+    }
+
+    fn run_memory_idle_step_from_timer(&self) {
+        let root = { lock_ignore_poison(&SPARE_WORKER.state).memory_root.clone() };
+        if let Some(root) = root {
+            self.memory_idle_step(&root);
+        }
+    }
+
+    fn run_locked_memory_step<R>(
+        &self,
+        root: &Path,
+        seq_start: u64,
+        dropped_any: &mut bool,
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let _build = self.build.try_acquire_background()?;
+        let initialized = try_lock_ignore_poison(&self.initialized)?;
+        if initialized.as_ref().is_none_or(|d| d.user != root) {
+            return None;
+        }
+        let _barrier = self.reload_barrier.try_write().ok()?;
+        if deployment_in_progress(root)
+            || self.input_activity_seq.load(Ordering::Acquire) != seq_start
+            || !self.is_idle_time_elapsed()
+            || self.any_session_busy_for_memory(root)
+        {
+            return None;
+        }
+        rime::flush_last_commit_session();
+        *dropped_any |= self.drop_live_engines_for_memory(root);
+        Some(action())
+    }
+
+    /// Single core mailbox worker: clear -> take in (part by part) -> snapshot -> warm up.
+    pub(crate) fn memory_idle_step(&self, root: &Path) {
+        let ready = || {
+            self.ime_host_active.load(Ordering::Acquire)
+                && !self.using_libjd()
+                && !deployment_in_progress(root)
+                && self.is_idle_time_elapsed()
+        };
+        if !ready() {
+            return;
+        }
+        let _step_guard = lock_ignore_poison(&self.memory_step_lock);
+        if !ready() {
+            return;
+        }
+        let Some(loaded) = rime::loaded_runtime() else {
+            return;
+        };
+        let runtime_key =
+            memory_mailbox::runtime_key_for_active(loaded.active_package_key.as_deref()).to_owned();
+        let runtime_root = loaded.user_data_dir;
+
+        let has_clear = memory_mailbox::clear_exists(root);
+        let has_pending_dirs = memory_mailbox::has_pending_clear_dirs(root);
+        if (!has_clear
+            && !has_pending_dirs
+            && !memory_mailbox::has_import_parts(root, &runtime_key)
+            && !self.needs_memory_snapshot(root, &runtime_key, &runtime_root))
+            || !memory_mailbox::is_writable(root)
+        {
+            return;
+        }
+
+        let seq_start = self.input_activity_seq.load(Ordering::Acquire);
+        let mut dropped_any = false;
+
+        // 1. Clear
+        if has_clear
+            && self
+                .run_locked_memory_step(root, seq_start, &mut dropped_any, || {
+                    self.execute_mailbox_clear(root, &runtime_root);
+                })
+                .is_none()
+        {
+            return;
+        }
+
+        // 1b. Retry any runtime folders left over from an earlier clear.
+        if memory_mailbox::has_pending_clear_dirs(root) {
+            let pending = memory_mailbox::read_pending_clear_dirs(root);
+            let mut remaining = Vec::new();
+            for dir in pending {
+                if matches!(
+                    std::fs::symlink_metadata(&dir),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                ) {
+                    continue;
+                }
+                if dir == runtime_root {
+                    let cleared = self
+                        .run_locked_memory_step(root, seq_start, &mut dropped_any, || {
+                            self.clear_active_runtime_dir_locked(root, &runtime_root)
+                        })
+                        .unwrap_or(false);
+                    if !cleared {
+                        remaining.push(dir);
+                    }
+                } else if memory_mailbox::any_userdb_locked_by_other_process(&dir)
+                    || rime::clear_userdbs_in_dir(&dir).is_err()
+                {
+                    remaining.push(dir);
+                }
+            }
+            let _ = memory_mailbox::write_pending_clear_dirs(root, &remaining);
+        }
+
+        // 2. Take in (part after part, releasing locks and checking for keys before each one)
+        if !memory_mailbox::clear_exists(root) {
+            let active_dicts = rime::active_package_user_dictionaries(&runtime_root);
+            while let Some(part) = memory_mailbox::list_import_parts(root, &runtime_key)
+                .into_iter()
+                .next()
+            {
+                if memory_mailbox::clear_exists(root) {
+                    break;
+                }
+                let keep = self.run_locked_memory_step(root, seq_start, &mut dropped_any, || {
+                    if memory_mailbox::clear_exists(root)
+                        || memory_mailbox::any_userdb_locked_by_other_process(&runtime_root)
+                    {
+                        return false;
+                    }
+                    match rime::import_user_dict_part_in_ime(&runtime_root, &part, &active_dicts) {
+                        Ok(()) => {
+                            let _ = std::fs::remove_file(&part);
+                            memory_mailbox::clear_part_failure(root, &runtime_key, &part);
+                            self.record_word_mutation();
+                            true
+                        }
+                        Err(_) if !part.exists() => false,
+                        Err(_) => {
+                            !memory_mailbox::any_userdb_locked_by_other_process(&runtime_root)
+                                && memory_mailbox::record_part_failure(root, &runtime_key, &part)
+                                    .unwrap_or(false)
+                        }
+                    }
+                });
+                if keep != Some(true) {
+                    break;
+                }
+            }
+        }
+
+        // 3. Snapshot
+        let mut snapshot_mut_seq = None;
+        if self.needs_memory_snapshot(root, &runtime_key, &runtime_root) {
+            let _ = self.run_locked_memory_step(root, seq_start, &mut dropped_any, || {
+                if !self.needs_memory_snapshot(root, &runtime_key, &runtime_root)
+                    || memory_mailbox::any_userdb_locked_by_other_process(&runtime_root)
+                {
+                    return;
+                }
+                let mut_seq = self.word_mutation_seq.load(Ordering::Acquire);
+                let count = rime::cached_user_dictionary_word_count(&runtime_root);
+                if memory_mailbox::write_snapshot(root, &runtime_key, &runtime_root, count).is_ok()
+                {
+                    self.last_snapshot_mutation_seq
+                        .store(mut_seq, Ordering::Release);
+                    self.last_snapshot_monotonic_ms
+                        .store(monotonic_now_ms().max(1), Ordering::Release);
+                    snapshot_mut_seq = Some(mut_seq);
+                }
+            });
+        }
+
+        // 4. Warm up live sessions silently (same schema, options, ascii_mode, generation).
+        if dropped_any {
+            self.warm_up_live_engines_silently(root, seq_start);
+        }
+        // If reopening LevelDB during warm-up compacted its pre-snapshot WAL into an
+        // `.ldb` with no new word mutations, align snapshot `.meta` mtime past it so
+        // the next process restart does not take a redundant snapshot.
+        if let Some(mut_seq) = snapshot_mut_seq {
+            if self.word_mutation_seq.load(Ordering::Acquire) == mut_seq {
+                if let (Some(data_mtime), Some(snap_mtime)) = (
+                    memory_mailbox::newest_userdb_data_mtime(&runtime_root),
+                    memory_mailbox::snapshot_mtime(root, &runtime_key),
+                ) {
+                    if data_mtime > snap_mtime {
+                        memory_mailbox::advance_snapshot_meta_mtime(
+                            root,
+                            &runtime_key,
+                            data_mtime,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
@@ -522,11 +1087,7 @@ impl ProcessRimeState {
         config
     }
 
-    /// Drop the engine of every live session so that librime is left without a
-    /// single strong reference to its cached config, tables and prisms.
-    /// The ascii_mode of each engine is carried over to its replacement.
-    /// Callers hold the reload barrier for writing.
-    pub(super) fn drop_live_engines(&self) {
+    pub(crate) fn drop_live_engines(&self) {
         self.clear_backend_pool();
         let mut sessions = lock_ignore_poison(&self.sessions);
         sessions.retain(|session| {
@@ -816,7 +1377,14 @@ impl ProcessRimeState {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+enum WorkerAction {
+    MemoryIdle,
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    EvictSpare,
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    FillSpare(SpareFillTarget, u64),
+}
+
 fn spare_worker_loop() {
     #[cfg(target_os = "macos")]
     {
@@ -827,87 +1395,111 @@ fn spare_worker_loop() {
         unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
     }
     loop {
-        let (target, epoch, should_evict_idle) = {
+        let action = {
             let mut state = lock_ignore_poison(&SPARE_WORKER.state);
             loop {
                 let now = monotonic_now_ms();
-                let has_spare = lock_ignore_poison(&PROCESS_RIME.spare_backend).is_some();
-                if has_spare {
-                    let last = PROCESS_RIME.last_activity_ms.load(Ordering::Relaxed);
-                    let timeout = PROCESS_RIME.spare_idle_timeout_ms.load(Ordering::Acquire);
-                    let elapsed = now.saturating_sub(last);
-                    if elapsed >= timeout {
-                        break (None, state.cancel_epoch, true);
+                let last = PROCESS_RIME.last_activity_ms.load(Ordering::Relaxed);
+                let mut next_wait_ms: Option<u64> = None;
+
+                if state.memory_idle_pending {
+                    let idle_ms = PROCESS_RIME.memory_idle_ms.load(Ordering::Acquire);
+                    let due = last.max(state.memory_armed_at_ms).saturating_add(idle_ms);
+                    if now >= due {
+                        state.memory_idle_pending = false;
+                        PROCESS_RIME
+                            .memory_timer_armed
+                            .store(false, Ordering::Release);
+                        break WorkerAction::MemoryIdle;
                     }
-                    let wait_ms = timeout.saturating_sub(elapsed).max(1);
-                    let (guard, _) = SPARE_WORKER
-                        .wake
-                        .wait_timeout(state, Duration::from_millis(wait_ms))
-                        .unwrap_or_else(PoisonError::into_inner);
-                    state = guard;
-                    continue;
+                    let wait = due.saturating_sub(now).max(1);
+                    next_wait_ms = Some(next_wait_ms.map_or(wait, |w| w.min(wait)));
                 }
-                if let Some(fill) = state.pending_fill.clone() {
-                    let last = PROCESS_RIME.last_activity_ms.load(Ordering::Relaxed);
-                    let delay = PROCESS_RIME.spare_fill_delay_ms.load(Ordering::Acquire);
-                    let quiet_due = last.saturating_add(delay);
-                    let effective_due = fill.due_ms.max(quiet_due);
-                    if now < effective_due {
-                        let wait_ms = effective_due.saturating_sub(now).max(1);
+
+                #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+                {
+                    let has_spare = lock_ignore_poison(&PROCESS_RIME.spare_backend).is_some();
+                    if has_spare {
+                        let timeout = PROCESS_RIME.spare_idle_timeout_ms.load(Ordering::Acquire);
+                        let elapsed = now.saturating_sub(last);
+                        if elapsed >= timeout {
+                            break WorkerAction::EvictSpare;
+                        }
+                        let wait = timeout.saturating_sub(elapsed).max(1);
+                        next_wait_ms = Some(next_wait_ms.map_or(wait, |w| w.min(wait)));
+                    } else if let Some(fill) = state.pending_fill.clone() {
+                        let delay = PROCESS_RIME.spare_fill_delay_ms.load(Ordering::Acquire);
+                        let effective_due = fill.due_ms.max(last.saturating_add(delay));
+                        if now >= effective_due {
+                            state.pending_fill = None;
+                            state.creating = true;
+                            break WorkerAction::FillSpare(fill, state.cancel_epoch);
+                        }
+                        let wait = effective_due.saturating_sub(now).max(1);
+                        next_wait_ms = Some(next_wait_ms.map_or(wait, |w| w.min(wait)));
+                    }
+                }
+
+                state = match next_wait_ms {
+                    Some(wait_ms) => {
                         let (guard, _) = SPARE_WORKER
                             .wake
                             .wait_timeout(state, Duration::from_millis(wait_ms))
                             .unwrap_or_else(PoisonError::into_inner);
-                        state = guard;
-                        continue;
+                        guard
                     }
-                    state.pending_fill = None;
-                    state.creating = true;
-                    break (Some(fill), state.cancel_epoch, false);
-                }
-                state = SPARE_WORKER
-                    .wake
-                    .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner);
+                    None => SPARE_WORKER
+                        .wake
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner),
+                };
             }
         };
 
-        if should_evict_idle {
-            let _barrier = PROCESS_RIME
-                .reload_barrier
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
-            let expired = if PROCESS_RIME.is_spare_idle_expired() {
-                lock_ignore_poison(&PROCESS_RIME.spare_backend).take()
-            } else {
-                None
-            };
-            drop(expired);
-            continue;
-        }
-
-        if let Some(fill) = target {
-            let outcome = create_spare_backend_off_key_path(&fill, epoch);
-            let mut state = lock_ignore_poison(&SPARE_WORKER.state);
-            state.creating = false;
-            if outcome == SpareFillOutcome::RetryBusy
-                && state.cancel_epoch == epoch
-                && state.pending_fill.is_none()
-                && PROCESS_RIME.pool_enabled.load(Ordering::Acquire)
-                && PROCESS_RIME.generation.load(Ordering::SeqCst) == fill.generation
-                && lock_ignore_poison(&PROCESS_RIME.spare_backend).is_none()
-            {
-                let retry_ms = PROCESS_RIME
-                    .spare_fill_delay_ms
-                    .load(Ordering::Acquire)
-                    .max(10);
-                state.pending_fill = Some(SpareFillTarget {
-                    dirs: fill.dirs,
-                    generation: fill.generation,
-                    due_ms: monotonic_now_ms().saturating_add(retry_ms),
-                });
+        match action {
+            WorkerAction::MemoryIdle => {
+                PROCESS_RIME
+                    .memory_timer_wakeups
+                    .fetch_add(1, Ordering::Relaxed);
+                PROCESS_RIME.run_memory_idle_step_from_timer();
             }
-            SPARE_WORKER.wake.notify_all();
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+            WorkerAction::EvictSpare => {
+                let _barrier = PROCESS_RIME
+                    .reload_barrier
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let expired = if PROCESS_RIME.is_spare_idle_expired() {
+                    lock_ignore_poison(&PROCESS_RIME.spare_backend).take()
+                } else {
+                    None
+                };
+                drop(expired);
+            }
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+            WorkerAction::FillSpare(fill, epoch) => {
+                let outcome = create_spare_backend_off_key_path(&fill, epoch);
+                let mut state = lock_ignore_poison(&SPARE_WORKER.state);
+                state.creating = false;
+                if outcome == SpareFillOutcome::RetryBusy
+                    && state.cancel_epoch == epoch
+                    && state.pending_fill.is_none()
+                    && PROCESS_RIME.pool_enabled.load(Ordering::Acquire)
+                    && PROCESS_RIME.generation.load(Ordering::SeqCst) == fill.generation
+                    && lock_ignore_poison(&PROCESS_RIME.spare_backend).is_none()
+                {
+                    let retry_ms = PROCESS_RIME
+                        .spare_fill_delay_ms
+                        .load(Ordering::Acquire)
+                        .max(10);
+                    state.pending_fill = Some(SpareFillTarget {
+                        dirs: fill.dirs,
+                        generation: fill.generation,
+                        due_ms: monotonic_now_ms().saturating_add(retry_ms),
+                    });
+                }
+                SPARE_WORKER.wake.notify_all();
+            }
         }
     }
 }

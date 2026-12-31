@@ -660,7 +660,7 @@ class AppController extends ChangeNotifier {
   bool _androidStartupMigrationPending = false;
   bool _deferredStartupMigrationPending = false;
   int _cloudPredictionRevision = 0;
-  int _inputHabitsRevision = 0;
+  int _inputMemoryRevision = 0;
   int _mobileKeySoundsRevision = 0;
   int _mobileToolbarButtonsRevision = 0;
   int _activeThemeRevision = 0;
@@ -949,11 +949,26 @@ class AppController extends ChangeNotifier {
       requestPageRoute(AppPage.ai);
       return true;
     }
+    final rawReason = uri.queryParameters['reason']?.trim();
+    final authRequired =
+        normalizedPath == 'ai-subscribe' &&
+        rawReason?.toUpperCase() == 'AUTH_REQUIRED';
+    if ((authRequired || normalizedPath == 'login') &&
+        _waitingForInitialAccountLoad) {
+      _pendingAccountLink = rawUrl;
+      return true;
+    }
+    if (authRequired) {
+      if (accountUser != null) {
+        requestPageRoute(AppPage.ai);
+      } else {
+        requestAccountLogin();
+      }
+      return true;
+    }
     if (normalizedPath == 'ai-subscribe') {
       requestAiSubscription(
-        reason: AiSubscriptionEntryReason.fromLink(
-          uri.queryParameters['reason'],
-        ),
+        reason: AiSubscriptionEntryReason.fromLink(rawReason),
       );
       return true;
     }
@@ -1586,9 +1601,86 @@ class AppController extends ChangeNotifier {
   List<KeyboardSummaryDto> pendingRecommendedKeyboards = [];
   ImeUiSettingsDto? uiSettings;
   CloudPredictionSettingsDto? cloudPredictionSettings;
-  InputHabitsSettingsDto? inputHabitsSettings;
-  int inputHabitsCount = 0;
-  bool get inputHabitsEnabled => inputHabitsSettings?.enabled ?? true;
+  static const _cloudUsageCooldown = Duration(minutes: 10);
+  DateTime Function() cloudUsageClock = DateTime.now;
+  InputMemoryStateDto? inputMemoryState;
+  bool _inputMemorySyncing = false;
+  bool inputMemoryMutating = false;
+  String? _inputMemoryError;
+  Object? _consentDeferredAccountId;
+  CloudUsageDto? cloudUsage;
+  bool cloudUsageUnsupported = false;
+  bool cloudUsageLoading = false;
+  DateTime? _lastCloudUsageAt;
+  Object? _cloudUsageProbedAccountId;
+  Future<void>? _cloudUsageFlight;
+  bool _authReloadInFlight = false;
+  Object? _authReloadTriggeredForAccountId;
+  bool _accountLoadInFlight = false;
+  String? _pendingAccountLink;
+  final Map<String, List<CloudItemDto>> _cloudItems = {};
+  bool cloudItemsSyncing = false;
+  bool _accountCloudSyncInFlight = false;
+  Future<void>? _accountCloudSyncFlight;
+  bool _accountCloudSyncPending = false;
+  bool _accountCloudSyncPendingForce = false;
+  bool _accountCloudSyncPendingCheckProfile = false;
+
+  bool get inputMemoryEnabled => inputMemoryState?.enabled ?? true;
+  int? get inputMemoryCount => inputMemoryState?.localCount;
+  bool get inputMemorySyncing =>
+      _inputMemorySyncing || (inputMemoryState?.syncing ?? false);
+  String? get inputMemoryError =>
+      _inputMemoryError ?? inputMemoryState?.error;
+  int? get inputMemoryReminder =>
+      accountUser == null ? inputMemoryState?.reminder : null;
+  bool get inputMemoryNeedsConsent =>
+      accountUser != null &&
+      followAccountSync &&
+      inputMemoryState?.consent == 'ask';
+  bool get shouldAskCloudConsent =>
+      inputMemoryNeedsConsent && _consentDeferredAccountId != accountUser?.id;
+  List<CloudItemDto>? cloudItemsFor(String kind) => _cloudItems[kind];
+  bool get isHighestCloudPlan {
+    if (cloudUsage?.tier.toLowerCase() == 'max') return true;
+    final e = aiEntitlement;
+    if (e == null) return false;
+    if (e.unlimited) return true;
+    if (!e.active || e.trial) return false;
+    final raw = (e.data['tier'] ?? e.data['planName'] ?? '')
+        .toString()
+        .trim()
+        .toLowerCase();
+    return raw == 'max' || raw.endsWith(' max');
+  }
+
+  void deferCloudConsentForSession() {
+    _consentDeferredAccountId = accountUser?.id;
+    _changed();
+  }
+
+  static bool isCloudUsageNotFoundError(Object error) {
+    final text = errorText(error).toLowerCase();
+    return RegExp(r'\b404\b').hasMatch(text) || text.contains('not found');
+  }
+
+  static bool isCloudAuthError(Object error) {
+    final text = errorText(error).toLowerCase();
+    return RegExp(r'\b401\b').hasMatch(text) ||
+        text.contains('unauthorized') ||
+        text.contains('请先登录') ||
+        text.contains('登录已过期') ||
+        text.contains('登录已失效') ||
+        text.contains('重新登录');
+  }
+
+  static bool isCloudLimitError(Object error) {
+    final text = errorText(error).toLowerCase();
+    return text.contains('cloud_limit') ||
+        RegExp(r'\b403\b').hasMatch(text) ||
+        text.contains('已存满') ||
+        text.contains('上限');
+  }
   int? candidatePageSize;
   List<({String text, String comment})> candidatePreviewCandidates = [];
   String? candidatePreviewPreedit;
@@ -4485,6 +4577,7 @@ class AppController extends ChangeNotifier {
     bool refreshPreview = true,
     bool stage1Only = false,
     bool preserveExisting = false,
+    bool syncCloud = true,
     VoidCallback? onDeferAndroidMigration,
   }) => measureAppOperation(
     AppOperationName.readState,
@@ -4493,6 +4586,7 @@ class AppController extends ChangeNotifier {
       refreshPreview: refreshPreview,
       stage1Only: stage1Only,
       preserveExisting: preserveExisting,
+      syncCloud: syncCloud,
       onDeferAndroidMigration: onDeferAndroidMigration,
     ),
   );
@@ -4502,6 +4596,7 @@ class AppController extends ChangeNotifier {
     required bool refreshPreview,
     bool stage1Only = false,
     bool preserveExisting = false,
+    bool syncCloud = true,
     VoidCallback? onDeferAndroidMigration,
   }) async {
     final errors = <String>[];
@@ -4601,12 +4696,10 @@ class AppController extends ChangeNotifier {
         }),
       if (!isAndroid || storageReady)
         read(() async {
-          final habitsRev = _inputHabitsRevision;
-          final settings = await core.getInputHabitsSettings();
-          final count = await core.getInputHabitsCount();
-          if (_inputHabitsRevision == habitsRev) {
-            inputHabitsSettings = settings;
-            inputHabitsCount = count.toInt();
+          final memoryRev = _inputMemoryRevision;
+          final state = await core.getInputMemoryState();
+          if (_inputMemoryRevision == memoryRev) {
+            _applyInputMemoryState(state);
           }
         }),
       if (isIos || (isAndroid && storageReady))
@@ -4667,11 +4760,8 @@ class AppController extends ChangeNotifier {
       activeThemeId = null;
     }
     _stateRead = (!isAndroid || storageReady) && uiSettings != null;
-    if (_localStateReadyForSchemeSync &&
-        accountUser != null &&
-        !_checkedSchemeSyncAccounts.contains(accountUser!.id) &&
-        _checkingSchemeSyncAccount != accountUser!.id) {
-      unawaited(checkCloudProfileAfterLogin());
+    if (syncCloud && accountUser != null) {
+      unawaited(syncAccountCloud());
     }
     if (errors.isNotEmpty) {
       final message = errors.toSet().join('\n');
@@ -4719,7 +4809,7 @@ class AppController extends ChangeNotifier {
     if (_disposed || !_foreground) return;
     final switchesRev = _schemaSwitchesRequest;
     final cloudRev = _cloudPredictionRevision;
-    final habitsRev = _inputHabitsRevision;
+    final memoryRev = _inputMemoryRevision;
     final keySoundsRev = _mobileKeySoundsRevision;
     final toolbarRev = _mobileToolbarButtonsRevision;
     final themeRev = _activeThemeRevision;
@@ -4767,14 +4857,12 @@ class AppController extends ChangeNotifier {
         }
       });
       await step(() async {
-        if (_inputHabitsRevision != habitsRev) return;
-        final settings = await core.getInputHabitsSettings();
-        final count = await core.getInputHabitsCount();
+        if (_inputMemoryRevision != memoryRev) return;
+        final state = await core.getInputMemoryState();
         if (!_disposed &&
             _foreground &&
-            _inputHabitsRevision == habitsRev) {
-          inputHabitsSettings = settings;
-          inputHabitsCount = count.toInt();
+            _inputMemoryRevision == memoryRev) {
+          _applyInputMemoryState(state);
         }
       });
       await step(() async {
@@ -4942,12 +5030,6 @@ class AppController extends ChangeNotifier {
 
     if (_disposed || !_foreground) return;
     _changed();
-    if (_localStateReadyForSchemeSync &&
-        accountUser != null &&
-        !_checkedSchemeSyncAccounts.contains(accountUser!.id) &&
-        _checkingSchemeSyncAccount != accountUser!.id) {
-      unawaited(checkCloudProfileAfterLogin());
-    }
     if (supportsSpeechModel) {
       unawaited(refreshSpeechModelStatus());
       unawaited(refreshTinyAsrStatus());
@@ -4985,6 +5067,7 @@ class AppController extends ChangeNotifier {
     } finally {
       _startupInFlight = false;
       _startupStage = null;
+      _resolvePendingAccountLink();
       if (!_disposed) _changed();
     }
   }
@@ -5623,6 +5706,7 @@ class AppController extends ChangeNotifier {
         _changed();
         unawaited(refreshAiEntitlement());
       }
+      unawaited(syncAccountCloud());
     }
     if ((isMobile && busy) || setupInstalling) {
       _refreshOnResumeWhenIdle = true;
@@ -5642,6 +5726,7 @@ class AppController extends ChangeNotifier {
         quiet: true,
         refreshPreview: false,
         preserveExisting: true,
+        syncCloud: false,
       );
       if (isMobile) themeLibraryRevision++;
       if (_candidatePreviewTarget != _activePreviewTarget ||
@@ -6933,12 +7018,34 @@ class AppController extends ChangeNotifier {
     _pendingCloudProfileAccountId = null;
     pendingCloudActiveScheme = null;
     cloudPackages = [];
+    cloudUsage = null;
+    cloudUsageUnsupported = false;
+    _lastCloudUsageAt = null;
+    _cloudUsageProbedAccountId = null;
+    _authReloadTriggeredForAccountId = null;
+    _cloudItems.clear();
+    _accountCloudSyncPending = false;
+    _accountCloudSyncPendingForce = false;
+    _accountCloudSyncPendingCheckProfile = false;
+    _inputMemoryError = null;
+    _consentDeferredAccountId = null;
     if (previous != null) {
       _pendingCloudPackageUploads.clear();
     }
   }
 
+  bool get _waitingForInitialAccountLoad =>
+      _initializeBridge != null || _startupInFlight || _accountLoadInFlight;
+
+  void _resolvePendingAccountLink() {
+    final link = _pendingAccountLink;
+    if (_disposed || link == null || _waitingForInitialAccountLoad) return;
+    _pendingAccountLink = null;
+    handleLuaActionUrl(link);
+  }
+
   Future<void> _loadAccount() async {
+    _accountLoadInFlight = true;
     await loadSchemeSyncState();
     try {
       _setAccountUser(await core.accountSession());
@@ -6948,8 +7055,13 @@ class AppController extends ChangeNotifier {
     } catch (failure) {
       debugPrint('Account refresh failed: ${errorText(failure)}');
     } finally {
-      await reloadAccountSession();
-      _startUserDictionaryPull();
+      try {
+        await reloadAccountSession();
+        _startUserDictionaryPull();
+      } finally {
+        _accountLoadInFlight = false;
+        _resolvePendingAccountLink();
+      }
     }
   }
 
@@ -7349,13 +7461,19 @@ class AppController extends ChangeNotifier {
     try {
       final previous = accountUser?.id;
       _setAccountUser(await core.accountSession());
-      if (previous != accountUser?.id) await _refreshSchemeSyncState(quiet: true);
+      final accountChanged = previous != accountUser?.id;
+      if (accountChanged) {
+        await _refreshSchemeSyncState(quiet: true);
+        unawaited(refreshInputMemoryState());
+      }
       if (_pendingDictionarySyncAccountId != accountUser?.id) {
         pendingDictionarySync = null;
         _pendingDictionarySyncAccountId = null;
       }
       _changed();
-      if (checkSchemeProfile) await checkCloudProfileAfterLogin();
+      if (accountUser != null && (checkSchemeProfile || accountChanged)) {
+        await syncAccountCloud(checkProfile: checkSchemeProfile);
+      }
     } catch (failure) {
       debugPrint('Account session failed: ${errorText(failure)}');
     }
@@ -7438,7 +7556,8 @@ class AppController extends ChangeNotifier {
       _pendingDictionarySyncAccountId = null;
       _startUserDictionaryPull();
       await loadSchemeSyncState();
-      await checkCloudProfileAfterLogin();
+      unawaited(refreshInputMemoryState());
+      unawaited(syncAccountCloud());
       showToast('已通过浏览器登录 KeyTao');
       return true;
     } catch (failure) {
@@ -7463,7 +7582,8 @@ class AppController extends ChangeNotifier {
       _pendingDictionarySyncAccountId = null;
       _startUserDictionaryPull();
       await loadSchemeSyncState();
-      await checkCloudProfileAfterLogin();
+      unawaited(refreshInputMemoryState());
+      unawaited(syncAccountCloud());
       return true;
     } catch (failure) {
       accountError = errorText(failure);
@@ -7524,6 +7644,7 @@ class AppController extends ChangeNotifier {
       pendingCloudActiveScheme = null;
       _readySchemeSyncAccount = null;
       cloudPackages = [];
+      unawaited(refreshInputMemoryState());
     } catch (failure) {
       accountError = errorText(failure);
     }
@@ -7875,15 +7996,25 @@ class AppController extends ChangeNotifier {
     }
     if (result && enabled) {
       final account = accountUser?.id;
-      await checkCloudProfileAfterLogin();
+      if (!_disposed && account != null && accountUser?.id == account) {
+        _consentDeferredAccountId = null;
+        await refreshInputMemoryState();
+      }
       if (!_disposed &&
-          followAccountSync &&
           account != null &&
           accountUser?.id == account &&
-          _readySchemeSyncAccount == account &&
-          pendingCloudProfile == null &&
-          lastSchemeSyncAt == null) {
-        scheduleSchemeProfileSync();
+          followAccountSync) {
+        // The core sends nothing of memory, themes and keyboards before a
+        // "yes"; the account settings do not wait for that answer.
+        await syncAccountCloud();
+        if (!_disposed &&
+            followAccountSync &&
+            accountUser?.id == account &&
+            _readySchemeSyncAccount == account &&
+            pendingCloudProfile == null &&
+            lastSchemeSyncAt == null) {
+          scheduleSchemeProfileSync();
+        }
       }
     }
     return result;
@@ -8051,77 +8182,65 @@ class AppController extends ChangeNotifier {
   Future<void> _runCloudProfileCheck(Object account) async {
     bool stale() => _disposed || accountUser?.id != account;
     _schemeSyncDebounce?.cancel();
-    var rerun = false;
-    do {
-      rerun = false;
-      var checkedWithSyncOff = false;
-      try {
-        if (!await _refreshSchemeSyncState(
-          expectedAccount: account,
-          preserveSelection: true,
-        )) {
-          return;
-        }
+    try {
+      if (!await _refreshSchemeSyncState(
+        expectedAccount: account,
+        preserveSelection: true,
+      )) {
+        return;
+      }
+      if (stale()) return;
+      if (followAccountSync) {
+        final knownSyncAt = lastSchemeSyncAt;
+        final seenProfile = _lastCloudProfile;
+        final prevSettings = Map<String, dynamic>.from(_schemeSettings);
+        await _refreshKnownThemeIds();
         if (stale()) return;
-        if (followAccountSync) {
-          final knownSyncAt = lastSchemeSyncAt;
-          final seenProfile = _lastCloudProfile;
-          final prevSettings = Map<String, dynamic>.from(_schemeSettings);
-          await _refreshKnownThemeIds();
-          if (stale()) return;
-          final hydrated = await _hydrateSchemeSettings(account);
-          if (hydrated == null || stale()) return;
-          if (hydrated['was_dirty'] != true &&
-              hydrated['profile_dirty'] == true &&
-              _isHydrationOnly(prevSettings, _schemeSettings, seenProfile != null)) {
-            await _persistSyncMeta(
-              ackRevision: (hydrated['revision'] as num).toInt(),
-              ackAccount: account,
-            );
-            if (stale()) return;
-          }
-          final envelope = jsonDecode(await core.fetchSchemeProfile()) as Map;
-          if (stale()) return;
-          final local = jsonDecode(await core.exportSchemeProfile());
-          if (stale()) return;
-          _readySchemeSyncAccount = account;
-          _checkedSchemeSyncAccounts.add(account);
-          await _evaluateFetchedCloudProfile(
-            profile: envelope['profile'],
-            offer: envelope['offer'],
-            cloudUpdateAt: envelope['updateAt'] as String?,
-            local: local,
-            knownSyncAt: knownSyncAt,
-            seenProfile: seenProfile,
-            account: account,
+        final hydrated = await _hydrateSchemeSettings(account);
+        if (hydrated == null || stale()) return;
+        if (hydrated['was_dirty'] != true &&
+            hydrated['profile_dirty'] == true &&
+            _isHydrationOnly(prevSettings, _schemeSettings, seenProfile != null)) {
+          await _persistSyncMeta(
+            ackRevision: (hydrated['revision'] as num).toInt(),
+            ackAccount: account,
           );
-        } else {
-          checkedWithSyncOff = true;
+          if (stale()) return;
         }
+        final envelope = jsonDecode(await core.fetchSchemeProfile()) as Map;
         if (stale()) return;
-        schemeSyncError = null;
-        try {
-          final packages = (jsonDecode(await core.listCloudPackages()) as List)
-              .map((value) => Map<String, dynamic>.from(value as Map))
-              .toList();
-          if (!stale()) cloudPackages = packages;
-        } catch (failure) {
-          if (!stale()) schemeSyncError = errorText(failure);
-        }
+        final local = jsonDecode(await core.exportSchemeProfile());
+        if (stale()) return;
+        _readySchemeSyncAccount = account;
+        _checkedSchemeSyncAccounts.add(account);
+        await _evaluateFetchedCloudProfile(
+          profile: envelope['profile'],
+          offer: envelope['offer'],
+          cloudUpdateAt: envelope['updateAt'] as String?,
+          local: local,
+          knownSyncAt: knownSyncAt,
+          seenProfile: seenProfile,
+          account: account,
+        );
+      }
+      if (stale()) return;
+      schemeSyncError = null;
+      try {
+        final packages = (jsonDecode(await core.listCloudPackages()) as List)
+            .map((value) => Map<String, dynamic>.from(value as Map))
+            .toList();
+        if (!stale()) cloudPackages = packages;
       } catch (failure) {
         if (!stale()) schemeSyncError = errorText(failure);
-      } finally {
-        if (!stale()) {
-          await _refreshSchemeSyncState(expectedAccount: account, quiet: true);
-          _changed();
-          if (checkedWithSyncOff &&
-              followAccountSync &&
-              !_checkedSchemeSyncAccounts.contains(account)) {
-            rerun = true;
-          }
-        }
       }
-    } while (rerun);
+    } catch (failure) {
+      if (!stale()) schemeSyncError = errorText(failure);
+    } finally {
+      if (!stale()) {
+        await _refreshSchemeSyncState(expectedAccount: account, quiet: true);
+        _changed();
+      }
+    }
     if (_checkingSchemeSyncAccount == account) {
       _checkingSchemeSyncAccount = null;
     }
@@ -8370,6 +8489,16 @@ class AppController extends ChangeNotifier {
             patch,
           ),
         );
+      }
+      if (input['active_keyboard'] case final String keyboardId
+          when keyboardId.isNotEmpty) {
+        try {
+          if (await core.applySyncedKeyboard(id: keyboardId)) {
+            await _refreshKeyboardsAfterCloudChange();
+          }
+        } catch (_) {
+          // Local device may not have this keyboard ID.
+        }
       }
       if (input['key_sound_profile'] case final String profile
           when profile.isNotEmpty) {
@@ -8669,6 +8798,7 @@ class AppController extends ChangeNotifier {
         cloudPackages = (jsonDecode(await core.listCloudPackages()) as List)
             .map((value) => Map<String, dynamic>.from(value as Map))
             .toList();
+        unawaited(refreshCloudUsage(force: true));
       }, modal: true, waitForDeployment: true);
 
   Future<bool> downloadCloudPackage(String id) => _schemeCloudAction(() async {
@@ -8711,6 +8841,7 @@ class AppController extends ChangeNotifier {
     await core.deleteCloudPackage(id: id);
     cloudPackages.removeWhere((package) => package['id'] == id);
     scheduleSchemeProfileSync();
+    unawaited(refreshCloudUsage(force: true));
   }, waitForDeployment: true);
 
   void scheduleUserDictionarySync() => _scheduleDictionarySync(pullOnly: false);
@@ -10601,38 +10732,617 @@ class AppController extends ChangeNotifier {
     });
   }
 
-  Future<void> refreshInputHabits() async {
-    if (_disposed || (isAndroid && !storageReady)) return;
-    final rev = _inputHabitsRevision;
-    try {
-      final settings = await core.getInputHabitsSettings();
-      final count = await core.getInputHabitsCount();
-      if (_disposed || _inputHabitsRevision != rev) return;
-      inputHabitsSettings = settings;
-      inputHabitsCount = count.toInt();
-      _changed();
-    } catch (failure) {
-      debugPrint('Refresh input habits failed: ${errorText(failure)}');
+  InputMemoryStateDto _sanitizeInputMemoryState(InputMemoryStateDto state) {
+    final err = state.error;
+    if (err == null || !isCloudUsageNotFoundError(err)) return state;
+    return InputMemoryStateDto(
+      enabled: state.enabled,
+      localCount: state.localCount,
+      cloudCount: state.cloudCount,
+      lastSyncedAt: state.lastSyncedAt,
+      consent: state.consent,
+      otherAccount: state.otherAccount,
+      syncing: state.syncing,
+      error: null,
+      reminder: state.reminder,
+    );
+  }
+
+  void _applyInputMemoryState(InputMemoryStateDto state) {
+    inputMemoryState = _sanitizeInputMemoryState(state);
+    _inputMemoryError = null;
+    // The core has signed out: every answer of it can bring this news.
+    if (state.consent == 'none' && accountUser != null) {
+      unawaited(_reloadSignedOutAccount(accountUser!.id));
     }
   }
 
-  Future<bool> saveInputHabitsEnabled(bool enabled) async {
-    if (isAndroid && !storageReady) return false;
-    return run(() async {
-      _inputHabitsRevision++;
-      inputHabitsSettings = await core.setInputHabitsSettings(
-        settings: InputHabitsSettingsDto(enabled: enabled),
-      );
-    });
+  Future<void> _reloadSignedOutAccount(Object accountId) async {
+    if (_disposed ||
+        accountUser?.id != accountId ||
+        _authReloadInFlight ||
+        _authReloadTriggeredForAccountId == accountId) {
+      return;
+    }
+    _authReloadInFlight = true;
+    _authReloadTriggeredForAccountId = accountId;
+    try {
+      await reloadAccountSession(checkSchemeProfile: false);
+    } finally {
+      _authReloadInFlight = false;
+    }
   }
 
-  Future<bool> clearInputHabits() async {
-    if (isAndroid && !storageReady) return false;
-    return run(() async {
-      _inputHabitsRevision++;
-      await core.clearInputHabits();
-      inputHabitsCount = (await core.getInputHabitsCount()).toInt();
-    });
+  Future<void> refreshInputMemoryState() async {
+    if (_disposed || _initializeBridge != null || (isAndroid && !storageReady)) {
+      return;
+    }
+    final rev = _inputMemoryRevision;
+    try {
+      final state = await core.getInputMemoryState();
+      if (_disposed || _inputMemoryRevision != rev) return;
+      _applyInputMemoryState(state);
+      _changed();
+    } catch (failure) {
+      debugPrint('Refresh input memory state failed: ${errorText(failure)}');
+    }
+  }
+
+  Future<bool> setInputMemoryEnabled(bool enabled) async {
+    if (_disposed || _initializeBridge != null || (isAndroid && !storageReady)) {
+      return false;
+    }
+    final rev = ++_inputMemoryRevision;
+    inputMemoryMutating = true;
+    _inputMemoryError = null;
+    _changed();
+    try {
+      final state = await core.setInputMemoryEnabled(enabled: enabled);
+      if (!_disposed && _inputMemoryRevision == rev) {
+        _applyInputMemoryState(state);
+        if (enabled &&
+            accountUser != null &&
+            followAccountSync &&
+            state.consent == 'yes') {
+          unawaited(syncAccountCloud());
+        }
+      }
+      return true;
+    } catch (failure) {
+      if (!_disposed) _inputMemoryError = errorText(failure);
+      return false;
+    } finally {
+      inputMemoryMutating = false;
+      if (!_disposed) _changed();
+    }
+  }
+
+  Future<bool> clearInputMemory() async {
+    if (_disposed || _initializeBridge != null || (isAndroid && !storageReady)) {
+      return false;
+    }
+    final rev = ++_inputMemoryRevision;
+    inputMemoryMutating = true;
+    _inputMemoryError = null;
+    _changed();
+    try {
+      final state = await core.clearInputMemory();
+      if (!_disposed && _inputMemoryRevision == rev) {
+        _applyInputMemoryState(state);
+      }
+      return true;
+    } catch (failure) {
+      if (!_disposed) _inputMemoryError = errorText(failure);
+      return false;
+    } finally {
+      inputMemoryMutating = false;
+      if (!_disposed) _changed();
+    }
+  }
+
+  Future<bool> answerCloudConsent(bool allow) async {
+    if (_disposed || _initializeBridge != null || (isAndroid && !storageReady)) {
+      return false;
+    }
+    final rev = ++_inputMemoryRevision;
+    inputMemoryMutating = true;
+    _inputMemoryError = null;
+    _consentDeferredAccountId = null;
+    _changed();
+    try {
+      final state = await core.answerCloudConsent(allow: allow);
+      if (!_disposed && _inputMemoryRevision == rev) {
+        _applyInputMemoryState(state);
+      }
+      if (allow && accountUser != null && followAccountSync) {
+        unawaited(syncAccountCloud(force: true));
+      }
+      return true;
+    } catch (failure) {
+      if (!_disposed) _inputMemoryError = errorText(failure);
+      return false;
+    } finally {
+      inputMemoryMutating = false;
+      if (!_disposed) _changed();
+    }
+  }
+
+  Future<bool> enableInputMemorySync() async {
+    if (accountUser == null) return false;
+    if (!followAccountSync) {
+      final ok = await setFollowAccountSync(true);
+      if (!ok) return false;
+    }
+    if (inputMemoryState?.consent != 'yes') {
+      return answerCloudConsent(true);
+    }
+    unawaited(syncAccountCloud(force: true));
+    return true;
+  }
+
+  /// Single ordered coordinator for every account cloud sync moment:
+  /// own themes and keyboards -> settings profile -> input memory.
+  /// Never runs two syncs at once; a second start while running remembers at
+  /// most one follow-up run instead of a queue. A failure in one step never
+  /// stops the next, and an account change or sign-out drops the rest of the
+  /// active run.
+  Future<void> syncAccountCloud({
+    bool force = false,
+    bool checkProfile = true,
+  }) {
+    if (_disposed || _initializeBridge != null || accountUser == null) {
+      return Future<void>.value();
+    }
+    if (_accountCloudSyncInFlight) {
+      _accountCloudSyncPending = true;
+      if (force) _accountCloudSyncPendingForce = true;
+      if (checkProfile) _accountCloudSyncPendingCheckProfile = true;
+      return _accountCloudSyncFlight!;
+    }
+    final flight = _runAccountCloudSyncLoop(
+      force: force,
+      checkProfile: checkProfile,
+    );
+    _accountCloudSyncFlight = flight;
+    return flight;
+  }
+
+  Future<void> _runAccountCloudSyncLoop({
+    required bool force,
+    required bool checkProfile,
+  }) async {
+    _accountCloudSyncInFlight = true;
+    var nextForce = force;
+    var nextCheckProfile = checkProfile;
+    try {
+      while (!_disposed) {
+        final account = accountUser?.id;
+        if (account == null) break;
+        await _runAccountCloudSyncOnce(
+          account: account,
+          force: nextForce,
+          checkProfile: nextCheckProfile,
+        );
+        if (_disposed || !_accountCloudSyncPending) break;
+        nextForce = _accountCloudSyncPendingForce;
+        nextCheckProfile = _accountCloudSyncPendingCheckProfile;
+        _accountCloudSyncPending = false;
+        _accountCloudSyncPendingForce = false;
+        _accountCloudSyncPendingCheckProfile = false;
+      }
+    } finally {
+      _accountCloudSyncInFlight = false;
+      _accountCloudSyncPending = false;
+      _accountCloudSyncPendingForce = false;
+      _accountCloudSyncPendingCheckProfile = false;
+      _accountCloudSyncFlight = null;
+    }
+  }
+
+  Future<void> _runAccountCloudSyncOnce({
+    required Object account,
+    required bool force,
+    required bool checkProfile,
+  }) async {
+    bool stale() => _disposed || accountUser?.id != account;
+
+    if (stale()) return;
+    await _syncCloudItemsStep(account: account, force: force);
+
+    if (stale()) return;
+    if (checkProfile) {
+      if (force && pendingCloudProfile == null) {
+        _checkedSchemeSyncAccounts.remove(account);
+      }
+      try {
+        await checkCloudProfileAfterLogin();
+      } catch (failure) {
+        debugPrint('Check cloud profile failed: ${errorText(failure)}');
+      }
+    }
+
+    if (stale()) return;
+    await _syncInputMemoryStep(account: account, force: force);
+  }
+
+  void _applyCloudItemsList(List<CloudItemDto> items) {
+    _cloudItems['theme'] = [
+      for (final item in items)
+        if (item.kind == 'theme') item,
+    ];
+    _cloudItems['keyboard'] = [
+      for (final item in items)
+        if (item.kind == 'keyboard') item,
+    ];
+  }
+
+  Future<void> _refreshThemesAfterCloudChange() async {
+    if (_disposed || (isAndroid && !storageReady)) return;
+    try {
+      uiSettings = await core.getImeUiSettings();
+    } catch (_) {}
+    if (_disposed) return;
+    await _refreshActiveThemeId();
+    if (_disposed) return;
+    themeLibraryRevision++;
+    skinRevision++;
+    _changed();
+  }
+
+  Future<void> _refreshKeyboardsAfterCloudChange() async {
+    if (_disposed || (isAndroid && !storageReady)) return;
+    await _refreshKeyboardLibrary();
+    if (_disposed) return;
+    if (isIos || (isAndroid && storageReady)) {
+      try {
+        androidSettings = await core.getAndroidImeInputSettings();
+      } catch (_) {}
+    }
+    if (!_disposed) _changed();
+  }
+
+  Future<void> _syncInputMemoryStep({
+    required Object account,
+    required bool force,
+  }) async {
+    if (_disposed ||
+        _initializeBridge != null ||
+        accountUser?.id != account ||
+        (isAndroid && !storageReady)) {
+      return;
+    }
+    final rev = _inputMemoryRevision;
+    _inputMemorySyncing = true;
+    if (force) _inputMemoryError = null;
+    _changed();
+    try {
+      final state = await core.syncInputMemory(force: force);
+      if (!_disposed &&
+          accountUser?.id == account &&
+          _inputMemoryRevision == rev) {
+        _applyInputMemoryState(state);
+      }
+    } catch (failure) {
+      if (!_disposed && accountUser?.id == account) {
+        if (isCloudUsageNotFoundError(failure)) {
+          // Old server without input-memory routes: keep quiet.
+        } else if (isCloudAuthError(failure)) {
+          await _reloadSignedOutAccount(account);
+        } else if (force) {
+          _inputMemoryError = errorText(failure);
+        } else {
+          debugPrint('Sync input memory failed: ${errorText(failure)}');
+        }
+      }
+    } finally {
+      _inputMemorySyncing = false;
+      if (!_disposed) _changed();
+    }
+  }
+
+  Future<void> dismissInputMemoryReminder(int step) async {
+    if (_disposed || _initializeBridge != null || (isAndroid && !storageReady)) {
+      return;
+    }
+    final rev = ++_inputMemoryRevision;
+    final current = inputMemoryState;
+    if (current != null && current.reminder == step) {
+      inputMemoryState = InputMemoryStateDto(
+        enabled: current.enabled,
+        localCount: current.localCount,
+        cloudCount: current.cloudCount,
+        lastSyncedAt: current.lastSyncedAt,
+        consent: current.consent,
+        otherAccount: current.otherAccount,
+        syncing: current.syncing,
+        error: current.error,
+        reminder: null,
+      );
+      _changed();
+    }
+    try {
+      final state = await core.dismissInputMemoryReminder(step: step);
+      if (!_disposed && _inputMemoryRevision == rev) {
+        _applyInputMemoryState(state);
+        _changed();
+      }
+    } catch (failure) {
+      debugPrint('Dismiss input memory reminder failed: ${errorText(failure)}');
+    }
+  }
+
+  Future<void> refreshCloudUsage({
+    bool force = false,
+    Duration maxAge = _cloudUsageCooldown,
+  }) {
+    if (_disposed ||
+        _initializeBridge != null ||
+        accountUser == null ||
+        cloudUsageUnsupported) {
+      return Future<void>.value();
+    }
+    if (cloudUsageLoading && _cloudUsageFlight != null) {
+      return _cloudUsageFlight!;
+    }
+    final accountId = accountUser!.id;
+    final lastAt = _lastCloudUsageAt;
+    if (!force &&
+        lastAt != null &&
+        cloudUsageClock().difference(lastAt) < maxAge) {
+      return Future<void>.value();
+    }
+    final flight = _runRefreshCloudUsage(accountId);
+    _cloudUsageFlight = flight;
+    return flight;
+  }
+
+  Future<void> _runRefreshCloudUsage(Object accountId) async {
+    cloudUsageLoading = true;
+    try {
+      final usage = await core.getCloudUsage();
+      if (!_disposed && accountUser?.id == accountId) {
+        cloudUsage = usage;
+        cloudUsageUnsupported = false;
+        _lastCloudUsageAt = cloudUsageClock();
+        _cloudUsageProbedAccountId = accountId;
+      }
+    } catch (failure) {
+      if (!_disposed && accountUser?.id == accountId) {
+        if (isCloudUsageNotFoundError(failure)) {
+          cloudUsage = null;
+          cloudUsageUnsupported = true;
+          _lastCloudUsageAt = cloudUsageClock();
+          _cloudUsageProbedAccountId = accountId;
+        } else if (isCloudAuthError(failure)) {
+          await _reloadSignedOutAccount(accountId);
+        } else {
+          debugPrint('Refresh cloud usage failed: ${errorText(failure)}');
+        }
+      }
+    } finally {
+      cloudUsageLoading = false;
+      _cloudUsageFlight = null;
+      if (!_disposed) _changed();
+    }
+  }
+
+  Future<List<CloudItemDto>> loadCloudItems(String kind) async {
+    final account = accountUser?.id;
+    try {
+      final items = await core.listCloudItems(kind: kind);
+      if (!_disposed) {
+        _cloudItems[kind] = items;
+        _changed();
+      }
+      return items;
+    } catch (failure) {
+      if (account != null && isCloudAuthError(failure)) {
+        unawaited(_reloadSignedOutAccount(account));
+      }
+      rethrow;
+    }
+  }
+
+  Future<CloudItemDto> setCloudItemSynced(
+    String kind,
+    String key,
+    bool synced,
+  ) async {
+    final account = accountUser?.id;
+    final beforeList = _cloudItems[kind];
+    final beforeKeys = {
+      for (final item in beforeList ?? const <CloudItemDto>[]) item.key,
+    };
+    final beforeItem = beforeList?.where((item) => item.key == key).firstOrNull;
+    final CloudItemDto updated;
+    try {
+      updated = await core.setCloudItemSynced(
+        kind: kind,
+        key: key,
+        synced: synced,
+      );
+    } catch (failure) {
+      if (account != null && isCloudAuthError(failure)) {
+        unawaited(_reloadSignedOutAccount(account));
+      }
+      rethrow;
+    }
+    if (_disposed || accountUser?.id != account) return updated;
+    if (synced) {
+      List<CloudItemDto>? reloaded;
+      try {
+        reloaded = await core.listCloudItems(kind: kind);
+      } catch (_) {}
+      if (_disposed || accountUser?.id != account) return updated;
+      if (reloaded != null) {
+        _cloudItems[kind] = reloaded;
+      } else if (beforeList != null) {
+        _cloudItems[kind] = [
+          for (final item in beforeList) item.key == key ? updated : item,
+        ];
+      }
+      final movedConflict =
+          reloaded != null &&
+          beforeList != null &&
+          reloaded.any((item) => !beforeKeys.contains(item.key));
+      final broughtDown =
+          (beforeItem == null && updated.local) ||
+          (beforeItem != null && !beforeItem.local && updated.local);
+      final replacedLocal =
+          beforeItem != null &&
+          beforeItem.local &&
+          beforeItem.cloud &&
+          (beforeItem.name != updated.name ||
+              beforeItem.size != updated.size ||
+              beforeItem.hasImage != updated.hasImage);
+      if (movedConflict || broughtDown || replacedLocal) {
+        if (kind == 'theme') {
+          await _refreshThemesAfterCloudChange();
+        } else if (kind == 'keyboard') {
+          await _refreshKeyboardsAfterCloudChange();
+        }
+      }
+    } else if (beforeList != null) {
+      _cloudItems[kind] = [
+        for (final item in beforeList) item.key == key ? updated : item,
+      ];
+    }
+    if (!_disposed && accountUser?.id == account) {
+      unawaited(refreshCloudUsage(force: true));
+      _changed();
+    }
+    return updated;
+  }
+
+  Future<CloudItemDto> downloadCloudItem(String kind, String key) async {
+    final account = accountUser?.id;
+    final CloudItemDto updated;
+    try {
+      updated = await core.downloadCloudItem(kind: kind, key: key);
+    } catch (failure) {
+      if (account != null && isCloudAuthError(failure)) {
+        unawaited(_reloadSignedOutAccount(account));
+      }
+      rethrow;
+    }
+    if (_disposed || accountUser?.id != account) return updated;
+    final list = _cloudItems[kind];
+    if (list != null) {
+      _cloudItems[kind] = [
+        for (final item in list) item.key == key ? updated : item,
+      ];
+    }
+    if (kind == 'theme') {
+      await _refreshThemesAfterCloudChange();
+    } else if (kind == 'keyboard') {
+      await _refreshKeyboardsAfterCloudChange();
+    }
+    if (!_disposed && accountUser?.id == account) {
+      unawaited(refreshCloudUsage(force: true));
+      _changed();
+    }
+    return updated;
+  }
+
+  Future<void> deleteCloudItem(String kind, String key) async {
+    final account = accountUser?.id;
+    try {
+      await core.deleteCloudItem(kind: kind, key: key);
+    } catch (failure) {
+      if (account != null && isCloudAuthError(failure)) {
+        unawaited(_reloadSignedOutAccount(account));
+      }
+      rethrow;
+    }
+    if (_disposed || accountUser?.id != account) return;
+    final list = _cloudItems[kind];
+    if (list != null) {
+      _cloudItems[kind] = [
+        for (final item in list)
+          if (item.key != key || item.local) item,
+      ];
+    }
+    unawaited(refreshCloudUsage(force: true));
+    _changed();
+  }
+
+  Future<void> _syncCloudItemsStep({
+    required Object account,
+    required bool force,
+  }) async {
+    if (_disposed ||
+        _initializeBridge != null ||
+        accountUser?.id != account ||
+        (isAndroid && !storageReady) ||
+        cloudUsageUnsupported) {
+      return;
+    }
+    var probedUsageNow = false;
+    if (_cloudUsageProbedAccountId != account) {
+      probedUsageNow = true;
+      await refreshCloudUsage(force: true);
+      if (_disposed ||
+          accountUser?.id != account ||
+          cloudUsageUnsupported) {
+        return;
+      }
+    }
+    cloudItemsSyncing = true;
+    try {
+      final result = await core.syncCloudItems(force: force);
+      if (_disposed || accountUser?.id != account) return;
+      _applyCloudItemsList(result.items);
+      if (result.themesChanged) {
+        await _refreshThemesAfterCloudChange();
+      }
+      if (_disposed || accountUser?.id != account) return;
+      if (result.keyboardsChanged) {
+        await _refreshKeyboardsAfterCloudChange();
+      }
+      if (_disposed || accountUser?.id != account) return;
+      if (result.themesChanged || result.keyboardsChanged) {
+        unawaited(refreshCloudUsage(force: true));
+      } else if (!probedUsageNow) {
+        unawaited(refreshCloudUsage());
+      }
+    } catch (failure) {
+      if (!_disposed && accountUser?.id == account) {
+        if (isCloudUsageNotFoundError(failure)) {
+          cloudUsage = null;
+          cloudUsageUnsupported = true;
+          _cloudUsageProbedAccountId = account;
+          _lastCloudUsageAt = cloudUsageClock();
+        } else if (isCloudAuthError(failure)) {
+          await _reloadSignedOutAccount(account);
+        } else {
+          debugPrint('Sync cloud items failed: ${errorText(failure)}');
+        }
+      }
+    } finally {
+      cloudItemsSyncing = false;
+      if (!_disposed) _changed();
+    }
+  }
+
+  /// Counts local user-owned themes and keyboards for the one-time consent dialog.
+  Future<({int themes, int keyboards})> loadLocalCloudItemCounts() async {
+    var themes = 0;
+    var keyboardsCount = 0;
+    try {
+      final themeItems = await loadCloudItems('theme');
+      themes = themeItems.where((item) => item.local).length;
+    } catch (_) {
+      themes = _cloudItems['theme']?.where((item) => item.local).length ?? 0;
+    }
+    try {
+      final keyboardItems = await loadCloudItems('keyboard');
+      keyboardsCount = keyboardItems.where((item) => item.local).length;
+    } catch (_) {
+      keyboardsCount =
+          _cloudItems['keyboard']?.where((item) => item.local).length ??
+          keyboards.where((k) => !k.builtIn).length;
+    }
+    return (themes: themes, keyboards: keyboardsCount);
   }
 
   (String, String, String?) get _activePreviewTarget =>

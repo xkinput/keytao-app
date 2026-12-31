@@ -1,3 +1,4 @@
+import 'dart:async' show unawaited;
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart'
@@ -11,6 +12,7 @@ import '../app/controller.dart';
 import '../app/options.dart';
 import '../rust/api/types.dart';
 import 'app_icons.dart';
+import 'cloud_sync_format.dart';
 import 'components/components.dart';
 import 'features/about/logs_page.dart';
 import 'features/account/login.dart';
@@ -496,16 +498,30 @@ class _StartupFailureHost extends StatefulWidget {
 
 class _StartupFailureHostState extends State<_StartupFailureHost> {
   String? _shownError;
+  int? _shownReminder;
 
   String? _computeError() =>
       widget.main && widget.controller.activePage == AppPage.input
       ? null
       : widget.controller.startupError;
 
+  int? _computeReminder() {
+    final c = widget.controller;
+    if (!widget.main ||
+        c.accountUser != null ||
+        c.onboardingBlocking ||
+        c.startupError != null) {
+      return null;
+    }
+    final step = c.inputMemoryReminder;
+    return step != null && step > 0 ? step : null;
+  }
+
   @override
   void initState() {
     super.initState();
     _shownError = _computeError();
+    _shownReminder = _computeReminder();
     widget.controller.addListener(_sync);
     widget.controller.activePageChanges.addListener(_sync);
   }
@@ -520,6 +536,7 @@ class _StartupFailureHostState extends State<_StartupFailureHost> {
       widget.controller.activePageChanges.addListener(_sync);
     }
     _shownError = _computeError();
+    _shownReminder = _computeReminder();
   }
 
   @override
@@ -530,36 +547,48 @@ class _StartupFailureHostState extends State<_StartupFailureHost> {
   }
 
   void _sync() {
-    final next = _computeError();
-    if (next == _shownError || !mounted) return;
-    setState(() => _shownError = next);
+    final nextError = _computeError();
+    final nextReminder = _computeReminder();
+    if ((nextError == _shownError && nextReminder == _shownReminder) ||
+        !mounted) {
+      return;
+    }
+    setState(() {
+      _shownError = nextError;
+      _shownReminder = nextReminder;
+    });
   }
 
   @override
   Widget build(BuildContext context) => _StartupFailure(
     widget.controller,
     hidden: widget.main && widget.controller.activePage == AppPage.input,
+    reminderStep: _shownReminder,
     child: widget.child,
   );
 }
 
-/// Says above any page that the App did not start: the other pages know
-/// nothing about it, and the main ones are gone then.
+/// Says above any page that the App did not start, or shows the signed-out
+/// input memory reminder once at the top of the shell.
 class _StartupFailure extends StatelessWidget {
   const _StartupFailure(
     this.controller, {
     required this.hidden,
+    required this.reminderStep,
     required this.child,
   });
   final AppController controller;
 
-  /// 输入 shows it among its other states.
+  /// 输入 shows startup failure among its other states.
   final bool hidden;
+  final int? reminderStep;
   final Widget child;
 
   @override
   Widget build(BuildContext context) {
     final error = hidden ? null : controller.startupError;
+    final reminder = error == null ? reminderStep : null;
+    final hasBanner = error != null || reminder != null;
     final margin = WidthClass.of(context).margin;
     return Column(
       children: [
@@ -589,17 +618,137 @@ class _StartupFailure extends StatelessWidget {
                 ),
               ),
             ),
+          )
+        else if (reminder != null)
+          SafeArea(
+            bottom: false,
+            child: Center(
+              heightFactor: 1,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxWidth: AppWidth.page + margin * 2,
+                ),
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(margin, AppSpace.s12, margin, 0),
+                  child: _InputMemoryReminderBanner(
+                    step: reminder,
+                    canLogin: controller.bridgeReady,
+                    onLogin: () => showAccountDialog(context, controller),
+                    onDismiss: () => unawaited(
+                      controller.dismissInputMemoryReminder(reminder),
+                    ),
+                  ),
+                ),
+              ),
+            ),
           ),
         // The key keeps the page while the banner comes and goes.
         Expanded(
           key: const ValueKey('shell-content'),
           child: MediaQuery.removePadding(
             context: context,
-            removeTop: error != null,
+            removeTop: hasBanner,
             child: child,
           ),
         ),
       ],
+    );
+  }
+}
+
+/// Warm shell-level reminder shown once at the top when signed out with enough
+/// local input memory entries.
+class _InputMemoryReminderBanner extends StatelessWidget {
+  const _InputMemoryReminderBanner({
+    required this.step,
+    required this.canLogin,
+    required this.onLogin,
+    required this.onDismiss,
+  });
+
+  final int step;
+  final bool canLogin;
+  final VoidCallback onLogin;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final title = '输入记忆词条已有 ${formatCommaInt(step)} 条，还没有同步';
+    const description = '卸载后会丢失，登录账号即可同步保存。';
+    final text = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      spacing: AppSpace.s2,
+      children: [
+        Text(title, style: AppType.strong),
+        const Text(description, style: AppType.body),
+      ],
+    );
+    final controls = Row(
+      mainAxisSize: MainAxisSize.min,
+      spacing: AppSpace.s8,
+      children: [
+        AppButton(
+          '登录同步',
+          key: const ValueKey('input-memory-reminder-login'),
+          rank: ButtonRank.primary,
+          onPress: canLogin ? onLogin : null,
+        ),
+        AppIconButton(
+          AppIcons.x,
+          key: const ValueKey('input-memory-reminder-dismiss'),
+          label: '关闭提示',
+          color: palette.ink,
+          onPress: onDismiss,
+        ),
+      ],
+    );
+    return Semantics(
+      container: true,
+      liveRegion: true,
+      child: Container(
+        key: const ValueKey('input-memory-reminder-banner'),
+        padding: const EdgeInsets.symmetric(
+          horizontal: AppSpace.s16,
+          vertical: AppSpace.s12,
+        ),
+        decoration: AppDecoration(
+          color: palette.warningSoft,
+          border: palette.line,
+          highlight: palette.highlight,
+          radius: AppRadius.lg,
+        ),
+        child: PaletteScope(
+          palette: palette.onTint,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+              if (constraints.maxWidth >= 460 * scale) {
+                return Row(
+                  spacing: AppSpace.s16,
+                  children: [
+                    Expanded(child: text),
+                    controls,
+                  ],
+                );
+              }
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                spacing: AppSpace.s12,
+                children: [
+                  text,
+                  Align(
+                    alignment: AlignmentDirectional.centerEnd,
+                    child: controls,
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      ),
     );
   }
 }

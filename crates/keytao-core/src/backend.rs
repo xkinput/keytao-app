@@ -70,6 +70,7 @@ pub(crate) trait ImeBackend: Send + Sync + english_mode::EnglishBackend {
     fn apply_reset_switch_request(&self, root: &Path) -> Result<(), String>;
     fn is_ascii_mode(&self) -> bool;
     fn is_composing(&self) -> bool;
+    fn apply_private_mode(&self, _private: bool) {}
     fn supports_native_inline_ascii(&self) -> bool {
         false
     }

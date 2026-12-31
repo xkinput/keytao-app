@@ -375,6 +375,7 @@ impl ImeRuntimeSession {
         if clear_composition {
             engine.discard_composition();
         }
+        engine.apply_private_mode(!policy.learning);
         let context_ascii_mode = self.context_ascii_mode.load(Ordering::Acquire);
         if context_ascii_mode != 0 {
             engine.apply_ascii_mode(context_ascii_mode == 2);
@@ -534,6 +535,21 @@ impl ImeRuntimeSession {
                 config.schema_english.clone(),
                 config.schemas.clone(),
             );
+            let carried_state = inner
+                .carried_input_state
+                .take()
+                .filter(|s| !s.schema_id.is_empty() && !s.is_switcher());
+            if let Some(saved) = carried_state {
+                let _ = saved.restore(engine.as_ref(), &schema_root);
+                inner.carried_ascii_mode = None;
+                inner.carried_english_mode = None;
+                inner.engine = Some(engine);
+                inner.generation = current;
+                inner.applied_input_version = 0;
+                inner.last_input_state = Some(saved);
+                inner.usable = Some(deployment_state::engine_loaded(root));
+                return Ok(());
+            }
             #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
             if inner.ime_host {
                 let mut global = lock_ignore_poison(&PROCESS_RIME.global_input);

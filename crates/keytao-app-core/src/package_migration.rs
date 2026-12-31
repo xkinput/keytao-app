@@ -972,6 +972,7 @@ mod tests {
             pending_package: Mutex::new(()),
             user_words: Mutex::new(crate::user_words::UserWordsState::default()),
             package_word_support: Mutex::default(),
+            input_memory: crate::input_memory::InputMemoryRuntime::default(),
         }
     }
 

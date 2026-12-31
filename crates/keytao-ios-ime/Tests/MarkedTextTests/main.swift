@@ -438,6 +438,7 @@ final class MarkedTextHarness {
     func isOwnExtensionHost(_ notification: Notification) -> Bool { true }
     func performVoiceLeave(event: KeyTaoVoiceLeaveEvent, flushLog: Bool) {}
     func handleHandwritingHostLeave(event: KeyTaoVoiceLeaveEvent) {}
+    func handleMemoryReminderHostLeave() {}
     func invalidateHandwritingReplace() {
         handwritingReplaceableText = nil
         handwritingReplaceContext = nil

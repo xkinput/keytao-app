@@ -42,6 +42,7 @@ class _LibraryPageState extends State<LibraryPage> {
   _words;
   (int, String, String)? _loaded;
   bool _inFront = false;
+  bool _wasVisible = false;
 
   AppController get c => widget.controller;
   bool get _ready =>
@@ -89,6 +90,16 @@ class _LibraryPageState extends State<LibraryPage> {
 
   Future<void> _load() async {
     final inFront = ModalRoute.of(context)?.isCurrent ?? _inFront;
+    final visible = inFront && c.activePage == AppPage.library;
+    if (visible && !_wasVisible) {
+      _wasVisible = true;
+      unawaited(c.refreshInputMemoryState());
+      if (c.accountUser != null) {
+        unawaited(c.refreshCloudUsage(maxAge: const Duration(minutes: 1)));
+      }
+    } else if (!visible) {
+      _wasVisible = false;
+    }
     final scheme = c.activeSchemeKey;
     final others = [
       for (final package in c.installedPackages)

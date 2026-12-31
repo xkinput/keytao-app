@@ -477,7 +477,7 @@ void main() {
       expect(find.text('14.0%'), findsOneWidget);
       expect(find.text('纠错采用 60.0% (3/5)'), findsOneWidget);
       expect(
-        find.text('仅统计选词与采用次数，绝不记录或上传任何输入词条内容。'),
+        find.text('这里只统计选词与采用次数。'),
         findsOneWidget,
       );
 

@@ -290,6 +290,16 @@ class KeytaoImeEngine(context: Context) {
         KeytaoNativeBridge.syncInputHabits()
     }
 
+    fun memoryReminderStep(): Int? {
+        if (!nativeReady) return null
+        return KeytaoNativeBridge.memoryReminderStep().takeIf { it > 0 }
+    }
+
+    fun markMemoryReminderShown(step: Int): Boolean {
+        if (!nativeReady || step <= 0) return false
+        return KeytaoNativeBridge.markMemoryReminderShown(step)
+    }
+
     @Synchronized
     fun markPredictionInUse() {
         if (nativeReady && session != 0L) KeytaoNativeBridge.markPredictionInUse(session)

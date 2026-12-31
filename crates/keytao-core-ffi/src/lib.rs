@@ -1282,6 +1282,27 @@ pub extern "C" fn keytao_sync_input_habits() {
     });
 }
 
+/// Return the one-time memory reminder step for the running runtime's root
+/// directory (0 = none). Call on a background queue only.
+#[no_mangle]
+pub extern "C" fn keytao_memory_reminder_step() -> u32 {
+    guard("keytao_memory_reminder_step", 0, || {
+        let runtime = lock_ignore_poison(&GLOBAL).runtime.clone();
+        runtime.and_then(|rt| rt.memory_reminder_step()).unwrap_or(0)
+    })
+}
+
+/// Record `shownKeyboard = max(existing, step)` in `.keytao-memory-notice.json`
+/// for the running runtime's root directory. The lock is released before
+/// returning. Call on a background queue only.
+#[no_mangle]
+pub extern "C" fn keytao_memory_reminder_shown(step: u32) -> bool {
+    guard("keytao_memory_reminder_shown", false, || {
+        let runtime = lock_ignore_poison(&GLOBAL).runtime.clone();
+        runtime.is_some_and(|rt| rt.mark_memory_reminder_shown(step))
+    })
+}
+
 /// Clear prediction history and invalidate any visible or pending predictions.
 #[no_mangle]
 pub extern "C" fn keytao_clear_prediction_context() {
@@ -4693,8 +4714,38 @@ light:
             Some(custom.as_path())
         );
         keytao_sync_input_habits();
+        let _ = keytao_memory_reminder_step();
         keytao_set_input_habits_dir(std::ptr::null());
         assert!(lock_ignore_poison(&GLOBAL).input_habits_dir.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffi_memory_reminder_step_and_shown_use_runtime_root() {
+        let _init_guard = lock_ignore_poison(&INIT_LOCK);
+        let dir = smoke_fixture::scratch_dir("ffi-memory-reminder");
+        std::fs::create_dir_all(&dir).unwrap();
+        keytao_core::memory_notice::update_memory_notice(&dir, false, Some(600), Some(0)).unwrap();
+
+        let prev_runtime = {
+            let mut g = lock_ignore_poison(&GLOBAL);
+            let prev = g.runtime.take();
+            g.runtime = Some(ImeRuntime::with_dirs(&dir, dir.to_string_lossy().as_ref()));
+            prev
+        };
+
+        let step = keytao_memory_reminder_step();
+        let marked = keytao_memory_reminder_shown(500);
+        let after = keytao_memory_reminder_step();
+        let zero_mark = keytao_memory_reminder_shown(0);
+
+        lock_ignore_poison(&GLOBAL).runtime = prev_runtime;
+
+        assert_eq!(step, 500);
+        assert!(marked);
+        assert_eq!(after, 0);
+        assert!(!zero_mark);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

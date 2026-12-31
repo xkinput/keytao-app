@@ -97,6 +97,7 @@ impl ImeRuntimeSession {
     }
 
     pub fn change_page(&self, backward: bool) -> Option<ImeState> {
+        PROCESS_RIME.record_input_activity();
         self.observe(
             |_| {
                 self.with_package_menu(|menu| {

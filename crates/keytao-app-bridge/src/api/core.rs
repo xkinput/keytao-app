@@ -503,6 +503,67 @@ pub async fn delete_cloud_package(id: String) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+pub async fn get_cloud_usage() -> Result<CloudUsageDto, String> {
+    let state = runtime::state()?;
+    runtime::dto(
+        keytao_app_core::cloud_items::get_cloud_usage(&state.core)
+            .await
+            .map_err(|error| error.to_string())?,
+    )
+}
+
+pub async fn list_cloud_items(kind: String) -> Result<Vec<CloudItemDto>, String> {
+    let state = runtime::state()?;
+    let host = theme_library_host()?;
+    runtime::dto(
+        keytao_app_core::cloud_items::list_cloud_items(&state.core, &host, &kind)
+            .await
+            .map_err(|error| error.to_string())?,
+    )
+}
+
+pub async fn set_cloud_item_synced(
+    kind: String,
+    key: String,
+    synced: bool,
+) -> Result<CloudItemDto, String> {
+    let state = runtime::state()?;
+    let host = theme_library_host()?;
+    runtime::dto(
+        keytao_app_core::cloud_items::set_cloud_item_synced(&state.core, &host, &kind, &key, synced)
+            .await
+            .map_err(|error| error.to_string())?,
+    )
+}
+
+pub async fn download_cloud_item(kind: String, key: String) -> Result<CloudItemDto, String> {
+    let state = runtime::state()?;
+    let host = theme_library_host()?;
+    runtime::dto(
+        keytao_app_core::cloud_items::download_cloud_item(&state.core, &host, &kind, &key)
+            .await
+            .map_err(|error| error.to_string())?,
+    )
+}
+
+pub async fn delete_cloud_item(kind: String, key: String) -> Result<(), String> {
+    let state = runtime::state()?;
+    let host = theme_library_host()?;
+    keytao_app_core::cloud_items::delete_cloud_item(&state.core, &host, &kind, &key)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+pub async fn sync_cloud_items(force: bool) -> Result<CloudItemsSyncResultDto, String> {
+    let state = runtime::state()?;
+    let host = theme_library_host()?;
+    runtime::dto(
+        keytao_app_core::cloud_items::sync_cloud_items(&state.core, &host, force)
+            .await
+            .map_err(|error| error.to_string())?,
+    )
+}
+
 pub async fn list_user_words(scheme_key: String) -> Result<Vec<UserWordDto>, String> {
     let state = runtime::state()?;
     let _guard = state.install_lock.lock().await;
@@ -2260,6 +2321,10 @@ pub fn apply_keyboard(id: String) -> Result<KeyboardSummaryDto, String> {
     )?)
 }
 
+pub fn apply_synced_keyboard(id: String) -> Result<bool, String> {
+    keytao_app_core::keyboard_library::apply_synced_keyboard(theme_library_host()?, &id)
+}
+
 pub fn delete_keyboard(id: String) -> Result<(), String> {
     keytao_app_core::keyboard_library::delete_keyboard(theme_library_host()?, &id)
 }
@@ -2700,31 +2765,65 @@ pub async fn set_cloud_prediction_settings(
     )?)
 }
 
-pub fn get_input_habits_settings() -> Result<InputHabitsSettingsDto, String> {
-    runtime::dto(keytao_app_core::ime_settings::get_input_habits_settings(
-        runtime::state()?.host.clone(),
-    )?)
-}
-
-pub async fn set_input_habits_settings(
-    settings: InputHabitsSettingsDto,
-) -> Result<InputHabitsSettingsDto, String> {
+pub fn get_input_memory_state() -> Result<InputMemoryStateDto, String> {
     let state = runtime::state()?;
-    let _guard = state.install_lock.lock().await;
-    runtime::dto(keytao_app_core::ime_settings::set_input_habits_settings(
+    runtime::dto(keytao_app_core::input_memory::get_input_memory_state(
+        &state.core,
         state.host.clone(),
-        runtime::dto(settings)?,
     )?)
 }
 
-pub fn get_input_habits_count() -> Result<u64, String> {
-    keytao_app_core::ime_settings::get_input_habits_count(runtime::state()?.host.clone())
-}
-
-pub async fn clear_input_habits() -> Result<(), String> {
+pub async fn set_input_memory_enabled(enabled: bool) -> Result<InputMemoryStateDto, String> {
     let state = runtime::state()?;
     let _guard = state.install_lock.lock().await;
-    keytao_app_core::ime_settings::clear_input_habits(state.host.clone())
+    runtime::dto(
+        keytao_app_core::input_memory::set_input_memory_enabled(
+            &state.core,
+            state.host.clone(),
+            enabled,
+        )
+        .await?,
+    )
+}
+
+pub async fn answer_cloud_consent(allow: bool) -> Result<InputMemoryStateDto, String> {
+    let state = runtime::state()?;
+    runtime::dto(
+        keytao_app_core::input_memory::answer_cloud_consent(
+            &state.core,
+            state.host.clone(),
+            allow,
+        )
+        .await?,
+    )
+}
+
+pub async fn sync_input_memory(force: bool) -> Result<InputMemoryStateDto, String> {
+    let state = runtime::state()?;
+    runtime::dto(
+        keytao_app_core::input_memory::sync_input_memory(
+            &state.core,
+            state.host.clone(),
+            force,
+        )
+        .await?,
+    )
+}
+
+pub async fn clear_input_memory() -> Result<InputMemoryStateDto, String> {
+    let state = runtime::state()?;
+    runtime::dto(
+        keytao_app_core::input_memory::clear_input_memory(&state.core, state.host.clone()).await?,
+    )
+}
+
+pub fn dismiss_input_memory_reminder(step: u32) -> Result<InputMemoryStateDto, String> {
+    let state = runtime::state()?;
+    runtime::dto(keytao_app_core::input_memory::dismiss_input_memory_reminder(
+        &state.core,
+        state.host.clone(),
+        step,
+    )?)
 }
 
 pub async fn preview_candidates(size: Option<u8>) -> Result<String, String> {

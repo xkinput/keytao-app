@@ -449,6 +449,16 @@ object KeytaoNativeBridge {
         runCatching { nativeSyncInputHabits() }
     }
 
+    fun memoryReminderStep(): Int {
+        if (!loaded) return 0
+        return runCatching { nativeMemoryReminderStep() }.getOrDefault(0).coerceAtLeast(0)
+    }
+
+    fun markMemoryReminderShown(step: Int): Boolean {
+        if (!loaded || step <= 0) return false
+        return runCatching { nativeMemoryReminderShown(step) }.getOrDefault(false)
+    }
+
     fun markPredictionInUse(session: Long) {
         if (!loaded || session == 0L) return
         runCatching { nativeMarkPredictionInUse(session) }
@@ -633,6 +643,10 @@ object KeytaoNativeBridge {
     external fun nativeSetInputHabitsDir(dir: String?)
 
     external fun nativeSyncInputHabits()
+
+    external fun nativeMemoryReminderStep(): Int
+
+    external fun nativeMemoryReminderShown(step: Int): Boolean
 
     external fun nativeMarkPredictionInUse(session: Long)
 

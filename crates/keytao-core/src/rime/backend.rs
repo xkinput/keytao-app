@@ -3,7 +3,7 @@ use crate::english_mode::EnglishBackend;
 use crate::runtime_log::Level;
 use librime_sys::{rime_get_api, RimeApi};
 use rime_api::{create_session, KeyEvent, KeyStatus};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::CString;
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
@@ -87,6 +87,7 @@ pub struct RimeBackend {
     switcher_hotkeys: Vec<SchemaShortcut>,
     user_data_dir: Option<PathBuf>,
     user_dictionary_source_available: bool,
+    forced_private_restore: Cell<Option<bool>>,
 }
 
 // SAFETY: Session holds only a usize (session_id) and librime itself is not
@@ -114,6 +115,23 @@ pub(super) fn save_commit_of_other_session(current: librime_sys::RimeSessionId) 
     LAST_COMMIT_SESSION.store(0, Ordering::Relaxed);
     // SAFETY: callers hold the librime lock; librime ignores a session id
     // that no longer exists.
+    unsafe {
+        let api = rime_get_api();
+        if let Some(process_key) = rime_api_member!(api, process_key) {
+            process_key(last, XK_VOID_SYMBOL, 0);
+        }
+    }
+}
+
+/// Flush any pending librime user dictionary transaction on `LAST_COMMIT_SESSION`
+/// before closing live sessions (e.g. for a LevelDB snapshot copy).
+pub(crate) fn flush_last_commit_session() {
+    const XK_VOID_SYMBOL: i32 = 0xff_ffff;
+    let _rime = rime_api_lock();
+    let last = LAST_COMMIT_SESSION.swap(0, Ordering::Relaxed);
+    if last == 0 {
+        return;
+    }
     unsafe {
         let api = rime_get_api();
         if let Some(process_key) = rime_api_member!(api, process_key) {
@@ -260,6 +278,7 @@ impl RimeBackend {
             switcher_hotkeys: switcher_hotkeys_locked(),
             user_data_dir: Some(dirs.user_data_dir),
             user_dictionary_source_available,
+            forced_private_restore: Cell::new(None),
         })
     }
 
@@ -773,6 +792,7 @@ impl ImeBackend for RimeBackend {
             }
         };
         if deleted {
+            PROCESS_RIME.record_word_mutation();
             let mut cache = lock_ignore_poison(&USER_DICTIONARY_CACHE);
             if cache.user_data_dir.as_deref() == self.user_data_dir.as_deref() {
                 for dictionary in dictionaries {
@@ -1031,6 +1051,9 @@ impl ImeBackend for RimeBackend {
                 }
             }
         }
+        if self.forced_private_restore.get().is_some() {
+            set_session_option(&self.session, "private_mode", true);
+        }
         Ok(())
     }
 
@@ -1053,6 +1076,35 @@ impl ImeBackend for RimeBackend {
             .status()
             .map(|s| s.is_composing)
             .unwrap_or(true)
+    }
+
+    fn apply_private_mode(&self, private: bool) {
+        let _rime = rime_api_lock();
+        if private {
+            if self.forced_private_restore.get().is_none() {
+                // Flush any previous normal field's pending userdb transaction
+                // before entering private mode so keys here cannot alter it.
+                let sid = self.session.session_id;
+                if LAST_COMMIT_SESSION.load(Ordering::Relaxed) == sid {
+                    LAST_COMMIT_SESSION.store(0, Ordering::Relaxed);
+                    unsafe {
+                        let api = rime_get_api();
+                        if let Some(process_key) = rime_api_member!(api, process_key) {
+                            process_key(sid, 0xff_ffff, 0);
+                        }
+                    }
+                }
+                let prev = get_session_option(&self.session, "private_mode");
+                self.forced_private_restore.set(Some(prev));
+            }
+            // Always enforce private_mode=true while inside a private field so
+            // schema switches or switch resets cannot silently drop it.
+            if !get_session_option(&self.session, "private_mode") {
+                set_session_option(&self.session, "private_mode", true);
+            }
+        } else if let Some(prev) = self.forced_private_restore.take() {
+            set_session_option(&self.session, "private_mode", prev);
+        }
     }
 }
 
@@ -1089,6 +1141,9 @@ impl EnglishBackend for RimeBackend {
     fn select_schema(&self, schema_id: &str) -> Result<ImeState, String> {
         let _rime = rime_api_lock();
         select_schema_checked(&self.session, schema_id)?;
+        if self.forced_private_restore.get().is_some() {
+            set_session_option(&self.session, "private_mode", true);
+        }
         Ok(extract_state_readonly(self))
     }
 
@@ -1161,7 +1216,7 @@ fn set_session_option(session: &rime_api::Session, option_name: &str, enabled: b
     }
 }
 
-fn get_session_option(session: &rime_api::Session, option_name: &str) -> bool {
+pub(super) fn get_session_option(session: &rime_api::Session, option_name: &str) -> bool {
     let Ok(option) = CString::new(option_name) else {
         return false;
     };

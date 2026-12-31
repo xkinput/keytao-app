@@ -8,8 +8,99 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::Duration;
 
-const PACKAGES_PATH: &str = concat!("/api/user/scheme", "-packages");
+pub(crate) const PACKAGES_PATH: &str = concat!("/api/user/scheme", "-packages");
 const MAX_PACKAGE_SIZE: u64 = 30 * 1024 * 1024;
+pub(crate) const MAX_SERVER_NAME_UTF16: usize = 100;
+
+/// Truncate `value` so its UTF-16 length (matching JS `string.length`) is at most `max_units`.
+pub(crate) fn truncate_utf16(value: &str, max_units: usize, fallback: &str) -> String {
+    let take = |s: &str| {
+        let (mut out, mut units) = (String::new(), 0usize);
+        for ch in s.chars() {
+            let len = ch.len_utf16();
+            if units + len > max_units {
+                break;
+            }
+            out.push(ch);
+            units += len;
+        }
+        out
+    };
+    let trimmed = take(value.trim());
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() {
+        take(fallback)
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub(crate) enum PackageApiReply {
+    Ok(Value),
+    LimitReached { kind: String, limit: Option<u64> },
+    Conflict,
+}
+
+/// Decode a JSON reply from `/api/user/scheme-packages` or `/complete`, sharing
+/// 401/503/409/403-cloud_limit error handling across schemes, themes, and keyboards.
+pub(crate) async fn decode_package_api_response(
+    resp: reqwest::Response,
+    unavailable_msg: &str,
+    fallback_msg: &str,
+) -> Result<PackageApiReply, CoreError> {
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(CoreError::Permission(
+            crate::scheme::api_error_message(resp, "请先登录 KeyTao 账号").await,
+        ));
+    }
+    if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+        return Err(CoreError::Other(unavailable_msg.into()));
+    }
+    if status == reqwest::StatusCode::CONFLICT {
+        return Ok(PackageApiReply::Conflict);
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| CoreError::Other(format!("解析响应失败: {e}")))?;
+    let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    if !status.is_success() {
+        if status == reqwest::StatusCode::FORBIDDEN && value["code"].as_str() == Some("cloud_limit")
+        {
+            return Ok(PackageApiReply::LimitReached {
+                kind: value["kind"].as_str().unwrap_or("scheme").to_owned(),
+                limit: value["limit"].as_u64(),
+            });
+        }
+        let message = value["error"]
+            .as_str()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or(fallback_msg);
+        return Err(CoreError::Other(format!(
+            "HTTP {}: {message}",
+            status.as_u16()
+        )));
+    }
+    if text.trim().is_empty() {
+        return Ok(PackageApiReply::Ok(Value::Null));
+    }
+    let parsed: Value =
+        serde_json::from_str(&text).map_err(|e| CoreError::Other(format!("解析响应失败: {e}")))?;
+    Ok(PackageApiReply::Ok(parsed))
+}
+
+pub(crate) fn format_cloud_limit_error(kind: &str, limit: Option<u64>) -> String {
+    let label = match kind {
+        "theme" => "云端主题",
+        "keyboard" => "云端键盘",
+        _ => "云端方案",
+    };
+    match limit.filter(|limit| *limit > 0) {
+        Some(limit) => format!("{label}已存满（{limit} 个）"),
+        None => format!("{label}已存满"),
+    }
+}
 
 fn cloud_error(error: CoreError) -> CoreError {
     if error.to_string().starts_with("HTTP 503:") {
@@ -300,7 +391,9 @@ pub fn preview(core: &Core, scheme_key: &str, root: &Path) -> Result<UploadPrevi
     })
 }
 
-fn deserialize_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+pub(crate) fn deserialize_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
     let value = Value::deserialize(deserializer)?;
     let id = match value {
         Value::String(id) => id,
@@ -311,7 +404,7 @@ fn deserialize_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<S
     Ok(id)
 }
 
-fn valid_id(id: &str) -> Result<(), String> {
+pub(crate) fn valid_id(id: &str) -> Result<(), String> {
     if !id.is_empty()
         && id.bytes().all(|byte| byte.is_ascii_digit())
         && id.parse::<i32>().is_ok_and(|id| id > 0)
@@ -438,7 +531,7 @@ async fn upload_prepared_at(
     ensure_account(core, account)?;
     current()?;
     let mut body = json!({"schemeKey": scheme_key,
-        "name": meta.display_name.as_deref().unwrap_or(scheme_key),
+        "name": truncate_utf16(meta.display_name.as_deref().unwrap_or(scheme_key), MAX_SERVER_NAME_UTF16, scheme_key),
         "size": bytes.len(), "sha256": sha256});
     if let Some(version) = &meta.version {
         body["version"] = json!(version);
@@ -452,11 +545,22 @@ async fn upload_prepared_at(
         upload_url: String,
         headers: std::collections::BTreeMap<String, String>,
     }
-    let ticket: Ticket = serde_json::from_value(
-        api.request(reqwest::Method::POST, PACKAGES_PATH, Some(body))
-            .await
-            .map_err(cloud_error)?,
-    )?;
+    let ticket_response = api
+        .send_raw(reqwest::Method::POST, PACKAGES_PATH, Some(&body))
+        .await
+        .map_err(cloud_error)?;
+    let ticket_value =
+        match decode_package_api_response(ticket_response, "云端方案暂不可用", "请求失败").await?
+        {
+            PackageApiReply::Ok(value) => value,
+            PackageApiReply::LimitReached { kind, limit } => {
+                return Err(CoreError::Other(format_cloud_limit_error(&kind, limit)));
+            }
+            PackageApiReply::Conflict => {
+                return Err(CoreError::Other("HTTP 409: 云端已有更新版本".into()));
+            }
+        };
+    let ticket: Ticket = serde_json::from_value(ticket_value)?;
     ensure_account(core, account)?;
     current()?;
     let client = storage_client()?;
@@ -491,20 +595,31 @@ async fn upload_prepared_at(
         .body(reqwest::Body::wrap_stream(stream))
         .send()
         .await
-        .map_err(|error| CoreError::Network(error.to_string()))?;
+        .map_err(|error| CoreError::Network(error.without_url().to_string()))?;
     if !response.status().is_success() {
         return Err(CoreError::Other(format!(
             "方案包上传失败: HTTP {}",
             response.status().as_u16()
         )));
     }
-    api.request(
-        reqwest::Method::POST,
-        &format!("{PACKAGES_PATH}/{}/complete", ticket.id),
-        None,
-    )
-    .await
-    .map_err(cloud_error)?;
+    let complete_resp = api
+        .send_raw(
+            reqwest::Method::POST,
+            &format!("{PACKAGES_PATH}/{}/complete", ticket.id),
+            None,
+        )
+        .await
+        .map_err(cloud_error)?;
+    match decode_package_api_response(complete_resp, "云端方案暂不可用", "完成上传失败").await?
+    {
+        PackageApiReply::Ok(_) => {}
+        PackageApiReply::LimitReached { kind, limit } => {
+            return Err(CoreError::Other(format_cloud_limit_error(&kind, limit)));
+        }
+        PackageApiReply::Conflict => {
+            return Err(CoreError::Other("HTTP 409: 云端已有更新版本".into()));
+        }
+    }
     let mut package = list_at(core, api_base)
         .await?
         .into_iter()
@@ -527,7 +642,7 @@ async fn upload_prepared_at(
     Ok(package)
 }
 
-fn storage_client() -> Result<reqwest::Client, CoreError> {
+pub(crate) fn storage_client() -> Result<reqwest::Client, CoreError> {
     cached_client(ClientProfile::CloudStorage, || {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -536,7 +651,7 @@ fn storage_client() -> Result<reqwest::Client, CoreError> {
     .map_err(CoreError::Other)
 }
 
-fn storage_url(value: &str) -> Result<reqwest::Url, CoreError> {
+pub(crate) fn storage_url(value: &str) -> Result<reqwest::Url, CoreError> {
     let url = reqwest::Url::parse(value).map_err(|_| CoreError::Other("方案包地址无效".into()))?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
@@ -606,7 +721,7 @@ async fn download_at_inner(
         .timeout(Duration::from_secs(120))
         .send()
         .await
-        .map_err(|error| CoreError::Network(error.to_string()))?;
+        .map_err(|error| CoreError::Network(error.without_url().to_string()))?;
     if !response.status().is_success() {
         return Err(CoreError::Other(format!(
             "方案包下载失败: HTTP {}",
@@ -625,7 +740,7 @@ async fn download_at_inner(
     let mut digest = Sha256::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| CoreError::Network(error.to_string()))?;
+        let chunk = chunk.map_err(|error| CoreError::Network(error.without_url().to_string()))?;
         if progress.bytes_transferred + chunk.len() as u64 > MAX_PACKAGE_SIZE {
             return Err(CoreError::Other("方案包不能超过 30 MiB".into()));
         }

@@ -25,6 +25,7 @@ import 'features/settings/settings_page.dart';
 import 'features/settings/tools_page.dart';
 import 'features/skin/skin_page.dart';
 import 'features/account/login.dart';
+import 'cloud_consent_dialog.dart';
 import 'shell_cover.dart';
 import 'shell_frame.dart';
 import 'shell_page.dart';
@@ -49,6 +50,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   bool _routeDrainInFlight = false;
   bool _cloudDialogOpen = false;
   bool _recommendedKeyboardDialogOpen = false;
+  bool _consentDialogOpen = false;
   late AppPage _shown = widget.controller.activePage;
   late bool _builtBridgeReady = widget.controller.bridgeReady;
 
@@ -65,6 +67,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     widget.controller.setWindowTitle();
     widget.controller.addListener(_controllerChanged);
     widget.controller.activePageChanges.addListener(_controllerChanged);
+    floatingLayersListenable.addListener(_controllerChanged);
     _controllerChanged();
   }
 
@@ -110,6 +113,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     widget.controller.detachRouteConsumer();
     widget.controller.removeListener(_controllerChanged);
     widget.controller.activePageChanges.removeListener(_controllerChanged);
+    floatingLayersListenable.removeListener(_controllerChanged);
     for (final collapse in _collapse.values) {
       collapse.dispose();
     }
@@ -217,67 +221,155 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         c.mobileKeySoundBusy ||
         c.schemeSyncBusy ||
         (c.savingTheme && c.pendingCloudProfile != null) ||
-        c.loggingIn ||
-        (c.pendingCloudProfile == null && c.pendingCloudActiveScheme == null)) {
+        c.loggingIn) {
       return;
     }
+    if (c.pendingCloudProfile != null || c.pendingCloudActiveScheme != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        if (!mounted ||
+            !widget.onboardingReady ||
+            _cloudDialogOpen ||
+            c.busy ||
+            c.applyingCloudProfile ||
+            c.mobileKeySoundBusy ||
+            c.schemeSyncBusy ||
+            (c.savingTheme && c.pendingCloudProfile != null) ||
+            c.loggingIn) {
+          return;
+        }
+        final profile = c.pendingCloudProfile;
+        final active = c.pendingCloudActiveScheme;
+        if (profile == null && active == null) return;
+        _cloudDialogOpen = true;
+        if (profile != null) {
+          c.setCloudProfileDialogOpen(true);
+          try {
+            await showAppDialog<void>(
+              context,
+              dismissible: false,
+              builder: (context) => _CloudProfileDialog(controller: c),
+            );
+          } finally {
+            _cloudDialogOpen = false;
+            c.setCloudProfileDialogOpen(false);
+          }
+        } else {
+          try {
+            final confirmed = await showAppDialog<bool>(
+              context,
+              builder: (context) => DialogPane(
+                title: '启用${c.packageDisplayName(active!)}？',
+                actions: [
+                  AppButton(
+                    AppStrings.cancel,
+                    onPress: () => Navigator.pop(context, false),
+                  ),
+                  AppButton(
+                    '启用',
+                    rank: ButtonRank.primary,
+                    onPress: () => Navigator.pop(context, true),
+                  ),
+                ],
+                child: const SizedBox.shrink(),
+              ),
+            );
+            c.dismissCloudActiveScheme();
+            if (confirmed == true) await c.activateSchemePackage(active!);
+          } finally {
+            _cloudDialogOpen = false;
+          }
+        }
+        if (mounted) _controllerChanged();
+      });
+      WidgetsBinding.instance.ensureVisualUpdate();
+      return;
+    }
+    if (!_canShowCloudConsent(c)) return;
+    _consentDialogOpen = true;
     WidgetsBinding.instance.addPostFrameCallback((_) async {
-      if (!mounted ||
-          !widget.onboardingReady ||
-          _cloudDialogOpen ||
-          c.busy ||
-          c.applyingCloudProfile ||
-          c.mobileKeySoundBusy ||
-          c.schemeSyncBusy ||
-          (c.savingTheme && c.pendingCloudProfile != null) ||
-          c.loggingIn) {
-        return;
-      }
-      final profile = c.pendingCloudProfile;
-      final active = c.pendingCloudActiveScheme;
-      if (profile == null && active == null) return;
-      _cloudDialogOpen = true;
-      if (profile != null) {
-        c.setCloudProfileDialogOpen(true);
-        try {
-          await showAppDialog<void>(
-            context,
-            dismissible: false,
-            builder: (context) => _CloudProfileDialog(controller: c),
-          );
-        } finally {
-          _cloudDialogOpen = false;
-          c.setCloudProfileDialogOpen(false);
-        }
-      } else {
-        try {
-          final confirmed = await showAppDialog<bool>(
-            context,
-            builder: (context) => DialogPane(
-              title: '启用${c.packageDisplayName(active!)}？',
-              actions: [
-                AppButton(
-                  AppStrings.cancel,
-                  onPress: () => Navigator.pop(context, false),
-                ),
-                AppButton(
-                  '启用',
-                  rank: ButtonRank.primary,
-                  onPress: () => Navigator.pop(context, true),
-                ),
-              ],
-              child: const SizedBox.shrink(),
-            ),
-          );
-          c.dismissCloudActiveScheme();
-          if (confirmed == true) await c.activateSchemePackage(active!);
-        } finally {
-          _cloudDialogOpen = false;
-        }
-      }
-      if (mounted) _controllerChanged();
+      await _presentCloudConsent(c);
     });
     WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  bool _canShowCloudConsent(AppController c) =>
+      mounted &&
+      c.shouldAskCloudConsent &&
+      widget.onboardingReady &&
+      !_consentDialogOpen &&
+      !_aiDialogScheduled &&
+      !_loginDialogScheduled &&
+      !_routeDrainInFlight &&
+      !_cloudDialogOpen &&
+      !_recommendedKeyboardDialogOpen &&
+      !hasFloatingLayer &&
+      !c.busy &&
+      !c.loggingIn &&
+      !c.inputMemoryMutating &&
+      !c.applyingCloudProfile &&
+      !c.schemeSyncBusy &&
+      !c.appUpdateBusy &&
+      !c.hasPendingRoute &&
+      !c.hasPendingSchemaSelectionPrompt &&
+      !c.hasPendingLuaAction &&
+      c.pendingCloudProfile == null &&
+      c.pendingCloudActiveScheme == null &&
+      c.pendingRecommendedKeyboards.isEmpty;
+
+  Future<void> _presentCloudConsent(AppController c) async {
+    try {
+      bool readyToShow() =>
+          mounted &&
+          widget.onboardingReady &&
+          !_aiDialogScheduled &&
+          !_loginDialogScheduled &&
+          !_routeDrainInFlight &&
+          !_cloudDialogOpen &&
+          !_recommendedKeyboardDialogOpen &&
+          !hasFloatingLayer &&
+          (ModalRoute.of(context)?.isCurrent ?? true) &&
+          !c.busy &&
+          !c.loggingIn &&
+          !c.inputMemoryMutating &&
+          !c.applyingCloudProfile &&
+          !c.schemeSyncBusy &&
+          !c.appUpdateBusy &&
+          !c.hasPendingRoute &&
+          !c.hasPendingSchemaSelectionPrompt &&
+          !c.hasPendingLuaAction &&
+          c.pendingCloudProfile == null &&
+          c.pendingCloudActiveScheme == null &&
+          c.pendingRecommendedKeyboards.isEmpty &&
+          c.shouldAskCloudConsent;
+
+      if (!readyToShow()) return;
+      final state = c.inputMemoryState!;
+      var themes = 0;
+      var keyboards = 0;
+      if (!state.otherAccount) {
+        final counts = await c.loadLocalCloudItemCounts();
+        themes = counts.themes;
+        keyboards = counts.keyboards;
+      }
+      if (!mounted || !readyToShow()) return;
+      final latest = c.inputMemoryState!;
+      final answer = await showCloudConsentDialog(
+        context,
+        otherAccount: latest.otherAccount,
+        memoryCount: latest.localCount,
+        themesCount: themes,
+        keyboardsCount: keyboards,
+      );
+      if (!mounted) return;
+      if (answer == null) {
+        c.deferCloudConsentForSession();
+      } else {
+        await c.answerCloudConsent(answer);
+      }
+    } finally {
+      _consentDialogOpen = false;
+      if (mounted) _controllerChanged();
+    }
   }
 
   void _schedulePendingRoute() {

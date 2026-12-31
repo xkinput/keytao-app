@@ -79,6 +79,18 @@ pub(crate) fn parse_built_in_theme_source(text: &str) -> Result<ThemeSource, Str
     parse_value(value, true, false)
 }
 
+/// Whether any dot-separated segment of `id` is a Windows reserved device name
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, case-insensitive).
+pub fn has_windows_reserved_segment(id: &str) -> bool {
+    id.split('.').any(|segment| {
+        let lower = segment.to_ascii_lowercase();
+        matches!(lower.as_str(), "con" | "prn" | "aux" | "nul")
+            || ((lower.starts_with("com") || lower.starts_with("lpt"))
+                && lower.len() == 4
+                && matches!(lower.as_bytes()[3], b'1'..=b'9'))
+    })
+}
+
 /// Validate an id before using it as a filename on any supported platform.
 pub fn validate_theme_id(id: &str) -> Result<(), String> {
     let valid = (3..=64).contains(&id.len())
@@ -89,13 +101,7 @@ pub fn validate_theme_id(id: &str) -> Result<(), String> {
                     .bytes()
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'-')
         });
-    let reserved = id.split('.').any(|p| {
-        matches!(p, "con" | "prn" | "aux" | "nul")
-            || ((p.starts_with("com") || p.starts_with("lpt"))
-                && p.len() == 4
-                && matches!(p.as_bytes()[3], b'1'..=b'9'))
-    });
-    if valid && !reserved {
+    if valid && !has_windows_reserved_segment(id) {
         Ok(())
     } else {
         Err("invalid or reserved theme id".into())

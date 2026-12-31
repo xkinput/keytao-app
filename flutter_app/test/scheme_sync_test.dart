@@ -3454,6 +3454,35 @@ void main() {
   );
 
   testWidgets(
+    'switching account sync on uploads the settings before the memory question is answered',
+    (tester) async {
+      final cloud = AccountCloud();
+      api
+        ..enabled = false
+        ..exportFromSavedSettings = true
+        ..cloudsByAccount[1] = cloud
+        ..knownThemes = {'keytao.blank'};
+      api.sync.accountId = 1;
+      await controller.readStateForTest();
+      await controller.loadSchemeSyncState();
+      await controller.reloadAccountSession();
+      controller.inputMemoryState = const InputMemoryStateDto(
+        enabled: true,
+        localCount: 25,
+        consent: 'ask',
+        otherAccount: false,
+        syncing: false,
+      );
+
+      expect(await controller.setFollowAccountSync(true), isTrue);
+      expect(controller.shouldAskCloudConsent, isTrue);
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(cloud.uploads, 1);
+    },
+  );
+
+  testWidgets(
     'FI-6: deleteImportedFont in use marks profile_dirty and schedules upload',
     (tester) async {
       final cloud = AccountCloud();

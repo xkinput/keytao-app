@@ -1316,6 +1316,7 @@ impl UploadBundle {
             let mut file = fs::File::create(destination)?;
             std::io::copy(&mut entry, &mut file)?;
         }
+        fs::create_dir_all(&output_dirs.staging_dir)?;
         for entry in fs::read_dir(crate::packages::safe_path(root, &build).map_err(failure)?)? {
             let entry = entry?;
             let name = entry.file_name();

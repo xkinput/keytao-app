@@ -128,9 +128,10 @@ class _BatchLuaCore extends FakeCore {
     return action;
   }
 
+  AccountUserDto sessionUser = const AccountUserDto(id: 7, name: 'tester');
+
   @override
-  Future<AccountUserDto?> crateApiCoreAccountSession() async =>
-      const AccountUserDto(id: 7, name: 'tester');
+  Future<AccountUserDto?> crateApiCoreAccountSession() async => sessionUser;
 }
 
 void main() {
@@ -447,7 +448,7 @@ void main() {
     await tester.tap(find.text('添加并部署'));
     await tester.pump();
     expect(core.addedSingles, hasLength(1));
-    controller.accountUser = const AccountUserDto(id: 8);
+    controller.accountUser = core.sessionUser = const AccountUserDto(id: 8);
     core.saveGate!.complete();
     await tester.pumpAndSettle();
     controller.onPause();
@@ -462,7 +463,7 @@ void main() {
     controller.accountUser = const AccountUserDto(id: 7);
     await openQuickAdd(tester);
     expect(checkbox(tester).value, isTrue);
-    controller.accountUser = const AccountUserDto(id: 8);
+    controller.accountUser = core.sessionUser = const AccountUserDto(id: 8);
     controller.showToast('account changed');
     await tester.pumpAndSettle();
     expect(checkbox(tester).value, isFalse);

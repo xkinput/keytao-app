@@ -1,32 +1,51 @@
 pub mod account;
-pub mod cdn;
-pub mod cloud_packages;
-pub mod code_suggest;
-pub mod upload_bundle;
-pub(crate) mod profile_parts;
-pub mod scheme_sync;
-pub mod submission;
 pub mod addon;
+mod addon_store;
 #[cfg(target_os = "android")]
 pub mod android_jni;
-pub mod logs;
 #[cfg(target_os = "windows")]
 pub mod app_actions;
+pub mod billing;
+mod candidate_page_size;
+pub mod cdn;
+pub mod cloud_items;
+pub mod cloud_packages;
+pub mod code_suggest;
 pub mod component_versions;
 pub mod deploy;
 pub mod dictionary_editor;
+pub mod download;
+mod downloaded_addon;
+mod generic_rime;
+mod grammar_hint;
+pub mod grammar_models;
+pub mod handwriting_model;
+mod http_client;
 pub mod ime_host;
 pub mod ime_paths;
 pub mod ime_settings;
-pub mod keyboard_library;
-pub mod learning;
-pub mod market;
-pub mod theme_library;
-pub mod system_fonts;
-pub mod user_fonts;
-pub mod rime_sync;
 pub mod ime_status;
-mod http_client;
+pub mod input_memory;
+pub mod install;
+pub mod keyboard_library;
+pub mod language_addons;
+pub mod learning;
+pub mod libjd;
+mod libjd_dictionary;
+pub mod logs;
+mod managed_custom;
+pub mod market;
+mod package_activation;
+#[cfg(test)]
+mod package_activation_tests;
+pub mod package_cache;
+mod package_fs;
+pub mod package_migration;
+pub mod package_orphans;
+pub mod package_schemas;
+mod package_store;
+pub mod packages;
+mod pinyin_addons;
 #[cfg(any(
     target_os = "macos",
     target_os = "windows",
@@ -35,49 +54,32 @@ mod http_client;
     test
 ))]
 pub mod prediction;
-pub mod billing;
-pub mod download;
-pub mod libjd;
-mod libjd_dictionary;
-pub mod install;
-mod package_store;
-mod package_fs;
-mod addon_store;
-mod downloaded_addon;
-mod generic_rime;
-mod pinyin_addons;
-mod shape_addons;
-mod package_activation;
-pub mod package_cache;
-pub mod package_orphans;
-pub mod package_migration;
-#[cfg(test)]
-mod package_activation_tests;
-pub mod packages;
-pub mod package_schemas;
+pub(crate) mod profile_parts;
+mod remove_filter;
+pub mod rime_frost;
+pub mod rime_ice;
+pub mod rime_lssp;
+pub mod rime_mint;
+pub mod rime_snow;
+pub mod rime_sync;
+pub mod runtime_materialize;
 pub mod scheme;
 pub mod scheme_files;
 pub mod scheme_host;
 pub mod scheme_info;
+pub mod scheme_sync;
 pub mod scheme_types;
-pub mod update;
-pub mod user_words;
-mod remove_filter;
-mod grammar_hint;
-pub mod grammar_models;
-pub mod handwriting_model;
+mod shape_addons;
 pub mod speech_models;
+pub mod submission;
+pub mod system_fonts;
+pub mod theme_library;
 pub mod tinyasr;
-mod candidate_page_size;
-mod managed_custom;
-pub mod runtime_materialize;
+pub mod update;
+pub mod upload_bundle;
+pub mod user_fonts;
+pub mod user_words;
 pub mod wanxiang;
-pub mod rime_ice;
-pub mod rime_mint;
-pub mod rime_frost;
-pub mod rime_snow;
-pub mod rime_lssp;
-pub mod language_addons;
 #[cfg(any(target_os = "windows", test))]
 pub mod windows_public_schemas;
 pub use scheme_types::*;
@@ -131,6 +133,11 @@ fn run_librime_test_in_child(name: &str) -> bool {
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        if line.contains("[PROOF]") || line.contains("[BENCH]") {
+            println!("{line}");
+        }
+    }
     assert!(
         output.status.success() && stdout.contains("1 passed; 0 failed;"),
         "{name}: {}\n{stdout}\n{}",
@@ -188,6 +195,7 @@ pub struct Core {
     pub(crate) pending_package: Mutex<()>,
     pub(crate) user_words: Mutex<user_words::UserWordsState>,
     package_word_support: Mutex<BTreeMap<String, package_schemas::PackageWordSupport>>,
+    pub(crate) input_memory: input_memory::InputMemoryRuntime,
 }
 
 impl Core {
@@ -211,6 +219,7 @@ impl Core {
     ) -> Result<Arc<Core>, CoreError> {
         let (core, state_file_existed) =
             Self::new_base(env, sink, runtime, download_cancel)?;
+        input_memory::on_startup_init(&core, state_file_existed);
         if matches!(core.env.platform, Platform::Windows | Platform::Linux) && state_file_existed {
             let mut state = core.lock_state();
             if !state.onboarding_completed && !state.onboarding_started {
@@ -309,6 +318,7 @@ impl Core {
             pending_package: Mutex::new(()),
             user_words: Mutex::new(user_words::UserWordsState::default()),
             package_word_support: Mutex::default(),
+            input_memory: input_memory::InputMemoryRuntime::default(),
         });
         AppOperation::run("package_activation_recover", || {
             package_activation::recover(&core)
@@ -533,9 +543,28 @@ impl Core {
         if next.active_scheme != state.active_scheme {
             next.last_deploy = None;
         }
-        let synced_settings_changed = next.scheme_sync_settings != state.scheme_sync_settings
-            && crate::scheme_sync::sanitize_profile_settings(&next.scheme_sync_settings)
-                != crate::scheme_sync::sanitize_profile_settings(&state.scheme_sync_settings);
+        let synced_settings_changed = next.scheme_sync_settings != state.scheme_sync_settings && {
+            let before_aliases = crate::cloud_items::move_aliases_for_account(
+                self,
+                state.authenticated_account_id(),
+            );
+            let next_aliases = if next.authenticated_account_id()
+                == state.authenticated_account_id()
+            {
+                before_aliases.clone()
+            } else {
+                crate::cloud_items::move_aliases_for_account(self, next.authenticated_account_id())
+            };
+            crate::scheme_sync::canonical_profile_settings_with_aliases(
+                &next.scheme_sync_settings,
+                &next,
+                &next_aliases,
+            ) != crate::scheme_sync::canonical_profile_settings_with_aliases(
+                &state.scheme_sync_settings,
+                &state,
+                &before_aliases,
+            )
+        };
         if next.active_scheme != state.active_scheme
             || next.installed_packages != state.installed_packages
             || synced_settings_changed
@@ -604,10 +633,21 @@ impl Core {
                     account::sync_prediction_auth(root, next.auth_token.as_deref());
                 }
             }
+            let prev_account = state.authenticated_account_id();
+            let next_account = next.authenticated_account_id();
             *state = next.clone();
             #[cfg(test)]
             if kill_after {
                 return Err(CoreError::Other(TEST_STATE_WRITE_KILL.into()));
+            }
+            drop(state);
+            if prev_account != next_account {
+                input_memory::on_account_changed(
+                    self,
+                    prev_account,
+                    next_account,
+                    next.follow_account_sync,
+                );
             }
         }
         Ok((next, delta))
@@ -667,3 +707,6 @@ mod storage_lifecycle_tests;
 
 #[cfg(test)]
 mod learned_words_tests;
+
+#[cfg(test)]
+mod input_memory_final_fixes_tests;

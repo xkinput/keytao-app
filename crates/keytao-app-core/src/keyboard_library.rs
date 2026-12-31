@@ -96,6 +96,15 @@ pub fn apply_keyboard(host: impl ImeHost, id: &str) -> Result<KeyboardSummary, S
     Ok(summary)
 }
 
+pub fn apply_synced_keyboard(host: impl ImeHost, id: &str) -> Result<bool, String> {
+    let path = keyboard_path(&host)?;
+    let applied = keyboard_store::apply_synced_keyboard(&path, id)?;
+    if applied {
+        notify_mobile(&host, &path)?;
+    }
+    Ok(applied)
+}
+
 pub fn delete_keyboard(host: impl ImeHost, id: &str) -> Result<(), String> {
     let path = keyboard_path(&host)?;
     keyboard_store::delete_keyboard(&path, id)?;

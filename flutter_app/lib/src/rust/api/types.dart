@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`
 
 class AccountBadgeDto {
   final String key;
@@ -508,6 +508,89 @@ class BridgeInfo {
 
 enum BridgePlatform { windows, macOs, linux, android, ios }
 
+class CloudItemDto {
+  final String kind;
+  final String key;
+  final String name;
+  final bool local;
+  final bool cloud;
+  final bool synced;
+  final BigInt size;
+  final String? updatedAt;
+  final bool hasImage;
+  final String state;
+
+  const CloudItemDto({
+    required this.kind,
+    required this.key,
+    required this.name,
+    required this.local,
+    required this.cloud,
+    required this.synced,
+    required this.size,
+    this.updatedAt,
+    required this.hasImage,
+    required this.state,
+  });
+
+  @override
+  int get hashCode =>
+      kind.hashCode ^
+      key.hashCode ^
+      name.hashCode ^
+      local.hashCode ^
+      cloud.hashCode ^
+      synced.hashCode ^
+      size.hashCode ^
+      updatedAt.hashCode ^
+      hasImage.hashCode ^
+      state.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CloudItemDto &&
+          runtimeType == other.runtimeType &&
+          kind == other.kind &&
+          key == other.key &&
+          name == other.name &&
+          local == other.local &&
+          cloud == other.cloud &&
+          synced == other.synced &&
+          size == other.size &&
+          updatedAt == other.updatedAt &&
+          hasImage == other.hasImage &&
+          state == other.state;
+}
+
+class CloudItemsSyncResultDto {
+  final List<CloudItemDto> items;
+  final bool themesChanged;
+  final bool keyboardsChanged;
+
+  const CloudItemsSyncResultDto({
+    required this.items,
+    required this.themesChanged,
+    required this.keyboardsChanged,
+  });
+
+  static Future<CloudItemsSyncResultDto> default_() =>
+      RustLib.instance.api.crateApiTypesCloudItemsSyncResultDtoDefault();
+
+  @override
+  int get hashCode =>
+      items.hashCode ^ themesChanged.hashCode ^ keyboardsChanged.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CloudItemsSyncResultDto &&
+          runtimeType == other.runtimeType &&
+          items == other.items &&
+          themesChanged == other.themesChanged &&
+          keyboardsChanged == other.keyboardsChanged;
+}
+
 class CloudPredictionSettingsDto {
   final bool enabled;
   final bool composing;
@@ -578,6 +661,58 @@ class CloudTransferProgressDto {
           schemeKey == other.schemeKey &&
           bytesTransferred == other.bytesTransferred &&
           totalBytes == other.totalBytes;
+}
+
+class CloudUsageCountDto {
+  final int used;
+  final int limit;
+
+  const CloudUsageCountDto({required this.used, required this.limit});
+
+  static Future<CloudUsageCountDto> default_() =>
+      RustLib.instance.api.crateApiTypesCloudUsageCountDtoDefault();
+
+  @override
+  int get hashCode => used.hashCode ^ limit.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CloudUsageCountDto &&
+          runtimeType == other.runtimeType &&
+          used == other.used &&
+          limit == other.limit;
+}
+
+class CloudUsageDto {
+  final String tier;
+  final CloudUsageCountDto themes;
+  final CloudUsageCountDto keyboards;
+  final CloudUsageCountDto schemes;
+
+  const CloudUsageDto({
+    required this.tier,
+    required this.themes,
+    required this.keyboards,
+    required this.schemes,
+  });
+
+  static Future<CloudUsageDto> default_() =>
+      RustLib.instance.api.crateApiTypesCloudUsageDtoDefault();
+
+  @override
+  int get hashCode =>
+      tier.hashCode ^ themes.hashCode ^ keyboards.hashCode ^ schemes.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CloudUsageDto &&
+          runtimeType == other.runtimeType &&
+          tier == other.tier &&
+          themes == other.themes &&
+          keyboards == other.keyboards &&
+          schemes == other.schemes;
 }
 
 class CodeSuggestionDto {
@@ -917,20 +1052,55 @@ class ImeUiSettingsDto {
           message == other.message;
 }
 
-class InputHabitsSettingsDto {
+class InputMemoryStateDto {
   final bool enabled;
+  final int? localCount;
+  final int? cloudCount;
+  final String? lastSyncedAt;
+  final String consent;
+  final bool otherAccount;
+  final bool syncing;
+  final String? error;
+  final int? reminder;
 
-  const InputHabitsSettingsDto({required this.enabled});
+  const InputMemoryStateDto({
+    required this.enabled,
+    this.localCount,
+    this.cloudCount,
+    this.lastSyncedAt,
+    required this.consent,
+    required this.otherAccount,
+    required this.syncing,
+    this.error,
+    this.reminder,
+  });
 
   @override
-  int get hashCode => enabled.hashCode;
+  int get hashCode =>
+      enabled.hashCode ^
+      localCount.hashCode ^
+      cloudCount.hashCode ^
+      lastSyncedAt.hashCode ^
+      consent.hashCode ^
+      otherAccount.hashCode ^
+      syncing.hashCode ^
+      error.hashCode ^
+      reminder.hashCode;
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is InputHabitsSettingsDto &&
+      other is InputMemoryStateDto &&
           runtimeType == other.runtimeType &&
-          enabled == other.enabled;
+          enabled == other.enabled &&
+          localCount == other.localCount &&
+          cloudCount == other.cloudCount &&
+          lastSyncedAt == other.lastSyncedAt &&
+          consent == other.consent &&
+          otherAccount == other.otherAccount &&
+          syncing == other.syncing &&
+          error == other.error &&
+          reminder == other.reminder;
 }
 
 class InstallProgressDto {

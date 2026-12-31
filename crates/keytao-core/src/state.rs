@@ -117,11 +117,10 @@ pub struct InputContextPolicy {
     /// reported as not accepted and no preedit or candidate is produced.
     pub composing: bool,
     /// Whether the context may contribute to user learning. Core cannot enforce
-    /// this while `composing` is true because librime has no per-session
-    /// no-memorize switch. The shipped KeyTao schemas set
-    /// `enable_user_dict: false`; frontends also use this flag for their own
-    /// clipboard and commit-history stores. A third-party schema with a user
-    /// dictionary can still learn while composition remains enabled.
+    /// Whether learned words and habits may be recorded in this context.
+    /// When false, the runtime sets librime's per-session `private_mode`
+    /// option (librime 1.19+) so `Memory::OnCommit` never writes to userdb,
+    /// and suppresses habit learning and cloud prediction.
     pub learning: bool,
     /// Allow explicit dictionary edits when automatic learning is disabled.
     #[serde(default)]

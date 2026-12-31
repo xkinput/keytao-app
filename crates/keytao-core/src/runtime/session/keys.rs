@@ -292,12 +292,24 @@ impl ImeRuntimeSession {
         .flatten()
     }
 
+    fn is_composing_now(&self) -> bool {
+        let Some(inner) = try_lock_ignore_poison(&self.inner) else {
+            return true;
+        };
+        inner
+            .engine
+            .as_deref()
+            .is_some_and(ImeBackend::is_composing)
+    }
+
     /// Process one client batch under a single runtime/session access.
     pub fn process_keys_result(&self, keys: &[(u32, u32)]) -> Option<KeyProcessResult> {
-        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         PROCESS_RIME.record_input_activity();
         if keys.is_empty() {
             return None;
+        }
+        if PROCESS_RIME.ime_host_active.load(Ordering::Relaxed) && !self.is_composing_now() {
+            PROCESS_RIME.execute_pending_clear_now(&self.dirs.user, false);
         }
         if !self.input_policy().composing {
             return Some(KeyProcessResult {
@@ -936,7 +948,6 @@ impl ImeRuntimeSession {
 
     /// `Return` handling shared by every frontend, see [`RimeBackend::process_enter`].
     pub fn process_enter(&self) -> Option<KeyProcessResult> {
-        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         PROCESS_RIME.record_input_activity();
         self.observe(
             |commits| {
@@ -1018,6 +1029,7 @@ impl ImeRuntimeSession {
         // keyboard is shown (off the key path). If another process cleared the
         // file, discard any held-back pair and clear any active overlay.
         let externally_cleared = self.prediction.sync_habits_now();
+        PROCESS_RIME.execute_pending_clear_now(&self.dirs.user, false);
         let mut finalized_pair = None;
         {
             let mut pending = lock_ignore_poison(&self.pending);

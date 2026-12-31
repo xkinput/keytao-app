@@ -7,7 +7,7 @@ import '../../components/components.dart';
 import '../keyboard/keyboard_section.dart' show resetMobileKeyboard;
 import '../skin/skin_page.dart' show SkinTab, openSkin;
 import 'desktop_ime_card.dart' show engineHint;
-import 'desktop_settings.dart' show InputHabitsGroup, ReduceMotionTile;
+import 'desktop_settings.dart' show ReduceMotionTile;
 import 'setting_fields.dart';
 
 /// A page of the phone settings: groups below each other.
@@ -89,7 +89,6 @@ class InputPage extends StatelessWidget {
             ),
           ],
         ),
-        InputHabitsGroup(controller: c),
         SettingGroup(
           title: '标点与换行',
           children: [
