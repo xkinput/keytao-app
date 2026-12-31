@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:material_ui/material_ui.dart';
 
@@ -31,62 +30,6 @@ Future<bool?> showWordEditor(
     onChanged: () => controller.markUserWordsChanged(schemeKey),
   ),
 );
-
-({int valid, int invalid}) _previewRimeDictText(String text) {
-  final lines = const LineSplitter().convert(
-    text.replaceFirst(RegExp(r'^\uFEFF'), ''),
-  );
-  var index = 0;
-  var firstNonBlank = 0;
-  while (firstNonBlank < lines.length &&
-      (lines[firstNonBlank].trim().isEmpty ||
-          lines[firstNonBlank].trimLeft().startsWith('#'))) {
-    firstNonBlank++;
-  }
-  if (firstNonBlank < lines.length && lines[firstNonBlank].trim() == '---') {
-    final end = lines.indexWhere(
-      (line) => line.trim() == '...',
-      firstNonBlank + 1,
-    );
-    if (end == -1) return (valid: 0, invalid: 1);
-    index = end + 1;
-  }
-  var valid = 0;
-  var invalid = 0;
-  for (; index < lines.length; index++) {
-    final trimmed = lines[index].trim();
-    if (trimmed.isEmpty || trimmed.startsWith('#')) continue;
-    final raw = lines[index].replaceAll('\r', '');
-    String word;
-    String code;
-    if (raw.contains('\t')) {
-      final parts = raw.split('\t');
-      if (parts.length < 2) {
-        invalid++;
-        continue;
-      }
-      word = parts[0].trim();
-      code = parts[1].trim();
-    } else {
-      final parts = trimmed.split(RegExp(r'\s+'));
-      if (parts.length < 2 || parts.length > 3) {
-        invalid++;
-        continue;
-      }
-      word = parts[0];
-      code = parts[1];
-    }
-    if (word.isEmpty ||
-        code.isEmpty ||
-        RegExp(r'[\t\r\n]').hasMatch(word) ||
-        RegExp(r'\s').hasMatch(code)) {
-      invalid++;
-    } else {
-      valid++;
-    }
-  }
-  return (valid: valid, invalid: invalid);
-}
 
 class WordEditor extends StatefulWidget {
   const WordEditor({
@@ -168,12 +111,24 @@ class _WordEditorState extends State<WordEditor> {
       : RegExp(r'\s').hasMatch(_code.text)
       ? '编码不能包含空白字符'
       : null;
-  String? get _batchError {
-    if (_batch.text.trim().isEmpty) return '请输入 Rime dict 格式词条';
-    final summary = _previewRimeDictText(_batch.text);
-    if (summary.valid == 0) return '未识别到有效词条，请使用“词语<Tab>编码”格式';
-    return null;
+  ({core.RimeDictPreviewDto? summary, String? error}) _previewBatch() {
+    if (_batch.text.trim().isEmpty) {
+      return (summary: null, error: '请输入 Rime dict 格式词条');
+    }
+    try {
+      final summary = core.previewRimeDictText(text: _batch.text);
+      return (
+        summary: summary,
+        error: summary.validCount == 0
+            ? '未识别到有效词条，请使用“词语<Tab>编码”格式'
+            : null,
+      );
+    } catch (failure) {
+      return (summary: null, error: errorText(failure));
+    }
   }
+
+  String? get _batchError => _previewBatch().error;
 
   /// Whether closing would lose something. What is saved and only waits for its
   /// deployment is not lost.
@@ -557,12 +512,13 @@ class _WordEditorState extends State<WordEditor> {
       : '编辑自造词';
 
   Widget _fields(BuildContext context, bool canEdit) {
-    final muted = AppPalette.of(context).muted;
+    final palette = AppPalette.of(context);
+    final muted = palette.muted;
     final schema = widget.schemaId;
     final targetId = schema != null && schema.isNotEmpty
         ? schema
         : widget.schemeKey;
-    final preview = _batchMode ? _previewRimeDictText(_batch.text) : null;
+    final batchPreview = _batchMode ? _previewBatch() : null;
     final narrow =
         largeText(context) || MediaQuery.sizeOf(context).width < 340;
     return Column(
@@ -601,13 +557,21 @@ class _WordEditorState extends State<WordEditor> {
             autofocus: true,
             enabled: canEdit,
             lines: 6,
-            error: _submitted ? _batchError : null,
+            error: _submitted ? batchPreview?.error : null,
           ),
-          if (preview != null && _batch.text.trim().isNotEmpty)
+          if (batchPreview?.summary case final preview?
+              when _batch.text.trim().isNotEmpty)
             Text(
-              '已识别 ${preview.valid} 条词条'
-              '${preview.invalid > 0 ? '，${preview.invalid} 行格式无效将被忽略' : ''}',
+              '已识别 ${preview.validCount} 条词条'
+              '${preview.invalidCount > 0 ? '，${preview.invalidCount} 行格式无效将被忽略' : ''}',
               style: AppType.caption.copyWith(color: muted),
+            )
+          else if (!_submitted &&
+              batchPreview?.error != null &&
+              _batch.text.trim().isNotEmpty)
+            Text(
+              batchPreview!.error!,
+              style: AppType.caption.copyWith(color: palette.error),
             ),
         ] else ...[
           _wordAndCode(canEdit),
