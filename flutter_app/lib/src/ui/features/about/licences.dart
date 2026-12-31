@@ -149,6 +149,14 @@ bundledLicences = [
       _read(['tinyasr-LICENSE'], 'TinyASR · GPL-3.0-or-later'),
     ]),
   ),
+  (
+    'PP-OCRv6 / RTen',
+    'Apache-2.0 · MIT',
+    () => Future.wait([
+      _read(['ppocrv6-NOTICE', 'ppocrv6-LICENSE'], 'PP-OCRv6 · Apache-2.0'),
+      _read(['rten-LICENSE'], 'RTen · MIT OR Apache-2.0'),
+    ]),
+  ),
 ];
 
 Future<void> showLicence(

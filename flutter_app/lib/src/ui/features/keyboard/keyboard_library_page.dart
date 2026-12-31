@@ -14,6 +14,7 @@ import '../../shell_frame.dart';
 import 'keyboard_actions.dart';
 import 'keyboard_editor.dart';
 import 'keyboard_pictures.dart';
+import 'keyboard_section.dart' show HandwritingModelBanner;
 import 'recommended_schemes_dialog.dart';
 
 /// 键盘方案: every keyboard with a picture and what can be done with it.
@@ -204,6 +205,8 @@ class _KeyboardLibraryPageState extends State<KeyboardLibraryPage>
               ),
             ],
           ),
+        if (controller.showHandwritingModelBanner)
+          HandwritingModelBanner(controller: controller),
         if (_importing) const AppCard(children: [AppProgress(label: '正在导入')]),
         _LibraryGrid(
           children: [

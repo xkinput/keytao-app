@@ -714,6 +714,7 @@ class MobileKeyboardPreview extends StatelessWidget {
     'keytao.lssp_3x5',
     'keytao.bopomofo',
     'keytao.stroke',
+    'keytao.handwriting',
     'keytao.japanese',
   };
   static final _cjk = RegExp(r'[\u3400-\u9fff]');
@@ -1793,6 +1794,37 @@ class MobileKeyboardPreview extends StatelessWidget {
       final bottomHint = resolved.bottomHint;
       final borderColor = resolved.borderColor;
       final borderWidth = resolved.borderWidth;
+      if (action == 'handwriting') {
+        final padBorderColor = borderWidth > 0 && borderColor.a > 0
+            ? borderColor
+            : foreground.withValues(alpha: 0.16);
+        final padRadius = BorderRadius.circular(
+          math.max(8.0, _metric(style, 'cornerRadius')),
+        );
+        final iconSize =
+            (math.min(width, effectiveHeight) * 0.24).clamp(12.0, 26.0);
+        return wrapInteractiveKey(
+          (_, [_]) => Container(
+            key: ValueKey('keyboard-preview-key-${spec.label}'),
+            width: width,
+            height: effectiveHeight,
+            decoration: BoxDecoration(
+              color: bgColor,
+              borderRadius: padRadius,
+              border: Border.all(color: padBorderColor, width: 1.0),
+            ),
+            child: Center(
+              child: Icon(
+                AppIcons.pencil,
+                size: iconSize,
+                color: foreground.withValues(alpha: 0.26),
+              ),
+            ),
+          ),
+          layerRow,
+          layerCol,
+        );
+      }
       if (spec.stack.isNotEmpty) {
         final itemHeight =
             spec.stackItemHeight ??

@@ -91,6 +91,25 @@ TinyASR language packs, `tinylid.bin`, and `silero_vad.onnx` come from
 [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) under the
 same license and exception.
 
+## PP-OCRv6 and RTen (handwriting recognition)
+
+KeyTao's offline handwriting recognition engine (`crates/keytao-handwriting`)
+uses:
+
+- PP-OCRv6 text recognition models by PaddlePaddle / Baidu, Inc.:
+  [PP-OCRv6_small_rec_onnx](https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx)
+  (Android) and
+  [PP-OCRv6_tiny_rec_onnx](https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_rec_onnx)
+  (iOS), weight-only 8-bit quantized via
+  `crates/keytao-handwriting/models/build_models.py`, licensed under
+  [Apache License 2.0](crates/keytao-handwriting/models/LICENSE-APACHE-2.0.txt).
+  The upstream notice and license are shipped in
+  `flutter_app/assets/licenses/ppocrv6-NOTICE.txt` and
+  `flutter_app/assets/licenses/ppocrv6-LICENSE.txt`.
+- [RTen](https://github.com/robertknight/rten) 0.28 (`rten`, `rten-tensor`),
+  Copyright © Robert Knight, dual-licensed under MIT OR Apache-2.0
+  (`flutter_app/assets/licenses/rten-LICENSE.txt`).
+
 ## Test fonts
 
 `flutter_app/test/fixtures/fonts/theme-font-*.ttf` hold ten glyphs of [LXGW WenKai](https://github.com/lxgw/LxgwWenKai) under other names and with changed line metrics (SIL Open Font License 1.1). They are used by tests only and are not part of any package.
