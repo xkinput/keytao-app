@@ -80,7 +80,7 @@ pub fn sync_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> io::Result<()> {
 pub fn push_ancestor_dirs(dirs: &mut BTreeSet<PathBuf>, root: &Path, path: &Path) {
     let mut cur = path.parent();
     while let Some(dir) = cur {
-        if !dirs.insert(dir.to_path_buf()) || dir == root {
+        if !dir.starts_with(root) || !dirs.insert(dir.to_path_buf()) || dir == root {
             break;
         }
         cur = dir.parent();

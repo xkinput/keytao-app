@@ -60,32 +60,31 @@ pub fn current_librime_version() -> Option<String> {
 }
 
 #[allow(dead_code)]
-fn apple_fs_keeps_ctime(fs_type: &str, read_only: bool) -> bool {
-    read_only || fs_type.eq_ignore_ascii_case("apfs") || fs_type.eq_ignore_ascii_case("hfs")
+fn apple_fs_keeps_ctime(fs_type: &str) -> bool {
+    fs_type.eq_ignore_ascii_case("apfs") || fs_type.eq_ignore_ascii_case("hfs")
 }
 
 #[allow(dead_code)]
-fn linux_fs_keeps_ctime(f_type: u64, read_only: bool) -> bool {
-    read_only
-        || matches!(
-            f_type,
-            0xEF53        // ext2/ext3/ext4
-            | 0x5846_5342 // xfs
-            | 0x9123_683E // btrfs
-            | 0xF2F5_2010 // f2fs
-            | 0x0102_1994 // tmpfs
-            | 0x2FC1_2FC1 // zfs
-            | 0xCA45_1A4E // bcachefs
-        )
+fn linux_fs_keeps_ctime(f_type: u64) -> bool {
+    matches!(
+        f_type,
+        0xEF53        // ext2/ext3/ext4
+        | 0x5846_5342 // xfs
+        | 0x9123_683E // btrfs
+        | 0xF2F5_2010 // f2fs
+        | 0x0102_1994 // tmpfs
+        | 0x2FC1_2FC1 // zfs
+        | 0xCA45_1A4E // bcachefs
+    )
 }
 
 #[allow(dead_code)]
-fn windows_fs_keeps_ctime(fs_name: &str, read_only: bool) -> bool {
-    read_only || fs_name.eq_ignore_ascii_case("NTFS") || fs_name.eq_ignore_ascii_case("ReFS")
+fn windows_fs_keeps_ctime(fs_name: &str) -> bool {
+    fs_name.eq_ignore_ascii_case("NTFS") || fs_name.eq_ignore_ascii_case("ReFS")
 }
 
 /// Decide by filesystem type (without writing probe files or caching across calls) whether
-/// `dir` keeps `ctime` independently of `mtime`. Read-only mounts also count as safe.
+/// `dir` keeps `ctime` independently of `mtime`.
 pub fn dir_keeps_ctime(dir: &Path) -> bool {
     if FORCE_NO_CTIME.with(std::cell::Cell::get) || !fs::metadata(dir).is_ok_and(|m| m.is_dir()) {
         return false;
@@ -101,7 +100,7 @@ pub fn dir_keeps_ctime(dir: &Path) -> bool {
             return false;
         }
         let name = unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) }.to_string_lossy();
-        apple_fs_keeps_ctime(&name, (st.f_flags & libc::MNT_RDONLY as u32) != 0)
+        apple_fs_keeps_ctime(&name)
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -113,14 +112,11 @@ pub fn dir_keeps_ctime(dir: &Path) -> bool {
         if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } != 0 {
             return false;
         }
-        let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
-        let read_only = unsafe { libc::statvfs(cpath.as_ptr(), &mut sv) } == 0
-            && (sv.f_flag as u64 & libc::ST_RDONLY as u64) != 0;
         #[cfg(target_pointer_width = "32")]
         let f_type = u64::from(st.f_type as u32);
         #[cfg(not(target_pointer_width = "32"))]
         let f_type = st.f_type as u64;
-        linux_fs_keeps_ctime(f_type, read_only)
+        linux_fs_keeps_ctime(f_type)
     }
     #[cfg(target_os = "windows")]
     {
@@ -132,7 +128,6 @@ pub fn dir_keeps_ctime(dir: &Path) -> bool {
                 FILE_SHARE_READ, FILE_SHARE_WRITE, GetVolumeInformationByHandleW,
             },
         };
-        const FILE_READ_ONLY_VOLUME: u32 = 0x0008_0000;
         let Ok(file) = fs::File::options()
             .access_mode(FILE_READ_ATTRIBUTES.0)
             .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
@@ -141,7 +136,6 @@ pub fn dir_keeps_ctime(dir: &Path) -> bool {
         else {
             return false;
         };
-        let mut flags = 0u32;
         let mut fs_name = [0u16; 64];
         if unsafe {
             GetVolumeInformationByHandleW(
@@ -149,7 +143,7 @@ pub fn dir_keeps_ctime(dir: &Path) -> bool {
                 None,
                 None,
                 None,
-                Some(&mut flags),
+                None,
                 Some(&mut fs_name),
             )
         }
@@ -158,10 +152,7 @@ pub fn dir_keeps_ctime(dir: &Path) -> bool {
             return false;
         }
         let len = fs_name.iter().position(|&c| c == 0).unwrap_or(fs_name.len());
-        windows_fs_keeps_ctime(
-            &String::from_utf16_lossy(&fs_name[..len]),
-            (flags & FILE_READ_ONLY_VOLUME) != 0,
-        )
+        windows_fs_keeps_ctime(&String::from_utf16_lossy(&fs_name[..len]))
     }
     #[cfg(not(any(
         target_os = "macos",
@@ -4292,30 +4283,27 @@ mod tests {
 
     #[test]
     fn fs_type_ctime_classification_and_read_only_dir() {
-        assert!(apple_fs_keeps_ctime("apfs", false));
-        assert!(apple_fs_keeps_ctime("hfs", false));
-        assert!(!apple_fs_keeps_ctime("msdos", false));
-        assert!(!apple_fs_keeps_ctime("exfat", false));
-        assert!(!apple_fs_keeps_ctime("smbfs", false));
-        assert!(!apple_fs_keeps_ctime("nfs", false));
-        assert!(apple_fs_keeps_ctime("msdos", true));
+        assert!(apple_fs_keeps_ctime("apfs"));
+        assert!(apple_fs_keeps_ctime("hfs"));
+        assert!(!apple_fs_keeps_ctime("msdos"));
+        assert!(!apple_fs_keeps_ctime("exfat"));
+        assert!(!apple_fs_keeps_ctime("smbfs"));
+        assert!(!apple_fs_keeps_ctime("nfs"));
 
         for magic in [
             0xEF53, 0x5846_5342, 0x9123_683E, 0xF2F5_2010, 0x0102_1994, 0x2FC1_2FC1, 0xCA45_1A4E,
         ] {
-            assert!(linux_fs_keeps_ctime(magic, false), "magic {magic:#x}");
+            assert!(linux_fs_keeps_ctime(magic), "magic {magic:#x}");
         }
         for magic in [0x6573_5546, 0x794C_7630, 0x4D44, 0xFF53_4D42, 0x6969, 0x5AA2_A5A5] {
-            assert!(!linux_fs_keeps_ctime(magic, false), "magic {magic:#x}");
-            assert!(linux_fs_keeps_ctime(magic, true), "read-only magic {magic:#x}");
+            assert!(!linux_fs_keeps_ctime(magic), "magic {magic:#x}");
         }
 
-        assert!(windows_fs_keeps_ctime("NTFS", false));
-        assert!(windows_fs_keeps_ctime("ReFS", false));
-        assert!(!windows_fs_keeps_ctime("FAT32", false));
-        assert!(!windows_fs_keeps_ctime("exFAT", false));
-        assert!(!windows_fs_keeps_ctime("FUSE", false));
-        assert!(windows_fs_keeps_ctime("FAT32", true));
+        assert!(windows_fs_keeps_ctime("NTFS"));
+        assert!(windows_fs_keeps_ctime("ReFS"));
+        assert!(!windows_fs_keeps_ctime("FAT32"));
+        assert!(!windows_fs_keeps_ctime("exFAT"));
+        assert!(!windows_fs_keeps_ctime("FUSE"));
 
         // On a real read-only directory on this host, dir_keeps_ctime writes no probe files
         // and still reports true on APFS/ext4/NTFS.
@@ -4475,11 +4463,11 @@ mod tests {
         // across two versions of the App (reproducible build timestamps + deterministic inodes),
         // and InputCache/InputFilesCache/MaterializeStatCache do not record app_version.
         assert!(
-            !linux_fs_keeps_ctime(SQUASHFS_MAGIC, true),
+            !linux_fs_keeps_ctime(SQUASHFS_MAGIC),
             "read-only squashfs (AppImage) must not be classified as ctime-preserving across updates"
         );
         assert!(
-            !linux_fs_keeps_ctime(EROFS_SUPER_MAGIC_V1, true),
+            !linux_fs_keeps_ctime(EROFS_SUPER_MAGIC_V1),
             "read-only erofs must not be classified as ctime-preserving across updates"
         );
     }

@@ -1573,13 +1573,16 @@ printf '%s\n' '{"ok":true}'
         let mut command = Command::new(&exe);
         inherit_linux_deploy_lock(&mut command, &lock);
         let mut child = command.spawn().unwrap();
-        let guard = ChildGuard(&mut child);
+        let guard = ChildGuard {
+            child: &mut child,
+            kill_on_drop: true,
+        };
         drop(lock);
         assert!(crate::linux_deploy_lock(dir, Duration::ZERO)
             .unwrap()
             .is_none());
-        guard.0.kill().unwrap();
-        guard.0.wait().unwrap();
+        guard.child.kill().unwrap();
+        guard.child.wait().unwrap();
         assert!(crate::linux_deploy_lock(dir, Duration::ZERO)
             .unwrap()
             .is_some());
