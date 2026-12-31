@@ -46,8 +46,16 @@ pub fn is_allowed_char(ch: char) -> bool {
     }
 }
 
+/// A single horizontal stroke also decodes as every mix of dashes and underscores (`—_`, `—-`).
+/// Only the two combinations people really write survive.
+fn is_bar_mix(text: &str) -> bool {
+    text.chars().nth(1).is_some()
+        && text.chars().all(|ch| matches!(ch, '-' | '_' | '\u{2010}'..='\u{2015}' | '一' | 'ー' | '－' | '＿'))
+        && !matches!(text, "——" | "一一")
+}
+
 pub fn is_valid_candidate(text: &str) -> bool {
-    !text.is_empty() && text.chars().all(is_allowed_char)
+    !text.is_empty() && text.chars().all(is_allowed_char) && !is_bar_mix(text)
 }
 
 #[cfg(test)]
@@ -58,6 +66,16 @@ mod tests {
     fn keeps_cjk_latin_digits_and_punctuation() {
         for s in ["谢", "明天见", "Hello", "2026", "3.14", "？", "！", "，", "。", "a+b=c", "￥100"] {
             assert!(is_valid_candidate(s), "expected allowed: {s}");
+        }
+    }
+
+    #[test]
+    fn keeps_single_bars_and_real_pairs_but_no_mixes() {
+        for s in ["一", "—", "_", "-", "——", "一一", "三-一", "ー"] {
+            assert!(is_valid_candidate(s), "expected allowed: {s}");
+        }
+        for s in ["—_", "—-", "_—", "__", "一_", "---"] {
+            assert!(!is_valid_candidate(s), "expected rejected: {s}");
         }
     }
 
