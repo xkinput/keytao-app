@@ -35,20 +35,20 @@ pub struct ModelDescriptor {
     pub url: String,
 }
 
-/// Android model: PP-OCRv6_small_rec (weight-only int8 ONNX, 18,708 chars).
+/// Android model: PP-OCRv6_small_rec (packed int8 weights, 18,708 chars).
 pub const SMALL_MODEL: ModelSpec = ModelSpec {
     id: "handwriting-small",
-    file_name: "ppocrv6-small.onnx",
-    size: 5_633_895,
-    sha256: "e549d5e831f56eaf01e702c5182b21a359c2ba43a9c1c80e4612eed7e5f6cac8",
+    file_name: "ppocrv6-small.kthw",
+    size: 5_629_081,
+    sha256: "6d1f317207c9a9764c75bb9160d074e00b3e4f748880676fa7cb5770f34a616a",
 };
 
-/// iPhone model: PP-OCRv6_tiny_rec (weight-only int8 ONNX, 6,904 chars).
+/// iPhone model: PP-OCRv6_tiny_rec (packed int8 weights, 6,904 chars).
 pub const TINY_MODEL: ModelSpec = ModelSpec {
     id: "handwriting-tiny",
-    file_name: "ppocrv6-tiny.onnx",
-    size: 1_244_425,
-    sha256: "d3d539102a39fd4628b76be07b52a8b8f5ff9e40b7ee1d1be92ac7aca017d448",
+    file_name: "ppocrv6-tiny.kthw",
+    size: 1_241_519,
+    sha256: "a7226a2c1a8b3e1260a8aed1e538fb821cd88b04fb4545fd512989016ea823f1",
 };
 
 impl ModelSpec {

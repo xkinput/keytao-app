@@ -21,6 +21,8 @@ use std::collections::HashSet;
 #[cfg(feature = "inference")]
 use std::fmt;
 #[cfg(feature = "inference")]
+use std::io::Read;
+#[cfg(feature = "inference")]
 use std::path::Path;
 #[cfg(feature = "inference")]
 use std::sync::{Arc, Mutex, OnceLock};
@@ -35,17 +37,14 @@ use serde::{Deserialize, Serialize};
 
 pub use model_spec::{
     android_models_dir, current_platform_model, ios_models_dir, sha256_file_hex,
-    verify_installed_file, ModelDescriptor, ModelSpec, CDN_BASE_URL, HANDWRITING_LICENSE_FILE,
-    MODELS_DIR_NAME, SMALL_MODEL, TINY_MODEL,
+    verify_installed_file, ModelDescriptor, ModelSpec, MODELS_DIR_NAME, SMALL_MODEL, TINY_MODEL,
 };
 pub use session::{
-    auto_commit_pause_ms, is_certain_result, parse_candidates_json, Session, SessionEffect,
-    SessionPhase, SessionResponse, SessionState, CERTAIN_PAUSE_MS, PENDING_KEY_WAIT_TIMEOUT_MS,
-    UNCERTAIN_PAUSE_MS,
+    parse_candidates_json, Session, SessionEffect, SessionPhase, SessionResponse, SessionState,
+    CERTAIN_PAUSE_MS, PENDING_KEY_WAIT_TIMEOUT_MS, UNCERTAIN_PAUSE_MS,
 };
 
 pub const DEFAULT_MAX_CANDIDATES: usize = 10;
-pub const MAX_CANDIDATES_LIMIT: usize = 10;
 
 /// Single process-wide monotonic generation counter shared by every [`Session`]
 /// and [`Recognizer`]. Every new session and state-changing stroke event takes
@@ -348,7 +347,7 @@ impl Recognizer {
         let max_candidates = if options.max_candidates == 0 {
             DEFAULT_MAX_CANDIDATES
         } else {
-            options.max_candidates.min(MAX_CANDIDATES_LIMIT)
+            options.max_candidates.min(DEFAULT_MAX_CANDIDATES)
         };
 
         // Decode a small superset so filtering and simplified-first promotion
@@ -409,7 +408,7 @@ fn postprocess_candidates(
     let mut seen = HashSet::with_capacity(raw.len());
     let mut out: Vec<Candidate> = Vec::with_capacity(raw.len());
     for hyp in raw {
-        if !filter::is_valid_candidate(&hyp.text) {
+        if !hyp.score.is_finite() || !filter::is_valid_candidate(&hyp.text) {
             continue;
         }
         if seen.insert(hyp.text.clone()) {
@@ -447,33 +446,178 @@ fn build_loaded_model(model: Model) -> Result<LoadedModel, Error> {
 }
 
 #[cfg(feature = "inference")]
+const KTHW_MAGIC: [u8; 8] = *b"KTHW\x01\x00\x00\x00";
+#[cfg(feature = "inference")]
+const EXTERNAL_DATA_NAME: &str = "w.data";
+#[cfg(feature = "inference")]
+const MAX_GRAPH_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(feature = "inference")]
+const MAX_EXT_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(feature = "inference")]
+const MAX_TENSOR_COUNT: usize = 4096;
+
+#[cfg(feature = "inference")]
 fn model_options() -> ModelOptions {
     let mut opts = ModelOptions::with_all_ops();
     opts.prepack_weights(false);
-    // Keep weight dequantization and execution inside our own 1-thread pool
-    // instead of letting rten's optimizer initialize its multi-core global pool.
+    // Optimizer stays off so rten never initializes its multi-core global pool;
+    // quantized weights are expanded once into `external_data` on load.
     opts.enable_optimization(false);
     opts
 }
 
 #[cfg(feature = "inference")]
+fn load_kthw_after_magic<R: Read>(reader: &mut R) -> Result<Model, Error> {
+    let mut hdr = [0u8; 16];
+    reader
+        .read_exact(&mut hdr)
+        .map_err(|_| Error::InvalidModel("truncated model header".into()))?;
+    let graph_len = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+    let tensor_count = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+    let ext_bytes_u64 = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+    if graph_len == 0 || graph_len > MAX_GRAPH_BYTES {
+        return Err(Error::InvalidModel("invalid graph length".into()));
+    }
+    if tensor_count > MAX_TENSOR_COUNT {
+        return Err(Error::InvalidModel("too many weight tensors".into()));
+    }
+    if ext_bytes_u64 > MAX_EXT_BYTES as u64 || ext_bytes_u64 % 4 != 0 {
+        return Err(Error::InvalidModel("invalid external weight size".into()));
+    }
+    let ext_bytes = ext_bytes_u64 as usize;
+
+    let mut graph_bytes = vec![0u8; graph_len];
+    reader
+        .read_exact(&mut graph_bytes)
+        .map_err(|_| Error::InvalidModel("truncated model graph".into()))?;
+
+    let mut ext_buf = vec![0u8; ext_bytes];
+    let mut chunk = [0u8; 8192];
+    let mut scales: Vec<f32> = Vec::new();
+    let mut scale_buf = [0u8; 4];
+
+    for _ in 0..tensor_count {
+        let mut rec = [0u8; 20];
+        reader
+            .read_exact(&mut rec)
+            .map_err(|_| Error::InvalidModel("truncated tensor header".into()))?;
+        let ext_offset_u64 = u64::from_le_bytes(rec[0..8].try_into().unwrap());
+        let outer = u32::from_le_bytes(rec[8..12].try_into().unwrap()) as usize;
+        let axis_dim = u32::from_le_bytes(rec[12..16].try_into().unwrap()) as usize;
+        let inner = u32::from_le_bytes(rec[16..20].try_into().unwrap()) as usize;
+        if outer == 0 || axis_dim == 0 || inner == 0 || ext_offset_u64 % 4 != 0 {
+            return Err(Error::InvalidModel("invalid tensor dimensions".into()));
+        }
+        let elems = outer
+            .checked_mul(axis_dim)
+            .and_then(|n| n.checked_mul(inner))
+            .ok_or_else(|| Error::InvalidModel("tensor size overflow".into()))?;
+        let byte_len = elems
+            .checked_mul(4)
+            .ok_or_else(|| Error::InvalidModel("tensor byte length overflow".into()))?;
+        let offset = usize::try_from(ext_offset_u64)
+            .ok()
+            .ok_or_else(|| Error::InvalidModel("tensor offset overflow".into()))?;
+        let end = offset
+            .checked_add(byte_len)
+            .ok_or_else(|| Error::InvalidModel("tensor offset overflow".into()))?;
+        if end > ext_buf.len() {
+            return Err(Error::InvalidModel("tensor out of bounds".into()));
+        }
+
+        scales.clear();
+        scales.reserve(axis_dim.saturating_sub(scales.capacity()));
+        for _ in 0..axis_dim {
+            reader
+                .read_exact(&mut scale_buf)
+                .map_err(|_| Error::InvalidModel("truncated tensor scales".into()))?;
+            let s = f32::from_le_bytes(scale_buf);
+            if !s.is_finite() {
+                return Err(Error::InvalidModel("non-finite tensor scale".into()));
+            }
+            scales.push(s);
+        }
+
+        let mut dst = offset;
+        if inner == 1 {
+            for _ in 0..outer {
+                let mut c = 0;
+                while c < axis_dim {
+                    let take = (axis_dim - c).min(chunk.len());
+                    reader
+                        .read_exact(&mut chunk[..take])
+                        .map_err(|_| Error::InvalidModel("truncated tensor weights".into()))?;
+                    for (k, &b) in chunk[..take].iter().enumerate() {
+                        let val = (b as i8 as f32) * scales[c + k];
+                        ext_buf[dst..dst + 4].copy_from_slice(&val.to_le_bytes());
+                        dst += 4;
+                    }
+                    c += take;
+                }
+            }
+        } else {
+            for _ in 0..outer {
+                for &scale in &scales {
+                    let mut rem = inner;
+                    while rem > 0 {
+                        let take = rem.min(chunk.len());
+                        reader
+                            .read_exact(&mut chunk[..take])
+                            .map_err(|_| Error::InvalidModel("truncated tensor weights".into()))?;
+                        for &b in &chunk[..take] {
+                            let val = (b as i8 as f32) * scale;
+                            ext_buf[dst..dst + 4].copy_from_slice(&val.to_le_bytes());
+                            dst += 4;
+                        }
+                        rem -= take;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut trailing = [0u8; 1];
+    if reader
+        .read(&mut trailing)
+        .map_err(|e| Error::Load(e.to_string()))?
+        != 0
+    {
+        return Err(Error::InvalidModel("unexpected trailing model bytes".into()));
+    }
+
+    let mut opts = model_options();
+    opts.external_data(EXTERNAL_DATA_NAME, ext_buf);
+    opts.load(graph_bytes)
+        .map_err(|e| Error::Load(e.to_string()))
+}
+
+#[cfg(feature = "inference")]
 fn load_model_from_file(path: &Path) -> Result<LoadedModel, Error> {
-    let path = path.to_path_buf();
-    let model = shared_thread_pool().run(move || {
+    let file = std::fs::File::open(path).map_err(|e| Error::Load(e.to_string()))?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut magic = [0u8; 8];
+    let is_kthw = matches!(reader.read_exact(&mut magic), Ok(()) if magic == KTHW_MAGIC);
+    let model = if is_kthw {
+        load_kthw_after_magic(&mut reader)?
+    } else {
+        drop(reader);
         model_options()
-            .load_file(&path)
-            .map_err(|e| Error::Load(e.to_string()))
-    })?;
+            .load_file(path)
+            .map_err(|e| Error::Load(e.to_string()))?
+    };
     build_loaded_model(model)
 }
 
 #[cfg(feature = "inference")]
 fn load_model_from_bytes(bytes: Vec<u8>) -> Result<LoadedModel, Error> {
-    let model = shared_thread_pool().run(move || {
+    let model = if bytes.starts_with(&KTHW_MAGIC) {
+        let mut cursor = &bytes[KTHW_MAGIC.len()..];
+        load_kthw_after_magic(&mut cursor)?
+    } else {
         model_options()
             .load(bytes)
-            .map_err(|e| Error::Load(e.to_string()))
-    })?;
+            .map_err(|e| Error::Load(e.to_string()))?
+    };
     build_loaded_model(model)
 }
 
@@ -482,11 +626,11 @@ mod tests {
     use super::*;
 
     fn tiny_model_path() -> std::path::PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("models/ppocrv6-tiny.onnx")
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("models/ppocrv6-tiny.kthw")
     }
 
     fn small_model_path() -> std::path::PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("models/ppocrv6-small.onnx")
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("models/ppocrv6-small.kthw")
     }
 
     fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
@@ -864,5 +1008,73 @@ mod tests {
             cands_one.iter().take(3).any(|c| c.text == "一" || c.text == "-"),
             "expected 一 or - in top-3, got {cands_one:?}"
         );
+    }
+
+    #[test]
+    fn untrusted_kthw_headers_and_lengths_return_err_not_panic() {
+        // 1. Truncated header
+        assert!(Recognizer::load_bytes(b"KTHW\x01\x00\x00\x00\x01\x02".to_vec()).is_err());
+
+        // 2. Huge ext_bytes exceeding cap
+        let mut huge = Vec::from(KTHW_MAGIC);
+        huge.extend_from_slice(&4u32.to_le_bytes()); // graph_len
+        huge.extend_from_slice(&0u32.to_le_bytes()); // tensor_count
+        huge.extend_from_slice(&u64::MAX.to_le_bytes()); // ext_bytes
+        assert!(Recognizer::load_bytes(huge).is_err());
+
+        // 3. Unaligned ext_bytes
+        let mut unaligned = Vec::from(KTHW_MAGIC);
+        unaligned.extend_from_slice(&4u32.to_le_bytes());
+        unaligned.extend_from_slice(&0u32.to_le_bytes());
+        unaligned.extend_from_slice(&6u64.to_le_bytes());
+        assert!(Recognizer::load_bytes(unaligned).is_err());
+
+        // 4. Out-of-bounds tensor offset
+        let mut oob = Vec::from(KTHW_MAGIC);
+        oob.extend_from_slice(&4u32.to_le_bytes());
+        oob.extend_from_slice(&1u32.to_le_bytes());
+        oob.extend_from_slice(&16u64.to_le_bytes());
+        oob.extend_from_slice(&[0u8; 4]); // graph_bytes
+        oob.extend_from_slice(&12u64.to_le_bytes()); // offset=12
+        oob.extend_from_slice(&1u32.to_le_bytes()); // outer=1
+        oob.extend_from_slice(&2u32.to_le_bytes()); // axis=2 -> 8 bytes -> end=20 > 16
+        oob.extend_from_slice(&1u32.to_le_bytes()); // inner=1
+        assert!(Recognizer::load_bytes(oob).is_err());
+
+        // 5. Non-finite scale
+        let mut inf_scale = Vec::from(KTHW_MAGIC);
+        inf_scale.extend_from_slice(&4u32.to_le_bytes());
+        inf_scale.extend_from_slice(&1u32.to_le_bytes());
+        inf_scale.extend_from_slice(&4u64.to_le_bytes());
+        inf_scale.extend_from_slice(&[0u8; 4]);
+        inf_scale.extend_from_slice(&0u64.to_le_bytes());
+        inf_scale.extend_from_slice(&1u32.to_le_bytes());
+        inf_scale.extend_from_slice(&1u32.to_le_bytes());
+        inf_scale.extend_from_slice(&1u32.to_le_bytes());
+        inf_scale.extend_from_slice(&f32::INFINITY.to_le_bytes());
+        inf_scale.push(1);
+        assert!(Recognizer::load_bytes(inf_scale).is_err());
+
+        // 6. Trailing garbage appended to a real model
+        let mut trailing = std::fs::read(tiny_model_path()).unwrap();
+        trailing.push(0xaa);
+        assert!(Recognizer::load_bytes(trailing).is_err());
+    }
+
+    #[test]
+    fn ctc_inf_blank_never_produces_nan_score_or_null_json() {
+        let dict: Vec<String> = (0..20).map(|i| format!("c{i}")).collect();
+        let mut probs = vec![0.01f32; 2 * 20];
+        probs[0] = f32::INFINITY;
+        probs[1] = 0.9;
+        probs[20] = f32::NAN;
+        probs[22] = 0.8;
+        let raw = ctc::ctc_beam_decode(&probs, 2, 20, &dict, 10);
+        let cands = postprocess_candidates(raw, 10, true);
+        assert!(!cands.is_empty());
+        assert!(cands.iter().all(|c| c.score.is_finite()));
+        let json = serde_json::to_string(&cands).unwrap();
+        assert!(!json.contains("null"));
+        assert!(parse_candidates_json(&json).is_ok());
     }
 }

@@ -1,13 +1,32 @@
 #!/usr/bin/env python3
-"""Rebuild the compact PP-OCRv6 handwriting recognition ONNX models.
+"""Rebuild the compact PP-OCRv6 handwriting recognition model files (.kthw).
 
 Quantizes 2D (MatMul/Gemm) and 4D (Conv) float32 weight tensors to symmetric
-per-output-channel int8 with ONNX DequantizeLinear (opset 13). On load, rten
-constant-propagates DequantizeLinear into f32 weights so runtime inference runs
-in float32 with no accuracy loss while keeping model files ~3.7x smaller.
+per-output-channel int8 and packs them into a single binary container:
 
-Each output ONNX embeds its character dictionary (newline-delimited UTF-8,
-excluding CTC blank index 0 and trailing space) in metadata_props["keytao_dict"].
+  Header (24 bytes, little-endian):
+    - magic:        8 bytes  b"KTHW\\x01\\x00\\x00\\x00"
+    - graph_len:    u32      byte length of the embedded ONNX ModelProto
+    - tensor_count: u32      number of packed int8 weight tensors
+    - ext_bytes:    u64      exact byte size of the expanded f32 external buffer
+
+  Body:
+    - graph_bytes:  [u8; graph_len]  ONNX graph referencing external data "w.data"
+    - tensor_count packed records, each:
+        - ext_offset: u64    4-byte-aligned byte offset into "w.data"
+        - outer_dim:  u32    product of dims before quantization axis
+        - axis_dim:   u32    size of quantization axis
+        - inner_dim:  u32    product of dims after quantization axis
+        - scales:     [f32; axis_dim]  little-endian per-channel scales
+        - q8:         [i8; outer_dim * axis_dim * inner_dim]
+
+On load, `keytao-handwriting` allocates one exact-size f32 buffer, expands the
+int8 weights once, and passes it to `rten` via `ModelOptions::external_data`
+with `enable_optimization(false)` (single thread, full float32 speed).
+
+Each embedded ONNX graph stores its character dictionary (newline-delimited
+UTF-8, excluding CTC blank index 0 and trailing space) in
+`metadata_props["keytao_dict"]`.
 
 Upstream sources (Apache-2.0, PaddleOCR / Baidu):
   - PP-OCRv6_small_rec: https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx
@@ -29,12 +48,16 @@ import hashlib
 import json
 import os
 import re
+import struct
 import sys
 from pathlib import Path
 
 import numpy as np
 import onnx
-from onnx import helper, numpy_helper
+from onnx import numpy_helper
+
+KTHW_MAGIC = b"KTHW\x01\x00\x00\x00"
+EXTERNAL_DATA_NAME = "w.data"
 
 MODELS = {
     "small": {
@@ -44,7 +67,7 @@ MODELS = {
         "yml_candidates": ("m.yml", "inference.yml"),
         "onnx_sha256": "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634",
         "yml_sha256": "ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1",
-        "output": "ppocrv6-small.onnx",
+        "output": "ppocrv6-small.kthw",
     },
     "tiny": {
         "subdir": "v6t",
@@ -53,7 +76,7 @@ MODELS = {
         "yml_candidates": ("m.yml", "inference.yml"),
         "onnx_sha256": "9ef676d6ed3c88256a2d92c640c44f25b0c40947e111b14b8be8f594091563e6",
         "yml_sha256": "66170210bad538e83fff3c4a3867e547d6bf20b50d64b20347c4b913f3034ea1",
-        "output": "ppocrv6-tiny.onnx",
+        "output": "ppocrv6-tiny.kthw",
     },
 }
 
@@ -138,7 +161,8 @@ def quantize_weight_only_int8(
                 consumers.setdefault(inp, []).append(node.op_type)
 
     new_inits = []
-    deq_nodes = []
+    packed_tensors: list[tuple[int, int, int, int, bytes, bytes]] = []
+    ext_bytes = 0
     for tensor in model.graph.initializer:
         arr = numpy_helper.to_array(tensor)
         ops = consumers.get(tensor.name, [])
@@ -155,28 +179,39 @@ def quantize_weight_only_int8(
             bshape = [1] * arr.ndim
             bshape[axis] = arr.shape[axis]
             quantized = np.clip(np.rint(arr / scale.reshape(bshape)), -127, 127).astype(np.int8)
-            q_name = f"{tensor.name}__q8"
-            s_name = f"{tensor.name}__scale"
-            new_inits.append(numpy_helper.from_array(quantized, name=q_name))
-            new_inits.append(numpy_helper.from_array(scale, name=s_name))
-            deq_nodes.append(
-                helper.make_node(
-                    "DequantizeLinear",
-                    [q_name, s_name],
-                    [tensor.name],
-                    name=f"{tensor.name}__deq",
-                    axis=axis,
-                )
+            quantized = np.ascontiguousarray(quantized, dtype=np.int8)
+            scale = np.ascontiguousarray(scale, dtype="<f4")
+
+            ext_offset = ext_bytes
+            byte_len = int(arr.size) * 4
+            ext_bytes += byte_len
+
+            ext_tensor = onnx.TensorProto()
+            ext_tensor.name = tensor.name
+            ext_tensor.dims.extend(arr.shape)
+            ext_tensor.data_type = onnx.TensorProto.FLOAT
+            ext_tensor.data_location = onnx.TensorProto.EXTERNAL
+            for k, v in (
+                ("location", EXTERNAL_DATA_NAME),
+                ("offset", str(ext_offset)),
+                ("length", str(byte_len)),
+            ):
+                kv = ext_tensor.external_data.add()
+                kv.key = k
+                kv.value = v
+            new_inits.append(ext_tensor)
+
+            outer_dim = int(np.prod(arr.shape[:axis])) if axis > 0 else 1
+            axis_dim = int(arr.shape[axis])
+            inner_dim = int(np.prod(arr.shape[axis + 1 :])) if axis + 1 < arr.ndim else 1
+            packed_tensors.append(
+                (ext_offset, outer_dim, axis_dim, inner_dim, scale.tobytes(), quantized.tobytes())
             )
         else:
             new_inits.append(tensor)
 
     del model.graph.initializer[:]
     model.graph.initializer.extend(new_inits)
-    old_nodes = list(model.graph.node)
-    del model.graph.node[:]
-    model.graph.node.extend(deq_nodes)
-    model.graph.node.extend(old_nodes)
 
     del model.metadata_props[:]
     for key, value in (
@@ -189,8 +224,15 @@ def quantize_weight_only_int8(
         prop.key = key
         prop.value = value
 
+    graph_bytes = model.SerializeToString()
     out_onnx.parent.mkdir(parents=True, exist_ok=True)
-    onnx.save(model, str(out_onnx))
+    with out_onnx.open("wb") as f:
+        f.write(struct.pack("<8sIIQ", KTHW_MAGIC, len(graph_bytes), len(packed_tensors), ext_bytes))
+        f.write(graph_bytes)
+        for ext_offset, outer_dim, axis_dim, inner_dim, scale_bytes, q8_bytes in packed_tensors:
+            f.write(struct.pack("<QIII", ext_offset, outer_dim, axis_dim, inner_dim))
+            f.write(scale_bytes)
+            f.write(q8_bytes)
 
 
 def find_file(base: Path, candidates: tuple[str, ...]) -> Path:

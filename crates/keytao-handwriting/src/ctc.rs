@@ -75,7 +75,11 @@ pub fn ctc_beam_decode(
             top_classes.sort_by(|a, b| b.1.total_cmp(&a.1));
         }
         if !top_classes.iter().any(|&(c, _)| c == 0) {
-            let p0 = row[0].max(1e-12);
+            let p0 = if row[0].is_finite() {
+                row[0].max(1e-12)
+            } else {
+                1e-12
+            };
             top_classes.push((0, p0));
         }
 
@@ -128,7 +132,11 @@ pub fn ctc_beam_decode(
             continue;
         }
         let log_p = log_add_exp(pb, pnb);
-        let score = log_p.exp().clamp(0.0, 1.0);
+        let raw_score = log_p.exp();
+        if !raw_score.is_finite() {
+            continue;
+        }
+        let score = raw_score.clamp(0.0, 1.0);
         let mut text = String::new();
         let mut valid = true;
         for cls in prefix {
