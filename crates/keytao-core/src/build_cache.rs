@@ -214,8 +214,10 @@ pub(crate) fn clone_or_copy_isolated(src: &Path, dst: &Path) -> io::Result<(u64,
         if let (Ok(input), Ok(dir), Some(fname)) = (
             fs::File::open(src), fs::File::open(dst.parent().unwrap()),
             dst.file_name().and_then(|n| CString::new(n.as_bytes()).ok()),
-        ) && unsafe { libc::fclonefileat(input.as_raw_fd(), dir.as_raw_fd(), fname.as_ptr(), 0x0002) } == 0 {
-            cloned = true;
+        ) {
+            if unsafe { libc::fclonefileat(input.as_raw_fd(), dir.as_raw_fd(), fname.as_ptr(), 0x0002) } == 0 {
+                cloned = true;
+            }
         }
     }
     #[cfg(target_os = "linux")]
@@ -228,8 +230,10 @@ pub(crate) fn clone_or_copy_isolated(src: &Path, dst: &Path) -> io::Result<(u64,
         }
     }
     if !cloned { fs::copy(src, dst)?; }
-    if let Some(mtime) = src_mtime && let Ok(file) = fs::File::options().write(true).open(dst) {
-        let _ = file.set_times(fs::FileTimes::new().set_modified(mtime));
+    if let Some(mtime) = src_mtime {
+        if let Ok(file) = fs::File::options().write(true).open(dst) {
+            let _ = file.set_times(fs::FileTimes::new().set_modified(mtime));
+        }
     }
     let dst_meta = fs::symlink_metadata(dst)?;
     Ok((dst_meta.len(), dst_meta.modified().ok()))
@@ -453,11 +457,12 @@ pub(crate) fn record_stage_artifact_index(
     for entry in fs::read_dir(&staged_dirs.staging_dir).ok()?.flatten() {
         let fname = entry.file_name();
         let Some(dict_id) = fname.to_str().and_then(|n| n.strip_suffix(".table.bin")).filter(|id| crate::valid_rime_build_id(id)) else { continue };
-        if binary_header_matches(&entry.path(), RimeBinaryKind::Table, &librime_version)
-            && let Some(closure) = dict_source_closure(user_dir, shared_dir, dict_id)
-            && let Some(sha) = compute_dict_closure_sha256(&librime_version, dict_id, &closure, hash_file)
-        {
-            dicts.insert(dict_id.to_owned(), sha);
+        if binary_header_matches(&entry.path(), RimeBinaryKind::Table, &librime_version) {
+            if let Some(closure) = dict_source_closure(user_dir, shared_dir, dict_id) {
+                if let Some(sha) = compute_dict_closure_sha256(&librime_version, dict_id, &closure, hash_file) {
+                    dicts.insert(dict_id.to_owned(), sha);
+                }
+            }
         }
     }
     let default_config_sha256 = compute_default_config_sha256(user_dir, shared_dir, &librime_version, hash_file);

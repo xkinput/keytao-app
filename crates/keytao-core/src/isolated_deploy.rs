@@ -113,11 +113,14 @@ pub fn dir_keeps_ctime(dir: &Path) -> bool {
         if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } != 0 {
             return false;
         }
+        let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
+        let read_only = unsafe { libc::statvfs(cpath.as_ptr(), &mut sv) } == 0
+            && (sv.f_flag as u64 & libc::ST_RDONLY as u64) != 0;
         #[cfg(target_pointer_width = "32")]
         let f_type = u64::from(st.f_type as u32);
         #[cfg(not(target_pointer_width = "32"))]
         let f_type = st.f_type as u64;
-        linux_fs_keeps_ctime(f_type, (st.f_flags as u64 & libc::ST_RDONLY as u64) != 0)
+        linux_fs_keeps_ctime(f_type, read_only)
     }
     #[cfg(target_os = "windows")]
     {
@@ -1732,11 +1735,10 @@ fn check_package_receipt(
     let existing_cache = load_input_cache(control_root, dirs);
     let cutoff = input_stat_cutoff().ok();
     let walked = walk_input_stats(control_root, dirs, cutoff);
-    if let (Ok(ref walked), Some(cache)) = (&walked, &existing_cache)
-        && let Some(stats) = walked.aggregate_stats
-        && cache.stats == stats && receipt_matches(build, &cache.inputs)
-    {
-        return Ok((cache.inputs, true));
+    if let (Ok(ref walked), Some(cache)) = (&walked, &existing_cache) {
+        if walked.aggregate_stats == Some(cache.stats) && receipt_matches(build, &cache.inputs) {
+            return Ok((cache.inputs, true));
+        }
     }
     let cached_files_map = load_input_files_cache(control_root, dirs).map(|fc| fc.files);
     let mut next_files = BTreeMap::<String, CachedFile>::new();
@@ -1749,17 +1751,19 @@ fn check_package_receipt(
     };
     let matched = receipt_matches(build, &inputs);
     if let Some(recorded_at) = current_unix_secs() {
-        if !next_files.is_empty()
-            && let Ok(bytes) = serde_json::to_vec(&InputFilesCache { version: INPUT_CACHE_VERSION, recorded_at, files: next_files })
-        {
-            let _ = crate::write_file_atomic(&dirs.user_data_dir.join(INPUT_FILES_CACHE), &bytes);
+        if !next_files.is_empty() {
+            if let Ok(bytes) = serde_json::to_vec(&InputFilesCache { version: INPUT_CACHE_VERSION, recorded_at, files: next_files }) {
+                let _ = crate::write_file_atomic(&dirs.user_data_dir.join(INPUT_FILES_CACHE), &bytes);
+            }
         }
-        if matched
-            && let Some(stats) = walked.as_ref().ok().and_then(|w| w.aggregate_stats)
+        if matched {
+            if let Some(stats) = walked.as_ref().ok().and_then(|w| w.aggregate_stats)
                 .filter(|stats| input_stat_signature(control_root, dirs).is_ok_and(|cur| cur == *stats))
-            && let Ok(bytes) = serde_json::to_vec(&InputCache { version: INPUT_CACHE_VERSION, recorded_at, stats, inputs })
-        {
-            let _ = crate::write_file_atomic(&dirs.user_data_dir.join(INPUT_CACHE), &bytes);
+            {
+                if let Ok(bytes) = serde_json::to_vec(&InputCache { version: INPUT_CACHE_VERSION, recorded_at, stats, inputs }) {
+                    let _ = crate::write_file_atomic(&dirs.user_data_dir.join(INPUT_CACHE), &bytes);
+                }
+            }
         }
     }
     Ok((inputs, matched))
@@ -1773,13 +1777,17 @@ fn persist_deploy_input_cache(
     let mut files = BTreeMap::new();
     for (bucket, entries) in walked.buckets() {
         for (rel, entry) in entries {
-            if entry.cacheable && let Some((stat, sha)) = file_hashes.get(&entry.path) && *stat == entry.stat {
-                files.insert(cache_file_key(bucket, rel), CachedFile { stat: entry.stat.clone(), sha256: *sha });
+            if entry.cacheable {
+                if let Some((stat, sha)) = file_hashes.get(&entry.path).filter(|(s, _)| *s == entry.stat) {
+                    files.insert(cache_file_key(bucket, rel), CachedFile { stat: stat.clone(), sha256: *sha });
+                }
             }
         }
     }
-    if !files.is_empty() && let Ok(bytes) = serde_json::to_vec(&InputFilesCache { version: INPUT_CACHE_VERSION, recorded_at, files }) {
-        let _ = crate::write_file_atomic(&dirs.user_data_dir.join(INPUT_FILES_CACHE), &bytes);
+    if !files.is_empty() {
+        if let Ok(bytes) = serde_json::to_vec(&InputFilesCache { version: INPUT_CACHE_VERSION, recorded_at, files }) {
+            let _ = crate::write_file_atomic(&dirs.user_data_dir.join(INPUT_FILES_CACHE), &bytes);
+        }
     }
 }
 
