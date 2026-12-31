@@ -31,8 +31,6 @@ pub struct InputCheckCounters {
     pub bytes_hashed: u64,
     pub dict_files_hashed: u64,
     pub full_checks: u64,
-    pub sync_barrier_ns: u64,
-    pub sync_barrier_files: u64,
 }
 
 thread_local! {
@@ -61,99 +59,116 @@ pub fn current_librime_version() -> Option<String> {
     crate::librime_runtime_version()
 }
 
-/// Probe whether the filesystem containing `dir` keeps `ctime` independently of `mtime`.
-/// Returns `false` on folders like Android `/sdcard` (FUSE/sdcardfs/FAT) or when `dir`
-/// cannot be probed (`PermissionDenied` / `EROFS`). Results are cached per device (and per
-/// denied folder) for the life of the process so read-only bundle folders do not re-probe.
+#[allow(dead_code)]
+fn apple_fs_keeps_ctime(fs_type: &str, read_only: bool) -> bool {
+    read_only || fs_type.eq_ignore_ascii_case("apfs") || fs_type.eq_ignore_ascii_case("hfs")
+}
+
+#[allow(dead_code)]
+fn linux_fs_keeps_ctime(f_type: u64, read_only: bool) -> bool {
+    read_only
+        || matches!(
+            f_type,
+            0xEF53        // ext2/ext3/ext4
+            | 0x5846_5342 // xfs
+            | 0x9123_683E // btrfs
+            | 0xF2F5_2010 // f2fs
+            | 0x0102_1994 // tmpfs
+            | 0x2FC1_2FC1 // zfs
+            | 0xCA45_1A4E // bcachefs
+        )
+}
+
+#[allow(dead_code)]
+fn windows_fs_keeps_ctime(fs_name: &str, read_only: bool) -> bool {
+    read_only || fs_name.eq_ignore_ascii_case("NTFS") || fs_name.eq_ignore_ascii_case("ReFS")
+}
+
+/// Decide by filesystem type (without writing probe files or caching across calls) whether
+/// `dir` keeps `ctime` independently of `mtime`. Read-only mounts also count as safe.
 pub fn dir_keeps_ctime(dir: &Path) -> bool {
-    if FORCE_NO_CTIME.with(std::cell::Cell::get) {
+    if FORCE_NO_CTIME.with(std::cell::Cell::get) || !fs::metadata(dir).is_ok_and(|m| m.is_dir()) {
         return false;
     }
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
-        use std::{
-            os::unix::fs::MetadataExt,
-            sync::{Mutex, OnceLock},
-            time::Duration,
-        };
-        struct CtimeCache {
-            by_dev: HashMap<u64, bool>,
-            denied_dirs: HashSet<PathBuf>,
-        }
-        static CACHE: OnceLock<Mutex<CtimeCache>> = OnceLock::new();
-        let Ok(meta) = fs::symlink_metadata(dir) else {
+        use std::{ffi::{CStr, CString}, os::unix::ffi::OsStrExt};
+        let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
             return false;
         };
-        if !meta.is_dir() {
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } != 0 {
             return false;
         }
-        let dev = meta.dev();
-        let cache = CACHE.get_or_init(|| {
-            Mutex::new(CtimeCache {
-                by_dev: HashMap::new(),
-                denied_dirs: HashSet::new(),
-            })
-        });
-        {
-            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(&cached) = guard.by_dev.get(&dev) {
-                return cached;
-            }
-            if guard.denied_dirs.contains(dir) {
-                return false;
-            }
-        }
-        let probe_path = dir.join(format!(
-            ".keytao-ctime-probe-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let created = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&probe_path);
-        let file = match created {
-            Ok(file) => file,
-            Err(err) if err.raw_os_error() == Some(libc::EROFS) => {
-                cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .by_dev
-                    .insert(dev, false);
-                return false;
-            }
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.denied_dirs.len() < 64 {
-                    guard.denied_dirs.insert(dir.to_path_buf());
-                }
-                return false;
-            }
-            Err(_) => return false,
-        };
-        let keeps = (|| -> Option<bool> {
-            let past = SystemTime::now().checked_sub(Duration::from_secs(60))?;
-            file.set_modified(past).ok()?;
-            drop(file);
-            let m = fs::symlink_metadata(&probe_path).ok()?;
-            Some(m.ctime() > 0 && m.ctime() >= m.mtime().saturating_add(30))
-        })()
-        .unwrap_or(false);
-        let _ = fs::remove_file(&probe_path);
-        cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .by_dev
-            .insert(dev, keeps);
-        keeps
+        let name = unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) }.to_string_lossy();
+        apple_fs_keeps_ctime(&name, (st.f_flags & libc::MNT_RDONLY as u32) != 0)
     }
-    #[cfg(not(unix))]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        let _ = dir;
-        true
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } != 0 {
+            return false;
+        }
+        #[cfg(target_pointer_width = "32")]
+        let f_type = u64::from(st.f_type as u32);
+        #[cfg(not(target_pointer_width = "32"))]
+        let f_type = st.f_type as u64;
+        linux_fs_keeps_ctime(f_type, (st.f_flags as u64 & libc::ST_RDONLY as u64) != 0)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+                FILE_SHARE_READ, FILE_SHARE_WRITE, GetVolumeInformationByHandleW,
+            },
+        };
+        const FILE_READ_ONLY_VOLUME: u32 = 0x0008_0000;
+        let Ok(file) = fs::File::options()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(dir)
+        else {
+            return false;
+        };
+        let mut flags = 0u32;
+        let mut fs_name = [0u16; 64];
+        if unsafe {
+            GetVolumeInformationByHandleW(
+                HANDLE(file.as_raw_handle()),
+                None,
+                None,
+                None,
+                Some(&mut flags),
+                Some(&mut fs_name),
+            )
+        }
+        .is_err()
+        {
+            return false;
+        }
+        let len = fs_name.iter().position(|&c| c == 0).unwrap_or(fs_name.len());
+        windows_fs_keeps_ctime(
+            &String::from_utf16_lossy(&fs_name[..len]),
+            (flags & FILE_READ_ONLY_VOLUME) != 0,
+        )
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "windows"
+    )))]
+    {
+        false
     }
 }
 
@@ -163,19 +178,15 @@ pub fn reset_input_check_counters() {
     BYTES_HASHED.with(|c| c.set(0));
     DICT_FILES_HASHED.with(|c| c.set(0));
     FULL_CHECKS_LOCAL.with(|c| c.set(0));
-    crate::build_cache::reset_sync_barrier_counters();
 }
 
 #[doc(hidden)]
 pub fn input_check_counters() -> InputCheckCounters {
-    let (sync_barrier_ns, sync_barrier_files) = crate::build_cache::sync_barrier_counters();
     InputCheckCounters {
         files_hashed: FILES_HASHED.with(|c| c.get()),
         bytes_hashed: BYTES_HASHED.with(|c| c.get()),
         dict_files_hashed: DICT_FILES_HASHED.with(|c| c.get()),
         full_checks: FULL_CHECKS_LOCAL.with(|c| c.get()),
-        sync_barrier_ns,
-        sync_barrier_files,
     }
 }
 
@@ -870,8 +881,11 @@ fn deploy_package_with_mode(
             return Ok(DeployStep::Skip);
         }
     }
-    let live_runtime_stats = input_stat_signature_runtime(control_root, dirs).ok();
-    let cutoff = input_stat_cutoff().ok();
+    let ctime_ok = dirs_keep_ctime(control_root, dirs);
+    let live_runtime_stats = ctime_ok
+        .then(|| input_stat_signature_runtime(control_root, dirs).ok())
+        .flatten();
+    let cutoff = ctime_ok.then(|| input_stat_cutoff().ok()).flatten();
     let mut file_hashes = load_cached_file_hashes(control_root, dirs);
     let mut hash_file = |path: &Path| {
         let before = cutoff.and_then(|cutoff| cacheable_input_stat(path, cutoff).ok());
@@ -987,37 +1001,37 @@ fn deploy_package_with_mode(
                     inputs,
                     Some(compile_inputs),
                 )?;
-                crate::build_cache::sync_dir(&staged_dirs.staging_dir)
-                    .map_err(|error| format!("sync build dir: {error}"))?;
             }
         }
-        let mut applied_dirs = Vec::new();
+        let mut applied_dirs = std::collections::BTreeSet::new();
+        if !skip && publish_receipt {
+            applied_dirs.insert(staged_dirs.staging_dir.clone());
+        }
         for edit in &edits {
             edit.apply_staged(user, false)?;
             applied += 1;
-            if let Some(parent) = edit_path(user, &edit.relative)?.parent() {
-                applied_dirs.push(parent.to_path_buf());
-            }
-        }
-        if !applied_dirs.is_empty() {
-            crate::build_cache::sync_dirs(applied_dirs)
-                .map_err(|error| format!("sync applied input dirs: {error}"))?;
-        }
-        if !skip {
-            if versioned_build {
-                promote_versioned_build(&staged_dirs.staging_dir, user)?;
-            } else {
-                promote_build(&staged_dirs.staging_dir, &build)?;
-            }
-            if !publish_receipt {
-                let _ = fs::remove_file(user.join(INPUT_CACHE));
-            }
+            let path = edit_path(user, &edit.relative)?;
+            crate::build_cache::push_ancestor_dirs(&mut applied_dirs, user, &path);
         }
         if !skip || !edits.is_empty() {
-            crate::build_cache::sync_dir(user)
-                .map_err(|error| format!("sync runtime dir: {error}"))?;
-            crate::build_cache::fullsync_barrier(user)
-                .map_err(|error| format!("flush runtime dir: {error}"))?;
+            crate::build_cache::flush_and_commit_note(
+                applied_dirs,
+                user,
+                |error| format!("sync runtime dir: {error}"),
+                || {
+                    if !skip {
+                        if versioned_build {
+                            promote_versioned_build(&staged_dirs.staging_dir, user)?;
+                        } else {
+                            promote_build(&staged_dirs.staging_dir, &build)?;
+                        }
+                        if !publish_receipt {
+                            let _ = fs::remove_file(user.join(INPUT_CACHE));
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
         }
         Ok(if skip {
             DeployStep::Skip
@@ -1054,14 +1068,7 @@ fn deploy_package_with_mode(
         }
     }
     if publish.is_ok() && !skip && publish_receipt {
-        let final_build = if versioned_build {
-            runtime_build_dir(user).ok()
-        } else {
-            Some(build.clone())
-        };
-        if let Some(final_build) = final_build {
-            persist_deploy_input_cache(control_root, dirs, &final_build, inputs, &file_hashes);
-        }
+        persist_deploy_input_cache(control_root, dirs, &file_hashes);
     }
     publish
 }
@@ -1559,7 +1566,6 @@ fn remove_retired_build(user: &Path, build: &Path) -> io::Result<()> {
         if !metadata.is_file()
             || (name != RECEIPT
                 && name != SCHEMA_RECEIPT
-                && name != crate::build_cache::ARTIFACT_INDEX_FILE
                 && receipt.outputs.get(Path::new(&name)) != Some(&metadata.len()))
         {
             return Ok(());
@@ -1691,35 +1697,55 @@ fn cache_clock_valid(recorded_at: i64) -> bool {
     recorded_at > 0 && current_unix_secs().is_some_and(|now| now >= recorded_at)
 }
 
+fn dirs_keep_ctime(control_root: &Path, dirs: &RuntimeDirs) -> bool {
+    dir_keeps_ctime(&dirs.user_data_dir)
+        && dir_keeps_ctime(&dirs.shared_data_dir)
+        && dir_keeps_ctime(control_root)
+        && (dirs.prebuilt_data_dir == dirs.shared_data_dir.join("build")
+            || !dirs.prebuilt_data_dir.is_dir()
+            || dir_keeps_ctime(&dirs.prebuilt_data_dir))
+}
+
+fn load_input_cache(control_root: &Path, dirs: &RuntimeDirs) -> Option<InputCache> {
+    if !dirs_keep_ctime(control_root, dirs) {
+        return None;
+    }
+    let bytes = read_regular_bytes(&dirs.user_data_dir.join(INPUT_CACHE)).ok()?;
+    let cache: InputCache = serde_json::from_slice(&bytes).ok()?;
+    (cache.version == INPUT_CACHE_VERSION && cache_clock_valid(cache.recorded_at)).then_some(cache)
+}
+
+fn load_input_files_cache(control_root: &Path, dirs: &RuntimeDirs) -> Option<InputFilesCache> {
+    if !dirs_keep_ctime(control_root, dirs) {
+        return None;
+    }
+    read_valid_input_files_cache(&dirs.user_data_dir)
+}
+
 fn check_package_receipt(
     control_root: &Path,
     dirs: &RuntimeDirs,
     build: &Path,
 ) -> Result<([u8; 32], bool), String> {
-    let cache_path = dirs.user_data_dir.join(INPUT_CACHE);
-    let existing_cache = read_regular_bytes(&cache_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<InputCache>(&bytes).ok())
-        .filter(|cache| cache.version == INPUT_CACHE_VERSION && cache_clock_valid(cache.recorded_at));
+    if !dirs_keep_ctime(control_root, dirs) {
+        let inputs = input_signature(control_root, dirs, file_hash)?;
+        return Ok((inputs, receipt_matches(build, &inputs)));
+    }
+    let existing_cache = load_input_cache(control_root, dirs);
     let cutoff = input_stat_cutoff().ok();
     let walked = walk_input_stats(control_root, dirs, cutoff);
 
     // Fast path: every file stat is cacheable and the aggregate stat digest matches.
     if let (Ok(ref walked), Some(cache)) = (&walked, &existing_cache) {
         if let Some(stats) = walked.aggregate_stats {
-            if cache.stats == stats && receipt_matches_with_cache(build, &cache.inputs, Some(cache), cutoff) {
+            if cache.stats == stats && receipt_matches(build, &cache.inputs) {
                 return Ok((cache.inputs, true));
             }
         }
     }
 
     // Incremental path: load per-file cache only when the fast aggregate check misses.
-    let files_cache_path = dirs.user_data_dir.join(INPUT_FILES_CACHE);
-    let cached_files_map = read_regular_bytes(&files_cache_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<InputFilesCache>(&bytes).ok())
-        .filter(|fc| fc.version == INPUT_CACHE_VERSION && cache_clock_valid(fc.recorded_at))
-        .map(|fc| fc.files);
+    let cached_files_map = load_input_files_cache(control_root, dirs).map(|fc| fc.files);
     let mut next_files = BTreeMap::<String, CachedFile>::new();
     let inputs = match walked {
         Ok(ref walked) => {
@@ -1729,7 +1755,7 @@ fn check_package_receipt(
         Err(_) => input_signature(control_root, dirs, file_hash)?,
     };
 
-    let matched = receipt_matches_with_cache(build, &inputs, existing_cache.as_ref(), cutoff);
+    let matched = receipt_matches(build, &inputs);
     if !next_files.is_empty() {
         if let Some(recorded_at) = current_unix_secs() {
             if let Ok(bytes) = serde_json::to_vec(&InputFilesCache {
@@ -1737,7 +1763,7 @@ fn check_package_receipt(
                 recorded_at,
                 files: next_files,
             }) {
-                let _ = crate::write_file_atomic(&files_cache_path, &bytes);
+                let _ = crate::write_file_atomic(&dirs.user_data_dir.join(INPUT_FILES_CACHE), &bytes);
             }
         }
     }
@@ -1752,18 +1778,14 @@ fn check_package_receipt(
             })
         {
             if let Some(recorded_at) = current_unix_secs() {
-                let (schema_receipt_stat, schema_receipt_sha256) =
-                    cached_schema_receipt_entry(build, existing_cache.as_ref(), cutoff);
                 let updated = InputCache {
                     version: INPUT_CACHE_VERSION,
                     recorded_at,
                     stats,
                     inputs,
-                    schema_receipt_stat,
-                    schema_receipt_sha256,
                 };
                 if let Ok(bytes) = serde_json::to_vec(&updated) {
-                    let _ = crate::write_file_atomic(&cache_path, &bytes);
+                    let _ = crate::write_file_atomic(&dirs.user_data_dir.join(INPUT_CACHE), &bytes);
                 }
             }
         }
@@ -1774,10 +1796,11 @@ fn check_package_receipt(
 fn persist_deploy_input_cache(
     control_root: &Path,
     dirs: &RuntimeDirs,
-    build: &Path,
-    inputs: [u8; 32],
     file_hashes: &HashMap<PathBuf, (InputStat, [u8; 32])>,
 ) {
+    if !dirs_keep_ctime(control_root, dirs) {
+        return;
+    }
     let Some(recorded_at) = current_unix_secs() else {
         return;
     };
@@ -1807,40 +1830,17 @@ fn persist_deploy_input_cache(
         if let Ok(bytes) = serde_json::to_vec(&InputFilesCache {
             version: INPUT_CACHE_VERSION,
             recorded_at,
-            files: files.clone(),
+            files,
         }) {
             let _ = crate::write_file_atomic(&dirs.user_data_dir.join(INPUT_FILES_CACHE), &bytes);
-        }
-    }
-    // Only compute the aggregate stat cache when every file stat is already older than cutoff.
-    if let Some(stats) = walked.aggregate_stats {
-        // A file edited since the build started must not be paired with the old content digest.
-        let unchanged = compute_signature_from_walked(
-            control_root,
-            &walked,
-            Some(&files),
-            &mut BTreeMap::new(),
-        )
-        .is_ok_and(|current| current == inputs);
-        if unchanged && input_stat_signature(control_root, dirs).is_ok_and(|c| c == stats) {
-            let (schema_receipt_stat, schema_receipt_sha256) =
-                cached_schema_receipt_entry(build, None, cutoff);
-            let cache = InputCache {
-                version: INPUT_CACHE_VERSION,
-                recorded_at,
-                stats,
-                inputs,
-                schema_receipt_stat,
-                schema_receipt_sha256,
-            };
-            if let Ok(bytes) = serde_json::to_vec(&cache) {
-                let _ = crate::write_file_atomic(&dirs.user_data_dir.join(INPUT_CACHE), &bytes);
-            }
         }
     }
 }
 
 fn read_valid_input_files_cache(user_data_dir: &Path) -> Option<InputFilesCache> {
+    if !dir_keeps_ctime(user_data_dir) {
+        return None;
+    }
     let bytes = read_regular_bytes(&user_data_dir.join(INPUT_FILES_CACHE)).ok()?;
     let cache: InputFilesCache = serde_json::from_slice(&bytes).ok()?;
     (cache.version == INPUT_CACHE_VERSION && cache_clock_valid(cache.recorded_at)).then_some(cache)
@@ -1850,7 +1850,7 @@ fn load_cached_file_hashes(
     control_root: &Path,
     dirs: &RuntimeDirs,
 ) -> HashMap<PathBuf, (InputStat, [u8; 32])> {
-    let Some(cache) = read_valid_input_files_cache(&dirs.user_data_dir) else {
+    let Some(cache) = load_input_files_cache(control_root, dirs) else {
         return HashMap::new();
     };
     cache
@@ -1900,10 +1900,6 @@ struct InputCache {
     recorded_at: i64,
     stats: [u8; 32],
     inputs: [u8; 32],
-    #[serde(default)]
-    schema_receipt_stat: Option<InputStat>,
-    #[serde(default)]
-    schema_receipt_sha256: Option<[u8; 32]>,
 }
 
 fn cache_file_key(bucket: &str, relative: &Path) -> String {
@@ -1958,15 +1954,12 @@ fn walk_input_stats(
     cutoff: Option<i64>,
 ) -> Result<WalkedInputs, String> {
     let mut all_cacheable = cutoff.is_some();
-    let user_keeps_ctime = dir_keeps_ctime(&dirs.user_data_dir);
-    let shared_keeps_ctime = dir_keeps_ctime(&dirs.shared_data_dir);
-    let mut collect = |root: &Path, shared: bool, keeps_ctime: bool| -> Result<BTreeMap<PathBuf, WalkedFile>, String> {
+    let mut collect = |root: &Path, shared: bool| -> Result<BTreeMap<PathBuf, WalkedFile>, String> {
         let mut files = BTreeMap::new();
         walk_files(root, shared, &mut |relative, path| {
             if shared || !LUA_RUNTIME_STATE.iter().any(|name| relative == Path::new(name)) {
                 let stat = input_stat(path)?;
-                let cacheable = keeps_ctime
-                    && is_stat_cacheable(&stat, cutoff)
+                let cacheable = is_stat_cacheable(&stat, cutoff)
                     && !(stat.length == 0 && is_non_empty_expected_input(relative));
                 if !cacheable {
                     all_cacheable = false;
@@ -1985,8 +1978,8 @@ fn walk_input_stats(
         .map_err(|error| format!("read deployment inputs: {error}"))?;
         Ok(files)
     };
-    let shared = collect(&dirs.shared_data_dir, true, shared_keeps_ctime)?;
-    let mut user = collect(&dirs.user_data_dir, false, user_keeps_ctime)?;
+    let shared = collect(&dirs.shared_data_dir, true)?;
+    let mut user = collect(&dirs.user_data_dir, false)?;
     for name in LUA_RUNTIME_STATE {
         if let Some((path, template)) = shared.get_key_value(Path::new(name)) {
             user.insert(
@@ -2001,10 +1994,7 @@ fn walk_input_stats(
     }
     let prebuilt = (dirs.prebuilt_data_dir != dirs.shared_data_dir.join("build")
         && dirs.prebuilt_data_dir.is_dir())
-    .then(|| {
-        let keeps = dir_keeps_ctime(&dirs.prebuilt_data_dir);
-        collect(&dirs.prebuilt_data_dir, true, keeps)
-    })
+    .then(|| collect(&dirs.prebuilt_data_dir, true))
     .transpose()?;
     if let Some(path) = control_user_words(
         control_root,
@@ -2012,9 +2002,7 @@ fn walk_input_stats(
         user.contains_key(Path::new(crate::user_words::USER_DICTIONARY)),
     ) {
         let stat = input_stat(&path).map_err(|error| format!("read deployment inputs: {error}"))?;
-        let cacheable = dir_keeps_ctime(control_root)
-            && is_stat_cacheable(&stat, cutoff)
-            && stat.length > 0;
+        let cacheable = is_stat_cacheable(&stat, cutoff) && stat.length > 0;
         all_cacheable &= cacheable;
         user.insert(
             PathBuf::from(crate::user_words::USER_DICTIONARY),
@@ -2136,94 +2124,37 @@ fn compute_signature_from_walked(
     Ok(hash.finalize().into())
 }
 
-fn cached_schema_receipt_entry(
-    build: &Path,
-    existing: Option<&InputCache>,
-    cutoff: Option<i64>,
-) -> (Option<InputStat>, Option<[u8; 32]>) {
-    let path = build.join(SCHEMA_RECEIPT);
-    let Ok(stat) = input_stat(&path) else {
-        return (None, None);
-    };
-    if !is_stat_cacheable(&stat, cutoff) {
-        return (None, None);
-    }
-    if let Some(cache) = existing {
-        if cache.schema_receipt_stat.as_ref() == Some(&stat) {
-            if let Some(sha) = cache.schema_receipt_sha256 {
-                return (Some(stat), Some(sha));
-            }
-        }
-    }
-    let Ok(sha) = file_hash(&path) else {
-        return (None, None);
-    };
-    if input_stat(&path).is_ok_and(|after| after == stat) {
-        (Some(stat), Some(sha))
-    } else {
-        (None, None)
-    }
-}
-
-fn receipt_matches(build: &Path, inputs: &[u8; 32]) -> bool {
-    receipt_matches_with_cache(build, inputs, None, None)
-}
-
-fn receipt_matches_with_cache(
-    build: &Path,
-    inputs: &[u8; 32],
-    cache: Option<&InputCache>,
-    cutoff: Option<i64>,
-) -> bool {
+fn receipt_outputs_valid(build: &Path, receipt: &Receipt) -> bool {
     (|| {
-        let receipt: Receipt =
-            serde_json::from_slice(&read_regular_bytes(&build.join(RECEIPT)).ok()?).ok()?;
-        if receipt.package_inputs != *inputs {
-            return Some(false);
-        }
         let schema_path = build.join(SCHEMA_RECEIPT);
         let schema_meta = fs::symlink_metadata(&schema_path).ok()?;
         if !schema_meta.is_file() || schema_meta.len() == 0 {
             return Some(false);
         }
-        let schema_receipt = match cache.and_then(|c| {
-            let cached_stat = c.schema_receipt_stat.as_ref()?;
-            let cached_sha = c.schema_receipt_sha256?;
-            let cur = input_stat(&schema_path).ok()?;
-            (cur.length > 0 && cur == *cached_stat && is_stat_cacheable(&cur, cutoff))
-                .then_some(cached_sha)
-        }) {
-            Some(sha) => sha,
-            None => file_hash(&schema_path).ok()?,
-        };
-        if receipt.schema_receipt != schema_receipt {
+        if receipt.schema_receipt != raw_file_hash(&schema_path).ok()?.0 {
             return Some(false);
         }
-        let outputs = outputs(build).ok()?;
-        Some(receipt.outputs == outputs)
+        Some(receipt.outputs == outputs(build).ok()?)
     })() == Some(true)
 }
 
-fn previous_receipt_outputs_valid(build: &Path, receipt: &Receipt) -> bool {
-    (|| {
-        let schema_receipt = file_hash(&build.join(SCHEMA_RECEIPT)).ok()?;
-        if receipt.schema_receipt != schema_receipt {
-            return Some(false);
-        }
-        let outputs = outputs(build).ok()?;
-        Some(receipt.outputs == outputs)
-    })() == Some(true)
+fn receipt_matches(build: &Path, inputs: &[u8; 32]) -> bool {
+    read_regular_bytes(&build.join(RECEIPT))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Receipt>(&bytes).ok())
+        .is_some_and(|receipt| {
+            receipt.package_inputs == *inputs && receipt_outputs_valid(build, &receipt)
+        })
 }
 
 fn previous_compile_inputs_match(build: &Path, compile_inputs: &[u8; 32]) -> bool {
-    (|| {
-        let receipt: Receipt =
-            serde_json::from_slice(&read_regular_bytes(&build.join(RECEIPT)).ok()?).ok()?;
-        if receipt.compile_inputs.as_ref() != Some(compile_inputs) {
-            return Some(false);
-        }
-        Some(previous_receipt_outputs_valid(build, &receipt))
-    })() == Some(true)
+    read_regular_bytes(&build.join(RECEIPT))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Receipt>(&bytes).ok())
+        .is_some_and(|receipt| {
+            receipt.compile_inputs.as_ref() == Some(compile_inputs)
+                && receipt_outputs_valid(build, &receipt)
+        })
 }
 
 fn write_receipt_with_compile(
@@ -2234,8 +2165,9 @@ fn write_receipt_with_compile(
     let receipt = Receipt {
         package_inputs: inputs,
         compile_inputs,
-        schema_receipt: file_hash(&build.join(SCHEMA_RECEIPT))
-            .map_err(|error| error.to_string())?,
+        schema_receipt: raw_file_hash(&build.join(SCHEMA_RECEIPT))
+            .map_err(|error| error.to_string())?
+            .0,
         outputs: outputs(build).map_err(|error| error.to_string())?,
     };
     let bytes = serde_json::to_vec(&receipt).map_err(|error| error.to_string())?;
@@ -2247,10 +2179,7 @@ fn outputs(build: &Path) -> io::Result<BTreeMap<PathBuf, u64>> {
     for entry in fs::read_dir(build)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name == RECEIPT
-            || name == SCHEMA_RECEIPT
-            || name == crate::build_cache::ARTIFACT_INDEX_FILE
-        {
+        if name == RECEIPT || name == SCHEMA_RECEIPT {
             continue;
         }
         let metadata = fs::symlink_metadata(entry.path())?;
@@ -2278,15 +2207,20 @@ fn outputs(build: &Path) -> io::Result<BTreeMap<PathBuf, u64>> {
     Ok(outputs)
 }
 
-fn file_hash(path: &Path) -> io::Result<[u8; 32]> {
+fn raw_file_hash(path: &Path) -> io::Result<([u8; 32], u64)> {
     let mut hash = Sha256::new();
     let bytes = io::copy(&mut io::BufReader::new(regular_file(path)?), &mut hash)?;
+    Ok((hash.finalize().into(), bytes))
+}
+
+fn file_hash(path: &Path) -> io::Result<[u8; 32]> {
+    let (digest, bytes) = raw_file_hash(path)?;
     FILES_HASHED.with(|c| c.set(c.get() + 1));
     BYTES_HASHED.with(|c| c.set(c.get() + bytes));
     if is_dict_path(path) {
         DICT_FILES_HASHED.with(|c| c.set(c.get() + 1));
     }
-    Ok(hash.finalize().into())
+    Ok(digest)
 }
 
 fn record_full_input_check() {
@@ -3527,15 +3461,8 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_secs(3));
         assert!(package_receipt_matches(root, &dirs));
 
-        // An input edited while the build ran must not be stored as the build's own.
-        let cache_path = dirs.user_data_dir.join(INPUT_CACHE);
-        fs::remove_file(&cache_path).unwrap();
-        persist_deploy_input_cache(root, &dirs, &build, [7; 32], &HashMap::new());
-        assert!(!cache_path.exists());
-        persist_deploy_input_cache(root, &dirs, &build, inputs, &HashMap::new());
-        assert!(cache_path.is_file());
-
         // 6. Mismatched InputCache version must not hit fast path.
+        let cache_path = dirs.user_data_dir.join(INPUT_CACHE);
         let mut cache: serde_json::Value =
             serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
         cache["version"] = serde_json::json!(INPUT_CACHE_VERSION + 1);
@@ -4362,41 +4289,101 @@ mod tests {
         assert_eq!(sig3, sig4, "ordinary lua module edits remain runtime-only");
     }
 
-    #[cfg(unix)]
     #[test]
-    fn dir_keeps_ctime_returns_false_and_caches_permission_denied_dir() {
-        use std::os::unix::fs::PermissionsExt;
-        const CHILD_ENV: &str = "KEYTAO_CTIME_PERM_CHILD";
-        const TEST_NAME: &str =
-            "isolated_deploy::tests::dir_keeps_ctime_returns_false_and_caches_permission_denied_dir";
-        if let Some(dir_path) = std::env::var_os(CHILD_ENV) {
-            let p = Path::new(&dir_path);
-            assert!(!dir_keeps_ctime(p), "PermissionDenied directory must return false");
-            assert!(!dir_keeps_ctime(p), "cached PermissionDenied directory must keep returning false");
-            // Ensure no probe files were left behind.
-            assert!(fs::read_dir(p).unwrap().next().is_none());
-            return;
-        }
+    fn validate_only_and_full_failure_returns_full_compile_error() {
         let dir = crate::preview::PreviewDirectory::create().unwrap();
-        let ro = dir.path().join("no_write_perm");
-        fs::create_dir_all(&ro).unwrap();
-        fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST_NAME, "--nocapture"])
-            .env(CHILD_ENV, &ro)
-            .output()
-            .unwrap();
-        let _ = fs::set_permissions(&ro, fs::Permissions::from_mode(0o755));
+        let root = dir.path();
+        let shared = root.join("shared");
+        let key = "builtin/validate-both-fail";
+        let dirs = write_minimal_package_fixture(root, &shared, key, "双败词");
+        fs::create_dir_all(dirs.user_data_dir.join("lua")).unwrap();
+        fs::write(dirs.user_data_dir.join("lua/helper.lua"), "return 1\n").unwrap();
+
+        deploy_package_with_mode(root, &dirs, None, true, |stage, _| {
+            mock_compile_ok(stage, b"gen1")
+        })
+        .unwrap();
+
+        fs::write(dirs.user_data_dir.join("lua/helper.lua"), "return 2\n").unwrap();
+        let err = deploy_package_with_mode(root, &dirs, None, true, |_stage, mode| match mode {
+            CompileMode::ValidateOnly => Err("validate-only internal error".into()),
+            CompileMode::Full => Err("real full compile error".into()),
+        })
+        .unwrap_err();
         assert!(
-            output.status.success(),
-            "child failed:\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            err.contains("real full compile error") && !err.contains("validate-only internal error"),
+            "expected full compile error, got: {err}"
         );
     }
 
     #[test]
-    fn review2_q2_no_ctime_fs_must_not_trust_input_files_cache_during_deploy() {
+    fn failed_flush_never_publishes_deploy_receipt() {
+        let dir = crate::preview::PreviewDirectory::create().unwrap();
+        let root = dir.path();
+        let shared = root.join("shared");
+        let key = "builtin/failed-flush";
+        let dirs = write_minimal_package_fixture(root, &shared, key, "落盘词");
+
+        crate::set_fail_next_sync_dir_for_test(true);
+        let res = deploy_package_with_mode(root, &dirs, None, true, |stage, _| {
+            mock_compile_ok(stage, b"gen1")
+        });
+        crate::set_fail_next_sync_dir_for_test(false);
+        assert!(res.is_err(), "injected sync_dir failure must abort deploy");
+        assert!(
+            !runtime_build_dir(&dirs.user_data_dir).is_ok_and(|b| b.join(RECEIPT).exists()),
+            "failed flush must never leave a published receipt"
+        );
+    }
+
+    #[test]
+    fn fs_type_ctime_classification_and_read_only_dir() {
+        assert!(apple_fs_keeps_ctime("apfs", false));
+        assert!(apple_fs_keeps_ctime("hfs", false));
+        assert!(!apple_fs_keeps_ctime("msdos", false));
+        assert!(!apple_fs_keeps_ctime("exfat", false));
+        assert!(!apple_fs_keeps_ctime("smbfs", false));
+        assert!(!apple_fs_keeps_ctime("nfs", false));
+        assert!(apple_fs_keeps_ctime("msdos", true));
+
+        for magic in [
+            0xEF53, 0x5846_5342, 0x9123_683E, 0xF2F5_2010, 0x0102_1994, 0x2FC1_2FC1, 0xCA45_1A4E,
+        ] {
+            assert!(linux_fs_keeps_ctime(magic, false), "magic {magic:#x}");
+        }
+        for magic in [0x6573_5546, 0x794C_7630, 0x4D44, 0xFF53_4D42, 0x6969, 0x5AA2_A5A5] {
+            assert!(!linux_fs_keeps_ctime(magic, false), "magic {magic:#x}");
+            assert!(linux_fs_keeps_ctime(magic, true), "read-only magic {magic:#x}");
+        }
+
+        assert!(windows_fs_keeps_ctime("NTFS", false));
+        assert!(windows_fs_keeps_ctime("ReFS", false));
+        assert!(!windows_fs_keeps_ctime("FAT32", false));
+        assert!(!windows_fs_keeps_ctime("exFAT", false));
+        assert!(!windows_fs_keeps_ctime("FUSE", false));
+        assert!(windows_fs_keeps_ctime("FAT32", true));
+
+        // On a real read-only directory on this host, dir_keeps_ctime writes no probe files
+        // and still reports true on APFS/ext4/NTFS.
+        let dir = crate::preview::PreviewDirectory::create().unwrap();
+        let ro = dir.path().join("ro_bundled");
+        fs::create_dir_all(&ro).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        assert!(dir_keeps_ctime(&ro), "read-only dir on host fs must keep ctime");
+        assert!(fs::read_dir(&ro).unwrap().next().is_none(), "must not create probe files");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&ro, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    #[test]
+    fn no_ctime_fs_ignores_and_does_not_write_deploy_caches() {
         let dir = crate::preview::PreviewDirectory::create().unwrap();
         let root = dir.path();
         let shared = root.join("shared");
@@ -4422,11 +4409,7 @@ mod tests {
         let (_, matched) = check_package_receipt(root, &dirs, &build).unwrap();
         assert!(matched);
 
-        // Model a filesystem without usable ctime (e.g. Android /sdcard FUSE/FAT):
-        // the file's content changed while its stat (dev/ino/len/mtime/ctime) still
-        // matches the cached entry in `.keytao-package-input-files.json`.
-        // Use `keytao.user.dict.yaml` (cloned, never hardlinked) so macOS APFS
-        // `hard_link` does not incidentally bump `ctime` during `prepare_stage_dir`.
+        // Poison `.keytao-package-input-files.json` so trusting it would publish a stale digest.
         let fc_path = dirs.user_data_dir.join(INPUT_FILES_CACHE);
         let mut fc: InputFilesCache = serde_json::from_slice(&fs::read(&fc_path).unwrap()).unwrap();
         let entry = fc
@@ -4442,13 +4425,18 @@ mod tests {
         let deploy_res = deploy_package_with_mode(root, &dirs, None, true, |stage, _mode| {
             mock_compile_ok(stage, b"gen2")
         });
+        let cache_path = dirs.user_data_dir.join(INPUT_CACHE);
+        let _ = fs::remove_file(&cache_path);
+        let _ = fs::remove_file(&fc_path);
+        let build_after = runtime_build_dir(&dirs.user_data_dir).unwrap();
+        let check_res = check_package_receipt(root, &dirs, &build_after);
         set_force_no_ctime_for_test(false);
         deploy_res.unwrap();
+        assert!(check_res.unwrap().1);
+        assert!(!cache_path.exists(), "no-ctime fs must not write INPUT_CACHE");
+        assert!(!fc_path.exists(), "no-ctime fs must not write INPUT_FILES_CACHE");
 
-        // The published receipt must record the REAL content digest of `keytao.user.dict.yaml`,
-        // not the stale cached digest from `.keytao-package-input-files.json`.
         let real_inputs = input_signature_runtime(root, &dirs, file_hash).unwrap();
-        let build_after = runtime_build_dir(&dirs.user_data_dir).unwrap();
         let receipt: Receipt =
             serde_json::from_slice(&fs::read(build_after.join(RECEIPT)).unwrap()).unwrap();
         assert_eq!(
@@ -4458,7 +4446,7 @@ mod tests {
     }
 
     #[test]
-    fn review2_q4_build_dir_must_not_contain_untracked_files_breaking_alpha4_receipt() {
+    fn build_dir_receipt_outputs_match_alpha4_check() {
         let dir = crate::preview::PreviewDirectory::create().unwrap();
         let root = dir.path();
         let shared = root.join("shared");

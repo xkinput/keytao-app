@@ -11,27 +11,16 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, Read},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{Instant, SystemTime},
+    time::SystemTime,
 };
 
-static SYNC_BARRIER_NS: AtomicU64 = AtomicU64::new(0);
-static SYNC_BARRIER_FILES: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn reset_sync_barrier_counters() {
-    SYNC_BARRIER_NS.store(0, Ordering::Relaxed);
-    SYNC_BARRIER_FILES.store(0, Ordering::Relaxed);
+thread_local! {
+    static FAIL_NEXT_SYNC_DIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub(crate) fn sync_barrier_counters() -> (u64, u64) {
-    (SYNC_BARRIER_NS.load(Ordering::Relaxed), SYNC_BARRIER_FILES.load(Ordering::Relaxed))
-}
-
-fn record_sync(started: Instant, files: u64) {
-    SYNC_BARRIER_NS.fetch_add(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
-    if files > 0 {
-        SYNC_BARRIER_FILES.fetch_add(files, Ordering::Relaxed);
-    }
+#[doc(hidden)]
+pub fn set_fail_next_sync_dir_for_test(fail: bool) {
+    FAIL_NEXT_SYNC_DIR.with(|c| c.set(fail));
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -61,14 +50,14 @@ fn fsync_handle(file: &fs::File) -> io::Result<()> {
 
 /// Flush a still-open handle (`libc::fsync` on macOS/iOS, `fsync` on Linux/Android, `FlushFileBuffers` on Windows).
 pub fn sync_open_file(file: &fs::File) -> io::Result<()> {
-    let started = Instant::now();
-    let res = fsync_handle(file);
-    record_sync(started, 1);
-    res
+    fsync_handle(file)
 }
 
 /// Flush a directory entry table (no-op on Windows).
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    if FAIL_NEXT_SYNC_DIR.with(|c| c.replace(false)) {
+        return Err(io::Error::other("injected sync_dir failure"));
+    }
     #[cfg(target_os = "windows")]
     {
         let _ = dir;
@@ -76,10 +65,7 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let started = Instant::now();
-        let res = fs::File::open(dir).and_then(|f| fsync_handle(&f));
-        record_sync(started, 0);
-        res
+        fs::File::open(dir).and_then(|f| fsync_handle(&f))
     }
 }
 
@@ -90,26 +76,48 @@ pub fn sync_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
+/// Record `path`'s parent and every ancestor up to `root` so newly created nested folders are flushed.
+pub fn push_ancestor_dirs(dirs: &mut BTreeSet<PathBuf>, root: &Path, path: &Path) {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if !dirs.insert(dir.to_path_buf()) || dir == root {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
+/// Shared durability order: flush target folders first, then write the completion note,
+/// then flush `note_dir` and issue `fullsync_barrier`.
+pub fn flush_and_commit_note<T, E>(
+    pre_dirs: impl IntoIterator<Item = PathBuf>,
+    note_dir: &Path,
+    map_io: impl Fn(io::Error) -> E,
+    commit_note: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    sync_dirs(pre_dirs).map_err(&map_io)?;
+    let out = commit_note()?;
+    sync_dir(note_dir).map_err(&map_io)?;
+    fullsync_barrier(note_dir).map_err(&map_io)?;
+    Ok(out)
+}
+
 /// Single drive-cache barrier at the end (`F_FULLFSYNC` on macOS/iOS; no-op elsewhere).
 pub fn fullsync_barrier(dir: &Path) -> io::Result<()> {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         use std::os::fd::AsRawFd;
-        let started = Instant::now();
         let file = fs::File::open(dir)?;
         let fd = file.as_raw_fd();
-        let res = if unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) } == 0 {
-            Ok(())
+        if unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL | libc::ENOTTY)) {
+            fsync_fd(fd)
         } else {
-            let err = io::Error::last_os_error();
-            if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL | libc::ENOTTY)) {
-                fsync_fd(fd)
-            } else {
-                Err(err)
-            }
-        };
-        record_sync(started, 0);
-        res
+            Err(err)
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     {
@@ -127,14 +135,9 @@ pub(crate) fn sync_stage_build_dir(build_dir: &Path) -> io::Result<()> {
         }
         let path = entry.path();
         #[cfg(target_os = "windows")]
-        {
-            let started = Instant::now();
-            let res = crate::deployment_markers::retry_windows_build_io(|| {
-                fs::File::options().write(true).open(&path)?.sync_all()
-            });
-            record_sync(started, 1);
-            res?;
-        }
+        crate::deployment_markers::retry_windows_build_io(|| {
+            fs::File::options().write(true).open(&path)?.sync_all()
+        })?;
         #[cfg(not(target_os = "windows"))]
         sync_open_file(&fs::File::open(&path)?)?;
     }
