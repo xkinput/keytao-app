@@ -27,6 +27,7 @@ public enum KeyTaoCommandType {
     public static let floating = "floating"
     public static let oneHanded = "oneHanded"
     public static let setting = "setting"
+    public static let handwriting = "handwriting"
 }
 
 public struct KeyTaoKeyCommand: Codable, Equatable {
