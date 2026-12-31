@@ -23,6 +23,7 @@ final class KeyTaoIOSHandwritingPadView: UIView {
         let padBackground: UIColor
         let padBorder: UIColor
         let ink: UIColor
+        let paleStroke: UIColor
         let fnBackground: UIColor
         let fnBorder: UIColor
         let accent: UIColor
@@ -115,23 +116,20 @@ final class KeyTaoIOSHandwritingPadView: UIView {
         buttonIconLabel.isUserInteractionEnabled = false
         actionButton.addSubview(buttonIconLabel)
 
-        buttonTitleLabel.font = .systemFont(ofSize: 16, weight: .semibold)
         buttonTitleLabel.textAlignment = .center
         buttonTitleLabel.lineBreakMode = .byTruncatingTail
         buttonTitleLabel.adjustsFontSizeToFitWidth = true
-        buttonTitleLabel.minimumScaleFactor = 0.80
+        buttonTitleLabel.minimumScaleFactor = 0.78
         buttonTitleLabel.isUserInteractionEnabled = false
         actionButton.addSubview(buttonTitleLabel)
 
-        buttonSizeLabel.font = .systemFont(ofSize: 13, weight: .medium)
         buttonSizeLabel.textAlignment = .center
         buttonSizeLabel.isUserInteractionEnabled = false
         actionButton.addSubview(buttonSizeLabel)
 
-        buttonProgressLabel.font = .monospacedDigitSystemFont(ofSize: 14, weight: .semibold)
         buttonProgressLabel.textAlignment = .left
         buttonProgressLabel.adjustsFontSizeToFitWidth = true
-        buttonProgressLabel.minimumScaleFactor = 0.82
+        buttonProgressLabel.minimumScaleFactor = 0.80
         buttonProgressLabel.isUserInteractionEnabled = false
         actionButton.addSubview(buttonProgressLabel)
 
@@ -139,8 +137,30 @@ final class KeyTaoIOSHandwritingPadView: UIView {
         buttonCloseLabel.isUserInteractionEnabled = false
         actionButton.addSubview(buttonCloseLabel)
 
+        updateButtonFonts()
+
         activeStrokePoints.reserveCapacity(128)
         committedStrokePaths.reserveCapacity(32)
+    }
+
+    private func updateButtonFonts() {
+        let titleBase = UIFont.systemFont(ofSize: 16, weight: .semibold)
+        buttonTitleLabel.font = UIFontMetrics(forTextStyle: .callout)
+            .scaledFont(for: titleBase, maximumPointSize: 19, compatibleWith: traitCollection)
+        let sizeBase = UIFont.systemFont(ofSize: 13, weight: .medium)
+        buttonSizeLabel.font = UIFontMetrics(forTextStyle: .footnote)
+            .scaledFont(for: sizeBase, maximumPointSize: 15, compatibleWith: traitCollection)
+        let progressBase = UIFont.monospacedDigitSystemFont(ofSize: 14, weight: .semibold)
+        buttonProgressLabel.font = UIFontMetrics(forTextStyle: .subheadline)
+            .scaledFont(for: progressBase, maximumPointSize: 17, compatibleWith: traitCollection)
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if previousTraitCollection?.preferredContentSizeCategory != traitCollection.preferredContentSizeCategory {
+            updateButtonFonts()
+            setNeedsLayout()
+        }
     }
 
     private func configureInkLayer(_ shape: CAShapeLayer) {
@@ -182,6 +202,17 @@ final class KeyTaoIOSHandwritingPadView: UIView {
 
     // MARK: - Theme & Palette
 
+    private static func blend(_ fg: KeyTaoRgba, over bg: KeyTaoRgba, alpha: Double) -> KeyTaoRgba {
+        let clamped = max(0.0, min(1.0, alpha))
+        let fgWithAlpha = KeyTaoRgba(
+            red: fg.red,
+            green: fg.green,
+            blue: fg.blue,
+            alpha: Int((clamped * 255.0).rounded())
+        )
+        return KeyTaoColorMath.compositeOver(fgWithAlpha, background: bg)
+    }
+
     static func resolvePalette(
         theme: KeyTaoImeTheme,
         keyStyle: KeyTaoImeTheme.KeyStyle,
@@ -199,11 +230,6 @@ final class KeyTaoIOSHandwritingPadView: UIView {
         let padBase = KeyTaoColorMath.compositeOver(keyStyle.background.rgba, background: keyboardBase)
         let fnBgRgba = KeyTaoColorMath.compositeOver(fnStyle.background.rgba, background: keyboardBase)
 
-        let rawFnBorder = fnStyle.borderColor.alpha >= 48
-            ? fnStyle.borderColor.rgba
-            : (keyStyle.borderColor.alpha >= 48 ? keyStyle.borderColor.rgba : fnBgRgba)
-        let fnBorderRgba = KeyTaoColorMath.compositeOver(rawFnBorder, background: padBase)
-
         let inkRgba = KeyTaoColorMath.readableForeground(
             preferred: keyStyle.foreground.rgba,
             over: padBase,
@@ -211,12 +237,70 @@ final class KeyTaoIOSHandwritingPadView: UIView {
             minRatio: 4.5
         )
 
+        // Practice cells outline & divider: prefer theme fnBorder/keyBorder/fnBg when clearly
+        // visible on padBase (contrast in [1.55, 3.2]); derive from ink over padBase on
+        // borderless/transparent themes (keytao.blank, keytao.flow) and soften overly dark
+        // function-key fills (keytao.keycap).
+        let rawFnBorder = fnStyle.borderColor.alpha >= 48
+            ? fnStyle.borderColor.rgba
+            : (keyStyle.borderColor.alpha >= 48 ? keyStyle.borderColor.rgba : fnBgRgba)
+        var fnBorderRgba = KeyTaoColorMath.compositeOver(rawFnBorder, background: padBase)
+        let rawBorderContrast = KeyTaoColorMath.contrastRatio(fnBorderRgba, padBase)
+        if rawBorderContrast < 1.55 {
+            var derived = blend(inkRgba, over: padBase, alpha: 0.22)
+            var a = 0.22
+            while KeyTaoColorMath.contrastRatio(derived, padBase) < 1.65 && a < 0.46 {
+                a += 0.03
+                derived = blend(inkRgba, over: padBase, alpha: a)
+            }
+            fnBorderRgba = derived
+        } else if rawBorderContrast > 3.2 {
+            var softened = fnBorderRgba
+            var a = 0.80
+            while KeyTaoColorMath.contrastRatio(softened, padBase) > 2.8 && a > 0.20 {
+                let candidate = blend(fnBorderRgba, over: padBase, alpha: a)
+                if KeyTaoColorMath.contrastRatio(candidate, padBase) < 1.65 { break }
+                softened = candidate
+                a -= 0.06
+            }
+            fnBorderRgba = softened
+        }
+
+        // Pale `手写` guide strokes: always genuinely pale relative to ink (>= 4.5:1) yet
+        // clearly visible over padBase (target contrast in [1.32, 1.80]).
+        var paleStrokeRgba = KeyTaoColorMath.compositeOver(fnBgRgba, background: padBase)
+        let rawPaleContrast = KeyTaoColorMath.contrastRatio(paleStrokeRgba, padBase)
+        if rawPaleContrast < 1.32 {
+            var derived = blend(inkRgba, over: padBase, alpha: 0.14)
+            var a = 0.14
+            while KeyTaoColorMath.contrastRatio(derived, padBase) < 1.38 && a < 0.36 {
+                a += 0.02
+                derived = blend(inkRgba, over: padBase, alpha: a)
+            }
+            paleStrokeRgba = derived
+        } else if rawPaleContrast > 1.80 {
+            var softened = paleStrokeRgba
+            var a = 0.80
+            while KeyTaoColorMath.contrastRatio(softened, padBase) > 1.72 && a >= 0.14 {
+                let candidate = blend(paleStrokeRgba, over: padBase, alpha: a)
+                if KeyTaoColorMath.contrastRatio(candidate, padBase) < 1.32 { break }
+                softened = candidate
+                a -= 0.06
+            }
+            paleStrokeRgba = softened
+        }
+
+        // Keep the theme's accent color untouched wherever it already achieves >= 4.5:1 with
+        // white or darkInk text.
+        let defaultAccent = isDark
+            ? KeyTaoRgba(red: 156, green: 194, blue: 255, alpha: 255)
+            : KeyTaoRgba(red: 47, green: 111, blue: 224, alpha: 255)
         let accentCandidates = [
             theme.ui.accentColor?.rgba,
             barStyle.selectedBorderColor.alpha >= 120 ? barStyle.selectedBorderColor.rgba : nil,
             barStyle.selectedBackground.alpha >= 120 ? barStyle.selectedBackground.rgba : nil,
             barStyle.selectedLabelColor.alpha >= 120 ? barStyle.selectedLabelColor.rgba : nil,
-            KeyTaoRgba(red: 47, green: 111, blue: 224, alpha: 255),
+            defaultAccent,
         ].compactMap { $0 }
         let accentRaw = KeyTaoColorMath.readableAccent(
             candidates: accentCandidates,
@@ -228,76 +312,119 @@ final class KeyTaoIOSHandwritingPadView: UIView {
 
         let white = KeyTaoRgba(red: 255, green: 255, blue: 255, alpha: 255)
         let darkInk = KeyTaoRgba(red: 16, green: 33, blue: 60, alpha: 255)
-        if !isDark {
-            // In light themes, keep crisp white button text (matching approved mockup) by
-            // deepening a mid-tone accent just enough to achieve >= 4.5:1 against white.
+        let preferredOnAccent = isDark ? darkInk : white
+        let alternateOnAccent = isDark ? white : darkInk
+        let onAccentRgba: KeyTaoRgba
+        if KeyTaoColorMath.contrastRatio(preferredOnAccent, accentRgba) >= 4.5 {
+            onAccentRgba = preferredOnAccent
+        } else if KeyTaoColorMath.contrastRatio(alternateOnAccent, accentRgba) >= 4.5 {
+            onAccentRgba = alternateOnAccent
+        } else {
+            // Only adjust a mid-luminance accent where neither white nor darkInk passes 4.5:1.
+            var adjusted = accentRgba
             var factor = 0.92
-            while KeyTaoColorMath.contrastRatio(white, accentRgba) < 4.55 && factor >= 0.55 {
-                accentRgba = KeyTaoRgba(
-                    red: max(0, Int((Double(accentRgba.red) * factor).rounded())),
-                    green: max(0, Int((Double(accentRgba.green) * factor).rounded())),
-                    blue: max(0, Int((Double(accentRgba.blue) * factor).rounded())),
+            while KeyTaoColorMath.contrastRatio(preferredOnAccent, adjusted) < 4.55 && factor >= 0.45 {
+                adjusted = KeyTaoRgba(
+                    red: max(0, min(255, Int((Double(accentRgba.red) * factor).rounded()))),
+                    green: max(0, min(255, Int((Double(accentRgba.green) * factor).rounded()))),
+                    blue: max(0, min(255, Int((Double(accentRgba.blue) * factor).rounded()))),
                     alpha: 255
                 )
                 factor -= 0.06
             }
+            accentRgba = adjusted
+            onAccentRgba = KeyTaoColorMath.readableForeground(
+                preferred: preferredOnAccent,
+                over: accentRgba,
+                fallbacks: [white, darkInk],
+                minRatio: 4.5
+            )
         }
-        let preferredOnAccent = isDark ? darkInk : white
-        let onAccentRgba = KeyTaoColorMath.readableForeground(
-            preferred: preferredOnAccent,
-            over: accentRgba,
-            fallbacks: [white, darkInk],
-            minRatio: 4.5
-        )
 
-        // 45% blend of function-key background over pad background (handwriting-download-2.html).
-        let fn45 = KeyTaoRgba(
-            red: fnBgRgba.red,
-            green: fnBgRgba.green,
-            blue: fnBgRgba.blue,
-            alpha: Int((255.0 * 0.45).rounded())
-        )
-        let trackRgba = KeyTaoColorMath.compositeOver(fn45, background: padBase)
-        let fillRgba = fnBorderRgba
+        // Downloading progress pill: quiet 45% track over padBase, clearly visible fill,
+        // and text >= 4.5:1 (close >= 3.5:1) against BOTH track and fill.
+        var trackRgba = blend(paleStrokeRgba, over: padBase, alpha: 0.45)
+        if KeyTaoColorMath.contrastRatio(trackRgba, padBase) < 1.10 {
+            trackRgba = blend(inkRgba, over: padBase, alpha: isDark ? 0.10 : 0.07)
+        }
+        var fillRgba = fnBorderRgba
+        if KeyTaoColorMath.contrastRatio(fillRgba, trackRgba) < 1.25 {
+            var derivedFill = blend(inkRgba, over: trackRgba, alpha: 0.16)
+            var a = 0.16
+            while KeyTaoColorMath.contrastRatio(derivedFill, trackRgba) < 1.30 && a < 0.34 {
+                a += 0.03
+                derivedFill = blend(inkRgba, over: trackRgba, alpha: a)
+            }
+            fillRgba = derivedFill
+        }
 
-        // Pick a progress text color that is >= 4.5:1 on BOTH the track and the filled bar.
         let textCandidates = [
             inkRgba,
             KeyTaoRgba(red: 18, green: 24, blue: 36, alpha: 255),
-            KeyTaoRgba(red: 255, green: 255, blue: 255, alpha: 255),
+            white,
         ]
-        var bestText = inkRgba
-        var bestMinRatio = 0.0
-        for candidate in textCandidates {
-            let r1 = KeyTaoColorMath.contrastRatio(candidate, trackRgba)
-            let r2 = KeyTaoColorMath.contrastRatio(candidate, fillRgba)
-            let m = min(r1, r2)
-            if m > bestMinRatio {
-                bestMinRatio = m
-                bestText = candidate
+        func pickBestText(track: KeyTaoRgba, fill: KeyTaoRgba) -> (KeyTaoRgba, Double) {
+            var best = inkRgba
+            var bestMin = 0.0
+            for candidate in textCandidates {
+                let m = min(
+                    KeyTaoColorMath.contrastRatio(candidate, track),
+                    KeyTaoColorMath.contrastRatio(candidate, fill)
+                )
+                if m > bestMin {
+                    bestMin = m
+                    best = candidate
+                }
+            }
+            return (best, bestMin)
+        }
+
+        var (bestText, bestMinRatio) = pickBestText(track: trackRgba, fill: fillRgba)
+        if bestMinRatio < 4.55 {
+            // Soften fillRgba toward padBase until progress text passes >= 4.55:1 on both
+            // track and fill while keeping fill visibly distinct from track.
+            var alpha = 0.88
+            while bestMinRatio < 4.55 && alpha >= 0.20 {
+                let candidateFill = blend(fillRgba, over: padBase, alpha: alpha)
+                let (t, m) = pickBestText(track: trackRgba, fill: candidateFill)
+                if m > bestMinRatio {
+                    fillRgba = candidateFill
+                    bestText = t
+                    bestMinRatio = m
+                }
+                alpha -= 0.06
             }
         }
-        let closeRgba = KeyTaoColorMath.readableForeground(
-            preferred: barStyle.commentColor.rgba,
-            over: trackRgba,
-            fallbacks: [bestText],
-            minRatio: 3.0
-        )
+        if bestMinRatio < 4.55 {
+            // Final safeguard: ensure track and fill are near padBase so inkRgba passes >= 4.5:1.
+            trackRgba = blend(inkRgba, over: padBase, alpha: 0.08)
+            fillRgba = blend(inkRgba, over: padBase, alpha: 0.22)
+            (bestText, _) = pickBestText(track: trackRgba, fill: fillRgba)
+        }
 
-        // Subtle quiet 1 px outline around pad (Contract Section 1).
+        let preferredClose = barStyle.commentColor.rgba
+        let closeMinOnBoth = min(
+            KeyTaoColorMath.contrastRatio(preferredClose, trackRgba),
+            KeyTaoColorMath.contrastRatio(preferredClose, fillRgba)
+        )
+        let closeRgba = closeMinOnBoth >= 3.5 ? preferredClose : bestText
+
+        // Avoid double border: when keyStyle.borderWidth > 0, KeyboardView.drawKeySurface already
+        // draws the key border around the pad; only draw a subtle 1 px layer border otherwise.
         let padBorderColor: UIColor
         if keyStyle.borderColor.alpha >= 20 {
             padBorderColor = keyStyle.borderColor.uiColor
         } else {
-            padBorderColor = fnBorderRgba.uiColor.withAlphaComponent(isDark ? 0.28 : 0.35)
+            padBorderColor = fnBorderRgba.uiColor.withAlphaComponent(isDark ? 0.32 : 0.38)
         }
         let pixel = 1.0 / max(1.0, displayScale)
-        let borderW = keyStyle.borderWidth > 0 ? keyStyle.borderWidth : pixel
+        let borderW: CGFloat = keyStyle.borderWidth > 0 ? 0 : pixel
 
         return Palette(
             padBackground: padBase.uiColor,
             padBorder: padBorderColor,
             ink: inkRgba.uiColor,
+            paleStroke: paleStrokeRgba.uiColor,
             fnBackground: fnBgRgba.uiColor,
             fnBorder: fnBorderRgba.uiColor,
             accent: accentRgba.uiColor,
@@ -341,7 +468,7 @@ final class KeyTaoIOSHandwritingPadView: UIView {
 
         cellsView.applyColors(
             border: next.fnBorder,
-            paleStroke: next.fnBackground,
+            paleStroke: next.paleStroke,
             inkStroke: next.ink
         )
         applyStateAppearance(animateProgress: false)
@@ -476,6 +603,8 @@ final class KeyTaoIOSHandwritingPadView: UIView {
 
     var committedStrokeCountForTesting: Int { committedStrokePaths.count }
     var hasActiveStrokeForTesting: Bool { !activeStrokePoints.isEmpty }
+    var isDownloadButtonIconHiddenForTesting: Bool { buttonIconLabel.isHidden }
+    var buttonTitleFontPointSizeForTesting: CGFloat { buttonTitleLabel.font?.pointSize ?? 0 }
 
     private func clampToBounds(_ p: CGPoint) -> CGPoint {
         guard bounds.width > 0, bounds.height > 0 else { return .zero }
@@ -628,7 +757,7 @@ final class KeyTaoIOSHandwritingPadView: UIView {
                 to: buttonCloseLabel
             )
 
-        case .failed(let message, _, _):
+        case .failed(let message, _, let canRetryInKeyboard):
             actionButton.backgroundColor = colors?.accent ?? .systemBlue
             actionButton.layer.borderWidth = 0
             actionButton.layer.cornerRadius = buttonCorner
@@ -637,10 +766,14 @@ final class KeyTaoIOSHandwritingPadView: UIView {
             buttonCloseLabel.isHidden = true
 
             let fg = colors?.onAccent ?? .white
-            buttonIconLabel.isHidden = false
             buttonTitleLabel.isHidden = false
             buttonSizeLabel.isHidden = true
-            applyIcon(KeyTaoTablerIcons.refresh, fallback: "↻", size: 19, color: fg, font: iconFont, to: buttonIconLabel)
+            if canRetryInKeyboard {
+                buttonIconLabel.isHidden = false
+                applyIcon(KeyTaoTablerIcons.refresh, fallback: "↻", size: 19, color: fg, font: iconFont, to: buttonIconLabel)
+            } else {
+                buttonIconLabel.isHidden = true
+            }
             buttonTitleLabel.text = message
             buttonTitleLabel.textColor = fg
         }
@@ -746,22 +879,27 @@ final class KeyTaoIOSHandwritingPadView: UIView {
             )
         case .missing, .failed:
             let itemGap: CGFloat = 7
-            let iconW: CGFloat = 20
-            let titleSize = buttonTitleLabel.sizeThatFits(CGSize(width: btnBounds.width - 36, height: btnBounds.height))
+            let hasIcon = !buttonIconLabel.isHidden
+            let iconW: CGFloat = hasIcon ? 20 : 0
+            let titleSize = buttonTitleLabel.sizeThatFits(CGSize(width: btnBounds.width - (hasIcon ? 36 : 16), height: btnBounds.height))
             let hasSize = !buttonSizeLabel.isHidden && (buttonSizeLabel.text?.isEmpty == false)
             let sizeSize = hasSize ? buttonSizeLabel.sizeThatFits(CGSize(width: 72, height: btnBounds.height)) : .zero
             let maxContentW = max(20, btnBounds.width - 16)
             var titleW = ceil(titleSize.width)
             let sizeW = hasSize ? ceil(sizeSize.width) : 0
-            let gapsW = itemGap + (hasSize ? itemGap : 0)
+            let gapsW = (hasIcon ? itemGap : 0) + (hasSize ? itemGap : 0)
             let totalNeeded = iconW + gapsW + titleW + sizeW
             if totalNeeded > maxContentW {
                 titleW = max(24, maxContentW - iconW - gapsW - sizeW)
             }
             let contentW = iconW + gapsW + titleW + sizeW
             var x = ((btnBounds.width - contentW) * 0.5).rounded()
-            buttonIconLabel.frame = CGRect(x: x, y: (btnBounds.height - 22) * 0.5, width: iconW, height: 22)
-            x += iconW + itemGap
+            if hasIcon {
+                buttonIconLabel.frame = CGRect(x: x, y: (btnBounds.height - 22) * 0.5, width: iconW, height: 22)
+                x += iconW + itemGap
+            } else {
+                buttonIconLabel.frame = .zero
+            }
             buttonTitleLabel.frame = CGRect(x: x, y: 0, width: titleW, height: btnBounds.height)
             if hasSize {
                 x += titleW + itemGap
