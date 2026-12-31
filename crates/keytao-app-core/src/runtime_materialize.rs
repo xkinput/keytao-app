@@ -8,8 +8,9 @@ use crate::{
 use keytao_core::{
     RuntimeDirs,
     isolated_deploy::{
-        PackageDeployTarget, STAGED_INPUTS_MANIFEST, STAGED_INPUTS_PREFIX, StagedInput,
-        preserves_runtime_data,
+        InputStat, PackageDeployTarget, STAGED_INPUTS_MANIFEST, STAGED_INPUTS_PREFIX, StagedInput,
+        current_librime_version, dir_keeps_ctime, input_stat_cutoff_secs, input_stat_for_cache,
+        load_cached_user_file_hex_hashes, preserves_runtime_data,
     },
     runtime_log::AppOperation,
 };
@@ -22,12 +23,17 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, ErrorKind, Read, Write},
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const MANIFEST: &str = RuntimeDirs::MANIFEST_FILE;
 const CONVERTED_MANIFEST: &str = ".keytao-materialize-converted.json";
 const PENDING: &str = ".keytao-runtime.pending.json";
 const COPY_STAGE: &str = ".keytao-materialize-copy";
+const STAT_CACHE_FILE: &str = ".keytao-materialize-stat-cache.json";
+const STAT_CACHE_VERSION: u32 = 2;
+const FAST_CACHE_FILE: &str = ".keytao-materialize-fast.json";
+const FAST_CACHE_VERSION: u32 = 6;
 const DEFAULT_CUSTOM: [&str; 2] = ["default.custom.yaml", "default-custom.yaml"];
 const COMMON: [&str; 6] = [
     "default.yaml",
@@ -79,6 +85,24 @@ impl RuntimeFile {
                 Ok(Cow::Owned(bytes))
             }
         }
+    }
+
+    fn dictionary_header_fast(&self) -> Result<Cow<'_, [u8]>, CoreError> {
+        let Self::Disk { path, size, .. } = self else { return self.read() };
+        if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == *size) {
+            return self.dictionary_header();
+        }
+        let mut input = BufReader::new(fs::File::open(path)?.take(size.saturating_add(1)));
+        let (mut header, mut line) = (Vec::new(), String::new());
+        while input.read_line(&mut line)? > 0 {
+            if header.len().saturating_add(line.len()) > 2 * 1024 * 1024 {
+                return self.dictionary_header();
+            }
+            header.extend_from_slice(line.as_bytes());
+            if line.trim() == "..." { break; }
+            line.clear();
+        }
+        Ok(Cow::Owned(header))
     }
 
     fn dictionary_header(&self) -> Result<Cow<'_, [u8]>, CoreError> {
@@ -217,7 +241,7 @@ impl RuntimeFile {
                 )?;
                 Self::check_digest(source, *size, sha256, length, hash)?;
                 cloned.set_permissions(fs::Permissions::from_mode(0o600))?;
-                fs::File::options().write(true).open(path)?.sync_all()?;
+                keytao_core::sync_open_file(&cloned)?;
                 return Ok(());
             }
         }
@@ -231,17 +255,377 @@ impl RuntimeFile {
         }
         let mut staged = options.open(path)?;
         self.copy_to(&mut staged)?;
-        staged.sync_all()?;
+        keytao_core::sync_open_file(&staged)?;
         Ok(())
     }
+}
+
+pub(crate) fn current_unix_secs() -> Option<i64> {
+    SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_secs()).ok())
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct MaterializeStatCacheData {
+    version: u32,
+    recorded_at: i64,
+    app_version: String,
+    entries: BTreeMap<String, (InputStat, String)>,
+}
+
+struct MaterializeStatCache {
+    cutoff: Option<i64>,
+    app_version: String,
+    entries: BTreeMap<String, (InputStat, String)>,
+    dirty: bool,
+}
+
+impl MaterializeStatCache {
+    fn new() -> Self {
+        Self {
+            cutoff: input_stat_cutoff_secs(),
+            app_version: String::new(),
+            entries: BTreeMap::new(),
+            dirty: false,
+        }
+    }
+
+    fn load(runtime: &Path, ctime_roots: &[&Path], app_version: &str) -> Self {
+        if !ctime_roots.iter().all(|d| d.as_os_str().is_empty() || !d.is_dir() || dir_keeps_ctime(d)) {
+            return Self {
+                cutoff: None,
+                app_version: app_version.to_owned(),
+                entries: BTreeMap::new(),
+                dirty: false,
+            };
+        }
+        let mut entries = BTreeMap::new();
+        if runtime.is_dir() && let Some(now) = current_unix_secs() {
+            if let Ok(Some(bytes)) = read_optional(&runtime.join(STAT_CACHE_FILE))
+                && let Ok(data) = serde_json::from_slice::<MaterializeStatCacheData>(&bytes)
+                && data.version == STAT_CACHE_VERSION
+                && data.recorded_at > 0
+                && now >= data.recorded_at
+                && data.app_version == app_version
+            {
+                entries = data.entries;
+            }
+            for (k, v) in load_cached_user_file_hex_hashes(runtime) {
+                entries.entry(k).or_insert(v);
+            }
+        }
+        Self {
+            cutoff: input_stat_cutoff_secs(),
+            app_version: app_version.to_owned(),
+            entries,
+            dirty: false,
+        }
+    }
+
+    fn save_if_dirty(&mut self, runtime: &Path) {
+        if !self.dirty || self.cutoff.is_none() || !runtime.is_dir() || !dir_keeps_ctime(runtime) {
+            return;
+        }
+        let Some(recorded_at) = current_unix_secs() else { return };
+        let data = MaterializeStatCacheData {
+            version: STAT_CACHE_VERSION,
+            recorded_at,
+            app_version: self.app_version.clone(),
+            entries: self.entries.clone(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&data)
+            && keytao_core::write_file_atomic(&runtime.join(STAT_CACHE_FILE), &bytes).is_ok()
+        {
+            self.dirty = false;
+        }
+    }
+
+    fn cacheable_stat(&self, path: &Path) -> Option<InputStat> {
+        let (stat, true) = input_stat_for_cache(path, Some(self.cutoff?)).ok()? else { return None };
+        Some(stat)
+    }
+
+    fn store_if_stable(&mut self, key: String, path: &Path, stat: InputStat, sha: String) {
+        if input_stat_for_cache(path, self.cutoff).is_ok_and(|(after, ok)| ok && after == stat) {
+            self.entries.insert(key, (stat, sha));
+            self.dirty = true;
+        }
+    }
+
+    fn hit(&self, key: &str, stat: Option<&InputStat>) -> Option<&str> {
+        let (cached_stat, cached_sha) = self.entries.get(key)?;
+        (stat == Some(cached_stat)).then_some(cached_sha.as_str())
+    }
+
+    fn sha256_of(&mut self, path: &Path) -> Result<String, CoreError> {
+        let (key, stat) = (path.to_string_lossy().into_owned(), self.cacheable_stat(path));
+        if let Some(sha) = self.hit(&key, stat.as_ref()) {
+            return Ok(sha.to_owned());
+        }
+        let digest = sha256_reader(fs::File::open(path)?)?;
+        if let Some(stat) = stat { self.store_if_stable(key, path, stat, digest.clone()); }
+        Ok(digest)
+    }
+
+    fn optional_sha256(&mut self, path: &Path) -> Result<Option<String>, CoreError> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => Ok(Some(self.sha256_of(path)?)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn verify_package_file(&mut self, path: &Path, file: &PackageFile) -> Result<(), CoreError> {
+        let key = path.to_string_lossy().into_owned();
+        let stat = self.cacheable_stat(path).filter(|s| s.length() == file.size);
+        if self.hit(&key, stat.as_ref()) == Some(file.sha256.as_str()) {
+            return Ok(());
+        }
+        PackageStore::verify_file(path, file)?;
+        if let Some(stat) = stat { self.store_if_stable(key, path, stat, file.sha256.clone()); }
+        Ok(())
+    }
+
+    fn runtime_file_disk(&mut self, path: &Path) -> Result<RuntimeFile, CoreError> {
+        let (key, stat) = (path.to_string_lossy().into_owned(), self.cacheable_stat(path));
+        if let (Some(stat), Some(sha)) = (stat.as_ref(), self.hit(&key, stat.as_ref())) {
+            return Ok(RuntimeFile::Disk { path: path.to_owned(), size: stat.length(), sha256: sha.to_owned() });
+        }
+        let rf = RuntimeFile::disk(path)?;
+        if let (Some(stat), RuntimeFile::Disk { sha256, .. }) = (stat, &rf) {
+            self.store_if_stable(key, path, stat, sha256.clone());
+        }
+        Ok(rf)
+    }
+}
+
+fn is_non_empty_expected_file(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    lower.ends_with(".yaml") || lower.ends_with(".yml") || lower.ends_with(".lua")
+        || lower.ends_with(".gram") || lower == "essay.txt"
+}
+
+#[derive(Clone, Copy)]
+enum FastIgnore { TopLevelName, AnyDepthName, TopLevelPrefix, Contains, ControlDir }
+
+/// Single allowlist of names excluded from `compute_materialize_fast_digest`; everything else
+/// counts as an input. Every entry was checked with `rg` not to affect deployment outputs.
+const FAST_DIGEST_IGNORED: &[(FastIgnore, &[&str], &str)] = &[
+    (FastIgnore::TopLevelName, &["user.yaml", ".keytao-current-schema"], "librime/IME active-schema state; legacy model migration runs before fast cache exists"),
+    (FastIgnore::TopLevelName, &["installation.yaml"], "librime installation UUID and sync_dir; excluded from isolated deploy"),
+    (FastIgnore::Contains, &[".userdb", ".leveldb"], "librime user dictionary and LevelDB state updated while typing/learning"),
+    (FastIgnore::TopLevelName, &["build", "previous-build"], "compiled Rime build output folders at top level, never inputs"),
+    (FastIgnore::TopLevelPrefix, &[".keytao-build-"], "Windows versioned build folders and .keytao-build-current pointer"),
+    (FastIgnore::AnyDepthName, &["log", "sync"], "runtime/librime log folders and Rime sync output excluded at all depths"),
+    (FastIgnore::TopLevelName, &["logs"], "top-level runtime log folder, never a deploy input"),
+    (FastIgnore::TopLevelName, &[keytao_core::input_habits::HABITS_FILE, keytao_core::input_habits::HABITS_LOCK_FILE], "typing habits store and lock updated on commits"),
+    (FastIgnore::TopLevelName, &[FAST_CACHE_FILE, STAT_CACHE_FILE, ".keytao-package-input-cache.json", ".keytao-package-input-files.json"], "stat cache files of this branch"),
+    (FastIgnore::TopLevelName, &[".keytao-materialize.lock", ".keytao-package-deploy.lock", ".keytao-deploy-plan.lock", ".keytao-migration.lock", keytao_core::user_words::USER_WORDS_LOCK_FILE, keytao_core::english_mode::SETTINGS_LOCK_FILE, ".keytao-library-usage.lock", ".keytao-user-data-sync.lock", ".keytao-rime-installation.lock", ".keytao-wanxiang-stage.lock", ".theme-store.lock", ".keyboard-store.lock", ".rime-data.lock", "keytao-librime-upgrade.lock", ".keytao-engine-enabled.lock", ".keytao-macos-engine-control.lock", ".keytao-windows-engine-control.lock"], "advisory lock files"),
+    (FastIgnore::TopLevelName, &[".keytao-deploy-progress.json", ".keytao-conversion-progress.json"], "ephemeral deploy and conversion progress snapshots"),
+    (FastIgnore::TopLevelName, &[keytao_core::RELOAD_STAMP_FILE_NAME, keytao_core::SCHEMA_SWITCH_REQUEST_FILE, keytao_core::SCHEMA_SWITCH_APPLIED_FILE, ".keytao-live-switches.json", ".keytao-library-usage.json", "keytao-ime-engine.json", ".keytao-ime-accessibility.json", "keytao-librime.version"], "IME reload stamp, runtime switch IPC, status files, and usage history"),
+    (FastIgnore::TopLevelName, &[keytao_core::USER_DATA_SYNC_REQUEST_FILE, keytao_core::USER_DATA_SYNC_RESULT_FILE, ".keytao-user-data-sync.applied", keytao_core::lua_action::ACTION_REQUEST_FILE, keytao_core::lua_action::PENDING_APP_ACTION_FILE], "user-data sync and Lua UI action IPC files"),
+    (FastIgnore::TopLevelPrefix, &[".keytao-sync-base-"], "cloud account sync base snapshots directly in control_root"),
+    (FastIgnore::TopLevelName, &["app-state.json", "auth-tokens.json", crate::account::CLOUD_PREDICTION_AUTH, keytao_core::runtime_log::SETTINGS_FILE, "android_ime.json", "ios_ime.json"], "App state, auth tokens, log verbosity, and mobile IME UI settings"),
+    (FastIgnore::TopLevelName, &["theme.yaml", "keyboard.yaml", "keyboard.yaml.bak", ".keyboard.seed", ".keyboard.last-good.json", "keyboard-layout.yaml"], "UI theme and virtual keyboard config files"),
+    (FastIgnore::AnyDepthName, &[".ds_store", "thumbs.db", "desktop.ini"], "OS folder metadata files"),
+    (FastIgnore::ControlDir, &["runtime", "models", "scheme-packages", "rime-data"], "control_root subdirs hashed separately (runtime/<key>/, models/, PackageStore, bundled)"),
+    (FastIgnore::ControlDir, &[".keytao-logo", "themes", "theme-backgrounds", "fonts", "keyboards", "key-sounds", "speech-models", "clipboard", "engines", "libjd", "no_backup", "backups", "migrations", "trash", "cache", "app-state", "resources", "shared"], "non-Rime-deploy App/UI directories directly in control_root"),
+];
+
+fn is_fast_ignored_entry(name: &str, rel: Option<&str>, is_control_dir: bool, top_level: bool) -> bool {
+    let lower = name.to_ascii_lowercase();
+    FAST_DIGEST_IGNORED.iter().any(|(kind, patterns, _)| {
+        patterns.iter().any(|p| match kind {
+            FastIgnore::TopLevelName => top_level && lower == *p,
+            FastIgnore::AnyDepthName => lower == *p,
+            FastIgnore::TopLevelPrefix => top_level && lower.starts_with(*p),
+            FastIgnore::Contains => lower.contains(*p),
+            FastIgnore::ControlDir => is_control_dir && lower == *p,
+        })
+    }) || rel.is_some_and(|r| keytao_core::isolated_deploy::LUA_RUNTIME_STATE.contains(&r))
+}
+
+/// Walk `root` strictly for fast-digest checks: any entry that cannot be read or is neither
+/// a plain file nor a plain directory returns `None` ("changed"). When `recursive` is false,
+/// any non-ignored subdirectory also returns `None` ("changed").
+pub(crate) fn collect_plain_dir_stats(
+    root: &Path,
+    cutoff: i64,
+    recursive: bool,
+    ignore_entry: impl Fn(&str, &str, bool) -> bool + Copy,
+) -> Option<BTreeMap<String, InputStat>> {
+    fn visit(
+        dir: &Path, prefix: &str, cutoff: i64, recursive: bool,
+        ignore_entry: impl Fn(&str, &str, bool) -> bool + Copy,
+        out: &mut BTreeMap<String, InputStat>,
+    ) -> Option<()> {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Some(()),
+            Err(_) => return None,
+        };
+        for entry in entries {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            let rel = if prefix.is_empty() { name.to_owned() } else { format!("{prefix}/{name}") };
+            let (path, kind) = (entry.path(), entry.file_type().ok()?);
+            if kind.is_dir() {
+                if crate::package_fs::is_link(&fs::symlink_metadata(&path).ok()?) { return None; }
+                if ignore_entry(name, &rel, true) { continue; }
+                if !recursive { return None; }
+                visit(&path, &rel, cutoff, true, ignore_entry, out)?;
+            } else if kind.is_file() {
+                if ignore_entry(name, &rel, false) { continue; }
+                let (stat, true) = input_stat_for_cache(&path, Some(cutoff)).ok()? else { return None };
+                if stat.length() == 0 && is_non_empty_expected_file(&rel) { return None; }
+                out.insert(rel, stat);
+            } else {
+                return None;
+            }
+        }
+        Some(())
+    }
+    let mut out = BTreeMap::new();
+    visit(root, "", cutoff, recursive, ignore_entry, &mut out)?;
+    Some(out)
+}
+
+fn collect_other_runtime_grams(
+    control_root: &Path, current_runtime: &Path, cutoff: i64,
+) -> Option<BTreeMap<String, InputStat>> {
+    let runtime_root = control_root.join("runtime");
+    match fs::symlink_metadata(&runtime_root) {
+        Ok(m) if !crate::package_fs::is_link(&m) && m.is_dir() => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Some(BTreeMap::new()),
+        _ => return None,
+    }
+    let mut out = BTreeMap::new();
+    let mut pending = vec![(runtime_root.clone(), true)];
+    while let Some((dir, allow_builtin)) = pending.pop() {
+        for entry in fs::read_dir(&dir).ok()? {
+            let entry = entry.ok()?;
+            let (path, kind) = (entry.path(), entry.file_type().ok()?);
+            if !kind.is_dir() {
+                if !kind.is_file() { return None; }
+                continue;
+            }
+            if crate::package_fs::is_link(&fs::symlink_metadata(&path).ok()?) { return None; }
+            if allow_builtin && entry.file_name() == "builtin" {
+                pending.push((path, false));
+                continue;
+            }
+            if path == current_runtime { continue; }
+            let rel_dir = path.strip_prefix(&runtime_root).ok()?.to_string_lossy().replace('\\', "/");
+            for item in fs::read_dir(&path).ok()? {
+                let item = item.ok()?;
+                let name = item.file_name();
+                let name = name.to_str()?;
+                if !name.to_ascii_lowercase().ends_with(".gram") { continue; }
+                if !item.file_type().ok()?.is_file() || !dir_keeps_ctime(&path) { return None; }
+                let (stat, true) = input_stat_for_cache(&item.path(), Some(cutoff)).ok()? else { return None };
+                if stat.length() == 0 { return None; }
+                out.insert(format!("{rel_dir}/{name}"), stat);
+            }
+        }
+    }
+    Some(out)
+}
+
+#[derive(Deserialize, Serialize)]
+struct MaterializeFastCache {
+    version: u32,
+    recorded_at: i64,
+    digest: [u8; 32],
+}
+
+fn load_materialize_fast_cache(runtime: &Path) -> Option<MaterializeFastCache> {
+    if !dir_keeps_ctime(runtime) { return None; }
+    let now = current_unix_secs()?;
+    let cached: MaterializeFastCache = serde_json::from_slice(&read_optional(&runtime.join(FAST_CACHE_FILE)).ok()??).ok()?;
+    (cached.version == FAST_CACHE_VERSION && cached.recorded_at > 0 && now >= cached.recorded_at).then_some(cached)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_materialize_fast_digest(
+    control_root: &Path, bundled: &Path, runtime: &Path, key: &str, sources: &RuntimeFiles,
+    selection: Option<&[String]>, source_generation: Option<&str>, overlay: Option<&RuntimeFiles>,
+    windows_lua: bool, account_files_follow_control_root: bool, app_version: &str,
+) -> Option<[u8; 32]> {
+    let bundled_present = !bundled.as_os_str().is_empty() && bundled.is_dir();
+    let models_dir = control_root.join("models");
+    let models_present = match fs::symlink_metadata(&models_dir) {
+        Ok(m) if !crate::package_fs::is_link(&m) && m.is_dir() => true,
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        _ => return None,
+    };
+    if !dir_keeps_ctime(runtime) || !dir_keeps_ctime(control_root)
+        || (bundled_present && !dir_keeps_ctime(bundled))
+        || (models_present && !dir_keeps_ctime(&models_dir))
+    {
+        return None;
+    }
+    let cutoff = input_stat_cutoff_secs()?;
+    if runtime.join(PENDING).try_exists().ok() != Some(false)
+        || runtime.join(crate::dictionary_editor::DIRECTORY).try_exists().ok() != Some(false)
+        || !matches!(input_stat_for_cache(&runtime.join(MANIFEST), Some(cutoff)).ok(), Some((s, true)) if s.length() > 0)
+    {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    for s in [
+        "keytao-materialize-fast/v6", key, app_version, env!("CARGO_PKG_VERSION"),
+        &current_librime_version().unwrap_or_default(),
+        keytao_core::engine_choice::read(control_root, Some(key)).as_str(),
+    ] {
+        hash.update(s.as_bytes());
+        hash.update([0]);
+    }
+    hash.update([
+        u8::from(keytao_core::engine_choice::is_enabled(control_root)),
+        u8::from(windows_lua), u8::from(account_files_follow_control_root),
+        u8::from(crate::grammar_models::hold_back_relative_model_paths()),
+    ]);
+    hash.update(serde_json::to_vec(&selection).ok()?);
+    hash.update(serde_json::to_vec(&source_generation).ok()?);
+    for (tag, files) in [(1u8, Some(sources)), (2u8, overlay)] {
+        if let Some(files) = files {
+            hash.update([tag]);
+            for (rel, rf) in files {
+                hash.update(rel.as_bytes());
+                hash.update([0]);
+                hash.update(rf.sha256().ok()?.as_bytes());
+                hash.update([0]);
+            }
+        }
+    }
+    match read_optional(&control_root.join("rime-data/.bundled-version")) {
+        Ok(Some(bytes)) => { hash.update([1]); hash.update((bytes.len() as u64).to_le_bytes()); hash.update(&bytes); }
+        Ok(None) => hash.update([0]),
+        Err(_) => return None,
+    }
+    let control_stats = collect_plain_dir_stats(control_root, cutoff, false, |n, _, is_dir| is_fast_ignored_entry(n, None, is_dir, true))?;
+    let model_stats = if models_present {
+        collect_plain_dir_stats(&models_dir, cutoff, true, |n, _, _| is_fast_ignored_entry(n, None, false, false))?
+    } else { BTreeMap::new() };
+    let other_grams = collect_other_runtime_grams(control_root, runtime, cutoff)?;
+    let bundled_stats = if bundled_present {
+        collect_plain_dir_stats(bundled, cutoff, true, |_, rel, _| private_path(rel))?
+    } else { BTreeMap::new() };
+    let runtime_stats = collect_plain_dir_stats(runtime, cutoff, true, |n, rel, _| is_fast_ignored_entry(n, Some(rel), false, !rel.contains('/')))?;
+    for (tag, stats) in [(3u8, &control_stats), (4, &model_stats), (5, &other_grams), (6, &bundled_stats), (7, &runtime_stats)] {
+        hash.update([tag]);
+        hash.update(serde_json::to_vec(stats).ok()?);
+    }
+    Some(hash.finalize().into())
 }
 
 fn verified_sources(
     stored: StoredPackage,
     paths: Vec<PathBuf>,
+    stat_cache: &mut MaterializeStatCache,
 ) -> Result<(RuntimeFiles, Option<Vec<String>>, Option<String>), CoreError> {
     let files = stored.files.into_iter().zip(paths).map(|(file, path)| {
-        PackageStore::verify_file(&path, &file)?;
+        stat_cache.verify_package_file(&path, &file)?;
         Ok((file.path, RuntimeFile::Disk {
             path,
             size: file.size,
@@ -537,18 +921,18 @@ fn prepare_targets_inner(
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let load_addon = |id: &str| -> Result<_, CoreError> {
+    let load_addon = |id: &str, stat_cache: &mut MaterializeStatCache| -> Result<_, CoreError> {
         let package = store.checked_addon_path(id)?;
         let (stored, paths) = crate::addon_store::file_inventory(&package, id)?;
-        verified_sources(stored, paths)
+        verified_sources(stored, paths, stat_cache)
     };
     let english = std::cell::OnceCell::new();
-    let overlay_for = |key: &str| {
+    let overlay_for = |key: &str, stat_cache: &mut MaterializeStatCache| {
         if key == EASY_EN_ADDON_ID || !addons.contains(EASY_EN_ADDON_ID) {
             return Ok(None);
         }
         english
-            .get_or_init(|| load_addon(EASY_EN_ADDON_ID).map(|(files, _, _)| files))
+            .get_or_init(|| load_addon(EASY_EN_ADDON_ID, stat_cache).map(|(files, _, _)| files))
             .as_ref()
             .map(Some)
             .map_err(|error| CoreError::Other(error.to_string()))
@@ -600,10 +984,21 @@ fn prepare_targets_inner(
         .map(|key| {
             let name = package_name(core, &key);
             let result: Result<Option<String>, CoreError> = (|| {
+                let runtime_dir = RuntimeDirs::isolated_user_data_dir(control_root, &key);
+                let mut stat_cache = runtime_dir
+                    .as_deref()
+                    .map(|rt| {
+                        MaterializeStatCache::load(
+                            rt,
+                            &[control_root, rt, bundled, core.env().data_dir.as_path()],
+                            &core.env().app_version,
+                        )
+                    })
+                    .unwrap_or_else(MaterializeStatCache::new);
                 let (files, selection, source_generation) = if key.starts_with("builtin/") {
                     let mut files = RuntimeFiles::new();
                     walk_files(bundled, "", private_path, &mut |source, name| {
-                        files.insert(name.to_owned(), RuntimeFile::disk(source)?);
+                        files.insert(name.to_owned(), stat_cache.runtime_file_disk(source)?);
                         Ok(())
                     })?;
                     (files, None, None)
@@ -613,9 +1008,9 @@ fn prepare_targets_inner(
                     let (stored, paths) = PackageStore::file_inventory_at(
                         &store.checked_package_path(&key)?, &key, false,
                     )?;
-                    verified_sources(stored, paths)?
+                    verified_sources(stored, paths, &mut stat_cache)?
                 } else if addons.contains(&key) {
-                    load_addon(&key)?
+                    load_addon(&key, &mut stat_cache)?
                 } else {
                     return Err(CoreError::Other(format!(
                         "Missing package source for {key}"
@@ -636,7 +1031,14 @@ fn prepare_targets_inner(
                     if RuntimeDirs::for_package(control_root, bundled, &key)
                         .is_none_or(|dirs| !same_existing_dir(&dirs.shared_data_dir, &source))
                     {
-                        publish_package_sources(control_root, namespace, &key, &name, &files)?;
+                        publish_package_sources(
+                            control_root,
+                            namespace,
+                            &key,
+                            &name,
+                            &files,
+                            &mut stat_cache,
+                        )?;
                     }
                 }
                 let hans = crate::grammar_models::WANXIANG_HANS_ID;
@@ -648,21 +1050,27 @@ fn prepare_targets_inner(
                 }
                 crate::packages::restore_uninstalled_runtime(core, control_root, &key)
                     .map_err(CoreError::Other)?;
-                let prepared = prepare_runtime(
+                let overlay = overlay_for(&key, &mut stat_cache)?;
+                let prepared = prepare_runtime_with_cache(
                     control_root,
                     bundled,
                     &key,
                     files,
                     selection.as_deref(),
                     source_generation,
-                    overlay_for(&key)?,
+                    overlay,
                     stage,
                     core.env().platform == crate::Platform::Windows,
                     matches!(
                         core.env().platform,
                         crate::Platform::Android | crate::Platform::Ios
                     ),
+                    &core.env().app_version,
+                    &mut stat_cache,
                 )?;
+                if let Some(ref runtime) = runtime_dir {
+                    stat_cache.save_if_dirty(runtime);
+                }
                 Ok(prepared.map(|prepared| {
                     let name = prepared
                         .path()
@@ -723,6 +1131,7 @@ fn publish_package_sources(
     key: &str,
     display_name: &str,
     files: &RuntimeFiles,
+    stat_cache: &mut MaterializeStatCache,
 ) -> Result<(), CoreError> {
     let destination = safe(root, &format!("scheme-packages/{namespace}/{key}/files"))?;
     let parent = destination.parent().unwrap();
@@ -750,7 +1159,7 @@ fn publish_package_sources(
             && files.iter().all(|(name, expected)| {
                 safe(&destination, name)
                     .ok()
-                    .and_then(|path| optional_sha256(&path).ok().flatten())
+                    .and_then(|path| stat_cache.optional_sha256(&path).ok().flatten())
                     .is_some_and(|digest| expected.sha256().is_ok_and(|sha256| digest == sha256))
             })
         {
@@ -758,10 +1167,16 @@ fn publish_package_sources(
         }
     }
     let stage = tempfile::Builder::new().prefix(".sources-").tempdir_in(parent)?;
+    let mut written_dirs = BTreeSet::from([stage.path().to_path_buf()]);
     for (relative, source) in files {
-        source.write_staged(&safe(stage.path(), relative)?)?;
+        let target = safe(stage.path(), relative)?;
+        source.write_staged(&target)?;
+        keytao_core::push_ancestor_dirs(&mut written_dirs, stage.path(), &target);
     }
-    crate::package_store::publish_directory(&destination, stage.path(), crate::package_fs::rename)
+    keytao_core::flush_and_commit_note(written_dirs, parent, CoreError::from, || {
+        crate::package_store::publish_directory(&destination, stage.path(), crate::package_fs::rename)
+    })?;
+    Ok(())
 }
 
 pub(crate) fn in_use_package(
@@ -1164,20 +1579,25 @@ pub(crate) fn commit_converted_source<'a>(
     } else {
         Some(tempfile::tempdir_in(runtime)?)
     };
+    let mut target_dirs = BTreeSet::from([runtime.to_path_buf()]);
     if let Some(stage) = &stage {
+        let mut written_dirs = BTreeSet::from([stage.path().to_path_buf()]);
         for relative in resets.keys() {
             let (path, file) = source(relative);
+            let target = stage.path().join(relative);
             RuntimeFile::Disk {
                 path: path.to_owned(),
                 size: file.size,
                 sha256: file.sha256.clone(),
             }
-            .write_staged(&stage.path().join(relative))?;
+            .write_staged(&target)?;
+            keytao_core::push_ancestor_dirs(&mut written_dirs, stage.path(), &target);
             manifest.owned.insert(relative.clone(), file.sha256.clone());
             manifest.generated.remove(relative);
             manifest.user_owned.remove(relative);
             manifest.runtime_overrides.remove(relative);
         }
+        keytao_core::sync_dirs(written_dirs)?;
         for (relative, digest) in resets {
             let path = safe(runtime, relative)?;
             if optional_sha256(&path)?.as_ref() != Some(digest) {
@@ -1186,6 +1606,7 @@ pub(crate) fn commit_converted_source<'a>(
                 )));
             }
             crate::package_fs::rename(&stage.path().join(relative), &path)?;
+            keytao_core::push_ancestor_dirs(&mut target_dirs, runtime, &path);
         }
     }
     manifest.package = key.to_owned();
@@ -1197,16 +1618,19 @@ pub(crate) fn commit_converted_source<'a>(
     } else {
         safe(runtime, CONVERTED_MANIFEST)?
     };
-    write_file(&manifest_path, &serde_json::to_vec(&manifest)?)?;
     let pending = safe(runtime, PENDING)?;
-    if pending.try_exists()? {
-        fs::remove_file(pending)?;
-    }
+    keytao_core::flush_and_commit_note(target_dirs, runtime, CoreError::from, || {
+        write_file(&manifest_path, &serde_json::to_vec(&manifest)?)?;
+        if pending.try_exists()? {
+            fs::remove_file(&pending)?;
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_runtime(
+fn prepare_runtime_with_cache(
     control_root: &Path,
     bundled: &Path,
     key: &str,
@@ -1217,6 +1641,8 @@ fn prepare_runtime(
     stage: bool,
     windows_lua: bool,
     account_files_follow_control_root: bool,
+    app_version: &str,
+    stat_cache: &mut MaterializeStatCache,
 ) -> Result<Option<tempfile::TempDir>, CoreError> {
     let runtime = RuntimeDirs::isolated_user_data_dir(control_root, key)
         .ok_or_else(|| CoreError::Other("Invalid runtime package key".into()))?;
@@ -1227,6 +1653,29 @@ fn prepare_runtime(
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
+    }
+    let fast_cache_path = runtime.join(FAST_CACHE_FILE);
+    let fast_digest = if stage {
+        compute_materialize_fast_digest(
+            control_root,
+            bundled,
+            &runtime,
+            key,
+            &sources,
+            selection,
+            source_generation.as_deref(),
+            overlay,
+            windows_lua,
+            account_files_follow_control_root,
+            app_version,
+        )
+    } else {
+        None
+    };
+    if stage && let Some(digest) = fast_digest {
+        if load_materialize_fast_cache(&runtime).is_some_and(|cached| cached.digest == digest) {
+            return Ok(None);
+        }
     }
     let previous = current_manifest(&runtime, key)?;
     let mut resets = backup_source_overrides(
@@ -1298,7 +1747,7 @@ fn prepare_runtime(
     let mut owned = RuntimeFiles::new();
     let mut schema_sources = Files::new();
     let mut bundled_files = RuntimeFiles::new();
-    add_common_files(bundled, &sources, &mut bundled_files)?;
+    add_common_files(bundled, &sources, &mut bundled_files, stat_cache)?;
     if let Some(overlay) = overlay {
         for (path, source) in overlay.iter().filter(|(path, _)| {
             materialized_path(path)
@@ -1389,9 +1838,25 @@ fn prepare_runtime(
         {
             return Ok(());
         }
-        let digest = sha256_reader(fs::File::open(path)?)?;
+        let digest = stat_cache.sha256_of(path)?;
         let changed = tracked != Some(&digest);
-        disk_hashes.insert(relative.to_owned(), digest);
+        disk_hashes.insert(relative.to_owned(), digest.clone());
+        // If an untouched owned/generated YAML or Lua file became 0 bytes (e.g. power loss),
+        // repair it from sources instead of treating the empty file as a user override.
+        let lower = relative.to_ascii_lowercase();
+        let is_empty_corrupt = changed
+            && tracked.is_some()
+            && !previous.runtime_overrides.contains(relative)
+            && !previous.user_owned.contains_key(relative)
+            && fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0)
+            && (lower.ends_with(".yaml") || lower.ends_with(".yml") || lower.ends_with(".lua"))
+            && (owned.contains_key(relative)
+                || bundled_files.contains_key(relative)
+                || generated.contains_key(relative));
+        if is_empty_corrupt {
+            resets.insert(relative.to_owned(), digest);
+            return Ok(());
+        }
         if changed {
             runtime_overrides.insert(relative.to_owned());
         }
@@ -1502,7 +1967,7 @@ fn prepare_runtime(
         if let Some(bytes) = user.get(name) {
             return Ok(Some(Cow::Borrowed(bytes.as_slice())));
         }
-        owned.get(name).map(RuntimeFile::dictionary_header).transpose()
+        owned.get(name).map(RuntimeFile::dictionary_header_fast).transpose()
     })?;
     crate::account::add_runtime_user_dictionary(
         control_root,
@@ -1594,6 +2059,20 @@ fn prepare_runtime(
         &disk_hashes,
         stage,
     )?;
+    if stage && prepared.is_none() {
+        if let (Some(digest), Some(recorded_at)) = (fast_digest, current_unix_secs()) {
+            let cache = MaterializeFastCache {
+                version: FAST_CACHE_VERSION,
+                recorded_at,
+                digest,
+            };
+            if let Ok(bytes) = serde_json::to_vec(&cache) {
+                let _ = keytao_core::write_file_atomic(&fast_cache_path, &bytes);
+            }
+        }
+    } else {
+        let _ = fs::remove_file(&fast_cache_path);
+    }
     Ok(prepared)
 }
 
@@ -1644,6 +2123,7 @@ fn add_common_files(
     bundled: &Path,
     sources: &RuntimeFiles,
     generated: &mut RuntimeFiles,
+    stat_cache: &mut MaterializeStatCache,
 ) -> Result<(), CoreError> {
     if bundled.as_os_str().is_empty() && !sources.contains_key("default.yaml") {
         return Ok(());
@@ -1659,7 +2139,7 @@ fn add_common_files(
                 private_path,
                 &mut |source, relative| {
                     if !sources.contains_key(relative) {
-                        generated.insert(relative.to_owned(), RuntimeFile::disk(source)?);
+                        generated.insert(relative.to_owned(), stat_cache.runtime_file_disk(source)?);
                     }
                     Ok(())
                 },
@@ -1669,7 +2149,7 @@ fn add_common_files(
                 .is_some_and(|bytes| has_preset_default(&bytes))
             {
                 if !bundled.as_os_str().is_empty()
-                    && let Some(source) = optional_source(&bundled.join(path))?
+                    && let Some(source) = optional_source_cached(&bundled.join(path), stat_cache)?
                 {
                     generated.insert(path.to_owned(), source);
                 } else if sources.contains_key("default.yaml") {
@@ -1677,7 +2157,7 @@ fn add_common_files(
                 }
             }
         } else if !sources.contains_key(path) && !bundled.as_os_str().is_empty() {
-            if let Some(source) = optional_source(&bundled.join(path))? {
+            if let Some(source) = optional_source_cached(&bundled.join(path), stat_cache)? {
                 generated.insert(path.to_owned(), source);
             }
         }
@@ -1829,7 +2309,7 @@ fn add_bundled_dependencies(
             Cow::Borrowed(bytes.as_slice())
         } else if let Some(source) = owned.get(&path).or_else(|| bundled_files.get(&path)) {
             if is_dictionary_file(&path) {
-                source.dictionary_header()?
+                source.dictionary_header_fast()?
             } else {
                 source.read()?
             }
@@ -1840,7 +2320,7 @@ fn add_bundled_dependencies(
         {
             let source = RuntimeFile::disk(&on_disk)?;
             let data = if is_dictionary_file(&path) {
-                source.dictionary_header()?.into_owned()
+                source.dictionary_header_fast()?.into_owned()
             } else {
                 source.read()?.into_owned()
             };
@@ -2038,7 +2518,7 @@ fn common_usage(files: &BTreeMap<&str, &RuntimeFile>) -> Result<CommonUsage, Cor
             usage.essay = true;
             break;
         };
-        let header = crate::upload_bundle::yaml(&source.dictionary_header()?, &name);
+        let header = crate::upload_bundle::yaml(&source.dictionary_header_fast()?, &name);
         let Some(header) = header.ok().filter(|header| {
             header.get("name").and_then(Value::as_str)
                 .is_some_and(|name| !primary || name == id)
@@ -2132,9 +2612,12 @@ fn opencc_assets(
     Ok(Some(used))
 }
 
-fn optional_source(path: &Path) -> Result<Option<RuntimeFile>, CoreError> {
+fn optional_source_cached(
+    path: &Path,
+    stat_cache: &mut MaterializeStatCache,
+) -> Result<Option<RuntimeFile>, CoreError> {
     if path.try_exists()? {
-        Ok(Some(RuntimeFile::disk(path)?))
+        Ok(Some(stat_cache.runtime_file_disk(path)?))
     } else {
         Ok(None)
     }
@@ -2501,9 +2984,12 @@ fn write_runtime(
             .prefix(STAGED_INPUTS_PREFIX)
             .tempdir_in(runtime)?;
         let mut edits = BTreeMap::new();
+        let mut written_dirs = BTreeSet::from([stage.path().to_path_buf()]);
         for (path, source, previous_sha256) in writes {
             let relative = path.strip_prefix(runtime).unwrap();
-            source.write_staged(&stage.path().join(relative))?;
+            let target = stage.path().join(relative);
+            source.write_staged(&target)?;
+            keytao_core::push_ancestor_dirs(&mut written_dirs, stage.path(), &target);
             edits.insert(
                 relative.to_owned(),
                 StagedInput {
@@ -2522,10 +3008,14 @@ fn write_runtime(
                 },
             );
         }
-        write_file(
-            &stage.path().join(STAGED_INPUTS_MANIFEST),
-            &serde_json::to_vec(&edits)?,
-        )?;
+        keytao_core::flush_and_commit_note(written_dirs, runtime, CoreError::from, || {
+            write_file(
+                &stage.path().join(STAGED_INPUTS_MANIFEST),
+                &serde_json::to_vec(&edits)?,
+            )?;
+            keytao_core::sync_dir(stage.path())?;
+            Ok(())
+        })?;
         return Ok(Some(stage));
     }
     let copy_stage = if writes.is_empty() {
@@ -2540,10 +3030,12 @@ fn write_runtime(
             source.write_staged(&staged)?;
             staged_writes.push((path, staged));
         }
+        keytao_core::sync_dir(copy_stage.path())?;
     }
     if !staged_writes.is_empty() || !removals.is_empty() {
         write_file(&pending_path, &serde_json::to_vec(&patch)?)?;
     }
+    let mut target_dirs = BTreeSet::from([runtime.to_path_buf()]);
     for (path, staged) in staged_writes {
         let relative = path
             .strip_prefix(runtime)
@@ -2557,11 +3049,14 @@ fn write_runtime(
                 "Modified runtime file: {relative}"
             )));
         }
-        fs::create_dir_all(path.parent().unwrap())?;
-        fs::rename(staged, path)?;
+        let parent = path.parent().unwrap();
+        fs::create_dir_all(parent)?;
+        fs::rename(staged, &path)?;
+        keytao_core::push_ancestor_dirs(&mut target_dirs, runtime, &path);
     }
     for (path, _) in removals {
         fs::remove_file(&path)?;
+        keytao_core::push_ancestor_dirs(&mut target_dirs, runtime, &path);
         let relative = path.strip_prefix(runtime).unwrap();
         if relative == Path::new("essay.txt") || relative.starts_with("opencc") {
             keytao_core::rt_log!(
@@ -2572,10 +3067,13 @@ fn write_runtime(
             );
         }
     }
-    write_file(&manifest_path, &manifest_bytes)?;
-    if pending_path.try_exists()? {
-        fs::remove_file(pending_path)?;
-    }
+    keytao_core::flush_and_commit_note(target_dirs, runtime, CoreError::from, || {
+        write_file(&manifest_path, &manifest_bytes)?;
+        if pending_path.try_exists()? {
+            fs::remove_file(&pending_path)?;
+        }
+        Ok(())
+    })?;
     Ok(None)
 }
 
@@ -2669,6 +3167,20 @@ mod smoke_fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_runtime(
+        control_root: &Path, bundled: &Path, key: &str, sources: RuntimeFiles,
+        selection: Option<&[String]>, source_generation: Option<String>,
+        overlay: Option<&RuntimeFiles>, stage: bool, windows_lua: bool,
+        account_files_follow_control_root: bool,
+    ) -> Result<Option<tempfile::TempDir>, CoreError> {
+        let mut stat_cache = MaterializeStatCache::new();
+        prepare_runtime_with_cache(
+            control_root, bundled, key, sources, selection, source_generation, overlay,
+            stage, windows_lua, account_files_follow_control_root, "test", &mut stat_cache,
+        )
+    }
 
     pub(crate) fn materialize(
         control_root: &Path,
@@ -4280,6 +4792,1442 @@ speller:
         assert!(
             !runtime_after.contains("已删词"),
             "deleted word must not remain in runtime:\n{runtime_after}"
+        );
+    }
+
+    #[test]
+    fn fast_check_ends_nothing_changed_for_every_input_alone() {
+        use keytao_core::isolated_deploy::{
+            PackageDeployTarget, all_targets_up_to_date, deploy_packages, input_check_counters,
+            reset_input_check_counters, set_force_no_ctime_for_test,
+            set_librime_version_override_for_test,
+        };
+
+        struct Env {
+            _dir: tempfile::TempDir,
+            root: PathBuf,
+            bundled: PathBuf,
+            runtime: PathBuf,
+            targets: Vec<PackageDeployTarget>,
+            key: &'static str,
+            sources: Files,
+            selection: Option<Vec<String>>,
+            app_version: String,
+            account_follow: bool,
+            baseline_digest: [u8; 32],
+        }
+
+        #[derive(Clone, Copy)]
+        struct Case {
+            name: &'static str,
+            account_follow: bool,
+            expect_materialize_unchanged: bool,
+            check_deploy_receipt: bool,
+            expect_deploy_unchanged: bool,
+            mutate: fn(&mut Env),
+        }
+
+        let cases: &[Case] = &[
+            Case {
+                name: "package_source",
+                account_follow: false,
+                expect_materialize_unchanged: false,
+                check_deploy_receipt: false,
+                expect_deploy_unchanged: true,
+                mutate: |e| {
+                    e.sources.insert(
+                        "demo.dict.yaml".into(),
+                        "---\nname: demo\nversion: '2'\nsort: by_weight\nuse_preset_vocabulary: false\n...\n甲乙\tcs\t100\n丁\tw\t1\n戊\tx\t1\n己\ty\t1\n"
+                            .as_bytes()
+                            .to_vec(),
+                    );
+                },
+            },
+            Case {
+                name: "own_custom_file",
+                account_follow: false,
+                expect_materialize_unchanged: false,
+                check_deploy_receipt: true,
+                expect_deploy_unchanged: false,
+                mutate: |e| {
+                    fs::write(e.runtime.join("demo.custom.yaml"), "patch:\n  menu/page_size: 8\n")
+                        .unwrap();
+                },
+            },
+            Case {
+                name: "default_custom_yaml",
+                account_follow: false,
+                expect_materialize_unchanged: false,
+                check_deploy_receipt: true,
+                expect_deploy_unchanged: false,
+                mutate: |e| {
+                    fs::write(
+                        e.runtime.join("default.custom.yaml"),
+                        "patch:\n  menu/page_size: 9\n  schema_list:\n    - schema: demo\n",
+                    )
+                    .unwrap();
+                },
+            },
+            Case {
+                name: "user_yaml_ignored",
+                account_follow: false,
+                expect_materialize_unchanged: true,
+                check_deploy_receipt: true,
+                expect_deploy_unchanged: true,
+                mutate: |e| {
+                    fs::write(
+                        e.runtime.join("user.yaml"),
+                        "var:\n  previously_selected_schema: other\n",
+                    )
+                    .unwrap();
+                },
+            },
+            Case {
+                name: "installation_yaml_ignored",
+                account_follow: false,
+                expect_materialize_unchanged: true,
+                check_deploy_receipt: true,
+                expect_deploy_unchanged: true,
+                mutate: |e| {
+                    fs::write(e.runtime.join("installation.yaml"), "installation_id: test-2\n")
+                        .unwrap();
+                },
+            },
+            Case {
+                name: "runtime_settings",
+                account_follow: false,
+                expect_materialize_unchanged: false,
+                check_deploy_receipt: false,
+                expect_deploy_unchanged: true,
+                mutate: |e| {
+                    fs::write(
+                        e.root.join(RuntimeDirs::SETTINGS_FILE),
+                        r#"{"schema_models":{"builtin/keytao":{"demo":"wanxiang-lts-zh-hans"}}}"#,
+                    )
+                    .unwrap();
+                },
+            },
+            Case {
+                name: "ime_settings",
+                account_follow: false,
+                expect_materialize_unchanged: false,
+                check_deploy_receipt: false,
+                expect_deploy_unchanged: true,
+                mutate: |e| {
+                    fs::write(
+                        e.root.join(keytao_core::english_mode::SETTINGS_FILE),
+                        r#"{"candidatePageSize":7,"engine":"rime"}"#,
+                    )
+                    .unwrap();
+                },
+            },
+            Case {
+                name: "models_dir_file",
+                account_follow: false,
+                expect_materialize_unchanged: false,
+                check_deploy_receipt: false,
+                expect_deploy_unchanged: true,
+                mutate: |e| {
+                    fs::write(e.root.join("models/test.gram"), "gram-v2-updated").unwrap();
+                },
+            },
+            Case {
+                name: "models_dir_hidden_marker",
+                account_follow: false,
+                expect_materialize_unchanged: false,
+                check_deploy_receipt: false,
+                expect_deploy_unchanged: true,
+                mutate: |e| {
+                    fs::write(e.root.join("models/.pending-delete"), "1").unwrap();
+                },
+            },
+            Case {
+                name: "legacy_root_model",
+                account_follow: false,
+                expect_materialize_unchanged: false,
+                check_deploy_receipt: false,
+                expect_deploy_unchanged: true,
+                mutate: |e| {
+                    fs::write(e.root.join("legacy.gram"), "gram-data").unwrap();
+                },
+            },
+            Case {
+                name: "bundled_file",
+                account_follow: false,
+                expect_materialize_unchanged: false,
+                check_deploy_receipt: true,
+                expect_deploy_unchanged: false,
+                mutate: |e| {
+                    fs::write(e.bundled.join("essay.txt"), "词\t99\n新词\t50\n").unwrap();
+                },
+            },
+            Case {
+                name: "bundled_version",
+                account_follow: false,
+                expect_materialize_unchanged: false,
+                check_deploy_receipt: true,
+                expect_deploy_unchanged: false,
+                mutate: |e| {
+                    fs::write(e.root.join("rime-data/.bundled-version"), "bundle-v2\n").unwrap();
+                },
+            },
+            Case {
+                name: "app_version",
+                account_follow: false,
+                expect_materialize_unchanged: false,
+                check_deploy_receipt: false,
+                expect_deploy_unchanged: true,
+                mutate: |e| {
+                    e.app_version = "4.0.1".into();
+                },
+            },
+            Case {
+                name: "librime_version",
+                account_follow: false,
+                expect_materialize_unchanged: false,
+                check_deploy_receipt: true,
+                expect_deploy_unchanged: false,
+                mutate: |_| {
+                    set_librime_version_override_for_test(Some("9.99.0".into()));
+                },
+            },
+            Case {
+                name: "engine_in_use",
+                account_follow: false,
+                expect_materialize_unchanged: false,
+                check_deploy_receipt: false,
+                expect_deploy_unchanged: true,
+                mutate: |e| {
+                    fs::write(e.root.join(keytao_core::engine_choice::ENABLED_FILE), "0\n")
+                        .unwrap();
+                },
+            },
+            Case {
+                name: "scheme_selection",
+                account_follow: false,
+                expect_materialize_unchanged: false,
+                check_deploy_receipt: false,
+                expect_deploy_unchanged: true,
+                mutate: |e| {
+                    e.selection = Some(vec!["demo".into(), "other".into()]);
+                },
+            },
+            Case {
+                name: "account_user_dict_android_ios",
+                account_follow: true,
+                expect_materialize_unchanged: false,
+                check_deploy_receipt: false,
+                expect_deploy_unchanged: true,
+                mutate: |e| {
+                    fs::write(
+                        e.root.join(crate::account::USER_DICTIONARY),
+                        "---\nname: keytao.user\nversion: '1'\nsort: original\n...\n旧词\tjc\n新词\txc\n",
+                    )
+                    .unwrap();
+                },
+            },
+            Case {
+                name: "runtime_user_dict",
+                account_follow: false,
+                expect_materialize_unchanged: false,
+                check_deploy_receipt: true,
+                expect_deploy_unchanged: false,
+                mutate: |e| {
+                    fs::write(
+                        e.runtime.join(crate::account::USER_DICTIONARY),
+                        "---\nname: keytao.user\nversion: '1'\nsort: original\n...\n旧词\tjc\n新词\txc\n",
+                    )
+                    .unwrap();
+                },
+            },
+            Case {
+                name: "account_removals_android_ios",
+                account_follow: true,
+                expect_materialize_unchanged: false,
+                check_deploy_receipt: false,
+                expect_deploy_unchanged: true,
+                mutate: |e| {
+                    fs::write(
+                        e.root.join(crate::account::USER_WORD_REMOVALS),
+                        "删词\tsc\n再删\tzs\n",
+                    )
+                    .unwrap();
+                },
+            },
+            Case {
+                name: "rename_replace_same_size_and_mtime",
+                account_follow: false,
+                expect_materialize_unchanged: false,
+                check_deploy_receipt: true,
+                expect_deploy_unchanged: false,
+                mutate: |e| {
+                    let target = e.runtime.join("demo.dict.yaml");
+                    let old_bytes = fs::read(&target).unwrap();
+                    let old_mtime = fs::metadata(&target).unwrap().modified().unwrap();
+                    let replaced = String::from_utf8(old_bytes.clone())
+                        .unwrap()
+                        .replace("甲乙", "丙丁");
+                    assert_eq!(replaced.len(), old_bytes.len());
+                    let tmp = e.runtime.join(".rename-tmp");
+                    {
+                        let mut f = fs::File::create(&tmp).unwrap();
+                        f.write_all(replaced.as_bytes()).unwrap();
+                        f.set_modified(old_mtime).unwrap();
+                    }
+                    fs::rename(&tmp, &target).unwrap();
+                },
+            },
+            Case {
+                name: "android_folder_no_ctime",
+                account_follow: true,
+                expect_materialize_unchanged: false,
+                check_deploy_receipt: true,
+                expect_deploy_unchanged: false,
+                mutate: |e| {
+                    // Simulate Android /sdcard FUSE folder where ctime is not kept:
+                    // disable ctime trust AND mutate file keeping identical size & mtime.
+                    set_force_no_ctime_for_test(true);
+                    let target = e.runtime.join("demo.dict.yaml");
+                    let old_bytes = fs::read(&target).unwrap();
+                    let old_mtime = fs::metadata(&target).unwrap().modified().unwrap();
+                    let replaced = String::from_utf8(old_bytes.clone())
+                        .unwrap()
+                        .replace("甲乙", "戊己");
+                    assert_eq!(replaced.len(), old_bytes.len());
+                    fs::write(&target, replaced.as_bytes()).unwrap();
+                    fs::File::options()
+                        .write(true)
+                        .open(&target)
+                        .unwrap()
+                        .set_modified(old_mtime)
+                        .unwrap();
+                },
+            },
+        ];
+
+        // Build two shared baselines (desktop vs Android/iOS) and run each case isolated
+        // by cloning into a fresh baseline per case so no case contaminates another.
+        // To keep the test fast (~7s instead of 60s), share the 3s sleep across all cases!
+        let mut envs: Vec<(&Case, Env)> = Vec::new();
+        for case in cases {
+            envs.push((case, build_baseline_no_sleep(case.account_follow)));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        for (case, mut env) in envs {
+            // Warm both caches after the shared 3s cutoff sleep.
+            assert!(
+                all_targets_up_to_date(&env.root, &env.bundled, None, &env.targets),
+                "baseline deploy receipt must match before case {}",
+                case.name
+            );
+            reset_input_check_counters();
+            assert!(all_targets_up_to_date(
+                &env.root,
+                &env.bundled,
+                None,
+                &env.targets
+            ));
+            assert_eq!(
+                input_check_counters().files_hashed,
+                0,
+                "warmed baseline must hash 0 files before case {}",
+                case.name
+            );
+            env.baseline_digest = compute_materialize_fast_digest(
+                &env.root,
+                &env.bundled,
+                &env.runtime,
+                env.key,
+                &runtime_files(env.sources.clone()),
+                env.selection.as_deref(),
+                None,
+                None,
+                false,
+                env.account_follow,
+                &env.app_version,
+            )
+            .expect("baseline fast digest must be cacheable");
+
+            // Apply this case's single mutation.
+            (case.mutate)(&mut env);
+
+            let after_digest = compute_materialize_fast_digest(
+                &env.root,
+                &env.bundled,
+                &env.runtime,
+                env.key,
+                &runtime_files(env.sources.clone()),
+                env.selection.as_deref(),
+                None,
+                None,
+                false,
+                env.account_follow,
+                &env.app_version,
+            );
+            let mat_unchanged = after_digest == Some(env.baseline_digest);
+            assert_eq!(
+                mat_unchanged, case.expect_materialize_unchanged,
+                "case `{}`: materialize fast check unchanged={mat_unchanged}, expected {}",
+                case.name, case.expect_materialize_unchanged
+            );
+
+            if case.check_deploy_receipt {
+                reset_input_check_counters();
+                let deploy_unchanged =
+                    all_targets_up_to_date(&env.root, &env.bundled, None, &env.targets);
+                assert_eq!(
+                    deploy_unchanged, case.expect_deploy_unchanged,
+                    "case `{}`: deploy receipt fast check unchanged={deploy_unchanged}, expected {}",
+                    case.name, case.expect_deploy_unchanged
+                );
+                if case.name == "android_folder_no_ctime" {
+                    assert!(
+                        input_check_counters().files_hashed > 0,
+                        "android_folder_no_ctime must fall back to content hashing"
+                    );
+                }
+            }
+
+            // Always reset global test hooks between cases.
+            set_force_no_ctime_for_test(false);
+            set_librime_version_override_for_test(None);
+        }
+
+        // Also confirm real filesystem probe returns true on this host's temp dir.
+        let probe_dir = tempfile::tempdir().unwrap();
+        assert!(dir_keeps_ctime(probe_dir.path()));
+
+        fn build_baseline_no_sleep(account_follow: bool) -> Env {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("control");
+            let bundled = dir.path().join("bundled");
+            let key = "builtin/keytao";
+            fs::create_dir_all(root.join("models")).unwrap();
+            fs::create_dir_all(root.join("rime-data")).unwrap();
+            fs::create_dir_all(&bundled).unwrap();
+
+            fs::write(
+                bundled.join("default.yaml"),
+                "config_version: '1'\nschema_list: [{schema: demo}]\n",
+            )
+            .unwrap();
+            fs::write(bundled.join("essay.txt"), "词\t10\n").unwrap();
+            fs::write(root.join("rime-data/.bundled-version"), "bundle-v1\n").unwrap();
+            fs::write(root.join(RuntimeDirs::SETTINGS_FILE), "{}\n").unwrap();
+            fs::write(
+                root.join(keytao_core::english_mode::SETTINGS_FILE),
+                r#"{"candidatePageSize":5,"engine":"rime"}"#,
+            )
+            .unwrap();
+            fs::write(root.join("models/test.gram"), "gram-v1").unwrap();
+            fs::write(
+                root.join(crate::account::USER_DICTIONARY),
+                "---\nname: keytao.user\nversion: '1'\nsort: original\n...\n旧词\tjc\n",
+            )
+            .unwrap();
+            fs::write(root.join(crate::account::USER_WORD_REMOVALS), "删词\tsc\n").unwrap();
+
+            let mut sources = Files::new();
+            sources.insert(
+                "demo.schema.yaml".into(),
+                b"schema: {schema_id: demo, name: Demo, version: '1'}\nengine:\n  processors: [speller, selector, express_editor]\n  segmentors: [abc_segmentor, fallback_segmentor]\n  translators: [table_translator]\n  filters: [uniquifier]\nspeller: {alphabet: abcdefghijklmnopqrstuvwxyz}\ntranslator: {dictionary: demo, enable_user_dict: false}\n"
+                    .to_vec(),
+            );
+            sources.insert(
+                "demo.dict.yaml".into(),
+                "---\nname: demo\nversion: '1'\nsort: by_weight\nuse_preset_vocabulary: false\n...\n甲乙\tcs\t100\n丁\tw\t1\n戊\tx\t1\n己\ty\t1\n"
+                    .as_bytes()
+                    .to_vec(),
+            );
+            sources.insert(
+                "default.yaml".into(),
+                b"config_version: '1'\nschema_list: [{schema: demo}]\n".to_vec(),
+            );
+
+            let selection = Some(vec!["demo".to_owned()]);
+            let app_version = "4.0.0".to_owned();
+            let mut stat_cache = MaterializeStatCache::new();
+            prepare_runtime_with_cache(
+                &root,
+                &bundled,
+                key,
+                runtime_files(sources.clone()),
+                selection.as_deref(),
+                None,
+                None,
+                false,
+                false,
+                account_follow,
+                &app_version,
+                &mut stat_cache,
+            )
+            .unwrap();
+
+            let runtime = RuntimeDirs::isolated_user_data_dir(&root, key).unwrap();
+            fs::write(runtime.join("demo.custom.yaml"), "patch:\n  menu/page_size: 5\n").unwrap();
+            fs::write(runtime.join("user.yaml"), "var:\n  previously_selected_schema: demo\n")
+                .unwrap();
+            fs::write(runtime.join("installation.yaml"), "installation_id: test-1\n").unwrap();
+            fs::write(
+                runtime.join(crate::account::USER_DICTIONARY),
+                fs::read(root.join(crate::account::USER_DICTIONARY)).unwrap(),
+            )
+            .unwrap();
+
+            let targets = vec![PackageDeployTarget {
+                package_key: key.into(),
+                package_name: "demo".into(),
+                materialize_error: None,
+                staged_inputs: None,
+            }];
+            deploy_packages(&root, &bundled, None, &targets, |_| {}).unwrap();
+
+            Env {
+                _dir: dir,
+                root,
+                bundled,
+                runtime,
+                targets,
+                key,
+                sources,
+                selection,
+                app_version,
+                account_follow,
+                baseline_digest: [0; 32],
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materialize_fast_check_invalidates_on_added_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("control");
+        let bundled = dir.path().join("bundled");
+        let key = "builtin/keytao";
+        fs::create_dir_all(root.join("models")).unwrap();
+        fs::create_dir_all(root.join("rime-data")).unwrap();
+        fs::create_dir_all(&bundled).unwrap();
+        fs::write(
+            bundled.join("default.yaml"),
+            "config_version: '1'\nschema_list: [{schema: demo}]\n",
+        )
+        .unwrap();
+        let mut sources = Files::new();
+        sources.insert(
+            "demo.schema.yaml".into(),
+            b"schema: {schema_id: demo, name: Demo}\n".to_vec(),
+        );
+        sources.insert(
+            "default.yaml".into(),
+            b"config_version: '1'\nschema_list: [{schema: demo}]\n".to_vec(),
+        );
+
+        let mut stat_cache = MaterializeStatCache::new();
+        prepare_runtime_with_cache(
+            &root,
+            &bundled,
+            key,
+            runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            false,
+            "4.0.0",
+            &mut stat_cache,
+        )
+        .unwrap();
+        let runtime = RuntimeDirs::isolated_user_data_dir(&root, key).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        let before = compute_materialize_fast_digest(
+            &root,
+            &bundled,
+            &runtime,
+            key,
+            &runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            "4.0.0",
+        )
+        .expect("baseline fast digest must be cacheable");
+
+        // Add a symlink pointing to an external custom patch inside runtime/<key>/.
+        let external = dir.path().join("external.custom.yaml");
+        fs::write(&external, "patch:\n  menu/page_size: 9\n").unwrap();
+        symlink(&external, runtime.join("demo.custom.yaml")).unwrap();
+
+        let after = compute_materialize_fast_digest(
+            &root,
+            &bundled,
+            &runtime,
+            key,
+            &runtime_files(sources),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            "4.0.0",
+        );
+        assert!(
+            after.is_none() && after != Some(before),
+            "adding a symlink in runtime/<key>/ must make MaterializeFastCache answer changed"
+        );
+    }
+
+    #[test]
+    fn materialize_fast_check_tracks_runtime_removals_and_frontend_custom() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("control");
+        let bundled = dir.path().join("bundled");
+        let key = "builtin/keytao";
+        fs::create_dir_all(root.join("models")).unwrap();
+        fs::create_dir_all(root.join("rime-data")).unwrap();
+        fs::create_dir_all(&bundled).unwrap();
+        fs::write(
+            bundled.join("default.yaml"),
+            "config_version: '1'\nschema_list: [{schema: demo}]\n",
+        )
+        .unwrap();
+        let mut sources = Files::new();
+        sources.insert(
+            "demo.schema.yaml".into(),
+            b"schema: {schema_id: demo, name: Demo}\n".to_vec(),
+        );
+        sources.insert(
+            "default.yaml".into(),
+            b"config_version: '1'\nschema_list: [{schema: demo}]\n".to_vec(),
+        );
+
+        let mut stat_cache = MaterializeStatCache::new();
+        prepare_runtime_with_cache(
+            &root,
+            &bundled,
+            key,
+            runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            true,
+            "4.0.0",
+            &mut stat_cache,
+        )
+        .unwrap();
+        let runtime = RuntimeDirs::isolated_user_data_dir(&root, key).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        let before = compute_materialize_fast_digest(
+            &root,
+            &bundled,
+            &runtime,
+            key,
+            &runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            true,
+            "4.0.0",
+        )
+        .expect("baseline fast digest must be cacheable");
+
+        // Writing a detached runtime `keytao.user.remove.txt` (which mobile must heal into
+        // control_root and desktop must track for remove_filter) must invalidate the fast check.
+        fs::write(
+            runtime.join(crate::account::USER_WORD_REMOVALS),
+            "删词\tsc\n",
+        )
+        .unwrap();
+        let after_removal = compute_materialize_fast_digest(
+            &root,
+            &bundled,
+            &runtime,
+            key,
+            &runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            true,
+            "4.0.0",
+        );
+        assert_ne!(
+            after_removal,
+            Some(before),
+            "runtime/<key>/keytao.user.remove.txt change must invalidate MaterializeFastCache"
+        );
+        let _ = fs::remove_file(runtime.join(crate::account::USER_WORD_REMOVALS));
+
+        // Adding a user-owned frontend custom file (`squirrel.custom.yaml`) must also invalidate.
+        fs::write(runtime.join("squirrel.custom.yaml"), "patch: {}\n").unwrap();
+        let after_frontend = compute_materialize_fast_digest(
+            &root,
+            &bundled,
+            &runtime,
+            key,
+            &runtime_files(sources),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            "4.0.0",
+        );
+        assert_ne!(
+            after_frontend,
+            Some(before),
+            "runtime/<key>/squirrel.custom.yaml change must invalidate MaterializeFastCache"
+        );
+    }
+
+    #[test]
+    fn materialize_fast_check_tracks_root_grammar_model_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("control");
+        let bundled = dir.path().join("bundled");
+        let key = "builtin/keytao";
+        fs::create_dir_all(root.join("models")).unwrap();
+        fs::create_dir_all(root.join("rime-data")).unwrap();
+        fs::create_dir_all(&bundled).unwrap();
+        fs::write(
+            bundled.join("default.yaml"),
+            "config_version: '1'\nschema_list: [{schema: demo}]\n",
+        )
+        .unwrap();
+        let mut sources = Files::new();
+        sources.insert(
+            "demo.schema.yaml".into(),
+            b"schema: {schema_id: demo, name: Demo}\n".to_vec(),
+        );
+        sources.insert(
+            "default.yaml".into(),
+            b"config_version: '1'\nschema_list: [{schema: demo}]\n".to_vec(),
+        );
+
+        let mut stat_cache = MaterializeStatCache::new();
+        prepare_runtime_with_cache(
+            &root,
+            &bundled,
+            key,
+            runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            false,
+            "4.0.0",
+            &mut stat_cache,
+        )
+        .unwrap();
+        let runtime = RuntimeDirs::isolated_user_data_dir(&root, key).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        let before = compute_materialize_fast_digest(
+            &root,
+            &bundled,
+            &runtime,
+            key,
+            &runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            "4.0.0",
+        )
+        .expect("baseline fast digest must be cacheable");
+
+        // Writing a root grammar model manifest read by `ensure_model_in_store` must invalidate.
+        fs::write(
+            root.join(".keytao-wanxiang-grammar.json"),
+            r#"{"version":"1","sha256":"0000000000000000000000000000000000000000000000000000000000000000","size":128}"#,
+        )
+        .unwrap();
+        let after = compute_materialize_fast_digest(
+            &root,
+            &bundled,
+            &runtime,
+            key,
+            &runtime_files(sources),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            "4.0.0",
+        );
+        assert_ne!(
+            after,
+            Some(before),
+            "control_root/.keytao-wanxiang-grammar.json must invalidate MaterializeFastCache"
+        );
+    }
+
+    #[test]
+    fn materialize_fast_check_daily_use_and_ignored_list() {
+        for (_, patterns, reason) in FAST_DIGEST_IGNORED {
+            assert!(!patterns.is_empty() && !reason.trim().is_empty(), "every ignored group must document patterns and a reason");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("control");
+        let bundled = dir.path().join("bundled");
+        let key = "builtin/keytao";
+        fs::create_dir_all(root.join("models")).unwrap();
+        fs::create_dir_all(root.join("rime-data")).unwrap();
+        fs::create_dir_all(&bundled).unwrap();
+        fs::write(
+            bundled.join("default.yaml"),
+            "config_version: '1'\nschema_list: [{schema: demo}]\n",
+        )
+        .unwrap();
+        let mut sources = Files::new();
+        sources.insert(
+            "demo.schema.yaml".into(),
+            b"schema: {schema_id: demo, name: Demo}\n".to_vec(),
+        );
+        sources.insert(
+            "default.yaml".into(),
+            b"config_version: '1'\nschema_list: [{schema: demo}]\n".to_vec(),
+        );
+
+        let mut stat_cache = MaterializeStatCache::new();
+        prepare_runtime_with_cache(
+            &root,
+            &bundled,
+            key,
+            runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            false,
+            "4.0.0",
+            &mut stat_cache,
+        )
+        .unwrap();
+        let runtime = RuntimeDirs::isolated_user_data_dir(&root, key).unwrap();
+        // Settled one-time Windows repair marker stays valid in steady state.
+        fs::write(root.join(".keytao-windows-build-repair-v1"), "complete-v1\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        let baseline = compute_materialize_fast_digest(
+            &root,
+            &bundled,
+            &runtime,
+            key,
+            &runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            "4.0.0",
+        )
+        .expect("baseline fast digest must be cacheable");
+
+        // Simulate daily use without waiting for timestamps to settle:
+        // 1. Typing 20 words & learning an own word in librime userdb + habits + Lua state + logs.
+        fs::create_dir_all(runtime.join("demo.userdb")).unwrap();
+        fs::write(runtime.join("demo.userdb/CURRENT"), "MANIFEST-000001\n").unwrap();
+        fs::write(runtime.join("demo.userdb/LOG"), "learned word\n").unwrap();
+        fs::write(runtime.join("demo.userdb.txt"), "# Rime user dictionary\n").unwrap();
+        fs::write(runtime.join("user.yaml"), "var:\n  previously_selected_schema: demo\n").unwrap();
+        fs::write(runtime.join("installation.yaml"), "installation_id: dev-1\n").unwrap();
+        fs::create_dir_all(runtime.join("JD6_userdata")).unwrap();
+        fs::write(runtime.join("JD6_userdata/JD6_usage.tsv"), "词\t20\n").unwrap();
+        fs::create_dir_all(runtime.join("lua")).unwrap();
+        fs::write(runtime.join("lua/kc_count.txt"), "20\n").unwrap();
+        fs::write(root.join(keytao_core::input_habits::HABITS_FILE), "H\t1\n").unwrap();
+        fs::create_dir_all(root.join("log")).unwrap();
+        fs::write(root.join("log/rime.INFO"), "typed 20 words\n").unwrap();
+        // 2. Switching a schema option / reload stamp.
+        fs::write(root.join(keytao_core::SCHEMA_SWITCH_REQUEST_FILE), "{}\n").unwrap();
+        fs::write(root.join(keytao_core::SCHEMA_SWITCH_APPLIED_FILE), "1\n").unwrap();
+        fs::write(root.join(".keytao-live-switches.json"), "{}\n").unwrap();
+        fs::write(runtime.join(".keytao-current-schema"), "demo\n").unwrap();
+        fs::write(root.join(keytao_core::RELOAD_STAMP_FILE_NAME), "2\n").unwrap();
+        // 3. Changing theme and keyboard (+ rendered logo cache & store locks).
+        fs::create_dir_all(root.join(".keytao-logo")).unwrap();
+        fs::write(root.join(".keytao-logo/demo.png"), "png\n").unwrap();
+        fs::write(root.join(".keytao-deploy-plan.lock"), "").unwrap();
+        fs::write(root.join(".keytao-wanxiang-stage.lock"), "").unwrap();
+        fs::write(root.join(".theme-store.lock"), "").unwrap();
+        fs::write(root.join(".keyboard-store.lock"), "").unwrap();
+        fs::write(root.join("theme.yaml"), "ui:\n  colorScheme: dark\n").unwrap();
+        fs::create_dir_all(root.join("themes")).unwrap();
+        fs::write(root.join("themes/my.yaml"), "id: my\n").unwrap();
+        fs::write(root.join("keyboard.yaml"), "layers: {}\n").unwrap();
+        fs::create_dir_all(root.join("keyboards")).unwrap();
+        fs::write(root.join("keyboards/my.yaml"), "id: my\n").unwrap();
+        fs::write(root.join(".keyboard.last-good.json"), "{}\n").unwrap();
+        // 4. Branch caches, build folders, deploy progress & markers.
+        fs::create_dir_all(runtime.join("build")).unwrap();
+        fs::write(runtime.join("build/default.yaml"), "x\n").unwrap();
+        fs::create_dir_all(runtime.join(".keytao-build-0001")).unwrap();
+        fs::write(runtime.join(".keytao-build-0001/default.yaml"), "x\n").unwrap();
+        fs::write(runtime.join(".keytao-build-current"), ".keytao-build-0001\n").unwrap();
+        fs::write(runtime.join(FAST_CACHE_FILE), "{}\n").unwrap();
+        fs::write(runtime.join(STAT_CACHE_FILE), "{}\n").unwrap();
+        fs::write(runtime.join(".keytao-package-input-cache.json"), "{}\n").unwrap();
+        fs::write(runtime.join(".keytao-package-input-files.json"), "{}\n").unwrap();
+        fs::write(root.join(".keytao-deploy-progress.json"), "{}\n").unwrap();
+        fs::write(runtime.join("build/.keytao-deploying"), "1\n").unwrap();
+        fs::create_dir_all(root.join("no_backup/speech-models")).unwrap();
+
+        let after = compute_materialize_fast_digest(
+            &root,
+            &bundled,
+            &runtime,
+            key,
+            &runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            "4.0.0",
+        );
+        assert_eq!(
+            after,
+            Some(baseline),
+            "daily typing, switch, userdb learning, theme/keyboard edit, and caches must keep fast check unchanged"
+        );
+        fs::remove_file(root.join(".keytao-windows-build-repair-v1")).unwrap();
+        assert_ne!(
+            compute_materialize_fast_digest(
+                &root, &bundled, &runtime, key, &runtime_files(sources),
+                Some(&["demo".into()]), None, None, false, false, "4.0.0",
+            ),
+            Some(baseline),
+            "removing .keytao-windows-build-repair-v1 must invalidate MaterializeFastCache"
+        );
+    }
+
+    #[test]
+    fn materialize_fast_check_notices_unknown_files_and_other_package_grams() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("control");
+        let bundled = dir.path().join("bundled");
+        let key = "builtin/keytao";
+        fs::create_dir_all(root.join("models")).unwrap();
+        fs::create_dir_all(root.join("rime-data")).unwrap();
+        fs::create_dir_all(&bundled).unwrap();
+        fs::write(
+            bundled.join("default.yaml"),
+            "config_version: '1'\nschema_list: [{schema: demo}]\n",
+        )
+        .unwrap();
+        let mut sources = Files::new();
+        sources.insert(
+            "demo.schema.yaml".into(),
+            b"schema: {schema_id: demo, name: Demo}\n".to_vec(),
+        );
+        sources.insert(
+            "default.yaml".into(),
+            b"config_version: '1'\nschema_list: [{schema: demo}]\n".to_vec(),
+        );
+
+        let mut stat_cache = MaterializeStatCache::new();
+        prepare_runtime_with_cache(
+            &root,
+            &bundled,
+            key,
+            runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            false,
+            "4.0.0",
+            &mut stat_cache,
+        )
+        .unwrap();
+        let runtime = RuntimeDirs::isolated_user_data_dir(&root, key).unwrap();
+        let other_runtime = RuntimeDirs::isolated_user_data_dir(&root, "wanxiang").unwrap();
+        fs::create_dir_all(&other_runtime).unwrap();
+        fs::write(other_runtime.join("unrelated.txt"), "ignored\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        let digest = || {
+            compute_materialize_fast_digest(
+                &root,
+                &bundled,
+                &runtime,
+                key,
+                &runtime_files(sources.clone()),
+                Some(&["demo".into()]),
+                None,
+                None,
+                false,
+                false,
+                "4.0.0",
+            )
+        };
+        let baseline = digest().expect("baseline fast digest must be cacheable");
+
+        // Unrelated file in another package does not invalidate.
+        fs::write(other_runtime.join("unrelated.txt"), "changed\n").unwrap();
+        assert_eq!(digest(), Some(baseline));
+
+        // 1. New unknown file directly in control_root.
+        let p_root = root.join("unknown-control-input.txt");
+        fs::write(&p_root, "x\n").unwrap();
+        assert_ne!(digest(), Some(baseline), "unknown file in control_root must be noticed");
+        fs::remove_file(&p_root).unwrap();
+        assert_eq!(digest(), Some(baseline));
+
+        // 2. New unknown file below runtime/<key>/.
+        let p_rt = runtime.join("unknown-runtime-input.txt");
+        fs::write(&p_rt, "x\n").unwrap();
+        assert_ne!(digest(), Some(baseline), "unknown file in runtime/<key>/ must be noticed");
+        fs::remove_file(&p_rt).unwrap();
+        assert_eq!(digest(), Some(baseline));
+
+        // 3. New unknown file below models/.
+        let p_models = root.join("models/unknown-model-input.bin");
+        fs::write(&p_models, "x\n").unwrap();
+        assert_ne!(digest(), Some(baseline), "unknown file in models/ must be noticed");
+        fs::remove_file(&p_models).unwrap();
+        assert_eq!(digest(), Some(baseline));
+
+        // 4. New *.gram in another package below runtime/.
+        let p_other_gram = other_runtime.join("wanxiang-lts-zh-hans.gram");
+        fs::write(&p_other_gram, "gram-bytes").unwrap();
+        assert_ne!(digest(), Some(baseline), "*.gram in another runtime package must be noticed");
+        fs::remove_file(&p_other_gram).unwrap();
+        assert_eq!(digest(), Some(baseline));
+    }
+
+    #[test]
+    fn write_runtime_failed_flush_never_updates_manifest_or_clears_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("control");
+        let bundled = dir.path().join("bundled");
+        let key = "builtin/keytao";
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&bundled).unwrap();
+        let mut sources = Files::new();
+        sources.insert("demo.schema.yaml".into(), b"schema: {schema_id: demo}\n".to_vec());
+        sources.insert("default.yaml".into(), b"config_version: '1'\nschema_list: [{schema: demo}]\n".to_vec());
+        sources.insert("extra.dict.yaml".into(), b"---\nname: extra\n...\n".to_vec());
+
+        let mut stat_cache = MaterializeStatCache::new();
+        prepare_runtime_with_cache(
+            &root, &bundled, key, runtime_files(sources.clone()), Some(&["demo".into()]),
+            None, None, false, false, false, "4.0.0", &mut stat_cache,
+        )
+        .unwrap();
+        let runtime = RuntimeDirs::isolated_user_data_dir(&root, key).unwrap();
+        let manifest_before = fs::read(runtime.join(MANIFEST)).unwrap();
+
+        // Remove extra.dict.yaml (removals-only => no copy_stage sync_dir, first sync_dir is
+        // the target_dirs flush right before writing MANIFEST and removing PENDING).
+        sources.remove("extra.dict.yaml");
+        keytao_core::set_fail_next_sync_dir_for_test(true);
+        let res = prepare_runtime_with_cache(
+            &root, &bundled, key, runtime_files(sources), Some(&["demo".into()]),
+            None, None, false, false, false, "4.0.0", &mut stat_cache,
+        );
+        keytao_core::set_fail_next_sync_dir_for_test(false);
+        assert!(res.is_err(), "injected sync_dir error must fail write_runtime");
+        assert_eq!(
+            fs::read(runtime.join(MANIFEST)).unwrap(),
+            manifest_before,
+            "failed flush must never advance .keytao-runtime.json"
+        );
+        assert!(
+            runtime.join(PENDING).is_file(),
+            "failed flush must never delete .keytao-runtime.pending.json"
+        );
+    }
+
+    #[test]
+    fn first_install_saves_materialize_stat_cache() {
+        struct NoopSink;
+        impl crate::EventSink for NoopSink {
+            fn emit(&self, _: crate::CoreEvent) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("control");
+        let bundled = dir.path().join("bundled");
+        let data_dir = dir.path().join("app-data");
+        let cache_dir = dir.path().join("cache");
+        for d in [&root, &bundled, &data_dir, &cache_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(
+            bundled.join("default.yaml"),
+            "config_version: '1'\nschema_list: [{schema: demo}]\n",
+        )
+        .unwrap();
+        fs::write(
+            bundled.join("demo.schema.yaml"),
+            "schema: {schema_id: demo, name: Demo}\n",
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        let core = Core::new(
+            crate::AppEnv {
+                data_dir,
+                cache_dir,
+                resource_dir: dir.path().join("resources"),
+                app_version: "4.0.0".into(),
+                platform: crate::Platform::MacOs,
+            },
+            std::sync::Arc::new(NoopSink),
+        )
+        .unwrap();
+
+        let runtime = RuntimeDirs::isolated_user_data_dir(&root, "builtin/keytao").unwrap();
+        assert!(!runtime.exists(), "runtime must not exist before first install");
+        prepare_targets_inner(&core, &root, &bundled, false, Some("builtin/keytao")).unwrap();
+        let stat_cache_path = runtime.join(STAT_CACHE_FILE);
+        assert!(
+            stat_cache_path.is_file(),
+            "first install must save .keytao-materialize-stat-cache.json"
+        );
+        let data: MaterializeStatCacheData =
+            serde_json::from_slice(&fs::read(&stat_cache_path).unwrap()).unwrap();
+        assert_eq!(data.app_version, "4.0.0");
+        assert!(
+            !data.entries.is_empty(),
+            "saved stat cache must record hashed bundled files on first install"
+        );
+        let same_ver = MaterializeStatCache::load(&runtime, &[&root, &runtime, &bundled], "4.0.0");
+        assert!(
+            !same_ver.entries.is_empty(),
+            "stat cache must load entries for the same app version"
+        );
+        let other_ver = MaterializeStatCache::load(&runtime, &[&root, &runtime, &bundled], "4.0.1");
+        assert!(
+            other_ver.entries.is_empty(),
+            "stat cache from another app version must be ignored"
+        );
+    }
+
+    #[test]
+    fn review3_q1_fast_digest_must_not_ignore_nested_build_or_logs_in_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("control");
+        let bundled = dir.path().join("bundled");
+        let key = "builtin/keytao";
+        fs::create_dir_all(root.join("models")).unwrap();
+        fs::create_dir_all(root.join("rime-data")).unwrap();
+        fs::create_dir_all(&bundled).unwrap();
+        fs::write(
+            bundled.join("default.yaml"),
+            "config_version: '1'\nschema_list: [{schema: demo}]\n",
+        )
+        .unwrap();
+        let mut sources = Files::new();
+        sources.insert(
+            "demo.schema.yaml".into(),
+            b"schema: {schema_id: demo, name: Demo}\n".to_vec(),
+        );
+        sources.insert(
+            "default.yaml".into(),
+            b"config_version: '1'\nschema_list: [{schema: demo}]\n".to_vec(),
+        );
+
+        let mut stat_cache = MaterializeStatCache::new();
+        prepare_runtime_with_cache(
+            &root,
+            &bundled,
+            key,
+            runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            false,
+            "4.0.0",
+            &mut stat_cache,
+        )
+        .unwrap();
+        let runtime = RuntimeDirs::isolated_user_data_dir(&root, key).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        let baseline = compute_materialize_fast_digest(
+            &root,
+            &bundled,
+            &runtime,
+            key,
+            &runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            "4.0.0",
+        )
+        .expect("baseline fast digest must be cacheable");
+
+        // Nested `lua/build/helper.lua` and `dicts/logs/extra.dict.yaml` are NOT excluded by
+        // `private_path` or `isolated_deploy::reserved_package_input_component`.
+        assert!(!private_path("lua/build/helper.lua"));
+        assert!(!private_path("dicts/logs/extra.dict.yaml"));
+        fs::create_dir_all(runtime.join("lua/build")).unwrap();
+        fs::write(runtime.join("lua/build/helper.lua"), "return 1\n").unwrap();
+        fs::create_dir_all(runtime.join("dicts/logs")).unwrap();
+        fs::write(runtime.join("dicts/logs/extra.dict.yaml"), "---\nname: extra\n...\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        let after = compute_materialize_fast_digest(
+            &root,
+            &bundled,
+            &runtime,
+            key,
+            &runtime_files(sources),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            "4.0.0",
+        );
+        assert_ne!(
+            after,
+            Some(baseline),
+            "nested runtime/<key>/lua/build/helper.lua and dicts/logs/extra.dict.yaml must invalidate MaterializeFastCache"
+        );
+    }
+
+    #[test]
+    fn review3_q1_fast_digest_must_not_hide_redeploy_or_deploy_failed_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("control");
+        let bundled = dir.path().join("bundled");
+        let key = "builtin/keytao";
+        fs::create_dir_all(root.join("models")).unwrap();
+        fs::create_dir_all(root.join("rime-data")).unwrap();
+        fs::create_dir_all(&bundled).unwrap();
+        fs::write(
+            bundled.join("default.yaml"),
+            "config_version: '1'\nschema_list: [{schema: demo}]\n",
+        )
+        .unwrap();
+        let mut sources = Files::new();
+        sources.insert(
+            "demo.schema.yaml".into(),
+            b"schema: {schema_id: demo, name: Demo}\n".to_vec(),
+        );
+        sources.insert(
+            "default.yaml".into(),
+            b"config_version: '1'\nschema_list: [{schema: demo}]\n".to_vec(),
+        );
+
+        let mut stat_cache = MaterializeStatCache::new();
+        prepare_runtime_with_cache(
+            &root,
+            &bundled,
+            key,
+            runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            false,
+            "4.0.0",
+            &mut stat_cache,
+        )
+        .unwrap();
+        let runtime = RuntimeDirs::isolated_user_data_dir(&root, key).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        let baseline = compute_materialize_fast_digest(
+            &root,
+            &bundled,
+            &runtime,
+            key,
+            &runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            "4.0.0",
+        )
+        .expect("baseline fast digest must be cacheable");
+
+        // Writing a Lua `.keytao-redeploy` trigger must never be hidden as "nothing changed".
+        fs::write(runtime.join(keytao_core::deploy_child::REDEPLOY_REQUEST_FILE), "1\n").unwrap();
+        let after_runtime_redeploy = compute_materialize_fast_digest(
+            &root,
+            &bundled,
+            &runtime,
+            key,
+            &runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            "4.0.0",
+        );
+        assert_ne!(
+            after_runtime_redeploy,
+            Some(baseline),
+            "runtime/<key>/.keytao-redeploy must invalidate MaterializeFastCache"
+        );
+    }
+
+    #[test]
+    fn review3_q2_real_installation_daily_use_must_still_hit_fast_check() {
+        struct NoopSink;
+        impl crate::EventSink for NoopSink {
+            fn emit(&self, _: crate::CoreEvent) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("control");
+        let bundled = dir.path().join("bundled");
+        let data_dir = dir.path().join("app-data");
+        let cache_dir = dir.path().join("cache");
+        for d in [&root, &bundled, &data_dir, &cache_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        smoke_fixture::write_with_user_dictionary(&bundled, true).unwrap();
+
+        let core = Core::new(
+            crate::AppEnv {
+                data_dir,
+                cache_dir,
+                resource_dir: dir.path().join("resources"),
+                app_version: "4.0.0".into(),
+                platform: crate::Platform::MacOs,
+            },
+            std::sync::Arc::new(NoopSink),
+        )
+        .unwrap();
+
+        // 1. Deploy and activate builtin/keytao with real librime.
+        let (targets, stages) = prepare_deploy_targets(&core, &root, &bundled, Some("builtin/keytao")).unwrap();
+        keytao_core::isolated_deploy::deploy_packages(&root, &bundled, None, &targets, |_| {}).unwrap();
+        drop(stages);
+        keytao_core::isolated_deploy::switch_ready_package(&root, &bundled, "builtin/keytao").unwrap();
+        let runtime = RuntimeDirs::isolated_user_data_dir(&root, "builtin/keytao").unwrap();
+
+        let load_sources = || {
+            let mut stat_cache = MaterializeStatCache::new();
+            let mut sources = RuntimeFiles::new();
+            walk_files(&bundled, "", private_path, &mut |source, name| {
+                sources.insert(name.to_owned(), stat_cache.runtime_file_disk(source)?);
+                Ok(())
+            })
+            .unwrap();
+            sources
+        };
+
+        // Settle > 2s and warm MaterializeFastCache via prepare_deploy_targets.
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let (t1, s1) = prepare_deploy_targets(&core, &root, &bundled, Some("builtin/keytao")).unwrap();
+        assert!(t1[0].staged_inputs.is_none(), "warm materialize must produce no staged edits");
+        drop(s1);
+        let cached = load_materialize_fast_cache(&runtime)
+            .expect("FAST_CACHE_FILE must be written and readable after settled materialize");
+
+        // 2. Real daily use:
+        //    (a) Type and commit 20 words through real ImeRuntime (writes .userdb, user.yaml, .keytao-current-schema).
+        {
+            let ime = keytao_core::ImeRuntime::with_dirs(&root, bundled.to_string_lossy().into_owned());
+            ime.init_without_deploy().unwrap();
+            let session = ime.create_session().unwrap();
+            let mut committed = 0usize;
+            for _ in 0..20 {
+                session.reset().unwrap();
+                for ch in smoke_fixture::CODE.bytes() {
+                    session.process_key_result(ch.into(), 0).unwrap();
+                }
+                let res = session.process_key_result(b' '.into(), 0).unwrap();
+                if res.state.committed.is_some() {
+                    committed += 1;
+                }
+            }
+            assert_eq!(committed, 20, "must commit 20 real words through librime");
+        }
+        //    (b) Record real typing habits, theme, and keyboard edits.
+        fs::write(root.join(keytao_core::input_habits::HABITS_FILE), "V1\n").unwrap();
+        fs::write(root.join(keytao_core::input_habits::HABITS_LOCK_FILE), "").unwrap();
+        fs::write(root.join("theme.yaml"), "ui:\n  colorScheme: dark\n").unwrap();
+        fs::create_dir_all(root.join("themes")).unwrap();
+        fs::write(root.join("themes/my.yaml"), "id: my\n").unwrap();
+        fs::write(root.join("keyboard.yaml"), "layers: {}\n").unwrap();
+        fs::create_dir_all(root.join("keyboards")).unwrap();
+        fs::write(root.join("keyboards/my.yaml"), "id: my\n").unwrap();
+
+        let sources = load_sources();
+        let after_typing = compute_materialize_fast_digest(
+            &root, &bundled, &runtime, "builtin/keytao", &sources,
+            None, None, None, false, false, "4.0.0",
+        );
+        assert_eq!(
+            after_typing,
+            Some(cached.digest),
+            "typing 20 words, theme, keyboard, and habits must keep MaterializeFastCache unchanged"
+        );
+
+        //    (c) Add an own word (must invalidate -> redeploy -> settle -> warm again).
+        crate::user_words::add_user_word(&core, "keytao", &root, "自造词", "zzc", None).unwrap();
+        let (t2, s2) = prepare_deploy_targets(&core, &root, &bundled, Some("builtin/keytao")).unwrap();
+        keytao_core::isolated_deploy::deploy_packages(&root, &bundled, None, &t2, |_| {}).unwrap();
+        drop(s2);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let (t3, s3) = prepare_deploy_targets(&core, &root, &bundled, Some("builtin/keytao")).unwrap();
+        assert!(t3[0].staged_inputs.is_none());
+        drop(s3);
+        let cached_after_word = load_materialize_fast_cache(&runtime)
+            .expect("FAST_CACHE_FILE must be written after own-word deploy settles");
+
+        //    (d) Switch schema/package via real switch_ready_package.
+        keytao_core::isolated_deploy::switch_ready_package(&root, &bundled, "builtin/keytao").unwrap();
+        let after_switch = compute_materialize_fast_digest(
+            &root, &bundled, &runtime, "builtin/keytao", &sources,
+            None, None, None, false, false, "4.0.0",
+        );
+        assert_eq!(
+            after_switch,
+            Some(cached_after_word.digest),
+            "baseline real daily use (20 words, habits, theme/keyboard, switch_ready_package) must hit fast cache"
+        );
+
+        //    (e) Real cross-platform non-deploy entries present on real installs:
+        //        - `engines/libjd/dictionaries` (FAST_DIGEST_IGNORED has `libjd` instead of `engines`),
+        //          which makes `collect_plain_dir_stats(control_root, recursive=false)` return `None`
+        //          on EVERY check forever;
+        //        - `keytao-ime-engine.json`, `android_ime.json`, `ios_ime.json`,
+        //          `.keytao-ime-accessibility.json`, `.keytao-sync-base-1.json`.
+        fs::write(root.join("keytao-ime-engine.json"), "{\"schema\":\"keytao_smoke\"}\n").unwrap();
+        fs::write(root.join("android_ime.json"), "{}\n").unwrap();
+        fs::write(root.join(".keytao-ime-accessibility.json"), "{\"trusted\":true}\n").unwrap();
+        fs::write(root.join(".keytao-sync-base-1.json"), "{}\n").unwrap();
+        fs::create_dir_all(root.join("engines/libjd/dictionaries")).unwrap();
+
+        let after_real_entries = compute_materialize_fast_digest(
+            &root, &bundled, &runtime, "builtin/keytao", &sources,
+            None, None, None, false, false, "4.0.0",
+        );
+        assert_eq!(
+            after_real_entries,
+            Some(cached_after_word.digest),
+            "real non-deploy control_root entries (engines/, keytao-ime-engine.json, android_ime.json, .keytao-ime-accessibility.json, .keytao-sync-base-1.json) must not disable MaterializeFastCache"
         );
     }
 }

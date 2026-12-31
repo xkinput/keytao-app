@@ -315,6 +315,12 @@ impl InProcEngine {
     /// Only the short-lived `--deploy` entry point may call this.
     pub fn deploy_server(deploy: impl FnOnce() -> i32) -> Result<i32, String> {
         let _init_guard = EngineInitGuard::acquire(false)?;
+        Self::deploy_server_unlocked(deploy)
+    }
+
+    /// Only `--deploy-public` may call this; it acquires `WindowsImeEngineInitGuard` itself
+    /// only around legacy publication or the brief isolated snapshot activation step.
+    pub fn deploy_server_unlocked(deploy: impl FnOnce() -> i32) -> Result<i32, String> {
         let shared = server_shared_data_dir();
         let _rime_dll = preload_rime_dll(&shared)?;
         // The generic child must use the same bundled data as the server.

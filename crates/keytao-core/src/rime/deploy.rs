@@ -148,6 +148,26 @@ pub(crate) fn deploy_resolved_runtime(
     dirs: &RuntimeDirs,
     mut progress: impl FnMut(DeployStep),
 ) -> Result<(), String> {
+    deploy_resolved_runtime_inner(control_root, dirs, false, &mut progress)
+}
+
+/// Fast path when all compile-relevant inputs (configs, dicts, presets) are identical
+/// to the seeded previous build and only runtime-interpreted files (e.g. `.lua`) changed:
+/// skips `full_deploy_and_wait` while still running full librime schema/Lua validation.
+pub(crate) fn deploy_validate_only_resolved_runtime(
+    control_root: &Path,
+    dirs: &RuntimeDirs,
+    mut progress: impl FnMut(DeployStep),
+) -> Result<(), String> {
+    deploy_resolved_runtime_inner(control_root, dirs, true, &mut progress)
+}
+
+fn deploy_resolved_runtime_inner(
+    control_root: &Path,
+    dirs: &RuntimeDirs,
+    validate_only: bool,
+    progress: &mut impl FnMut(DeployStep),
+) -> Result<(), String> {
     let _deploy = lock_ignore_poison(&DEPLOY_LOCK);
     let user_dir = dirs.user_data_dir.as_path();
     let shared_dir = dirs.shared_data_dir.as_path();
@@ -168,15 +188,40 @@ pub(crate) fn deploy_resolved_runtime(
         *initialized = true;
     }
     let result = (|| {
-        progress(DeployStep::Compile);
-        if !full_deploy_and_wait(user_dir)
-            .map_err(|error| deploy_log.failure_message(Some(&error)))?
-        {
-            return Err(deploy_log.failure_message(None));
-        }
-        let deployed = deploy_desktop_schema_dependencies(user_dir, None, package_shared)
-            .map_err(|error| deploy_log.failure_message(Some(&error)))?
-            .ok_or("full deployment did not finish")?;
+        let deployed = if validate_only {
+            let initial_schemas = parse_schema_list_from_dir(user_dir);
+            if initial_schemas.is_empty() {
+                return Err("no schema selected in default.custom.yaml".into());
+            }
+            // Verify every selected schema + dependency is already present in seeded build/.
+            let mut visited = HashSet::new();
+            let mut pending = std::collections::VecDeque::from(initial_schemas.clone());
+            let mut present = Vec::new();
+            while let Some(id) = pending.pop_front() {
+                if !visited.insert(id.clone()) {
+                    continue;
+                }
+                let compiled = compiled_schema_path(user_dir, &id)?;
+                if !compiled.is_file() {
+                    return Err(format!("seeded compiled schema missing: {id}"));
+                }
+                require_compiled_schema(&compiled, &id)?;
+                present.push(id);
+                pending.extend(schema_dependencies_from_file(&compiled));
+            }
+            require_any_compiled_schema(user_dir, &initial_schemas)?;
+            present
+        } else {
+            progress(DeployStep::Compile);
+            if !full_deploy_and_wait(user_dir)
+                .map_err(|error| deploy_log.failure_message(Some(&error)))?
+            {
+                return Err(deploy_log.failure_message(None));
+            }
+            deploy_desktop_schema_dependencies(user_dir, None, package_shared)
+                .map_err(|error| deploy_log.failure_message(Some(&error)))?
+                .ok_or("full deployment did not finish")?
+        };
         progress(DeployStep::Validate);
         validate_deployed_schemas(user_dir, &deployed, dirs.active_package_key.is_some())
             .map_err(|error| deploy_log.failure_message(Some(&error)))?;
@@ -864,7 +909,7 @@ fn deploy_schema_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_schema_list_from_dir(user_dir: &Path) -> Vec<String> {
+pub(crate) fn parse_schema_list_from_dir(user_dir: &Path) -> Vec<String> {
     let Ok(dirs) = RuntimeDirs::resolve(user_dir, user_dir) else {
         return Vec::new();
     };
