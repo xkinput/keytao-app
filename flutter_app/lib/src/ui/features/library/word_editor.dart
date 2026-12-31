@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
@@ -128,6 +129,80 @@ typedef _SavedWords = ({
   bool explicitConsent,
 });
 
+const _suggestDebounceDuration = Duration(milliseconds: 400);
+const _maxSuggestWordChars = 32;
+
+bool _isHanCodePoint(int cp) =>
+    cp == 0x3007 ||
+    (cp >= 0x3400 && cp <= 0x4DBF) ||
+    (cp >= 0x4E00 && cp <= 0x9FFF) ||
+    (cp >= 0xF900 && cp <= 0xFAFF) ||
+    (cp >= 0x20000 && cp <= 0x2A6DF) ||
+    (cp >= 0x2A700 && cp <= 0x2B73F) ||
+    (cp >= 0x2B740 && cp <= 0x2B81F) ||
+    (cp >= 0x2B820 && cp <= 0x2CEAF) ||
+    (cp >= 0x2CEB0 && cp <= 0x2EBEF) ||
+    (cp >= 0x2EBF0 && cp <= 0x2EE5F) ||
+    (cp >= 0x2F800 && cp <= 0x2FA1F) ||
+    (cp >= 0x30000 && cp <= 0x3134F) ||
+    (cp >= 0x31350 && cp <= 0x323AF);
+
+String? _normalizeSuggestWord(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return null;
+  var count = 0;
+  var hasHan = false;
+  for (final cp in trimmed.runes) {
+    count++;
+    if (count > _maxSuggestWordChars) return null;
+    if (_isHanCodePoint(cp)) hasHan = true;
+  }
+  return hasHan ? trimmed : null;
+}
+
+String? _pickFirstFreeCode(CodeSuggestionDto? dto) {
+  if (dto == null || dto.codes.isEmpty) return null;
+  final suggested = dto.suggestion?.trim();
+  if (suggested != null && suggested.isNotEmpty) {
+    final taken = dto.codes.any(
+      (item) => item.code == suggested && item.takenBy != null,
+    );
+    if (!taken) return suggested;
+  }
+  for (final item in dto.codes) {
+    if (item.takenBy == null) return item.code;
+  }
+  return null;
+}
+
+List<CodeSuggestionItemDto> _orderedSuggestionChips(
+  CodeSuggestionDto dto,
+  String word,
+) {
+  final sameWord = <CodeSuggestionItemDto>[];
+  final free = <CodeSuggestionItemDto>[];
+  final takenOther = <CodeSuggestionItemDto>[];
+  for (final item in dto.codes) {
+    final owner = item.takenBy;
+    if (owner == null) {
+      free.add(item);
+    } else if (owner == word) {
+      sameWord.add(item);
+    } else {
+      takenOther.add(item);
+    }
+  }
+  final preferred = _pickFirstFreeCode(dto);
+  if (preferred != null) {
+    final idx = free.indexWhere((item) => item.code == preferred);
+    if (idx > 0) {
+      final chosen = free.removeAt(idx);
+      free.insert(0, chosen);
+    }
+  }
+  return [...sameWord, ...free, ...takenOther];
+}
+
 class _WordEditorState extends State<WordEditor> {
   late final _word = TextEditingController(
     text: widget.entry?.word ?? widget.initialWord,
@@ -136,12 +211,25 @@ class _WordEditorState extends State<WordEditor> {
     text: widget.entry?.code ?? widget.initialCode,
   );
   final _batch = TextEditingController();
+  final _codeFocus = FocusNode();
   bool _batchMode = false;
   AccountUserDto? _draftAccount;
   bool _draftByDefault = false;
   bool? _draftChoice;
   Timer? _debounce;
   int _request = 0;
+  Timer? _suggestDebounce;
+  int _suggestRequest = 0;
+  String? _lastSuggestWord;
+  final Map<String, CodeSuggestionDto> _suggestCache = {};
+  CodeSuggestionDto? _suggestions;
+  String? _suggestionsWord;
+  bool _applyingCodeChange = false;
+  late bool _userEditedCode =
+      widget.entry != null || (widget.initialCode?.isNotEmpty ?? false);
+  bool _codeSuggestedSelected = false;
+  bool _suggestionDismissedForWord = false;
+  late String _lastCodeText = _code.text;
   bool _submitted = false;
   bool _saving = false;
   _SavedWords? _pendingDeployment;
@@ -150,6 +238,13 @@ class _WordEditorState extends State<WordEditor> {
   String? _completionMessage;
   String? _error;
   String? _hint;
+
+  bool get _supportsCodeSuggest {
+    final pkg = widget.packageKey;
+    return pkg == 'keytao' ||
+        pkg == 'builtin/keytao' ||
+        widget.controller.isKeytaoScheme(pkg);
+  }
 
   bool get _offerDraft =>
       widget.entry == null &&
@@ -181,14 +276,16 @@ class _WordEditorState extends State<WordEditor> {
       _pendingDeployment == null &&
       !_finished &&
       (_word.text != (widget.entry?.word ?? widget.initialWord ?? '') ||
-          _code.text != (widget.entry?.code ?? widget.initialCode ?? '') ||
+          (_code.text != (widget.entry?.code ?? widget.initialCode ?? '') &&
+              !_codeSuggestedSelected) ||
           _batch.text.trim().isNotEmpty);
 
   @override
   void initState() {
     super.initState();
-    _word.addListener(_lookup);
-    _code.addListener(_lookup);
+    _word.addListener(_onWordListener);
+    _code.addListener(_onCodeListener);
+    _codeFocus.addListener(_onCodeFocusChanged);
     _batch.addListener(_batchChanged);
     if (_offerDraft) {
       final account = _draftAccount = widget.controller.accountUser;
@@ -196,6 +293,9 @@ class _WordEditorState extends State<WordEditor> {
       if (account != null) unawaited(_loadDraftPreference(account));
     }
     _lookup();
+    if (_supportsCodeSuggest && _normalizeSuggestWord(_word.text) != null) {
+      _scheduleCodeSuggest(immediate: true);
+    }
   }
 
   void _draftAccountChanged() {
@@ -224,10 +324,158 @@ class _WordEditorState extends State<WordEditor> {
   void dispose() {
     widget.controller.removeListener(_draftAccountChanged);
     _debounce?.cancel();
+    _suggestDebounce?.cancel();
+    _suggestCache.clear();
+    _codeFocus.dispose();
     _word.dispose();
     _code.dispose();
     _batch.dispose();
     super.dispose();
+  }
+
+  void _onWordListener() {
+    _lookup();
+    if (_supportsCodeSuggest && !_batchMode) {
+      _scheduleCodeSuggest();
+    }
+  }
+
+  void _onCodeListener() {
+    if (_applyingCodeChange) return;
+    final text = _code.text;
+    final textChanged = text != _lastCodeText;
+    if (textChanged) {
+      _lastCodeText = text;
+      if (text.isEmpty) {
+        if (_codeSuggestedSelected && !_userEditedCode) {
+          _codeSuggestedSelected = false;
+          _suggestionDismissedForWord = true;
+        } else if (_userEditedCode) {
+          _userEditedCode = false;
+          _suggestionDismissedForWord = false;
+          if (widget.entry == null &&
+              _suggestions != null &&
+              _suggestionsWord == _lastSuggestWord) {
+            final free = _pickFirstFreeCode(_suggestions);
+            if (free != null) {
+              _setCodeProgrammatically(free, selectAll: true);
+              _codeSuggestedSelected = true;
+            }
+          }
+        }
+      } else {
+        _userEditedCode = true;
+        _codeSuggestedSelected = false;
+        _suggestionDismissedForWord = false;
+      }
+    }
+    _lookup();
+  }
+
+  void _onCodeFocusChanged() {
+    if (_codeFocus.hasFocus && _codeSuggestedSelected && _code.text.isNotEmpty) {
+      _applyingCodeChange = true;
+      _code.selection = TextSelection(
+        baseOffset: 0,
+        extentOffset: _code.text.length,
+      );
+      _applyingCodeChange = false;
+    }
+  }
+
+  void _setCodeProgrammatically(String value, {required bool selectAll}) {
+    _applyingCodeChange = true;
+    _lastCodeText = value;
+    _code.value = TextEditingValue(
+      text: value,
+      selection: selectAll && value.isNotEmpty
+          ? TextSelection(baseOffset: 0, extentOffset: value.length)
+          : TextSelection.collapsed(offset: value.length),
+    );
+    _applyingCodeChange = false;
+    _lookup();
+  }
+
+  void _scheduleCodeSuggest({bool immediate = false}) {
+    final normalized = _normalizeSuggestWord(_word.text);
+    if (!immediate && normalized == _lastSuggestWord) return;
+    _lastSuggestWord = normalized;
+    _suggestionDismissedForWord = false;
+    _suggestDebounce?.cancel();
+    final request = ++_suggestRequest;
+    if (normalized == null) {
+      _suggestions = null;
+      _suggestionsWord = null;
+      if (_codeSuggestedSelected) {
+        _codeSuggestedSelected = false;
+        _setCodeProgrammatically('', selectAll: false);
+      }
+      if (mounted) setState(() {});
+      return;
+    }
+    Future<void> run() async {
+      if (!mounted || request != _suggestRequest || _batchMode) return;
+      final cached = _suggestCache[normalized];
+      if (cached != null) {
+        _applySuggestionResult(normalized, cached);
+        return;
+      }
+      try {
+        final result = await core.suggestKeytaoCodes(word: normalized);
+        if (!mounted ||
+            request != _suggestRequest ||
+            _batchMode ||
+            _lastSuggestWord != normalized) {
+          return;
+        }
+        _suggestCache[normalized] = result;
+        _applySuggestionResult(normalized, result);
+      } catch (_) {
+        if (!mounted ||
+            request != _suggestRequest ||
+            _batchMode ||
+            _lastSuggestWord != normalized) {
+          return;
+        }
+        setState(() {
+          _suggestions = null;
+          _suggestionsWord = null;
+        });
+      }
+    }
+
+    if (immediate) {
+      unawaited(run());
+    } else {
+      _suggestDebounce = Timer(_suggestDebounceDuration, () => unawaited(run()));
+    }
+  }
+
+  void _applySuggestionResult(String word, CodeSuggestionDto result) {
+    final effective = result.codes.isEmpty ? null : result;
+    _suggestions = effective;
+    _suggestionsWord = effective == null ? null : word;
+    if (widget.entry == null &&
+        !_userEditedCode &&
+        !_suggestionDismissedForWord) {
+      final free = _pickFirstFreeCode(effective);
+      if (free != null) {
+        _setCodeProgrammatically(free, selectAll: true);
+        _codeSuggestedSelected = true;
+      } else if (_codeSuggestedSelected) {
+        _codeSuggestedSelected = false;
+        _setCodeProgrammatically('', selectAll: false);
+      }
+    }
+    if (mounted) setState(() {});
+  }
+
+  void _selectSuggestedCode(String code) {
+    _userEditedCode = true;
+    _codeSuggestedSelected = false;
+    _suggestionDismissedForWord = false;
+    _setCodeProgrammatically(code, selectAll: false);
+    if (mounted) setState(() {});
   }
 
   void _batchChanged() {
@@ -588,7 +836,13 @@ class _WordEditorState extends State<WordEditor> {
                     _batchMode = batch;
                     _submitted = false;
                     _error = null;
-                    if (batch) _hint = null;
+                    if (batch) {
+                      _hint = null;
+                      _suggestDebounce?.cancel();
+                    } else if (_supportsCodeSuggest &&
+                        _normalizeSuggestWord(_word.text) != null) {
+                      _scheduleCodeSuggest(immediate: true);
+                    }
                   })
                 : null,
           ),
@@ -611,6 +865,7 @@ class _WordEditorState extends State<WordEditor> {
             ),
         ] else ...[
           _wordAndCode(canEdit),
+          if (_supportsCodeSuggest) _codeSuggestRow(context, canEdit),
           if (_hint case final hint?)
             Text(hint, style: AppType.caption.copyWith(color: muted)),
         ],
@@ -646,6 +901,7 @@ class _WordEditorState extends State<WordEditor> {
       key: const ValueKey('code'),
       label: '编码',
       controller: _code,
+      focusNode: _codeFocus,
       enabled: canEdit,
       autocorrect: false,
       keyboardType: TextInputType.visiblePassword,
@@ -668,6 +924,123 @@ class _WordEditorState extends State<WordEditor> {
                 Expanded(child: code),
               ],
             ),
+    );
+  }
+
+  Widget _codeSuggestRow(BuildContext context, bool canEdit) {
+    final palette = AppPalette.of(context);
+    final scale = MediaQuery.textScalerOf(context).scale(1);
+    final rowHeight = math.max(40.0, (14.0 * scale + 20.0).ceilToDouble());
+    final dto = _suggestions;
+    final word = _suggestionsWord;
+    if (dto == null || word == null || dto.codes.isEmpty) {
+      return SizedBox(
+        key: const ValueKey('code-suggest-row'),
+        height: rowHeight,
+      );
+    }
+    final chips = _orderedSuggestionChips(dto, word);
+    final currentCode = _code.text.trim();
+    return SizedBox(
+      key: const ValueKey('code-suggest-row'),
+      height: rowHeight,
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          spacing: AppSpace.s8,
+          children: [
+            for (final item in chips)
+              _codeSuggestChip(
+                context,
+                palette: palette,
+                item: item,
+                word: word,
+                selected: currentCode.isNotEmpty && currentCode == item.code,
+                height: rowHeight,
+                onTap: canEdit ? () => _selectSuggestedCode(item.code) : null,
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _codeSuggestChip(
+    BuildContext context, {
+    required AppPalette palette,
+    required CodeSuggestionItemDto item,
+    required String word,
+    required bool selected,
+    required double height,
+    required VoidCallback? onTap,
+  }) {
+    final owner = item.takenBy;
+    final taken = owner != null;
+    final secondary = owner == null
+        ? null
+        : owner == word
+        ? '已收录'
+        : owner;
+    final bg = selected ? palette.accentSoft : palette.fieldFill;
+    final border = selected
+        ? palette.accentUi
+        : taken
+        ? palette.hairline
+        : palette.accentUi.withValues(alpha: 0.45);
+    final codeColor = selected
+        ? palette.onAccentSoft
+        : taken
+        ? palette.muted
+        : palette.ink;
+    final secondaryColor = selected ? palette.accentText : palette.muted;
+    final label = secondary == null ? item.code : '${item.code} $secondary';
+
+    return Pressable(
+      key: ValueKey('code-suggest-chip-${item.code}'),
+      label: label,
+      toggled: selected,
+      radius: AppRadius.sm,
+      onPress: onTap,
+      builder: (context, state) {
+        final fill = state == PressState.hovered && !selected
+            ? palette.hover
+            : bg;
+        return Container(
+          height: height,
+          padding: const EdgeInsets.symmetric(horizontal: AppSpace.s12),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: fill,
+            borderRadius: BorderRadius.circular(AppRadius.sm),
+            border: Border.all(
+              color: border,
+              width: selected ? 1.2 : 1.0,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            spacing: AppSpace.s4,
+            children: [
+              Text(
+                item.code,
+                maxLines: 1,
+                softWrap: false,
+                style: codeStyle(context, AppType.body).copyWith(
+                  color: codeColor,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+              if (secondary != null)
+                Text(
+                  secondary,
+                  maxLines: 1,
+                  softWrap: false,
+                  style: AppType.caption.copyWith(color: secondaryColor),
+                ),
+            ],
+          ),
+        );
+      },
     );
   }
 }
