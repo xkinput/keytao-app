@@ -3236,20 +3236,20 @@ test("refuses to publish a manifest that released Apps cannot read", async () =>
 test("handwriting models upload immutable without manifest entry and survive pruning of older hashes", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "keytao-hw-cdn-"))
   try {
-    const smallBuf = Buffer.from("fake-ppocrv6-small-onnx-payload", "utf8")
-    const tinyBuf = Buffer.from("fake-ppocrv6-tiny-onnx-payload", "utf8")
+    const smallBuf = Buffer.from("fake-ppocrv6-small-kthw-payload", "utf8")
+    const tinyBuf = Buffer.from("fake-ppocrv6-tiny-kthw-payload", "utf8")
     const licBuf = Buffer.from("Apache License Version 2.0\n", "utf8")
-    fs.writeFileSync(path.join(dir, "ppocrv6-small.onnx"), smallBuf)
-    fs.writeFileSync(path.join(dir, "ppocrv6-tiny.onnx"), tinyBuf)
+    fs.writeFileSync(path.join(dir, "ppocrv6-small.kthw"), smallBuf)
+    fs.writeFileSync(path.join(dir, "ppocrv6-tiny.kthw"), tinyBuf)
     fs.writeFileSync(path.join(dir, "LICENSE-APACHE-2.0.txt"), licBuf)
 
     const smallSha = sha256Buf(smallBuf)
     const tinySha = sha256Buf(tinyBuf)
-    const smallKey = `schemes/packages/models/handwriting-small/${smallSha.slice(0, 12)}/ppocrv6-small.onnx`
+    const smallKey = `schemes/packages/models/handwriting-small/${smallSha.slice(0, 12)}/ppocrv6-small.kthw`
     const smallLicKey = `schemes/packages/models/handwriting-small/${smallSha.slice(0, 12)}/LICENSE-APACHE-2.0.txt`
-    const tinyKey = `schemes/packages/models/handwriting-tiny/${tinySha.slice(0, 12)}/ppocrv6-tiny.onnx`
+    const tinyKey = `schemes/packages/models/handwriting-tiny/${tinySha.slice(0, 12)}/ppocrv6-tiny.kthw`
     const tinyLicKey = `schemes/packages/models/handwriting-tiny/${tinySha.slice(0, 12)}/LICENSE-APACHE-2.0.txt`
-    const olderHwKey = "schemes/packages/models/handwriting-small/000000000000/ppocrv6-small.onnx"
+    const olderHwKey = "schemes/packages/models/handwriting-small/000000000000/ppocrv6-small.kthw"
     const staleOtherKey = "schemes/packages/schemes/stale-old-blob.zip"
 
     const storage = createMemoryStorage()
@@ -3266,7 +3266,7 @@ test("handwriting models upload immutable without manifest entry and survive pru
       return origPutFile(key, filePath, opts)
     }
     // Seed an older handwriting model (for older Apps) and an unrelated stale blob.
-    await storage.putFile(olderHwKey, path.join(dir, "ppocrv6-small.onnx"), {
+    await storage.putFile(olderHwKey, path.join(dir, "ppocrv6-small.kthw"), {
       contentType: "application/octet-stream",
       cacheControl: "public, max-age=31536000, immutable",
       sha256: smallSha,
@@ -3325,8 +3325,8 @@ test("handwriting models upload immutable without manifest entry and survive pru
       new URL("../.github/workflows/sync-cdn.yml", import.meta.url),
       "utf8"
     )
-    assert.ok(workflow.includes("crates/keytao-handwriting/models/ppocrv6-small.onnx"))
-    assert.ok(workflow.includes("crates/keytao-handwriting/models/ppocrv6-tiny.onnx"))
+    assert.ok(workflow.includes("crates/keytao-handwriting/models/ppocrv6-small.kthw"))
+    assert.ok(workflow.includes("crates/keytao-handwriting/models/ppocrv6-tiny.kthw"))
     assert.ok(workflow.includes("crates/keytao-handwriting/models/LICENSE-APACHE-2.0.txt"))
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
@@ -3336,8 +3336,8 @@ test("handwriting models upload immutable without manifest entry and survive pru
 test("handwriting model sync throws when LICENSE-APACHE-2.0.txt is missing", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "keytao-hw-cdn-nolic-"))
   try {
-    fs.writeFileSync(path.join(dir, "ppocrv6-small.onnx"), Buffer.from("small", "utf8"))
-    fs.writeFileSync(path.join(dir, "ppocrv6-tiny.onnx"), Buffer.from("tiny", "utf8"))
+    fs.writeFileSync(path.join(dir, "ppocrv6-small.kthw"), Buffer.from("small", "utf8"))
+    fs.writeFileSync(path.join(dir, "ppocrv6-tiny.kthw"), Buffer.from("tiny", "utf8"))
     const storage = createMemoryStorage()
     await assert.rejects(
       () =>

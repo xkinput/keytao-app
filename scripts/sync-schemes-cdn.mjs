@@ -73,8 +73,8 @@ export const HANDWRITING_MODELS_DIR = path.resolve(
   "models"
 )
 export const HANDWRITING_MODELS = [
-  { id: "handwriting-small", fileName: "ppocrv6-small.onnx" },
-  { id: "handwriting-tiny", fileName: "ppocrv6-tiny.onnx" },
+  { id: "handwriting-small", fileName: "ppocrv6-small.kthw" },
+  { id: "handwriting-tiny", fileName: "ppocrv6-tiny.kthw" },
 ]
 export const KNOWN_SENSEVOICE_REPOS = [
   "SenseVoiceSmall",
