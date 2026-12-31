@@ -2,7 +2,7 @@ import { execFile } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { pathToFileURL } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import { promisify } from "node:util"
 import {
   DEFAULT_CDN_BASE_URL,
@@ -63,6 +63,19 @@ export const SENSEVOICE_LICENSE_REPO = "FunAudioLLM/SenseVoiceSmall"
 export const SENSEVOICE_FILE_NAME = "sensevoice-small-q8.gguf"
 export const SENSEVOICE_LICENSE_FILE_NAME = "MODEL_LICENSE.md"
 export const SENSEVOICE_CREDIT = "SenseVoiceSmall by FunAudioLLM / FunASR, Alibaba Group"
+export const HANDWRITING_KEY_PREFIX = "schemes/packages/models/handwriting-"
+export const HANDWRITING_LICENSE_FILE = "LICENSE-APACHE-2.0.txt"
+export const HANDWRITING_MODELS_DIR = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "crates",
+  "keytao-handwriting",
+  "models"
+)
+export const HANDWRITING_MODELS = [
+  { id: "handwriting-small", fileName: "ppocrv6-small.onnx" },
+  { id: "handwriting-tiny", fileName: "ppocrv6-tiny.onnx" },
+]
 export const KNOWN_SENSEVOICE_REPOS = [
   "SenseVoiceSmall",
   "SenseVoiceSmall-GGUF",
@@ -526,6 +539,8 @@ export async function syncSchemesCdn({
   includeModels = true,
   pruneOldBlobs = true,
   tinyAsr = DEFAULT_TINYASR_CONFIG,
+  handwritingModelsDir = HANDWRITING_MODELS_DIR,
+  handwritingModels = HANDWRITING_MODELS,
   prebuiltSchemes = buildPrebuiltSchemeSpecs(),
   deployRimeImpl = runRimeDeploy,
   fetchImpl = globalThis.fetch,
@@ -1080,6 +1095,26 @@ export async function syncSchemesCdn({
       registerMirror(commitZipUrl, entry)
     })
 
+    const uploadImmutableIfAbsent = async (key, localPath) => {
+      const { sha256, size } = await hashFileSha256(localPath)
+      if (size <= 0) {
+        throw new Error(`Built empty file for ${key}`)
+      }
+      const existing = await storage.headObject(key)
+      if (existing) {
+        if (existing.size === size && existing.sha256 === sha256) {
+          return { key, url: `${cdnBaseUrl}/${key}`, size, sha256 }
+        }
+        throw new Error(`Refusing to overwrite existing immutable object: ${key}`)
+      }
+      await storage.putFile(key, localPath, {
+        contentType: inferContentType(key),
+        cacheControl: IMMUTABLE_CACHE_CONTROL,
+        sha256,
+      })
+      return { key, url: `${cdnBaseUrl}/${key}`, size, sha256 }
+    }
+
     // =========================================================================
     // 2b. Pinned Japanese (kagiroi, jaroomaji) & Bopomofo packages
     // =========================================================================
@@ -1106,26 +1141,6 @@ export async function syncSchemesCdn({
         throw new Error(
           `Refusing to overwrite existing immutable object without matching metadata: ${key}`
         )
-      }
-
-      const uploadImmutableIfAbsent = async (key, localPath) => {
-        const { sha256, size } = await hashFileSha256(localPath)
-        if (size <= 0) {
-          throw new Error(`Built empty archive for ${key}`)
-        }
-        const existing = await storage.headObject(key)
-        if (existing) {
-          if (existing.size === size && existing.sha256 === sha256) {
-            return { key, url: `${cdnBaseUrl}/${key}`, size, sha256 }
-          }
-          throw new Error(`Refusing to overwrite existing immutable object: ${key}`)
-        }
-        await storage.putFile(key, localPath, {
-          contentType: inferContentType(key),
-          cacheControl: IMMUTABLE_CACHE_CONTROL,
-          sha256,
-        })
-        return { key, url: `${cdnBaseUrl}/${key}`, size, sha256 }
       }
 
       const syncPinnedRepackedAddon = async (spec, buildFn) => {
@@ -1644,6 +1659,29 @@ export async function syncSchemesCdn({
     }
 
     // =========================================================================
+    // 3b. Handwriting Models (committed in repo, uploaded immutable, NEVER in manifest.json)
+    // =========================================================================
+    if (includeModels && handwritingModelsDir && Array.isArray(handwritingModels)) {
+      const licenseLocalPath = path.join(handwritingModelsDir, HANDWRITING_LICENSE_FILE)
+      for (const spec of handwritingModels) {
+        await runStep(`model:${spec.id}`, async () => {
+          const modelLocalPath = path.join(handwritingModelsDir, spec.fileName)
+          if (!fs.existsSync(modelLocalPath)) {
+            throw new Error(`Missing committed handwriting model: ${modelLocalPath}`)
+          }
+          const { sha256 } = await hashFileSha256(modelLocalPath)
+          const hashPrefix12 = sha256.slice(0, 12)
+          const modelKey = `schemes/packages/models/${spec.id}/${hashPrefix12}/${spec.fileName}`
+          await uploadImmutableIfAbsent(modelKey, modelLocalPath)
+          if (fs.existsSync(licenseLocalPath)) {
+            const licKey = `schemes/packages/models/${spec.id}/${hashPrefix12}/${HANDWRITING_LICENSE_FILE}`
+            await uploadImmutableIfAbsent(licKey, licenseLocalPath)
+          }
+        })
+      }
+    }
+
+    // =========================================================================
     // 4. Recommended Git-Import Templates + Lookup Dependency
     // =========================================================================
     for (const item of RECOMMENDED_GIT_REPOS) {
@@ -1731,6 +1769,9 @@ export async function syncSchemesCdn({
       ...collectManifestKeys(previous),
     ])
     for (const key of await storage.listKeys("schemes/packages/")) {
+      // Handwriting models are addressed directly by pinned sha256 in the App (not listed
+      // in manifest.json), and older versions must stay available for older Apps.
+      if (key.startsWith(HANDWRITING_KEY_PREFIX)) continue
       if (!activeKeys.has(key)) await storage.deleteObject(key)
     }
   }

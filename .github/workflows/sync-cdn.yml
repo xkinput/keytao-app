@@ -58,6 +58,9 @@ jobs:
             scripts/fetch-librime.sh
             flutter_app/assets/licenses/libjd-engine-LICENSE.txt
             flutter_app/assets/licenses/opencc-LICENSE.txt
+            crates/keytao-handwriting/models/ppocrv6-small.onnx
+            crates/keytao-handwriting/models/ppocrv6-tiny.onnx
+            crates/keytao-handwriting/models/LICENSE-APACHE-2.0.txt
           sparse-checkout-cone-mode: false
           persist-credentials: false
 

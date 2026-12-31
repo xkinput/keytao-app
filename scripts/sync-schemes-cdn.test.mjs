@@ -3232,3 +3232,103 @@ test("refuses to publish a manifest that released Apps cannot read", async () =>
     assert.throws(() => assertAppCanReadManifest(bad), /Released Apps cannot read/)
   }
 })
+
+test("handwriting models upload immutable without manifest entry and survive pruning of older hashes", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "keytao-hw-cdn-"))
+  try {
+    const smallBuf = Buffer.from("fake-ppocrv6-small-onnx-payload", "utf8")
+    const tinyBuf = Buffer.from("fake-ppocrv6-tiny-onnx-payload", "utf8")
+    const licBuf = Buffer.from("Apache License Version 2.0\n", "utf8")
+    fs.writeFileSync(path.join(dir, "ppocrv6-small.onnx"), smallBuf)
+    fs.writeFileSync(path.join(dir, "ppocrv6-tiny.onnx"), tinyBuf)
+    fs.writeFileSync(path.join(dir, "LICENSE-APACHE-2.0.txt"), licBuf)
+
+    const smallSha = sha256Buf(smallBuf)
+    const tinySha = sha256Buf(tinyBuf)
+    const smallKey = `schemes/packages/models/handwriting-small/${smallSha.slice(0, 12)}/ppocrv6-small.onnx`
+    const smallLicKey = `schemes/packages/models/handwriting-small/${smallSha.slice(0, 12)}/LICENSE-APACHE-2.0.txt`
+    const tinyKey = `schemes/packages/models/handwriting-tiny/${tinySha.slice(0, 12)}/ppocrv6-tiny.onnx`
+    const tinyLicKey = `schemes/packages/models/handwriting-tiny/${tinySha.slice(0, 12)}/LICENSE-APACHE-2.0.txt`
+    const olderHwKey = "schemes/packages/models/handwriting-small/000000000000/ppocrv6-small.onnx"
+    const staleOtherKey = "schemes/packages/schemes/stale-old-blob.zip"
+
+    const storage = createMemoryStorage()
+    const deleted = []
+    const origDelete = storage.deleteObject
+    storage.deleteObject = async (key) => {
+      deleted.push(key)
+      return origDelete(key)
+    }
+    const putCalls = []
+    const origPutFile = storage.putFile
+    storage.putFile = async (key, filePath, opts) => {
+      putCalls.push({ key, opts })
+      return origPutFile(key, filePath, opts)
+    }
+    // Seed an older handwriting model (for older Apps) and an unrelated stale blob.
+    await storage.putFile(olderHwKey, path.join(dir, "ppocrv6-small.onnx"), {
+      contentType: "application/octet-stream",
+      cacheControl: "public, max-age=31536000, immutable",
+      sha256: smallSha,
+    })
+    await storage.putFile(staleOtherKey, path.join(dir, "LICENSE-APACHE-2.0.txt"), {
+      contentType: "application/zip",
+      cacheControl: "public, max-age=31536000, immutable",
+      sha256: sha256Buf(licBuf),
+    })
+    putCalls.length = 0
+
+    const runSync = () =>
+      syncSchemesCdn({
+        storage,
+        includeModels: true,
+        pruneOldBlobs: true,
+        tinyAsr: null,
+        prebuiltSchemes: null,
+        handwritingModelsDir: dir,
+        fetchImpl: async () => new Response("not found", { status: 404 }),
+        downloadImpl: async () => {
+          throw new Error("no remote downloads expected")
+        },
+        logger: { warn: () => {} },
+      })
+
+    const manifest = await runSync()
+    // Manifest must NOT contain any handwriting model keys.
+    assert.equal(manifest.models["handwriting-small"], undefined)
+    assert.equal(manifest.models["handwriting-tiny"], undefined)
+    assert.ok(!JSON.stringify(manifest).includes("handwriting-"))
+
+    // All four files uploaded with immutable cache control.
+    const uploadedKeys = putCalls.map((c) => c.key).sort()
+    assert.deepEqual(
+      uploadedKeys,
+      [smallKey, smallLicKey, tinyKey, tinyLicKey].sort()
+    )
+    for (const call of putCalls) {
+      assert.match(call.opts.cacheControl, /immutable/)
+    }
+
+    // Pruning kept both current and older handwriting models, while deleting stale unrelated blobs.
+    assert.ok(deleted.includes(staleOtherKey), "stale non-handwriting blob should be pruned")
+    assert.ok(!deleted.includes(olderHwKey), "older handwriting model must be retained")
+    assert.ok(!deleted.includes(smallKey), "current handwriting-small must be retained")
+    assert.ok(!deleted.includes(tinyKey), "current handwriting-tiny must be retained")
+
+    // Second run skips already-uploaded handwriting objects (idempotent).
+    putCalls.length = 0
+    await runSync()
+    assert.deepEqual(putCalls, [])
+
+    // Workflow sparse-checkout includes the committed models and licence.
+    const workflow = fs.readFileSync(
+      new URL("../.github/workflows/sync-cdn.yml", import.meta.url),
+      "utf8"
+    )
+    assert.ok(workflow.includes("crates/keytao-handwriting/models/ppocrv6-small.onnx"))
+    assert.ok(workflow.includes("crates/keytao-handwriting/models/ppocrv6-tiny.onnx"))
+    assert.ok(workflow.includes("crates/keytao-handwriting/models/LICENSE-APACHE-2.0.txt"))
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
