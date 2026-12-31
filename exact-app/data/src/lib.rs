@@ -235,7 +235,6 @@ impl DataSource for KeyTao {
                 // About & log mutations
                 | "checkAppUpdate"
                 | "setAppUpdatePrereleases"
-                | "setAppUpdateRuntime"
                 | "downloadAppUpdate"
                 | "openAppUpdate"
                 | "openExternalUrl"
@@ -768,9 +767,6 @@ impl DataSource for KeyTao {
                 "setAppUpdatePrereleases" => self.enqueue(Job::SetAppUpdatePrereleases {
                     enabled: arg_bool(args, 0)
                         .ok_or_else(|| DataError::BadArguments(source.into()))?,
-                }),
-                "setAppUpdateRuntime" => self.enqueue(Job::SetAppUpdateRuntime {
-                    runtime: arg_str_req(args, 0, source)?,
                 }),
                 "downloadAppUpdate" => self.enqueue(Job::DownloadAppUpdate {
                     version: arg_str_req(args, 0, source)?,

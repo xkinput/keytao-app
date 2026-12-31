@@ -668,9 +668,6 @@ component KeyTaoApp
   action setPrereleases(enabled: bool)
     send op = setAppUpdatePrereleases(enabled)
 
-  action setUpdateRuntime(runtimeName: string)
-    send op = setAppUpdateRuntime(runtimeName)
-
   action downloadAppUpdate(version: string)
     notice = `正在下载更新包 ${version}…`
     send op = downloadAppUpdate(version)
@@ -1010,7 +1007,6 @@ component KeyTaoApp
                     notice=notice,
                     onCheckAppUpdate=checkAppUpdate,
                     onSetPrereleases=setPrereleases,
-                    onSetUpdateRuntime=setUpdateRuntime,
                     onDownloadAppUpdate=downloadAppUpdate,
                     onOpenAppUpdate=openAppUpdate,
                     onOpenReleaseUrl=openReleaseUrl,

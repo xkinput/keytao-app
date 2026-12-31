@@ -15,7 +15,6 @@ component AboutTab
     notice: string
     onCheckAppUpdate: action
     onSetPrereleases: action
-    onSetUpdateRuntime: action
     onDownloadAppUpdate: action
     onOpenAppUpdate: action
     onOpenReleaseUrl: action
@@ -127,23 +126,12 @@ component AboutTab
 
               if appUpdate.hasUpdate and (appUpdate.requiresUninstall or appUpdate.installMode == "uninstall_required")
                 column gap=8 padding="10px 12px" margin-bottom=8 border-radius=10 background-color=p.warningBg border-width=1 border-style="solid" border-color=p.warning testId="cross-version-uninstall-warning"
-                  text "跨版本 / 跨客户端架构切换：请先卸载当前版本" font-size=12 font-weight=700 color=p.warning
-                  text `当前 ${appUpdate.currentRuntime == "flutter" ? "Flutter" : "Exact"} v${appUpdate.currentVersion} → 目标 ${appUpdate.runtime == "flutter" ? "Flutter" : "Exact"} ${appUpdate.tagName != "" ? appUpdate.tagName : appUpdate.latestVersion}。为避免冲突请先卸载再安装（本机方案与词库数据保留）。` font-size=11 color=p.ink line-height=1.45
+                  text "跨大版本升级：请先卸载当前版本" font-size=12 font-weight=700 color=p.warning
+                  text `当前 v${appUpdate.currentVersion} → 目标 ${appUpdate.tagName != "" ? appUpdate.tagName : appUpdate.latestVersion}。为避免冲突请先卸载再安装（本机方案与词库数据保留）。` font-size=11 color=p.ink line-height=1.45
                   if platform == "macos" and not showUninstallConfirm
                     button press=beginUninstall disabled=busy buttonStyle="bordered" destructive=true -exact-control-size="mini" testId="warning-trigger-uninstall"
                       image "symbol:delete"
                       text "先卸载当前 macOS 版本…"
-
-              // Runtime Track Row
-              row align-items="center" justify-content="space-between" gap=10 flex-wrap="wrap" padding="10px 0" border-top-width=1 border-top-style="solid" border-top-color=p.hairline
-                column gap=1 flex=1 min-width=120
-                  text "客户端版本线" font-size=13 font-weight=500 color=p.ink
-                  text "隔离 Exact 与 Flutter 更新流" font-size=11 color=p.muted
-                row role="radiogroup" aria-label="客户端版本线" accent-color=p.accent -exact-control-size="small"
-                  button role="radio" aria-checked=(appUpdate.runtime != "flutter") press=onSetUpdateRuntime("exact") disabled=busy testId="update-runtime-exact"
-                    text "Exact"
-                  button role="radio" aria-checked=(appUpdate.runtime == "flutter") press=onSetUpdateRuntime("flutter") disabled=busy testId="update-runtime-flutter"
-                    text "Flutter"
 
               // Release Channel Row
               row align-items="center" justify-content="space-between" gap=10 flex-wrap="wrap" padding="10px 0" border-top-width=1 border-top-style="solid" border-top-color=p.hairline

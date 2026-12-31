@@ -791,7 +791,6 @@ pub(crate) enum Job {
     // About & Logs Mutations
     CheckAppUpdate,
     SetAppUpdatePrereleases { enabled: bool },
-    SetAppUpdateRuntime { runtime: String },
     DownloadAppUpdate { version: String },
     OpenAppUpdate { version: String, restart: bool },
     OpenExternalUrl { url: String },
@@ -1560,9 +1559,6 @@ pub(crate) async fn execute(job: Job) -> Result<JobOutput, String> {
         Job::CheckAppUpdate => Ok(JobOutput::Action(check_app_update(state).await)),
         Job::SetAppUpdatePrereleases { enabled } => Ok(JobOutput::Action(
             set_app_update_prereleases(state, enabled).await,
-        )),
-        Job::SetAppUpdateRuntime { runtime } => Ok(JobOutput::Action(
-            set_app_update_runtime(state, &runtime).await,
         )),
         Job::DownloadAppUpdate { version } => Ok(JobOutput::Action(
             download_app_update(state, &version).await,
@@ -2340,7 +2336,7 @@ fn load_versions(state: &RuntimeState) -> VersionsInfo {
 
 fn load_app_update(state: &RuntimeState) -> AppUpdateModel {
     let prereleases = keytao_app_core::update::includes_prereleases(&state.core);
-    let runtime_str = keytao_app_core::update::update_runtime_str(&state.core).to_string();
+    let runtime_str = state.core.runtime().as_str().to_string();
     let channel_str = keytao_app_core::update::update_channel_str(&state.core).to_string();
     if let Some(mut cached) = state
         .last_app_update
@@ -2348,7 +2344,7 @@ fn load_app_update(state: &RuntimeState) -> AppUpdateModel {
         .unwrap_or_else(|e| e.into_inner())
         .clone()
     {
-        if cached.runtime == runtime_str && cached.includes_prereleases == prereleases {
+        if cached.includes_prereleases == prereleases {
             cached.channel = channel_str;
             return cached;
         }
@@ -2359,15 +2355,15 @@ fn load_app_update(state: &RuntimeState) -> AppUpdateModel {
         current_version: APP_VERSION.to_string(),
         latest_version: String::new(),
         tag_name: String::new(),
-        runtime: runtime_str,
-        current_runtime: state.core.runtime().as_str().to_string(),
+        runtime: runtime_str.clone(),
+        current_runtime: runtime_str,
         channel: channel_str,
         install_mode: "link".into(),
         requires_uninstall: false,
         downloaded: false,
         release_url: String::new(),
         includes_prereleases: prereleases,
-        message: "点击「检查应用更新」获取对应版本线的最新构建".into(),
+        message: "点击「检查更新」获取最新构建".into(),
     }
 }
 
@@ -3979,32 +3975,25 @@ fn preview_key_sound(state: &RuntimeState, profile: &str, slot: &str) -> ActionR
 
 async fn check_app_update(state: &RuntimeState) -> ActionResult {
     let prereleases = keytao_app_core::update::includes_prereleases(&state.core);
-    let runtime_str = keytao_app_core::update::update_runtime_str(&state.core).to_string();
     let channel_str = keytao_app_core::update::update_channel_str(&state.core).to_string();
     state.events.begin_for(
         "app_update",
         "app_update",
-        &format!("正在检查 {runtime_str}/{channel_str} 渠道更新…"),
+        &format!("正在检查 {channel_str} 频道更新…"),
     );
     match keytao_app_core::update::check_app_update(&state.core).await {
         Ok(info) => {
             let msg = if info.has_update {
                 if info.requires_uninstall {
                     format!(
-                        "发现 {} 渠道新版本 {}（当前 {} {}）；跨版本/跨版本线不支持一键安装，请先卸载当前版本后手动安装",
-                        info.runtime, info.tag_name, info.current_runtime, info.current_version
+                        "发现新版本 {}（当前 {}）；跨大版本不支持一键安装，请先卸载当前版本后手动安装",
+                        info.tag_name, info.current_version
                     )
                 } else {
-                    format!(
-                        "发现 {} 渠道新版本 {}（当前 {}）",
-                        info.runtime, info.tag_name, info.current_version
-                    )
+                    format!("发现新版本 {}（当前 {}）", info.tag_name, info.current_version)
                 }
             } else {
-                format!(
-                    "当前已是 {}/{} 最新版本 ({})",
-                    info.runtime, info.channel, info.current_version
-                )
+                format!("当前已是最新版本 ({})", info.current_version)
             };
             let model = AppUpdateModel {
                 checked: true,
@@ -4067,37 +4056,6 @@ async fn set_app_update_prereleases(state: &RuntimeState, enabled: bool) -> Acti
         Err(err) => ActionResult {
             ok: false,
             message: format!("保存更新频道失败：{err}"),
-        },
-    }
-}
-
-async fn set_app_update_runtime(state: &RuntimeState, runtime: &str) -> ActionResult {
-    match keytao_app_core::update::set_app_update_runtime(&state.core, runtime).await {
-        Ok(()) => {
-            *state
-                .last_app_update
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            let checked = check_app_update(state).await;
-            if checked.ok {
-                checked
-            } else {
-                ActionResult {
-                    ok: true,
-                    message: format!(
-                        "已切换客户端更新版本线为 {}",
-                        if runtime.eq_ignore_ascii_case("flutter") {
-                            "Flutter"
-                        } else {
-                            "Exact"
-                        }
-                    ),
-                }
-            }
-        }
-        Err(err) => ActionResult {
-            ok: false,
-            message: format!("切换更新版本线失败：{err}"),
         },
     }
 }
