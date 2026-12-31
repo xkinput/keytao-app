@@ -36,10 +36,11 @@ reloads after success.
 
 ## Versions
 
-`rpmbuild` rejects hyphens in `Version`, so only the RPM header replaces them
-with underscores (`1.2.1_alpha.N`); file names and the deb version keep the
-hyphen. `scripts/verify-linux-bundles.sh` checks that both formats upgrade the
-last Tauri-era release `1.2.1-alpha.88`.
+File names keep the hyphen. Inside both packages a prerelease is written with
+`~` (`1:4.0.0~alpha.5`), which sorts before the final `1:4.0.0`. Never drop the
+epoch: up to 4.0.0-alpha.4 the packages had no epoch and wrote `4.0.0-alpha.4`
+(deb) and `4.0.0_alpha.4` (rpm), which both sort after `4.0.0`.
+`scripts/verify-linux-bundles.sh` checks the updates from those versions.
 
 ## Checks
 
