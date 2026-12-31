@@ -502,12 +502,57 @@ func stub_hw_models_dir(_ userRoot: UnsafePointer<CChar>?) -> UnsafeMutablePoint
     return strdup(url.path)
 }
 
+private let stubHandleLock = NSLock()
+private var stubNextHandle: UInt = 0x2000
+private var stubActiveHandles: Set<UInt> = []
+private var stubMaxConcurrentHandles = 0
+private var stubLoadCalls = 0
+private var stubUnloadCalls = 0
+private var stubLoadOnMain = 0
+
+func stubResetHandleStats() {
+    stubHandleLock.lock()
+    stubActiveHandles.removeAll()
+    stubMaxConcurrentHandles = 0
+    stubLoadCalls = 0
+    stubUnloadCalls = 0
+    stubLoadOnMain = 0
+    stubHandleLock.unlock()
+}
+
+func stubHandleStats() -> (active: Int, maxConcurrent: Int, loads: Int, unloads: Int, loadOnMain: Int) {
+    stubHandleLock.lock()
+    let out = (stubActiveHandles.count, stubMaxConcurrentHandles, stubLoadCalls, stubUnloadCalls, stubLoadOnMain)
+    stubHandleLock.unlock()
+    return out
+}
+
 @_cdecl("keytao_handwriting_load_file")
-func stub_hw_load_file(_: UnsafePointer<CChar>?) -> UnsafeMutableRawPointer? { UnsafeMutableRawPointer(bitPattern: 0x2001) }
+func stub_hw_load_file(_: UnsafePointer<CChar>?) -> UnsafeMutableRawPointer? {
+    stubHandleLock.lock()
+    stubLoadCalls += 1
+    if Thread.isMainThread { stubLoadOnMain += 1 }
+    stubNextHandle += 1
+    let id = stubNextHandle
+    stubActiveHandles.insert(id)
+    if stubActiveHandles.count > stubMaxConcurrentHandles {
+        stubMaxConcurrentHandles = stubActiveHandles.count
+    }
+    stubHandleLock.unlock()
+    return UnsafeMutableRawPointer(bitPattern: id)
+}
 @_cdecl("keytao_handwriting_load_bytes")
-func stub_hw_load_bytes(_: UnsafePointer<UInt8>?, _: UInt) -> UnsafeMutableRawPointer? { UnsafeMutableRawPointer(bitPattern: 0x2002) }
+func stub_hw_load_bytes(_: UnsafePointer<UInt8>?, _: UInt) -> UnsafeMutableRawPointer? {
+    stub_hw_load_file(nil)
+}
 @_cdecl("keytao_handwriting_unload")
-func stub_hw_unload(_: UnsafeMutableRawPointer?) {}
+func stub_hw_unload(_ ptr: UnsafeMutableRawPointer?) {
+    guard let ptr else { return }
+    stubHandleLock.lock()
+    stubUnloadCalls += 1
+    stubActiveHandles.remove(UInt(bitPattern: ptr))
+    stubHandleLock.unlock()
+}
 @_cdecl("keytao_handwriting_recognize_json")
 func stub_hw_recognize(_: UnsafeMutableRawPointer?, _: UnsafePointer<Float>?, _: UInt, _: UnsafePointer<UInt32>?, _: UInt, _: Float, _: Float, _ gen: UInt64, _: UInt32, _: Bool) -> UnsafeMutablePointer<CChar>? {
     strdup("{\"ok\":true,\"generation\":\(gen),\"cancelled\":false,\"candidates\":[{\"text\":\"谢\",\"score\":0.97}]}")
@@ -560,6 +605,7 @@ func expectClose(_ a: CGFloat, _ b: CGFloat, tol: CGFloat = 1.0, _ message: Stri
 final class FakeHandwritingURLProtocol: URLProtocol {
     enum Mode {
         case success(data: Data, chunks: Int, overrideContentLength: Int64?)
+        case redirect(to: String, data: Data)
         case httpStatus(Int)
         case urlError(URLError.Code)
     }
@@ -580,6 +626,18 @@ final class FakeHandwritingURLProtocol: URLProtocol {
             client?.urlProtocolDidFinishLoading(self)
         case .urlError(let code):
             client?.urlProtocol(self, didFailWithError: URLError(code))
+        case .redirect(let target, let data):
+            if request.url?.absoluteString == target {
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Length": String(data.count)])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: data)
+                client?.urlProtocolDidFinishLoading(self)
+            } else if let nextURL = URL(string: target) {
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: ["Location": target])!
+                var nextReq = URLRequest(url: nextURL)
+                nextReq.httpMethod = "GET"
+                client?.urlProtocol(self, wasRedirectedTo: nextReq, redirectResponse: resp)
+            }
         case .success(let data, let chunks, let overrideLen):
             var headers: [String: String] = [:]
             if let overrideLen {
@@ -652,7 +710,9 @@ class BaseKeyboardDelegate: KeyTaoIOSKeyboardViewDelegate {
     func keyboardViewCanRedo(_ view: KeyTaoIOSKeyboardView) -> Bool { false }
     func keyboardViewNeedsFullAccessForHaptics(_ view: KeyTaoIOSKeyboardView) {}
     func keyboardViewDidDismissClipboardSuggestion(_ view: KeyTaoIOSKeyboardView) {}
-    func keyboardView(_ view: KeyTaoIOSKeyboardView, handwritingStrokeDown pointerID: Int, x: Float, y: Float, areaWidth: Float, areaHeight: Float) {}
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, handwritingPadVisibilityChanged visible: Bool) {}
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, handwritingPadSizeDidChange size: CGSize) {}
+    func keyboardView(_ view: KeyTaoIOSKeyboardView, handwritingStrokeDown pointerID: Int, x: Float, y: Float, areaWidth: Float, areaHeight: Float) -> Bool { true }
     func keyboardView(_ view: KeyTaoIOSKeyboardView, handwritingStrokeMove pointerID: Int, points: [(Float, Float)], areaWidth: Float, areaHeight: Float) {}
     func keyboardView(_ view: KeyTaoIOSKeyboardView, handwritingStrokeUp pointerID: Int, x: Float, y: Float, areaWidth: Float, areaHeight: Float) {}
     func keyboardView(_ view: KeyTaoIOSKeyboardView, handwritingStrokeCancel pointerID: Int) {}
@@ -745,8 +805,9 @@ func testRule1LayoutAndRowSpan() {
     )
     final class TouchSpy: BaseKeyboardDelegate {
         var downs = 0
-        override func keyboardView(_ view: KeyTaoIOSKeyboardView, handwritingStrokeDown pointerID: Int, x: Float, y: Float, areaWidth: Float, areaHeight: Float) {
+        override func keyboardView(_ view: KeyTaoIOSKeyboardView, handwritingStrokeDown pointerID: Int, x: Float, y: Float, areaWidth: Float, areaHeight: Float) -> Bool {
             downs += 1
+            return true
         }
     }
     let spy = TouchSpy()
@@ -777,8 +838,9 @@ func testRule2And3InkAndTouchesAndPerf() {
         override func keyboardView(_ view: KeyTaoIOSKeyboardView, didTrigger command: KeyTaoKeyCommand) {
             triggeredCommands.append(command)
         }
-        override func keyboardView(_ view: KeyTaoIOSKeyboardView, handwritingStrokeDown pointerID: Int, x: Float, y: Float, areaWidth: Float, areaHeight: Float) {
+        override func keyboardView(_ view: KeyTaoIOSKeyboardView, handwritingStrokeDown pointerID: Int, x: Float, y: Float, areaWidth: Float, areaHeight: Float) -> Bool {
             downEvents.append((pointerID, x, y))
+            return true
         }
         override func keyboardView(_ view: KeyTaoIOSKeyboardView, handwritingStrokeMove pointerID: Int, points: [(Float, Float)], areaWidth: Float, areaHeight: Float) {
             moveEvents.append((pointerID, points))
@@ -938,20 +1000,23 @@ func testRules4To8ModelContract() {
     expect(model.downloadState == .missing(needsFullAccess: false), "Transitions to missing")
 
     // Now simulate download succeeded -> ready with fade
-    _ = model.onDownloadButtonTapped()
-    let dlDone = model.onDownloadSucceeded(verifiedPath: "/tmp/ppocrv6-tiny.kthw")
+    let tapDl = model.onDownloadButtonTapped()
+    let dlID1: UInt64 = tapDl.compactMap { if case .startDownload(_, let id) = $0 { return id }; return nil }.first ?? 0
+    expect(dlID1 > 0, "startDownload carries monotonic downloadID")
+    let dlDone = model.onDownloadSucceeded(downloadID: dlID1, verifiedPath: "/tmp/ppocrv6-tiny.kthw")
     expect(dlDone.contains(.updatePadUIState(.ready, animateReadyFade: true)), "Ready after download animates fade")
     expect(!model.isModelLoaded && !model.isModelLoading, "Model NOT loaded until first strokeDown")
 
     // First strokeDown triggers lazy model load
     let down1 = model.onStrokeDown(pointerID: 1, x: 20, y: 20, areaWidth: 300, areaHeight: 176)
-    expect(down1.contains(.requestModelLoad(path: "/tmp/ppocrv6-tiny.kthw")), "Lazy model load starts on first strokeDown")
+    let loadID1: UInt64 = down1.compactMap { if case .requestModelLoad(let p, let id) = $0, p == "/tmp/ppocrv6-tiny.kthw" { return id }; return nil }.first ?? 0
+    expect(loadID1 > 0, "Lazy model load starts on first strokeDown with loadID")
     expect(model.isModelLoading, "Model loading flag set")
 
     // StrokeUp while model still loading defers recognition until load finishes
     let up1 = model.onStrokeUp(pointerID: 1, x: 80, y: 80, areaWidth: 300, areaHeight: 176, nowMs: 200)
     expect(!up1.contains(where: { if case .requestRecognize = $0 { return true }; return false }), "Recognition deferred while model loading")
-    let loadDone = model.onModelLoadResult(succeeded: true, path: "/tmp/ppocrv6-tiny.kthw")
+    let loadDone = model.onModelLoadResult(succeeded: true, path: "/tmp/ppocrv6-tiny.kthw", loadID: loadID1)
     let recReq: KeyTaoHandwritingRecognizeRequest? = loadDone.compactMap {
         if case .requestRecognize(let r) = $0 { return r }; return nil
     }.first
@@ -1048,15 +1113,16 @@ func testRules4To8ModelContract() {
     expect(!hideOut.contains(where: { if case .replayPendingKeys = $0 { return true }; return false }), "Rule 6/Hide: pending keys discarded on hide")
     expect(hideOut.contains(.scheduleIdleUnload(seconds: 20.0)), "Memory: idle unload scheduled 20 s after hide")
     let idleFire = model.onIdleUnloadTimerFired()
-    expect(idleFire.contains(.requestModelUnload) && !model.isModelLoaded, "Memory: idle timer unloads model")
+    expect(idleFire.contains(.requestModelUnload(force: false)) && !model.isModelLoaded, "Memory: idle timer unloads model (non-forced lease release)")
 
     // Corrupt model load failure -> reset + replay kept keys + delete file once + missing state
     _ = model.onKeyboardAppear(hasFullAccess: true, hasAppGroup: true, padVisible: true)
     _ = model.onReadinessResult(ready: true, modelPath: "/tmp/corrupt.kthw", hasFullAccess: true, hasAppGroup: true)
-    _ = model.onStrokeDown(pointerID: 7, x: 10, y: 10, areaWidth: 300, areaHeight: 176)
+    let corruptDown = model.onStrokeDown(pointerID: 7, x: 10, y: 10, areaWidth: 300, areaHeight: 176)
+    let corruptLoadID: UInt64 = corruptDown.compactMap { if case .requestModelLoad(_, let id) = $0 { return id }; return nil }.first ?? 0
     _ = model.onStrokeUp(pointerID: 7, x: 40, y: 40, areaWidth: 300, areaHeight: 176, nowMs: 900)
     _ = model.onBeforeKeyCommit(key: "comma", nowMs: 910)
-    let corruptOut = model.onModelLoadResult(succeeded: false, path: "/tmp/corrupt.kthw")
+    let corruptOut = model.onModelLoadResult(succeeded: false, path: "/tmp/corrupt.kthw", loadID: corruptLoadID)
     expect(corruptOut.contains(.clearPadStrokes), "Corrupt load clears pad")
     expect(corruptOut.contains(.replayPendingKeys(["comma"])), "Corrupt load replays kept keys")
     expect(corruptOut.contains(.deleteCorruptModelFile(path: "/tmp/corrupt.kthw")), "Corrupt load deletes file once")
@@ -1064,11 +1130,12 @@ func testRules4To8ModelContract() {
 
     // Memory warning unloads immediately
     _ = model.onReadinessResult(ready: true, modelPath: "/tmp/ok.kthw", hasFullAccess: true, hasAppGroup: true)
-    _ = model.onStrokeDown(pointerID: 8, x: 10, y: 10, areaWidth: 300, areaHeight: 176)
-    _ = model.onModelLoadResult(succeeded: true, path: "/tmp/ok.kthw")
+    let okDown = model.onStrokeDown(pointerID: 8, x: 10, y: 10, areaWidth: 300, areaHeight: 176)
+    let okLoadID: UInt64 = okDown.compactMap { if case .requestModelLoad(_, let id) = $0 { return id }; return nil }.first ?? 0
+    _ = model.onModelLoadResult(succeeded: true, path: "/tmp/ok.kthw", loadID: okLoadID)
     expect(model.isModelLoaded, "Model loaded before memory warning")
     let memWarnOut = model.onMemoryWarning()
-    expect(memWarnOut.contains(.requestModelUnload) && !model.isModelLoaded, "Memory warning unloads model immediately")
+    expect(memWarnOut.contains(.requestModelUnload(force: true)) && !model.isModelLoaded, "Memory warning unloads model immediately")
 }
 
 // MARK: - Test 4: Rule 4 — Candidate Bar Priority Over AI Row & Clipboard (UIKit View)
@@ -1245,10 +1312,11 @@ func testRule9And10DownloaderAndAccessibility() {
     let dlModel = KeyTaoIOSHandwritingModel<String>(session: ContractFakeSession())
     _ = dlModel.onKeyboardAppear(hasFullAccess: true, hasAppGroup: true, padVisible: true)
     _ = dlModel.onReadinessResult(ready: false, modelPath: nil, hasFullAccess: true, hasAppGroup: true)
-    _ = dlModel.onDownloadButtonTapped()
-    _ = dlModel.onDownloadProgress(done: 645_590, total: 1_241_519) // ~52%
+    let dlStart1 = dlModel.onDownloadButtonTapped()
+    let dlIdA: UInt64 = dlStart1.compactMap { if case .startDownload(_, let id) = $0 { return id }; return nil }.first ?? 0
+    _ = dlModel.onDownloadProgress(downloadID: dlIdA, done: 645_590, total: 1_241_519) // ~52%
     expect(dlModel.downloadState.buttonAccessibilityLabel(modelInfo: .fallbackIPhone) == "取消下载，已下载 52%", "Rule 10: downloading VoiceOver label exact")
-    _ = dlModel.onDownloadFailed(kind: .networkOrTimeout)
+    _ = dlModel.onDownloadFailed(downloadID: dlIdA, kind: .networkOrTimeout)
     if case .failed(let msg, let lastP, let canRetry) = dlModel.downloadState {
         expect(msg == "网断了，重试" && abs(lastP - 0.52) < 0.01 && canRetry, "Rule 9: failed keeps progress strokes & exact error text")
     } else {
@@ -1292,116 +1360,169 @@ struct SplitMix64 {
     }
 }
 
-func testRandomizedFuzz12000Sequences() {
+func testRandomizedFuzz20000Sequences() {
     var rng = SplitMix64(state: 0x5EED_2026_1231)
-    let totalSequences = 12_000
+    let totalSequences = 20_000
     var totalSteps = 0
+
+    var strokeDesyncCount = 0
+    var keyOrderCount = 0
+    var keyDupCount = 0
+    var keyLossCount = 0
+    var crossFieldCommitCount = 0
+    var cancelledLeakCount = 0
+    var outputOrderCount = 0
+    var checkingKeyLossCount = 0
+    var memWarnStrandedCount = 0
+    var staleLoadClobberCount = 0
+    var staleDownloadCorruptCount = 0
 
     for seq in 0..<totalSequences {
         let session = ContractFakeSession()
         let model = KeyTaoIOSHandwritingModel<Int>(session: session)
         var pendingRecs: [KeyTaoHandwritingRecognizeRequest] = []
         var activeTimer: UInt64? = nil
-        var loadInFlightPath: String? = nil
+        var inFlightLoads: [(path: String, loadID: UInt64)] = []
+        var inFlightDownloadIDs: [UInt64] = []
         var nextKeyID = 1
         var executedKeys: [Int] = []
         var executedKeySet: Set<Int> = []
-        var committedTexts: [String] = []
+        var discardedKeys: Set<Int> = []
+        var currentFieldID = 1
+        var commitLog: [(field: Int, text: String)] = []
         var currentPointer: Int? = nil
         var nextPointer = 1
         var nowMs: Int64 = 1_000
+        var areaW: Float = 316
+        var areaH: Float = 176
+        var padStrokes = 0
+        var padHasActive = false
 
-        func process(_ outputs: [KeyTaoHandwritingModelOutput<Int>]) {
-            var seenClearOrReplay = false
+        func process(_ outputs: [KeyTaoHandwritingModelOutput<Int>], field: Int) {
+            var stage = 0
             for out in outputs {
+                let s: Int
                 switch out {
                 case .commitText(let t):
-                    expect(!seenClearOrReplay, "Fuzz seq \(seq): commitText must precede clear/replay")
-                    committedTexts.append(t)
+                    s = 1
+                    commitLog.append((field, t))
                 case .replaceText(_, _, _, let t):
-                    expect(!seenClearOrReplay, "Fuzz seq \(seq): replaceText must precede clear/replay")
-                    committedTexts.append(t)
+                    s = 1
+                    commitLog.append((field, t))
+                case .finishActivePadStroke:
+                    s = 0
+                    padHasActive = false
+                    padStrokes += 1
                 case .clearPadStrokes:
-                    seenClearOrReplay = true
+                    s = 2
+                    padStrokes = 0
+                    padHasActive = false
+                case .popLastPadStroke:
+                    s = 2
+                    padStrokes = max(0, padStrokes - 1)
+                case .discardActivePadStroke:
+                    s = 2
+                    padHasActive = false
                 case .replayPendingKeys(let keys):
-                    seenClearOrReplay = true
+                    s = 3
                     for k in keys {
-                        expect(!executedKeySet.contains(k), "Fuzz seq \(seq): key \(k) executed twice!")
-                        if let last = executedKeys.last {
-                            expect(k > last, "Fuzz seq \(seq): FIFO key order violated (\(k) after \(last))")
-                        }
+                        if executedKeySet.contains(k) { keyDupCount += 1 }
+                        if let last = executedKeys.last, k <= last { keyOrderCount += 1 }
                         executedKeySet.insert(k)
                         executedKeys.append(k)
                     }
                 case .executeKey(let k):
-                    seenClearOrReplay = true
-                    expect(!executedKeySet.contains(k), "Fuzz seq \(seq): key \(k) executed twice!")
-                    if let last = executedKeys.last {
-                        expect(k > last, "Fuzz seq \(seq): FIFO key order violated (\(k) after \(last))")
-                    }
+                    s = 4
+                    if executedKeySet.contains(k) { keyDupCount += 1 }
+                    if let last = executedKeys.last, k <= last { keyOrderCount += 1 }
                     executedKeySet.insert(k)
                     executedKeys.append(k)
+                case .passthroughBackspace:
+                    s = 4
                 case .cancelAutoCommitTimer:
+                    s = 5
                     activeTimer = nil
                 case .startAutoCommitTimer(let gen, _):
+                    s = 5
                     activeTimer = gen
                 case .requestRecognize(let req):
+                    s = 5
                     pendingRecs.append(req)
-                case .requestModelLoad(let path):
-                    loadInFlightPath = path
+                case .requestModelLoad(let path, let loadID):
+                    s = 5
+                    inFlightLoads.append((path, loadID))
                 case .requestModelUnload:
-                    loadInFlightPath = nil
+                    s = 5
+                case .startDownload(_, let downloadID):
+                    s = 5
+                    inFlightDownloadIDs.append(downloadID)
                 default:
-                    break
+                    s = stage
                 }
+                if s > 0 && s < stage {
+                    outputOrderCount += 1
+                }
+                if s > stage { stage = s }
             }
-            // Fundamental invariant: host stroke list count ALWAYS equals session strokeCount
-            expect(model.completedStrokeCount == Int(session.strokeCount),
-                   "Fuzz seq \(seq): strokeCount mismatch model=\(model.completedStrokeCount) session=\(session.strokeCount)")
-            expect(!session.sawCancelledPayload, "Fuzz seq \(seq): cancelled payload leaked to session")
+            if model.completedStrokeCount != Int(session.strokeCount) || padStrokes != Int(session.strokeCount) {
+                strokeDesyncCount += 1
+            }
+            if session.sawCancelledPayload {
+                cancelledLeakCount += 1
+            }
         }
 
-        // Start visible & ready in 80% of sequences, missing in 20%
-        process(model.onKeyboardAppear(hasFullAccess: true, hasAppGroup: true, padVisible: true))
-        if rng.int(10) < 8 {
-            process(model.onReadinessResult(ready: true, modelPath: "/tmp/fuzz.kthw", hasFullAccess: true, hasAppGroup: true))
-        } else {
-            process(model.onReadinessResult(ready: false, modelPath: nil, hasFullAccess: rng.int(2) == 0, hasAppGroup: true))
-        }
+        // Start visible: 25% start in .checking (exercises M8.1), 60% ready, 15% missing
+        process(model.onKeyboardAppear(hasFullAccess: true, hasAppGroup: true, padVisible: true), field: currentFieldID)
+        let initMode = seq % 20
+        if initMode < 12 {
+            process(model.onReadinessResult(ready: true, modelPath: "/tmp/fuzz.kthw", hasFullAccess: true, hasAppGroup: true), field: currentFieldID)
+        } else if initMode < 15 {
+            process(model.onReadinessResult(ready: false, modelPath: nil, hasFullAccess: true, hasAppGroup: true), field: currentFieldID)
+        } // else stay in .checking
 
-        let steps = 15 + rng.int(16)
+        let steps = 20 + rng.int(20)
         for _ in 0..<steps {
             totalSteps += 1
-            nowMs += Int64(10 + rng.int(150))
-            let op = rng.int(16)
+            nowMs += Int64(10 + rng.int(120))
+            let op = rng.int(18)
             switch op {
             case 0, 1: // strokeDown
-                let p = nextPointer
-                nextPointer += 1
-                let out = model.onStrokeDown(pointerID: p, x: Float(rng.int(340) - 20), y: Float(rng.int(200) - 10), areaWidth: 300, areaHeight: 176)
-                if currentPointer == nil && model.isTrackingPointer {
-                    currentPointer = p
+                if currentPointer == nil && model.downloadState.isWritable {
+                    let p = nextPointer; nextPointer += 1
+                    let out = model.onStrokeDown(pointerID: p, x: Float(rng.int(Int(areaW))), y: Float(rng.int(Int(areaH))), areaWidth: areaW, areaHeight: areaH)
+                    process(out, field: currentFieldID)
+                    if model.isTrackingPointer(p) {
+                        currentPointer = p
+                        padHasActive = true
+                    }
+                } else if currentPointer != nil {
+                    let p2 = nextPointer; nextPointer += 1
+                    let out = model.onStrokeDown(pointerID: p2, x: 50, y: 50, areaWidth: areaW, areaHeight: areaH)
+                    if !out.isEmpty { strokeDesyncCount += 1 }
                 }
-                process(out)
             case 2: // strokeMove
                 if let p = currentPointer {
-                    _ = model.onStrokeMove(pointerID: p, points: [(Float(rng.int(320) - 10), Float(rng.int(190) - 5))], areaWidth: 300, areaHeight: 176)
+                    _ = model.onStrokeMove(pointerID: p, points: [(Float(rng.int(380) - 30), Float(rng.int(220) - 20))], areaWidth: areaW, areaHeight: areaH)
                 }
             case 3, 4: // strokeUp
                 if let p = currentPointer {
                     currentPointer = nil
-                    process(model.onStrokeUp(pointerID: p, x: Float(rng.int(300)), y: Float(rng.int(176)), areaWidth: 300, areaHeight: 176, nowMs: nowMs))
+                    let wasActive = padHasActive
+                    padHasActive = false
+                    if wasActive { padStrokes += 1 }
+                    process(model.onStrokeUp(pointerID: p, x: Float(rng.int(Int(areaW))), y: Float(rng.int(Int(areaH))), areaWidth: areaW, areaHeight: areaH, nowMs: nowMs), field: currentFieldID)
                 }
             case 5: // strokeCancel
                 if let p = currentPointer {
                     currentPointer = nil
-                    process(model.onStrokeCancel(pointerID: p))
+                    process(model.onStrokeCancel(pointerID: p), field: currentFieldID)
                 }
-            case 6, 7: // recognitionResult (fresh, stale, empty, error, or cancelled)
+            case 6, 7: // recognitionResult (fresh, stale, empty, error, not_loaded, or cancelled)
                 if !pendingRecs.isEmpty {
                     let pick = rng.int(pendingRecs.count)
                     let req = pendingRecs.remove(at: pick)
-                    let kind = rng.int(5)
+                    let kind = rng.int(6)
                     let res: KeyTaoHandwritingRecognizeResult
                     switch kind {
                     case 0:
@@ -1410,67 +1531,786 @@ func testRandomizedFuzz12000Sequences() {
                         res = KeyTaoHandwritingRecognizeResult(ok: true, generation: req.generation, candidates: [])
                     case 2:
                         res = KeyTaoHandwritingRecognizeResult(ok: false, generation: req.generation, error: "err", candidates: [])
+                    case 3:
+                        res = KeyTaoHandwritingRecognizeResult(ok: false, generation: req.generation, error: "not_loaded", candidates: [])
                     default:
                         res = KeyTaoHandwritingRecognizeResult(ok: true, generation: req.generation, candidates: [
                             KeyTaoHandwritingCandidate(text: "字\(req.generation % 9)", score: 0.92),
                             KeyTaoHandwritingCandidate(text: "詞\(req.generation % 9)", score: 0.71),
                         ])
                     }
-                    process(model.onRecognitionResult(res, rawJson: nil, nowMs: nowMs))
+                    process(model.onRecognitionResult(res, rawJson: nil, nowMs: nowMs), field: currentFieldID)
                 }
             case 8: // timerFired (active or stale)
                 if let g = activeTimer {
-                    let targetGen = rng.int(4) == 0 ? (g &- 1) : g
-                    process(model.onAutoCommitTimerFired(generation: targetGen))
+                    let targetGen = (rng.int(4) == 0 && g > 1) ? (g - 1) : g
+                    process(model.onAutoCommitTimerFired(generation: targetGen), field: currentFieldID)
                 }
             case 9: // beforeKeyCommit
-                let key = nextKeyID
-                nextKeyID += 1
-                process(model.onBeforeKeyCommit(key: key, nowMs: nowMs))
+                let key = nextKeyID; nextKeyID += 1
+                process(model.onBeforeKeyCommit(key: key, nowMs: nowMs), field: currentFieldID)
             case 10: // backspace
-                process(model.onBackspace())
+                process(model.onBackspace(), field: currentFieldID)
             case 11: // selectCandidate
                 let idx = rng.int(3)
-                process(model.onSelectCandidate(index: idx))
+                process(model.onSelectCandidate(index: idx), field: currentFieldID)
             case 12: // invalidateReplace
-                process(model.onInvalidateReplace())
-            case 13: // model load completion
-                if let path = loadInFlightPath {
-                    loadInFlightPath = nil
-                    let ok = rng.int(10) < 9
-                    process(model.onModelLoadResult(succeeded: ok, path: path))
-                }
-            case 14: // download lifecycle
-                let sub = rng.int(4)
-                if sub == 0 {
-                    process(model.onDownloadButtonTapped())
-                } else if sub == 1 {
-                    process(model.onDownloadProgress(done: Int64(rng.int(1_241_519)), total: 1_241_519))
-                } else if sub == 2 {
-                    process(model.onDownloadSucceeded(verifiedPath: "/tmp/fuzz.kthw"))
-                } else {
-                    process(model.onDownloadFailed(kind: rng.int(2) == 0 ? .networkOrTimeout : .other))
-                }
-            default: // hide / show / memory warning
-                let sub = rng.int(3)
-                if sub == 0 {
-                    currentPointer = nil
-                    process(model.onKeyboardDisappear())
-                    if rng.int(2) == 0 {
-                        process(model.onIdleUnloadTimerFired())
+                process(model.onInvalidateReplace(), field: currentFieldID)
+            case 13: // model load completion (including out-of-order stale loadID -> M8.3!)
+                if !inFlightLoads.isEmpty {
+                    let pick = rng.int(inFlightLoads.count)
+                    let entry = inFlightLoads.remove(at: pick)
+                    let isStale = (model.activeLoadID != entry.loadID)
+                    let wasActiveLoad = model.activeLoadID
+                    let mode = rng.int(10)
+                    let outs: [KeyTaoHandwritingModelOutput<Int>]
+                    if mode == 0 {
+                        outs = model.onModelLoadResult(succeeded: false, path: entry.path, unloadedDuringLoad: true, loadID: entry.loadID)
+                    } else if mode == 1 {
+                        outs = model.onModelLoadResult(succeeded: false, path: entry.path, unloadedDuringLoad: false, loadID: entry.loadID)
+                        if !isStale { currentPointer = nil }
+                    } else {
+                        outs = model.onModelLoadResult(succeeded: true, path: entry.path, unloadedDuringLoad: false, loadID: entry.loadID)
                     }
-                    process(model.onKeyboardAppear(hasFullAccess: true, hasAppGroup: true, padVisible: true))
-                    process(model.onReadinessResult(ready: true, modelPath: "/tmp/fuzz.kthw", hasFullAccess: true, hasAppGroup: true))
-                } else if sub == 1 {
-                    process(model.onMemoryWarning())
+                    if isStale && (!outs.isEmpty || model.activeLoadID != wasActiveLoad) {
+                        staleLoadClobberCount += 1
+                    }
+                    process(outs, field: currentFieldID)
+                }
+            case 14: // download lifecycle (including stale downloadID callbacks -> M8.4!)
+                let sub = rng.int(5)
+                if sub == 0 {
+                    process(model.onDownloadButtonTapped(), field: currentFieldID)
+                } else if !inFlightDownloadIDs.isEmpty {
+                    let pick = rng.int(inFlightDownloadIDs.count)
+                    let dlID = inFlightDownloadIDs[pick]
+                    let isStale = (model.activeDownloadID != dlID)
+                    let stateBefore = model.downloadState
+                    let outs: [KeyTaoHandwritingModelOutput<Int>]
+                    if sub == 1 {
+                        outs = model.onDownloadProgress(downloadID: dlID, done: Int64(rng.int(1_241_519)), total: 1_241_519)
+                    } else if sub == 2 {
+                        inFlightDownloadIDs.remove(at: pick)
+                        outs = model.onDownloadSucceeded(downloadID: dlID, verifiedPath: "/tmp/fuzz.kthw")
+                    } else {
+                        inFlightDownloadIDs.remove(at: pick)
+                        outs = model.onDownloadFailed(downloadID: dlID, kind: rng.int(2) == 0 ? .networkOrTimeout : .other)
+                    }
+                    if isStale && (!outs.isEmpty || model.downloadState != stateBefore) {
+                        staleDownloadCorruptCount += 1
+                    }
+                    process(outs, field: currentFieldID)
+                }
+            case 15: // readiness completes if .checking (M8.1!)
+                if model.downloadState == .checking {
+                    let ready = (rng.int(3) != 0)
+                    let pendingBefore = model.pendingKeyCount
+                    let outs = model.onReadinessResult(ready: ready, modelPath: ready ? "/tmp/fuzz.kthw" : nil, hasFullAccess: true, hasAppGroup: true)
+                    process(outs, field: currentFieldID)
+                    if !ready {
+                        currentPointer = nil
+                        if pendingBefore > 0 && !outs.contains(where: { if case .replayPendingKeys = $0 { return true }; return false }) {
+                            checkingKeyLossCount += pendingBefore
+                        }
+                    }
+                }
+            case 16: // rotation (S2!) or memory warning (M8.2!)
+                if rng.int(2) == 0 {
+                    areaW = (areaW == 316) ? 500 : 316
+                    areaH = (areaH == 176) ? 110 : 176
+                    if rng.int(2) == 0 {
+                        currentPointer = nil
+                        process(model.onPadSizeChanged(areaWidth: areaW, areaHeight: areaH), field: currentFieldID)
+                    }
+                } else {
+                    let wasLoadingWithStrokes = model.isModelLoading && model.completedStrokeCount > 0
+                    process(model.onMemoryWarning(), field: currentFieldID)
+                    if wasLoadingWithStrokes && !model.isModelLoading && model.completedStrokeCount > 0 {
+                        memWarnStrandedCount += 1
+                    }
+                }
+            default: // field switch / hide-show
+                if rng.int(2) == 0 {
+                    currentFieldID += 1
+                    currentPointer = nil
+                    let pendingCountBefore = model.pendingKeyCount
+                    if pendingCountBefore > 0 {
+                        for k in (nextKeyID - pendingCountBefore)..<nextKeyID { discardedKeys.insert(k) }
+                    }
+                    process(model.onReset(discardPendingKeys: true), field: currentFieldID)
+                    let commitsBefore = commitLog.count
+                    if let oldReq = pendingRecs.first {
+                        let staleRes = KeyTaoHandwritingRecognizeResult(ok: true, generation: oldReq.generation, cancelled: false, candidates: [KeyTaoHandwritingCandidate(text: "LEAK", score: 0.99)])
+                        process(model.onRecognitionResult(staleRes, rawJson: nil, nowMs: nowMs), field: currentFieldID)
+                    }
+                    if commitLog.count != commitsBefore {
+                        crossFieldCommitCount += 1
+                    }
                 } else {
                     currentPointer = nil
-                    process(model.onReset(discardPendingKeys: true))
+                    let pendingCountBefore = model.pendingKeyCount
+                    if pendingCountBefore > 0 {
+                        for k in (nextKeyID - pendingCountBefore)..<nextKeyID { discardedKeys.insert(k) }
+                    }
+                    process(model.onKeyboardDisappear(), field: currentFieldID)
+                    if rng.int(2) == 0 {
+                        process(model.onIdleUnloadTimerFired(), field: currentFieldID)
+                    }
+                    process(model.onKeyboardAppear(hasFullAccess: true, hasAppGroup: true, padVisible: true), field: currentFieldID)
+                    process(model.onReadinessResult(ready: true, modelPath: "/tmp/fuzz.kthw", hasFullAccess: true, hasAppGroup: true), field: currentFieldID)
                 }
             }
         }
+
+        // Verify total key accounting (zero silent losses!)
+        let expectedTotal = nextKeyID - 1
+        let accounted = executedKeySet.count + discardedKeys.count + model.pendingKeyCount
+        if accounted < expectedTotal {
+            keyLossCount += (expectedTotal - accounted)
+        }
     }
-    print("FUZZ [\(totalSequences) sequences, \(totalSteps) steps]: 0 crashes, 0 invariant violations")
+
+    print("FUZZ [\(totalSequences) sequences, \(totalSteps) steps]: strokeDesync=\(strokeDesyncCount) keyOrder=\(keyOrderCount) keyDup=\(keyDupCount) keyLoss=\(keyLossCount) crossFieldCommit=\(crossFieldCommitCount) cancelledLeak=\(cancelledLeakCount) outputOrder=\(outputOrderCount) checkingKeyLoss=\(checkingKeyLossCount) memWarnStranded=\(memWarnStrandedCount) staleLoadClobber=\(staleLoadClobberCount) staleDownloadCorrupt=\(staleDownloadCorruptCount)")
+    expect(strokeDesyncCount == 0, "Fuzz 20k: strokeDesync == 0 (got \(strokeDesyncCount))")
+    expect(keyOrderCount == 0, "Fuzz 20k: keyOrder == 0 (got \(keyOrderCount))")
+    expect(keyDupCount == 0, "Fuzz 20k: keyDup == 0 (got \(keyDupCount))")
+    expect(keyLossCount == 0, "Fuzz 20k: keyLoss == 0 (got \(keyLossCount))")
+    expect(crossFieldCommitCount == 0, "Fuzz 20k: crossFieldCommit == 0 (got \(crossFieldCommitCount))")
+    expect(cancelledLeakCount == 0, "Fuzz 20k: cancelledLeak == 0 (got \(cancelledLeakCount))")
+    expect(outputOrderCount == 0, "Fuzz 20k: outputOrder == 0 (got \(outputOrderCount))")
+    expect(checkingKeyLossCount == 0, "Fuzz 20k: checkingKeyLoss == 0 (got \(checkingKeyLossCount))")
+    expect(memWarnStrandedCount == 0, "Fuzz 20k: memWarnStranded == 0 (got \(memWarnStrandedCount))")
+    expect(staleLoadClobberCount == 0, "Fuzz 20k: staleLoadClobber == 0 (got \(staleLoadClobberCount))")
+    expect(staleDownloadCorruptCount == 0, "Fuzz 20k: staleDownloadCorrupt == 0 (got \(staleDownloadCorruptCount))")
+}
+
+// MARK: - Test 7: First-Review Repair Regressions (M1-M4, M7-M10, S1-S6, S8)
+
+func srgbLuminance(_ c: UIColor) -> Double {
+    var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+    c.getRed(&r, green: &g, blue: &b, alpha: &a)
+    func lin(_ v: CGFloat) -> Double {
+        let x = max(0.0, min(1.0, Double(v)))
+        return x <= 0.03928 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4)
+    }
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+}
+
+func compositeOver(_ fg: UIColor, bg: UIColor) -> UIColor {
+    var fr: CGFloat = 0, fg2: CGFloat = 0, fb: CGFloat = 0, fa: CGFloat = 0
+    var br: CGFloat = 0, bg2: CGFloat = 0, bb: CGFloat = 0, ba: CGFloat = 0
+    fg.getRed(&fr, green: &fg2, blue: &fb, alpha: &fa)
+    bg.getRed(&br, green: &bg2, blue: &bb, alpha: &ba)
+    return UIColor(
+        red: fr * fa + br * (1 - fa),
+        green: fg2 * fa + bg2 * (1 - fa),
+        blue: fb * fa + bb * (1 - fa),
+        alpha: 1
+    )
+}
+
+func wcagContrast(_ fg: UIColor, over bg: UIColor) -> Double {
+    let eff = compositeOver(fg, bg: bg)
+    let l1 = srgbLuminance(eff)
+    let l2 = srgbLuminance(bg)
+    return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+}
+
+func auditThemePalette(label: String, theme: KeyTaoImeTheme, isGlass: Bool) {
+    let keyStyle = theme.mobile.keyboard.key
+    let fnStyle = keyStyle.applying(theme.mobile.keyboard.keyTypes["function"])
+    let pal = KeyTaoIOSHandwritingPadView.resolvePalette(
+        theme: theme,
+        keyStyle: keyStyle,
+        fnStyle: fnStyle,
+        isGlass: isGlass,
+        displayScale: 2.0
+    )
+    let rBtn = wcagContrast(pal.onAccent, over: pal.accent)
+    let rTrack = wcagContrast(pal.downloadingText, over: pal.downloadingTrack)
+    let rFill = wcagContrast(pal.downloadingText, over: pal.downloadingFill)
+    let rInk = wcagContrast(pal.ink, over: pal.padBackground)
+    let rCloseTrack = wcagContrast(pal.downloadingClose, over: pal.downloadingTrack)
+    let rCloseFill = wcagContrast(pal.downloadingClose, over: pal.downloadingFill)
+    let rCellsBorder = wcagContrast(pal.fnBorder, over: pal.padBackground)
+    let rPale = wcagContrast(pal.paleStroke, over: pal.padBackground)
+    let rFillVsTrack = wcagContrast(pal.downloadingFill, over: pal.downloadingTrack)
+
+    expect(rBtn >= 4.5, "M10 [\(label)]: button text >= 4.5:1 (got \(String(format: "%.2f", rBtn)))")
+    expect(rTrack >= 4.5, "M10 [\(label)]: dl text on track >= 4.5:1 (got \(String(format: "%.2f", rTrack)))")
+    expect(rFill >= 4.5, "M10 [\(label)]: dl text on fill >= 4.5:1 (got \(String(format: "%.2f", rFill)))")
+    expect(rInk >= 4.5, "M10 [\(label)]: ink on pad >= 4.5:1 (got \(String(format: "%.2f", rInk)))")
+    expect(rCloseTrack >= 3.5, "M10 [\(label)]: close icon on track >= 3.5:1 (got \(String(format: "%.2f", rCloseTrack)))")
+    expect(rCloseFill >= 3.5, "M10 [\(label)]: close icon on fill >= 3.5:1 (got \(String(format: "%.2f", rCloseFill)))")
+    expect(rCellsBorder >= 1.50, "M10 [\(label)]: practice cells visible >= 1.50:1 (got \(String(format: "%.2f", rCellsBorder)))")
+    expect(rPale >= 1.30 && rPale <= 1.90, "M10 [\(label)]: pale strokes visible & pale in [1.30, 1.90] (got \(String(format: "%.2f", rPale)))")
+    expect(rFillVsTrack >= 1.15, "M10 [\(label)]: downloading fill visible over track >= 1.15:1 (got \(String(format: "%.2f", rFillVsTrack)))")
+
+    // Accent color of the theme stays untouched wherever it already passes >= 4.5:1 against white/darkInk
+    // and >= 3.0:1 against padBackground.
+    if let rawAccent = theme.ui.accentColor {
+        let accentUIColor = rawAccent.uiColor
+        let white = UIColor.white
+        let darkInk = UIColor(red: 16.0 / 255.0, green: 33.0 / 255.0, blue: 60.0 / 255.0, alpha: 1)
+        let alreadyPasses = max(wcagContrast(white, over: accentUIColor), wcagContrast(darkInk, over: accentUIColor)) >= 4.5
+            && wcagContrast(accentUIColor, over: pal.padBackground) >= 3.0
+        if alreadyPasses {
+            var r1: CGFloat = 0, g1: CGFloat = 0, b1: CGFloat = 0, a1: CGFloat = 0
+            var r2: CGFloat = 0, g2: CGFloat = 0, b2: CGFloat = 0, a2: CGFloat = 0
+            accentUIColor.getRed(&r1, green: &g1, blue: &b1, alpha: &a1)
+            pal.accent.getRed(&r2, green: &g2, blue: &b2, alpha: &a2)
+            expect(abs(r1 - r2) < 0.01 && abs(g1 - g2) < 0.01 && abs(b1 - b2) < 0.01,
+                   "M10 [\(label)]: passing theme accent color preserved untouched")
+        }
+    }
+}
+
+func testRepairRegressions() {
+    let fm = FileManager.default
+    let tmpRoot = fm.temporaryDirectory.appendingPathComponent("hw-repair-tests-\(UUID().uuidString)", isDirectory: true)
+    try! fm.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmpRoot) }
+
+    // M1: URLSession retain cycle fixed — downloader deallocates after completion without manual invalidateAndCancel()
+    do {
+        let payload = Data((0..<16_384).map { UInt8(($0 * 7) & 0xFF) })
+        let digest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let info = KeyTaoHandwritingModelInfo(id: "handwriting-tiny", fileName: "ppocrv6-tiny.kthw", size: Int64(payload.count), sha256: digest, url: "https://fake.local/m1.kthw")
+        FakeHandwritingURLProtocol.mode = .success(data: payload, chunks: 3, overrideContentLength: nil)
+        let modelsDir = tmpRoot.appendingPathComponent("m1/handwriting-models", isDirectory: true)
+        weak var weakDL: KeyTaoIOSHandwritingDownloader?
+        var completed = false
+        autoreleasepool {
+            let dl = KeyTaoIOSHandwritingDownloader(sessionConfigurationFactory: {
+                let c = KeyTaoIOSHandwritingDownloader.defaultConfiguration()
+                c.protocolClasses = [FakeHandwritingURLProtocol.self]
+                return c
+            })
+            weakDL = dl
+            dl.start(info: info, appGroupContainer: tmpRoot.appendingPathComponent("m1"), modelsDir: modelsDir, callbacks: .init(
+                onProgress: { _, _ in },
+                onSuccess: { _ in completed = true },
+                onFailure: { _ in completed = true }
+            ))
+            let deadline = Date().addingTimeInterval(4.0)
+            while !completed && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            // Intentionally do NOT call dl.invalidateAndCancel()
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        expect(completed, "M1: download completed")
+        expect(weakDL == nil, "M1: downloader deallocated after completion (no URLSession retain cycle)")
+    }
+
+    // M2 + S8: One process-wide runtime + controller lease refcounting (second controller shares 1 handle;
+    // leaving controller 1 keeps handle while controller 2 uses it; leaving last controller unloads handle)
+    do {
+        stubResetHandleStats()
+        var rt1: KeyTaoIOSHandwritingRuntime? = KeyTaoIOSHandwritingRuntime()
+        var rt2: KeyTaoIOSHandwritingRuntime? = KeyTaoIOSHandwritingRuntime()
+        var doneCount = 0
+        rt1?.loadFile(path: "/tmp/a.kthw") { outcome in
+            if case .loaded = outcome { doneCount += 1 }
+        }
+        rt2?.loadFile(path: "/tmp/b.kthw") { outcome in
+            if case .loaded = outcome { doneCount += 1 }
+        }
+        let deadline = Date().addingTimeInterval(3.0)
+        while doneCount < 2 && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        let statsBoth = stubHandleStats()
+        expect(doneCount == 2, "M2: both controllers completed load")
+        expect(statsBoth.maxConcurrent == 1 && statsBoth.active == 1, "M2: process keeps at most 1 handle (max=\(statsBoth.maxConcurrent), active=\(statsBoth.active))")
+        expect(statsBoth.loadOnMain == 0, "M2: model load runs off main thread")
+
+        // Controller 1 goes away while Controller 2 still uses the model -> MUST NOT unload!
+        rt1 = nil
+        let statsAfterFirstGone = stubHandleStats()
+        expect(statsAfterFirstGone.active == 1 && KeyTaoIOSHandwritingRuntime.hasLoadedHandleForTesting, "M2: controller 1 deinit does NOT unload model while controller 2 uses it")
+
+        // Controller 2 still recognizes cleanly
+        var recOK = false
+        let req = KeyTaoHandwritingRecognizeRequest(generation: 1, pointsXY: [10, 10, 20, 20], strokeLengths: [2], areaWidth: 300, areaHeight: 176)
+        rt2?.recognize(request: req) { res, _ in recOK = res.ok }
+        let d2 = Date().addingTimeInterval(2.0)
+        while !recOK && Date() < d2 { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        expect(recOK, "M2: controller 2 still recognizes after controller 1 left")
+
+        // Controller 2 (the last one) goes away -> MUST unload!
+        rt2 = nil
+        let statsAfterLastGone = stubHandleStats()
+        expect(statsAfterLastGone.active == 0 && !KeyTaoIOSHandwritingRuntime.hasLoadedHandleForTesting, "M2: last controller deinit unloads model (active=\(statsAfterLastGone.active))")
+
+        // S8: unloadForIdle on last active controller unloads handle cleanly
+        let rtIdle = KeyTaoIOSHandwritingRuntime()
+        var idleLoaded = false
+        rtIdle.loadFile(path: "/tmp/idle.kthw") { if case .loaded = $0 { idleLoaded = true } }
+        let d3 = Date().addingTimeInterval(2.0)
+        while !idleLoaded && Date() < d3 { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        expect(stubHandleStats().active == 1, "S8: loaded before idle unload")
+        rtIdle.unloadForIdle()
+        expect(stubHandleStats().active == 0, "S8: unloadForIdle releases model when last active controller")
+    }
+
+    // M3 (coordinator decision): password field shows English keyboard; private field keeps pad with learning off
+    do {
+        let view = makeKeyboardView(config: hwConfig, width: 390, showsGlobe: true)
+        expect(view.hasVisibleHandwritingPad, "M3: normal field shows handwriting pad")
+
+        // Private / no-learning non-password field: keeps pad and learning stays off
+        let privateTraits = KeyTaoHostTraits(returnKeyType: .default, keyboardType: .default, autocapitalizationType: .none, isSecureTextEntry: false)
+        view.learningEnabled = false
+        view.update(hostTraits: privateTraits)
+        view.layoutIfNeeded()
+        expect(view.hasVisibleHandwritingPad && !view.learningEnabled, "M3: private field keeps handwriting pad and disables learning")
+
+        // Password field (isSecureTextEntry == true): switches to English letters like every other Chinese keyboard
+        let passwordTraits = KeyTaoHostTraits(returnKeyType: .default, keyboardType: .default, autocapitalizationType: .none, isSecureTextEntry: true)
+        view.update(hostTraits: passwordTraits)
+        view.layoutIfNeeded()
+        expect(!view.hasVisibleHandwritingPad, "M3: password field hides handwriting pad and shows English keyboard")
+    }
+
+    // M4: Tapping candidate expand button (⌄) keeps handwriting candidates & strokes alive
+    do {
+        final class ExpandSpy: BaseKeyboardDelegate {
+            var visibilityChanges: [Bool] = []
+            override func keyboardView(_ view: KeyTaoIOSKeyboardView, handwritingPadVisibilityChanged visible: Bool) {
+                visibilityChanges.append(visible)
+            }
+            override func keyboardView(_ view: KeyTaoIOSKeyboardView, requestExpandedCandidates completion: @escaping ([KeyTaoCandidate]) -> Void) {
+                completion(["你", "您", "妳", "称", "弥", "祢", "尔", "仍"].enumerated().map { KeyTaoCandidate(text: $1, comment: nil, index: $0) })
+            }
+        }
+        let view = makeKeyboardView(config: hwConfig, width: 390, showsGlobe: true)
+        let spy = ExpandSpy()
+        view.delegate = spy
+        view.updateHandwritingUI(downloadState: .ready, modelInfo: .fallbackIPhone, animateReadyFade: false)
+        view.handwritingPadViewForTesting?.setStrokesForRendering([[CGPoint(x: 20, y: 20), CGPoint(x: 80, y: 80)]])
+        view.updateHandwritingHasCandidates(true)
+        var st = KeyTaoImeState.empty
+        let cands = ["你", "您", "妳", "称", "弥", "祢", "尔", "仍"]
+        st.candidates = cands.enumerated().map { KeyTaoCandidate(text: $1, comment: nil, index: $0) }
+        st.candidatePanel = KeyTaoPanelModel(
+            preedit: nil,
+            candidates: cands.enumerated().map { KeyTaoPanelCandidate(index: $0, label: "\($0 + 1)", text: $1, comment: nil, selected: $0 == 0) },
+            navigation: KeyTaoPanelNavigation(canGoPrevious: false, canGoNext: false)
+        )
+        view.update(state: st)
+        view.layoutIfNeeded()
+        spy.visibilityChanges.removeAll()
+
+        let a11y = (view.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+        if let expandEl = a11y.first(where: { ($0.accessibilityIdentifier ?? "").contains("expand") || ($0.accessibilityLabel ?? "").contains("展开") }) {
+            _ = expandEl.accessibilityActivate()
+        } else {
+            view.tapForTesting(at: CGPoint(x: 325, y: 22))
+        }
+        view.layoutIfNeeded()
+        expect(!spy.visibilityChanges.contains(false), "M4: expanding candidates does NOT emit handwritingPadVisibilityChanged(false)")
+        expect(view.handwritingPadViewForTesting?.isHidden == true, "M4: pad view hidden while expanded candidate panel covers it")
+        expect(view.handwritingPadViewForTesting?.committedStrokeCountForTesting == 1, "M4: committed strokes preserved while candidate panel expanded")
+
+        // Collapse expanded candidates -> pad reappears with strokes still intact and no visibility churn
+        view.tapForTesting(at: CGPoint(x: 325, y: 22))
+        view.layoutIfNeeded()
+        expect(!spy.visibilityChanges.contains(false), "M4: collapsing candidates never dropped handwriting visibility")
+        expect(view.handwritingPadViewForTesting?.isHidden == false, "M4: pad view visible again after collapsing candidate panel")
+        expect(view.handwritingPadViewForTesting?.committedStrokeCountForTesting == 1, "M4: strokes still intact after collapsing candidate panel")
+    }
+
+    // M7: Field switch right before touch down (handwritingStrokeDown returns false) leaves 0 phantom strokes
+    do {
+        final class RejectSpy: BaseKeyboardDelegate {
+            var calls = 0
+            override func keyboardView(_ view: KeyTaoIOSKeyboardView, handwritingStrokeDown pointerID: Int, x: Float, y: Float, areaWidth: Float, areaHeight: Float) -> Bool {
+                calls += 1
+                return false
+            }
+        }
+        let view = makeKeyboardView(config: hwConfig, width: 390, showsGlobe: true)
+        let spy = RejectSpy()
+        view.delegate = spy
+        view.updateHandwritingUI(downloadState: .ready, modelInfo: .fallbackIPhone, animateReadyFade: false)
+        let padRect = view.handwritingPadHitRectForTesting
+        let padView = view.handwritingPadViewForTesting!
+        let tok = NSObject()
+        let tid = ObjectIdentifier(tok)
+        _ = view.handwritingTouchDownForTesting(id: tid, at: CGPoint(x: padRect.midX, y: padRect.midY))
+        view.handwritingTouchMoveForTesting(id: tid, points: [CGPoint(x: padRect.midX + 30, y: padRect.midY + 20)])
+        view.handwritingTouchUpForTesting(id: tid, at: CGPoint(x: padRect.midX + 40, y: padRect.midY + 25))
+        expect(spy.calls == 1, "M7: strokeDown was delegated")
+        expect(padView.committedStrokeCountForTesting == 0 && !padView.hasActiveStrokeForTesting, "M7: rejected strokeDown leaves 0 phantom strokes on pad")
+    }
+
+    // M8 (all 4 deterministic races)
+    do {
+        // M8.1: key pressed during .checking before readiness answers missing is replayed in FIFO order
+        let core1 = ContractFakeSession()
+        let m1 = KeyTaoIOSHandwritingModel<Int>(session: core1)
+        _ = m1.onKeyboardAppear(hasFullAccess: true, hasAppGroup: true, padVisible: true)
+        _ = m1.onStrokeDown(pointerID: 1, x: 50, y: 50, areaWidth: 300, areaHeight: 176)
+        _ = m1.onStrokeUp(pointerID: 1, x: 80, y: 80, areaWidth: 300, areaHeight: 176, nowMs: 100)
+        _ = m1.onBeforeKeyCommit(key: 42, nowMs: 110)
+        let missOuts = m1.onReadinessResult(ready: false, modelPath: nil, hasFullAccess: true, hasAppGroup: true)
+        expect(missOuts.contains(.replayPendingKeys([42])), "M8.1: key pressed during .checking replayed when readiness answers missing")
+
+        // M8.2: memory warning while model loading resets cleanly without stranding strokes, and not_loaded never sends "[]"
+        let core2 = ContractFakeSession()
+        let m2 = KeyTaoIOSHandwritingModel<Int>(session: core2)
+        _ = m2.onKeyboardAppear(hasFullAccess: true, hasAppGroup: true, padVisible: true)
+        _ = m2.onReadinessResult(ready: true, modelPath: "/tmp/m.kthw", hasFullAccess: true, hasAppGroup: true)
+        let dOut = m2.onStrokeDown(pointerID: 1, x: 10, y: 10, areaWidth: 300, areaHeight: 176)
+        let lid: UInt64 = dOut.compactMap { if case .requestModelLoad(_, let id) = $0 { return id }; return nil }.first ?? 0
+        _ = m2.onStrokeUp(pointerID: 1, x: 60, y: 60, areaWidth: 300, areaHeight: 176, nowMs: 100)
+        _ = m2.onBeforeKeyCommit(key: 7, nowMs: 110)
+        let memOuts = m2.onMemoryWarning()
+        _ = m2.onModelLoadResult(succeeded: false, path: "/tmp/m.kthw", unloadedDuringLoad: true, loadID: lid)
+        expect(memOuts.contains(.clearPadStrokes) && memOuts.contains(.replayPendingKeys([7])), "M8.2: memory warning during load resets pad and replays waiting key")
+        expect(m2.completedStrokeCount == 0 && !core2.recognitionPending, "M8.2: zero stranded strokes after memory warning")
+        // Verify not_loaded triggers reload instead of passing "[]" to session
+        let d2 = m2.onStrokeDown(pointerID: 2, x: 10, y: 10, areaWidth: 300, areaHeight: 176)
+        let lid2: UInt64 = d2.compactMap { if case .requestModelLoad(_, let id) = $0 { return id }; return nil }.first ?? 0
+        _ = m2.onModelLoadResult(succeeded: true, path: "/tmp/m.kthw", loadID: lid2)
+        let u2 = m2.onStrokeUp(pointerID: 2, x: 60, y: 60, areaWidth: 300, areaHeight: 176, nowMs: 200)
+        let gen2 = u2.compactMap { if case .requestRecognize(let r) = $0 { return r.generation }; return nil }.first!
+        let callsBefore = core2.recognitionResultCalls
+        let notLoadedOuts = m2.onRecognitionResult(KeyTaoHandwritingRecognizeResult(ok: false, generation: gen2, error: "not_loaded"), rawJson: nil, nowMs: 210)
+        expect(core2.recognitionResultCalls == callsBefore, "M8.2: not_loaded is never passed as [] to session")
+        expect(notLoadedOuts.contains(where: { if case .requestModelLoad = $0 { return true }; return false }), "M8.2: not_loaded schedules reload for visible pad")
+
+        // M8.3: stale loadID (.unloadedDuringLoad) does not clobber newer loadID or deferredRecognize
+        let core3 = ContractFakeSession()
+        let m3 = KeyTaoIOSHandwritingModel<Int>(session: core3)
+        _ = m3.onKeyboardAppear(hasFullAccess: true, hasAppGroup: true, padVisible: true)
+        _ = m3.onReadinessResult(ready: true, modelPath: "/tmp/m.kthw", hasFullAccess: true, hasAppGroup: true)
+        let l1Out = m3.onStrokeDown(pointerID: 1, x: 10, y: 10, areaWidth: 300, areaHeight: 176)
+        let loadID1: UInt64 = l1Out.compactMap { if case .requestModelLoad(_, let id) = $0 { return id }; return nil }.first ?? 0
+        _ = m3.onKeyboardDisappear()
+        _ = m3.onMemoryWarning()
+        _ = m3.onKeyboardAppear(hasFullAccess: true, hasAppGroup: true, padVisible: true)
+        let l2Out = m3.onStrokeDown(pointerID: 2, x: 20, y: 20, areaWidth: 300, areaHeight: 176)
+        let loadID2: UInt64 = l2Out.compactMap { if case .requestModelLoad(_, let id) = $0 { return id }; return nil }.first ?? 0
+        _ = m3.onStrokeUp(pointerID: 2, x: 90, y: 90, areaWidth: 300, areaHeight: 176, nowMs: 200)
+        // Stale Load #1 arrives first -> ignored!
+        let staleOut = m3.onModelLoadResult(succeeded: false, path: "/tmp/m.kthw", unloadedDuringLoad: true, loadID: loadID1)
+        expect(staleOut.isEmpty && m3.isModelLoading, "M8.3: stale loadID #1 ignored")
+        // Load #2 succeeds -> deferred recognize fires!
+        let l2Done = m3.onModelLoadResult(succeeded: true, path: "/tmp/m.kthw", loadID: loadID2)
+        expect(l2Done.contains(where: { if case .requestRecognize = $0 { return true }; return false }), "M8.3: loadID #2 still fires deferredRecognize")
+
+        // M8.4: stale downloadID callback after cancel + restart does not corrupt download #2
+        let core4 = ContractFakeSession()
+        let m4 = KeyTaoIOSHandwritingModel<Int>(session: core4)
+        _ = m4.onKeyboardAppear(hasFullAccess: true, hasAppGroup: true, padVisible: true)
+        _ = m4.onReadinessResult(ready: false, modelPath: nil, hasFullAccess: true, hasAppGroup: true)
+        let dl1Out = m4.onDownloadButtonTapped()
+        let dlID1: UInt64 = dl1Out.compactMap { if case .startDownload(_, let id) = $0 { return id }; return nil }.first ?? 0
+        _ = m4.onDownloadButtonTapped() // cancel #1
+        let dl2Out = m4.onDownloadButtonTapped() // start #2
+        let dlID2: UInt64 = dl2Out.compactMap { if case .startDownload(_, let id) = $0 { return id }; return nil }.first ?? 0
+        expect(dlID2 > dlID1, "M8.4: restarted download gets fresh downloadID")
+        let staleFail = m4.onDownloadFailed(downloadID: dlID1, kind: .networkOrTimeout)
+        expect(staleFail.isEmpty, "M8.4: stale failure from download #1 ignored")
+        if case .downloading = m4.downloadState {
+            expect(true, "M8.4: active download #2 stays downloading")
+        } else {
+            expect(false, "M8.4: active download #2 corrupted to \(m4.downloadState)")
+        }
+    }
+
+    // M9: Downloader refuses cross-host 302 redirect and HTTPS -> HTTP downgrade
+    do {
+        let payload = Data((0..<8_192).map { UInt8($0 & 0xFF) })
+        let digest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        for (name, target) in [
+            ("cross-host", "https://evil.example/redirected.kthw"),
+            ("https-downgrade", "http://fake.local/ppocrv6-tiny.kthw"),
+        ] {
+            FakeHandwritingURLProtocol.mode = .redirect(to: target, data: payload)
+            let dl = KeyTaoIOSHandwritingDownloader(sessionConfigurationFactory: {
+                let c = KeyTaoIOSHandwritingDownloader.defaultConfiguration()
+                c.protocolClasses = [FakeHandwritingURLProtocol.self]
+                return c
+            })
+            let info = KeyTaoHandwritingModelInfo(id: "handwriting-tiny", fileName: "ppocrv6-tiny.kthw", size: Int64(payload.count), sha256: digest, url: "https://fake.local/ppocrv6-tiny.kthw")
+            let subRoot = tmpRoot.appendingPathComponent("m9-\(name)", isDirectory: true)
+            let modelsDir = subRoot.appendingPathComponent("handwriting-models", isDirectory: true)
+            var succeeded: String?
+            var failed: KeyTaoHandwritingDownloadErrorKind?
+            var done = false
+            dl.start(info: info, appGroupContainer: subRoot, modelsDir: modelsDir, callbacks: .init(
+                onProgress: { _, _ in },
+                onSuccess: { p in succeeded = p; done = true },
+                onFailure: { k in failed = k; done = true }
+            ))
+            let deadline = Date().addingTimeInterval(4.0)
+            while !done && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            dl.invalidateAndCancel()
+            expect(succeeded == nil && failed == .other, "M9 [\(name)]: redirect refused cleanly (succeeded=\(String(describing: succeeded)), failed=\(String(describing: failed)))")
+            let tmpLeftovers = (try? fm.contentsOfDirectory(atPath: subRoot.appendingPathComponent("tmp-handwriting").path)) ?? []
+            expect(tmpLeftovers.isEmpty, "M9 [\(name)]: zero temp files left behind")
+        }
+    }
+
+    // M10: Contrast, pale strokes, visible practice cells, and untouched passing accent across fixtures
+    do {
+        auditThemePalette(label: "default-light", theme: lightTheme, isGlass: false)
+        auditThemePalette(label: "default-dark", theme: darkTheme, isGlass: false)
+        let fixturesDir = URL(fileURLWithPath: args[1]).deletingLastPathComponent()
+        for fname in ["blank-light.json", "blank-dark.json", "standard-light.json", "standard-dark.json"] {
+            let url = fixturesDir.appendingPathComponent(fname)
+            if let data = try? Data(contentsOf: url),
+               let th = try? JSONDecoder().decode(KeyTaoImeTheme.self, from: data) {
+                auditThemePalette(label: fname, theme: th, isGlass: false)
+            }
+        }
+        // Synthetic keycap-day (dark teal fnBg on cream pad), liquid-glass-night, flow-day (transparent white)
+        var keycapDay = lightTheme
+        keycapDay.ui.accentColor = KeyTaoThemeColor(red: 194, green: 72, blue: 21, alpha: 255)
+        keycapDay.mobile.keyboard.background = KeyTaoThemeColor(red: 200, green: 192, blue: 173, alpha: 255)
+        keycapDay.mobile.keyboard.key.background = KeyTaoThemeColor(red: 244, green: 238, blue: 224, alpha: 255)
+        keycapDay.mobile.keyboard.key.borderColor = KeyTaoThemeColor(red: 0, green: 0, blue: 0, alpha: 0)
+        keycapDay.mobile.keyboard.key.borderWidth = 0
+        keycapDay.mobile.keyboard.keyTypes["function"]?.background = KeyTaoThemeColor(red: 77, green: 106, blue: 109, alpha: 255)
+        keycapDay.mobile.keyboard.keyTypes["function"]?.borderColor = KeyTaoThemeColor(red: 0, green: 0, blue: 0, alpha: 0)
+        auditThemePalette(label: "synthetic-keycap-day", theme: keycapDay, isGlass: false)
+
+        var glassNight = darkTheme
+        glassNight.ui.accentColor = KeyTaoThemeColor(red: 169, green: 195, blue: 255, alpha: 255)
+        glassNight.mobile.keyboard.background = KeyTaoThemeColor(red: 26, green: 35, blue: 56, alpha: 166)
+        glassNight.mobile.keyboard.key.background = KeyTaoThemeColor(red: 61, green: 79, blue: 113, alpha: 133)
+        glassNight.mobile.keyboard.key.borderColor = KeyTaoThemeColor(red: 189, green: 207, blue: 255, alpha: 107)
+        glassNight.mobile.keyboard.key.borderWidth = 0.75
+        glassNight.mobile.keyboard.keyTypes["function"]?.background = KeyTaoThemeColor(red: 74, green: 93, blue: 129, alpha: 135)
+        glassNight.mobile.keyboard.keyTypes["function"]?.borderColor = KeyTaoThemeColor(red: 0, green: 0, blue: 0, alpha: 0)
+        auditThemePalette(label: "synthetic-liquid-glass-night", theme: glassNight, isGlass: true)
+
+        var flowDay = lightTheme
+        flowDay.ui.accentColor = KeyTaoThemeColor(red: 75, green: 95, blue: 232, alpha: 255)
+        flowDay.mobile.keyboard.background = KeyTaoThemeColor(red: 230, green: 225, blue: 250, alpha: 255)
+        flowDay.mobile.keyboard.key.background = KeyTaoThemeColor(red: 255, green: 255, blue: 255, alpha: 166)
+        flowDay.mobile.keyboard.key.borderColor = KeyTaoThemeColor(red: 255, green: 255, blue: 255, alpha: 204)
+        flowDay.mobile.keyboard.keyTypes["function"]?.background = KeyTaoThemeColor(red: 255, green: 255, blue: 255, alpha: 89)
+        flowDay.mobile.keyboard.keyTypes["function"]?.borderColor = KeyTaoThemeColor(red: 255, green: 255, blue: 255, alpha: 128)
+        auditThemePalette(label: "synthetic-flow-day", theme: flowDay, isGlass: false)
+    }
+
+    // S1: Edge-touch deferral sets delaysTouchesBegan = false while pad is active and restores true on leave
+    do {
+        let vc = KeyTaoKeyboardViewController()
+        let g1 = UIPanGestureRecognizer()
+        g1.delaysTouchesBegan = true
+        let g2 = UITapGestureRecognizer()
+        g2.delaysTouchesBegan = false
+        vc.applyHandwritingEdgeTouches(enabled: true, recognizers: [g1, g2])
+        expect(g1.delaysTouchesBegan == false && g2.delaysTouchesBegan == false, "S1: edge-touch deferral disables delaysTouchesBegan on window recognizers")
+        vc.applyHandwritingEdgeTouches(enabled: false, recognizers: [])
+        expect(g1.delaysTouchesBegan == true && g2.delaysTouchesBegan == false, "S1: leaving handwriting restores delaysTouchesBegan only on modified recognizers")
+    }
+
+    // S2: Rotation while writing drops drawing and Rust session at the same moment
+    do {
+        // S2a: Pure model rotation between strokes drops portrait strokes before landscape stroke
+        let core = ContractFakeSession()
+        let m = KeyTaoIOSHandwritingModel<Int>(session: core)
+        _ = m.onKeyboardAppear(hasFullAccess: true, hasAppGroup: true, padVisible: true)
+        _ = m.onReadinessResult(ready: true, modelPath: "/tmp/m.kthw", hasFullAccess: true, hasAppGroup: true)
+        let d1 = m.onStrokeDown(pointerID: 1, x: 100, y: 160, areaWidth: 316, areaHeight: 176)
+        let lid: UInt64 = d1.compactMap { if case .requestModelLoad(_, let id) = $0 { return id }; return nil }.first ?? 0
+        _ = m.onModelLoadResult(succeeded: true, path: "/tmp/m.kthw", loadID: lid)
+        _ = m.onStrokeUp(pointerID: 1, x: 120, y: 170, areaWidth: 316, areaHeight: 176, nowMs: 100)
+        // Rotate to landscape (500 x 110) and draw stroke 2
+        let rotDown = m.onStrokeDown(pointerID: 2, x: 200, y: 50, areaWidth: 500, areaHeight: 110)
+        expect(rotDown.contains(.clearPadStrokes), "S2: rotation on strokeDown clears old portrait strokes")
+        let rotUp = m.onStrokeUp(pointerID: 2, x: 220, y: 60, areaWidth: 500, areaHeight: 110, nowMs: 200)
+        let req = rotUp.compactMap { if case .requestRecognize(let r) = $0 { return r }; return nil }.first
+        let maxY = req.flatMap { r in stride(from: 1, to: r.pointsXY.count, by: 2).map { r.pointsXY[$0] }.max() } ?? 999
+        expect(req != nil && maxY <= req!.areaHeight && m.completedStrokeCount == 1 && core.strokeCount == 1,
+               "S2: landscape recognition contains only landscape coordinates (maxY=\(maxY) <= \(req?.areaHeight ?? 0))")
+
+        // S2b: UIKit view rotation drops pad strokes and emits handwritingPadSizeDidChange at the same moment
+        final class ResizeSpy: BaseKeyboardDelegate {
+            var resizedSizes: [CGSize] = []
+            override func keyboardView(_ view: KeyTaoIOSKeyboardView, handwritingPadSizeDidChange size: CGSize) {
+                resizedSizes.append(size)
+            }
+        }
+        let view = makeKeyboardView(config: hwConfig, width: 390, height: 270, showsGlobe: true)
+        let rSpy = ResizeSpy()
+        view.delegate = rSpy
+        view.updateHandwritingUI(downloadState: .ready, modelInfo: .fallbackIPhone, animateReadyFade: false)
+        view.handwritingPadViewForTesting?.setStrokesForRendering([[CGPoint(x: 20, y: 140), CGPoint(x: 60, y: 150)]])
+        expect(view.handwritingPadViewForTesting?.committedStrokeCountForTesting == 1, "S2b: 1 stroke before rotation")
+        view.frame = CGRect(x: 0, y: 0, width: 568, height: 190)
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
+        expect(rSpy.resizedSizes.count == 1, "S2b: rotation notifies delegate handwritingPadSizeDidChange")
+        expect(view.handwritingPadViewForTesting?.committedStrokeCountForTesting == 0, "S2b: rotation clears pad drawing immediately")
+    }
+
+    // S3: VoiceOver download button precedes enclosing padElement
+    do {
+        let view = makeKeyboardView(config: hwConfig, width: 390, showsGlobe: true)
+        for st in [
+            KeyTaoHandwritingDownloadState.missing(needsFullAccess: false),
+            .missing(needsFullAccess: true),
+            .downloading(done: 645_590, total: 1_241_519),
+            .failed(message: "网断了，重试", lastProgress: 0.52, canRetryInKeyboard: true),
+        ] {
+            view.updateHandwritingUI(downloadState: st, modelInfo: .fallbackIPhone, animateReadyFade: false)
+            view.layoutIfNeeded()
+            let els = (view.accessibilityElements ?? []).compactMap { $0 as? UIAccessibilityElement }
+            let btnIdx = els.firstIndex { $0.accessibilityIdentifier == "keytao-handwriting-download-button" }
+            let padIdx = els.firstIndex { $0.accessibilityIdentifier == "keytao-handwriting-pad" }
+            expect(btnIdx != nil && padIdx != nil && btnIdx! < padIdx!, "S3: download button precedes pad element in accessibilityElements")
+        }
+    }
+
+    // S4: deleteCorruptFile runs asynchronously off main thread and deletes file
+    do {
+        let corruptPath = tmpRoot.appendingPathComponent("corrupt-s4.kthw").path
+        try! Data("bad".utf8).write(to: URL(fileURLWithPath: corruptPath))
+        let rt = KeyTaoIOSHandwritingRuntime()
+        rt.deleteCorruptFile(atPath: corruptPath)
+        let deadline = Date().addingTimeInterval(2.0)
+        while fm.fileExists(atPath: corruptPath) && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        expect(!fm.fileExists(atPath: corruptPath), "S4: deleteCorruptFile removes corrupt file off main thread")
+    }
+
+    // S5: Dynamic Type scales download button font (capped <= 19) & no double border when keyStyle.borderWidth > 0
+    do {
+        let view = makeKeyboardView(config: hwConfig, theme: lightTheme, width: 390, showsGlobe: true)
+        let padView = view.handwritingPadViewForTesting!
+        expect(lightTheme.mobile.keyboard.key.borderWidth > 0, "S5 setup: default-light keyStyle has borderWidth > 0")
+        expect(padView.layer.borderWidth == 0, "S5: no double border on padView when keyStyle already draws border (got \(padView.layer.borderWidth))")
+        expect(padView.buttonTitleFontPointSizeForTesting >= 16 && padView.buttonTitleFontPointSizeForTesting <= 19, "S5: Dynamic Type font within bounds")
+    }
+
+    // S6: Non-retryable failed state (无法访问共享容器) hides refresh icon; retryable shows it
+    do {
+        let view = makeKeyboardView(config: hwConfig, theme: lightTheme, width: 390, showsGlobe: true)
+        let padView = view.handwritingPadViewForTesting!
+        view.updateHandwritingUI(downloadState: .failed(message: "无法访问共享容器", lastProgress: 0, canRetryInKeyboard: false), modelInfo: .fallbackIPhone, animateReadyFade: false)
+        view.layoutIfNeeded()
+        expect(padView.isDownloadButtonIconHiddenForTesting, "S6: non-retryable App Group error hides refresh icon")
+        view.updateHandwritingUI(downloadState: .failed(message: "网断了，重试", lastProgress: 0.52, canRetryInKeyboard: true), modelInfo: .fallbackIPhone, animateReadyFade: false)
+        view.layoutIfNeeded()
+        expect(!padView.isDownloadButtonIconHiddenForTesting, "S6: retryable network error displays refresh icon")
+    }
+}
+
+struct RepairThemeManifestEntry: Codable {
+    let id: String
+    let name: String
+    let scheme: String
+    let file: String
+    let hasBackgroundImage: Bool
+    let backgroundImage: String?
+}
+
+func renderRepairThemeSheets(themesDir: String, backgroundsDir: String, outputDir: String) {
+    let fm = FileManager.default
+    try! fm.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
+    let manifestData = try! Data(contentsOf: URL(fileURLWithPath: "\(themesDir)/manifest.json"))
+    let manifest = try! JSONDecoder().decode([RepairThemeManifestEntry].self, from: manifestData)
+
+    // Link built-in theme backgrounds into temp userRoot
+    let tempRoot = fm.temporaryDirectory.appendingPathComponent("hw-repair-bg-\(UUID().uuidString)", isDirectory: true)
+    try! fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+    try! fm.createSymbolicLink(at: tempRoot.appendingPathComponent("theme-backgrounds"), withDestinationURL: URL(fileURLWithPath: backgroundsDir))
+    defer { try? fm.removeItem(at: tempRoot) }
+
+    let bgEngine = KeyTaoIOSEngine()
+    bgEngine.userRoot = tempRoot
+
+    func renderOnTheme(_ th: KeyTaoImeTheme, state: KeyTaoHandwritingDownloadState, hasBG: Bool) -> UIImage {
+        let view = KeyTaoIOSKeyboardView(engine: bgEngine, config: hwConfig, theme: th, state: .empty)
+        view.updateInputModeSwitchKey(visible: true)
+        view.updateHandwritingUI(downloadState: state, modelInfo: .fallbackIPhone, animateReadyFade: false)
+        view.frame = CGRect(x: 0, y: 0, width: 390, height: 270)
+        view.layoutIfNeeded()
+        if hasBG {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.20))
+            view.layoutIfNeeded()
+        }
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 2.0
+        fmt.opaque = false
+        return UIGraphicsImageRenderer(size: view.bounds.size, format: fmt).image { ctx in
+            view.layer.render(in: ctx.cgContext)
+        }
+    }
+
+    // Audit all 20 built-in theme variants (default light/dark + all 18 built-in themes day & night)
+    auditThemePalette(label: "default-light", theme: lightTheme, isGlass: false)
+    auditThemePalette(label: "default-dark", theme: darkTheme, isGlass: false)
+
+    var dayPanels: [(String, UIImage)] = []
+    var nightPanels: [(String, UIImage)] = []
+    var dayExtraPanels: [(String, UIImage)] = []
+    var nightExtraPanels: [(String, UIImage)] = []
+
+    for entry in manifest {
+        let data = try! Data(contentsOf: URL(fileURLWithPath: "\(themesDir)/\(entry.file)"))
+        let th = try! JSONDecoder().decode(KeyTaoImeTheme.self, from: data)
+        let isGlass = entry.id == "keytao.liquid-glass"
+        auditThemePalette(label: "\(entry.id)-\(entry.scheme)", theme: th, isGlass: isGlass)
+
+        let imgMissing = renderOnTheme(th, state: .missing(needsFullAccess: false), hasBG: entry.hasBackgroundImage)
+        let img52 = renderOnTheme(th, state: .downloading(done: 645_590, total: 1_241_519), hasBG: entry.hasBackgroundImage)
+        let imgFailed = renderOnTheme(th, state: .failed(message: "网断了，重试", lastProgress: 0.52, canRetryInKeyboard: true), hasBG: entry.hasBackgroundImage)
+        let imgReady = renderOnTheme(th, state: .ready, hasBG: entry.hasBackgroundImage)
+
+        let lbl = "\(entry.name) (\(entry.id))"
+        if entry.scheme == "light" {
+            dayPanels.append(("\(lbl) — missing", imgMissing))
+            dayPanels.append(("\(lbl) — 52%", img52))
+            dayExtraPanels.append(("\(lbl) — failed", imgFailed))
+            dayExtraPanels.append(("\(lbl) — ready", imgReady))
+        } else {
+            nightPanels.append(("\(lbl) — missing", imgMissing))
+            nightPanels.append(("\(lbl) — 52%", img52))
+            nightExtraPanels.append(("\(lbl) — failed", imgFailed))
+            nightExtraPanels.append(("\(lbl) — ready", imgReady))
+        }
+    }
+
+    saveCompositeSheet(
+        title: "Repair-1 Sheet 1: All 9 Built-in Themes — Day (missing & 52%)",
+        panels: dayPanels,
+        columns: 2,
+        darkCanvas: false,
+        to: "\(outputDir)/all-themes-day-missing-52.png"
+    )
+    saveCompositeSheet(
+        title: "Repair-1 Sheet 2: All 9 Built-in Themes — Day (failed & ready)",
+        panels: dayExtraPanels,
+        columns: 2,
+        darkCanvas: false,
+        to: "\(outputDir)/all-themes-day-failed-ready.png"
+    )
+    saveCompositeSheet(
+        title: "Repair-1 Sheet 3: All 9 Built-in Themes — Night (missing & 52%)",
+        panels: nightPanels,
+        columns: 2,
+        darkCanvas: true,
+        to: "\(outputDir)/all-themes-night-missing-52.png"
+    )
+    saveCompositeSheet(
+        title: "Repair-1 Sheet 4: All 9 Built-in Themes — Night (failed & ready)",
+        panels: nightExtraPanels,
+        columns: 2,
+        darkCanvas: true,
+        to: "\(outputDir)/all-themes-night-failed-ready.png"
+    )
+    print("Rendered 4 repair-1 all-themes sheets to \(outputDir) (audited \(manifest.count + 2) theme variants, failures=\(failures.count))")
 }
 
 // MARK: - Screenshot Rendering Harness (--render-shots <dir>)
@@ -1744,6 +2584,20 @@ func renderAllScreenshots(to outputDir: String) {
 
 // MARK: - Main
 
+if let repairIdx = args.firstIndex(of: "--render-repair-sheets"), repairIdx + 3 < args.count {
+    renderRepairThemeSheets(
+        themesDir: args[repairIdx + 1],
+        backgroundsDir: args[repairIdx + 2],
+        outputDir: args[repairIdx + 3]
+    )
+    if failures.isEmpty {
+        exit(0)
+    } else {
+        for f in failures { fputs("\(f)\n", stderr) }
+        exit(1)
+    }
+}
+
 if let shotIdx = args.firstIndex(of: "--render-shots"), shotIdx + 1 < args.count {
     renderAllScreenshots(to: args[shotIdx + 1])
     exit(0)
@@ -1754,7 +2608,8 @@ testRule2And3InkAndTouchesAndPerf()
 testRules4To8ModelContract()
 testRule4CandidateRowPriority()
 testRule9And10DownloaderAndAccessibility()
-testRandomizedFuzz12000Sequences()
+testRepairRegressions()
+testRandomizedFuzz20000Sequences()
 
 if failures.isEmpty {
     print("HandwritingTests passed (\(checks) checks)")
