@@ -189,12 +189,16 @@ enum AiSubscriptionEntryReason {
   };
 }
 
-enum PendingAppRouteKind { page, voiceSettings }
+enum PendingAppRouteKind { page, voiceSettings, handwritingModel }
 
 class PendingAppRoute {
   const PendingAppRoute.voiceSettings()
     : kind = PendingAppRouteKind.voiceSettings,
       page = AppPage.settings;
+
+  const PendingAppRoute.handwritingModel()
+    : kind = PendingAppRouteKind.handwritingModel,
+      page = AppPage.skin;
 
   const PendingAppRoute.page(this.page) : kind = PendingAppRouteKind.page;
 
@@ -485,6 +489,53 @@ String formatSetupDownloadSize(BigInt bytes) {
   return '${(bytes.toDouble() / (1000 * 1000)).toStringAsFixed(1)} MB';
 }
 
+bool _commandIsHandwriting(Object? value) =>
+    value is Map && value['type'] == 'handwriting';
+
+bool _rowsHaveHandwritingKey(Object? rows) {
+  if (rows is! List) return false;
+  for (final row in rows) {
+    final keys = row is List
+        ? row
+        : row is Map
+        ? row['keys']
+        : null;
+    if (keys is! List) continue;
+    for (final key in keys) {
+      if (key is! Map) continue;
+      if (_commandIsHandwriting(key['action']) ||
+          _commandIsHandwriting(key['swipeUp']) ||
+          _commandIsHandwriting(key['swipeDown']) ||
+          _commandIsHandwriting(key['swipeLeft']) ||
+          _commandIsHandwriting(key['swipeRight']) ||
+          _commandIsHandwriting(key['longPress'])) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/// Returns true when a mobile keyboard layout JSON defines any `handwriting` key.
+bool layoutHasHandwritingKey(String layoutJson) {
+  if (layoutJson.isEmpty) return false;
+  try {
+    final decoded = jsonDecode(layoutJson);
+    if (decoded is! Map) return false;
+    if (_rowsHaveHandwritingKey(decoded['rows'])) return true;
+    final layers = decoded['layers'];
+    if (layers is Map) {
+      for (final layer in layers.values) {
+        if (_rowsHaveHandwritingKey(layer)) return true;
+        if (layer is Map && _rowsHaveHandwritingKey(layer['rows'])) {
+          return true;
+        }
+      }
+    }
+  } catch (_) {}
+  return false;
+}
+
 String? schemeKeyFromSchemas(List<String> schemas) {
   for (final schema in schemas) {
     final name = schema.trim().toLowerCase();
@@ -762,6 +813,7 @@ class AppController extends ChangeNotifier {
   bool get isIos => info.platform == BridgePlatform.ios;
   bool get isMobile => isAndroid || isIos;
   bool get supportsSpeechModel => isMobile || supportsDesktopVoice;
+  bool get supportsHandwritingModel => isMobile;
   bool get hasOnboarding => true;
   bool get showsEmbeddedComposition => !isMobile;
   bool _busy = false;
@@ -835,6 +887,11 @@ class AppController extends ChangeNotifier {
     _changed();
   }
 
+  void requestHandwritingModelRoute() {
+    _pendingRoute = const PendingAppRoute.handwritingModel();
+    _changed();
+  }
+
   void requestPageRoute(AppPage page) {
     if (_onboardingBlocking ||
         _routeConsumerCount > 0 ||
@@ -873,6 +930,10 @@ class AppController extends ChangeNotifier {
       return false;
     }
     final normalizedPath = uri.path.replaceAll(RegExp(r'^/+|/+$'), '');
+    if (normalizedPath == 'handwriting') {
+      requestHandwritingModelRoute();
+      return true;
+    }
     if (normalizedPath == 'ai') {
       requestPageRoute(AppPage.ai);
       return true;
@@ -1414,6 +1475,10 @@ class AppController extends ChangeNotifier {
   bool speechModelBusy = false;
   bool _speechModelDeleting = false;
   bool _selectSenseVoiceAfterDownload = false;
+  core.HandwritingModelStatusDto? handwritingModel;
+  InstallProgressDto? handwritingModelProgress;
+  String? handwritingModelError;
+  bool handwritingModelBusy = false;
   core.TinyAsrStatusDto? tinyAsr;
   String? tinyAsrError;
   bool _tinyAsrUpdating = false;
@@ -2553,6 +2618,53 @@ class AppController extends ChangeNotifier {
   bool get isDownloadingSpeechModel =>
       (speechModelBusy && !_speechModelDeleting) ||
       speechModel?.kind == 'downloading';
+  bool get isDownloadingHandwritingModel =>
+      handwritingModelBusy || handwritingModel?.state == 'downloading';
+  bool get isHandwritingModelReady => handwritingModel?.state == 'ready';
+  bool get showHandwritingModelBanner =>
+      supportsHandwritingModel &&
+      (isDownloadingHandwritingModel ||
+          handwritingModelError != null ||
+          (currentKeyboardHasHandwriting &&
+              handwritingModel?.state == 'missing'));
+
+  double? get handwritingModelProgressFraction {
+    final progress = handwritingModelProgress;
+    if (isDownloadingHandwritingModel &&
+        progress != null &&
+        progress.stage == 'handwriting-model-download' &&
+        progress.percent > 0) {
+      return progress.percent.clamp(0, 100) / 100;
+    }
+    return null;
+  }
+
+  String get handwritingModelProgressLabel {
+    final progress = handwritingModelProgress;
+    if (isDownloadingHandwritingModel &&
+        progress != null &&
+        progress.stage == 'handwriting-model-download' &&
+        progress.message.trim().isNotEmpty) {
+      return progress.message;
+    }
+    return '正在下载手写识别…';
+  }
+
+  bool get currentKeyboardHasHandwriting {
+    for (final board in keyboards) {
+      if (!board.current) continue;
+      if (board.variants.isNotEmpty) {
+        final activeVariant =
+            board.variants.where((v) => v.current).firstOrNull ??
+            board.variants.first;
+        return layoutHasHandwritingKey(activeVariant.previewLayoutJson) ||
+            board.id == 'keytao.handwriting';
+      }
+      return layoutHasHandwritingKey(board.previewLayoutJson) ||
+          board.id == 'keytao.handwriting';
+    }
+    return false;
+  }
   bool get isTinyAsrReady =>
       tinyAsr?.languages.any((lang) => lang.enabled) == true;
   bool get isTinyAsrInstalled =>
@@ -3444,6 +3556,23 @@ class AppController extends ChangeNotifier {
           previous.percent != value.percent ||
           previous.message != value.message;
       speechModelProgress = value;
+      if (stageChanged) {
+        _changed();
+        _progressChanged();
+      } else if (changed) {
+        _progressChanged();
+      }
+      return;
+    }
+    if (value.stage == 'handwriting-model-download' ||
+        value.stage == 'handwriting-model-done') {
+      final previous = handwritingModelProgress;
+      final stageChanged = previous == null || previous.stage != value.stage;
+      final changed =
+          stageChanged ||
+          previous.percent != value.percent ||
+          previous.message != value.message;
+      handwritingModelProgress = value;
       if (stageChanged) {
         _changed();
         _progressChanged();
@@ -10114,17 +10243,168 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<bool> applyKeyboardProfile(String id) => run(() async {
-    _keyboardLibraryRevision++;
-    if (isAndroid) await _requireStorage();
-    await core.applyKeyboard(id: id);
-    clearPreviewKeyboardVariant(id);
-    pendingRecommendedKeyboards = [];
-    if (isIos || (isAndroid && storageReady)) {
-      androidSettings = await core.getAndroidImeInputSettings();
+  void clearHandwritingModelError() {
+    if (handwritingModelError == null) return;
+    handwritingModelError = null;
+    _changed();
+  }
+
+  Future<void> refreshHandwritingModelStatus() async {
+    if (_disposed || !supportsHandwritingModel) return;
+    final before = handwritingModel;
+    final core.HandwritingModelStatusDto status;
+    try {
+      status = await core.handwritingModelStatus();
+    } catch (_) {
+      return;
     }
-    await _refreshKeyboardLibrary();
-  }, waitForDeployment: true);
+    if (_disposed ||
+        handwritingModelBusy ||
+        !identical(before, handwritingModel)) {
+      return;
+    }
+    handwritingModel = status;
+    if (status.state == 'ready' || status.state == 'unsupported') {
+      handwritingModelError = null;
+    } else if (status.state == 'failed' &&
+        status.error?.trim().isNotEmpty == true) {
+      handwritingModelError = status.error;
+    }
+    _changed();
+  }
+
+  Future<void> openHandwritingModelDownload() async {
+    if (_disposed || !supportsHandwritingModel) return;
+    await refreshHandwritingModelStatus();
+    if (_disposed || handwritingModelBusy) return;
+    if (handwritingModel?.state != 'ready') {
+      unawaited(downloadHandwritingModel());
+    }
+  }
+
+  Future<bool> downloadHandwritingModel() async {
+    if (_disposed || !supportsHandwritingModel || handwritingModelBusy) {
+      return false;
+    }
+    handwritingModelBusy = true;
+    handwritingModelError = null;
+    handwritingModelProgress = null;
+    _changed();
+    try {
+      final status = await core.downloadHandwritingModel();
+      if (_disposed) return false;
+      handwritingModel = status;
+      if (status.state == 'ready') {
+        handwritingModelError = null;
+        return true;
+      }
+      if (status.state == 'failed') {
+        handwritingModelError = status.error?.trim().isNotEmpty == true
+            ? status.error
+            : '下载失败，请重试';
+      } else {
+        handwritingModelError = null;
+      }
+      return false;
+    } catch (failure) {
+      if (!_disposed) {
+        final text = errorText(failure);
+        if (!text.contains('已取消')) {
+          handwritingModelError = text;
+        }
+        try {
+          handwritingModel = await core.handwritingModelStatus();
+        } catch (_) {}
+      }
+      return false;
+    } finally {
+      handwritingModelBusy = false;
+      handwritingModelProgress = null;
+      _changed();
+    }
+  }
+
+  Future<void> cancelHandwritingModelDownload() async {
+    if (!supportsHandwritingModel || !isDownloadingHandwritingModel) return;
+    try {
+      await core.cancelHandwritingModelDownload();
+    } catch (_) {}
+  }
+
+  bool _keyboardHasHandwritingKey(String id) {
+    final base = keyboardBaseId(id);
+    for (final board in keyboards) {
+      if (board.id != base) continue;
+      if (board.variants.isNotEmpty) {
+        final chosen =
+            variantOf(board, id) ??
+            board.variants.where((v) => v.current).firstOrNull ??
+            board.variants.first;
+        if (chosen.previewLayoutJson.isNotEmpty) {
+          return layoutHasHandwritingKey(chosen.previewLayoutJson);
+        }
+      }
+      if (board.previewLayoutJson.isNotEmpty) {
+        return layoutHasHandwritingKey(board.previewLayoutJson);
+      }
+      return board.id == 'keytao.handwriting';
+    }
+    return base == 'keytao.handwriting';
+  }
+
+  /// On Android and iPhone, starts downloading the handwriting model when the
+  /// applied keyboard contains a writing area and the model is missing.
+  Future<void> ensureHandwritingModelForKeyboard(
+    String keyboardId, {
+    String? layoutJson,
+  }) async {
+    if (_disposed || !supportsHandwritingModel) return;
+    final hasHandwriting = layoutJson != null && layoutJson.isNotEmpty
+        ? layoutHasHandwritingKey(layoutJson)
+        : _keyboardHasHandwritingKey(keyboardId);
+    if (!hasHandwriting) return;
+    if (handwritingModelBusy) return;
+    final core.HandwritingModelStatusDto status;
+    try {
+      status = await core.handwritingModelStatus();
+    } catch (failure) {
+      if (!_disposed) {
+        handwritingModelError = errorText(failure);
+        _changed();
+      }
+      return;
+    }
+    if (_disposed) return;
+    handwritingModel = status;
+    if (status.state == 'ready' || status.state == 'unsupported') {
+      handwritingModelError = null;
+      _changed();
+      return;
+    }
+    if (status.state == 'downloading') {
+      _changed();
+      return;
+    }
+    await downloadHandwritingModel();
+  }
+
+  Future<bool> applyKeyboardProfile(String id) async {
+    final applied = await run(() async {
+      _keyboardLibraryRevision++;
+      if (isAndroid) await _requireStorage();
+      await core.applyKeyboard(id: id);
+      clearPreviewKeyboardVariant(id);
+      pendingRecommendedKeyboards = [];
+      if (isIos || (isAndroid && storageReady)) {
+        androidSettings = await core.getAndroidImeInputSettings();
+      }
+      await _refreshKeyboardLibrary();
+    }, waitForDeployment: true);
+    if (applied && supportsHandwritingModel) {
+      unawaited(ensureHandwritingModelForKeyboard(id));
+    }
+    return applied;
+  }
 
   Future<bool> deleteKeyboardProfile(String id) => run(() async {
     _keyboardLibraryRevision++;
@@ -10178,6 +10458,11 @@ class AppController extends ChangeNotifier {
     }
     await _refreshKeyboardLibrary();
     _changed();
+    if (saved.current && supportsHandwritingModel) {
+      unawaited(
+        ensureHandwritingModelForKeyboard(id, layoutJson: layoutJson),
+      );
+    }
     return saved;
   }
 

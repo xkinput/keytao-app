@@ -551,6 +551,34 @@ private func testSubmitLocksSuggestions() {
     }
 }
 
+private func testHandwritingReplaceTrailingTextSafety() {
+    // Sanitized-empty previousText ("   " in .code, "\n" in .word) never deletes unrelated text.
+    var model = KeyTaoWordCardModel()
+    _ = model.open(word: "测试词", code: "abcde", hasFullAccess: true, hasAppGroup: true)
+    model.selectField(.code)
+    model.insertText("   ")
+    expect(model.code == "abcde", "Repair-2: spaces sanitized to empty in code")
+    let okCode = model.replaceTrailingText("   ", deleteChars: 3, with: "x")
+    expect(okCode && model.code == "abcdex", "Repair-2: empty-after-sanitize previous deletes nothing in code (got '\(model.code)')")
+
+    model.selectField(.word)
+    model.insertText("\n")
+    let okWord = model.replaceTrailingText("\n", deleteChars: 1, with: "好")
+    expect(okWord && model.word == "测试词好", "Repair-2: newline previous deletes nothing in word (got '\(model.word)')")
+
+    // Empty previousText with non-zero scalar count must not fall back to Character.removeLast.
+    var model2 = KeyTaoWordCardModel()
+    _ = model2.open(word: "一二三四五六七👨‍👩‍👧‍👦", code: "", hasFullAccess: true, hasAppGroup: true)
+    model2.selectField(.word)
+    let okEmpty = model2.replaceTrailingText("", deleteChars: "👨‍👩‍👧‍👦".unicodeScalars.count, with: "人")
+    expect(!okEmpty && model2.word == "一二三四五六七👨‍👩‍👧‍👦", "Repair-2: absent previousText refuses scalar-count deletion (got '\(model2.word)')")
+
+    // Valid non-empty surrogate pair & ZWJ emoji replace cleanly.
+    model2.insertText("𠀀")
+    expect(model2.replaceTrailingText("𠀀", deleteChars: 1, with: "👍🏽") && model2.word == "一二三四五六七👨‍👩‍👧‍👦👍🏽", "Repair-2: surrogate pair replaces cleanly")
+    expect(model2.replaceTrailingText("👍🏽", deleteChars: "👍🏽".unicodeScalars.count, with: "人") && model2.word == "一二三四五六七👨‍👩‍👧‍👦人", "Repair-2: ZWJ/skin-tone emoji replaces cleanly")
+}
+
 testDenyWithoutFullAccessOrAppGroup()
 testFieldRoutingPasteAndEnterOrder()
 testPrefilledEditAndCloseCleanup()
@@ -563,6 +591,7 @@ testRule5_ErrorOfflineEmptyNoJumpAndLandscapeYieldsFirst()
 testRule6_StaleDropInCardMemoryCacheAndClearOnClose()
 testSharedParityFixtureC1ToC14()
 testSubmitLocksSuggestions()
+testHandwritingReplaceTrailingTextSafety()
 
 if failures == 0 {
     print("WordCardTests passed")

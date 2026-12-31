@@ -413,12 +413,29 @@ class _KeyboardDetailPageState extends State<KeyboardDetailPage>
 
   // -------------------------------------------------------- keys and rows
 
+  static bool _isHandwritingKey(Map<String, dynamic>? key) =>
+      key != null &&
+      KeyboardDraft.commandOf(key['action'])?['type'] == 'handwriting';
+
+  static int _handwritingKeyCount(KeyboardDraft draft) {
+    var count = 0;
+    for (final row in draft.rows) {
+      for (final key in row) {
+        if (_isHandwritingKey(key)) count++;
+      }
+    }
+    return count;
+  }
+
   Future<void> _deleteKey() async {
     if (_editingLocked) return;
     final draft = _draft!;
+    final isLastPad =
+        _isHandwritingKey(draft.key) && _handwritingKeyCount(draft) <= 1;
     if (await confirm(
       context,
       title: '删除按键「${draft.key?['label'] ?? ''}」？',
+      text: isLastPad ? '这是键盘上唯一的手写区，删除后将没有手写输入区域。' : null,
       ok: '删键',
       danger: true,
     )) {

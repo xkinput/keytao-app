@@ -3107,6 +3107,57 @@ pub async fn delete_speech_model() -> Result<SpeechModelStatusDto, String> {
 }
 
 #[flutter_rust_bridge::frb]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandwritingModelStatusDto {
+    pub state: String,
+    pub id: String,
+    pub file_name: String,
+    pub size: u64,
+    pub done: u64,
+    pub total: u64,
+    pub path: Option<String>,
+    pub error: Option<String>,
+}
+
+fn handwriting_model_status_dto(
+    status: keytao_app_core::handwriting_model::HandwritingModelStatus,
+) -> HandwritingModelStatusDto {
+    HandwritingModelStatusDto {
+        state: status.state,
+        id: status.id,
+        file_name: status.file_name,
+        size: status.size,
+        done: status.done,
+        total: status.total,
+        path: status.path,
+        error: status.error,
+    }
+}
+
+pub fn handwriting_model_status() -> Result<HandwritingModelStatusDto, String> {
+    let state = runtime::state()?;
+    let user_root = state.host.user_root().ok();
+    Ok(handwriting_model_status_dto(
+        keytao_app_core::handwriting_model::status(&state.core, user_root.as_deref()),
+    ))
+}
+
+pub async fn download_handwriting_model() -> Result<HandwritingModelStatusDto, String> {
+    let state = runtime::state()?;
+    let user_root = state.host.user_root().ok();
+    Ok(handwriting_model_status_dto(
+        keytao_app_core::handwriting_model::download(&state.core, user_root.as_deref()).await,
+    ))
+}
+
+pub fn cancel_handwriting_model_download() -> Result<(), String> {
+    let state = runtime::state()?;
+    let user_root = state.host.user_root().ok();
+    keytao_app_core::handwriting_model::cancel(&state.core, user_root.as_deref());
+    Ok(())
+}
+
+#[flutter_rust_bridge::frb]
 pub struct TinyAsrLanguageDto {
     pub id: String,
     pub name: String,

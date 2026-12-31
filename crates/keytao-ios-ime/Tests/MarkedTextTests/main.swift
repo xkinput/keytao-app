@@ -138,7 +138,7 @@ final class FakeTextDocumentProxy {
             return
         }
         guard selection.location > 0 else { return }
-        let target = NSRange(location: selection.location - 1, length: 1)
+        let target = (text as NSString).rangeOfComposedCharacterSequence(at: selection.location - 1)
         replace(target, with: "")
         selection = NSRange(location: target.location, length: 0)
     }
@@ -185,15 +185,22 @@ final class FakeTextDocumentProxy {
 
     /// "你好|": {} marks a selection, [] marks marked text, | marks the caret.
     var rendered: String {
-        let units = Array(text.utf16)
+        let ns = text as NSString
         var out = ""
-        for index in 0...units.count {
+        var index = 0
+        while index <= ns.length {
             if let m = markedRange, m.length > 0, NSMaxRange(m) == index { out += "]" }
             if selection.length > 0, NSMaxRange(selection) == index { out += "}" }
             if selection.length == 0, selection.location == index { out += "|" }
             if selection.length > 0, selection.location == index { out += "{" }
             if let m = markedRange, m.length > 0, m.location == index { out += "[" }
-            if index < units.count { out += String(utf16CodeUnits: [units[index]], count: 1) }
+            if index < ns.length {
+                let r = ns.rangeOfComposedCharacterSequence(at: index)
+                out += ns.substring(with: r)
+                index = NSMaxRange(r)
+            } else {
+                break
+            }
         }
         return out
     }
@@ -422,9 +429,26 @@ final class MarkedTextHarness {
         guard !resettingInputContext, !currentState.hasComposition else { return }
         invalidateCloudPredictionContext()
     }
+    var handwritingReplaceableText: String? = nil
+    var handwritingReplaceContext: KeyTaoHandwritingReplaceContext? = nil
+    var invalidateHandwritingReplaceCount = 0
+    var resetHandwritingCount = 0
+    func syncWordCardSuggestTrigger() {}
     func currentDocumentIdentifier() -> UUID? { document }
     func isOwnExtensionHost(_ notification: Notification) -> Bool { true }
     func performVoiceLeave(event: KeyTaoVoiceLeaveEvent, flushLog: Bool) {}
+    func handleHandwritingHostLeave(event: KeyTaoVoiceLeaveEvent) {}
+    func invalidateHandwritingReplace() {
+        handwritingReplaceableText = nil
+        handwritingReplaceContext = nil
+        invalidateHandwritingReplaceCount += 1
+    }
+    func resetHandwritingForContextChange() {
+        handwritingReplaceableText = nil
+        handwritingReplaceContext = nil
+        resetHandwritingCount += 1
+    }
+    func handwritingOverlaidState(from state: KeyTaoImeState) -> KeyTaoImeState { state }
     func closeAiPanel() {}
     func releaseMemoryIfNeeded() {}
     var resetClipboardStateCount = 0
@@ -1451,6 +1475,165 @@ precondition(fusedCloud.hasComposition && fusedCloud.cloudFocused)
 precondition(fusedCloud.nativeCandidates.map(\.text) == ["local"])
 precondition(fusedCloud.candidatePanel.candidates.map(\.text) == ["local"])
 precondition(fusedCloud.cloudCandidates.map(\.index) == [1])
+
+// Handwriting Must-Fix 5: late XPC echoes after auto-commit / replace keep .replaceable alive,
+// while cursor movement, selection, external edit, or field switch invalidate/reset immediately.
+for model in hostModels {
+    let scope = "hw-late-echo-\(model.name)"
+    let h = MarkedTextHarness(model: model)
+    h.textDocumentProxy.setContent("谢谢，", selection: NSRange(location: 3, length: 0))
+    h.commitHandwritingText("明天见")
+    h.handwritingReplaceableText = "明天见"
+    // Finish turn so hostTextMutationDepth returns to 0 (simulating late XPC echo).
+    h.endTurn()
+    expect(scope, "hostTextMutationDepth returns to 0 before late echo", h.hostTextMutationDepth, 0)
+    h.deliverHostTextChange()
+    h.deliverHostSelectionChange()
+    if model.beforeContextOverride == .some("") {
+        // A host that always reports empty context cannot verify the committed suffix;
+        // invalidating .replaceable matches applyInlineCorrection's safety check.
+        expect(scope, "empty-context host safely invalidates replaceable", h.handwritingReplaceableText, nil)
+        continue
+    }
+    expect(scope, "late XPC echo after commit keeps replaceable text", h.handwritingReplaceableText, "明天见")
+    expect(scope, "late XPC echo after commit does not invalidate replace", h.invalidateHandwritingReplaceCount, 0)
+
+    // Replace candidate 1 with candidate 2 -> late XPC echo still keeps replaceable alive.
+    if model.beforeContextOverride == .some(nil) {
+        // Nil-context host: callbacks do not invalidate early, but candidate tap must leave field
+        // untouched and end the replace state.
+        let beforeTap = h.textDocumentProxy.rendered
+        h.replaceHandwritingText(previousText: "明天见", deleteChars: 3, deleteUtf16: 3, text: "明天見")
+        h.endTurn()
+        expect(scope, "nil-context host tap leaves field unchanged", h.textDocumentProxy.rendered, beforeTap)
+        expect(scope, "nil-context host tap ends replace state", h.handwritingReplaceableText, nil)
+        expect(scope, "nil-context host tap increments invalidate count", h.invalidateHandwritingReplaceCount, 1)
+        continue
+    }
+    h.replaceHandwritingText(previousText: "明天见", deleteChars: 3, deleteUtf16: 3, text: "明天見")
+    h.handwritingReplaceableText = "明天見"
+    h.endTurn()
+    h.deliverHostTextChange()
+    h.deliverHostSelectionChange()
+    expect(scope, "late XPC echo after replace keeps replaceable text", h.handwritingReplaceableText, "明天見")
+    expect(scope, "late XPC echo after replace does not invalidate replace", h.invalidateHandwritingReplaceCount, 0)
+    if model.beforeContextOverride == nil {
+        expect(scope, "host text replaced cleanly", h.textDocumentProxy.rendered, "谢谢，明天見|")
+
+        // Second consecutive replace updates remembered context cleanly.
+        h.replaceHandwritingText(previousText: "明天見", deleteChars: 3, deleteUtf16: 3, text: "明夭见")
+        h.endTurn()
+        h.deliverHostTextChange()
+        h.deliverHostSelectionChange()
+        expect(scope, "second consecutive replace updates field", h.textDocumentProxy.rendered, "谢谢，明夭见|")
+        expect(scope, "second consecutive replace keeps replaceable alive", h.handwritingReplaceableText, "明夭见")
+
+        // Moving caret away diverges context -> invalidates replace on selectionDidChange.
+        h.textDocumentProxy.moveCaret(to: 2)
+        h.deliverHostSelectionChange()
+        expect(scope, "cursor move invalidates replaceable", h.handwritingReplaceableText, nil)
+        expect(scope, "cursor move increments invalidate count", h.invalidateHandwritingReplaceCount, 1)
+
+        // External text edit by host App invalidates replace on textDidChange.
+        h.textDocumentProxy.setContent("谢谢，明天見!", selection: NSRange(location: 7, length: 0))
+        h.handwritingReplaceableText = "明天見"
+        h.deliverHostTextChange()
+        expect(scope, "external text change invalidates replaceable", h.handwritingReplaceableText, nil)
+
+        // Text selection invalidates replace on selectionDidChange.
+        h.textDocumentProxy.setContent("谢谢，明天見", selection: NSRange(location: 3, length: 3))
+        h.handwritingReplaceableText = "明天見"
+        h.deliverHostSelectionChange()
+        expect(scope, "selection invalidates replaceable", h.handwritingReplaceableText, nil)
+    }
+
+    // Field switch resets handwriting session immediately.
+    h.handwritingReplaceableText = "明天見"
+    h.document = UUID()
+    h.deliverHostSelectionChange()
+    expect(scope, "field switch resets handwriting", h.resetHandwritingCount >= 1, true)
+    expect(scope, "field switch clears replaceable text", h.handwritingReplaceableText, nil)
+}
+
+// Handwriting Repair-2 Item 2: foreign changes, identical left/right text, nil-before,
+// mid-field multi-tap, and AI applyInlineCorrection preservation.
+do {
+    let scope = "hw-repair2-foreign"
+    // Identical left/right text ("好好|" -> move left -> "好|好") must invalidate.
+    let h1 = MarkedTextHarness(model: HostModel(name: "uikit"))
+    h1.textDocumentProxy.setContent("好", selection: NSRange(location: 1, length: 0))
+    h1.commitHandwritingText("好")
+    h1.handwritingReplaceableText = "好"
+    h1.endTurn()
+    h1.textDocumentProxy.moveCaret(to: 1)
+    h1.deliverHostSelectionChange()
+    expect(scope, "identical left/right cursor move invalidates", h1.handwritingReplaceableText, nil)
+
+    // Foreign text after cursor ("明天见|" -> "明天见|世界") must invalidate.
+    let h2 = MarkedTextHarness(model: HostModel(name: "uikit"))
+    h2.commitHandwritingText("明天见")
+    h2.handwritingReplaceableText = "明天见"
+    h2.endTurn()
+    h2.textDocumentProxy.setContent("明天见世界", selection: NSRange(location: 3, length: 0))
+    h2.deliverHostTextChange()
+    expect(scope, "foreign text after cursor invalidates", h2.handwritingReplaceableText, nil)
+
+    // Foreign text before committed suffix ("我好|" -> "你好|") must invalidate.
+    let h3 = MarkedTextHarness(model: HostModel(name: "uikit"))
+    h3.textDocumentProxy.setContent("我", selection: NSRange(location: 1, length: 0))
+    h3.commitHandwritingText("好")
+    h3.handwritingReplaceableText = "好"
+    h3.endTurn()
+    h3.textDocumentProxy.setContent("你好", selection: NSRange(location: 2, length: 0))
+    h3.deliverHostTextChange()
+    expect(scope, "foreign text before suffix invalidates", h3.handwritingReplaceableText, nil)
+
+    // Mid-field multi-tap replacement with surrogate pairs & ZWJ emoji preserves text after cursor.
+    let h4 = MarkedTextHarness(model: HostModel(name: "uikit"))
+    h4.textDocumentProxy.setContent("前 后", selection: NSRange(location: 1, length: 0))
+    h4.commitHandwritingText("𠀀")
+    h4.handwritingReplaceableText = "𠀀"
+    h4.endTurn()
+    h4.replaceHandwritingText(previousText: "𠀀", deleteChars: 1, deleteUtf16: 2, text: "👨‍👩‍👧‍👦")
+    h4.endTurn()
+    expect(scope, "mid-field replace surrogate with ZWJ", h4.textDocumentProxy.rendered, "前👨‍👩‍👧‍👦| 后")
+    h4.replaceHandwritingText(previousText: "👨‍👩‍👧‍👦", deleteChars: 7, deleteUtf16: 11, text: "明天见")
+    h4.endTurn()
+    expect(scope, "mid-field second replace keeps after text", h4.textDocumentProxy.rendered, "前明天见| 后")
+
+    // Direct context unit checks: window truncation/expansion & nil-before behavior.
+    let ctx = KeyTaoHandwritingReplaceContext.afterCommit(before: "前面", after: "后面文本", committedText: "好")
+    expect(scope, "before suffix window match covering committed", ctx.matchesForReplace(before: "好", after: "后面", selectedText: nil, previousText: "好"), true)
+    expect(scope, "before empty string does not match", ctx.matchesForReplace(before: "", after: "后面", selectedText: nil, previousText: "好"), false)
+    expect(scope, "before nil does not match on replace", ctx.matchesForReplace(before: nil, after: "后面", selectedText: nil, previousText: "好"), false)
+    expect(scope, "nil in callback ends nothing when after nil", ctx.clearlyDivergedInCallback(before: nil, after: nil, selectedText: nil), false)
+    let ctxEnd = KeyTaoHandwritingReplaceContext.afterCommit(before: nil, after: nil, committedText: "明天见")
+    expect(scope, "cursor moved to 0 (before nil, after non-empty) diverges in callback", ctxEnd.clearlyDivergedInCallback(before: nil, after: "明天见", selectedText: nil), true)
+
+    // Non-handwriting caller (AI inline correction) keeps its behavior on nil-context host.
+    let hAI = MarkedTextHarness(model: HostModel(name: "nil-context", beforeContextOverride: .some(nil), afterContextOverride: .some(nil)))
+    hAI.textDocumentProxy.setContent("ab", selection: NSRange(location: 2, length: 0))
+    var aiState = KeyTaoImeState.empty
+    aiState.replaceOriginal = "ab"
+    aiState.deleteBefore = 2
+    aiState.committed = "ac"
+    let aiOK = hAI.applyInlineCorrection(aiState)
+    hAI.endTurn()
+    expect(scope, "AI applyInlineCorrection keeps nil-context behavior", aiOK && hAI.textDocumentProxy.rendered == "ac|", true)
+}
+
+// Handwriting Must-Fix 6: replaceHandwritingText replaces trailing text in Word Card without doubling.
+do {
+    let h = MarkedTextHarness(model: HostModel(name: "word-card-hw-replace"))
+    _ = h.wordCardModel.open(word: "", code: "", hasFullAccess: true, hasAppGroup: true)
+    h.commitHandwritingText("明天见")
+    expect("hw-word-card", "commit appends to word card", h.wordCardModel.word, "明天见")
+    h.replaceHandwritingText(previousText: "明天见", deleteChars: 3, deleteUtf16: 3, text: "明天見")
+    expect("hw-word-card", "replace updates word card without doubling", h.wordCardModel.word, "明天見")
+    h.replaceHandwritingText(previousText: "明天見", deleteChars: 3, deleteUtf16: 3, text: "明夭见")
+    expect("hw-word-card", "second replace updates word card cleanly", h.wordCardModel.word, "明夭见")
+    expect("hw-word-card", "word card blocks host document writes", h.textDocumentProxy.rendered, "|")
+}
 
 if failures.isEmpty {
     print("marked text tests passed (\(assertions) assertions, \(hostModels.count) host models)")

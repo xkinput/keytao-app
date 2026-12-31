@@ -1,0 +1,9 @@
+PP-OCRv6 text recognition models (PP-OCRv6_small_rec and PP-OCRv6_tiny_rec)
+by PaddlePaddle / PaddleOCR, Baidu, Inc.
+
+Model cards:
+  https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx
+  https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_rec_onnx
+
+Repository: https://github.com/PaddlePaddle/PaddleOCR
+License: Apache License 2.0

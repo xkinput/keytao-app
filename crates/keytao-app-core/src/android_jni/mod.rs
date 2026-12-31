@@ -2,8 +2,8 @@
 //! The host owns the cdylib; this module owns the IME runtime and JNI boundary.
 
 use jni::{
-    objects::{JObject, JString},
-    sys::{jboolean, jint, jlong, jstring},
+    objects::{JByteArray, JFloatArray, JIntArray, JObject, JString},
+    sys::{jboolean, jfloat, jint, jlong, jstring, JNI_FALSE, JNI_TRUE},
     JNIEnv,
 };
 use serde::Serialize;
@@ -2383,5 +2383,592 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeCandida
             }),
         };
         jni_string(&mut env, &payload.to_string())
+    })
+}
+
+// ── Handwriting recognizer & session state machine ──────────────────────────
+
+#[cfg(target_os = "android")]
+static ANDROID_HANDWRITING_RECOGNIZER: LazyLock<keytao_handwriting::Recognizer> =
+    LazyLock::new(keytao_handwriting::Recognizer::new_unloaded);
+
+#[cfg(target_os = "android")]
+static ANDROID_HW_NEXT_SESSION_ID: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(1);
+
+#[cfg(target_os = "android")]
+static ANDROID_HW_SESSIONS: LazyLock<
+    Mutex<std::collections::HashMap<i64, Arc<Mutex<keytao_handwriting::Session>>>>,
+> = LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(target_os = "android")]
+fn android_hw_jni_json(
+    name: &str,
+    mut env: JNIEnv<'_>,
+    fallback: impl FnOnce() -> String,
+    body: impl FnOnce(&mut JNIEnv<'_>) -> String,
+) -> jstring {
+    let mut fallback = Some(fallback);
+    let json = android_jni_guard(name, None, || Some(body(&mut env))).unwrap_or_else(|| {
+        fallback
+            .take()
+            .map(|f| f())
+            .unwrap_or_else(|| "{}".to_string())
+    });
+    android_jni_guard(name, std::ptr::null_mut(), || {
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        jni_string(&mut env, &json)
+    })
+}
+
+#[cfg(target_os = "android")]
+fn android_hw_with_session(
+    name: &str,
+    env: JNIEnv<'_>,
+    session: jlong,
+    f: impl FnOnce(
+        &mut JNIEnv<'_>,
+        &mut keytao_handwriting::Session,
+    ) -> keytao_handwriting::SessionResponse,
+) -> jstring {
+    android_hw_jni_json(
+        name,
+        env,
+        || {
+            serde_json::to_string(&keytao_handwriting::SessionResponse::idle())
+                .unwrap_or_else(|_| "{}".to_string())
+        },
+        |env| {
+            let entry = if session <= 0 {
+                None
+            } else {
+                ANDROID_HW_SESSIONS
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&session)
+                    .cloned()
+            };
+            let resp = match entry {
+                Some(entry) => {
+                    let mut guard = entry.lock().unwrap_or_else(PoisonError::into_inner);
+                    f(env, &mut guard)
+                }
+                None => keytao_handwriting::SessionResponse::idle(),
+            };
+            serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string())
+        },
+    )
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingLoadFile(
+    mut env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    path: JString<'_>,
+) -> jboolean {
+    android_jni_guard("nativeHandwritingLoadFile", JNI_FALSE, || {
+        let Some(path) = optional_jni_path(&mut env, path).filter(|p| p.is_absolute()) else {
+            return JNI_FALSE;
+        };
+        if ANDROID_HANDWRITING_RECOGNIZER.reload_file(&path).is_ok() {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingLoadBytes(
+    env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    bytes: JByteArray<'_>,
+) -> jboolean {
+    android_jni_guard("nativeHandwritingLoadBytes", JNI_FALSE, || {
+        if bytes.is_null() {
+            return JNI_FALSE;
+        }
+        let Ok(raw) = env.convert_byte_array(bytes) else {
+            return JNI_FALSE;
+        };
+        if raw.is_empty() {
+            return JNI_FALSE;
+        }
+        if ANDROID_HANDWRITING_RECOGNIZER.reload_bytes(raw).is_ok() {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingIsLoaded(
+    _env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+) -> jboolean {
+    android_jni_guard("nativeHandwritingIsLoaded", JNI_FALSE, || {
+        if ANDROID_HANDWRITING_RECOGNIZER.is_loaded() {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingUnload(
+    _env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+) {
+    android_jni_guard("nativeHandwritingUnload", (), || {
+        ANDROID_HANDWRITING_RECOGNIZER.unload();
+    });
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingRecognize(
+    env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    points_xy: JFloatArray<'_>,
+    stroke_lengths: JIntArray<'_>,
+    area_width: jfloat,
+    area_height: jfloat,
+    generation: jlong,
+    max_candidates: jint,
+    prefer_simplified: jboolean,
+) -> jstring {
+    let gen_u64 = generation.max(0) as u64;
+    android_hw_jni_json(
+        "nativeHandwritingRecognize",
+        env,
+        move || {
+            serde_json::json!({
+                "ok": false,
+                "generation": gen_u64,
+                "cancelled": false,
+                "error": "手写识别异常",
+                "candidates": [],
+            })
+            .to_string()
+        },
+        |env| {
+            let pts = if points_xy.is_null() {
+                Vec::new()
+            } else {
+                match env.get_array_length(&points_xy) {
+                    Ok(n) if n > 0 => {
+                        let mut buf = vec![0.0f32; n as usize];
+                        if env.get_float_array_region(&points_xy, 0, &mut buf).is_err() {
+                            return serde_json::json!({
+                                "ok": false,
+                                "generation": gen_u64,
+                                "cancelled": false,
+                                "error": "failed to read points_xy array",
+                                "candidates": [],
+                            })
+                            .to_string();
+                        }
+                        buf
+                    }
+                    Ok(_) => Vec::new(),
+                    Err(_) => {
+                        return serde_json::json!({
+                            "ok": false,
+                            "generation": gen_u64,
+                            "cancelled": false,
+                            "error": "failed to read points_xy length",
+                            "candidates": [],
+                        })
+                        .to_string();
+                    }
+                }
+            };
+            let lens: Vec<u32> = if stroke_lengths.is_null() {
+                Vec::new()
+            } else {
+                match env.get_array_length(&stroke_lengths) {
+                    Ok(n) if n > 0 => {
+                        let mut buf = vec![0i32; n as usize];
+                        if env.get_int_array_region(&stroke_lengths, 0, &mut buf).is_err() {
+                            return serde_json::json!({
+                                "ok": false,
+                                "generation": gen_u64,
+                                "cancelled": false,
+                                "error": "failed to read stroke_lengths array",
+                                "candidates": [],
+                            })
+                            .to_string();
+                        }
+                        buf.into_iter().map(|v| v.max(0) as u32).collect()
+                    }
+                    Ok(_) => Vec::new(),
+                    Err(_) => {
+                        return serde_json::json!({
+                            "ok": false,
+                            "generation": gen_u64,
+                            "cancelled": false,
+                            "error": "failed to read stroke_lengths length",
+                            "candidates": [],
+                        })
+                        .to_string();
+                    }
+                }
+            };
+            let opts = keytao_handwriting::RecognizeOptions {
+                area_width,
+                area_height,
+                max_candidates: max_candidates.max(0) as usize,
+                prefer_simplified: prefer_simplified != JNI_FALSE,
+                generation: Some(gen_u64),
+            };
+            let payload = match ANDROID_HANDWRITING_RECOGNIZER.recognize_flat(&pts, &lens, &opts) {
+                Ok(keytao_handwriting::RecognizeOutcome::Candidates(candidates)) => {
+                    serde_json::json!({
+                        "ok": true,
+                        "generation": gen_u64,
+                        "cancelled": false,
+                        "candidates": candidates,
+                    })
+                }
+                Ok(keytao_handwriting::RecognizeOutcome::Cancelled) => serde_json::json!({
+                    "ok": true,
+                    "generation": gen_u64,
+                    "cancelled": true,
+                    "candidates": [],
+                }),
+                Err(err) => serde_json::json!({
+                    "ok": false,
+                    "generation": gen_u64,
+                    "cancelled": false,
+                    "error": err.to_string(),
+                    "candidates": [],
+                }),
+            };
+            payload.to_string()
+        },
+    )
+}
+
+#[cfg(target_os = "android")]
+static ANDROID_HW_DOWNLOAD_RT: LazyLock<Option<tokio::runtime::Runtime>> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .thread_name("keytao-hw-dl")
+        .build()
+        .ok()
+});
+
+#[cfg(target_os = "android")]
+fn android_hw_model_error_json(error: &str) -> String {
+    let status = match crate::handwriting_model::current_platform_target() {
+        Some(target) => crate::handwriting_model::HandwritingModelStatus::failed(&target, error),
+        None => crate::handwriting_model::HandwritingModelStatus::unsupported(),
+    };
+    serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string())
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingModelStatus(
+    env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    data_dir: JString<'_>,
+) -> jstring {
+    android_hw_jni_json(
+        "nativeHandwritingModelStatus",
+        env,
+        || android_hw_model_error_json("手写模型状态异常"),
+        |env| {
+            let Some(target) = crate::handwriting_model::current_platform_target() else {
+                return serde_json::to_string(
+                    &crate::handwriting_model::HandwritingModelStatus::unsupported(),
+                )
+                .unwrap_or_else(|_| "{}".to_string());
+            };
+            let Some(data_dir) = optional_jni_path(env, data_dir).filter(|p| p.is_absolute()) else {
+                return serde_json::to_string(
+                    &crate::handwriting_model::HandwritingModelStatus::failed(
+                        &target,
+                        "缺少数据目录",
+                    ),
+                )
+                .unwrap_or_else(|_| "{}".to_string());
+            };
+            let dir = crate::handwriting_model::android_models_dir(&data_dir);
+            let status = crate::handwriting_model::status_in_dir(&dir, &target);
+            serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string())
+        },
+    )
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingModelDownload(
+    env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    data_dir: JString<'_>,
+) -> jstring {
+    android_hw_jni_json(
+        "nativeHandwritingModelDownload",
+        env,
+        || android_hw_model_error_json("手写模型下载异常"),
+        |env| {
+            let Some(target) = crate::handwriting_model::current_platform_target() else {
+                return serde_json::to_string(
+                    &crate::handwriting_model::HandwritingModelStatus::unsupported(),
+                )
+                .unwrap_or_else(|_| "{}".to_string());
+            };
+            let Some(data_dir) = optional_jni_path(env, data_dir).filter(|p| p.is_absolute()) else {
+                return serde_json::to_string(
+                    &crate::handwriting_model::HandwritingModelStatus::failed(
+                        &target,
+                        "缺少数据目录",
+                    ),
+                )
+                .unwrap_or_else(|_| "{}".to_string());
+            };
+            let Some(rt) = ANDROID_HW_DOWNLOAD_RT.as_ref() else {
+                return serde_json::to_string(
+                    &crate::handwriting_model::HandwritingModelStatus::failed(
+                        &target,
+                        "无法启动下载线程",
+                    ),
+                )
+                .unwrap_or_else(|_| "{}".to_string());
+            };
+            let dir = crate::handwriting_model::android_models_dir(&data_dir);
+            let status = rt.block_on(crate::handwriting_model::download_in_dir(
+                &dir, &target, None,
+            ));
+            serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string())
+        },
+    )
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingModelCancel(
+    _env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+) {
+    android_jni_guard("nativeHandwritingModelCancel", (), || {
+        crate::handwriting_model::cancel_in_dir(None);
+    });
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingSessionCreate(
+    _env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+) -> jlong {
+    android_jni_guard("nativeHandwritingSessionCreate", 0, || {
+        let id = ANDROID_HW_NEXT_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ANDROID_HW_SESSIONS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, Arc::new(Mutex::new(keytao_handwriting::Session::new())));
+        id
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingSessionDestroy(
+    _env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    session: jlong,
+) {
+    android_jni_guard("nativeHandwritingSessionDestroy", (), || {
+        if session > 0 {
+            ANDROID_HW_SESSIONS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&session);
+        }
+    });
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingSessionStrokeDown(
+    env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    session: jlong,
+) -> jstring {
+    android_hw_with_session(
+        "nativeHandwritingSessionStrokeDown",
+        env,
+        session,
+        |_, s| s.stroke_down(),
+    )
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingSessionStrokeUp(
+    env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    session: jlong,
+) -> jstring {
+    android_hw_with_session("nativeHandwritingSessionStrokeUp", env, session, |_, s| {
+        s.stroke_up()
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingSessionStrokeCancel(
+    env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    session: jlong,
+) -> jstring {
+    android_hw_with_session(
+        "nativeHandwritingSessionStrokeCancel",
+        env,
+        session,
+        |_, s| s.stroke_cancel(),
+    )
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingSessionRecognitionResult(
+    env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    session: jlong,
+    generation: jlong,
+    candidates_json: JString<'_>,
+    elapsed_ms: jint,
+) -> jstring {
+    let gen_u64 = generation.max(0) as u64;
+    let elapsed = elapsed_ms.max(0) as u32;
+    android_hw_with_session(
+        "nativeHandwritingSessionRecognitionResult",
+        env,
+        session,
+        move |env, s| {
+            let raw = optional_jni_raw_text(env, candidates_json).unwrap_or_default();
+            if keytao_handwriting::session::is_cancelled_recognition_json(&raw) {
+                let mut resp = s.state_response();
+                resp.stale = true;
+                return resp;
+            }
+            let candidates = keytao_handwriting::parse_candidates_json(&raw).unwrap_or_default();
+            s.recognition_result(gen_u64, candidates, elapsed)
+        },
+    )
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingSessionTimerFired(
+    env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    session: jlong,
+    generation: jlong,
+) -> jstring {
+    let gen_u64 = generation.max(0) as u64;
+    android_hw_with_session(
+        "nativeHandwritingSessionTimerFired",
+        env,
+        session,
+        move |_, s| s.timer_fired(gen_u64),
+    )
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingSessionSelectCandidate(
+    env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    session: jlong,
+    index: jint,
+) -> jstring {
+    let idx = if index < 0 { usize::MAX } else { index as usize };
+    android_hw_with_session(
+        "nativeHandwritingSessionSelectCandidate",
+        env,
+        session,
+        move |_, s| s.select_candidate(idx),
+    )
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingSessionBackspace(
+    env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    session: jlong,
+) -> jstring {
+    android_hw_with_session(
+        "nativeHandwritingSessionBackspace",
+        env,
+        session,
+        |_, s| s.backspace(),
+    )
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingSessionBeforeKeyCommit(
+    env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    session: jlong,
+) -> jstring {
+    android_hw_with_session(
+        "nativeHandwritingSessionBeforeKeyCommit",
+        env,
+        session,
+        |_, s| s.before_key_commit(),
+    )
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingSessionInvalidateReplace(
+    env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    session: jlong,
+) -> jstring {
+    android_hw_with_session(
+        "nativeHandwritingSessionInvalidateReplace",
+        env,
+        session,
+        |_, s| s.invalidate_replace(),
+    )
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingSessionReset(
+    env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    session: jlong,
+) -> jstring {
+    android_hw_with_session("nativeHandwritingSessionReset", env, session, |_, s| {
+        s.reset()
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwritingSessionState(
+    env: JNIEnv<'_>,
+    _receiver: JObject<'_>,
+    session: jlong,
+) -> jstring {
+    android_hw_with_session("nativeHandwritingSessionState", env, session, |_, s| {
+        s.state_response()
     })
 }

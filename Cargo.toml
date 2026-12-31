@@ -7,6 +7,7 @@ members = [
   "crates/keytao-app-bridge",
   "crates/keytao-core",
   "crates/keytao-core-ffi",
+  "crates/keytao-handwriting",
   "crates/keytao-speech",
   "crates/keytao-voice",
   "crates/keytao-voice-helper",

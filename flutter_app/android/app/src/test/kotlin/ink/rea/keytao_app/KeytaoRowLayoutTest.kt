@@ -691,7 +691,7 @@ class KeytaoRowLayoutTest {
         assertTrue("missing golden fixture: ${goldenFile.absolutePath}", goldenFile.isFile)
         val imeEntries = goldenFile.readLines()
             .filter { it.substringBefore('\t').endsWith(" ime") }
-        assertEquals(11, imeEntries.size)
+        assertEquals(12, imeEntries.size)
 
         fun shouldFill(row: List<KeySpec>, rowIndex: Int, allRows: List<List<KeySpec>>, hasActiveSpans: Boolean): Boolean {
             if (rowIndex == 0 || rowIndex == allRows.lastIndex) return true
@@ -783,6 +783,63 @@ class KeytaoRowLayoutTest {
                     }
                 }
             }
+        }
+    }
+
+    @Test
+    fun `handwriting rowSpan 3 spans exact height of three rows including gaps across custom heights and gaps`() {
+        val pad = KeySpec("手写", "", weight = 5.5f, rowSpan = 3, action = KeyCommand(KeyCommandTypes.HANDWRITING))
+        val rows = listOf(
+            listOf(pad, KeySpec("⌫", "", weight = 1f, action = KeyCommand(KeyCommandTypes.BACKSPACE))),
+            listOf(KeySpec("？", "？", weight = 1f)),
+            listOf(KeySpec("！", "！", weight = 1f)),
+            listOf(
+                KeySpec("123", "", weight = 1.15f, action = KeyCommand(KeyCommandTypes.KEYBOARD_MODE, "numbers")),
+                KeySpec("，", "，", weight = 1.1f),
+                KeySpec("空格", "", weight = 4.0f, action = KeyCommand(KeyCommandTypes.SPACE)),
+                KeySpec("。", "。", weight = 1.1f),
+                KeySpec("↵", "", weight = 1.3f, action = KeyCommand(KeyCommandTypes.ENTER)),
+            ),
+        )
+        for ((rowHeight, verticalGap, hGap) in listOf(
+            Triple(48f, 6f, 6f),
+            Triple(36f, 2f, 4f),
+            Triple(64f, 11f, 8f),
+            Triple(52f, 0f, 5f),
+        )) {
+            val viewWidth = 390f
+            val outerInset = 6f
+            val maxWidth = viewWidth - outerInset * 2f
+            val refUnit = KeytaoRowLayout.referenceUnitWidth(rows, viewWidth, outerInset, hGap, 24f, 32f)
+            val (placed, endY) = KeytaoRowLayout.layoutRows(
+                rows = rows,
+                rowIndexOffset = 0,
+                startY = 12f,
+                rowHeight = rowHeight,
+                verticalGap = verticalGap,
+                viewWidth = viewWidth,
+                maximumRowWidth = maxWidth,
+                referenceUnitWidth = refUnit,
+                horizontalGap = hGap,
+            ) { _, _, _ -> true }
+            val padRect = placed.first { it.key.action.type == KeyCommandTypes.HANDWRITING }
+            val bsRect = placed.first { it.key.label == "⌫" }
+            val qRect = placed.first { it.key.label == "？" }
+            val bangRect = placed.first { it.key.label == "！" }
+            val bottomRow = placed.filter { it.top > bangRect.top }
+
+            assertEquals(3, padRect.spanRows)
+            assertEquals(bsRect.top, padRect.top, 0.01f)
+            assertEquals(bangRect.bottom, padRect.bottom, 0.01f)
+            assertEquals(3f * rowHeight + 2f * verticalGap, padRect.bottom - padRect.top, 0.01f)
+            assertEquals(bsRect.left, qRect.left, 0.01f)
+            assertEquals(bsRect.left, bangRect.left, 0.01f)
+            assertEquals(bsRect.right, qRect.right, 0.01f)
+            assertEquals(bsRect.right, bangRect.right, 0.01f)
+            assertEquals(padRect.right + hGap, bsRect.left, 0.01f)
+            assertEquals(5, bottomRow.size)
+            assertEquals(padRect.bottom + verticalGap, bottomRow.first().top, 0.01f)
+            assertEquals(12f + 4f * rowHeight + 4f * verticalGap, endY, 0.01f)
         }
     }
 }

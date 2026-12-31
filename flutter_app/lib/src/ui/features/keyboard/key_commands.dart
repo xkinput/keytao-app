@@ -349,6 +349,7 @@ const commandTypes = <String, String>{
   'rimeSchema': '切换输入方案',
   'openPage': '打开应用页面',
   'setting': '快捷设置',
+  'handwriting': '手写区',
 };
 
 const editVerbs = <String, String>{

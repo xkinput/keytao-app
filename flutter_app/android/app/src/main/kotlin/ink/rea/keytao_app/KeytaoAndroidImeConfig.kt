@@ -33,6 +33,7 @@ object KeyCommandTypes {
     const val FLOATING = "floating"
     const val SETTING = "setting"
     const val DISMISS_KEYBOARD = "dismissKeyboard"
+    const val HANDWRITING = "handwriting"
 }
 
 object EnterKeyBehaviors {

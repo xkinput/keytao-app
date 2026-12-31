@@ -63,7 +63,11 @@ fi
         'private func handleExtensionHostLeave(' \
         'fileprivate func voiceSetMarkedText(' \
         'fileprivate func voiceUnmarkText(' \
-        'fileprivate func voiceInsertText('; do
+        'fileprivate func voiceInsertText(' \
+        'private func replaceWordCardText(' \
+        'private func invalidateHandwritingReplaceIfHostDiverged(' \
+        'private func commitHandwritingText(' \
+        'private func replaceHandwritingText('; do
         body="$(sed -n "/^    $decl/,/^    }/p" "$CONTROLLER")"
         if [ -z "$body" ]; then
             echo "test-marked-text: '$decl' not found in KeyTaoKeyboardViewController.swift" >&2

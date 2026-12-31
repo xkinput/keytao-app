@@ -368,6 +368,45 @@ public struct KeyTaoWordCardModel: Equatable {
     }
 
     @discardableResult
+    public mutating func replaceTrailingText(
+        _ previousText: String,
+        deleteChars: Int,
+        with replacement: String
+    ) -> Bool {
+        guard isOpen, !isSubmitting else { return false }
+        // Never fall back to deleting by Unicode scalar count when previousText is absent.
+        if previousText.isEmpty && deleteChars > 0 {
+            return false
+        }
+        errorMessage = nil
+        switch activeField {
+        case .word:
+            let cleanedReplacement = Self.sanitizeWord(replacement)
+            guard !cleanedReplacement.isEmpty else { return false }
+            let cleanedPrevious = Self.sanitizeWord(previousText)
+            if !cleanedPrevious.isEmpty {
+                guard word.hasSuffix(cleanedPrevious) else { return false }
+                word.removeLast(cleanedPrevious.count)
+            }
+            word.append(cleanedReplacement)
+            handleWordDidChange()
+            return true
+        case .code:
+            let cleanedReplacement = Self.sanitizeCode(replacement)
+            guard !cleanedReplacement.isEmpty else { return false }
+            let cleanedPrevious = Self.sanitizeCode(previousText)
+            if !cleanedPrevious.isEmpty {
+                guard code.hasSuffix(cleanedPrevious) else { return false }
+                code.removeLast(cleanedPrevious.count)
+            }
+            code.append(cleanedReplacement)
+            isCodeSuggestionSelected = false
+            isCodeUserEdited = true
+            return true
+        }
+    }
+
+    @discardableResult
     public mutating func pasteIntoWord(_ text: String?) -> Bool {
         guard isOpen, !isSubmitting, let text else { return false }
         let cleaned = Self.sanitizeWord(text).trimmingCharacters(in: .whitespacesAndNewlines)

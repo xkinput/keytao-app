@@ -721,6 +721,206 @@ object KeytaoNativeBridge {
         newCode: String?,
         restoreChainJson: String?,
     ): String?
+
+    fun handwritingLoadFile(path: String): Boolean {
+        if (!loaded || path.isBlank()) return false
+        return runCatching { nativeHandwritingLoadFile(path) }.getOrDefault(false)
+    }
+
+    fun handwritingLoadBytes(bytes: ByteArray): Boolean {
+        if (!loaded || bytes.isEmpty()) return false
+        return runCatching { nativeHandwritingLoadBytes(bytes) }.getOrDefault(false)
+    }
+
+    fun handwritingIsLoaded(): Boolean {
+        if (!loaded) return false
+        return runCatching { nativeHandwritingIsLoaded() }.getOrDefault(false)
+    }
+
+    fun handwritingUnload() {
+        if (!loaded) return
+        runCatching { nativeHandwritingUnload() }
+    }
+
+    fun handwritingRecognize(
+        pointsXy: FloatArray,
+        strokeLengths: IntArray,
+        areaWidth: Float,
+        areaHeight: Float,
+        generation: Long,
+        maxCandidates: Int = 10,
+        preferSimplified: Boolean = true,
+    ): String {
+        if (!loaded) {
+            return """{"ok":false,"generation":$generation,"cancelled":false,"error":"native_unavailable","candidates":[]}"""
+        }
+        return runCatching {
+            nativeHandwritingRecognize(
+                pointsXy,
+                strokeLengths,
+                areaWidth,
+                areaHeight,
+                generation,
+                maxCandidates,
+                preferSimplified,
+            )
+        }.getOrElse {
+            """{"ok":false,"generation":$generation,"cancelled":false,"error":"jni_error","candidates":[]}"""
+        }
+    }
+
+    fun handwritingModelStatus(dataDir: String): String {
+        if (!loaded || dataDir.isBlank()) {
+            return """{"state":"failed","id":"handwriting-small","fileName":"ppocrv6-small.kthw","size":5629081,"done":0,"total":5629081,"path":null,"error":"手写模型状态异常"}"""
+        }
+        return runCatching { nativeHandwritingModelStatus(dataDir) }.getOrElse {
+            """{"state":"failed","id":"handwriting-small","fileName":"ppocrv6-small.kthw","size":5629081,"done":0,"total":5629081,"path":null,"error":"手写模型状态异常"}"""
+        }
+    }
+
+    fun handwritingModelDownload(dataDir: String): String {
+        if (!loaded || dataDir.isBlank()) {
+            return """{"state":"failed","id":"handwriting-small","fileName":"ppocrv6-small.kthw","size":5629081,"done":0,"total":5629081,"path":null,"error":"手写模型下载异常"}"""
+        }
+        return runCatching { nativeHandwritingModelDownload(dataDir) }.getOrElse {
+            """{"state":"failed","id":"handwriting-small","fileName":"ppocrv6-small.kthw","size":5629081,"done":0,"total":5629081,"path":null,"error":"手写模型下载异常"}"""
+        }
+    }
+
+    fun handwritingModelCancel() {
+        if (!loaded) return
+        runCatching { nativeHandwritingModelCancel() }
+    }
+
+    fun handwritingSessionCreate(): Long {
+        if (!loaded) return 0L
+        return runCatching { nativeHandwritingSessionCreate() }.getOrDefault(0L)
+    }
+
+    fun handwritingSessionDestroy(session: Long) {
+        if (!loaded || session == 0L) return
+        runCatching { nativeHandwritingSessionDestroy(session) }
+    }
+
+    fun handwritingSessionStrokeDown(session: Long): String {
+        if (!loaded || session == 0L) return HANDWRITING_IDLE_RESPONSE_JSON
+        return runCatching { nativeHandwritingSessionStrokeDown(session) }.getOrDefault(HANDWRITING_IDLE_RESPONSE_JSON)
+    }
+
+    fun handwritingSessionStrokeUp(session: Long): String {
+        if (!loaded || session == 0L) return HANDWRITING_IDLE_RESPONSE_JSON
+        return runCatching { nativeHandwritingSessionStrokeUp(session) }.getOrDefault(HANDWRITING_IDLE_RESPONSE_JSON)
+    }
+
+    fun handwritingSessionStrokeCancel(session: Long): String {
+        if (!loaded || session == 0L) return HANDWRITING_IDLE_RESPONSE_JSON
+        return runCatching { nativeHandwritingSessionStrokeCancel(session) }.getOrDefault(HANDWRITING_IDLE_RESPONSE_JSON)
+    }
+
+    fun handwritingSessionRecognitionResult(
+        session: Long,
+        generation: Long,
+        candidatesJson: String,
+        elapsedMs: Int,
+    ): String {
+        if (!loaded || session == 0L) return HANDWRITING_IDLE_RESPONSE_JSON
+        return runCatching {
+            nativeHandwritingSessionRecognitionResult(session, generation, candidatesJson, elapsedMs)
+        }.getOrDefault(HANDWRITING_IDLE_RESPONSE_JSON)
+    }
+
+    fun handwritingSessionTimerFired(session: Long, generation: Long): String {
+        if (!loaded || session == 0L) return HANDWRITING_IDLE_RESPONSE_JSON
+        return runCatching { nativeHandwritingSessionTimerFired(session, generation) }.getOrDefault(HANDWRITING_IDLE_RESPONSE_JSON)
+    }
+
+    fun handwritingSessionSelectCandidate(session: Long, index: Int): String {
+        if (!loaded || session == 0L) return HANDWRITING_IDLE_RESPONSE_JSON
+        return runCatching { nativeHandwritingSessionSelectCandidate(session, index) }.getOrDefault(HANDWRITING_IDLE_RESPONSE_JSON)
+    }
+
+    fun handwritingSessionBackspace(session: Long): String {
+        if (!loaded || session == 0L) return HANDWRITING_IDLE_RESPONSE_JSON
+        return runCatching { nativeHandwritingSessionBackspace(session) }.getOrDefault(HANDWRITING_IDLE_RESPONSE_JSON)
+    }
+
+    fun handwritingSessionBeforeKeyCommit(session: Long): String {
+        if (!loaded || session == 0L) return HANDWRITING_IDLE_RESPONSE_JSON
+        return runCatching { nativeHandwritingSessionBeforeKeyCommit(session) }.getOrDefault(HANDWRITING_IDLE_RESPONSE_JSON)
+    }
+
+    fun handwritingSessionInvalidateReplace(session: Long): String {
+        if (!loaded || session == 0L) return HANDWRITING_IDLE_RESPONSE_JSON
+        return runCatching { nativeHandwritingSessionInvalidateReplace(session) }.getOrDefault(HANDWRITING_IDLE_RESPONSE_JSON)
+    }
+
+    fun handwritingSessionReset(session: Long): String {
+        if (!loaded || session == 0L) return HANDWRITING_IDLE_RESPONSE_JSON
+        return runCatching { nativeHandwritingSessionReset(session) }.getOrDefault(HANDWRITING_IDLE_RESPONSE_JSON)
+    }
+
+    fun handwritingSessionState(session: Long): String {
+        if (!loaded || session == 0L) return HANDWRITING_IDLE_RESPONSE_JSON
+        return runCatching { nativeHandwritingSessionState(session) }.getOrDefault(HANDWRITING_IDLE_RESPONSE_JSON)
+    }
+
+    private const val HANDWRITING_IDLE_RESPONSE_JSON =
+        """{"effect":"none","text":null,"previousText":null,"deleteChars":0,"deleteUtf16":0,"consumed":false,"popStroke":false,"strokesCleared":false,"needRecognize":false,"cancelTimer":false,"autoCommitDelayMs":null,"flushPendingKeys":false,"stale":false,"state":{"phase":"idle","generation":0,"strokeCount":0,"replaceable":false,"waitingKeyCommit":false,"selectedIndex":0,"candidates":[]}}"""
+
+    private external fun nativeHandwritingLoadFile(path: String): Boolean
+
+    private external fun nativeHandwritingLoadBytes(bytes: ByteArray): Boolean
+
+    private external fun nativeHandwritingIsLoaded(): Boolean
+
+    private external fun nativeHandwritingUnload()
+
+    private external fun nativeHandwritingRecognize(
+        pointsXy: FloatArray,
+        strokeLengths: IntArray,
+        areaWidth: Float,
+        areaHeight: Float,
+        generation: Long,
+        maxCandidates: Int,
+        preferSimplified: Boolean,
+    ): String
+
+    private external fun nativeHandwritingModelStatus(dataDir: String): String
+
+    private external fun nativeHandwritingModelDownload(dataDir: String): String
+
+    private external fun nativeHandwritingModelCancel()
+
+    private external fun nativeHandwritingSessionCreate(): Long
+
+    private external fun nativeHandwritingSessionDestroy(session: Long)
+
+    private external fun nativeHandwritingSessionStrokeDown(session: Long): String
+
+    private external fun nativeHandwritingSessionStrokeUp(session: Long): String
+
+    private external fun nativeHandwritingSessionStrokeCancel(session: Long): String
+
+    private external fun nativeHandwritingSessionRecognitionResult(
+        session: Long,
+        generation: Long,
+        candidatesJson: String,
+        elapsedMs: Int,
+    ): String
+
+    private external fun nativeHandwritingSessionTimerFired(session: Long, generation: Long): String
+
+    private external fun nativeHandwritingSessionSelectCandidate(session: Long, index: Int): String
+
+    private external fun nativeHandwritingSessionBackspace(session: Long): String
+
+    private external fun nativeHandwritingSessionBeforeKeyCommit(session: Long): String
+
+    private external fun nativeHandwritingSessionInvalidateReplace(session: Long): String
+
+    private external fun nativeHandwritingSessionReset(session: Long): String
+
+    private external fun nativeHandwritingSessionState(session: Long): String
 }
 
 data class QuickAddWordResult(

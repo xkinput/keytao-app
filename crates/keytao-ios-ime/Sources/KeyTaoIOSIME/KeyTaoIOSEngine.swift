@@ -1785,3 +1785,367 @@ final class KeyTaoIOSCodeSuggestClient: NSObject, URLSessionDataDelegate, @unche
         }
     }
 }
+
+// MARK: - Handwriting C FFI Wrappers (Contract Section 6)
+
+/// Native C FFI wrapper for the Rust `HandwritingSession` state machine.
+/// Main-thread fast path; handles NULL returns as harmless no-ops.
+final class KeyTaoIOSHandwritingNativeSession: KeyTaoHandwritingSessionProtocol {
+    private var handle: UnsafeMutableRawPointer?
+
+    init() {
+        handle = keytao_handwriting_session_new()
+    }
+
+    deinit {
+        if let handle {
+            keytao_handwriting_session_free(handle)
+        }
+    }
+
+    private func takeResponse(_ ptr: UnsafeMutablePointer<CChar>?) -> KeyTaoHandwritingSessionResponse? {
+        guard let ptr else { return nil }
+        defer { keytao_free_string(ptr) }
+        return KeyTaoHandwritingSessionResponse.decode(json: String(cString: ptr))
+    }
+
+    func strokeDown() -> KeyTaoHandwritingSessionResponse? {
+        guard let handle else { return nil }
+        return takeResponse(keytao_handwriting_session_stroke_down_json(handle))
+    }
+
+    func strokeUp() -> KeyTaoHandwritingSessionResponse? {
+        guard let handle else { return nil }
+        return takeResponse(keytao_handwriting_session_stroke_up_json(handle))
+    }
+
+    func strokeCancel() -> KeyTaoHandwritingSessionResponse? {
+        guard let handle else { return nil }
+        return takeResponse(keytao_handwriting_session_stroke_cancel_json(handle))
+    }
+
+    func recognitionResult(generation: UInt64, candidatesJson: String, elapsedMs: UInt32) -> KeyTaoHandwritingSessionResponse? {
+        guard let handle else { return nil }
+        return candidatesJson.withCString { cJson in
+            takeResponse(keytao_handwriting_session_recognition_result_json(handle, generation, cJson, elapsedMs))
+        }
+    }
+
+    func timerFired(generation: UInt64) -> KeyTaoHandwritingSessionResponse? {
+        guard let handle else { return nil }
+        return takeResponse(keytao_handwriting_session_timer_fired_json(handle, generation))
+    }
+
+    func selectCandidate(index: UInt32) -> KeyTaoHandwritingSessionResponse? {
+        guard let handle else { return nil }
+        return takeResponse(keytao_handwriting_session_select_candidate_json(handle, index))
+    }
+
+    func backspace() -> KeyTaoHandwritingSessionResponse? {
+        guard let handle else { return nil }
+        return takeResponse(keytao_handwriting_session_backspace_json(handle))
+    }
+
+    func beforeKeyCommit() -> KeyTaoHandwritingSessionResponse? {
+        guard let handle else { return nil }
+        return takeResponse(keytao_handwriting_session_before_key_commit_json(handle))
+    }
+
+    func invalidateReplace() -> KeyTaoHandwritingSessionResponse? {
+        guard let handle else { return nil }
+        return takeResponse(keytao_handwriting_session_invalidate_replace_json(handle))
+    }
+
+    func reset() -> KeyTaoHandwritingSessionResponse? {
+        guard let handle else { return nil }
+        return takeResponse(keytao_handwriting_session_reset_json(handle))
+    }
+
+    func state() -> KeyTaoHandwritingSessionResponse? {
+        guard let handle else { return nil }
+        return takeResponse(keytao_handwriting_session_state_json(handle))
+    }
+}
+
+/// Process-wide single-handle runtime core (Contract Section 2 & 6).
+/// Serializes all model loads and inference on one background queue, keeps at most one loaded
+/// recognizer handle in RAM across all keyboard view controllers, and unloads as soon as the
+/// last active controller leaves or goes idle (zero static caches).
+private final class KeyTaoIOSHandwritingProcessRuntime: @unchecked Sendable {
+    static let shared = KeyTaoIOSHandwritingProcessRuntime()
+
+    let workerQueue = DispatchQueue(
+        label: "ink.rea.keytao.ios.handwriting.worker",
+        qos: .userInitiated
+    )
+    private let handleLock = NSLock()
+    private var recognizerHandle: UnsafeMutableRawPointer?
+    private var loadEpoch: UInt64 = 0
+    private var nextLeaseID: UInt64 = 0
+    private var activeLeases: Set<UInt64> = []
+
+    private init() {}
+
+    func allocateLeaseID() -> UInt64 {
+        handleLock.lock()
+        nextLeaseID &+= 1
+        if nextLeaseID == 0 { nextLeaseID = 1 }
+        let id = nextLeaseID
+        handleLock.unlock()
+        return id
+    }
+
+    func activeLeaseCount() -> Int {
+        handleLock.lock()
+        let count = activeLeases.count
+        handleLock.unlock()
+        return count
+    }
+
+    func hasLoadedHandle() -> Bool {
+        handleLock.lock()
+        let loaded = recognizerHandle != nil
+        handleLock.unlock()
+        return loaded
+    }
+
+    /// Releases `leaseID`. Unloads the model only when `leaseID` was the last active controller
+    /// using it; another active controller keeps the model loaded.
+    func releaseLease(_ leaseID: UInt64) {
+        handleLock.lock()
+        let removed = activeLeases.remove(leaseID) != nil
+        guard removed, activeLeases.isEmpty else {
+            handleLock.unlock()
+            return
+        }
+        loadEpoch &+= 1
+        let previous = recognizerHandle
+        recognizerHandle = nil
+        handleLock.unlock()
+        if let previous {
+            keytao_handwriting_unload(previous)
+            malloc_zone_pressure_relief(nil, 0)
+        }
+    }
+
+    /// Unconditional process-wide unload (memory warning or explicit force unload).
+    func forceUnload() {
+        handleLock.lock()
+        activeLeases.removeAll()
+        loadEpoch &+= 1
+        let previous = recognizerHandle
+        recognizerHandle = nil
+        handleLock.unlock()
+        if let previous {
+            keytao_handwriting_unload(previous)
+            malloc_zone_pressure_relief(nil, 0)
+        }
+    }
+
+    func loadFile(
+        leaseID: UInt64,
+        path: String,
+        completion: @escaping (KeyTaoIOSHandwritingRuntime.LoadOutcome) -> Void
+    ) {
+        handleLock.lock()
+        activeLeases.insert(leaseID)
+        handleLock.unlock()
+
+        workerQueue.async { [self] in
+            self.handleLock.lock()
+            let leaseStillActive = self.activeLeases.contains(leaseID)
+            if !leaseStillActive {
+                self.handleLock.unlock()
+                DispatchQueue.main.async { completion(.unloadedDuringLoad) }
+                return
+            }
+            let alreadyLoaded = self.recognizerHandle != nil
+            let epochAtStart = self.loadEpoch
+            self.handleLock.unlock()
+            if alreadyLoaded {
+                DispatchQueue.main.async { completion(.loaded) }
+                return
+            }
+
+            let loaded = path.withCString { keytao_handwriting_load_file($0) }
+            guard let loaded else {
+                self.releaseLease(leaseID)
+                DispatchQueue.main.async { completion(.failed) }
+                return
+            }
+
+            self.handleLock.lock()
+            if self.loadEpoch != epochAtStart || self.activeLeases.isEmpty {
+                self.handleLock.unlock()
+                keytao_handwriting_unload(loaded)
+                malloc_zone_pressure_relief(nil, 0)
+                DispatchQueue.main.async { completion(.unloadedDuringLoad) }
+                return
+            }
+            let replaced = self.recognizerHandle
+            self.recognizerHandle = loaded
+            let stillActiveForCaller = self.activeLeases.contains(leaseID)
+            self.handleLock.unlock()
+            if let replaced {
+                keytao_handwriting_unload(replaced)
+            }
+            DispatchQueue.main.async {
+                completion(stillActiveForCaller ? .loaded : .unloadedDuringLoad)
+            }
+        }
+    }
+
+    func recognize(
+        request: KeyTaoHandwritingRecognizeRequest,
+        completion: @escaping (KeyTaoHandwritingRecognizeResult, String?) -> Void
+    ) {
+        workerQueue.async { [self] in
+            self.handleLock.lock()
+            let handle = self.recognizerHandle
+            self.handleLock.unlock()
+
+            guard let handle else {
+                let err = KeyTaoHandwritingRecognizeResult(
+                    ok: false,
+                    generation: request.generation,
+                    cancelled: false,
+                    error: "not_loaded",
+                    candidates: []
+                )
+                DispatchQueue.main.async { completion(err, nil) }
+                return
+            }
+
+            let pointCount = UInt(request.pointsXY.count / 2)
+            let strokeCount = UInt(request.strokeLengths.count)
+            let rawJson: String? = request.pointsXY.withUnsafeBufferPointer { ptsBuf in
+                request.strokeLengths.withUnsafeBufferPointer { lenBuf in
+                    guard let ptr = keytao_handwriting_recognize_json(
+                        handle,
+                        ptsBuf.baseAddress,
+                        pointCount,
+                        lenBuf.baseAddress,
+                        strokeCount,
+                        request.areaWidth,
+                        request.areaHeight,
+                        request.generation,
+                        request.maxCandidates,
+                        request.preferSimplified
+                    ) else {
+                        return nil
+                    }
+                    defer { keytao_free_string(ptr) }
+                    return String(cString: ptr)
+                }
+            }
+
+            let parsed = KeyTaoHandwritingRecognizeResult.decode(json: rawJson)
+                ?? KeyTaoHandwritingRecognizeResult(
+                    ok: false,
+                    generation: request.generation,
+                    cancelled: false,
+                    error: "decode_failed",
+                    candidates: []
+                )
+            DispatchQueue.main.async {
+                completion(parsed, rawJson)
+            }
+        }
+    }
+
+    func deleteCorruptFile(atPath path: String) {
+        workerQueue.async {
+            try? FileManager.default.removeItem(atPath: path)
+        }
+    }
+}
+
+/// Controller-scoped lease into the process-wide single-handle handwriting runtime.
+/// All instances share one serial worker queue and at most one loaded recognizer handle.
+final class KeyTaoIOSHandwritingRuntime: @unchecked Sendable {
+    enum LoadOutcome {
+        case loaded
+        case failed
+        case unloadedDuringLoad
+    }
+
+    private let core = KeyTaoIOSHandwritingProcessRuntime.shared
+    private let leaseID: UInt64
+
+    init() {
+        self.leaseID = KeyTaoIOSHandwritingProcessRuntime.shared.allocateLeaseID()
+    }
+
+    deinit {
+        core.releaseLease(leaseID)
+    }
+
+    static var activeLeaseCountForTesting: Int {
+        KeyTaoIOSHandwritingProcessRuntime.shared.activeLeaseCount()
+    }
+
+    static var hasLoadedHandleForTesting: Bool {
+        KeyTaoIOSHandwritingProcessRuntime.shared.hasLoadedHandle()
+    }
+
+    static func modelInfo() -> KeyTaoHandwritingModelInfo {
+        guard let ptr = keytao_handwriting_model_info_json() else {
+            return .fallbackIPhone
+        }
+        defer { keytao_free_string(ptr) }
+        return KeyTaoHandwritingModelInfo.decode(json: String(cString: ptr)) ?? .fallbackIPhone
+    }
+
+    /// Returns `<AppGroup>/handwriting-models` via Rust FFI for `userRoot` (`<AppGroup>/keytao`).
+    static func modelsDirectory(userRoot: URL) -> URL? {
+        userRoot.path.withCString { cPath in
+            guard let ptr = keytao_handwriting_models_dir(cPath) else { return nil }
+            defer { keytao_free_string(ptr) }
+            let path = String(cString: ptr)
+            return path.isEmpty ? nil : URL(fileURLWithPath: path, isDirectory: true)
+        }
+    }
+
+    /// Runs `keytao_handwriting_model_is_ready` on the background worker queue
+    /// (streams & SHA-256 hashes the 1.24 MB file on disk).
+    func checkReadiness(modelsDir: URL, fileName: String, completion: @escaping (Bool, String?) -> Void) {
+        let dirPath = modelsDir.path
+        let filePath = modelsDir.appendingPathComponent(fileName, isDirectory: false).path
+        core.workerQueue.async {
+            let ready = dirPath.withCString { keytao_handwriting_model_is_ready($0) }
+            DispatchQueue.main.async {
+                completion(ready, ready ? filePath : nil)
+            }
+        }
+    }
+
+    /// Releases this controller's active lease (idle unload or controller teardown).
+    /// Keeps the model loaded while another controller still uses it; unloads when last.
+    func unloadForIdle() {
+        core.releaseLease(leaseID)
+    }
+
+    /// Non-blocking unconditional unload safe on the main thread (Contract Section 2 & 6,
+    /// e.g. memory warning).
+    func unload() {
+        core.forceUnload()
+    }
+
+    /// Serialized model load keeping at most ONE loaded handle process-wide.
+    func loadFile(path: String, completion: @escaping (LoadOutcome) -> Void) {
+        core.loadFile(leaseID: leaseID, path: path, completion: completion)
+    }
+
+    /// Runs recognition on the serial background worker queue.
+    func recognize(
+        request: KeyTaoHandwritingRecognizeRequest,
+        completion: @escaping (KeyTaoHandwritingRecognizeResult, String?) -> Void
+    ) {
+        core.recognize(request: request, completion: completion)
+    }
+
+    /// Removes a corrupt model file on the background serial worker queue (never main thread).
+    func deleteCorruptFile(atPath path: String) {
+        core.deleteCorruptFile(atPath: path)
+    }
+}

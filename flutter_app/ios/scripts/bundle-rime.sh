@@ -58,6 +58,10 @@ else
         "$REPO_DIR/flutter_app/assets/licenses/sensevoice-model-NOTICE.txt"
         "$REPO_DIR/flutter_app/assets/licenses/tinyasr-LICENSE.txt"
         "$REPO_DIR/flutter_app/assets/licenses/tinyasr-LICENSE-EXCEPTION.txt"
+        "$REPO_DIR/flutter_app/assets/licenses/ppocrv6-NOTICE.txt"
+        "$REPO_DIR/flutter_app/assets/licenses/ppocrv6-LICENSE.txt"
+        "$REPO_DIR/flutter_app/assets/licenses/rten-LICENSE.txt"
+        "$REPO_DIR/flutter_app/assets/licenses/unicode-LICENSE.txt"
     )
 fi
 for source in "${required[@]}"; do
@@ -90,5 +94,9 @@ else
        "$REPO_DIR/flutter_app/assets/licenses/sensevoice-model-NOTICE.txt" \
        "$REPO_DIR/flutter_app/assets/licenses/tinyasr-LICENSE.txt" \
        "$REPO_DIR/flutter_app/assets/licenses/tinyasr-LICENSE-EXCEPTION.txt" \
+       "$REPO_DIR/flutter_app/assets/licenses/ppocrv6-NOTICE.txt" \
+       "$REPO_DIR/flutter_app/assets/licenses/ppocrv6-LICENSE.txt" \
+       "$REPO_DIR/flutter_app/assets/licenses/rten-LICENSE.txt" \
+       "$REPO_DIR/flutter_app/assets/licenses/unicode-LICENSE.txt" \
        "$RESOURCES_DIR/"
 fi

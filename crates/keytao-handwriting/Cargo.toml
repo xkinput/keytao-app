@@ -1,0 +1,16 @@
+[package]
+name = "keytao-handwriting"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+
+[features]
+default = ["inference"]
+inference = ["dep:rten", "dep:rten-tensor"]
+
+[dependencies]
+rten = { version = "0.28", default-features = false, features = ["onnx_format"], optional = true }
+rten-tensor = { version = "0.28", optional = true }
+serde = { workspace = true }
+serde_json = "1"
+sha2 = "0.10"

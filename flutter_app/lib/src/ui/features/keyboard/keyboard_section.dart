@@ -90,6 +90,80 @@ class _Switches extends StatelessWidget {
   }
 }
 
+/// Progress, failure-with-retry, and missing-model banner for the on-demand
+/// handwriting model on Android and iPhone. Renders nothing on desktop.
+class HandwritingModelBanner extends StatelessWidget {
+  const HandwritingModelBanner({super.key, required this.controller});
+  final AppController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!controller.supportsHandwritingModel) return const SizedBox.shrink();
+    return ListenableBuilder(
+      listenable: Listenable.merge([controller, controller.progressListenable]),
+      builder: (context, _) {
+        if (controller.isDownloadingHandwritingModel) {
+          return NoticeBanner(
+            key: const ValueKey('handwriting-model-downloading-banner'),
+            tone: Tone.accent,
+            icon: AppIcons.download,
+            title: '正在下载手写模型',
+            actions: [
+              AppButton(
+                AppStrings.cancel,
+                key: const ValueKey('handwriting-model-cancel-button'),
+                icon: AppIcons.x,
+                onPress: controller.cancelHandwritingModelDownload,
+              ),
+            ],
+            child: Padding(
+              padding: const EdgeInsets.only(top: AppSpace.s8),
+              child: AppProgress(
+                label: controller.handwritingModelProgressLabel,
+                value: controller.handwritingModelProgressFraction,
+              ),
+            ),
+          );
+        }
+        if (controller.handwritingModelError case final error?) {
+          return NoticeBanner(
+            key: const ValueKey('handwriting-model-error-banner'),
+            tone: Tone.error,
+            title: '手写模型下载失败',
+            description: error,
+            actions: [
+              AppButton(
+                '重试',
+                key: const ValueKey('handwriting-model-retry-button'),
+                rank: ButtonRank.primary,
+                onPress: controller.downloadHandwritingModel,
+              ),
+            ],
+            onDismiss: controller.clearHandwritingModelError,
+          );
+        }
+        if (controller.currentKeyboardHasHandwriting &&
+            controller.handwritingModel?.state == 'missing') {
+          return NoticeBanner(
+            key: const ValueKey('handwriting-model-missing-banner'),
+            tone: Tone.warning,
+            title: '手写模型尚未下载',
+            actions: [
+              AppButton(
+                AppStrings.download,
+                key: const ValueKey('handwriting-model-download-button'),
+                rank: ButtonRank.primary,
+                onPress: controller.downloadHandwritingModel,
+              ),
+            ],
+          );
+        }
+        return const SizedBox.shrink();
+      },
+    );
+  }
+}
+
 /// 恢复移动端键盘默认设置, also at the end of the phone settings.
 Future<void> resetMobileKeyboard(
   BuildContext context,
@@ -219,6 +293,8 @@ class _KeyboardsState extends State<_Keyboards> {
               ),
             ],
           ),
+        if (c.showHandwritingModelBanner)
+          HandwritingModelBanner(controller: c),
         if (boards.isEmpty)
           // The list also stays empty when it could not be read, and then an
           // endless animation would keep the App busy.

@@ -129,6 +129,46 @@ pub(crate) async fn download_with_progress(
     cancel: &mut tokio::sync::watch::Receiver<u64>,
     expected: Option<&CdnFile>,
     max_size: Option<u64>,
+    progress: impl FnMut(u64, u64),
+) -> Result<(tempfile::NamedTempFile, reqwest::header::HeaderMap), String> {
+    download_with_progress_in_dir(
+        &core.env().cache_dir,
+        request,
+        cancel,
+        expected,
+        max_size,
+        progress,
+    )
+    .await
+}
+
+pub(crate) async fn download_with_progress_in_dir(
+    temp_dir: &Path,
+    request: reqwest::RequestBuilder,
+    cancel: &mut tokio::sync::watch::Receiver<u64>,
+    expected: Option<&CdnFile>,
+    max_size: Option<u64>,
+    progress: impl FnMut(u64, u64),
+) -> Result<(tempfile::NamedTempFile, reqwest::header::HeaderMap), String> {
+    download_with_progress_in_dir_with_prefix(
+        temp_dir,
+        ".tmp",
+        request,
+        cancel,
+        expected,
+        max_size,
+        progress,
+    )
+    .await
+}
+
+pub(crate) async fn download_with_progress_in_dir_with_prefix(
+    temp_dir: &Path,
+    temp_prefix: &str,
+    request: reqwest::RequestBuilder,
+    cancel: &mut tokio::sync::watch::Receiver<u64>,
+    expected: Option<&CdnFile>,
+    max_size: Option<u64>,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<(tempfile::NamedTempFile, reqwest::header::HeaderMap), String> {
     let send = async {
@@ -145,7 +185,7 @@ pub(crate) async fn download_with_progress(
         response = send => response?,
     };
     if !response.status().is_success() {
-        return Err(format!("下载失败，HTTP {}", response.status()));
+        return Err(format!("下载失败，HTTP {}", response.status().as_u16()));
     }
 
     let expected_size = expected.and_then(|file| file.size);
@@ -155,12 +195,18 @@ pub(crate) async fn download_with_progress(
     if max_size.is_some_and(|limit| total_size > limit) {
         return Err("下载文件超过大小限制".into());
     }
+    if let (Some(expected_len), Some(content_len)) = (expected_size, response.content_length())
+        && content_len != expected_len
+    {
+        return Err("下载大小与发布记录不符".into());
+    }
     let mut downloaded = 0u64;
     let mut digest = Sha256::new();
-    let cache_dir = &core.env().cache_dir;
-    std::fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
-    let mut temp =
-        tempfile::NamedTempFile::new_in(cache_dir).map_err(|e| format!("保存临时文件失败: {e}"))?;
+    std::fs::create_dir_all(temp_dir).map_err(|e| e.to_string())?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(temp_prefix)
+        .tempfile_in(temp_dir)
+        .map_err(|e| format!("保存临时文件失败: {e}"))?;
     let headers = response.headers().clone();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = tokio::select! {

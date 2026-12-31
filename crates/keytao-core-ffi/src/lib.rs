@@ -5,6 +5,11 @@ mod voice;
 #[cfg(target_os = "macos")]
 pub use voice::*;
 
+#[cfg(target_os = "ios")]
+mod handwriting;
+#[cfg(target_os = "ios")]
+pub use handwriting::*;
+
 use std::ffi::CStr;
 use std::ffi::CString;
 use std::os::raw::c_char;

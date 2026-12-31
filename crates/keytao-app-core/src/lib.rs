@@ -65,6 +65,7 @@ pub mod user_words;
 mod remove_filter;
 mod grammar_hint;
 pub mod grammar_models;
+pub mod handwriting_model;
 pub mod speech_models;
 pub mod tinyasr;
 mod candidate_page_size;

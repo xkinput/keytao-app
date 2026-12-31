@@ -9,8 +9,8 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 import 'types.dart';
 
-// These functions are ignored because they are not marked as `pub`: `addon_status_by_id`, `downloaded_archive_path`, `format_libjd_error`, `install_result_dto`, `lua_action_dto`, `package_engine`, `resolve_candidate_panel_preview_in`, `speech_model_status_dto`, `theme_library_host`, `tiny_asr_status_dto`, `user_fonts_dir`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `eq`, `fmt`, `fmt`
+// These functions are ignored because they are not marked as `pub`: `addon_status_by_id`, `downloaded_archive_path`, `format_libjd_error`, `handwriting_model_status_dto`, `install_result_dto`, `lua_action_dto`, `package_engine`, `resolve_candidate_panel_preview_in`, `speech_model_status_dto`, `theme_library_host`, `tiny_asr_status_dto`, `user_fonts_dir`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `eq`, `eq`, `fmt`, `fmt`, `fmt`
 
 /// Creates the process-wide Core, or returns its existing info when the resolved
 /// directories, platform and user root match. Restart the process to change them.
@@ -1240,6 +1240,15 @@ Future<void> cancelSpeechModelDownload() =>
 Future<SpeechModelStatusDto> deleteSpeechModel() =>
     RustLib.instance.api.crateApiCoreDeleteSpeechModel();
 
+Future<HandwritingModelStatusDto> handwritingModelStatus() =>
+    RustLib.instance.api.crateApiCoreHandwritingModelStatus();
+
+Future<HandwritingModelStatusDto> downloadHandwritingModel() =>
+    RustLib.instance.api.crateApiCoreDownloadHandwritingModel();
+
+Future<void> cancelHandwritingModelDownload() =>
+    RustLib.instance.api.crateApiCoreCancelHandwritingModelDownload();
+
 Future<TinyAsrStatusDto> tinyAsrStatus({required bool checkRemote}) =>
     RustLib.instance.api.crateApiCoreTinyAsrStatus(checkRemote: checkRemote);
 
@@ -1771,6 +1780,53 @@ class GrammarModelsOverviewDto {
           rerankerSchemas == other.rerankerSchemas &&
           rerankerModels == other.rerankerModels &&
           migrationErrors == other.migrationErrors;
+}
+
+class HandwritingModelStatusDto {
+  final String state;
+  final String id;
+  final String fileName;
+  final BigInt size;
+  final BigInt done;
+  final BigInt total;
+  final String? path;
+  final String? error;
+
+  const HandwritingModelStatusDto({
+    required this.state,
+    required this.id,
+    required this.fileName,
+    required this.size,
+    required this.done,
+    required this.total,
+    this.path,
+    this.error,
+  });
+
+  @override
+  int get hashCode =>
+      state.hashCode ^
+      id.hashCode ^
+      fileName.hashCode ^
+      size.hashCode ^
+      done.hashCode ^
+      total.hashCode ^
+      path.hashCode ^
+      error.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is HandwritingModelStatusDto &&
+          runtimeType == other.runtimeType &&
+          state == other.state &&
+          id == other.id &&
+          fileName == other.fileName &&
+          size == other.size &&
+          done == other.done &&
+          total == other.total &&
+          path == other.path &&
+          error == other.error;
 }
 
 class LuaActionDto {

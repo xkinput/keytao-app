@@ -350,6 +350,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   GrammarModelsOverviewDto dco_decode_grammar_models_overview_dto(dynamic raw);
 
   @protected
+  HandwritingModelStatusDto dco_decode_handwriting_model_status_dto(
+    dynamic raw,
+  );
+
+  @protected
   int dco_decode_i_32(dynamic raw);
 
   @protected
@@ -1381,6 +1386,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   GrammarModelsOverviewDto sse_decode_grammar_models_overview_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  HandwritingModelStatusDto sse_decode_handwriting_model_status_dto(
     SseDeserializer deserializer,
   );
 
@@ -2703,6 +2713,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_grammar_models_overview_dto(
     GrammarModelsOverviewDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_handwriting_model_status_dto(
+    HandwritingModelStatusDto self,
     SseSerializer serializer,
   );
 

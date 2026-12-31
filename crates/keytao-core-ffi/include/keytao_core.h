@@ -674,4 +674,139 @@ char *keytao_voice_view_json(void *handle);
  */
 char *keytao_voice_take_text(void *handle);
 
+/**
+ * Return the iPhone handwriting model descriptor as JSON:
+ * `{"id","fileName","size","sha256","url"}`. Free with `keytao_free_string()`.
+ */
+char *keytao_handwriting_model_info_json(void);
+
+/**
+ * Return true if `path` (either the `handwriting-models` directory or the full
+ * `.kthw` model file path) exists and matches the exact expected byte size and
+ * SHA-256 of the iPhone handwriting model.
+ */
+bool keytao_handwriting_model_is_ready(const char *path);
+
+/**
+ * Return the iOS handwriting-models directory beside `speech-models` inside the
+ * App Group container (`<AppGroup>/handwriting-models`) for `user_root`.
+ * Free with `keytao_free_string()`.
+ */
+char *keytao_handwriting_models_dir(const char *user_root);
+
+/**
+ * Load a self-contained handwriting model from `path`.
+ *
+ * Returns an opaque handle on success, or null if `path` is invalid or loading fails.
+ * Release all model memory with `keytao_handwriting_unload()`.
+ */
+void *keytao_handwriting_load_file(const char *path);
+
+/**
+ * Load a self-contained handwriting model from raw bytes.
+ *
+ * # Safety
+ * When `len > 0`, `data` must point to `len` readable bytes for the duration of this call.
+ */
+void *keytao_handwriting_load_bytes(const uint8_t *data, uintptr_t len);
+
+/**
+ * Unload the model and retire `handle` without blocking on an in-flight recognition.
+ * Null and already-unloaded handles are harmless no-ops.
+ */
+void keytao_handwriting_unload(void *handle);
+
+/**
+ * Recognize strokes represented as flat `[x0, y0, ...]` (`point_count` points =
+ * `2 * point_count` floats) and `stroke_lengths` (`stroke_count` entries).
+ *
+ * Returns JSON `{"ok":bool,"generation":u64,"cancelled":bool,"candidates":[{"text","score"}]}`.
+ * Free with `keytao_free_string()`.
+ *
+ * # Safety
+ * When `point_count > 0`, `points_xy` must point to `2 * point_count` readable `f32` values.
+ * When `stroke_count > 0`, `stroke_lengths` must point to `stroke_count` readable `u32` values.
+ */
+char *keytao_handwriting_recognize_json(void *handle,
+                                        const float *points_xy,
+                                        uintptr_t point_count,
+                                        const uint32_t *stroke_lengths,
+                                        uintptr_t stroke_count,
+                                        float area_width,
+                                        float area_height,
+                                        uint64_t generation,
+                                        uint32_t max_candidates,
+                                        bool prefer_simplified);
+
+/**
+ * Create a handwriting interaction session state machine.
+ * Free with `keytao_handwriting_session_free()`.
+ */
+void *keytao_handwriting_session_new(void);
+
+/**
+ * Destroy a session created by `keytao_handwriting_session_new()`.
+ */
+void keytao_handwriting_session_free(void *session);
+
+/**
+ * Notify the session that the user touched down to start a stroke.
+ */
+char *keytao_handwriting_session_stroke_down_json(void *session);
+
+/**
+ * Notify the session that the user lifted their finger after finishing a stroke.
+ */
+char *keytao_handwriting_session_stroke_up_json(void *session);
+
+/**
+ * Notify the session that the running stroke was cancelled (e.g. touchesCancelled).
+ */
+char *keytao_handwriting_session_stroke_cancel_json(void *session);
+
+/**
+ * Feed background recognition results for `generation` into the session.
+ * `candidates_json` accepts either the full `keytao_handwriting_recognize_json`
+ * object or a bare JSON array `[{"text":"...","score":0.9}]`.
+ */
+char *keytao_handwriting_session_recognition_result_json(void *session,
+                                                         uint64_t generation,
+                                                         const char *candidates_json,
+                                                         uint32_t elapsed_ms);
+
+/**
+ * Notify the session that the auto-commit pause timer fired for `generation`.
+ */
+char *keytao_handwriting_session_timer_fired_json(void *session, uint64_t generation);
+
+/**
+ * Notify the session that the user tapped candidate `index`.
+ */
+char *keytao_handwriting_session_select_candidate_json(void *session, uint32_t index);
+
+/**
+ * Notify the session that the user tapped Backspace (⌫).
+ */
+char *keytao_handwriting_session_backspace_json(void *session);
+
+/**
+ * Flush/commit active strokes before handling Space, punctuation, or Enter.
+ */
+char *keytao_handwriting_session_before_key_commit_json(void *session);
+
+/**
+ * Clear any post-auto-commit replacement window when cursor moves or external input occurs.
+ */
+char *keytao_handwriting_session_invalidate_replace_json(void *session);
+
+/**
+ * Clear strokes, candidates, and pending state.
+ */
+char *keytao_handwriting_session_reset_json(void *session);
+
+/**
+ * Read the current session snapshot without mutating state.
+ */
+char *keytao_handwriting_session_state_json(void *session);
+
 #endif  /* KEYTAO_CORE_H */
