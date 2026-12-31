@@ -820,8 +820,8 @@ final class KeyTaoIOSHandwritingPadView: UIView {
         let gap = (nominalGap * scale).rounded()
         let showCells = (cellsH + gap + buttonH <= bounds.height - 8) && (cellsH >= 36)
 
-        let blockW = showCells ? cellsW : min(nominalW, maxW)
-        let finalButtonW = blockW
+        let finalButtonW = min(nominalW, maxW)
+        let blockW = showCells ? max(cellsW, finalButtonW) : finalButtonW
         let totalH = showCells ? (cellsH + gap + buttonH) : buttonH
         let originX = ((bounds.width - blockW) * 0.5).rounded()
         let originY = ((bounds.height - totalH) * 0.5).rounded()
