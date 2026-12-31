@@ -31,9 +31,9 @@ const CONVERTED_MANIFEST: &str = ".keytao-materialize-converted.json";
 const PENDING: &str = ".keytao-runtime.pending.json";
 const COPY_STAGE: &str = ".keytao-materialize-copy";
 const STAT_CACHE_FILE: &str = ".keytao-materialize-stat-cache.json";
-const STAT_CACHE_VERSION: u32 = 1;
+const STAT_CACHE_VERSION: u32 = 2;
 const FAST_CACHE_FILE: &str = ".keytao-materialize-fast.json";
-const FAST_CACHE_VERSION: u32 = 5;
+const FAST_CACHE_VERSION: u32 = 6;
 const DEFAULT_CUSTOM: [&str; 2] = ["default.custom.yaml", "default-custom.yaml"];
 const COMMON: [&str; 6] = [
     "default.yaml",
@@ -268,29 +268,44 @@ pub(crate) fn current_unix_secs() -> Option<i64> {
 struct MaterializeStatCacheData {
     version: u32,
     recorded_at: i64,
+    app_version: String,
     entries: BTreeMap<String, (InputStat, String)>,
 }
 
 struct MaterializeStatCache {
     cutoff: Option<i64>,
+    app_version: String,
     entries: BTreeMap<String, (InputStat, String)>,
     dirty: bool,
 }
 
 impl MaterializeStatCache {
     fn new() -> Self {
-        Self { cutoff: input_stat_cutoff_secs(), entries: BTreeMap::new(), dirty: false }
+        Self {
+            cutoff: input_stat_cutoff_secs(),
+            app_version: String::new(),
+            entries: BTreeMap::new(),
+            dirty: false,
+        }
     }
 
-    fn load(runtime: &Path, ctime_roots: &[&Path]) -> Self {
+    fn load(runtime: &Path, ctime_roots: &[&Path], app_version: &str) -> Self {
         if !ctime_roots.iter().all(|d| d.as_os_str().is_empty() || !d.is_dir() || dir_keeps_ctime(d)) {
-            return Self { cutoff: None, entries: BTreeMap::new(), dirty: false };
+            return Self {
+                cutoff: None,
+                app_version: app_version.to_owned(),
+                entries: BTreeMap::new(),
+                dirty: false,
+            };
         }
         let mut entries = BTreeMap::new();
         if runtime.is_dir() && let Some(now) = current_unix_secs() {
             if let Ok(Some(bytes)) = read_optional(&runtime.join(STAT_CACHE_FILE))
                 && let Ok(data) = serde_json::from_slice::<MaterializeStatCacheData>(&bytes)
-                && data.version == STAT_CACHE_VERSION && data.recorded_at > 0 && now >= data.recorded_at
+                && data.version == STAT_CACHE_VERSION
+                && data.recorded_at > 0
+                && now >= data.recorded_at
+                && data.app_version == app_version
             {
                 entries = data.entries;
             }
@@ -298,7 +313,12 @@ impl MaterializeStatCache {
                 entries.entry(k).or_insert(v);
             }
         }
-        Self { cutoff: input_stat_cutoff_secs(), entries, dirty: false }
+        Self {
+            cutoff: input_stat_cutoff_secs(),
+            app_version: app_version.to_owned(),
+            entries,
+            dirty: false,
+        }
     }
 
     fn save_if_dirty(&mut self, runtime: &Path) {
@@ -306,7 +326,12 @@ impl MaterializeStatCache {
             return;
         }
         let Some(recorded_at) = current_unix_secs() else { return };
-        let data = MaterializeStatCacheData { version: STAT_CACHE_VERSION, recorded_at, entries: self.entries.clone() };
+        let data = MaterializeStatCacheData {
+            version: STAT_CACHE_VERSION,
+            recorded_at,
+            app_version: self.app_version.clone(),
+            entries: self.entries.clone(),
+        };
         if let Ok(bytes) = serde_json::to_vec(&data)
             && keytao_core::write_file_atomic(&runtime.join(STAT_CACHE_FILE), &bytes).is_ok()
         {
@@ -380,36 +405,39 @@ fn is_non_empty_expected_file(rel: &str) -> bool {
 }
 
 #[derive(Clone, Copy)]
-enum FastIgnore { Name, Prefix, Contains, ControlDir }
+enum FastIgnore { TopLevelName, AnyDepthName, TopLevelPrefix, Contains, ControlDir }
 
 /// Single allowlist of names excluded from `compute_materialize_fast_digest`; everything else
 /// counts as an input. Every entry was checked with `rg` not to affect deployment outputs.
 const FAST_DIGEST_IGNORED: &[(FastIgnore, &[&str], &str)] = &[
-    (FastIgnore::Name, &["user.yaml", ".keytao-current-schema"], "librime/IME active-schema state; legacy model migration runs before fast cache exists"),
-    (FastIgnore::Name, &["installation.yaml"], "librime installation UUID and sync_dir; excluded from isolated deploy"),
+    (FastIgnore::TopLevelName, &["user.yaml", ".keytao-current-schema"], "librime/IME active-schema state; legacy model migration runs before fast cache exists"),
+    (FastIgnore::TopLevelName, &["installation.yaml"], "librime installation UUID and sync_dir; excluded from isolated deploy"),
     (FastIgnore::Contains, &[".userdb", ".leveldb"], "librime user dictionary and LevelDB state updated while typing/learning"),
-    (FastIgnore::Name, &["build", "previous-build"], "compiled Rime build output folders, never inputs"),
-    (FastIgnore::Prefix, &[".keytao-build-"], "Windows versioned build folders and .keytao-build-current pointer"),
-    (FastIgnore::Name, &["log", "logs", "sync"], "runtime/librime log folders and Rime sync output"),
-    (FastIgnore::Name, &[keytao_core::input_habits::HABITS_FILE, keytao_core::input_habits::HABITS_LOCK_FILE], "typing habits store and lock updated on commits"),
-    (FastIgnore::Name, &[FAST_CACHE_FILE, STAT_CACHE_FILE, ".keytao-package-input-cache.json", ".keytao-package-input-files.json"], "stat cache files of this branch"),
-    (FastIgnore::Name, &[".keytao-materialize.lock", ".keytao-package-deploy.lock", ".keytao-deploy-plan.lock", ".keytao-migration.lock", keytao_core::user_words::USER_WORDS_LOCK_FILE, keytao_core::english_mode::SETTINGS_LOCK_FILE, ".keytao-library-usage.lock", ".keytao-user-data-sync.lock", ".keytao-rime-installation.lock", ".keytao-wanxiang-stage.lock", ".theme-store.lock", ".keyboard-store.lock", ".rime-data.lock", "keytao-librime-upgrade.lock"], "advisory lock files"),
-    (FastIgnore::Name, &[".keytao-deploy-progress.json", ".keytao-conversion-progress.json", ".keytao-deploying", ".keytao-windows-build-repair-v1", ".keytao-redeploy", ".keytao-deploy-failed"], "deploy progress, markers, and redeploy trigger"),
-    (FastIgnore::Name, &[keytao_core::RELOAD_STAMP_FILE_NAME, keytao_core::SCHEMA_SWITCH_REQUEST_FILE, keytao_core::SCHEMA_SWITCH_APPLIED_FILE, ".keytao-live-switches.json", ".keytao-library-usage.json"], "IME reload stamp, runtime switch IPC, and usage history"),
-    (FastIgnore::Name, &[keytao_core::USER_DATA_SYNC_REQUEST_FILE, keytao_core::USER_DATA_SYNC_RESULT_FILE, ".keytao-user-data-sync.applied", keytao_core::lua_action::ACTION_REQUEST_FILE, keytao_core::lua_action::PENDING_APP_ACTION_FILE], "user-data sync and Lua UI action IPC files"),
-    (FastIgnore::Name, &["app-state.json", "auth-tokens.json", crate::account::CLOUD_PREDICTION_AUTH, keytao_core::runtime_log::SETTINGS_FILE], "App state, auth tokens, and log verbosity settings"),
-    (FastIgnore::Name, &["theme.yaml", "keyboard.yaml", "keyboard.yaml.bak", ".keyboard.seed", ".keyboard.last-good.json", "keyboard-layout.yaml"], "UI theme and virtual keyboard config files"),
-    (FastIgnore::Name, &[".ds_store", "thumbs.db", "desktop.ini"], "OS folder metadata files"),
+    (FastIgnore::TopLevelName, &["build", "previous-build"], "compiled Rime build output folders at top level, never inputs"),
+    (FastIgnore::TopLevelPrefix, &[".keytao-build-"], "Windows versioned build folders and .keytao-build-current pointer"),
+    (FastIgnore::AnyDepthName, &["log", "sync"], "runtime/librime log folders and Rime sync output excluded at all depths"),
+    (FastIgnore::TopLevelName, &["logs"], "top-level runtime log folder, never a deploy input"),
+    (FastIgnore::TopLevelName, &[keytao_core::input_habits::HABITS_FILE, keytao_core::input_habits::HABITS_LOCK_FILE], "typing habits store and lock updated on commits"),
+    (FastIgnore::TopLevelName, &[FAST_CACHE_FILE, STAT_CACHE_FILE, ".keytao-package-input-cache.json", ".keytao-package-input-files.json"], "stat cache files of this branch"),
+    (FastIgnore::TopLevelName, &[".keytao-materialize.lock", ".keytao-package-deploy.lock", ".keytao-deploy-plan.lock", ".keytao-migration.lock", keytao_core::user_words::USER_WORDS_LOCK_FILE, keytao_core::english_mode::SETTINGS_LOCK_FILE, ".keytao-library-usage.lock", ".keytao-user-data-sync.lock", ".keytao-rime-installation.lock", ".keytao-wanxiang-stage.lock", ".theme-store.lock", ".keyboard-store.lock", ".rime-data.lock", "keytao-librime-upgrade.lock", ".keytao-engine-enabled.lock", ".keytao-macos-engine-control.lock", ".keytao-windows-engine-control.lock"], "advisory lock files"),
+    (FastIgnore::TopLevelName, &[".keytao-deploy-progress.json", ".keytao-conversion-progress.json"], "ephemeral deploy and conversion progress snapshots"),
+    (FastIgnore::TopLevelName, &[keytao_core::RELOAD_STAMP_FILE_NAME, keytao_core::SCHEMA_SWITCH_REQUEST_FILE, keytao_core::SCHEMA_SWITCH_APPLIED_FILE, ".keytao-live-switches.json", ".keytao-library-usage.json", "keytao-ime-engine.json", ".keytao-ime-accessibility.json", "keytao-librime.version"], "IME reload stamp, runtime switch IPC, status files, and usage history"),
+    (FastIgnore::TopLevelName, &[keytao_core::USER_DATA_SYNC_REQUEST_FILE, keytao_core::USER_DATA_SYNC_RESULT_FILE, ".keytao-user-data-sync.applied", keytao_core::lua_action::ACTION_REQUEST_FILE, keytao_core::lua_action::PENDING_APP_ACTION_FILE], "user-data sync and Lua UI action IPC files"),
+    (FastIgnore::TopLevelPrefix, &[".keytao-sync-base-"], "cloud account sync base snapshots directly in control_root"),
+    (FastIgnore::TopLevelName, &["app-state.json", "auth-tokens.json", crate::account::CLOUD_PREDICTION_AUTH, keytao_core::runtime_log::SETTINGS_FILE, "android_ime.json", "ios_ime.json"], "App state, auth tokens, log verbosity, and mobile IME UI settings"),
+    (FastIgnore::TopLevelName, &["theme.yaml", "keyboard.yaml", "keyboard.yaml.bak", ".keyboard.seed", ".keyboard.last-good.json", "keyboard-layout.yaml"], "UI theme and virtual keyboard config files"),
+    (FastIgnore::AnyDepthName, &[".ds_store", "thumbs.db", "desktop.ini"], "OS folder metadata files"),
     (FastIgnore::ControlDir, &["runtime", "models", "scheme-packages", "rime-data"], "control_root subdirs hashed separately (runtime/<key>/, models/, PackageStore, bundled)"),
-    (FastIgnore::ControlDir, &[".keytao-logo", "themes", "theme-backgrounds", "fonts", "keyboards", "key-sounds", "speech-models", "clipboard", "libjd", "backups", "migrations", "trash", "cache", "app-state", "resources", "shared"], "non-Rime-deploy App/UI directories directly in control_root"),
+    (FastIgnore::ControlDir, &[".keytao-logo", "themes", "theme-backgrounds", "fonts", "keyboards", "key-sounds", "speech-models", "clipboard", "engines", "libjd", "no_backup", "backups", "migrations", "trash", "cache", "app-state", "resources", "shared"], "non-Rime-deploy App/UI directories directly in control_root"),
 ];
 
-fn is_fast_ignored_entry(name: &str, rel: Option<&str>, is_control_dir: bool) -> bool {
+fn is_fast_ignored_entry(name: &str, rel: Option<&str>, is_control_dir: bool, top_level: bool) -> bool {
     let lower = name.to_ascii_lowercase();
     FAST_DIGEST_IGNORED.iter().any(|(kind, patterns, _)| {
         patterns.iter().any(|p| match kind {
-            FastIgnore::Name => lower == *p,
-            FastIgnore::Prefix => lower.starts_with(*p),
+            FastIgnore::TopLevelName => top_level && lower == *p,
+            FastIgnore::AnyDepthName => lower == *p,
+            FastIgnore::TopLevelPrefix => top_level && lower.starts_with(*p),
             FastIgnore::Contains => lower.contains(*p),
             FastIgnore::ControlDir => is_control_dir && lower == *p,
         })
@@ -545,7 +573,7 @@ fn compute_materialize_fast_digest(
     }
     let mut hash = Sha256::new();
     for s in [
-        "keytao-materialize-fast/v5", key, app_version, env!("CARGO_PKG_VERSION"),
+        "keytao-materialize-fast/v6", key, app_version, env!("CARGO_PKG_VERSION"),
         &current_librime_version().unwrap_or_default(),
         keytao_core::engine_choice::read(control_root, Some(key)).as_str(),
     ] {
@@ -575,15 +603,15 @@ fn compute_materialize_fast_digest(
         Ok(None) => hash.update([0]),
         Err(_) => return None,
     }
-    let control_stats = collect_plain_dir_stats(control_root, cutoff, false, |n, _, is_dir| is_fast_ignored_entry(n, None, is_dir))?;
+    let control_stats = collect_plain_dir_stats(control_root, cutoff, false, |n, _, is_dir| is_fast_ignored_entry(n, None, is_dir, true))?;
     let model_stats = if models_present {
-        collect_plain_dir_stats(&models_dir, cutoff, true, |n, _, _| is_fast_ignored_entry(n, None, false))?
+        collect_plain_dir_stats(&models_dir, cutoff, true, |n, _, _| is_fast_ignored_entry(n, None, false, false))?
     } else { BTreeMap::new() };
     let other_grams = collect_other_runtime_grams(control_root, runtime, cutoff)?;
     let bundled_stats = if bundled_present {
         collect_plain_dir_stats(bundled, cutoff, true, |_, rel, _| private_path(rel))?
     } else { BTreeMap::new() };
-    let runtime_stats = collect_plain_dir_stats(runtime, cutoff, true, |n, rel, _| is_fast_ignored_entry(n, Some(rel), false))?;
+    let runtime_stats = collect_plain_dir_stats(runtime, cutoff, true, |n, rel, _| is_fast_ignored_entry(n, Some(rel), false, !rel.contains('/')))?;
     for (tag, stats) in [(3u8, &control_stats), (4, &model_stats), (5, &other_grams), (6, &bundled_stats), (7, &runtime_stats)] {
         hash.update([tag]);
         hash.update(serde_json::to_vec(stats).ok()?);
@@ -963,6 +991,7 @@ fn prepare_targets_inner(
                         MaterializeStatCache::load(
                             rt,
                             &[control_root, rt, bundled, core.env().data_dir.as_path()],
+                            &core.env().app_version,
                         )
                     })
                     .unwrap_or_else(MaterializeStatCache::new);
@@ -5590,6 +5619,8 @@ speller:
         )
         .unwrap();
         let runtime = RuntimeDirs::isolated_user_data_dir(&root, key).unwrap();
+        // Settled one-time Windows repair marker stays valid in steady state.
+        fs::write(root.join(".keytao-windows-build-repair-v1"), "complete-v1\n").unwrap();
         std::thread::sleep(std::time::Duration::from_secs(3));
 
         let baseline = compute_materialize_fast_digest(
@@ -5653,14 +5684,15 @@ speller:
         fs::write(runtime.join(".keytao-package-input-cache.json"), "{}\n").unwrap();
         fs::write(runtime.join(".keytao-package-input-files.json"), "{}\n").unwrap();
         fs::write(root.join(".keytao-deploy-progress.json"), "{}\n").unwrap();
-        fs::write(root.join(".keytao-deploying"), "1\n").unwrap();
+        fs::write(runtime.join("build/.keytao-deploying"), "1\n").unwrap();
+        fs::create_dir_all(root.join("no_backup/speech-models")).unwrap();
 
         let after = compute_materialize_fast_digest(
             &root,
             &bundled,
             &runtime,
             key,
-            &runtime_files(sources),
+            &runtime_files(sources.clone()),
             Some(&["demo".into()]),
             None,
             None,
@@ -5672,6 +5704,15 @@ speller:
             after,
             Some(baseline),
             "daily typing, switch, userdb learning, theme/keyboard edit, and caches must keep fast check unchanged"
+        );
+        fs::remove_file(root.join(".keytao-windows-build-repair-v1")).unwrap();
+        assert_ne!(
+            compute_materialize_fast_digest(
+                &root, &bundled, &runtime, key, &runtime_files(sources),
+                Some(&["demo".into()]), None, None, false, false, "4.0.0",
+            ),
+            Some(baseline),
+            "removing .keytao-windows-build-repair-v1 must invalidate MaterializeFastCache"
         );
     }
 
@@ -5863,9 +5904,20 @@ speller:
         );
         let data: MaterializeStatCacheData =
             serde_json::from_slice(&fs::read(&stat_cache_path).unwrap()).unwrap();
+        assert_eq!(data.app_version, "4.0.0");
         assert!(
             !data.entries.is_empty(),
             "saved stat cache must record hashed bundled files on first install"
+        );
+        let same_ver = MaterializeStatCache::load(&runtime, &[&root, &runtime, &bundled], "4.0.0");
+        assert!(
+            !same_ver.entries.is_empty(),
+            "stat cache must load entries for the same app version"
+        );
+        let other_ver = MaterializeStatCache::load(&runtime, &[&root, &runtime, &bundled], "4.0.1");
+        assert!(
+            other_ver.entries.is_empty(),
+            "stat cache from another app version must be ignored"
         );
     }
 
