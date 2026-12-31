@@ -149,6 +149,7 @@ pub(super) fn initialize_rime(
     patch_neutral_grammar(user_dir);
     let log_dir = rime_log_dir(control_root);
 
+    let _ = std::fs::create_dir_all(&dirs.user_data_dir);
     let _ = std::fs::create_dir_all(&dirs.staging_dir);
     if dirs.active_package_key.is_none() {
         let _ = std::fs::create_dir_all(&dirs.prebuilt_data_dir);
@@ -160,7 +161,7 @@ pub(super) fn initialize_rime(
     }) {
         ensure_installation_branding(control_root, user_dir);
     }
-    setup_rime(dirs, &log_dir.to_string_lossy(), deployer_only, user_dir);
+    setup_rime(dirs, &log_dir, deployer_only, user_dir)?;
     *lock_ignore_poison(&RIME_RUNTIME_DIRS) = Some(dirs.clone());
     #[cfg(windows)]
     {
@@ -338,14 +339,13 @@ pub(crate) fn loaded_lua_is_current(user_dir: &Path) -> bool {
 
 pub(super) fn setup_rime(
     dirs: &RuntimeDirs,
-    log_dir: &str,
+    log_dir: &Path,
     deployer_only: bool,
     grammar_user_dir: &Path,
-) {
-    let configured_log_dir = PathBuf::from(log_dir);
+) -> Result<(), String> {
+    let configured_log_dir = log_dir.to_path_buf();
     let use_octagram =
         !deployer_only && wanxiang_grammar_enabled_for_dirs(dirs, grammar_user_dir);
-    let log_dir = CString::new(log_dir).expect("valid log dir");
     let distribution_name = CString::new("KeyTao").unwrap();
     let distribution_code_name = CString::new("keytao").unwrap();
     let distribution_version = CString::new("1.0.0").unwrap();
@@ -361,8 +361,7 @@ pub(super) fn setup_rime(
     }
     modules.push(std::ptr::null::<c_char>());
 
-    dirs.with_rime_traits(|mut traits| {
-        traits.log_dir = log_dir.as_ptr();
+    dirs.with_rime_traits(log_dir, |mut traits| {
         traits.distribution_name = distribution_name.as_ptr();
         traits.distribution_code_name = distribution_code_name.as_ptr();
         traits.distribution_version = distribution_version.as_ptr();
@@ -412,42 +411,21 @@ pub(super) fn setup_rime(
             if let Some(set_notification_handler) = (*api).set_notification_handler {
                 set_notification_handler(Some(notification_handler), std::ptr::null_mut());
             }
-            *lock_ignore_poison(&RIME_USER_DATA_DIR) = rime_user_data_dir_bytes(api).map(|bytes| {
-                (
-                    PathBuf::from(dirs.user_data_dir.to_string_lossy().as_ref()),
-                    bytes,
-                )
-            });
+            // librime's `get_user_data_dir` (and `get_user_data_dir_s`) convert via
+            // `std::filesystem::path::string()` (the Windows ANSI code page). Because
+            // `with_rime_traits` already ensured every path fits CP_ACP (using an 8.3
+            // short name when needed), store the raw bytes librime reports alongside our
+            // original UTF-8 `dirs.user_data_dir` for identity checks.
+            *lock_ignore_poison(&RIME_USER_DATA_DIR) = rime_api_member!(api, get_user_data_dir)
+                .and_then(|get| {
+                    let current = get();
+                    (!current.is_null()).then(|| {
+                        (
+                            dirs.user_data_dir.clone(),
+                            CStr::from_ptr(current).to_bytes().to_vec(),
+                        )
+                    })
+                });
         }
-    });
-}
-
-pub(super) unsafe fn rime_user_data_dir_bytes(api: *const RimeApi) -> Option<Vec<u8>> {
-    // Prefer `get_user_data_dir_s` (UTF-8): on Windows the deprecated `get_user_data_dir`
-    // calls `std::filesystem::path::string()`, which throws a C++ exception across FFI
-    // when the path contains characters outside the system ANSI code page.
-    if let Some(get_s) = rime_api_member!(api, get_user_data_dir_s) {
-        let mut buffer = vec![0u8; 32 * 1024];
-        unsafe { get_s(buffer.as_mut_ptr().cast::<c_char>(), buffer.len()) };
-        let len = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
-        buffer.truncate(len);
-        return Some(buffer);
-    }
-    let get = rime_api_member!(api, get_user_data_dir)?;
-    let current = unsafe { get() };
-    (!current.is_null()).then(|| unsafe { CStr::from_ptr(current) }.to_bytes().to_vec())
-}
-
-pub(super) unsafe fn rime_shared_data_dir(api: *const RimeApi) -> Option<PathBuf> {
-    if let Some(get_s) = rime_api_member!(api, get_shared_data_dir_s) {
-        let mut buffer = vec![0u8; 32 * 1024];
-        unsafe { get_s(buffer.as_mut_ptr().cast::<c_char>(), buffer.len()) };
-        let len = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
-        return std::str::from_utf8(&buffer[..len])
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-    }
-    let get = rime_api_member!(api, get_shared_data_dir)?;
-    cstr_to_str(unsafe { get() }).map(PathBuf::from)
+    })
 }

@@ -627,7 +627,11 @@ fn deploy_listed_schema_from(
 ) -> Result<bool, String> {
     let shared_dir = if cfg!(target_os = "android") {
         let _rime = rime_api_lock();
-        unsafe { rime_shared_data_dir(rime_get_api()) }
+        unsafe {
+            rime_api_member!(rime_get_api(), get_shared_data_dir)
+                .and_then(|get| cstr_to_str(get()))
+                .map(PathBuf::from)
+        }
     } else {
         None
     };

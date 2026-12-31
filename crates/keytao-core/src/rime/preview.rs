@@ -58,12 +58,9 @@ pub(crate) fn preview_deployed_candidates(
     if let Some(ready) = snapshot_ready {
         ready()?;
     }
-    setup_rime(
-        &dirs,
-        &directory.path().join("log").to_string_lossy(),
-        false,
-        &runtime.user_data_dir,
-    );
+    let log_dir = directory.path().join("log");
+    let _ = std::fs::create_dir_all(&log_dir);
+    setup_rime(&dirs, &log_dir, false, &runtime.user_data_dir)?;
     *lock_ignore_poison(&RIME_INITIALIZED) = true;
     let result = preview_session(&schema, request, true);
     let finalized = finalize_rime();

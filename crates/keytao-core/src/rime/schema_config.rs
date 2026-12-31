@@ -325,9 +325,13 @@ pub(crate) fn initialized_user_dir() -> Result<Option<PathBuf>, String> {
         .ok_or("librime user directory is unavailable")?;
     unsafe {
         let api = rime_get_api();
-        let current = rime_user_data_dir_bytes(api)
+        let get_dir = rime_api_member!(api, get_user_data_dir)
             .ok_or("librime user directory API is unavailable")?;
-        if current != *expected {
+        let current = get_dir();
+        if current.is_null() {
+            return Err("librime user directory is unavailable".into());
+        }
+        if CStr::from_ptr(current).to_bytes() != *expected {
             return Err("librime is initialized for another user directory".into());
         }
     }
