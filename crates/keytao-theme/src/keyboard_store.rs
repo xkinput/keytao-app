@@ -55,6 +55,7 @@ const BUILT_IN_KEYBOARDS: &[(&str, &str)] = &[
     ("keytao.lssp_3x5", include_str!("../keyboards/lssp_3x5.yaml")),
     ("keytao.bopomofo", include_str!("../keyboards/bopomofo.yaml")),
     ("keytao.stroke", include_str!("../keyboards/stroke.yaml")),
+    ("keytao.handwriting", include_str!("../keyboards/handwriting.yaml")),
     ("keytao.japanese", include_str!("../keyboards/japanese.yaml")),
 ];
 
@@ -5776,6 +5777,7 @@ mod tests {
             ("keytao.lssp_3x5#4x4", false, false, false),
             ("keytao.bopomofo", false, false, false),
             ("keytao.stroke", false, false, false),
+            ("keytao.handwriting", false, false, false),
             ("keytao.japanese#main", false, false, false),
             ("keytao.japanese#romaji", false, false, false),
         ];
@@ -6218,6 +6220,7 @@ mod tests {
                 "keytao.lssp_3x5",
                 "keytao.bopomofo",
                 "keytao.stroke",
+                "keytao.handwriting",
                 "keytao.japanese",
             ]
         );
@@ -6232,6 +6235,7 @@ mod tests {
                 "李氏三拼",
                 "注音",
                 "笔画",
+                "手写",
                 "日语",
             ]
         );
@@ -6257,6 +6261,7 @@ mod tests {
         assert!(!by_id("keytao.lssp_3x5").has_mnemonics);
         assert!(!by_id("keytao.bopomofo").has_mnemonics);
         assert!(!by_id("keytao.stroke").has_mnemonics);
+        assert!(!by_id("keytao.handwriting").has_mnemonics);
         assert!(!by_id("keytao.japanese").has_mnemonics);
 
         // Variant metadata checks.
@@ -6265,6 +6270,8 @@ mod tests {
         assert!(by_id("keytao.pinyin9").variants.is_empty());
         assert!(by_id("keytao.bopomofo").variants.is_empty());
         assert!(by_id("keytao.stroke").variants.is_empty());
+        assert!(by_id("keytao.handwriting").variants.is_empty());
+        assert!(by_id("keytao.handwriting").recommended_schemas.is_empty());
 
         let k26_vars: Vec<_> = by_id("keytao.keytao26")
             .variants
@@ -10545,6 +10552,64 @@ variants:
             "deleting non-active variant while others remain must not write keyboard.yaml: {:?}",
             del_hook.writes
         );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn handwriting_keyboard_layout_share_copy_resize_and_delete_pad_safely() {
+        let (dir, path) = temp_keyboard_path("handwriting_lifecycle");
+
+        // Built-in metadata and position after keytao.stroke.
+        let list = list_keyboards(&path).unwrap();
+        let stroke_idx = list.iter().position(|k| k.id == "keytao.stroke").unwrap();
+        let hw_idx = list.iter().position(|k| k.id == "keytao.handwriting").unwrap();
+        assert_eq!(hw_idx, stroke_idx + 1);
+        assert_eq!(list[hw_idx].name, "手写");
+        assert!(list[hw_idx].recommended_schemas.is_empty());
+
+        // Apply and verify writing area key + inherited English/numbers/symbols.
+        apply_keyboard(&path, "keytao.handwriting").unwrap();
+        let active = resolve_active_keyboard(&path);
+        assert_eq!(active.id, "keytao.handwriting");
+        assert_eq!(active.layout.rows.len(), 4);
+        let pad = &active.layout.rows[0][0];
+        assert_eq!(pad.row_span, Some(3));
+        assert_eq!(pad.weight, Some(5.5));
+        assert_eq!(
+            pad.action.as_deref().map(|a| a.command_type.as_str()),
+            Some("handwriting")
+        );
+        assert!(!active.layout.ascii_rows.is_empty());
+        assert!(!active.layout.number_rows.is_empty());
+        assert!(!active.layout.symbol_rows.is_empty());
+
+        // Share / export / import round-trip preserves the handwriting action.
+        let exported = export_keyboard(&path, "keytao.handwriting").unwrap();
+        let preview = preview_keyboard_import(&path, &exported.share_string).unwrap();
+        assert_eq!(preview.name, "手写");
+        let imported = import_keyboard(&path, &exported.share_string, false).unwrap();
+        let imp_doc = get_keyboard_document(&path, &imported.id).unwrap();
+        let imp_json: Value = serde_json::from_str(&imp_doc.layout_json).unwrap();
+        assert_eq!(imp_json["rows"][0][0]["action"]["type"], "handwriting");
+
+        // Duplicate, resize writing area weight, and save.
+        let copy = duplicate_keyboard(&path, "keytao.handwriting", Some("我的手写")).unwrap();
+        let copy_doc = get_keyboard_document(&path, &copy.id).unwrap();
+        let mut edited: Value = serde_json::from_str(&copy_doc.layout_json).unwrap();
+        edited["rows"][0][0]["weight"] = serde_json::json!(4.2);
+        save_keyboard_document(&path, &copy.id, &edited.to_string(), false).unwrap();
+        let resized = get_keyboard_document(&path, &copy.id).unwrap();
+        let resized_json: Value = serde_json::from_str(&resized.layout_json).unwrap();
+        assert_eq!(resized_json["rows"][0][0]["weight"], 4.2);
+
+        // Deleting the writing area key is allowed and resolves cleanly without crashing.
+        let mut no_pad = resized_json.clone();
+        no_pad["rows"][0].as_array_mut().unwrap().remove(0);
+        save_keyboard_document(&path, &copy.id, &no_pad.to_string(), true).unwrap();
+        let resolved_no_pad = resolve_active_keyboard(&path);
+        assert_eq!(resolved_no_pad.id, copy.id);
+        assert!(resolved_no_pad.problem.is_none());
 
         let _ = fs::remove_dir_all(dir);
     }

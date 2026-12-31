@@ -1,0 +1,30 @@
+version: 2
+
+meta:
+  id: "keytao.handwriting"
+  name: "手写"
+  author: "KeyTao"
+  description: "手写键盘，支持单字与连写，适配任意输入方案，切英文使用标准 26 键"
+  recommendedSchemas: []
+
+inheritsDefaultLayers: true
+numberRow: hidden
+
+rows:
+  - [
+      { label: "手写", accessibilityLabel: "手写区", weight: 5.5, rowSpan: 3, action: { type: handwriting } },
+      { label: "⌫", accessibilityLabel: "删除", weight: 1.0, action: { type: backspace } }
+    ]
+  - [
+      { label: "？", accessibilityLabel: "问号", value: "？", asciiLabel: "?", asciiValue: "?", weight: 1.0 }
+    ]
+  - [
+      { label: "！", accessibilityLabel: "感叹号", value: "！", asciiLabel: "!", asciiValue: "!", weight: 1.0 }
+    ]
+  - [
+      { label: "123", accessibilityLabel: "数字", weight: 1.15, action: { type: keyboardMode, value: numbers }, longPress: { type: nextInputMethod } },
+      { label: "，", accessibilityLabel: "逗号", value: "，", asciiLabel: ",", asciiValue: ",", weight: 1.0, longPress: { type: directInput, value: "、" }, alternates: [ { label: "、", action: { type: directInput, value: "、" } }, { label: "；", action: { type: directInput, value: "；" } }, { label: "：", action: { type: directInput, value: "：" } }, { label: "#+=", action: { type: keyboardMode, value: "symbols:last" } } ], asciiAlternates: [ { label: ";", action: { type: directInput, value: ";" } }, { label: ":", action: { type: directInput, value: ":" } }, { label: "#+=", action: { type: keyboardMode, value: "symbols:last" } } ] },
+      { label: "空格", accessibilityLabel: "空格", weight: 4.2, action: { type: space }, swipeDown: { type: reset } },
+      { label: "。", accessibilityLabel: "句号", value: "。", asciiLabel: ".", asciiValue: ".", weight: 1.0, longPress: { type: directInput, value: "…" }, alternates: [ { label: "…", action: { type: directInput, value: "…" } }, { label: "~", action: { type: directInput, value: "~" } } ] },
+      { label: "↵", accessibilityLabel: "换行", weight: 1.3, action: { type: enter }, alternates: [ { label: "↵", action: { type: enter } }, { label: "悬浮", action: { type: floating } } ] }
+    ]

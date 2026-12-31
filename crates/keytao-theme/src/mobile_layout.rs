@@ -2424,6 +2424,9 @@ where
 }
 
 fn command_produces_text(cmd: &MobileCommand) -> bool {
+    if cmd.command_type == "handwriting" {
+        return true;
+    }
     matches!(
         cmd.command_type.as_str(),
         "input" | "directInput" | "rimeInput"
@@ -2774,6 +2777,7 @@ mod tests {
             include_str!("../keyboards/keydo30.yaml"),
             include_str!("../keyboards/bopomofo.yaml"),
             include_str!("../keyboards/stroke.yaml"),
+            include_str!("../keyboards/handwriting.yaml"),
             include_str!("../keyboards/japanese.yaml"),
             "inheritsDefaultLayers: false\nrows: [[{label: 自, value: z}]]",
         ] {
