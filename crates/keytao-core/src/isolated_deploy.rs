@@ -4382,4 +4382,103 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+
+    #[test]
+    fn review2_q2_no_ctime_fs_must_not_trust_input_files_cache_during_deploy() {
+        let dir = crate::preview::PreviewDirectory::create().unwrap();
+        let root = dir.path();
+        let shared = root.join("shared");
+        let key = "builtin/no-ctime-files-cache";
+        let dirs = write_minimal_package_fixture(root, &shared, key, "原词");
+        fs::create_dir_all(dirs.user_data_dir.join("lua")).unwrap();
+        fs::write(dirs.user_data_dir.join("lua/helper.lua"), "return 1\n").unwrap();
+        fs::write(
+            dirs.user_data_dir.join("keytao.user.dict.yaml"),
+            "---\nname: keytao.user\nversion: '1'\nsort: original\n...\n自造词\tzzc\n",
+        )
+        .unwrap();
+
+        let targets = vec![PackageDeployTarget {
+            package_key: key.into(),
+            package_name: "no-ctime-files-cache".into(),
+            materialize_error: None,
+            staged_inputs: None,
+        }];
+        deploy_packages(root, &shared, None, &targets, |_| {}).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let build = runtime_build_dir(&dirs.user_data_dir).unwrap();
+        let (_, matched) = check_package_receipt(root, &dirs, &build).unwrap();
+        assert!(matched);
+
+        // Model a filesystem without usable ctime (e.g. Android /sdcard FUSE/FAT):
+        // the file's content changed while its stat (dev/ino/len/mtime/ctime) still
+        // matches the cached entry in `.keytao-package-input-files.json`.
+        // Use `keytao.user.dict.yaml` (cloned, never hardlinked) so macOS APFS
+        // `hard_link` does not incidentally bump `ctime` during `prepare_stage_dir`.
+        let fc_path = dirs.user_data_dir.join(INPUT_FILES_CACHE);
+        let mut fc: InputFilesCache = serde_json::from_slice(&fs::read(&fc_path).unwrap()).unwrap();
+        let entry = fc
+            .files
+            .get_mut("user/keytao.user.dict.yaml")
+            .expect("cached user dict entry");
+        entry.sha256 = [0xAA; 32];
+        fs::write(&fc_path, serde_json::to_vec(&fc).unwrap()).unwrap();
+
+        // Trigger a deploy on a non-ctime filesystem by editing a Lua file.
+        fs::write(dirs.user_data_dir.join("lua/helper.lua"), "return 2\n").unwrap();
+        set_force_no_ctime_for_test(true);
+        let deploy_res = deploy_package_with_mode(root, &dirs, None, true, |stage, _mode| {
+            mock_compile_ok(stage, b"gen2")
+        });
+        set_force_no_ctime_for_test(false);
+        deploy_res.unwrap();
+
+        // The published receipt must record the REAL content digest of `keytao.user.dict.yaml`,
+        // not the stale cached digest from `.keytao-package-input-files.json`.
+        let real_inputs = input_signature_runtime(root, &dirs, file_hash).unwrap();
+        let build_after = runtime_build_dir(&dirs.user_data_dir).unwrap();
+        let receipt: Receipt =
+            serde_json::from_slice(&fs::read(build_after.join(RECEIPT)).unwrap()).unwrap();
+        assert_eq!(
+            receipt.package_inputs, real_inputs,
+            "deploy on a non-ctime filesystem must not trust .keytao-package-input-files.json"
+        );
+    }
+
+    #[test]
+    fn review2_q4_build_dir_must_not_contain_untracked_files_breaking_alpha4_receipt() {
+        let dir = crate::preview::PreviewDirectory::create().unwrap();
+        let root = dir.path();
+        let shared = root.join("shared");
+        let key = "builtin/alpha4-compat";
+        let dirs = write_minimal_package_fixture(root, &shared, key, "兼容词");
+        let targets = vec![PackageDeployTarget {
+            package_key: key.into(),
+            package_name: "alpha4-compat".into(),
+            materialize_error: None,
+            staged_inputs: None,
+        }];
+        deploy_packages(root, &shared, None, &targets, |_| {}).unwrap();
+
+        let build = runtime_build_dir(&dirs.user_data_dir).unwrap();
+        let receipt: Receipt =
+            serde_json::from_slice(&fs::read(build.join(RECEIPT)).unwrap()).unwrap();
+        // v4.0.0-alpha.4's `outputs(build)` excludes ONLY `RECEIPT` and `SCHEMA_RECEIPT`.
+        let mut alpha4_outputs = BTreeMap::new();
+        for entry in fs::read_dir(&build).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name == RECEIPT || name == SCHEMA_RECEIPT {
+                continue;
+            }
+            let meta = fs::symlink_metadata(entry.path()).unwrap();
+            if meta.is_file() {
+                alpha4_outputs.insert(PathBuf::from(name), meta.len());
+            }
+        }
+        assert_eq!(
+            receipt.outputs, alpha4_outputs,
+            "build/ must not contain untracked files that break v4.0.0-alpha.4 receipt verification"
+        );
+    }
 }

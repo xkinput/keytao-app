@@ -4348,4 +4348,80 @@ mod tests {
             "post-compile write_public_source_stats must not pair V2 source stats with a V1 build generation"
         );
     }
+
+    #[test]
+    fn review2_q2_singleflight_must_not_spawn_two_workers_during_child_startup_gap() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let ready = Arc::new(AtomicBool::new(false));
+        let worker_runs = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+
+        let t1 = std::thread::spawn({
+            let root = root.clone();
+            let ready = ready.clone();
+            let worker_runs = worker_runs.clone();
+            move || {
+                singleflight_public_deploy(
+                    &root,
+                    "keytao",
+                    std::time::Duration::from_secs(5),
+                    || ready.load(Ordering::SeqCst),
+                    || Ok(false),
+                    |lock_path| {
+                        worker_runs.fetch_add(1, Ordering::SeqCst);
+                        let _ = entered_tx.send(());
+                        // Simulate Windows process startup latency before child acquires lock.
+                        std::thread::sleep(std::time::Duration::from_millis(120));
+                        let lock = open_lock_file(lock_path)?;
+                        keytao_core::lock_file(&lock, true).map_err(|e| e.to_string())?;
+                        std::thread::sleep(std::time::Duration::from_millis(80));
+                        ready.store(true, Ordering::SeqCst);
+                        drop(lock);
+                        Ok(())
+                    },
+                )
+            }
+        });
+
+        // Wait until Caller 1 has dropped its probe lock and entered `run_worker`
+        // (before the child process has had time to acquire `lock_path`).
+        entered_rx.recv().unwrap();
+
+        let t2 = std::thread::spawn({
+            let root = root.clone();
+            let ready = ready.clone();
+            let worker_runs = worker_runs.clone();
+            move || {
+                singleflight_public_deploy(
+                    &root,
+                    "keytao",
+                    std::time::Duration::from_secs(5),
+                    || ready.load(Ordering::SeqCst),
+                    || Ok(false),
+                    |lock_path| {
+                        worker_runs.fetch_add(1, Ordering::SeqCst);
+                        let lock = open_lock_file(lock_path)?;
+                        keytao_core::lock_file(&lock, true).map_err(|e| e.to_string())?;
+                        ready.store(true, Ordering::SeqCst);
+                        drop(lock);
+                        Ok(())
+                    },
+                )
+            }
+        });
+
+        assert_eq!(t1.join().unwrap().unwrap(), SingleflightOutcome::Completed);
+        assert_eq!(t2.join().unwrap().unwrap(), SingleflightOutcome::Completed);
+        assert_eq!(
+            worker_runs.load(Ordering::SeqCst),
+            1,
+            "second caller arriving during child startup gap must join, not spawn a second worker"
+        );
+    }
 }

@@ -5397,4 +5397,195 @@ speller:
             "adding a symlink in runtime/<key>/ must make MaterializeFastCache answer changed"
         );
     }
+
+    #[test]
+    fn review2_q3_materialize_fast_check_must_not_ignore_runtime_removals_or_frontend_custom() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("control");
+        let bundled = dir.path().join("bundled");
+        let key = "builtin/keytao";
+        fs::create_dir_all(root.join("models")).unwrap();
+        fs::create_dir_all(root.join("rime-data")).unwrap();
+        fs::create_dir_all(&bundled).unwrap();
+        fs::write(
+            bundled.join("default.yaml"),
+            "config_version: '1'\nschema_list: [{schema: demo}]\n",
+        )
+        .unwrap();
+        let mut sources = Files::new();
+        sources.insert(
+            "demo.schema.yaml".into(),
+            b"schema: {schema_id: demo, name: Demo}\n".to_vec(),
+        );
+        sources.insert(
+            "default.yaml".into(),
+            b"config_version: '1'\nschema_list: [{schema: demo}]\n".to_vec(),
+        );
+
+        let mut stat_cache = MaterializeStatCache::new();
+        prepare_runtime_with_cache(
+            &root,
+            &bundled,
+            key,
+            runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            true,
+            "4.0.0",
+            &mut stat_cache,
+        )
+        .unwrap();
+        let runtime = RuntimeDirs::isolated_user_data_dir(&root, key).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        let before = compute_materialize_fast_digest(
+            &root,
+            &bundled,
+            &runtime,
+            key,
+            &runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            true,
+            "4.0.0",
+        )
+        .expect("baseline fast digest must be cacheable");
+
+        // Writing a detached runtime `keytao.user.remove.txt` (which mobile must heal into
+        // control_root and desktop must track for remove_filter) must invalidate the fast check.
+        fs::write(
+            runtime.join(crate::account::USER_WORD_REMOVALS),
+            "删词\tsc\n",
+        )
+        .unwrap();
+        let after_removal = compute_materialize_fast_digest(
+            &root,
+            &bundled,
+            &runtime,
+            key,
+            &runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            true,
+            "4.0.0",
+        );
+        assert_ne!(
+            after_removal,
+            Some(before),
+            "runtime/<key>/keytao.user.remove.txt change must invalidate MaterializeFastCache"
+        );
+        let _ = fs::remove_file(runtime.join(crate::account::USER_WORD_REMOVALS));
+
+        // Adding a user-owned frontend custom file (`squirrel.custom.yaml`) must also invalidate.
+        fs::write(runtime.join("squirrel.custom.yaml"), "patch: {}\n").unwrap();
+        let after_frontend = compute_materialize_fast_digest(
+            &root,
+            &bundled,
+            &runtime,
+            key,
+            &runtime_files(sources),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            "4.0.0",
+        );
+        assert_ne!(
+            after_frontend,
+            Some(before),
+            "runtime/<key>/squirrel.custom.yaml change must invalidate MaterializeFastCache"
+        );
+    }
+
+    #[test]
+    fn review2_q3_materialize_fast_check_must_detect_root_grammar_model_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("control");
+        let bundled = dir.path().join("bundled");
+        let key = "builtin/keytao";
+        fs::create_dir_all(root.join("models")).unwrap();
+        fs::create_dir_all(root.join("rime-data")).unwrap();
+        fs::create_dir_all(&bundled).unwrap();
+        fs::write(
+            bundled.join("default.yaml"),
+            "config_version: '1'\nschema_list: [{schema: demo}]\n",
+        )
+        .unwrap();
+        let mut sources = Files::new();
+        sources.insert(
+            "demo.schema.yaml".into(),
+            b"schema: {schema_id: demo, name: Demo}\n".to_vec(),
+        );
+        sources.insert(
+            "default.yaml".into(),
+            b"config_version: '1'\nschema_list: [{schema: demo}]\n".to_vec(),
+        );
+
+        let mut stat_cache = MaterializeStatCache::new();
+        prepare_runtime_with_cache(
+            &root,
+            &bundled,
+            key,
+            runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            false,
+            "4.0.0",
+            &mut stat_cache,
+        )
+        .unwrap();
+        let runtime = RuntimeDirs::isolated_user_data_dir(&root, key).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        let before = compute_materialize_fast_digest(
+            &root,
+            &bundled,
+            &runtime,
+            key,
+            &runtime_files(sources.clone()),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            "4.0.0",
+        )
+        .expect("baseline fast digest must be cacheable");
+
+        // Writing a root grammar model manifest read by `ensure_model_in_store` must invalidate.
+        fs::write(
+            root.join(".keytao-wanxiang-grammar.json"),
+            r#"{"version":"1","sha256":"0000000000000000000000000000000000000000000000000000000000000000","size":128}"#,
+        )
+        .unwrap();
+        let after = compute_materialize_fast_digest(
+            &root,
+            &bundled,
+            &runtime,
+            key,
+            &runtime_files(sources),
+            Some(&["demo".into()]),
+            None,
+            None,
+            false,
+            false,
+            "4.0.0",
+        );
+        assert_ne!(
+            after,
+            Some(before),
+            "control_root/.keytao-wanxiang-grammar.json must invalidate MaterializeFastCache"
+        );
+    }
 }
