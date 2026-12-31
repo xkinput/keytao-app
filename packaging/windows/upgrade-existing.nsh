@@ -4,7 +4,7 @@
 Function PrepareExistingInstallation
 !ifdef EXACT_RUNTIME
   ${If} ${FileExists} "$INSTDIR\flutter_windows.dll"
-    Abort "Detected an existing KeyTao (Flutter) installation. Please uninstall the existing version before installing KeyTao Exact."
+    Abort "Detected an incompatible existing KeyTao installation. Please uninstall the existing version before installing KeyTao Exact."
   ${ElseIf} ${FileExists} "$INSTDIR\keytao-app.exe"
   ${AndIf} ${FileExists} "$INSTDIR\rime.dll"
     DetailPrint "Updating KeyTao Exact in place; keeping existing input method runtimes available to open applications..."
