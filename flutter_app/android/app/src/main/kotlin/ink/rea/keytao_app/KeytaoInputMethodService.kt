@@ -87,6 +87,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
     private var voiceScreenOffReceiver: BroadcastReceiver? = null
     private val candidateExecutor = Executors.newSingleThreadExecutor()
     private val aiExecutor = Executors.newSingleThreadExecutor()
+    private val codeSuggestExecutor = Executors.newSingleThreadExecutor()
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private var aiSelectionStart = -1
     private var clipboardHistory = ClipboardHistoryState()
@@ -409,6 +410,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         }
         closeAiPanel()
         aiExecutor.shutdownNow()
+        codeSuggestExecutor.shutdownNow()
         candidateExecutor.shutdownNow()
         ioExecutor.shutdownNow()
         clipboardExecutor.shutdown()
@@ -1375,6 +1377,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         presentedTheme = theme
         keyboardView?.updateTheme(theme)
         keyboardHost?.updateTheme(theme)
+        quickAddPopup?.updateTheme(theme)
         applyNavigationBarAppearance(theme)
         if (!configurationChanging && !creatingInputView) {
             applySearchLifecycleAction(
@@ -6105,6 +6108,7 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
         onEmojiSearchRequested(false)
         startCursorAnchorMonitoring()
         var popupRef: KeytaoQuickAddPopup? = null
+        val currentTheme = resolvePresentationTheme()
         val popup = KeytaoQuickAddPopup(
             context = this,
             packageKey = packageKey,
@@ -6114,7 +6118,8 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
             isEditMode = isEditMode,
             originalWord = originalWord,
             originalCode = originalCode,
-            darkTheme = resolvePresentationTheme().isDark,
+            darkTheme = currentTheme.isDark,
+            keyboardTheme = currentTheme,
             onRequestPaste = { currentClipboardText() },
             onSwitchField = { editingCode ->
                 if (editingCode && currentState.hasComposition) {
@@ -6127,6 +6132,16 @@ class KeytaoInputMethodService : InputMethodService(), KeytaoKeyboardView.Listen
                     submitEditWordCard(activePopup, packageKey, schemaId, originalWord, originalCode, word, code)
                 } else {
                     submitQuickAddPopupWord(activePopup, packageKey, schemaId, word, code)
+                }
+            },
+            onFetchCodeSuggestions = { word, deliver ->
+                codeSuggestExecutor.execute {
+                    val result = KeytaoNativeBridge.suggestKeytaoCodes(word)
+                    mainHandler.post {
+                        if (quickAddPopup === popupRef && popupRef?.isShowing == true) {
+                            deliver(result)
+                        }
+                    }
                 }
             },
             onDismissed = {

@@ -608,6 +608,15 @@ object KeytaoNativeBridge {
     // Performs a network request. Call from a background thread.
     external fun nativeAiTransform(dataDir: String, requestJson: String): String?
 
+    // Performs a network request. Call from a background thread.
+    external fun nativeSuggestKeytaoCodes(word: String): String?
+
+    internal fun suggestKeytaoCodes(word: String): KeytaoCodeSuggestionResult? {
+        if (!loaded || word.isBlank()) return null
+        val raw = runCatching { nativeSuggestKeytaoCodes(word) }.getOrNull() ?: return null
+        return KeytaoCodeSuggestionResult.fromJson(raw)
+    }
+
     external fun nativeTriggerArmedPrediction(session: Long): Boolean
 
     external fun nativeInvalidatePredictionContext(session: Long)
