@@ -467,7 +467,16 @@ fn model_options() -> ModelOptions {
 }
 
 #[cfg(feature = "inference")]
-fn load_kthw_after_magic<R: Read>(reader: &mut R) -> Result<Model, Error> {
+fn load_kthw_after_magic<R: Read>(reader: &mut R, mut left: u64) -> Result<Model, Error> {
+    // Every length is checked against the bytes the file still has before memory is taken
+    // for it: a short damaged file must not cost the iPhone keyboard its memory limit.
+    let mut need = |bytes: u64| {
+        left = left
+            .checked_sub(bytes)
+            .ok_or_else(|| Error::InvalidModel("model file is too short".into()))?;
+        Ok::<u64, Error>(left)
+    };
+    need(16)?;
     let mut hdr = [0u8; 16];
     reader
         .read_exact(&mut hdr)
@@ -485,6 +494,10 @@ fn load_kthw_after_magic<R: Read>(reader: &mut R) -> Result<Model, Error> {
         return Err(Error::InvalidModel("invalid external weight size".into()));
     }
     let ext_bytes = ext_bytes_u64 as usize;
+    // Each 4-byte weight comes from at least one byte of the file.
+    if ext_bytes_u64 > need(graph_len as u64)?.saturating_mul(4) {
+        return Err(Error::InvalidModel("model file is too short".into()));
+    }
 
     let mut graph_bytes = vec![0u8; graph_len];
     reader
@@ -496,7 +509,9 @@ fn load_kthw_after_magic<R: Read>(reader: &mut R) -> Result<Model, Error> {
     let mut scales: Vec<f32> = Vec::new();
     let mut scale_buf = [0u8; 4];
 
+    let mut expected_offset = 0;
     for _ in 0..tensor_count {
+        need(20)?;
         let mut rec = [0u8; 20];
         reader
             .read_exact(&mut rec)
@@ -521,12 +536,14 @@ fn load_kthw_after_magic<R: Read>(reader: &mut R) -> Result<Model, Error> {
         let end = offset
             .checked_add(byte_len)
             .ok_or_else(|| Error::InvalidModel("tensor offset overflow".into()))?;
-        if end > ext_buf.len() {
+        if offset != expected_offset || end > ext_buf.len() {
             return Err(Error::InvalidModel("tensor out of bounds".into()));
         }
+        expected_offset = end;
+        need(axis_dim as u64 * 4 + elems as u64)?;
 
         scales.clear();
-        scales.reserve(axis_dim.saturating_sub(scales.capacity()));
+        scales.reserve(axis_dim);
         for _ in 0..axis_dim {
             reader
                 .read_exact(&mut scale_buf)
@@ -576,6 +593,10 @@ fn load_kthw_after_magic<R: Read>(reader: &mut R) -> Result<Model, Error> {
         }
     }
 
+    if expected_offset != ext_buf.len() {
+        return Err(Error::InvalidModel("missing weight tensors".into()));
+    }
+
     let mut trailing = [0u8; 1];
     if reader
         .read(&mut trailing)
@@ -594,11 +615,15 @@ fn load_kthw_after_magic<R: Read>(reader: &mut R) -> Result<Model, Error> {
 #[cfg(feature = "inference")]
 fn load_model_from_file(path: &Path) -> Result<LoadedModel, Error> {
     let file = std::fs::File::open(path).map_err(|e| Error::Load(e.to_string()))?;
+    let len = file
+        .metadata()
+        .map_err(|e| Error::Load(e.to_string()))?
+        .len();
     let mut reader = std::io::BufReader::new(file);
     let mut magic = [0u8; 8];
     let is_kthw = matches!(reader.read_exact(&mut magic), Ok(()) if magic == KTHW_MAGIC);
     let model = if is_kthw {
-        load_kthw_after_magic(&mut reader)?
+        load_kthw_after_magic(&mut reader, len.saturating_sub(KTHW_MAGIC.len() as u64))?
     } else {
         drop(reader);
         model_options()
@@ -612,7 +637,8 @@ fn load_model_from_file(path: &Path) -> Result<LoadedModel, Error> {
 fn load_model_from_bytes(bytes: Vec<u8>) -> Result<LoadedModel, Error> {
     let model = if bytes.starts_with(&KTHW_MAGIC) {
         let mut cursor = &bytes[KTHW_MAGIC.len()..];
-        load_kthw_after_magic(&mut cursor)?
+        let left = cursor.len() as u64;
+        load_kthw_after_magic(&mut cursor, left)?
     } else {
         model_options()
             .load(bytes)
@@ -1035,9 +1061,9 @@ mod tests {
         oob.extend_from_slice(&1u32.to_le_bytes());
         oob.extend_from_slice(&16u64.to_le_bytes());
         oob.extend_from_slice(&[0u8; 4]); // graph_bytes
-        oob.extend_from_slice(&12u64.to_le_bytes()); // offset=12
+        oob.extend_from_slice(&0u64.to_le_bytes()); // offset=0
         oob.extend_from_slice(&1u32.to_le_bytes()); // outer=1
-        oob.extend_from_slice(&2u32.to_le_bytes()); // axis=2 -> 8 bytes -> end=20 > 16
+        oob.extend_from_slice(&5u32.to_le_bytes()); // axis=5 -> 20 bytes -> end=20 > 16
         oob.extend_from_slice(&1u32.to_le_bytes()); // inner=1
         assert!(Recognizer::load_bytes(oob).is_err());
 
@@ -1059,6 +1085,37 @@ mod tests {
         let mut trailing = std::fs::read(tiny_model_path()).unwrap();
         trailing.push(0xaa);
         assert!(Recognizer::load_bytes(trailing).is_err());
+
+        // 7. A short file that promises much is refused by its length, before memory is
+        //    taken for the graph (16 MB), the weights (64 MB) or the scales (64 MB).
+        for (graph_len, ext_bytes, tensor) in [
+            (16 << 20, 0u64, None),
+            (4, 64 << 20, None),
+            (4, 80, Some(16u32 << 20)),
+        ] {
+            let mut short = Vec::from(KTHW_MAGIC);
+            short.extend_from_slice(&u32::to_le_bytes(graph_len));
+            short.extend_from_slice(&u32::from(tensor.is_some()).to_le_bytes());
+            short.extend_from_slice(&ext_bytes.to_le_bytes());
+            short.extend_from_slice(&[0u8; 4]);
+            if let Some(axis_dim) = tensor {
+                short.extend_from_slice(&0u64.to_le_bytes());
+                for n in [1, axis_dim, 1] {
+                    short.extend_from_slice(&n.to_le_bytes());
+                }
+            }
+            let error = Recognizer::load_bytes(short).err().unwrap().to_string();
+            assert!(
+                error.contains("too short") || error.contains("out of bounds"),
+                "{error}"
+            );
+        }
+
+        // 8. A weight tensor is missing: its zeros would give wrong characters silently
+        let mut missing = std::fs::read(tiny_model_path()).unwrap();
+        let count = u32::from_le_bytes(missing[12..16].try_into().unwrap());
+        missing[12..16].copy_from_slice(&(count - 1).to_le_bytes());
+        assert!(Recognizer::load_bytes(missing).is_err());
     }
 
     #[test]

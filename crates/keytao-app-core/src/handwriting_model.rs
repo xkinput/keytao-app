@@ -10,7 +10,7 @@
 
 use std::{
     collections::HashMap,
-    fs::{self, File, OpenOptions},
+    fs,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
@@ -18,6 +18,8 @@ use std::{
     },
     time::{Duration, Instant, SystemTime},
 };
+#[cfg(not(target_os = "ios"))]
+use std::fs::{File, OpenOptions};
 
 use serde::Serialize;
 

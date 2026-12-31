@@ -566,7 +566,6 @@ impl Session {
                 self.phase = SessionPhase::Idle;
                 let mut resp = self.make_response(SessionEffect::None);
                 resp.consumed = true;
-                resp.pop_stroke = true;
                 resp.strokes_cleared = true;
                 resp.cancel_timer = true;
                 resp
@@ -848,7 +847,7 @@ mod tests {
         // Second backspace removes last stroke and returns to idle
         let bs2 = s.backspace();
         assert!(bs2.consumed);
-        assert!(bs2.pop_stroke);
+        assert!(!bs2.pop_stroke, "a cleared pad has no last stroke to remove");
         assert!(bs2.strokes_cleared);
         assert!(!bs2.need_recognize);
         assert_eq!(bs2.state.phase, SessionPhase::Idle);
@@ -1126,10 +1125,8 @@ mod tests {
                     SessionEffect::None | SessionEffect::Wait => {}
                 }
                 if resp.pop_stroke {
-                    *strokes = strokes.saturating_sub(1);
-                    if *strokes == 0 {
-                        *cur_wid = None;
-                    }
+                    assert!(!resp.strokes_cleared && *strokes > 1, "seed={seed}: pop on a cleared pad");
+                    *strokes -= 1;
                 }
                 if resp.strokes_cleared {
                     *strokes = 0;
