@@ -94,6 +94,42 @@ mod tests {
     }
 
     #[test]
+    fn legacy_update_runtime_fields_are_ignored_without_dropping_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(STATE_FILE),
+            r#"{
+                "auth_token": "test-token",
+                "user": {"id": 42},
+                "onboarding_completed": true,
+                "onboarding_initialized": true,
+                "legacy_imported": true,
+                "installed_packages": {"keytao": {"version": "v1"}},
+                "active_scheme": "keytao",
+                "exact_update_prereleases": true,
+                "exact_update_runtime": "flutter",
+                "app_update_runtime": "flutter",
+                "reduce_motion": true
+            }"#,
+        )
+        .unwrap();
+
+        let state = AppState::load(dir.path()).unwrap();
+        assert_eq!(state.auth_token.as_deref(), Some("test-token"));
+        assert_eq!(state.user, Some(serde_json::json!({"id": 42})));
+        assert_eq!(state.active_scheme.as_deref(), Some("keytao"));
+        assert_eq!(state.exact_update_prereleases, Some(true));
+        assert!(state.reduce_motion);
+
+        state.save(dir.path()).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join(STATE_FILE)).unwrap()).unwrap();
+        assert!(saved.get("exact_update_runtime").is_none());
+        assert!(saved.get("app_update_runtime").is_none());
+        assert_eq!(saved["exact_update_prereleases"], true);
+    }
+
+    #[test]
     fn dismissed_scheme_versions_survive_save_and_legacy_state_defaults_empty() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
@@ -145,11 +181,7 @@ pub struct AppState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_update_prereleases: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub app_update_runtime: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub exact_update_prereleases: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exact_update_runtime: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub website_origin: Option<String>,
     pub website_hidden: bool,
@@ -178,9 +210,7 @@ struct StoredAppState {
     installed_packages: Option<BTreeMap<String, InstalledPackage>>,
     active_scheme: Option<String>,
     app_update_prereleases: Option<bool>,
-    app_update_runtime: Option<String>,
     exact_update_prereleases: Option<bool>,
-    exact_update_runtime: Option<String>,
     website_origin: Option<String>,
     #[serde(default)]
     website_hidden: bool,
@@ -231,9 +261,7 @@ impl From<StoredAppState> for AppState {
             installed_packages,
             active_scheme,
             app_update_prereleases: state.app_update_prereleases,
-            app_update_runtime: state.app_update_runtime,
             exact_update_prereleases: state.exact_update_prereleases,
-            exact_update_runtime: state.exact_update_runtime,
             website_origin: state.website_origin,
             website_hidden: state.website_hidden,
             reduce_motion: state.reduce_motion,
