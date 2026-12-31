@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use keytao_handwriting::{
-    parse_candidates_json, RecognizeOptions, RecognizeOutcome, Recognizer, Session,
+    parse_candidates_json, RecognizeOptions, RecognizeOutcome, Recognizer, Session, SessionResponse,
 };
 
 use crate::{c_string_arg, guard, lock_ignore_poison, to_cstring};
@@ -28,7 +28,12 @@ fn sessions() -> &'static Mutex<HashMap<usize, Arc<Mutex<Session>>>> {
 }
 
 fn next_id() -> usize {
-    NEXT_HW_HANDLE_ID.fetch_add(1, Ordering::Relaxed)
+    loop {
+        let id = NEXT_HW_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
 }
 
 fn lookup_recognizer(handle: *mut c_void) -> Option<Arc<Recognizer>> {
@@ -47,13 +52,7 @@ fn lookup_session(handle: *mut c_void) -> Option<Arc<Mutex<Session>>> {
     lock_ignore_poison(sessions()).get(&id).cloned()
 }
 
-fn idle_session_json() -> *mut c_char {
-    let resp = Session::new().state_response();
-    let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
-    to_cstring(&json)
-}
-
-fn session_response_json(resp: keytao_handwriting::SessionResponse) -> *mut c_char {
+fn session_response_json(resp: SessionResponse) -> *mut c_char {
     let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
     to_cstring(&json)
 }
@@ -74,8 +73,8 @@ pub extern "C" fn keytao_handwriting_model_info_json() -> *mut c_char {
 }
 
 /// Return true if `path` (either the `handwriting-models` directory or the full
-/// `.onnx` file path) exists and matches the exact expected byte size and SHA-256
-/// of the iPhone handwriting model.
+/// `.kthw` model file path) exists and matches the exact expected byte size and
+/// SHA-256 of the iPhone handwriting model.
 #[no_mangle]
 pub extern "C" fn keytao_handwriting_model_is_ready(path: *const c_char) -> bool {
     guard("keytao_handwriting_model_is_ready", false, || {
@@ -113,7 +112,7 @@ pub extern "C" fn keytao_handwriting_models_dir(user_root: *const c_char) -> *mu
     )
 }
 
-/// Load a self-contained handwriting ONNX model from `path`.
+/// Load a self-contained handwriting model from `path`.
 ///
 /// Returns an opaque handle on success, or null if `path` is invalid or loading fails.
 /// Release all model memory with `keytao_handwriting_unload()`.
@@ -135,14 +134,14 @@ pub extern "C" fn keytao_handwriting_load_file(path: *const c_char) -> *mut c_vo
     })
 }
 
-/// Load a self-contained handwriting ONNX model from raw bytes.
+/// Load a self-contained handwriting model from raw bytes.
 ///
 /// # Safety
 /// When `len > 0`, `data` must point to `len` readable bytes for the duration of this call.
 #[no_mangle]
 pub extern "C" fn keytao_handwriting_load_bytes(data: *const u8, len: usize) -> *mut c_void {
     guard("keytao_handwriting_load_bytes", std::ptr::null_mut(), || {
-        if data.is_null() || len == 0 {
+        if data.is_null() || len == 0 || len > isize::MAX as usize {
             return std::ptr::null_mut();
         }
         let slice = unsafe { std::slice::from_raw_parts(data, len) };
@@ -234,6 +233,16 @@ pub extern "C" fn keytao_handwriting_recognize_json(
             let lens: &[u32] = if stroke_lengths.is_null() || stroke_count == 0 {
                 &[]
             } else {
+                if stroke_count > (isize::MAX as usize) / std::mem::size_of::<u32>() {
+                    let payload = serde_json::json!({
+                        "ok": false,
+                        "generation": generation,
+                        "cancelled": false,
+                        "error": "stroke_lengths length overflow",
+                        "candidates": [],
+                    });
+                    return to_cstring(&payload.to_string());
+                }
                 unsafe { std::slice::from_raw_parts(stroke_lengths, stroke_count) }
             };
             let opts = RecognizeOptions {
@@ -295,11 +304,11 @@ pub extern "C" fn keytao_handwriting_session_free(session: *mut c_void) {
 fn with_session(
     name: &str,
     session: *mut c_void,
-    f: impl FnOnce(&mut Session) -> keytao_handwriting::SessionResponse,
+    f: impl FnOnce(&mut Session) -> SessionResponse,
 ) -> *mut c_char {
     guard(name, std::ptr::null_mut(), || {
         let Some(entry) = lookup_session(session) else {
-            return idle_session_json();
+            return session_response_json(SessionResponse::idle());
         };
         let mut s = lock_ignore_poison(&entry);
         session_response_json(f(&mut s))
@@ -349,6 +358,11 @@ pub extern "C" fn keytao_handwriting_session_recognition_result_json(
         session,
         |s| {
             let raw = c_string_arg(candidates_json, "candidates_json").unwrap_or_default();
+            if keytao_handwriting::session::is_cancelled_recognition_json(&raw) {
+                let mut resp = s.state_response();
+                resp.stale = true;
+                return resp;
+            }
             let candidates = parse_candidates_json(&raw).unwrap_or_default();
             s.recognition_result(generation, candidates, elapsed_ms)
         },

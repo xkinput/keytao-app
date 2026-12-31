@@ -2,14 +2,15 @@
 //!
 //! Built on top of [`crate::download::download_with_progress_in_dir_with_prefix`]
 //! and [`crate::http_client`]. Single file per platform, verified by exact byte
-//! size and SHA-256 before atomic rename, protected against concurrent
-//! App/keyboard processes with an advisory file lock. Desktop platforms do not
-//! download any handwriting model.
+//! size and SHA-256 before atomic rename. Android coordinates App and `:ime`
+//! processes with an advisory file lock; iOS never uses `flock` (avoiding
+//! `0xdead10cc` kills in the App Group shared container) and relies on unique
+//! temp files + atomic rename + 1-hour leftover cleanup. Desktop platforms do
+//! not download any handwriting model.
 
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
-    io,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
@@ -36,13 +37,20 @@ pub const DOWNLOAD_STAGE: &str = "handwriting-model-download";
 pub const DONE_STAGE: &str = "handwriting-model-done";
 pub const SHARED_CONTAINER_ERROR: &str = "无法访问共享容器";
 
+#[cfg(not(target_os = "ios"))]
 const LOCK_FILE_NAME: &str = ".lock";
 /// Prefix owned exclusively by Rust downloads so cleanup never touches files
 /// staged elsewhere or belonging to another implementation (e.g. iOS Swift).
 const RUST_TEMP_PREFIX: &str = ".keytao-hw-dl-";
+/// On iOS (no `flock`), only remove temp leftovers older than one hour so a
+/// concurrent download in another process is never disturbed.
+#[cfg(any(target_os = "ios", test))]
+const TEMP_LEFTOVER_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 /// Match `cdn.rs`: no short wall-clock total timeout; rely on 30 s data/read timeout.
 const FILE_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+#[cfg(not(target_os = "ios"))]
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
+#[cfg(not(target_os = "ios"))]
 const LOCK_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_HANDWRITING_MODEL_BYTES: u64 = 32 * 1024 * 1024;
 
@@ -238,12 +246,15 @@ pub fn is_valid_installed(models_dir: &Path, target: &ModelTarget) -> bool {
     }
 }
 
-/// Clean up only leftover temp files created by Rust (`RUST_TEMP_PREFIX`).
-/// Never deletes `.lock`, the existing model file, or unrelated files.
-fn cleanup_rust_temp_leftovers(models_dir: &Path) {
+/// Clean up leftover temp files created by Rust (`RUST_TEMP_PREFIX`).
+/// When `min_age` is `Some(d)`, only files whose mtime is older than `d` are
+/// removed (used on iOS where no file lock is held). Never deletes `.lock`,
+/// the existing model file, or unrelated files.
+fn cleanup_rust_temp_leftovers_with_age(models_dir: &Path, min_age: Option<Duration>) {
     let Ok(entries) = fs::read_dir(models_dir) else {
         return;
     };
+    let now = SystemTime::now();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -251,46 +262,96 @@ fn cleanup_rust_temp_leftovers(models_dir: &Path) {
             continue;
         }
         let path = entry.path();
-        if let Ok(meta) = fs::symlink_metadata(&path)
-            && meta.is_file()
-        {
-            let _ = fs::remove_file(&path);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
         }
+        if let Some(max_age) = min_age {
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            let Ok(age) = now.duration_since(modified) else {
+                continue;
+            };
+            if age < max_age {
+                continue;
+            }
+        }
+        let _ = fs::remove_file(&path);
     }
 }
 
-/// If another process currently holds `.lock`, return the current byte size of
-/// its in-progress Rust temp file (`RUST_TEMP_PREFIX*`) in `models_dir`.
+fn cleanup_rust_temp_leftovers(models_dir: &Path) {
+    #[cfg(target_os = "ios")]
+    cleanup_rust_temp_leftovers_with_age(models_dir, Some(TEMP_LEFTOVER_MAX_AGE));
+    #[cfg(not(target_os = "ios"))]
+    cleanup_rust_temp_leftovers_with_age(models_dir, None);
+}
+
+/// On Android/Unix (not iOS): if another process currently holds `.lock`,
+/// return the current byte size of its in-progress Rust temp file. Uses a
+/// shared non-blocking try-lock (`LOCK_SH`) so concurrent status readers never
+/// collide with each other.
+///
+/// On iOS: never touches `.lock` (`0xdead10cc` safety); returns `None` so iOS
+/// status reports only `ready`, `missing`, own `downloading`, or `failed`.
 fn probe_other_process_download_bytes(models_dir: &Path) -> Option<u64> {
-    let lock_path = models_dir.join(LOCK_FILE_NAME);
-    let file = OpenOptions::new().read(true).open(&lock_path).ok()?;
-    match file.try_lock() {
-        Ok(()) => None,
-        Err(std::fs::TryLockError::WouldBlock) => {
-            let mut best = 0u64;
-            if let Ok(entries) = fs::read_dir(models_dir) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    if !name.to_string_lossy().starts_with(RUST_TEMP_PREFIX) {
-                        continue;
-                    }
-                    if let Ok(meta) = fs::symlink_metadata(entry.path())
-                        && meta.is_file()
-                    {
-                        best = best.max(meta.len());
+    #[cfg(target_os = "ios")]
+    {
+        let _ = models_dir;
+        None
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let lock_path = models_dir.join(LOCK_FILE_NAME);
+        let file = OpenOptions::new().read(true).open(&lock_path).ok()?;
+        match file.try_lock_shared() {
+            Ok(()) => None,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let mut best = 0u64;
+                if let Ok(entries) = fs::read_dir(models_dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        if !name.to_string_lossy().starts_with(RUST_TEMP_PREFIX) {
+                            continue;
+                        }
+                        if let Ok(meta) = fs::symlink_metadata(entry.path())
+                            && meta.is_file()
+                        {
+                            best = best.max(meta.len());
+                        }
                     }
                 }
+                Some(best)
             }
-            Some(best)
+            Err(std::fs::TryLockError::Error(_)) => None,
         }
-        Err(std::fs::TryLockError::Error(_)) => None,
     }
 }
 
+#[cfg(target_os = "ios")]
+struct DirFileLock;
+
+#[cfg(target_os = "ios")]
+impl DirFileLock {
+    async fn acquire(
+        models_dir: &Path,
+        _cancel_rx: Option<&mut tokio::sync::watch::Receiver<u64>>,
+    ) -> Result<Self, String> {
+        fs::create_dir_all(models_dir).map_err(|_| "无法创建手写模型目录".to_string())?;
+        exclude_from_ios_backup(models_dir);
+        Ok(Self)
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
 struct DirFileLock {
     _file: File,
 }
 
+#[cfg(not(target_os = "ios"))]
 impl DirFileLock {
     async fn acquire(
         models_dir: &Path,
@@ -330,7 +391,7 @@ impl DirFileLock {
                     }
                 }
                 Err(std::fs::TryLockError::Error(err))
-                    if err.kind() == io::ErrorKind::Unsupported =>
+                    if err.kind() == std::io::ErrorKind::Unsupported =>
                 {
                     return Ok(Self { _file: file });
                 }
@@ -661,33 +722,6 @@ pub fn cancel_in_dir(models_dir: Option<&Path>) {
     }
 }
 
-/// Delete the installed handwriting model and any Rust temp leftovers in `models_dir`.
-pub async fn delete_in_dir(models_dir: &Path, target: &ModelTarget) -> HandwritingModelStatus {
-    cancel_in_dir(Some(models_dir));
-    let key = dir_key(models_dir);
-    let active = {
-        let guard = manager().lock().unwrap_or_else(|e| e.into_inner());
-        guard.active.get(&key).cloned()
-    };
-    if let Some(run) = active {
-        run.finished.notified().await;
-    }
-
-    if models_dir.exists() {
-        if let Ok(_lock) = DirFileLock::acquire(models_dir, None).await {
-            let final_path = models_dir.join(&target.file_name);
-            let _ = fs::remove_file(&final_path);
-            cleanup_rust_temp_leftovers(models_dir);
-        }
-    }
-    {
-        let mut guard = manager().lock().unwrap_or_else(|e| e.into_inner());
-        guard.verified_cache.remove(&key);
-        guard.last_error.remove(&key);
-    }
-    status_in_dir(models_dir, target)
-}
-
 // ── Public Core-level entry points for Flutter bridge ────────────────────────
 
 fn resolve_core_target_and_dir(
@@ -725,14 +759,6 @@ pub async fn download(core: &Core, user_root: Option<&Path>) -> HandwritingModel
 pub fn cancel(core: &Core, user_root: Option<&Path>) {
     let dir = models_dir_for_core(core, user_root);
     cancel_in_dir(dir.as_deref());
-}
-
-pub async fn delete(core: &Core, user_root: Option<&Path>) -> HandwritingModelStatus {
-    let (target, dir) = match resolve_core_target_and_dir(core, user_root) {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
-    delete_in_dir(&dir, &target).await
 }
 
 #[cfg(test)]
@@ -806,7 +832,7 @@ mod tests {
     fn target_for(url: String, payload: &[u8]) -> ModelTarget {
         ModelTarget {
             id: "handwriting-test".into(),
-            file_name: "ppocrv6-test.onnx".into(),
+            file_name: "ppocrv6-test.kthw".into(),
             size: payload.len() as u64,
             sha256: sha256_hex(payload),
             url,
@@ -814,7 +840,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn downloads_verifies_replaces_broken_file_keeps_foreign_files_and_deletes() {
+    async fn downloads_verifies_replaces_broken_file_and_keeps_foreign_files() {
         let dir = tempfile::tempdir().unwrap();
         let models_dir = dir.path().join("handwriting-models");
         let payload = vec![0x5Au8; 16 * 1024];
@@ -852,11 +878,6 @@ mod tests {
         assert_eq!(again.state, "ready");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        // 4. Delete removes the model file and returns to missing.
-        let del = delete_in_dir(&models_dir, &target).await;
-        assert_eq!(del.state, "missing");
-        assert!(!models_dir.join(&target.file_name).exists());
-
         server.abort();
     }
 
@@ -866,20 +887,20 @@ mod tests {
         let models_dir = dir.path().join("handwriting-models");
         fs::create_dir_all(&models_dir).unwrap();
         let old_bytes = b"older-version-model-bytes";
-        fs::write(models_dir.join("ppocrv6-test.onnx"), old_bytes).unwrap();
+        fs::write(models_dir.join("ppocrv6-test.kthw"), old_bytes).unwrap();
 
         let target = ModelTarget {
             id: "handwriting-test".into(),
-            file_name: "ppocrv6-test.onnx".into(),
+            file_name: "ppocrv6-test.kthw".into(),
             size: 1024,
             sha256: "a".repeat(64),
-            url: "http://127.0.0.1:1/unreachable.onnx".into(),
+            url: "http://127.0.0.1:1/unreachable.kthw".into(),
         };
         assert_eq!(status_in_dir(&models_dir, &target).state, "missing");
         let st = download_in_dir(&models_dir, &target, None).await;
         assert_eq!(st.state, "failed");
         assert_eq!(
-            fs::read(models_dir.join("ppocrv6-test.onnx")).unwrap(),
+            fs::read(models_dir.join("ppocrv6-test.kthw")).unwrap(),
             old_bytes,
             "old model file must not be deleted before a new one is complete"
         );
@@ -966,10 +987,10 @@ mod tests {
 
         let target = ModelTarget {
             id: "handwriting-small".into(),
-            file_name: "ppocrv6-small.onnx".into(),
+            file_name: "ppocrv6-small.kthw".into(),
             size: 100,
             sha256: "0".repeat(64),
-            url: "https://127.0.0.1:1/never.onnx".into(),
+            url: "https://127.0.0.1:1/never.kthw".into(),
         };
         let md = models_dir.clone();
         let t = target.clone();
@@ -1155,5 +1176,56 @@ mod tests {
                 "error leaked ASCII/English text: {raw:?} -> {msg:?}"
             );
         }
+    }
+
+    #[test]
+    fn concurrent_status_readers_never_falsely_report_downloading() {
+        let dir = tempfile::tempdir().unwrap();
+        let models_dir = dir.path().join("handwriting-models");
+        fs::create_dir_all(&models_dir).unwrap();
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(models_dir.join(LOCK_FILE_NAME))
+            .unwrap();
+        let body = vec![0x42u8; 4096];
+        let target = target_for("https://dl.keytao.rea.ink/test.kthw".into(), &body);
+        fs::write(models_dir.join(&target.file_name), &body).unwrap();
+        assert_eq!(status_in_dir(&models_dir, &target).state, "ready");
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let md = models_dir.clone();
+            let t = target.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..2_000 {
+                    assert_eq!(status_in_dir(&md, &t).state, "ready");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn age_filtered_cleanup_keeps_fresh_temp_files_and_deletes_old_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let models_dir = dir.path().join("handwriting-models");
+        fs::create_dir_all(&models_dir).unwrap();
+        let fresh = models_dir.join(format!("{RUST_TEMP_PREFIX}fresh"));
+        let old = models_dir.join(format!("{RUST_TEMP_PREFIX}old"));
+        fs::write(&fresh, b"active").unwrap();
+        fs::write(&old, b"stale").unwrap();
+        let two_hours_ago = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+        let f = OpenOptions::new().write(true).open(&old).unwrap();
+        f.set_modified(two_hours_ago).unwrap();
+        drop(f);
+
+        cleanup_rust_temp_leftovers_with_age(&models_dir, Some(TEMP_LEFTOVER_MAX_AGE));
+        assert!(fresh.exists(), "fresh temp file must be kept");
+        assert!(!old.exists(), "temp file older than 1 hour must be removed");
     }
 }

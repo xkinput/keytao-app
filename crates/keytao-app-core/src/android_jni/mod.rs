@@ -2380,20 +2380,22 @@ static ANDROID_HW_SESSIONS: LazyLock<
 fn android_hw_jni_json(
     name: &str,
     mut env: JNIEnv<'_>,
-    fallback_json: String,
+    fallback: impl FnOnce() -> String,
     body: impl FnOnce(&mut JNIEnv<'_>) -> String,
 ) -> jstring {
-    let json = android_jni_guard(name, fallback_json, || body(&mut env));
-    if env.exception_check().unwrap_or(false) {
-        let _ = env.exception_clear();
-    }
-    jni_string(&mut env, &json)
-}
-
-#[cfg(target_os = "android")]
-fn android_hw_idle_session_json() -> String {
-    let resp = keytao_handwriting::Session::new().state_response();
-    serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string())
+    let mut fallback = Some(fallback);
+    let json = android_jni_guard(name, None, || Some(body(&mut env))).unwrap_or_else(|| {
+        fallback
+            .take()
+            .map(|f| f())
+            .unwrap_or_else(|| "{}".to_string())
+    });
+    android_jni_guard(name, std::ptr::null_mut(), || {
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        jni_string(&mut env, &json)
+    })
 }
 
 #[cfg(target_os = "android")]
@@ -2401,27 +2403,38 @@ fn android_hw_with_session(
     name: &str,
     env: JNIEnv<'_>,
     session: jlong,
-    f: impl FnOnce(&mut JNIEnv<'_>, &mut keytao_handwriting::Session) -> keytao_handwriting::SessionResponse,
+    f: impl FnOnce(
+        &mut JNIEnv<'_>,
+        &mut keytao_handwriting::Session,
+    ) -> keytao_handwriting::SessionResponse,
 ) -> jstring {
-    android_hw_jni_json(name, env, android_hw_idle_session_json(), |env| {
-        let entry = if session <= 0 {
-            None
-        } else {
-            ANDROID_HW_SESSIONS
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&session)
-                .cloned()
-        };
-        let resp = match entry {
-            Some(entry) => {
-                let mut guard = entry.lock().unwrap_or_else(PoisonError::into_inner);
-                f(env, &mut guard)
-            }
-            None => keytao_handwriting::Session::new().state_response(),
-        };
-        serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string())
-    })
+    android_hw_jni_json(
+        name,
+        env,
+        || {
+            serde_json::to_string(&keytao_handwriting::SessionResponse::idle())
+                .unwrap_or_else(|_| "{}".to_string())
+        },
+        |env| {
+            let entry = if session <= 0 {
+                None
+            } else {
+                ANDROID_HW_SESSIONS
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&session)
+                    .cloned()
+            };
+            let resp = match entry {
+                Some(entry) => {
+                    let mut guard = entry.lock().unwrap_or_else(PoisonError::into_inner);
+                    f(env, &mut guard)
+                }
+                None => keytao_handwriting::SessionResponse::idle(),
+            };
+            serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string())
+        },
+    )
 }
 
 #[cfg(target_os = "android")]
@@ -2508,74 +2521,115 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwri
     prefer_simplified: jboolean,
 ) -> jstring {
     let gen_u64 = generation.max(0) as u64;
-    let fallback = serde_json::json!({
-        "ok": false,
-        "generation": gen_u64,
-        "cancelled": false,
-        "error": "手写识别异常",
-        "candidates": [],
-    })
-    .to_string();
-    android_hw_jni_json("nativeHandwritingRecognize", env, fallback, |env| {
-        let pts = if points_xy.is_null() {
-            Vec::new()
-        } else {
-            match env.get_array_length(&points_xy) {
-                Ok(n) if n > 0 => {
-                    let mut buf = vec![0.0f32; n as usize];
-                    if env.get_float_array_region(&points_xy, 0, &mut buf).is_err() {
-                        buf.clear();
-                    }
-                    buf
-                }
-                _ => Vec::new(),
-            }
-        };
-        let lens: Vec<u32> = if stroke_lengths.is_null() {
-            Vec::new()
-        } else {
-            match env.get_array_length(&stroke_lengths) {
-                Ok(n) if n > 0 => {
-                    let mut buf = vec![0i32; n as usize];
-                    if env.get_int_array_region(&stroke_lengths, 0, &mut buf).is_err() {
-                        Vec::new()
-                    } else {
-                        buf.into_iter().map(|v| v.max(0) as u32).collect()
-                    }
-                }
-                _ => Vec::new(),
-            }
-        };
-        let opts = keytao_handwriting::RecognizeOptions {
-            area_width,
-            area_height,
-            max_candidates: max_candidates.max(0) as usize,
-            prefer_simplified: prefer_simplified != JNI_FALSE,
-            generation: Some(gen_u64),
-        };
-        let payload = match ANDROID_HANDWRITING_RECOGNIZER.recognize_flat(&pts, &lens, &opts) {
-            Ok(keytao_handwriting::RecognizeOutcome::Candidates(candidates)) => serde_json::json!({
-                "ok": true,
-                "generation": gen_u64,
-                "cancelled": false,
-                "candidates": candidates,
-            }),
-            Ok(keytao_handwriting::RecognizeOutcome::Cancelled) => serde_json::json!({
-                "ok": true,
-                "generation": gen_u64,
-                "cancelled": true,
-                "candidates": [],
-            }),
-            Err(err) => serde_json::json!({
+    android_hw_jni_json(
+        "nativeHandwritingRecognize",
+        env,
+        move || {
+            serde_json::json!({
                 "ok": false,
                 "generation": gen_u64,
                 "cancelled": false,
-                "error": err.to_string(),
+                "error": "手写识别异常",
                 "candidates": [],
-            }),
-        };
-        payload.to_string()
-    })
+            })
+            .to_string()
+        },
+        |env| {
+            let pts = if points_xy.is_null() {
+                Vec::new()
+            } else {
+                match env.get_array_length(&points_xy) {
+                    Ok(n) if n > 0 => {
+                        let mut buf = vec![0.0f32; n as usize];
+                        if env.get_float_array_region(&points_xy, 0, &mut buf).is_err() {
+                            return serde_json::json!({
+                                "ok": false,
+                                "generation": gen_u64,
+                                "cancelled": false,
+                                "error": "failed to read points_xy array",
+                                "candidates": [],
+                            })
+                            .to_string();
+                        }
+                        buf
+                    }
+                    Ok(_) => Vec::new(),
+                    Err(_) => {
+                        return serde_json::json!({
+                            "ok": false,
+                            "generation": gen_u64,
+                            "cancelled": false,
+                            "error": "failed to read points_xy length",
+                            "candidates": [],
+                        })
+                        .to_string();
+                    }
+                }
+            };
+            let lens: Vec<u32> = if stroke_lengths.is_null() {
+                Vec::new()
+            } else {
+                match env.get_array_length(&stroke_lengths) {
+                    Ok(n) if n > 0 => {
+                        let mut buf = vec![0i32; n as usize];
+                        if env.get_int_array_region(&stroke_lengths, 0, &mut buf).is_err() {
+                            return serde_json::json!({
+                                "ok": false,
+                                "generation": gen_u64,
+                                "cancelled": false,
+                                "error": "failed to read stroke_lengths array",
+                                "candidates": [],
+                            })
+                            .to_string();
+                        }
+                        buf.into_iter().map(|v| v.max(0) as u32).collect()
+                    }
+                    Ok(_) => Vec::new(),
+                    Err(_) => {
+                        return serde_json::json!({
+                            "ok": false,
+                            "generation": gen_u64,
+                            "cancelled": false,
+                            "error": "failed to read stroke_lengths length",
+                            "candidates": [],
+                        })
+                        .to_string();
+                    }
+                }
+            };
+            let opts = keytao_handwriting::RecognizeOptions {
+                area_width,
+                area_height,
+                max_candidates: max_candidates.max(0) as usize,
+                prefer_simplified: prefer_simplified != JNI_FALSE,
+                generation: Some(gen_u64),
+            };
+            let payload = match ANDROID_HANDWRITING_RECOGNIZER.recognize_flat(&pts, &lens, &opts) {
+                Ok(keytao_handwriting::RecognizeOutcome::Candidates(candidates)) => {
+                    serde_json::json!({
+                        "ok": true,
+                        "generation": gen_u64,
+                        "cancelled": false,
+                        "candidates": candidates,
+                    })
+                }
+                Ok(keytao_handwriting::RecognizeOutcome::Cancelled) => serde_json::json!({
+                    "ok": true,
+                    "generation": gen_u64,
+                    "cancelled": true,
+                    "candidates": [],
+                }),
+                Err(err) => serde_json::json!({
+                    "ok": false,
+                    "generation": gen_u64,
+                    "cancelled": false,
+                    "error": err.to_string(),
+                    "candidates": [],
+                }),
+            };
+            payload.to_string()
+        },
+    )
 }
 
 #[cfg(target_os = "android")]
@@ -2607,7 +2661,7 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwri
     android_hw_jni_json(
         "nativeHandwritingModelStatus",
         env,
-        android_hw_model_error_json("手写模型状态异常"),
+        || android_hw_model_error_json("手写模型状态异常"),
         |env| {
             let Some(target) = crate::handwriting_model::current_platform_target() else {
                 return serde_json::to_string(
@@ -2641,7 +2695,7 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwri
     android_hw_jni_json(
         "nativeHandwritingModelDownload",
         env,
-        android_hw_model_error_json("手写模型下载异常"),
+        || android_hw_model_error_json("手写模型下载异常"),
         |env| {
             let Some(target) = crate::handwriting_model::current_platform_target() else {
                 return serde_json::to_string(
@@ -2780,6 +2834,11 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeHandwri
         session,
         move |env, s| {
             let raw = optional_jni_raw_text(env, candidates_json).unwrap_or_default();
+            if keytao_handwriting::session::is_cancelled_recognition_json(&raw) {
+                let mut resp = s.state_response();
+                resp.stale = true;
+                return resp;
+            }
             let candidates = keytao_handwriting::parse_candidates_json(&raw).unwrap_or_default();
             s.recognition_result(gen_u64, candidates, elapsed)
         },

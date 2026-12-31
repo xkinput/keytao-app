@@ -675,8 +675,8 @@ char *keytao_handwriting_model_info_json(void);
 
 /**
  * Return true if `path` (either the `handwriting-models` directory or the full
- * `.onnx` file path) exists and matches the exact expected byte size and SHA-256
- * of the iPhone handwriting model.
+ * `.kthw` model file path) exists and matches the exact expected byte size and
+ * SHA-256 of the iPhone handwriting model.
  */
 bool keytao_handwriting_model_is_ready(const char *path);
 
@@ -688,7 +688,7 @@ bool keytao_handwriting_model_is_ready(const char *path);
 char *keytao_handwriting_models_dir(const char *user_root);
 
 /**
- * Load a self-contained handwriting ONNX model from `path`.
+ * Load a self-contained handwriting model from `path`.
  *
  * Returns an opaque handle on success, or null if `path` is invalid or loading fails.
  * Release all model memory with `keytao_handwriting_unload()`.
@@ -696,7 +696,7 @@ char *keytao_handwriting_models_dir(const char *user_root);
 void *keytao_handwriting_load_file(const char *path);
 
 /**
- * Load a self-contained handwriting ONNX model from raw bytes.
+ * Load a self-contained handwriting model from raw bytes.
  *
  * # Safety
  * When `len > 0`, `data` must point to `len` readable bytes for the duration of this call.

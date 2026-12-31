@@ -678,15 +678,15 @@ class _HandwritingBridgeApi implements RustLibApi {
   String? failNextDownloadWith;
 
   BigInt get _size => platform == BridgePlatform.ios
-      ? BigInt.from(1244425)
-      : BigInt.from(5633895);
+      ? BigInt.from(1241519)
+      : BigInt.from(5629081);
 
   String get _id =>
       platform == BridgePlatform.ios ? 'handwriting-tiny' : 'handwriting-small';
 
   String get _fileName => platform == BridgePlatform.ios
-      ? 'ppocrv6-tiny.onnx'
-      : 'ppocrv6-small.onnx';
+      ? 'ppocrv6-tiny.kthw'
+      : 'ppocrv6-small.kthw';
 
   HandwritingModelStatusDto missingStatus() => HandwritingModelStatusDto(
     state: 'missing',
@@ -829,14 +829,6 @@ class _HandwritingBridgeApi implements RustLibApi {
   @override
   Future<void> crateApiCoreCancelHandwritingModelDownload() async {
     calls.add('cancelHandwritingModelDownload');
-  }
-
-  @override
-  Future<HandwritingModelStatusDto>
-  crateApiCoreDeleteHandwritingModel() async {
-    calls.add('deleteHandwritingModel');
-    modelStatus = missingStatus();
-    return modelStatus;
   }
 
   @override

@@ -3151,14 +3151,6 @@ pub fn cancel_handwriting_model_download() -> Result<(), String> {
     Ok(())
 }
 
-pub async fn delete_handwriting_model() -> Result<HandwritingModelStatusDto, String> {
-    let state = runtime::state()?;
-    let user_root = state.host.user_root().ok();
-    Ok(handwriting_model_status_dto(
-        keytao_app_core::handwriting_model::delete(&state.core, user_root.as_deref()).await,
-    ))
-}
-
 #[flutter_rust_bridge::frb]
 pub struct TinyAsrLanguageDto {
     pub id: String,

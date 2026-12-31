@@ -1251,9 +1251,6 @@ Future<HandwritingModelStatusDto> downloadHandwritingModel() =>
 Future<void> cancelHandwritingModelDownload() =>
     RustLib.instance.api.crateApiCoreCancelHandwritingModelDownload();
 
-Future<HandwritingModelStatusDto> deleteHandwritingModel() =>
-    RustLib.instance.api.crateApiCoreDeleteHandwritingModel();
-
 Future<TinyAsrStatusDto> tinyAsrStatus({required bool checkRemote}) =>
     RustLib.instance.api.crateApiCoreTinyAsrStatus(checkRemote: checkRemote);
 
