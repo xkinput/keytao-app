@@ -74,6 +74,13 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(widget.controller.refreshHandwritingModelStatus());
+    }
+  }
+
+  @override
   void didUpdateWidget(covariant AppShell oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
@@ -327,6 +334,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
               targetId: 'voice-card',
             );
           }
+        case PendingAppRouteKind.handwritingModel:
+          openSkin(c, SkinTab.keyboard);
+          unawaited(c.openHandwritingModelDownload());
         case PendingAppRouteKind.page:
           c.selectPage(route.page);
       }

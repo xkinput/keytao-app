@@ -1663,6 +1663,9 @@ export async function syncSchemesCdn({
     // =========================================================================
     if (includeModels && handwritingModelsDir && Array.isArray(handwritingModels)) {
       const licenseLocalPath = path.join(handwritingModelsDir, HANDWRITING_LICENSE_FILE)
+      if (!fs.existsSync(licenseLocalPath)) {
+        throw new Error(`Missing handwriting model license: ${licenseLocalPath}`)
+      }
       for (const spec of handwritingModels) {
         await runStep(`model:${spec.id}`, async () => {
           const modelLocalPath = path.join(handwritingModelsDir, spec.fileName)
@@ -1673,10 +1676,8 @@ export async function syncSchemesCdn({
           const hashPrefix12 = sha256.slice(0, 12)
           const modelKey = `schemes/packages/models/${spec.id}/${hashPrefix12}/${spec.fileName}`
           await uploadImmutableIfAbsent(modelKey, modelLocalPath)
-          if (fs.existsSync(licenseLocalPath)) {
-            const licKey = `schemes/packages/models/${spec.id}/${hashPrefix12}/${HANDWRITING_LICENSE_FILE}`
-            await uploadImmutableIfAbsent(licKey, licenseLocalPath)
-          }
+          const licKey = `schemes/packages/models/${spec.id}/${hashPrefix12}/${HANDWRITING_LICENSE_FILE}`
+          await uploadImmutableIfAbsent(licKey, licenseLocalPath)
         })
       }
     }

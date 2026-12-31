@@ -9,22 +9,25 @@ The optional sentence model retains its original safetensors metadata, including
 dataset attribution. The [upstream notice](flutter_app/assets/licenses/chinese-ime-lm-NOTICE.txt)
 ships in the app.
 
-## Unicode CLDR Chinese emoji annotations
+## Unicode CLDR data
 
-`crates/keytao-theme/resources/emoji-keywords-zh.json` is derived from the
-Chinese (`zh`) annotations and derived annotations in Unicode CLDR 49.0.0,
-restricted to the emoji offered in `crates/keytao-theme/default-keyboard.yaml`.
-Keywords include the CLDR text-to-speech names; no additional keywords are added.
-
-Source: [unicode-org/cldr-json, revision 7d2b9cb11cec08f4d333ad73209deb3df0711c3b](https://github.com/unicode-org/cldr-json/tree/7d2b9cb11cec08f4d333ad73209deb3df0711c3b).
-Source files: `cldr-json/cldr-annotations-full/annotations/zh/annotations.json`
-and `cldr-json/cldr-annotations-derived-full/annotationsDerived/zh/annotations.json`.
-Regenerate with `python3 scripts/generate-emoji-keywords.py`; verify with `--check`.
+- `crates/keytao-theme/resources/emoji-keywords-zh.json` is derived from the
+  Chinese (`zh`) annotations and derived annotations in Unicode CLDR 49.0.0,
+  restricted to the emoji offered in `crates/keytao-theme/default-keyboard.yaml`.
+  Keywords include the CLDR text-to-speech names; no additional keywords are added.
+  Source: [unicode-org/cldr-json, revision 7d2b9cb11cec08f4d333ad73209deb3df0711c3b](https://github.com/unicode-org/cldr-json/tree/7d2b9cb11cec08f4d333ad73209deb3df0711c3b).
+  Source files: `cldr-json/cldr-annotations-full/annotations/zh/annotations.json`
+  and `cldr-json/cldr-annotations-derived-full/annotationsDerived/zh/annotations.json`.
+  Regenerate with `python3 scripts/generate-emoji-keywords.py`; verify with `--check`.
+- `crates/keytao-handwriting/src/simp.rs` embeds a Traditional-to-Simplified
+  character mapping table derived from Unicode CLDR/ICU Traditional-Simplified
+  transforms, restricted to pairs present in the PP-OCRv6 vocabulary.
 
 Copyright © 2015-2024 Unicode, Inc. Licensed under the Unicode License v3
 (`Unicode-3.0`). The complete upstream copyright and permission notice is in
-[`LICENSE-UNICODE.txt`](crates/keytao-theme/resources/LICENSE-UNICODE.txt), which is
-bundled with the index in the Android assets and iOS keyboard extension.
+[`LICENSE-UNICODE.txt`](crates/keytao-theme/resources/LICENSE-UNICODE.txt) and
+`flutter_app/assets/licenses/unicode-LICENSE.txt`, bundled in the App, Android
+assets, and iOS keyboard extension.
 
 ## Downloadable Snow Jiandao and LSSP Triple Pinyin
 

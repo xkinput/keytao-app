@@ -3332,3 +3332,31 @@ test("handwriting models upload immutable without manifest entry and survive pru
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test("handwriting model sync throws when LICENSE-APACHE-2.0.txt is missing", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "keytao-hw-cdn-nolic-"))
+  try {
+    fs.writeFileSync(path.join(dir, "ppocrv6-small.onnx"), Buffer.from("small", "utf8"))
+    fs.writeFileSync(path.join(dir, "ppocrv6-tiny.onnx"), Buffer.from("tiny", "utf8"))
+    const storage = createMemoryStorage()
+    await assert.rejects(
+      () =>
+        syncSchemesCdn({
+          storage,
+          includeModels: true,
+          pruneOldBlobs: false,
+          tinyAsr: null,
+          prebuiltSchemes: null,
+          handwritingModelsDir: dir,
+          fetchImpl: async () => new Response("not found", { status: 404 }),
+          downloadImpl: async () => {
+            throw new Error("no remote downloads expected")
+          },
+          logger: { warn: () => {} },
+        }),
+      /Missing handwriting model license/
+    )
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

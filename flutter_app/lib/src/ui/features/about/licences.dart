@@ -157,6 +157,13 @@ bundledLicences = [
       _read(['rten-LICENSE'], 'RTen · MIT OR Apache-2.0'),
     ]),
   ),
+  (
+    'Unicode CLDR',
+    'Unicode-3.0',
+    () => Future.wait([
+      _read(['unicode-LICENSE'], 'Unicode CLDR · Unicode-3.0'),
+    ]),
+  ),
 ];
 
 Future<void> showLicence(

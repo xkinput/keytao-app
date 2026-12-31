@@ -189,12 +189,16 @@ enum AiSubscriptionEntryReason {
   };
 }
 
-enum PendingAppRouteKind { page, voiceSettings }
+enum PendingAppRouteKind { page, voiceSettings, handwritingModel }
 
 class PendingAppRoute {
   const PendingAppRoute.voiceSettings()
     : kind = PendingAppRouteKind.voiceSettings,
       page = AppPage.settings;
+
+  const PendingAppRoute.handwritingModel()
+    : kind = PendingAppRouteKind.handwritingModel,
+      page = AppPage.skin;
 
   const PendingAppRoute.page(this.page) : kind = PendingAppRouteKind.page;
 
@@ -883,6 +887,11 @@ class AppController extends ChangeNotifier {
     _changed();
   }
 
+  void requestHandwritingModelRoute() {
+    _pendingRoute = const PendingAppRoute.handwritingModel();
+    _changed();
+  }
+
   void requestPageRoute(AppPage page) {
     if (_onboardingBlocking ||
         _routeConsumerCount > 0 ||
@@ -921,6 +930,10 @@ class AppController extends ChangeNotifier {
       return false;
     }
     final normalizedPath = uri.path.replaceAll(RegExp(r'^/+|/+$'), '');
+    if (normalizedPath == 'handwriting') {
+      requestHandwritingModelRoute();
+      return true;
+    }
     if (normalizedPath == 'ai') {
       requestPageRoute(AppPage.ai);
       return true;
@@ -1469,7 +1482,6 @@ class AppController extends ChangeNotifier {
   InstallProgressDto? handwritingModelProgress;
   String? handwritingModelError;
   bool handwritingModelBusy = false;
-  bool _handwritingModelDeleting = false;
   core.TinyAsrStatusDto? tinyAsr;
   String? tinyAsrError;
   bool _tinyAsrUpdating = false;
@@ -2609,8 +2621,7 @@ class AppController extends ChangeNotifier {
       (speechModelBusy && !_speechModelDeleting) ||
       speechModel?.kind == 'downloading';
   bool get isDownloadingHandwritingModel =>
-      (handwritingModelBusy && !_handwritingModelDeleting) ||
-      handwritingModel?.state == 'downloading';
+      handwritingModelBusy || handwritingModel?.state == 'downloading';
   bool get isHandwritingModelReady => handwritingModel?.state == 'ready';
   bool get showHandwritingModelBanner =>
       supportsHandwritingModel &&
@@ -2627,10 +2638,6 @@ class AppController extends ChangeNotifier {
         progress.percent > 0) {
       return progress.percent.clamp(0, 100) / 100;
     }
-    final status = handwritingModel;
-    if (status != null && status.total > BigInt.zero && status.done > BigInt.zero) {
-      return (status.done.toDouble() / status.total.toDouble()).clamp(0.0, 1.0);
-    }
     return null;
   }
 
@@ -2642,13 +2649,7 @@ class AppController extends ChangeNotifier {
         progress.message.trim().isNotEmpty) {
       return progress.message;
     }
-    final status = handwritingModel;
-    if (status != null && status.total > BigInt.zero) {
-      final doneMb = (status.done.toDouble() / 1000000).toStringAsFixed(1);
-      final totalMb = (status.total.toDouble() / 1000000).toStringAsFixed(1);
-      return '正在下载手写识别 $doneMb / $totalMb MB';
-    }
-    return '下载中';
+    return '正在下载手写识别…';
   }
 
   bool get currentKeyboardHasHandwriting {
@@ -10306,8 +10307,20 @@ class AppController extends ChangeNotifier {
     handwritingModel = status;
     if (status.state == 'ready' || status.state == 'unsupported') {
       handwritingModelError = null;
+    } else if (status.state == 'failed' &&
+        status.error?.trim().isNotEmpty == true) {
+      handwritingModelError = status.error;
     }
     _changed();
+  }
+
+  Future<void> openHandwritingModelDownload() async {
+    if (_disposed || !supportsHandwritingModel) return;
+    await refreshHandwritingModelStatus();
+    if (_disposed || handwritingModelBusy) return;
+    if (handwritingModel?.state != 'ready') {
+      unawaited(downloadHandwritingModel());
+    }
   }
 
   Future<bool> downloadHandwritingModel() async {
@@ -10315,7 +10328,6 @@ class AppController extends ChangeNotifier {
       return false;
     }
     handwritingModelBusy = true;
-    _handwritingModelDeleting = false;
     handwritingModelError = null;
     handwritingModelProgress = null;
     _changed();
@@ -10358,27 +10370,6 @@ class AppController extends ChangeNotifier {
     try {
       await core.cancelHandwritingModelDownload();
     } catch (_) {}
-  }
-
-  Future<bool> deleteHandwritingModel() async {
-    if (_disposed || !supportsHandwritingModel || handwritingModelBusy) {
-      return false;
-    }
-    handwritingModelBusy = true;
-    _handwritingModelDeleting = true;
-    handwritingModelError = null;
-    _changed();
-    try {
-      handwritingModel = await core.deleteHandwritingModel();
-      return handwritingModel?.state == 'missing';
-    } catch (failure) {
-      handwritingModelError = errorText(failure);
-      return false;
-    } finally {
-      handwritingModelBusy = false;
-      _handwritingModelDeleting = false;
-      _changed();
-    }
   }
 
   bool _keyboardHasHandwritingKey(String id) {

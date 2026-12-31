@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:keytao/src/app/controller.dart';
+import 'package:keytao/src/app/options.dart' show AppPage;
 import 'package:keytao/src/platform/android_host.dart';
 import 'package:keytao/src/rust/api/core.dart' show HandwritingModelStatusDto;
 import 'package:keytao/src/rust/api/types.dart';
@@ -299,7 +300,7 @@ void main() {
     );
   });
 
-  testWidgets('bundledLicences loads PP-OCRv6 / RTen texts cleanly', (
+  testWidgets('bundledLicences loads PP-OCRv6 / RTen and Unicode CLDR texts cleanly', (
     tester,
   ) async {
     final entry = bundledLicences.firstWhere(
@@ -311,6 +312,14 @@ void main() {
     expect(parts![0].text, contains('PP-OCRv6'));
     expect(parts[0].text, contains('Apache License'));
     expect(parts[1].text, contains('RTen'));
+
+    final unicodeEntry = bundledLicences.firstWhere(
+      (item) => item.$1 == 'Unicode CLDR',
+    );
+    expect(unicodeEntry.$2, 'Unicode-3.0');
+    final unicodeParts = await tester.runAsync(() => unicodeEntry.$3());
+    expect(unicodeParts, hasLength(1));
+    expect(unicodeParts![0].text, contains('Unicode, Inc.'));
   });
 
   test('layoutHasHandwritingKey detects handwriting keys and rejects others', () {
@@ -450,7 +459,7 @@ void main() {
   );
 
   testWidgets(
-    'iOS switch to custom handwriting keyboard succeeds even when download fails, offers retry, and supports delete',
+    'iOS switch to custom handwriting keyboard succeeds even when download fails and offers retry',
     (tester) async {
       final api = _HandwritingBridgeApi(
         hwLayoutJson: hwLayoutJson,
@@ -513,12 +522,50 @@ void main() {
         find.byKey(const ValueKey('handwriting-model-error-banner')),
         findsNothing,
       );
+    },
+  );
 
-      // Delete removes model cleanly on mobile.
-      final deleted = await c.deleteHandwritingModel();
-      expect(deleted, isTrue);
-      expect(api.calls, contains('deleteHandwritingModel'));
-      expect(c.handwritingModel?.state, 'missing');
+  testWidgets(
+    'iOS keytao://ime/handwriting deep-link opens keyboard page, shows banner, starts download, and refreshes on resume',
+    (tester) async {
+      final api = _HandwritingBridgeApi(
+        hwLayoutJson: hwLayoutJson,
+        themeJson: jsonEncode(theme),
+        platform: BridgePlatform.ios,
+      );
+      final gate = Completer<HandwritingModelStatusDto>();
+      api.downloadGate = gate;
+      RustLib.initMock(api: api);
+      addTearDown(RustLib.dispose);
+
+      final c = AppController(info: _bridgeInfo(BridgePlatform.ios))
+        ..keyboards = api.keyboards;
+      addTearDown(c.dispose);
+
+      expect(c.handleLuaActionUrl('keytao://ime/handwriting'), isTrue);
+      expect(c.pendingRoute?.kind, PendingAppRouteKind.handwritingModel);
+      expect(c.pendingRoute?.page, AppPage.skin);
+
+      // Drain route via openHandwritingModelDownload as AppShell does.
+      final route = c.takePendingRoute();
+      expect(route?.kind, PendingAppRouteKind.handwritingModel);
+      unawaited(c.openHandwritingModelDownload());
+      await tester.pump();
+      await tester.pump();
+
+      expect(api.calls, contains('handwritingModelStatus'));
+      expect(api.calls, contains('downloadHandwritingModel'));
+      expect(c.isDownloadingHandwritingModel, isTrue);
+      expect(c.showHandwritingModelBanner, isTrue);
+
+      // Finish download and verify refreshHandwritingModelStatus re-reads status on resume.
+      gate.complete(api.readyStatus());
+      await tester.pumpAndSettle();
+      expect(c.isHandwritingModelReady, isTrue);
+
+      api.calls.clear();
+      await c.refreshHandwritingModelStatus();
+      expect(api.calls, contains('handwritingModelStatus'));
     },
   );
 
@@ -549,7 +596,6 @@ void main() {
       expect(api.calls, isNot(contains('handwritingModelStatus')));
       expect(api.calls, isNot(contains('downloadHandwritingModel')));
       expect(await c.downloadHandwritingModel(), isFalse);
-      expect(await c.deleteHandwritingModel(), isFalse);
 
       c.dispose();
       RustLib.dispose();
