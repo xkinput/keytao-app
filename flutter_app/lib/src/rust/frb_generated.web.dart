@@ -168,6 +168,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  CodeSuggestionDto dco_decode_box_autoadd_code_suggestion_dto(dynamic raw);
+
+  @protected
   DebugLogFileDto dco_decode_box_autoadd_debug_log_file_dto(dynamic raw);
 
   @protected
@@ -712,6 +715,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   dco_decode_opt_box_autoadd_cloud_transfer_progress_dto(dynamic raw);
 
   @protected
+  CodeSuggestionDto? dco_decode_opt_box_autoadd_code_suggestion_dto(
+    dynamic raw,
+  );
+
+  @protected
   DebugLogFileDto? dco_decode_opt_box_autoadd_debug_log_file_dto(dynamic raw);
 
   @protected
@@ -1133,6 +1141,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   CloudTransferProgressDto sse_decode_box_autoadd_cloud_transfer_progress_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  CodeSuggestionDto sse_decode_box_autoadd_code_suggestion_dto(
     SseDeserializer deserializer,
   );
 
@@ -1849,6 +1862,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  CodeSuggestionDto? sse_decode_opt_box_autoadd_code_suggestion_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   DebugLogFileDto? sse_decode_opt_box_autoadd_debug_log_file_dto(
     SseDeserializer deserializer,
   );
@@ -2387,6 +2405,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_cloud_transfer_progress_dto(
     CloudTransferProgressDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_code_suggestion_dto(
+    CodeSuggestionDto self,
     SseSerializer serializer,
   );
 
@@ -3260,6 +3284,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_cloud_transfer_progress_dto(
     CloudTransferProgressDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_code_suggestion_dto(
+    CodeSuggestionDto? self,
     SseSerializer serializer,
   );
 

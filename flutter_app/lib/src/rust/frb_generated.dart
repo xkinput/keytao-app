@@ -1009,7 +1009,7 @@ abstract class RustLibApi extends BaseApi {
     required String note,
   });
 
-  Future<CodeSuggestionDto> crateApiCoreSuggestKeytaoCodes({
+  Future<CodeSuggestionDto?> crateApiCoreSuggestKeytaoCodes({
     required String word,
   });
 
@@ -9400,7 +9400,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  Future<CodeSuggestionDto> crateApiCoreSuggestKeytaoCodes({
+  Future<CodeSuggestionDto?> crateApiCoreSuggestKeytaoCodes({
     required String word,
   }) {
     return handler.executeNormal(
@@ -9416,7 +9416,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           );
         },
         codec: SseCodec(
-          decodeSuccessData: sse_decode_code_suggestion_dto,
+          decodeSuccessData: sse_decode_opt_box_autoadd_code_suggestion_dto,
           decodeErrorData: null,
         ),
         constMeta: kCrateApiCoreSuggestKeytaoCodesConstMeta,
@@ -10590,6 +10590,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_cloud_transfer_progress_dto(raw);
+  }
+
+  @protected
+  CodeSuggestionDto dco_decode_box_autoadd_code_suggestion_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_code_suggestion_dto(raw);
   }
 
   @protected
@@ -12284,6 +12290,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  CodeSuggestionDto? dco_decode_opt_box_autoadd_code_suggestion_dto(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_code_suggestion_dto(raw);
+  }
+
+  @protected
   DebugLogFileDto? dco_decode_opt_box_autoadd_debug_log_file_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_debug_log_file_dto(raw);
@@ -13610,6 +13624,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_cloud_transfer_progress_dto(deserializer));
+  }
+
+  @protected
+  CodeSuggestionDto sse_decode_box_autoadd_code_suggestion_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_code_suggestion_dto(deserializer));
   }
 
   @protected
@@ -15859,6 +15881,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  CodeSuggestionDto? sse_decode_opt_box_autoadd_code_suggestion_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_code_suggestion_dto(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
   DebugLogFileDto? sse_decode_opt_box_autoadd_debug_log_file_dto(
     SseDeserializer deserializer,
   ) {
@@ -17376,6 +17411,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_cloud_transfer_progress_dto(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_code_suggestion_dto(
+    CodeSuggestionDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_code_suggestion_dto(self, serializer);
   }
 
   @protected
@@ -19226,6 +19270,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self != null, serializer);
     if (self != null) {
       sse_encode_box_autoadd_cloud_transfer_progress_dto(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_code_suggestion_dto(
+    CodeSuggestionDto? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_code_suggestion_dto(self, serializer);
     }
   }
 

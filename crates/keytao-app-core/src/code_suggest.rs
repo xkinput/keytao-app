@@ -62,12 +62,22 @@ pub fn normalize_word(word: &str) -> Option<&str> {
     Some(trimmed)
 }
 
+/// Normalizes an API code: trims whitespace, lowercases ASCII, and drops empty
+/// codes or any code containing whitespace or non-ASCII-graphic characters.
+pub fn normalize_code(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
 /// Parses a `/api/phrases/infer` JSON payload defensively:
 /// missing fields and unknown fields are ignored, and wrong types in one entry
-/// never drop sibling entries.
-pub fn parse_code_suggest_response(bytes: &[u8]) -> CodeSuggestionResult {
-    let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(bytes) else {
-        return CodeSuggestionResult::default();
+/// never drop sibling entries. Returns `None` when the payload is not a JSON object.
+pub fn try_parse_code_suggest_response(bytes: &[u8]) -> Option<CodeSuggestionResult> {
+    let Value::Object(root) = serde_json::from_slice::<Value>(bytes).ok()? else {
+        return None;
     };
 
     let mut first_occupant: HashMap<String, String> = HashMap::new();
@@ -79,8 +89,7 @@ pub fn parse_code_suggest_response(bytes: &[u8]) -> CodeSuggestionResult {
             let Some(code) = obj
                 .get("code")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .and_then(normalize_code)
             else {
                 continue;
             };
@@ -95,7 +104,7 @@ pub fn parse_code_suggest_response(bytes: &[u8]) -> CodeSuggestionResult {
                     .filter(|s| !s.is_empty())
             }) {
                 first_occupant
-                    .entry(code.to_owned())
+                    .entry(code)
                     .or_insert_with(|| owner.to_owned());
             }
         }
@@ -105,29 +114,24 @@ pub fn parse_code_suggest_response(bytes: &[u8]) -> CodeSuggestionResult {
     let mut codes = Vec::new();
     if let Some(entries) = root.get("codes").and_then(Value::as_array) {
         for entry in entries {
-            let Some(code) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            let Some(code) = entry.as_str().and_then(normalize_code) else {
                 continue;
             };
-            if seen.insert(code.to_owned()) {
-                let taken_by = first_occupant.get(code).cloned();
-                codes.push(CodeSuggestionItem {
-                    code: code.to_owned(),
-                    taken_by,
-                });
+            if seen.insert(code.clone()) {
+                let taken_by = first_occupant.get(&code).cloned();
+                codes.push(CodeSuggestionItem { code, taken_by });
             }
         }
     }
 
     if codes.is_empty() {
-        return CodeSuggestionResult::default();
+        return Some(CodeSuggestionResult::default());
     }
 
     let raw_suggestion = root
         .get("suggestion")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+        .and_then(normalize_code);
 
     let suggestion = raw_suggestion
         .filter(|code| !first_occupant.contains_key(code))
@@ -138,7 +142,41 @@ pub fn parse_code_suggest_response(bytes: &[u8]) -> CodeSuggestionResult {
                 .map(|item| item.code.clone())
         });
 
-    CodeSuggestionResult { suggestion, codes }
+    Some(CodeSuggestionResult { suggestion, codes })
+}
+
+pub fn parse_code_suggest_response(bytes: &[u8]) -> CodeSuggestionResult {
+    try_parse_code_suggest_response(bytes).unwrap_or_default()
+}
+
+/// Reference chip ordering shared across all platforms:
+/// 1. Codes already taken by the same word (`已收录`)
+/// 2. Free codes, with `result.suggestion` promoted to the front
+/// 3. Codes taken by other words
+pub fn order_chips(result: &CodeSuggestionResult, word: &str) -> Vec<CodeSuggestionItem> {
+    let trimmed_word = word.trim();
+    let mut same_word = Vec::new();
+    let mut free = Vec::new();
+    let mut taken_other = Vec::new();
+    for item in &result.codes {
+        match item.taken_by.as_deref() {
+            None => free.push(item.clone()),
+            Some(owner) if !trimmed_word.is_empty() && owner == trimmed_word => {
+                same_word.push(item.clone());
+            }
+            Some(_) => taken_other.push(item.clone()),
+        }
+    }
+    if let Some(preferred) = result.suggestion.as_deref()
+        && let Some(idx) = free.iter().position(|item| item.code == preferred)
+        && idx > 0
+    {
+        let chosen = free.remove(idx);
+        free.insert(0, chosen);
+    }
+    same_word.extend(free);
+    same_word.extend(taken_other);
+    same_word
 }
 
 fn build_client() -> Result<reqwest::Client, String> {
@@ -150,7 +188,10 @@ fn build_client() -> Result<reqwest::Client, String> {
     })
 }
 
-pub async fn fetch_code_suggestions(word: &str) -> CodeSuggestionResult {
+/// Fetches code suggestions for `word`.
+/// Returns `None` on network/HTTP/timeout/parse failure (not cacheable) and
+/// `Some(result)` when the server returned a valid JSON object (including empty `codes`).
+pub async fn fetch_code_suggestions(word: &str) -> Option<CodeSuggestionResult> {
     fetch_code_suggestions_at(INFER_ENDPOINT, word, REQUEST_TIMEOUT, MAX_RESPONSE_BYTES).await
 }
 
@@ -159,13 +200,9 @@ async fn fetch_code_suggestions_at(
     word: &str,
     timeout: Duration,
     max_bytes: usize,
-) -> CodeSuggestionResult {
-    let Some(word) = normalize_word(word) else {
-        return CodeSuggestionResult::default();
-    };
-    let Ok(client) = build_client() else {
-        return CodeSuggestionResult::default();
-    };
+) -> Option<CodeSuggestionResult> {
+    let word = normalize_word(word)?;
+    let client = build_client().ok()?;
     let request = async {
         let mut response = client
             .get(endpoint)
@@ -189,13 +226,9 @@ async fn fetch_code_suggestions_at(
             }
             body.extend_from_slice(&chunk);
         }
-        Some(parse_code_suggest_response(&body))
+        try_parse_code_suggest_response(&body)
     };
-    tokio::time::timeout(timeout, request)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+    tokio::time::timeout(timeout, request).await.ok().flatten()
 }
 
 thread_local! {
@@ -204,22 +237,18 @@ thread_local! {
 }
 
 /// Blocking lookup for JNI callers running on a background thread without starting the IME engine.
-pub fn suggest_codes_blocking(word: &str) -> CodeSuggestionResult {
-    if normalize_word(word).is_none() {
-        return CodeSuggestionResult::default();
-    }
+pub fn suggest_codes_blocking(word: &str) -> Option<CodeSuggestionResult> {
+    normalize_word(word)?;
     CODE_SUGGEST_RUNTIME.with(|runtime| {
         runtime
             .as_ref()
-            .map(|rt| rt.block_on(fetch_code_suggestions(word)))
-            .unwrap_or_default()
+            .and_then(|rt| rt.block_on(fetch_code_suggestions(word)))
     })
 }
 
-pub fn suggest_codes_json(word: Option<&str>) -> String {
-    let result = word.map(suggest_codes_blocking).unwrap_or_default();
-    serde_json::to_string(&result)
-        .unwrap_or_else(|_| r#"{"suggestion":null,"codes":[]}"#.to_owned())
+pub fn suggest_codes_json(word: Option<&str>) -> Option<String> {
+    let result = word.and_then(suggest_codes_blocking)?;
+    serde_json::to_string(&result).ok()
 }
 
 #[cfg(test)]
@@ -348,8 +377,70 @@ mod tests {
         assert_eq!(normalize_word("𠀀"), Some("𠀀"));
     }
 
+    #[test]
+    fn shared_parity_fixture_c1_to_c7() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../fixtures/code_suggest_parity.json")).unwrap();
+
+        for case in fixture["parseCases"].as_array().unwrap() {
+            let id = case["id"].as_str().unwrap();
+            let word = case["word"].as_str().unwrap();
+            let raw = case["rawApiJson"].as_str().unwrap();
+            let parsed = try_parse_code_suggest_response(raw.as_bytes())
+                .unwrap_or_else(|| panic!("{id}: expected valid JSON object"));
+
+            let expected_sug = case["expectedSuggestion"].as_str();
+            assert_eq!(parsed.suggestion.as_deref(), expected_sug, "{id}: suggestion");
+
+            let expected_norm_codes: Vec<CodeSuggestionItem> = case["normalizedResult"]["codes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| CodeSuggestionItem {
+                    code: c["code"].as_str().unwrap().to_owned(),
+                    taken_by: c["taken_by"].as_str().map(str::to_owned),
+                })
+                .collect();
+            assert_eq!(parsed.codes, expected_norm_codes, "{id}: normalized codes");
+
+            let ordered = order_chips(&parsed, word);
+            let expected_chips: Vec<&str> = case["expectedChips"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["code"].as_str().unwrap())
+                .collect();
+            let actual_chips: Vec<&str> = ordered.iter().map(|c| c.code.as_str()).collect();
+            assert_eq!(actual_chips, expected_chips, "{id}: chip order");
+
+            for (actual, expected) in ordered.iter().zip(case["expectedChips"].as_array().unwrap()) {
+                let expected_taken = expected["taken"].as_bool().unwrap();
+                assert_eq!(actual.taken_by.is_some(), expected_taken, "{id}: taken flag");
+                let actual_secondary = actual.taken_by.as_deref().map(|owner| {
+                    if owner == word.trim() {
+                        "已收录"
+                    } else {
+                        owner
+                    }
+                });
+                assert_eq!(
+                    actual_secondary,
+                    expected["secondary"].as_str(),
+                    "{id}: chip secondary"
+                );
+            }
+        }
+
+        for case in fixture["wordValidationCases"].as_array().unwrap() {
+            let id = case["id"].as_str().unwrap();
+            let input = case["input"].as_str().unwrap();
+            let expected = case["expected"].as_str();
+            assert_eq!(normalize_word(input), expected, "{id}: normalize_word");
+        }
+    }
+
     #[tokio::test]
-    async fn http_fetch_sends_no_identifying_headers_and_enforces_limits() {
+    async fn http_fetch_sends_no_identifying_headers_and_distinguishes_empty_from_failure() {
         // 1. Happy path: verify URL encoding and absence of auth/cookie/user-agent headers.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -368,7 +459,9 @@ mod tests {
             req
         });
         let url = format!("http://{addr}/api/phrases/infer");
-        let res = fetch_code_suggestions_at(&url, " 方案库 ", Duration::from_secs(2), 64 * 1024).await;
+        let res = fetch_code_suggestions_at(&url, " 方案库 ", Duration::from_secs(2), 64 * 1024)
+            .await
+            .expect("happy path must return Some");
         let req_text = server.await.unwrap();
         assert!(req_text.starts_with("GET /api/phrases/infer?word=%E6%96%B9%E6%A1%88%E5%BA%93 HTTP/1.1"));
         let lower = req_text.to_ascii_lowercase();
@@ -377,7 +470,41 @@ mod tests {
         assert!(!lower.contains("user-agent:"));
         assert_eq!(res.suggestion.as_deref(), Some("fxko"));
 
-        // 2. Oversized response is rejected.
+        // 2. Valid empty JSON object ("nothing found") returns Some(empty), distinct from failure.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"codes":[],"suggestion":null}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let url = format!("http://{addr}/api/phrases/infer");
+        let empty_ok = fetch_code_suggestions_at(&url, "方案库", Duration::from_secs(2), 64 * 1024).await;
+        assert_eq!(empty_ok, Some(CodeSuggestionResult::default()));
+
+        // 3. HTTP 500 error returns None (failed, not cacheable).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        });
+        let url = format!("http://{addr}/api/phrases/infer");
+        let server_err = fetch_code_suggestions_at(&url, "方案库", Duration::from_secs(2), 64 * 1024).await;
+        assert_eq!(server_err, None);
+
+        // 4. Oversized response is rejected as failure (None).
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -394,9 +521,9 @@ mod tests {
         });
         let url = format!("http://{addr}/api/phrases/infer");
         let too_big = fetch_code_suggestions_at(&url, "方案库", Duration::from_secs(2), 32).await;
-        assert_eq!(too_big, CodeSuggestionResult::default());
+        assert_eq!(too_big, None);
 
-        // 3. Slow server times out cleanly and returns empty result.
+        // 5. Slow server times out cleanly and returns None (failed, not cacheable).
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -405,10 +532,10 @@ mod tests {
         });
         let url = format!("http://{addr}/api/phrases/infer");
         let timed_out = fetch_code_suggestions_at(&url, "方案库", Duration::from_millis(120), 64 * 1024).await;
-        assert_eq!(timed_out, CodeSuggestionResult::default());
+        assert_eq!(timed_out, None);
 
-        // 4. Invalid word makes no network request at all.
+        // 6. Invalid word makes no network request at all (None).
         let skipped = fetch_code_suggestions_at(&url, "english", Duration::from_millis(120), 64 * 1024).await;
-        assert_eq!(skipped, CodeSuggestionResult::default());
+        assert_eq!(skipped, None);
     }
 }

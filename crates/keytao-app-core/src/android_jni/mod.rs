@@ -124,8 +124,8 @@ pub extern "system" fn Java_ink_rea_keytao_1app_KeytaoNativeBridge_nativeSuggest
 ) -> jstring {
     android_jni_guard("nativeSuggestKeytaoCodes", std::ptr::null_mut(), || {
         let word = optional_jni_raw_text(&mut env, word);
-        let response = crate::code_suggest::suggest_codes_json(word.as_deref());
-        jni_string(&mut env, &response)
+        crate::code_suggest::suggest_codes_json(word.as_deref())
+            .map_or(std::ptr::null_mut(), |json| jni_string(&mut env, &json))
     })
 }
 
