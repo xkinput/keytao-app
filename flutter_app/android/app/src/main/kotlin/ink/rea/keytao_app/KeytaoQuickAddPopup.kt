@@ -329,6 +329,12 @@ class KeytaoQuickAddPopup(
         keyboardTheme?.accentColor?.toArgb()
             ?: if (dark) Color.parseColor("#6EA8FF") else Color.parseColor("#3F6FD8")
 
+    /** The accent comes from the theme, so the ink of the button follows its brightness, not the day/night mode. */
+    private fun resolveSaveInk(accent: Int): Int = KeytaoColorMath.readableForeground(
+        preferred = KeytaoRgba(255, 255, 255, 255),
+        over = KeytaoRgba(Color.red(accent), Color.green(accent), Color.blue(accent), 255),
+    ).let { Color.rgb(it.red, it.green, it.blue) }
+
     private fun dp(value: Float): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, context.resources.displayMetrics).roundToInt()
 
@@ -678,7 +684,7 @@ class KeytaoQuickAddPopup(
         val mutedInk = if (dark) Color.parseColor("#9BA6B8") else Color.parseColor("#7B8798")
         val closeInk = if (dark) Color.parseColor("#B6C0D0") else Color.parseColor("#445466")
         val accent = resolveAccent(dark)
-        val saveInk = if (dark) Color.parseColor("#111722") else Color.WHITE
+        val saveInk = resolveSaveInk(accent)
 
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -929,7 +935,7 @@ class KeytaoQuickAddPopup(
         val errColor = if (dark) Color.parseColor("#F87171") else Color.parseColor("#DC2626")
         val titleInk = if (dark) Color.parseColor("#F3F6FB") else Color.parseColor("#1C1F26")
         val mutedInk = if (dark) Color.parseColor("#9BA6B8") else Color.parseColor("#7B8798")
-        val saveInk = if (dark) Color.parseColor("#111722") else Color.WHITE
+        val saveInk = resolveSaveInk(accent)
 
         saveButton.setTextColor(saveInk)
         saveButton.background = GradientDrawable().apply {
