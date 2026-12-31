@@ -1361,15 +1361,6 @@ pub async fn set_app_update_prereleases(enabled: bool) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-pub async fn set_app_update_runtime(runtime_name: String) -> Result<String, String> {
-    let parsed = keytao_app_core::env::AppRuntime::from_str_opt(&runtime_name)
-        .ok_or_else(|| format!("Unsupported app update runtime: {runtime_name}"))?;
-    keytao_app_core::update::set_app_update_runtime(&runtime::state()?.core, parsed.as_str())
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(parsed.as_str().to_string())
-}
-
 pub fn set_website_settings(origin: String, hidden: bool) -> Result<(), String> {
     if !matches!(
         origin.as_str(),

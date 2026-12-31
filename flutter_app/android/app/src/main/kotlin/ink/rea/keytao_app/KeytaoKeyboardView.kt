@@ -2656,12 +2656,13 @@ class KeytaoKeyboardView @JvmOverloads constructor(
         return when {
             emojiSearchQuery != null -> CandidateBarContent.UNIFIED_SEARCH
             rimePanelOpen -> CandidateBarContent.FUNCTION_PANEL
+            // The page draws its own tabs in the bar; a message would lie on top of them.
+            !state.isPackageSwitcher && usesFullHeightSymbolKeyboard() -> CandidateBarContent.FULL_HEIGHT_SYMBOL_KEYBOARD
             visibleDeploymentHint != null -> CandidateBarContent.STATUS_MESSAGE
             candidateMenu != null -> CandidateBarContent.CANDIDATE_MENU
-            functionPanelActive -> CandidateBarContent.FUNCTION_PANEL
-            handwritingCandidates.isNotEmpty() -> CandidateBarContent.CANDIDATES
+            handwritingCandidates.isNotEmpty() && !functionPanelActive -> CandidateBarContent.CANDIDATES
             message != null -> CandidateBarContent.STATUS_MESSAGE
-            !state.isPackageSwitcher && usesFullHeightSymbolKeyboard() -> CandidateBarContent.FULL_HEIGHT_SYMBOL_KEYBOARD
+            functionPanelActive -> CandidateBarContent.FUNCTION_PANEL
             panelModel.candidates.isNotEmpty() || aiRowModel.isTypingVisible() -> CandidateBarContent.CANDIDATES
             !backspacePreviewText.isNullOrEmpty() -> CandidateBarContent.BACKSPACE_HINT
             shouldShowClipboardSuggestionBar(

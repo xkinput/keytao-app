@@ -587,11 +587,6 @@ Future<AppUpdateDto> checkAppUpdate() =>
 Future<void> setAppUpdatePrereleases({required bool enabled}) =>
     RustLib.instance.api.crateApiCoreSetAppUpdatePrereleases(enabled: enabled);
 
-Future<String> setAppUpdateRuntime({required String runtimeName}) => RustLib
-    .instance
-    .api
-    .crateApiCoreSetAppUpdateRuntime(runtimeName: runtimeName);
-
 Future<void> setWebsiteSettings({
   required String origin,
   required bool hidden,

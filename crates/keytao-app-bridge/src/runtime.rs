@@ -88,8 +88,6 @@ pub(crate) fn initialize(config: BridgeConfig) -> Result<BridgeInfo, String> {
                     .into_owned(),
             ),
             app_update_prereleases: keytao_app_core::update::includes_prereleases(&state.core),
-            app_update_runtime: keytao_app_core::update::update_runtime_str(&state.core)
-                .to_string(),
             website_origin: preferences.website_origin,
             website_hidden: preferences.website_hidden,
             reduce_motion: preferences.reduce_motion,
@@ -116,7 +114,6 @@ pub(crate) fn initialize(config: BridgeConfig) -> Result<BridgeInfo, String> {
                     .into_owned(),
             ),
             app_update_prereleases: keytao_app_core::update::includes_prereleases(&core),
-            app_update_runtime: keytao_app_core::update::update_runtime_str(&core).to_string(),
             website_origin: preferences.website_origin,
             website_hidden: preferences.website_hidden,
             reduce_motion: preferences.reduce_motion,

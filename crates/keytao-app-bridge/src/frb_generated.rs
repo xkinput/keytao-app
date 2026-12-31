@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1271822175;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -275078721;
 
 // Section: executor
 
@@ -7921,43 +7921,6 @@ fn wire__crate__api__core__set_app_update_prereleases_impl(
         },
     )
 }
-fn wire__crate__api__core__set_app_update_runtime_impl(
-    port_: flutter_rust_bridge::for_generated::MessagePort,
-    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
-    rust_vec_len_: i32,
-    data_len_: i32,
-) {
-    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
-        flutter_rust_bridge::for_generated::TaskInfo {
-            debug_name: "set_app_update_runtime",
-            port: Some(port_),
-            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
-        },
-        move || {
-            let message = unsafe {
-                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
-                    ptr_,
-                    rust_vec_len_,
-                    data_len_,
-                )
-            };
-            let mut deserializer =
-                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
-            let api_runtime_name = <String>::sse_decode(&mut deserializer);
-            deserializer.end();
-            move |context| async move {
-                transform_result_sse::<_, String>(
-                    (move || async move {
-                        let output_ok =
-                            crate::api::core::set_app_update_runtime(api_runtime_name).await?;
-                        std::result::Result::Ok(output_ok)
-                    })()
-                    .await,
-                )
-            }
-        },
-    )
-}
 fn wire__crate__api__core__set_candidate_page_size_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -10715,9 +10678,7 @@ impl SseDecode for crate::api::types::AppUpdateDto {
         let mut var_releaseUrl = <String>::sse_decode(deserializer);
         let mut var_installMode = <Option<String>>::sse_decode(deserializer);
         let mut var_tagName = <String>::sse_decode(deserializer);
-        let mut var_runtime = <String>::sse_decode(deserializer);
         let mut var_channel = <String>::sse_decode(deserializer);
-        let mut var_currentRuntime = <String>::sse_decode(deserializer);
         let mut var_notes = <String>::sse_decode(deserializer);
         return crate::api::types::AppUpdateDto {
             has_update: var_hasUpdate,
@@ -10726,9 +10687,7 @@ impl SseDecode for crate::api::types::AppUpdateDto {
             release_url: var_releaseUrl,
             install_mode: var_installMode,
             tag_name: var_tagName,
-            runtime: var_runtime,
             channel: var_channel,
-            current_runtime: var_currentRuntime,
             notes: var_notes,
         };
     }
@@ -10825,7 +10784,6 @@ impl SseDecode for crate::api::types::BridgeInfo {
         let mut var_userRoot = <String>::sse_decode(deserializer);
         let mut var_bundledSchemeDirectory = <Option<String>>::sse_decode(deserializer);
         let mut var_appUpdatePrereleases = <bool>::sse_decode(deserializer);
-        let mut var_appUpdateRuntime = <String>::sse_decode(deserializer);
         let mut var_websiteOrigin = <Option<String>>::sse_decode(deserializer);
         let mut var_websiteHidden = <bool>::sse_decode(deserializer);
         let mut var_reduceMotion = <bool>::sse_decode(deserializer);
@@ -10836,7 +10794,6 @@ impl SseDecode for crate::api::types::BridgeInfo {
             user_root: var_userRoot,
             bundled_scheme_directory: var_bundledSchemeDirectory,
             app_update_prereleases: var_appUpdatePrereleases,
-            app_update_runtime: var_appUpdateRuntime,
             website_origin: var_websiteOrigin,
             website_hidden: var_websiteHidden,
             reduce_motion: var_reduceMotion,
@@ -14567,213 +14524,210 @@ fn pde_ffi_dispatcher_primary_impl(
             data_len,
         ),
         219 => {
-            wire__crate__api__core__set_app_update_runtime_impl(port, ptr, rust_vec_len, data_len)
-        }
-        220 => {
             wire__crate__api__core__set_candidate_page_size_impl(port, ptr, rust_vec_len, data_len)
         }
-        221 => wire__crate__api__core__set_cloud_prediction_settings_impl(
+        220 => wire__crate__api__core__set_cloud_prediction_settings_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        222 => {
+        221 => {
             wire__crate__api__core__set_contribution_enabled_impl(port, ptr, rust_vec_len, data_len)
         }
-        223 => {
+        222 => {
             wire__crate__api__core__set_desktop_ai_shortcut_impl(port, ptr, rust_vec_len, data_len)
         }
-        224 => {
+        223 => {
             wire__crate__api__core__set_desktop_english_mode_impl(port, ptr, rust_vec_len, data_len)
         }
-        225 => wire__crate__api__core__set_desktop_english_switch_key_impl(
+        224 => wire__crate__api__core__set_desktop_english_switch_key_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        226 => wire__crate__api__core__set_desktop_switcher_hotkey_impl(
+        225 => wire__crate__api__core__set_desktop_switcher_hotkey_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        227 => {
+        226 => {
             wire__crate__api__core__set_desktop_voice_engine_impl(port, ptr, rust_vec_len, data_len)
         }
-        228 => {
+        227 => {
             wire__crate__api__core__set_desktop_voice_hotkey_impl(port, ptr, rust_vec_len, data_len)
         }
-        229 => wire__crate__api__core__set_ime_candidate_panel_max_width_impl(
+        228 => wire__crate__api__core__set_ime_candidate_panel_max_width_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        230 => wire__crate__api__core__set_ime_embedded_composition_impl(
+        229 => wire__crate__api__core__set_ime_embedded_composition_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        231 => wire__crate__api__core__set_ime_hide_candidate_panel_impl(
+        230 => wire__crate__api__core__set_ime_hide_candidate_panel_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        232 => wire__crate__api__core__set_ime_show_tray_mode_indicator_impl(
+        231 => wire__crate__api__core__set_ime_show_tray_mode_indicator_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        233 => wire__crate__api__core__set_ime_ui_settings_impl(port, ptr, rust_vec_len, data_len),
-        234 => wire__crate__api__core__set_input_engine_impl(port, ptr, rust_vec_len, data_len),
-        235 => {
+        232 => wire__crate__api__core__set_ime_ui_settings_impl(port, ptr, rust_vec_len, data_len),
+        233 => wire__crate__api__core__set_input_engine_impl(port, ptr, rust_vec_len, data_len),
+        234 => {
             wire__crate__api__core__set_input_engine_enabled_impl(port, ptr, rust_vec_len, data_len)
         }
-        236 => wire__crate__api__core__set_input_habits_settings_impl(
+        235 => wire__crate__api__core__set_input_habits_settings_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        237 => wire__crate__api__core__set_mobile_key_sound_settings_impl(
+        236 => wire__crate__api__core__set_mobile_key_sound_settings_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        238 => wire__crate__api__core__set_mobile_key_sound_slot_impl(
+        237 => wire__crate__api__core__set_mobile_key_sound_slot_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        239 => wire__crate__api__core__set_mobile_toolbar_buttons_impl(
+        238 => wire__crate__api__core__set_mobile_toolbar_buttons_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        240 => wire__crate__api__core__set_package_grammar_model_impl(
+        239 => wire__crate__api__core__set_package_grammar_model_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        241 => wire__crate__api__core__set_package_reranker_impl(port, ptr, rust_vec_len, data_len),
-        242 => wire__crate__api__core__set_package_schemas_impl(port, ptr, rust_vec_len, data_len),
-        243 => wire__crate__api__core__set_package_wanxiang_grammar_impl(
+        240 => wire__crate__api__core__set_package_reranker_impl(port, ptr, rust_vec_len, data_len),
+        241 => wire__crate__api__core__set_package_schemas_impl(port, ptr, rust_vec_len, data_len),
+        242 => wire__crate__api__core__set_package_wanxiang_grammar_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        244 => wire__crate__api__core__set_reduce_motion_impl(port, ptr, rust_vec_len, data_len),
-        245 => {
+        243 => wire__crate__api__core__set_reduce_motion_impl(port, ptr, rust_vec_len, data_len),
+        244 => {
             wire__crate__api__core__set_runtime_log_settings_impl(port, ptr, rust_vec_len, data_len)
         }
-        246 => wire__crate__api__core__set_schema_model_parameters_impl(
+        245 => wire__crate__api__core__set_schema_model_parameters_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        247 => wire__crate__api__core__set_schema_switch_impl(port, ptr, rust_vec_len, data_len),
-        248 => wire__crate__api__core__set_scheme_sync_preferences_impl(
+        246 => wire__crate__api__core__set_schema_switch_impl(port, ptr, rust_vec_len, data_len),
+        247 => wire__crate__api__core__set_scheme_sync_preferences_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        249 => wire__crate__api__core__set_theme_adjustment_impl(port, ptr, rust_vec_len, data_len),
-        250 => wire__crate__api__core__set_theme_editor_color_scheme_impl(
+        248 => wire__crate__api__core__set_theme_adjustment_impl(port, ptr, rust_vec_len, data_len),
+        249 => wire__crate__api__core__set_theme_editor_color_scheme_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        251 => {
+        250 => {
             wire__crate__api__core__set_tiny_asr_language_impl(port, ptr, rust_vec_len, data_len)
         }
-        252 => {
+        251 => {
             wire__crate__api__core__set_tiny_asr_traditional_impl(port, ptr, rust_vec_len, data_len)
         }
-        253 => {
+        252 => {
             wire__crate__api__core__set_user_word_removed_impl(port, ptr, rust_vec_len, data_len)
         }
-        254 => wire__crate__api__core__set_voice_engine_impl(port, ptr, rust_vec_len, data_len),
-        255 => wire__crate__api__core__set_website_settings_impl(port, ptr, rust_vec_len, data_len),
-        256 => wire__crate__api__core__speech_model_status_impl(port, ptr, rust_vec_len, data_len),
-        258 => wire__crate__api__core__submit_billing_payer_note_impl(
+        253 => wire__crate__api__core__set_voice_engine_impl(port, ptr, rust_vec_len, data_len),
+        254 => wire__crate__api__core__set_website_settings_impl(port, ptr, rust_vec_len, data_len),
+        255 => wire__crate__api__core__speech_model_status_impl(port, ptr, rust_vec_len, data_len),
+        257 => wire__crate__api__core__submit_billing_payer_note_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        259 => wire__crate__api__core__suggest_keytao_codes_impl(port, ptr, rust_vec_len, data_len),
-        260 => wire__crate__api__core__switch_package_impl(port, ptr, rust_vec_len, data_len),
-        261 => wire__crate__api__core__sync_rime_user_data_impl(port, ptr, rust_vec_len, data_len),
-        262 => wire__crate__api__core__system_font_path_impl(port, ptr, rust_vec_len, data_len),
-        263 => {
+        258 => wire__crate__api__core__suggest_keytao_codes_impl(port, ptr, rust_vec_len, data_len),
+        259 => wire__crate__api__core__switch_package_impl(port, ptr, rust_vec_len, data_len),
+        260 => wire__crate__api__core__sync_rime_user_data_impl(port, ptr, rust_vec_len, data_len),
+        261 => wire__crate__api__core__system_font_path_impl(port, ptr, rust_vec_len, data_len),
+        262 => {
             wire__crate__api__core__take_user_words_report_impl(port, ptr, rust_vec_len, data_len)
         }
-        264 => wire__crate__api__types__theme_adjustments_dto_default_impl(
+        263 => wire__crate__api__types__theme_adjustments_dto_default_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        265 => wire__crate__api__core__tiny_asr_status_impl(port, ptr, rust_vec_len, data_len),
-        266 => {
+        264 => wire__crate__api__core__tiny_asr_status_impl(port, ptr, rust_vec_len, data_len),
+        265 => {
             wire__crate__api__core__trash_package_orphans_impl(port, ptr, rust_vec_len, data_len)
         }
-        267 => wire__crate__api__core__update_theme_editor_impl(port, ptr, rust_vec_len, data_len),
-        268 => wire__crate__api__core__update_user_word_impl(port, ptr, rust_vec_len, data_len),
-        269 => wire__crate__api__core__upload_cloud_package_impl(port, ptr, rust_vec_len, data_len),
-        270 => {
+        266 => wire__crate__api__core__update_theme_editor_impl(port, ptr, rust_vec_len, data_len),
+        267 => wire__crate__api__core__update_user_word_impl(port, ptr, rust_vec_len, data_len),
+        268 => wire__crate__api__core__upload_cloud_package_impl(port, ptr, rust_vec_len, data_len),
+        269 => {
             wire__crate__api__core__upload_scheme_profile_impl(port, ptr, rust_vec_len, data_len)
         }
-        271 => wire__crate__api__core__verify_apple_iap_impl(port, ptr, rust_vec_len, data_len),
-        272 => wire__crate__api__core__verify_google_play_purchase_impl(
+        270 => wire__crate__api__core__verify_apple_iap_impl(port, ptr, rust_vec_len, data_len),
+        271 => wire__crate__api__core__verify_google_play_purchase_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        273 => {
+        272 => {
             wire__crate__api__core__wanxiang_grammar_status_impl(port, ptr, rust_vec_len, data_len)
         }
-        274 => wire__crate__api__core__wanxiang_status_impl(port, ptr, rust_vec_len, data_len),
-        275 => wire__crate__api__core__windows_dismiss_ime_action_impl(
+        273 => wire__crate__api__core__wanxiang_status_impl(port, ptr, rust_vec_len, data_len),
+        274 => wire__crate__api__core__windows_dismiss_ime_action_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        276 => wire__crate__api__core__windows_ime_ensure_registered_impl(
+        275 => wire__crate__api__core__windows_ime_ensure_registered_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        277 => wire__crate__api__core__windows_ime_status_impl(port, ptr, rust_vec_len, data_len),
-        278 => wire__crate__api__core__windows_pending_ime_action_impl(
+        276 => wire__crate__api__core__windows_ime_status_impl(port, ptr, rust_vec_len, data_len),
+        277 => wire__crate__api__core__windows_pending_ime_action_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        279 => wire__crate__api__core__windows_prepare_search_schemas_impl(
+        278 => wire__crate__api__core__windows_prepare_search_schemas_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        280 => wire__crate__api__core__windows_redeploy_ime_action_impl(
+        279 => wire__crate__api__core__windows_redeploy_ime_action_impl(
             port,
             ptr,
             rust_vec_len,
@@ -14801,7 +14755,7 @@ fn pde_ffi_dispatcher_sync_impl(
         207 => {
             wire__crate__api__core__resolve_theme_editor_preview_impl(ptr, rust_vec_len, data_len)
         }
-        257 => wire__crate__api__timing__start_app_operation_impl(ptr, rust_vec_len, data_len),
+        256 => wire__crate__api__timing__start_app_operation_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -15065,9 +15019,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::AppUpdateDto {
             self.release_url.into_into_dart().into_dart(),
             self.install_mode.into_into_dart().into_dart(),
             self.tag_name.into_into_dart().into_dart(),
-            self.runtime.into_into_dart().into_dart(),
             self.channel.into_into_dart().into_dart(),
-            self.current_runtime.into_into_dart().into_dart(),
             self.notes.into_into_dart().into_dart(),
         ]
         .into_dart()
@@ -15191,7 +15143,6 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::BridgeInfo {
             self.user_root.into_into_dart().into_dart(),
             self.bundled_scheme_directory.into_into_dart().into_dart(),
             self.app_update_prereleases.into_into_dart().into_dart(),
-            self.app_update_runtime.into_into_dart().into_dart(),
             self.website_origin.into_into_dart().into_dart(),
             self.website_hidden.into_into_dart().into_dart(),
             self.reduce_motion.into_into_dart().into_dart(),
@@ -18129,9 +18080,7 @@ impl SseEncode for crate::api::types::AppUpdateDto {
         <String>::sse_encode(self.release_url, serializer);
         <Option<String>>::sse_encode(self.install_mode, serializer);
         <String>::sse_encode(self.tag_name, serializer);
-        <String>::sse_encode(self.runtime, serializer);
         <String>::sse_encode(self.channel, serializer);
-        <String>::sse_encode(self.current_runtime, serializer);
         <String>::sse_encode(self.notes, serializer);
     }
 }
@@ -18217,7 +18166,6 @@ impl SseEncode for crate::api::types::BridgeInfo {
         <String>::sse_encode(self.user_root, serializer);
         <Option<String>>::sse_encode(self.bundled_scheme_directory, serializer);
         <bool>::sse_encode(self.app_update_prereleases, serializer);
-        <String>::sse_encode(self.app_update_runtime, serializer);
         <Option<String>>::sse_encode(self.website_origin, serializer);
         <bool>::sse_encode(self.website_hidden, serializer);
         <bool>::sse_encode(self.reduce_motion, serializer);

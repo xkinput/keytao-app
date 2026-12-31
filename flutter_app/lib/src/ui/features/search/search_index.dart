@@ -968,28 +968,16 @@ List<SearchEntry> buildSearchIndex(
         AppIcons.infoCircle,
         '正式版 测试版',
       );
-      addMainSetting(
-        AppPage.about,
-        '客户端版本线',
+    } else {
+      addSubSetting(
+        'about',
+        AppPage.about.heading,
+        '更新频道',
         '关于 KeyTao › 更新',
         AppIcons.infoCircle,
-        'Flutter Exact',
+        (ctx, c) => () => openAbout(ctx, c),
+        '正式版 测试版',
       );
-    } else {
-      for (final (label, extra) in const [
-        ('更新频道', '正式版 测试版'),
-        ('客户端版本线', 'Flutter Exact'),
-      ]) {
-        addSubSetting(
-          'about',
-          AppPage.about.heading,
-          label,
-          '关于 KeyTao › 更新',
-          AppIcons.infoCircle,
-          (ctx, c) => () => openAbout(ctx, c),
-          extra,
-        );
-      }
     }
     addSubSetting(
       'logs',

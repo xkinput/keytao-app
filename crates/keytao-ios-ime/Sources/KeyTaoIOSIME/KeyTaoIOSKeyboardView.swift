@@ -5642,10 +5642,11 @@ final class KeyTaoIOSKeyboardView: UIView {
         let message = candidateBarMessage
         if candidateMenu != nil { return .candidateMenu }
         if voiceDisplayPhase != .idle { return .voiceInput }
+        // The page draws its own tabs in the bar; a message would lie on top of them.
+        if !state.isPackageSwitcher && usesFullHeightSymbolKeyboard() { return .fullHeightSymbolKeyboard }
         if message != nil { return .statusMessage }
         if functionPanelActive { return .functionPanel }
         if isEmojiSearching { return .unifiedSearch }
-        if !state.isPackageSwitcher && usesFullHeightSymbolKeyboard() { return .fullHeightSymbolKeyboard }
         if !state.candidatePanel.candidates.isEmpty || !displayedBarPreedit.isEmpty { return .candidates }
         if backspacePreviewText?.isEmpty == false { return .backspaceHint }
         if !candidatePanelExpanded, !hasActiveComposition, !visibleClipboardSuggestions.isEmpty {

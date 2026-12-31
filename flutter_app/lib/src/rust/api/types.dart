@@ -320,9 +320,7 @@ class AppUpdateDto {
   final String releaseUrl;
   final String? installMode;
   final String tagName;
-  final String runtime;
   final String channel;
-  final String currentRuntime;
   final String notes;
 
   const AppUpdateDto({
@@ -332,9 +330,7 @@ class AppUpdateDto {
     required this.releaseUrl,
     this.installMode,
     this.tagName = r"",
-    this.runtime = r"flutter",
     this.channel = r"stable",
-    this.currentRuntime = r"flutter",
     this.notes = r"",
   });
 
@@ -346,9 +342,7 @@ class AppUpdateDto {
       releaseUrl.hashCode ^
       installMode.hashCode ^
       tagName.hashCode ^
-      runtime.hashCode ^
       channel.hashCode ^
-      currentRuntime.hashCode ^
       notes.hashCode;
 
   @override
@@ -362,9 +356,7 @@ class AppUpdateDto {
           releaseUrl == other.releaseUrl &&
           installMode == other.installMode &&
           tagName == other.tagName &&
-          runtime == other.runtime &&
           channel == other.channel &&
-          currentRuntime == other.currentRuntime &&
           notes == other.notes;
 }
 
@@ -469,7 +461,6 @@ class BridgeInfo {
   final String userRoot;
   final String? bundledSchemeDirectory;
   final bool appUpdatePrereleases;
-  final String appUpdateRuntime;
   final String? websiteOrigin;
   final bool websiteHidden;
   final bool reduceMotion;
@@ -481,7 +472,6 @@ class BridgeInfo {
     required this.userRoot,
     this.bundledSchemeDirectory,
     this.appUpdatePrereleases = false,
-    this.appUpdateRuntime = r"flutter",
     this.websiteOrigin,
     this.websiteHidden = false,
     this.reduceMotion = false,
@@ -495,7 +485,6 @@ class BridgeInfo {
       userRoot.hashCode ^
       bundledSchemeDirectory.hashCode ^
       appUpdatePrereleases.hashCode ^
-      appUpdateRuntime.hashCode ^
       websiteOrigin.hashCode ^
       websiteHidden.hashCode ^
       reduceMotion.hashCode ^
@@ -511,7 +500,6 @@ class BridgeInfo {
           userRoot == other.userRoot &&
           bundledSchemeDirectory == other.bundledSchemeDirectory &&
           appUpdatePrereleases == other.appUpdatePrereleases &&
-          appUpdateRuntime == other.appUpdateRuntime &&
           websiteOrigin == other.websiteOrigin &&
           websiteHidden == other.websiteHidden &&
           reduceMotion == other.reduceMotion &&
